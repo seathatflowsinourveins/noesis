@@ -681,6 +681,147 @@ def test_compounding_reflection_paper_farm_nested_schema(
     assert calls == [("PUT", expected_url)]
 
 
+def test_compounding_reflection_logs_tv_metrics_to_mlflow(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reflection run that reaches MLflow logs the TV counts it read into that run."""
+    import mlflow
+    import mlflow.tracking._tracking_service.utils as tracking_utils
+    import mlflow.tracking.fluent as fluent
+    from evals import dspy_self_reflect
+    from scripts import run_compounding_reflection as rcr
+
+    # The run sets MLflow's process-wide tracking URI and experiment and exports both as env
+    # vars; restore all four afterwards, also when a variable was unset before the test.
+    monkeypatch.setattr(tracking_utils, "_tracking_uri", tracking_utils._tracking_uri)
+    monkeypatch.setattr(fluent, "_active_experiment_id", fluent._active_experiment_id)
+    for env_name in ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID"):
+        monkeypatch.setenv(env_name, "")
+        monkeypatch.delenv(env_name)
+    # MLflow's own usage telemetry stays off (its upstream opt-out), so nothing leaves the host.
+    monkeypatch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
+
+    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
+    health_url = f"{uri}/health"
+    calls: list[tuple[str, str]] = []
+
+    def _fake_http(
+        method: str,
+        url: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 2.5,
+    ) -> tuple[int, bytes]:
+        # Only the MLflow health probe answers; XERJ, OmniRoute and Alertmanager stay down.
+        del body, headers, timeout
+        calls.append((method, url))
+        assert method == "GET", f"unexpected {method} {url}"
+        if url == health_url:
+            return 200, b"OK"
+        raise ConnectionRefusedError(url)
+
+    monkeypatch.setattr(rcr, "_http_request", _fake_http)
+    monkeypatch.setattr(dspy_self_reflect, "_endpoint_reachable", lambda *_a, **_k: False)
+    # mode="lake" is the path that logs to MLflow; feed it the module's own pre-wall fixture.
+    monkeypatch.setattr(
+        rcr, "_load_lake_prewall_dataset", lambda _root: rcr._build_offline_prewall_dataset()
+    )
+
+    manifest_dir = tmp_path / "manifests"
+    pack_dir = manifest_dir / "tv_sota_pack"
+    pack_dir.mkdir(parents=True)
+    pine_omni_sha256 = "ab" * 32
+    (pack_dir / "tv_compounding_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "OVERNIGHT",
+                "tickets_count": 9,
+                "ready_tickets_count": 4,
+                "standby_presets_count": 2,
+                "duckdb_audit_rows": 13,
+                "unusual_vol_count": 5,
+                "standby_unusual_vol_count": 1,
+                "darkpool_hits_count": 2,
+                "standby_darkpool_hits_count": 1,
+                "darkpool_trf_covered_count": 8,
+                "pine_omni_sha256": pine_omni_sha256,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "tv_half_auto": {"staged_presets_total": 7},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps({"entries": [{"symbol": s} for s in ("SMCI", "ASTS", "ROKU", "MU", "PLTR")]}),
+        encoding="utf-8",
+    )
+    expected_metrics = {
+        "tv_half_auto_tickets_count": 9.0,
+        "tv_half_auto_ready_tickets_count": 4.0,
+        "tv_half_auto_standby_presets_count": 2.0,
+        "tv_half_auto_staged_presets_total": 7.0,
+        "tv_half_auto_duckdb_audit_rows": 13.0,
+        "tv_half_auto_unusual_vol_count": 6.0,
+        "tv_half_auto_darkpool_hits_count": 3.0,
+        "tv_half_auto_darkpool_trf_covered_count": 8.0,
+        "scanner_ranked_count": 5.0,
+    }
+
+    rep = rcr.run_compounding_reflection(
+        mode="lake",
+        manifest_dir=manifest_dir,
+        lake_root=tmp_path / "lake",
+        mlflow_uri=uri,
+        xerj_url="http://127.0.0.1:9",
+    )
+
+    assert rep["mode"] == "lake" and rep["offline"] is False
+    assert rep["data_source"] == "offline_deterministic_fixture"
+    assert "error" not in rep["mlflow"], rep["mlflow"]
+    assert rep["mlflow"]["logged"] is True
+    assert rep["mlflow"]["experiment"] == "tier0-sota-compounding-reflection"
+    tv = rep["tv_half_auto"]
+    summary_metrics = {
+        f"tv_half_auto_{key}": float(tv[key])
+        for key in (
+            "tickets_count",
+            "ready_tickets_count",
+            "standby_presets_count",
+            "staged_presets_total",
+            "duckdb_audit_rows",
+            "unusual_vol_count",
+            "darkpool_hits_count",
+            "darkpool_trf_covered_count",
+        )
+    }
+    summary_metrics["scanner_ranked_count"] = float(tv["scanner_ranked_count"])
+    assert summary_metrics == expected_metrics
+
+    run = mlflow.MlflowClient(tracking_uri=uri).get_run(rep["mlflow"]["run_id"])
+    logged = {name: run.data.metrics.get(name) for name in expected_metrics}
+    assert logged == expected_metrics
+    assert run.data.params["tv_active_session"] == "OVERNIGHT"
+    assert run.data.params["tv_pine_omni_sha256"] == pine_omni_sha256[:16]
+    assert run.data.params["data_source"] == "offline_deterministic_fixture"
+    for leg in ("long", "short", "combined"):
+        assert {f"leg_{leg}_dsr", f"leg_{leg}_hac_t", f"leg_{leg}_spa_p"} <= set(run.data.metrics)
+
+    # Nothing left the process: XERJ got no write and the DSPy step found OmniRoute down.
+    assert rep["xerj"]["pushed"] is False
+    assert rep["dspy"]["live_reflection"]["status"] == "omniroute_unreachable"
+    assert ("GET", health_url) in calls
+    assert {method for method, _url in calls} == {"GET"}
+
+
 def test_adr_madr4_frontmatter_schema_and_sections() -> None:
     from scripts.sync_manifest import validate_adr_frontmatter_and_sections
 
@@ -741,6 +882,26 @@ def test_adr_catalog_zensical_nav_and_manifest_graph_parity() -> None:
     live_graph = parse_and_validate_adrs(REPO_ROOT)
     manifest = _load_manifest()
     assert manifest.get("adr_graph") == live_graph
+
+
+def test_adr_catalog_titles_match_frontmatter() -> None:
+    """Every CATALOG.md row title is its record's frontmatter title."""
+    from scripts.sync_manifest import validate_adr_frontmatter_and_sections
+
+    adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    catalog_text = (REPO_ROOT / "docs" / "adr" / "CATALOG.md").read_text(encoding="utf-8")
+    block = catalog_text.split("<!-- BEGIN:ADR_CATALOG -->", 1)[1]
+    block = block.split("<!-- END:ADR_CATALOG -->", 1)[0]
+    rows = re.findall(r"(?m)^\|\s*\[(ADR-\d{4})\]\(\1\.md\)\s*\|\s*([^|]+?)\s*\|", block)
+    catalog_titles = dict(rows)
+    assert len(catalog_titles) == len(rows)
+    assert sorted(catalog_titles) == sorted(adrs)
+    drift = {
+        aid: (catalog_titles[aid], fm.title)
+        for aid, (fm, _body) in sorted(adrs.items())
+        if catalog_titles[aid] != fm.title
+    }
+    assert drift == {}
 
 
 def test_clean_sota_harness_zero_overlap_and_spdx_firewall() -> None:
