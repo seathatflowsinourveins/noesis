@@ -72,6 +72,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "uv.lock",
         ".python-version",
         "mise.toml",
+        "mise.lock",
         "justfile",
         "fnox.toml",
         "scripts/bootstrap_env.ps1",

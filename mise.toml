@@ -1,5 +1,5 @@
 # noesis — Tier-0 SOTA — Declarative Upstream CLI Toolchain Manifest
-# Managed via official mise registry backends (core/aqua) with minor-version pins
+# Managed via official mise registry backends (core/aqua/packslip, recorded per tool in mise.lock) with minor-version pins
 # compatible across Windows 11, WSL2 Noesis-SOTA, and Ubuntu GitHub Actions runners.
 # Python virtual environments remain managed natively by `uv` (.venv on Windows,
 # $HOME/noesis/.venv on WSL2) to preserve cross-OS parity.
@@ -21,3 +21,10 @@ age = "1.3"
 
 [env]
 PYTHONDONTWRITEBYTECODE = "1"
+
+# mise.lock records the exact versions, URLs and checksums these requests resolve to (mise docs:
+# dev-tools/mise-lock). Where mise honours this setting, `mise install`, `mise use` and `mise upgrade`
+# rewrite mise.lock, so run them in a clone; the production tree installs with `mise install --locked`.
+# The toolchain pull request refreshes the lock with `mise lock --bump` (or `mise lock` after a minor bump).
+[settings]
+lockfile = true
