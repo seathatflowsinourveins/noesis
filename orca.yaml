@@ -1,4 +1,4 @@
-# Official Stably AI Orca workspace configuration (verified against Orca CLI 1.4.271)
+# Official Stably AI Orca workspace configuration (verified against Orca CLI 1.4.280)
 # Workspace root convention: ORCA_WORKSPACES_DIR=Z:\workspaces
 setupAgentStartupPolicy: wait-for-setup
 scripts:

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -239,3 +241,133 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert expected_denies.issubset(denied_actions), (
         f"OpenCode paper-gatekeeper missing deny rules: {sorted(expected_denies - denied_actions)}"
     )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
+def test_bootstrap_env_isolates_non_prod_wsl_worker_venvs(tmp_path: pathlib.Path) -> None:
+    """ADR-0033 Step 2: bootstrap_env.sh isolates non-prod WSL trees from $HOME/noesis/.venv."""
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
+    bootstrap_src = REPO_ROOT / "scripts" / "bootstrap_env.sh"
+    fake_home = tmp_path / "home"
+    shared_venv = fake_home / "noesis" / ".venv"
+
+    def _resolve(repo_dir: str, preset: str) -> str:
+        cmd = (
+            f"source '{bootstrap_src.as_posix()}' && "
+            f"resolve_wsl_uv_project_env '{repo_dir}' '{preset}' '{fake_home.as_posix()}'"
+        )
+        proc = subprocess.run(
+            [bash_bin, "-c", cmd],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip()
+
+    assert _resolve("/mnt/z/noesis", str(shared_venv)) == str(shared_venv)
+    assert _resolve("/mnt/z/noesis", "") == str(shared_venv)
+
+    worker_mnt_preset = _resolve("/mnt/z/noesis-worker-a", str(shared_venv))
+    worker_mnt_unset = _resolve("/mnt/z/noesis-worker-a", "")
+    assert worker_mnt_preset == worker_mnt_unset
+    assert worker_mnt_preset != str(shared_venv)
+    expected_prefix = f"{fake_home.as_posix()}/.cache/noesis-venvs/noesis-worker-a-"
+    assert worker_mnt_preset.startswith(expected_prefix)
+
+    custom_venv = (tmp_path / "explicit-worker-venv").as_posix()
+    assert _resolve("/mnt/z/noesis-worker-a", custom_venv) == custom_venv
+
+    linux_worker = (tmp_path / "noesis-worker-b").as_posix()
+    worker_linux = _resolve(linux_worker, str(shared_venv))
+    assert worker_linux == f"{linux_worker}/.venv"
+
+    # End-to-end execution of scripts/bootstrap_env.sh in a non-prod tree with shared venv preset.
+    worker_tree = tmp_path / "worker-clone"
+    (worker_tree / "scripts").mkdir(parents=True)
+    worker_script = worker_tree / "scripts" / "bootstrap_env.sh"
+    worker_script.write_text(bootstrap_src.read_text(encoding="utf-8"), encoding="utf-8")
+    worker_script.chmod(0o755)
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    capture_file = tmp_path / "uv_seen_env.txt"
+    stub_uv = stub_bin / "uv"
+    stub_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "%s\\n" "${{UV_PROJECT_ENVIRONMENT:-}}" > "{capture_file.as_posix()}"\n'
+        'mkdir -p "${UV_PROJECT_ENVIRONMENT}/bin"\n'
+        'cat > "${UV_PROJECT_ENVIRONMENT}/bin/python" <<"EOF"\n'
+        "#!/usr/bin/env bash\n"
+        "echo stub-python-ok\n"
+        "EOF\n"
+        'chmod +x "${UV_PROJECT_ENVIRONMENT}/bin/python"\n',
+        encoding="utf-8",
+    )
+    stub_uv.chmod(0o755)
+
+    env = dict(os.environ)
+    env["HOME"] = fake_home.as_posix()
+    env["WSL_DISTRO_NAME"] = "Noesis-SOTA"
+    env["UV_PROJECT_ENVIRONMENT"] = shared_venv.as_posix()
+    env["PATH"] = f"{stub_bin.as_posix()}:{env.get('PATH', '')}"
+
+    proc = subprocess.run(
+        [bash_bin, worker_script.as_posix()],
+        cwd=worker_tree,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[BOOTSTRAP-SH OK]" in proc.stdout
+    seen_env = capture_file.read_text(encoding="utf-8").strip()
+    assert seen_env == (worker_tree.resolve() / ".venv").as_posix()
+    assert seen_env != shared_venv.as_posix()
+    assert not shared_venv.exists()
+
+
+def test_orca_recorded_version_strings_agree() -> None:
+    """ADR-0033 Step 5: Orca CLI version recorded across all 5 repository files must agree."""
+    orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")
+    layer_manifest = (REPO_ROOT / "docs" / "ARCHITECTURE_LAYER_MANIFEST.md").read_text(
+        encoding="utf-8"
+    )
+    adr12 = (REPO_ROOT / "docs" / "adr" / "ADR-0012.md").read_text(encoding="utf-8")
+    adr33 = (REPO_ROOT / "docs" / "adr" / "ADR-0033.md").read_text(encoding="utf-8")
+    starred = (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+
+    patterns = {
+        "orca.yaml": re.search(r"Orca CLI (\d+\.\d+\.\d+)", orca_yaml),
+        "docs/ARCHITECTURE_LAYER_MANIFEST.md": re.search(
+            r"\[`stablyai/orca`\]\([^)]+\) \(`(\d+\.\d+\.\d+)`", layer_manifest
+        ),
+        "docs/adr/ADR-0012.md": re.search(r"`stablyai/orca` \([^)]*`v(\d+\.\d+\.\d+)`", adr12),
+        "SOTA_STARRED_AND_BEYOND_MANIFEST.json": re.search(
+            r"stablyai/orca \([^)]*v(\d+\.\d+\.\d+)", starred
+        ),
+        "docs/adr/ADR-0033.md": re.search(r"(?m)^\| Orca \| `(\d+\.\d+\.\d+)`", adr33),
+    }
+    versions: dict[str, str] = {}
+    for path_label, match in patterns.items():
+        assert match is not None, f"Missing Orca version pin in {path_label}"
+        versions[path_label] = match.group(1)
+    assert len(set(versions.values())) == 1, f"Orca version drift across files: {versions}"
+
+
+def test_single_instruction_source_no_forbidden_copies() -> None:
+    """ADR-0033 §7: AGENTS.md is the sole instruction source; no forbidden copies or OMP hooks."""
+    claude_md = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert claude_md == "@AGENTS.md\n"
+    forbidden = (
+        "GEMINI.md",
+        ".omp/AGENTS.md",
+        "RULES.md",
+        ".claude/CLAUDE.md",
+        ".claude/rules",
+        ".omp/hooks",
+        ".omp/hooks.json",
+    )
+    present = [rel for rel in forbidden if (REPO_ROOT / rel).exists()]
+    assert not present, f"Forbidden secondary instruction/hook artifacts found: {present}"
