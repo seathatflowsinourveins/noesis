@@ -86,7 +86,7 @@
   "upstream_strategy_realization_map": {
     "execution_and_parity": {
       "primary": "nautilus_trader==2.0.0rc9",
-      "queue_markout": "hftbacktest>=2.4.0",
+      "queue_markout": "hftbacktest>=2.4.4",
       "modules": ["src/tier0_sota/engine.py", "src/tier0_sota/research.py"]
     },
     "causal_pit_and_features": {

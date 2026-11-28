@@ -9,7 +9,8 @@ dependencies = [
     "dagster==1.13.31",
     "duckdb>=1.4.0",
     "exchange-calendars>=4.13.2",
-    "hftbacktest>=2.4.0",
+    # 2026-11-28: floor at the locked release; Dependabot's #2 moved the lock 2.4.4 -> 2.4.2 under >=2.4.0
+    "hftbacktest>=2.4.4",
     # 2026-11-27: edgartools 6.4.0 [ai] requires mcp<2.0.0,>=1.28.1 (https://pypi.org/pypi/edgartools/6.4.0/json); re-open when edgartools ships its MCP server on mcp 2
     "mcp>=1.28.1,<2.0.0",
     "ml4t-diagnostic>=0.2.0",
@@ -49,10 +50,12 @@ dev = [
 ]
 research = [
     "catboost>=1.2.0",
-    "edgartools>=6.0.0",
+    # 2026-11-28: the edgartools-mcp server the MCP configs launch needs the ai extra (mcp, starlette, tiktoken, uvicorn; https://pypi.org/pypi/edgartools/6.4.0/json)
+    "edgartools[ai]>=6.0.0",
     "fredapi>=0.5.2",
     "lightgbm>=4.5.0",
     "mapie>=1.6.0",
+    # 2026-11-28: polars DataFrame.to_pandas needs pyarrow (scripts/run_sim_backtest_tearsheet_suite.py; https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.to_pandas.html)
     "pyarrow>=26.0.0",
     "shap>=0.54.0",
     "shapiq>=1.8.0",

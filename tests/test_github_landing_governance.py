@@ -20,6 +20,8 @@ from typing import Any
 
 import yaml
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
@@ -505,6 +507,8 @@ def test_pyproject_caps_agree_with_dependabot_holds() -> None:
     )
     (uv_upd,) = [u for u in dependabot["updates"] if u["package-ecosystem"] == "uv"]
     (docker_upd,) = [u for u in dependabot["updates"] if u["package-ecosystem"] == "docker"]
+    uv_names = [str(entry["dependency-name"]) for entry in uv_upd.get("ignore", [])]
+    assert len(uv_names) == len(set(uv_names)), f"one uv ignore entry per package: {uv_names}"
     uv_holds = {str(entry["dependency-name"]): entry for entry in uv_upd.get("ignore", [])}
     docker_holds = {str(entry["dependency-name"]): entry for entry in docker_upd.get("ignore", [])}
 
@@ -541,6 +545,37 @@ def test_pyproject_caps_agree_with_dependabot_holds() -> None:
         assert pkg_name in reason[2]
         assert "https://" in reason[2]
         assert "re-open when" in reason[2]
+        # M-R08: the cap and the hold carry the same bound. A `versions` hold (one specifier, no
+        # update-types) starts exactly where the cap ends; a `semver-major` hold sits on a `<` cap
+        # at the major after the floor's.
+        specifier = Requirement(full_spec).specifier
+        caps = [s for s in specifier if s.operator in {"<", "<="}]
+        assert len(caps) == 1, (pkg_name, full_spec)
+        (cap,) = caps
+        hold = uv_holds[pkg_name]
+        if "versions" in hold:
+            assert "update-types" not in hold, (pkg_name, hold)
+            assert len(hold["versions"]) == 1, (pkg_name, hold["versions"])
+            (held,) = hold["versions"]
+            starts = list(SpecifierSet(str(held)))
+            assert len(starts) == 1, (pkg_name, held)
+            (start,) = starts
+            assert start.operator == (">=" if cap.operator == "<" else ">"), (
+                pkg_name,
+                held,
+                str(cap),
+            )
+            assert Version(start.version) == Version(cap.version), (pkg_name, held, str(cap))
+        else:
+            assert hold.get("update-types") == ["version-update:semver-major"], pkg_name
+            assert cap.operator == "<", (pkg_name, str(cap))
+            assert re.fullmatch(r"\d+(?:\.0)*", cap.version), (pkg_name, str(cap))
+            floors = [s for s in specifier if s.operator == ">="]
+            assert len(floors) == 1, (pkg_name, full_spec)
+            assert Version(cap.version).major == Version(floors[0].version).major + 1, (
+                pkg_name,
+                full_spec,
+            )
 
 
 def test_crosshair_pin_matches_across_justfile_ci_and_release() -> None:
