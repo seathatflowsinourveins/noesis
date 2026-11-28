@@ -1238,6 +1238,14 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a3/59/d8fa24ab0e951fcbd8874dadfbe45014f0ce7460de01da541fdd2f99cf94/edgartools-6.4.0-py3-none-any.whl", hash = "sha256:7c082fea4915d340f31ae690ea94bad508a4a071e9651024093837543fb50649", size = 4004353, upload-time = "2026-11-24T17:04:16.457Z" },
 ]
 
+[package.optional-dependencies]
+ai = [
+    { name = "mcp" },
+    { name = "starlette" },
+    { name = "tiktoken" },
+    { name = "uvicorn" },
+]
+
 [[package]]
 name = "entrypoints"
 version = "0.4.2"
@@ -2876,7 +2884,7 @@ portals = [
 ]
 research = [
     { name = "catboost" },
-    { name = "edgartools" },
+    { name = "edgartools", extra = ["ai"] },
     { name = "fredapi" },
     { name = "lightgbm" },
     { name = "mapie" },
@@ -2899,7 +2907,7 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.4.0" },
     { name = "exchange-calendars", specifier = ">=4.13.2" },
     { name = "google-genai", marker = "extra == 'llm'", specifier = ">=1.0.0" },
-    { name = "hftbacktest", specifier = ">=2.4.0" },
+    { name = "hftbacktest", specifier = ">=2.4.4" },
     { name = "mcp", specifier = ">=1.28.1,<2.0.0" },
     { name = "ml4t-diagnostic", specifier = ">=0.2.0" },
     { name = "ml4t-engineer", specifier = ">=0.2.0" },
@@ -2950,7 +2958,7 @@ portals = [
 ]
 research = [
     { name = "catboost", specifier = ">=1.2.0" },
-    { name = "edgartools", specifier = ">=6.0.0" },
+    { name = "edgartools", extras = ["ai"], specifier = ">=6.0.0" },
     { name = "fredapi", specifier = ">=0.5.2" },
     { name = "lightgbm", specifier = ">=4.5.0" },
     { name = "mapie", specifier = ">=1.6.0" },
