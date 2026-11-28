@@ -496,6 +496,20 @@ class Guard:
             _infer_lock_tier(entry_dec, self.initial, self.stop, self.side),
         )
         exec_mech = str(trail_spec["execution_mechanism"])
+        broker_exit = str(trail_spec["broker_exit_order"])
+        raw_child_id = str(getattr(self.child, "id", "") or "").strip()
+        broker_stop_order_id = (
+            raw_child_id if (raw_child_id and not raw_child_id.startswith("adopted-")) else None
+        )
+        broker_stop_resting = broker_stop_order_id is not None
+        if session == "CLOSED" and not broker_stop_resting:
+            exec_mech = "SESSION_CLOSED_SUPERVISED_PENDING_RTH_STOP"
+            broker_exit = "PENDING_NEXT_SESSION_STOP_OR_COLLARED_EXIT"
+        raw_parent_id = str(getattr(self.parent, "id", "") or "").strip()
+        is_synthetic_id = self._synthetic_parent or raw_parent_id.startswith("adopted-")
+        effective_broker_order_id: str | None = (
+            broker_stop_order_id if is_synthetic_id else (raw_parent_id or None)
+        )
         return {
             "symbol": self.symbol,
             "account": self.lane.account,
@@ -531,7 +545,9 @@ class Guard:
             "peak_climax_reverse_trigger_pct": float(trail_spec["peak_climax_reverse_trigger_pct"]),
             "auto_reverse_policy": str(trail_spec["auto_reverse_policy"]),
             "execution_mechanism": exec_mech,
-            "broker_exit_order": str(trail_spec["broker_exit_order"]),
+            "broker_exit_order": broker_exit,
+            "broker_stop_resting": broker_stop_resting,
+            "broker_stop_order_id": broker_stop_order_id,
             "peak_favorable_px": (
                 float(self.peak_favorable_px) if self.peak_favorable_px > Decimal("0") else entry_px
             ),
@@ -545,7 +561,7 @@ class Guard:
                 self.lane.rate_budget.max_rpm - self.lane.rate_budget.exit_reserve_rpm
             ),
             "client_order_id": self.client_id,
-            "broker_order_id": str(getattr(self.parent, "id", "") or ""),
+            "broker_order_id": effective_broker_order_id,
         }
 
     def save(self) -> None:

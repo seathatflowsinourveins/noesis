@@ -4275,3 +4275,74 @@ def test_trailing_stop_follows_the_reference_model_over_any_price_path(
             sim.set_price("NVDA", last)
             sim.set_session("RTH")
             check()
+
+
+@OFFLINE
+def test_adopted_position_closed_snapshot_never_falsely_reports_resting_gtc_stop(
+    tmp_path: Path,
+) -> None:
+    """An adopted position with no resting broker stop in CLOSED must not fabricate one."""
+    from types import SimpleNamespace
+
+    from tier0_sota.live.execution import Guard
+
+    sim = FaultInjectingAlpacaSim(equity="50000")
+    lane = pf.AlpacaPaperLane("ALPACA_PA1", tmp_path, sim, pf.CrossLaneSymbolLock())
+    synthetic_cid = "adopted-alpaca_pa1-soxl-effd78d37296"
+    parent_stub = SimpleNamespace(
+        id=synthetic_cid,
+        client_order_id=synthetic_cid,
+        symbol="SOXL",
+        status=SimpleNamespace(value="filled"),
+        filled_qty="100",
+        filled_avg_price="35.88",
+        legs=[],
+    )
+    bare_guard = Guard(
+        lane=lane,
+        client_id=synthetic_cid,
+        symbol="SOXL",
+        side="LONG",
+        initial=Decimal("35.45"),
+        stop=Decimal("36.50"),
+        natr=Decimal("0.00074"),
+        entered_session="AFTER_HOURS",
+        triggered=False,
+        parent=parent_stub,
+        child=None,
+        adopted_external=True,
+        peak_favorable_px=Decimal("36.57"),
+        _synthetic_parent=True,
+    )
+    bare_snap = bare_guard.to_position_snapshot("CLOSED")
+    assert bare_snap["broker_stop_resting"] is False
+    assert bare_snap["broker_stop_order_id"] is None
+    assert bare_snap["broker_order_id"] is None
+    assert bare_snap["client_order_id"] == synthetic_cid
+    assert bare_snap["execution_mechanism"] == "SESSION_CLOSED_SUPERVISED_PENDING_RTH_STOP"
+    assert bare_snap["broker_exit_order"] == "PENDING_NEXT_SESSION_STOP_OR_COLLARED_EXIT"
+
+    # When a real broker-acknowledged resting stop child exists, CLOSED accurately reports it.
+    broker_stop_uuid = str(uuid4())
+    protected_guard = Guard(
+        lane=lane,
+        client_id=synthetic_cid,
+        symbol="SOXL",
+        side="LONG",
+        initial=Decimal("35.45"),
+        stop=Decimal("36.50"),
+        natr=Decimal("0.00074"),
+        entered_session="RTH",
+        triggered=False,
+        parent=parent_stub,
+        child=SimpleNamespace(id=broker_stop_uuid, stop_price="36.50"),
+        adopted_external=True,
+        peak_favorable_px=Decimal("36.57"),
+        _synthetic_parent=True,
+    )
+    protected_snap = protected_guard.to_position_snapshot("CLOSED")
+    assert protected_snap["broker_stop_resting"] is True
+    assert protected_snap["broker_stop_order_id"] == broker_stop_uuid
+    assert protected_snap["broker_order_id"] == broker_stop_uuid
+    assert protected_snap["execution_mechanism"] == "SESSION_CLOSED_HOLD_GTC_STOP"
+    assert protected_snap["broker_exit_order"] == "HOLD_RESTING_GTC_STOP"

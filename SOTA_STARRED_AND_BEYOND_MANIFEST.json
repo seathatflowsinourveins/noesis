@@ -1559,7 +1559,7 @@
     "evaluated_backtest_engine_peers": [
       {
         "repo": "QuantConnect/Lean",
-        "companion_mcp": "QuantConnect/mcp-server (Apache-2.0, 60+ cloud MCP tools)",
+        "companion_mcp": "QuantConnect/mcp-server (Apache-2.0, 48 cloud MCP tools across 11 groups)",
         "spdx": "Apache-2.0",
         "decision": "rejected_l3_overlap",
         "reason": "Strong turnkey cloud US equities/options data & QuantConnect/mcp-server workflow, but C#/.NET/pythonnet runtime split & commercial cloud credit model lose to local-first Python 3.13 + Rust NautilusTrader v2 + hftbacktest + Disk-Z prewall-lake + local stdio MCPs (ADR-0016)",
@@ -2063,7 +2063,7 @@
       "source_manifest": "/mnt/z/sota-data/manifests/swarm_us_eq_opt_saas_llm_native_audit.json",
       "nothing_credible_missed": true,
       "tier_1_code_first_executable_mcp": [
-        "QuantConnect Cloud (https://www.quantconnect.com/api/v2/mcp — sole GA Tier-1 60+ tool executable MCP + 2D/3D heatmaps + PSR + OPRA US Options; optional off-repo sidecar only)",
+        "QuantConnect Cloud (https://www.quantconnect.com/api/v2/mcp — sole GA Tier-1 48-tool executable MCP across 11 groups + 2D/3D heatmaps + PSR + OPRA US Options; optional off-repo sidecar only)",
         "NautilusTrader Pro / Cloud (1-node Free / multi-node Paid Dashboard + hosted docs MCP 2-5 tools / 10-200 req/day; Cloud rolling out)",
         "TradingView (https://mcp.tradingview.com/mcp 38 tools + pinescript-mcp 12 tools — active half-auto visual/Pine v6 companion)"
       ],
