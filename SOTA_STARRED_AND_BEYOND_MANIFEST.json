@@ -441,7 +441,7 @@
           "slug": "treeverse/dvc",
           "spdx": "Apache-2.0",
           "status": "earned_trigger_watch",
-          "trigger": "multi-snapshot versioned dataset sync or remote object-store lake (optional [dependency-groups] data-versioning)"
+          "trigger": "multi-snapshot versioned dataset sync or remote object-store lake"
         },
         {
           "slug": "vortex-data/vortex",

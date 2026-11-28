@@ -92,7 +92,6 @@
     "causal_pit_and_features": {
       "primary": ["polars", "duckdb", "pandera", "exchange_calendars", "sqlglot", "ml4t-engineer", "river", "ruptures", "skchange", "stumpy"],
       "fundamentals_and_macro": ["edgartools", "fredapi"],
-      "optional_data_versioning_group": "dvc>=3.67.1 (optional [dependency-groups] data-versioning; excluded from default-groups)",
       "ml_and_explainability": ["lightgbm", "catboost", "shap", "shapiq", "optuna"],
       "modules": ["src/tier0_sota/discovery.py", "src/tier0_sota/definitions.py", "src/tier0_sota/live/scanner.py"]
     },
