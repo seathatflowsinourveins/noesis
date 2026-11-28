@@ -1086,6 +1086,13 @@ def evaluate_six_gate_falsification(
         l1 = evaluate_hftbacktest_queue_markout(
             l1_quotes_df, l1_trades_df, symbol=sym, side=l1_side
         )
+    elif l1_quotes_df is not None or l1_trades_df is not None:
+        l1 = {
+            "passive_order_submitted": False,
+            "passive_fills": 0,
+            "markout_bps": float("nan"),
+            "error": "partial_l1_evidence_missing_quotes_or_trades",
+        }
     g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills)
     hlz_t = hlz_t_hurdle(n_trials_total)
     c1, c2 = f1["gate_checks"], f2["gate_checks"]

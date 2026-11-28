@@ -1,5 +1,5 @@
 name = "paper-gatekeeper"
-description = "Mechanically read-only gatekeeper for paper & live promotion lanes and live-port isolation."
+description = "Read-only audit role for paper & live promotion lanes (launch with codex exec --sandbox read-only; agent-level sandbox_mode is not enforcement per ADR-0033)."
 model = "gpt-6.2-astra"
 model_reasoning_effort = "xhigh"
 sandbox_mode = "read-only"

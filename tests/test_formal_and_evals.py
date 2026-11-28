@@ -27,6 +27,12 @@ def test_z3_formal_risk_invariants_unsat() -> None:
     summary = prove_all_risk_invariants()
     assert summary["all_unsat"] is True
     assert summary["proofs_count"] == 5
+    assert summary["risk_constants_bound"] == {
+        "max_stop_loss_pct": "0.0200",
+        "max_stop_loss_bps": 200,
+        "min_exit_rate_reserve_fraction": "0.10",
+        "daily_drawdown_breaker_pct": "0.0150",
+    }
 
     proc = subprocess.run(
         [sys.executable, str(REPO_ROOT / "evals" / "formal_risk_z3.py")],
@@ -36,6 +42,32 @@ def test_z3_formal_risk_invariants_unsat() -> None:
         check=True,
     )
     assert "Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1" in proc.stdout
+
+
+def test_partial_l1_evidence_fails_closed_gate1() -> None:
+    """Supplying only quotes or only trades must fail Gate 1 closed with 0 fills."""
+    from types import SimpleNamespace
+
+    import polars as pl
+
+    from tier0_sota import research as res
+
+    bars = pl.DataFrame({"symbol": ["NVDA"], "ts_event": [1]})
+    bt = SimpleNamespace(trade_returns=[0.01] * 60, total_return_pct=12.0)
+    partial_df = pl.DataFrame({"ts_event": [1]})
+    rep = res.evaluate_six_gate_falsification(
+        bars_df=bars,
+        signals_by_ts=None,
+        n_trials_total=10,
+        l1_quotes_df=partial_df,
+        l1_trades_df=None,
+        precomputed_bt_1x=bt,
+        precomputed_bt_2x=bt,
+    )
+    assert rep["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep["gate1_passive_fills"] == 0
+    assert rep["promoted"] is False
+    assert rep["verdict"] == "DISCARD"
 
 
 def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
