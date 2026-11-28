@@ -167,3 +167,16 @@ def test_h109_dry_run_deterministic_dossier_contract(tmp_path: Path) -> None:
     assert loaded["verdict"]["overall_verdict"] == "DISCARD"
     assert d1["tuning"]["selected_arm_id"] == d2["tuning"]["selected_arm_id"]
     assert d1["holdout_six_gate"]["LONG"]["gates"] == d2["holdout_six_gate"]["LONG"]["gates"]
+    assert "hlz_t_hurdle_raw" in d1["holdout_six_gate"]["LONG"]
+
+
+def test_h109_gates_delegate_to_unrounded_canonical_research() -> None:
+    """H109 HLZ hurdle and 8/3 CPCV PBO must match canonical unrounded tier0_sota.research."""
+    import numpy as np
+
+    from tier0_sota import research as res
+
+    assert h109._hlz_t_hurdle(211) == res.hlz_t_hurdle(211)
+    rng = np.random.default_rng(7)
+    arms = [rng.normal(0.002 * (i + 1), 0.01, size=64) for i in range(3)]
+    assert h109._compute_empirical_pbo_from_arms(arms) == res._compute_cpcv_pbo(arms)

@@ -22,7 +22,6 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
-from statistics import NormalDist
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -124,7 +123,7 @@ def _select_stratified(items: Sequence[str], target: int) -> list[str]:
 
 
 def _hlz_t_hurdle(n_trials_total: int) -> float:
-    return round(float(NormalDist().inv_cdf(1.0 - 0.00135 / max(1, int(n_trials_total)))), 4)
+    return float(res.hlz_t_hurdle(n_trials_total))
 
 
 def load_preregistration(path: Path = DEFAULT_PREREG_PATH) -> tuple[dict[str, Any], str]:
@@ -490,43 +489,19 @@ def _evaluate_leg_six_gates(
     n_trials_total: int,
     empirical_pbo: float | None,
 ) -> dict[str, Any]:
-    """Evaluate all 6 ADR-0016 / ADR-0020 falsification gates with ZERO relaxation."""
+    """Evaluate all 6 ADR-0016 / ADR-0020 falsification gates on raw unrounded floats."""
     f1 = res.falsify_trade_returns(returns_1x, n_trials_total=n_trials_total, pbo=empirical_pbo)
     f2 = res.falsify_trade_returns(returns_2x, n_trials_total=n_trials_total, pbo=empirical_pbo)
     f_cal = res.falsify_trade_returns(returns_cal, n_trials_total=n_trials_total, pbo=empirical_pbo)
-    hlz = _hlz_t_hurdle(n_trials_total)
+    hlz_raw = _hlz_t_hurdle(n_trials_total)
+    c1, c2 = f1["gate_checks"], f2["gate_checks"]
 
     g1 = bool(l1_gate_info.get("gate_1_passed", False))
-    g2 = bool(
-        f1["n_trades"] >= res.MIN_CPCV_SAMPLES
-        and f2["n_trades"] >= res.MIN_CPCV_SAMPLES
-        and float(f1.get("mean_bps", 0.0)) > 0.0
-        and float(f2.get("mean_bps", 0.0)) > 0.0
-    )
-    g3 = bool(
-        f1["n_trades"] >= res.MIN_CPCV_SAMPLES
-        and f2["n_trades"] >= res.MIN_CPCV_SAMPLES
-        and float(f1.get("cpcv_oos_mean_bps", 0.0)) > 0.0
-        and float(f2.get("cpcv_oos_mean_bps", 0.0)) > 0.0
-    )
-    g4 = bool(
-        float(f1.get("dsr", 0.0)) >= 0.95
-        and float(f2.get("dsr", 0.0)) >= 0.95
-        and f1.get("min_trl") is not None
-        and f2.get("min_trl") is not None
-        and f1["n_trades"] >= float(f1["min_trl"])
-        and f2["n_trades"] >= float(f2["min_trl"])
-        and empirical_pbo is not None
-        and math.isfinite(float(empirical_pbo))
-        and float(empirical_pbo) < 0.50
-    )
-    g5 = bool(
-        float(f1.get("spa_p", 1.0)) < 0.05
-        and float(f1.get("spa_p_upper", 1.0)) < 0.05
-        and float(f2.get("spa_p", 1.0)) < 0.05
-        and float(f2.get("spa_p_upper", 1.0)) < 0.05
-    )
-    g6 = bool(float(f1.get("hac_t", 0.0)) >= hlz and float(f2.get("hac_t", 0.0)) >= hlz)
+    g2 = bool(c1["2_return_positive"] and c2["2_return_positive"])
+    g3 = bool(c1["3_cpcv_oos_positive"] and c2["3_cpcv_oos_positive"])
+    g4 = bool(c1["4_dsr_pbo_credible"] and c2["4_dsr_pbo_credible"])
+    g5 = bool(c1["5_hansen_spa_significant"] and c2["5_hansen_spa_significant"])
+    g6 = bool(c1["6_hac_t_stat_significant"] and c2["6_hac_t_stat_significant"])
 
     gates = {
         "1_hftbacktest_l1_markout": g1,
@@ -539,7 +514,8 @@ def _evaluate_leg_six_gates(
     promoted = all(gates.values())
     return {
         "n_trials_total": n_trials_total,
-        "hlz_t_hurdle": hlz,
+        "hlz_t_hurdle": round(hlz_raw, 4),
+        "hlz_t_hurdle_raw": hlz_raw,
         "empirical_pbo": round(float(empirical_pbo), 4) if empirical_pbo is not None else None,
         "gates_passed_count": sum(1 for v in gates.values() if v),
         "gates": gates,
@@ -553,29 +529,8 @@ def _evaluate_leg_six_gates(
 
 
 def _compute_empirical_pbo_from_arms(arm_return_arrays: Sequence[np.ndarray]) -> float | None:
-    """Compute genuine Bailey-Lopez de Prado CPCV PBO via skfolio + ml4t-diagnostic."""
-    eligible = [
-        a
-        for arr in arm_return_arrays
-        if (a := np.asarray(arr, dtype=float)).size >= res.MIN_CPCV_SAMPLES
-        and bool(np.all(np.isfinite(a)))
-        and float(np.std(a)) > 1e-12
-    ]
-    if len(eligible) < 2:
-        return None
-    from ml4t.diagnostic.evaluation import stats as mstats
-    from skfolio.model_selection import CombinatorialPurgedCV
-
-    m_len = min(a.size for a in eligible)
-    mat = np.column_stack([a[:m_len] for a in eligible])
-    cpcv = CombinatorialPurgedCV(n_folds=4, n_test_folds=2, purged_size=1, embargo_size=1)
-    is_means, oos_means = [], []
-    for tri, tei in cpcv.split(mat):
-        tr = np.concatenate(tri) if isinstance(tri, (list, tuple)) else tri
-        te = np.concatenate(tei) if isinstance(tei, (list, tuple)) else tei
-        is_means.append(np.mean(mat[tr], axis=0))
-        oos_means.append(np.mean(mat[te], axis=0))
-    return float(mstats.compute_pbo(np.vstack(is_means), np.vstack(oos_means)).pbo)
+    """Compute Bailey-Lopez de Prado 8/3 CPCV PBO via canonical research._compute_cpcv_pbo."""
+    return res._compute_cpcv_pbo(arm_return_arrays)
 
 
 def _run_adr0028_analytics(
