@@ -1110,3 +1110,52 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
         if name in watched:
             assert name not in direct, (watched[name], "a direct dependency of the project")
             assert required_by.get(name), (watched[name], "locked without a requiring package")
+
+
+def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
+    """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    lock_vers = {
+        pkg["name"].lower().replace("_", "-"): str(pkg["version"])
+        for pkg in lock.get("package", [])
+    }
+
+    declared_specs: set[str] = set(pyproject["project"]["dependencies"])
+    for extra_specs in pyproject["project"].get("optional-dependencies", {}).values():
+        declared_specs.update(spec for spec in extra_specs if isinstance(spec, str))
+    for group_specs in pyproject.get("dependency-groups", {}).values():
+        declared_specs.update(spec for spec in group_specs if isinstance(spec, str))
+
+    spec_re = re.compile(r"pyproject\.toml`(?: `[^`]+` group)? \(`([^`]+)`\)")
+    checked_specs = 0
+    checked_versions = 0
+    mismatches: list[str] = []
+
+    for adr_path in sorted((REPO_ROOT / "docs" / "adr").glob("ADR-*.md")):
+        for lineno, line in enumerate(adr_path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.startswith("| `"):
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) < 3 or "pyproject.toml" not in cells[2]:
+                continue
+            pkg_raw = cells[0].strip("`")
+            ver_raw = cells[1].strip("`")
+            where_cell = cells[2]
+            for match in spec_re.finditer(where_cell):
+                checked_specs += 1
+                spec = match.group(1)
+                if spec not in declared_specs:
+                    mismatches.append(f"{adr_path.name}:{lineno} spec {spec!r} not in pyproject")
+            norm = pkg_raw.lower().replace("_", "-")
+            if norm in lock_vers and re.fullmatch(r"[0-9][0-9A-Za-z.\-]+", ver_raw):
+                checked_versions += 1
+                if ver_raw != lock_vers[norm]:
+                    mismatches.append(
+                        f"{adr_path.name}:{lineno} {pkg_raw} "
+                        f"adr={ver_raw} != uv.lock={lock_vers[norm]}"
+                    )
+
+    assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
+    assert checked_versions >= 15, f"Expected >= 15 ADR locked versions, checked {checked_versions}"
+    assert not mismatches, "ADR pin-table drift detected:\n" + "\n".join(mismatches)
