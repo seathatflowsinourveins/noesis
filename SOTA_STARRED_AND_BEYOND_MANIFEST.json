@@ -160,6 +160,7 @@
         "uv.lock",
         ".python-version",
         "mise.toml",
+        "mise.lock",
         "justfile",
         "fnox.toml"
       ]

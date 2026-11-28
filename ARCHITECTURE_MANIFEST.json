@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 224,
+    "repository_files_count": 225,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -374,7 +374,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "f6a8722f29adbed3504fdabb3d97873c987da4e6190c9e8e96c68916f4d9b61c"
+    "corpus_sha256": "ffc407ec989656d8d73ed972bf2bfd568d1c6db7e1cb8e215c55cdac2594d28d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -426,6 +426,7 @@
         "uv.lock",
         ".python-version",
         "mise.toml",
+        "mise.lock",
         "justfile",
         "fnox.toml",
         "scripts/bootstrap_env.ps1",
@@ -998,6 +999,7 @@
     "evals/tier0_inspect_eval.py",
     "fnox.toml",
     "justfile",
+    "mise.lock",
     "mise.toml",
     "opencode.json",
     "orca.yaml",

@@ -876,3 +876,25 @@ def test_bootstrap_env_orders_mise_shims_before_local_bin() -> None:
     assert "$HOME/.local/share/mise/shims" in path_expr
     assert "$HOME/.local/bin" in path_expr
     assert path_expr.index("$HOME/.local/share/mise/shims") < path_expr.index("$HOME/.local/bin")
+
+
+def test_mise_lock_resolves_every_mise_tool() -> None:
+    """ADR-0032 §4 (M14): mise.lock pins each mise.toml request to one version, with a checksummed
+    download for the WSL (linux-x64) and Windows (windows-x64) workstations."""
+    mise = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))
+    assert mise["settings"]["lockfile"] is True
+    lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
+    assert set(lock["tools"]) == set(mise["tools"])
+    for name, request in mise["tools"].items():
+        entries = lock["tools"][name]
+        assert len(entries) == 1, (name, [entry["version"] for entry in entries])
+        (entry,) = entries
+        assert entry["specifiers"] == [request], (name, entry["specifiers"], request)
+        assert entry["version"].startswith(f"{request}."), (name, entry["version"], request)
+        for platform in ("linux-x64", "windows-x64"):
+            pinned = entry.get(f"platforms.{platform}", {})
+            assert str(pinned.get("checksum", "")).startswith(("sha256:", "sha512:")), (
+                name,
+                platform,
+            )
+            assert str(pinned.get("url", "")).startswith("https://"), (name, platform)
