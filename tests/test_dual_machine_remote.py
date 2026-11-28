@@ -52,6 +52,8 @@ def test_caddyfile_and_compose_tailscale_https_loopback_invariants() -> None:
 
     grafana_env = [str(item) for item in services["grafana"].get("environment", [])]
     assert "GF_SERVER_ROOT_URL=https://${TIER0_TAILSCALE_HOST:-localhost}:3001" in grafana_env
+    assert "GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer" in grafana_env
+    assert "GF_AUTH_ANONYMOUS_ORG_ROLE=Admin" not in grafana_env
 
     tearsheets_env = [str(item) for item in services["tearsheets"].get("environment", [])]
     assert "TIER0_TAILSCALE_HOST=${TIER0_TAILSCALE_HOST:-localhost}" in tearsheets_env
