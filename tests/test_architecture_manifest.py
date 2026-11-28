@@ -1049,3 +1049,64 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     compose_text = (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
     assert "grafana/grafana:13.3.2" in compose_text
     assert "127.0.0.1:3001:3000" in compose_text
+
+
+def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None:
+    """ADR-0018 §4 (CW-0018-02): an L11..L15 unadmitted watch candidate is not declared in
+    pyproject.toml, and is in uv.lock only as another locked package's dependency."""
+    from packaging.requirements import Requirement
+
+    def pep503(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    starred = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    watched: dict[str, str] = {}
+    watched_extras: dict[tuple[str, str], str] = {}
+    for layer in starred["earned_trigger_frontier_l11_to_l15"].values():
+        by_slug = {cand["slug"]: cand for cand in layer.get("candidates", [])}
+        for slug in layer["unadmitted_watch_candidates"]:
+            watched[pep503(slug.rsplit("/", 1)[-1])] = slug
+            alias = str(by_slug.get(slug, {}).get("alias", ""))
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9_,-]+\])?", alias):
+                req = Requirement(alias)
+                if req.extras:
+                    watched_extras |= {(pep503(req.name), extra): slug for extra in req.extras}
+                else:
+                    watched[pep503(req.name)] = slug
+    assert "treeverse/dvc" in watched.values()
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    specs = list(pyproject["project"]["dependencies"])
+    for extra_specs in pyproject["project"].get("optional-dependencies", {}).values():
+        specs += extra_specs
+    for group_specs in pyproject.get("dependency-groups", {}).values():
+        specs += [spec for spec in group_specs if isinstance(spec, str)]
+    for spec in specs:
+        req = Requirement(spec)
+        name = pep503(req.name)
+        assert name not in watched, (watched.get(name), spec)
+        for extra in req.extras:
+            assert (name, extra) not in watched_extras, (watched_extras.get((name, extra)), spec)
+
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    (project,) = [pkg for pkg in lock["package"] if pkg.get("source", {}).get("editable") == "."]
+    direct = {pep503(dep["name"]) for dep in project.get("dependencies", [])}
+    for section in ("optional-dependencies", "dev-dependencies"):
+        for deps in project.get(section, {}).values():
+            direct |= {pep503(dep["name"]) for dep in deps}
+    required_by: dict[str, set[str]] = {}
+    for pkg in lock["package"]:
+        if pkg is project:
+            continue
+        deps = list(pkg.get("dependencies", []))
+        for extra_deps in pkg.get("optional-dependencies", {}).values():
+            deps += extra_deps
+        for dep in deps:
+            required_by.setdefault(pep503(dep["name"]), set()).add(pkg["name"])
+    for pkg in lock["package"]:
+        name = pep503(pkg["name"])
+        if name in watched:
+            assert name not in direct, (watched[name], "a direct dependency of the project")
+            assert required_by.get(name), (watched[name], "locked without a requiring package")
