@@ -160,9 +160,18 @@ def load_minute_bars_day(
 
 
 def df_to_equity_and_bars(
-    sym_df: pl.DataFrame, sym: str, usd: nm.Currency | None = None
+    sym_df: pl.DataFrame,
+    sym: str,
+    usd: nm.Currency | None = None,
+    *,
+    enforce_prewall: bool = True,
 ) -> tuple[nm.Equity, nm.BarType, list[nm.Bar], int]:
-    """Convert pre-wall OHLCV Polars DataFrame to Nautilus Equity & Bars."""
+    """Convert OHLCV Polars DataFrame to Nautilus Equity & Bars.
+
+    Fails closed on post-wall timestamps (`> 2026-10-15`) by default (`enforce_prewall=True`).
+    Setting `enforce_prewall=False` is strictly reserved for observational-only post-wall
+    shadow-replay (e.g. live/paper TCA parity reconciliation, zero parameter tuning).
+    """
     if "t_ns" not in sym_df.columns or sym_df.height == 0:
         raise ValueError("bars DataFrame missing t_ns or empty")
     if not {"o", "h", "l", "c", "v"}.issubset(sym_df.columns):
@@ -185,8 +194,9 @@ def df_to_equity_and_bars(
     ).row(0)
     if tn or t0_v is None or tmax_v is None or not ok_f or lo_v is None or cl_v is None:
         raise ValueError("bars DataFrame contains null or non-finite t_ns/OHLCV values")
-    assert_pre_wall_ns(int(tmax_v))
-    assert_pre_wall_ns(int(tmax_v) + BAR_DURATION_NS)
+    if enforce_prewall:
+        assert_pre_wall_ns(int(tmax_v))
+        assert_pre_wall_ns(int(tmax_v) + BAR_DURATION_NS)
     if int(t0_v) < 0 or int(tu) != sym_df.height or float(mn) <= 0.0 or bool(inv):
         raise ValueError("bars DataFrame has negative, duplicate, or inverted OHLC values")
     prec = 4 if min(float(lo_v), float(cl_v)) < 1.03 else 2

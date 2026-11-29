@@ -112,6 +112,7 @@ class TcaParityReconciliationManifestV1(BaseModel):
     generated_at_utc: str
     paper_only: bool = True
     live_execution_enabled: bool = False
+    observational_postwall_only: bool = True
     replay_engine: str
     lanes_queried: list[str] = Field(default_factory=list)
     duckdb_errors: list[str] = Field(default_factory=list)
@@ -329,6 +330,7 @@ def _replay_symbol_in_nautilus(
                     cost_bps_per_side=cost_bps_per_side,
                     enable_default_sim_modules=enable_default_sim_modules,
                     strategy_kwargs={"auto_reverse": False, "auto_reentry": False},
+                    allow_observational_postwall_replay=True,
                 )
                 fills_total = int(node_res.get("fills_total") or 0)
                 stops_attached = int(node_res.get("stops_attached") or 0)
@@ -362,6 +364,7 @@ def _replay_symbol_in_nautilus(
         auto_reverse=False,
         auto_reentry=False,
         enable_default_sim_modules=enable_default_sim_modules,
+        allow_observational_postwall_replay=True,
     )
     fills_total = int(bt_res.fills_total)
     stops_attached = int(bt_res.stops_attached)
@@ -679,6 +682,7 @@ def run_tca_parity_reconciliation(
         generated_at_utc=datetime.now(UTC).isoformat(),
         paper_only=True,
         live_execution_enabled=False,
+        observational_postwall_only=True,
         replay_engine=replay_engine,
         lanes_queried=lanes_queried,
         duckdb_errors=duckdb_errors,

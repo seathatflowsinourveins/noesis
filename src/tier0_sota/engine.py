@@ -1165,6 +1165,7 @@ class SignalBacktestResult:
     reentry_loser_blocks: int = 0
     fast_sell_exits: int = 0
     unprotected_shares_count: int = 0
+    observational_only: bool = False
 
 
 class SignalExecutionConfig(StrategyConfig):
@@ -2052,27 +2053,39 @@ def build_sota_venue_config(
 
 
 def run_nautilus_signal_backtest(
-    bars_df: pl.DataFrame, signals_by_ts: dict[int, int] | None = None, **o: Any
+    bars_df: pl.DataFrame,
+    signals_by_ts: dict[int, int] | None = None,
+    *,
+    allow_observational_postwall_replay: bool = False,
+    **o: Any,
 ) -> SignalBacktestResult:
-    """Execute full-resolution NautilusTrader v2 BacktestEngine + RiskEngine."""
+    """Execute full-resolution NautilusTrader v2 BacktestEngine + RiskEngine.
+
+    Enforces `<= 2026-10-15` pre-wall cutoff by default
+    (`allow_observational_postwall_replay=False`). Only observational-only shadow-replay
+    callers (e.g. live/paper TCA parity reconciliation, zero parameter tuning) may opt in
+    with `allow_observational_postwall_replay=True`.
+    """
     if bars_df.height == 0 or "t_ns" not in bars_df.columns:
         raise ValueError("Cannot run BacktestEngine on empty or t_ns-less bars_df")
     sdf = bars_df.sort(["t_ns", "symbol"])
     if sdf["symbol"].n_unique() != 1:
         raise ValueError("Backtest requires exactly 1 distinct symbol")
+    observational_only = bool(allow_observational_postwall_replay)
+    enforce_prewall = not observational_only
     cash = Decimal(str(o.get("starting_cash", "100000")))
     cbps = Decimal(str(o.get("cost_bps_per_side", "4.0")))
     vp, rp = str(o.get("venue_profile", "IBKR_PAPER_4002")), o.get("rate_budget_max_rpm")
     sym, usd = str(sdf["symbol"][0]).upper(), nm.Currency.from_str("USD")
-    inst, btype, bars, prec = df_to_equity_and_bars(sdf, sym, usd)
+    inst, btype, bars, prec = df_to_equity_and_bars(sdf, sym, usd, enforce_prewall=enforce_prewall)
     mdf, ex_i, ex_bt, ex_b = o.get("market_bars_df"), [], [], []
     if mdf is not None and mdf.height > 0:
         msdf = mdf.sort(["t_ns", "symbol"])
-        if isinstance(mx := msdf.select(pl.col("t_ns").max()).item(), int):
+        if enforce_prewall and isinstance(mx := msdf.select(pl.col("t_ns").max()).item(), int):
             assert_pre_wall_ns(mx)
         for msym in {str(m).upper() for m in msdf["symbol"].unique().to_list()} - {sym}:
             sub = msdf.filter(pl.col("symbol").str.to_uppercase() == msym)
-            mi, mbt, mb, _ = df_to_equity_and_bars(sub, msym, usd)
+            mi, mbt, mb, _ = df_to_equity_and_bars(sub, msym, usd, enforce_prewall=enforce_prewall)
             ex_i.append(mi)
             ex_bt.append(mbt)
             ex_b.extend(mb)
@@ -2227,12 +2240,18 @@ def run_nautilus_signal_backtest(
             st.reentry_loser_blocks,
             st.fast_sell_exits,
             unprotected_shares,
+            observational_only=observational_only,
         )
     finally:
         engine.dispose()
 
 
-def _assert_catalog_prewall(catalog_dir: Path, bar_types: Sequence[str]) -> tuple[int, int]:
+def _assert_catalog_prewall(
+    catalog_dir: Path,
+    bar_types: Sequence[str],
+    *,
+    enforce_prewall: bool = True,
+) -> tuple[int, int]:
     """Fail-closed PIT verification: assert every bar in catalog_dir is <= 2026-10-15."""
     bars_root = catalog_dir / "data" / "bars"
     if not bars_root.is_dir():
@@ -2258,7 +2277,8 @@ def _assert_catalog_prewall(catalog_dir: Path, bar_types: Sequence[str]) -> tupl
             )
             mn, mx = stats["mn"][0], stats["mx"][0]
             if isinstance(mx, int):
-                assert_pre_wall_ns(mx)
+                if enforce_prewall:
+                    assert_pre_wall_ns(mx)
                 max_ns = mx if max_ns is None else max(max_ns, mx)
             if isinstance(mn, int):
                 min_ns = mn if min_ns is None else min(min_ns, mn)
@@ -2304,13 +2324,21 @@ def run_nautilus_catalog_backtest_node(
     fee_model: Any | None = None,
     modules: Sequence[Any] | None = None,
     enable_default_sim_modules: bool = False,
+    allow_observational_postwall_replay: bool = False,
 ) -> dict[str, Any]:
-    """Stream a pre-wall ParquetDataCatalog through official NautilusTrader v2 BacktestNode."""
+    """Stream a ParquetDataCatalog through official NautilusTrader v2 BacktestNode.
+
+    Enforces `<= 2026-10-15` pre-wall cutoff by default
+    (`allow_observational_postwall_replay=False`). Only observational-only shadow-replay
+    callers (zero parameter tuning) may opt in with `allow_observational_postwall_replay=True`.
+    """
     cat_path = Path(catalog_dir)
     if not cat_path.is_dir():
         raise FileNotFoundError(f"ParquetDataCatalog directory does not exist: {cat_path}")
     validate_venue_order_capability(venue_profile)
-    if end_time is not None:
+    observational_only = bool(allow_observational_postwall_replay)
+    enforce_prewall = not observational_only
+    if end_time is not None and enforce_prewall:
         assert_pre_wall_ns(int(end_time))
 
     catalog = ParquetDataCatalog(str(cat_path))
@@ -2337,11 +2365,15 @@ def run_nautilus_catalog_backtest_node(
     if not bar_type_by_sym:
         raise ValueError(f"No 1-MINUTE-LAST-EXTERNAL bar types matched in {bars_root}")
 
-    min_ts_ns, max_ts_ns = _assert_catalog_prewall(cat_path, list(bar_type_by_sym.values()))
+    min_ts_ns, max_ts_ns = _assert_catalog_prewall(
+        cat_path, list(bar_type_by_sym.values()), enforce_prewall=enforce_prewall
+    )
 
     usd = nm.Currency.from_str("USD")
     c0 = float(starting_cash)
-    run_id = "tier0-prewall-backtest-node"
+    run_id = (
+        "tier0-observational-backtest-node" if observational_only else "tier0-prewall-backtest-node"
+    )
     cat_cfg = DataCatalogConfig(path=str(cat_path), read_only=True)
     eff_mods: tuple[Any, ...] = (
         tuple(modules)
@@ -2713,6 +2745,7 @@ def run_nautilus_catalog_backtest_node(
             "chunk_size": chunk_size,
             "prewall_min_ts_ns": min_ts_ns,
             "prewall_max_ts_ns": max_ts_ns,
+            "observational_only": observational_only,
             "risk_engine_bypass": bool(re_cfg.bypass),
             "paper_only": True,
             "live_execution_enabled": False,
