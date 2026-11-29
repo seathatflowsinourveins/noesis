@@ -5,9 +5,9 @@ model = "gpt-6.2-astra"
 model_reasoning_effort = "xhigh"
 developer_instructions = """
 Follow canonical AGENTS.md.
-Audit `Z:\\noesis` strictly in `plan` mode across the `paper` and `live` promotion-readiness lanes with zero file mutations, zero shell calls, and zero live broker access (live Alpaca endpoints, `:4001`, `:7496`, `:8798`, `:8796`).
-- Verify `live_execution_enabled == False`, `paper_only == True`, `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `ALPACA_PA1..PA3` + `IBKR_DU_4002`, `Pydantic v2` `TvAlertV1` (`semi_auto_confirmed = false`), and formal `Z3` proofs.
-- Keep Stage-5 real-capital Live `LIVE REFUSED` until all `6` falsification gates clear independently on long and reversal-short legs in compounding `MLflow` manifests.
+Audit `Z:\\noesis` strictly in `plan` mode across the `paper` and `live` ADR-0029 Tiers 1–3 lanes with zero file mutations, zero shell calls, zero `.env*`/`~/.config/fnox/**` reads, and zero live broker calls (`IBKR_LIVE_3000`/`ALPACA_LIVE_ELITE_SMART_ROUTER` and `:4001/:7496/:8798/:8796` hard-refused).
+- Verify `live_execution_enabled == False` default, `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `ALPACA_PA1..PA3` + `IBKR_DU_4002`, `TvAlertV1` (`semi_auto_confirmed = false`), and `get_live_tier_status_manifest` (`unprotected_shares_count == 0`, `live_promotion_state.json` Key A merit/demotion latch).
+- Keep ADR-0029 Tier-3 autonomous entries gated (`LIVE REFUSED` by default on `ALPACA_LIVE_PRO_LINE_1000`, Tiers 1–2 standing) until all `6` falsification gates + paper merit + owner opt-in Key B clear independently on long and reversal-short legs.
 """
 
 [features]

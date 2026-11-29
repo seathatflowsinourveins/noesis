@@ -3829,7 +3829,7 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
     assert st_live["ok"] is False and st_live["semi_auto_confirmed"] is False
 
     smoke = mcp_srv.run_smoke_check()
-    assert smoke["ok"] is True and smoke["tools_count"] == 10
+    assert smoke["ok"] is True and smoke["tools_count"] == 11
 
 
 def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(

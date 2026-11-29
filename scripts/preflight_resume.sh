@@ -180,16 +180,10 @@ if [[ "$RECONCILE" == "true" ]]; then
   done
   if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
     if ! systemctl --user is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
-      systemctl --user start tier0-marimo-workbench.service || true
+      systemctl --user start tier0-marimo-workbench.service || log_line "WARN" "tier0-marimo-workbench.service failed to start in user systemd"
     fi
-  elif systemctl list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
-    if ! systemctl is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
-      if [[ "$(id -u)" -eq 0 ]]; then
-        systemctl start tier0-marimo-workbench.service || true
-      else
-        sudo -n systemctl start tier0-marimo-workbench.service || true
-      fi
-    fi
+  elif ! systemctl --user list-unit-files >/dev/null 2>&1; then
+    log_line "WARN" "user systemd bus unavailable; skipping tier0-marimo-workbench.service reconcile"
   fi
   record_action "wsl_systemd_reconcile" "$SYS_OK" "units=${SYSTEMD_UNITS[*]}"
 

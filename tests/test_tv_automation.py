@@ -3684,7 +3684,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     )
     assert omni["sha256_matches_cloud"] is False
     assert receipt["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 48
-    assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 10
+    assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 11
     assert receipt["live_pack_counts"]["session_early_ignition_count"] >= 3
     assert receipt["live_pack_counts"]["staged_scan_count"] >= 3
     assert receipt["paper_only"] is True

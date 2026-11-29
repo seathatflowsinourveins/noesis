@@ -60,6 +60,7 @@
       "Read(**/.env)",
       "Read(**/.env.*)",
       "Read(~/.config/tier0/**)",
+      "Read(~/.config/fnox/**)",
       "Bash(*:4001*)",
       "Bash(*:7496*)",
       "Bash(*:8798*)",

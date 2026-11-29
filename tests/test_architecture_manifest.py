@@ -200,12 +200,26 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
 
 def test_harness_ssot_and_scoped_mcp_lanes() -> None:
     assert (REPO_ROOT / "AGENTS.md").is_file()
+    assert len((REPO_ROOT / "AGENTS.md").read_bytes()) <= 20_000
     assert (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
 
     agent_files = sorted((REPO_ROOT / ".claude/agents").glob("*.md"))
     command_files = sorted((REPO_ROOT / ".claude/commands").glob("*.md"))
     assert len(agent_files) == 9
     assert len(command_files) == 5
+
+    gc_text = (REPO_ROOT / ".claude/agents/tier0-grand-central.md").read_text(encoding="utf-8")
+    for role_name in (
+        "pit-data-engineer",
+        "quant-falsifier",
+        "paper-farm-operator",
+        "observability-operator",
+        "memory-rag-evolution",
+        "tv-pine-specialist",
+        "code-intel-redteam",
+        "paper-gatekeeper",
+    ):
+        assert role_name in gc_text, f"tier0-grand-central.md missing role {role_name}"
 
     for agent_file in agent_files:
         text = agent_file.read_text(encoding="utf-8")
@@ -499,6 +513,27 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     agent_skills_map = llm["agent_skills"]
     assert sorted(agent_skills_map.keys()) == llm["agent_roles"]
     assert {s for skills in agent_skills_map.values() for s in skills} == locked_skills
+
+    # Enforce zero lane-vs-role skill mismatch across all 4 compounding lanes.
+    for lane_name, lane in llm["compounding_lanes"].items():
+        role_skill_union = {
+            skill for role in lane["agent_roles"] for skill in agent_skills_map[role]
+        }
+        assert set(lane["curated_skills"]) == role_skill_union, (
+            f"Lane {lane_name} curated_skills drifted from roles {lane['agent_roles']}"
+        )
+
+    assert (
+        llm["lead_lanes_topology"]["control_plane"]["governance_spine_role"]
+        == "tier0-grand-central"
+    )
+    assert llm["compounding_lanes"]["half-auto-tv"]["live_confirm_entrypoint"] == (
+        "just tv-confirm-live"
+    )
+    assert (
+        llm["compounding_lanes"]["live"]["adr_0029_tiers"]["venue_profile"]
+        == "ALPACA_LIVE_PRO_LINE_1000"
+    )
 
     auth_policy = llm["auth_and_routing_policy"]
     assert auth_policy["api_key_providers_allowed"] == ["anthropic", "openai"]
@@ -1396,3 +1431,20 @@ def test_all_adrs_carry_7col_pinned_upstream_evidence_tables() -> None:
 
     assert total_rows >= 300, f"Expected >= 300 pinned-upstream evidence rows, got {total_rows}"
     assert not issues, "ADR 7-column evidence table saturation failure:\n" + "\n".join(issues)
+
+
+def test_sync_manifest_collect_files_excludes_ephemeral_omx_and_omc_state(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Ephemeral .omx/ and .omc/ session trees must never enter ARCHITECTURE_MANIFEST.json."""
+    from scripts.sync_manifest import _collect_repository_files
+
+    (tmp_path / "AGENTS.md").write_text("# test\n", encoding="utf-8")
+    (tmp_path / ".omx" / "state").mkdir(parents=True)
+    (tmp_path / ".omx" / "state" / "session.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".omc" / "logs").mkdir(parents=True)
+    (tmp_path / ".omc" / "logs" / "run.log").write_text("ok\n", encoding="utf-8")
+
+    collected = _collect_repository_files(tmp_path)
+    assert "AGENTS.md" in collected
+    assert not any(p.startswith((".omx/", ".omc/")) for p in collected)
