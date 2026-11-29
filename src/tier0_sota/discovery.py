@@ -395,7 +395,7 @@ def compute_causal_market_regime(market_bars_df: pl.DataFrame, **o: Any) -> dict
         t_cl = sdf["t_close_ns"].to_numpy().astype(np.int64)
         wcal = (
             np.abs(wrs[tw:WARMUP_BARS])
-            if tw < WARMUP_BARS
+            if tw < WARMUP_BARS and (WARMUP_BARS - tw) >= 15
             else np.abs(brs[1:WARMUP_BARS]) * math.sqrt(tw)
         )
         cal_thr = max(1e-4, _pelt_threshold(wcal)) if sdf.height > WARMUP_BARS else 0.0
@@ -477,7 +477,11 @@ def generate_upstream_reversal_signals(bars_df: pl.DataFrame, **o: Any) -> dict[
         ci, ri, vw_i = closes[i], rets[i], float(vws[i])
         while b5_idx < len(b5_rows) and int(b5_rows[b5_idx][0]) <= int(t_close[i]):
             r5b = b5_rows[b5_idx]
-            step_rth_5m_bar(st, r5b[1], int(r5b[2]), *(float(x) for x in r5b[3:]))
+            rth_close_hm = xnys_rth_close_minute_et(r5b[1])
+            if int(r5b[2]) < rth_close_hm:
+                step_rth_5m_bar(
+                    st, r5b[1], int(r5b[2]), *(float(x) for x in r5b[3:]), rth_close_hm=rth_close_hm
+                )
             b5_idx += 1
         if i < WARMUP_BARS:
             prev_vw = vw_i
@@ -515,6 +519,7 @@ def fit_causal_gbdt_ranker_with_shap(
     target_col: str = "fwd_return",
     ts_col: str = "t_close_ns",
     train_fraction: float = 0.70,
+    purge_rows: int = 0,
     random_state: int = 42,
 ) -> dict[str, Any]:
     """Fit causal pre-wall LightGBM + CatBoost cross-sectional ranker with TreeExplainer SHAP."""
@@ -524,6 +529,8 @@ def fit_causal_gbdt_ranker_with_shap(
         raise ValueError(f"features_df missing required columns: {missing}")
     if not (0.2 <= train_fraction <= 0.9):
         raise ValueError(f"train_fraction must lie in [0.2, 0.9], got {train_fraction}")
+    if isinstance(purge_rows, bool) or not isinstance(purge_rows, int) or purge_rows < 0:
+        raise ValueError(f"purge_rows must be non-negative int, got {purge_rows!r}")
 
     ordered = features_df.sort(ts_col)
     n_rows = ordered.height
@@ -535,8 +542,16 @@ def fit_causal_gbdt_ranker_with_shap(
 
     split_idx = max(10, min(n_rows - 5, int(n_rows * train_fraction)))
     train_max_ts = int(ts_arr[split_idx - 1])
-    oos_min_ts = int(ts_arr[split_idx])
-    if oos_min_ts < train_max_ts:
+    oos_start = split_idx + purge_rows
+    while oos_start < n_rows and int(ts_arr[oos_start]) <= train_max_ts:
+        oos_start += 1
+    if oos_start >= n_rows:
+        raise ValueError(
+            "Insufficient strictly post-train OOS rows after causal purge/timestamp boundary "
+            f"(split_idx={split_idx}, purge_rows={purge_rows}, n_rows={n_rows})"
+        )
+    oos_min_ts = int(ts_arr[oos_start])
+    if oos_min_ts <= train_max_ts:
         raise ValueError("Causal timestamp ordering violated across train/OOS split")
 
     x_all = ordered.select(fcols).to_numpy().astype(float)
@@ -545,7 +560,7 @@ def fit_causal_gbdt_ranker_with_shap(
         raise ValueError("features_df contains non-finite feature or target values")
 
     x_tr, y_tr = x_all[:split_idx], y_all[:split_idx]
-    x_oos, y_oos = x_all[split_idx:], y_all[split_idx:]
+    x_oos, y_oos = x_all[oos_start:], y_all[oos_start:]
 
     import lightgbm as lgb
     import shap
@@ -597,7 +612,8 @@ def fit_causal_gbdt_ranker_with_shap(
     return {
         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
         "train_rows": int(split_idx),
-        "oos_rows": int(n_rows - split_idx),
+        "purged_rows": int(oos_start - split_idx),
+        "oos_rows": int(n_rows - oos_start),
         "train_max_ts_ns": train_max_ts,
         "oos_min_ts_ns": oos_min_ts,
         "lgbm_oos_corr": _safe_corr(lgbm_pred, y_oos),
@@ -3573,7 +3589,7 @@ def build_h111_pit_event_panel(
                 ]
             )
 
-        # 4. df8_short_interest_clean_prewall (strict known_from < trade_date)
+        # 4. df8_short_interest_clean_prewall (strict lag: known_from > settlement & < trade_date)
         df8_pq = root / "derived" / "df8_short_interest_clean_prewall.parquet"
         if df8_pq.is_file():
             sql_df8 = (
@@ -3582,7 +3598,9 @@ def build_h111_pit_event_panel(
                 "CAST(short_shares_before AS DOUBLE) AS short_shares_before, "
                 "CAST(days_to_cover AS DOUBLE) AS days_to_cover "
                 "FROM read_parquet(?) "
-                "WHERE known_from IS NOT NULL AND CAST(known_from AS VARCHAR) <= ?"
+                "WHERE known_from IS NOT NULL AND CAST(known_from AS VARCHAR) <= ? "
+                "AND (settlement IS NULL OR "
+                "CAST(known_from AS VARCHAR) > CAST(settlement AS VARCHAR))"
             )
             df8_df, sqlglot_audits["df8_short_interest_clean_prewall"] = (
                 _exec_validated_duckdb_polars(con, sql_df8, [str(df8_pq), end_iso])

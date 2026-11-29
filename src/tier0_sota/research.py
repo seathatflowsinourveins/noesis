@@ -1308,13 +1308,71 @@ def _open_bounded_research_duckdb(path: Path, *, max_threads: int = 2) -> Any:
     )
 
 
+def build_symbol_indicator_interval_profile(
+    *,
+    symbol: str,
+    category: str,
+    archetype: str,
+    preferred_side: Literal["LONG", "SHORT"],
+    natr_pct: float,
+    spread_bps: float,
+    rth_spec: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Derive deterministic per-symbol indicator & time-interval calibration profile."""
+    sym = str(symbol).strip().upper()
+    cat = str(category).strip().upper() or "EXTREME_MOVER_CONTINUATION"
+    arch = str(archetype).strip().upper() or "EARLY_EP_MOMENTUM_BURST"
+    ultra_liquid = bool(rth_spec.get("ultra_liquid_tier", False))
+    is_climax_or_scalp = arch in (
+        "PARABOLIC_TOP",
+        "PARABOLIC_PEAK_REVERSAL",
+        "PEAK_REVERSAL",
+        "LOSSLESS_TIGHT_SCALP",
+        "CRASH_ALIGNMENT",
+        "EXTREME_REVERSAL",
+    )
+    primary_interval = (
+        "1m" if (ultra_liquid or is_climax_or_scalp or cat == "PREMARKET_CATALYST_LEADER") else "5m"
+    )
+    r_lock_preset = (
+        "default_tight" if (is_climax_or_scalp or ultra_liquid) else "breathing_compound"
+    )
+    rvol_window_bars = 10 if cat == "PREMARKET_CATALYST_LEADER" else 15
+    return {
+        "schema_version": "tier0.symbol-indicator-interval-profile.v1",
+        "symbol": sym,
+        "category": cat,
+        "archetype": arch,
+        "preferred_side": preferred_side,
+        "primary_bar_interval": primary_interval,
+        "confirmation_bar_interval": "5m",
+        "atr_period": 14,
+        "rvol_window_bars": rvol_window_bars,
+        "vwap_anchor": "SESSION_DAILY",
+        "r_lock_preset": r_lock_preset,
+        "rth_entry_mode": "COLLARED_LIMIT_OTO",
+        "emulate_oto_stop": False,
+        "min_reentry_lock_tier": 2,
+        "reentry_cooldown_secs": 60,
+        "climax_natr_vwap_mult": 2.5,
+        "climax_min_rvol": 3.0,
+        "natr_pct": round(float(natr_pct), 6),
+        "spread_bps": round(float(spread_bps), 4),
+        "ultra_liquid_tier": ultra_liquid,
+        "rth_min_trailing_pct": float(rth_spec["non_noise_min_trail_pct"]),
+        "adaptive_breakeven_trigger_pct": float(rth_spec["adaptive_breakeven_trigger_pct"]),
+        "fast_sell_non_noise_reversal_pct": float(rth_spec["fast_sell_non_noise_reversal_pct"]),
+        "trailing_schedule": str(rth_spec["trailing_schedule"]),
+    }
+
+
 def compute_per_symbol_min_trailing_table(
     latency_rows: Sequence[Mapping[str, Any]],
     *,
     venue_profile: str = "ALPACA_PAPER_1000",
     spread_bps: Decimal = Decimal("5"),
 ) -> list[dict[str, Any]]:
-    """Compute per-symbol, 4-session Decimal non-noise min trailing specs via engine.py."""
+    """Compute per-symbol, 4-session Decimal non-noise min trailing & indicator specs via engine."""
     by_sym: dict[str, Mapping[str, Any]] = {}
     for row in latency_rows:
         sym = str(row.get("symbol", "")).strip().upper()
@@ -1337,11 +1395,21 @@ def compute_per_symbol_min_trailing_table(
         entry_px = max(1.0, entry_px)
         natr_val = float(row.get("natr_pct_at_detect") or 0.015)
         natr_val = max(0.002, min(0.15, natr_val))
+        raw_spread = row.get("spread_bps")
+        sym_spread_d = (
+            Decimal(f"{max(0.5, min(200.0, float(raw_spread))):.4f}")
+            if isinstance(raw_spread, (int, float, Decimal))
+            and not isinstance(raw_spread, bool)
+            and math.isfinite(float(raw_spread))
+            and float(raw_spread) > 0.0
+            else spread_bps
+        )
         side_raw = str(row.get("preferred_side") or "LONG").upper()
         side: Literal["LONG", "SHORT"] = "SHORT" if side_raw == "SHORT" else "LONG"
         arch = str(row.get("archetype") or "EARLY_EP_MOMENTUM_BURST")
         cat = str(row.get("category") or "EXTREME_MOVER_CONTINUATION")
         sessions_map: dict[str, dict[str, Any]] = {}
+        rth_raw_spec: dict[str, Any] = {}
         for sess in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"):
             spec = eng.compute_non_noise_min_trail_spec(
                 symbol=sym,
@@ -1349,14 +1417,21 @@ def compute_per_symbol_min_trailing_table(
                 side=side,
                 session=sess,
                 natr_pct=Decimal(f"{natr_val:.6f}"),
-                spread_bps=spread_bps,
+                spread_bps=sym_spread_d,
                 archetype=arch,
                 venue_profile=venue_profile,
             )
+            if sess == "RTH":
+                rth_raw_spec = spec
             sessions_map[sess] = {
                 "order_type": spec["order_type"],
                 "execution_mechanism": spec["execution_mechanism"],
                 "min_trailing_pct": float(spec["non_noise_min_trail_pct"]),
+                "fast_sell_non_noise_reversal_pct": float(spec["fast_sell_non_noise_reversal_pct"]),
+                "adaptive_breakeven_trigger_pct": float(spec["adaptive_breakeven_trigger_pct"]),
+                "fee_and_spread_noise_floor": float(spec["fee_and_spread_noise_floor"]),
+                "peak_climax_reverse_trigger_pct": float(spec["peak_climax_reverse_trigger_pct"]),
+                "ultra_liquid_tier": bool(spec["ultra_liquid_tier"]),
                 "initial_max_loss_pct": float(spec["initial_max_loss_pct"]),
                 "initial_stop_price": float(spec["initial_stop_price"]),
                 "collar_bps": float(spec["collar_bps"]),
@@ -1364,6 +1439,15 @@ def compute_per_symbol_min_trailing_table(
                 "reverse_leg_routing": spec["reverse_leg_routing"],
                 "reentry_cooldown_secs": int(spec["rapid_reentry_policy"]["reentry_cooldown_secs"]),
             }
+        ind_profile = build_symbol_indicator_interval_profile(
+            symbol=sym,
+            category=cat,
+            archetype=arch,
+            preferred_side=side,
+            natr_pct=natr_val,
+            spread_bps=float(sym_spread_d),
+            rth_spec=rth_raw_spec,
+        )
         out.append(
             {
                 "symbol": sym,
@@ -1372,11 +1456,12 @@ def compute_per_symbol_min_trailing_table(
                 "preferred_side": side,
                 "reference_price": round(entry_px, 4),
                 "natr_pct": round(natr_val, 6),
-                "spread_bps": float(spread_bps),
+                "spread_bps": float(sym_spread_d),
                 "rth_min_trailing_pct": sessions_map["RTH"]["min_trailing_pct"],
                 "premarket_min_trailing_pct": sessions_map["PRE_MARKET"]["min_trailing_pct"],
                 "afterhours_min_trailing_pct": sessions_map["AFTER_HOURS"]["min_trailing_pct"],
                 "overnight_min_trailing_pct": sessions_map["OVERNIGHT"]["min_trailing_pct"],
+                "indicator_interval_profile": ind_profile,
                 "sessions": sessions_map,
             }
         )
@@ -1555,6 +1640,13 @@ def replay_mover_with_nautilus_v2(
     venue_profile: str = "ALPACA_PAPER_1000",
     starting_cash: Decimal = Decimal("100000"),
     postwall_observational_only: bool = False,
+    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "MARKET",
+    emulate_oto_stop: bool = False,
+    r_lock_preset: str | None = None,
+    min_reentry_lock_tier: int = 0,
+    min_trailing_pct_override: Decimal | None = None,
+    archetype: str = "EARLY_EP_MOMENTUM_BURST",
+    enable_non_noise_fast_sell: bool = False,
 ) -> dict[str, Any]:
     """Replay a single mover end-to-end inside unmodified NautilusTrader v2 BacktestEngine."""
     sym = symbol.strip().upper()
@@ -1590,6 +1682,13 @@ def replay_mover_with_nautilus_v2(
         "max_reentries": 3,
         "semi_auto_confirmed": True,
         "shortable": True,
+        "rth_entry_mode": rth_entry_mode,
+        "emulate_oto_stop": emulate_oto_stop,
+        "r_lock_preset": r_lock_preset,
+        "min_reentry_lock_tier": min_reentry_lock_tier,
+        "min_trailing_pct_override": min_trailing_pct_override,
+        "archetype": archetype,
+        "enable_non_noise_fast_sell": enable_non_noise_fast_sell,
     }
     bt_1x = run_nautilus_signal_backtest(
         bt_bars, bt_signals, cost_bps_per_side=Decimal("4.0"), **bt_kw
@@ -1674,10 +1773,14 @@ def replay_mover_with_nautilus_v2(
             "session_transitions": bt_1x.session_transitions,
             "auto_reverses": bt_1x.auto_reverses,
             "auto_reentries": bt_1x.auto_reentries,
+            "reentry_loser_blocks": bt_1x.reentry_loser_blocks,
+            "fast_sell_exits": bt_1x.fast_sell_exits,
+            "unprotected_shares_count": bt_1x.unprotected_shares_count,
             "max_lock_tier": bt_1x.max_lock_tier,
             "outside_rth_limit_entries": bt_1x.outside_rth_limit_entries,
             "outside_rth_market_entries": bt_1x.outside_rth_market_entries,
             "rth_market_entries": bt_1x.rth_market_entries,
+            "rth_limit_oto_entries": bt_1x.rth_limit_oto_entries,
             "drawdown_halted": bt_1x.halt_triggered,
             "total_return_pct": round(float(bt_1x.total_return_pct), 4),
             "trade_returns": [round(float(x), 6) for x in bt_1x.trade_returns],
@@ -1691,10 +1794,14 @@ def replay_mover_with_nautilus_v2(
             "session_transitions": bt_2x.session_transitions,
             "auto_reverses": bt_2x.auto_reverses,
             "auto_reentries": bt_2x.auto_reentries,
+            "reentry_loser_blocks": bt_2x.reentry_loser_blocks,
+            "fast_sell_exits": bt_2x.fast_sell_exits,
+            "unprotected_shares_count": bt_2x.unprotected_shares_count,
             "max_lock_tier": bt_2x.max_lock_tier,
             "outside_rth_limit_entries": bt_2x.outside_rth_limit_entries,
             "outside_rth_market_entries": bt_2x.outside_rth_market_entries,
             "rth_market_entries": bt_2x.rth_market_entries,
+            "rth_limit_oto_entries": bt_2x.rth_limit_oto_entries,
             "drawdown_halted": bt_2x.halt_triggered,
             "total_return_pct": round(float(bt_2x.total_return_pct), 4),
             "trade_returns": [round(float(x), 6) for x in bt_2x.trade_returns],
@@ -2087,6 +2194,29 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS per_symbol_indicator_profiles (
+                symbol VARCHAR,
+                category VARCHAR,
+                archetype VARCHAR,
+                preferred_side VARCHAR,
+                primary_bar_interval VARCHAR,
+                confirmation_bar_interval VARCHAR,
+                atr_period INTEGER,
+                rvol_window_bars INTEGER,
+                r_lock_preset VARCHAR,
+                min_reentry_lock_tier INTEGER,
+                reentry_cooldown_secs INTEGER,
+                rth_min_trailing_pct DOUBLE,
+                adaptive_breakeven_trigger_pct DOUBLE,
+                fast_sell_non_noise_reversal_pct DOUBLE,
+                spread_bps DOUBLE,
+                ultra_liquid_tier BOOLEAN,
+                profile_json VARCHAR
+            )
+            """
+        )
 
         ho_cal = manifest.get("holdout_metrics", {}).get("calibrated", {})
         opt = manifest.get("optuna", {})
@@ -2202,11 +2332,46 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 "INSERT INTO per_symbol_min_trailing VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 mt_rows,
             )
+
+        conn.execute("DELETE FROM per_symbol_indicator_profiles")
+        ind_rows: list[tuple[Any, ...]] = []
+        for r in manifest.get("per_symbol_min_trailing_floor", []):
+            ip = r.get("indicator_interval_profile")
+            if not isinstance(ip, Mapping):
+                continue
+            ind_rows.append(
+                (
+                    str(ip.get("symbol", r["symbol"])),
+                    str(ip.get("category", r["category"])),
+                    str(ip.get("archetype", r["archetype"])),
+                    str(ip.get("preferred_side", r["preferred_side"])),
+                    str(ip.get("primary_bar_interval", "1m")),
+                    str(ip.get("confirmation_bar_interval", "5m")),
+                    int(ip.get("atr_period", 14)),
+                    int(ip.get("rvol_window_bars", 15)),
+                    str(ip.get("r_lock_preset", "breathing_compound")),
+                    int(ip.get("min_reentry_lock_tier", 2)),
+                    int(ip.get("reentry_cooldown_secs", 60)),
+                    float(ip.get("rth_min_trailing_pct", r["rth_min_trailing_pct"])),
+                    float(ip.get("adaptive_breakeven_trigger_pct", r["rth_min_trailing_pct"])),
+                    float(ip.get("fast_sell_non_noise_reversal_pct", r["rth_min_trailing_pct"])),
+                    float(ip.get("spread_bps", r.get("spread_bps", 5.0))),
+                    bool(ip.get("ultra_liquid_tier", False)),
+                    json.dumps(dict(ip)),
+                )
+            )
+        if ind_rows:
+            conn.executemany(
+                "INSERT INTO per_symbol_indicator_profiles VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ind_rows,
+            )
         return {
             "mover_taxonomy_rows": len(tax_rows),
             "early_detection_latency_rows": len(lat_inserts),
             "nvda_monday_replay_timeline_rows": len(nvda_rows),
             "per_symbol_min_trailing_rows": len(mt_rows),
+            "per_symbol_indicator_profiles_rows": len(ind_rows),
         }
 
 
@@ -2544,6 +2709,11 @@ def run_historical_extreme_mover_calibration(
     min_trail_by_sym: dict[str, float] = {
         str(row["symbol"]): float(row["rth_min_trailing_pct"]) for row in min_trail_table
     }
+    indicator_profiles_by_sym: dict[str, dict[str, Any]] = {
+        str(row["symbol"]): dict(row["indicator_interval_profile"])
+        for row in min_trail_table
+        if isinstance(row.get("indicator_interval_profile"), Mapping)
+    }
 
     manifest: dict[str, Any] = {
         "schema_version": "tier0.historical-extreme-mover-calibration.v1",
@@ -2571,6 +2741,7 @@ def run_historical_extreme_mover_calibration(
         "categorized_mover_taxonomy": _build_categorized_taxonomy_spec(),
         "per_symbol_min_trailing_pct": min_trail_by_sym,
         "per_symbol_min_trailing_floor": min_trail_table,
+        "per_symbol_indicator_interval_profiles": indicator_profiles_by_sym,
         "train_metrics": {
             "baseline": {k: v for k, v in cal["train_baseline"].items() if k != "latency_table"},
             "calibrated": {
@@ -2625,6 +2796,7 @@ def run_historical_extreme_mover_calibration(
         "categorized_mover_taxonomy": manifest["categorized_mover_taxonomy"],
         "per_symbol_min_trailing_pct": min_trail_by_sym,
         "per_symbol_min_trailing_floor": min_trail_table,
+        "per_symbol_indicator_interval_profiles": indicator_profiles_by_sym,
         "optuna": cal["optuna"],
         "mlflow": manifest["mlflow"],
         "primary_manifest_path": str(primary_json),
@@ -2701,6 +2873,7 @@ __all__ = [
     "MIN_CPCV_SAMPLES",
     "OPTUNA_STORAGE_ENV",
     "build_causal_mover_signals",
+    "build_symbol_indicator_interval_profile",
     "calibrate_extreme_mover_weights_optuna",
     "compute_per_symbol_min_trailing_table",
     "compute_skfolio_portfolio_weights",
