@@ -848,12 +848,16 @@ def test_caddyfile_loopback_binding_and_duckdb_csrf_posture() -> None:
     assert "handle @loopback_origin {" in duck_body
     assert "reverse_proxy 127.0.0.1:4214 {" in duck_body
     assert "header_up Origin http://localhost:4214" in duck_body
+    assert duck_body.count("flush_interval -1") == 2, (
+        "Both DuckDB :4214 reverse_proxy blocks must set `flush_interval -1` for SSE /localEvents"
+    )
 
     # Fallback `handle` must NOT rewrite Origin so foreign/missing Origins still hit DuckDB 401.
     fallback_match = re.search(r"(?ms)^handle \{(.*?)\n\}$", duck_body)
     assert fallback_match is not None, "Missing fallback handle block for non-loopback Origins"
     fallback_body = fallback_match.group(1)
     assert "reverse_proxy 127.0.0.1:4214" in fallback_body
+    assert "flush_interval -1" in fallback_body
     assert "header_up Origin" not in fallback_body
 
     compiled = re.compile(expected_origin_rx)

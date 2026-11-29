@@ -522,17 +522,18 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       openbb_restarted=0
       for unit in tier0-paper-farm-execution.service tier0-openbb-backend.service; do
         if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
-          unit_restarted=0
           if [[ "$(id -u)" -eq 0 ]]; then
-            systemctl restart "$unit"
-            unit_restarted=1
-          elif sudo -n true 2>/dev/null; then
-            sudo -n systemctl restart "$unit"
-            unit_restarted=1
+            if ! systemctl restart "$unit"; then
+              echo "prod-sync FAIL: systemctl restart ${unit} failed" >&2
+              exit 1
+            fi
           else
-            echo "[NOTICE] unable to restart ${unit} without passwordless sudo; restart manually."
+            if ! sudo -n systemctl restart "$unit"; then
+              echo "prod-sync FAIL: systemctl restart ${unit} failed via sudo -n" >&2
+              exit 1
+            fi
           fi
-          if [[ "$unit_restarted" -eq 1 && "$unit" == "tier0-openbb-backend.service" ]]; then
+          if [[ "$unit" == "tier0-openbb-backend.service" ]]; then
             openbb_restarted=1
           fi
         fi
@@ -546,7 +547,70 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         done
       fi
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/(Dockerfile\.(sandbox|xerj)|systemd/)'; then
+    systemd_dir="/etc/systemd/system"
+    systemd_synced=0
+    systemd_reload_needed=0
+    unit_tmp_dir="$(mktemp -d)"
+    trap 'rm -rf "$unit_tmp_dir"' EXIT
+    for unit in tier0-workstation-sota-guard.service tier0-compounding-loop.service; do
+      unit_rel="docker/systemd/${unit}"
+      unit_dst="${systemd_dir}/${unit}"
+      if git -C "$repo" cat-file -e "${after}:${unit_rel}" 2>/dev/null && command -v systemctl >/dev/null 2>&1; then
+        repo_real="$(realpath -m "$repo")"
+        origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
+        if [[ "$repo_real" != "/mnt/z/noesis" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+          echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}) or origin (${origin_url})" >&2
+          exit 1
+        fi
+        unit_tmp="${unit_tmp_dir}/${unit}"
+        git -C "$repo" show "${after}:${unit_rel}" > "$unit_tmp"
+        if [[ ! -f "$unit_dst" ]] || ! cmp -s "$unit_tmp" "$unit_dst"; then
+          if [[ "$(id -u)" -eq 0 ]]; then
+            if ! install -m 0644 "$unit_tmp" "$unit_dst"; then
+              echo "prod-sync FAIL: unable to install ${unit_dst}" >&2
+              exit 1
+            fi
+          else
+            if ! sudo -n install -m 0644 "$unit_tmp" "$unit_dst"; then
+              echo "prod-sync FAIL: unable to install ${unit_dst} via sudo -n" >&2
+              exit 1
+            fi
+          fi
+          systemd_synced=1
+        fi
+        if ! reload_val="$(systemctl show -p NeedDaemonReload --value "$unit" 2>/dev/null)" || [[ "$reload_val" != "no" ]]; then
+          systemd_reload_needed=1
+        fi
+      fi
+    done
+    if [[ "$systemd_synced" -eq 1 || "$systemd_reload_needed" -eq 1 ]]; then
+      if [[ "$(id -u)" -eq 0 ]]; then
+        if ! systemctl daemon-reload; then
+          echo "prod-sync FAIL: systemctl daemon-reload failed" >&2
+          exit 1
+        fi
+      else
+        if ! sudo -n systemctl daemon-reload; then
+          echo "prod-sync FAIL: systemctl daemon-reload failed via sudo -n" >&2
+          exit 1
+        fi
+      fi
+      echo "[OK] synced systemd unit(s) into ${systemd_dir} and ran systemctl daemon-reload"
+    fi
+    other_manual_changed=0
+    while IFS= read -r rel; do
+      [[ -z "$rel" ]] && continue
+      case "$rel" in
+        docker/systemd/tier0-workstation-sota-guard.service|docker/systemd/tier0-compounding-loop.service)
+          if ! git -C "$repo" cat-file -e "${after}:${rel}" 2>/dev/null; then
+            other_manual_changed=1
+            break
+          fi
+          ;;
+        docker/Dockerfile.sandbox|docker/Dockerfile.xerj|docker/systemd/*) other_manual_changed=1; break ;;
+      esac
+    done <<< "$changed"
+    if [[ "$other_manual_changed" -eq 1 ]]; then
       echo "[NOTICE] Sandbox/XERJ Dockerfiles or systemd units changed; review rebuild/unit-install steps manually."
     fi
     bash "$repo/scripts/preflight_resume.sh"
@@ -564,6 +628,184 @@ preflight *args:
 # Reconcile WSL2 systemd services + Docker Compose stack and verify 15/15 portals post-restart
 resume *args:
     {{ if os_family() == "windows" { "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/preflight_resume.ps1 -Reconcile" } else { "bash scripts/preflight_resume.sh --reconcile" } }} {{args}}
+
+# Ensure idempotent 4-window SOTA tmux cockpit (`noesis-sota-cockpit`, leaving `noesis-24x5` untouched) and print local portal URLs
+[unix]
+cockpit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    session="noesis-sota-cockpit"
+    target="=${session}"
+    repo="${TIER0_REPO_ROOT:-/mnt/z/noesis}"
+    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    manifests="${data_root}/manifests"
+    cockpit_path="${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${HOME}/.local/npm-global/bin:${HOME}/.local/node/bin:${HOME}/noesis/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if ! command -v tmux >/dev/null 2>&1; then
+      echo "cockpit FAIL: tmux not found on PATH" >&2
+      exit 1
+    fi
+    shell_dir="$repo"
+    [[ -d "$shell_dir" ]] || shell_dir="$PWD"
+    reg_dir="$manifests"
+    [[ -d "$reg_dir" ]] || reg_dir="$shell_dir"
+    tv_dir="${manifests}/tv_sota_pack"
+    [[ -d "$tv_dir" ]] || tv_dir="$reg_dir"
+    jq_tier1='"Updated: " + (.generated_at_utc // "n/a") + " | Tier: " + (.tier|tostring), "read_only=" + (.read_only|tostring) + " | live_exec=" + (.live_execution_enabled|tostring) + " | orders_placed=" + (.orders_placed|tostring) + " | prot=" + (.live_protected_shares_count|tostring) + "/" + (.live_total_open_shares|tostring) + " (unprot=" + (.live_unprotected_shares_count|tostring) + ")"'
+    jq_paper='"Updated: " + (.generated_at_utc // "n/a") + " | Status: " + (.status // "n/a") + " | Session: " + (.active_session // "n/a"), "paper_only=" + (.paper_only|tostring) + " | live_exec=" + (.live_execution_enabled|tostring) + " | active_pos=" + (.active_positions_count|tostring) + " | fault=" + (.entry_fault|tostring)'
+    jq_tv='"Updated ET: " + (.generated_at_et // "n/a") + " | Session: " + (.active_session // "n/a") + " | live_exec=" + (.live_execution_enabled|tostring) + " | semi_auto_confirmed=" + (.semi_auto_confirmed|tostring) + " | Tickets: " + (.tickets_count|tostring) + " | Ready: " + (.ready_tickets_count|tostring)'
+    # shellcheck disable=SC2016
+    cmd_loop='export PATH="$1"; cd "$2" && echo "=== [0.0] 4-LANE COMPOUNDING LOOP ===" && just compounding-loop-status | head -n 48'
+    # shellcheck disable=SC2016
+    cmd_tier1='echo "=== [0.1] TIER-1 READ-ONLY TELEMETRY (ADR-0029) ==="; f="$1/live_account_tier1_telemetry_manifest.json"; if [[ -f "$f" ]]; then jq -r "$2" "$f"; else echo "Waiting for Tier-1 telemetry manifest..."; fi'
+    # shellcheck disable=SC2016
+    cmd_infra='export PATH="$1"; cd "$2" && echo "=== [0.2] DOCKER COMPOSE & SYSTEMD HEALTH ===" && docker compose -p docker -f docker/compose.sota.yml ps; if out="$(systemctl --failed --no-legend 2>/dev/null)"; then sys_fail="$(printf "%s" "$out" | grep -c . || true)"; else sys_fail="unavailable"; fi; if out="$(systemctl --user --failed --no-legend 2>/dev/null)"; then usr_fail="$(printf "%s" "$out" | grep -c . || true)"; else usr_fail="unavailable"; fi; echo "Failed sys=${sys_fail} user=${usr_fail}"; systemctl list-timers --no-pager --no-legend "tier0*" 2>/dev/null | head -n 8 || echo "timers=unavailable"'
+    # shellcheck disable=SC2016
+    cmd_paper='echo "=== [2.0] PAPER FARM EXECUTION STATUS ==="; f="$1/paper_farm_execution_status.json"; if [[ -f "$f" ]]; then jq -r "$2" "$f"; else echo "Waiting for paper_farm_execution_status.json..."; fi; [[ -f "$1/paper_farm_execution.log" ]] && tail -n 10 "$1/paper_farm_execution.log" || true'
+    # shellcheck disable=SC2016
+    cmd_tv='echo "=== [2.1] TRADINGVIEW HALF-AUTO BRIDGE (tv_sota_pack) ==="; t="$1/tv_sota_pack/LIVE_HALF_AUTO_ORDER_TICKETS.md"; [[ -f "$t" ]] && head -n 26 "$t" || echo "Waiting for LIVE_HALF_AUTO_ORDER_TICKETS.md..."; f="$1/tv_sota_pack/tv_compounding_manifest.json"; [[ -f "$f" ]] && jq -r "$2" "$f" || true'
+    populate_live_ops_panes() {
+      local p0="$1" p1 p2
+      tmux select-pane -t "$p0" -T "4-Lane Compounding Loop"
+      p1="$(tmux split-window -h -P -F '#{pane_id}' -t "$p0" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_tier1" _ "$manifests" "$jq_tier1")"
+      tmux select-pane -t "$p1" -T "Tier-1 Read-Only Telemetry"
+      p2="$(tmux split-window -v -P -F '#{pane_id}' -t "$p1" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_infra" _ "$cockpit_path" "$shell_dir")"
+      tmux select-pane -t "$p2" -T "Docker Compose & Systemd Health"
+    }
+    create_window() {
+      local win="$1" p0 p1
+      case "$win" in
+        live-ops)
+          p0="$(tmux new-window -P -F '#{pane_id}' -t "$target" -n "live-ops" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_loop" _ "$cockpit_path" "$shell_dir")"
+          populate_live_ops_panes "$p0"
+          ;;
+        operator-shell)
+          p0="$(tmux new-window -P -F '#{pane_id}' -t "$target" -n "operator-shell" -c "$shell_dir" -- env "PATH=${cockpit_path}" bash)"
+          tmux select-pane -t "$p0" -T "Operator Shell"
+          ;;
+        paper-and-tv)
+          p0="$(tmux new-window -P -F '#{pane_id}' -t "$target" -n "paper-and-tv" -c "$reg_dir" -- watch -n 5 -x bash -c "$cmd_paper" _ "$manifests" "$jq_paper")"
+          tmux select-pane -t "$p0" -T "Paper Farm Status"
+          p1="$(tmux split-window -h -P -F '#{pane_id}' -t "$p0" -c "$tv_dir" -- watch -n 10 -x bash -c "$cmd_tv" _ "$manifests" "$jq_tv")"
+          tmux select-pane -t "$p1" -T "TradingView Half-Auto Bridge"
+          ;;
+        backtest-and-regime)
+          p0="$(tmux new-window -P -F '#{pane_id}' -t "$target" -n "backtest-and-regime" -c "$reg_dir" -- env "PATH=${cockpit_path}" bash)"
+          tmux select-pane -t "$p0" -T "Backtest & Regime Shell"
+          ;;
+      esac
+    }
+    repair_window_panes() {
+      local win="$1" existing_titles anchor_pane pane_cnt p_new
+      existing_titles="$(tmux list-panes -t "${target}:${win}" -F '#{pane_title}')"
+      anchor_pane="$(tmux list-panes -t "${target}:${win}" -F '#{pane_id}' | tail -n 1)"
+      pane_cnt="$(tmux list-panes -t "${target}:${win}" -F '#{pane_id}' | wc -l | tr -d ' ')"
+      case "$win" in
+        live-ops)
+          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "4-Lane Compounding Loop"; then
+            p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_loop" _ "$cockpit_path" "$shell_dir")"
+            tmux select-pane -t "$p_new" -T "4-Lane Compounding Loop"
+            anchor_pane="$p_new"
+            pane_cnt=$((pane_cnt + 1))
+          fi
+          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Tier-1 Read-Only Telemetry"; then
+            p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_tier1" _ "$manifests" "$jq_tier1")"
+            tmux select-pane -t "$p_new" -T "Tier-1 Read-Only Telemetry"
+            anchor_pane="$p_new"
+            pane_cnt=$((pane_cnt + 1))
+          fi
+          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Docker Compose & Systemd Health"; then
+            p_new="$(tmux split-window -v -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_infra" _ "$cockpit_path" "$shell_dir")"
+            tmux select-pane -t "$p_new" -T "Docker Compose & Systemd Health"
+          fi
+          ;;
+        paper-and-tv)
+          if [[ "$pane_cnt" -lt 2 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Paper Farm Status"; then
+            p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$reg_dir" -- watch -n 5 -x bash -c "$cmd_paper" _ "$manifests" "$jq_paper")"
+            tmux select-pane -t "$p_new" -T "Paper Farm Status"
+            anchor_pane="$p_new"
+            pane_cnt=$((pane_cnt + 1))
+          fi
+          if [[ "$pane_cnt" -lt 2 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "TradingView Half-Auto Bridge"; then
+            p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$tv_dir" -- watch -n 10 -x bash -c "$cmd_tv" _ "$manifests" "$jq_tv")"
+            tmux select-pane -t "$p_new" -T "TradingView Half-Auto Bridge"
+          fi
+          ;;
+      esac
+    }
+    if tmux has-session -t "$target" 2>/dev/null; then
+      tmux set-environment -t "$target" PATH "$cockpit_path"
+      existing_wins="$(tmux list-windows -t "$target" -F '#{window_name}')"
+      repaired=0
+      for win in live-ops operator-shell paper-and-tv backtest-and-regime; do
+        if ! printf '%s\n' "$existing_wins" | grep -Fxq "$win"; then
+          create_window "$win"
+          repaired=1
+        fi
+      done
+      cur_summary="$(tmux list-windows -t "$target" -F '#{window_name}:#{window_panes}')"
+      for spec in live-ops:3 operator-shell:1 paper-and-tv:2 backtest-and-regime:1; do
+        exp_win="${spec%%:*}"
+        exp_panes="${spec##*:}"
+        actual_panes="$(printf '%s\n' "$cur_summary" | awk -F: -v w="$exp_win" '$1 == w { print $2; exit }')"
+        if [[ -z "$actual_panes" || "$actual_panes" -lt "$exp_panes" ]]; then
+          repair_window_panes "$exp_win"
+          repaired=1
+        fi
+      done
+      if [[ "$repaired" -eq 1 ]]; then
+        session_state="repaired"
+      else
+        session_state="existing"
+      fi
+    else
+      session_state="created"
+      read -r sid p0 <<< "$(tmux new-session -d -P -F '#{session_id} #{pane_id}' -s "$session" -n "live-ops" -c "$shell_dir" -x 220 -y 60 -- watch -n 15 -x bash -c "$cmd_loop" _ "$cockpit_path" "$shell_dir")"
+      tmux set-environment -t "$sid" PATH "$cockpit_path"
+      tmux set-option -t "$sid" mouse on
+      tmux set-option -t "$sid" pane-border-status top
+      tmux set-option -t "$sid" pane-border-format " #{pane_index}: #{pane_title} "
+      populate_live_ops_panes "$p0"
+      create_window "operator-shell"
+      create_window "paper-and-tv"
+      create_window "backtest-and-regime"
+      tmux select-window -t "${target}:live-ops"
+    fi
+    win_summary="$(tmux list-windows -t "$target" -F '#{window_name}:#{window_panes}')"
+    for spec in live-ops:3 operator-shell:1 paper-and-tv:2 backtest-and-regime:1; do
+      exp_win="${spec%%:*}"
+      exp_panes="${spec##*:}"
+      actual_panes="$(printf '%s\n' "$win_summary" | awk -F: -v w="$exp_win" '$1 == w { print $2; exit }')"
+      if [[ -z "$actual_panes" || "$actual_panes" -lt "$exp_panes" ]]; then
+        echo "cockpit FAIL: window '${exp_win}' expected >=${exp_panes} pane(s), found '${actual_panes:-missing}'" >&2
+        exit 1
+      fi
+    done
+    echo "=== Tier-0 SOTA Cockpit (${session}: ${session_state}) ==="
+    tmux list-windows -t "$target" -F "  #{window_index}: #{window_name} (#{window_panes} panes)"
+    echo "Attach: tmux attach -t ${session}"
+    echo "=== Live Local Portals (loopback, zero password bypass) ==="
+    printf '%s\n' \
+      "  FINOS Workspace       : http://localhost:1420/" \
+      "  OpenBB Backend        : http://127.0.0.1:6900/widgets.json" \
+      "  Grafana Dashboards    : http://127.0.0.1:3001/" \
+      "  Prometheus            : http://127.0.0.1:9090/" \
+      "  Caddy Tearsheets      : http://127.0.0.1:8793/" \
+      "  Allure Test Report    : http://127.0.0.1:8793/test-reports/allure/" \
+      "  MLflow Tracking       : http://127.0.0.1:5000/" \
+      "  Optuna Dashboard      : http://127.0.0.1:8080/dashboard" \
+      "  Dagster UI            : http://127.0.0.1:3000/" \
+      "  DuckDB SQL UI         : http://127.0.0.1:4213/" \
+      "  Zensical ADR Docs     : http://127.0.0.1:8010/" \
+      "  Inspect AI Viewer     : http://127.0.0.1:7575/" \
+      "  XERJ Memory Engine    : http://127.0.0.1:9200/" \
+      "  OmniRoute Router      : http://127.0.0.1:20128/" \
+      "  IBKR Paper noVNC      : http://127.0.0.1:6080/vnc.html"
+    echo "COCKPIT_OK=1 session=${session} state=${session_state}"
+
+# Ensure idempotent 4-window SOTA tmux cockpit in WSL2 and print local portal URLs
+[windows]
+cockpit:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -e bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; TIER0_REPO_ROOT=/mnt/z/noesis just cockpit'
 
 # Inspect Orca native multi-account OAuth headroom (read-only)
 account-status:

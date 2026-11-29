@@ -878,7 +878,12 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "TIER0_TAILSCALE_IP" in prod_body
     assert ".ts.net" not in prod_body
     assert "dry-run" in prod_body
-    assert "preflight_resume.sh" in prod_body
+    assert 'bash "$repo/scripts/preflight_resume.sh"' in prod_body
+    assert "tier0-workstation-sota-guard.service" in prod_body
+    assert "systemctl daemon-reload" in prod_body
+    assert 'systemd_dir="/etc/systemd/system"' in prod_body
+    assert "TIER0_SYSTEMD_UNIT_DIR" not in prod_body
+    assert "sudo -n true" not in prod_body
     assert "s5-panel-chain" not in prod_body
 
     preflight_sh = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text(encoding="utf-8")
@@ -960,6 +965,14 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     log_file = tmp_path / "calls.log"
     fail_count_file = tmp_path / "docker_up_fail_remaining"
     pgrep_rc_file = tmp_path / "pgrep_rc"
+    reload_fail_file = tmp_path / "daemon_reload_fail_remaining"
+    need_reload_file = tmp_path / "need_daemon_reload"
+    show_rc_file = tmp_path / "systemctl_show_rc"
+    restart_fail_file = tmp_path / "systemctl_restart_fail"
+    reload_fail_file.write_text("0\n", encoding="utf-8")
+    need_reload_file.write_text("no\n", encoding="utf-8")
+    show_rc_file.write_text("0\n", encoding="utf-8")
+    restart_fail_file.write_text("0\n", encoding="utf-8")
 
     def write_shim(name: str, body: str) -> None:
         path = bin_dir / name
@@ -968,7 +981,17 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
 
     write_shim("ss", "exit 0")
     write_shim("sleep", "exit 0")
-    write_shim("sudo", 'if [[ "${1:-}" == "-n" ]]; then shift; fi\nexec "$@"')
+    write_shim(
+        "sudo",
+        'if [[ "${1:-}" == "-n" ]]; then shift; fi\n'
+        'for arg in "$@"; do\n'
+        '  if [[ "$arg" == /etc/* ]]; then\n'
+        '    echo "REFUSED_REAL_ETC=$arg" >&2\n'
+        "    exit 99\n"
+        "  fi\n"
+        "done\n"
+        'exec "$@"',
+    )
     write_shim(
         "mise",
         f'printf "mise MISE_IGNORED=%s %s\\n" '
@@ -982,7 +1005,26 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     write_shim(
         "systemctl",
         f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
-        f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
+        f'if [[ "${{1:-}}" == "show" ]]; then\n'
+        f'  cat "{need_reload_file}"\n'
+        f'  src="$(cat "{show_rc_file}")"\n'
+        f'  exit "$src"\n'
+        f"fi\n"
+        f'printf "systemctl %s\\n" "$*" >> "{log_file}"\n'
+        f'if [[ "${{1:-}}" == "restart" ]]; then\n'
+        f'  if [[ "$(cat "{restart_fail_file}")" -gt 0 ]]; then\n'
+        f'    echo "simulated restart failure" >&2\n'
+        f"    exit 1\n"
+        f"  fi\n"
+        f"fi\n"
+        f'if [[ "${{1:-}}" == "daemon-reload" ]]; then\n'
+        f'  rem="$(cat "{reload_fail_file}")"\n'
+        f'  if [[ "$rem" -gt 0 ]]; then\n'
+        f'    echo $((rem - 1)) > "{reload_fail_file}"\n'
+        f"    exit 1\n"
+        f"  fi\n"
+        f'  echo "no" > "{need_reload_file}"\n'
+        f"fi\n",
     )
     write_shim("curl", f'printf "curl %s\\n" "$*" >> "{log_file}"')
     write_shim(
@@ -1090,6 +1132,414 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     res_d = run_sync("apply", pgrep_rc=0, docker_up_fails=5)
     assert res_d.returncode != 0
     assert "[RETRY] docker compose up attempt 2/3 failed" in res_d.stderr
+
+    # Scenario E: canonical checkout/origin guard, verified-commit systemd unit install,
+    # fail-closed daemon-reload retry via NeedDaemonReload=yes, missing-destination recovery,
+    # and drvfs non-executable (0644) preflight_resume.sh resilience.
+    systemd_out_dir = tmp_path / "systemd-units"
+    systemd_out_dir.mkdir()
+    (seed / "docker" / "systemd").mkdir(parents=True, exist_ok=True)
+    guard_body = (
+        "[Unit]\nDescription=Guard Test\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n"
+    )
+    (seed / "docker" / "systemd" / "tier0-workstation-sota-guard.service").write_text(
+        guard_body, encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "guard unit sync")
+    git(seed, "push", "origin", "main")
+
+    git(prod_repo, "config", "core.fileMode", "false")
+    prod_preflight = prod_repo / "scripts" / "preflight_resume.sh"
+    prod_preflight.chmod(0o644)
+
+    # E1: Unmodified script refuses writing to real /etc/systemd/system from a non-canonical
+    # checkout/origin (sudo shim also refuses /etc/* as defense-in-depth).
+    res_e_noncanon = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
+    assert res_e_noncanon.returncode != 0
+    assert "refusing to sync /etc/systemd/system from non-canonical checkout" in (
+        res_e_noncanon.stderr
+    )
+    assert "REFUSED_REAL_ETC" not in res_e_noncanon.stderr
+    assert "PROD_SYNC_OK=1" not in res_e_noncanon.stdout
+
+    # Rewrite only the test-copy script's canonical path/origin/unit-dir to target tmp_path
+    # (production justfile has zero env-var bypass for /etc/systemd/system).
+    def render_systemd_fixture_script() -> Path:
+        raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
+        assert 'systemd_dir="/etc/systemd/system"' in raw
+        assert '[[ "$repo_real" != "/mnt/z/noesis"' in raw
+        origin_rx = (
+            r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
+        )
+        assert origin_rx in raw
+        patched = (
+            raw.replace('systemd_dir="/etc/systemd/system"', f'systemd_dir="{systemd_out_dir}"', 1)
+            .replace(
+                '[[ "$repo_real" != "/mnt/z/noesis"',
+                f'[[ "$repo_real" != "{prod_repo.resolve()}"',
+                1,
+            )
+            .replace(origin_rx, f"^{re.escape(str(origin))}$", 1)
+        )
+        script_path = tmp_path / "prod_sync_systemd_fixture.sh"
+        script_path.write_text(patched, encoding="utf-8")
+        return script_path
+
+    # E2: First daemon-reload fails after installing the unit; retry at the same commit
+    # (before == after, matching on-disk unit) still reloads via NeedDaemonReload=yes.
+    log_file.write_text("", encoding="utf-8")
+    pgrep_rc_file.write_text("1\n", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    reload_fail_file.write_text("1\n", encoding="utf-8")
+    need_reload_file.write_text("yes\n", encoding="utf-8")
+    show_rc_file.write_text("0\n", encoding="utf-8")
+    env_e = {
+        "HOME": str(fake_home),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+    }
+    fixture_script = render_systemd_fixture_script()
+    res_e1 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e1.returncode != 0
+    assert "PROD_SYNC_OK=1" not in res_e1.stdout
+    assert "systemctl daemon-reload failed" in res_e1.stderr
+    installed_guard = systemd_out_dir / "tier0-workstation-sota-guard.service"
+    assert installed_guard.is_file()
+    assert installed_guard.read_text(encoding="utf-8") == guard_body
+    assert stat.S_IMODE(installed_guard.stat().st_mode) == 0o644
+
+    log_file.write_text("", encoding="utf-8")
+    res_e2 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e2.returncode == 0, res_e2.stdout + res_e2.stderr
+    assert "PREFLIGHT_STUB_OK" in res_e2.stdout
+    assert "PROD_SYNC_OK=1" in res_e2.stdout
+    calls_e2 = log_file.read_text(encoding="utf-8").splitlines()
+    assert "systemctl daemon-reload" in calls_e2, calls_e2
+
+    # E3: Missing unit destination is reconciled even when git HEAD is already up to date.
+    installed_guard.unlink()
+    log_file.write_text("", encoding="utf-8")
+    need_reload_file.write_text("no\n", encoding="utf-8")
+    show_rc_file.write_text("0\n", encoding="utf-8")
+    res_e3 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e3.returncode == 0, res_e3.stdout + res_e3.stderr
+    assert installed_guard.is_file()
+    assert installed_guard.read_text(encoding="utf-8") == guard_body
+    assert "systemctl daemon-reload" in log_file.read_text(encoding="utf-8").splitlines()
+
+    # E4: Failing `systemctl show` (even if printing "no") fails safe and triggers daemon-reload.
+    log_file.write_text("", encoding="utf-8")
+    need_reload_file.write_text("no\n", encoding="utf-8")
+    show_rc_file.write_text("1\n", encoding="utf-8")
+    res_e4 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e4.returncode == 0, res_e4.stdout + res_e4.stderr
+    assert "PROD_SYNC_OK=1" in res_e4.stdout
+    assert "systemctl daemon-reload" in log_file.read_text(encoding="utf-8").splitlines()
+
+    # E5: Real `systemctl restart` failure fails closed (stderr preserved, no PROD_SYNC_OK=1).
+    (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 4\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "trigger restart fail")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    show_rc_file.write_text("0\n", encoding="utf-8")
+    restart_fail_file.write_text("1\n", encoding="utf-8")
+    res_e5 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e5.returncode != 0
+    assert "PROD_SYNC_OK=1" not in res_e5.stdout
+    assert "simulated restart failure" in res_e5.stderr
+    assert "prod-sync FAIL: systemctl restart tier0-paper-farm-execution.service failed" in (
+        res_e5.stderr
+    )
+
+
+def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:
+    """Offline proof for preflight_resume.sh 100755 mode, bash guard ExecStart, systemd-analyze
+    verify, synchronous best-effort persymbol refresh, and self-healing `just cockpit`."""
+    # 1. scripts/preflight_resume.sh is tracked with executable git mode 100755.
+    git_exe = shutil.which("git")
+    assert git_exe is not None
+    ls_proc = subprocess.run(
+        [
+            git_exe,
+            "-c",
+            f"safe.directory={REPO_ROOT.as_posix()}",
+            "ls-files",
+            "-s",
+            "--",
+            "scripts/preflight_resume.sh",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    mode_field = ls_proc.stdout.strip().split()[0]
+    assert mode_field == "100755", f"Expected 100755 git mode, got: {ls_proc.stdout!r}"
+
+    # 2. Workstation guard invokes bash explicitly for primary & --reconcile fallback (no 126).
+    guard_path = REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service"
+    guard_text = guard_path.read_text(encoding="utf-8")
+    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh" in guard_text
+    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile" in guard_text
+    assert "(/mnt/z/noesis/scripts/preflight_resume.sh" not in guard_text
+    assert "|| /mnt/z/noesis/scripts/preflight_resume.sh" not in guard_text
+
+    # 3. Compounding loop unit carries synchronous best-effort persymbol E2E manifest refresh hook.
+    loop_path = REPO_ROOT / "docker" / "systemd" / "tier0-compounding-loop.service"
+    loop_bytes = loop_path.read_bytes()
+    assert b"\r\n" not in loop_bytes
+    loop_text = loop_bytes.decode("utf-8")
+    assert "ExecStartPost=-" in loop_text
+    assert "scripts/build_persymbol_e2e_manifest.py" in loop_text
+
+    # 4. Native systemd-analyze verify passes on both updated units when available on Linux.
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None:
+        sa = subprocess.run(
+            [sa_exe, "verify", "--man=no", str(guard_path), str(loop_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
+
+    # 5. Idempotent `just cockpit` recipe passes static syntax/shellcheck and safety contracts.
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    cockpit_unix = _extract_just_os_recipe(just_text, "cockpit", "unix")
+    cockpit_win = _extract_just_os_recipe(just_text, "cockpit", "windows")
+    assert "wsl.exe" in cockpit_win and "just cockpit" in cockpit_win
+    assert "--cd '{{justfile_directory()}}'" in cockpit_win
+    assert "-e bash -lc" in cockpit_win and "TIER0_REPO_ROOT=/mnt/z/noesis" in cockpit_win
+    assert "noesis-sota-cockpit" in cockpit_unix
+    assert 'target="=${session}"' in cockpit_unix
+    assert "noesis-24x5" not in cockpit_unix
+    assert "unavailable" in cockpit_unix
+    for window in ("live-ops", "operator-shell", "paper-and-tv", "backtest-and-regime"):
+        assert f'"{window}"' in cockpit_unix, window
+    assert "${HOME}/.local/share/mise/shims" in cockpit_unix
+    assert cockpit_unix.index("${HOME}/.local/share/mise/shims") < cockpit_unix.index(
+        "${HOME}/.local/bin"
+    )
+    for forbidden in (
+        "4001",
+        "7496",
+        "8798",
+        "8796",
+        "9223",
+        "xdg-open",
+        "google-chrome",
+        "http://127.0.0.1:1420/",
+    ):
+        assert forbidden not in cockpit_unix, forbidden
+    assert "http://localhost:1420/" in cockpit_unix
+    for port in ("6900", "3001", "9090", "8793", "5000", "8080", "3000", "4213", "8010"):
+        assert f"http://127.0.0.1:{port}/" in cockpit_unix, port
+
+    if os.name == "nt":
+        return
+
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+    cockpit_script = tmp_path / "cockpit.sh"
+    cockpit_script.write_text(cockpit_unix + "\n", encoding="utf-8")
+    syntax = subprocess.run([bash_exe, "-n", str(cockpit_script)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    shellcheck_exe = shutil.which("shellcheck")
+    if shellcheck_exe is not None:
+        sc = subprocess.run([shellcheck_exe, str(cockpit_script)], capture_output=True, text=True)
+        assert sc.returncode == 0, sc.stdout + sc.stderr
+
+    # 6. Live isolated tmux E2E proof (separate TMUX_TMPDIR, never touches host tmux sessions).
+    tmux_exe = shutil.which("tmux")
+    if tmux_exe is not None:
+        tmux_dir = tmp_path / "tmux"
+        tmux_dir.mkdir()
+        env = {
+            "HOME": str(tmp_path),
+            "PATH": os.environ["PATH"],
+            "TMUX_TMPDIR": str(tmux_dir),
+            "TIER0_REPO_ROOT": str(REPO_ROOT),
+            "TIER0_DATA_ROOT": str(tmp_path),
+        }
+        try:
+            subprocess.run(
+                [tmux_exe, "new-session", "-d", "-s", "noesis-24x5", "-n", "lane1-paper-live"],
+                env=env,
+                check=True,
+            )
+            run1 = subprocess.run(
+                [bash_exe, str(cockpit_script)], env=env, capture_output=True, text=True
+            )
+            assert run1.returncode == 0, run1.stdout + run1.stderr
+            assert "COCKPIT_OK=1 session=noesis-sota-cockpit state=created" in run1.stdout
+            win_out = subprocess.run(
+                [
+                    tmux_exe,
+                    "list-windows",
+                    "-t",
+                    "=noesis-sota-cockpit",
+                    "-F",
+                    "#{window_name}:#{window_panes}",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            assert win_out == [
+                "live-ops:3",
+                "operator-shell:1",
+                "paper-and-tv:2",
+                "backtest-and-regime:1",
+            ]
+            path_out = subprocess.run(
+                [tmux_exe, "show-environment", "-t", "=noesis-sota-cockpit", "PATH"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            assert path_out.startswith(f"PATH={tmp_path}/.local/share/mise/shims:")
+            # Existing noesis-24x5 must stay untouched.
+            legacy_out = subprocess.run(
+                [tmux_exe, "list-windows", "-t", "=noesis-24x5", "-F", "#{window_name}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            assert legacy_out == ["lane1-paper-live"]
+            # Second invocation is strictly idempotent.
+            run2 = subprocess.run(
+                [bash_exe, str(cockpit_script)], env=env, capture_output=True, text=True
+            )
+            assert run2.returncode == 0, run2.stdout + run2.stderr
+            assert "COCKPIT_OK=1 session=noesis-sota-cockpit state=existing" in run2.stdout
+            # Killing a window and rerunning repairs the missing window and its expected panes.
+            subprocess.run(
+                [tmux_exe, "kill-window", "-t", "=noesis-sota-cockpit:paper-and-tv"],
+                env=env,
+                check=True,
+            )
+            run3 = subprocess.run(
+                [bash_exe, str(cockpit_script)], env=env, capture_output=True, text=True
+            )
+            assert run3.returncode == 0, run3.stdout + run3.stderr
+            assert "COCKPIT_OK=1 session=noesis-sota-cockpit state=repaired" in run3.stdout
+            repaired_wins = set(
+                subprocess.run(
+                    [
+                        tmux_exe,
+                        "list-windows",
+                        "-t",
+                        "=noesis-sota-cockpit",
+                        "-F",
+                        "#{window_name}:#{window_panes}",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.splitlines()
+            )
+            assert repaired_wins == {
+                "live-ops:3",
+                "operator-shell:1",
+                "paper-and-tv:2",
+                "backtest-and-regime:1",
+            }
+            # Killing one pane inside a surviving window triggers in-place pane repair
+            # while preserving all surviving pane IDs.
+            live_panes = subprocess.run(
+                [tmux_exe, "list-panes", "-t", "=noesis-sota-cockpit:live-ops", "-F", "#{pane_id}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            assert len(live_panes) == 3
+            surviving_panes = set(live_panes[:-1])
+            subprocess.run(
+                [tmux_exe, "kill-pane", "-t", live_panes[-1]],
+                env=env,
+                check=True,
+            )
+            run4 = subprocess.run(
+                [bash_exe, str(cockpit_script)], env=env, capture_output=True, text=True
+            )
+            assert run4.returncode == 0, run4.stdout + run4.stderr
+            assert "COCKPIT_OK=1 session=noesis-sota-cockpit state=repaired" in run4.stdout
+            after_live_panes = subprocess.run(
+                [tmux_exe, "list-panes", "-t", "=noesis-sota-cockpit:live-ops", "-F", "#{pane_id}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            assert len(after_live_panes) == 3
+            assert surviving_panes.issubset(set(after_live_panes)), (
+                surviving_panes,
+                after_live_panes,
+            )
+            healed_wins = set(
+                subprocess.run(
+                    [
+                        tmux_exe,
+                        "list-windows",
+                        "-t",
+                        "=noesis-sota-cockpit",
+                        "-F",
+                        "#{window_name}:#{window_panes}",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.splitlines()
+            )
+            assert healed_wins == {
+                "live-ops:3",
+                "operator-shell:1",
+                "paper-and-tv:2",
+                "backtest-and-regime:1",
+            }
+            legacy_after = subprocess.run(
+                [tmux_exe, "list-windows", "-t", "=noesis-24x5", "-F", "#{window_name}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            assert legacy_after == ["lane1-paper-live"]
+        finally:
+            subprocess.run([tmux_exe, "kill-server"], env=env, capture_output=True, check=False)
 
 
 def test_bootstrap_env_orders_mise_shims_before_local_bin() -> None:
