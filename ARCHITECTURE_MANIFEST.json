@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 280,
+    "repository_files_count": 281,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -386,7 +386,7 @@
     },
     "fitness_bound_accepted_ratio": "28/28",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "b4a39485384e879282c20315c9a95f7d545ee36b793fada73bba338176078cae"
+    "corpus_sha256": "bea5015c3c46805d51d983c96da9fa26f9a68a162c732b2b3b922a6a3a739b8c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -987,6 +987,7 @@
     "docker/grafana/provisioning/datasources/loki.yml",
     "docker/grafana/provisioning/datasources/prometheus.yml",
     "docker/loki-config.yaml",
+    "docker/marimo/scratchpad.py",
     "docker/otel-collector-config.yaml",
     "docker/prometheus.yml",
     "docker/prometheus_rules.yml",

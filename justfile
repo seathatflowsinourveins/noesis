@@ -76,6 +76,12 @@ deptry:
 ast:
     {{uv_run}} ast-grep scan --config sgconfig.yml
 
+# Audit an owned source directory or single dashboard payload before serving it.
+dashboard-audit path:
+    @{{assert(path_exists(path) == "true", "dashboard source path does not exist: " + path)}}
+    @{{assert(path !~ '(?i)\.md$', "Markdown cannot be served as a dashboard payload: " + path)}}
+    {{uv_run}} ast-grep scan --config sgconfig.yml --filter '^no-(handbuilt-plotly-chart|custom-dashboard-(client|widget|markdown))$' --report-style short -- {{quote(path)}}
+
 # Run Z3 SMT formal counterexample-refutation proofs on risk.py
 z3:
     {{uv_run}} python evals/formal_risk_z3.py
@@ -1311,12 +1317,32 @@ live-down:
 live-down:
     wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just live-down'; exit $LASTEXITCODE
 
-# Print the live lane's supervisor status and lossless coverage manifest (reads local files only; decrypts nothing, contacts no broker)
+# Show the read-only broker observer alongside the live supervisor's status and coverage.
 [unix]
 live-telemetry:
-    @echo "=== tier0-live-supervisor.service ==="
-    @systemctl is-active tier0-live-supervisor.service || true
-    @status=0; for name in paper_farm_execution_status.json lossless_coverage_manifest.json; do path="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests/$name"; echo "=== $path ==="; cat "$path" || status=1; echo; done; exit "$status"
+    #!/usr/bin/env bash
+    set -eu
+    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    observer="$data_root/manifests/live_account_tier1_telemetry_manifest.json"
+    status=0
+    echo "=== Tier-1 read-only broker observer: $observer ==="
+    if [[ -f "$observer" ]]; then
+      jq '{generated_at_utc, observer_reported_session: .active_session, read_only,
+           live_execution_enabled, live_total_open_shares, live_protected_shares_count,
+           live_unprotected_shares_count, uncovered_positions: [.open_positions[] |
+             select(.unprotected_shares > 0) | {symbol, unprotected_shares}]}' "$observer" || status=1
+    else
+      echo "Observer manifest unavailable"
+    fi
+    echo "=== tier0-live-supervisor.service ==="
+    systemctl is-active tier0-live-supervisor.service || true
+    for name in paper_farm_execution_status.json lossless_coverage_manifest.json; do
+      path="$data_root/live/manifests/$name"
+      echo "=== $path ==="
+      cat "$path" || status=1
+      echo
+    done
+    exit "$status"
 
 # Print the live lane's supervisor status and lossless coverage manifest (reads local files only; decrypts nothing, contacts no broker)
 [windows]

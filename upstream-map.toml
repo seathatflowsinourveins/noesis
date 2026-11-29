@@ -308,8 +308,8 @@ why = "Delegates schema validation directly to Pydantic v2 instead of hand-patch
 how = "integrate"
 upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
-feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack (engine SSOT), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, 5-tab/27-widget FINOS/OpenBB/LWC/Mermaid cockpit JSON & Pine-synced compounding manifest generator"
-why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 cockpit contracts (ag-grid, plotly-charts, @finos-workspace/mermaid) without CDP automation"
+feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack (engine SSOT), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
+why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 
 [files."pine/tier0_omni_sota_24x5.pine"]
 how = "build-on"

@@ -3020,33 +3020,35 @@ def test_partial_exit_on_adopted_guard_reaches_flat(tmp_path: Path) -> None:
     }
 
 
-def test_rejected_exit_escalates_and_never_raises(tmp_path: Path) -> None:
+@pytest.mark.parametrize("session", ["PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"])
+def test_rejected_exit_escalates_and_never_raises(tmp_path: Path, session: str) -> None:
     # 1. Two rejected exits, then one refused outright: each climbs a rung (1x, 2x, 3x the
-    #    session collar), then the exit becomes a close-position-equivalent market order.
-    sim = _live_sim(session="PRE_MARKET")
+    #    session collar). The last rung must still be executable in the current session.
+    sim = _live_sim(session=session)
+    sim.set_asset("NVDA", attributes=["overnight_tradable"])
     sim.open_position("NVDA", 10, "100.00")
     farm, lane = _live_farm(tmp_path / "ladder", sim)
     guards: dict[str, execution.Guard] = {}
-    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="PRE_MARKET")
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session=session)
     breach = guard.stop - Decimal("0.20")
     sim.set_price("NVDA", str(breach))
 
     sim.reject_next_order(times=2)
-    _tick(guard, breach, "PRE_MARKET")
+    _tick(guard, breach, session)
     assert guard.protection_fault_code == "EXIT_REJECTED" and guard.protection_fault_count == 1
-    _tick(guard, breach, "PRE_MARKET")
+    _tick(guard, breach, session)
     sim.fail_next("submit_order", 403)
-    _tick(guard, breach, "PRE_MARKET")
+    _tick(guard, breach, session)
     assert guard.protection_fault_code == "EXIT_REFUSED_HTTP_403"
-    _tick(guard, breach, "PRE_MARKET")
+    _tick(guard, breach, session)
     assert guard.protection_fault_code == "EXIT_ESCALATED_CLOSE_POSITION"
     assert guard.protection_fault_count == 4 and lane.counters["protection_faults"] == 4
 
     sent = sim.calls("submit_order")
     assert [call.outcome for call in sent] == ["ok", "ok", "fault:403", "ok"]
-    assert [call.payload["type"] for call in sent] == ["limit", "limit", "limit", "market"]
-    assert [Decimal(str(call.payload["limit_price"])) for call in sent[:3]] == [
-        _collared(guard, breach, "PRE_MARKET", rung) for rung in (1, 2, 3)
+    assert [call.payload["type"] for call in sent] == ["limit"] * 4
+    assert [Decimal(str(call.payload["limit_price"])) for call in sent] == [
+        _collared(guard, breach, session, rung) for rung in (1, 2, 3, 3)
     ]
     assert _collared(guard, breach, "PRE_MARKET", 3) < _collared(guard, breach, "PRE_MARKET", 1)
     stem = f"exit-{guard.client_id}"
@@ -3058,22 +3060,17 @@ def test_rejected_exit_escalates_and_never_raises(tmp_path: Path) -> None:
     ]
     close_order = sent[-1].payload
     assert close_order["time_in_force"] == "day" and Decimal(str(close_order["qty"])) == 10
-    assert not close_order.get("extended_hours")
-    # Bounded: while that order waits for the open, further ticks send nothing more.
-    for _ in range(5):
-        _tick(guard, breach, "PRE_MARKET")
-    assert len(sim.calls("submit_order")) == 4 and sim.calls("cancel_order_by_id") == []
-    assert guard.triggered is True and _position_qty(sim, "NVDA") == 10
-    assert guard.to_position_snapshot("PRE_MARKET")["protection_fault_code"] == (
-        "EXIT_ESCALATED_CLOSE_POSITION"
-    )
-    # It fills at the open; the guard then sees flat and the fault is gone with the lifecycle.
-    sim.set_session("RTH")
+    assert close_order["extended_hours"] is True
     assert sim.inspect_position("NVDA") is None
-    _tick(guard, breach, "RTH")
+    # Flat in the same session. Further ticks send nothing more.
+    for _ in range(5):
+        _tick(guard, breach, session)
+    assert len(sim.calls("submit_order")) == 4 and sim.calls("cancel_order_by_id") == []
     assert guard.lifecycle_closed is True and guard.protection_fault_code is None
     assert _open_ledger_rows(lane) == 0
 
+
+def test_exhausted_and_transient_exit_failures(tmp_path: Path) -> None:
     # 2. A broker that rejects every exit: the ladder ends after a fixed number of orders with
     #    a standing protection fault. No tick raises, and none sends a sixteenth order.
     stuck_sim = _live_sim(session="PRE_MARKET")
@@ -3083,6 +3080,7 @@ def test_rejected_exit_escalates_and_never_raises(tmp_path: Path) -> None:
     (stuck,) = execution.adopt_unmanaged_broker_positions(
         stuck_farm, stuck_guards, session="PRE_MARKET"
     )
+    breach = stuck.stop - Decimal("0.20")
     stuck_sim.set_price("NVDA", str(breach))
     stuck_sim.reject_next_order(times=100)
     ladder_orders = execution.MAX_SUPERVISED_EXIT_ATTEMPTS + execution.CLOSE_RUNG_MAX_ATTEMPTS
@@ -3090,7 +3088,7 @@ def test_rejected_exit_escalates_and_never_raises(tmp_path: Path) -> None:
         _tick(stuck, breach, "PRE_MARKET")
     rejected = stuck_sim.calls("submit_order")
     assert len(rejected) == ladder_orders == 15
-    assert [call.payload["type"] for call in rejected] == ["limit"] * 3 + ["market"] * 12
+    assert [call.payload["type"] for call in rejected] == ["limit"] * ladder_orders
     assert len({call.payload["client_order_id"] for call in rejected}) == ladder_orders
     assert stuck.protection_fault_code == "EXIT_LADDER_EXHAUSTED"
     assert stuck.protection_fault_count >= execution.PROTECTION_FAULT_ALERT_COUNT
@@ -3390,7 +3388,8 @@ def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
         ticks=3,
     )
     status = run.status
-    assert status["managed_symbols"] == ["PLTR"] and status["entry_fault"] is False
+    assert status["managed_symbols"] == ["PLTR"] and status["entry_fault"] is True
+    assert status["entry_hold"]["positions"] == [f"{_LIVE_ACCOUNT}:PLTR"]
     assert status["adopted_external_positions_count"] == 1 and status["last_trade_utc"] == {}
     assert status["paper_only"] is False and status["stop_coverage"]["reconcile_faults"] == 0
     (pltr_stop,) = _resting_stops(timer_sim, "PLTR")
@@ -3479,7 +3478,8 @@ def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
         )
     assert armed["fail"] is False
     assert faulty_run.status["stop_coverage"]["reconcile_faults"] == 1
-    assert faulty_run.status["entry_fault"] is False
+    assert faulty_run.status["entry_hold"]["cause"] == "PROTECTION_GAP"
+    assert faulty_run.status["entry_hold"]["positions"] == [f"{_LIVE_ACCOUNT}:PLTR"]
     assert faulty_run.status["managed_symbols"] == ["PLTR"]
     assert _stop_cover_qty(faulty_sim, "PLTR") == 6
 
@@ -4288,7 +4288,10 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     # A guard for a symbol the broker does not hold must add nothing: counts are broker truth.
     phantom = guards["AAA"]
     guards["ZZZ"] = phantom
-    guards["CCC"].supervised_since_mono -= 60  # no confirmed price for a minute
+    now = datetime(2026, 11, 27, 13, tzinfo=UTC)  # premarket
+    for symbol in ("AAA", "BBB", "CCC", "EEE", "FFF"):
+        stamp = now - timedelta(minutes=1) if symbol == "CCC" else now
+        execution.drive_guard_price(guards[symbol], Decimal("100"), "PRE_MARKET", trade_ts=stamp)
 
     def record(session: str = "PRE_MARKET") -> dict[str, Any]:
         return execution.build_lossless_coverage_record(
@@ -4296,7 +4299,7 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
             guards,
             _broker_positions(sim),
             session=session,
-            now_utc=datetime.now(UTC),
+            now_utc=now,
             last_feed_trade={DataFeed.SIP: datetime(2026, 11, 27, 15, 0, tzinfo=UTC)},
         )
 
@@ -4334,12 +4337,12 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
         for symbol, row in table.items()
     }
     assert counts == {
-        "AAA": ("NATIVE_BROKER_STOP", 10, 10, 0, 0),
-        "BBB": ("NATIVE_PARTIAL", 10, 4, 6, 0),
+        "AAA": ("SYNTHETIC_TICK_SUPERVISED", 10, 0, 10, 0),
+        "BBB": ("SYNTHETIC_TICK_SUPERVISED", 10, 0, 10, 0),
         "CCC": ("UNPROTECTED:DATA_STALE", 7, 0, 0, 7),
         "DDD": ("UNPROTECTED:NO_GUARD", 5, 0, 0, 5),
         "EEE": ("SYNTHETIC_TICK_SUPERVISED", 2, 0, 2, 0),
-        "FFF": ("NATIVE_BROKER_STOP", 8, 8, 0, 0),
+        "FFF": ("SYNTHETIC_TICK_SUPERVISED", 8, 0, 8, 0),
         "GGG": ("UNPROTECTED:FRACTIONAL_ONLY", 0, 0, 0, 0),
     }
     assert table["EEE"]["position_qty"] == "2.5"
@@ -4347,8 +4350,10 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     assert table["DDD"]["guard_client_order_id"] is None
     assert table["AAA"]["guard_client_order_id"] == guards["AAA"].client_id
     assert len(table["FFF"]["native_stop_order_ids"]) == 1
-    assert (doc["position_shares_total"], doc["natively_protected_shares"]) == (42, 22)
-    assert (doc["synthetically_supervised_shares"], doc["unprotected_shares_count"]) == (8, 12)
+    assert (doc["position_shares_total"], doc["natively_protected_shares"]) == (42, 0)
+    assert (doc["synthetically_supervised_shares"], doc["unprotected_shares_count"]) == (30, 12)
+    assert table["AAA"]["resting_stop_shares"] == 10
+    assert table["BBB"]["resting_stop_shares"] == 4
     assert doc["fractional_unprotected_qty"] == "0.9" and doc["all_shares_protected"] is False
     # What holds entries (R13): no guard, or neither full native cover nor an exit in flight.
     # Less than one share (GGG) cannot carry a stop and holds nothing.
@@ -4381,15 +4386,14 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     assert (row["mode"], row["natively_protected_shares"]) == ("SYNTHETIC_TICK_SUPERVISED", 0)
     # With the market closed nothing can execute, so tick supervision protects nothing.
     closed = {r["symbol"]: r["mode"] for r in record("CLOSED")["share_protection_table"]}
-    assert closed["AAA"] == "UNPROTECTED:MARKET_CLOSED_NO_NATIVE_STOP"
-    assert closed["FFF"] == "NATIVE_BROKER_STOP"
+    assert closed["AAA"] == closed["FFF"] == "UNPROTECTED:MARKET_CLOSED"
     # A position adoption cannot take (here: named as such) is reported but holds no entries.
     skipped = execution.build_lossless_coverage_record(
         farm,
         guards,
         _broker_positions(sim),
         session="PRE_MARKET",
-        now_utc=datetime.now(UTC),
+        now_utc=now,
         last_feed_trade={},
         ineligible={f"{_LIVE_ACCOUNT}:DDD": {"reason": "ASSET_NOT_TRADABLE"}},
     )
@@ -4403,17 +4407,20 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     paper_guards: dict[str, execution.Guard] = {}
     execution.adopt_unmanaged_broker_positions(paper_farm, paper_guards, session="PRE_MARKET")
     _cover(paper_farm, paper_guards, "PRE_MARKET")
+    execution.drive_guard_price(paper_guards["NVDA"], Decimal("100"), "PRE_MARKET", trade_ts=now)
     paper_doc = execution.build_lossless_coverage_record(
         paper_farm,
         paper_guards,
         {acct: {p.symbol: p for p in s.get_all_positions()} for acct, s in sims.items()},
         session="PRE_MARKET",
-        now_utc=datetime.now(UTC),
+        now_utc=now,
         last_feed_trade={},
     )
     assert paper_doc["environment"] == "PAPER" and paper_doc["paper_only"] is True
     assert paper_doc["all_shares_protected"] is True and paper_doc["unprotected_shares_count"] == 0
-    assert [row["mode"] for row in paper_doc["share_protection_table"]] == ["NATIVE_BROKER_STOP"]
+    assert [row["mode"] for row in paper_doc["share_protection_table"]] == [
+        "SYNTHETIC_TICK_SUPERVISED"
+    ]
     assert sorted(paper_doc["rate_budget"]) == sorted(pf.ALPACA_LANE_PROFILES)
     assert paper_doc["rate_budget"][_PA1]["exit_reserve_rpm"] == 20
 
@@ -4421,7 +4428,13 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
     for label, brokers in (("live", _live_sim(session="PRE_MARKET")), ("paper", sims)):
         if isinstance(brokers, FaultInjectingAlpacaSim):
             brokers.open_position("NVDA", 10, "100.00")
-        run = _run_p3_supervisor(tmp_path / f"run-{label}", brokers, session="PRE_MARKET", ticks=3)
+        run = _run_p3_supervisor(
+            tmp_path / f"run-{label}",
+            brokers,
+            session="PRE_MARKET",
+            ticks=3,
+            script={2: lambda ctx: ctx.sip.deliver("NVDA", "100")},
+        )
         written = run.coverage
         assert written is not None and written["schema_version"] == "tier0.lossless-coverage.v1"
         assert written["complete"] is True and written["accounts_not_read"] == []
@@ -4433,6 +4446,120 @@ def test_lossless_coverage_record_schema_and_counts(tmp_path: Path) -> None:
         assert summary["inputs_hash"] == written["inputs_hash"]
         assert summary["unprotected_shares_count"] == 0
         assert len(run.drive.docs[_COVERAGE_MANIFEST]) >= 1
+
+
+def test_overnight_coverage_requires_current_eligible_supervision(tmp_path: Path) -> None:
+    sim = _live_sim(session="OVERNIGHT")
+    sim.open_position("AMD", 10, "100.00")
+    sim.set_asset("AMD", attributes=["overnight_tradable"])
+    farm, _lane = _live_farm(tmp_path, sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    _cover(farm, guards, "OVERNIGHT")
+    now = datetime(2026, 11, 30, 1, 0, 1, tzinfo=UTC)
+
+    def row() -> dict[str, Any]:
+        doc = execution.build_lossless_coverage_record(
+            farm,
+            guards,
+            _broker_positions(sim),
+            session="OVERNIGHT",
+            now_utc=now,
+            last_feed_trade={DataFeed.BOATS: now},
+        )
+        return doc["share_protection_table"][0]
+
+    assert row()["resting_stop_shares"] == 10
+    assert (row()["unprotected_reason"], row()["unprotected_shares_count"]) == (
+        "NO_CONFIRMED_PRICE",
+        10,
+    )
+    # A recent receipt of yesterday's trade and a print just before the session opened
+    # are both insufficient. A poll that returns an old print cannot refresh its timestamp.
+    prior = now - timedelta(days=1)
+    execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=prior)
+    execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=prior, source="REST")
+    assert row()["unprotected_reason"] == "DATA_STALE"
+    execution.drive_guard_price(
+        guard, Decimal("100"), "OVERNIGHT", trade_ts=now - timedelta(seconds=2)
+    )
+    assert row()["unprotected_reason"] == "PRICE_OUTSIDE_SESSION"
+    execution.drive_guard_price(guard, Decimal("100"), "OVERNIGHT", trade_ts=now)
+    assert (
+        row()["synthetically_supervised_shares"] == 10 and row()["natively_protected_shares"] == 0
+    )
+    sim.set_asset("AMD", attributes=["overnight_tradable", "overnight_halted"])
+    assert row()["unprotected_reason"] == "ASSET_NOT_OVERNIGHT_TRADABLE"
+    assert row()["unprotected_shares_count"] == 10
+
+
+@pytest.mark.parametrize(("qty", "through"), [("10", "97.00"), ("-10", "103.00")])
+def test_crossed_stop_waits_for_executable_price_without_loosening(
+    tmp_path: Path, qty: str, through: str
+) -> None:
+    sim = _live_sim(session="OVERNIGHT")
+    sim.set_asset("AMD", attributes=["overnight_tradable"])
+    sim.open_position("AMD", qty, "100.00")
+    farm, _lane = _live_farm(tmp_path, sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    floor = guard.stop
+    sim.set_price("AMD", through)
+    sim.reset_call_log()
+    assert _cover(farm, guards, "CLOSED") == [
+        f"{_LIVE_ACCOUNT}:AMD:STOP_AT_OR_THROUGH_BROKER_PRICE"
+    ]
+    assert guard.stop == floor and sim.mutating_call_count == 0
+    # The broker's position mark cannot sell during closure. A subsequent BOATS print
+    # drives the existing protective limit exit at the stored floor.
+    _tick(guard, through, "OVERNIGHT")
+    assert guard.stop == floor and sim.inspect_position("AMD") is None
+    sent = sim.calls("submit_order")
+    assert len(sent) == 1 and sent[0].payload["type"] == "limit"
+    assert sent[0].payload["extended_hours"] is True
+
+
+def test_native_stop_422_waits_for_fresh_evidence_when_position_mark_disagrees(
+    tmp_path: Path,
+) -> None:
+    sim = _live_sim(session="OVERNIGHT")
+    sim.set_asset("AMD", attributes=["overnight_tradable"])
+    sim.open_position("AMD", 1, "104.50")
+    farm, _lane = _live_farm(tmp_path, sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    guard.stop = Decimal("104.00")
+    sim.fail_next(
+        "submit_order",
+        APIError(
+            json.dumps(
+                {
+                    "code": 42210000,
+                    "market_price": "103.00",
+                    "stop_price": "104.00",
+                    "message": "stop price must be less than current price",
+                }
+            ),
+            SimpleNamespace(response=SimpleNamespace(status_code=422)),
+        ),
+    )
+    tag = f"{_LIVE_ACCOUNT}:AMD:STOP_AT_OR_THROUGH_BROKER_PRICE"
+    assert _cover(farm, guards, "CLOSED") == [tag]
+    # The position continues to show 104.50. No price tick arrived while the market was
+    # closed. Reconciliation and a rebuild must not re-submit the rejected 104.00 stop.
+    guards = execution.restore_guards(farm, _broker_positions(sim), existing_guards=guards)
+    sim.reset_call_log()
+    assert _cover(farm, guards, "CLOSED") == [tag] and sim.mutating_call_count == 0
+    guard = guards["AMD"]
+    now = datetime(2026, 11, 30, 1, 1, tzinfo=UTC)
+    execution.drive_guard_price(
+        guard, Decimal("104.50"), "OVERNIGHT", trade_ts=now - timedelta(minutes=1), now_utc=now
+    )
+    assert guard.native_stop_waiting_for_price
+    execution.drive_guard_price(guard, Decimal("104.50"), "OVERNIGHT", trade_ts=now, now_utc=now)
+    assert not guard.native_stop_waiting_for_price
+    assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:STOP_ATTACHED"]
+    assert guard.stop == Decimal("104.00")
 
 
 def test_entry_rejection_closes_row_and_does_not_hold_entries(tmp_path: Path) -> None:
@@ -4745,6 +4872,7 @@ def test_protection_gap_holds_entries_and_self_clears(tmp_path: Path) -> None:
     live_sim.open_position("NVDA", 10, "100.00")
 
     def live_stop_cancelled(_ctx: SimpleNamespace) -> None:
+        _ctx.sip.deliver("NVDA", "100")
         (resting,) = _resting_stops(live_sim, "NVDA")
         live_sim.external_cancel(resting.id)
 
@@ -4805,7 +4933,13 @@ def test_stale_entry_fault_in_status_file_is_cleared_on_start(tmp_path: Path) ->
     live_dir = tmp_path / "live" / "live" / "manifests"
     live_dir.mkdir(parents=True)
     (live_dir / _EXECUTION_STATUS).write_text(json.dumps(stale), encoding="utf-8")
-    live = _run_p3_supervisor(tmp_path / "live", live_sim, session="PRE_MARKET", ticks=3)
+    live = _run_p3_supervisor(
+        tmp_path / "live",
+        live_sim,
+        session="PRE_MARKET",
+        ticks=3,
+        script={1: lambda ctx: ctx.sip.deliver("NVDA", "100")},
+    )
     assert live.manifest_dir == live_dir
     assert [doc["entry_fault"] for doc in live.drive.docs[_EXECUTION_STATUS]] == [False] * len(
         live.drive.docs[_EXECUTION_STATUS]

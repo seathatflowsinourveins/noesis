@@ -111,7 +111,8 @@ exclude = [".claude/skills/**"]
 [tool.deptry]
 known_first_party = ["tier0_sota", "evals", "scripts"]
 ignore_notebooks = true
-extend_exclude = ["\\.claude/skills", "site"]
+# The marimo service installs its PEP 723 dependencies in its own uv tool environment.
+extend_exclude = ["\\.claude/skills", "site", "^docker/marimo/scratchpad\\.py$"]
 non_dev_dependency_groups = ["evals"]
 
 [tool.deptry.package_module_name_map]

@@ -2627,9 +2627,8 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
     assert layout_bp["qty"] == 1
     assert len(layout_bp["tradingview_layouts"]) == 3
     assert len(layout_bp["native_tv_order_panel_presets"]) == 3
-    assert len(layout_bp["finos_openbb_command_center"]["tabs"]) == 5
-    assert layout_bp["finos_openbb_command_center"]["widgets_count"] == 26
-    assert "@finos-workspace/mermaid@1.0.0" in layout_bp["finos_openbb_command_center"]["plugins"]
+    assert layout_bp["finos_openbb_command_center"]["app_catalog_url"].endswith("/apps.json")
+    assert layout_bp["finos_openbb_command_center"]["plugins"] == ["@finos-workspace/ag-grid@2.3.0"]
     assert layout_bp["mcp_ecosystem"]["user_official_tradingview_mcp"]["zero_cdp"] is True
 
     quick_md = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
@@ -3201,9 +3200,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["l15_formal_audit_summary"]["z3_ok"] is True
     assert comp["l15_formal_audit_summary"]["crosshair_ok"] is True
     assert comp["l15_formal_audit_summary"]["alertmanager_healthy"] is True
-    assert comp["finos_command_center_summary"]["tabs_count"] == 5
-    assert comp["finos_command_center_summary"]["widgets_count"] == 26
-    assert "@finos-workspace/mermaid@1.0.0" in comp["finos_command_center_summary"]["plugins"]
+    assert comp["finos_command_center_summary"]["plugins"] == ["@finos-workspace/ag-grid@2.3.0"]
     assert comp["artifacts"]["cloud_mcp_sync_json"] == "tv_cloud_mcp_sync_manifest.json"
     assert (
         comp["artifacts"]["starred_frontier_landscape_json"]
@@ -3212,9 +3209,8 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["artifacts"]["l15_formal_audit_json"] == "../l15_supply_chain_and_formal_audit.json"
 
     layout_bp = json.loads((out_dir / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
-    assert layout_bp["finos_openbb_command_center"]["widgets_count"] == 26
-    assert len(layout_bp["finos_openbb_command_center"]["tabs"]) == 5
-    assert "@finos-workspace/mermaid@1.0.0" in layout_bp["finos_openbb_command_center"]["plugins"]
+    assert layout_bp["finos_openbb_command_center"]["app_catalog_url"].endswith("/apps.json")
+    assert layout_bp["finos_openbb_command_center"]["plugins"] == ["@finos-workspace/ag-grid@2.3.0"]
     assert layout_bp["early_mover_tuning_summary"]["present"] is True
     assert layout_bp["historical_early_mover_audit_summary"]["present"] is True
     assert layout_bp["tv_cloud_mcp_sync_summary"]["present"] is True
@@ -3225,8 +3221,8 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
     assert "85.0%" in quick_md and "4/4 PASS" in quick_md
-    assert "5-Tab Command Center" in quick_md and "26 Widgets" in quick_md
-    assert "@finos-workspace/mermaid" in quick_md and "tier0_live_architecture_mermaid" in quick_md
+    assert "http://127.0.0.1:6900/widgets.json" in quick_md
+    assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
     assert "l15_supply_chain_and_formal_audit.json" in quick_md
     assert "PREMARKET_EARLY_IGNITION" in cards_md and "STRONG_BUY" in cards_md

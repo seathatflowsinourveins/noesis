@@ -1,14 +1,14 @@
-# User-scope systemd unit for the off-repo 8-tab Marimo quantitative & DuckDB SQL workbench.
+# User-scope systemd unit for the read-only marimo DuckDB SQL scratchpad.
 # Install path: ~/.config/systemd/user/tier0-marimo-workbench.service
 # Enable:       systemctl --user daemon-reload && systemctl --user enable --now tier0-marimo-workbench.service
 [Unit]
-Description=Tier-0 SOTA Marimo 8-Tab Reactive Quantitative & DuckDB SQL Workbench (:2718, Read-Only)
+Description=Tier-0 SOTA marimo DuckDB SQL scratchpad (:2718, Read-Only)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/mnt/z/sota-data/hosted-research-frameworks/marimo-tier0-workbench
+WorkingDirectory=/mnt/z/noesis/docker/marimo
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
 Environment=UV_CACHE_DIR=%h/.cache/uv
@@ -26,8 +26,8 @@ CPUQuota=150%
 Nice=5
 Restart=on-failure
 RestartSec=3
-ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test -f "$HOME/tier0-sota-state/marimo_token" && test -f /mnt/z/sota-data/hosted-research-frameworks/marimo-tier0-workbench/tier0_sota_workbench.py'
-ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" && exec uv tool run --from "marimo[sql]==0.26.0" --with polars --with duckdb --with altair --with pyarrow marimo run /mnt/z/sota-data/hosted-research-frameworks/marimo-tier0-workbench/tier0_sota_workbench.py --no-sandbox --host 127.0.0.1 --port 2718 --headless --token --token-password-file "$HOME/tier0-sota-state/marimo_token"'
+ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test -f "$HOME/tier0-sota-state/marimo_token" && test -f /mnt/z/noesis/docker/marimo/scratchpad.py'
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" && exec uv tool run --from "marimo[sql]==0.26.0" --with duckdb==2.0.1 --with pyarrow==26.0.1 marimo run /mnt/z/noesis/docker/marimo/scratchpad.py --no-sandbox --host 127.0.0.1 --port 2718 --headless --token --token-password-file "$HOME/tier0-sota-state/marimo_token"'
 
 [Install]
 WantedBy=default.target

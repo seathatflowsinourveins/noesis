@@ -1078,7 +1078,10 @@ def test_live_self_check_places_nothing(tmp_path: Path, session: SimSession) -> 
     # ANT: 9 held, 8 under a trailing sell the lane did not place: one share to cover, with the
     # owner's resting buy on the other side named.
     ant = rows["ANT"]
-    assert (ant["whole_shares"], ant["natively_protected_shares"]) == (9, 8)
+    assert (ant["whole_shares"], ant["natively_protected_shares"]) == (
+        9,
+        8 if session == "RTH" else 0,
+    )
     assert ant["lane_stop_target_shares"] == 1 and ant["opposite_side_working_orders"] == 1
     assert ant["action"] == "ATTACH_STOP" and ant["would_attach"] == {
         "order_type": "stop",
@@ -1090,7 +1093,10 @@ def test_live_self_check_places_nothing(tmp_path: Path, session: SimSession) -> 
     assert Decimal(ant["stop_price"]) < Decimal(ant["current_price"]) == Decimal("40")
     # SOXL: fully covered by its own trailing sell, nothing to attach.
     soxl = rows["SOXL"]
-    assert (soxl["natively_protected_shares"], soxl["action"]) == (82, "NONE_COVERED")
+    assert (soxl["natively_protected_shares"], soxl["action"]) == (
+        82 if session == "RTH" else 0,
+        "NONE_COVERED",
+    )
     assert soxl["would_attach"] is None and soxl["lane_stop_target_shares"] == 0
     # NVDA: in profit, uncovered: the whole position, at a stop behind the price.
     nvda = rows["NVDA"]
@@ -1127,7 +1133,10 @@ def test_live_self_check_places_nothing(tmp_path: Path, session: SimSession) -> 
     # runs or not. It is the one position marked, and it is noted; it is not something a start
     # of the lane does, so it blocks no start.
     arm = rows["ARM"]
-    assert (arm["natively_protected_shares"], arm["action"]) == (22, "NONE_COVERED")
+    assert (arm["natively_protected_shares"], arm["action"]) == (
+        22 if session == "RTH" else 0,
+        "NONE_COVERED",
+    )
     expected_notes = ["HOST_CLOCK_SKEWED_ENTRIES_BLOCKED", "INELIGIBLE:PLTR:FRACTIONAL_ONLY"]
     if session == "RTH":
         assert arm["would_exit_immediately"] is False and arm["exit_reasons"] == []
@@ -1146,11 +1155,18 @@ def test_live_self_check_places_nothing(tmp_path: Path, session: SimSession) -> 
     assert coverage["schema_version"] == "tier0.lossless-coverage.v1"
     assert coverage["environment"] == "LIVE" and coverage["session"] == session
     assert coverage["position_shares_total"] == 9 + 82 + 10 + 2 + 22
-    assert coverage["natively_protected_shares"] == 8 + 82 + 22
+    native = 8 + 82 + 22 if session == "RTH" else 0
+    assert coverage["natively_protected_shares"] == native
     assert coverage["synthetically_supervised_shares"] == 0
-    assert coverage["unprotected_shares_count"] == 1 + 10 + 2
+    assert coverage["unprotected_shares_count"] == coverage["position_shares_total"] - native
     assert coverage["all_shares_protected"] is False
-    assert {row["symbol"]: row["mode"] for row in coverage["share_protection_table"]} == {
+    modes = {row["symbol"]: row["mode"] for row in coverage["share_protection_table"]}
+    if session != "RTH":
+        gap = "UNPROTECTED:MARKET_CLOSED" if session == "CLOSED" else "UNPROTECTED:NO_GUARD"
+        assert modes.pop("PLTR") == "UNPROTECTED:FRACTIONAL_ONLY"
+        assert set(modes.values()) == {gap}
+        return
+    assert modes == {
         "ANT": "NATIVE_PARTIAL",
         "ARM": "NATIVE_BROKER_STOP",
         "MU": "UNPROTECTED:NO_GUARD",

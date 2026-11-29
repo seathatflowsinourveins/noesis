@@ -140,6 +140,12 @@ fi
 
 # 2. WSL2 distro check == Noesis-SOTA
 ACTUAL_DISTRO="${WSL_DISTRO_NAME:-}"
+if [[ -z "$ACTUAL_DISTRO" ]] && command -v wslpath >/dev/null 2>&1; then
+  # A service can lack WSL_DISTRO_NAME. WSL resolves its Linux root to the registered distro's UNC share.
+  if distro_unc="$(wslpath -m / 2>/dev/null)" && [[ "$distro_unc" =~ ^//(wsl\.localhost|wsl\$)/([^/]+)/?$ ]]; then
+    ACTUAL_DISTRO="${BASH_REMATCH[2]}"
+  fi
+fi
 if [[ "$ACTUAL_DISTRO" == "$EXPECTED_WSL_DISTRO" ]]; then
   record_gate "wsl_default_distro" "true" "distro=${ACTUAL_DISTRO} expected=${EXPECTED_WSL_DISTRO}"
 else
