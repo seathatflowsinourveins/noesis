@@ -96,7 +96,7 @@
       "modules": ["src/tier0_sota/discovery.py", "src/tier0_sota/definitions.py", "src/tier0_sota/live/scanner.py"]
     },
     "statistical_falsification": {
-      "primary": ["skfolio", "clarabel", "ml4t-diagnostic", "arch", "statsmodels", "mlflow", "mapie"],
+      "primary": ["skfolio", "clarabel", "ml4t-diagnostic", "arch", "statsmodels", "mlflow", "mapie", "doubleml"],
       "min_cpcv_oos_paths": 16,
       "cpcv_folds": "8/3 (56 splits / 21 OOS paths >= 16)",
       "cpcv_min_samples": 48,
@@ -168,7 +168,7 @@
       "sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
       "smt_verifier": "z3-solver",
       "symbolic_contract_verifier": "pschanely/CrossHair (crosshair-tool==0.0.114 isolated uvx: just crosshair)",
-      "mutation_verifier": "boxed/mutmut==3.8.1 (WSL isolated mktemp -d report-only: just mutate-risk)",
+      "mutation_verifier": "boxed/mutmut==3.9.0 (WSL isolated mktemp -d report-only: just mutate-risk)",
       "symbolic_contract_harness": "evals/symbolic_risk_crosshair.py"
     }
   },
@@ -199,6 +199,7 @@
         "skfolio",
         "clarabel",
         "mapie",
+        "doubleml",
         "ml4t-diagnostic",
         "arch",
         "statsmodels",
@@ -379,7 +380,7 @@
       "formal_and_mutation_verifiers": {
         "z3_solver": "z3-solver (5/5 UNSAT, just z3)",
         "crosshair": "crosshair-tool==0.0.114 (isolated uvx, just crosshair)",
-        "mutmut": "mutmut==3.8.1 (WSL isolated mktemp -d, just mutate-risk)"
+        "mutmut": "mutmut==3.9.0 (WSL isolated mktemp -d, just mutate-risk)"
       }
     }
   },

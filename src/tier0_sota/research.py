@@ -848,6 +848,414 @@ def fit_conformal_excursion_intervals(
     }
 
 
+def _min_embargo_gap(train_units: np.ndarray, test_units: np.ndarray) -> int:
+    """Return the minimum omitted-unit gap separating any train unit from any test unit."""
+    te_sorted = np.sort(np.unique(test_units))
+    tr_unique = np.unique(train_units)
+    pos = np.searchsorted(te_sorted, tr_unique)
+    min_dist = int(10**12)
+    has_right = pos < te_sorted.size
+    if bool(np.any(has_right)):
+        right_dist = int(np.min(np.abs(te_sorted[pos[has_right]] - tr_unique[has_right])))
+        min_dist = min(min_dist, right_dist)
+    has_left = pos > 0
+    if bool(np.any(has_left)):
+        left_dist = int(np.min(np.abs(tr_unique[has_left] - te_sorted[pos[has_left] - 1])))
+        min_dist = min(min_dist, left_dist)
+    return max(0, min_dist - 1)
+
+
+def _is_missing_cluster_id(cid: Any) -> bool:
+    """Return True if a cluster/session identifier is None, empty, NaN/Inf, or NaT."""
+    if cid is None:
+        return True
+    if isinstance(cid, str) and not cid.strip():
+        return True
+    if isinstance(cid, Decimal):
+        return not cid.is_finite()
+    if isinstance(cid, float):
+        return not math.isfinite(cid)
+    if isinstance(cid, np.floating):
+        return not bool(np.isfinite(cid))
+    if isinstance(cid, (np.datetime64, np.timedelta64)):
+        return bool(np.isnat(cid))
+    try:
+        if bool(cid != cid):
+            return True
+    except (TypeError, ValueError):
+        return True
+    return False
+
+
+def _chronological_cluster_key(cid: Any) -> tuple[str, Any] | None:
+    """Return ``(family, normalized_key)`` for unambiguous chronological IDs, else None."""
+    if isinstance(cid, bool):
+        return None
+    if isinstance(cid, (int, float, Decimal)):
+        return ("numeric", Decimal(str(cid)))
+    if isinstance(cid, (np.integer, np.floating)):
+        return ("numeric", Decimal(str(cid)))
+    if isinstance(cid, datetime):
+        if cid.tzinfo is not None:
+            return ("datetime_aware", cid.astimezone(UTC))
+        return ("datetime_naive", cid)
+    if isinstance(cid, date):
+        return ("date", cid)
+    if isinstance(cid, np.datetime64):
+        return ("np_datetime64", cid.astype("datetime64[ns]"))
+    if isinstance(cid, str):
+        text = cid.strip()
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            try:
+                return ("iso_date", date.fromisoformat(text))
+            except ValueError:
+                return None
+        if len(text) >= 16 and "-" in text and ("T" in text or " " in text):
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is not None:
+                return ("iso_datetime_aware", parsed.astimezone(UTC))
+            return ("iso_datetime_naive", parsed)
+        return None
+    return None
+
+
+def estimate_doubleml_plr_causal_effect(
+    y: np.ndarray,
+    d: np.ndarray,
+    x: np.ndarray,
+    *,
+    treatment_name: str = "treatment",
+    x_names: Sequence[str] | None = None,
+    cluster_ids: Sequence[Any] | np.ndarray | None = None,
+    n_folds: int = 5,
+    purge_gap: int = 0,
+    score: Literal["partialling out", "IV-type"] = "partialling out",
+    ml_l: Any | None = None,
+    ml_m: Any | None = None,
+    smpls: Sequence[tuple[np.ndarray, np.ndarray]] | None = None,
+    random_state: int = 42,
+) -> dict[str, Any]:
+    """Estimate causal treatment effect via upstream DoubleMLPLR.
+
+    Supports optional session/cluster-aware cross-fitting and cluster-robust standard errors
+    via upstream ``DoubleMLData.from_arrays(..., cluster_vars=...)``, validated temporal
+    purging, and deterministic seeded fold generation.
+    """
+    import doubleml as dml
+    import lightgbm as lgb
+
+    try:
+        dml_ver = pkg_version("doubleml")
+    except PackageNotFoundError:
+        dml_ver = str(getattr(dml, "__version__", "unknown"))
+
+    y_arr = np.asarray(y, dtype=float).reshape(-1)
+    d_arr = np.asarray(d, dtype=float).reshape(-1)
+    x_arr = np.asarray(x, dtype=float)
+    if x_arr.ndim == 1:
+        x_arr = x_arr.reshape(-1, 1)
+    if x_arr.ndim != 2:
+        raise ValueError("x confounders must be a 1D or 2D numeric array")
+    n_obs, n_x = x_arr.shape
+    if y_arr.size != n_obs or d_arr.size != n_obs:
+        raise ValueError("y, d, and x must have identical row counts")
+    if n_obs < 20 or n_x < 1:
+        raise ValueError("Need >= 20 observations and >= 1 confounder column for DoubleMLPLR")
+    if not all(bool(np.all(np.isfinite(arr))) for arr in (y_arr, d_arr, x_arr)):
+        raise ValueError("All DoubleML inputs (y, d, x) must contain strictly finite values")
+    if float(np.ptp(d_arr)) <= 0.0:
+        raise ValueError("Treatment d is constant (zero variance); causal effect is unidentified")
+    if int(n_folds) < 2:
+        raise ValueError(f"n_folds must be >= 2, got {n_folds}")
+    if int(purge_gap) < 0:
+        raise ValueError(f"purge_gap must be >= 0, got {purge_gap}")
+
+    col_names = (
+        [str(c) for c in x_names] if x_names is not None else [f"x_{idx}" for idx in range(n_x)]
+    )
+    if len(col_names) != n_x:
+        raise ValueError(f"x_names length ({len(col_names)}) != x columns ({n_x})")
+
+    cluster_codes: np.ndarray | None = None
+    n_clusters: int | None = None
+    cluster_chronological_valid = False
+    if cluster_ids is not None:
+        raw_clusters = list(cluster_ids)
+        if len(raw_clusters) != n_obs:
+            raise ValueError(f"cluster_ids length ({len(raw_clusters)}) != n_obs ({n_obs})")
+        for cid in raw_clusters:
+            if _is_missing_cluster_id(cid):
+                raise ValueError(
+                    "cluster_ids must not contain None, empty, NaT, or non-finite values"
+                )
+
+        parsed_keys = [_chronological_cluster_key(cid) for cid in raw_clusters]
+        families = {pk[0] for pk in parsed_keys if pk is not None}
+        if all(pk is not None for pk in parsed_keys) and len(families) == 1:
+            norm_keys = [pk[1] for pk in parsed_keys if pk is not None]
+            sorted_keys = sorted(set(norm_keys))
+            rank_by_key = {k: idx for idx, k in enumerate(sorted_keys)}
+            cluster_codes = np.asarray([rank_by_key[k] for k in norm_keys], dtype=int)
+            n_clusters = len(sorted_keys)
+            cluster_chronological_valid = True
+        else:
+            if int(purge_gap) > 0:
+                raise ValueError(
+                    "purge_gap > 0 with cluster_ids requires unambiguous chronological "
+                    "session IDs (finite numbers, date/datetime, np.datetime64, or ISO-8601 "
+                    "YYYY-MM-DD / ISO datetime strings)"
+                )
+            norm_cats = [cid.strip() if isinstance(cid, str) else cid for cid in raw_clusters]
+            seen_cats: dict[Any, int] = {}
+            codes_list: list[int] = []
+            for cat in norm_cats:
+                if cat not in seen_cats:
+                    seen_cats[cat] = len(seen_cats)
+                codes_list.append(seen_cats[cat])
+            cluster_codes = np.asarray(codes_list, dtype=int)
+            n_clusters = len(seen_cats)
+
+        if n_clusters < 2:
+            raise ValueError(f"cluster_ids must contain >= 2 unique clusters, got {n_clusters}")
+        if smpls is None and n_clusters < int(n_folds):
+            raise ValueError(
+                f"Need at least n_folds={n_folds} unique cluster_ids, got {n_clusters}"
+            )
+
+    lgbm_threads = disc._env_positive_int("TIER0_LGBM_THREADS", 4)
+    learner_l = (
+        ml_l
+        if ml_l is not None
+        else lgb.LGBMRegressor(
+            n_estimators=32,
+            max_depth=3,
+            learning_rate=0.05,
+            num_leaves=7,
+            min_child_samples=5,
+            n_jobs=lgbm_threads,
+            random_state=int(random_state),
+            verbosity=-1,
+        )
+    )
+    learner_m = (
+        ml_m
+        if ml_m is not None
+        else lgb.LGBMRegressor(
+            n_estimators=32,
+            max_depth=3,
+            learning_rate=0.05,
+            num_leaves=7,
+            min_child_samples=5,
+            n_jobs=lgbm_threads,
+            random_state=int(random_state),
+            verbosity=-1,
+        )
+    )
+
+    if cluster_codes is not None:
+        dml_data = dml.DoubleMLData.from_arrays(x_arr, y_arr, d_arr, cluster_vars=cluster_codes)
+    else:
+        dml_data = dml.DoubleMLData.from_arrays(x_arr, y_arr, d_arr)
+
+    custom_sample_splitting = smpls is not None
+    gap = int(purge_gap)
+    resolved_smpls: list[tuple[np.ndarray, np.ndarray]] = []
+    if smpls is not None:
+        for fold_idx, (tr_raw, te_raw) in enumerate(smpls):
+            tr_in = np.asarray(tr_raw)
+            te_in = np.asarray(te_raw)
+            if tr_in.dtype.kind not in {"i", "u"} or te_in.dtype.kind not in {"i", "u"}:
+                raise ValueError(f"Fold {fold_idx} train/test indices must be integer arrays")
+            resolved_smpls.append((tr_in.astype(int).reshape(-1), te_in.astype(int).reshape(-1)))
+    elif cluster_codes is not None and n_clusters is not None:
+        uniq_clusters = np.arange(n_clusters, dtype=int)
+        if gap > 0:
+            bounds = np.linspace(0, n_clusters, int(n_folds) + 1, dtype=int)
+            for fold_idx in range(int(n_folds)):
+                lo_te, hi_te = int(bounds[fold_idx]), int(bounds[fold_idx + 1])
+                te_c = uniq_clusters[lo_te:hi_te]
+                tr_mask_c = np.ones(n_clusters, dtype=bool)
+                tr_mask_c[max(0, lo_te - gap) : min(n_clusters, hi_te + gap)] = False
+                tr_c = uniq_clusters[tr_mask_c]
+                tr_idx = np.flatnonzero(np.isin(cluster_codes, tr_c)).astype(int)
+                te_idx = np.flatnonzero(np.isin(cluster_codes, te_c)).astype(int)
+                if tr_c.size < 1 or te_c.size < 1 or tr_idx.size < 5 or te_idx.size < 1:
+                    raise ValueError(
+                        f"Cluster purge_gap={gap} left insufficient train/test sessions "
+                        f"in fold {fold_idx}"
+                    )
+                resolved_smpls.append((tr_idx, te_idx))
+        else:
+            perm_c = np.random.default_rng(int(random_state)).permutation(uniq_clusters)
+            for te_c in np.array_split(perm_c, int(n_folds)):
+                te_mask = np.isin(cluster_codes, te_c)
+                tr_idx = np.flatnonzero(~te_mask).astype(int)
+                te_idx = np.flatnonzero(te_mask).astype(int)
+                resolved_smpls.append((tr_idx, te_idx))
+    elif gap > 0:
+        bounds = np.linspace(0, n_obs, int(n_folds) + 1, dtype=int)
+        for fold_idx in range(int(n_folds)):
+            lo_te, hi_te = int(bounds[fold_idx]), int(bounds[fold_idx + 1])
+            te_idx = np.arange(lo_te, hi_te, dtype=int)
+            tr_mask = np.ones(n_obs, dtype=bool)
+            tr_mask[max(0, lo_te - gap) : min(n_obs, hi_te + gap)] = False
+            tr_idx = np.flatnonzero(tr_mask).astype(int)
+            if tr_idx.size < 5 or te_idx.size < 1:
+                raise ValueError(
+                    f"Temporal purge_gap={gap} left insufficient train/test rows in fold {fold_idx}"
+                )
+            resolved_smpls.append((tr_idx, te_idx))
+    else:
+        perm_rows = np.random.default_rng(int(random_state)).permutation(
+            np.arange(n_obs, dtype=int)
+        )
+        for te_idx in np.array_split(perm_rows, int(n_folds)):
+            tr_mask = np.ones(n_obs, dtype=bool)
+            tr_mask[te_idx] = False
+            resolved_smpls.append(
+                (np.flatnonzero(tr_mask).astype(int), np.sort(te_idx).astype(int))
+            )
+
+    # Validate every fold regardless of source (caller-supplied or generated).
+    if len(resolved_smpls) < 2:
+        raise ValueError(f"DoubleMLPLR requires >= 2 folds, got {len(resolved_smpls)}")
+
+    seen_test_rows: list[np.ndarray] = []
+    seen_test_clusters: list[np.ndarray] = []
+    embargoes: list[int] = []
+    resolved_smpls_cluster: list[tuple[list[np.ndarray], list[np.ndarray]]] = []
+    all_cluster_ids = (
+        np.arange(n_clusters, dtype=int) if n_clusters is not None else np.array([], dtype=int)
+    )
+
+    for fold_idx, (tr_idx, te_idx) in enumerate(resolved_smpls):
+        if tr_idx.size < 5 or te_idx.size < 1:
+            raise ValueError(
+                f"Fold {fold_idx} has insufficient rows (train={tr_idx.size}, test={te_idx.size})"
+            )
+        if (
+            int(tr_idx.min()) < 0
+            or int(tr_idx.max()) >= n_obs
+            or int(te_idx.min()) < 0
+            or int(te_idx.max()) >= n_obs
+        ):
+            raise ValueError(f"Fold {fold_idx} contains out-of-range observation indices")
+        if np.unique(tr_idx).size != tr_idx.size or np.unique(te_idx).size != te_idx.size:
+            raise ValueError(f"Fold {fold_idx} contains duplicate indices")
+        if np.intersect1d(tr_idx, te_idx).size > 0:
+            raise ValueError(f"Fold {fold_idx} has overlapping train and test indices")
+        seen_test_rows.append(te_idx)
+
+        if cluster_codes is not None:
+            tr_c = np.unique(cluster_codes[tr_idx])
+            te_c = np.unique(cluster_codes[te_idx])
+            if np.intersect1d(tr_c, te_c).size > 0:
+                raise ValueError(f"Fold {fold_idx} leaks cluster/session IDs across train and test")
+            seen_test_clusters.append(te_c)
+            if cluster_chronological_valid:
+                embargoes.append(_min_embargo_gap(tr_c, te_c))
+            else:
+                embargoes.append(0)
+            non_te_c = np.setdiff1d(all_cluster_ids, te_c, assume_unique=False)
+            resolved_smpls_cluster.append(([non_te_c], [te_c]))
+        else:
+            embargoes.append(_min_embargo_gap(tr_idx, te_idx))
+
+    all_te = np.concatenate(seen_test_rows)
+    if all_te.size != n_obs or not np.array_equal(np.sort(all_te), np.arange(n_obs, dtype=int)):
+        raise ValueError("smpls test indices must form a disjoint partition of all observations")
+    if cluster_codes is not None and n_clusters is not None:
+        all_te_c = np.concatenate(seen_test_clusters)
+        if all_te_c.size != n_clusters or not np.array_equal(np.sort(all_te_c), all_cluster_ids):
+            raise ValueError(
+                "Clustered smpls must assign every cluster cleanly to exactly one test fold"
+            )
+
+    verified_embargo_gap = min(embargoes) if embargoes else 0
+    if gap > 0 and verified_embargo_gap < gap:
+        raise ValueError(
+            f"Sample splitting violates purge_gap={gap} (verified embargo={verified_embargo_gap})"
+        )
+
+    plr = dml.DoubleMLPLR(
+        dml_data,
+        ml_l=learner_l,
+        ml_m=learner_m,
+        n_folds=len(resolved_smpls),
+        score=score,
+        draw_sample_splitting=False,
+    )
+    if cluster_codes is not None:
+        plr.set_sample_splitting([resolved_smpls], all_smpls_cluster=[resolved_smpls_cluster])
+    else:
+        plr.set_sample_splitting(resolved_smpls)
+
+    plr.fit()
+    conf = plr.confint(level=0.95)
+    theta = float(plr.coef[0])
+    se = float(plr.se[0])
+    t_stat = float(plr.t_stat[0])
+    pval = float(plr.pval[0])
+    ci_lo = float(conf.iloc[0, 0])
+    ci_hi = float(conf.iloc[0, 1])
+
+    if not all(math.isfinite(val) for val in (theta, se, t_stat, pval, ci_lo, ci_hi)) or se <= 0.0:
+        raise ValueError(
+            "DoubleMLPLR produced non-finite estimate or non-positive standard error; "
+            "treatment may be unidentified"
+        )
+
+    def _nuisance_loss(key: str) -> float | None:
+        loss_map = getattr(plr, "nuisance_loss", None)
+        if isinstance(loss_map, Mapping) and key in loss_map:
+            vals = np.asarray(loss_map[key], dtype=float)
+            if vals.size and bool(np.all(np.isfinite(vals))):
+                return float(np.mean(vals))
+        return None
+
+    loss_metric_l = (
+        "log_loss"
+        if bool(plr._check_learner(learner_l, "ml_l", regressor=True, classifier=True))
+        else "rmse"
+    )
+    loss_metric_m = (
+        "log_loss"
+        if bool(plr._check_learner(learner_m, "ml_m", regressor=True, classifier=True))
+        else "rmse"
+    )
+
+    return {
+        "method": "DoubleMLPLR",
+        "score": score,
+        "doubleml_version": dml_ver,
+        "treatment_name": str(treatment_name),
+        "n_obs": int(n_obs),
+        "n_confounders": int(n_x),
+        "n_clusters": int(n_clusters) if n_clusters is not None else None,
+        "se_type": "cluster" if cluster_codes is not None else "iid",
+        "purge_unit": "cluster" if cluster_codes is not None else "row",
+        "n_folds": len(resolved_smpls),
+        "purge_gap": int(purge_gap),
+        "verified_embargo_gap": int(verified_embargo_gap),
+        "custom_sample_splitting": custom_sample_splitting,
+        "temporally_purged": bool(verified_embargo_gap > 0),
+        "theta_hat": theta,
+        "se": se,
+        "t_stat": t_stat,
+        "p_value": pval,
+        "ci95_low": ci_lo,
+        "ci95_high": ci_hi,
+        "causally_significant_p05": bool(math.isfinite(pval) and pval < 0.05),
+        "nuisance_loss_l": _nuisance_loss("ml_l"),
+        "nuisance_loss_m": _nuisance_loss("ml_m"),
+        "nuisance_loss_metric_l": loss_metric_l,
+        "nuisance_loss_metric_m": loss_metric_m,
+    }
+
+
 def run_starred_frontier_landscape_benchmark(
     *,
     lake_root: Path = disc.DEFAULT_MARKET_DATA_ROOT,
@@ -3202,6 +3610,7 @@ __all__ = [
     "compute_per_symbol_min_trailing_table",
     "compute_skfolio_portfolio_weights",
     "cpcv_min_samples",
+    "estimate_doubleml_plr_causal_effect",
     "evaluate_hftbacktest_multi_order_markout",
     "evaluate_hftbacktest_queue_markout",
     "evaluate_six_gate_falsification",

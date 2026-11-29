@@ -43,8 +43,8 @@ _HFTBACKTEST_LAST_RELEASE_DATE = date(2025, 12, 10)
 _HFTBACKTEST_STALENESS_DAYS = 365
 _PROMPTFOO_LAST_AUDITED_DATE = date(2026, 11, 27)
 _PROMPTFOO_AUDIT_CADENCE_DAYS = 90
-_XERJ_PINNED_VERSION = "1.0.0-rc.104"
-_XERJ_LAST_AUDITED_DATE = date(2026, 11, 28)
+_XERJ_PINNED_VERSION = "1.0.0-rc.105"
+_XERJ_LAST_AUDITED_DATE = date(2026, 11, 29)
 _XERJ_AUDIT_CADENCE_DAYS = 90
 
 
@@ -546,6 +546,112 @@ def _measure_prewall_lake_disk_gb(lake_dir: Path) -> float:
     return round(total_bytes / (1024.0**3), 4)
 
 
+_DEFAULT_LAKE_CACHE_TTL_SECONDS = 24 * 3600
+_TABICL_TERMINAL_STATUSES = frozenset({"VERIFIED_PASS", "PASS", "COMPLETED", "DISCARD", "PROMOTE"})
+
+
+def _lake_top_level_fingerprint(lake_dir: Path) -> str:
+    """Return a fast O(top + depth-1 entries) SHA-256 fingerprint for caching disk scans."""
+    if not lake_dir.is_dir():
+        return ""
+    records: list[str] = []
+    try:
+        st_root = lake_dir.stat()
+        records.append(f".:{st_root.st_mtime_ns}:{st_root.st_size}")
+        with os.scandir(lake_dir) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    kind = "d" if is_dir else "f"
+                    records.append(f"{kind}:{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+                    if is_dir:
+                        with os.scandir(entry.path) as sub_it:
+                            for sub in sub_it:
+                                try:
+                                    if sub.is_symlink():
+                                        continue
+                                    sub_st = sub.stat(follow_symlinks=False)
+                                    sub_kind = "d" if sub.is_dir(follow_symlinks=False) else "f"
+                                    records.append(
+                                        f"{sub_kind}:{entry.name}/{sub.name}:{sub_st.st_mtime_ns}:{sub_st.st_size}"
+                                    )
+                                except OSError:
+                                    continue
+                except OSError:
+                    continue
+    except OSError:
+        return ""
+    records.sort()
+    return hashlib.sha256("\n".join(records).encode("utf-8")).hexdigest()
+
+
+def _parse_utc_iso(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 UTC timestamp string strictly, returning None on invalid input."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _resolve_lake_cache_ttl_seconds() -> int:
+    raw = os.environ.get("TIER0_LAKE_CACHE_TTL_SECONDS", "").strip()
+    if not raw:
+        return _DEFAULT_LAKE_CACHE_TTL_SECONDS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_LAKE_CACHE_TTL_SECONDS
+
+
+def _summarize_l12_tabicl_benchmark(manifests_dir: Path) -> dict[str, Any]:
+    """Read empirical L12 TabICLv2 vs GBDT pre-wall benchmark artifact status.
+
+    Enforces strict JSON boolean typing (never ``bool("false") == True``) and fails
+    closed on non-terminal or contradictory terminal statuses.
+    """
+    path = manifests_dir / "l12_tabicl_benchmark_manifest.json"
+    doc = _read_json_optional(path)
+    present = path.is_file() and bool(doc)
+    status = str(doc.get("status") or ("MISSING" if not present else "UNKNOWN")).strip().upper()
+
+    has_completed = "completed" in doc
+    raw_completed = doc.get("completed")
+    valid_completed_bool = (not has_completed) or isinstance(raw_completed, bool)
+
+    has_promoted = "promoted" in doc
+    raw_promoted = doc.get("promoted")
+    valid_promoted_bool = (not has_promoted) or isinstance(raw_promoted, bool)
+
+    completed = (
+        present
+        and status in _TABICL_TERMINAL_STATUSES
+        and valid_completed_bool
+        and raw_completed is not False
+    )
+    promoted = (
+        completed
+        and status != "DISCARD"
+        and valid_promoted_bool
+        and raw_promoted is not False
+        and ((raw_promoted is True) or (status == "PROMOTE"))
+    )
+    return {
+        "present": present,
+        "manifest_path": str(path),
+        "status": status,
+        "completed": completed,
+        "promoted": promoted,
+        "pending": not completed,
+        "generated_at_utc": doc.get("generated_at_utc"),
+    }
+
+
 @asset(deps=[prewall_pit_audit, adr_governance_and_graph_sync])
 def frontier_trigger_telemetry() -> dict[str, object]:
     """Measure quantified L11..L15 earned-trigger counters and emit status manifest."""
@@ -555,20 +661,62 @@ def frontier_trigger_telemetry() -> dict[str, object]:
     manifests_dir = data_root / "manifests"
     lake_dir = data_root / "prewall-lake"
     lake_manifest = lake_dir / "PREWALL_LAKE_MANIFEST.json"
+    out_path = manifests_dir / "frontier_trigger_status.json"
+    prior_doc = _read_json_optional(out_path)
+    now_utc = datetime.now(UTC)
 
     prewall_lake_manifest_gb = 0.0
+    prewall_lake_manifest_disk_gb = 0.0
     if lake_manifest.is_file():
-        lm_doc = json.loads(lake_manifest.read_text(encoding="utf-8"))
+        lm_doc = _read_json_optional(lake_manifest)
         tar_bytes = lm_doc.get("tar_bytes")
-        if isinstance(tar_bytes, (int, float)):
+        if isinstance(tar_bytes, (int, float)) and float(tar_bytes) > 0.0:
             prewall_lake_manifest_gb = round(float(tar_bytes) / (1024.0**3), 4)
+        disk_bytes = lm_doc.get("disk_bytes")
+        disk_gb = lm_doc.get("disk_gb")
+        if isinstance(disk_bytes, (int, float)) and float(disk_bytes) > 0.0:
+            prewall_lake_manifest_disk_gb = round(float(disk_bytes) / (1024.0**3), 4)
+        elif isinstance(disk_gb, (int, float)) and float(disk_gb) > 0.0:
+            prewall_lake_manifest_disk_gb = round(float(disk_gb), 4)
 
     deep_scan = os.environ.get("TIER0_LAKE_DEEP_SCAN", "0").strip() == "1"
-    prewall_lake_disk_gb = (
-        prewall_lake_manifest_gb
-        if (prewall_lake_manifest_gb > 0.0 and not deep_scan)
-        else _measure_prewall_lake_disk_gb(lake_dir)
+    cache_ttl_seconds = _resolve_lake_cache_ttl_seconds()
+    lake_fp = _lake_top_level_fingerprint(lake_dir)
+    prior_fp = str(prior_doc.get("prewall_lake_disk_fingerprint") or "")
+    prior_src = str(prior_doc.get("prewall_lake_disk_source") or "")
+    prior_disk_gb = prior_doc.get("prewall_lake_disk_gb")
+    prior_scanned_at = _parse_utc_iso(prior_doc.get("prewall_lake_disk_scanned_at_utc"))
+    cache_fresh = (
+        cache_ttl_seconds > 0
+        and prior_scanned_at is not None
+        and 0.0 <= (now_utc - prior_scanned_at).total_seconds() < float(cache_ttl_seconds)
     )
+
+    prewall_lake_disk_scanned_at_utc: str | None = None
+    if prewall_lake_manifest_disk_gb > 0.0 and not deep_scan:
+        prewall_lake_disk_gb = prewall_lake_manifest_disk_gb
+        prewall_lake_disk_source = "manifest_disk_bytes"
+    elif (
+        not deep_scan
+        and cache_fresh
+        and lake_fp
+        and prior_fp == lake_fp
+        and prior_src in {"live_disk_scan", "cached_disk_scan"}
+        and isinstance(prior_disk_gb, (int, float))
+        and float(prior_disk_gb) > 0.0
+        and prior_scanned_at is not None
+    ):
+        prewall_lake_disk_gb = round(float(prior_disk_gb), 4)
+        prewall_lake_disk_source = "cached_disk_scan"
+        prewall_lake_disk_scanned_at_utc = prior_scanned_at.isoformat()
+    elif lake_dir.is_dir():
+        prewall_lake_disk_gb = _measure_prewall_lake_disk_gb(lake_dir)
+        prewall_lake_disk_source = "live_disk_scan"
+        prewall_lake_disk_scanned_at_utc = now_utc.isoformat()
+    else:
+        prewall_lake_disk_gb = 0.0
+        prewall_lake_disk_source = "lake_missing"
+
     prewall_lake_gb = (
         prewall_lake_disk_gb if prewall_lake_disk_gb > 0.0 else prewall_lake_manifest_gb
     )
@@ -650,13 +798,18 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         )
     )
     starred_graduated = list(starred_doc.get("graduated_packages") or sorted(starred_versions))
+    tabicl_benchmark = _summarize_l12_tabicl_benchmark(manifests_dir)
     upstream_watches = _evaluate_upstream_watch_triggers()
 
     payload: dict[str, Any] = {
         "schema_version": "tier0.frontier-trigger-telemetry.v1",
-        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "generated_at_utc": now_utc.isoformat(),
         "prewall_lake_gb": prewall_lake_gb,
         "prewall_lake_disk_gb": prewall_lake_disk_gb,
+        "prewall_lake_disk_source": prewall_lake_disk_source,
+        "prewall_lake_disk_fingerprint": lake_fp,
+        "prewall_lake_disk_scanned_at_utc": prewall_lake_disk_scanned_at_utc,
+        "prewall_lake_disk_cache_ttl_seconds": cache_ttl_seconds,
         "prewall_lake_manifest_gb": prewall_lake_manifest_gb,
         "max_concurrent_positions": max_concurrent_positions,
         "adr_count": adr_count,
@@ -666,6 +819,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         "tca_rows_calibrated": tca_rows_calibrated,
         "alertmanager_9093_healthy": alertmanager_9093_healthy,
         "tv_half_auto_compounding": tv_compounding,
+        "l12_tabicl_benchmark": tabicl_benchmark,
         "starred_frontier_landscape": {
             "present": bool(starred_doc),
             "schema_version": starred_doc.get("schema_version"),
@@ -693,7 +847,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         "upstream_watch_triggers": upstream_watches,
         "triggers": {
             "l11_vortex_lake_gt_100gb": prewall_lake_gb > 100.0,
-            "l12_tabicl_benchmark_pending": False,
+            "l12_tabicl_benchmark_pending": bool(tabicl_benchmark["pending"]),
             "l13_multi_day_positions_gt_10": max_concurrent_positions > 10,
             "l14_observability_tca_calibrated": tca_rows_calibrated > 0,
             "l14_alertmanager_9093_live": alertmanager_9093_healthy,
@@ -712,7 +866,6 @@ def frontier_trigger_telemetry() -> dict[str, object]:
             "xerj_rc_freshness": bool(upstream_watches["xerj_rc_freshness"]["review_due"]),
         },
     }
-    out_path = manifests_dir / "frontier_trigger_status.json"
     _write_json_atomic(out_path, payload)
     return {**payload, "manifest_path": str(out_path)}
 

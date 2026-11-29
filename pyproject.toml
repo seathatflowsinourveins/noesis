@@ -43,6 +43,8 @@ dev = [
 ]
 research = [
     "catboost>=1.2.0",
+    # 2026-11-29: graduated L13 -> L5 causal PLR DML (BSD-3-Clause); mypy excluded via [tool.uv].exclude-dependencies
+    "doubleml>=0.11.4",
     # 2026-11-28: the edgartools-mcp server the MCP configs launch needs the ai extra (mcp, starlette, tiktoken, uvicorn; https://pypi.org/pypi/edgartools/6.4.0/json)
     "edgartools[ai]>=6.0.0",
     "fredapi>=0.5.2",
@@ -85,6 +87,8 @@ packages = ["src/tier0_sota"]
 
 [tool.uv]
 default-groups = ["dev", "research", "evals", "portals", "observability"]
+# 2026-11-29: doubleml>=0.11.2 lists mypy>=1.18.0 in requires_dist; exclude banned mypy so uv.lock stays Astral ty-only
+exclude-dependencies = ["mypy"]
 
 [tool.ruff]
 line-length = 100
@@ -121,6 +125,7 @@ pyyaml = "yaml"
 [tool.deptry.per_rule_ignores]
 DEP004 = [
   "catboost",
+  "doubleml",
   "edgar",
   "fredapi",
   "lightgbm",
