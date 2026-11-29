@@ -16,6 +16,7 @@ from importlib.metadata import version as pkg_version
 from pathlib import Path
 from statistics import NormalDist
 from typing import Any, Literal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -70,6 +71,49 @@ def hlz_t_hurdle(n_trials_total: int) -> float:
     return float(NormalDist().inv_cdf(1.0 - 0.00135 / max(1, int(n_trials_total))))
 
 
+def _build_intp_order_latency_array(
+    t0_ns: int,
+    t_end_ns: int,
+    *,
+    entry_latency_ns: int = 100_000,
+    resp_latency_ns: int = 100_000,
+    latency_profile_ns: Sequence[tuple[int, int]] | None = None,
+) -> np.ndarray:
+    """Build a valid 32-byte hftbacktest `order_latency_dtype` array for `intp_order_latency`."""
+    from hftbacktest.data.utils.feed_order_latency import order_latency_dtype
+
+    t0 = int(t0_ns)
+    t1 = max(t0 + 1, int(t_end_ns))
+    if latency_profile_ns:
+        n_pts = max(2, len(latency_profile_ns))
+        pts = list(latency_profile_ns)
+        if len(pts) == 1:
+            pts.append(pts[0])
+    else:
+        e_ns = max(0, int(entry_latency_ns))
+        r_ns = max(0, int(resp_latency_ns))
+        # Modulate slightly across the session window (1.0x -> 1.15x -> 1.0x) to exercise
+        # empirical interpolated order latency while preserving strictly non-negative latencies.
+        pts = [
+            (e_ns, r_ns),
+            (int(round(e_ns * 1.15)), int(round(r_ns * 1.15))),
+            (e_ns, r_ns),
+        ]
+        n_pts = len(pts)
+
+    arr = np.zeros(n_pts, dtype=order_latency_dtype)
+    span = max(1, t1 - t0)
+    for i, (e_lat, r_lat) in enumerate(pts):
+        req_ts = t0 + int(span * i / max(1, n_pts - 1))
+        e_i = max(0, int(e_lat))
+        r_i = max(0, int(r_lat))
+        arr[i]["req_ts"] = req_ts
+        arr[i]["exch_ts"] = req_ts + e_i
+        arr[i]["resp_ts"] = req_ts + e_i + r_i
+        arr[i]["_padding"] = 0
+    return np.ascontiguousarray(arr)
+
+
 def evaluate_hftbacktest_queue_markout(
     quotes_df: pl.DataFrame,
     trades_df: pl.DataFrame,
@@ -83,6 +127,11 @@ def evaluate_hftbacktest_queue_markout(
     taker_fee_rate: float = 0.0004,
     queue_model: Literal["risk_adverse", "power_prob", "log_prob"] = "risk_adverse",
     prob_queue_power: float = 2.0,
+    partial_fill: bool = True,
+    order_entry_latency_ns: int = 100_000,
+    order_resp_latency_ns: int = 100_000,
+    use_intp_order_latency: bool = True,
+    latency_profile_ns: Sequence[tuple[int, int]] | None = None,
 ) -> dict[str, Any]:
     """Run Rust hftbacktest RiskAdverse/ProbQueueModel passive GTX limit markout on pre-wall L1."""
     import hftbacktest as hft
@@ -128,12 +177,21 @@ def evaluate_hftbacktest_queue_markout(
             else "LogProbQueueModel"
         )
     )
+    exch_label = "PartialFillExchange" if partial_fill else "NoPartialFillExchange"
+    lat_label = (
+        f"IntpOrderLatency({int(order_entry_latency_ns)}ns/{int(order_resp_latency_ns)}ns)"
+        if use_intp_order_latency or latency_profile_ns is not None
+        else f"ConstantLatency({int(order_entry_latency_ns)}ns/{int(order_resp_latency_ns)}ns)"
+    )
     out: dict[str, Any] = {
         "symbol": symbol.upper(),
         "side": side,
         "qty": float(qty),
         "events_replayed": len(ev),
         "queue_model": qm_label,
+        "exchange_model": exch_label,
+        "latency_model": lat_label,
+        "entry_ts_ns": entry_ts_ns,
         "maker_fee_rate": maker_fee_rate,
         "taker_fee_rate": taker_fee_rate,
     }
@@ -141,28 +199,36 @@ def evaluate_hftbacktest_queue_markout(
         return out | {
             "passive_filled": False,
             "passive_order_submitted": False,
+            "partially_filled": False,
+            "exec_qty": 0.0,
+            "fill_ratio": 0.0,
             "fill_price": None,
             "markout_bps": 0.0,
         }
     tk = 0.0001 if float(np.min(bp)) < 1.0 else 0.01
-    asset = (
-        hft.BacktestAsset()
-        .linear_asset(1.0)
-        .tick_size(tk)
-        .lot_size(1.0)
-        .constant_order_latency(100_000, 100_000)
-    )
+    asset = hft.BacktestAsset().linear_asset(1.0).tick_size(tk).lot_size(1.0)
+    if use_intp_order_latency or latency_profile_ns is not None:
+        lat_arr = _build_intp_order_latency_array(
+            t0,
+            t_end,
+            entry_latency_ns=order_entry_latency_ns,
+            resp_latency_ns=order_resp_latency_ns,
+            latency_profile_ns=latency_profile_ns,
+        )
+        asset = asset.intp_order_latency(lat_arr)
+    else:
+        asset = asset.constant_order_latency(
+            max(0, int(order_entry_latency_ns)),
+            max(0, int(order_resp_latency_ns)),
+        )
     if queue_model == "risk_adverse":
         asset = asset.risk_adverse_queue_model()
     elif queue_model == "power_prob":
         asset = asset.power_prob_queue_model(float(prob_queue_power))
     else:
         asset = asset.log_prob_queue_model()
-    asset = (
-        asset.no_partial_fill_exchange()
-        .trading_value_fee_model(maker_fee_rate, taker_fee_rate)
-        .data(ev)
-    )
+    asset = asset.partial_fill_exchange() if partial_fill else asset.no_partial_fill_exchange()
+    asset = asset.trading_value_fee_model(maker_fee_rate, taker_fee_rate).data(ev)
     hbt = hft.HashMapMarketDepthBacktest([asset])
     try:
         dflt_el = min(10**10, max(1, (t_end - t0) // 4))
@@ -177,8 +243,12 @@ def evaluate_hftbacktest_queue_markout(
         rem = max(1, t_end - int(hbt.current_timestamp))
         hbt.elapse(min(horizon_ns, rem) if horizon_ns is not None else rem)
         dep, order = hbt.depth(0), hbt.orders(0).get(1)
-        filled = order is not None and int(order.status) == int(hft.FILLED)
-        fpx = round(float(order.exec_price), 4) if filled else None
+        exec_qty = float(order.exec_qty) if order is not None else 0.0
+        fully_filled = order is not None and int(order.status) == int(hft.FILLED)
+        filled = bool(fully_filled or exec_qty > 0.0)
+        partial_filled = bool(exec_qty > 0.0 and not fully_filled)
+        fill_ratio = round(min(1.0, exec_qty / max(1e-9, float(qty))), 4) if filled else 0.0
+        fpx = round(float(order.exec_price), 4) if (filled and order is not None) else None
         ebid, eask, mbps = float(dep.best_bid), float(dep.best_ask), 0.0
         if filled and fpx and math.isfinite(ebid + eask) and min(ebid, eask) > 0.0:
             emid = 0.5 * (ebid + eask)
@@ -187,6 +257,9 @@ def evaluate_hftbacktest_queue_markout(
         return out | {
             "passive_order_submitted": sub_ok,
             "passive_filled": filled,
+            "partially_filled": partial_filled,
+            "exec_qty": round(exec_qty, 4),
+            "fill_ratio": fill_ratio,
             "fill_price": fpx,
             "markout_bps": mbps,
         }
@@ -195,7 +268,10 @@ def evaluate_hftbacktest_queue_markout(
 
 
 def evaluate_hftbacktest_multi_order_markout(
-    slices: Sequence[tuple[str, pl.DataFrame, pl.DataFrame]] | None = None,
+    slices: Sequence[
+        tuple[str, pl.DataFrame, pl.DataFrame] | tuple[str, pl.DataFrame, pl.DataFrame, int | None]
+    ]
+    | None = None,
     *,
     quotes_df: pl.DataFrame | None = None,
     trades_df: pl.DataFrame | None = None,
@@ -208,16 +284,30 @@ def evaluate_hftbacktest_multi_order_markout(
     taker_fee_rate: float = 0.0004,
     include_prob_queue_sensitivity: bool = True,
     prob_queue_power: float = 2.0,
+    partial_fill: bool = True,
+    order_entry_latency_ns: int = 100_000,
+    order_resp_latency_ns: int = 100_000,
+    use_intp_order_latency: bool = True,
+    include_latency_sensitivity: bool = True,
+    latency_sweep_ns: Sequence[int] = (100_000, 1_000_000, 10_000_000),
 ) -> dict[str, Any]:
-    """Replay multiple passive GTX orders across L1 slices/timestamps with queue sensitivity."""
+    """Replay multiple signal-conditioned passive GTX orders with partial fills & latency sweep."""
     if side not in ("BUY", "SELL"):
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
 
     tasks: list[tuple[str, pl.DataFrame, pl.DataFrame, int | None]] = []
     if slices:
-        for sym_s, qdf, tdf in slices:
+        for item in slices:
+            if len(item) == 4:
+                sym_s, qdf, tdf, sig_ts_raw = item
+                sig_ts = int(sig_ts_raw) if sig_ts_raw is not None else None
+            elif len(item) == 3:
+                sym_s, qdf, tdf = item
+                sig_ts = None
+            else:
+                raise ValueError(f"Slice tuple must have length 3 or 4, got length {len(item)}")
             if not qdf.is_empty() and not tdf.is_empty():
-                tasks.append((str(sym_s).upper(), qdf, tdf, None))
+                tasks.append((str(sym_s).upper(), qdf, tdf, sig_ts))
     elif quotes_df is not None and trades_df is not None:
         sym_u = str(symbol or "TEST").upper()
         q_s = quotes_df.sort("t_ns")
@@ -238,9 +328,18 @@ def evaluate_hftbacktest_multi_order_markout(
     else:
         raise ValueError("Provide either slices or (quotes_df, trades_df)")
 
-    def _run_model(qm: Literal["risk_adverse", "power_prob"]) -> dict[str, Any]:
+    signal_conditioned_cnt = sum(1 for _s, _q, _t, ts_e in tasks if ts_e is not None)
+
+    def _run_model(
+        qm: Literal["risk_adverse", "power_prob"],
+        *,
+        entry_lat_ns: int = order_entry_latency_ns,
+        resp_lat_ns: int = order_resp_latency_ns,
+    ) -> dict[str, Any]:
         submitted = 0
         filled_cnt = 0
+        partial_cnt = 0
+        fill_ratios: list[float] = []
         markouts: list[float] = []
         events_total = 0
         for sym_t, qdf, tdf, ts_e in tasks:
@@ -256,12 +355,19 @@ def evaluate_hftbacktest_multi_order_markout(
                 taker_fee_rate=taker_fee_rate,
                 queue_model=qm,
                 prob_queue_power=prob_queue_power,
+                partial_fill=partial_fill,
+                order_entry_latency_ns=entry_lat_ns,
+                order_resp_latency_ns=resp_lat_ns,
+                use_intp_order_latency=use_intp_order_latency,
             )
             events_total += int(r.get("events_replayed", 0))
             if r.get("passive_order_submitted"):
                 submitted += 1
             if r.get("passive_filled"):
                 filled_cnt += 1
+                if r.get("partially_filled"):
+                    partial_cnt += 1
+                fill_ratios.append(float(r.get("fill_ratio", 1.0)))
                 mk = float(r.get("markout_bps", 0.0))
                 if math.isfinite(mk):
                     markouts.append(mk)
@@ -274,11 +380,20 @@ def evaluate_hftbacktest_multi_order_markout(
                 if qm == "risk_adverse"
                 else f"PowerProbQueueModel(n={prob_queue_power:g})"
             ),
+            "exchange_model": "PartialFillExchange" if partial_fill else "NoPartialFillExchange",
+            "latency_model": (
+                f"IntpOrderLatency({int(entry_lat_ns)}ns/{int(resp_lat_ns)}ns)"
+                if use_intp_order_latency
+                else f"ConstantLatency({int(entry_lat_ns)}ns/{int(resp_lat_ns)}ns)"
+            ),
             "orders_evaluated": len(tasks),
+            "signal_conditioned_orders": signal_conditioned_cnt,
             "passive_order_submitted": submitted > 0,
             "passive_orders_submitted": submitted,
             "passive_fills": filled_cnt,
             "passive_filled": filled_cnt,
+            "partial_fills": partial_cnt,
+            "mean_fill_ratio": round(float(np.mean(fill_ratios)), 4) if fill_ratios else 0.0,
             "fill_rate": round(filled_cnt / submitted, 4) if submitted > 0 else 0.0,
             "markout_bps": mean_mk,
             "mean_markout_bps": mean_mk,
@@ -289,6 +404,22 @@ def evaluate_hftbacktest_multi_order_markout(
     primary = _run_model("risk_adverse")
     if include_prob_queue_sensitivity:
         primary["prob_queue_sensitivity"] = _run_model("power_prob")
+    if include_latency_sensitivity and latency_sweep_ns:
+        lat_sens: dict[str, dict[str, Any]] = {}
+        for lat_ns in latency_sweep_ns:
+            lv = max(0, int(lat_ns))
+            rep_l = _run_model("risk_adverse", entry_lat_ns=lv, resp_lat_ns=lv)
+            lat_sens[f"{lv}ns"] = {
+                "latency_ns": lv,
+                "latency_model": rep_l["latency_model"],
+                "passive_orders_submitted": rep_l["passive_orders_submitted"],
+                "passive_fills": rep_l["passive_fills"],
+                "partial_fills": rep_l["partial_fills"],
+                "fill_rate": rep_l["fill_rate"],
+                "mean_markout_bps": rep_l["mean_markout_bps"],
+                "median_markout_bps": rep_l["median_markout_bps"],
+            }
+        primary["latency_sensitivity"] = lat_sens
     return primary
 
 
@@ -2111,8 +2242,99 @@ def fetch_alpaca_paper_sip_recent_bars(
     return pl.DataFrame(rows), prior_close_by_day_sym, baseline_vol_by_sym
 
 
+_APPEND_ONLY_TABLE_MIGRATIONS: Mapping[str, tuple[str, str, str, str]] = {
+    "calibration_runs": (
+        "PRAGMA table_info('calibration_runs')",
+        "ALTER TABLE calibration_runs "
+        "ADD COLUMN compounding_run_id VARCHAR DEFAULT 'legacy-pre-append-only'",
+        "ALTER TABLE calibration_runs ADD COLUMN snapshot_ts_utc VARCHAR DEFAULT ''",
+        "ALTER TABLE calibration_runs ADD COLUMN snapshot_seq BIGINT DEFAULT 0",
+    ),
+    "mover_taxonomy": (
+        "PRAGMA table_info('mover_taxonomy')",
+        "ALTER TABLE mover_taxonomy "
+        "ADD COLUMN compounding_run_id VARCHAR DEFAULT 'legacy-pre-append-only'",
+        "ALTER TABLE mover_taxonomy ADD COLUMN snapshot_ts_utc VARCHAR DEFAULT ''",
+        "ALTER TABLE mover_taxonomy ADD COLUMN snapshot_seq BIGINT DEFAULT 0",
+    ),
+    "early_detection_latency": (
+        "PRAGMA table_info('early_detection_latency')",
+        "ALTER TABLE early_detection_latency "
+        "ADD COLUMN compounding_run_id VARCHAR DEFAULT 'legacy-pre-append-only'",
+        "ALTER TABLE early_detection_latency ADD COLUMN snapshot_ts_utc VARCHAR DEFAULT ''",
+        "ALTER TABLE early_detection_latency ADD COLUMN snapshot_seq BIGINT DEFAULT 0",
+    ),
+    "nvda_monday_replay_timeline": (
+        "PRAGMA table_info('nvda_monday_replay_timeline')",
+        "ALTER TABLE nvda_monday_replay_timeline "
+        "ADD COLUMN compounding_run_id VARCHAR DEFAULT 'legacy-pre-append-only'",
+        "ALTER TABLE nvda_monday_replay_timeline ADD COLUMN snapshot_ts_utc VARCHAR DEFAULT ''",
+        "ALTER TABLE nvda_monday_replay_timeline ADD COLUMN snapshot_seq BIGINT DEFAULT 0",
+    ),
+    "per_symbol_min_trailing": (
+        "PRAGMA table_info('per_symbol_min_trailing')",
+        "ALTER TABLE per_symbol_min_trailing "
+        "ADD COLUMN compounding_run_id VARCHAR DEFAULT 'legacy-pre-append-only'",
+        "ALTER TABLE per_symbol_min_trailing ADD COLUMN snapshot_ts_utc VARCHAR DEFAULT ''",
+        "ALTER TABLE per_symbol_min_trailing ADD COLUMN snapshot_seq BIGINT DEFAULT 0",
+    ),
+    "per_symbol_indicator_profiles": (
+        "PRAGMA table_info('per_symbol_indicator_profiles')",
+        "ALTER TABLE per_symbol_indicator_profiles "
+        "ADD COLUMN compounding_run_id VARCHAR DEFAULT 'legacy-pre-append-only'",
+        "ALTER TABLE per_symbol_indicator_profiles ADD COLUMN snapshot_ts_utc VARCHAR DEFAULT ''",
+        "ALTER TABLE per_symbol_indicator_profiles ADD COLUMN snapshot_seq BIGINT DEFAULT 0",
+    ),
+}
+
+_LATEST_CALIBRATION_VIEW_DDLS: tuple[str, ...] = (
+    (
+        "CREATE OR REPLACE VIEW latest_mover_taxonomy AS "
+        "SELECT * FROM mover_taxonomy "
+        "WHERE snapshot_seq = (SELECT COALESCE(MAX(snapshot_seq), 0) FROM mover_taxonomy)"
+    ),
+    (
+        "CREATE OR REPLACE VIEW latest_early_detection_latency AS "
+        "SELECT * FROM early_detection_latency "
+        "WHERE snapshot_seq = (SELECT COALESCE(MAX(snapshot_seq), 0) FROM early_detection_latency)"
+    ),
+    (
+        "CREATE OR REPLACE VIEW latest_nvda_monday_replay_timeline AS "
+        "SELECT * FROM nvda_monday_replay_timeline "
+        "WHERE snapshot_seq = "
+        "(SELECT COALESCE(MAX(snapshot_seq), 0) FROM nvda_monday_replay_timeline)"
+    ),
+    (
+        "CREATE OR REPLACE VIEW latest_per_symbol_min_trailing AS "
+        "SELECT * FROM per_symbol_min_trailing "
+        "WHERE snapshot_seq = (SELECT COALESCE(MAX(snapshot_seq), 0) FROM per_symbol_min_trailing)"
+    ),
+    (
+        "CREATE OR REPLACE VIEW latest_per_symbol_indicator_profiles AS "
+        "SELECT * FROM per_symbol_indicator_profiles "
+        "WHERE snapshot_seq = "
+        "(SELECT COALESCE(MAX(snapshot_seq), 0) FROM per_symbol_indicator_profiles)"
+    ),
+)
+
+
+def _ensure_append_only_columns(conn: Any, table_name: str) -> None:
+    """Non-destructively migrate legacy calibration tables to append-only snapshot keying."""
+    pragma_sql, add_run_sql, add_ts_sql, add_seq_sql = _APPEND_ONLY_TABLE_MIGRATIONS[table_name]
+    existing = {str(row[1]) for row in conn.execute(pragma_sql).fetchall()}
+    if "compounding_run_id" not in existing:
+        conn.execute(add_run_sql)
+    if "snapshot_ts_utc" not in existing:
+        conn.execute(add_ts_sql)
+    if "snapshot_seq" not in existing:
+        conn.execute(add_seq_sql)
+
+
 def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path) -> dict[str, int]:
-    """Persist extreme-mover calibration, taxonomy, latency & NVDA replay to bounded DuckDB."""
+    """Persist extreme-mover calibration append-only to bounded DuckDB with `latest_*` views."""
+    run_id = str(manifest.get("compounding_run_id") or "").strip() or f"cal-{uuid4().hex[:12]}"
+    snap_ts = str(manifest.get("generated_at_utc") or "").strip() or datetime.now(UTC).isoformat()
+
     with _open_bounded_research_duckdb(duckdb_path) as conn:
         conn.execute(
             """
@@ -2128,7 +2350,10 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 mlflow_run_id VARCHAR,
                 risk_kernel_sha256 VARCHAR,
                 paper_only BOOLEAN,
-                live_execution_enabled BOOLEAN
+                live_execution_enabled BOOLEAN,
+                compounding_run_id VARCHAR,
+                snapshot_ts_utc VARCHAR,
+                snapshot_seq BIGINT
             )
             """
         )
@@ -2139,7 +2364,10 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 engine_archetype VARCHAR,
                 scanner_category VARCHAR,
                 min_trail_natr_mult DOUBLE,
-                rules_json VARCHAR
+                rules_json VARCHAR,
+                compounding_run_id VARCHAR,
+                snapshot_ts_utc VARCHAR,
+                snapshot_seq BIGINT
             )
             """
         )
@@ -2161,7 +2389,10 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 peak_reversal_et VARCHAR,
                 peak_reversal_price DOUBLE,
                 category VARCHAR,
-                archetype VARCHAR
+                archetype VARCHAR,
+                compounding_run_id VARCHAR,
+                snapshot_ts_utc VARCHAR,
+                snapshot_seq BIGINT
             )
             """
         )
@@ -2174,7 +2405,10 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 timestamp_utc VARCHAR,
                 session VARCHAR,
                 price DOUBLE,
-                details_json VARCHAR
+                details_json VARCHAR,
+                compounding_run_id VARCHAR,
+                snapshot_ts_utc VARCHAR,
+                snapshot_seq BIGINT
             )
             """
         )
@@ -2190,7 +2424,10 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 rth_min_trailing_pct DOUBLE,
                 premarket_min_trailing_pct DOUBLE,
                 afterhours_min_trailing_pct DOUBLE,
-                overnight_min_trailing_pct DOUBLE
+                overnight_min_trailing_pct DOUBLE,
+                compounding_run_id VARCHAR,
+                snapshot_ts_utc VARCHAR,
+                snapshot_seq BIGINT
             )
             """
         )
@@ -2213,17 +2450,43 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 fast_sell_non_noise_reversal_pct DOUBLE,
                 spread_bps DOUBLE,
                 ultra_liquid_tier BOOLEAN,
-                profile_json VARCHAR
+                profile_json VARCHAR,
+                compounding_run_id VARCHAR,
+                snapshot_ts_utc VARCHAR,
+                snapshot_seq BIGINT
             )
             """
         )
 
+        for tbl in (
+            "calibration_runs",
+            "mover_taxonomy",
+            "early_detection_latency",
+            "nvda_monday_replay_timeline",
+            "per_symbol_min_trailing",
+            "per_symbol_indicator_profiles",
+        ):
+            _ensure_append_only_columns(conn, tbl)
+
+        max_seq_row = conn.execute(
+            "SELECT COALESCE(MAX(snapshot_seq), 0) FROM calibration_runs"
+        ).fetchone()
+        snap_seq = int(max_seq_row[0] if max_seq_row is not None else 0) + 1
+
         ho_cal = manifest.get("holdout_metrics", {}).get("calibrated", {})
         opt = manifest.get("optuna", {})
         conn.execute(
-            "INSERT INTO calibration_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            """
+            INSERT INTO calibration_runs (
+                generated_at_utc, schema_version, prewall_wall_date, n_trials,
+                holdout_recall_at_k, holdout_precision_at_k, holdout_f1_at_k,
+                holdout_median_lead_min, mlflow_run_id, risk_kernel_sha256,
+                paper_only, live_execution_enabled,
+                compounding_run_id, snapshot_ts_utc, snapshot_seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
             [
-                str(manifest.get("generated_at_utc", "")),
+                snap_ts,
                 str(manifest.get("schema_version", "")),
                 str(manifest.get("prewall_wall_date", disc.DISCOVERY_WALL_ISO)),
                 int(opt.get("n_trials", 0)),
@@ -2235,10 +2498,12 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 str(manifest.get("risk_kernel_sha256", "")),
                 bool(manifest.get("paper_only", True)),
                 bool(manifest.get("live_execution_enabled", False)),
+                run_id,
+                snap_ts,
+                snap_seq,
             ],
         )
 
-        conn.execute("DELETE FROM mover_taxonomy")
         tax_rows = [
             (
                 t["category"],
@@ -2246,13 +2511,24 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 t["scanner_category"],
                 float(t["natr_trail_multiplier"]),
                 json.dumps(t["technical_rules"]),
+                run_id,
+                snap_ts,
+                snap_seq,
             )
             for t in manifest.get("categorized_mover_taxonomy", [])
         ]
         if tax_rows:
-            conn.executemany("INSERT INTO mover_taxonomy VALUES (?, ?, ?, ?, ?)", tax_rows)
+            conn.executemany(
+                """
+                INSERT INTO mover_taxonomy (
+                    category, engine_archetype, scanner_category,
+                    min_trail_natr_mult, rules_json,
+                    compounding_run_id, snapshot_ts_utc, snapshot_seq
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                tax_rows,
+            )
 
-        conn.execute("DELETE FROM early_detection_latency")
         lat_inserts: list[tuple[Any, ...]] = []
         for scope, rows_src in (
             ("prewall_holdout", ho_cal.get("latency_table", [])),
@@ -2282,16 +2558,26 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                         r.get("peak_reversal_price"),
                         r.get("category"),
                         r.get("archetype"),
+                        run_id,
+                        snap_ts,
+                        snap_seq,
                     )
                 )
         if lat_inserts:
             conn.executemany(
-                "INSERT INTO early_detection_latency VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO early_detection_latency (
+                    scope, trade_date, symbol, is_true_extreme_mover,
+                    first_detect_et, first_detect_session, first_detect_price,
+                    session_peak_et, session_peak_price, session_peak_move_pct,
+                    lead_minutes_to_peak, remaining_move_to_peak_pct,
+                    peak_reversal_et, peak_reversal_price, category, archetype,
+                    compounding_run_id, snapshot_ts_utc, snapshot_seq
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 lat_inserts,
             )
 
-        conn.execute("DELETE FROM nvda_monday_replay_timeline")
         nvda_ev = (manifest.get("nvda_monday_premarket_e2e_replay") or {}).get("milestones", [])
         nvda_rows = [
             (
@@ -2302,16 +2588,23 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 str(m.get("session") or ""),
                 float(m.get("price") or m.get("favorable_extreme") or 0.0),
                 json.dumps(m),
+                run_id,
+                snap_ts,
+                snap_seq,
             )
             for m in nvda_ev
         ]
         if nvda_rows:
             conn.executemany(
-                "INSERT INTO nvda_monday_replay_timeline VALUES (?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO nvda_monday_replay_timeline (
+                    event, side, timestamp_et, timestamp_utc, session, price, details_json,
+                    compounding_run_id, snapshot_ts_utc, snapshot_seq
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 nvda_rows,
             )
 
-        conn.execute("DELETE FROM per_symbol_min_trailing")
         mt_rows = [
             (
                 r["symbol"],
@@ -2324,16 +2617,25 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                 float(r["premarket_min_trailing_pct"]),
                 float(r["afterhours_min_trailing_pct"]),
                 float(r["overnight_min_trailing_pct"]),
+                run_id,
+                snap_ts,
+                snap_seq,
             )
             for r in manifest.get("per_symbol_min_trailing_floor", [])
         ]
         if mt_rows:
             conn.executemany(
-                "INSERT INTO per_symbol_min_trailing VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO per_symbol_min_trailing (
+                    symbol, category, archetype, preferred_side, reference_price, natr_pct,
+                    rth_min_trailing_pct, premarket_min_trailing_pct,
+                    afterhours_min_trailing_pct, overnight_min_trailing_pct,
+                    compounding_run_id, snapshot_ts_utc, snapshot_seq
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
                 mt_rows,
             )
 
-        conn.execute("DELETE FROM per_symbol_indicator_profiles")
         ind_rows: list[tuple[Any, ...]] = []
         for r in manifest.get("per_symbol_min_trailing_floor", []):
             ip = r.get("indicator_interval_profile")
@@ -2358,20 +2660,42 @@ def persist_calibration_to_duckdb(manifest: Mapping[str, Any], duckdb_path: Path
                     float(ip.get("spread_bps", r.get("spread_bps", 5.0))),
                     bool(ip.get("ultra_liquid_tier", False)),
                     json.dumps(dict(ip)),
+                    run_id,
+                    snap_ts,
+                    snap_seq,
                 )
             )
         if ind_rows:
             conn.executemany(
-                "INSERT INTO per_symbol_indicator_profiles VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                """
+                INSERT INTO per_symbol_indicator_profiles (
+                    symbol, category, archetype, preferred_side,
+                    primary_bar_interval, confirmation_bar_interval,
+                    atr_period, rvol_window_bars, r_lock_preset,
+                    min_reentry_lock_tier, reentry_cooldown_secs,
+                    rth_min_trailing_pct, adaptive_breakeven_trigger_pct,
+                    fast_sell_non_noise_reversal_pct, spread_bps,
+                    ultra_liquid_tier, profile_json,
+                    compounding_run_id, snapshot_ts_utc, snapshot_seq
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
                 ind_rows,
             )
+
+        # Latest-snapshot views preserve O(1) current-state reads while retaining full history.
+        for view_sql in _LATEST_CALIBRATION_VIEW_DDLS:
+            conn.execute(view_sql)
+
         return {
             "mover_taxonomy_rows": len(tax_rows),
             "early_detection_latency_rows": len(lat_inserts),
             "nvda_monday_replay_timeline_rows": len(nvda_rows),
             "per_symbol_min_trailing_rows": len(mt_rows),
             "per_symbol_indicator_profiles_rows": len(ind_rows),
+            "snapshot_seq": snap_seq,
         }
 
 

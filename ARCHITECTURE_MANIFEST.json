@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 245,
+    "repository_files_count": 248,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -389,7 +389,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "16/16",
+    "src_files_mapped_ratio": "17/17",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 50,
@@ -1072,6 +1072,7 @@
     "src/tier0_sota/live/scanner.py",
     "src/tier0_sota/research.py",
     "src/tier0_sota/risk.py",
+    "src/tier0_sota/sim_modules.py",
     "src/tier0_sota/tv/__init__.py",
     "src/tier0_sota/tv/bridge.py",
     "src/tier0_sota/tv/schema_v1.json",
@@ -1087,6 +1088,7 @@
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
     "tests/test_early_mover_compounding.py",
+    "tests/test_engine_sota_fidelity.py",
     "tests/test_execution_auto_reverse_reentry.py",
     "tests/test_extreme_mover_calibration.py",
     "tests/test_formal_and_evals.py",
@@ -1104,6 +1106,7 @@
     "tests/test_prewall_h109.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",
+    "tests/test_sim_modules.py",
     "tests/test_sip_23x5_readiness.py",
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",

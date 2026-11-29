@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import os
+import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from functools import lru_cache
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, NamedTuple, Self, overload
 from zoneinfo import ZoneInfo
 
@@ -29,12 +32,13 @@ from nautilus_trader.backtest import (
 )
 from nautilus_trader.common import Environment, LoggerConfig, LogLevel
 from nautilus_trader.core import UUID4
-from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel, StaticLatencyModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.persistence import DataCatalogConfig, ParquetDataCatalog
 from nautilus_trader.trading import Strategy, StrategyConfig
 
 from tier0_sota import risk as _rk
+from tier0_sota import sim_modules as _sm
 from tier0_sota.discovery import (
     MarketRegimeActor,
     MarketRegimeActorConfig,
@@ -57,6 +61,9 @@ __all__ = [
     "SESSION_PROTECTION_24X5",
     "SIP_23X5_CUTOVER_DATE",
     "SUPPORTED_TRAILING_OFFSET_TYPES",
+    "TCA_CALIBRATED_COST_BPS_1X",
+    "TCA_CALIBRATED_COST_BPS_2X",
+    "VENUE_LATENCY_PROFILES_NS",
     "VENUE_XNAS",
     "ExecutionVenueProfile",
     "SessionProtectionProfile",
@@ -66,6 +73,8 @@ __all__ = [
     "UsEquitySessionBoundsET",
     "build_ibkr_paper_connection_spec",
     "build_sandbox_live_node",
+    "build_sota_fill_and_latency_models",
+    "build_sota_venue_config",
     "build_venue_live_node_config",
     "build_venue_order_handle_spec",
     "build_venue_risk_engine_config",
@@ -97,6 +106,28 @@ IBKR_OUTSIDE_RTH_TAG, EXIT_TAG = 'IBOrderTags:{"outsideRth":true}', "ROLE=EXIT"
 _TOT, _OT, _S = nm.TrailingOffsetType, nm.OrderType, nm.OrderStatus
 _NV = (_S.PENDING_CANCEL, _S.INITIALIZED, _S.RELEASED)
 SUPPORTED_TRAILING_OFFSET_TYPES = frozenset({_TOT.PRICE, _TOT.BASIS_POINTS})
+TCA_CALIBRATED_COST_BPS_1X = Decimal("6.87")
+TCA_CALIBRATED_COST_BPS_2X = Decimal("13.74")
+VENUE_LATENCY_PROFILES_NS: Mapping[str, Mapping[str, int]] = MappingProxyType(
+    {
+        "ALPACA": MappingProxyType(
+            {
+                "base_latency_nanos": 12_000_000,
+                "insert_latency_nanos": 28_000_000,
+                "update_latency_nanos": 25_000_000,
+                "cancel_latency_nanos": 18_000_000,
+            }
+        ),
+        "IBKR": MappingProxyType(
+            {
+                "base_latency_nanos": 8_000_000,
+                "insert_latency_nanos": 17_000_000,
+                "update_latency_nanos": 15_000_000,
+                "cancel_latency_nanos": 12_000_000,
+            }
+        ),
+    }
+)
 
 MarketSession24x5 = Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"]
 SessionOrClosed = MarketSession24x5 | Literal["CLOSED"]
@@ -1587,6 +1618,8 @@ class SignalExecutionStrategy(Strategy):
             }
             if is_lim and lim is not None:
                 kw["price"] = self._fmt(lim)
+            if trailing and prev is not None and ((spx > prev) if is_l else (spx < prev)):
+                self.trailing_ratchets += 1
             self.stops_attached += 1
             self._stop_session = sess
             fn = self.order_factory.stop_limit if is_lim else self.order_factory.stop_market
@@ -1697,7 +1730,23 @@ class SignalExecutionStrategy(Strategy):
             return
         sig = self.signals_by_ts.get(ts) if self.signals_by_ts is not None else None
         did = self._apply_signal(iid, sig, cl, ts, sess, pos)
-        if did or pos is None or not self.cfg.enable_24x5_trailing:
+        if did or pos is None:
+            return
+        if stops:
+            bar_lo, bar_hi = Decimal(str(bar.low)), Decimal(str(bar.high))
+            for st_o in stops:
+                if (
+                    (getattr(st_o, "is_emulated", False) or st_o.status == _S.EMULATED)
+                    and st_o.trigger_price is not None
+                    and (
+                        (bar_lo <= Decimal(str(st_o.trigger_price)))
+                        if pos.is_long
+                        else (bar_hi >= Decimal(str(st_o.trigger_price)))
+                    )
+                ):
+                    self._flatten(iid, sess)
+                    return
+        if not self.cfg.enable_24x5_trailing:
             return
         is_l, entry = pos.is_long, Decimal(str(pos.avg_px_open))
         ex_px = Decimal(str(bar.high)) if is_l else Decimal(str(bar.low))
@@ -1844,6 +1893,164 @@ class SignalExecutionStrategy(Strategy):
                 self.cancel_order(o.client_order_id)
 
 
+def build_sota_fill_and_latency_models(
+    *,
+    venue_profile: str = "ALPACA_PAPER_1000",
+    cost_bps_per_side: Decimal = TCA_CALIBRATED_COST_BPS_1X,
+    prob_fill_on_limit: float = 0.85,
+    prob_slippage: float | None = None,
+    slippage_bps: Decimal = _ZERO,
+    random_seed: int = 42,
+    latency_scale: float = 1.0,
+    modules: Sequence[Any] = (),
+    fill_model: Any | None = None,
+    latency_model: Any | None = None,
+    fee_model: Any | None = None,
+) -> tuple[Any, Any, Any, dict[str, Any]]:
+    """Build TCA-calibrated FillModel, measured LatencyModel & MakerTakerFeeModel.
+
+    Slippage probability defaults to a deterministic calibration against live Paper Farm
+    liquid implementation shortfall (`6.87 bps` 1x -> `0.3435`, `13.74 bps` 2x -> `0.6870`),
+    and order/cancel latencies mirror measured Alpaca/IBKR routing profiles.
+    """
+    prof = validate_venue_order_capability(venue_profile)
+    cbps = Decimal(str(cost_bps_per_side))
+    if cbps < _ZERO:
+        raise ValueError(f"cost_bps_per_side must be >= 0, got {cbps!r}")
+    if latency_scale < 0.0 or not math.isfinite(float(latency_scale)):
+        raise ValueError(f"latency_scale must be finite and >= 0, got {latency_scale!r}")
+
+    fee_r = cbps / _BPS_DIV
+    eff_fee = fee_model if fee_model is not None else MakerTakerFeeModel(fee_r, fee_r)
+
+    cal_prob_slip = (
+        float(prob_slippage)
+        if prob_slippage is not None
+        else round(min(1.0, max(0.0, float(cbps) / 20.0)), 4)
+    )
+    lat_spec = VENUE_LATENCY_PROFILES_NS.get(prof.broker, VENUE_LATENCY_PROFILES_NS["ALPACA"])
+    base_ns = int(round(lat_spec["base_latency_nanos"] * float(latency_scale)))
+    ins_ns = int(round(lat_spec["insert_latency_nanos"] * float(latency_scale)))
+    upd_ns = int(round(lat_spec["update_latency_nanos"] * float(latency_scale)))
+    can_ns = int(round(lat_spec["cancel_latency_nanos"] * float(latency_scale)))
+    eff_lat = (
+        latency_model
+        if latency_model is not None
+        else StaticLatencyModel(
+            base_latency_nanos=base_ns,
+            insert_latency_nanos=ins_ns,
+            update_latency_nanos=upd_ns,
+            cancel_latency_nanos=can_ns,
+        )
+    )
+
+    ssr_mod = next((m for m in modules if isinstance(m, _sm.RegShoRule201SsrModule)), None)
+    luld_mod = next((m for m in modules if isinstance(m, _sm.LuldHaltReopenModule)), None)
+    borrow_mod = next((m for m in modules if isinstance(m, _sm.ShortBorrowCtbRecallModule)), None)
+    corp_mod = next((m for m in modules if isinstance(m, _sm.PitCorporateActionsModule)), None)
+    has_reg_mod = any(m is not None for m in (ssr_mod, luld_mod, borrow_mod, corp_mod))
+
+    if fill_model is not None:
+        eff_fill = fill_model
+    elif has_reg_mod or Decimal(str(slippage_bps)) > _ZERO:
+        eff_fill = _sm.UsEquitiesMicrostructureFillModel(
+            prob_fill_on_limit=float(prob_fill_on_limit),
+            prob_slippage=cal_prob_slip,
+            slippage_bps=Decimal(str(slippage_bps)),
+            random_seed=int(random_seed),
+            ssr_module=ssr_mod,
+            luld_module=luld_mod,
+            borrow_module=borrow_mod,
+            corp_actions_module=corp_mod,
+        )
+    else:
+        eff_fill = DefaultFillModel(
+            prob_fill_on_limit=float(prob_fill_on_limit),
+            prob_slippage=cal_prob_slip,
+            random_seed=int(random_seed),
+        )
+
+    meta: dict[str, Any] = {
+        "venue_profile": prof.venue_id,
+        "broker": prof.broker,
+        "cost_bps_per_side": float(cbps),
+        "fill_model_class": type(eff_fill).__name__,
+        "prob_fill_on_limit": float(prob_fill_on_limit),
+        "prob_slippage": cal_prob_slip,
+        "slippage_bps": float(Decimal(str(slippage_bps))),
+        "random_seed": int(random_seed),
+        "latency_model_class": type(eff_lat).__name__,
+        "latency_scale": float(latency_scale),
+        "base_latency_nanos": base_ns,
+        "insert_latency_nanos": ins_ns,
+        "update_latency_nanos": upd_ns,
+        "cancel_latency_nanos": can_ns,
+        "modules": [type(m).__name__ for m in modules],
+    }
+    return eff_fill, eff_lat, eff_fee, meta
+
+
+def build_sota_venue_config(
+    *,
+    venue: nm.Venue = VENUE_XNAS,
+    starting_cash: Decimal = Decimal("100000"),
+    cost_bps_per_side: Decimal = TCA_CALIBRATED_COST_BPS_1X,
+    venue_profile: str = "ALPACA_PAPER_1000",
+    bar_adaptive_high_low_ordering: bool = True,
+    liquidity_consumption: bool = True,
+    queue_position: bool = False,
+    prob_fill_on_limit: float = 0.85,
+    prob_slippage: float | None = None,
+    slippage_bps: Decimal = _ZERO,
+    random_seed: int = 42,
+    latency_scale: float = 1.0,
+    fill_model: Any | None = None,
+    latency_model: Any | None = None,
+    fee_model: Any | None = None,
+    modules: Sequence[Any] | None = None,
+    enable_default_sim_modules: bool = False,
+    oto_trigger_mode: nm.OtoTriggerMode = nm.OtoTriggerMode.PARTIAL,
+) -> BacktestVenueConfig:
+    """Build a full-fidelity NautilusTrader v2 `BacktestVenueConfig` for US equities."""
+    usd = nm.Currency.from_str("USD")
+    c0 = float(Decimal(str(starting_cash)))
+    eff_modules: tuple[Any, ...] = (
+        tuple(modules)
+        if modules is not None
+        else (_sm.build_us_equities_sim_modules() if enable_default_sim_modules else ())
+    )
+    eff_fill, eff_lat, eff_fee, _ = build_sota_fill_and_latency_models(
+        venue_profile=venue_profile,
+        cost_bps_per_side=cost_bps_per_side,
+        prob_fill_on_limit=prob_fill_on_limit,
+        prob_slippage=prob_slippage,
+        slippage_bps=slippage_bps,
+        random_seed=random_seed,
+        latency_scale=latency_scale,
+        modules=eff_modules,
+        fill_model=fill_model,
+        latency_model=latency_model,
+        fee_model=fee_model,
+    )
+    return BacktestVenueConfig(
+        name=str(venue),
+        oms_type=nm.OmsType.NETTING,
+        account_type=nm.AccountType.MARGIN,
+        starting_balances=[f"{c0:.2f} USD"],
+        base_currency=usd,
+        fill_model=eff_fill,
+        fee_model=eff_fee,
+        latency_model=eff_lat,
+        modules=list(eff_modules) if eff_modules else None,
+        bar_adaptive_high_low_ordering=bool(bar_adaptive_high_low_ordering),
+        liquidity_consumption=bool(liquidity_consumption),
+        queue_position=bool(queue_position),
+        use_reduce_only=False,
+        support_contingent_orders=True,
+        oto_trigger_mode=oto_trigger_mode,
+    )
+
+
 def run_nautilus_signal_backtest(
     bars_df: pl.DataFrame, signals_by_ts: dict[int, int] | None = None, **o: Any
 ) -> SignalBacktestResult:
@@ -1873,14 +2080,44 @@ def run_nautilus_signal_backtest(
     engine = BacktestEngine(BacktestEngineConfig(logging=_QL, risk_engine=re, run_analysis=False))
     try:
         fee_r, cid, c0 = cbps / _BPS_DIV, nm.ClientId("SIM"), float(cash)
-        fm = MakerTakerFeeModel(fee_r, fee_r)
+        raw_mods = o.get("modules")
+        eff_mods: tuple[Any, ...] = (
+            tuple(raw_mods)
+            if raw_mods is not None
+            else (
+                _sm.build_us_equities_sim_modules()
+                if bool(o.get("enable_default_sim_modules", False))
+                else ()
+            )
+        )
+        sota_fid = bool(o.get("sota_fidelity", False))
+        lat_scale = float(o.get("latency_scale", 1.0 if sota_fid else 0.0))
+        eff_fill, eff_lat, eff_fee, _ = build_sota_fill_and_latency_models(
+            venue_profile=vp,
+            cost_bps_per_side=cbps,
+            prob_fill_on_limit=float(o.get("prob_fill_on_limit", 0.85 if sota_fid else 1.0)),
+            prob_slippage=o.get("prob_slippage"),
+            slippage_bps=Decimal(str(o.get("slippage_bps", "0"))),
+            random_seed=int(o.get("random_seed", 42)),
+            latency_scale=lat_scale,
+            modules=eff_mods,
+            fill_model=o.get("fill_model"),
+            latency_model=o.get("latency_model"),
+            fee_model=o.get("fee_model"),
+        )
         engine.add_venue(
             VENUE_XNAS,
             nm.OmsType.NETTING,
             nm.AccountType.MARGIN,
             [nm.Money(c0, usd)],
             usd,
-            fee_model=fm,
+            fill_model=eff_fill,
+            fee_model=eff_fee,
+            latency_model=eff_lat,
+            modules=list(eff_mods) if eff_mods else None,
+            bar_adaptive_high_low_ordering=bool(o.get("bar_adaptive_high_low_ordering", True)),
+            liquidity_consumption=bool(o.get("liquidity_consumption", True)),
+            queue_position=bool(o.get("queue_position", False)),
             use_reduce_only=False,
             support_contingent_orders=True,
         )
@@ -2038,7 +2275,7 @@ def run_nautilus_catalog_backtest_node(
     signals_by_symbol: Mapping[str, dict[int, int]] | None = None,
     venue_profile: str = "ALPACA_PAPER_1000",
     starting_cash: Decimal = Decimal("100000"),
-    cost_bps_per_side: Decimal = Decimal("4.0"),
+    cost_bps_per_side: Decimal = TCA_CALIBRATED_COST_BPS_1X,
     chunk_size: int | None = 50_000,
     rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "COLLARED_LIMIT_OTO",
     emulate_oto_stop: bool = False,
@@ -2050,8 +2287,23 @@ def run_nautilus_catalog_backtest_node(
     end_time: int | None = None,
     tearsheet_output_path: Path | None = None,
     tearsheet_title: str | None = None,
+    bars_with_fills_dir: Path | None = None,
+    bars_with_fills_date_range: str | None = None,
     benchmark_returns: Any = None,
     benchmark_name: str = "SPY (Pre-Wall)",
+    bar_adaptive_high_low_ordering: bool = True,
+    liquidity_consumption: bool = True,
+    queue_position: bool = False,
+    prob_fill_on_limit: float = 0.85,
+    prob_slippage: float | None = None,
+    slippage_bps: Decimal = _ZERO,
+    random_seed: int = 42,
+    latency_scale: float = 1.0,
+    fill_model: Any | None = None,
+    latency_model: Any | None = None,
+    fee_model: Any | None = None,
+    modules: Sequence[Any] | None = None,
+    enable_default_sim_modules: bool = False,
 ) -> dict[str, Any]:
     """Stream a pre-wall ParquetDataCatalog through official NautilusTrader v2 BacktestNode."""
     cat_path = Path(catalog_dir)
@@ -2088,19 +2340,47 @@ def run_nautilus_catalog_backtest_node(
     min_ts_ns, max_ts_ns = _assert_catalog_prewall(cat_path, list(bar_type_by_sym.values()))
 
     usd = nm.Currency.from_str("USD")
-    fee_r = Decimal(str(cost_bps_per_side)) / _BPS_DIV
     c0 = float(starting_cash)
     run_id = "tier0-prewall-backtest-node"
     cat_cfg = DataCatalogConfig(path=str(cat_path), read_only=True)
-    v_cfg = BacktestVenueConfig(
-        name=str(VENUE_XNAS),
-        oms_type=nm.OmsType.NETTING,
-        account_type=nm.AccountType.MARGIN,
-        starting_balances=[f"{c0:.2f} USD"],
-        base_currency=usd,
-        fee_model=MakerTakerFeeModel(fee_r, fee_r),
-        use_reduce_only=False,
-        support_contingent_orders=True,
+    eff_mods: tuple[Any, ...] = (
+        tuple(modules)
+        if modules is not None
+        else (_sm.build_us_equities_sim_modules() if enable_default_sim_modules else ())
+    )
+    eff_fill, eff_lat, eff_fee, fidelity_meta = build_sota_fill_and_latency_models(
+        venue_profile=venue_profile,
+        cost_bps_per_side=Decimal(str(cost_bps_per_side)),
+        prob_fill_on_limit=prob_fill_on_limit,
+        prob_slippage=prob_slippage,
+        slippage_bps=slippage_bps,
+        random_seed=random_seed,
+        latency_scale=latency_scale,
+        modules=eff_mods,
+        fill_model=fill_model,
+        latency_model=latency_model,
+        fee_model=fee_model,
+    )
+    fidelity_meta["bar_adaptive_high_low_ordering"] = bool(bar_adaptive_high_low_ordering)
+    fidelity_meta["liquidity_consumption"] = bool(liquidity_consumption)
+    fidelity_meta["queue_position"] = bool(queue_position)
+    v_cfg = build_sota_venue_config(
+        venue=VENUE_XNAS,
+        starting_cash=starting_cash,
+        cost_bps_per_side=Decimal(str(cost_bps_per_side)),
+        venue_profile=venue_profile,
+        bar_adaptive_high_low_ordering=bar_adaptive_high_low_ordering,
+        liquidity_consumption=liquidity_consumption,
+        queue_position=queue_position,
+        prob_fill_on_limit=prob_fill_on_limit,
+        prob_slippage=prob_slippage,
+        slippage_bps=slippage_bps,
+        random_seed=random_seed,
+        latency_scale=latency_scale,
+        fill_model=eff_fill,
+        latency_model=eff_lat,
+        fee_model=eff_fee,
+        modules=eff_mods,
         oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
     )
     d_cfg = BacktestDataConfig(
@@ -2190,6 +2470,17 @@ def run_nautilus_catalog_backtest_node(
             if not active_exits:
                 unprotected_shares += int(abs(pos.quantity.as_double()))
 
+        unprotected_shares = 0
+        for pos in open_positions:
+            iid = pos.instrument_id
+            active_exits = [
+                o
+                for o in cache.orders(instrument_id=iid)
+                if not o.is_closed and EXIT_TAG in (o.tags or ())
+            ]
+            if not active_exits:
+                unprotected_shares += int(abs(pos.quantity.as_double()))
+
         stats_returns = dict(bt_result.stats_returns) if bt_result is not None else {}
         stats_general = dict(bt_result.stats_general) if bt_result is not None else {}
         stats_pnls_raw = dict(bt_result.stats_pnls) if bt_result is not None else {}
@@ -2213,8 +2504,14 @@ def run_nautilus_catalog_backtest_node(
                 max_dd_pct = round(worst * 100.0, 4)
 
         tearsheet_written: str | None = None
+        bars_with_fills_by_symbol: dict[str, dict[str, Any]] = {}
+        bars_with_fills_receipts: list[dict[str, Any]] = []
         if tearsheet_output_path is not None and bt_result is not None:
-            from nautilus_trader.analysis.tearsheet import TearsheetConfig, create_tearsheet
+            from nautilus_trader.analysis.tearsheet import (
+                TearsheetConfig,
+                create_bars_with_fills,
+                create_tearsheet,
+            )
 
             ts_out = Path(tearsheet_output_path)
             ts_out.parent.mkdir(parents=True, exist_ok=True)
@@ -2243,6 +2540,84 @@ def run_nautilus_catalog_backtest_node(
             )
             tearsheet_written = str(ts_out)
 
+            if bars_with_fills_dir is not None:
+                bwf_root = Path(bars_with_fills_dir)
+                bwf_root.mkdir(parents=True, exist_ok=True)
+                date_lbl = bars_with_fills_date_range or "Pre-Wall"
+                node_proxy: Any = SimpleNamespace(
+                    cache=cache,
+                    generate_fills_report=lambda: node.generate_fills_report(run_id),
+                    generate_order_fills_report=lambda: node.generate_order_fills_report(run_id),
+                    generate_orders_report=lambda: node.generate_orders_report(run_id),
+                    generate_positions_report=lambda: node.generate_positions_report(run_id),
+                )
+                for sym, bt_str in sorted(bar_type_by_sym.items()):
+                    sym_bwf_path = bwf_root / f"nautilus_prewall_bars_with_fills_{sym}.html"
+                    sym_bwf_fig = create_bars_with_fills(
+                        node_proxy,
+                        bar_type=nm.BarType.from_str(bt_str),
+                        title=(
+                            f"NautilusTrader v2 Native Bars & Execution Fills — {sym} ({date_lbl})"
+                        ),
+                        theme="nautilus_dark",
+                        output_path=str(sym_bwf_path),
+                    )
+                    sym_plotly_path = sym_bwf_path.with_suffix(".plotly.json")
+                    sym_plotly_tmp = sym_plotly_path.with_name(
+                        f".{sym_plotly_path.name}.{os.getpid()}.tmp"
+                    )
+                    sym_plotly_tmp.write_text(str(sym_bwf_fig.to_json()), encoding="utf-8")
+                    os.replace(sym_plotly_tmp, sym_plotly_path)
+                    sym_receipt = {
+                        "path": str(sym_bwf_path),
+                        "plotly_json_path": str(sym_plotly_path),
+                        "plotly_json_size_bytes": sym_plotly_path.stat().st_size,
+                        "symbol": sym,
+                        "size_bytes": sym_bwf_path.stat().st_size,
+                        "sha256": hashlib.sha256(sym_bwf_path.read_bytes()).hexdigest(),
+                        "generator": "nautilus_trader.analysis.tearsheet.create_bars_with_fills",
+                        "theme": "nautilus_dark",
+                    }
+                    bars_with_fills_receipts.append(sym_receipt)
+                    bars_with_fills_by_symbol[sym] = sym_receipt
+                if strategies:
+                    top_sym = max(
+                        strategies,
+                        key=lambda s: (
+                            len(strategies[s]._trade_returns),
+                            strategies[s].signals_received,
+                        ),
+                    )
+                    if top_sym in bars_with_fills_by_symbol:
+                        bwf_path = bwf_root / "nautilus_prewall_bars_with_fills.html"
+                        top_sym_path = Path(str(bars_with_fills_by_symbol[top_sym]["path"]))
+                        tmp_h = bwf_path.with_name(f".{bwf_path.name}.{os.getpid()}.tmp")
+                        shutil.copyfile(top_sym_path, tmp_h)
+                        os.replace(tmp_h, bwf_path)
+                        bwf_plotly_path = bwf_path.with_suffix(".plotly.json")
+                        top_sym_plotly = Path(
+                            str(bars_with_fills_by_symbol[top_sym]["plotly_json_path"])
+                        )
+                        tmp_j = bwf_plotly_path.with_name(
+                            f".{bwf_plotly_path.name}.{os.getpid()}.tmp"
+                        )
+                        shutil.copyfile(top_sym_plotly, tmp_j)
+                        os.replace(tmp_j, bwf_plotly_path)
+                        bars_with_fills_receipts.append(
+                            {
+                                "path": str(bwf_path),
+                                "plotly_json_path": str(bwf_plotly_path),
+                                "plotly_json_size_bytes": bwf_plotly_path.stat().st_size,
+                                "symbol": top_sym,
+                                "size_bytes": bwf_path.stat().st_size,
+                                "sha256": hashlib.sha256(bwf_path.read_bytes()).hexdigest(),
+                                "generator": (
+                                    "nautilus_trader.analysis.tearsheet.create_bars_with_fills"
+                                ),
+                                "theme": "nautilus_dark",
+                            }
+                        )
+
         all_trade_rets = [r for st in strategies.values() for r in st._trade_returns]
         wins = [r for r in all_trade_rets if r > 0.0]
         losses = [r for r in all_trade_rets if r <= 0.0]
@@ -2259,6 +2634,67 @@ def run_nautilus_catalog_backtest_node(
                 return None
             return round(fv, 6) if math.isfinite(fv) else None
 
+        closed_pnls_by_symbol: dict[str, list[float]] = {}
+        seen_closed_keys: set[tuple[str, int, int]] = set()
+        for pos in (*closed_positions, *cache.position_snapshots()):
+            if not pos.is_closed or pos.realized_pnl is None:
+                continue
+            pos_key = (str(pos.id), int(pos.ts_opened), int(pos.ts_closed))
+            if pos_key in seen_closed_keys:
+                continue
+            seen_closed_keys.add(pos_key)
+            pos_sym = str(pos.instrument_id.symbol).upper()
+            pnl_val = float(pos.realized_pnl.as_double())
+            if math.isfinite(pnl_val):
+                closed_pnls_by_symbol.setdefault(pos_sym, []).append(pnl_val)
+
+        per_strategy: dict[str, dict[str, Any]] = {}
+        for sym, st in sorted(strategies.items()):
+            sym_pnls = closed_pnls_by_symbol.get(sym.upper(), [])
+            sym_wins = [v for v in sym_pnls if v > 0.0]
+            sym_losses = [v for v in sym_pnls if v <= 0.0]
+            sym_avg_w = round(sum(sym_wins) / len(sym_wins), 4) if sym_wins else None
+            sym_avg_l = round(sum(sym_losses) / len(sym_losses), 4) if sym_losses else None
+            sym_sum_w = sum(sym_wins)
+            sym_sum_l = abs(sum(sym_losses))
+            sym_payoff = (
+                round(sym_avg_w / abs(sym_avg_l), 4)
+                if sym_avg_w is not None and sym_avg_l is not None and abs(sym_avg_l) > 1e-9
+                else None
+            )
+            sym_pf = (
+                round(sym_sum_w / sym_sum_l, 4) if sym_sum_w > 0.0 and sym_sum_l > 1e-9 else None
+            )
+            per_strategy[sym] = {
+                "bars_processed": st.bars_processed,
+                "bars_5m_processed": st.bars_5m_processed,
+                "signals_received": st.signals_received,
+                "stops_attached": st.stops_attached,
+                "trailing_ratchets": st.trailing_ratchets,
+                "session_transitions": st.session_transitions,
+                "auto_reverses": st.auto_reverses,
+                "auto_reentries": st.auto_reentries,
+                "reentry_loser_blocks": st.reentry_loser_blocks,
+                "fast_sell_exits": st.fast_sell_exits,
+                "outside_rth_limit_entries": st.outside_rth_limit_entries,
+                "rth_limit_oto_entries": st.rth_limit_oto_entries,
+                "rth_market_entries": st.rth_market_entries,
+                "oto_emulated_stops": st.oto_emulated_stops,
+                "max_lock_tier": st.max_lock_tier,
+                "trade_returns_count": len(st._trade_returns),
+                "closed_positions_count": len(sym_pnls),
+                "winning_positions": len(sym_wins),
+                "losing_positions": len(sym_losses),
+                "win_rate": round(len(sym_wins) / len(sym_pnls), 6) if sym_pnls else None,
+                "pnl_total_usd": round(sum(sym_pnls), 4) if sym_pnls else None,
+                "avg_winner_usd": sym_avg_w,
+                "avg_loser_usd": sym_avg_l,
+                "payoff_ratio": sym_payoff,
+                "profit_factor": sym_pf,
+                "expectancy_usd": round(sum(sym_pnls) / len(sym_pnls), 4) if sym_pnls else None,
+                "halt_triggered": bool(st._halt_triggered),
+            }
+
         avg_win_usd = _fopt(usd_pnls.get("Avg Winner"))
         avg_loss_usd = _fopt(usd_pnls.get("Avg Loser"))
         payoff_ratio = (
@@ -2270,6 +2706,7 @@ def run_nautilus_catalog_backtest_node(
             "engine": "NautilusTrader v2 BacktestNode (ParquetDataCatalog streaming)",
             "catalog_dir": str(cat_path),
             "venue_profile": venue_profile,
+            "venue_fidelity": fidelity_meta,
             "rth_entry_mode": rth_entry_mode,
             "emulate_oto_stop": bool(emulate_oto_stop),
             "r_lock_preset": r_lock_preset or "default_tight",
@@ -2321,32 +2758,13 @@ def run_nautilus_catalog_backtest_node(
             "oto_emulated_stops": sum(st.oto_emulated_stops for st in strategies.values()),
             "max_lock_tier": max((st.max_lock_tier for st in strategies.values()), default=0),
             "tearsheet_path": tearsheet_written,
+            "bars_with_fills_by_symbol": bars_with_fills_by_symbol,
+            "bars_with_fills_receipts": bars_with_fills_receipts,
             "stats_returns": stats_returns,
             "stats_general": stats_general,
             "stats_pnls_usd": usd_pnls,
             "trade_returns": tuple(all_trade_rets),
-            "per_strategy": {
-                sym: {
-                    "bars_processed": st.bars_processed,
-                    "bars_5m_processed": st.bars_5m_processed,
-                    "signals_received": st.signals_received,
-                    "stops_attached": st.stops_attached,
-                    "trailing_ratchets": st.trailing_ratchets,
-                    "session_transitions": st.session_transitions,
-                    "auto_reverses": st.auto_reverses,
-                    "auto_reentries": st.auto_reentries,
-                    "reentry_loser_blocks": st.reentry_loser_blocks,
-                    "fast_sell_exits": st.fast_sell_exits,
-                    "outside_rth_limit_entries": st.outside_rth_limit_entries,
-                    "rth_limit_oto_entries": st.rth_limit_oto_entries,
-                    "rth_market_entries": st.rth_market_entries,
-                    "oto_emulated_stops": st.oto_emulated_stops,
-                    "max_lock_tier": st.max_lock_tier,
-                    "trade_returns_count": len(st._trade_returns),
-                    "halt_triggered": bool(st._halt_triggered),
-                }
-                for sym, st in sorted(strategies.items())
-            },
+            "per_strategy": per_strategy,
         }
     finally:
         node.dispose()

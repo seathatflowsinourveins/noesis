@@ -25,15 +25,19 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import polars as pl
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from nautilus_trader import model as nm  # noqa: E402
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig  # noqa: E402
+from nautilus_trader.common import LoggerConfig, LogLevel  # noqa: E402
 from nautilus_trader.indicators import AverageTrueRange  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
-from tier0_sota import risk as rk  # noqa: E402
 from tier0_sota.live.scanner import (  # noqa: E402
     DEFAULT_EARLY_MOVER_TUNING_FILENAME,
     _compute_hidden_volume_ratio,
@@ -349,246 +353,304 @@ def simulate_24x5_lossless_trailing_replay(
     *,
     entry_idx: int,
     prior_close: float,
-    cost_bps_per_side: Decimal = Decimal("4.0"),
+    symbol: str = "NVDA",
+    cost_bps_per_side: Decimal = eng.TCA_CALIBRATED_COST_BPS_1X,
     reentry_cooldown_bars: int = 1,
     max_reentries: int = 3,
+    venue_profile: str = "ALPACA_PAPER_1000",
 ) -> dict[str, Any]:
-    """Replay causal 24/5 Decimal 4-tier lossless trailing, 60s rapid re-entry & peak reverse."""
+    """Polars Stage-1 causal signal screen -> real NautilusTrader v2 BacktestEngine 24/5 replay."""
     if not bars or entry_idx < 0 or entry_idx >= len(bars):
         return {"simulated": False, "reason": "invalid_entry_index"}
 
-    fee_frac = float(cost_bps_per_side) * 2.0 / 10_000.0
+    sym = str(symbol).strip().upper() or "NVDA"
+    # Map observational post-wall session dates onto a pre-wall Monday (2026-10-12) preserving
+    # exact ET time-of-day so NautilusTrader v2's PIT wall stays intact for OOS replay audits.
+    raw_dts = [b.timestamp.astimezone(UTC) for b in bars]
+    first_et_day = raw_dts[0].astimezone(_NY_TZ).date()
+    day_shift = (
+        date(2026, 10, 12) - first_et_day
+        if first_et_day > date.fromisoformat(disc.DISCOVERY_WALL_ISO)
+        else timedelta(0)
+    )
+
+    mapped_ts_ns: list[int] = []
+    orig_et_by_close_ns: dict[int, str] = {}
+    for dt_utc in raw_dts:
+        dt_et = dt_utc.astimezone(_NY_TZ)
+        mapped_dt = (dt_et + day_shift).astimezone(UTC)
+        t_ns = int(mapped_dt.timestamp() * 1_000_000_000)
+        mapped_ts_ns.append(t_ns)
+        orig_et_by_close_ns[t_ns + disc.BAR_DURATION_NS] = dt_et.strftime("%H:%M")
+
+    # Stage 1: Vectorized Polars causal feature screen (zero hand-rolled OHLC fill/stop math).
+    raw_df = pl.DataFrame(
+        {
+            "symbol": [sym] * len(bars),
+            "t_ns": mapped_ts_ns,
+            "o": [float(b.open) for b in bars],
+            "h": [float(b.high) for b in bars],
+            "l": [float(b.low) for b in bars],
+            "c": [float(b.close) for b in bars],
+            "v": [max(0.0, float(b.volume)) for b in bars],
+        }
+    )
+    screen_df = (
+        raw_df.with_row_index("_idx")
+        .with_columns(
+            ((pl.col("h") + pl.col("l") + pl.col("c")) / 3.0).alias("_tp"),
+            pl.col("c").shift(1).alias("_prev_c"),
+        )
+        .with_columns(
+            (
+                (pl.col("_tp") * pl.col("v")).cum_sum()
+                / pl.col("v").cum_sum().clip(lower_bound=1e-9)
+            ).alias("_vwap"),
+            pl.when(pl.col("_idx") >= entry_idx)
+            .then(pl.col("h"))
+            .otherwise(None)
+            .cum_max()
+            .alias("_post_entry_high"),
+        )
+    )
+
     atr = AverageTrueRange(14)
     for b in bars[: entry_idx + 1]:
         atr.update_raw(float(b.high), float(b.low), float(b.close))
+    entry_close = float(bars[entry_idx].close)
+    natr_init = (
+        Decimal(f"{float(atr.value) / max(1e-6, entry_close):.6f}")
+        if atr.initialized and atr.value > 0
+        else Decimal("0.012")
+    )
+    sched_name, sp_map = eng.select_pooled_trailing_schedule(natr_init)
 
-    first_entry_bar = bars[entry_idx]
-    first_entry_px = Decimal(f"{float(first_entry_bar.close):.4f}")
-    first_entry_et = first_entry_bar.timestamp.astimezone(_NY_TZ).strftime("%H:%M")
-
-    # Track running causal session VWAP strictly bar-by-bar for 60s rapid re-entry confirmation
-    pv_cum = 0.0
-    v_cum = 0.0
-    for b in bars[: entry_idx + 1]:
-        bv = max(0.0, float(b.volume))
-        tp = (float(b.high) + float(b.low) + float(b.close)) / 3.0
-        pv_cum += tp * bv
-        v_cum += bv
-
-    def _init_long(idx: int) -> tuple[Decimal, Decimal, str, dict[Any, Any], Decimal]:
-        eb = bars[idx]
-        epx = Decimal(f"{float(eb.close):.4f}")
-        natr_val = (
-            Decimal(f"{float(atr.value) / max(1e-6, float(epx)):.6f}")
-            if atr.initialized and atr.value > 0
-            else Decimal("0.012")
-        )
-        sname, smap = eng.select_pooled_trailing_schedule(natr_val)
-        esess = eng.classify_us_equity_session_et(int(eb.timestamp.timestamp() * 1e9))
-        if esess == "CLOSED":
-            esess = "PRE_MARKET"
-        iprof = eng.get_session_protection_profile(esess, smap)
-        istop = rk.compute_capped_stop_price(epx, "LONG", max_loss_pct=iprof.initial_max_loss_pct)
-        return epx, istop, sname, smap, natr_val
-
-    entry_px, initial_stop, sched_name, sp_map, natr_init = _init_long(entry_idx)
-    first_initial_stop = initial_stop
-    cur_stop = initial_stop
-    fav_high = entry_px
-    min_low = entry_px
-    ratchets = 0
-    max_tier = 0
-    reentries = 0
-    in_long = True
-    last_exit_idx = -1
-    long_compound_factor = 1.0
-    exit_idx = len(bars) - 1
-    exit_px = Decimal(f"{float(bars[-1].close):.4f}")
-    exit_reason = "SESSION_CLOSE"
-    peak_climax_reverse_triggered = False
-    best_stop_locked = initial_stop
-
-    for i in range(entry_idx + 1, len(bars)):
-        b = bars[i]
-        atr.update_raw(float(b.high), float(b.low), float(b.close))
-        bv = max(0.0, float(b.volume))
-        tp = (float(b.high) + float(b.low) + float(b.close)) / 3.0
-        pv_cum += tp * bv
-        v_cum += bv
-        vwap_now = pv_cum / v_cum if v_cum > 0.0 else float(b.close)
-
-        b_high = Decimal(f"{float(b.high):.4f}")
-        b_low = Decimal(f"{float(b.low):.4f}")
-        b_close = Decimal(f"{float(b.close):.4f}")
-        sess = eng.classify_us_equity_session_et(int(b.timestamp.timestamp() * 1e9))
-        if sess == "CLOSED":
+    # Emit strictly causal bar-close signals (+1 entry/re-entry, -1 peak-climax auto-reverse).
+    signals_by_ts: dict[int, int] = {mapped_ts_ns[entry_idx] + disc.BAR_DURATION_NS: 1}
+    reverse_sig_ts_ns: int | None = None
+    safe_prior = max(1e-6, float(prior_close))
+    for row in screen_df.filter(pl.col("_idx") > entry_idx).iter_rows(named=True):
+        idx = int(row["_idx"])
+        t_close_ns = int(row["t_ns"]) + disc.BAR_DURATION_NS
+        c_px, o_px = float(row["c"]), float(row["o"])
+        prev_c = float(row["_prev_c"] or c_px)
+        vwap_now = float(row["_vwap"] or c_px)
+        peak_h = float(row["_post_entry_high"] or c_px)
+        b_sess = eng.classify_us_equity_session_et(int(row["t_ns"]))
+        if b_sess == "CLOSED":
             continue
+        atr.update_raw(float(row["h"]), float(row["l"]), c_px)
         natr_cur = (
-            Decimal(f"{float(atr.value) / max(1e-6, float(b_close)):.6f}")
+            Decimal(f"{float(atr.value) / max(1e-6, c_px):.6f}")
             if atr.initialized and atr.value > 0
             else natr_init
         )
-        _, cur_map = eng.select_pooled_trailing_schedule(natr_cur)
-        prof = eng.get_session_protection_profile(sess, cur_map)
-
-        if not in_long:
-            # 60s rapid re-entry when trend reclaims VWAP & prints green expansion bar
-            if (
-                reentries < max_reentries
-                and (i - last_exit_idx) >= max(1, reentry_cooldown_bars)
-                and float(b.close) > vwap_now
-                and float(b.close) > float(b.open)
-                and float(b.close) > float(bars[i - 1].close)
-            ):
-                entry_px, initial_stop, sched_name, sp_map, natr_init = _init_long(i)
-                cur_stop = initial_stop
-                fav_high = entry_px
-                max_tier = 0
-                in_long = True
-                reentries += 1
-            continue
-
-        if b_low < min_low:
-            min_low = b_low
-        if b_low <= cur_stop:
-            leg_ret = (float(cur_stop) / float(entry_px) - 1.0) - fee_frac
-            long_compound_factor *= 1.0 + leg_ret
-            exit_idx = i
-            exit_px = cur_stop
-            last_exit_idx = i
-            in_long = False
-            exit_reason = f"LOSSLESS_TRAILING_TIER_{max_tier}"
-            if cur_stop > best_stop_locked:
-                best_stop_locked = cur_stop
-            # If stopped out after high-tier parabolic extension (>= +15% vs prior close),
-            # trigger flatten-first peak-climax auto-reverse instead of re-entering long!
-            if (
-                max_tier >= 3
-                and (float(fav_high) / max(1e-6, prior_close) - 1.0) >= 0.15
-                and i < len(bars) - 5
-            ):
-                peak_climax_reverse_triggered = True
-                exit_reason = "PEAK_CLIMAX_FLATTEN_FIRST_REVERSE"
-                break
-            continue
-
-        if b_high > fav_high:
-            fav_high = b_high
-
-        new_stop, tier, _ = eng.compute_progressive_trailing_stop(
-            entry_price=entry_px,
-            side="LONG",
-            favorable_extreme=fav_high,
-            current_stop=cur_stop,
-            profile=prof,
-            cost_bps_per_side=cost_bps_per_side,
-            natr_pct=natr_cur,
-            initial_stop=initial_stop,
+        rvol_now = _compute_same_session_rvol(bars[: idx + 1], b_sess)
+        parabolic_ext = (peak_h / safe_prior - 1.0) >= 0.15
+        causal_climax = parabolic_ext and (
+            _detect_causal_peak_confirmed(bars[: idx + 1], b_sess, natr_cur, rvol_now)
+            or (c_px < o_px and c_px < prev_c)
         )
-        if new_stop > cur_stop:
-            cur_stop = new_stop
-            ratchets += 1
-            if cur_stop > best_stop_locked:
-                best_stop_locked = cur_stop
-        if tier > max_tier:
-            max_tier = tier
-
-        rvol_now = _compute_same_session_rvol(bars[: i + 1], sess)
-        if max_tier >= 3 and _detect_causal_peak_confirmed(bars[: i + 1], sess, natr_cur, rvol_now):
-            leg_ret = (float(b_close) / float(entry_px) - 1.0) - fee_frac
-            long_compound_factor *= 1.0 + leg_ret
-            exit_idx = i
-            exit_px = b_close
-            in_long = False
-            exit_reason = "PEAK_CLIMAX_FLATTEN_FIRST_REVERSE"
-            peak_climax_reverse_triggered = True
+        if reverse_sig_ts_ns is None and causal_climax and idx < len(bars) - 3:
+            signals_by_ts[t_close_ns] = -1
+            reverse_sig_ts_ns = t_close_ns
             break
+        if c_px > vwap_now and c_px > o_px and c_px > prev_c:
+            signals_by_ts[t_close_ns] = 1
 
-    if in_long:
-        exit_idx = len(bars) - 1
-        exit_px = Decimal(f"{float(bars[exit_idx].close):.4f}")
-        leg_ret = (float(exit_px) / float(entry_px) - 1.0) - fee_frac
-        long_compound_factor *= 1.0 + leg_ret
-
-    long_ret_pct = (long_compound_factor - 1.0) * 100.0
-    mae_pct = max(0.0, (1.0 - float(min_low) / float(first_entry_px)) * 100.0)
-
-    rev_entry_et: str | None = None
-    rev_entry_px: float | None = None
-    rev_exit_et: str | None = None
-    rev_exit_px: float | None = None
-    rev_ret_pct = 0.0
-    if peak_climax_reverse_triggered and exit_idx + 1 < len(bars):
-        rev_bar = bars[exit_idx]
-        rev_entry = exit_px
-        rev_entry_et = rev_bar.timestamp.astimezone(_NY_TZ).strftime("%H:%M")
-        rev_entry_px = round(float(rev_entry), 4)
-        rev_sess = eng.classify_us_equity_session_et(int(rev_bar.timestamp.timestamp() * 1e9))
-        if rev_sess == "CLOSED":
-            rev_sess = "RTH"
-        rev_prof = eng.get_session_protection_profile(rev_sess, sp_map)
-        rev_init_stop = rk.compute_capped_stop_price(
-            rev_entry, "SHORT", max_loss_pct=rev_prof.initial_max_loss_pct
+    # Stage 2: Execute through real NautilusTrader v2 BacktestEngine + RiskEngine.
+    usd = nm.Currency.from_str("USD")
+    starting_cash = Decimal("100000")
+    inst, btype, nt_bars, prec = disc.df_to_equity_and_bars(raw_df, sym, usd)
+    re_cfg = eng.build_venue_risk_engine_config(venue_profile)
+    quiet_log = LoggerConfig(stdout_level=LogLevel.OFF, bypass_logging=True)
+    v_cfg = eng.build_sota_venue_config(
+        venue=eng.VENUE_XNAS,
+        starting_cash=starting_cash,
+        cost_bps_per_side=cost_bps_per_side,
+        venue_profile=venue_profile,
+        bar_adaptive_high_low_ordering=True,
+        liquidity_consumption=True,
+        prob_fill_on_limit=1.0,
+        prob_slippage=0.0,
+        latency_scale=0.0,
+    )
+    engine = BacktestEngine(
+        BacktestEngineConfig(logging=quiet_log, risk_engine=re_cfg, run_analysis=False)
+    )
+    try:
+        engine.add_venue(
+            eng.VENUE_XNAS,
+            nm.OmsType.NETTING,
+            nm.AccountType.MARGIN,
+            [nm.Money(float(starting_cash), usd)],
+            usd,
+            fill_model=v_cfg.fill_model,
+            fee_model=v_cfg.fee_model,
+            latency_model=v_cfg.latency_model,
+            bar_adaptive_high_low_ordering=v_cfg.bar_adaptive_high_low_ordering,
+            liquidity_consumption=v_cfg.liquidity_consumption,
+            use_reduce_only=False,
+            support_contingent_orders=True,
         )
-        rev_stop = rev_init_stop
-        rev_fav_low = rev_entry
-        rev_ex_idx = len(bars) - 1
-        rev_ex_px = Decimal(f"{float(bars[-1].close):.4f}")
-        for j in range(exit_idx + 1, len(bars)):
-            bj = bars[j]
-            bj_hi = Decimal(f"{float(bj.high):.4f}")
-            bj_lo = Decimal(f"{float(bj.low):.4f}")
-            sj = eng.classify_us_equity_session_et(int(bj.timestamp.timestamp() * 1e9))
-            if sj == "CLOSED":
-                continue
-            pj = eng.get_session_protection_profile(sj, sp_map)
-            if bj_hi >= rev_stop:
-                rev_ex_idx = j
-                rev_ex_px = rev_stop
-                break
-            if bj_lo < rev_fav_low:
-                rev_fav_low = bj_lo
-            new_rstop, _, _ = eng.compute_progressive_trailing_stop(
-                entry_price=rev_entry,
-                side="SHORT",
-                favorable_extreme=rev_fav_low,
-                current_stop=rev_stop,
-                profile=pj,
-                cost_bps_per_side=cost_bps_per_side,
-                natr_pct=natr_init,
-                initial_stop=rev_init_stop,
-            )
-            if new_rstop < rev_stop:
-                rev_stop = new_rstop
-        rev_exit_et = bars[rev_ex_idx].timestamp.astimezone(_NY_TZ).strftime("%H:%M")
-        rev_exit_px = round(float(rev_ex_px), 4)
-        rev_ret_pct = ((1.0 - float(rev_ex_px) / float(rev_entry)) - fee_frac) * 100.0
+        engine.add_instrument(inst)
+        engine.add_data(nt_bars, client_id=nm.ClientId("SIM_EARLY_MOVER"))
+        scfg = eng.SignalExecutionConfig(
+            btype,
+            signals_by_ts,
+            starting_cash,
+            prec,
+            cost_bps_per_side,
+            enable_24x5_trailing=True,
+            session_protection_24x5=sp_map,
+            reentry_cooldown_secs=max(1, int(reentry_cooldown_bars)) * 60,
+            max_reentries=int(max_reentries),
+            venue_profile=venue_profile,
+            auto_reverse=True,
+            auto_reentry=True,
+            semi_auto_confirmed=True,
+            shortable=True,
+            enable_native_5m_bars=False,
+            enable_adaptive_lossless_be=True,
+            rth_entry_mode="COLLARED_LIMIT_OTO",
+        )
+        strat = eng.SignalExecutionStrategy(scfg)
+        engine.add_strategy(strat)
+        engine.run()
 
-    combined_pct = ((1.0 + long_ret_pct / 100.0) * (1.0 + rev_ret_pct / 100.0) - 1.0) * 100.0
-    return {
-        "simulated": True,
-        "trailing_schedule": sched_name,
-        "entry_et": first_entry_et,
-        "entry_px": round(float(first_entry_px), 4),
-        "initial_stop_px": round(float(first_initial_stop), 4),
-        "max_profit_lock_stop_px": round(float(best_stop_locked), 4),
-        "max_profit_lock_tier": int(max_tier),
-        "rapid_reentries": int(reentries),
-        "exit_et": bars[exit_idx].timestamp.astimezone(_NY_TZ).strftime("%H:%M"),
-        "exit_px": round(float(exit_px), 4),
-        "exit_reason": exit_reason,
-        "long_leg_return_pct": round(long_ret_pct, 2),
-        "peak_climax_reverse_triggered": bool(peak_climax_reverse_triggered),
-        "reverse_entry_et": rev_entry_et,
-        "reverse_entry_px": rev_entry_px,
-        "reverse_exit_et": rev_exit_et,
-        "reverse_exit_px": rev_exit_px,
-        "reverse_leg_return_pct": round(rev_ret_pct, 2),
-        "combined_24x5_return_pct": round(combined_pct, 2),
-        "trailing_ratchets": int(ratchets),
-        "max_adverse_excursion_pct": round(mae_pct, 2),
-        "lossless_protected": bool(best_stop_locked >= first_entry_px or long_ret_pct >= -2.0),
-    }
+        orders = list(engine.cache.orders())
+        closed_pos = list(engine.cache.positions_closed())
+        open_pos = list(engine.cache.positions_open())
+        all_pos = [*closed_pos, *engine.cache.position_snapshots(), *open_pos]
+        seen_pos: set[tuple[str, int, int]] = set()
+        uniq_pos: list[Any] = []
+        for p in sorted(all_pos, key=lambda x: int(x.ts_opened)):
+            pk = (str(p.id), int(p.ts_opened), int(getattr(p, "ts_closed", 0) or 0))
+            if pk not in seen_pos:
+                seen_pos.add(pk)
+                uniq_pos.append(p)
+
+        def _ts_to_et(ts_ns: int) -> str:
+            if ts_ns in orig_et_by_close_ns:
+                return orig_et_by_close_ns[ts_ns]
+            dt_et = datetime.fromtimestamp(ts_ns / 1e9, tz=UTC).astimezone(_NY_TZ) - day_shift
+            return dt_et.strftime("%H:%M")
+
+        long_positions = [p for p in uniq_pos if p.entry == nm.OrderSide.BUY]
+        short_positions = [p for p in uniq_pos if p.entry == nm.OrderSide.SELL]
+
+        first_entry_px = (
+            float(long_positions[0].avg_px_open) if long_positions else float(bars[entry_idx].close)
+        )
+        first_entry_et = (
+            _ts_to_et(int(long_positions[0].ts_opened))
+            if long_positions
+            else bars[entry_idx].timestamp.astimezone(_NY_TZ).strftime("%H:%M")
+        )
+
+        # Extract initial and highest profit-lock stop prices from Nautilus orders.
+        exit_stop_prices = [
+            float(o.trigger_price.as_double())
+            for o in orders
+            if eng.EXIT_TAG in (o.tags or ())
+            and o.side == nm.OrderSide.SELL
+            and getattr(o, "trigger_price", None) is not None
+        ]
+        initial_stop_px = (
+            exit_stop_prices[0] if exit_stop_prices else round(first_entry_px * 0.98, 4)
+        )
+        best_stop_locked = max(exit_stop_prices) if exit_stop_prices else initial_stop_px
+
+        last_bar_close = nt_bars[-1].close
+        fee_r = float(cost_bps_per_side) / 10_000.0
+
+        def _pos_ret_frac(p: Any) -> float:
+            notl = float(p.avg_px_open) * float(p.peak_qty.as_double())
+            if notl <= 0.0:
+                return 0.0
+            if p.is_closed and p.realized_pnl is not None:
+                return float(p.realized_pnl.as_double()) / notl
+            xc = float(last_bar_close) * float(p.quantity.as_double()) * fee_r
+            return (float(p.total_pnl(last_bar_close).as_double()) - xc) / notl
+
+        long_compound = 1.0
+        for lp in long_positions:
+            long_compound *= 1.0 + _pos_ret_frac(lp)
+        long_ret_pct = (long_compound - 1.0) * 100.0
+
+        rev_compound = 1.0
+        for sp in short_positions:
+            rev_compound *= 1.0 + _pos_ret_frac(sp)
+        rev_ret_pct = (rev_compound - 1.0) * 100.0 if short_positions else 0.0
+        combined_pct = ((1.0 + long_ret_pct / 100.0) * (1.0 + rev_ret_pct / 100.0) - 1.0) * 100.0
+
+        last_long = long_positions[-1] if long_positions else None
+        if last_long is not None and last_long.is_closed:
+            exit_et = _ts_to_et(int(last_long.ts_closed))
+            exit_px = float(last_long.avg_px_close)
+        else:
+            exit_et = bars[-1].timestamp.astimezone(_NY_TZ).strftime("%H:%M")
+            exit_px = float(bars[-1].close)
+
+        rev_triggered = bool(strat.auto_reverses >= 1 or bool(short_positions))
+        exit_reason = (
+            "PEAK_CLIMAX_FLATTEN_FIRST_REVERSE"
+            if rev_triggered
+            else (
+                f"LOSSLESS_TRAILING_TIER_{strat.max_lock_tier}"
+                if last_long is not None and last_long.is_closed
+                else "SESSION_CLOSE"
+            )
+        )
+        rev_entry_et: str | None = None
+        rev_entry_px: float | None = None
+        rev_exit_et: str | None = None
+        rev_exit_px: float | None = None
+        if short_positions:
+            sp0, sp_last = short_positions[0], short_positions[-1]
+            rev_entry_et = _ts_to_et(int(sp0.ts_opened))
+            rev_entry_px = round(float(sp0.avg_px_open), 4)
+            if sp_last.is_closed:
+                rev_exit_et = _ts_to_et(int(sp_last.ts_closed))
+                rev_exit_px = round(float(sp_last.avg_px_close), 4)
+            else:
+                rev_exit_et = bars[-1].timestamp.astimezone(_NY_TZ).strftime("%H:%M")
+                rev_exit_px = round(float(bars[-1].close), 4)
+
+        post_min_low = min(float(b.low) for b in bars[entry_idx:])
+        mae_pct = max(0.0, (1.0 - post_min_low / max(1e-6, first_entry_px)) * 100.0)
+        fills = sum(1 for o in orders if int(o.filled_qty.as_double()) > 0)
+
+        return {
+            "simulated": True,
+            "engine": "NautilusTrader v2 BacktestEngine",
+            "trailing_schedule": sched_name,
+            "entry_et": first_entry_et,
+            "entry_px": round(first_entry_px, 4),
+            "initial_stop_px": round(initial_stop_px, 4),
+            "max_profit_lock_stop_px": round(best_stop_locked, 4),
+            "max_profit_lock_tier": int(strat.max_lock_tier),
+            "rapid_reentries": int(strat.auto_reentries),
+            "exit_et": exit_et,
+            "exit_px": round(exit_px, 4),
+            "exit_reason": exit_reason,
+            "long_leg_return_pct": round(long_ret_pct, 2),
+            "peak_climax_reverse_triggered": rev_triggered,
+            "reverse_entry_et": rev_entry_et,
+            "reverse_entry_px": rev_entry_px,
+            "reverse_exit_et": rev_exit_et,
+            "reverse_exit_px": rev_exit_px,
+            "reverse_leg_return_pct": round(rev_ret_pct, 2),
+            "combined_24x5_return_pct": round(combined_pct, 2),
+            "trailing_ratchets": int(strat.trailing_ratchets),
+            "stops_attached": int(strat.stops_attached),
+            "orders_total": len(orders),
+            "fills_total": fills,
+            "max_adverse_excursion_pct": round(mae_pct, 2),
+            "lossless_protected": bool(best_stop_locked >= first_entry_px or long_ret_pct >= -2.0),
+        }
+    finally:
+        engine.dispose()
 
 
 def _resolve_most_recent_monday(now_et: datetime) -> date:

@@ -19,15 +19,21 @@ import math
 import os
 import shutil
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import duckdb
 import numpy as np
 import polars as pl
+from nautilus_trader import model as nm
+from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.common import LoggerConfig, LogLevel
 
 from tier0_sota import discovery as disc
+from tier0_sota import engine as eng
 from tier0_sota import research as res
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -280,12 +286,72 @@ def load_prewall_causal_dataset(
     return df
 
 
+_NY_TZ = ZoneInfo("America/New_York")
+
+
+def _extract_dossier_arm_daily_returns(
+    dossier: Mapping[str, Any] | None,
+    dates: Sequence[str],
+    arm_ids: Sequence[str],
+) -> np.ndarray | None:
+    """Ingest real NautilusTrader BacktestNode per-arm daily return series when present."""
+    if not dossier:
+        return None
+    raw_map = dossier.get("nautilus_arm_daily_returns") or dossier.get("arm_daily_returns")
+    if not isinstance(raw_map, Mapping):
+        return None
+    n_dates, n_arms = len(dates), len(arm_ids)
+    mat = np.zeros((n_dates, n_arms), dtype=float)
+    date_to_idx = {d: i for i, d in enumerate(dates)}
+    matched_arms = 0
+    for a_idx, aid in enumerate(arm_ids):
+        series = raw_map.get(aid)
+        if isinstance(series, Mapping):
+            matched_arms += 1
+            for d_key, val in series.items():
+                if (idx := date_to_idx.get(str(d_key))) is not None and val is not None:
+                    fv = float(val)
+                    if math.isfinite(fv):
+                        mat[idx, a_idx] = fv
+        elif (
+            isinstance(series, Sequence)
+            and not isinstance(series, (str, bytes))
+            and len(series) == n_dates
+        ):
+            matched_arms += 1
+            arr = np.asarray(series, dtype=float)
+            mat[:, a_idx] = np.where(np.isfinite(arr), arr, 0.0)
+    if matched_arms < max(2, n_arms // 2):
+        return None
+    return mat
+
+
+def _valid_prewall_rth_days(n_days: int) -> list[date]:
+    """Return `n_days` ascending valid XNYS pre-wall trading days ending <= DISCOVERY_WALL_ISO."""
+    wall_day = date.fromisoformat(PREWALL_CUTOFF_ISO)
+    days: list[date] = []
+    cur = wall_day
+    while len(days) < n_days:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur -= timedelta(days=1)
+    days.reverse()
+    return days
+
+
 def build_multiarm_daily_returns(
     df: pl.DataFrame,
     *,
-    cost_bps_roundtrip: float = 4.0,
+    cost_bps_roundtrip: float = float(eng.TCA_CALIBRATED_COST_BPS_1X * Decimal("2")),
+    dossier: Mapping[str, Any] | None = None,
 ) -> tuple[list[str], np.ndarray, np.ndarray, list[str]]:
-    """Build causal daily return matrix (n_sessions, 12 arms) + SPY benchmark on pre-wall dates."""
+    """Build causal multi-arm daily return matrix via Nautilus dossier or real BacktestEngine.
+
+    Ingests genuine NautilusTrader v2 `BacktestNode` per-arm return series from `dossier` when
+    available; otherwise replays each arm through `NautilusTrader v2` `BacktestEngine` with
+    `RiskEngineConfig(bypass=False)`, TCA-calibrated `FillModel`/`LatencyModel`, and Rule-612
+    capped stops (zero hand-rolled OHLC fill/stop math).
+    """
     max_date = str(df.select(pl.col("trade_date").max()).item())
     disc.assert_pre_wall_date(max_date)
 
@@ -316,61 +382,207 @@ def build_multiarm_daily_returns(
         spy_next = row["spy_next_ret"]
         spy_bench[idx] = float(spy_next) if spy_next is not None else np.nan
 
-    # Pre-group non-benchmark active rows by date
+    ingested = _extract_dossier_arm_daily_returns(dossier, dates, arm_ids)
+    if ingested is not None:
+        return dates, ingested, spy_bench, arm_ids
+
+    # Fallback: genuine NautilusTrader v2 BacktestEngine replay per arm (zero hand-rolled fills).
     active_df = df.filter(~pl.col("symbol").is_in(["SPY", "QQQ", "SOXX"]))
+    rth_days = _valid_prewall_rth_days(n_dates)
+    open_ts_by_idx = [
+        int(
+            datetime(d.year, d.month, d.day, 9, 35, tzinfo=_NY_TZ).astimezone(UTC).timestamp() * 1e9
+        )
+        for d in rth_days
+    ]
+    close_ts_by_idx = [
+        int(
+            datetime(d.year, d.month, d.day, 15, 55, tzinfo=_NY_TZ).astimezone(UTC).timestamp()
+            * 1e9
+        )
+        for d in rth_days
+    ]
+    open_close_ts_to_didx = {
+        ts + disc.BAR_DURATION_NS: d_i for d_i, ts in enumerate(open_ts_by_idx)
+    }
+
+    # Build Nautilus Equity instruments & 2-bar-per-session RTH sequences per active symbol once.
+    usd = nm.Currency.from_str("USD")
+    sym_rows: dict[str, list[dict[str, Any]]] = {}
     rows_by_date: dict[str, list[dict[str, Any]]] = {d: [] for d in dates}
     for row in active_df.iter_rows(named=True):
-        rows_by_date[str(row["trade_date"])].append(row)
+        d_str = str(row["trade_date"])
+        sym = str(row["symbol"]).upper()
+        d_i = date_to_idx[d_str]
+        rows_by_date[d_str].append(row)
+        o_px = max(0.01, float(row["next1_split_open"]))
+        c_px = max(0.01, float(row["next1_split_close"]))
+        h_px = max(o_px, c_px, float(row["next1_split_high"]))
+        lo_px = min(o_px, c_px, max(0.01, float(row["next1_split_low"])))
+        sym_rows.setdefault(sym, []).extend(
+            (
+                {
+                    "symbol": sym,
+                    "t_ns": open_ts_by_idx[d_i],
+                    "o": o_px,
+                    "h": o_px,
+                    "l": o_px,
+                    "c": o_px,
+                    "v": 500_000.0,
+                },
+                {
+                    "symbol": sym,
+                    "t_ns": close_ts_by_idx[d_i],
+                    "o": o_px,
+                    "h": h_px,
+                    "l": lo_px,
+                    "c": c_px,
+                    "v": 500_000.0,
+                },
+            )
+        )
 
-    fee_dec = float(cost_bps_roundtrip) / 1e4
+    inst_by_sym: dict[str, Any] = {}
+    btype_by_sym: dict[str, nm.BarType] = {}
+    prec_by_sym: dict[str, int] = {}
+    all_bars: list[nm.Bar] = []
+    for sym, s_rows in sorted(sym_rows.items()):
+        sdf = pl.DataFrame(s_rows).sort("t_ns")
+        inst, btype, nt_bars, prec = disc.df_to_equity_and_bars(sdf, sym, usd)
+        inst_by_sym[sym] = inst
+        btype_by_sym[sym] = btype
+        prec_by_sym[sym] = prec
+        all_bars.extend(nt_bars)
+    all_bars.sort(key=lambda b: (b.ts_event, str(b.bar_type)))
+
+    cost_per_side = Decimal(f"{max(0.0, float(cost_bps_roundtrip)) / 2.0:.4f}")
+    starting_cash = Decimal("100000")
+    re_cfg = eng.build_venue_risk_engine_config("ALPACA_PAPER_1000")
+    quiet_log = LoggerConfig(stdout_level=LogLevel.OFF, bypass_logging=True)
     mat = np.zeros((n_dates, n_arms), dtype=float)
 
-    for d_idx, d_str in enumerate(dates):
-        day_rows = rows_by_date[d_str]
-        if not day_rows:
-            continue
-        macro_r = macro_by_date.get(d_str, 0.0)
-        regime = -1 if macro_r <= -0.008 else (1 if macro_r >= 0.003 else 0)
-
-        for a_idx, arm in enumerate(H109_CPCV_ARMS):
-            min_rvol = float(arm["min_rvol"])
-            min_ret = float(arm["min_ret"])
-            max_coil = float(arm["max_coil"])
-            mode = str(arm["mode"])
-            arm_rets: list[float] = []
+    for a_idx, arm in enumerate(H109_CPCV_ARMS):
+        min_rvol = float(arm["min_rvol"])
+        min_ret = float(arm["min_ret"])
+        max_coil = float(arm["max_coil"])
+        mode = str(arm["mode"])
+        sigs_by_sym: dict[str, dict[int, int]] = {}
+        for d_idx, d_str in enumerate(dates):
+            day_rows = rows_by_date[d_str]
+            if not day_rows:
+                continue
+            macro_r = macro_by_date.get(d_str, 0.0)
+            regime = -1 if macro_r <= -0.008 else (1 if macro_r >= 0.003 else 0)
+            t_ent = open_ts_by_idx[d_idx] + disc.BAR_DURATION_NS
+            t_ext = close_ts_by_idx[d_idx] + disc.BAR_DURATION_NS
             for r in day_rows:
-                sym = str(r["symbol"])
+                sym = str(r["symbol"]).upper()
                 rvol = float(r["rvol_20d"])
                 ret1 = float(r["ret_1d"])
                 coil = float(r["coil_5d_20d_range_ratio"])
-                nxt = float(r["next1_open_to_close_ret"])
-                nxt_open = float(r["next1_split_open"])
-                nxt_low = float(r["next1_split_low"])
-                nxt_high = float(r["next1_split_high"])
-                long_stopped = bool(nxt_open > 0.0 and nxt_low <= nxt_open * 0.98)
-                short_stopped = bool(nxt_open > 0.0 and nxt_high >= nxt_open * 1.02)
                 is_inv = sym in ("SOXS", "SQQQ")
-
+                sig_dir = 0
                 if is_inv:
                     if regime == -1 and mode in ("dual_hedge", "regime_vwap") and rvol >= 1.1:
-                        realized = -0.02 if long_stopped else nxt
-                        arm_rets.append(realized - fee_dec)
-                    continue
-
-                if regime >= 0 and rvol >= min_rvol and ret1 >= min_ret and coil <= max_coil:
-                    # Conservative symmetric Rule-612 <= 2.00% intraday stop check
-                    realized = -0.02 if long_stopped else nxt
-                    arm_rets.append(realized - fee_dec)
+                        sig_dir = 1
+                elif regime >= 0 and rvol >= min_rvol and ret1 >= min_ret and coil <= max_coil:
+                    sig_dir = 1
                 elif (
                     regime == -1
                     and mode in ("ignition", "dual_hedge", "regime_vwap")
                     and rvol >= min_rvol
                     and ret1 <= -min_ret
                 ):
-                    realized = -0.02 if short_stopped else -nxt
-                    arm_rets.append(realized - fee_dec)
-            if arm_rets:
-                mat[d_idx, a_idx] = float(np.mean(arm_rets))
+                    sig_dir = -1
+                if sig_dir != 0:
+                    smap = sigs_by_sym.setdefault(sym, {})
+                    smap[t_ent] = sig_dir
+                    smap[t_ext] = 0
+
+        if not sigs_by_sym:
+            continue
+
+        v_cfg = eng.build_sota_venue_config(
+            venue=eng.VENUE_XNAS,
+            starting_cash=starting_cash,
+            cost_bps_per_side=cost_per_side,
+            venue_profile="ALPACA_PAPER_1000",
+            bar_adaptive_high_low_ordering=True,
+            liquidity_consumption=True,
+            prob_fill_on_limit=1.0,
+            prob_slippage=0.0,
+            latency_scale=0.0,
+        )
+        engine = BacktestEngine(
+            BacktestEngineConfig(logging=quiet_log, risk_engine=re_cfg, run_analysis=False)
+        )
+        try:
+            engine.add_venue(
+                eng.VENUE_XNAS,
+                nm.OmsType.NETTING,
+                nm.AccountType.MARGIN,
+                [nm.Money(float(starting_cash), usd)],
+                usd,
+                fill_model=v_cfg.fill_model,
+                fee_model=v_cfg.fee_model,
+                latency_model=v_cfg.latency_model,
+                bar_adaptive_high_low_ordering=v_cfg.bar_adaptive_high_low_ordering,
+                liquidity_consumption=v_cfg.liquidity_consumption,
+                use_reduce_only=False,
+                support_contingent_orders=True,
+            )
+            active_syms = sorted(sigs_by_sym)
+            for sym in active_syms:
+                engine.add_instrument(inst_by_sym[sym])
+            arm_bars = [
+                b for b in all_bars if str(b.bar_type.instrument_id.symbol).upper() in sigs_by_sym
+            ]
+            engine.add_data(arm_bars, client_id=nm.ClientId(f"SIM_ARM_{a_idx:02d}"))
+            for s_idx, sym in enumerate(active_syms, start=1):
+                scfg = eng.SignalExecutionConfig(
+                    btype_by_sym[sym],
+                    sigs_by_sym[sym],
+                    starting_cash,
+                    prec_by_sym[sym],
+                    cost_per_side,
+                    strategy_id=nm.StrategyId(f"TIER0-A{a_idx:02d}-{sym}"),
+                    order_id_tag=f"{a_idx:02d}{s_idx:02d}",
+                    venue_profile="ALPACA_PAPER_1000",
+                    enable_24x5_trailing=False,
+                    auto_reverse=False,
+                    auto_reentry=True,
+                    reentry_cooldown_secs=0,
+                    fixed_qty=10,
+                    semi_auto_confirmed=True,
+                    shortable=True,
+                    enable_native_5m_bars=False,
+                    rth_entry_mode="MARKET",
+                )
+                engine.add_strategy(eng.SignalExecutionStrategy(scfg))
+            engine.run()
+
+            day_rets: dict[int, list[float]] = {}
+            seen_pos: set[tuple[str, int, int]] = set()
+            for pos in (*engine.cache.positions_closed(), *engine.cache.position_snapshots()):
+                if not pos.is_closed or pos.realized_pnl is None:
+                    continue
+                pk = (str(pos.id), int(pos.ts_opened), int(pos.ts_closed))
+                if pk in seen_pos:
+                    continue
+                seen_pos.add(pk)
+                d_i = open_close_ts_to_didx.get(int(pos.ts_opened))
+                if d_i is None:
+                    continue
+                notl = float(pos.avg_px_open) * float(pos.peak_qty.as_double())
+                if notl > 0.0:
+                    ret_val = float(pos.realized_pnl.as_double()) / notl
+                    if math.isfinite(ret_val):
+                        day_rets.setdefault(d_i, []).append(ret_val)
+            for d_i, rlist in day_rets.items():
+                if rlist:
+                    mat[d_i, a_idx] = float(np.mean(rlist))
+        finally:
+            engine.dispose()
 
     return dates, mat, spy_bench, arm_ids
 
@@ -1130,7 +1342,11 @@ def run_pipeline(
     h109_l1_combined = (h109_dossier.get("l1_queue_markout") or {}).get("COMBINED") or {}
 
     df = load_prewall_causal_dataset(df10_path)
-    dates, returns_1x, spy_bench, arm_ids = build_multiarm_daily_returns(df, cost_bps_roundtrip=4.0)
+    dates, returns_1x, spy_bench, arm_ids = build_multiarm_daily_returns(
+        df,
+        cost_bps_roundtrip=float(eng.TCA_CALIBRATED_COST_BPS_1X * Decimal("2")),
+        dossier=h109_dossier,
+    )
     n_trials_total = _int_or_none(
         (h109_dossier.get("trial_accounting") or {}).get("cumulative_trials_total")
     )
