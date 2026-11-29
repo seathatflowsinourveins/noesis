@@ -27,6 +27,7 @@ NY_TZ = ZoneInfo("America/New_York")
 
 
 def test_fastmcp_registry_all_10_tools_and_dispatch() -> None:
+    """Verify all 10 baseline FastMCP tools plus get_live_tier_status_manifest (11 total)."""
     assert mcp_srv.mcp.name == "tier0-nautilus-engine"
     tools = asyncio.run(mcp_srv.mcp.list_tools())
     expected = [
@@ -35,6 +36,7 @@ def test_fastmcp_registry_all_10_tools_and_dispatch() -> None:
         "evaluate_l1_queue_markout",
         "get_engine_backbone_status",
         "get_live_performance_manifest",
+        "get_live_tier_status_manifest",
         "get_live_watchlist_manifest",
         "inspect_venue_profile",
         "rank_symbols_advisory",
@@ -60,9 +62,9 @@ def test_fastmcp_registry_all_10_tools_and_dispatch() -> None:
 
 
 def test_tool_annotations_match_side_effects() -> None:
-    """MCP ToolAnnotations: nine local read-only tools, one local staged-ticket writer."""
+    """MCP ToolAnnotations: ten local read-only tools, one local staged-ticket writer."""
     tools = {t.name: t.annotations for t in asyncio.run(mcp_srv.mcp.list_tools())}
-    assert len(tools) == 10
+    assert len(tools) == 11
     writer = tools.pop("stage_semi_auto_order_preset")
     assert writer is not None
     assert (
@@ -220,7 +222,7 @@ def test_mcp_server_smoke_cli(
 ) -> None:
     assert mcp_srv.main(["--smoke"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True and out["tools_count"] == 10
+    assert out["ok"] is True and out["tools_count"] == 11
 
     calls: list[str] = []
     monkeypatch.setattr(mcp_srv.mcp, "run", lambda *, transport="stdio": calls.append(transport))
@@ -235,7 +237,63 @@ def test_mcp_server_smoke_cli(
         check=True,
     )
     sub = json.loads(proc.stdout)
-    assert sub["ok"] is True and sub["tools_count"] == 10
+    assert sub["ok"] is True and sub["tools_count"] == 11
+
+
+def test_get_live_tier_status_manifest_read_only(tmp_path: Path) -> None:
+    """Verify get_live_tier_status_manifest reads local ADR-0029 manifests read-only."""
+    miss = mcp_srv.get_live_tier_status_manifest(data_root=str(tmp_path))
+    assert miss["ok"] is False
+    assert miss["read_only"] is True
+    assert miss["broker_calls"] == 0
+    assert miss["live_execution_enabled"] is False
+    assert miss["missing"] == ["observer", "lossless_coverage", "live_promotion_state"]
+
+    (tmp_path / "manifests").mkdir(parents=True)
+    (tmp_path / "live" / "manifests").mkdir(parents=True)
+    (tmp_path / "manifests" / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "read_only": True,
+                "live_execution_enabled": False,
+                "live_total_open_shares": 166,
+                "live_protected_shares_count": 165,
+                "live_unprotected_shares_count": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "live" / "manifests" / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "unprotected_shares_count": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "live" / "manifests" / "live_promotion_state.json").write_text(
+        json.dumps(
+            {
+                "schema": "tier0.live-promotion-state.v1",
+                "legs": {
+                    "LONG": {"status": "PAPER", "live_entry_eligible": False, "latched": False},
+                    "SHORT": {"status": "PAPER", "live_entry_eligible": False, "latched": False},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_res = mcp_srv.get_live_tier_status_manifest(data_root=str(tmp_path))
+    assert ok_res["ok"] is True
+    assert ok_res["read_only"] is True
+    assert ok_res["broker_calls"] == 0
+    assert ok_res["live_execution_enabled"] is False
+    assert ok_res["unprotected_shares_count"] == 1
+    assert ok_res["missing"] == []
+    assert ok_res["tier3_legs"]["LONG"]["status"] == "PAPER"
+    assert ok_res["tier3_legs"]["SHORT"]["live_entry_eligible"] is False
 
 
 def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Path) -> None:

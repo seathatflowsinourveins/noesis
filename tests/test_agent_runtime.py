@@ -288,6 +288,19 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert eval_opencode_effective_permission(effective_perms, "read", ".env") == "deny"
     assert eval_opencode_effective_permission(effective_perms, "read", ".env.local") == "deny"
     assert eval_opencode_effective_permission(effective_perms, "read", ".env.example") == "allow"
+    home_posix = pathlib.Path.home().as_posix()
+    for secret_path in (
+        f"{home_posix}/.config/fnox/live-age.txt",
+        "~/.config/fnox/age.txt",
+        f"{home_posix}/.config/tier0/secret.json",
+        "~/.config/tier0/secret.json",
+    ):
+        assert eval_opencode_effective_permission(effective_perms, "read", secret_path) == "deny", (
+            f"OpenCode paper-gatekeeper unexpectedly allows reading {secret_path}"
+        )
+        top_perms = info.get("permissions")
+        assert isinstance(top_perms, list)
+        assert eval_opencode_effective_permission(top_perms, "read", secret_path) == "deny"
     assert (
         eval_opencode_effective_permission(effective_perms, "read", "src/tier0_sota/risk.py")
         == "allow"
@@ -566,8 +579,23 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "claude-lane" in just_text and "--strict-mcp-config" in just_text
     assert "claude-lane-research" in just_text and "--with-plugins" in just_text
-    assert "review-codex" in just_text and "codex exec --sandbox read-only -o" in just_text
-    assert "review-pi" in just_text and "--exclude-tools" in just_text
+    assert "codex-review" in just_text and "alias review-codex := codex-review" in just_text
+    assert (
+        "codex exec --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false"
+        in just_text
+    )
+    assert (
+        "review-pi" in just_text
+        and "--exclude-tools" in just_text
+        and "--approve" in just_text
+        and "mcp__edgartools__*" in just_text
+    )
+    assert (
+        "review-gemini" in just_text
+        and "--approval-mode plan --sandbox --allowed-mcp-server-names "
+        "codebase-memory,nautilus-engine,xerj"
+        in just_text
+    )
     assert (
         "convergence-audit" in just_text and "scripts/run_multi_runtime_convergence.py" in just_text
     )
@@ -575,12 +603,17 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         "edit",
         "write",
         "bash",
+        "mcp__edgartools__*",
         "mcp__nautilus-engine__stage_semi_auto_order_preset",
         "mcp__xerj__xerj_hub_ask",
         "mcp__xerj__xerj_hybrid_search",
         "mcp__xerj__xerj_search",
     ):
         assert blocked_tool in just_text, f"just review-pi missing excluded tool {blocked_tool}"
+
+    claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    claude_denies = set((claude_cfg.get("permissions") or {}).get("deny") or ())
+    assert {"Read(~/.config/tier0/**)", "Read(~/.config/fnox/**)"} <= claude_denies
 
     research_mcp_path = REPO_ROOT / ".claude" / "mcp-lanes" / "research-plugins.mcp.json"
     assert research_mcp_path.is_file(), "Missing opt-in research-plugins.mcp.json"
@@ -901,19 +934,22 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     for recipe_sig in (
         "codex-review out prompt *args:",
+        "review-pi prompt *args:",
+        "review-gemini prompt *args:",
         "opencode-agent role prompt *args:",
         "omp-review prompt *args:",
     ):
         assert just_text.count(recipe_sig) == 2, f"Expected [unix]+[windows] for {recipe_sig}"
+    assert "alias review-codex := codex-review" in just_text
     assert '[script("uv", "run", "--no-sync", "python")]' in just_text
     assert '[script("bash", "-euo", "pipefail")]' in just_text
-    # Ensure zero shell string interpolation of user parameters in the 6 cross-runtime recipes.
+    # Ensure zero shell string interpolation of user parameters in the 10 cross-runtime recipes.
     section_start = just_text.index(
         "# Run a read-only cross-family OpenAI Codex conformance review"
     )
     section_end = just_text.index("# Run Dual-Flywheel compounding self-reflection")
     recipes_block = just_text[section_start:section_end]
-    assert recipes_block.count("[positional-arguments]") == 6
+    assert recipes_block.count("[positional-arguments]") == 10
     for forbidden_interp in ("{{out}}", "{{prompt}}", "{{role}}", "{{args}}"):
         assert forbidden_interp not in recipes_block, (
             f"Forbidden string interpolation {forbidden_interp} in cross-runtime just recipes"
@@ -927,10 +963,15 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         f"#!{sys.executable}\n"
         "import json, os, pathlib, sys\n"
         'stdin_data = "" if sys.stdin.isatty() else sys.stdin.read()\n'
+        "extra = {}\n"
+        'if "--mcp-config" in sys.argv:\n'
+        '    idx = sys.argv.index("--mcp-config") + 1\n'
+        '    extra["mcp_config_data"] = json.loads('
+        'pathlib.Path(sys.argv[idx]).read_text(encoding="utf-8"))\n'
         'pathlib.Path(os.environ["TIER0_STUB_OUT"]).write_text('
-        'json.dumps({"argv": sys.argv[1:], "stdin": stdin_data}), encoding="utf-8")\n'
+        'json.dumps({"argv": sys.argv[1:], "stdin": stdin_data, **extra}), encoding="utf-8")\n'
     )
-    for cli_name in ("codex", "opencode", "omp"):
+    for cli_name in ("codex", "opencode", "omp", "pi", "gemini", "claude"):
         stub_path = stub_dir / cli_name
         stub_path.write_text(stub_code, encoding="utf-8")
         stub_path.chmod(0o755)
@@ -949,10 +990,12 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     win_isolated_env["PATH"] = stub_dir.as_posix()
     win_isolated_env["TIER0_STUB_OUT"] = capture_file.as_posix()
 
-    # Extract all 3 [windows] Python recipe bodies directly from justfile.
+    # Extract all 5 [windows] Python recipe bodies directly from justfile.
     win_bodies: dict[str, str] = {}
     for sig, key in (
         ("codex-review out prompt *args:", "codex-review"),
+        ("review-pi prompt *args:", "review-pi"),
+        ("review-gemini prompt *args:", "review-gemini"),
         ("opencode-agent role prompt *args:", "opencode-agent"),
         ("omp-review prompt *args:", "omp-review"),
     ):
@@ -966,9 +1009,11 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         assert m is not None, f"Missing [windows] Python recipe body for {key}"
         win_bodies[key] = textwrap.dedent(m.group(1))
 
-    # Verify fail-closed refusal of .cmd/.bat shims on all 3 [windows] recipes (zero host PATH).
+    # Verify fail-closed refusal of .cmd/.bat shims on all 5 [windows] recipes (zero host PATH).
     for recipe_key, cli_name, sample_args in (
         ("codex-review", "codex", [out_path, "--help"]),
+        ("review-pi", "pi", ["--help"]),
+        ("review-gemini", "gemini", ["--help"]),
         ("opencode-agent", "opencode", ["paper-gatekeeper", "--help"]),
         ("omp-review", "omp", ["--help"]),
     ):
@@ -1039,11 +1084,36 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
                 "--sandbox",
                 "read-only",
                 "--strict-config",
+                "-c",
+                "mcp_servers.edgartools.enabled=false",
                 "-o",
                 out_path,
                 "--model",
                 "gpt-6.2-astra",
                 "-",
+            ],
+            "stdin": prompt,
+        }
+        win_pi = _run_win_recipe("review-pi", "pi", [prompt])
+        win_pi_argv = win_pi["argv"]
+        assert isinstance(win_pi_argv, list)
+        assert win_pi_argv[:5] == ["-p", "--mode", "json", "--no-session", "--approve"]
+        assert win_pi_argv[5] == "--exclude-tools"
+        assert "mcp__edgartools__*" in str(win_pi_argv[6])
+        assert win_pi_argv[7:] == ["--", prompt]
+
+        win_gemini = _run_win_recipe("review-gemini", "gemini", [prompt, "-m", "gemini-2.5-pro"])
+        assert win_gemini == {
+            "argv": [
+                "--approval-mode",
+                "plan",
+                "--sandbox",
+                "--allowed-mcp-server-names",
+                "codebase-memory,nautilus-engine,xerj",
+                "-p",
+                "",
+                "-m",
+                "gemini-2.5-pro",
             ],
             "stdin": prompt,
         }
@@ -1076,7 +1146,32 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     if just_bin is None or os.name == "nt":
         return
 
-    # Execute all 3 [unix] recipes live via `just` against stubs with hostile & option-like prompts.
+    # Verify claude-lane-research deduplicates mlflow/optuna into one clean --mcp-config JSON.
+    subprocess.run(  # noqa: S603
+        [just_bin, "claude-lane-research", "-p", "--help"],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    research_call = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert research_call["argv"][0] == "--mcp-config"
+    assert "--strict-mcp-config" in research_call["argv"]
+    assert research_call["argv"].count("--mcp-config") == 1
+    assert sorted(research_call["mcp_config_data"]["mcpServers"].keys()) == [
+        "alpaca-paper",
+        "codebase-memory",
+        "edgartools",
+        "mlflow",
+        "nautilus-engine",
+        "optuna",
+        "tradingview",
+        "tradingview-official",
+        "xerj",
+    ]
+
+    # Execute all 5 [unix] recipes live via `just` against stubs with hostile & option-like prompts.
     for prompt in hostile_prompts:
         subprocess.run(  # noqa: S603
             [
@@ -1100,6 +1195,8 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "--sandbox",
             "read-only",
             "--strict-config",
+            "-c",
+            "mcp_servers.edgartools.enabled=false",
             "-o",
             out_path,
             "--model",
@@ -1109,6 +1206,43 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "--",
             prompt,
         ]
+
+        subprocess.run(  # noqa: S603
+            [just_bin, "review-pi", prompt],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        pi_call = json.loads(capture_file.read_text(encoding="utf-8"))
+        assert pi_call["argv"][:5] == ["-p", "--mode", "json", "--no-session", "--approve"]
+        assert pi_call["argv"][5] == "--exclude-tools"
+        assert "mcp__edgartools__*" in str(pi_call["argv"][6])
+        assert pi_call["argv"][7:] == ["--", prompt]
+
+        subprocess.run(  # noqa: S603
+            [just_bin, "review-gemini", prompt, "-m", "gemini-2.5-pro"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(capture_file.read_text(encoding="utf-8")) == {
+            "argv": [
+                "--approval-mode",
+                "plan",
+                "--sandbox",
+                "--allowed-mcp-server-names",
+                "codebase-memory,nautilus-engine,xerj",
+                "-p",
+                "",
+                "-m",
+                "gemini-2.5-pro",
+            ],
+            "stdin": prompt,
+        }
 
         subprocess.run(  # noqa: S603
             [just_bin, "opencode-agent", "paper-gatekeeper", prompt],

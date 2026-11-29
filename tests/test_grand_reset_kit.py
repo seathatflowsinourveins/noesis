@@ -1716,6 +1716,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         "opencode",
         "omp",
         "pi",
+        "gemini",
     }
 
     # Weakening OpenCode paper-gatekeeper (including adding bash=allow) must fail closed.

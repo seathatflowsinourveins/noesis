@@ -103,7 +103,7 @@ _FALLBACK_PERF_PATH = DEFAULT_MANIFEST_DIR / "live_performance_manifest.json"
 _FALLBACK_MOVERS_PATH = DEFAULT_MANIFEST_DIR / "live_whole_market_movers_manifest.json"
 
 mcp = FastMCP("tier0-nautilus-engine")
-# MCP tool annotation hints: nine tools only read local state; the staging tool rewrites
+# MCP tool annotation hints: ten tools only read local state; the staging tool rewrites
 # the staged-ticket JSON and upserts the local DuckDB audit (no broker or network calls).
 _READ_ONLY_LOCAL = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -426,6 +426,93 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
+def get_live_tier_status_manifest(
+    data_root: str | None = None,
+    observer_path: str | None = None,
+    coverage_path: str | None = None,
+    promotion_path: str | None = None,
+) -> dict[str, Any]:
+    """Read local ADR-0029 Tier-1 observer, coverage & Tier-3 merit manifests."""
+    env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    resolved_root = Path(
+        data_root or env_root or ("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    )
+    obs_p = (
+        Path(observer_path)
+        if observer_path
+        else resolved_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
+    )
+    cov_p = (
+        Path(coverage_path)
+        if coverage_path
+        else resolved_root / "live" / "manifests" / "lossless_coverage_manifest.json"
+    )
+    prom_p = (
+        Path(promotion_path)
+        if promotion_path
+        else resolved_root / "live" / "manifests" / "live_promotion_state.json"
+    )
+
+    observer = _read_optional_json_dict(obs_p)
+    coverage = _read_optional_json_dict(cov_p)
+    promotion = _read_optional_json_dict(prom_p)
+
+    missing = [
+        label
+        for label, doc in (
+            ("observer", observer),
+            ("lossless_coverage", coverage),
+            ("live_promotion_state", promotion),
+        )
+        if doc is None
+    ]
+
+    tier3_legs: dict[str, dict[str, Any]] = {}
+    raw_legs = (promotion or {}).get("legs")
+    if isinstance(raw_legs, Mapping):
+        for leg_name, leg_info in sorted(raw_legs.items()):
+            if isinstance(leg_info, Mapping):
+                tier3_legs[str(leg_name)] = {
+                    "status": leg_info.get("status"),
+                    "live_entry_eligible": bool(leg_info.get("live_entry_eligible", False)),
+                    "latched": bool(leg_info.get("latched", False)),
+                    "hold_reasons": list(leg_info.get("hold_reasons") or ()),
+                }
+
+    unprotected_shares = (
+        observer.get("live_unprotected_shares_count")
+        if observer is not None
+        else (coverage.get("unprotected_shares_count") if coverage is not None else None)
+    )
+    live_exec_enabled = bool(
+        observer is not None
+        and observer.get("live_execution_enabled") is True
+        and any(info["live_entry_eligible"] for info in tier3_legs.values())
+    )
+
+    return {
+        "ok": observer is not None or coverage is not None or promotion is not None,
+        "read_only": True,
+        "broker_calls": 0,
+        "live_execution_enabled": live_exec_enabled,
+        "unprotected_shares_count": unprotected_shares,
+        "tier1_observer_present": observer is not None,
+        "tier1_coverage_present": coverage is not None,
+        "tier3_promotion_present": promotion is not None,
+        "tier3_legs": tier3_legs,
+        "missing": missing,
+        "paths": {
+            "observer": str(obs_p),
+            "lossless_coverage": str(cov_p),
+            "live_promotion_state": str(prom_p),
+        },
+        "observer": observer,
+        "lossless_coverage": coverage,
+        "live_promotion_state": promotion,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY_LOCAL)
 def rank_symbols_advisory(
     day: str = "2026-10-15",
     top_k: int = 10,
@@ -717,13 +804,14 @@ def stage_semi_auto_order_preset(
 
 
 def run_smoke_check() -> dict[str, Any]:
-    """Verify all 10 FastMCP tools register cleanly and pass offline checks."""
+    """Verify all 11 FastMCP tools register cleanly and pass offline checks."""
     expected = [
         "check_prewall_pit_session",
         "compute_risk_sized_stop",
         "evaluate_l1_queue_markout",
         "get_engine_backbone_status",
         "get_live_performance_manifest",
+        "get_live_tier_status_manifest",
         "get_live_watchlist_manifest",
         "inspect_venue_profile",
         "rank_symbols_advisory",
@@ -759,6 +847,7 @@ def run_smoke_check() -> dict[str, Any]:
         )
         wl_miss = get_live_watchlist_manifest(str(Path(tmp) / "missing_wl.json"))
         pf_miss = get_live_performance_manifest(str(Path(tmp) / "missing_perf.json"))
+        lt_miss = get_live_tier_status_manifest(data_root=tmp)
         l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
         rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
 
@@ -787,6 +876,9 @@ def run_smoke_check() -> dict[str, Any]:
         and staged["semi_auto_confirmed"] is False
         and wl_miss["ok"] is False
         and pf_miss["ok"] is False
+        and lt_miss["ok"] is False
+        and lt_miss["read_only"] is True
+        and lt_miss["broker_calls"] == 0
         and l1_miss["ok"] is False
         and rk_miss["ok"] is False
     )

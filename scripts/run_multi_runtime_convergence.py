@@ -24,12 +24,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tomllib
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -73,7 +74,15 @@ FORBIDDEN_SECONDARY_ARTIFACTS: tuple[str, ...] = (
     ".codex/hooks.json",
 )
 READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
-    "codex_review": ("codex", "exec", "--sandbox", "read-only"),
+    "codex_review": (
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--strict-config",
+        "-c",
+        "mcp_servers.edgartools.enabled=false",
+    ),
     "claude_gate_plan": (
         "claude",
         "--permission-mode",
@@ -82,7 +91,15 @@ READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
         ".claude/mcp-lanes/gate.mcp.json",
         "--strict-mcp-config",
     ),
-    "pi_review": ("pi", "-p", "--mode", "json", "--no-session", "--exclude-tools"),
+    "pi_review": ("pi", "-p", "--mode", "json", "--no-session", "--approve", "--exclude-tools"),
+    "gemini_review": (
+        "gemini",
+        "--approval-mode",
+        "plan",
+        "--sandbox",
+        "--allowed-mcp-server-names",
+        "codebase-memory,nautilus-engine,xerj",
+    ),
     "orca_status": ("orca-ide", "status", "--json"),
 }
 
@@ -184,6 +201,108 @@ def _probe_orca_runtime() -> dict[str, Any]:
     }
 
 
+def probe_xerj_version_parity(
+    repo_root: Path = REPO_ROOT,
+    *,
+    xerj_probe: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare host `xerj` binary version against pinned `ARG XERJ_VERSION` in Dockerfile.xerj."""
+    dockerfile = repo_root / "docker" / "Dockerfile.xerj"
+    pinned_version: str | None = None
+    if dockerfile.is_file():
+        m = re.search(r"(?m)^ARG\s+XERJ_VERSION=(\S+)", dockerfile.read_text(encoding="utf-8"))
+        if m is not None:
+            pinned_version = m.group(1).strip()
+
+    probe = dict(xerj_probe) if xerj_probe is not None else _probe_cli_version("xerj")
+    raw_ver = str(probe.get("version") or "").strip()
+    ver_match = re.search(r"(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)", raw_ver)
+    host_version = ver_match.group(1) if ver_match else None
+    installed = bool(probe.get("installed"))
+    parity_ok = bool(installed and pinned_version and host_version == pinned_version)
+    drift: str | None = None
+    if not installed:
+        drift = "xerj_host_binary_missing"
+    elif pinned_version and host_version != pinned_version:
+        drift = f"xerj_host_version_drift:{host_version}!={pinned_version}"
+    return {
+        "installed": installed,
+        "path": probe.get("path"),
+        "host_version": host_version,
+        "pinned_version": pinned_version,
+        "parity_ok": parity_ok,
+        "drift": drift,
+    }
+
+
+def probe_pi_project_trust(
+    repo_root: Path = REPO_ROOT,
+    *,
+    pi_bin: str | None = None,
+    pi_agent_mcp_path: Path | None = None,
+) -> dict[str, Any]:
+    """Check whether `pi` trusts repo `.pi/mcp.json` and avoids hardcoded prod CWD/venv."""
+    resolved = pi_bin if pi_bin is not None else shutil.which("pi")
+    installed = resolved is not None
+    project_trusted: bool | None = None
+    list_output = ""
+    if resolved is not None:
+        try:
+            proc = subprocess.run(  # noqa: S603
+                [resolved, "mcp", "list"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+            list_output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            lower_out = list_output.lower()
+            if "not trusted" in lower_out or "untrusted" in lower_out:
+                project_trusted = False
+            elif proc.returncode == 0 and any(
+                srv in lower_out for srv in ("nautilus-engine", "codebase-memory", "xerj")
+            ):
+                project_trusted = True
+        except (OSError, subprocess.SubprocessError) as exc:
+            list_output = str(exc)
+
+    global_mcp = pi_agent_mcp_path or (Path.home() / ".pi" / "agent" / "mcp.json")
+    hardcoded_prod_fields: list[str] = []
+    if global_mcp.is_file():
+        try:
+            gdoc = json.loads(global_mcp.read_text(encoding="utf-8"))
+            for srv_name, spec in (gdoc.get("mcpServers") or {}).items():
+                if not isinstance(spec, Mapping):
+                    continue
+                cwd_val = str(spec.get("cwd") or "")
+                env_map = spec.get("env") if isinstance(spec.get("env"), Mapping) else {}
+                uv_env = str(env_map.get("UV_PROJECT_ENVIRONMENT") or "")
+                if "/mnt/z/noesis" in cwd_val or "Z:\\noesis" in cwd_val:
+                    hardcoded_prod_fields.append(f"{srv_name}.cwd")
+                if uv_env.replace("\\", "/").endswith("/noesis/.venv"):
+                    hardcoded_prod_fields.append(f"{srv_name}.env.UV_PROJECT_ENVIRONMENT")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    global_worktree_safe = len(hardcoded_prod_fields) == 0
+    drift_reasons: list[str] = []
+    if installed and project_trusted is False:
+        drift_reasons.append("pi_project_untrusted")
+    if not global_worktree_safe:
+        drift_reasons.append(f"pi_global_mcp_hardcodes_prod:{','.join(hardcoded_prod_fields)}")
+    return {
+        "installed": installed,
+        "path": resolved,
+        "project_trusted": project_trusted,
+        "global_worktree_safe": global_worktree_safe,
+        "hardcoded_prod_fields": hardcoded_prod_fields,
+        "parity_ok": (project_trusted is not False) and global_worktree_safe,
+        "drift": ";".join(drift_reasons) if drift_reasons else None,
+        "sample_output": list_output.strip()[:300] if list_output else "",
+    }
+
+
 def run_repo_parity_audit(
     repo_root: Path = REPO_ROOT,
     *,
@@ -279,9 +398,17 @@ def run_repo_parity_audit(
             opencode_cfg,
             codex_cfg=codex_cfg,
         )
+        claude_denies = set((claude_cfg.get("permissions") or {}).get("deny") or ())
+        fnox_claude_ok = {"Read(~/.config/fnox/**)", "Read(~/.config/tier0/**)"} <= claude_denies
+        if not fnox_claude_ok:
+            raise ValueError(
+                ".claude/settings.json permissions.deny must include Read(~/.config/fnox/**) "
+                "and Read(~/.config/tier0/**)"
+            )
         checks["worker_and_egress_parity"] = {
             "ok": True,
             "roles_count": len(canonical_roles),
+            "claude_secret_path_denies_ok": fnox_claude_ok,
             "enforcement": worker_parity["paper_gatekeeper_enforcement"],
         }
     except Exception as exc:  # noqa: BLE001
@@ -311,19 +438,34 @@ def run_repo_parity_audit(
         checks["generated_runtime_copies"] = {"ok": False, "error": str(exc)}
         errors.append(f"generated_agent_error:{exc}")
 
-    # 7. Research opt-in MCP profile & read-only review recipes present
+    # 7. Research opt-in MCP profile & read-only review recipes present (Codex, Pi, Gemini, Claude)
     research_mcp_path = repo_root / ".claude" / "mcp-lanes" / "research-plugins.mcp.json"
     justfile_path = repo_root / "justfile"
     just_txt = justfile_path.read_text(encoding="utf-8") if justfile_path.is_file() else ""
+    codex_surface_ok = (
+        "codex-review" in just_txt and "mcp_servers.edgartools.enabled=false" in just_txt
+    )
+    pi_surface_ok = (
+        "review-pi" in just_txt and "mcp__edgartools__*" in just_txt and "--approve" in just_txt
+    )
+    gemini_surface_ok = (
+        "review-gemini" in just_txt
+        and "--approval-mode plan" in just_txt
+        and "--allowed-mcp-server-names" in just_txt
+    )
     surface_ok = (
         research_mcp_path.is_file()
-        and "review-codex" in just_txt
-        and "review-pi" in just_txt
+        and codex_surface_ok
+        and pi_surface_ok
+        and gemini_surface_ok
         and "claude-lane-research" in just_txt
     )
     checks["cross_runtime_surfaces"] = {
         "ok": surface_ok,
         "research_plugins_mcp_present": research_mcp_path.is_file(),
+        "codex_review_surface_ok": codex_surface_ok,
+        "pi_review_surface_ok": pi_surface_ok,
+        "gemini_review_surface_ok": gemini_surface_ok,
         "read_only_command_profiles": {
             key: list(cmd) for key, cmd in READ_ONLY_COMMAND_PROFILES.items()
         },
@@ -354,17 +496,30 @@ def run_convergence_audit(
             "mode": "offline",
             "orca": {"skipped": True},
             "omniroute": {"skipped": True},
+            "xerj_parity": {"skipped": True},
+            "pi_project_trust": {"skipped": True},
             "runtimes": {},
+            "drift_items": [],
         }
     else:
+        xerj_parity = probe_xerj_version_parity(repo_root)
+        pi_trust = probe_pi_project_trust(repo_root)
+        drift_items: list[str] = []
+        if xerj_parity.get("drift"):
+            drift_items.append(str(xerj_parity["drift"]))
+        if pi_trust.get("drift"):
+            drift_items.append(str(pi_trust["drift"]))
         host_probes = {
             "mode": "live",
             "orca": _probe_orca_runtime(),
             "omniroute": probe_omniroute_health(omniroute_base_url),
+            "xerj_parity": xerj_parity,
+            "pi_project_trust": pi_trust,
             "runtimes": {
                 name: _probe_cli_version(name)
-                for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy")
+                for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy", "xerj")
             },
+            "drift_items": drift_items,
         }
 
     report: dict[str, Any] = {
@@ -446,9 +601,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.offline
             else f"reachable={omni.get('reachable')} combos={omni.get('combo_count', 0)}"
         )
+        drift_count = len(report["host_probes"].get("drift_items") or ())
         print(
             f"MULTI_RUNTIME_CONVERGENCE_{status_tag}=1 "
             f"open_gaps={report['open_gaps_count']} "
+            f"host_drift={drift_count} "
             f"agents_md_bytes={agents_bytes}/{AGENTS_MD_MAX_BYTES} "
             f"mcp_parity={mcp_count} "
             f"omniroute=({omni_summary})"

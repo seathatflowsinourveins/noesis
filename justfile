@@ -1329,41 +1329,41 @@ claude-lane lane *args:
 claude-lane lane *args:
     $ErrorActionPreference = 'Stop'; $map = @{ sim = 'sim'; 'sim-backtest' = 'sim'; paper = 'paper'; tv = 'tv'; 'half-auto-tv' = 'tv'; live = 'gate'; gate = 'gate'; research = 'research-plugins'; 'research-plugins' = 'research-plugins' }; if (-not $map.ContainsKey('{{lane}}')) { throw "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate, research)" }; $cfgs = @(".claude/mcp-lanes/$($map['{{lane}}']).mcp.json"); $rawArgs = @({{args}}); $passArgs = @(); foreach ($a in $rawArgs) { if ($a -eq '--with-plugins') { $cfgs += '.claude/mcp-lanes/research-plugins.mcp.json' } else { $passArgs += $a } }; & claude --mcp-config @cfgs --strict-mcp-config @passArgs; exit $LASTEXITCODE
 
-# Launch Claude Code with opt-in read-only/paper research MCP plugins (mlflow, optuna, alpaca-paper, tradingview; ADR-0033 R7)
+# Launch Claude Code with opt-in read-only/paper research MCP plugins (deduplicating sim.mcp.json + research-plugins.mcp.json; ADR-0033 R7)
 [unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
 claude-lane-research *args:
-    exec claude --mcp-config .claude/mcp-lanes/sim.mcp.json .claude/mcp-lanes/research-plugins.mcp.json --strict-mcp-config {{args}}
+    tmp_cfg="$(mktemp /tmp/tier0-claude-research-XXXXXX.json)"
+    trap 'rm -f "$tmp_cfg"' EXIT
+    {{uv_run}} python -c 'import json, pathlib, sys; merged = {}; [merged.update(json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["mcpServers"]) for p in sys.argv[2:]]; pathlib.Path(sys.argv[1]).write_text(json.dumps({"mcpServers": merged}, indent=2) + "\n", encoding="utf-8")' "$tmp_cfg" .claude/mcp-lanes/sim.mcp.json .claude/mcp-lanes/research-plugins.mcp.json
+    claude --mcp-config "$tmp_cfg" --strict-mcp-config "$@"
 
-# Launch Claude Code with opt-in read-only/paper research MCP plugins (mlflow, optuna, alpaca-paper, tradingview; ADR-0033 R7)
+# Launch Claude Code with opt-in read-only/paper research MCP plugins (deduplicating sim.mcp.json + research-plugins.mcp.json; ADR-0033 R7)
 [windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
 claude-lane-research *args:
-    & claude --mcp-config .claude/mcp-lanes/sim.mcp.json .claude/mcp-lanes/research-plugins.mcp.json --strict-mcp-config {{args}}; exit $LASTEXITCODE
-
-# Run a mechanically read-only Codex conformance review writing the final report to `out` (ADR-0033)
-[unix]
-review-codex out prompt *args:
-    exec codex exec --sandbox read-only -o "{{out}}" {{args}} "{{prompt}}"
-
-# Run a mechanically read-only Codex conformance review writing the final report to `out` (ADR-0033)
-[windows]
-review-codex out prompt *args:
-    & codex exec --sandbox read-only -o '{{out}}' {{args}} '{{prompt}}'; exit $LASTEXITCODE
-
-# Run a mechanically read-only Pi 1.7.0 JSON review blocking edit/write/bash and all 16 MCP write/off-node tools (ADR-0033 R3)
-[unix]
-review-pi prompt *args:
-    exec pi -p --mode json --no-session --exclude-tools "edit,write,bash,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__codebase-memory__delete_project,mcp__codebase-memory__index_repository,mcp__codebase-memory__ingest_traces,mcp__codebase-memory__manage_adr,mcp__xerj__xerj_autoindex_remove,mcp__xerj__xerj_brain_link,mcp__xerj__xerj_brain_unlink,mcp__xerj__xerj_corpus_feedback,mcp__xerj__xerj_field_report,mcp__xerj__xerj_hub_ask,mcp__xerj__xerj_hub_def,mcp__xerj__xerj_hybrid_search,mcp__xerj__xerj_memory_store,mcp__xerj__xerj_search,mcp__xerj__xerj_sources" {{args}} "{{prompt}}"
-
-# Run a mechanically read-only Pi 1.7.0 JSON review blocking edit/write/bash and all 16 MCP write/off-node tools (ADR-0033 R3)
-[windows]
-review-pi prompt *args:
-    & pi -p --mode json --no-session --exclude-tools 'edit,write,bash,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__codebase-memory__delete_project,mcp__codebase-memory__index_repository,mcp__codebase-memory__ingest_traces,mcp__codebase-memory__manage_adr,mcp__xerj__xerj_autoindex_remove,mcp__xerj__xerj_brain_link,mcp__xerj__xerj_brain_unlink,mcp__xerj__xerj_corpus_feedback,mcp__xerj__xerj_field_report,mcp__xerj__xerj_hub_ask,mcp__xerj__xerj_hub_def,mcp__xerj__xerj_hybrid_search,mcp__xerj__xerj_memory_store,mcp__xerj__xerj_search,mcp__xerj__xerj_sources' {{args}} '{{prompt}}'; exit $LASTEXITCODE
+    import json, pathlib, shutil, subprocess, sys, tempfile
+    exe = shutil.which("claude.exe") or shutil.which("claude")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    merged = {}
+    for p in (".claude/mcp-lanes/sim.mcp.json", ".claude/mcp-lanes/research-plugins.mcp.json"):
+        merged.update(json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["mcpServers"])
+    with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
+        json.dump({"mcpServers": merged}, tf, indent=2)
+        tmp_path = pathlib.Path(tf.name)
+    try:
+        raise SystemExit(subprocess.run([exe, "--mcp-config", str(tmp_path), "--strict-mcp-config", *sys.argv[1:]], check=False).returncode)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 # Run tracked multi-runtime convergence & parity audit (retires off-repo Bash loop, ADR-0033 R5)
 convergence-audit *args:
     {{uv_run}} python scripts/run_multi_runtime_convergence.py {{args}}
 
-# Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, ADR-0033)
+# Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, disabling edgartools egress, ADR-0033)
 [unix]
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
@@ -1371,9 +1371,9 @@ codex-review out prompt *args:
     out="$1"
     prompt="$2"
     shift 2
-    exec codex exec --sandbox read-only --strict-config -o "$out" "$@" -- "$prompt"
+    exec codex exec --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false -o "$out" "$@" -- "$prompt"
 
-# Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, ADR-0033)
+# Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, disabling edgartools egress, ADR-0033)
 [windows]
 [positional-arguments]
 [script("uv", "run", "--no-sync", "python")]
@@ -1385,7 +1385,83 @@ codex-review out prompt *args:
     out, prompt, *extra = sys.argv[1:]
     raise SystemExit(
         subprocess.run(
-            [exe, "exec", "--sandbox", "read-only", "--strict-config", "-o", out, *extra, "-"],
+            [exe, "exec", "--sandbox", "read-only", "--strict-config", "-c", "mcp_servers.edgartools.enabled=false", "-o", out, *extra, "-"],
+            input=prompt,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        ).returncode
+    )
+
+alias review-codex := codex-review
+
+# Run a mechanically read-only Pi 1.7.0 JSON review blocking edit/write/bash, edgartools, and all 16 MCP write/off-node tools (ADR-0033 R3)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+review-pi prompt *args:
+    prompt="$1"
+    shift 1
+    exec pi -p --mode json --no-session --approve --exclude-tools "edit,write,bash,mcp__edgartools__*,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__codebase-memory__delete_project,mcp__codebase-memory__index_repository,mcp__codebase-memory__ingest_traces,mcp__codebase-memory__manage_adr,mcp__xerj__xerj_autoindex_remove,mcp__xerj__xerj_brain_link,mcp__xerj__xerj_brain_unlink,mcp__xerj__xerj_corpus_feedback,mcp__xerj__xerj_field_report,mcp__xerj__xerj_hub_ask,mcp__xerj__xerj_hub_def,mcp__xerj__xerj_hybrid_search,mcp__xerj__xerj_memory_store,mcp__xerj__xerj_search,mcp__xerj__xerj_sources" "$@" -- "$prompt"
+
+# Run a mechanically read-only Pi 1.7.0 JSON review blocking edit/write/bash, edgartools, and all 16 MCP write/off-node tools (ADR-0033 R3)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+review-pi prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("pi.exe") or shutil.which("pi")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    prompt, *extra = sys.argv[1:]
+    excluded = (
+        "edit,write,bash,mcp__edgartools__*,"
+        "mcp__nautilus-engine__stage_semi_auto_order_preset,"
+        "mcp__codebase-memory__delete_project,"
+        "mcp__codebase-memory__index_repository,"
+        "mcp__codebase-memory__ingest_traces,"
+        "mcp__codebase-memory__manage_adr,"
+        "mcp__xerj__xerj_autoindex_remove,"
+        "mcp__xerj__xerj_brain_link,"
+        "mcp__xerj__xerj_brain_unlink,"
+        "mcp__xerj__xerj_corpus_feedback,"
+        "mcp__xerj__xerj_field_report,"
+        "mcp__xerj__xerj_hub_ask,"
+        "mcp__xerj__xerj_hub_def,"
+        "mcp__xerj__xerj_hybrid_search,"
+        "mcp__xerj__xerj_memory_store,"
+        "mcp__xerj__xerj_search,"
+        "mcp__xerj__xerj_sources"
+    )
+    raise SystemExit(
+        subprocess.run(
+            [exe, "-p", "--mode", "json", "--no-session", "--approve", "--exclude-tools", excluded, *extra, "--", prompt],
+            check=False,
+        ).returncode
+    )
+
+# Run a mechanically read-only Gemini CLI conformance review (`--approval-mode plan --sandbox`, excluding edgartools off-node egress)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+review-gemini prompt *args:
+    prompt="$1"
+    shift 1
+    exec gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj -p "" "$@" < <(printf '%s' "$prompt")
+
+# Run a mechanically read-only Gemini CLI conformance review (`--approval-mode plan --sandbox`, excluding edgartools off-node egress)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+review-gemini prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("gemini.exe") or shutil.which("gemini")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    prompt, *extra = sys.argv[1:]
+    raise SystemExit(
+        subprocess.run(
+            [exe, "--approval-mode", "plan", "--sandbox", "--allowed-mcp-server-names", "codebase-memory,nautilus-engine,xerj", "-p", "", *extra],
             input=prompt,
             text=True,
             encoding="utf-8",
@@ -1717,12 +1793,24 @@ live-telemetry:
       echo "Observer manifest unavailable"
     fi
     echo "=== tier0-live-supervisor.service ==="
-    systemctl is-active tier0-live-supervisor.service || true
-    for name in paper_farm_execution_status.json lossless_coverage_manifest.json; do
+    supervisor_state="inactive"
+    if command -v systemctl >/dev/null 2>&1; then
+      supervisor_state="$(systemctl is-active tier0-live-supervisor.service 2>/dev/null || true)"
+      supervisor_state="${supervisor_state:-inactive}"
+    fi
+    echo "supervisor_state=$supervisor_state"
+    for name in paper_farm_execution_status.json lossless_coverage_manifest.json live_promotion_state.json; do
       path="$data_root/live/manifests/$name"
       echo "=== $path ==="
-      cat "$path" || status=1
-      echo
+      if [[ -f "$path" ]]; then
+        cat "$path" || status=1
+        echo
+      elif [[ "$supervisor_state" == "active" ]]; then
+        echo "MISSING_WHILE_ACTIVE: $path" >&2
+        status=1
+      else
+        echo "NOT_STARTED (tier0-live-supervisor.service is $supervisor_state; manifest absent: $path)"
+      fi
     done
     exit "$status"
 

@@ -1886,6 +1886,8 @@ def _expected_opencode_agent_permissions(
         {"action": "read", "resource": "*.env", "effect": "deny"},
         {"action": "read", "resource": "*.env.*", "effect": "deny"},
         {"action": "read", "resource": "*.env.example", "effect": "allow"},
+        {"action": "read", "resource": "**/.config/fnox/**", "effect": "deny"},
+        {"action": "read", "resource": "**/.config/tier0/**", "effect": "deny"},
     ]
     for builtin in _OPENCODE_GATEKEEPER_READ_ONLY_BUILTINS:
         if builtin != "read":
@@ -2225,6 +2227,32 @@ def _verify_runtime_worker_parity(
                     )
                 if eval_opencode_effective_permission(role_perms, "read", ".env") != "deny":
                     raise ValueError(f"OpenCode read-only {role_name} must deny reading .env")
+                home_posix = Path.home().as_posix()
+                for secret_path in (
+                    f"{home_posix}/.config/fnox/live-age.txt",
+                    "~/.config/fnox/age.txt",
+                    f"{home_posix}/.config/tier0/secret.json",
+                    "~/.config/tier0/secret.json",
+                ):
+                    if (
+                        eval_opencode_effective_permission(role_perms, "read", secret_path)
+                        != "deny"
+                    ):
+                        raise ValueError(
+                            f"OpenCode read-only {role_name} must deny secret path {secret_path}"
+                        )
+                top_perms = opencode_cfg.get("permissions")
+                if not isinstance(top_perms, list) or any(
+                    eval_opencode_effective_permission(top_perms, "read", secret_path) != "deny"
+                    for secret_path in (
+                        f"{home_posix}/.config/fnox/live-age.txt",
+                        f"{home_posix}/.config/tier0/secret.json",
+                    )
+                ):
+                    raise ValueError(
+                        "opencode.json top-level permissions must deny **/.config/fnox/** "
+                        "and **/.config/tier0/**"
+                    )
                 if (
                     eval_opencode_effective_permission(role_perms, "read", "src/tier0_sota/risk.py")
                     != "allow"
@@ -2300,15 +2328,17 @@ def _verify_runtime_worker_parity(
                 "permissionMode=plan + effort=xhigh + maxTurns=25"
             ),
             "codex": (
-                "session --sandbox read-only + agent [features] shell_tool=false + "
+                "session --sandbox read-only --strict-config "
+                "-c mcp_servers.edgartools.enabled=false + agent [features] shell_tool=false + "
                 "model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools "
                 "(16 MCP write/off-node tools)"
             ),
             "opencode": (
                 "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit "
-                "zero-wildcard read-only inspection allowlist (6 built-ins with .env denied + "
-                "31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, "
-                "webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25"
+                "zero-wildcard read-only inspection allowlist (6 built-ins with .env, "
+                "**/.config/fnox/**, and **/.config/tier0/** denied + 32 local read-only MCP "
+                "tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, "
+                "edgartools_*, write/off-node MCP & unknown tools) + steps=25"
             ),
             "omp": (
                 f"isReadOnlyAgent=true (tools={','.join(omp_gk_tools)} subset of "
@@ -2316,8 +2346,12 @@ def _verify_runtime_worker_parity(
                 "`--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)"
             ),
             "pi": (
-                "just review-pi: pi -p --mode json --no-session --exclude-tools blocking "
-                "edit, write, bash, and all 16 MCP write/off-node tools"
+                "just review-pi: pi -p --mode json --no-session --approve --exclude-tools "
+                "blocking edit, write, bash, mcp__edgartools__*, and 16 MCP write/off-node tools"
+            ),
+            "gemini": (
+                "just review-gemini: gemini --approval-mode plan --sandbox "
+                "--allowed-mcp-server-names codebase-memory,nautilus-engine,xerj"
             ),
         },
     }
@@ -2375,6 +2409,10 @@ def build_llm_harness_manifest(
             "primary_scripts": [
                 "scripts/launch_clean_lanes.ps1",
                 "scripts/nautilus_mcp_server.py",
+                "scripts/run_compounding_reflection.py",
+                "scripts/run_sim_backtest_tearsheet_suite.py",
+                "scripts/generate_ml4t_and_shap_tearsheets.py",
+                "scripts/build_persymbol_e2e_manifest.py",
                 "evals/formal_risk_z3.py",
             ],
             "manifest_artifacts": [
@@ -2402,6 +2440,8 @@ def build_llm_harness_manifest(
                 "pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1",
             ],
             "primary_scripts": [
+                "justfile (just paper-farm)",
+                "src/tier0_sota/live/tca_parity.py",
                 "scripts/run_live_paper_farm.ps1",
                 "scripts/launch_clean_lanes.ps1",
                 "scripts/setup_clean_ecosystem.ps1",
@@ -2436,12 +2476,18 @@ def build_llm_harness_manifest(
             "paper_confirm_api": (
                 "src/tier0_sota/live/execution.py::submit_confirmed_tv_preset_paper"
             ),
+            "live_confirm_entrypoint": "just tv-confirm-live",
+            "live_confirm_api": (
+                "src/tier0_sota/live/execution.py::submit_confirmed_tv_preset_live"
+            ),
+            "live_confirm_venue": "ALPACA_LIVE_PRO_LINE_1000",
             "paper_only": True,
             "live_execution_enabled": False,
-            "paper_farm_combined_rpm": 3600,
+            "paper_farm_combined_rpm": 6000,
+            "paper_farm_exit_reserve_rpm": 600,
             "stage5_sandbox_spec_venue": "ALPACA_LIVE_PRO_LINE_1000",
             "stage5_sandbox_spec_rpm": 1000,
-            "stage5_sandbox_spec_status": "LIVE_REFUSED_PAPER_ONLY_SANDBOX_SPEC",
+            "stage5_sandbox_spec_status": "ADR_0029_TIERS_1_2_STANDING_TIER3_GATED",
             "manifest_artifacts": [
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\live_half_auto_tickets.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\LIVE_HALF_AUTO_ORDER_TICKETS.md",
@@ -2471,23 +2517,48 @@ def build_llm_harness_manifest(
             ),
             "upstream_gates": [
                 "just check",
+                "just adr-check",
                 "just fnox-check",
                 "just docs-build",
+                "just live-self-check",
+                "just live-telemetry",
+                "just live-tier3",
                 "prek run --all-files",
                 "zizmor --offline --persona=pedantic .",
                 "pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1",
             ],
             "primary_scripts": [
+                "scripts/live_release.sh",
+                "src/tier0_sota/live/runner.py",
+                "src/tier0_sota/live/merit.py",
                 "evals/formal_risk_z3.py",
                 "evals/tier0_inspect_eval.py",
                 "scripts/sync_manifest.py",
                 "scripts/grand_reset/verify_grand_reset.ps1",
             ],
+            "adr_0029_tiers": {
+                "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
+                "fnox_profile": "live",
+                "live_execution_enabled_default": False,
+                "tier1_unattended": [
+                    "just live-telemetry",
+                    "just live-self-check",
+                    "just live-up",
+                    "just live-down",
+                ],
+                "tier2_operator_confirmed": ["just tv-confirm-live"],
+                "tier3_merit_gated": ["just live-tier3", "src/tier0_sota/live/merit.py"],
+                "hard_refused_venues": ["IBKR_LIVE_3000", "ALPACA_LIVE_ELITE_SMART_ROUTER"],
+                "forbidden_live_ports": [4001, 7496, 8798, 8796],
+            },
             "manifest_artifacts": [
                 "ARCHITECTURE_MANIFEST.json",
                 "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
                 "LLM_HARNESS_MANIFEST.json",
                 "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
+                "Z:\\sota-data\\manifests\\live_account_tier1_telemetry_manifest.json",
+                "Z:\\sota-data\\live\\manifests\\lossless_coverage_manifest.json",
+                "Z:\\sota-data\\live\\manifests\\live_promotion_state.json",
             ],
         },
     }
@@ -2708,6 +2779,7 @@ def build_llm_harness_manifest(
         },
         "lead_lanes_topology": {
             "control_plane": {
+                "governance_spine_role": "tier0-grand-central",
                 "agy_swarm_coordinator": "Antigravity /swarm",
                 "orca_orchestration": "127.0.0.1:6768",
                 "claude_main_lead": "/mnt/z/noesis (main)",
