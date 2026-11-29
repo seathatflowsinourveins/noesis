@@ -1,0 +1,13 @@
+# Declarative upstream XERJ v1.0.0-rc.104 configuration (mounted read-only at /etc/xerj/xerj.toml).
+# Routes new semantic/memory indices to local Ollama `embeddinggemma-2:740m-q8_0` over the
+# host-to-Docker bridge (`tier0-ollama-docker-bridge.service` -> `172.18.0.1:11434`) with safe
+# lexical fallback under `mode = "auto"`, and raises `max_fields_per_index` from 500 to 2000.
+
+[embedding]
+mode = "auto"
+default_endpoint = "http://172.18.0.1:11434/v1/embeddings"
+default_model = "embeddinggemma-2:740m-q8_0"
+timeout_ms = 30000
+
+[limits]
+max_fields_per_index = 2000
