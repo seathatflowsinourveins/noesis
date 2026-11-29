@@ -574,7 +574,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "marimo[sql]==0.26.0",
         "--host 127.0.0.1",
         "--port 2718",
-        "--token-password-file",
+        "--no-token",
         "LIVE_EXECUTION_ENABLED=false",
         "PAPER_ONLY=true",
         "MemoryMax=",
@@ -582,6 +582,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "WantedBy=default.target",
     ):
         assert tok in marimo_unit, f"tier0-marimo-workbench.service missing {tok!r}"
+    assert "--token-password-file" not in marimo_unit
+    assert "marimo_token" not in marimo_unit
     assert "/mnt/z/noesis/docker/marimo/scratchpad.py" in marimo_unit
     assert "tier0_sota_workbench.py" not in marimo_unit
     assert "--with altair" not in marimo_unit

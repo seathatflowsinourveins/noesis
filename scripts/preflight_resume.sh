@@ -442,7 +442,9 @@ for espec in "${EXTENDED_PORTAL_SPECS[@]}"; do
   if [[ "$epcode" =~ ^[23][0-9][0-9]$ ]]; then
     epok="true"
     EXTENDED_PORTALS_HEALTHY=$((EXTENDED_PORTALS_HEALTHY + 1))
-    if [[ "$epname" == "marimo-workbench" && "$epcode" =~ ^30[23]$ ]]; then
+    if [[ "$epname" == "marimo-workbench" && "$epcode" == "200" ]]; then
+      epnote="passwordless_loopback=true http_code=${epcode}"
+    elif [[ "$epname" == "marimo-workbench" && "$epcode" =~ ^30[23]$ ]]; then
       epnote="token_guarded=true http_code=${epcode}"
     fi
   fi
