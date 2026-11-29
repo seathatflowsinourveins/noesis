@@ -825,6 +825,7 @@ def compute_progressive_trailing_stop(
     r_lock_tiers: Sequence[tuple[Decimal, Decimal, Decimal, Decimal]] | None = None,
     enable_half_r_micro_lock: bool = True,
     min_trail_floor_mult: Decimal = _ONE,
+    non_noise_min_trail_pct: Decimal | None = None,
 ) -> tuple[Decimal, int, Decimal]:
     """4-tier progressive lossless trailing bounded strictly by immutable risk.py cap."""
     prof = profile or (get_session_protection_profile(session) if session is not None else None)
@@ -837,11 +838,18 @@ def compute_progressive_trailing_stop(
     if not all(v.is_finite() and v > _ZERO for v in (entry, fav, cur)):
         raise ValueError("entry_price, favorable_extreme, current_stop must be > 0")
     cap, hard = _hard_stop(entry, side, prof)
+    nn_trail = (
+        min(cap, _dec_nonneg(non_noise_min_trail_pct, "non_noise_min_trail_pct", strict_pos=True))
+        if non_noise_min_trail_pct is not None
+        else None
+    )
     is_l, better = side == "LONG", (max if side == "LONG" else min)
     behind = (lambda a, b: a < b) if is_l else (lambda a, b: a > b)
     q_stop = lambda p: _rk.quantize_rule_612(p, side=side, is_stop=True)  # noqa: E731
     fav_, cand = better(entry, fav), better(hard, q_stop(cur))
     base_trail = min(cap, max(prof.min_trail_pct * floor_mult, natr * prof.natr_trail_mult))
+    if nn_trail is not None and not enable_half_r_micro_lock:
+        base_trail = min(cap, max(base_trail, nn_trail))
     eff_trail, tier = base_trail, 0
     fav_gain = (fav_ - entry) if is_l else (entry - fav_)
     eff_be_trigger = (
@@ -887,6 +895,11 @@ def compute_progressive_trailing_stop(
         tr_raw = max(_rk.TICK_SUB_DOLLAR, fav_ * (_ONE - eff_trail if is_l else _ONE + eff_trail))
         if behind(tr_s := q_stop(tr_raw), fav_):
             cand = better(cand, tr_s)
+        if nn_trail is not None and enable_half_r_micro_lock:
+            nn_raw = max(_rk.TICK_SUB_DOLLAR, fav_ * (_ONE - nn_trail if is_l else _ONE + nn_trail))
+            if behind(nn_s := q_stop(nn_raw), fav_):
+                cand = better(cand, nn_s)
+            eff_trail = min(eff_trail, nn_trail)
     return better(cur if not behind(cur, hard) else hard, cand), tier, eff_trail
 
 
@@ -959,6 +972,7 @@ def compute_non_noise_min_trail_spec(
     venue_profile: str = "ALPACA_PAPER_1000",
     cost_bps_per_side: Decimal | int | float | str = Decimal("4.0"),
     profile_override: SessionProtectionProfile | None = None,
+    calibrated_min_trailing_pct: Decimal | int | float | str | None = None,
 ) -> dict[str, Any]:
     """Compute exact Decimal per-symbol, per-situation 24/5 non-noise lossless trailing spec."""
     sym = str(symbol).strip().upper()
@@ -970,6 +984,11 @@ def compute_non_noise_min_trail_spec(
     natr_d = _dec_nonneg(natr_pct, "natr_pct")
     spread_d = _dec_nonneg(spread_bps, "spread_bps")
     cost_d = _dec_nonneg(cost_bps_per_side, "cost_bps_per_side")
+    cal_d = (
+        _dec_nonneg(calibrated_min_trailing_pct, "calibrated_min_trailing_pct", strict_pos=True)
+        if calibrated_min_trailing_pct is not None
+        else None
+    )
 
     sched_key, sp_map = select_pooled_trailing_schedule(natr_d)
     prof = (
@@ -998,7 +1017,12 @@ def compute_non_noise_min_trail_spec(
     arch_key = str(archetype).strip().upper() or "EARLY_EP_MOMENTUM_BURST"
     situation_mult = _ARCHETYPE_TRAIL_MULTS.get(arch_key, Decimal("0.30"))
     raw_trail = max(fee_and_spread_noise_floor, situation_mult * natr_d, two_tick_pct)
-    non_noise_min_trail_pct = min(cap, raw_trail.quantize(_PCT_Q6, rounding=ROUND_CEILING))
+    if cal_d is not None:
+        spread_floor = (spread_d * Decimal("1.5")) / _BPS_DIV
+        cal_clamped = min(cap, max(cal_d, two_tick_pct, spread_floor))
+        non_noise_min_trail_pct = min(cap, cal_clamped.quantize(_PCT_Q6, rounding=ROUND_CEILING))
+    else:
+        non_noise_min_trail_pct = min(cap, raw_trail.quantize(_PCT_Q6, rounding=ROUND_CEILING))
     fast_sell_non_noise_reversal_pct = non_noise_min_trail_pct
     ultra_liquid_tier = (
         entry_d >= Decimal("10") and spread_d <= Decimal("6") and natr_d <= Decimal("0.015")
@@ -1055,6 +1079,7 @@ def compute_non_noise_min_trail_spec(
         "rule612_tick_pct": rule612_tick_pct,
         "situation_mult": situation_mult,
         "non_noise_min_trail_pct": non_noise_min_trail_pct,
+        "calibrated_min_trailing_pct_applied": cal_d is not None,
         "fast_sell_non_noise_reversal_pct": fast_sell_non_noise_reversal_pct,
         "ultra_liquid_tier": ultra_liquid_tier,
         "adaptive_breakeven_trigger_pct": adaptive_breakeven_trigger_pct,
@@ -1106,6 +1131,9 @@ class SignalBacktestResult:
     rth_market_entries: int = 0
     rth_limit_oto_entries: int = 0
     oto_emulated_stops: int = 0
+    reentry_loser_blocks: int = 0
+    fast_sell_exits: int = 0
+    unprotected_shares_count: int = 0
 
 
 class SignalExecutionConfig(StrategyConfig):
@@ -1146,6 +1174,11 @@ class SignalExecutionConfig(StrategyConfig):
         r_lock_preset: str | None = None,
         enable_half_r_micro_lock: bool = True,
         min_trail_floor_mult: Decimal = _ONE,
+        min_reentry_lock_tier: int = 0,
+        archetype: str = "EARLY_EP_MOMENTUM_BURST",
+        min_trailing_pct_override: Decimal | None = None,
+        calibrated_min_trailing_pct: Decimal | None = None,
+        enable_non_noise_fast_sell: bool = False,
     ) -> None:
         del strategy_id, order_id_tag
         super().__init__()
@@ -1188,6 +1221,25 @@ class SignalExecutionConfig(StrategyConfig):
         self.min_trail_floor_mult = max(
             _ONE, _dec_nonneg(min_trail_floor_mult, "min_trail_floor_mult", strict_pos=True)
         )
+        self.min_reentry_lock_tier = _chk_n(min_reentry_lock_tier, "min_reentry_lock_tier", 0)
+        self.archetype = str(archetype).strip().upper() or "EARLY_EP_MOMENTUM_BURST"
+        raw_mt_ovr = (
+            calibrated_min_trailing_pct
+            if calibrated_min_trailing_pct is not None
+            else min_trailing_pct_override
+        )
+        if raw_mt_ovr is not None:
+            mt_ovr = _dec_nonneg(raw_mt_ovr, "min_trailing_pct_override", strict_pos=True)
+            if mt_ovr > _rk.MAX_STOP_LOSS_PCT:
+                raise ValueError(
+                    f"min_trailing_pct_override={mt_ovr} exceeds "
+                    f"MAX_STOP_LOSS_PCT={_rk.MAX_STOP_LOSS_PCT}"
+                )
+            self.min_trailing_pct_override: Decimal | None = mt_ovr
+        else:
+            self.min_trailing_pct_override = None
+        self.calibrated_min_trailing_pct = self.min_trailing_pct_override
+        self.enable_non_noise_fast_sell = bool(enable_non_noise_fast_sell)
 
 
 class SignalExecutionStrategy(Strategy):
@@ -1216,6 +1268,9 @@ class SignalExecutionStrategy(Strategy):
         self.auto_reverses = self.auto_reentries = self.max_lock_tier = 0
         self.outside_rth_limit_entries = self.rth_market_entries = 0
         self.rth_limit_oto_entries = self.oto_emulated_stops = 0
+        self.reentry_loser_blocks = self.fast_sell_exits = 0
+        self._cur_trade_lock_tier = 0
+        self._last_closed_profit_lock_eligible = True
         self._reentry_count, self._reversing, self._last_closed_ts_ns = 0, False, -1
         self._halt_triggered = self._closing = self._replacing_stop = self._deferred_guard = False
         self._stop_session: SessionOrClosed | None = None
@@ -1290,6 +1345,7 @@ class SignalExecutionStrategy(Strategy):
             self.breaker = _rk.DailyDrawdownBreaker(max(Decimal("0.01"), eq))
             self._halt_triggered = eq <= _ZERO
             self._last_closed_side, self._reentry_count = None, 0
+            self._last_closed_profit_lock_eligible = True
         self._session_date = sday
 
     def _submit_entry(self, iid: nm.InstrumentId, side: Side, ref: Decimal, ts_ns: int) -> bool:
@@ -1410,9 +1466,11 @@ class SignalExecutionStrategy(Strategy):
             session=sess,
             natr_pct=natr,
             spread_bps=self.cfg.spread_bps,
+            archetype=self.cfg.archetype,
             venue_profile=self.cfg.venue_profile,
             cost_bps_per_side=self.cfg.cost_bps_per_side,
             profile_override=prof,
+            calibrated_min_trailing_pct=self.cfg.min_trailing_pct_override,
         )
 
     def _replace_stop(self, pos: Any, sess: SessionOrClosed, ts_ns: int, *, trailing: bool) -> None:
@@ -1432,11 +1490,29 @@ class SignalExecutionStrategy(Strategy):
         natr = max(_ZERO, atr_dec / ref_px)
         if trailing and self._fav_ext is not None:
             use_adapt = self.cfg.enable_adaptive_lossless_be and self.cfg.enable_half_r_micro_lock
+            need_spec = (
+                use_adapt
+                or self.cfg.enable_non_noise_fast_sell
+                or self.cfg.min_trailing_pct_override is not None
+            )
             tspec = (
-                self._adaptive_trail_spec(iid, entry, side, sess, natr, prof) if use_adapt else None
+                self._adaptive_trail_spec(iid, entry, side, sess, natr, prof) if need_spec else None
             )
             eff_be_ovr: Decimal | None = (
-                tspec["adaptive_breakeven_trigger_pct"] if tspec is not None else None
+                tspec["adaptive_breakeven_trigger_pct"]
+                if (use_adapt and tspec is not None)
+                else None
+            )
+            eff_nn_trail: Decimal | None = (
+                tspec["non_noise_min_trail_pct"]
+                if (
+                    tspec is not None
+                    and (
+                        self.cfg.min_trailing_pct_override is not None
+                        or self.cfg.enable_non_noise_fast_sell
+                    )
+                )
+                else None
             )
             spx, tier, _ = compute_progressive_trailing_stop(
                 entry_price=entry,
@@ -1451,10 +1527,14 @@ class SignalExecutionStrategy(Strategy):
                 r_lock_tiers=self.cfg.r_lock_tiers,
                 enable_half_r_micro_lock=self.cfg.enable_half_r_micro_lock,
                 min_trail_floor_mult=self.cfg.min_trail_floor_mult,
+                non_noise_min_trail_pct=eff_nn_trail,
             )
+            self._cur_trade_lock_tier = max(self._cur_trade_lock_tier, tier)
             self.max_lock_tier = max(self.max_lock_tier, tier)
         spx = _to_increment(spx, self.price_increment, up=is_l)
         if (ref := self._last_close_px) is not None and ((spx >= ref) if is_l else (spx <= ref)):
+            if trailing and self.cfg.enable_non_noise_fast_sell and self._cur_trade_lock_tier >= 1:
+                self.fast_sell_exits += 1
             self._flatten(iid, sess)
             return
         is_lim = prof.order_mode == "STOP_LIMIT"
@@ -1535,6 +1615,12 @@ class SignalExecutionStrategy(Strategy):
         can_enter = cur is None and not (self._closing or self._halt_triggered)
         if can_enter and des and self.breaker.allow_entry():
             if same := (self._last_closed_side == des):
+                if (
+                    self.cfg.min_reentry_lock_tier > 0
+                    and not self._last_closed_profit_lock_eligible
+                ):
+                    self.reentry_loser_blocks += 1
+                    return False
                 cd_ns = self.cfg.reentry_cooldown_secs * 1_000_000_000
                 no_cd = self._last_closed_ts_ns >= 0 and ts - self._last_closed_ts_ns < cd_ns
                 mx = self.cfg.max_reentries
@@ -1634,6 +1720,25 @@ class SignalExecutionStrategy(Strategy):
             if self._stop_session not in (None, sess):
                 self.session_transitions += 1
             self._replace_stop(pos, sess, ts, trailing=be_hit)
+        if (
+            self.cfg.enable_non_noise_fast_sell
+            and self._cur_trade_lock_tier >= 1
+            and not self._closing
+            and fav > _ZERO
+        ):
+            cap, _ = _hard_stop(entry, "LONG" if is_l else "SHORT", prof)
+            atr_dec = Decimal(str(self._atr.value)) if self._atr.initialized else _ZERO
+            natr_bar = max(_ZERO, atr_dec / cl)
+            nn_thr = min(
+                cap,
+                self._adaptive_trail_spec(
+                    iid, entry, "LONG" if is_l else "SHORT", sess, natr_bar, prof
+                )["non_noise_min_trail_pct"],
+            )
+            pullback_pct = ((fav - cl) / fav) if is_l else ((cl - fav) / fav)
+            if pullback_pct >= nn_thr:
+                self.fast_sell_exits += 1
+                self._flatten(iid, sess)
 
     def on_order_emulated(self, event: nm.OrderEmulated) -> None:
         del event
@@ -1645,6 +1750,7 @@ class SignalExecutionStrategy(Strategy):
             self._flatten(event.instrument_id, self._sess_prof(ts)[0])
             return
         self._sync_session(ts, event.instrument_id)
+        self._cur_trade_lock_tier = 0
         self._fav_ext = Decimal(str(event.avg_px_open))
         if pos := self._open_pos(event.instrument_id):
             sess = self._sess_prof(ts)[0]
@@ -1684,9 +1790,14 @@ class SignalExecutionStrategy(Strategy):
 
     def on_position_closed(self, event: nm.PositionClosed) -> None:
         iid, ts = event.instrument_id, int(event.ts_event)
+        closed_tier = self._cur_trade_lock_tier
+        closed_pnl = (
+            float(event.realized_pnl.as_double()) if event.realized_pnl is not None else 0.0
+        )
+        self._cur_trade_lock_tier = 0
         notl = float(event.avg_px_open) * float(event.peak_qty.as_double())
         if notl > 0.0 and event.realized_pnl is not None:
-            self._trade_returns.append(float(event.realized_pnl.as_double()) / notl)
+            self._trade_returns.append(closed_pnl / notl)
         self._fav_ext = self._stop_session = self._init_stop_px = None
         self._closing = self._deferred_guard = False
         self._cancel_all_quiet(iid)
@@ -1699,9 +1810,15 @@ class SignalExecutionStrategy(Strategy):
         if was_rev and ok and sd and px and self._submit_entry(iid, sd, px, ts):
             self.auto_reverses += 1
             self._last_closed_side, self._reentry_count = None, 0
+            self._last_closed_profit_lock_eligible = True
             return
         self._last_closed_side = "LONG" if event.entry == nm.OrderSide.BUY else "SHORT"
         self._last_closed_ts_ns = ts
+        self._last_closed_profit_lock_eligible = (
+            True
+            if self.cfg.min_reentry_lock_tier <= 0
+            else (closed_tier >= self.cfg.min_reentry_lock_tier and closed_pnl > 0.0)
+        )
 
     def _guard_unprotected(self, event: Any) -> None:
         iid, cid = self.bar_type.instrument_id, getattr(event, "client_order_id", None)
@@ -1792,6 +1909,11 @@ def run_nautilus_signal_backtest(
             "r_lock_preset",
             "enable_half_r_micro_lock",
             "min_trail_floor_mult",
+            "min_reentry_lock_tier",
+            "archetype",
+            "min_trailing_pct_override",
+            "calibrated_min_trailing_pct",
+            "enable_non_noise_fast_sell",
         )
         skw = {k: o[k] for k in opt_keys if k in o}
         cfg = SignalExecutionConfig(
@@ -1810,6 +1932,15 @@ def run_nautilus_signal_backtest(
         engine.run()
         orders, acct = engine.cache.orders(), engine.cache.account_for_venue(VENUE_XNAS)
         fills = sum(1 for ord_ in orders if int(ord_.filled_qty.as_double()) > 0)
+        unprotected_shares = 0
+        for pos in engine.cache.positions_open():
+            active_exits = [
+                ord_
+                for ord_ in engine.cache.orders(instrument_id=pos.instrument_id)
+                if not ord_.is_closed and EXIT_TAG in (ord_.tags or ())
+            ]
+            if not active_exits:
+                unprotected_shares += int(abs(pos.quantity.as_double()))
         outside_rth_limit_entries = 0
         outside_rth_market_entries = 0
         rth_market_entries = 0
@@ -1856,6 +1987,9 @@ def run_nautilus_signal_backtest(
             rth_market_entries,
             rth_limit_oto_entries,
             st.oto_emulated_stops,
+            st.reentry_loser_blocks,
+            st.fast_sell_exits,
+            unprotected_shares,
         )
     finally:
         engine.dispose()
@@ -1910,6 +2044,8 @@ def run_nautilus_catalog_backtest_node(
     emulate_oto_stop: bool = False,
     r_lock_preset: str | None = None,
     strategy_kwargs: Mapping[str, Any] | None = None,
+    per_symbol_min_trailing_pct: Mapping[str, Decimal | float | str] | None = None,
+    per_symbol_archetype: Mapping[str, str] | None = None,
     start_time: int | None = None,
     end_time: int | None = None,
     tearsheet_output_path: Path | None = None,
@@ -1998,12 +2134,23 @@ def run_nautilus_catalog_backtest_node(
 
         strategies: dict[str, SignalExecutionStrategy] = {}
         extra_kw = dict(strategy_kwargs or {})
+        sym_mt_map = {
+            str(k).strip().upper(): v for k, v in (per_symbol_min_trailing_pct or {}).items()
+        }
+        sym_arch_map = {
+            str(k).strip().upper(): str(v) for k, v in (per_symbol_archetype or {}).items()
+        }
         sig_map_all = signals_by_symbol or {}
         for idx, (sym, bt_str) in enumerate(sorted(bar_type_by_sym.items()), start=1):
             sym_sigs = sig_map_all.get(sym)
             if sig_map_all and not sym_sigs:
                 continue
             inst = inst_by_sym[sym]
+            sym_kw = dict(extra_kw)
+            if sym in sym_mt_map and "min_trailing_pct_override" not in sym_kw:
+                sym_kw["min_trailing_pct_override"] = Decimal(str(sym_mt_map[sym]))
+            if sym in sym_arch_map and "archetype" not in sym_kw:
+                sym_kw["archetype"] = sym_arch_map[sym]
             scfg = SignalExecutionConfig(
                 nm.BarType.from_str(bt_str),
                 dict(sym_sigs) if sym_sigs else {},
@@ -2017,7 +2164,7 @@ def run_nautilus_catalog_backtest_node(
                 rth_entry_mode=rth_entry_mode,
                 emulate_oto_stop=emulate_oto_stop,
                 r_lock_preset=r_lock_preset,
-                **extra_kw,
+                **sym_kw,
             )
             strat = SignalExecutionStrategy(scfg)
             node.add_strategy(run_id, strat)
@@ -2033,6 +2180,15 @@ def run_nautilus_catalog_backtest_node(
         fills = sum(1 for o in orders if int(o.filled_qty.as_double()) > 0)
         closed_positions = list(cache.positions_closed())
         open_positions = list(cache.positions_open())
+        unprotected_shares = 0
+        for pos in open_positions:
+            active_exits = [
+                o
+                for o in cache.orders(instrument_id=pos.instrument_id)
+                if not o.is_closed and EXIT_TAG in (o.tags or ())
+            ]
+            if not active_exits:
+                unprotected_shares += int(abs(pos.quantity.as_double()))
 
         stats_returns = dict(bt_result.stats_returns) if bt_result is not None else {}
         stats_general = dict(bt_result.stats_general) if bt_result is not None else {}
@@ -2131,6 +2287,7 @@ def run_nautilus_catalog_backtest_node(
             "fills_total": fills,
             "closed_positions_count": len(closed_positions),
             "open_positions_at_eof": len(open_positions),
+            "unprotected_shares_count": int(unprotected_shares),
             "round_trip_trades_count": len(all_trade_rets),
             "winning_round_trips": len(wins),
             "losing_round_trips": len(losses),
@@ -2149,6 +2306,16 @@ def run_nautilus_catalog_backtest_node(
             "max_drawdown_pct": max_dd_pct,
             "stops_attached_total": sum(st.stops_attached for st in strategies.values()),
             "trailing_ratchets_total": sum(st.trailing_ratchets for st in strategies.values()),
+            "session_transitions_total": sum(st.session_transitions for st in strategies.values()),
+            "auto_reverses_total": sum(st.auto_reverses for st in strategies.values()),
+            "auto_reentries_total": sum(st.auto_reentries for st in strategies.values()),
+            "reentry_loser_blocks_total": sum(
+                st.reentry_loser_blocks for st in strategies.values()
+            ),
+            "fast_sell_exits_total": sum(st.fast_sell_exits for st in strategies.values()),
+            "outside_rth_limit_entries": sum(
+                st.outside_rth_limit_entries for st in strategies.values()
+            ),
             "rth_limit_oto_entries": sum(st.rth_limit_oto_entries for st in strategies.values()),
             "rth_market_entries": sum(st.rth_market_entries for st in strategies.values()),
             "oto_emulated_stops": sum(st.oto_emulated_stops for st in strategies.values()),
@@ -2165,6 +2332,12 @@ def run_nautilus_catalog_backtest_node(
                     "signals_received": st.signals_received,
                     "stops_attached": st.stops_attached,
                     "trailing_ratchets": st.trailing_ratchets,
+                    "session_transitions": st.session_transitions,
+                    "auto_reverses": st.auto_reverses,
+                    "auto_reentries": st.auto_reentries,
+                    "reentry_loser_blocks": st.reentry_loser_blocks,
+                    "fast_sell_exits": st.fast_sell_exits,
+                    "outside_rth_limit_entries": st.outside_rth_limit_entries,
                     "rth_limit_oto_entries": st.rth_limit_oto_entries,
                     "rth_market_entries": st.rth_market_entries,
                     "oto_emulated_stops": st.oto_emulated_stops,

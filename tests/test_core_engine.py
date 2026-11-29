@@ -1281,3 +1281,263 @@ def test_nautilus_backtest_sim_parity_soxl_adaptive_lossless_24x5_prewall() -> N
     assert res.outside_rth_market_entries == 0
     assert res.fills_total >= 2
     assert res.total_return_pct > 0.0  # Lossless profit locked even on reversal!
+    assert res.unprotected_shares_count == 0
+
+
+def test_calibrated_min_trailing_parity_profit_lock_reentry_fast_sell_and_oto_bar_stop(
+    tmp_path: Path,
+) -> None:
+    """Verify calibrated min_trailing_pct parity, H113 profit-lock re-entry, fast-sell & OTO cap."""
+    from datetime import timedelta
+
+    from scripts.run_sim_backtest_tearsheet_suite import populate_nautilus_parquet_catalog
+
+    from tier0_sota.engine import run_nautilus_catalog_backtest_node
+
+    # 1. Calibrated min_trailing_pct clamps cleanly to [max(2*tick, 1.5*spread), cap <= 2.00%].
+    cal_spec = compute_non_noise_min_trail_spec(
+        symbol="NVDA",
+        entry_price=Decimal("140.00"),
+        side="LONG",
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("4"),
+        archetype="EARLY_EP_MOMENTUM_BURST",
+        venue_profile="ALPACA_PAPER_1000",
+        calibrated_min_trailing_pct=Decimal("0.0032"),
+    )
+    assert cal_spec["calibrated_min_trailing_pct_applied"] is True
+    assert cal_spec["non_noise_min_trail_pct"] == Decimal("0.003200")
+    assert cal_spec["non_noise_min_trail_pct"] <= cal_spec["initial_max_loss_pct"]
+    clamped_hi = compute_non_noise_min_trail_spec(
+        symbol="NVDA",
+        entry_price=Decimal("140.00"),
+        side="LONG",
+        session="OVERNIGHT",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("4"),
+        calibrated_min_trailing_pct=Decimal("0.0500"),
+    )
+    assert clamped_hi["non_noise_min_trail_pct"] == Decimal("0.0100")
+
+    # 2. Progressive trailing honors non_noise_min_trail_pct identically to live/execution.py.
+    prof_rth = SESSION_PROTECTION_24X5["RTH"]
+    init_stop = compute_capped_stop_price(Decimal("100.00"), "LONG")
+    stop_nn, tier_nn, eff_nn = compute_progressive_trailing_stop(
+        entry_price=Decimal("100.00"),
+        side="LONG",
+        favorable_extreme=Decimal("101.20"),
+        current_stop=init_stop,
+        initial_stop=init_stop,
+        profile=prof_rth,
+        non_noise_min_trail_pct=Decimal("0.0020"),
+    )
+    assert tier_nn >= 1
+    assert eff_nn == Decimal("0.0020")
+    assert stop_nn >= Decimal("100.99")
+
+    # 3. Bar-only COLLARED_LIMIT_OTO (emulate_oto_stop=False) enforces <= 2.00% initial stop
+    #    immediately AND min_reentry_lock_tier=2 blocks loser re-entry while admitting tier>=2 wins.
+    t0 = datetime(2026, 10, 14, 9, 30, tzinfo=ZoneInfo("America/New_York"))
+    step = BAR_DURATION_NS
+
+    def _bars_from_closes(closes: list[float]) -> pl.DataFrame:
+        return pl.DataFrame(
+            [
+                {
+                    "symbol": "NVDA",
+                    "t_ns": int((t0 + timedelta(minutes=i)).astimezone(UTC).timestamp() * 1e9),
+                    "o": c - 0.10,
+                    "h": c + 0.25,
+                    "l": c - 0.25,
+                    "c": c,
+                    "v": 60_000.0,
+                }
+                for i, c in enumerate(closes)
+            ]
+        )
+
+    closes_lose = [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.1,
+        99.2,
+        97.8,
+        94.0,  # sharp drop: bar-only OTO stop MUST fire near ~98.0 (not -6%!)
+        95.0,
+        96.0,
+        97.0,
+        98.0,
+        99.0,  # same-side re-entry signal -> MUST be blocked by min_reentry_lock_tier=2
+        99.5,
+        100.0,
+        100.2,
+        100.4,
+        100.5,
+    ]
+    df_lose = _bars_from_closes(closes_lose)
+    t0_ns = int(df_lose["t_ns"][0])
+    sigs = {
+        t0_ns + 5 * step + step: 1,
+        t0_ns + 14 * step + step: 1,
+        t0_ns + 18 * step + step: 0,
+    }
+    res_lose = run_nautilus_signal_backtest(
+        df_lose,
+        sigs,
+        venue_profile="ALPACA_PAPER_1000",
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=False,
+        r_lock_preset="breathing_compound",
+        min_trail_floor_mult=Decimal("1.5"),
+        auto_reverse=True,
+        auto_reentry=True,
+        min_reentry_lock_tier=2,
+        reentry_cooldown_secs=60,
+        fixed_qty=50,
+    )
+    assert res_lose.rth_limit_oto_entries == 1
+    assert res_lose.oto_emulated_stops == 0
+    assert res_lose.auto_reentries == 0
+    assert res_lose.reentry_loser_blocks >= 1
+    assert res_lose.unprotected_shares_count == 0
+    assert len(res_lose.trade_returns) == 1
+    assert res_lose.trade_returns[0] >= -0.025  # capped near -2.00% stop, NOT -6%
+
+    closes_win = [
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.1,
+        101.8,
+        103.6,
+        104.9,  # > +1.5R -> arms tier>=2 profit lock
+        104.0,
+        101.0,  # stops out in profit at tier>=2
+        101.8,
+        102.5,
+        103.0,  # >= 60s later same-side re-entry -> ADMITTED!
+        103.2,
+        103.5,
+        103.8,
+        104.0,
+        104.2,
+    ]
+    df_win = _bars_from_closes(closes_win)
+    cat_dir = tmp_path / "cat_win"
+    populate_nautilus_parquet_catalog(df_win, cat_dir, clear_existing=True, verify_round_trip=False)
+    node_win = run_nautilus_catalog_backtest_node(
+        cat_dir,
+        symbols=["NVDA"],
+        signals_by_symbol={"NVDA": sigs},
+        venue_profile="ALPACA_PAPER_1000",
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=False,
+        r_lock_preset="breathing_compound",
+        per_symbol_min_trailing_pct={"NVDA": Decimal("0.0032")},
+        per_symbol_archetype={"NVDA": "PREMARKET_EARLY_IGNITION"},
+        strategy_kwargs={
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "min_reentry_lock_tier": 2,
+            "reentry_cooldown_secs": 60,
+            "min_trail_floor_mult": Decimal("1.5"),
+            "fixed_qty": 50,
+            "enable_native_5m_bars": False,
+        },
+    )
+    assert node_win["unprotected_shares_count"] == 0
+    assert node_win["auto_reentries_total"] >= 1
+    assert node_win["reentry_loser_blocks_total"] == 0
+    assert node_win["per_strategy"]["NVDA"]["auto_reentries"] >= 1
+
+    # 4. Fast-sell on first non-noise pullback after BE+fee arms (Sim == Paper parity).
+    closes_fs = [100.0, 100.0, 100.0, 100.1, 100.9, 101.4, 100.9, 100.8, 100.7, 100.6]
+    df_fs = _bars_from_closes(closes_fs)
+    t0_fs = int(df_fs["t_ns"][0])
+    res_fs = run_nautilus_signal_backtest(
+        df_fs,
+        {t0_fs + 2 * step + step: 1},
+        venue_profile="ALPACA_PAPER_1000",
+        calibrated_min_trailing_pct=Decimal("0.0025"),
+        enable_non_noise_fast_sell=True,
+        auto_reverse=False,
+        auto_reentry=False,
+        fixed_qty=50,
+    )
+    assert res_fs.fast_sell_exits >= 1
+    assert res_fs.unprotected_shares_count == 0
+    assert res_fs.total_return_pct > 0.0
+
+
+def test_generate_upstream_reversal_signals_xnys_early_close_and_pelt_warmup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify XNYS 13:00 ET early-close cutoff in 5m triggers & ruptures.Pelt at trend_window=30."""
+    from datetime import timedelta
+
+    import ruptures as rpt
+
+    from tier0_sota import discovery as disc_mod
+
+    # 1. Black Friday 2025-11-28 closes at 13:00 ET (780m): 5m trigger state must stop at 13:00 ET.
+    bf_open = datetime(2025, 11, 28, 9, 30, tzinfo=ZoneInfo("America/New_York"))
+    seen_minutes: list[int] = []
+    orig_step = disc_mod.step_rth_5m_bar
+
+    def _spy_step(
+        st: dict[str, Any],
+        day: Any,
+        minute_et: int,
+        o: float,
+        h: float,
+        lo: float,
+        c: float,
+        vw: float,
+        *,
+        rth_close_hm: int = 960,
+    ) -> None:
+        seen_minutes.append(minute_et)
+        assert rth_close_hm == 780
+        orig_step(st, day, minute_et, o, h, lo, c, vw, rth_close_hm=rth_close_hm)
+
+    monkeypatch.setattr(disc_mod, "step_rth_5m_bar", _spy_step)
+    rows = []
+    px = 100.0
+    for m in range(250):  # 09:30 -> 13:39 ET (crosses 13:00 ET early close)
+        t_ns = int((bf_open + timedelta(minutes=m)).astimezone(UTC).timestamp() * 1e9)
+        px = px + (0.05 if m < 200 else -0.15)
+        rows.append(
+            {
+                "symbol": "NVDA",
+                "t_ns": t_ns,
+                "o": px - 0.02,
+                "h": px + 0.05,
+                "l": px - 0.05,
+                "c": px,
+                "v": 50_000.0,
+            }
+        )
+    generate_upstream_reversal_signals(pl.DataFrame(rows), resample_5min_triggers=True)
+    assert seen_minutes and max(seen_minutes) < 780
+
+    # 2. compute_causal_market_regime genuinely builds ruptures.Pelt at default trend_window=30.
+    pelt_calls = 0
+    orig_pelt = rpt.Pelt
+
+    def _spy_pelt(*args: Any, **kwargs: Any) -> Any:
+        nonlocal pelt_calls
+        pelt_calls += 1
+        return orig_pelt(*args, **kwargs)
+
+    monkeypatch.setattr(rpt, "Pelt", _spy_pelt)
+    spy = _synth_bars("SPY", [500.0 - i * 0.25 for i in range(60)])
+    compute_causal_market_regime(spy)
+    assert pelt_calls >= 1

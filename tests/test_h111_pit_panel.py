@@ -331,3 +331,56 @@ def test_h111_prereg_arm_cap_conformal_gate_and_dry_run_dossier(tmp_path: Path) 
     assert g_rep["gates"]["gate_2_net_positive_1x_and_2x"] is True
     assert g_rep["gates"]["gate_3_cpcv_oos_positive"] is True
     assert g_rep["gates_passed_count"] >= 3
+
+
+def test_finra_short_interest_publication_lag_and_gbdt_causal_purge_gap(tmp_path: Path) -> None:
+    """Verify FINRA SI rejects known_from <= settlement & GBDT ranker enforces purge/ties."""
+    _write_synthetic_pit_lake(tmp_path)
+    # Overwrite df8 with an invalid row where known_from == settlement (zero publication lag)
+    pl.DataFrame(
+        {
+            "settlement": ["2025-06-02"],
+            "symbol": ["SYM_EP"],
+            "market": ["XNAS"],
+            "short_shares": [77_000_000.0],
+            "short_shares_before": [4_000_000.0],
+            "mean_daily_volume": [1_000_000.0],
+            "days_to_cover": [33.0],
+            "split_flag": [""],
+            "revision_flag": [""],
+            "known_from": ["2025-06-02"],  # equal to settlement -> MUST be rejected!
+        }
+    ).write_parquet(tmp_path / "derived" / "df8_short_interest_clean_prewall.parquet")
+
+    panel, _ = disc.build_h111_pit_event_panel(
+        tmp_path, start_date="2025-06-10", end_date="2025-06-10"
+    )
+    ep = {str(r["symbol"]): r for r in panel.iter_rows(named=True)}["SYM_EP"]
+    assert ep["pit_days_to_cover"] == pytest.approx(0.0, abs=1e-6)
+    assert ep["pit_si_to_shares"] == pytest.approx(0.0, abs=1e-6)
+
+    # Causal GBDT ranker enforces purge_rows AND never splits tied timestamps across train/OOS
+    rng = np.random.default_rng(19)
+    n = 60
+    t_base = disc.DISCOVERY_WALL_UTC_NS - (n + 10) * disc.BAR_DURATION_NS
+    # Create tied timestamps around the 70% split boundary (indices 40..44 share the same ts)
+    ts_list = [t_base + (40 if 40 <= i <= 44 else i) * disc.BAR_DURATION_NS for i in range(n)]
+    f1 = rng.normal(0.0, 1.0, size=n)
+    df_feat = pl.DataFrame(
+        {
+            "t_close_ns": ts_list,
+            "roc": f1,
+            "rsi": rng.normal(0.0, 1.0, size=n),
+            "natr": rng.normal(0.0, 1.0, size=n),
+            "vol_ratio": rng.normal(0.0, 1.0, size=n),
+            "fwd_return": 0.4 * f1 + rng.normal(0.0, 0.05, size=n),
+        }
+    )
+    rep_tie = disc.fit_causal_gbdt_ranker_with_shap(df_feat, purge_rows=0)
+    assert rep_tie["train_max_ts_ns"] < rep_tie["oos_min_ts_ns"]
+    assert rep_tie["purged_rows"] >= 3  # tied timestamps at boundary excluded from OOS
+
+    rep_purge = disc.fit_causal_gbdt_ranker_with_shap(df_feat, purge_rows=4)
+    assert rep_purge["purged_rows"] >= 4
+    assert rep_purge["train_max_ts_ns"] < rep_purge["oos_min_ts_ns"]
+    assert rep_purge["train_rows"] + rep_purge["purged_rows"] + rep_purge["oos_rows"] == n
