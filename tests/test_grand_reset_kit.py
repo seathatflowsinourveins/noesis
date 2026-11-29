@@ -2491,10 +2491,26 @@ def test_just_stack_status_template_escaping() -> None:
         assert expected_out in (proc.stdout + proc.stderr)
 
 
+def _extract_parsed_urls(text: str) -> set[tuple[str, str, str, str]]:
+    """Extract exact parsed (scheme, netloc, path, query) tuples from URLs in text."""
+    from urllib.parse import urlparse
+
+    return {
+        (p.scheme, p.netloc, p.path, p.query)
+        for token in re.findall(r"https?://[^\s'\"`]+", text)
+        for p in (urlparse(token),)
+    }
+
+
 def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
     """Verify ibkr-up and prod-sync reference ibkr-paper-novnc/6080 and forbid live/CDP ports."""
     just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     forbidden_ports = (*LIVE_PORTS, "9223")
+    ibkr_url_tuple = ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true")
+    tv_url_tuple = ("https", "www.tradingview.com", "/chart/", "")
+    alpaca_url_tuple = ("https", "app.alpaca.markets", "/", "")
+    finos_url_tuple = ("http", "localhost:1420", "/", "")
+
     for recipe_name in ("ibkr-up", "prod-sync"):
         bodies = _just_recipe_bodies(just_txt, recipe_name)
         assert "unix" in bodies, f"justfile missing [unix] {recipe_name}"
@@ -2502,7 +2518,7 @@ def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
         for port in forbidden_ports:
             assert port in body, f"{recipe_name} missing forbidden-port guard for {port}"
         assert "ibkr-paper-novnc.service" in body, f"{recipe_name} missing ibkr-paper-novnc.service"
-        assert "127.0.0.1:6080/vnc.html?autoconnect=true" in body, (
+        assert ibkr_url_tuple in _extract_parsed_urls(body), (
             f"{recipe_name} missing 6080/vnc.html?autoconnect=true"
         )
         assert "NOESIS_LOGIN_DRY_RUN" in body
@@ -2516,10 +2532,11 @@ def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
         for port in forbidden_ports:
             assert port in body, f"{os_name} login-launch missing forbidden-port guard for {port}"
         assert "LOGIN_LAUNCH_OK=1" in body, os_name
-        assert "http://127.0.0.1:6080/vnc.html?autoconnect=true" in body, os_name
-        assert "https://www.tradingview.com/chart/" in body, os_name
-        assert "https://app.alpaca.markets/" in body, os_name
-        assert "http://localhost:1420/" in body, os_name
+        parsed_urls = _extract_parsed_urls(body)
+        assert ibkr_url_tuple in parsed_urls, os_name
+        assert tv_url_tuple in parsed_urls, os_name
+        assert alpaca_url_tuple in parsed_urls, os_name
+        assert finos_url_tuple in parsed_urls, os_name
 
 
 def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
@@ -2651,11 +2668,12 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
         "LOGIN_LAUNCH_OK=1 mode=needed dry_run=1 needed_count=3 targets=ibkr,tv,alpaca"
         in res_needed.stdout
     )
-    assert "http://127.0.0.1:6080/vnc.html?autoconnect=true" in res_needed.stdout
-    assert "https://www.tradingview.com/chart/" in res_needed.stdout
-    assert "https://app.alpaca.markets/" in res_needed.stdout
+    needed_urls = _extract_parsed_urls(res_needed.stdout)
+    assert ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true") in needed_urls
+    assert ("https", "www.tradingview.com", "/chart/", "") in needed_urls
+    assert ("https", "app.alpaca.markets", "/", "") in needed_urls
+    assert ("http", "localhost:1420", "/", "") not in needed_urls
     assert "/mcp" in res_needed.stdout
-    assert "http://localhost:1420/" not in res_needed.stdout
     _assert_no_secrets(res_needed.stdout + res_needed.stderr)
     assert not browser_log.exists()
 
@@ -2666,7 +2684,7 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
         "LOGIN_LAUNCH_OK=1 mode=all dry_run=1 needed_count=3 targets=ibkr,tv,alpaca,finos"
         in res_all.stdout
     )
-    assert "http://localhost:1420/" in res_all.stdout
+    assert ("http", "localhost:1420", "/", "") in _extract_parsed_urls(res_all.stdout)
     _assert_no_secrets(res_all.stdout + res_all.stderr)
     assert not browser_log.exists()
 
