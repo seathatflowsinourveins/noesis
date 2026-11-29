@@ -1809,8 +1809,13 @@ def evaluate_levered_conviction_falsification(
     returns_are_unlevered: bool = True,
     pbo: float | None = None,
     trial_returns: Sequence[np.ndarray] | None = None,
+    l1_quotes_df: pl.DataFrame | None = None,
+    l1_trades_df: pl.DataFrame | None = None,
+    l1_side: str = "BUY",
+    min_l1_fills: int = MIN_CPCV_SAMPLES,
+    precomputed_l1_markout: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run 1x and 2x 6-gate statistical falsification accounting for financing & ETF decay."""
+    """Run L1 + 1x and 2x 6-gate statistical falsification accounting for financing & ETF decay."""
     from tier0_sota.conviction import AutoLeverageResolution, apply_leverage_costs_to_trade_returns
 
     resolved = (
@@ -1818,6 +1823,21 @@ def evaluate_levered_conviction_falsification(
         if isinstance(resolution, AutoLeverageResolution)
         else AutoLeverageResolution.model_validate(resolution)
     )
+    if precomputed_l1_markout is not None:
+        l1 = dict(precomputed_l1_markout)
+    elif l1_quotes_df is not None and l1_trades_df is not None:
+        l1 = evaluate_hftbacktest_queue_markout(
+            l1_quotes_df, l1_trades_df, symbol=resolved.resolved_symbol, side=l1_side
+        )
+    else:
+        l1 = {
+            "passive_order_submitted": False,
+            "passive_fills": 0,
+            "markout_bps": float("nan"),
+            "error": "missing_l1_evidence",
+        }
+    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills)
+
     rets_1x = np.asarray(
         apply_leverage_costs_to_trade_returns(
             unlevered_trade_returns,
@@ -1851,9 +1871,12 @@ def evaluate_levered_conviction_falsification(
         "is_leveraged_or_inverse": resolved.is_leveraged_or_inverse,
         "total_holding_drag_bps_1x": float(resolved.cost_model.total_holding_drag_bps),
         "total_holding_drag_bps_2x": float(resolved.cost_model.total_holding_drag_bps) * 2.0,
+        "gate1_l1_markout_passed": bool(g1),
+        "gate1_passive_fills": l1_fills,
+        "l1_markout": l1,
         "falsification_1x": f1,
         "falsification_2x": f2,
-        "promoted_1x_and_2x": bool(f1.get("promoted") and f2.get("promoted")),
+        "promoted_1x_and_2x": bool(g1 and f1.get("promoted") and f2.get("promoted")),
     }
 
 

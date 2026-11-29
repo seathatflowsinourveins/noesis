@@ -227,6 +227,32 @@ def test_stage2_vol_targeted_margin_and_crash_regime_delevering() -> None:
     assert res_margin.is_leveraged_or_inverse is False
     assert Decimal("1.00") < res_margin.leverage_factor <= Decimal("2.00")
     assert res_margin.delevered_by_regime_or_crash is False
+    assert Decimal(res_margin.sized_shares) * abs(
+        sig_low_vol.entry_price - res_margin.rule_612_stop_price
+    ) <= sig_low_vol.equity_usd * Decimal("0.0050")
+
+    # Even at max 2.00% Rule-612 stop, Stage 2 margin sizing NEVER exceeds the $500 stop-loss budget
+    sig_wide_stop = _make_signal(
+        symbol="AAPL",
+        entry_price=Decimal("100.00"),
+        desired_stop_price=Decimal("98.00"),
+        natr_pct=Decimal("0.060"),
+        equity_usd=Decimal("100000"),
+        realized_vol_annual=Decimal("0.15"),
+        target_vol_annual=Decimal("0.30"),
+        research_conviction_score=Decimal("100.00"),
+    )
+    res_wide = conv.resolve_two_stage_auto_leverage(
+        sig_wide_stop,
+        prefer_etf_proxy=False,
+        risk_per_trade_pct=Decimal("0.0050"),
+        max_notional_pct=Decimal("0.20"),
+    )
+    assert res_wide.leverage_stage == "STAGE2_VOL_MARGIN"
+    assert res_wide.sized_shares <= 250
+    assert Decimal(res_wide.sized_shares) * abs(
+        sig_wide_stop.entry_price - res_wide.rule_612_stop_price
+    ) <= Decimal("500.00")
 
     # Crash / bear regime on LONG -> refuses 2x ETF proxy AND de-levers <= 1.0x
     sig_crash = _make_signal(
@@ -393,11 +419,27 @@ def test_research_levered_conviction_falsification_bridge_and_classifier(
         return {"promoted": True, "verdict": "PROMOTE", "hac_t_raw": 4.2}
 
     monkeypatch.setattr(res_mod, "falsify_trade_returns", _fake_falsify)
-    rep = res_mod.evaluate_levered_conviction_falsification(
+    # Fail-closed Gate 1: promotion is refused when L1 hftbacktest markout evidence is absent
+    rep_no_l1 = res_mod.evaluate_levered_conviction_falsification(
         unlevered_trade_returns=[0.012] * 60,
         resolution=resolved,
         n_trials_total=10,
     )
+    assert rep_no_l1["gate1_l1_markout_passed"] is False
+    assert rep_no_l1["promoted_1x_and_2x"] is False
+
+    captured_calls.clear()
+    rep = res_mod.evaluate_levered_conviction_falsification(
+        unlevered_trade_returns=[0.012] * 60,
+        resolution=resolved,
+        n_trials_total=10,
+        precomputed_l1_markout={
+            "passive_order_submitted": True,
+            "passive_fills": res_mod.MIN_CPCV_SAMPLES,
+            "markout_bps": 1.25,
+        },
+    )
+    assert rep["gate1_l1_markout_passed"] is True
     assert rep["promoted_1x_and_2x"] is True
     assert rep["resolved_symbol"] == "NVDL"
     assert rep["is_leveraged_or_inverse"] is True

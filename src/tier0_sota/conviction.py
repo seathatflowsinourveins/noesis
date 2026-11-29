@@ -620,21 +620,19 @@ def resolve_two_stage_auto_leverage(
     if not entry_allowed:
         sized_shares = 0
     else:
+        effective_notional_pct = (
+            min(_ONE, max_notional_pct * leverage_factor)
+            if leverage_stage == "STAGE2_VOL_MARGIN"
+            else max_notional_pct
+        )
         base_shares = _risk.size_position_by_risk(
             equity=signal.equity_usd,
             entry_price=signal.entry_price,
             stop_price=stop_price,
             risk_per_trade_pct=risk_per_trade_pct,
-            max_notional_pct=max_notional_pct,
+            max_notional_pct=effective_notional_pct,
         )
-        if leverage_stage == "STAGE2_VOL_MARGIN":
-            # Scale margin share quantity inside overall max_notional * leverage cap
-            scaled = (Decimal(base_shares) * leverage_factor).to_integral_value()
-            max_margin_shares = int(
-                (signal.equity_usd * max_notional_pct * leverage_factor) / signal.entry_price
-            )
-            sized_shares = max(0, min(int(scaled), max_margin_shares))
-        elif leverage_stage == "UNLEVERED_DELEVERED" and leverage_factor < _ONE:
+        if leverage_stage == "UNLEVERED_DELEVERED" and leverage_factor < _ONE:
             sized_shares = max(0, int(Decimal(base_shares) * leverage_factor))
         else:
             sized_shares = base_shares
