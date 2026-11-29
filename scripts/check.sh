@@ -128,6 +128,8 @@ echo "[OK] parallel static/security/smoke gates (${#GATE_NAMES[@]}/${#GATE_NAMES
 zensical build --clean --strict
 echo "[OK] zensical build --clean --strict"
 
-pytest -q -o "cache_dir=$PYTEST_CACHE_DIR"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1
+export POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 TIER0_DUCKDB_THREADS=1 TIER0_LGBM_THREADS=1 TIER0_CATBOOST_THREAD_COUNT=1
+pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q -o "cache_dir=$PYTEST_CACHE_DIR"
 
 echo "[CHECK-SH VERDICT: PASS]"

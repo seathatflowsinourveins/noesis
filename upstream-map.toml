@@ -117,7 +117,7 @@ convergence_principle = "SOTA upstream convergence directed by Core Trading Phil
 
 [layers.L0]
 name = "Runtime, Lockfile & Provenance"
-winners = ["uv", "mise", "just", "fnox", "age"]
+winners = ["uv", "mise", "just", "fnox", "age", "git-spice"]
 rejected_overlaps = ["poetry", "pipenv", "conda", "pip-tools", "custom-env-shell-wrappers"]
 
 [layers.L1]
@@ -153,7 +153,7 @@ rejected_overlaps = ["mkdocs", "mkdocs-material", "wandb", "clearml", "neptune",
 
 [layers.L7]
 name = "Static Quality, AST, Formal SMT, Fuzzing & Supply-Chain Security"
-winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "codeql", "dependabot", "snyk/agent-scan"]
+winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "codeql", "dependabot", "snyk/agent-scan"]
 rejected_overlaps = ["black", "isort", "flake8", "bandit", "mypy", "pyright", "osv-scanner", "pre-commit", "semgrep", "cosmic-ray"]
 
 [layers.L8]

@@ -386,7 +386,7 @@
     },
     "fitness_bound_accepted_ratio": "28/28",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "aff46eeab07ba9b1dff55905368ee14d799bb7c69b8bbe420ed5a60699c22a01"
+    "corpus_sha256": "3d02dbf2b0c893d0f0c45cda682a5ca61d69f70f796ac4630b3191ce736becda"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -399,7 +399,7 @@
     "src_files_mapped_ratio": "19/19",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 51,
+      "checked_default_packages": 52,
       "imported_packages_count": 41,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
@@ -409,6 +409,7 @@
         "optuna-dashboard",
         "pyarrow",
         "pytest",
+        "pytest-xdist",
         "ruff",
         "ty",
         "zensical"
@@ -424,7 +425,8 @@
         "mise",
         "just",
         "fnox",
-        "age"
+        "age",
+        "git-spice"
       ],
       "rejected_overlaps": [
         "poetry",
@@ -679,6 +681,8 @@
         "gitleaks",
         "hypothesis",
         "pytest",
+        "pytest-xdist",
+        "reviewdog",
         "prek",
         "z3-solver",
         "crosshair",

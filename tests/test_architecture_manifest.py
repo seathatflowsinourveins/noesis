@@ -737,27 +737,14 @@ def test_compounding_reflection_paper_farm_nested_schema(
 
 
 def test_compounding_reflection_logs_tv_metrics_to_mlflow(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, mlflow_uri: str
 ) -> None:
     """A reflection run that reaches MLflow logs the TV counts it read into that run."""
     import mlflow
-    import mlflow.tracking._tracking_service.utils as tracking_utils
-    import mlflow.tracking.fluent as fluent
     from evals import dspy_self_reflect
     from scripts import run_compounding_reflection as rcr
 
-    # The run sets MLflow's process-wide tracking URI and experiment and exports both as env
-    # vars; restore all four afterwards, also when a variable was unset before the test.
-    monkeypatch.setattr(tracking_utils, "_tracking_uri", tracking_utils._tracking_uri)
-    monkeypatch.setattr(fluent, "_active_experiment_id", fluent._active_experiment_id)
-    for env_name in ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID"):
-        monkeypatch.setenv(env_name, "")
-        monkeypatch.delenv(env_name)
-    # MLflow's own usage telemetry stays off (its upstream opt-out), so nothing leaves the host.
-    monkeypatch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
-
-    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
-    health_url = f"{uri}/health"
+    health_url = f"{mlflow_uri}/health"
     calls: list[tuple[str, str]] = []
 
     def _fake_http(
@@ -835,7 +822,7 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
         mode="lake",
         manifest_dir=manifest_dir,
         lake_root=tmp_path / "lake",
-        mlflow_uri=uri,
+        mlflow_uri=mlflow_uri,
         xerj_url="http://127.0.0.1:9",
     )
 
@@ -861,7 +848,7 @@ def test_compounding_reflection_logs_tv_metrics_to_mlflow(
     summary_metrics["scanner_ranked_count"] = float(tv["scanner_ranked_count"])
     assert summary_metrics == expected_metrics
 
-    run = mlflow.MlflowClient(tracking_uri=uri).get_run(rep["mlflow"]["run_id"])
+    run = mlflow.MlflowClient(tracking_uri=mlflow_uri).get_run(rep["mlflow"]["run_id"])
     logged = {name: run.data.metrics.get(name) for name in expected_metrics}
     assert logged == expected_metrics
     assert run.data.params["tv_active_session"] == "OVERNIGHT"

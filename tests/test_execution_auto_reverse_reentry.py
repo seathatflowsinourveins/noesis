@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -863,6 +863,13 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     soxs_subscribed = threading.Event()
     amd_subscribed = threading.Event()
 
+    def settle_armed_reverse(snapshot: dict[str, Any]) -> None:
+        if any(p["symbol"] == "AMD" and p["reverse_flatten"] for p in snapshot["active_positions"]):
+            pa1.positions.clear()  # Broker settles only after the supervisor actually arms AMD.
+
+    publisher = Mock(spec_set=execution.ValkeyExecutionPublisher)
+    publisher.publish.side_effect = settle_armed_reverse
+
     # Bearish macro regime (-1) flips AMD LONG guard into reverse_flatten=True on first refresh.
     now_iso = datetime.now(UTC).isoformat()
     (rev_dir / "live_whole_market_movers_manifest.json").write_text(
@@ -904,13 +911,10 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
 
         def run(self) -> None:
             if self.feed == DataFeed.BOATS:
-                assert amd_subscribed.wait(10)
-                # Wait briefly for initial refresh() to arm reverse_flatten=True on AMD LONG.
-                time.sleep(1.3)
-                # Simulate broker-side flat settlement (AMD position closed on broker).
-                pa1.positions.clear()
-                # Wait for refresh() to reconcile flat -> enqueue SOXS -> subscribe SOXS.
-                assert soxs_subscribed.wait(10)
+                assert amd_subscribed.is_set()  # Initial subscription precedes stream startup.
+                soxs_subscribed.wait()  # Subscription or supervisor teardown, not a CPU deadline.
+                if stop_evt.is_set():
+                    return
                 asyncio.run(
                     self.callback(
                         SimpleNamespace(symbol="SOXS", price=25.00, timestamp=datetime.now(UTC))
@@ -921,6 +925,7 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
 
         def stop(self) -> None:
             stop_evt.set()
+            soxs_subscribed.set()  # Wake the stream on failed supervisor assertions, too.
 
     monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
     monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
@@ -933,7 +938,23 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     )
     monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "OVERNIGHT")
 
-    execution.run_execution(rev_dir, stop=stop_evt)
+    # Bound progress by reconciliations rather than seconds: the first arms/settles AMD,
+    # the second must discover the flat position and subscribe its replacement.
+    wait_for_stream = execution.wait
+    polls = 0
+
+    def poll_streams(futures: Any, *, timeout: float, return_when: str) -> Any:
+        nonlocal polls
+        polls += 1
+        if polls > 2:
+            assert soxs_subscribed.is_set(), "no SOXS subscription after flat reconciliation"
+        return wait_for_stream(
+            futures, timeout=0 if polls <= 2 else timeout, return_when=return_when
+        )
+
+    with monkeypatch.context() as reverse:
+        reverse.setattr(execution, "wait", poll_streams)
+        execution.run_execution(rev_dir, stop=stop_evt, valkey_publisher=publisher)
 
     status_doc = json.loads(
         (rev_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")

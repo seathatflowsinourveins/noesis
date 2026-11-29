@@ -897,6 +897,7 @@ _CLI_MCP_PORTAL_PACKAGE_ANCHORS: dict[str, str] = {
     "optuna-dashboard": "docker/compose.sota.yml",
     "pyarrow": "src/tier0_sota/discovery.py",
     "pytest": "justfile",
+    "pytest-xdist": "justfile",
     "ruff": "justfile",
     "ty": "justfile",
     "zensical": "zensical.toml",
@@ -2915,8 +2916,10 @@ def _sync_single_manifest(path: Path, expected_text: str, *, write: bool) -> boo
         path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else path.name
     )
     if write:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(expected_text, encoding="utf-8", newline="\n")
+        # A sync must not touch already byte-identical (possibly read-only) runtime copies.
+        if not path.is_file() or path.read_bytes() != expected_text.encode("utf-8"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(expected_text, encoding="utf-8", newline="\n")
         print(f"SYNC_MANIFEST_WRITE_OK=1 path={rel_label}")
         return True
     if not path.is_file():

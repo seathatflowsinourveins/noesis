@@ -5,6 +5,8 @@
 name: noesis — Tier-0 SOTA CI
 
 on:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
   pull_request:
@@ -47,26 +49,47 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Lint and format check (ruff)
+      - name: Parallel static, formal, and hygiene gates
+        shell: bash
         run: |
-          uv run --no-sync ruff check .
-          uv run --no-sync ruff format --check src tests scripts evals
+          set -euo pipefail
+          pids=()
+          gate() {
+            ( "$@" || { echo "::error::Gate failed: $*"; exit 1; } ) &
+            pids+=("$!")
+          }
+          gate uv run --no-sync ruff check .
+          gate uv run --no-sync ruff format --check src tests scripts evals
+          gate uv run --no-sync ty check
+          gate uv run --no-sync deptry .
+          gate uv run --no-sync ast-grep scan --config sgconfig.yml
+          gate uv run --no-sync python evals/formal_risk_z3.py
+          gate uv run --no-sync python scripts/sync_manifest.py --check
+          gate uv run --no-sync python scripts/nautilus_mcp_server.py --smoke
+          gate shellcheck scripts/*.sh
+          gate systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
+          rc=0
+          for pid in "${pids[@]}"; do wait "$pid" || rc=1; done
+          exit "$rc"
 
-      - name: Type, dependency, and AST checks (ty, deptry, ast-grep)
-        run: |
-          uv run --no-sync ty check
-          uv run --no-sync deptry .
-          uv run --no-sync ast-grep scan --config sgconfig.yml
-
-      - name: Unit tests, Z3 formal risk proofs, ADR/manifest parity, strict docs & MCP smoke
+      - name: Unit tests
         env:
+          # Each xdist worker owns a core; avoid N workers each spawning N native threads.
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
+          BLIS_NUM_THREADS: "1"
+          POLARS_MAX_THREADS: "1"
+          RAYON_NUM_THREADS: "1"
+          TIER0_DUCKDB_THREADS: "1"
+          TIER0_LGBM_THREADS: "1"
+          TIER0_CATBOOST_THREAD_COUNT: "1"
           JUNIT_XML_PATH: ${{ runner.temp }}/test-results/junit.xml
-        run: |
-          uv run --no-sync pytest -q --junitxml="$JUNIT_XML_PATH"
-          uv run --no-sync python evals/formal_risk_z3.py
-          uv run --no-sync python scripts/sync_manifest.py --check
-          uv run --no-sync zensical build --clean --strict
-          uv run --no-sync python scripts/nautilus_mcp_server.py --smoke
+        run: uv run --no-sync pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q --junitxml="$JUNIT_XML_PATH"
+
+      - name: Strict docs build
+        run: uv run --no-sync zensical build --clean --strict
 
       - name: Inspect AI deterministic safety & clean-harness suite (7/7)
         run: >-
@@ -78,10 +101,8 @@ jobs:
           PYTHONPATH="$PWD/src" uvx --from crosshair-tool==0.0.114
           crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py
 
-      - name: Validate shell scripts, systemd units & Caddyfile (shellcheck, systemd-analyze, caddy)
+      - name: Validate Caddyfile
         run: |
-          shellcheck scripts/*.sh
-          systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
           docker run --rm \
             -e TIER0_TAILSCALE_HOST=localhost \
             -v "${PWD}/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \

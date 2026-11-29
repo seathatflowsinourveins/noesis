@@ -146,11 +146,18 @@ def load_minute_bars_day(
     day: date | str,
     *,
     symbols: Sequence[str] | None = None,
-    root: Path = DEFAULT_MARKET_DATA_ROOT,
+    root: Path | None = None,
     validate: bool = True,
 ) -> pl.DataFrame:
     """Load one pre-wall XNYS session of 1-minute SIP bars with causal `t_close_ns`."""
     d = assert_pre_wall_date(day)
+    if root is None:
+        if market_root := os.environ.get("TIER0_MARKET_DATA_ROOT", "").strip():
+            root = Path(market_root)
+        elif data_root := os.environ.get("TIER0_DATA_ROOT", "").strip():
+            root = Path(data_root) / "prewall-lake"
+        else:
+            root = DEFAULT_MARKET_DATA_ROOT
     if not (day_dir := root / "alpaca-sip" / "raw" / "bars-1min" / d.isoformat()).is_dir():
         raise FileNotFoundError(f"No bars-1min directory for {d.isoformat()}: {day_dir}")
     lf = pl.scan_parquet(str(day_dir / "*.parquet"))
