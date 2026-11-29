@@ -88,12 +88,30 @@ if ($StartDocker) {
         }
     }
     if ($useNativeDocker) {
-        & docker compose -p docker -f $ComposeFile up -d --remove-orphans
+        & docker compose -p docker -f $ComposeFile --profile alerting up -d --remove-orphans --wait --wait-timeout 90
         if ($LASTEXITCODE -ne 0) {
             throw "docker compose up -d failed with exit code $LASTEXITCODE"
         }
     } else {
-        $wslComposeCmd = 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d --remove-orphans'
+        $wslComposeCmd = @'
+read_pv() {
+  [ -r "$HOME/.profile" ] || return 0
+  sed -nE "s/^[[:space:]]*export[[:space:]]+$1=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+}
+ts_host="${TIER0_TAILSCALE_HOST:-$(read_pv TIER0_TAILSCALE_HOST)}"
+ts_short="${TIER0_TAILSCALE_SHORT:-$(read_pv TIER0_TAILSCALE_SHORT)}"
+ts_ip="${TIER0_TAILSCALE_IP:-$(read_pv TIER0_TAILSCALE_IP)}"
+ts_host="${ts_host:-localhost}"
+ts_short="${ts_short:-${ts_host%%.*}}"
+ts_ip="${ts_ip:-127.0.0.1}"
+TIER0_REPO_ROOT=/mnt/z/noesis \
+  TIER0_DATA_ROOT=/mnt/z/sota-data \
+  TIER0_STATE_ROOT="$HOME/tier0-sota-state" \
+  TIER0_TAILSCALE_HOST="$ts_host" \
+  TIER0_TAILSCALE_SHORT="$ts_short" \
+  TIER0_TAILSCALE_IP="$ts_ip" \
+  docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d --remove-orphans --wait --wait-timeout 90
+'@
         & wsl.exe -d Noesis-SOTA -- bash -lc $wslComposeCmd
         if ($LASTEXITCODE -ne 0) {
             throw "WSL2 Noesis-SOTA docker compose up -d failed with exit code $LASTEXITCODE"

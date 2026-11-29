@@ -6,12 +6,19 @@
 #   - ZERO IBKR credentials stored on disk or in compose YAML; user signs in once interactively via VNC/noVNC,
 #     and AUTO_RESTART_TIME maintains the Paper session 24/5 with persisted settings under /mnt/z/sota-data/ib-gateway-paper.
 
+name: ibkr-paper
+
 services:
   ibkr-paper:
     # The upstream stable release: 10.50.1h has the digest of :stable and :10.50 (2026-11-28). A full
     # patch tag plus digest per ADR-0032 §4; Dependabot docker-compose updates the two together.
     image: ghcr.io/gnzsnz/ib-gateway:10.50.1h@sha256:4f2704a1ab2ebcd468ac6ca58e2b99d2c6c056b303a3f499b67fc80012ad5a10
     container_name: ibkr-paper
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    stop_grace_period: 30s
     cpus: "2.0"
     mem_limit: 2048m
     restart: unless-stopped

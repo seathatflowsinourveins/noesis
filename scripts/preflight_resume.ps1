@@ -40,6 +40,8 @@ $ForbiddenLivePorts = @(4001, 7496, 8798, 8796)
 $SystemdUnits = @(
     "tier0-duckdb-ui",
     "tier0-openbb-backend",
+    "tier0-openbb-odp",
+    "tier0-openbb-odp-docker-bridge",
     "tier0-ollama-docker-bridge",
     "tier0-openbb-docker-bridge",
     "tier0-paper-farm-execution"
@@ -47,6 +49,8 @@ $SystemdUnits = @(
 $SystemdTimers = @(
     "tier0-compounding-loop.timer",
     "tier0-early-mover-compound.timer",
+    "tier0-live-tier1-telemetry.timer",
+    "tier0-multi-runtime-convergence.timer",
     "tier0-paper-farm-observe.timer",
     "tier0-workstation-sota-guard.timer",
     "tier0-wsl-cache-reclaim.timer"
@@ -323,20 +327,48 @@ if ($Reconcile) {
         $systemdReconcileCmd = "set -eu; for u in $unitList; do systemctl is-active --quiet `$u || systemctl start `$u; done; for t in $timerList; do (systemctl is-enabled --quiet `$t && systemctl is-active --quiet `$t) || systemctl enable --now `$t; done"
         $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root -- sh -c $systemdReconcileCmd 2>&1) -join "; "
         $sysRecOk = ($LASTEXITCODE -eq 0)
+        $userUnitsCmd = 'if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q "tier0-marimo-workbench.service"; then systemctl --user is-active --quiet tier0-marimo-workbench.service || systemctl --user start tier0-marimo-workbench.service || true; fi; if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
+        & wsl.exe -d $ExpectedWslDistro -- bash -lc $userUnitsCmd *> $null
         $ReconcileActions.Add([ordered]@{
             action = "wsl_systemd_reconcile"
             ok     = $sysRecOk
             detail = if ($sysRecOk) { "units/timers ensured active ($unitList; $timerList)" } else { $sysRecOut }
         })
 
-        Write-InfoLine -Tag "RECONCILE" -Message "Running Docker Compose --profile alerting up -d in $ExpectedWslDistro..."
-        $composeReconcileCmd = 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d'
+        Write-InfoLine -Tag "RECONCILE" -Message "Running Docker Compose --profile alerting up -d --wait in $ExpectedWslDistro..."
+        $composeReconcileCmd = @'
+set -eu
+read_profile_var() {
+  local key="$1"
+  [ -r "$HOME/.profile" ] || return 0
+  sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+}
+TS_HOST="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+TS_SHORT="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+TS_IP="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+TS_HOST="${TS_HOST:-localhost}"
+if [ -z "$TS_SHORT" ]; then TS_SHORT="${TS_HOST%%.*}"; fi
+TS_IP="${TS_IP:-127.0.0.1}"
+for _attempt in 1 2 3; do
+  if TIER0_REPO_ROOT=/mnt/z/noesis \
+     TIER0_DATA_ROOT=/mnt/z/sota-data \
+     TIER0_STATE_ROOT="$HOME/tier0-sota-state" \
+     TIER0_TAILSCALE_HOST="$TS_HOST" \
+     TIER0_TAILSCALE_SHORT="$TS_SHORT" \
+     TIER0_TAILSCALE_IP="$TS_IP" \
+     docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d --wait --wait-timeout 45; then
+    exit 0
+  fi
+  [ "$_attempt" -lt 3 ] && sleep 5
+done
+exit 1
+'@
         $compRecOut = (& wsl.exe -d $ExpectedWslDistro -- bash -lc $composeReconcileCmd 2>&1) -join "; "
         $compRecOk = ($LASTEXITCODE -eq 0)
         $ReconcileActions.Add([ordered]@{
             action = "docker_compose_up"
             ok     = $compRecOk
-            detail = if ($compRecOk) { "docker compose -p docker up -d succeeded" } else { $compRecOut }
+            detail = if ($compRecOk) { "docker compose -p docker --profile alerting up -d --wait succeeded" } else { $compRecOut }
         })
     } else {
         $ReconcileActions.Add([ordered]@{
@@ -410,30 +442,37 @@ Record-Gate -Name "wsl_systemd_timers" `
 
 $DockerRunning = 0
 $DockerTotal = 0
+$DockerUnhealthy = [System.Collections.Generic.List[string]]::new()
 $DockerDetail = "wsl_unavailable"
 if ($WslCheckOk) {
-    $dockerPsCmd = 'docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml ps --format "{{.Name}}|{{.State}}"'
+    $dockerPsCmd = 'docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml ps --format "{{.Name}}|{{.State}}|{{.Health}}"'
     $dockerLines = @(& wsl.exe -d $ExpectedWslDistro -- bash -lc $dockerPsCmd 2>&1)
     if ($LASTEXITCODE -eq 0) {
         foreach ($dl in $dockerLines) {
-            if ([string]$dl -match '^([^|]+)\|(.+)$') {
+            if ([string]$dl -match '^([^|]+)\|([^|]*)\|(.*)$') {
+                $cName = $Matches[1].Trim()
+                $cState = $Matches[2].Trim()
+                $cHealth = $Matches[3].Trim()
                 $DockerTotal++
-                if ($Matches[2].Trim() -eq "running") {
+                if ($cState -eq "running" -and $cHealth -ne "unhealthy") {
                     $DockerRunning++
+                } elseif ($cHealth -eq "unhealthy") {
+                    $DockerUnhealthy.Add($cName)
                 }
             }
         }
-        $DockerDetail = "running=$DockerRunning/$DockerTotal"
+        $DockerDetail = "running=$DockerRunning/$DockerTotal unhealthy=$(if ($DockerUnhealthy.Count -gt 0) { $DockerUnhealthy -join ',' } else { 'none' })"
     } else {
         $DockerDetail = "docker compose ps failed: $($dockerLines -join '; ')"
     }
 }
 Record-Gate -Name "docker_compose_stack" `
-    -Passed ($DockerTotal -ge 10 -and $DockerRunning -eq $DockerTotal) `
+    -Passed ($DockerTotal -ge 10 -and $DockerRunning -eq $DockerTotal -and $DockerUnhealthy.Count -eq 0) `
     -Detail $DockerDetail `
     -Meta @{
-        running = $DockerRunning
-        total   = $DockerTotal
+        running   = $DockerRunning
+        total     = $DockerTotal
+        unhealthy = @($DockerUnhealthy)
     }
 
 # 6. Probe all 15/15 local portals (with bounded settle wait after -Reconcile)

@@ -56,6 +56,10 @@ def test_caddyfile_and_compose_tailscale_https_loopback_invariants() -> None:
 
     compose_raw = (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
     compose = yaml.safe_load(compose_raw)
+    assert compose.get("name") == "docker"
+    assert compose["networks"]["default"]["ipam"]["config"] == [
+        {"subnet": "172.18.0.0/16", "gateway": "172.18.0.1"}
+    ]
     services = compose["services"]
 
     # Every published port across all services must stay strictly bound to 127.0.0.1.

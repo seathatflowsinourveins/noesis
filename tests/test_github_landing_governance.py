@@ -648,8 +648,14 @@ def test_scheduled_drift_audit_and_release_verification_parity() -> None:
     )
     assert drift_job["permissions"] == {"contents": "read"}
     drift_runs = "\n".join(str(step.get("run", "")) for step in drift_job["steps"])
-    assert "docker compose -f docker/compose.sota.yml config -q" in drift_runs
+    assert "docker compose --profile '*' -f docker/compose.sota.yml config -q" in drift_runs
     assert "docker compose -f docker/compose.ibkr-paper.yml config -q" in drift_runs
+    for df in (
+        "docker/Dockerfile.research",
+        "docker/Dockerfile.sandbox",
+        "docker/Dockerfile.xerj",
+    ):
+        assert f"docker buildx build --check -f {df} ." in drift_runs
     assert "uv tree --frozen --outdated" in drift_runs
     assert "_evaluate_upstream_watch_triggers" in drift_runs
     (report_step,) = [
@@ -755,8 +761,14 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     assert checkout_step.get("with", {}).get("fetch-depth") == 0
     assert checkout_step.get("with", {}).get("persist-credentials") is False
     pr_runs = "\n".join(str(step.get("run", "")) for step in pr_job["steps"])
-    assert "docker compose -f docker/compose.sota.yml config -q" in pr_runs
+    assert "docker compose --profile '*' -f docker/compose.sota.yml config -q" in pr_runs
     assert "docker compose -f docker/compose.ibkr-paper.yml config -q" in pr_runs
+    for df in (
+        "docker/Dockerfile.research",
+        "docker/Dockerfile.sandbox",
+        "docker/Dockerfile.xerj",
+    ):
+        assert f"docker buildx build --check -f {df} ." in pr_runs
     (lock_step,) = [
         step for step in pr_job["steps"] if "LOCK_PROOF_OK=1" in str(step.get("run", ""))
     ]
@@ -876,6 +888,20 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "MISE_IGNORED_CONFIG_PATHS" in prod_body
     assert 'mise -C "$repo" install --locked' in prod_body
     assert 'docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow' in prod_body
+    assert "compose\\.ibkr-paper\\.yml" in prod_body
+    assert "tier0-live-tier1-telemetry.service" in prod_body
+    assert "tier0-live-tier1-telemetry.timer" in prod_body
+    assert (REPO_ROOT / ".dockerignore").is_file()
+    bake_hcl = (REPO_ROOT / "docker" / "docker-bake.hcl").read_text(encoding="utf-8")
+    assert 'variable "TAG"' in bake_hcl
+    for target_name in ("research", "sandbox", "xerj"):
+        assert f'target "{target_name}"' in bake_hcl
+    for df_name in ("Dockerfile.research", "Dockerfile.sandbox", "Dockerfile.xerj"):
+        df_text = (REPO_ROOT / "docker" / df_name).read_text(encoding="utf-8")
+        assert "org.opencontainers.image." in df_text, df_name
+    research_df = (REPO_ROOT / "docker" / "Dockerfile.research").read_text(encoding="utf-8")
+    assert "--no-install-project" in research_df
+    assert "--mount=type=cache,target=/root/.cache/uv" in research_df
     assert 'pgrep -f "${venv_dir}/bin/[p]ython"' in prod_body
     assert "uv sync --frozen" in prod_body
     assert "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in prod_body
