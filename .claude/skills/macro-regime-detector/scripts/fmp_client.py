@@ -315,87 +315,31 @@ class FMPClient:
             self._disabled_endpoints.add(base_url)
 
     def get_historical_prices(self, symbol: str, days: int = 600) -> Optional[dict]:
-        """Fetch historical daily OHLCV data.
-
-        Uses FMP first when an API key is configured, then falls back to
-        yfinance when FMP returns no usable history. Without an FMP key the
-        request bypasses FMP entirely and uses yfinance directly.
-        """
+        """Fetch historical daily OHLCV data from FMP (fail-closed; no banned yfinance fallback)."""
         cache_key = f"prices_{symbol}_{days}"
         if cache_key in self.cache:
             return self.cache[cache_key]
 
-        data = None
-        if self.api_key:
-            data = self._request_with_fallback("historical", symbol, {"timeseries": days})
-        # _request_with_fallback can return a truthy dict with an EMPTY
-        # historical list (v3 `{"symbol":...,"historical":[]}` or an empty
-        # historicalStockList entry) for ETFs unavailable on the caller's FMP
-        # plan. A bare `if not data` check would miss that and cache the empty
-        # result, defeating the fallback's purpose — so treat "no usable
-        # history" the same as "no data".
-        if not _has_usable_history(data):
-            data = self._get_from_yfinance(symbol, days)
-        if _has_usable_history(data):
-            self.cache[cache_key] = data
-            return data
-        return None
-
-    def _get_from_yfinance(self, symbol: str, days: int) -> Optional[dict]:
-        """Fallback: fetch ETF history via yfinance when FMP is unavailable.
-
-        Returns the same contract as the FMP path
-        (``{"symbol": ..., "historical": [...]}`` with most-recent-first bars,
-        each carrying ``date``/``open``/``high``/``low``/``close``/``adjClose``/
-        ``volume``) or ``None`` on empty/error. Never caches here — caching is
-        the caller's responsibility so a failed lookup leaves no poisoned entry.
-        ``yfinance`` is imported lazily so the FMP success path never depends on
-        it.
-        """
-        try:
-            import yfinance as yf
-
-            # Request ~1.5x calendar days to cover weekends/holidays.
-            end = _et_today()
-            start = end - timedelta(days=int(days * 1.5))
-            df = yf.download(
-                symbol,
-                start=start.isoformat(),
-                end=end.isoformat(),
-                auto_adjust=True,
-                progress=False,
-            )
-            if df is None or df.empty:
-                return None
-            # yfinance returns MultiIndex columns for a single ticker.
-            if hasattr(df.columns, "levels"):
-                df.columns = df.columns.droplevel(1)
-            historical = []
-            for idx, row in df.iterrows():
-                close = float(row["Close"])
-                historical.append(
-                    {
-                        "date": idx.strftime("%Y-%m-%d"),
-                        "open": float(row["Open"]),
-                        "high": float(row["High"]),
-                        "low": float(row["Low"]),
-                        "close": close,
-                        # auto_adjust=True -> Close is already adjusted.
-                        "adjClose": close,
-                        "volume": int(row["Volume"]),
-                    }
-                )
-            if not historical:
-                return None
-            # yfinance returns ascending; FMP contract is most-recent-first.
-            historical.reverse()
-            return {"symbol": symbol, "historical": historical[:days]}
-        except Exception as e:
+        if not self.api_key:
             print(
-                self._redact_secret(f"WARNING: yfinance fallback failed for {symbol}: {e}"),
+                f"ERROR: FMP_API_KEY is required to fetch historical prices for {symbol} "
+                "(yfinance fallback disabled by Tier-0 policy).",
                 file=sys.stderr,
             )
             return None
+
+        data = self._request_with_fallback("historical", symbol, {"timeseries": days})
+        if _has_usable_history(data):
+            self.cache[cache_key] = data
+            return data
+        print(
+            self._redact_secret(
+                f"ERROR: FMP returned no usable history for {symbol} "
+                "(failing closed; yfinance fallback disabled by Tier-0 policy)."
+            ),
+            file=sys.stderr,
+        )
+        return None
 
     def get_batch_historical(self, symbols: list[str], days: int = 600) -> dict[str, list[dict]]:
         """Fetch historical prices for multiple symbols"""
@@ -437,4 +381,4 @@ class FMPClient:
 
     def get_data_mode(self) -> str:
         """Describe the configured market-data routing mode."""
-        return "fmp_with_yfinance_fallback" if self.api_key else "yfinance_only"
+        return "fmp_only" if self.api_key else "fmp_unconfigured"

@@ -1132,7 +1132,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "argv": [
                 "--no-tools",
                 "--tools",
-                "read,find,grep,glob,ast_grep",
+                "read,grep,glob",
                 "--thinking",
                 "xhigh",
                 "-p",
@@ -1272,7 +1272,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "argv": [
                 "--no-tools",
                 "--tools",
-                "read,find,grep,glob,ast_grep",
+                "read,grep,glob",
                 "--thinking",
                 "xhigh",
                 "-p",

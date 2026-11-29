@@ -28,6 +28,11 @@ jobs:
       contents: write # gh pr merge --auto (GitHub merges later; this job never pushes)
       pull-requests: write # gh pr merge --auto
     steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
       - name: Fetch Dependabot metadata
         id: metadata
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0

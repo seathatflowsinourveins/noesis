@@ -405,7 +405,7 @@ stack-status:
     #!/usr/bin/env bash
     set -euo pipefail
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
-    fmt='table {{ "{{.Name}}" }}\t{{ "{{.State}}" }}\t{{ "{{.Health}}" }}\t{{ "{{.Status}}" }}'
+    fmt='table {{ "{{.Name}}" }}\t{{ "{{.State}}" }}\t{{ "{{.Status}}" }}'
     echo "=== [1/3] SOTA Stack (-p docker) ==="
     docker compose -p docker -f docker/compose.sota.yml ps --format "${fmt}"
     echo "=== [2/3] IBKR Paper Gateway (-p ibkr-paper) ==="
@@ -621,7 +621,7 @@ docker-audit:
 # Reclaim unused Docker build cache (keeping 10GB) & dangling images safely (never touches named volumes)
 [unix]
 docker-prune:
-    docker builder prune -f --keep-storage=10GB
+    docker builder prune -f --reserved-space=10GB
     docker image prune -f
     docker system df
 
@@ -1595,16 +1595,16 @@ opencode-agent role prompt *args:
         ).returncode
     )
 
-# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,find,grep,glob,ast_grep`, ADR-0033)
+# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,grep,glob`, ADR-0033)
 [unix]
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 omp-review prompt *args:
     prompt="$1"
     shift 1
-    exec omp --no-tools --tools read,find,grep,glob,ast_grep --thinking xhigh -p "$@" < <(printf '%s' "$prompt")
+    exec omp --no-tools --tools read,grep,glob --thinking xhigh -p "$@" < <(printf '%s' "$prompt")
 
-# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,find,grep,glob,ast_grep`, ADR-0033)
+# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,grep,glob`, ADR-0033)
 [windows]
 [positional-arguments]
 [script("uv", "run", "--no-sync", "python")]
@@ -1616,7 +1616,7 @@ omp-review prompt *args:
     prompt, *extra = sys.argv[1:]
     raise SystemExit(
         subprocess.run(
-            [exe, "--no-tools", "--tools", "read,find,grep,glob,ast_grep", "--thinking", "xhigh", "-p", *extra],
+            [exe, "--no-tools", "--tools", "read,grep,glob", "--thinking", "xhigh", "-p", *extra],
             input=prompt,
             text=True,
             encoding="utf-8",

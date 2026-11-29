@@ -980,6 +980,115 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
         ),
         encoding="utf-8",
     )
+    (manifests / "h116_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H116_OPENING_BREADTH_EXTREME_MOVERS_V1",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 2163, "hlz_t_hurdle": 4.8478},
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "unprotected_shares_count": 0,
+                "bear_2022_2023_stress_block": {
+                    "executed": True,
+                    "per_leg": {
+                        "COMBINED": {
+                            "1x": {
+                                "auto_reverses_total": 0,
+                                "mean_bps": -8.5478,
+                                "n_trades": 2060,
+                            }
+                        }
+                    },
+                },
+                "l1_queue_markout": {
+                    "LONG": {"passive_fills": 11, "mean_markout_bps": 36.3427},
+                    "SHORT": {"passive_fills": 7, "mean_markout_bps": 34.7586},
+                    "COMBINED": {"passive_fills": 18, "mean_markout_bps": 35.7267},
+                    "COMBINED_AUTOREVERSE": {"passive_fills": 18, "mean_markout_bps": 35.7267},
+                },
+                "holdout_six_gate": {
+                    "LONG": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 0,
+                        "falsification_1x": {
+                            "n_trades": 360,
+                            "mean_bps": -34.8936,
+                            "dsr": 0.0,
+                            "pbo": 0.0,
+                            "spa_p": 0.4867,
+                            "hac_t": -2.1676,
+                        },
+                        "falsification_2x": {"mean_bps": -46.7192},
+                    },
+                    "SHORT": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 0,
+                        "falsification_1x": {
+                            "n_trades": 345,
+                            "mean_bps": -4.91,
+                            "dsr": 0.083,
+                            "pbo": 0.0,
+                            "spa_p": 0.6067,
+                            "hac_t": -0.3834,
+                        },
+                        "falsification_2x": {"mean_bps": -17.0349},
+                    },
+                    "COMBINED": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 0,
+                        "falsification_1x": {
+                            "n_trades": 705,
+                            "mean_bps": -20.2208,
+                            "dsr": 0.0,
+                            "pbo": 0.0,
+                            "spa_p": 0.9833,
+                            "hac_t": -1.9111,
+                        },
+                        "falsification_2x": {"mean_bps": -32.1928},
+                    },
+                    "COMBINED_AUTOREVERSE": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 0,
+                        "falsification_1x": {
+                            "n_trades": 705,
+                            "mean_bps": -20.2208,
+                            "dsr": 0.0,
+                            "pbo": 0.0,
+                            "spa_p": 0.9833,
+                            "hac_t": -1.9111,
+                            "session_counts": {"auto_reverses_total": 0},
+                        },
+                        "falsification_2x": {"mean_bps": -32.1928},
+                    },
+                },
+                "mlflow": {
+                    "experiment_id": "17",
+                    "logged": False,
+                    "run_id": None,
+                    "status": "host upload pending; see h116_tracking_receipt.json for final IDs",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "h116_tracking_receipt.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H116_OPENING_BREADTH_EXTREME_MOVERS_V1",
+                "mlflow": {
+                    "experiment_id": "17",
+                    "experiment_name": "tier0-sota-upstream-backtest-manifest",
+                    "run_id": "17629c0cc6974e6f82fa06939cebb8cb",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    h116_ts_dir = manifests / "tearsheets" / "h116"
+    h116_ts_dir.mkdir(parents=True, exist_ok=True)
+    (h116_ts_dir / "ml4t_holdout_COMBINED_1x.html").write_text(
+        "<html>h116</html>", encoding="utf-8"
+    )
 
     doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
     nvda = doc["per_symbol_trailing_and_risk"]["NVDA"]
@@ -996,6 +1105,7 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
     assert "H113_CAUSAL_DML_AUTOREVERSE" in by_strat
     assert "H114_WAVE2_SIM_MODULES_CALIB" in by_strat
     assert "H115_WAVE3_DECOUPLED_SSR_INVERSE" in by_strat
+    assert "H116_OPENING_BREADTH_EXTREME_MOVERS_V1" in by_strat
     h114_s = by_strat["H114_WAVE2_SIM_MODULES_CALIB"]
     assert h114_s["cumulative_trials_total"] == 1770
     assert h114_s["auto_reverses"] == 18
@@ -1013,6 +1123,23 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
     assert h115_s["sim_modules_diagnostics"]["ssr_rejected_short_orders"] == 0
     assert h115_s["sim_modules_diagnostics"]["ssr_repriced_short_orders"] == 6
 
+    h116_s = by_strat["H116_OPENING_BREADTH_EXTREME_MOVERS_V1"]
+    assert h116_s["overall_verdict"] == "DISCARD"
+    assert h116_s["cross_leg_promoted"] is False
+    assert h116_s["cumulative_trials_total"] == 2163
+    assert h116_s["hlz_t_hurdle"] == pytest.approx(4.8478)
+    assert h116_s["unprotected_shares_count"] == 0
+    assert h116_s["auto_reverses"] == 0
+    assert h116_s["mlflow_experiment_id"] == "17"
+    assert h116_s["mlflow_run_id"] == "17629c0cc6974e6f82fa06939cebb8cb"
+    assert h116_s["bear_2022_2023_stress_block"]["executed"] is True
+    assert h116_s["bear_2022_2023_stress_block"]["n_trades"] == 2060
+    assert h116_s["bear_2022_2023_stress_block"]["mean_1x_bps"] == pytest.approx(-8.5478)
+    assert h116_s["legs"]["COMBINED"]["pbo"] == pytest.approx(0.0)
+    assert h116_s["legs"]["COMBINED"]["l1_passive_filled"] == 18
+    assert h116_s["legs"]["LONG"]["n_trades"] == 360
+    assert h116_s["legs"]["SHORT"]["n_trades"] == 345
+
     mlf_links = doc["upstream_deep_links"]["mlflow_experiments"]
     assert mlf_links["H113_CAUSAL_DML_AUTOREVERSE"]["run_url"].endswith(
         "/#/experiments/14/runs/run-h113-014"
@@ -1023,6 +1150,11 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
     assert mlf_links["H115_WAVE3_DECOUPLED_SSR_INVERSE"]["run_url"].endswith(
         "/#/experiments/16/runs/run-h115-016"
     )
+    assert mlf_links["H116_OPENING_BREADTH_EXTREME_MOVERS_V1"]["run_url"].endswith(
+        "/#/experiments/17/runs/17629c0cc6974e6f82fa06939cebb8cb"
+    )
+    port_ts = {item["filename"] for item in doc["upstream_deep_links"]["portfolio_tearsheets"]}
+    assert "h116/ml4t_holdout_COMBINED_1x.html" in port_ts
 
 
 def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
