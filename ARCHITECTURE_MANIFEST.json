@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 233,
+    "repository_files_count": 236,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -1001,6 +1001,7 @@
     "evals/prewall_h109_multifeed_prereg.json",
     "evals/prewall_h110_payoff_parity_prereg.json",
     "evals/prewall_h111_prereg.json",
+    "evals/prewall_h112_prereg.json",
     "evals/symbolic_risk_crosshair.py",
     "evals/tier0_inspect_eval.py",
     "fnox.toml",
@@ -1042,6 +1043,7 @@
     "scripts/run_h109_prewall_study.py",
     "scripts/run_h110_prewall_study.py",
     "scripts/run_h111_prewall_study.py",
+    "scripts/run_h112_prewall_study.py",
     "scripts/run_live_paper_farm.ps1",
     "scripts/run_nonstop_compounding_loop.py",
     "scripts/run_sim_backtest_tearsheet_suite.py",
@@ -1085,6 +1087,7 @@
     "tests/test_github_landing_governance.py",
     "tests/test_grand_reset_kit.py",
     "tests/test_h111_pit_panel.py",
+    "tests/test_h112_study.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
     "tests/test_mcp_server.py",
