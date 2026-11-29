@@ -493,9 +493,11 @@ services:
       - "127.0.0.1:9200:9200"
     volumes:
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/xerj-data:/data
+      - ./xerj.toml:/etc/xerj/xerj.toml:ro
     environment:
       - HOME=/tmp
       - XERJ_LOG=info
+      - XERJ_CONFIG=/etc/xerj/xerj.toml
       - XERJ_BIND_ADDRESS=0.0.0.0
       - XERJ_ALLOW_INSECURE_NETWORK_BIND=true
       - XERJ_DISABLE_FEEDBACK=true
