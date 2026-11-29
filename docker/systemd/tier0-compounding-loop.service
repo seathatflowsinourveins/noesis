@@ -19,3 +19,4 @@ Nice=10
 IOSchedulingClass=best-effort
 TimeoutStartSec=3600
 ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" && test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once --manifest-dir /mnt/z/sota-data/manifests'
+ExecStartPost=-/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" && uv run --no-sync python scripts/build_persymbol_e2e_manifest.py --data-root /mnt/z/sota-data'

@@ -20,6 +20,7 @@ http://127.0.0.1:4213, http://localhost:4213 {
 	@loopback_origin header_regexp Origin ^http://(127\.0\.0\.1|localhost):4213$
 	handle @loopback_origin {
 		reverse_proxy 127.0.0.1:4214 {
+			flush_interval -1
 			header_up Origin http://localhost:4214
 			header_up Referer http://localhost:4214/
 			header_up Host localhost:4214
@@ -27,6 +28,7 @@ http://127.0.0.1:4213, http://localhost:4213 {
 	}
 	handle {
 		reverse_proxy 127.0.0.1:4214 {
+			flush_interval -1
 			header_up Host localhost:4214
 		}
 	}
