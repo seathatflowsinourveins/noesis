@@ -1125,10 +1125,21 @@ def discover_upstream_deep_links(
     }
 
 
+def _load_first_json(manifests_dir: Path, candidates: Sequence[str]) -> dict[str, Any]:
+    for name in candidates:
+        loaded = _load_json_safe(manifests_dir / name)
+        if loaded:
+            return loaded
+    return {}
+
+
 def _extract_six_gate_summary(
     *,
     h109: Mapping[str, Any],
     h110: Mapping[str, Any],
+    h111: Mapping[str, Any] | None = None,
+    h112: Mapping[str, Any] | None = None,
+    h113: Mapping[str, Any] | None = None,
     sim_cov: Mapping[str, Any],
     ml4t_man: Mapping[str, Any],
     s5_meta: Mapping[str, Any],
@@ -1138,7 +1149,7 @@ def _extract_six_gate_summary(
     summaries: list[dict[str, Any]] = []
     mlflow_by_strat: dict[str, dict[str, Any]] = {}
 
-    def _summarize_dossier(strat_id: str, doc: Mapping[str, Any]) -> None:
+    def _summarize_dossier(strat_id: str, doc: Mapping[str, Any] | None) -> None:
         if not doc:
             return
         mlf = _as_dict(doc.get("mlflow"))
@@ -1149,9 +1160,12 @@ def _extract_six_gate_summary(
         holdout = _as_dict(doc.get("holdout_six_gate"))
         l1_blk = _as_dict(doc.get("l1_queue_markout"))
         legs_out: dict[str, Any] = {}
-        for leg in ("LONG", "SHORT", "COMBINED"):
+        leg_keys: list[str] = ["LONG", "SHORT", "COMBINED"]
+        if "COMBINED_AUTOREVERSE" in holdout:
+            leg_keys.append("COMBINED_AUTOREVERSE")
+        for leg in leg_keys:
             lo = _as_dict(holdout.get(leg))
-            l1_leg = _as_dict(l1_blk.get(leg))
+            l1_leg = _as_dict(l1_blk.get(leg) or lo.get("l1_markout"))
             f1 = _as_dict(lo.get("falsification_1x_4bps") or lo.get("falsification_1x"))
             f2 = _as_dict(lo.get("falsification_2x_8bps") or lo.get("falsification_2x"))
             legs_out[leg] = {
@@ -1167,23 +1181,39 @@ def _extract_six_gate_summary(
                 "l1_markout_bps": _clean_float(l1_leg.get("mean_markout_bps"), 4),
                 "l1_passive_filled": _clean_int(l1_leg.get("passive_filled")),
             }
-        summaries.append(
-            {
-                "strategy_id": strat_id,
-                "hypothesis_id": str(doc.get("hypothesis_id") or strat_id),
-                "prewall_cutoff_iso": str(doc.get("prewall_cutoff_iso") or PREWALL_CUTOFF_ISO),
-                "overall_verdict": str(verdict.get("overall_verdict") or "UNVERIFIED"),
-                "cross_leg_promoted": bool(verdict.get("cross_leg_promoted", False)),
-                "cumulative_trials_total": _clean_int(trial_acc.get("cumulative_trials_total")),
-                "hlz_t_hurdle": _clean_float(trial_acc.get("hlz_t_hurdle"), 4),
-                "legs": legs_out,
-                "mlflow_experiment_id": str(mlf.get("experiment_id") or "") or None,
-                "mlflow_run_id": str(mlf.get("run_id") or "") or None,
+        entry: dict[str, Any] = {
+            "strategy_id": strat_id,
+            "hypothesis_id": str(doc.get("hypothesis_id") or strat_id),
+            "prewall_cutoff_iso": str(doc.get("prewall_cutoff_iso") or PREWALL_CUTOFF_ISO),
+            "overall_verdict": str(verdict.get("overall_verdict") or "UNVERIFIED"),
+            "cross_leg_promoted": bool(verdict.get("cross_leg_promoted", False)),
+            "cumulative_trials_total": _clean_int(trial_acc.get("cumulative_trials_total")),
+            "hlz_t_hurdle": _clean_float(trial_acc.get("hlz_t_hurdle"), 4),
+            "legs": legs_out,
+            "mlflow_experiment_id": str(mlf.get("experiment_id") or "") or None,
+            "mlflow_run_id": str(mlf.get("run_id") or "") or None,
+        }
+        bear_blk = _as_dict(doc.get("bear_2022_2023_stress_block"))
+        if bear_blk:
+            entry["bear_2022_2023_stress_block"] = {
+                "executed": bool(bear_blk.get("executed", False)),
+                "n_trades": _clean_int(bear_blk.get("n_trades")),
+                "mean_1x_bps": _clean_float(bear_blk.get("mean_1x_bps"), 4),
+                "win_rate_pct": _clean_float(bear_blk.get("win_rate_pct"), 4),
+                "total_return_pct": _clean_float(bear_blk.get("total_return_pct"), 4),
+                "max_drawdown_pct": _clean_float(bear_blk.get("max_drawdown_pct"), 4),
             }
-        )
+        if any(k in doc for k in ("auto_reverses", "auto_reentries", "unprotected_shares_count")):
+            entry["auto_reverses"] = _clean_int(doc.get("auto_reverses"))
+            entry["auto_reentries"] = _clean_int(doc.get("auto_reentries"))
+            entry["unprotected_shares_count"] = _clean_int(doc.get("unprotected_shares_count"))
+        summaries.append(entry)
 
     _summarize_dossier("H109_MULTIFEED_PREWALL", h109)
     _summarize_dossier("NAUTILUS_H110_PAYOFF_PARITY", h110)
+    _summarize_dossier("H111_CONFORMAL_MULTIDAY_PREWALL", h111)
+    _summarize_dossier("H112_FULL_PHILOSOPHY_AUTOREVERSE", h112)
+    _summarize_dossier("H113_CAUSAL_DML_AUTOREVERSE", h113)
 
     if sim_cov:
         mlf_sim = _as_dict(sim_cov.get("mlflow"))
@@ -1463,8 +1493,26 @@ def build_persymbol_e2e_manifest(
     postwall_tca = load_postwall_paper_tca_by_symbol(root)
 
     sim_cov = _load_json_safe(manifests_dir / "sim_backtest_coverage_manifest.json")
-    h109 = _load_json_safe(manifests_dir / "prewall_h109_falsification_dossier.json")
-    h110 = _load_json_safe(manifests_dir / "prewall_h110_falsification_dossier.json")
+    h109 = _load_first_json(
+        manifests_dir,
+        ("prewall_h109_falsification_dossier.json", "h109_prewall_dossier.json"),
+    )
+    h110 = _load_first_json(
+        manifests_dir,
+        ("prewall_h110_falsification_dossier.json", "h110_prewall_dossier.json"),
+    )
+    h111 = _load_first_json(
+        manifests_dir,
+        ("h111_prewall_dossier.json", "prewall_h111_falsification_dossier.json"),
+    )
+    h112 = _load_first_json(
+        manifests_dir,
+        ("h112_prewall_dossier.json", "prewall_h112_falsification_dossier.json"),
+    )
+    h113 = _load_first_json(
+        manifests_dir,
+        ("h113_prewall_dossier.json", "prewall_h113_falsification_dossier.json"),
+    )
     ml4t_man = _load_json_safe(manifests_dir / "ml4t_shap_tearsheet_manifest.json")
     bear_cat = _load_json_safe(manifests_dir / "nautilus_bear_2022_2023_catalog_manifest.json")
     postwall_regime_raw = _load_json_safe(manifests_dir / "postwall_recent_regime_manifest.json")
@@ -1491,6 +1539,9 @@ def build_persymbol_e2e_manifest(
     six_gate_summary, mlflow_by_strat = _extract_six_gate_summary(
         h109=h109,
         h110=h110,
+        h111=h111,
+        h112=h112,
+        h113=h113,
         sim_cov=sim_cov,
         ml4t_man=ml4t_man,
         s5_meta=s5_meta,
