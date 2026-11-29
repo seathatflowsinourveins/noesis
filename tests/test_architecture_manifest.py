@@ -1125,6 +1125,12 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     stratum2_sidecars = sidecar["paid_additive_stratum2_off_repo_sidecars"]
     stratum2_providers = [r["provider"] for r in stratum2_sidecars]
     assert any("QuantConnect" in p for p in stratum2_providers)
+    qc_sidecar = next(r for r in stratum2_sidecars if "QuantConnect" in r["provider"])
+    assert qc_sidecar["parked"] is True
+    assert qc_sidecar["enabled"] is False
+    assert qc_sidecar["current_annual_spend_usd"] == 0
+    assert qc_sidecar["annual_pricing_floor_usd"] == 306
+    assert "$0/yr" in qc_sidecar["pricing_floor"] and "$306/yr" in qc_sidecar["pricing_floor"]
     assert not any("ORATS" in p for p in stratum2_providers), (
         "ORATS belongs in paid_additive_stratum1_data_rails (L4 Phase-1 data rail), not Stratum 2"
     )
