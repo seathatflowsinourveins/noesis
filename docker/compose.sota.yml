@@ -668,7 +668,7 @@ services:
   # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
   valkey:
     <<: *hardened
-    image: valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11
+    image: valkey/valkey:9.2.0-alpine@sha256:c8e2d17498838af5d91e12eb7c11220b3434a7b7131a333e3af52ad5e0b80882
     profiles:
       - streaming
     cpus: "0.5"

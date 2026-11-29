@@ -147,7 +147,9 @@ def test_merge_groups_run_quality_security_and_docs() -> None:
 
     # The gitleaks Action rejects merge_group before scanning. The CLI must scan the checked-out
     # history on every event, not just declare a successful required context for the queue.
-    checkout, scan = workflows["security.yml"]["jobs"]["gitleaks"]["steps"]
+    harden, checkout, scan = workflows["security.yml"]["jobs"]["gitleaks"]["steps"]
+    assert str(harden.get("uses", "")).startswith("step-security/harden-runner@")
+    assert "if" not in harden
     assert checkout["with"]["fetch-depth"] == 0
     assert scan["env"]["BASE_SHA"] == (
         "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || "
@@ -377,7 +379,7 @@ def test_every_action_is_pinned_to_a_full_commit_sha() -> None:
 
 def test_workflow_token_permissions_are_least_privilege() -> None:
     for file_name, doc in _load_workflows().items():
-        assert doc.get("permissions") in ({}, {"contents": "read"}), file_name
+        assert doc.get("permissions") == {}, file_name
         for job_id, job in doc["jobs"].items():
             permissions = job.get("permissions")
             assert isinstance(permissions, dict), (file_name, job_id)
@@ -387,7 +389,16 @@ def test_workflow_token_permissions_are_least_privilege() -> None:
                 job_id,
                 sorted(writes),
             )
-            for step in job.get("steps", []):
+            steps = job.get("steps", [])
+            assert steps, (file_name, job_id)
+            first_step = steps[0]
+            assert str(first_step.get("uses", "")).startswith("step-security/harden-runner@"), (
+                file_name,
+                job_id,
+                first_step,
+            )
+            assert "if" not in first_step, (file_name, job_id)
+            for step in steps:
                 if str(step.get("uses", "")).startswith("actions/checkout@"):
                     assert step.get("with", {}).get("persist-credentials") is False, (
                         file_name,
@@ -569,8 +580,10 @@ def test_dependabot_auto_merge_is_scoped_and_spoof_proof() -> None:
     assert "github.event.pull_request.user.login == 'dependabot[bot]'" in job["if"].split(" && ")
     assert "github.actor" not in workflow_text
     assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
-    assert len(job["steps"]) == 2
-    metadata, merge_step = job["steps"]
+    assert len(job["steps"]) == 3
+    harden_step, metadata, merge_step = job["steps"]
+    assert str(harden_step["uses"]).startswith("step-security/harden-runner@")
+    assert "if" not in harden_step
     assert str(metadata["uses"]).startswith("dependabot/fetch-metadata@")
     assert metadata["id"] == "metadata"
     # Default verification: fetch-metadata checks that dependabot[bot] authored the pull request
