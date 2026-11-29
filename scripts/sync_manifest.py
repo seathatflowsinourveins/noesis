@@ -1448,7 +1448,6 @@ def build_manifest(
         "git_metadata": {
             "branch": branch,
             "is_git_repo": (repo_root / ".git").exists(),
-            "repository_files_count": len(repo_files),
             "vendored_skills_count": int(skills_lock["skills_count"]),
         },
         "risk_kernel": {

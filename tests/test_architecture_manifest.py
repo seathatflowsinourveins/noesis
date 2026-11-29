@@ -60,6 +60,9 @@ def test_architecture_manifest_schema_and_files_exist() -> None:
     expected_branch = default_branch.stdout.strip().removeprefix("refs/remotes/origin/")
     assert manifest["branch"] == (expected_branch or "main")
     assert manifest["standalone_repo"] is True
+    git_meta = manifest["git_metadata"]
+    assert isinstance(git_meta, dict)
+    assert "repository_files_count" not in git_meta
 
     safety = manifest["safety_invariants"]
     assert isinstance(safety, dict)
