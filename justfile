@@ -202,10 +202,11 @@ tv-e2e:
     {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_automation.py
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
+[positional-arguments]
 [unix]
 tv-confirm-paper alert_id *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "{{alert_id}}" {{args}}
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [windows]
@@ -213,12 +214,17 @@ tv-confirm-paper alert_id *args:
     $keyFile = if ($env:FNOX_AGE_KEY_FILE) { $env:FNOX_AGE_KEY_FILE } else { [Environment]::GetEnvironmentVariable('FNOX_AGE_KEY_FILE', 'User') }; if (-not $keyFile) { $keyFile = Join-Path $HOME '.config\fnox\age.txt' }; if (-not (Get-Command fnox -ErrorAction SilentlyContinue)) { throw 'fnox is required for tv-confirm-paper (--profile paper)' }; if (-not (Test-Path -LiteralPath $keyFile)) { throw "Missing fnox paper age key: $keyFile" }; $env:FNOX_AGE_KEY_FILE = $keyFile; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:PYTHONPATH = Join-Path $PWD 'src'; fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert '{{alert_id}}' {{args}}; exit $LASTEXITCODE
 
 # Confirm a staged TradingView alert into the Alpaca LIVE lane (ADR-0029 Tier 2, 4-session lossless preset) via frozen release + encrypted fnox live profile
+[positional-arguments]
 [unix]
 tv-confirm-live alert_id *args:
-    bash scripts/live_release.sh --verify
-    test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
-    cd "$(readlink -f "$HOME/tier0-live-releases/current")" && PYTHONPATH="$PWD/src" "{{wsl_venv}}/bin/python" -P -B -c 'import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))' tier0_sota src
-    cd "$(readlink -f "$HOME/tier0-live-releases/current")" && FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --confirm-tv-alert-live "{{alert_id}}" {{args}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    release="$(readlink -e "$HOME/tier0-live-releases/current")"
+    bash scripts/live_release.sh --verify "$release"
+    active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
+    cd "$release"
+    PYTHONPATH="$PWD/src" "{{wsl_venv}}/bin/python" -P -B -c 'import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))' tier0_sota src
+    FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --confirm-tv-alert-live "$@"
 
 # Confirm a staged TradingView alert into the Alpaca LIVE lane (ADR-0029 Tier 2, 4-session lossless preset) via frozen release + encrypted fnox live profile
 [windows]

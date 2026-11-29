@@ -547,7 +547,7 @@ later_bar   = na(last_exit_ts) or time_close > last_exit_ts
 cooldown_ok = na(last_exit_ts) or time_close - last_exit_ts >= i_cooldown_sec * 1000
 eff_signal  = pending_rev_dir != 0 ? pending_rev_dir : signal_dir
 reentry_ok  = eff_signal != last_exit_dir or (i_auto_reentry and cooldown_ok) or pending_rev_dir != 0
-if barstate.isconfirmed and is_24x5_open and pos_dir == 0 and eff_signal != 0 and later_bar and reentry_ok and not na(natr_out)
+if barstate.isconfirmed and is_24x5_open and pos_dir == 0 and (eff_signal == 1 or (eff_signal == -1 and i_etb_short)) and later_bar and reentry_ok and not na(natr_out)
     pending_rev_dir := 0
     float trigger = math.round(close, 4)
     float initial = hard_stop(trigger, eff_signal, sess_init_cap)

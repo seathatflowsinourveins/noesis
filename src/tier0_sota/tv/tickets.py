@@ -23,6 +23,7 @@ from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
 from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
+    MAX_INPUT_AGE_MS,
     TvAlertV1,
     load_tv_audit_summary,
     persist_tv_presets_duckdb,
@@ -1946,6 +1947,27 @@ def _build_validated_alert_preset(
     return alert_in
 
 
+def _fresh_mover_bar_ms(raw: Any, now_ms: int, session: str, *, max_age_ms: int) -> int | None:
+    """Require an observed, completed whole-minute bar wholly within the active session."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        close = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if close.tzinfo is None or close.second or close.microsecond:
+        return None
+    bar_ms = int(close.timestamp() * 1000)
+    if not 0 <= now_ms - bar_ms <= max_age_ms:
+        return None
+    if any(
+        _eng.classify_us_equity_session_et(ms * 1_000_000) != session
+        for ms in (bar_ms - 60_000, bar_ms)
+    ):
+        return None
+    return bar_ms
+
+
 def _is_session_early_ignition_candidate(
     e: Mapping[str, Any],
     *,
@@ -1963,22 +1985,10 @@ def _is_session_early_ignition_candidate(
     px_f = _opt_float(e.get("last_price"), min_val=0.0001)
     if not sym or px_f is None or Decimal(str(round(px_f, 4))) < SESSION_EARLY_IGNITION_MIN_PRICE:
         return False, 0, ""
-    raw_bar_close = e.get("bar_close_utc")
-    if not raw_bar_close:
-        return False, 0, ""
-    try:
-        close = datetime.fromisoformat(str(raw_bar_close))
-    except ValueError:
-        return False, 0, ""
-    if close.tzinfo is None:
-        return False, 0, ""
-    bar_ms = int(close.timestamp() * 1000)
-    age_ms = ts_ms - bar_ms
-    if not 0 <= age_ms <= SESSION_EARLY_IGNITION_MAX_BAR_AGE_MS:
-        return False, 0, ""
-    sess_at_close = _eng.classify_us_equity_session_et(bar_ms * 1_000_000)
-    sess_prev_min = _eng.classify_us_equity_session_et(max(0, bar_ms - 60_000) * 1_000_000)
-    if active_sess not in (sess_at_close, sess_prev_min):
+    bar_ms = _fresh_mover_bar_ms(
+        e.get("bar_close_utc"), ts_ms, active_sess, max_age_ms=SESSION_EARLY_IGNITION_MAX_BAR_AGE_MS
+    )
+    if bar_ms is None:
         return False, 0, ""
     if _is_hard_safety_hold(b_row.get("entry_hold_reason")):
         return False, 0, ""
@@ -2100,18 +2110,12 @@ def build_half_auto_tickets(
             break
         bar_ms = ts_ms
         if live_scan:
-            if not e.get("bar_close_utc"):
+            observed_ms = _fresh_mover_bar_ms(
+                e.get("bar_close_utc"), ts_ms, active_sess, max_age_ms=60_000 - 1
+            )
+            if observed_ms is None or e.get("extreme_mover_eligible") is not True:
                 continue
-            close = datetime.fromisoformat(e["bar_close_utc"])
-            if close.tzinfo is None:
-                continue
-            bar_ms = int(close.timestamp() * 1000)
-            if (
-                not 0 <= ts_ms - bar_ms < 60_000
-                or _eng.classify_us_equity_session_et((bar_ms - 60_000) * 1_000_000) != active_sess
-                or e.get("extreme_mover_eligible") is not True
-            ):
-                continue
+            bar_ms = observed_ms
         sym = str(e["symbol"]).strip().upper()
         b_row = b_map.get(sym, {})
         live_eligible = live_scan and e.get("extreme_mover_eligible") is True
@@ -2167,26 +2171,6 @@ def build_half_auto_tickets(
             early_pool: list[Mapping[str, Any]] = [
                 e for e in (movers.get("entries") or ()) if isinstance(e, Mapping)
             ]
-            pool_syms = {str(e.get("symbol") or "").strip().upper() for e in early_pool}
-            whole_min_iso = datetime.fromtimestamp((ts_ms // 60_000) * 60, tz=UTC).isoformat()
-            for adopt_sym, adopt_meta in adoption_by_sym.items():
-                if adopt_sym in pool_syms:
-                    continue
-                adopt_px = _opt_float(adopt_meta.get("entry_price"), min_val=10.0)
-                if adopt_px is None:
-                    continue
-                early_pool.append(
-                    {
-                        "symbol": adopt_sym,
-                        "last_price": adopt_px,
-                        "side": "SELL" if adopt_meta.get("side") == "SHORT" else "BUY",
-                        "natr_pct": adopt_meta.get("natr_pct") or 0.012,
-                        "watch_tier": "ACTIVE_ENGINE_ADOPTED",
-                        "potential_category": "ACTIVE_ENGINE_SUPERVISED",
-                        "extreme_mover_eligible": False,
-                        "bar_close_utc": whole_min_iso,
-                    }
-                )
             for e_idx, e in enumerate(early_pool, 1):
                 if len(tickets) >= max_tickets:
                     break
@@ -5942,7 +5926,10 @@ def refresh_tickets_from_paths(
     )
     doc["paper_farm_coordination"] = paper_coord
     if prune_reports:
-        doc["staged_prune_summary"] = prune_reports[-1]
+        # These CLI diagnostics contain absolute workstation paths; do not publish them.
+        doc["staged_prune_summary"] = {
+            k: v for k, v in prune_reports[-1].items() if k not in {"staged_path", "duckdb_path"}
+        }
     if manual_staged:
         doc["manual_staged_presets"] = manual_staged
 
@@ -6721,7 +6708,15 @@ def run_preset_setup_automation(
     # 3. Stage top fresh unlocked current-session high-potential movers (qty=1, confirmed=False).
     if active_sess != "CLOSED" and movers.get("entries") and len(kept_presets) < target_cap:
         macro_regime_int = int((movers.get("macro_regime") or {}).get("regime", 0))
-        bar_ms = (int(ts_utc.timestamp()) // 60) * 60_000
+        now_ms = int(ts_utc.timestamp() * 1000)
+        feeds = movers.get("feed_sources") or ()
+        source = (
+            "alpaca_boats"
+            if "alpaca_boats" in feeds
+            else "alpaca_sip"
+            if "alpaca_sip" in feeds
+            else None
+        )
         raw_entries = [e for e in movers.get("entries", []) if isinstance(e, Mapping)]
         for entry in raw_entries:
             e_sym = str(entry.get("symbol") or "").strip().upper()
@@ -6753,6 +6748,11 @@ def run_preset_setup_automation(
                 continue
             if sym in locked_syms:
                 skipped_locked.append(sym)
+                continue
+            bar_ms = _fresh_mover_bar_ms(
+                e.get("bar_close_utc"), now_ms, active_sess, max_age_ms=MAX_INPUT_AGE_MS
+            )
+            if bar_ms is None or source is None:
                 continue
             px_f = _opt_float(e.get("last_price"), min_val=5.0)
             if px_f is None:
@@ -6828,9 +6828,8 @@ def run_preset_setup_automation(
                 "rvol": round(rvol_f, 2),
                 "is_leveraged_or_inverse": sym in INVERSE_HEDGE_SYMBOLS
                 or sym in BIDIRECTIONAL_PAIRS,
-                "script_kind": "indicator",
                 "order_preset_id": f"{sched_name}:{active_sess}:{arch}"[:64],
-                "data_source": "tradingview_pine_v6",
+                "data_source": source,
             }
             if trf_f is not None:
                 payload["darkpool_trf_ratio"] = round(trf_f, 4)
@@ -6866,6 +6865,7 @@ def run_preset_setup_automation(
                     watchlist_path=movers_path,
                     venue=vu,
                     live_intake=eff_live_intake,
+                    expected_source=source,
                 )
             except ValueError:
                 continue
@@ -6911,7 +6911,7 @@ def main() -> None:
     """CLI entrypoint for Half-Auto order ticket, preset setup & TV watchlist generation."""
     p = argparse.ArgumentParser(description="Tier-0 TV Half-Auto ticket generator")
     p.add_argument("--manifest-dir", type=Path, default=DEFAULT_MANIFEST_DIR)
-    p.add_argument("--out-dir", type=Path, default=DEFAULT_MANIFEST_DIR / "tv_sota_pack")
+    p.add_argument("--out-dir", type=Path, help="Defaults to <manifest-dir>/tv_sota_pack")
     p.add_argument("--venue", default="IBKR")
     p.add_argument(
         "--venue-profile",
@@ -6936,6 +6936,7 @@ def main() -> None:
         help="Maximum active staged presets for --preset-setup (default: 3).",
     )
     a = p.parse_args()
+    out_dir = a.out_dir if a.out_dir is not None else a.manifest_dir / "tv_sota_pack"
     if a.show_handles:
         sess = current_et_session(datetime.now(UTC).astimezone(NY_TZ))
         alp_vp = (
@@ -6952,7 +6953,7 @@ def main() -> None:
     if a.preset_setup:
         res = run_preset_setup_automation(
             manifest_dir=a.manifest_dir,
-            out_dir=a.out_dir,
+            out_dir=out_dir,
             venue=a.venue,
             venue_profile=a.venue_profile,
             max_stage=a.max_stage,
@@ -6962,7 +6963,7 @@ def main() -> None:
     doc = refresh_tickets_from_paths(
         movers_path=a.manifest_dir / "live_whole_market_movers_manifest.json",
         bundle_path=a.manifest_dir / "live_lane_order_preset_bundle.json",
-        out_dir=a.out_dir,
+        out_dir=out_dir,
         venue=a.venue,
         venue_profile=a.venue_profile,
     )

@@ -33,7 +33,11 @@ from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
 
 DEFAULT_MANIFEST_DIR = (
-    Path("Z:/sota-data/manifests") if os.name == "nt" else Path("/mnt/z/sota-data/manifests")
+    Path(
+        os.environ.get("TIER0_DATA_ROOT")
+        or ("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    )
+    / "manifests"
 )
 DEFAULT_STAGED_PATH = DEFAULT_MANIFEST_DIR / "staged_tv_presets.json"
 DEFAULT_PACK_STAGED_PATH = DEFAULT_MANIFEST_DIR / "tv_sota_pack" / "staged_tv_presets.json"
@@ -119,6 +123,7 @@ _SESSION_EXEC_MECHANISM: dict[str, str] = {
     "AFTER_HOURS": "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT",
     "OVERNIGHT": "SYNTHETIC_BOATS_COLLARED_LIMIT",
 }
+_IntakeSource = Literal["tradingview_pine_v6", "alpaca_sip", "alpaca_boats"]
 _Source = Literal[
     "tradingview_pine_v6",
     "prewall_lake",
@@ -220,6 +225,20 @@ class TvAlertV1(BaseModel):
     r_lock_levels: dict[str, Any] | None = None
     session_order_presets: dict[str, dict[str, Any]] | None = None
     momentum_trigger_reason: dict[str, Any] | None = None
+
+    @field_validator("qty", mode="before")
+    @classmethod
+    def _require_integer_qty(cls, value: Any) -> Any:
+        if type(value) is not int:
+            raise ValueError("qty must be the integer 1")
+        return value
+
+    @field_validator("bar_confirmed", "semi_auto_confirmed", mode="before")
+    @classmethod
+    def _require_boolean_flag(cls, value: Any) -> Any:
+        if not isinstance(value, bool):
+            raise ValueError("confirmation flag must be boolean")
+        return value
 
     @field_validator("trigger_price", "stop_price", "natr_pct", "limit_collar_bps", mode="before")
     @classmethod
@@ -356,20 +375,12 @@ def _check_live_intake(
     now_ms: int,
     prof: _eng.SessionProtectionProfile,
     wl_entry: Mapping[str, Any] | None,
+    expected_source: _IntakeSource,
 ) -> None:
-    if m.data_source != "tradingview_pine_v6":
-        raise ValueError("Live TV intake requires tradingview_pine_v6")
-    if (m.venue or venue) != venue:
-        raise ValueError("Alert venue disagrees with routed venue")
-    if m.venue_profile is not None:
-        if m.venue_profile in _LIVE_VENUE_PROFILES:
-            raise ValueError(
-                f"Refused Stage-5 LIVE venue_profile {m.venue_profile!r} on live intake"
-            )
-        if not m.venue_profile.startswith(f"{venue}_"):
-            raise ValueError(
-                f"Alert venue_profile {m.venue_profile!r} disagrees with routed venue {venue!r}"
-            )
+    if m.data_source != expected_source:
+        raise ValueError(f"Live TV intake requires {expected_source}")
+    if m.venue_profile in _LIVE_VENUE_PROFILES:
+        raise ValueError(f"Refused Stage-5 LIVE venue_profile {m.venue_profile!r} on live intake")
     if (
         m.semi_auto_confirmed is not False
         or m.strategy_id != "SignalExecutionStrategy"
@@ -380,13 +391,10 @@ def _check_live_intake(
         raise ValueError("Expected a recent confirmed whole-minute bar close")
     if _eng.classify_us_equity_session_et(m.ts_utc_ms * 1_000_000) != m.session:
         raise ValueError("Alert session disagrees with XNYS bar close")
-    if _eng.classify_us_equity_session_et(now_ms * 1_000_000) == "CLOSED":
-        raise ValueError("Current instant is outside verified XNYS 24/5 session")
-    if (
-        m.order_type != prof.order_mode
-        or Decimal(str(m.limit_collar_bps)) != prof.limit_collar_pct * 10_000
-    ):
-        raise ValueError("Order type or limit collar disagrees with native session profile")
+    if _eng.classify_us_equity_session_et((m.ts_utc_ms - 60_000) * 1_000_000) == "CLOSED":
+        raise ValueError("Alert minute began while XNYS was closed")
+    if _eng.classify_us_equity_session_et(now_ms * 1_000_000) != m.session:
+        raise ValueError("Alert session disagrees with current XNYS session")
     route_side: _risk.Side = "LONG" if m.side == "BUY" else "SHORT"
     expected_stop = _risk.compute_capped_stop_price(
         m.trigger_price, route_side, max_loss_pct=prof.initial_max_loss_pct
@@ -879,7 +887,7 @@ def prune_and_archive_staged_presets(
         ):
             archive_status = "LEGACY_PRUNED"
         elif (
-            (cur_sess != "CLOSED" and row_sess != cur_sess)
+            row_sess != cur_sess
             or (
                 max_age_ms is not None and row_ts_ms is not None and now_ms - row_ts_ms > max_age_ms
             )
@@ -968,6 +976,7 @@ def validate_tv_alert_payload(
     watchlist_manifest: Mapping[str, Any] | None = None,
     venue: str = "IBKR",
     live_intake: bool = False,
+    expected_source: _IntakeSource = "tradingview_pine_v6",
 ) -> dict[str, Any]:
     """Validate a tier0.tv-alert.v1 payload fail-closed and return normalized staged preset."""
     if not isinstance(payload, Mapping):
@@ -982,8 +991,17 @@ def validate_tv_alert_payload(
     vu = venue.strip().upper()
     if vu not in {"IBKR", "ALPACA"}:
         raise ValueError(f"TV preset venue must be IBKR or ALPACA, got {venue!r}")
+    if m.venue is not None and m.venue != vu:
+        raise ValueError("Alert venue disagrees with routed venue")
+    if m.venue_profile is not None and not m.venue_profile.startswith(f"{vu}_"):
+        raise ValueError(
+            f"Alert venue_profile {m.venue_profile!r} disagrees with routed venue {vu!r}"
+        )
     if vu == "ALPACA" and route_side == "SHORT" and m.session == "OVERNIGHT":
-        raise ValueError("ALPACA overnight SHORT unsupported; use IBKR")
+        raise ValueError(
+            "ALPACA overnight SHORT unsupported: "
+            "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED_ROUTE_IBKR_OR_INVERSE"
+        )
     if m.session != "RTH" and (m.order_type != "STOP_LIMIT" or m.limit_collar_bps <= 0.0):
         raise ValueError(f"Off-hours session {m.session} requires STOP_LIMIT with collar > 0")
 
@@ -1002,6 +1020,11 @@ def validate_tv_alert_payload(
 
     expected_sched, profiles = _eng.select_pooled_trailing_schedule(m.natr_pct)
     prof = _eng.get_session_protection_profile(m.session, profiles)
+    if (
+        m.order_type != prof.order_mode
+        or Decimal(str(m.limit_collar_bps)) != prof.limit_collar_pct * 10_000
+    ):
+        raise ValueError("Order type or limit collar disagrees with native session profile")
     if m.trailing_schedule != expected_sched:
         raise ValueError(
             f"trailing_schedule {m.trailing_schedule!r} mismatches NATR "
@@ -1023,8 +1046,9 @@ def validate_tv_alert_payload(
             not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
         ):
             raise ValueError(f"SELL preset rejected by watchlist borrow gate for {m.symbol}")
+    now_ms = time.time_ns() // 1_000_000
     if live_intake:
-        _check_live_intake(m, vu, time.time_ns() // 1_000_000, prof, wl_entry)
+        _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
 
     resolved_vp = m.venue_profile or _resolve_default_paper_venue_profile(vu)
     session_presets = _build_staged_session_order_presets(
@@ -1120,7 +1144,7 @@ def validate_tv_alert_payload(
         "reentry_cooldown_secs": m.reentry_cooldown_secs,
         "strategy_id": m.strategy_id,
         "semi_auto_confirmed": False,
-        "staged_at_utc": datetime.now(UTC).isoformat(),
+        "staged_at_utc": datetime.fromtimestamp(now_ms / 1000, tz=UTC).isoformat(),
         "min_trailing_pct": eff_min_trail,
         "execution_mechanism": _SESSION_EXEC_MECHANISM.get(
             m.session, "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
@@ -1162,11 +1186,16 @@ def stage_tv_alert_preset(
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
     live_intake: bool = False,
+    expected_source: _IntakeSource = "tradingview_pine_v6",
 ) -> dict[str, Any]:
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
     wl_data = _load_watchlist_manifest(watchlist_path)
     preset = validate_tv_alert_payload(
-        payload, watchlist_manifest=wl_data, venue=venue, live_intake=live_intake
+        payload,
+        watchlist_manifest=wl_data,
+        venue=venue,
+        live_intake=live_intake,
+        expected_source=expected_source,
     )
     if live_intake and staged_path.is_file():
         prune_and_archive_staged_presets(

@@ -221,7 +221,16 @@ def test_pine_v6_breathing_compound_and_default_tight_engine_parity(pine_name: s
     assert "cap_bps = math.min(200," in src
     assert r"\"qty\":1" in src
     assert r"\"semi_auto_confirmed\":false" in src
+    assert "(ny_dow == dayofweek.sunday and ny_mins >= 1200)" in src
+    assert 'ny_dow       = dayofweek(time_close, "America/New_York")' in src
+    assert 'string eff_venue_profile = force_ibkr_on ? "IBKR_PAPER_4002"' in src
+    if pine_name == "tier0_omni_sota_24x5.pine":
+        assert "(eff_signal == -1 and i_etb_short)" in src
     if pine_name == "tier0_sota_strategy_24x5.pine":
+        assert (
+            'timestamp("America/New_York", ny_year, ny_month, ny_dom + (ny_hour >= 20 ? 1 : 0)'
+            in src
+        )
         assert "maxval=1.50" in src
         assert "strategy.risk.max_intraday_loss(" in src
 
@@ -730,8 +739,8 @@ def test_xnys_holiday_early_close_and_overnight_alpaca_short_routing(
     ibkr_staged = json.loads((ibkr_dir / "staged_scan_presets.json").read_text(encoding="utf-8"))
     assert sorted(p["symbol"] for p in ibkr_staged["presets"]) == ["NVDA", "SOXS"]
 
-    # Live intake bridge parity for 20:00 ET OVERNIGHT and Black Friday 13:00 ET AFTER_HOURS.
-    on_ts_ms = int(datetime(2026, 11, 27, 1, 0, tzinfo=UTC).timestamp() * 1000)
+    # First completed post-reopen minute and Black Friday's 13:00 ET AFTER_HOURS close label.
+    on_ts_ms = int(datetime(2026, 11, 27, 1, 1, tzinfo=UTC).timestamp() * 1000)
     monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (on_ts_ms + 5_000) * 1_000_000)
     on_wl = {
         "entries": [
@@ -3541,13 +3550,13 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     # 1. Strict extreme flag remains 100% honest (False); early-ignition presets are staged cleanly.
     assert doc["active_session"] == "PRE_MARKET"
     assert doc["extreme_mover_confirmed_count"] == 0
-    assert doc["session_early_ignition_count"] >= 3  # DRAM, TQQQ, NVDL (+ SQQQ adopted)
+    assert doc["session_early_ignition_count"] == 3  # Only observed bars, not adopted cost basis
     assert doc["schema_validated_count"] == len(doc["tickets"]) > 0
     assert doc["charter_guards"]["qty"] == 1
     assert doc["charter_guards"]["semi_auto_confirmed"] is False
     assert doc["charter_guards"]["live_execution_enabled"] is False
     ticket_syms = {t["symbol"] for t in doc["tickets"]}
-    assert {"DRAM", "TQQQ", "SQQQ", "NVDL"} <= ticket_syms
+    assert ticket_syms == {"DRAM", "TQQQ", "NVDL"}
     assert "PENNY" not in ticket_syms  # < $10 liquidity floor enforced
     for t in doc["tickets"]:
         assert t["extreme_mover_eligible"] is False
@@ -3577,7 +3586,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
         movers_entries=json.loads(movers_path.read_text(encoding="utf-8"))["entries"],
     )
     cards = presets_doc["symbol_order_cards"]
-    assert len(cards) >= 7
+    assert len(cards) >= 6
     assert presets_doc["qty"] == 1
     assert presets_doc["semi_auto_confirmed"] is False
     assert presets_doc["live_execution_enabled"] is False
@@ -4229,6 +4238,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
     now_ts = datetime(2026, 11, 27, 20, 5, 10, tzinfo=UTC)
     stage_tv_alert_preset(
         _valid_alert(
+            venue="ALPACA",
             symbol="COHX",
             session="AFTER_HOURS",
             order_type="STOP_LIMIT",
@@ -4242,6 +4252,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
     )
     stage_tv_alert_preset(
         _valid_alert(
+            venue="ALPACA",
             symbol="AEHL",
             session="AFTER_HOURS",
             order_type="STOP_LIMIT",
@@ -4615,6 +4626,7 @@ def test_bridge_clamps_min_trailing_pct_and_propagates_archetype_across_4_sessio
         ("OVERNIGHT", "STOP_LIMIT", 50.0),
     ):
         oversized = _valid_alert(
+            venue="ALPACA",
             symbol="NVDA",
             session=sess,
             order_type=order_type,
@@ -4632,6 +4644,7 @@ def test_bridge_clamps_min_trailing_pct_and_propagates_archetype_across_4_sessio
         assert staged_hi["min_trailing_pct"] <= active_hi["initial_max_loss_pct"] <= 0.02
 
         undersized = _valid_alert(
+            venue="ALPACA",
             symbol="NVDA",
             session=sess,
             order_type=order_type,
@@ -4694,3 +4707,119 @@ def test_tv_console_ps1_defines_tv_audit_and_matches_windows_just_tv_land() -> N
             check=False,
         )
         assert proc.returncode == 0, f"tv_console.ps1 AST error: {proc.stderr or proc.stdout}"
+
+
+def test_sunday_reopen_only_stages_observed_overnight_bars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    ny = ZoneInfo("America/New_York")
+    assert current_et_session(datetime(2026, 11, 29, 19, 59, 59, tzinfo=ny)) == "CLOSED"
+    assert current_et_session(datetime(2026, 11, 29, 20, tzinfo=ny)) == "OVERNIGHT"
+    # Sunday before Labor Day is not an XNYS Monday.
+    assert current_et_session(datetime(2026, 9, 6, 20, tzinfo=ny)) == "CLOSED"
+
+    now = datetime(2026, 11, 30, 1, 2, 10, tzinfo=UTC)
+    rows = [
+        {"symbol": sym, "last_price": 100, "side": "BUY", "bar_close_utc": ts}
+        for sym, ts in (
+            ("STALE", "2026-11-27T17:59:00Z"),
+            ("BOUNDARY", "2026-11-30T01:00:00Z"),  # minute began while CLOSED
+            ("FUTURE", "2026-11-30T01:03:00Z"),
+            ("NAIVE", "2026-11-30T01:01:00"),
+            ("INVALID", "not a timestamp"),
+            ("MISSING", None),
+            ("PARTIAL", "2026-11-30T01:01:00.001Z"),
+            ("SOXS", "2026-11-30T01:01:00Z"),
+        )
+    ]
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now.isoformat(),
+                "feed_sources": ["alpaca_boats"],
+                "entries": rows,
+            }
+        )
+    )
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: int(now.timestamp()) * 10**9)
+    summary = run_preset_setup_automation(manifest_dir=tmp_path, now_utc=now, live_intake=True)
+    assert summary["newly_staged_symbols"] == ["SOXS"]
+    (row,) = json.loads(Path(summary["staged_path"]).read_text())["presets"]
+    assert row["ts_utc_ms"] == int(now.replace(minute=1, second=0).timestamp() * 1000)
+    assert row["data_source"] == "alpaca_boats"
+    # Scanner intake must not relax provenance on the external Pine webhook.
+    with pytest.raises(ValueError, match="requires tradingview_pine_v6"):
+        validate_tv_alert_payload(row, venue="ALPACA", live_intake=True)
+    assert row["qty"] == 1 and row["semi_auto_confirmed"] is False
+    profile = row["session_order_presets"]["OVERNIGHT"]
+    assert profile["order_mode"] == "STOP_LIMIT" and profile["collar_bps"] == 50
+    assert profile["outside_rth"] is True
+    pack = tmp_path / "tv_sota_pack"
+    assert str(tmp_path) not in (pack / "live_half_auto_tickets.json").read_text()
+
+
+def test_bridge_rejects_late_prior_session_even_when_both_sessions_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Monday 19:59 ET AH bar arrives after 20:00 ET with the old 35bp collar.
+    bar_ms = int(datetime(2026, 12, 1, 0, 59, tzinfo=UTC).timestamp() * 1000)
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 60_000) * 1_000_000)
+    with pytest.raises(ValueError, match="current.*session"):
+        validate_tv_alert_payload(
+            _valid_alert(session="AFTER_HOURS", ts_utc_ms=bar_ms), live_intake=True
+        )
+
+
+def test_pine_bridge_requires_an_observed_minute_after_sunday_reopen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    open_ms = int(datetime(2026, 11, 30, 1, tzinfo=UTC).timestamp() * 1000)
+    payload = _valid_alert(session="OVERNIGHT", limit_collar_bps=50, stop_price=138.6)
+    monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (open_ms + 60_000) * 1_000_000)
+    with pytest.raises(ValueError, match="minute began while XNYS was closed"):
+        validate_tv_alert_payload({**payload, "ts_utc_ms": open_ms}, live_intake=True)
+    row = validate_tv_alert_payload({**payload, "ts_utc_ms": open_ms + 60_000}, live_intake=True)
+    assert row["session"] == "OVERNIGHT" and row["semi_auto_confirmed"] is False
+
+
+def test_preview_rejects_inconsistent_route_and_session_collar() -> None:
+    payload = _valid_alert(session="OVERNIGHT", limit_collar_bps=50, stop_price=138.6)
+    for change in ({"venue": "ALPACA"}, {"venue_profile": "ALPACA_PAPER_1000"}):
+        with pytest.raises(ValueError, match="routed venue"):
+            validate_tv_alert_payload({**payload, **change}, venue="IBKR")
+    with pytest.raises(ValueError, match="collar"):
+        validate_tv_alert_payload({**payload, "limit_collar_bps": 35})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"qty": True},
+        {"qty": 2},
+        {"qty": 1.5},
+        {"semi_auto_confirmed": 0},
+        {"semi_auto_confirmed": True},
+        {"bar_confirmed": 1},
+    ],
+)
+def test_bridge_does_not_coerce_staging_guards(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="Invalid TV alert schema"):
+        validate_tv_alert_payload(_valid_alert(**bad))
+
+
+def test_tickets_cli_pack_follows_input_manifest_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.tv import tickets
+
+    manifests = tmp_path / "isolated-input"
+    manifests.mkdir()
+    (manifests / "live_whole_market_movers_manifest.json").write_text('{"entries":[]}')
+    monkeypatch.setattr("sys.argv", ["tickets", "--manifest-dir", str(manifests)])
+    monkeypatch.setattr(tickets, "DEFAULT_MANIFEST_DIR", tmp_path / "not-selected")
+    tickets.main()
+    assert (manifests / "tv_sota_pack" / "tv_watchlist_sync_payload.json").is_file()
+    assert not (tmp_path / "not-selected").exists()
