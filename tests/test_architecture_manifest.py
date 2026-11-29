@@ -112,10 +112,13 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
         )
         assert len(manifest_layers[key]["repo_artifacts"]) >= 1
 
-    up_fw = {entry["repo"] for entry in upstream["rules"]["spdx_license_firewall"]}
+    up_fw_raw = upstream["rules"]["spdx_license_firewall"]
+    assert isinstance(up_fw_raw, list) and len(up_fw_raw) == 7
+    up_fw = {entry["repo"] for entry in up_fw_raw}
     man_fw_raw = manifest["spdx_license_firewall"]
-    assert isinstance(man_fw_raw, list)
+    assert isinstance(man_fw_raw, list) and len(man_fw_raw) == 7
     man_fw = {entry["repo"] for entry in man_fw_raw}
+    assert len(NON_OSI_REPOS) == 7
     assert up_fw == NON_OSI_REPOS
     assert man_fw == NON_OSI_REPOS
 
@@ -285,6 +288,7 @@ def test_standalone_skills_zero_yfinance_and_zero_legacy_refs() -> None:
     assert starred["schema_version"] == "tier0.sota-starred-beyond-manifest.v1"
     assert starred["zero_self_invented_hooks"] is True
     assert list(starred["active_winners_by_layer"].keys()) == [f"L{idx}" for idx in range(11)]
+    assert len(starred["spdx_license_firewall"]) == 7
     assert {e["repo"] for e in starred["spdx_license_firewall"]} == NON_OSI_REPOS
     assert list(starred["earned_trigger_frontier_l11_to_l15"].keys()) == [
         f"L{idx}" for idx in range(11, 16)
@@ -1064,6 +1068,14 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
         for cand in layer_doc.get("candidates", [])
     ]
+    assert len(sota["spdx_license_firewall"]) == 7
+    assert {e["repo"] for e in sota["spdx_license_firewall"]} == NON_OSI_REPOS
+    assert (
+        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
+            "spdx_license_firewall_preserved_exact_7"
+        ]
+        is True
+    )
     assert len(frontier_cands) == 76, (
         f"Expected exact 76 frontier candidates: {len(frontier_cands)}"
     )
@@ -1076,7 +1088,9 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         if not tokens:
             policy_violations.append((slug, status, spdx))
             continue
-        if status.startswith(("admitted", "graduated")):
+        if status == "admitted_loopback_docker_carveout" and slug in loopback_docker_agpl_slugs:
+            allowed = permissive_osi_tokens | {"AGPL-3.0-only"}
+        elif status.startswith(("admitted", "graduated")):
             allowed = permissive_osi_tokens
         elif status == "earned_trigger_watch":
             allowed = permissive_osi_tokens | weak_copyleft_tokens
