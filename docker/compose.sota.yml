@@ -103,7 +103,7 @@ services:
   dagster-code-server:
     image: tier0-sota-research:latest
     cpus: "2.0"
-    mem_limit: 2g
+    mem_limit: 4g
     pull_policy: never
     user: "1000:1000"
     working_dir: /workspace
@@ -126,6 +126,7 @@ services:
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
+      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
