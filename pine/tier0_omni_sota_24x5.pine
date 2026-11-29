@@ -93,13 +93,14 @@ i_vix_sym          = input.string("TVC:VIX", "Volatility Regime Feed (VIX)", gro
 // ── 2. Lossless Trailing, Auto-Reverse & Re-Entry FSM Controls ──────────────
 grp_fsm = "02 · Lossless Trailing, Auto-Reverse & Re-Entry"
 i_sched_ovr     = input.string("AUTO_NATR", "Display Trailing Schedule (Bridge Enforces AUTO_NATR)", options=["AUTO_NATR", "tight_near_lossless", "baseline", "wide_natr_adaptive"], group=grp_fsm)
+i_trail_preset  = input.string("breathing_compound", "R-Lock Trailing Preset (Engine Parity)", options=["breathing_compound", "default_tight"], group=grp_fsm)
 i_fee_bps_side  = input.float(4.0, "Est Fee/Slippage (bps/side)", minval=0.0, maxval=25.0, step=0.5, group=grp_fsm)
 i_spread_bps    = input.float(2.0, "Spread Buffer (bps)", minval=0.0, maxval=20.0, step=0.5, group=grp_fsm)
 i_est_spread_bps = input.float(5.0, "Est Spread for Non-Noise Min-Trail (bps)", minval=0.0, maxval=50.0, step=0.5, group=grp_fsm)
 i_use_nn_trail  = input.bool(true, "Enforce Per-Symbol Non-Noise Min-Trail Floor", group=grp_fsm)
 i_use_fast_be   = input.bool(false, "Cap BE Trigger with Fast Override (Off = Exact Engine Parity)", group=grp_fsm)
 i_fast_be_pct   = input.float(0.20, "Fast Lossless BE Trigger (%)", minval=0.10, maxval=1.00, step=0.05, group=grp_fsm)
-i_prog_lock     = input.bool(true, "Enable 4-Tier Progressive R-Lock (+1R/+2R/+3R)", group=grp_fsm)
+i_prog_lock     = input.bool(true, "Enable 4-Tier Progressive R-Lock (Breathing +1.5R/+3R/+5R | Tight +1R/+2R/+3R)", group=grp_fsm)
 i_fast_sell_rev = input.bool(true, "Enable Fast-Sell Climax + Auto-Reverse Short", group=grp_fsm)
 i_auto_reverse  = input.bool(true, "Enable Flatten-First Auto-Reverse", group=grp_fsm)
 i_auto_reentry  = input.bool(true, "Enable Seamless Auto Re-Entry", group=grp_fsm)
@@ -261,10 +262,12 @@ is_base  = active_schedule == "baseline"
 sess_init_cap = is_tight ? (is_rth ? 0.0150 : is_ext ? 0.0125 : 0.0100) : (is_rth ? 0.0200 : is_ext ? 0.0150 : 0.0100)
 auto_init_cap = auto_sched == "tight_near_lossless" ? (is_rth ? 0.0150 : is_ext ? 0.0125 : 0.0100) : (is_rth ? 0.0200 : is_ext ? 0.0150 : 0.0100)
 be_trig_base  = is_tight ? (is_rth ? 0.0025 : is_ext ? 0.0030 : 0.0025) : is_base ? (is_rth ? 0.0040 : is_ext ? 0.0045 : 0.0030) : (is_rth ? 0.0060 : is_ext ? 0.0055 : 0.0040)
-be_trig       = i_use_fast_be ? math.min(be_trig_base, i_fast_be_pct / 100.0) : be_trig_base
 min_trail_pct = is_tight ? (is_rth ? 0.0025 : is_ext ? 0.0035 : 0.0050) : is_base ? (is_rth ? 0.0035 : is_ext ? 0.0050 : 0.0060) : (is_rth ? 0.0050 : is_ext ? 0.0050 : 0.0060)
 natr_mult     = is_tight ? (is_rth ? 1.00 : is_ext ? 1.25 : 1.50) : is_base ? (is_rth ? 1.25 : is_ext ? 1.50 : 1.75) : (is_rth ? 1.50 : is_ext ? 1.50 : 1.75)
 trail_pct     = math.min(sess_init_cap, math.max(min_trail_pct, natr_pct * natr_mult))
+is_breathing  = i_trail_preset == "breathing_compound"
+be_trig_tight = i_use_fast_be ? math.min(be_trig_base, i_fast_be_pct / 100.0) : be_trig_base
+be_trig       = is_breathing ? math.min(sess_init_cap, math.max(be_trig_base, math.max(trail_pct, 0.010))) : be_trig_tight
 fee_buf       = (i_fee_bps_side * 2.0 + i_spread_bps) / 10000.0
 
 // ── 7. Multi-Feed Causal Market-Status & Bidirectional Pair Engine ──────────
@@ -475,24 +478,44 @@ if barstate.isconfirmed and is_24x5_open and pos_dir != 0
                     next_stop := pos_dir == 1 ? math.max(next_stop, be_stop) : math.min(next_stop, be_stop)
                 float eff_trail_pct = trail_pct
                 if i_prog_lock and not na(leg_risk)
-                    if r_mult >= 3.0 or (parabolic_top and pos_dir == 1 and r_mult >= 1.5)
-                        lock_tier     := math.max(lock_tier, 4)
-                        eff_trail_pct := math.min(trail_pct, math.max(0.0010, trail_pct * 0.25))
-                        float lock3 = inward_stop(math.max(0.0001, entry_px + pos_dir * 2.35 * leg_risk), pos_dir)
-                        if pos_dir * (best_px - lock3) > 0
-                            next_stop := pos_dir == 1 ? math.max(next_stop, lock3) : math.min(next_stop, lock3)
-                    else if r_mult >= 2.0
-                        lock_tier     := math.max(lock_tier, 3)
-                        eff_trail_pct := math.min(trail_pct, math.max(0.0012, trail_pct * 0.40))
-                        float lock2 = inward_stop(math.max(0.0001, entry_px + pos_dir * 1.35 * leg_risk), pos_dir)
-                        if pos_dir * (best_px - lock2) > 0
-                            next_stop := pos_dir == 1 ? math.max(next_stop, lock2) : math.min(next_stop, lock2)
-                    else if r_mult >= 1.0
-                        lock_tier     := math.max(lock_tier, 2)
-                        eff_trail_pct := math.min(trail_pct, math.max(0.0015, trail_pct * 0.65))
-                        float lock1 = inward_stop(math.max(0.0001, entry_px + pos_dir * 0.45 * leg_risk), pos_dir)
-                        if pos_dir * (best_px - lock1) > 0
-                            next_stop := pos_dir == 1 ? math.max(next_stop, lock1) : math.min(next_stop, lock1)
+                    if is_breathing
+                        if r_mult >= 5.0 or (parabolic_top and pos_dir == 1 and r_mult >= 3.0)
+                            lock_tier     := math.max(lock_tier, 4)
+                            eff_trail_pct := math.min(trail_pct, math.max(0.0025, trail_pct * 0.35))
+                            float lock3 = inward_stop(math.max(0.0001, entry_px + pos_dir * 3.50 * leg_risk), pos_dir)
+                            if pos_dir * (best_px - lock3) > 0
+                                next_stop := pos_dir == 1 ? math.max(next_stop, lock3) : math.min(next_stop, lock3)
+                        else if r_mult >= 3.0
+                            lock_tier     := math.max(lock_tier, 3)
+                            eff_trail_pct := math.min(trail_pct, math.max(0.0030, trail_pct * 0.50))
+                            float lock2 = inward_stop(math.max(0.0001, entry_px + pos_dir * 1.85 * leg_risk), pos_dir)
+                            if pos_dir * (best_px - lock2) > 0
+                                next_stop := pos_dir == 1 ? math.max(next_stop, lock2) : math.min(next_stop, lock2)
+                        else if r_mult >= 1.5
+                            lock_tier     := math.max(lock_tier, 2)
+                            eff_trail_pct := math.min(trail_pct, math.max(0.0035, trail_pct * 0.75))
+                            float lock1 = inward_stop(math.max(0.0001, entry_px + pos_dir * 0.60 * leg_risk), pos_dir)
+                            if pos_dir * (best_px - lock1) > 0
+                                next_stop := pos_dir == 1 ? math.max(next_stop, lock1) : math.min(next_stop, lock1)
+                    else
+                        if r_mult >= 3.0 or (parabolic_top and pos_dir == 1 and r_mult >= 1.5)
+                            lock_tier     := math.max(lock_tier, 4)
+                            eff_trail_pct := math.min(trail_pct, math.max(0.0010, trail_pct * 0.25))
+                            float lock3 = inward_stop(math.max(0.0001, entry_px + pos_dir * 2.35 * leg_risk), pos_dir)
+                            if pos_dir * (best_px - lock3) > 0
+                                next_stop := pos_dir == 1 ? math.max(next_stop, lock3) : math.min(next_stop, lock3)
+                        else if r_mult >= 2.0
+                            lock_tier     := math.max(lock_tier, 3)
+                            eff_trail_pct := math.min(trail_pct, math.max(0.0012, trail_pct * 0.40))
+                            float lock2 = inward_stop(math.max(0.0001, entry_px + pos_dir * 1.35 * leg_risk), pos_dir)
+                            if pos_dir * (best_px - lock2) > 0
+                                next_stop := pos_dir == 1 ? math.max(next_stop, lock2) : math.min(next_stop, lock2)
+                        else if r_mult >= 1.0
+                            lock_tier     := math.max(lock_tier, 2)
+                            eff_trail_pct := math.min(trail_pct, math.max(0.0015, trail_pct * 0.65))
+                            float lock1 = inward_stop(math.max(0.0001, entry_px + pos_dir * 0.45 * leg_risk), pos_dir)
+                            if pos_dir * (best_px - lock1) > 0
+                                next_stop := pos_dir == 1 ? math.max(next_stop, lock1) : math.min(next_stop, lock1)
                 if i_use_nn_trail
                     eff_trail_pct := fast_sell_nn_trend ? min_non_noise_trail_pct : math.min(sess_init_cap, math.max(eff_trail_pct, min_non_noise_trail_pct))
                 float trail_stop = inward_stop(best_px * (1.0 - pos_dir * eff_trail_pct), pos_dir)
@@ -546,9 +569,9 @@ else if barstate.isconfirmed and later_bar and pending_rev_dir != 0
 // Compute Lossless BE & R-Multiple Rungs for active display leg
 risk_r   = pos_dir != 0 and not na(entry_px) and not na(init_stop_px) ? math.abs(entry_px - init_stop_px) : na
 be_floor = pos_dir != 0 and not na(entry_px) ? inward_stop(math.max(0.0001, entry_px * (1.0 + pos_dir * fee_buf)), pos_dir) : na
-rung_1r  = pos_dir != 0 and not na(risk_r) ? entry_px + pos_dir * risk_r : na
-rung_2r  = pos_dir != 0 and not na(risk_r) ? entry_px + pos_dir * 2.0 * risk_r : na
-rung_3r  = pos_dir != 0 and not na(risk_r) ? entry_px + pos_dir * 3.0 * risk_r : na
+rung_1r  = pos_dir != 0 and not na(risk_r) ? entry_px + pos_dir * (is_breathing ? 1.5 : 1.0) * risk_r : na
+rung_2r  = pos_dir != 0 and not na(risk_r) ? entry_px + pos_dir * (is_breathing ? 3.0 : 2.0) * risk_r : na
+rung_3r  = pos_dir != 0 and not na(risk_r) ? entry_px + pos_dir * (is_breathing ? 5.0 : 3.0) * risk_r : na
 
 // Build Copy-Ready OrderPresetCard UDT (Live Leg OR Standby Reference at Close)
 alpaca_on_short_blocked = vh.broker == "ALPACA" and sess_label == "OVERNIGHT"
@@ -565,12 +588,12 @@ build_order_card() =>
     float s_lim = is_rth ? ref_s : collared_stop_limit(ref_s, dir, collar_bps)
     float s_pct = ref_e > 0 ? math.abs(ref_e - ref_s) / ref_e * 100.0 : 0.0
     float be_p = inward_stop(ref_e * (1.0 + dir * fee_buf), dir)
-    float t1 = outward_limit(ref_e + dir * 1.0 * r_unit, dir)
-    float l1 = inward_stop(ref_e + dir * 0.45 * r_unit, dir)
-    float t2 = outward_limit(ref_e + dir * 2.0 * r_unit, dir)
-    float l2 = inward_stop(ref_e + dir * 1.35 * r_unit, dir)
-    float t3 = outward_limit(ref_e + dir * 3.0 * r_unit, dir)
-    float l3 = inward_stop(ref_e + dir * 2.35 * r_unit, dir)
+    float t1 = outward_limit(ref_e + dir * (is_breathing ? 1.5 : 1.0) * r_unit, dir)
+    float l1 = inward_stop(ref_e + dir * (is_breathing ? 0.60 : 0.45) * r_unit, dir)
+    float t2 = outward_limit(ref_e + dir * (is_breathing ? 3.0 : 2.0) * r_unit, dir)
+    float l2 = inward_stop(ref_e + dir * (is_breathing ? 1.85 : 1.35) * r_unit, dir)
+    float t3 = outward_limit(ref_e + dir * (is_breathing ? 5.0 : 3.0) * r_unit, dir)
+    float l3 = inward_stop(ref_e + dir * (is_breathing ? 3.50 : 2.35) * r_unit, dir)
     float rev_base = live_leg and not na(best_px) ? best_px : ref_e
     float f_rev = inward_stop(rev_base * (1.0 - dir * fast_sell_rev_pct), dir)
     float r_budget = raw_regime == -1 ? 0.0025 : 0.0050
@@ -644,7 +667,7 @@ if barstate.islast and i_show_diag
     br_txt     = breadth_weak ? "WEAK" : "OK"
     bfresh_txt = benchmark_ready ? "FRESH" : "STALE"
     mtf_txt    = (close > ema_slow ? "1m▲ " : "1m▼ ") + (mtf_5m_up ? "5m▲ " : "5m▼ ") + (mtf_15m_up ? "15m▲ " : "15m▼ ") + (mtf_d_up ? "D▲" : "D▼")
-    tier_tag   = lock_tier >= 4 ? " [T4 FAST-SELL]" : lock_tier == 3 ? " [T3 +2R LOCK]" : lock_tier == 2 ? " [T2 +1R LOCK]" : be_armed ? " [T1 BE+]" : " [HARD CAP]"
+    tier_tag   = is_breathing ? (lock_tier >= 4 ? " [T4 +5R FAST-SELL]" : lock_tier == 3 ? " [T3 +3R LOCK]" : lock_tier == 2 ? " [T2 +1.5R LOCK]" : be_armed ? " [T1 BE+]" : " [HARD CAP]") : (lock_tier >= 4 ? " [T4 FAST-SELL]" : lock_tier == 3 ? " [T3 +2R LOCK]" : lock_tier == 2 ? " [T2 +1R LOCK]" : be_armed ? " [T1 BE+]" : " [HARD CAP]")
     stop_txt   = na(stop_px) ? "Flat (Cap " + str.tostring(sess_init_cap * 100.0, "0.00") + "%)" : str.tostring(stop_px, "0.####") + tier_tag
     sched_note = i_sched_ovr != "AUTO_NATR" ? " [OVR; Bridge=" + auto_sched + "]" : ""
     dvol_m     = dollar_vol / 1000000.0
@@ -714,11 +737,11 @@ if barstate.islast and i_show_ord_hud
     table.cell(ord_hud, 1, 6,  stp_str,            bgcolor=color.new(color.red, 70),  text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 0, 7,  "T1 BE+10bp Floor", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 1, 7,  str.tostring(card.be_floor, "0.####") + " (Arm +" + str.tostring(be_trig * 100.0, "0.00") + "%)", bgcolor=color.new(color.olive, 65), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 8,  "T2 +1R -> +0.45R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(ord_hud, 0, 8,  is_breathing ? "T2 +1.5R -> +0.60R" : "T2 +1R -> +0.45R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 1, 8,  "Tgt " + str.tostring(card.t1r, "0.####") + " -> Lock " + str.tostring(card.l1r, "0.####"), bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
-    table.cell(ord_hud, 0, 9,  "T3 +2R -> +1.35R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(ord_hud, 0, 9,  is_breathing ? "T3 +3R -> +1.85R" : "T3 +2R -> +1.35R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 1, 9,  "Tgt " + str.tostring(card.t2r, "0.####") + " -> Lock " + str.tostring(card.l2r, "0.####"), bgcolor=color.new(color.gray, 85), text_color=color.lime, text_size=size.small)
-    table.cell(ord_hud, 0, 10, "T4 +3R / Fast-Rev",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(ord_hud, 0, 10, is_breathing ? "T4 +5R / Fast-Rev" : "T4 +3R / Fast-Rev", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 1, 10, "Tgt " + str.tostring(card.t3r, "0.####") + " -> Lock " + str.tostring(card.l3r, "0.####") + " | Rev " + str.tostring(card.fast_rev, "0.####"), bgcolor=color.new(color.green, 70), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 0, 11, "Size ($25k/$100k)",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 1, 11, str.tostring(card.sh_25k, "0") + " / " + str.tostring(card.sh_100k, "0") + " sh · semi_auto=false" + s5_tag, bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
