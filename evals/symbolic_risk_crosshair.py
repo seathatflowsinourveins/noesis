@@ -4,7 +4,7 @@
 Run strictly via isolated `uvx` (never add `crosshair-tool` to `pyproject.toml`,
 which would pull in banned `mypy`):
 
-    PYTHONPATH="$PWD/src" uvx --from crosshair-tool crosshair check \
+    PYTHONPATH="$PWD/src" uvx --from crosshair-tool==0.0.114 crosshair check \
         --per_condition_timeout=10 evals/symbolic_risk_crosshair.py
 """
 

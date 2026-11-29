@@ -240,6 +240,16 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert "./loki-config.yaml:/etc/loki/local-config.yaml:ro" in loki_svc["volumes"]
     assert loki_svc["restart"] == "unless-stopped"
 
+    valkey_svc = services["valkey"]
+    assert re.fullmatch(
+        r"valkey/valkey:\d+\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]
+    ), valkey_svc["image"]
+    assert valkey_svc["profiles"] == ["streaming"]
+    assert valkey_svc["ports"] == ["127.0.0.1:6379:6379"]
+    assert valkey_svc["cpus"] == "0.5"
+    assert valkey_svc["mem_limit"] == "256m"
+    assert valkey_svc["restart"] == "unless-stopped"
+
     ibkr_compose = yaml.safe_load(
         (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
     )
@@ -271,8 +281,8 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert "loki" not in disabled_plugins
     assert {"tempo", "grafana-pyroscope-datasource"}.issubset(disabled_plugins)
 
-    # Loopback-only host publication for unauthenticated local services (xerj, grafana, loki, ntfy).
-    for local_svc in ("xerj", "grafana", "loki", "ntfy"):
+    # Loopback-only host ports for unauthenticated local services (xerj/grafana/loki/ntfy/valkey).
+    for local_svc in ("xerj", "grafana", "loki", "ntfy", "valkey"):
         svc_ports = services[local_svc].get("ports", [])
         assert svc_ports and all(str(p).startswith("127.0.0.1:") for p in svc_ports), (
             f"{local_svc} must bind host ports strictly to 127.0.0.1: {svc_ports}"
@@ -1107,8 +1117,24 @@ def test_isolated_cli_recipes_pin_versions_and_guards() -> None:
 
     tv_ps1 = (REPO_ROOT / "scripts" / "tv_console.ps1").read_text(encoding="utf-8")
     hints = re.findall(r"uvx --from (\S+)", tv_ps1)
-    assert hints == [frontier["paulieb89/pinescript-mcp"]["pypi"]]
+    pine_pin = frontier["paulieb89/pinescript-mcp"]["pypi"]
+    assert hints == [pine_pin]
     assert all(EXACT_PYPI_PIN_RE.fullmatch(hint) for hint in hints)
+
+    tickets_py = (REPO_ROOT / "src" / "tier0_sota" / "tv" / "tickets.py").read_text(
+        encoding="utf-8"
+    )
+    ticket_pine_hints = re.findall(r"uvx --from (\S+)", tickets_py)
+    assert ticket_pine_hints and all(hint == pine_pin for hint in ticket_pine_hints), (
+        f"Unpinned pinescript-mcp uvx invocation in tickets.py: {ticket_pine_hints}"
+    )
+
+    crosshair_py = (REPO_ROOT / "evals" / "symbolic_risk_crosshair.py").read_text(encoding="utf-8")
+    crosshair_hints = re.findall(r"uvx --from (\S+)", crosshair_py)
+    crosshair_pin = next(iter(crosshair_pins))
+    assert crosshair_hints == [crosshair_pin], (
+        f"Unpinned crosshair-tool uvx invocation in symbolic_risk_crosshair.py: {crosshair_hints}"
+    )
 
 
 def test_fnox_live_profile_physical_key_isolation_and_tv_confirm_paper_recipe() -> None:

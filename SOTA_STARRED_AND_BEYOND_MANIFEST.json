@@ -1877,7 +1877,7 @@
         "OCC / Reg-T combo spread margin = 0",
         "native Alpaca / Polygon adapters = 0 (2/21 adapters serve US Equities/Options: interactive_brokers, databento)"
       ],
-      "hybrid_dual_stratum_options_decision": "REJECT replacing Nautilus v2 with QuantConnect/Lean (22,760★, Apache-2.0, C#/.NET/pythonnet); when US Equity Options research activates, pair paid additive L4 data rails (Phase-1 ORATS $199-$899/mo smoothed IV/Greeks feed and Phase-3 earned-trigger Databento OPRA per ADR-0013) and earned-trigger local lballabio/QuantLib with optional Stratum-2 off-repo QuantConnect Cloud Remote MCP (QuantConnect/mcp-server 81★ 2-file stub -> https://www.quantconnect.com/api/v2/mcp, ~$34/mo Researcher + A1-1 Agent Node floor) as an additive cloud research lab, independently falsifying locally before sovereign alpaca-py MLEG / IBKR execution."
+      "hybrid_dual_stratum_options_decision": "REJECT replacing Nautilus v2 with QuantConnect/Lean (22,760★, Apache-2.0, C#/.NET/pythonnet); when US Equity Options research activates, pair paid additive L4 data rails (Phase-1 ORATS $199-$899/mo smoothed IV/Greeks feed and Phase-3 earned-trigger Databento OPRA per ADR-0013) and earned-trigger local lballabio/QuantLib with optional Stratum-2 off-repo QuantConnect Cloud Remote MCP (QuantConnect/mcp-server 81★ 2-file stub -> https://www.quantconnect.com/api/v2/mcp, parked disabled off-repo at $0/yr; $306/yr minimum annual floor per ADR-0016 §8) as an additive cloud research lab, independently falsifying locally before sovereign alpaca-py MLEG / IBKR execution."
     },
     "paid_additive_us_options_sidecar": {
       "asset_scope": "US Equities, Stocks, and US Equity Options ONLY",
@@ -1931,9 +1931,13 @@
           "companion_stub_repo": "QuantConnect/mcp-server",
           "spdx": "Apache-2.0",
           "spdx_note": "2-file Apache-2.0 stub repository pointing to hosted commercial cloud MCP",
-          "pricing_floor": "~$34/mo (Researcher $10/mo + Agent Node A1-1 $24/mo)",
+          "parked": true,
+          "enabled": false,
+          "current_annual_spend_usd": 0,
+          "annual_pricing_floor_usd": 306,
+          "pricing_floor": "$0/yr parked disabled off-repo ($306/yr minimum annual floor: Researcher + $216/yr A1-1 Agent Node; $756/yr coupon / $844/yr regular annual pack per ADR-0016 §8)",
           "installed_in_uv_lock": false,
-          "role": "Optional Stratum-2 off-repo US Equity Options corporate-actions/exercise/assignment cloud research lab (never replaces local NautilusTrader v2 L3 core)",
+          "role": "Optional Stratum-2 off-repo US Equity Options corporate-actions/exercise/assignment cloud research lab (parked disabled at $0/yr; never replaces local NautilusTrader v2 L3 core)",
           "disposition": "optional_paid_additive_off_repo_sidecar"
         }
       ],
@@ -2177,7 +2181,11 @@
       "native_asset_plots_and_2d_heatmaps": true,
       "native_bar_replay_docs_hits": 0,
       "native_24x5_boats_overnight_supported": false,
-      "modular_mcp_pricing_floor_usd_monthly": "$34/mo (Researcher $10 + A1-1 $24); $84/mo Researcher Pack"
+      "parked": true,
+      "enabled": false,
+      "current_annual_spend_usd": 0,
+      "annual_pricing_floor_usd": 306,
+      "modular_mcp_pricing_floor_usd_monthly": "$0/yr parked disabled off-repo ($306/yr annual floor: Researcher + $216/yr A1-1 node; $756/yr coupon / $844/yr regular annual pack per ADR-0016 §8)"
     },
     "sovereign_local_and_tradingview_rails": {
       "nautilus_v2_hosting_model": "LiveNode / BacktestNode 1-node-per-process (TradingNode removed in 2.0.0rc9)",

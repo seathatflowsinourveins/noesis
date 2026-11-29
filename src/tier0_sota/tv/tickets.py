@@ -6463,9 +6463,9 @@ def build_tv_layout_blueprints(
                 "zero_cdp": True,
             },
             "local_mit_pine_mcp": {
-                "package": "pinescript-mcp",
+                "package": "pinescript-mcp==0.7.7",
                 "license": "MIT",
-                "command": "uvx --from pinescript-mcp pinescript-mcp",
+                "command": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
                 "tools_count": 12,
                 "zero_cdp": True,
             },
@@ -6666,7 +6666,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "- **User Official TradingView MCP:** `https://mcp.tradingview.com/mcp` "
         "(Streamable HTTP + OAuth 2.1 — Watchlists CRUD, Alerts CRUD, Pine v6 Validate "
         "& Deep Backtest; user/IDE scope only).\n"
-        "- **User Local MIT Pine v6 MCP:** `uvx --from pinescript-mcp pinescript-mcp` "
+        "- **User Local MIT Pine v6 MCP:** `uvx --from pinescript-mcp==0.7.7 pinescript-mcp` "
         "(`12` zero-CDP Pine v6 docs/validation tools).\n"
         "- **One-Command Daily Ops:** `just tv-land` · `bash scripts/tv_console.sh layout` "
         "· `bash scripts/tv_console.sh mcp-status` · DuckDB UI `http://127.0.0.1:4213/` "

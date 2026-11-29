@@ -660,6 +660,26 @@ services:
       - -c
       - "import importlib.metadata as m, aide; print({'aideml': m.version('aideml'), 'network': 'none'})"
 
+  # Optional loopback-only Valkey 9.1.2 streaming broker (BSD-3-Clause, profile streaming).
+  # Mirrors live host workspace-local-valkey-1 for standalone Compose execution streaming
+  # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
+  valkey:
+    image: valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11
+    profiles:
+      - streaming
+    cpus: "0.5"
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 60s
+      start_interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
 volumes:
   prometheus_data:
   grafana_data:

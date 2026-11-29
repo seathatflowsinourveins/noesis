@@ -729,7 +729,16 @@ def test_caddy_sse_flush_compose_digests_and_systemd_ops_hardening() -> None:
 
     compose = yaml.safe_load((REPO_ROOT / "docker" / "compose.sota.yml").read_text("utf-8"))
     services = compose["services"]
-    for svc_name in ("telemetry-exporter", "prometheus", "alertmanager", "grafana", "tearsheets"):
+    for svc_name in (
+        "telemetry-exporter",
+        "loki",
+        "prometheus",
+        "ntfy",
+        "alertmanager",
+        "grafana",
+        "tearsheets",
+        "valkey",
+    ):
         assert re.search(r"@sha256:[0-9a-f]{64}$", services[svc_name]["image"]), (
             f"{svc_name} image must be digest-pinned: {services[svc_name]['image']}"
         )
