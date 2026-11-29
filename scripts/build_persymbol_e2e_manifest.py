@@ -801,26 +801,54 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
                 "premarket_min_trailing_pct": None,
                 "afterhours_min_trailing_pct": None,
                 "overnight_min_trailing_pct": None,
+                "indicator_interval_profile": None,
                 "in_full_prewall_60": False,
                 "in_bear_2022_2023_13": False,
                 "in_calibrated_27": False,
             },
         )
 
-    # 1. Calibrated trailing floors from DuckDB (read-only) with JSON fallback.
+    # 1. Calibrated trailing floors & indicator profiles from DuckDB (read-only) with JSON fallback.
     cal_loaded = False
     cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
     if cal_db.is_file():
         try:
             with duckdb.connect(str(cal_db), read_only=True) as con:
+                tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+                mt_source = (
+                    "latest_per_symbol_min_trailing"
+                    if "latest_per_symbol_min_trailing" in tables
+                    else "per_symbol_min_trailing"
+                )
                 q_rows = con.execute(
-                    """
+                    f"""
                     SELECT symbol, category, archetype, preferred_side, natr_pct,
                            rth_min_trailing_pct, premarket_min_trailing_pct,
                            afterhours_min_trailing_pct, overnight_min_trailing_pct
-                    FROM per_symbol_min_trailing
-                    """
+                    FROM {mt_source}
+                    """  # noqa: S608 - fixed allowlisted view/table name
                 ).fetchall()
+                ind_rows: list[tuple[Any, ...]] = []
+                ind_source = (
+                    "latest_per_symbol_indicator_profiles"
+                    if "latest_per_symbol_indicator_profiles" in tables
+                    else (
+                        "per_symbol_indicator_profiles"
+                        if "per_symbol_indicator_profiles" in tables
+                        else None
+                    )
+                )
+                if ind_source is not None:
+                    ind_rows = con.execute(
+                        f"""
+                        SELECT symbol, primary_bar_interval, confirmation_bar_interval,
+                               atr_period, rvol_window_bars, r_lock_preset,
+                               min_reentry_lock_tier, reentry_cooldown_secs,
+                               rth_min_trailing_pct, adaptive_breakeven_trigger_pct,
+                               fast_sell_non_noise_reversal_pct, spread_bps, ultra_liquid_tier
+                        FROM {ind_source}
+                        """  # noqa: S608 - fixed allowlisted view/table name
+                    ).fetchall()
             for row in q_rows:
                 sym = str(row[0] or "").strip().upper()
                 if not sym or is_crypto_symbol(sym):
@@ -835,12 +863,38 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
                 rec["afterhours_min_trailing_pct"] = _clean_float(row[7], 6)
                 rec["overnight_min_trailing_pct"] = _clean_float(row[8], 6)
                 rec["in_calibrated_27"] = True
+            for irow in ind_rows:
+                sym = str(irow[0] or "").strip().upper()
+                if not sym or is_crypto_symbol(sym):
+                    continue
+                rec = _entry(sym)
+                rec["indicator_interval_profile"] = {
+                    "primary_bar_interval": str(irow[1]) if irow[1] is not None else "1m",
+                    "confirmation_bar_interval": str(irow[2]) if irow[2] is not None else "5m",
+                    "atr_period": _clean_int(irow[3]),
+                    "rvol_window_bars": _clean_int(irow[4]),
+                    "r_lock_preset": str(irow[5]) if irow[5] is not None else None,
+                    "min_reentry_lock_tier": _clean_int(irow[6]),
+                    "reentry_cooldown_secs": _clean_int(irow[7]),
+                    "rth_min_trailing_pct": _clean_float(irow[8], 6),
+                    "adaptive_breakeven_trigger_pct": _clean_float(irow[9], 6),
+                    "fast_sell_non_noise_reversal_pct": _clean_float(irow[10], 6),
+                    "spread_bps": _clean_float(irow[11], 4),
+                    "ultra_liquid_tier": bool(irow[12]) if irow[12] is not None else False,
+                }
             cal_loaded = len(q_rows) > 0
         except Exception:  # noqa: BLE001
             cal_loaded = False
 
     if not cal_loaded:
-        cal_json = _load_json_safe(manifests / "prewall_early_mover_calibration_manifest.json")
+        cal_json = _load_first_json(
+            manifests,
+            (
+                "historical_extreme_mover_calibration_manifest.json",
+                "prewall_early_mover_calibration_manifest.json",
+            ),
+        )
+        ind_map_json = _as_dict(cal_json.get("per_symbol_indicator_interval_profiles"))
         for item in cal_json.get("per_symbol_min_trailing_floor") or []:
             if not isinstance(item, Mapping):
                 continue
@@ -864,6 +918,9 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
             rec["overnight_min_trailing_pct"] = _clean_float(
                 item.get("overnight_min_trailing_pct"), 6
             )
+            raw_ip = item.get("indicator_interval_profile") or ind_map_json.get(sym)
+            if isinstance(raw_ip, Mapping):
+                rec["indicator_interval_profile"] = dict(raw_ip)
             rec["in_calibrated_27"] = True
 
     # 2. Full pre-wall 60-symbol catalog manifest + mover scores.
@@ -1140,6 +1197,7 @@ def _extract_six_gate_summary(
     h111: Mapping[str, Any] | None = None,
     h112: Mapping[str, Any] | None = None,
     h113: Mapping[str, Any] | None = None,
+    h114: Mapping[str, Any] | None = None,
     sim_cov: Mapping[str, Any],
     ml4t_man: Mapping[str, Any],
     s5_meta: Mapping[str, Any],
@@ -1207,6 +1265,13 @@ def _extract_six_gate_summary(
             entry["auto_reverses"] = _clean_int(doc.get("auto_reverses"))
             entry["auto_reentries"] = _clean_int(doc.get("auto_reentries"))
             entry["unprotected_shares_count"] = _clean_int(doc.get("unprotected_shares_count"))
+        if "reentry_loser_blocks" in doc:
+            entry["reentry_loser_blocks"] = _clean_int(doc.get("reentry_loser_blocks"))
+        if "fast_sell_exits" in doc:
+            entry["fast_sell_exits"] = _clean_int(doc.get("fast_sell_exits"))
+        sm_diag = _as_dict(doc.get("sim_modules_diagnostics"))
+        if sm_diag:
+            entry["sim_modules_diagnostics"] = sm_diag
         summaries.append(entry)
 
     _summarize_dossier("H109_MULTIFEED_PREWALL", h109)
@@ -1214,6 +1279,7 @@ def _extract_six_gate_summary(
     _summarize_dossier("H111_CONFORMAL_MULTIDAY_PREWALL", h111)
     _summarize_dossier("H112_FULL_PHILOSOPHY_AUTOREVERSE", h112)
     _summarize_dossier("H113_CAUSAL_DML_AUTOREVERSE", h113)
+    _summarize_dossier("H114_WAVE2_SIM_MODULES_CALIB", h114)
 
     if sim_cov:
         mlf_sim = _as_dict(sim_cov.get("mlflow"))
@@ -1513,6 +1579,10 @@ def build_persymbol_e2e_manifest(
         manifests_dir,
         ("h113_prewall_dossier.json", "prewall_h113_falsification_dossier.json"),
     )
+    h114 = _load_first_json(
+        manifests_dir,
+        ("h114_prewall_dossier.json", "prewall_h114_falsification_dossier.json"),
+    )
     ml4t_man = _load_json_safe(manifests_dir / "ml4t_shap_tearsheet_manifest.json")
     bear_cat = _load_json_safe(manifests_dir / "nautilus_bear_2022_2023_catalog_manifest.json")
     postwall_regime_raw = _load_json_safe(manifests_dir / "postwall_recent_regime_manifest.json")
@@ -1542,6 +1612,7 @@ def build_persymbol_e2e_manifest(
         h111=h111,
         h112=h112,
         h113=h113,
+        h114=h114,
         sim_cov=sim_cov,
         ml4t_man=ml4t_man,
         s5_meta=s5_meta,
