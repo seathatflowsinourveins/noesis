@@ -405,7 +405,7 @@ stack-status:
     #!/usr/bin/env bash
     set -euo pipefail
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
-    fmt='table {{ "{{.Name}}" }}\t{{ "{{.State}}" }}\t{{ "{{.Health}}" }}\t{{ "{{.Status}}" }}'
+    fmt='table {{ "{{.Name}}" }}\t{{ "{{.State}}" }}\t{{ "{{.Status}}" }}'
     echo "=== [1/3] SOTA Stack (-p docker) ==="
     docker compose -p docker -f docker/compose.sota.yml ps --format "${fmt}"
     echo "=== [2/3] IBKR Paper Gateway (-p ibkr-paper) ==="

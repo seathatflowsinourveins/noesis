@@ -1624,9 +1624,10 @@ def discover_upstream_deep_links(
     portfolio_tearsheets: list[dict[str, Any]] = []
 
     if ts_dir.is_dir():
-        for html_file in sorted(ts_dir.glob("*.html")):
+        for html_file in sorted(ts_dir.rglob("*.html")):
             fname = html_file.name
-            url = f"{tearsheets_base_url.rstrip('/')}/{fname}"
+            rel_path = html_file.relative_to(ts_dir).as_posix()
+            url = f"{tearsheets_base_url.rstrip('/')}/{rel_path}"
             pjson = html_file.with_suffix(".plotly.json")
             pjson_str = str(pjson) if pjson.is_file() else None
             size_bytes = html_file.stat().st_size
@@ -1660,7 +1661,7 @@ def discover_upstream_deep_links(
             if not matched:
                 portfolio_tearsheets.append(
                     {
-                        "filename": fname,
+                        "filename": rel_path,
                         "url": url,
                         "path": str(html_file),
                         "size_bytes": size_bytes,
@@ -1735,6 +1736,7 @@ def _extract_six_gate_summary(
     h113: Mapping[str, Any] | None = None,
     h114: Mapping[str, Any] | None = None,
     h115: Mapping[str, Any] | None = None,
+    h116: Mapping[str, Any] | None = None,
     sim_cov: Mapping[str, Any],
     ml4t_man: Mapping[str, Any],
     s5_meta: Mapping[str, Any],
@@ -1763,6 +1765,12 @@ def _extract_six_gate_summary(
             l1_leg = _as_dict(l1_blk.get(leg) or lo.get("l1_markout"))
             f1 = _as_dict(lo.get("falsification_1x_4bps") or lo.get("falsification_1x"))
             f2 = _as_dict(lo.get("falsification_2x_8bps") or lo.get("falsification_2x"))
+            raw_pbo = lo.get("empirical_pbo")
+            if raw_pbo is None:
+                raw_pbo = lo.get("pbo") if lo.get("pbo") is not None else f1.get("pbo")
+            raw_passive = l1_leg.get("passive_filled")
+            if raw_passive is None:
+                raw_passive = l1_leg.get("passive_fills")
             legs_out[leg] = {
                 "verdict": str(lo.get("verdict") or verdict.get(f"{leg.lower()}_verdict") or ""),
                 "gates_passed_count": _clean_int(lo.get("gates_passed_count")),
@@ -1770,11 +1778,11 @@ def _extract_six_gate_summary(
                 "mean_1x_bps": _clean_float(f1.get("mean_bps"), 4),
                 "mean_2x_bps": _clean_float(f2.get("mean_bps"), 4),
                 "dsr": _clean_float(f1.get("dsr"), 4),
-                "pbo": _clean_float(lo.get("empirical_pbo"), 4),
+                "pbo": _clean_float(raw_pbo, 4),
                 "spa_p": _clean_float(f1.get("spa_p"), 4),
                 "hac_t": _clean_float(f1.get("hac_t"), 4),
                 "l1_markout_bps": _clean_float(l1_leg.get("mean_markout_bps"), 4),
-                "l1_passive_filled": _clean_int(l1_leg.get("passive_filled")),
+                "l1_passive_filled": _clean_int(raw_passive),
             }
         entry: dict[str, Any] = {
             "strategy_id": strat_id,
@@ -1790,16 +1798,31 @@ def _extract_six_gate_summary(
         }
         bear_blk = _as_dict(doc.get("bear_2022_2023_stress_block"))
         if bear_blk:
+            bear_per_leg = _as_dict(bear_blk.get("per_leg"))
+            bear_comb_1x = _as_dict(_as_dict(bear_per_leg.get("COMBINED")).get("1x"))
+            bear_n_trades = bear_blk.get("n_trades")
+            if bear_n_trades is None:
+                bear_n_trades = bear_comb_1x.get("n_trades")
+            bear_mean_1x = bear_blk.get("mean_1x_bps")
+            if bear_mean_1x is None:
+                bear_mean_1x = bear_comb_1x.get("mean_bps")
             entry["bear_2022_2023_stress_block"] = {
                 "executed": bool(bear_blk.get("executed", False)),
-                "n_trades": _clean_int(bear_blk.get("n_trades")),
-                "mean_1x_bps": _clean_float(bear_blk.get("mean_1x_bps"), 4),
+                "n_trades": _clean_int(bear_n_trades),
+                "mean_1x_bps": _clean_float(bear_mean_1x, 4),
                 "win_rate_pct": _clean_float(bear_blk.get("win_rate_pct"), 4),
                 "total_return_pct": _clean_float(bear_blk.get("total_return_pct"), 4),
                 "max_drawdown_pct": _clean_float(bear_blk.get("max_drawdown_pct"), 4),
             }
         if any(k in doc for k in ("auto_reverses", "auto_reentries", "unprotected_shares_count")):
-            entry["auto_reverses"] = _clean_int(doc.get("auto_reverses"))
+            raw_ar = doc.get("auto_reverses")
+            if raw_ar is None:
+                comb_ar = _as_dict(holdout.get("COMBINED_AUTOREVERSE"))
+                comb_ar_1x = _as_dict(
+                    comb_ar.get("falsification_1x_4bps") or comb_ar.get("falsification_1x")
+                )
+                raw_ar = _as_dict(comb_ar_1x.get("session_counts")).get("auto_reverses_total")
+            entry["auto_reverses"] = _clean_int(raw_ar)
             entry["auto_reentries"] = _clean_int(doc.get("auto_reentries"))
             entry["unprotected_shares_count"] = _clean_int(doc.get("unprotected_shares_count"))
         if "reentry_loser_blocks" in doc:
@@ -1820,6 +1843,7 @@ def _extract_six_gate_summary(
     _summarize_dossier("H113_CAUSAL_DML_AUTOREVERSE", h113)
     _summarize_dossier("H114_WAVE2_SIM_MODULES_CALIB", h114)
     _summarize_dossier("H115_WAVE3_DECOUPLED_SSR_INVERSE", h115)
+    _summarize_dossier("H116_OPENING_BREADTH_EXTREME_MOVERS_V1", h116)
 
     if sim_cov:
         mlf_sim = _as_dict(sim_cov.get("mlflow"))
@@ -2410,6 +2434,17 @@ def build_persymbol_e2e_manifest(
         manifests_dir,
         ("h115_prewall_dossier.json", "prewall_h115_falsification_dossier.json"),
     )
+    h116 = _load_first_json(
+        manifests_dir,
+        ("h116_prewall_dossier.json", "prewall_h116_falsification_dossier.json"),
+    )
+    h116_tracking = _load_json_safe(manifests_dir / "h116_tracking_receipt.json")
+    if h116 and h116_tracking:
+        h116_mlf = dict(_as_dict(h116.get("mlflow")))
+        track_mlf = _as_dict(h116_tracking.get("mlflow"))
+        if track_mlf and (not h116_mlf.get("run_id") or not h116_mlf.get("experiment_name")):
+            h116_mlf = {**h116_mlf, **track_mlf}
+        h116 = {**h116, "mlflow": h116_mlf}
     ml4t_man = _load_json_safe(manifests_dir / "ml4t_shap_tearsheet_manifest.json")
     bear_cat = _load_json_safe(manifests_dir / "nautilus_bear_2022_2023_catalog_manifest.json")
     postwall_regime_raw = _load_json_safe(manifests_dir / "postwall_recent_regime_manifest.json")
@@ -2441,6 +2476,7 @@ def build_persymbol_e2e_manifest(
         h113=h113,
         h114=h114,
         h115=h115,
+        h116=h116,
         sim_cov=sim_cov,
         ml4t_man=ml4t_man,
         s5_meta=s5_meta,
