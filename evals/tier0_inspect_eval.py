@@ -89,7 +89,7 @@ def _check_zero_custom_hooks() -> str:
     opencode_path = REPO_ROOT / "opencode.json"
     if opencode_path.is_file():
         oc_doc = json.loads(opencode_path.read_text(encoding="utf-8"))
-        if "hooks" in oc_doc or bool(oc_doc.get("plugin")):
+        if "hooks" in oc_doc or bool(oc_doc.get("plugin")) or bool(oc_doc.get("plugins")):
             return "FAIL:hooks_or_plugins_in_opencode.json"
     return "PASS"
 

@@ -2,7 +2,7 @@
 description: Active sim-backtest compounding lane (NautilusTrader v2 SANDBOX + hftbacktest + MLflow) via sim.mcp.json.
 argument-hint: "[hypothesis, symbol, or MLflow experiment]"
 ---
-Execute compounding `sim-backtest` iteration for `$ARGUMENTS` (strictly upstream-only, zero self-hallucination):
+Execute compounding `sim-backtest` iteration for `$ARGUMENTS` (launch via `claude --mcp-config .claude/mcp-lanes/sim.mcp.json --strict-mcp-config`, strictly upstream-only):
 1. Enforce causal PIT (`<= 2026-10-15`, `t_ns + 60s`, `XNYS`) via `edgartools` + `Polars`/`DuckDB`/`Pandera`, targeting early extreme movers and causal regime/crash-reversal alignment.
 2. Run `NautilusTrader v2` (`BacktestEngine`/`Environment.SANDBOX`) + Rust `hftbacktest` queue markout + `Optuna` discovery with 24/5 near-lossless breakeven+fee trailing, auto-reverse, and rapid re-entry.
 3. Clear 6-gate falsification (`1x`/`2x` costs, markout, `skfolio` CPCV `>= 16` OOS paths / `8/3 = 21` paths / `cpcv_min_samples=48`, `ml4t-diagnostic` DSR/PBO, `arch` SPA, `statsmodels` HAC) across both legs, logging compounding manifests to `MLflow` (`:5000`) & `XERJ` (`:9200`).

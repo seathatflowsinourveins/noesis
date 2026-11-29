@@ -1254,7 +1254,9 @@ def _check_zero_hooks(repo_root: Path) -> bool:
     opencode_cfg = repo_root / "opencode.json"
     if opencode_cfg.is_file():
         parsed_oc = json.loads(opencode_cfg.read_text(encoding="utf-8"))
-        if isinstance(parsed_oc, dict) and ("hooks" in parsed_oc or parsed_oc.get("plugin")):
+        if isinstance(parsed_oc, dict) and (
+            "hooks" in parsed_oc or parsed_oc.get("plugin") or parsed_oc.get("plugins")
+        ):
             return False
     return True
 
@@ -1451,14 +1453,19 @@ def build_manifest(
         },
         "mcp_parity": {
             "servers": sorted(mcp_root["mcpServers"].keys()),
-            "transport": "native-uv-stdio",
+            "transport": "stdio",
+            "server_launch_modes": {
+                "codebase-memory": "direct-binary",
+                "edgartools": "uv-run-no-sync",
+                "nautilus-engine": "uv-run-no-sync",
+                "xerj": "direct-binary",
+            },
             "config_files": [
                 ".mcp.json",
                 ".claude/settings.json",
                 ".codex/config.toml",
                 ".gemini/settings.json",
                 "opencode.json",
-                ".omp/mcp.json",
             ],
             "mcp_lanes": mcp_lanes,
         },
@@ -1534,8 +1541,10 @@ def _normalize_mcp_server_entry(
     if not isinstance(spec, dict):
         raise ValueError(f"MCP server entry must be a mapping: type={type(spec).__name__}")
     spec_keys = f"keys={sorted(spec.keys())}"
-    if spec.get("enabled") is False:
-        raise ValueError(f"MCP server entry must not be disabled (enabled=false): {spec_keys}")
+    if spec.get("enabled") is False or spec.get("disabled") is True:
+        raise ValueError(
+            f"MCP server entry must not be disabled (enabled=false/disabled=true): {spec_keys}"
+        )
     transport = spec.get("type")
     if transport not in (None, "stdio", "local"):
         raise ValueError(
@@ -1575,18 +1584,57 @@ _CLAUDE_GATEKEEPER_REQUIRED_DISALLOWED = frozenset(
     }
 )
 _OMP_GATEKEEPER_PURE_INSPECTION_TOOLS = frozenset({"read", "find", "grep", "glob", "ast_grep"})
+_CODEX_FORBIDDEN_AGENT_KEYS = frozenset(
+    {"sandbox_mode", "approval_policy", "model_provider", "mcp_servers"}
+)
+_CODEX_REQUIRED_DISABLED_TOOLS: dict[str, tuple[str, ...]] = {
+    "codebase-memory": ("delete_project", "index_repository", "ingest_traces", "manage_adr"),
+    "xerj": (
+        "xerj_autoindex_remove",
+        "xerj_brain_link",
+        "xerj_brain_unlink",
+        "xerj_corpus_feedback",
+        "xerj_field_report",
+        "xerj_memory_store",
+        "xerj_sources",
+    ),
+    "nautilus-engine": ("stage_semi_auto_order_preset",),
+}
+_OPENCODE_GATEKEEPER_DENY_ACTIONS: tuple[str, ...] = (
+    "edit",
+    "shell",
+    "subagent",
+    "nautilus-engine_stage_semi_auto_order_preset",
+    "codebase-memory_delete_project",
+    "codebase-memory_index_repository",
+    "codebase-memory_ingest_traces",
+    "codebase-memory_manage_adr",
+    "xerj_xerj_autoindex_remove",
+    "xerj_xerj_brain_link",
+    "xerj_xerj_brain_unlink",
+    "xerj_xerj_corpus_feedback",
+    "xerj_xerj_field_report",
+    "xerj_xerj_memory_store",
+    "xerj_xerj_sources",
+)
 
 
-def _parse_markdown_frontmatter(path: Path) -> dict[str, Any]:
-    """Parse YAML frontmatter strictly between leading `---` delimiters."""
-    text = path.read_text(encoding="utf-8")
-    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", text, re.DOTALL)
+def _parse_markdown_frontmatter_and_body(path: Path) -> tuple[dict[str, Any], str]:
+    """Parse leading YAML frontmatter and markdown body from an agent definition."""
+    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    match = re.match(r"\A---\n(.*?)\n---(?:\n(.*)|\Z)", text, re.DOTALL)
     if match is None:
         raise ValueError(f"Missing YAML frontmatter delimiters in {path}")
     parsed = yaml.safe_load(match.group(1))
     if not isinstance(parsed, dict):
         raise ValueError(f"YAML frontmatter must be a mapping in {path}")
-    return parsed
+    return parsed, (match.group(2) or "").strip()
+
+
+def _parse_markdown_frontmatter(path: Path) -> dict[str, Any]:
+    """Parse YAML frontmatter strictly between leading `---` delimiters."""
+    fm, _body = _parse_markdown_frontmatter_and_body(path)
+    return fm
 
 
 def _parse_tool_list(raw: Any) -> list[str]:
@@ -1598,15 +1646,187 @@ def _parse_tool_list(raw: Any) -> list[str]:
     return []
 
 
+def _toml_multiline_basic(value: str) -> str:
+    """Serialize a multiline TOML basic string safely for tomllib round-trip."""
+    escaped = value.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return f'"""\n{escaped}\n"""'
+
+
+def _load_canonical_claude_agents(
+    repo_root: Path,
+) -> list[tuple[str, dict[str, Any], str, bool, bool]]:
+    """Load sorted canonical `.claude/agents/*.md` specs with role flags."""
+    claude_dir = repo_root / ".claude" / "agents"
+    specs: list[tuple[str, dict[str, Any], str, bool, bool]] = []
+    for path in sorted(claude_dir.glob("*.md")):
+        role = path.stem
+        fm, body = _parse_markdown_frontmatter_and_body(path)
+        if fm.get("name") != role:
+            raise ValueError(f"Claude agent name mismatch in {path.name}: {fm.get('name')!r}")
+        if not str(fm.get("description") or "").strip():
+            raise ValueError(f"Claude agent missing description in {path.name}")
+        if not body:
+            raise ValueError(f"Claude agent missing markdown body in {path.name}")
+        tools = set(_parse_tool_list(fm.get("tools")))
+        is_orchestrator = "Agent" in tools
+        is_read_only = fm.get("permissionMode") == "plan" and not (
+            tools & {"Edit", "Write", "Bash"}
+        )
+        specs.append((role, fm, body, is_orchestrator, is_read_only))
+    return specs
+
+
+def _render_codex_agent_toml(
+    role: str,
+    fm: dict[str, Any],
+    body: str,
+    *,
+    model: str,
+    reasoning_effort: str,
+    is_read_only: bool,
+) -> str:
+    """Deterministically render `.codex/agents/<role>.toml` with zero parent-only keys."""
+    desc = str(fm["description"]).strip()
+    instructions = f"Follow canonical AGENTS.md.\n{body}"
+    lines = [
+        f"# Generated from .claude/agents/{role}.md by scripts/sync_manifest.py --write. "
+        "Do not edit by hand.",
+        f"name = {json.dumps(role)}",
+        f"description = {json.dumps(desc)}",
+        f"model = {json.dumps(model)}",
+        f"model_reasoning_effort = {json.dumps(reasoning_effort)}",
+        f"developer_instructions = {_toml_multiline_basic(instructions)}",
+    ]
+    if is_read_only:
+        lines.extend(["", "[features]", "shell_tool = false"])
+    return "\n".join(lines) + "\n"
+
+
+def _render_omp_agent_markdown(
+    role: str,
+    fm: dict[str, Any],
+    body: str,
+    *,
+    is_orchestrator: bool,
+    is_read_only: bool,
+    other_roles: list[str],
+) -> str:
+    """Deterministically render `.omp/agents/<role>.md` from canonical Claude role."""
+    desc = str(fm["description"]).strip()
+    thinking = "xhigh" if str(fm.get("model", "")).strip() == "opus" else "high"
+    if is_read_only:
+        tools = ["read", "find", "grep", "glob", "ast_grep"]
+    elif is_orchestrator:
+        tools = ["read", "find", "grep", "glob", "ast_grep", "edit", "write", "bash", "task"]
+    else:
+        tools = ["read", "find", "grep", "glob", "ast_grep", "edit", "write", "bash"]
+    lines = [
+        "---",
+        f"name: {role}",
+        f"description: {json.dumps(desc)}",
+        "tools:",
+        *[f"  - {tool}" for tool in tools],
+    ]
+    if is_orchestrator:
+        lines.append("spawns:")
+        lines.extend(f"  - {child}" for child in other_roles)
+    lines.extend(
+        [
+            f"thinkingLevel: {thinking}",
+            "---",
+            "",
+            f"<!-- Generated from .claude/agents/{role}.md by scripts/sync_manifest.py --write. "
+            "Do not edit by hand. -->",
+            "",
+            "Follow canonical `AGENTS.md`.",
+            "",
+            body,
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def build_opencode_agents_v2(repo_root: Path) -> dict[str, Any]:
+    """Deterministically build OpenCode V2 `agents` map from canonical `.claude/agents/*.md`."""
+    specs = _load_canonical_claude_agents(repo_root)
+    agents: dict[str, Any] = {}
+    for role, fm, body, is_orchestrator, is_read_only in specs:
+        entry: dict[str, Any] = {
+            "description": str(fm["description"]).strip(),
+            "mode": "primary" if is_orchestrator else "subagent",
+            "system": f"Follow canonical AGENTS.md.\n{body}",
+        }
+        if is_read_only:
+            entry["permissions"] = [
+                {"action": action, "resource": "*", "effect": "deny"}
+                for action in _OPENCODE_GATEKEEPER_DENY_ACTIONS
+            ]
+        agents[role] = entry
+    return agents
+
+
+def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
+    """Render all generated per-runtime agent copies and V2 `opencode.json` from Claude source."""
+    specs = _load_canonical_claude_agents(repo_root)
+    all_roles = [role for role, *_ in specs]
+    codex_cfg_path = repo_root / ".codex" / "config.toml"
+    codex_cfg = (
+        tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
+        if codex_cfg_path.is_file()
+        else {}
+    )
+    codex_model = str(codex_cfg.get("model") or "gpt-6.2-astra")
+    codex_effort = str(codex_cfg.get("model_reasoning_effort") or "xhigh")
+
+    rendered: dict[Path, str] = {}
+    for role, fm, body, is_orchestrator, is_read_only in specs:
+        other_roles = [r for r in all_roles if r != role]
+        rendered[repo_root / ".codex" / "agents" / f"{role}.toml"] = _render_codex_agent_toml(
+            role,
+            fm,
+            body,
+            model=codex_model,
+            reasoning_effort=codex_effort,
+            is_read_only=is_read_only,
+        )
+        rendered[repo_root / ".omp" / "agents" / f"{role}.md"] = _render_omp_agent_markdown(
+            role,
+            fm,
+            body,
+            is_orchestrator=is_orchestrator,
+            is_read_only=is_read_only,
+            other_roles=other_roles,
+        )
+
+    opencode_path = repo_root / "opencode.json"
+    opencode_doc = json.loads(opencode_path.read_text(encoding="utf-8"))
+    opencode_doc.pop("agent", None)
+    opencode_doc.pop("plugin", None)
+    opencode_doc.pop("instructions", None)
+    opencode_doc["agents"] = build_opencode_agents_v2(repo_root)
+    rendered[opencode_path] = render_manifest_json(opencode_doc)
+    return rendered
+
+
+def _extract_opencode_mcp_servers(opencode_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Extract V2 `mcp.servers` mapping from `opencode.json`, rejecting V1 flat maps."""
+    mcp_obj = opencode_cfg.get("mcp")
+    if not isinstance(mcp_obj, dict):
+        raise ValueError("opencode.json missing V2 `mcp.servers` mapping")
+    servers = mcp_obj.get("servers")
+    if not isinstance(servers, dict):
+        raise ValueError("opencode.json must use OpenCode V2 `mcp.servers` mapping")
+    return servers
+
+
 def _verify_mcp_config_parity(
     root_mcp: dict[str, Any],
     claude_cfg: dict[str, Any],
     codex_cfg: dict[str, Any],
     gemini_cfg: dict[str, Any],
     opencode_cfg: dict[str, Any],
-    omp_mcp: dict[str, Any],
 ) -> dict[str, list[str]]:
-    """Verify exact (command, args, env) parity across all 6 runtime MCP configs."""
+    """Verify exact (command, args, env) parity across all 5 runtime MCP configs."""
     canonical_raw = root_mcp.get("mcpServers") or {}
     canonical = {name: _normalize_mcp_server_entry(spec) for name, spec in canonical_raw.items()}
     raw_by_config: list[tuple[str, dict[str, Any], bool]] = [
@@ -1614,8 +1834,7 @@ def _verify_mcp_config_parity(
         (".claude/settings.json", claude_cfg.get("mcpServers") or {}, False),
         (".codex/config.toml", codex_cfg.get("mcp_servers") or {}, False),
         (".gemini/settings.json", gemini_cfg.get("mcpServers") or {}, False),
-        ("opencode.json", opencode_cfg.get("mcp") or {}, True),
-        (".omp/mcp.json", omp_mcp.get("mcpServers") or {}, False),
+        ("opencode.json", _extract_opencode_mcp_servers(opencode_cfg), True),
     ]
     parity_names: dict[str, list[str]] = {}
     for cfg_name, servers_map, is_opencode in raw_by_config:
@@ -1652,14 +1871,40 @@ def _verify_mcp_config_parity(
     return parity_names
 
 
+def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
+    """Verify ADR-0033 Step 1: sandbox_mode, omitted features.hooks, and MCP disabled_tools."""
+    if codex_cfg.get("sandbox_mode") != "workspace-write":
+        raise ValueError(
+            ".codex/config.toml must set top-level sandbox_mode='workspace-write' "
+            f"(got {codex_cfg.get('sandbox_mode')!r})"
+        )
+    features = codex_cfg.get("features")
+    if isinstance(features, dict) and "hooks" in features:
+        raise ValueError(
+            ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
+        )
+    mcp_servers = codex_cfg.get("mcp_servers")
+    if not isinstance(mcp_servers, dict):
+        raise ValueError(".codex/config.toml missing [mcp_servers] tables")
+    for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
+        srv = mcp_servers.get(server_name)
+        disabled = set(srv.get("disabled_tools", [])) if isinstance(srv, dict) else set()
+        missing = sorted(set(required_tools) - disabled)
+        if missing:
+            raise ValueError(
+                f".codex/config.toml [mcp_servers.{server_name}].disabled_tools omits {missing}"
+            )
+
+
 def _verify_runtime_worker_parity(
     repo_root: Path,
     canonical_roles: list[str],
     opencode_cfg: dict[str, Any],
     *,
     forbidden_live_hosts: list[str] | None = None,
+    codex_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verify 7/7 worker role parity and paper-gatekeeper read-only across 4 runtimes."""
+    """Verify 7/7 worker role parity and paper-gatekeeper read-only posture across 4 runtimes."""
     expected_set = set(canonical_roles)
     if len(canonical_roles) != 7 or "paper-gatekeeper" not in expected_set:
         raise ValueError(
@@ -1672,7 +1917,7 @@ def _verify_runtime_worker_parity(
     else:
         live_hosts = [str(h) for h in forbidden_live_hosts]
 
-    # 1. Claude Code (.claude/agents/*.md) — strict YAML frontmatter enforcement
+    # 1. Claude Code (.claude/agents/*.md) — strict YAML frontmatter allowlist + disallowedTools
     claude_dir = repo_root / ".claude" / "agents"
     claude_files = sorted(claude_dir.glob("*.md"))
     claude_roles = sorted(p.stem for p in claude_files)
@@ -1690,7 +1935,13 @@ def _verify_runtime_worker_parity(
             f"missing_disallowed={missing_disallowed} leaked_allowed={leaked_allowed}"
         )
 
-    # 2. Codex (.codex/agents/*.toml)
+    # 2. Codex (.codex/agents/*.toml) — generated, zero parent-only keys, shell_tool=false on GK
+    if codex_cfg is not None:
+        _verify_codex_project_config(codex_cfg)
+    else:
+        codex_cfg_path = repo_root / ".codex" / "config.toml"
+        if codex_cfg_path.is_file():
+            _verify_codex_project_config(tomllib.loads(codex_cfg_path.read_text(encoding="utf-8")))
     codex_dir = repo_root / ".codex" / "agents"
     if not codex_dir.is_dir():
         raise ValueError("Missing .codex/agents directory for Codex worker parity")
@@ -1698,12 +1949,17 @@ def _verify_runtime_worker_parity(
     codex_roles = sorted(p.stem for p in codex_files)
     if codex_roles != canonical_roles:
         raise ValueError(f"Codex agent role drift: {codex_roles} != {canonical_roles}")
-    codex_gk_ro = False
+    codex_gk_shell_disabled = False
     for path in codex_files:
         raw_text = path.read_text(encoding="utf-8")
         doc = tomllib.loads(raw_text)
         if doc.get("name") != path.stem:
             raise ValueError(f"Codex agent name mismatch in {path.name}: {doc.get('name')!r}")
+        forbidden_present = sorted(_CODEX_FORBIDDEN_AGENT_KEYS & set(doc.keys()))
+        if forbidden_present:
+            raise ValueError(
+                f"Forbidden parent-only keys in Codex agent {path.name}: {forbidden_present}"
+            )
         features = doc.get("features")
         if bool(doc.get("hooks")) or (isinstance(features, dict) and bool(features.get("hooks"))):
             raise ValueError(f"Forbidden hooks section in Codex agent {path.name}")
@@ -1711,55 +1967,50 @@ def _verify_runtime_worker_parity(
             if host and host in raw_text:
                 raise ValueError(f"Forbidden live endpoint reference in Codex agent {path.name}")
         if path.stem == "paper-gatekeeper":
-            mcp_srv = doc.get("mcp_servers")
-            nautilus_dis = (
-                mcp_srv.get("nautilus-engine", {}).get("disabled_tools", [])
-                if isinstance(mcp_srv, dict) and isinstance(mcp_srv.get("nautilus-engine"), dict)
-                else []
+            codex_gk_shell_disabled = (
+                isinstance(features, dict) and features.get("shell_tool") is False
             )
-            xerj_dis = (
-                mcp_srv.get("xerj", {}).get("disabled_tools", [])
-                if isinstance(mcp_srv, dict) and isinstance(mcp_srv.get("xerj"), dict)
-                else []
-            )
-            codex_gk_ro = (
-                doc.get("sandbox_mode") == "read-only"
-                and "stage_semi_auto_order_preset" in nautilus_dis
-                and "xerj_memory_store" in xerj_dis
-            )
-    if not codex_gk_ro:
-        raise ValueError(
-            "Codex paper-gatekeeper.toml must set sandbox_mode='read-only' and disable "
-            "nautilus-engine/xerj mutator tools"
-        )
+    if not codex_gk_shell_disabled:
+        raise ValueError("Codex paper-gatekeeper.toml must set [features] shell_tool = false")
 
-    # 3. OpenCode (opencode.json -> "agent")
-    oc_agents = opencode_cfg.get("agent")
+    # 3. OpenCode (opencode.json -> V2 "agents", "plugins", "permissions")
+    if "agent" in opencode_cfg or "plugin" in opencode_cfg or "instructions" in opencode_cfg:
+        raise ValueError(
+            "opencode.json must use native V2 schema (agents, plugins, mcp.servers; "
+            "no legacy agent/plugin/instructions keys)"
+        )
+    oc_agents = opencode_cfg.get("agents")
     if not isinstance(oc_agents, dict):
-        raise ValueError("opencode.json missing canonical 'agent' object")
+        raise ValueError("opencode.json missing canonical V2 'agents' object")
     oc_roles = sorted(str(k) for k in oc_agents)
     if oc_roles != canonical_roles:
         raise ValueError(f"OpenCode agent role drift: {oc_roles} != {canonical_roles}")
     oc_gk = oc_agents.get("paper-gatekeeper")
-    oc_gk_perm = oc_gk.get("permission") if isinstance(oc_gk, dict) else None
-    oc_gk_ro = (
-        isinstance(oc_gk_perm, dict)
-        and oc_gk_perm.get("edit") == "deny"
-        and oc_gk_perm.get("write") != "allow"
-        and (oc_gk_perm.get("shell") == "deny" or oc_gk_perm.get("bash") == "deny")
-        and oc_gk_perm.get("shell") != "allow"
-        and oc_gk_perm.get("bash") != "allow"
-        and oc_gk_perm.get("subagent") == "deny"
-        and oc_gk_perm.get("nautilus-engine_stage_semi_auto_order_preset") == "deny"
-        and oc_gk_perm.get("xerj_xerj_memory_store") == "deny"
-    )
-    if not oc_gk_ro:
+    oc_gk_perms = oc_gk.get("permissions") if isinstance(oc_gk, dict) else None
+    if not isinstance(oc_gk_perms, list):
         raise ValueError(
-            "OpenCode paper-gatekeeper must explicitly deny edit, shell/bash, subagent, "
-            "and nautilus-engine/xerj MCP mutator tools (and never allow bash/shell/write)"
+            "OpenCode paper-gatekeeper must declare a V2 permissions list denying all 15 write "
+            "actions"
+        )
+    denied_actions: set[str] = set()
+    allowed_forbidden_actions: set[str] = set()
+    for rule in oc_gk_perms:
+        if not isinstance(rule, dict):
+            continue
+        action = str(rule.get("action") or "")
+        effect = str(rule.get("effect") or "")
+        if effect == "deny":
+            denied_actions.add(action)
+        elif effect == "allow" and action in {"edit", "write", "shell", "bash", "subagent"}:
+            allowed_forbidden_actions.add(action)
+    missing_oc_denies = sorted(set(_OPENCODE_GATEKEEPER_DENY_ACTIONS) - denied_actions)
+    if missing_oc_denies or allowed_forbidden_actions:
+        raise ValueError(
+            "OpenCode paper-gatekeeper must explicitly deny all 15 write actions "
+            f"(missing={missing_oc_denies}, allowed_forbidden={sorted(allowed_forbidden_actions)})"
         )
 
-    # 4. OMP / oh-my-pi (.omp/agents/*.md) — pure inspection read-only allowlist enforcement
+    # 4. OMP / oh-my-pi (.omp/agents/*.md) — pure inspection read-only built-in allowlist
     omp_dir = repo_root / ".omp" / "agents"
     if not omp_dir.is_dir():
         raise ValueError("Missing .omp/agents directory for OMP worker parity")
@@ -1799,21 +2050,26 @@ def _verify_runtime_worker_parity(
         "codex_agents": f"{len(codex_roles)}/{total}",
         "opencode_agents": f"{len(oc_roles)}/{total}",
         "omp_agents": f"{len(omp_roles)}/{total}",
+        "generated_from_claude_source": True,
         "paper_gatekeeper_read_only_enforced": True,
         "paper_gatekeeper_enforcement": {
             "claude": (
-                "permissionMode=plan + frontmatter disallowedTools(Write,Edit,MultiEdit,"
-                "NotebookEdit,Bash,Agent,mcp__nautilus-engine__stage_semi_auto_order_preset,"
-                "mcp__xerj__xerj_memory_store)"
+                "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + "
+                "permissionMode=plan"
             ),
-            "codex": ("sandbox_mode=read-only + mcp_servers.{nautilus-engine,xerj}.disabled_tools"),
+            "codex": (
+                "session --sandbox read-only + agent [features] shell_tool=false + "
+                "project .codex/config.toml disabled_tools (12 MCP write tools)"
+            ),
             "opencode": (
-                "permission.{edit,shell,subagent,"
-                "nautilus-engine_stage_semi_auto_order_preset,xerj_xerj_memory_store}=deny"
+                "V2 agents.paper-gatekeeper.permissions denying all 15 write actions "
+                "(edit, shell, subagent, nautilus-engine_stage_semi_auto_order_preset, "
+                "4 codebase-memory_* & 7 xerj_* write tools)"
             ),
             "omp": (
                 f"isReadOnlyAgent=true (tools={','.join(omp_gk_tools)} subset of "
-                "READ_ONLY_TOOL_NAMES; zero spawns/edit/write/bash/lsp/task)"
+                "READ_ONLY_TOOL_NAMES; built-ins only — MCP tools require parent-session "
+                "restriction per ADR-0033)"
             ),
         },
     }
@@ -1836,7 +2092,8 @@ def build_llm_harness_manifest(
     claude_cfg = json.loads((repo_root / ".claude" / "settings.json").read_text(encoding="utf-8"))
     gemini_cfg = json.loads((repo_root / ".gemini" / "settings.json").read_text(encoding="utf-8"))
     opencode_cfg = json.loads((repo_root / "opencode.json").read_text(encoding="utf-8"))
-    omp_mcp = json.loads((repo_root / ".omp" / "mcp.json").read_text(encoding="utf-8"))
+    if (repo_root / ".omp" / "mcp.json").exists():
+        raise ValueError("Duplicate .omp/mcp.json must stay absent (5/5 MCP parity per ADR-0033)")
     codex_cfg = tomllib.loads((repo_root / ".codex" / "config.toml").read_text(encoding="utf-8"))
     phil_doc = shared.setdefault(
         "phil_doc", json.loads(PHILOSOPHY_MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -2013,13 +2270,14 @@ def build_llm_harness_manifest(
 
     all_portals = [*HOSTED_PORTALS, *COMPANION_PORTALS]
     mcp_configs = _verify_mcp_config_parity(
-        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, omp_mcp
+        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg
     )
     runtime_worker_parity = _verify_runtime_worker_parity(
         repo_root,
         agent_roles,
         opencode_cfg,
         forbidden_live_hosts=list(upstream_cfg.get("rules", {}).get("forbidden_live_hosts", [])),
+        codex_cfg=codex_cfg,
     )
 
     return {
@@ -2031,7 +2289,7 @@ def build_llm_harness_manifest(
             "canonical_agents_md": "AGENTS.md",
             "claude_md_pointer": claude_md_text,
             "gemini_context_file_names": list(gemini_cfg.get("context", {}).get("fileName", [])),
-            "opencode_instructions": list(opencode_cfg.get("instructions", [])),
+            "opencode_agents_md_discovery": "native",
             "orca_config": "orca.yaml",
             "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
             "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
@@ -2052,8 +2310,11 @@ def build_llm_harness_manifest(
         "zero_self_invented_hooks": zero_hooks,
         "orca_practice": {
             "config_file": "orca.yaml",
-            "workspaces_dir_env": "ORCA_WORKSPACES_DIR",
             "workspaces_dir": "Z:\\workspaces",
+            "worktree_base_path_command": (
+                "orca project setup-update --setup <setup-id> --worktree-base-path "
+                "/mnt/z/workspaces"
+            ),
             "setup_agent_startup_policy": orca_cfg["setup_agent_startup_policy"],
             "setup_script": orca_cfg["setup_script"],
             "setup_script_path": "scripts/bootstrap_env.sh",
@@ -2076,7 +2337,13 @@ def build_llm_harness_manifest(
         "runtime_worker_parity": runtime_worker_parity,
         "compounding_lanes": lane_specs,
         "mcp_servers": {
-            "transport": "native-uv-stdio",
+            "transport": "stdio",
+            "server_launch_modes": {
+                "codebase-memory": "direct-binary",
+                "edgartools": "uv-run-no-sync",
+                "nautilus-engine": "uv-run-no-sync",
+                "xerj": "direct-binary",
+            },
             "canonical_servers": root_mcp["mcpServers"],
             "parity_configs": mcp_configs,
             "parity_fields_verified": ["command", "args", "env"],
@@ -2163,12 +2430,16 @@ def render_manifest_json(manifest: dict[str, Any]) -> str:
 
 
 def _sync_single_manifest(path: Path, expected_text: str, *, write: bool) -> bool:
+    rel_label = (
+        path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else path.name
+    )
     if write:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(expected_text, encoding="utf-8", newline="\n")
-        print(f"SYNC_MANIFEST_WRITE_OK=1 path={path.name}")
+        print(f"SYNC_MANIFEST_WRITE_OK=1 path={rel_label}")
         return True
     if not path.is_file():
-        print(f"SYNC_MANIFEST_DRIFT: missing {path}", file=sys.stderr)
+        print(f"SYNC_MANIFEST_DRIFT: missing {rel_label}", file=sys.stderr)
         return False
     actual_text = path.read_text(encoding="utf-8")
     if actual_text != expected_text:
@@ -2176,13 +2447,13 @@ def _sync_single_manifest(path: Path, expected_text: str, *, write: bool) -> boo
             difflib.unified_diff(
                 actual_text.splitlines(keepends=True),
                 expected_text.splitlines(keepends=True),
-                fromfile=f"{path.name} (actual)",
-                tofile=f"{path.name} (expected)",
+                fromfile=f"{rel_label} (actual)",
+                tofile=f"{rel_label} (expected)",
             )
         )
         print(diff, file=sys.stderr)
         print(
-            f"SYNC_MANIFEST_DRIFT ({path.name}): "
+            f"SYNC_MANIFEST_DRIFT ({rel_label}): "
             "run `uv run python scripts/sync_manifest.py --write`",
             file=sys.stderr,
         )
@@ -2191,14 +2462,29 @@ def _sync_single_manifest(path: Path, expected_text: str, *, write: bool) -> boo
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint supporting --write and --check modes for SSOT manifests."""
+    """CLI entrypoint supporting --write and --check modes for SSOT manifests & agent copies."""
     parser = argparse.ArgumentParser(
-        description="Programmatic SSOT sync for ARCHITECTURE & LLM_HARNESS manifests"
+        description=(
+            "Programmatic SSOT sync for generated runtime agent copies, ARCHITECTURE & "
+            "LLM_HARNESS manifests"
+        )
     )
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--write", action="store_true", help="Regenerate SSOT JSON manifests")
-    mode.add_argument("--check", action="store_true", help="Verify SSOT JSON manifests match repo")
+    mode.add_argument(
+        "--write", action="store_true", help="Regenerate runtime agent copies & SSOT manifests"
+    )
+    mode.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify generated runtime agent copies & SSOT manifests",
+    )
     args = parser.parse_args(argv)
+
+    all_ok = True
+    generated_agents = render_generated_runtime_agent_files(REPO_ROOT)
+    for target_path, expected_text in generated_agents.items():
+        if not _sync_single_manifest(target_path, expected_text, write=args.write):
+            all_ok = False
 
     shared: dict[str, Any] = {}
     targets = [
@@ -2208,7 +2494,6 @@ def main(argv: list[str] | None = None) -> int:
             render_manifest_json(build_llm_harness_manifest(REPO_ROOT, _shared=shared)),
         ),
     ]
-    all_ok = True
     for target_path, expected_text in targets:
         if not _sync_single_manifest(target_path, expected_text, write=args.write):
             all_ok = False

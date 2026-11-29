@@ -5,9 +5,20 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 set windows-shell := ["pwsh", "-NoProfile", "-Command"]
 
 wsl_venv := env("HOME", "") / "noesis/.venv"
+preset_uv_env := env("UV_PROJECT_ENVIRONMENT", "")
 cache_root := if os_family() == "windows" { "" } else { env("HOME", "/tmp") / ".cache/noesis" }
 uv_prefix := if os_family() == "windows" {
     ""
+} else if preset_uv_env != "" {
+    if preset_uv_env == wsl_venv {
+        if path_exists(".venv/bin/python") == "true" {
+            "UV_PROJECT_ENVIRONMENT=" + justfile_directory() / ".venv" + " "
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
 } else if path_exists(".venv/bin/python") == "true" {
     ""
 } else if path_exists(wsl_venv / "bin/python") == "true" {
@@ -561,6 +572,25 @@ account-status:
 # Fail over Orca active Claude/Codex account cleanly via `orca account select` if rate-limited
 account-switch:
     {{uv_run}} python scripts/orca_account_failover.py --apply
+
+# Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, ADR-0033)
+[unix]
+claude-lane lane *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{lane}}" in
+      sim|sim-backtest) profile="sim" ;;
+      paper) profile="paper" ;;
+      tv|half-auto-tv) profile="tv" ;;
+      live|gate) profile="gate" ;;
+      *) echo "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate)" >&2; exit 2 ;;
+    esac
+    exec claude --mcp-config ".claude/mcp-lanes/${profile}.mcp.json" --strict-mcp-config {{args}}
+
+# Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, ADR-0033)
+[windows]
+claude-lane lane *args:
+    $ErrorActionPreference = 'Stop'; $map = @{ sim = 'sim'; 'sim-backtest' = 'sim'; paper = 'paper'; tv = 'tv'; 'half-auto-tv' = 'tv'; live = 'gate'; gate = 'gate' }; if (-not $map.ContainsKey('{{lane}}')) { throw "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate)" }; $cfg = ".claude/mcp-lanes/$($map['{{lane}}']).mcp.json"; & claude --mcp-config $cfg --strict-mcp-config {{args}}; exit $LASTEXITCODE
 
 # Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/DSPy/MLflow loop
 reflect *args:

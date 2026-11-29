@@ -397,7 +397,7 @@
     {
       "anti_pattern": "custom_runtime_agent_hooks_and_shell_wrappers",
       "purged": true,
-      "mechanical_upstream_gate": "prek (.pre-commit-config.yaml) + native uv MCP parity + tests/test_architecture_manifest.py"
+      "mechanical_upstream_gate": "prek (.pre-commit-config.yaml) + 5/5 stdio MCP parity + tests/test_architecture_manifest.py"
     },
     {
       "anti_pattern": "hand_patched_transitive_jsonschema_dep003",

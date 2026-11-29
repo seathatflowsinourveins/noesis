@@ -5,11 +5,13 @@
 .DESCRIPTION
     Syncs strictly from standalone Z:\noesis ($RepoRoot):
       - Preserve official upstream Orca status hooks (~/.orca/agent-hooks/*.cmd) in ~/.gemini/settings.json
-      - 4-runtime native uv/venv MCP parity (codebase-memory, xerj, nautilus-engine, edgartools)
+      - 5/5 stdio MCP parity (codebase-memory, xerj direct binaries; nautilus-engine, edgartools via uv run --no-sync)
       - Fresh AGY (~/.gemini/settings.json, ~/.gemini/config/mcp_config.json, zero-copy ~/.gemini/config/skills.json)
       - Claude Code (.claude/settings.json, agents, commands, mcp-lanes, skills, ~/.claude/skills)
-      - Codex (.codex/config.toml, ~/.codex/skills)
-      - OpenCode (opencode.json, .opencode/commands)
+      - Codex (.codex/config.toml, .codex/agents/*.toml, ~/.codex/skills)
+      - OpenCode (workspace opencode.json V2 + .opencode/commands; global ~/.config/opencode/opencode.json preserved)
+      - oh-my-pi (.omp/agents/*.md) & pi CLI readiness
+      - Clean purge of legacy OMC/OMX/codex@openai-codex hook caches
       - Orca (orca.yaml + clean lane launch readiness)
       - All 46 vetted skills synced from $RepoRoot\.claude\skills to Claude/Codex and zero-copy referenced by AGY
 #>
@@ -62,7 +64,7 @@ foreach ($req in @($RepoGeminiSettings, $RepoMcpJson, $RepoClaudeSettings, $Repo
     }
 }
 
-# Validate repo 4-runtime MCP parity strictly before touching user home
+# Validate repo 5/5 stdio MCP parity strictly before touching user home
 foreach ($cfgSpec in @(
     @{ Name = ".mcp.json"; Path = $RepoMcpJson; Key = "mcpServers" },
     @{ Name = ".claude/settings.json"; Path = $RepoClaudeSettings; Key = "mcpServers" },
@@ -70,7 +72,11 @@ foreach ($cfgSpec in @(
     @{ Name = "opencode.json"; Path = $RepoOpenCode; Key = "mcp" }
 )) {
     $obj = Get-Content -LiteralPath $cfgSpec.Path -Raw -Encoding UTF8 | ConvertFrom-Json
-    $names = @($obj.($cfgSpec.Key).PSObject.Properties.Name | Sort-Object)
+    $section = $obj.($cfgSpec.Key)
+    if ($cfgSpec.Name -eq "opencode.json" -and ($section.PSObject.Properties.Name -contains "servers")) {
+        $section = $section.servers
+    }
+    $names = @($section.PSObject.Properties.Name | Sort-Object)
     if (($names -join ",") -ne (($ExpectedMcps | Sort-Object) -join ",")) {
         throw "MCP parity check failed in $($cfgSpec.Name): got [$($names -join ',')]"
     }
@@ -206,21 +212,31 @@ $SkillTargets = @(
 )
 
 $CliChecks = [ordered]@{}
-foreach ($cmd in @("claude", "codex", "gemini", "opencode", "orca", "uv", "codebase-memory-mcp", "xerj")) {
+foreach ($cmd in @("claude", "codex", "gemini", "agy", "opencode", "omp", "pi", "orca", "uv", "codebase-memory-mcp", "xerj")) {
     $CliChecks[$cmd] = ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue))
 }
 
+$LegacyHookCaches = @(
+    (Join-Path $ClaudeDir "plugins\cache\omc"),
+    (Join-Path $ClaudeDir "plugins\cache\openai-codex"),
+    (Join-Path $CodexDir "plugins\cache\oh-my-codex-local"),
+    (Join-Path $HomeDir ".config\omc"),
+    (Join-Path $HomeDir ".config\claude-omc"),
+    (Join-Path $HomeDir ".cache\oh-my-codex")
+)
+
 if ($DryRun) {
-    Write-Host "[DRY-RUN] Grand-Reset Step 02: Standalone Zero-Hook 4-Runtime + Fresh AGY + Orca Sync" -ForegroundColor Yellow
+    Write-Host "[DRY-RUN] Grand-Reset Step 02: Standalone Zero-Hook 8-Runtime + Fresh AGY + Orca Sync" -ForegroundColor Yellow
     Write-Host "  RepoRoot        : $RepoRoot" -ForegroundColor Cyan
     Write-Host "  HomeDir         : $HomeDir" -ForegroundColor Cyan
-    Write-Host "  MCP Parity      : OK (5/5 repo configs -> $($ExpectedMcps -join ', '))" -ForegroundColor Green
-    Write-Host "  Hooks Zero      : $HooksZero (no .codex/hooks.json, no runtime hooks)" -ForegroundColor Cyan
+    Write-Host "  MCP Parity      : OK (5/5 stdio repo configs -> $($ExpectedMcps -join ', '))" -ForegroundColor Green
+    Write-Host "  Hooks Zero      : $HooksZero (no .codex/hooks.json, no custom repo runtime hooks)" -ForegroundColor Cyan
     Write-Host "  Locked Skills   : $($LockedSkills.Count) skill(s) in UPSTREAM_SKILLS_LOCK.json (source=$SkillsSourceDir)" -ForegroundColor Cyan
     Write-Host "  AGY Targets     : $AgySettingsTarget, $AgyMcpTarget, $AgySkillsConfigTarget" -ForegroundColor Cyan
     Write-Host "  Claude Targets  : $RepoRoot\.claude\, $($SkillTargets[0])" -ForegroundColor Cyan
     Write-Host "  Codex Targets   : $RepoRoot\.codex\, $($SkillTargets[1])" -ForegroundColor Cyan
-    Write-Host "  OpenCode Target : $RepoRoot\opencode.json, $OpenCodeConfigDir\opencode.json" -ForegroundColor Cyan
+    Write-Host "  OpenCode Target : $RepoRoot\opencode.json (workspace-scoped; global $OpenCodeConfigDir\opencode.json preserved)" -ForegroundColor Cyan
+    Write-Host "  Legacy Purge    : $(@($LegacyHookCaches | Where-Object { Test-Path -LiteralPath $_ }).Count) stale OMC/OMX/codex@openai-codex path(s)" -ForegroundColor Cyan
     Write-Host "  Orca Config     : $RepoOrcaYaml" -ForegroundColor Cyan
     Write-Host "  CLI Availability: $(($CliChecks.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' | ')" -ForegroundColor Gray
     return
@@ -291,11 +307,17 @@ $AgySkillsPayload = [ordered]@{
 Save-BackupIfExists -TargetPath $AgySkillsConfigTarget
 Write-Utf8NoBom -Path $AgySkillsConfigTarget -Content (($AgySkillsPayload | ConvertTo-Json -Depth 5) + "`n")
 
-# 2. Sync OpenCode global config mirror (without touching secrets)
+# 2. Preserve global OpenCode user config (do not overwrite ~/.config/opencode/opencode.json with workspace-relative repo paths)
 New-Item -ItemType Directory -Path $OpenCodeConfigDir -Force | Out-Null
-$OpenCodeUserTarget = Join-Path $OpenCodeConfigDir "opencode.json"
-Save-BackupIfExists -TargetPath $OpenCodeUserTarget
-Copy-Item -LiteralPath $RepoOpenCode -Destination $OpenCodeUserTarget -Force
+
+# 2b. Purge legacy OMC/OMX/codex@openai-codex hook caches cleanly (never touching ~/.orca/agent-hooks)
+$PurgedLegacyCount = 0
+foreach ($legacyPath in $LegacyHookCaches) {
+    if (Test-Path -LiteralPath $legacyPath) {
+        Remove-Item -LiteralPath $legacyPath -Recurse -Force -ErrorAction SilentlyContinue
+        $PurgedLegacyCount++
+    }
+}
 
 # 3. Sync vetted standalone skills strictly from $RepoRoot\.claude\skills across AGY, Claude, and Codex
 $SyncedSkillsCount = 0
@@ -329,5 +351,5 @@ if ($CliChecks["orca"]) {
     }
 }
 
-Write-Host ("[GRAND-RESET 02 OK] Standalone Zero-Hook AGY + 4-Runtime MCPs synced (hooks_zero={0}) | LockedSkills={1}/{2} | OrcaWorktrees={3} | LivePorts=0" -f `
-    $HooksZero, $SyncedSkillsCount, $LockedSkills.Count, $OrcaWorktrees) -ForegroundColor Green
+Write-Host ("[GRAND-RESET 02 OK] Standalone Zero-Hook AGY + 4-Runtime MCPs synced (hooks_zero={0}) | PurgedLegacy={1} | LockedSkills={2}/{3} | OrcaWorktrees={4} | LivePorts=0" -f `
+    $HooksZero, $PurgedLegacyCount, $SyncedSkillsCount, $LockedSkills.Count, $OrcaWorktrees) -ForegroundColor Green

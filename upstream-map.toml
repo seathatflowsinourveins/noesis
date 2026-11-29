@@ -162,7 +162,7 @@ rejected_overlaps = ["deepeval"]
 
 [layers.L9]
 name = "Multi-Model Harness, Code Graph, OmniRoute & Upstream MCPs"
-# Non-overlapping roles: oh-my-pi (v19.2.1, MIT, can1357/oh-my-pi) = Rust+TS Pi-family declarative worker harness replacing broken OMX/OMC/Codex plugin hooks; pi (v1.6.1, MIT, earendil-works/pi) = minimalist headless/RPC Pi core.
+# Non-overlapping roles: oh-my-pi (v19.3.0, MIT, can1357/oh-my-pi) = Rust+TS Pi-family declarative worker harness replacing broken OMX/OMC/Codex plugin hooks; pi (v1.7.0, MIT, earendil-works/pi) = minimalist headless/RPC Pi core.
 winners = ["orca", "omniroute", "codebase-memory-mcp", "xerj", "mcp", "oh-my-pi", "pi"]
 cross_layer_references = ["edgartools-mcp (canonical library edgartools owned in L1)"]
 rejected_overlaps = ["third-party-agent-wrappers", "custom-mcp-launchers", "self-built-agent-buses", "cdp-tradingview-mcp", "revanthpobala/pinescript-vscode-extension"]
@@ -456,13 +456,6 @@ secondary_upstreams = ["prometheus", "otel-collector-contrib"]
 feature = "Declarative 3-panel Grafana control-center dashboard (paper TCA cost envelope, risk guardrails, scrape health) provisioned automatically on :3001"
 why = "Shows the harness's own emitted Prometheus metrics through Grafana dashboard JSON (configuration only); panels without an emitted metric were removed 2026-11-27"
 
-[files.".omp/mcp.json"]
-how = "integrate"
-upstream = "oh-my-pi"
-secondary_upstreams = ["mcp", "codebase-memory-mcp", "xerj"]
-feature = "Canonical 4-stdio MCP server contract (codebase-memory, xerj, nautilus-engine, edgartools) enforcing 6/6 repo parity for oh-my-pi (omp v19.2.1) alongside 7/7 declarative .omp/agents/*.md workers"
-why = "Eliminates broken legacy OMX/OMC/Codex plugin hooks with a clean, MIT declarative Rust+TS Pi-family worker harness and exact MCP parity"
-
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
 alpacahq_active_admitted = ["alpacahq/alpaca-py (Apache-2.0, 0.45.0)", "alpacahq/alpaca-mcp-server (MIT, 2.4.1, off-repo paper-only plugin alpaca-sota-mcp)"]
@@ -475,4 +468,4 @@ tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "t
 pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
 off_repo_paper_plugins = ["tradingview-sota-mcp", "alpaca-sota-mcp"]
-repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 6 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .omp/mcp.json)"
+repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 5 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json)"

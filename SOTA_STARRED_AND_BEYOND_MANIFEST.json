@@ -324,11 +324,11 @@
         "DeusData/codebase-memory-mcp",
         "xerj-org/xerj",
         "modelcontextprotocol/python-sdk",
-        "can1357/oh-my-pi (omp v19.2.1)",
-        "earendil-works/pi (v1.6.1)"
+        "can1357/oh-my-pi (omp v19.3.0)",
+        "earendil-works/pi (v1.7.0)"
       ],
       "pi_family_role_split": {
-        "oh-my-pi": "Rust+TS Pi-family declarative worker harness (.omp/agents/*.md, .omp/mcp.json) replacing broken OMX/OMC/Codex plugin hooks",
+        "oh-my-pi": "Rust+TS Pi-family declarative worker harness (generated .omp/agents/*.md; reads shared .mcp.json / .codex/config.toml / opencode.json natively) replacing broken OMX/OMC/Codex plugin hooks",
         "pi": "Minimalist headless/RPC Pi core routed via OmniRoute :20128"
       },
       "xerj_pin": {
@@ -348,17 +348,17 @@
         "runtimes": [
           ".claude/agents/*.md",
           ".codex/agents/*.toml",
-          "opencode.json agent",
+          "opencode.json agents",
           ".omp/agents/*.md"
         ],
-        "mcp_parity": "6/6 exact stdio parity (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .omp/mcp.json)",
+        "mcp_parity": "5/5 exact stdio parity (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json; duplicate .omp/mcp.json removed per ADR-0033)",
         "paper_gatekeeper_enforcement": {
-          "claude": "YAML frontmatter permissionMode=plan + disallowedTools(Write,Edit,MultiEdit,NotebookEdit,Bash,Agent,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__xerj__xerj_memory_store)",
-          "codex": "sandbox_mode=read-only + mcp_servers.{nautilus-engine,xerj}.disabled_tools",
-          "opencode": "permission.{edit,shell,subagent,nautilus-engine_stage_semi_auto_order_preset,xerj_xerj_memory_store}=deny",
-          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES; zero spawns/edit/write/bash/lsp/task)"
+          "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan",
+          "codex": "session --sandbox read-only + agent [features] shell_tool=false + project .codex/config.toml disabled_tools (12 MCP write tools; zero ignored parent-only agent keys)",
+          "opencode": "V2 agents.paper-gatekeeper.permissions denying all 15 write actions (edit, shell, subagent, nautilus-engine_stage_semi_auto_order_preset, 4 codebase-memory_* & 7 xerj_* write tools)",
+          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES; built-ins only — MCP tools require parent-session restriction per ADR-0033)"
         },
-        "clean_host_reset_policy": "Purged ~/.codex/plugins/cache/{oh-my-codex-local,openai-api-curated} and stale codex@0.169.0 mise shim; zero legacy OMX/OMC agents or codex@openai-codex 900s stop-hooks; superpowers disabled; Codex hooks=false; zero .omp/hooks*; omp 19.2.1 + pi 1.6.1 via OmniRoute :20128; 28/28 synced host tier0-* skills across 7 trees; 6/6 global charter SHA-256 match"
+        "clean_host_reset_policy": "Purged ~/.codex/plugins/cache/{oh-my-codex-local,openai-api-curated} and stale codex@0.169.0 mise shim; zero legacy OMX/OMC agents or codex@openai-codex 900s stop-hooks; superpowers disabled; Codex [features] hooks left at upstream default true so user-level Orca status hooks stay active (zero repo hooks); zero .omp/hooks*; omp 19.3.0 + pi 1.7.0 via OmniRoute :20128; 28/28 synced host tier0-* skills across 7 trees; 6/6 global charter SHA-256 match"
       },
       "artifacts": [
         "AGENTS.md",
@@ -372,7 +372,6 @@
         ".codex/agents/",
         "opencode.json",
         ".omp/agents/",
-        ".omp/mcp.json",
         "UPSTREAM_SKILLS_LOCK.json",
         "LLM_HARNESS_MANIFEST.json",
         "scripts/nautilus_mcp_server.py"
@@ -1068,7 +1067,7 @@
           "pypi": "pinescript-mcp==0.7.7",
           "invocation": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
           "role": "zero_cdp_local_pine_v6_companion_mcp",
-          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 6/6 repo 4-stdio-MCP parity configs)"
+          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 5/5 repo 4-stdio-MCP parity configs)"
         },
         {
           "slug": "TradersPost/pine-mcp",
@@ -2091,14 +2090,14 @@
       "source_manifest": "/mnt/z/sota-data/manifests/swarm_sota_runtimes_convergence_audit.json",
       "candidates_audited_total": 48,
       "active_8_runtimes_plus_router": [
-        "Antigravity (1.5.18 CLI / 2.35.2 Desktop; 9 live MCP endpoints / 238 live cached tools)",
+        "Antigravity (1.5.20 CLI / 2.35.2 Desktop; 9 live MCP endpoints / 238 live cached tools)",
         "anthropics/claude-code (157,342★, 2.1.332)",
-        "openai/codex (136,659★, Apache-2.0, Rust 0.171.0)",
-        "google-gemini/gemini-cli (109,256★, Apache-2.0, 0.70.0)",
-        "anomalyco/opencode (redirect from sst/opencode, 229,657★, MIT, v2.3.0)",
-        "can1357/oh-my-pi (40,046★, MIT, omp/19.2.1)",
-        "earendil-works/pi (redirect from badlogic/pi-mono, 124,378★, MIT, 1.6.1)",
-        "stablyai/orca (142,809★, MIT, v1.4.280)",
+        "openai/codex (136,659★, Apache-2.0, Rust 0.172.0)",
+        "google-gemini/gemini-cli (109,256★, Apache-2.0, 0.71.1)",
+        "anomalyco/opencode (redirect from sst/opencode, 229,657★, MIT, v2.4.2)",
+        "can1357/oh-my-pi (40,046★, MIT, omp/19.3.0)",
+        "earendil-works/pi (redirect from badlogic/pi-mono, 124,378★, MIT, 1.7.0)",
+        "stablyai/orca (142,809★, MIT, v1.4.281)",
         "cheaper-inference/OmniRoute (redirect from diegosouzapw/OmniRoute, 90,809★, MIT, v3.8.54, :20128 591 routed models)"
       ],
       "key_peer_dispositions": [
@@ -2133,7 +2132,7 @@
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,
-      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (6/6 repo 4-stdio-MCP parity intact)",
+      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (5/5 repo 4-stdio-MCP parity intact)",
       "live_workstation_portals_http_200": "22/22 surfaces (19/19 Docker containers + 7-tab marimo :2718 + OmniRoute :20128 591-603 models)",
       "live_compounding_totals": "Cycle #19 PASS, Optuna 2 studies / 1,233 complete trials, MLflow 9 experiments / 178 runs, 390 paper_tca_fills rows, 29 XERJ lessons"
     },

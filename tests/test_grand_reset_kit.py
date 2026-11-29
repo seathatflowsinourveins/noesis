@@ -44,12 +44,13 @@ def test_zero_self_invented_hooks_and_native_uv_mcps() -> None:
 
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     assert "hooks" not in codex_cfg
-    assert codex_cfg.get("features", {}).get("hooks", False) is False
+    assert "hooks" not in codex_cfg.get("features", {})
+    assert codex_cfg.get("sandbox_mode") == "workspace-write"
     for srv in ("nautilus-engine", "edgartools"):
         assert codex_cfg["mcp_servers"][srv]["command"] == "uv"
 
     mcp_root = json.loads((REPO_ROOT / ".mcp.json").read_text("utf-8"))["mcpServers"]
-    opencode_mcp = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))["mcp"]
+    opencode_mcp = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))["mcp"]["servers"]
     for cfg_map in (mcp_root, claude_cfg["mcpServers"], gemini_cfg["mcpServers"]):
         for srv in ("nautilus-engine", "edgartools"):
             assert cfg_map[srv]["command"] == "uv"
@@ -1002,13 +1003,14 @@ def test_orca_account_failover_wsl2_safety_and_error_redaction(
 def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     assert "hooks" not in codex_cfg
+    assert codex_cfg.get("sandbox_mode") == "workspace-write"
     features = codex_cfg.get("features", {})
     assert features.get("fast_mode") is True
     assert features.get("multi_agent_v2") is True
     assert features.get("memories") is True
     assert features.get("goals") is True
     assert "multi_agent" not in features
-    assert features.get("hooks", False) is False
+    assert "hooks" not in features
 
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text("utf-8"))
     ask_rules = claude_cfg.get("permissions", {}).get("ask", [])
@@ -1027,60 +1029,53 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text("utf-8"))
     gemini_cfg = json.loads((REPO_ROOT / ".gemini" / "settings.json").read_text("utf-8"))
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
-    omp_mcp = json.loads((REPO_ROOT / ".omp" / "mcp.json").read_text("utf-8"))
+    assert not (REPO_ROOT / ".omp" / "mcp.json").exists()
 
     parity = sync_mod._verify_mcp_config_parity(
-        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, omp_mcp
+        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg
     )
-    assert len(parity) == 6
-    assert ".omp/mcp.json" in parity
+    assert len(parity) == 5
+    assert ".omp/mcp.json" not in parity
 
     # Mutating args or env in any runtime config must fail parity verification.
     drifted_codex = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     drifted_codex["mcp_servers"]["xerj"]["args"] = ["--drifted"]
     with pytest.raises(ValueError, match=r"\.codex/config\.toml"):
         sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, drifted_codex, gemini_cfg, opencode_cfg, omp_mcp
+            root_mcp, claude_cfg, drifted_codex, gemini_cfg, opencode_cfg
         )
 
     drifted_opencode = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
     env_sentinel = "_".join(["SUPER", "SECRET", "ENV", "VAL", "98765"])
-    drifted_opencode["mcp"]["edgartools"]["environment"] = {"DRIFT_KEY": env_sentinel}
+    drifted_opencode["mcp"]["servers"]["edgartools"]["environment"] = {"DRIFT_KEY": env_sentinel}
     with pytest.raises(ValueError, match=r"opencode\.json") as env_exc:
         sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, codex_cfg, gemini_cfg, drifted_opencode, omp_mcp
+            root_mcp, claude_cfg, codex_cfg, gemini_cfg, drifted_opencode
         )
     env_err = str(env_exc.value)
     assert "edgartools" in env_err
     assert "DRIFT_KEY" in env_err
     assert env_sentinel not in env_err
 
-    drifted_omp = json.loads((REPO_ROOT / ".omp" / "mcp.json").read_text("utf-8"))
-    drifted_omp["mcpServers"]["xerj"]["args"] = ["--drifted"]
-    with pytest.raises(ValueError, match=r"\.omp/mcp\.json"):
-        sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, drifted_omp
-        )
-
-    # Disabled server (`enabled: False`) and non-stdio/non-local transport must fail closed.
+    # Disabled server (`disabled: True`) and non-stdio/non-local transport must fail closed.
     disabled_oc = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
-    disabled_oc["mcp"]["xerj"]["enabled"] = False
+    disabled_oc["mcp"]["servers"]["xerj"]["disabled"] = True
     with pytest.raises(ValueError, match="disabled"):
-        sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, codex_cfg, gemini_cfg, disabled_oc, omp_mcp
-        )
+        sync_mod._verify_mcp_config_parity(root_mcp, claude_cfg, codex_cfg, gemini_cfg, disabled_oc)
 
-    http_omp = json.loads((REPO_ROOT / ".omp" / "mcp.json").read_text("utf-8"))
-    http_omp["mcpServers"]["xerj"]["type"] = "http"
+    http_claude = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text("utf-8"))
+    http_claude["mcpServers"]["xerj"]["type"] = "http"
     with pytest.raises(ValueError, match="stdio/local transport"):
         sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, http_omp
+            root_mcp, http_claude, codex_cfg, gemini_cfg, opencode_cfg
         )
 
-    # _check_zero_hooks allows explicit `[features] hooks = false` in .codex/config.toml,
-    # guards non-dict `features`, and rejects truthy hooks, [hooks], or `.omp/hooks*`.
+    # _check_zero_hooks allows omitted `[features].hooks` (and explicit false),
+    # guards non-dict `features`, and rejects truthy hooks, [hooks], plugins, or `.omp/hooks*`.
     codex_dir = tmp_path / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
+    (codex_dir / "config.toml").write_text("[features]\nfast_mode = true\n", encoding="utf-8")
+    assert sync_mod._check_zero_hooks(tmp_path) is True
     (codex_dir / "config.toml").write_text("[features]\nhooks = false\n", encoding="utf-8")
     assert sync_mod._check_zero_hooks(tmp_path) is True
     (codex_dir / "config.toml").write_text('features = "not-a-table"\n', encoding="utf-8")
@@ -1089,7 +1084,11 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     assert sync_mod._check_zero_hooks(tmp_path) is False
     (codex_dir / "config.toml").write_text('[hooks]\nrun = "x"\n', encoding="utf-8")
     assert sync_mod._check_zero_hooks(tmp_path) is False
-    (codex_dir / "config.toml").write_text("[features]\nhooks = false\n", encoding="utf-8")
+    (codex_dir / "config.toml").write_text("[features]\nfast_mode = true\n", encoding="utf-8")
+    (tmp_path / "opencode.json").write_text('{"plugins": ["bad-plugin"]}\n', encoding="utf-8")
+    assert sync_mod._check_zero_hooks(tmp_path) is False
+    (tmp_path / "opencode.json").write_text('{"plugins": []}\n', encoding="utf-8")
+    assert sync_mod._check_zero_hooks(tmp_path) is True
     omp_dir = tmp_path / ".omp"
     omp_dir.mkdir(parents=True, exist_ok=True)
     (omp_dir / "hooks.json").write_text("{}", encoding="utf-8")
@@ -1099,7 +1098,8 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     assert llm_doc["live_hosted_portals_count"] == 15
     assert llm_doc["extended_portals_count"] == 3
     assert llm_doc["total_live_portals_count"] == 18
-    assert llm_doc["mcp_servers"]["parity_count"] == "6/6"
+    assert llm_doc["mcp_servers"]["parity_count"] == "5/5"
+    assert llm_doc["mcp_servers"]["transport"] == "stdio"
     assert llm_doc["mcp_servers"]["parity_fields_verified"] == ["command", "args", "env"]
     cmds = set(llm_doc["upstream_verification_commands"].values())
     for expected_cmd in (
@@ -1119,10 +1119,21 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     assert len(expected_roles) == 7
     assert "paper-gatekeeper" in expected_roles
 
-    # 1. All 7 Codex project-level worker definitions parse cleanly and enforce sandbox boundaries.
+    # 1. All 7 Codex project-level worker definitions parse cleanly with zero parent-only keys;
+    #    project .codex/config.toml enforces sandbox_mode + 12 disabled_tools.
+    codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
+    assert codex_cfg["sandbox_mode"] == "workspace-write"
+    assert (
+        "stage_semi_auto_order_preset"
+        in codex_cfg["mcp_servers"]["nautilus-engine"]["disabled_tools"]
+    )
+    assert "xerj_memory_store" in codex_cfg["mcp_servers"]["xerj"]["disabled_tools"]
+    assert "manage_adr" in codex_cfg["mcp_servers"]["codebase-memory"]["disabled_tools"]
+
     codex_agents_dir = REPO_ROOT / ".codex" / "agents"
     codex_files = sorted(codex_agents_dir.glob("*.toml"))
     assert [p.stem for p in codex_files] == expected_roles
+    forbidden_parent_keys = {"sandbox_mode", "approval_policy", "model_provider", "mcp_servers"}
     for path in codex_files:
         raw = path.read_text(encoding="utf-8")
         doc = tomllib.loads(raw)
@@ -1131,35 +1142,34 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         assert doc["model"] == "gpt-6.2-astra"
         assert doc["model_reasoning_effort"] == "xhigh"
         assert "AGENTS.md" in doc["developer_instructions"]
+        assert not (forbidden_parent_keys & set(doc.keys())), path.name
         assert not bool(doc.get("hooks"))
         assert not bool(doc.get("features", {}).get("hooks"))
         assert "api.alpaca.markets" not in raw
         if path.stem == "paper-gatekeeper":
-            assert doc["sandbox_mode"] == "read-only"
-            assert (
-                "stage_semi_auto_order_preset"
-                in doc["mcp_servers"]["nautilus-engine"]["disabled_tools"]
-            )
-            assert "xerj_memory_store" in doc["mcp_servers"]["xerj"]["disabled_tools"]
-        else:
-            assert doc["sandbox_mode"] == "workspace-write"
+            assert doc.get("features", {}).get("shell_tool") is False
 
-    # 2. OpenCode defines the exact same 7 roles with paper-gatekeeper strictly read-only.
+    # 2. OpenCode V2 defines the exact same 7 roles with paper-gatekeeper denying all 15 actions.
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    assert opencode_cfg.get("plugin") == []
-    oc_agents = opencode_cfg.get("agent")
+    assert opencode_cfg.get("plugins") == []
+    assert "plugin" not in opencode_cfg
+    assert "agent" not in opencode_cfg
+    assert "instructions" not in opencode_cfg
+    oc_agents = opencode_cfg.get("agents")
     assert isinstance(oc_agents, dict)
     assert sorted(oc_agents.keys()) == expected_roles
-    gk_perm = oc_agents["paper-gatekeeper"].get("permission")
-    assert isinstance(gk_perm, dict)
-    assert gk_perm.get("edit") == "deny"
-    assert gk_perm.get("shell") == "deny"
-    assert gk_perm.get("subagent") == "deny"
-    assert gk_perm.get("nautilus-engine_stage_semi_auto_order_preset") == "deny"
-    assert gk_perm.get("xerj_xerj_memory_store") == "deny"
+    gk_perms = oc_agents["paper-gatekeeper"].get("permissions")
+    assert isinstance(gk_perms, list)
+    gk_denied = {
+        str(rule.get("action"))
+        for rule in gk_perms
+        if isinstance(rule, dict) and rule.get("effect") == "deny"
+    }
+    sync_mod = _load_script_module("sync_manifest_worker_parity", "scripts/sync_manifest.py")
+    assert set(sync_mod._OPENCODE_GATEKEEPER_DENY_ACTIONS).issubset(gk_denied)
+    assert len(sync_mod._OPENCODE_GATEKEEPER_DENY_ACTIONS) == 15
 
     # 3. OMP (.omp/agents/*.md) defines all 7 roles with paper-gatekeeper strictly read-only.
-    sync_mod = _load_script_module("sync_manifest_worker_parity", "scripts/sync_manifest.py")
     omp_agents_dir = REPO_ROOT / ".omp" / "agents"
     omp_files = sorted(omp_agents_dir.glob("*.md"))
     assert [p.stem for p in omp_files] == expected_roles
@@ -1183,6 +1193,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     assert parity["codex_agents"] == "7/7"
     assert parity["opencode_agents"] == "7/7"
     assert parity["omp_agents"] == "7/7"
+    assert parity["generated_from_claude_source"] is True
     assert parity["paper_gatekeeper_read_only_enforced"] is True
     assert set(parity["paper_gatekeeper_enforcement"].keys()) == {
         "claude",
@@ -1191,14 +1202,16 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         "omp",
     }
 
-    # Weakening OpenCode paper-gatekeeper (including shell=deny + bash=allow) must fail closed.
+    # Weakening OpenCode paper-gatekeeper (including adding bash=allow) must fail closed.
     weakened_oc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    weakened_oc["agent"]["paper-gatekeeper"]["permission"] = {}
+    weakened_oc["agents"]["paper-gatekeeper"]["permissions"] = []
     with pytest.raises(ValueError, match="paper-gatekeeper"):
         sync_mod._verify_runtime_worker_parity(REPO_ROOT, expected_roles, weakened_oc)
 
     bash_allow_oc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    bash_allow_oc["agent"]["paper-gatekeeper"]["permission"]["bash"] = "allow"
+    bash_allow_oc["agents"]["paper-gatekeeper"]["permissions"].append(
+        {"action": "bash", "resource": "*", "effect": "allow"}
+    )
     with pytest.raises(ValueError, match="paper-gatekeeper"):
         sync_mod._verify_runtime_worker_parity(REPO_ROOT, expected_roles, bash_allow_oc)
 

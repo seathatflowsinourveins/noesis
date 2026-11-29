@@ -10,7 +10,6 @@ WorkingDirectory=/mnt/z/noesis
 Environment=WSL_DISTRO_NAME=Noesis-SOTA
 Environment=TIER0_REPO_ROOT=/mnt/z/noesis
 Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
-Environment=ORCA_WORKSPACES_DIR=/mnt/z/workspaces
 Environment=PYTHONDONTWRITEBYTECODE=1
 Nice=15
 IOSchedulingClass=idle

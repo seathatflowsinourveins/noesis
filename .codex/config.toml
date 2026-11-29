@@ -1,21 +1,31 @@
 # Project-level OpenAI Codex CLI configuration (noesis)
 model = "gpt-6.2-astra"
 model_reasoning_effort = "xhigh"
+sandbox_mode = "workspace-write"
 
 [features]
 fast_mode = true
 multi_agent_v2 = true
 memories = true
 goals = true
-hooks = false
 
 [mcp_servers.codebase-memory]
 command = "codebase-memory-mcp"
 args = []
+disabled_tools = ["delete_project", "index_repository", "ingest_traces", "manage_adr"]
 
 [mcp_servers.xerj]
 command = "xerj"
 args = ["mcp"]
+disabled_tools = [
+  "xerj_autoindex_remove",
+  "xerj_brain_link",
+  "xerj_brain_unlink",
+  "xerj_corpus_feedback",
+  "xerj_field_report",
+  "xerj_memory_store",
+  "xerj_sources",
+]
 
 [mcp_servers.xerj.env]
 XERJ_URL = "http://127.0.0.1:9200"
@@ -24,6 +34,7 @@ XERJ_DISABLE_FEEDBACK = "true"
 [mcp_servers.nautilus-engine]
 command = "uv"
 args = ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py"]
+disabled_tools = ["stage_semi_auto_order_preset"]
 
 [mcp_servers.edgartools]
 command = "uv"

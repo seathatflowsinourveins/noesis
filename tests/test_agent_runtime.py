@@ -13,6 +13,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tomllib
 
 import pytest
 import yaml
@@ -30,8 +31,8 @@ READ_ONLY_REVIEWER_ROLES = ("paper-gatekeeper",)
 # no shell and edits no file.
 REVIEWER_BUILTIN_TOOLS = frozenset({"Read", "Grep", "Glob", "SendMessage"})
 
-# Whole-server entries admitted by name until the lane-profile item replaces them (ADR-0033).
-ADMITTED_WILDCARDS = frozenset({"mcp__edgartools__*"})
+# Zero whole-server wildcards admitted on read-only reviewer roles (ADR-0033 Step 3).
+ADMITTED_WILDCARDS: frozenset[str] = frozenset()
 
 # Write-capable built-ins that `disallowedTools` repeats; other built-ins are kept out by the
 # allowlist alone. MultiEdit is a legacy name the manifest gate still requires.
@@ -194,7 +195,7 @@ def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
 
 @pytest.mark.skipif(shutil.which("opencode") is None, reason="opencode CLI not installed")
 def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
-    """Verify live OpenCode translates agent.paper-gatekeeper.permission into 5 V2 deny rules."""
+    """Verify live OpenCode compiles all 15 V2 paper-gatekeeper deny rules."""
     opencode_bin = shutil.which("opencode")
     assert opencode_bin is not None
     proc = subprocess.run(  # noqa: S603
@@ -220,6 +221,8 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
                     break
     elif isinstance(raw, dict):
         info = raw
+    assert info.get("plugins") == []
+    assert "instructions" not in info
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
     gk = agents.get("paper-gatekeeper")
@@ -236,8 +239,10 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
         "shell",
         "subagent",
         "nautilus-engine_stage_semi_auto_order_preset",
-        "xerj_xerj_memory_store",
+        *(f"codebase-memory_{tool}" for tool in WRITE_MCP_TOOLS["codebase-memory"]),
+        *(f"xerj_{tool}" for tool in WRITE_MCP_TOOLS["xerj"]),
     }
+    assert len(expected_denies) == 15
     assert expected_denies.issubset(denied_actions), (
         f"OpenCode paper-gatekeeper missing deny rules: {sorted(expected_denies - denied_actions)}"
     )
@@ -347,7 +352,9 @@ def test_orca_recorded_version_strings_agree() -> None:
         "SOTA_STARRED_AND_BEYOND_MANIFEST.json": re.search(
             r"stablyai/orca \([^)]*v(\d+\.\d+\.\d+)", starred
         ),
-        "docs/adr/ADR-0033.md": re.search(r"(?m)^\| Orca \| `(\d+\.\d+\.\d+)`", adr33),
+        "docs/adr/ADR-0033.md": re.search(
+            r"(?m)^\| Orca \|[^\n]*recorded as `(\d+\.\d+\.\d+)`", adr33
+        ),
     }
     versions: dict[str, str] = {}
     for path_label, match in patterns.items():
@@ -360,9 +367,14 @@ def test_single_instruction_source_no_forbidden_copies() -> None:
     """ADR-0033 §7: AGENTS.md is the sole instruction source; no forbidden copies or OMP hooks."""
     claude_md = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8").replace("\r\n", "\n")
     assert claude_md == "@AGENTS.md\n"
+    agents_bytes = (REPO_ROOT / "AGENTS.md").read_bytes()
+    assert len(agents_bytes) <= 24_000, (
+        f"AGENTS.md exceeds Antigravity 24,000-byte per-file cap ({len(agents_bytes)} bytes)"
+    )
     forbidden = (
         "GEMINI.md",
         ".omp/AGENTS.md",
+        ".omp/mcp.json",
         "RULES.md",
         ".claude/CLAUDE.md",
         ".claude/rules",
@@ -370,4 +382,171 @@ def test_single_instruction_source_no_forbidden_copies() -> None:
         ".omp/hooks.json",
     )
     present = [rel for rel in forbidden if (REPO_ROOT / rel).exists()]
-    assert not present, f"Forbidden secondary instruction/hook artifacts found: {present}"
+    assert not present, f"Forbidden secondary instruction/hook/MCP artifacts found: {present}"
+
+
+def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() -> None:
+    """ADR-0033 Step 1: Codex sandbox, disabled MCP write tools, hooks default, clean roles."""
+    codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text(encoding="utf-8"))
+    assert codex_cfg.get("sandbox_mode") == "workspace-write"
+    assert "hooks" not in codex_cfg
+    features = codex_cfg.get("features", {})
+    assert isinstance(features, dict)
+    assert "hooks" not in features, ".codex/config.toml must leave features.hooks unset"
+
+    _nautilus_ro, nautilus_other = _nautilus_mcp_tools()
+    expected_disabled = {
+        "codebase-memory": WRITE_MCP_TOOLS["codebase-memory"],
+        "xerj": WRITE_MCP_TOOLS["xerj"],
+        "nautilus-engine": nautilus_other,
+    }
+    mcp_servers = codex_cfg.get("mcp_servers", {})
+    assert isinstance(mcp_servers, dict)
+    for server, req_tools in expected_disabled.items():
+        srv = mcp_servers.get(server)
+        assert isinstance(srv, dict), f"Missing [mcp_servers.{server}] in .codex/config.toml"
+        disabled = set(srv.get("disabled_tools", []))
+        missing = sorted(req_tools - disabled)
+        assert not missing, f".codex/config.toml [mcp_servers.{server}] omits {missing}"
+
+    parent_only_keys = {"sandbox_mode", "approval_policy", "model_provider", "mcp_servers"}
+    codex_agents = sorted((REPO_ROOT / ".codex" / "agents").glob("*.toml"))
+    assert len(codex_agents) == 7
+    for agent_path in codex_agents:
+        doc = tomllib.loads(agent_path.read_text(encoding="utf-8"))
+        present = sorted(parent_only_keys & set(doc.keys()))
+        assert not present, f"{agent_path.name} carries ignored parent-only keys: {present}"
+        if agent_path.stem == "paper-gatekeeper":
+            assert doc.get("features", {}).get("shell_tool") is False
+
+
+def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
+    """ADR-0033 Step 3: lane roles only declare MCP servers in their lane profiles + strict flag."""
+    from scripts.sync_manifest import _normalize_mcp_server_entry
+
+    root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+    canonical_norm = {name: _normalize_mcp_server_entry(spec) for name, spec in root_mcp.items()}
+
+    lane_map: dict[str, tuple[str, str, tuple[str, ...]]] = {
+        "sim-backtest": (
+            ".claude/mcp-lanes/sim.mcp.json",
+            ".claude/commands/lane-sim.md",
+            ("pit-data-engineer", "quant-falsifier"),
+        ),
+        "paper": (
+            ".claude/mcp-lanes/paper.mcp.json",
+            ".claude/commands/lane-paper.md",
+            ("observability-operator", "memory-rag-evolution"),
+        ),
+        "half-auto-tv": (
+            ".claude/mcp-lanes/tv.mcp.json",
+            ".claude/commands/lane-tv.md",
+            ("observability-operator",),
+        ),
+        "live": (
+            ".claude/mcp-lanes/gate.mcp.json",
+            ".claude/commands/lane-live.md",
+            ("paper-gatekeeper", "code-intel-redteam"),
+        ),
+    }
+
+    for lane_name, (mcp_rel, cmd_rel, roles) in lane_map.items():
+        lane_doc = json.loads((REPO_ROOT / mcp_rel).read_text(encoding="utf-8"))["mcpServers"]
+        lane_servers = set(lane_doc.keys())
+        for srv_name, spec in lane_doc.items():
+            if srv_name in canonical_norm:
+                assert _normalize_mcp_server_entry(spec) == canonical_norm[srv_name], (
+                    f"{mcp_rel} server {srv_name!r} drifted from .mcp.json"
+                )
+
+        cmd_text = (REPO_ROOT / cmd_rel).read_text(encoding="utf-8")
+        expected_flag = f"--mcp-config {mcp_rel} --strict-mcp-config"
+        assert expected_flag in cmd_text, f"{cmd_rel} missing `{expected_flag}`"
+
+        for role in roles:
+            meta = _frontmatter(AGENTS_DIR / f"{role}.md")
+            declared_servers = {
+                tool.split("__")[1]
+                for tool in _tool_list(meta.get("tools"))
+                if tool.startswith("mcp__") and len(tool.split("__")) >= 3
+            }
+            outside = sorted(declared_servers - lane_servers)
+            assert not outside, (
+                f"Role {role} declares MCP servers {outside} absent from {lane_name} ({mcp_rel})"
+            )
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "claude-lane" in just_text and "--strict-mcp-config" in just_text
+
+
+def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
+    """ADR-0033 Step 4: undocumented ORCA_WORKSPACES_DIR is absent; --worktree-base-path noted."""
+    checked_paths = (
+        "orca.yaml",
+        "LLM_HARNESS_MANIFEST.json",
+        "scripts/sync_manifest.py",
+        "scripts/preflight_resume.sh",
+        "scripts/preflight_resume.ps1",
+        "docker/systemd/tier0-workstation-sota-guard.service",
+    )
+    hits = [
+        rel
+        for rel in checked_paths
+        if "ORCA_WORKSPACES_DIR" in (REPO_ROOT / rel).read_text(encoding="utf-8")
+    ]
+    assert not hits, f"Undocumented ORCA_WORKSPACES_DIR found in: {hits}"
+    orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")
+    assert "--worktree-base-path" in orca_yaml
+
+
+def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Path) -> None:
+    """ADR-0033 Step 6: Codex, OMP, and OpenCode agent copies match sync_manifest generator."""
+    from scripts.sync_manifest import render_generated_runtime_agent_files
+
+    rendered = render_generated_runtime_agent_files(REPO_ROOT)
+    expected_claude_roles = sorted(p.stem for p in AGENTS_DIR.glob("*.md"))
+    assert len(expected_claude_roles) == 7
+    assert sorted(p.stem for p in (REPO_ROOT / ".codex" / "agents").glob("*.toml")) == (
+        expected_claude_roles
+    )
+    assert sorted(p.stem for p in (REPO_ROOT / ".omp" / "agents").glob("*.md")) == (
+        expected_claude_roles
+    )
+    assert len(rendered) == 15  # 7 Codex + 7 OMP + opencode.json
+
+    for target_path, expected_text in rendered.items():
+        actual_text = target_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        assert actual_text == expected_text, (
+            f"Generated runtime copy drifted from .claude/agents/*.md: "
+            f"{target_path.relative_to(REPO_ROOT).as_posix()}"
+        )
+
+    # Verify round-trip parse of all generated files + mutation detection on a temp copy.
+    for rel in (".claude/agents", ".codex/agents", ".omp/agents"):
+        shutil.copytree(REPO_ROOT / rel, tmp_path / rel)
+    shutil.copy2(REPO_ROOT / ".codex" / "config.toml", tmp_path / ".codex" / "config.toml")
+    shutil.copy2(REPO_ROOT / "opencode.json", tmp_path / "opencode.json")
+    codex_gk = tmp_path / ".codex" / "agents" / "paper-gatekeeper.toml"
+    codex_gk.write_text(codex_gk.read_text(encoding="utf-8") + "# hand-edit\n", encoding="utf-8")
+    temp_rendered = render_generated_runtime_agent_files(tmp_path)
+    assert codex_gk.read_text(encoding="utf-8") != temp_rendered[codex_gk]
+
+
+@pytest.mark.skipif(shutil.which("just") is None or os.name == "nt", reason="Unix just required")
+def test_justfile_uv_prefix_respects_preset_uv_project_environment(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Worker hygiene: justfile uv_prefix must never clobber an explicit UV_PROJECT_ENVIRONMENT."""
+    just_bin = shutil.which("just")
+    assert just_bin is not None
+    env = dict(os.environ)
+    env["UV_PROJECT_ENVIRONMENT"] = (tmp_path / "custom-worker-isolated-venv").as_posix()
+    proc = subprocess.run(  # noqa: S603
+        [just_bin, "--evaluate", "uv_prefix"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "", f"Expected empty uv_prefix override, got: {proc.stdout!r}"

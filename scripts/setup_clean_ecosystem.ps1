@@ -136,6 +136,9 @@ foreach ($entry in $JsonConfigs.GetEnumerator()) {
     }
     $parsed = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $section = $parsed.($entry.Value.Key)
+    if ($entry.Key -eq "opencode" -and ($section.PSObject.Properties.Name -contains "servers")) {
+        $section = $section.servers
+    }
     $names = @($section.PSObject.Properties.Name | Sort-Object)
     $expectedSorted = @($ExpectedMcps | Sort-Object)
     $match = (($names -join ",") -eq ($expectedSorted -join ","))

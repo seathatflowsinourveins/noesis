@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 233,
+    "repository_files_count": 232,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -92,14 +92,19 @@
       "nautilus-engine",
       "xerj"
     ],
-    "transport": "native-uv-stdio",
+    "transport": "stdio",
+    "server_launch_modes": {
+      "codebase-memory": "direct-binary",
+      "edgartools": "uv-run-no-sync",
+      "nautilus-engine": "uv-run-no-sync",
+      "xerj": "direct-binary"
+    },
     "config_files": [
       ".mcp.json",
       ".claude/settings.json",
       ".codex/config.toml",
       ".gemini/settings.json",
-      "opencode.json",
-      ".omp/mcp.json"
+      "opencode.json"
     ],
     "mcp_lanes": {
       "gate": ".claude/mcp-lanes/gate.mcp.json",
@@ -374,7 +379,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "2f15d29c8052147245ed358fb5322316236b8d4600243e64ceedb980e41b0e32"
+    "corpus_sha256": "e4291a7bbdc88a3e13cb1296b9356194e9e2b839c1d94e35e55ac0f673e6f866"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -915,7 +920,6 @@
     ".omp/agents/pit-data-engineer.md",
     ".omp/agents/quant-falsifier.md",
     ".omp/agents/tier0-grand-central.md",
-    ".omp/mcp.json",
     ".opencode/commands/verify-tier0.md",
     ".pre-commit-config.yaml",
     ".python-version",
