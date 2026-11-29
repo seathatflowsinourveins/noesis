@@ -147,7 +147,9 @@ def test_merge_groups_run_quality_security_and_docs() -> None:
 
     # The gitleaks Action rejects merge_group before scanning. The CLI must scan the checked-out
     # history on every event, not just declare a successful required context for the queue.
-    checkout, scan = workflows["security.yml"]["jobs"]["gitleaks"]["steps"]
+    harden, checkout, scan = workflows["security.yml"]["jobs"]["gitleaks"]["steps"]
+    assert str(harden.get("uses", "")).startswith("step-security/harden-runner@")
+    assert "if" not in harden
     assert checkout["with"]["fetch-depth"] == 0
     assert scan["env"]["BASE_SHA"] == (
         "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || "
