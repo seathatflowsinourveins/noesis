@@ -2466,10 +2466,7 @@ def test_just_stack_status_template_escaping() -> None:
     just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "{{`" not in just_txt
     unix_body = _just_recipe_bodies(just_txt, "stack-status")["unix"]
-    expected_literal = (
-        'fmt=\'table {{ "{{.Name}}" }}\\t{{ "{{.State}}" }}'
-        '\\t{{ "{{.Health}}" }}\\t{{ "{{.Status}}" }}\''
-    )
+    expected_literal = 'fmt=\'table {{ "{{.Name}}" }}\\t{{ "{{.State}}" }}\\t{{ "{{.Status}}" }}\''
     assert expected_literal in unix_body
 
     just_bin = shutil.which("just")
@@ -2478,7 +2475,7 @@ def test_just_stack_status_template_escaping() -> None:
 
     for subcmd, expected_out in (
         ("--show", "stack-status:"),
-        ("--dry-run", r"fmt='table {{.Name}}\t{{.State}}\t{{.Health}}\t{{.Status}}'"),
+        ("--dry-run", r"fmt='table {{.Name}}\t{{.State}}\t{{.Status}}'"),
     ):
         proc = subprocess.run(
             [just_bin, subcmd, "stack-status"],
