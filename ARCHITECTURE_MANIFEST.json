@@ -1169,6 +1169,7 @@
     "tests/test_h113_study.py",
     "tests/test_h114_study.py",
     "tests/test_h115_study.py",
+    "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
     "tests/test_live_runner_modes.py",
