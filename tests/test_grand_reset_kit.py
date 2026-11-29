@@ -562,6 +562,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "browser.headless.v1",
     ):
         assert token in sh_txt, f"preflight_resume.sh missing required token {token!r}"
+    assert "systemctl list-unit-files tier0-marimo-workbench.service" not in sh_txt
+    assert "systemctl start tier0-marimo-workbench.service" not in sh_txt
 
     marimo_unit = (REPO_ROOT / "docker" / "systemd" / "tier0-marimo-workbench.service").read_text(
         encoding="utf-8"

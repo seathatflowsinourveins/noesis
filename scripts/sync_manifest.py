@@ -286,6 +286,8 @@ _PRUNED_DIRS = frozenset(
     {
         ".git",
         ".venv",
+        ".omc",
+        ".omx",
         "__pycache__",
         ".pytest_cache",
         ".ruff_cache",
@@ -1245,7 +1247,7 @@ def _collect_repository_files(repo_root: Path) -> list[str]:
     files = {
         rel
         for rel in raw_paths
-        if not rel.startswith(".claude/skills/") and (repo_root / rel).is_file()
+        if not rel.startswith((".claude/skills/", ".omc/", ".omx/")) and (repo_root / rel).is_file()
     }
     files.add("ARCHITECTURE_MANIFEST.json")
     files.add("LLM_HARNESS_MANIFEST.json")
