@@ -8066,3 +8066,262 @@ def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_p
     assert macro["vix_proxy_symbol"] == "VIXY"
     assert macro["vix_proxy_daily_pct"] == pytest.approx(-8.7, abs=0.05)
     assert macro["vix_available"] is True
+
+
+def test_24x5_calibrated_guard_rth_fast_sell_restart_rehydration_and_closed_preset_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify calibrated Guard floors, RTH fast-sell exit, off-hours rehydration & CLOSED bundle."""
+    import time as _time
+
+    from alpaca.trading.enums import OrderSide as _OrderSide
+
+    from tier0_sota.live.paper_farm import SESSIONS_24X5, load_armed_supervised_stops_duckdb
+    from tier0_sota.live.runner import reconcile_staged_tv_presets_for_engine
+
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
+    now = datetime(2026, 10, 15, 14, 0, tzinfo=UTC)  # 10:00 ET RTH
+
+    # 1. Calibrated per_symbol_min_trailing_pct persists on Guard across adoption, ticks & snapshot.
+    class _AdoptBroker(_FakeTradingClient):
+        def __init__(self, *, has_pos: bool = True) -> None:
+            super().__init__(shortable=True, etb=True)
+            self.canceled_ids: list[str] = []
+            self.submitted_stops: list[Any] = []
+            self._pos = (
+                SimpleNamespace(
+                    symbol="DELL",
+                    qty="10",
+                    qty_available="10",
+                    side="long",
+                    avg_entry_price="100.00",
+                    current_price="100.00",
+                )
+                if has_pos
+                else None
+            )
+
+        def get_all_positions(self) -> list[Any]:
+            return [self._pos] if self._pos is not None else []
+
+        def get_open_position(self, symbol: str) -> Any:
+            if self._pos is not None and symbol == "DELL":
+                return self._pos
+            raise APIError(json.dumps({"message": "not found"}))
+
+        def get_orders(self, _req: Any = None) -> list[Any]:
+            return []
+
+        def submit_order(self, req: object) -> SimpleNamespace:
+            oid = f"ord-{len(self.submitted_stops) + 1}"
+            rec = SimpleNamespace(
+                id=oid,
+                client_order_id=getattr(req, "client_order_id", oid),
+                symbol=getattr(req, "symbol", "DELL"),
+                side=getattr(req, "side", _OrderSide.SELL),
+                status=SimpleNamespace(value="new"),
+                stop_price=str(getattr(req, "stop_price", "")) or None,
+                limit_price=str(getattr(req, "limit_price", "")) or None,
+                filled_qty="0",
+                replaced_by=None,
+            )
+            self.submitted_stops.append(req)
+            self.confirmed[oid] = rec
+            return rec
+
+        def get_order_by_id(self, order_id: str, *_args: Any, **_kwargs: Any) -> Any:
+            return self.confirmed[order_id]
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            if order_id in self.confirmed:
+                self.confirmed[order_id].status = SimpleNamespace(value="canceled")
+
+    pa1_broker = _AdoptBroker(has_pos=True)
+    clients = {
+        "ALPACA_PA1": pa1_broker,
+        "ALPACA_PA2": _AdoptBroker(has_pos=False),
+        "ALPACA_PA3": _AdoptBroker(has_pos=False),
+    }
+    farm = PaperFarmCoordinator(tmp_path / "cal_farm", alpaca_clients=clients)
+    guards: dict[str, execution.Guard] = {}
+    adopted = execution.adopt_unmanaged_broker_positions(
+        farm,
+        guards,
+        session="PRE_MARKET",
+        movers_by_symbol={"DELL": {"natr_pct": 0.012, "spread_bps": 4.0}},
+        calibration_trails={"DELL": 0.005723},
+        now_utc=now,
+    )
+    assert len(adopted) == 1
+    dell_guard = guards["DELL"]
+    assert dell_guard.calibrated_min_trailing_pct == Decimal("0.005723")
+    assert dell_guard.non_noise_min_trail_pct == Decimal("0.005723")
+    snap = dell_guard.to_position_snapshot("PRE_MARKET")
+    assert snap["min_trailing_pct"] == pytest.approx(0.005723)
+    assert snap["calibrated_min_trailing_pct"] == pytest.approx(0.005723)
+
+    # Tick in PRE_MARKET must NOT overwrite calibrated non_noise_min_trail_pct!
+    dell_guard.on_price(Decimal("100.80"), "PRE_MARKET")
+    assert dell_guard.non_noise_min_trail_pct == Decimal("0.005723")
+    assert dell_guard.stop > dell_guard.initial
+
+    # 2. Restart rehydration: restore_guards reloads ARMED supervised stops from DuckDB, and
+    #    an RTH->AFTER_HOURS ratchet synthesizes & persists a supervised stop record.
+    pa1_lane = farm.lanes["ALPACA_PA1"]
+    assert dell_guard.client_id in pa1_lane.supervised_stops
+    rehydrated = load_armed_supervised_stops_duckdb(pa1_lane.duckdb_path)
+    assert dell_guard.client_id in rehydrated
+    assert rehydrated[dell_guard.client_id].stop_price == dell_guard.stop
+    pa1_lane.supervised_stops.clear()
+    restored = execution.restore_guards(
+        farm,
+        positions={"ALPACA_PA1": {"DELL": pa1_broker._pos}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        existing_guards=guards,
+    )
+    assert "DELL" in restored
+    assert dell_guard.client_id in pa1_lane.supervised_stops
+    assert restored["DELL"].calibrated_min_trailing_pct == Decimal("0.005723")
+
+    # RTH-entered guard transitioning to AFTER_HOURS synthesizes ARMED supervised stop on ratchet.
+    rth_parent = SimpleNamespace(
+        id="rth-to-ah-1",
+        client_order_id="cid-rth-ah",
+        symbol="NVDA",
+        status=SimpleNamespace(value="filled"),
+        filled_qty="5",
+        filled_avg_price="100.00",
+        legs=[],
+        submitted_at=now,
+    )
+    rth_guard = execution.Guard(
+        lane=farm.lanes["ALPACA_PA2"],
+        client_id="cid-rth-ah",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.50"),
+        stop=Decimal("98.50"),
+        natr=Decimal("0.012"),
+        entered_session="RTH",
+        triggered=False,
+        parent=rth_parent,
+        calibrated_min_trailing_pct=Decimal("0.0040"),
+    )
+    monkeypatch.setattr(rth_guard, "save", lambda: None)
+    assert "rth-to-ah-1" not in farm.lanes["ALPACA_PA2"].supervised_stops
+    rth_guard.on_price(Decimal("101.20"), "AFTER_HOURS")
+    assert "rth-to-ah-1" in farm.lanes["ALPACA_PA2"].supervised_stops
+    ah_sup = farm.lanes["ALPACA_PA2"].supervised_stops["rth-to-ah-1"]
+    assert ah_sup.session == "AFTER_HOURS"
+    assert ah_sup.protective_stop_mode == "COLLARED_STOP_LIMIT_SUPERVISED"
+    assert ah_sup.stop_limit_price < ah_sup.stop_price
+
+    # 3. RTH fast-sell non-noise reversal above lagging broker child stop must NOT be swallowed.
+    lag_child = SimpleNamespace(
+        id="child-lag-1",
+        symbol="DELL",
+        side=_OrderSide.SELL,
+        status=SimpleNamespace(value="new"),
+        stop_price="100.20",
+        filled_qty="0",
+        replaced_by=None,
+    )
+    pa1_broker.confirmed["child-lag-1"] = lag_child
+    rth_fast_guard = execution.Guard(
+        lane=pa1_lane,
+        client_id="cid-fast-rth",
+        symbol="DELL",
+        side="LONG",
+        initial=Decimal("99.00"),
+        stop=Decimal("100.20"),
+        natr=Decimal("0.010"),
+        entered_session="RTH",
+        triggered=False,
+        parent=SimpleNamespace(
+            id="cid-fast-rth",
+            status=SimpleNamespace(value="filled"),
+            filled_qty="10",
+            filled_avg_price="100.00",
+            legs=[lag_child],
+            submitted_at=now,
+        ),
+        child=lag_child,
+        peak_favorable_px=Decimal("102.00"),
+        fast_sell_armed=True,
+        calibrated_min_trailing_pct=Decimal("0.0030"),
+        _synthetic_parent=True,
+    )
+    monkeypatch.setattr(rth_fast_guard, "save", lambda: None)
+    rth_fast_guard.checked = _time.monotonic()  # skip pre-fetch
+    rth_fast_guard.on_price(Decimal("101.50"), "RTH")  # 49 bps pullback >= 30 bps, > 100.20 child!
+    assert rth_fast_guard.triggered is True
+    assert "child-lag-1" in pa1_broker.canceled_ids
+
+    # 4. Weekend/CLOSED prior_close fallback populates 4-session presets while keeping entry held.
+    closed_scan = {
+        "schema_version": "tier0.whole-market-movers.v2",
+        "generated_at_utc": now.isoformat(),
+        "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
+        "entries": [
+            {
+                "symbol": "SOXL",
+                "exchange": "AMEX",
+                "rank": 1,
+                "watch_tier": "PINNED_STANDBY",
+                "potential_category": "PINNED_STANDBY",
+                "session": "CLOSED",
+                "side": "BUY",
+                "last_price": 0.0,
+                "prior_close": 32.02,
+                "natr_pct": 0.018,
+                "min_trailing_pct": 0.0045,
+                "extreme_mover_eligible": False,
+            }
+        ],
+    }
+    closed_bundle = build_live_lane_preset_bundle(closed_scan)
+    soxl_b = closed_bundle["top_potential_symbols"][0]
+    assert soxl_b["entry_eligible"] is False
+    assert soxl_b["entry_hold_reason"] == "SESSION_CLOSED"
+    assert set(soxl_b["session_order_presets"]) == set(SESSIONS_24X5)
+    assert soxl_b["min_trailing_pct"] == pytest.approx(0.0045)
+    assert soxl_b["fast_sell_non_noise_reverse_trigger"] is not None
+
+    # 5. reconcile_staged_tv_presets_for_engine honors calibrated min_trailing_pct.
+    pack_dir = tmp_path / "cal_farm" / "tv_sota_pack"
+    pack_dir.mkdir(parents=True, exist_ok=True)
+    (pack_dir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "semi_auto_confirmed": False,
+                "presets": [
+                    {
+                        "alert_id": "abcd1234abcd1234",
+                        "symbol": "DELL",
+                        "side": "BUY",
+                        "qty": 1,
+                        "venue": "ALPACA",
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "session": "PRE_MARKET",
+                        "trigger_price": 100.0,
+                        "natr_pct": 0.012,
+                        "min_trailing_pct": 0.005723,
+                        "semi_auto_confirmed": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    coord_doc = reconcile_staged_tv_presets_for_engine(
+        tmp_path / "cal_farm",
+        farm,
+        "PRE_MARKET",
+        movers_doc={
+            "entries": [{"symbol": "DELL", "spread_bps": 4.0, "min_trailing_pct": 0.005723}]
+        },
+    )
+    dec = coord_doc["coordination_decisions"][0]
+    assert dec["non_noise_trail_spec"]["non_noise_min_trail_pct"] == pytest.approx(0.005723)
+    assert dec["nautilus_sandbox_parity"]["non_noise_min_trail_pct"] == pytest.approx(0.005723)

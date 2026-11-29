@@ -1747,6 +1747,8 @@ def test_pine_v6_strategy_darkpool_regime_and_emitted_json_roundtrip() -> None:
         'str.tostring(collar_bps, "0")': "50",
         "auto_sched": "tight_near_lossless",
         'str.tostring(natr_out, "0.######")': "0.012",
+        'str.tostring(nn_trail_out, "0.######")': "0.00384",
+        "exec_mech_str": "SYNTHETIC_BOATS_COLLARED_LIMIT",
         "str.tostring(i_auto_reverse)": "true",
         "str.tostring(i_auto_reentry)": "true",
         'str.tostring(i_cooldown_sec, "0")': "60",
@@ -1767,12 +1769,21 @@ def test_pine_v6_strategy_darkpool_regime_and_emitted_json_roundtrip() -> None:
             payload = _render_pine_emit_alert_json(pine_src, subs)
             assert payload["script_kind"] == expected_kind
             assert payload["qty"] == 1 and payload["semi_auto_confirmed"] is False
+            assert payload["min_trailing_pct"] == pytest.approx(0.00384)
+            assert payload["execution_mechanism"] == "SYNTHETIC_BOATS_COLLARED_LIMIT"
+            assert payload["auto_reverse_policy"] == "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE"
             TvAlertV1.model_validate(payload)
             staged = validate_tv_alert_payload(payload, venue="IBKR")
             assert staged["script_kind"] == expected_kind
             assert staged["order_preset_id"] == "OVERNIGHT_24X5_IBKR"
             assert staged["vol_buildup_ratio"] == pytest.approx(2.15)
             assert staged["unusual_volume_buildup"] is True
+            assert staged["min_trailing_pct"] == pytest.approx(0.00384)
+            assert staged["execution_mechanism"] == "SYNTHETIC_BOATS_COLLARED_LIMIT"
+            assert staged["auto_reverse_policy"] == "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE"
+            assert staged["session_order_presets"]["OVERNIGHT"][
+                "min_trailing_pct"
+            ] == pytest.approx(0.00384)
             if pair_val:
                 assert staged["pair_symbol"] == "SOXL"
             else:
@@ -4541,3 +4552,90 @@ def test_finos_ag_grid_plugin_pin() -> None:
         for plugin in plugins:
             # Exact released versions of the official @finos-workspace plugins only.
             assert re.fullmatch(r"@finos-workspace/[a-z0-9-]+@\d+\.\d+\.\d+", plugin), plugin
+
+
+def test_bridge_clamps_min_trailing_pct_and_propagates_archetype_across_4_sessions() -> None:
+    """Bridge clamps oversized/undersized min_trailing_pct & propagates archetype across 24/5."""
+    from tier0_sota.live.paper_farm import SESSIONS_24X5, build_symbol_24x5_session_presets
+
+    # 1. Archetype propagates into 4-session presets (PARABOLIC_TOP tighter than VCP_BREAKOUT)
+    #    and every session exposes its explicit execution_mechanism + broker_exit_order.
+    parabolic = build_symbol_24x5_session_presets(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("140.00"),
+        natr_pct=Decimal("0.025"),
+        archetype="PARABOLIC_TOP",
+        alpaca_venue_profile="ALPACA_PAPER_1000",
+        alpaca_max_rpm=1000,
+    )
+    vcp = build_symbol_24x5_session_presets(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("140.00"),
+        natr_pct=Decimal("0.025"),
+        archetype="VCP_BREAKOUT",
+        alpaca_venue_profile="ALPACA_PAPER_1000",
+        alpaca_max_rpm=1000,
+    )
+    assert tuple(parabolic.keys()) == SESSIONS_24X5
+    assert parabolic["RTH"]["min_trailing_pct"] < vcp["RTH"]["min_trailing_pct"]
+    assert parabolic["RTH"]["execution_mechanism"] == "NATIVE_BROKER_STOP_MARKET_RATCHET"
+    assert parabolic["PRE_MARKET"]["execution_mechanism"] == (
+        "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+    )
+    assert parabolic["AFTER_HOURS"]["execution_mechanism"] == (
+        "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+    )
+    assert parabolic["OVERNIGHT"]["execution_mechanism"] == "SYNTHETIC_BOATS_COLLARED_LIMIT"
+    for sess in ("PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"):
+        assert parabolic[sess]["order_mode"] == "STOP_LIMIT"
+        assert parabolic[sess]["extended_hours"] is True
+        assert parabolic[sess]["outside_rth"] is True
+        assert parabolic[sess]["stop_limit_price"] is not None
+
+    # 2. Bridge strictly clamps oversized (9%) and sub-noise (0.01%) min_trailing_pct to match
+    #    session_order_presets[session]["min_trailing_pct"] bounded by Rule-612 initial_max_loss.
+    for sess, order_type, collar_bps in (
+        ("PRE_MARKET", "STOP_LIMIT", 35.0),
+        ("RTH", "STOP_MARKET", 0.0),
+        ("AFTER_HOURS", "STOP_LIMIT", 35.0),
+        ("OVERNIGHT", "STOP_LIMIT", 50.0),
+    ):
+        oversized = _valid_alert(
+            symbol="NVDA",
+            session=sess,
+            order_type=order_type,
+            limit_collar_bps=collar_bps,
+            natr_pct=0.012,
+            trailing_schedule="tight_near_lossless",
+            trigger_price=140.00,
+            stop_price=138.60,
+            min_trailing_pct=0.09,
+            setup_archetype="PARABOLIC_TOP",
+        )
+        staged_hi = validate_tv_alert_payload(oversized, venue="ALPACA")
+        active_hi = staged_hi["session_order_presets"][sess]
+        assert staged_hi["min_trailing_pct"] == pytest.approx(active_hi["min_trailing_pct"])
+        assert staged_hi["min_trailing_pct"] <= active_hi["initial_max_loss_pct"] <= 0.02
+
+        undersized = _valid_alert(
+            symbol="NVDA",
+            session=sess,
+            order_type=order_type,
+            limit_collar_bps=collar_bps,
+            natr_pct=0.012,
+            trailing_schedule="tight_near_lossless",
+            trigger_price=140.00,
+            stop_price=138.60,
+            min_trailing_pct=0.0001,
+            setup_archetype="VCP_BREAKOUT",
+        )
+        staged_lo = validate_tv_alert_payload(
+            undersized,
+            watchlist_manifest={"entries": [{"symbol": "NVDA", "spread_bps": 6.0}]},
+            venue="ALPACA",
+        )
+        active_lo = staged_lo["session_order_presets"][sess]
+        assert staged_lo["min_trailing_pct"] == pytest.approx(active_lo["min_trailing_pct"])
+        assert staged_lo["min_trailing_pct"] >= 0.0009  # >= 1.5 * 6bps spread floor

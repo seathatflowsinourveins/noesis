@@ -47,6 +47,8 @@ from tier0_sota.live.paper_farm import (
     _ensure_entry_decisions_table,
     build_symbol_24x5_session_presets,
     compute_fast_reverse_trigger,
+    compute_symbol_min_trailing_pct,
+    load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
     select_short_or_inverse_fallback,
@@ -56,6 +58,7 @@ from tier0_sota.live.runner import refresh_accounts, verify_paper_environment
 from tier0_sota.live.scanner import (
     INVERSE_ETF_ANNUAL_EXPENSE_RATES,
     ExtremeMoverScanner,
+    load_extreme_mover_calibration,
     lookup_alpaca_paper_borrow,
     resolve_alpaca_env_creds,
 )
@@ -305,6 +308,19 @@ def _row_rvol(row: dict[str, Any]) -> Any:
     return row.get("rvol_normalized") if row.get("rvol_normalized") is not None else row.get("rvol")
 
 
+def _parse_calibrated_min_trailing_pct(raw: Any) -> Decimal | None:
+    """Parse a positive finite per-symbol calibrated min_trailing_pct fail-closed."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        dec = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except Exception:  # noqa: BLE001
+        return None
+    if not dec.is_finite() or dec <= Decimal("0"):
+        return None
+    return dec
+
+
 def _infer_lock_tier(
     entry_px: Decimal | None,
     initial_stop: Decimal,
@@ -356,6 +372,7 @@ class Guard:
     reentry_eligible_after_utc: str | None = None
     archetype: str = "EARLY_EP_MOMENTUM_BURST"
     spread_bps: Decimal = Decimal("5")
+    calibrated_min_trailing_pct: Decimal | None = None
     reverse_candidate: dict[str, Any] | None = None
     last_exit_submit_mono: float = 0.0
     exit_repeg_count: int = 0
@@ -363,6 +380,9 @@ class Guard:
     _synthetic_parent: bool = False
 
     def __post_init__(self) -> None:
+        self.calibrated_min_trailing_pct = _parse_calibrated_min_trailing_pct(
+            self.calibrated_min_trailing_pct
+        )
         entry_px = self._filled_entry_price()
         if self.peak_favorable_px <= Decimal("0") and entry_px is not None:
             self.peak_favorable_px = entry_px
@@ -376,8 +396,13 @@ class Guard:
         ref_px = entry_px if entry_px is not None else self.initial
         if ref_px > Decimal("0"):
             spec = self._trail_spec(self.entered_session, ref_px)
-            if self.non_noise_min_trail_pct <= Decimal("0"):
-                self.non_noise_min_trail_pct = spec["non_noise_min_trail_pct"]
+            if (
+                self.non_noise_min_trail_pct <= Decimal("0")
+                or self.calibrated_min_trailing_pct is not None
+            ):
+                self.non_noise_min_trail_pct = self._effective_non_noise_min_trail_pct(
+                    self.entered_session, ref_px, spec
+                )
             if not self.execution_mechanism:
                 self.execution_mechanism = str(spec["execution_mechanism"])
             if not self.trailing_schedule:
@@ -401,6 +426,28 @@ class Guard:
             archetype=self.archetype,
             venue_profile=self.lane.venue_profile,
         )
+
+    def _effective_non_noise_min_trail_pct(
+        self, session: str, entry_px: Decimal, trail_spec: Mapping[str, Any]
+    ) -> Decimal:
+        """Apply calibrated per-symbol min_trailing_pct bounded by Rule-612 & noise floors."""
+        if (
+            self.calibrated_min_trailing_pct is not None
+            and self.calibrated_min_trailing_pct > Decimal("0")
+            and entry_px > Decimal("0")
+        ):
+            return compute_symbol_min_trailing_pct(
+                price=entry_px,
+                natr_pct=self.natr,
+                session=session,
+                spread_bps=self.spread_bps,
+                calibrated_min_trailing_pct=self.calibrated_min_trailing_pct,
+                symbol=self.symbol,
+                side=self.side,
+                archetype=self.archetype,
+                venue_profile=self.lane.venue_profile,
+            )
+        return Decimal(str(trail_spec["non_noise_min_trail_pct"]))
 
     def is_rapid_reentry_ready(self, now_utc: datetime | None = None) -> bool:
         if not self.lane.breaker.allow_entry():
@@ -441,6 +488,9 @@ class Guard:
             reverse_symbol = sym
             reverse_side = "LONG"
             reverse_origin = "DIRECT_LONG_REVERSAL"
+        eff_nn_pct = self._effective_non_noise_min_trail_pct(
+            session, self._filled_entry_price() or self.initial, trail_spec
+        )
         cand: dict[str, Any] = {
             "source_symbol": sym,
             "source_side": self.side,
@@ -452,7 +502,7 @@ class Guard:
             "session": session,
             "peak_favorable_px": float(self.peak_favorable_px),
             "trigger_px": float(trigger_px),
-            "non_noise_min_trail_pct": float(trail_spec["non_noise_min_trail_pct"]),
+            "non_noise_min_trail_pct": float(eff_nn_pct),
             "venue_profile": self.lane.venue_profile,
             "armed_at_utc": (now_utc or datetime.now(UTC)).isoformat(),
             "flatten_first": True,
@@ -487,11 +537,17 @@ class Guard:
         filled_qty_raw = getattr(self.parent, "filled_qty", None) or "0"
         entry_dec = self._filled_entry_price()
         entry_px = float(entry_dec) if entry_dec is not None else None
-        trail_spec = self._trail_spec(session, entry_dec if entry_dec is not None else self.initial)
+        ref_dec = entry_dec if entry_dec is not None else self.initial
+        trail_spec = self._trail_spec(session, ref_dec)
+        eff_nn_pct = self._effective_non_noise_min_trail_pct(session, ref_dec, trail_spec)
         nn_pct = (
-            self.non_noise_min_trail_pct
-            if self.non_noise_min_trail_pct > Decimal("0")
-            else trail_spec["non_noise_min_trail_pct"]
+            eff_nn_pct
+            if self.calibrated_min_trailing_pct is not None
+            else (
+                self.non_noise_min_trail_pct
+                if self.non_noise_min_trail_pct > Decimal("0")
+                else eff_nn_pct
+            )
         )
         eff_lock_tier = max(
             int(self.lock_tier),
@@ -539,11 +595,14 @@ class Guard:
             "archetype": self.archetype,
             "min_trailing_pct": float(nn_pct),
             "non_noise_min_trail_pct": float(nn_pct),
+            "calibrated_min_trailing_pct": (
+                float(self.calibrated_min_trailing_pct)
+                if self.calibrated_min_trailing_pct is not None
+                else None
+            ),
             "adaptive_breakeven_trigger_pct": float(trail_spec["adaptive_breakeven_trigger_pct"]),
             "ultra_liquid_tier": bool(trail_spec["ultra_liquid_tier"]),
-            "fast_sell_non_noise_reversal_pct": float(
-                trail_spec["fast_sell_non_noise_reversal_pct"]
-            ),
+            "fast_sell_non_noise_reversal_pct": float(nn_pct),
             "peak_climax_reverse_trigger_pct": float(trail_spec["peak_climax_reverse_trigger_pct"]),
             "auto_reverse_policy": str(trail_spec["auto_reverse_policy"]),
             "execution_mechanism": exec_mech,
@@ -575,10 +634,50 @@ class Guard:
                 (self.stop, self.triggered, self.client_id),
             )
 
-    def _sync_supervised_stop_floor(self, session: str, collar_pct: Decimal) -> None:
+    def _sync_supervised_stop_floor(
+        self,
+        session: str,
+        collar_pct: Decimal,
+        *,
+        profile: engine.SessionProtectionProfile | None = None,
+    ) -> None:
         parent_id = str(getattr(self.parent, "id", "") or self.client_id)
         sup = self.lane.supervised_stops.get(parent_id)
-        if sup is None or sup.status != "ARMED":
+        if sup is None:
+            if session == "RTH" or self.triggered:
+                return
+            ref_px = self._filled_entry_price() or self.initial
+            raw_qty = Decimal(str(getattr(self.parent, "filled_qty", "1") or "1"))
+            qty_int = max(1, int(abs(raw_qty))) if raw_qty.is_finite() else 1
+            collar_bps = (
+                profile.limit_collar_bps if profile is not None else collar_pct * Decimal("10000")
+            )
+            max_loss_pct = (
+                profile.initial_max_loss_pct if profile is not None else risk.MAX_STOP_LOSS_PCT
+            )
+            revised = ExtendedHoursStopSupervision(
+                ts_utc=datetime.now(UTC).isoformat(),
+                account=self.lane.account,
+                lane_id=self.lane.profile["lane_id"],
+                broker_order_id=parent_id,
+                symbol=self.symbol,
+                side=self.side,
+                qty=qty_int,
+                session=session,
+                protective_stop_mode="COLLARED_STOP_LIMIT_SUPERVISED",
+                ref_price=ref_px,
+                stop_price=self.stop,
+                stop_limit_price=engine.compute_collared_limit_price(
+                    self.stop, self.side, collar_pct
+                ),
+                collar_bps=collar_bps,
+                max_loss_pct=max_loss_pct,
+                status="ARMED",
+            )
+            self.lane.supervised_stops[parent_id] = revised
+            persist_supervised_stop_duckdb(self.lane.duckdb_path, revised)
+            return
+        if sup.status != "ARMED":
             return
         revised = sup.model_copy(
             update={
@@ -681,8 +780,11 @@ class Guard:
         self.trailing_schedule = sched_name
         profile = engine.get_session_protection_profile(session, schedule)
         entry_px = self._filled_entry_price()
-        trail_spec = self._trail_spec(session, entry_px if entry_px is not None else self.initial)
-        self.non_noise_min_trail_pct = trail_spec["non_noise_min_trail_pct"]
+        ref_px = entry_px if entry_px is not None else self.initial
+        trail_spec = self._trail_spec(session, ref_px)
+        self.non_noise_min_trail_pct = self._effective_non_noise_min_trail_pct(
+            session, ref_px, trail_spec
+        )
         self.execution_mechanism = str(trail_spec["execution_mechanism"])
 
         eff_be_trigger: Decimal = trail_spec["adaptive_breakeven_trigger_pct"]
@@ -776,7 +878,7 @@ class Guard:
                 return  # A pending replacement has no confirmed new stop price yet.
             self.stop = desired
             if session != "RTH":
-                self._sync_supervised_stop_floor(session, profile.limit_collar_pct)
+                self._sync_supervised_stop_floor(session, profile.limit_collar_pct, profile=profile)
             self.save()
             return
 
@@ -786,15 +888,17 @@ class Guard:
         if self.reentry_eligible_after_utc is None:
             self.reentry_eligible_after_utc = (now_utc + timedelta(seconds=60)).isoformat()
 
-        if (
-            not force_exit
-            and native
+        broker_stop_covers_price = bool(
+            native
             and (
                 Decimal(self.child.stop_price) >= self.stop
+                and price <= Decimal(self.child.stop_price)
                 if long
                 else Decimal(self.child.stop_price) <= self.stop
+                and price >= Decimal(self.child.stop_price)
             )
-        ):
+        )
+        if not force_exit and broker_stop_covers_price:
             return  # The broker owns this trigger.
         if not self.triggered:
             self.triggered = True
@@ -1097,6 +1201,7 @@ def adopt_unmanaged_broker_positions(
     positions: dict[str, dict[str, Any]] | None = None,
     session: str | None = None,
     movers_by_symbol: dict[str, dict[str, Any]] | None = None,
+    calibration_trails: Mapping[str, float | Decimal] | None = None,
     now_utc: datetime | None = None,
 ) -> list[Guard]:
     """Auto-adopt any unmanaged open paper position into 24/5 lossless trailing supervision."""
@@ -1106,6 +1211,7 @@ def adopt_unmanaged_broker_positions(
     )
     adopted: list[Guard] = []
     movers = movers_by_symbol or {}
+    cal_trails = calibration_trails or {}
 
     for acct, lane in farm.lanes.items():
         if not lane.paper_only or lane.live_execution_enabled:
@@ -1155,6 +1261,24 @@ def adopt_unmanaged_broker_positions(
                 archetype=archetype,
                 venue_profile=lane.venue_profile,
             )
+            cal_trail = _parse_calibrated_min_trailing_pct(
+                mover.get("min_trailing_pct")
+            ) or _parse_calibrated_min_trailing_pct(cal_trails.get(sym))
+            eff_nn_pct: Decimal = (
+                compute_symbol_min_trailing_pct(
+                    price=entry_px,
+                    natr_pct=natr_d,
+                    session=active_session,
+                    spread_bps=spread_d,
+                    calibrated_min_trailing_pct=cal_trail,
+                    symbol=sym,
+                    side=side,
+                    archetype=archetype,
+                    venue_profile=lane.venue_profile,
+                )
+                if cal_trail is not None
+                else trail_spec["non_noise_min_trail_pct"]
+            )
             initial_stop: Decimal = trail_spec["initial_stop_price"]
             is_long = side == "LONG"
             better = max if is_long else min
@@ -1181,10 +1305,9 @@ def adopt_unmanaged_broker_positions(
                     profile=prof,
                     breakeven_trigger_override=eff_be_trigger,
                 )
-                nn_pct: Decimal = trail_spec["non_noise_min_trail_pct"]
                 nn_raw = max(
                     risk.TICK_SUB_DOLLAR,
-                    peak_px * (Decimal("1") - nn_pct if is_long else Decimal("1") + nn_pct),
+                    peak_px * (Decimal("1") - eff_nn_pct if is_long else Decimal("1") + eff_nn_pct),
                 )
                 nn_stop = risk.quantize_rule_612(nn_raw, side=side, is_stop=True)
                 cand_stop = better(prog_stop, nn_stop) if behind(nn_stop, peak_px) else prog_stop
@@ -1294,13 +1417,14 @@ def adopt_unmanaged_broker_positions(
                 lock_tier=lock_tier,
                 trailing_schedule=sched_name,
                 adopted_external=True,
-                non_noise_min_trail_pct=trail_spec["non_noise_min_trail_pct"],
+                non_noise_min_trail_pct=eff_nn_pct,
                 execution_mechanism=str(trail_spec["execution_mechanism"]),
                 peak_favorable_px=peak_px,
                 fast_sell_armed=fast_sell_armed,
                 peak_reverse_armed=peak_reverse_armed,
                 archetype=archetype,
                 spread_bps=spread_d,
+                calibrated_min_trailing_pct=cal_trail,
                 _synthetic_parent=True,
             )
             guards[sym] = guard
@@ -1333,6 +1457,13 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.exit_repeg_count = max(int(guard.exit_repeg_count), int(prev.exit_repeg_count))
     if guard.last_exit_repeg_reason is None and prev.last_exit_repeg_reason is not None:
         guard.last_exit_repeg_reason = prev.last_exit_repeg_reason
+    if guard.calibrated_min_trailing_pct is None and prev.calibrated_min_trailing_pct is not None:
+        guard.calibrated_min_trailing_pct = prev.calibrated_min_trailing_pct
+        ref_px = guard._filled_entry_price() or guard.initial
+        if ref_px > Decimal("0"):
+            guard.non_noise_min_trail_pct = guard._effective_non_noise_min_trail_pct(
+                guard.entered_session, ref_px, guard._trail_spec(guard.entered_session, ref_px)
+            )
     return guard
 
 
@@ -1345,6 +1476,8 @@ def restore_guards(
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
     for acct, lane in farm.lanes.items():
+        for oid, sup in load_armed_supervised_stops_duckdb(lane.duckdb_path).items():
+            lane.supervised_stops.setdefault(oid, sup)
         with open_bounded_duckdb(lane.duckdb_path) as db:
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
                 continue
@@ -1485,6 +1618,7 @@ class PendingReverseCandidate:
     armed_at_utc: str
     enqueued_at_utc: str
     preferred_account: str
+    calibrated_min_trailing_pct: Decimal | None = None
     paper_only: bool = True
     live_execution_enabled: bool = False
     flatten_first: bool = True
@@ -1505,6 +1639,11 @@ class PendingReverseCandidate:
             "armed_at_utc": self.armed_at_utc,
             "enqueued_at_utc": self.enqueued_at_utc,
             "preferred_account": self.preferred_account,
+            "calibrated_min_trailing_pct": (
+                float(self.calibrated_min_trailing_pct)
+                if self.calibrated_min_trailing_pct is not None
+                else None
+            ),
             "paper_only": self.paper_only,
             "live_execution_enabled": self.live_execution_enabled,
             "flatten_first": self.flatten_first,
@@ -1740,6 +1879,9 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             armed_at_utc=str(raw_cand.get("armed_at_utc") or now_iso),
             enqueued_at_utc=now_iso,
             preferred_account=prev_guard.lane.account,
+            calibrated_min_trailing_pct=(
+                prev_guard.calibrated_min_trailing_pct if rev_sym == sym else None
+            ),
             paper_only=True,
             live_execution_enabled=False,
             flatten_first=True,
@@ -2025,6 +2167,12 @@ def admit_pending_reverse_on_tick(
     lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
     parent = broker.get_order_by_id(res["broker_order_id"], GetOrderByIdRequest(nested=True))
     stop = Decimal(str(res["stop_price"]))
+    cal_trails = _load_calibration_trails_from_dir(manifest_dir)
+    rev_cal_trail = (
+        pending_rev.calibrated_min_trailing_pct
+        if pending_rev.calibrated_min_trailing_pct is not None
+        else _parse_calibrated_min_trailing_pct(cal_trails.get(eff_sym))
+    )
     guards[eff_sym] = Guard(
         lane,
         cid,
@@ -2036,6 +2184,8 @@ def admit_pending_reverse_on_tick(
         session,
         False,
         parent,
+        spread_bps=pending_rev.spread_bps,
+        calibrated_min_trailing_pct=rev_cal_trail,
     )
     guards[eff_sym].fetch()
     if session == "RTH":
@@ -2049,6 +2199,15 @@ def admit_pending_reverse_on_tick(
                 broker.cancel_order_by_id(guard.parent.id)
             raise RuntimeError("Broker did not confirm the requested OTO stop")
     return True, "AUTO_REVERSE_DISPATCHED"
+
+
+def _load_calibration_trails_from_dir(manifest_dir: Path) -> dict[str, float]:
+    """Load PIT-validated per-symbol min_trailing_pct table from manifest_dir fail-closed."""
+    cal_path = manifest_dir / "historical_extreme_mover_calibration_manifest.json"
+    if not cal_path.is_file():
+        return {}
+    _, sym_trails, _ = load_extreme_mover_calibration(cal_path)
+    return sym_trails
 
 
 def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) -> None:
@@ -2069,6 +2228,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
         raise RuntimeError("Missing market data client")
     farm = PaperFarmCoordinator(manifest_dir)
     scan_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    cal_path = manifest_dir / "historical_extreme_mover_calibration_manifest.json"
     tca_path = manifest_dir / "tca_calibration_manifest.json"
     state_path = manifest_dir / "paper_farm_execution_status.json"
     lock = threading.Lock()
@@ -2085,6 +2245,8 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
     cached_scan_sig: tuple[int, int, int] | None = None
     cached_scan_doc: dict[str, Any] | None = None
     cached_scan_ts: datetime | None = None
+    cached_cal_sig: tuple[int, int, int] | None = None
+    cached_cal_trails: dict[str, float] = {}
     cached_tca_sig: tuple[object, ...] | None = None
     cached_tca_ok: bool | None = None
     cached_ledger_sig: tuple[object, ...] | None = None
@@ -2101,6 +2263,19 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
             return None
         return (st.st_mtime_ns, st.st_size, st.st_ino)
 
+    def _get_calibration_trails() -> dict[str, float]:
+        nonlocal cached_cal_sig, cached_cal_trails
+        sig = _file_stat_sig(cal_path)
+        if sig is None:
+            cached_cal_sig = None
+            cached_cal_trails = {}
+            return cached_cal_trails
+        if sig != cached_cal_sig:
+            _, sym_trails, _ = load_extreme_mover_calibration(cal_path)
+            cached_cal_sig = sig
+            cached_cal_trails = sym_trails
+        return cached_cal_trails
+
     def _ledger_sig() -> tuple[object, ...]:
         return tuple(
             (_file_stat_sig(ledger), _file_stat_sig(Path(f"{ledger}.wal")))
@@ -2112,6 +2287,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
     ) -> None:
         nonlocal cached_ledger_sig, guards
         prev_guards = dict(guards)
+        cal_trails = _get_calibration_trails()
         with open_bounded_duckdb(manifest_dir / "paper_farm_runner.duckdb"):
             positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
             guards = restore_guards(farm, positions, existing_guards=guards)
@@ -2121,6 +2297,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 positions=positions,
                 session=sess,
                 movers_by_symbol=rows_map,
+                calibration_trails=cal_trails,
                 now_utc=now_dt,
             )
             reconcile_closed_guards_for_reverse_and_reentry(
@@ -2133,16 +2310,27 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 session=sess,
                 now_utc=now_dt,
             )
-            if rows_map:
-                for g_sym, guard in guards.items():
-                    row_meta = rows_map.get(g_sym)
-                    if not isinstance(row_meta, dict):
-                        continue
+            for g_sym, guard in guards.items():
+                row_meta = rows_map.get(g_sym) if rows_map else None
+                if isinstance(row_meta, dict):
                     raw_sp = row_meta.get("spread_bps")
                     if raw_sp not in (None, "") and not isinstance(raw_sp, bool):
                         cand_sp = Decimal(str(raw_sp))
                         if cand_sp.is_finite() and cand_sp >= Decimal("0"):
                             guard.spread_bps = cand_sp
+                cal_raw = (
+                    row_meta.get("min_trailing_pct")
+                    if isinstance(row_meta, dict) and row_meta.get("min_trailing_pct") is not None
+                    else cal_trails.get(g_sym)
+                )
+                parsed_cal = _parse_calibrated_min_trailing_pct(cal_raw)
+                if parsed_cal is not None:
+                    guard.calibrated_min_trailing_pct = parsed_cal
+                    ref_px = guard._filled_entry_price() or guard.initial
+                    if ref_px > Decimal("0"):
+                        guard.non_noise_min_trail_pct = guard._effective_non_noise_min_trail_pct(
+                            sess, ref_px, guard._trail_spec(sess, ref_px)
+                        )
         cached_ledger_sig = _ledger_sig()
 
     def report(status: str) -> None:
@@ -2605,6 +2793,32 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 res["broker_order_id"], GetOrderByIdRequest(nested=True)
             )
             stop = Decimal(str(res["stop_price"]))
+            cal_trails = _get_calibration_trails()
+            entry_cal_trail = _parse_calibrated_min_trailing_pct(
+                row.get("min_trailing_pct")
+            ) or _parse_calibrated_min_trailing_pct(cal_trails.get(sym))
+            raw_entry_sp = row.get("spread_bps")
+            entry_spread_bps = (
+                Decimal(str(raw_entry_sp))
+                if raw_entry_sp not in (None, "")
+                and not isinstance(raw_entry_sp, bool)
+                and Decimal(str(raw_entry_sp)).is_finite()
+                and Decimal(str(raw_entry_sp)) >= Decimal("0")
+                else (Decimal("5") if session == "RTH" else Decimal("8"))
+            )
+            entry_arch = (
+                str(
+                    row.get("potential_category")
+                    or row.get("setup_archetype")
+                    or (
+                        "PREMARKET_EARLY_IGNITION"
+                        if session == "PRE_MARKET"
+                        else "EARLY_EP_MOMENTUM_BURST"
+                    )
+                )
+                .strip()
+                .upper()
+            )
             guards[sym] = Guard(
                 lane,
                 cid,
@@ -2616,6 +2830,9 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 session,
                 False,
                 parent,
+                archetype=entry_arch,
+                spread_bps=entry_spread_bps,
+                calibrated_min_trailing_pct=entry_cal_trail,
             )
             guards[sym].fetch()
             if session == "RTH":
@@ -2664,10 +2881,25 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 init_sess,
                 publish=False,
             )
+            init_cal_trails = _get_calibration_trails()
             guards = restore_guards(farm, positions)
             adopt_unmanaged_broker_positions(
-                farm, guards, positions=positions, session=init_sess, now_utc=init_now
+                farm,
+                guards,
+                positions=positions,
+                session=init_sess,
+                calibration_trails=init_cal_trails,
+                now_utc=init_now,
             )
+            for g_sym, guard in guards.items():
+                parsed_cal = _parse_calibrated_min_trailing_pct(init_cal_trails.get(g_sym))
+                if parsed_cal is not None:
+                    guard.calibrated_min_trailing_pct = parsed_cal
+                    ref_px = guard._filled_entry_price() or guard.initial
+                    if ref_px > Decimal("0"):
+                        guard.non_noise_min_trail_pct = guard._effective_non_noise_min_trail_pct(
+                            init_sess, ref_px, guard._trail_spec(init_sess, ref_px)
+                        )
             cached_ledger_sig = _ledger_sig()
         subscribe(watching | set(guards))
         report("AWAITING_MARKET_DATA")
@@ -2924,6 +3156,23 @@ def submit_confirmed_tv_preset_paper(
             if arrival_price > Decimal("0")
             else Decimal("5")
         )
+        arch = (
+            str(
+                validated.get("setup_archetype")
+                or (
+                    "PREMARKET_EARLY_IGNITION"
+                    if session == "PRE_MARKET"
+                    else "EARLY_EP_MOMENTUM_BURST"
+                )
+            )
+            .strip()
+            .upper()
+        )
+        cal_trail = _parse_calibrated_min_trailing_pct(
+            validated.get("min_trailing_pct")
+        ) or _parse_calibrated_min_trailing_pct(
+            _load_calibration_trails_from_dir(manifest_dir).get(sym)
+        )
         trail_spec = engine.compute_non_noise_min_trail_spec(
             symbol=sym,
             entry_price=entry_limit,
@@ -2931,7 +3180,23 @@ def submit_confirmed_tv_preset_paper(
             session=session,
             natr_pct=natr_d,
             spread_bps=spread_bps_val,
+            archetype=arch,
             venue_profile=lane.venue_profile,
+        )
+        eff_min_trail: Decimal = (
+            compute_symbol_min_trailing_pct(
+                price=entry_limit,
+                natr_pct=natr_d,
+                session=session,
+                spread_bps=spread_bps_val,
+                calibrated_min_trailing_pct=cal_trail,
+                symbol=sym,
+                side=route_side,
+                archetype=arch,
+                venue_profile=lane.venue_profile,
+            )
+            if cal_trail is not None
+            else trail_spec["non_noise_min_trail_pct"]
         )
         preview: dict[str, Any] = {
             "ok": True,
@@ -2959,15 +3224,11 @@ def submit_confirmed_tv_preset_paper(
             "protective_stop_mode": protective_stop_mode,
             "execution_mechanism": str(trail_spec["execution_mechanism"]),
             "broker_exit_order": str(trail_spec["broker_exit_order"]),
-            "min_trailing_pct": float(trail_spec["non_noise_min_trail_pct"]),
-            "non_noise_min_trail_pct": float(trail_spec["non_noise_min_trail_pct"]),
-            "fast_sell_non_noise_reversal_pct": float(
-                trail_spec["fast_sell_non_noise_reversal_pct"]
-            ),
+            "min_trailing_pct": float(eff_min_trail),
+            "non_noise_min_trail_pct": float(eff_min_trail),
+            "fast_sell_non_noise_reversal_pct": float(eff_min_trail),
             "fast_sell_non_noise_reverse_trigger": float(
-                compute_fast_reverse_trigger(
-                    entry_limit, route_side, trail_spec["non_noise_min_trail_pct"]
-                )
+                compute_fast_reverse_trigger(entry_limit, route_side, eff_min_trail)
             ),
             "session_order_presets": build_symbol_24x5_session_presets(
                 symbol=sym,
@@ -2975,6 +3236,8 @@ def submit_confirmed_tv_preset_paper(
                 ref_price=entry_limit,
                 natr_pct=natr_d,
                 spread_bps=spread_bps_val,
+                calibrated_min_trailing_pct=cal_trail,
+                archetype=arch,
                 alpaca_venue_profile=lane.venue_profile,
                 alpaca_max_rpm=lane.rate_budget.max_rpm,
             ),

@@ -804,6 +804,7 @@ def _ensure_symbol_session_order_presets(
     natr_pct: Decimal,
     spread_bps: Decimal | float | None = None,
     calibrated_min_trailing_pct: float | None = None,
+    archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
     pair_symbol: str | None = None,
 ) -> dict[str, dict[str, Any]]:
@@ -821,6 +822,7 @@ def _ensure_symbol_session_order_presets(
         natr_pct=max(Decimal("0.001"), min(Decimal("0.50"), natr_pct)),
         spread_bps=spread_bps,
         calibrated_min_trailing_pct=calibrated_min_trailing_pct,
+        archetype=archetype,
         alpaca_venue_profile=alp_vp,
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
@@ -1823,6 +1825,7 @@ def _build_order_level_row(
             natr_pct=natr,
             spread_bps=spread_bps_dec,
             calibrated_min_trailing_pct=eff_min_trail,
+            archetype=arch,
             venue_profile=vp,
             pair_symbol=pair_sym,
         ),
@@ -3286,7 +3289,13 @@ def _build_symbol_order_card(
             natr_pct=Decimal(
                 str(round(_opt_float(row.get("natr_pct"), min_val=0.0001) or 0.015, 6))
             ),
+            spread_bps=(
+                row.get("spread_bps")
+                if row.get("spread_bps") is not None
+                else sym_ctx.get("spread_bps")
+            ),
             calibrated_min_trailing_pct=card_min_trail,
+            archetype=arch,
             venue_profile=vp,
             pair_symbol=(
                 row.get("pair_symbol") or sym_ctx.get("pair_symbol") or BIDIRECTIONAL_PAIRS.get(sym)

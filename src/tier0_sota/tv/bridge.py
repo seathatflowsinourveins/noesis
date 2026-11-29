@@ -638,6 +638,7 @@ def _build_staged_session_order_presets(
     venue_profile: str,
     wl_entry: Mapping[str, Any] | None = None,
     min_trailing_pct: float | None = None,
+    archetype: str = "EARLY_EP_MOMENTUM_BURST",
     pair_symbol: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build 4-session 24/5 lossless trailing order presets via upstream paper_farm SSOT."""
@@ -660,6 +661,7 @@ def _build_staged_session_order_presets(
         natr_pct=natr_pct,
         spread_bps=spread_bps,
         calibrated_min_trailing_pct=cal_trail,
+        archetype=archetype,
         alpaca_venue_profile=alp_vp,
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
@@ -1033,15 +1035,11 @@ def validate_tv_alert_payload(
         venue_profile=resolved_vp,
         wl_entry=wl_entry,
         min_trailing_pct=m.min_trailing_pct,
+        archetype=m.setup_archetype or "EARLY_EP_MOMENTUM_BURST",
         pair_symbol=m.pair_symbol,
     )
     active_sp = session_presets[m.session]
-    eff_min_trail = round(
-        float(
-            m.min_trailing_pct if m.min_trailing_pct is not None else active_sp["min_trailing_pct"]
-        ),
-        6,
-    )
+    eff_min_trail = round(float(active_sp["min_trailing_pct"]), 6)
     r_locks: dict[str, Any] = {
         "be_plus_fee_price": active_sp["be_plus_fee_price"],
         "lock_at_1r": active_sp["lock_at_1r"],
