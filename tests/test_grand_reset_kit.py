@@ -2334,7 +2334,7 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert "/fnox/age.txt" not in live_tel_text
 
     guard_text = (systemd_dir / "tier0-workstation-sota-guard.service").read_text(encoding="utf-8")
-    assert "docker builder prune -f --keep-storage=10GB" in guard_text
+    assert "docker builder prune -f --reserved-space=10GB" in guard_text
     assert 'config get "$k"' in guard_text
     assert '[ "$val" = "false" ] || "$cbm" config set "$k" false' in guard_text
     duckdb_unit = (systemd_dir / "tier0-duckdb-ui.service").read_text(encoding="utf-8")
@@ -2468,6 +2468,7 @@ def test_just_stack_status_template_escaping() -> None:
     unix_body = _just_recipe_bodies(just_txt, "stack-status")["unix"]
     expected_literal = 'fmt=\'table {{ "{{.Name}}" }}\\t{{ "{{.State}}" }}\\t{{ "{{.Status}}" }}\''
     assert expected_literal in unix_body
+    assert "{{.Health}}" not in unix_body
 
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
