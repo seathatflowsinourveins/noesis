@@ -17,7 +17,6 @@ import pytest
 
 from tier0_sota.tv import (
     MULTI_SITUATION_SETUP_PLAYBOOK,
-    TV_CLOUD_WATCHLIST_IDS,
     TvAlertV1,
     build_half_auto_tickets,
     build_tv_compounding_manifest,
@@ -2791,7 +2790,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
                 "live_execution_enabled": False,
                 "post_fix_replay_status": "DEFERRED_DAILY_QUOTA_RESET",
                 "cloud_watchlist": {
-                    "watchlist_id": TV_CLOUD_WATCHLIST_IDS["active"],
+                    "watchlist_id": "357054653",
                     "symbols": ["NASDAQ:NVDA", "NASDAQ:TQQQ"],
                 },
                 "technicals_ratings": {
@@ -2850,7 +2849,8 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     assert wl_payload["zero_cdp"] is True and wl_payload["paper_only"] is True
     assert wl_payload["semi_auto_confirmed"] is False
     assert wl_payload["live_execution_enabled"] is False and wl_payload["qty"] == 1
-    assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357054653"
+    assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357553990"
+    assert wl_payload["watchlists"]["active"]["name"] == "tier0_sota_tv_movers_first_live"
     assert wl_payload["watchlists"]["alert_bound"]["watchlist_id"] == "357055160"
     assert "NASDAQ:NVDA" in wl_payload["watchlists"]["active"]["symbols"]
     assert "NASDAQ:NVDA" in wl_payload["watchlists"]["alert_bound"]["symbols"]
@@ -2863,6 +2863,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
         "RTH",
     ]
     assert wl_payload["tv_cloud_mcp_sync"]["present"] is True
+    assert wl_payload["tv_cloud_mcp_sync"]["cloud_watchlist_id"] == "357054653"
     assert wl_payload["tv_cloud_mcp_sync"]["technicals_ratings_count"] == 1
     assert wl_payload["calibration_metadata"]["early_weights_calibration"]["rvol_w"] == 0.35
 
@@ -2876,8 +2877,16 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
         "DEFERRED_DAILY_QUOTA_RESET"
     )
 
-    direct = build_tv_watchlist_sync_payload(doc)
-    assert direct["watchlists"]["active"]["watchlist_id"] == "357054653"
+    direct = build_tv_watchlist_sync_payload(
+        {**doc, "pin_symbols": ["UNRESOLVED", "TVC:VIX"]},
+        movers={"full_market_top_movers": [{"symbol": "UNRESOLVED"}, {"symbol": "NVDA"}]},
+        manual_staged_presets=[{"symbol": "UNRESOLVED"}, {"symbol": "TSE:SHOP"}],
+    )
+    for watchlist in direct["watchlists"].values():
+        assert "NASDAQ:NVDA" in watchlist["symbols"]
+        assert {"UNRESOLVED", "TVC:VIX", "TSE:SHOP"}.isdisjoint(watchlist["symbols"])
+        assert watchlist["symbol_count"] == len(watchlist["symbols"])
+    assert direct["top10_membership_symbols"] == direct["watchlists"]["active"]["symbols"][:10]
 
 
 def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
@@ -3394,6 +3403,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                 "pine_cloud_validations": {
                     "pine/tier0_omni_sota_24x5.pine": {
                         "script_id": "USER;real_existing_id",
+                        "sha256": hashlib.sha256(b"previous cloud source").hexdigest(),
                         "ok": True,
                         "status": "PASS",
                         "error_count": 0,
@@ -3660,9 +3670,14 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert receipt["generated_at_utc"] == pre_now.isoformat()
     assert receipt["official_tv_mcp"]["status"] == "AUTHENTICATED_DAILY_QUOTA_EXHAUSTED"
     assert receipt["official_tv_mcp"]["verbatim_error"] == verbatim_quota
-    assert receipt["pine_cloud_validations"]["pine/tier0_omni_sota_24x5.pine"]["script_id"] == (
-        "USER;real_existing_id"
+    omni = receipt["pine_cloud_validations"]["pine/tier0_omni_sota_24x5.pine"]
+    assert omni["script_id"] == "USER;real_existing_id"
+    assert omni["sha256"] == hashlib.sha256(b"previous cloud source").hexdigest()
+    assert (
+        omni["local_sha256"]
+        == hashlib.sha256((REPO_ROOT / "pine/tier0_omni_sota_24x5.pine").read_bytes()).hexdigest()
     )
+    assert omni["sha256_matches_cloud"] is False
     assert receipt["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 48
     assert receipt["local_mcp_parity"]["nautilus_engine"]["tools_count"] == 10
     assert receipt["live_pack_counts"]["session_early_ignition_count"] >= 3
