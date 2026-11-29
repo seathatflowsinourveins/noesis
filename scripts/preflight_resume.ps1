@@ -220,7 +220,11 @@ function Invoke-ExtendedPortalProbes {
             $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
             $statusCode = [int]$resp.StatusCode
             $ok = ($statusCode -ge 200 -and $statusCode -lt 400)
-            $note = "http_code=$statusCode"
+            $note = if ($spec.Name -eq "marimo-workbench" -and $statusCode -eq 200) {
+                "passwordless_loopback=true http_code=$statusCode"
+            } else {
+                "http_code=$statusCode"
+            }
         } catch {
             $respProp = $_.Exception.PSObject.Properties["Response"]
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
