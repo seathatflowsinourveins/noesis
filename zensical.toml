@@ -45,6 +45,7 @@ nav = [
   { "ADR-0032: Landing Through PRs & Upstream Maintenance" = "adr/ADR-0032.md" },
   { "ADR-0033: Agent Runtime Operation & Runtime Updates" = "adr/ADR-0033.md" },
   { "ADR-0034: Dual-Machine Ecosystem & Tailscale Control Plane" = "adr/ADR-0034.md" },
+  { "ADR-0035: General Research -> Conviction Ranking & Auto-Leverage" = "adr/ADR-0035.md" },
 ]
 
 [project.theme]

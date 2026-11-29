@@ -270,6 +270,8 @@ ARCHETYPE_TO_POTENTIAL_CATEGORY: dict[str, str] = {
     "PARABOLIC_TOP": "PARABOLIC_PEAK_REVERSAL",
     "PEAK_REVERSAL": "PARABOLIC_PEAK_REVERSAL",
     "CRASH_ALIGNMENT": "CRASH_INVERSE_HEDGE",
+    "LONG_TERM_CONVICTION_LEADER": "LONG_TERM_CONVICTION_LEADER",
+    "CONVICTION_LEVERAGED_ENTRY": "CONVICTION_LEVERAGED_ENTRY",
     "EXTREME_REVERSAL": "EXTREME_MOVER_WATCH",
 }
 
@@ -5497,8 +5499,40 @@ def build_tv_watchlist_sync_payload(
     manual_staged_presets: Sequence[Mapping[str, Any]] = (),
     sync_receipt: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
+    conviction_rank: Any | None = None,
 ) -> dict[str, Any]:
     """Build deterministic Official TradingView MCP watchlist sync payload (zero CDP)."""
+    from tier0_sota.conviction import (
+        ConvictionUniverseRankV1,
+        to_tv_watchlist_conviction_overlay,
+    )
+
+    raw_conv = (
+        conviction_rank
+        if conviction_rank is not None
+        else (doc.get("conviction_universe_rank") or (movers or {}).get("conviction_universe_rank"))
+    )
+    conviction_overlay: dict[str, Any] | None = None
+    if isinstance(raw_conv, ConvictionUniverseRankV1):
+        conviction_overlay = to_tv_watchlist_conviction_overlay(raw_conv)
+    elif isinstance(raw_conv, Mapping) and raw_conv:
+        if "by_symbol" in raw_conv and "tv_symbols" in raw_conv:
+            conviction_overlay = dict(raw_conv)
+        else:
+            conviction_overlay = to_tv_watchlist_conviction_overlay(
+                ConvictionUniverseRankV1.model_validate(raw_conv)
+            )
+    conviction_by_sym = (
+        dict(conviction_overlay.get("by_symbol") or {})
+        if isinstance(conviction_overlay, Mapping)
+        else {}
+    )
+    conviction_tv_syms = (
+        [str(s) for s in (conviction_overlay.get("tv_symbols") or ())]
+        if isinstance(conviction_overlay, Mapping)
+        else []
+    )
+
     tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping) and t.get("symbol")]
     standby_list = [
         s for s in doc.get("standby_presets", []) if isinstance(s, Mapping) and s.get("symbol")
@@ -5571,45 +5605,46 @@ def build_tv_watchlist_sync_payload(
             raw_r_tech = r.get("technicals")
             raw_r_ed = r.get("early_detection")
             raw_r_sop = r.get("session_order_presets")
-            categorized.append(
-                {
-                    "tier": tier_lbl,
-                    "symbol": sym,
-                    "tv_symbol": _tv_sym(r),
-                    "potential_category": cat,
-                    "calibrated_category": cal_cat,
-                    "archetype": r.get("archetype"),
-                    "side": r.get("side"),
-                    "action_gate": r.get("action_gate"),
-                    "watch_tier": r.get("watch_tier"),
-                    "score": r.get("score"),
-                    "rvol": r.get("rvol"),
-                    "session_move_pct": r.get("session_move_pct"),
-                    "darkpool_trf_ratio": r.get("darkpool_trf_ratio"),
-                    "unusual_volume_buildup": bool(r.get("unusual_volume_buildup") is True),
-                    "technical_alignment_score": r.get("technical_alignment_score"),
-                    "tv_technicals_rating": r.get("tv_technicals_rating"),
-                    "tv_technicals_score": r.get("tv_technicals_score"),
-                    "min_trailing_pct": r.get("min_trailing_pct")
-                    or r.get("non_noise_min_trail_pct"),
-                    "non_noise_min_trail_pct": r.get("non_noise_min_trail_pct"),
-                    "execution_mechanism": r.get("execution_mechanism"),
-                    "technicals": dict(raw_r_tech) if isinstance(raw_r_tech, Mapping) else {},
-                    "early_detection": dict(raw_r_ed) if isinstance(raw_r_ed, Mapping) else {},
-                    "session_order_presets_sessions": (
-                        sorted(str(k) for k in raw_r_sop) if isinstance(raw_r_sop, Mapping) else []
-                    ),
-                    "target_paper_lane": r.get("target_paper_lane") or r.get("paper_lane_account"),
-                    "early_ignition_detected": bool(r.get("early_ignition_detected") is True),
-                    "premarket_ignition": bool(r.get("premarket_ignition") is True),
-                    "sudden_volume_surge": bool(r.get("sudden_volume_surge") is True),
-                    "daily_change_pct": r.get("daily_change_pct", r.get("session_move_pct")),
-                    "intraday_window_pct": r.get("intraday_window_pct"),
-                    "ranking_reason": r.get("ranking_reason"),
-                    "market_feed_reason": r.get("market_feed_reason"),
-                    "tuning_run_id": r.get("tuning_run_id"),
-                }
-            )
+            conv_row = conviction_by_sym.get(sym)
+            cat_entry: dict[str, Any] = {
+                "tier": tier_lbl,
+                "symbol": sym,
+                "tv_symbol": _tv_sym(r),
+                "potential_category": cat,
+                "calibrated_category": cal_cat,
+                "archetype": r.get("archetype"),
+                "side": r.get("side"),
+                "action_gate": r.get("action_gate"),
+                "watch_tier": r.get("watch_tier"),
+                "score": r.get("score"),
+                "rvol": r.get("rvol"),
+                "session_move_pct": r.get("session_move_pct"),
+                "darkpool_trf_ratio": r.get("darkpool_trf_ratio"),
+                "unusual_volume_buildup": bool(r.get("unusual_volume_buildup") is True),
+                "technical_alignment_score": r.get("technical_alignment_score"),
+                "tv_technicals_rating": r.get("tv_technicals_rating"),
+                "tv_technicals_score": r.get("tv_technicals_score"),
+                "min_trailing_pct": r.get("min_trailing_pct") or r.get("non_noise_min_trail_pct"),
+                "non_noise_min_trail_pct": r.get("non_noise_min_trail_pct"),
+                "execution_mechanism": r.get("execution_mechanism"),
+                "technicals": dict(raw_r_tech) if isinstance(raw_r_tech, Mapping) else {},
+                "early_detection": dict(raw_r_ed) if isinstance(raw_r_ed, Mapping) else {},
+                "session_order_presets_sessions": (
+                    sorted(str(k) for k in raw_r_sop) if isinstance(raw_r_sop, Mapping) else []
+                ),
+                "target_paper_lane": r.get("target_paper_lane") or r.get("paper_lane_account"),
+                "early_ignition_detected": bool(r.get("early_ignition_detected") is True),
+                "premarket_ignition": bool(r.get("premarket_ignition") is True),
+                "sudden_volume_surge": bool(r.get("sudden_volume_surge") is True),
+                "daily_change_pct": r.get("daily_change_pct", r.get("session_move_pct")),
+                "intraday_window_pct": r.get("intraday_window_pct"),
+                "ranking_reason": r.get("ranking_reason"),
+                "market_feed_reason": r.get("market_feed_reason"),
+                "tuning_run_id": r.get("tuning_run_id"),
+            }
+            if isinstance(conv_row, Mapping):
+                cat_entry["conviction_overlay"] = dict(conv_row)
+            categorized.append(cat_entry)
 
     raw_cal = (movers or {}).get("early_weights_calibration")
     raw_disc = (movers or {}).get("discovery_summary")
@@ -5628,6 +5663,7 @@ def build_tv_watchlist_sync_payload(
         [
             *(_tv_sym(r) for r in full_market_movers[:15]),
             *(_tv_sym(r) for r in early_stage_movers[:10]),
+            *conviction_tv_syms,
             *macro_core,
             *(_tv_sym(r) for r in tickets_list),
             *(_tv_sym(r) for r in standby_list),
@@ -5685,6 +5721,11 @@ def build_tv_watchlist_sync_payload(
             "discovery_summary": dict(raw_disc) if isinstance(raw_disc, Mapping) else {},
         },
         "tv_cloud_mcp_sync": _summarize_tv_cloud_mcp_sync(sync_receipt),
+        **(
+            {"conviction_universe_summary": conviction_overlay}
+            if conviction_overlay is not None
+            else {}
+        ),
     }
 
 
