@@ -11,7 +11,9 @@ TIER0_MANIFEST_DIR="${TIER0_MANIFEST_DIR:-${TIER0_DATA_ROOT}/manifests}"
 TIER0_PACK_DIR="${TIER0_PACK_DIR:-${TIER0_MANIFEST_DIR}/tv_sota_pack}"
 
 _tier0_python() {
-  if [[ -x "${TIER0_REPO_ROOT}/.venv/bin/python" ]]; then
+  if [[ -n "${UV_PROJECT_ENVIRONMENT:-}" && -x "${UV_PROJECT_ENVIRONMENT}/bin/python" ]]; then
+    printf '%s\n' "${UV_PROJECT_ENVIRONMENT}/bin/python"
+  elif [[ -x "${TIER0_REPO_ROOT}/.venv/bin/python" ]]; then
     printf '%s\n' "${TIER0_REPO_ROOT}/.venv/bin/python"
   elif [[ -x "${HOME}/noesis/.venv/bin/python" ]]; then
     printf '%s\n' "${HOME}/noesis/.venv/bin/python"
@@ -449,11 +451,11 @@ tv_audit() {
   local py
   py="$(_tier0_python)"
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" -B -c "
-import json
+import json, sys
 from pathlib import Path
 from tier0_sota.tv.bridge import load_tv_audit_summary
-print(json.dumps(load_tv_audit_summary(Path('${TIER0_PACK_DIR}/tv_half_auto_audit.duckdb')), indent=2))
-"
+print(json.dumps(load_tv_audit_summary(Path(sys.argv[1])), indent=2))
+" "${TIER0_PACK_DIR}/tv_half_auto_audit.duckdb"
 }
 
 tv_confirm_paper() {

@@ -183,7 +183,7 @@ ny_mins      = ny_hour * 60 + ny_min
 rth_end_mins = i_early_close_1300 ? 780 : 960
 
 // Session-day rollover at 20:00 ET (exact parity with engine.py _sync_session)
-sess_day_key = ny_year * 100000 + ny_month * 1000 + ny_dom * 10 + (ny_hour >= 20 ? 1 : 0)
+sess_day_key = timestamp("America/New_York", ny_year, ny_month, ny_dom + (ny_hour >= 20 ? 1 : 0), 0, 0)
 
 is_rth       = ny_mins >= 570 and ny_mins < rth_end_mins
 is_pre       = ny_mins >= 240 and ny_mins < 570

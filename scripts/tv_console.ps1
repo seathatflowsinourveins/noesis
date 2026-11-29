@@ -243,35 +243,34 @@ function tv-stage {
         [string]$WatchlistPath = (Join-Path $script:Tier0Manifest 'live_whole_market_movers_manifest.json')
     )
     $sym = $Symbol.Trim().ToUpperInvariant()
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("tv_stage_" + [guid]::NewGuid().ToString('N') + '.json')
-    try {
-        $pyCode = @"
-import json, time
+    $pyCode = @'
+import json, sys, time
 from decimal import Decimal
 from tier0_sota.engine import (
     classify_us_equity_session_et,
     get_session_protection_profile,
     select_pooled_trailing_schedule,
 )
+sym, side, price, stop, natr_pct, venue, *profile = sys.argv[1:]
 now_ms = (int(time.time()) // 60) * 60_000
 sess = classify_us_equity_session_et(now_ms * 1_000_000)
 if sess == 'CLOSED':
     raise SystemExit('Refused tv-stage: XNYS 24/5 market session is CLOSED')
-natr = Decimal(str($NatrPct))
+natr = Decimal(natr_pct)
 sched, profiles = select_pooled_trailing_schedule(natr)
 prof = get_session_protection_profile(sess, profiles)
 payload = {
     'schema_version': 'tier0.tv-alert.v1',
-    'symbol': '$sym',
+    'symbol': sym,
     'ts_utc_ms': now_ms,
     'bar_confirmed': True,
-    'side': '$Side',
+    'side': side,
     'qty': 1,
-    'venue': '$Venue',
+    'venue': venue,
     'session': sess,
     'order_type': prof.order_mode,
-    'trigger_price': $Price,
-    'stop_price': $StopPrice,
+    'trigger_price': float(price),
+    'stop_price': float(stop),
     'limit_collar_bps': int(prof.limit_collar_bps),
     'trailing_schedule': sched,
     'natr_pct': float(natr),
@@ -283,23 +282,21 @@ payload = {
     'script_kind': 'indicator',
     'data_source': 'tradingview_pine_v6',
 }
-vp = '$VenueProfile'.strip()
-if vp:
-    payload['venue_profile'] = vp
-open(r'$tmp', 'w', encoding='utf-8').write(json.dumps(payload))
-"@
-        Invoke-Tier0Python -Arguments @('-B', '-c', $pyCode)
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to compose staged alert JSON' }
-        $bridgeArgs = @('-B', '-m', 'tier0_sota.tv.bridge', '--ingest-file', $tmp, '--staged-path', $StagedPath, '--watchlist-path', $WatchlistPath, '--venue', $Venue)
-        if ($LiveIntake) { $bridgeArgs += '--live-intake' }
-        $res = Invoke-Tier0Python -Arguments $bridgeArgs
-        if ($LASTEXITCODE -ne 0) { throw 'tv.bridge validation failed' }
-        ($res -join "`n") | Set-Clipboard
-        $res
-        Write-Host "[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false)." -ForegroundColor Green
-    } finally {
-        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-    }
+if profile:
+    payload['venue_profile'] = profile[0]
+print(json.dumps(payload))
+'@
+    $pyArgs = @('-B', '-c', $pyCode, $sym, $Side, [string]$Price, [string]$StopPrice, [string]$NatrPct, $Venue)
+    if ($VenueProfile) { $pyArgs += $VenueProfile }
+    $raw = Invoke-Tier0Python -Arguments $pyArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to compose staged alert JSON' }
+    $bridgeArgs = @('-B', '-m', 'tier0_sota.tv.bridge', '--ingest-stdin', '--staged-path', $StagedPath, '--watchlist-path', $WatchlistPath, '--venue', $Venue)
+    if ($LiveIntake) { $bridgeArgs += '--live-intake' }
+    $res = Invoke-Tier0Python -Arguments $bridgeArgs -StdinText $raw
+    if ($LASTEXITCODE -ne 0) { throw 'tv.bridge validation failed' }
+    ($res -join "`n") | Set-Clipboard
+    $res
+    Write-Host "[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false)." -ForegroundColor Green
 }
 
 function tv-prune-stale {
