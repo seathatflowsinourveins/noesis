@@ -37,7 +37,6 @@ from nautilus_trader.analysis.tearsheet import (
 )
 from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
 from nautilus_trader.common import LoggerConfig, LogLevel
-from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.persistence import ParquetDataCatalog
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -437,16 +436,25 @@ def run_empirical_backtest_from_catalog(
     spy_benchmark_returns: Any,
     tearsheet_paths: Sequence[Path],
     starting_cash: Decimal = Decimal("100000"),
-    cost_bps_per_side: Decimal = Decimal("4.0"),
-    venue_profile: str = "IBKR_PAPER_4002",
+    cost_bps_per_side: Decimal = eng.TCA_CALIBRATED_COST_BPS_1X,
+    venue_profile: str = "ALPACA_PAPER_1000",
     benchmark_symbols: Sequence[str] = PREWALL_BASKET_BENCHMARKS,
-    use_backtest_node: bool = False,
-    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "MARKET",
+    use_backtest_node: bool = True,
+    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "COLLARED_LIMIT_OTO",
     emulate_oto_stop: bool = False,
-    r_lock_preset: str | None = None,
+    r_lock_preset: str | None = "breathing_compound",
+    auto_reverse: bool = True,
+    auto_reentry: bool = True,
+    reentry_cooldown_secs: int = 60,
+    enable_default_sim_modules: bool = False,
+    sim_modules: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
-    """Read catalog bars, run `BacktestEngine` or `BacktestNode`, and emit official tearsheet."""
+    """Read catalog bars, run `BacktestNode` (default) or `BacktestEngine`, and emit tearsheet."""
     t0 = time.monotonic()
+    date_range_lbl = (
+        f"{str(catalog_meta.get('first_bar_utc', ''))[:10]} to "
+        f"{str(catalog_meta.get('last_bar_utc', ''))[:10]}"
+    )
     if use_backtest_node:
         primary_ts = tearsheet_paths[0] if tearsheet_paths else None
         node_syms = sorted(
@@ -454,8 +462,7 @@ def run_empirical_backtest_from_catalog(
         )
         title = (
             "Tier-0 SOTA Pre-Wall BacktestNode Empirical Backtest "
-            f"({catalog_meta.get('first_bar_utc', '')[:10]} to "
-            f"{catalog_meta.get('last_bar_utc', '')[:10]}, "
+            f"({date_range_lbl}, "
             f"{rth_entry_mode}, {r_lock_preset or 'default_tight'}, {cost_bps_per_side} bps/side)"
         )
         node_rep = eng.run_nautilus_catalog_backtest_node(
@@ -472,8 +479,9 @@ def run_empirical_backtest_from_catalog(
             strategy_kwargs={
                 "enable_24x5_trailing": True,
                 "session_protection_24x5": eng.SESSION_PROTECTION_24X5,
-                "auto_reverse": False,
-                "auto_reentry": False,
+                "auto_reverse": bool(auto_reverse),
+                "auto_reentry": bool(auto_reentry),
+                "reentry_cooldown_secs": int(reentry_cooldown_secs),
                 "semi_auto_confirmed": True,
                 "shortable": True,
                 "enable_native_5m_bars": True,
@@ -481,8 +489,14 @@ def run_empirical_backtest_from_catalog(
             },
             tearsheet_output_path=primary_ts,
             tearsheet_title=title,
+            bars_with_fills_dir=primary_ts.parent if primary_ts is not None else None,
+            bars_with_fills_date_range=date_range_lbl,
             benchmark_returns=spy_benchmark_returns,
             benchmark_name="SPY (Pre-Wall)",
+            bar_adaptive_high_low_ordering=True,
+            liquidity_consumption=True,
+            modules=sim_modules,
+            enable_default_sim_modules=enable_default_sim_modules,
         )
         node_tearsheets: list[dict[str, Any]] = []
         if primary_ts is not None and primary_ts.is_file():
@@ -498,13 +512,17 @@ def run_empirical_backtest_from_catalog(
                         "theme": "nautilus_dark",
                     }
                 )
+        node_tearsheets.extend(node_rep.get("bars_with_fills_receipts") or [])
         return {
             "engine": node_rep["engine"],
             "venue": str(eng.VENUE_XNAS),
             "venue_profile": venue_profile,
+            "venue_fidelity": node_rep.get("venue_fidelity"),
             "rth_entry_mode": rth_entry_mode,
             "emulate_oto_stop": bool(emulate_oto_stop),
             "r_lock_preset": r_lock_preset or "default_tight",
+            "auto_reverse_enabled": bool(auto_reverse),
+            "auto_reentry_enabled": bool(auto_reentry),
             "risk_engine_bypass": bool(node_rep["risk_engine_bypass"]),
             "paper_only": True,
             "live_execution_enabled": False,
@@ -512,6 +530,8 @@ def run_empirical_backtest_from_catalog(
             "ending_equity_usd": node_rep["ending_equity_usd"],
             "total_return_pct": node_rep["total_return_pct"],
             "cost_bps_per_side": float(cost_bps_per_side),
+            "tca_calibrated_cost_bps_1x": float(eng.TCA_CALIBRATED_COST_BPS_1X),
+            "tca_calibrated_cost_bps_2x": float(eng.TCA_CALIBRATED_COST_BPS_2X),
             "bars_fed_total": int(catalog_meta.get("bars_read_back_total") or 0),
             "strategies_active": sorted(node_rep["per_strategy"]),
             "total_orders": node_rep["orders_total"],
@@ -521,8 +541,11 @@ def run_empirical_backtest_from_catalog(
             "losing_round_trips": node_rep["losing_round_trips"],
             "closed_positions_count": node_rep["closed_positions_count"],
             "open_positions_at_eof": node_rep["open_positions_at_eof"],
+            "unprotected_shares_count": int(node_rep.get("unprotected_shares_count", 0)),
             "stops_attached_total": node_rep["stops_attached_total"],
             "trailing_ratchets_total": node_rep["trailing_ratchets_total"],
+            "auto_reverses_total": int(node_rep.get("auto_reverses_total", 0)),
+            "auto_reentries_total": int(node_rep.get("auto_reentries_total", 0)),
             "rth_limit_oto_entries_total": node_rep["rth_limit_oto_entries"],
             "oto_emulated_stops_total": node_rep["oto_emulated_stops"],
             "win_rate": node_rep["win_rate"],
@@ -540,7 +563,7 @@ def run_empirical_backtest_from_catalog(
             "stats_pnls_usd": _sanitize_json_numbers(node_rep["stats_pnls_usd"]),
             "per_strategy": node_rep["per_strategy"],
             "tearsheets": node_tearsheets,
-            "bars_with_fills_by_symbol": {},
+            "bars_with_fills_by_symbol": node_rep.get("bars_with_fills_by_symbol") or {},
             "elapsed_secs": round(time.monotonic() - t0, 2),
         }
 
@@ -586,8 +609,17 @@ def run_empirical_backtest_from_catalog(
     )
     tearsheet_receipts: list[dict[str, Any]] = []
     try:
-        fee_rate = cost_bps_per_side / Decimal("10000")
-        fee_model = MakerTakerFeeModel(fee_rate, fee_rate)
+        v_cfg = eng.build_sota_venue_config(
+            venue=eng.VENUE_XNAS,
+            starting_cash=starting_cash,
+            cost_bps_per_side=cost_bps_per_side,
+            venue_profile=venue_profile,
+            bar_adaptive_high_low_ordering=True,
+            liquidity_consumption=True,
+            modules=sim_modules,
+            enable_default_sim_modules=enable_default_sim_modules,
+            oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
+        )
         c0 = float(starting_cash)
         engine.add_venue(
             eng.VENUE_XNAS,
@@ -595,7 +627,12 @@ def run_empirical_backtest_from_catalog(
             nm.AccountType.MARGIN,
             [nm.Money(c0, usd)],
             usd,
-            fee_model=fee_model,
+            fill_model=v_cfg.fill_model,
+            fee_model=v_cfg.fee_model,
+            latency_model=v_cfg.latency_model,
+            modules=v_cfg.modules or None,
+            bar_adaptive_high_low_ordering=v_cfg.bar_adaptive_high_low_ordering,
+            liquidity_consumption=v_cfg.liquidity_consumption,
             use_reduce_only=False,
             support_contingent_orders=True,
             oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
@@ -628,8 +665,9 @@ def run_empirical_backtest_from_catalog(
                 session_protection_24x5=eng.SESSION_PROTECTION_24X5,
                 market_bar_types=bm_bar_types,
                 venue_profile=venue_profile,
-                auto_reverse=False,
-                auto_reentry=False,
+                auto_reverse=bool(auto_reverse),
+                auto_reentry=bool(auto_reentry),
+                reentry_cooldown_secs=int(reentry_cooldown_secs),
                 semi_auto_confirmed=True,
                 shortable=True,
                 enable_native_5m_bars=True,
@@ -1018,13 +1056,15 @@ def run_sim_backtest_tearsheet_suite(
     symbols: Sequence[str] = PREWALL_BASKET_ALL,
     max_days: int = DEFAULT_SESSIONS_COUNT,
     starting_cash: Decimal = Decimal("100000"),
-    cost_bps_per_side: Decimal = Decimal("4.0"),
+    cost_bps_per_side: Decimal = eng.TCA_CALIBRATED_COST_BPS_1X,
     log_mlflow: bool = True,
     mlflow_uri: str = DEFAULT_MLFLOW_URI,
-    use_backtest_node: bool = False,
-    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "MARKET",
+    use_backtest_node: bool = True,
+    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "COLLARED_LIMIT_OTO",
     emulate_oto_stop: bool = False,
-    r_lock_preset: str | None = None,
+    r_lock_preset: str | None = "breathing_compound",
+    auto_reverse: bool = True,
+    auto_reentry: bool = True,
     reuse_existing_catalog: bool = False,
 ) -> dict[str, Any]:
     """Execute end-to-end pre-wall ParquetDataCatalog build, backtest, tearsheet & manifest."""
@@ -1096,6 +1136,8 @@ def run_sim_backtest_tearsheet_suite(
         rth_entry_mode=rth_entry_mode,
         emulate_oto_stop=emulate_oto_stop,
         r_lock_preset=r_lock_preset,
+        auto_reverse=auto_reverse,
+        auto_reentry=auto_reentry,
     )
     mlflow_meta = (
         _log_to_mlflow(
@@ -1145,21 +1187,27 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--catalog-dir", type=Path, default=None)
     p.add_argument("--reuse-catalog", action="store_true", default=False)
-    p.add_argument("--use-backtest-node", action="store_true", default=False)
+    p.add_argument(
+        "--use-backtest-node",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     p.add_argument(
         "--rth-entry-mode",
         choices=("MARKET", "COLLARED_LIMIT_OTO"),
-        default="MARKET",
+        default="COLLARED_LIMIT_OTO",
     )
     p.add_argument("--emulate-oto-stop", action="store_true", default=False)
     p.add_argument(
         "--r-lock-preset",
         choices=("default_tight", "breathing_compound"),
-        default=None,
+        default="breathing_compound",
     )
+    p.add_argument("--auto-reverse", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--auto-reentry", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--max-days", type=int, default=DEFAULT_SESSIONS_COUNT)
     p.add_argument("--starting-cash", type=str, default="100000")
-    p.add_argument("--cost-bps", type=str, default="4.0")
+    p.add_argument("--cost-bps", type=str, default=str(eng.TCA_CALIBRATED_COST_BPS_1X))
     p.add_argument("--skip-mlflow", action="store_true")
     p.add_argument("--mlflow-uri", type=str, default=DEFAULT_MLFLOW_URI)
     return p.parse_args(argv)
@@ -1174,6 +1222,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rth_entry_mode=args.rth_entry_mode,
         emulate_oto_stop=args.emulate_oto_stop,
         r_lock_preset=args.r_lock_preset,
+        auto_reverse=args.auto_reverse,
+        auto_reentry=args.auto_reentry,
         max_days=args.max_days,
         starting_cash=Decimal(args.starting_cash),
         cost_bps_per_side=Decimal(args.cost_bps),

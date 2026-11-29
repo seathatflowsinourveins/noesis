@@ -189,8 +189,15 @@ why = "Immutable pure Decimal Rule-612 risk kernel (SHA-256 & Z3 UNSAT verified)
 how = "integrate"
 upstream = "nautilus_trader"
 secondary_upstreams = ["hftbacktest", "polars", "exchange_calendars", "pandas_market_calendars"]
-feature = "NautilusTrader v2 24/5 session protection, per-symbol non-noise min-trail & synthetic off-hours order-type SSOT, 4-tier progressive lossless trailing, rapid re-entry, flatten-first auto-reverse & 1000rpm/3000rpm venue order-handle pacing"
-why = "Delegates backtest matching, risk pacing & LiveNode/SANDBOX parity directly to NautilusTrader v2"
+feature = "NautilusTrader v2 24/5 session protection, per-symbol non-noise min-trail & synthetic off-hours order-type SSOT, 4-tier progressive lossless trailing, rapid re-entry, flatten-first auto-reverse, TCA-calibrated FillModel/LatencyModel/bar_adaptive_high_low_ordering/liquidity_consumption venue builder & 1000rpm/3000rpm venue order-handle pacing"
+why = "Delegates backtest matching, microstructure fill/latency realism, risk pacing & LiveNode/SANDBOX parity directly to NautilusTrader v2"
+
+[files."src/tier0_sota/sim_modules.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+secondary_upstreams = ["polars", "pydantic", "exchange_calendars"]
+feature = "Four native NautilusTrader v2 US-equities SimulationModules (Reg SHO Rule 201 SSR uptick, LULD 5-min halt freeze & reopening-cross collar slippage, FINRA Rule 4560 daily short-borrow CTB accrual / locate caps / HTB recall buy-ins, PIT corporate actions split/reverse-split/cash-dividend continuity) plus coordinated UsEquitiesMicrostructureFillModel"
+why = "Realizes US-equities regulatory and microstructure constraints natively inside NautilusTrader v2 BacktestEngine and BacktestNode via SimulationModule and FillModel subclasses"
 
 [files."src/tier0_sota/discovery.py"]
 how = "integrate"

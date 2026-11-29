@@ -53,10 +53,8 @@ from nautilus_trader.backtest import (
     BacktestEngineConfig,
     BacktestNode,
     BacktestRunConfig,
-    BacktestVenueConfig,
 )
 from nautilus_trader.common import LoggerConfig, LogLevel
-from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.persistence import DataCatalogConfig, ParquetDataCatalog
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -939,18 +937,15 @@ def run_h112_backtest_node(
     usd = nm.Currency.from_str("USD")
     starting_cash = Decimal("100000")
     c0 = float(starting_cash)
-    fee_r = Decimal(str(cost_bps_per_side)) / Decimal("10000")
     run_id = "tier0-h112-backtest-node"
     cat_cfg = DataCatalogConfig(path=str(cat_path), read_only=True)
-    v_cfg = BacktestVenueConfig(
-        name=str(eng.VENUE_XNAS),
-        oms_type=nm.OmsType.NETTING,
-        account_type=nm.AccountType.MARGIN,
-        starting_balances=[f"{c0:.2f} USD"],
-        base_currency=usd,
-        fee_model=MakerTakerFeeModel(fee_r, fee_r),
-        use_reduce_only=False,
-        support_contingent_orders=True,
+    v_cfg = eng.build_sota_venue_config(
+        venue=eng.VENUE_XNAS,
+        starting_cash=starting_cash,
+        cost_bps_per_side=Decimal(str(cost_bps_per_side)),
+        venue_profile="ALPACA_PAPER_1000",
+        bar_adaptive_high_low_ordering=True,
+        liquidity_consumption=True,
         oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
     )
     d_cfg = BacktestDataConfig(
@@ -1173,6 +1168,8 @@ def _evaluate_h112_l1_gate(
     end_date: str,
     min_slices_per_leg: int = 36,
     max_spread_bps: float = DEFAULT_L1_MAX_SPREAD_BPS,
+    long_signals_by_symbol: Mapping[str, Mapping[int, int]] | None = None,
+    short_signals_by_symbol: Mapping[str, Mapping[int, int]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Evaluate real published-orb L1 queue markout enforcing causal spread <= 35 bps veto."""
     disc.assert_pre_wall_date(end_date)
@@ -1187,10 +1184,34 @@ def _evaluate_h112_l1_gate(
             return 9999.0
         return ((ap0 - bp0) / mid) * 1e4
 
+    def _resolve_signal_ts_ns(
+        sym: str,
+        qdf: pl.DataFrame,
+        sig_map: Mapping[str, Mapping[int, int]] | None,
+        desired_sign: int,
+    ) -> int | None:
+        if not sig_map:
+            return None
+        sym_sigs = sig_map.get(sym.upper())
+        if not sym_sigs:
+            return None
+        q_min_raw = qdf.select(pl.col("t_ns").min()).item()
+        q_max_raw = qdf.select(pl.col("t_ns").max()).item()
+        if not isinstance(q_min_raw, int) or not isinstance(q_max_raw, int):
+            return None
+        q_min = q_min_raw + res.FEED_LATENCY_NS
+        q_max = q_max_raw + res.FEED_LATENCY_NS
+        for ts_ns in sorted(sym_sigs):
+            if int(sym_sigs[ts_ns]) == desired_sign and q_min <= int(ts_ns) < q_max:
+                return int(ts_ns)
+        return None
+
     def _collect_leg_slices(
         ev_df: pl.DataFrame,
-    ) -> tuple[list[tuple[str, pl.DataFrame, pl.DataFrame]], int, int]:
-        slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
+        sig_map: Mapping[str, Mapping[int, int]] | None,
+        desired_sign: int,
+    ) -> tuple[list[tuple[str, pl.DataFrame, pl.DataFrame, int | None]], int, int]:
+        slices: list[tuple[str, pl.DataFrame, pl.DataFrame, int | None]] = []
         seen: set[tuple[str, str]] = set()
         matched_exact = 0
         vetoed_spread = 0
@@ -1231,7 +1252,8 @@ def _evaluate_h112_l1_gate(
                             vetoed_spread += 1
                             seen.add((sym, td))
                             break
-                        slices.append((sym, qdf, tdf))
+                        sig_ts = _resolve_signal_ts_ns(sym, qdf, sig_map, desired_sign)
+                        slices.append((sym, qdf, tdf, sig_ts))
                         seen.add((sym, td))
                         matched_exact += 1
                         break
@@ -1301,13 +1323,14 @@ def _evaluate_h112_l1_gate(
                         vetoed_spread += 1
                         seen.add((sym, td))
                         continue
-                    slices.append((sym, qdf, tdf))
+                    sig_ts = _resolve_signal_ts_ns(sym, qdf, sig_map, desired_sign)
+                    slices.append((sym, qdf, tdf, sig_ts))
                     seen.add((sym, td))
                     per_sym += 1
         return slices, matched_exact, vetoed_spread
 
-    l_slices, l_exact, l_vetoed = _collect_leg_slices(long_events)
-    s_slices, s_exact, s_vetoed = _collect_leg_slices(short_events)
+    l_slices, l_exact, l_vetoed = _collect_leg_slices(long_events, long_signals_by_symbol, 1)
+    s_slices, s_exact, s_vetoed = _collect_leg_slices(short_events, short_signals_by_symbol, -1)
 
     def _fmt(rep: Mapping[str, Any], exact_cnt: int, vetoed_cnt: int) -> dict[str, Any]:
         fills = int(rep.get("passive_fills", 0))
@@ -2467,6 +2490,8 @@ def run_h112_study(
             end_date=holdout_end,
             min_slices_per_leg=min_l1_slices_per_leg,
             max_spread_bps=DEFAULT_L1_MAX_SPREAD_BPS,
+            long_signals_by_symbol=sig_ho_l,
+            short_signals_by_symbol=sig_ho_s,
         )
         bear_stress = _run_h112_bear_stress_block(
             bear_catalog_dir, arm=best_arm, tearsheet_path=ts_bear, dry_run=False
