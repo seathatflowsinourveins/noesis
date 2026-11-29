@@ -366,6 +366,13 @@ upstream = "systemd"
 feature = "WSL2 native persistent 2h systemd timer driving tier0-compounding-loop.service"
 why = "Replaces ad-hoc Python infinite sleep loops with native OS systemd timer scheduling"
 
+[files."docker/systemd/tier0-live-supervisor.service"]
+how = "integrate"
+upstream = "systemd"
+secondary_upstreams = ["fnox", "alpaca-py"]
+feature = "Manually installed Tier-1 live supervisor launched from the verified frozen release with autonomous entries disabled"
+why = "Uses native systemd restart and cgroup limits; production sync does not install live execution units"
+
 [files."docker/systemd/tier0-paper-farm-execution.service"]
 how = "integrate"
 upstream = "systemd"

@@ -1,6 +1,7 @@
 .venv/
 .venv-win/
 .omc/
+.omx/
 .venv-qlib-py312/
 __pycache__/
 *.py[cod]

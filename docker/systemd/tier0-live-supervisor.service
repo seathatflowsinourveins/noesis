@@ -1,24 +1,32 @@
 [Unit]
-Description=Tier-0 SOTA ADR-0029 Live Tier-1 Lossless Supervision & Protective Trailing Supervisor (Frozen Release, WSL2 Native)
+Description=Tier-0 Alpaca live Tier-1 protective supervisor (frozen release; autonomous entries disabled)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=sota
-Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
-Environment=TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000
-Environment=LIVE_EXECUTION_ENABLED=false
-Environment=OMP_NUM_THREADS=2
-Environment=OPENBLAS_NUM_THREADS=2
-MemoryHigh=2G
-MemoryMax=4G
-CPUQuota=200%
 Restart=always
 RestartSec=5
-ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796|9223)\\b" || true)" && bash /mnt/z/noesis/scripts/live_release.sh --verify && release_dir="$(readlink -f "$HOME/tier0-live-releases/current")" && test "$(sha256sum "$release_dir/src/tier0_sota/risk.py" | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" && PYTHONPATH="$release_dir/src" "$HOME/noesis/.venv/bin/python" -P -B -c "import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))" tier0_sota "$release_dir/src"'
-ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" && release_dir="$(readlink -f "$HOME/tier0-live-releases/current")" && cd "$release_dir" && export PYTHONPATH="$release_dir/src" && exec fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "$HOME/noesis/.venv/bin/python" -P -B -m tier0_sota.live.runner --supervise-live'
+CPUQuota=200%
+MemoryHigh=2G
+MemoryMax=4G
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# Inspect listeners passively. An ss error (including a netlink diagnostic) must not look flat.
+ExecStartPre=:/usr/bin/env bash -lc 'set -eu; listeners="$(ss -H -lnt "( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )" 2>&1)"; test -z "$listeners"'
+
+# Pin the physical cwd once: a concurrent promotion of "current" cannot change which tree runs.
+# The colon prefix leaves $HOME and $PWD expansion to bash rather than systemd.
+ExecStart=:/usr/bin/env bash -lc 'set -euo pipefail; \
+    cd -P "$HOME/tier0-live-releases/current"; \
+    bash /mnt/z/noesis/scripts/live_release.sh --verify "$PWD"; \
+    sha256sum --check --status <<< "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py"; \
+    export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" PYTHONPATH="$PWD/src" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt"; \
+    "$HOME/noesis/.venv/bin/python" -P -B -c "import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))" tier0_sota src; \
+    exec fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY \
+        PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 LIVE_EXECUTION_ENABLED=false TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT=/mnt/z/sota-data \
+        "$HOME/noesis/.venv/bin/python" -P -B -m tier0_sota.live.runner --supervise-live'
 
 [Install]
 WantedBy=multi-user.target
