@@ -292,30 +292,297 @@ agent-scan:
 agent-scan:
     $env:SNYK_CFG_TELEMETRY = '0'; $env:SNYK_DISABLE_ANALYTICS = '1'; foreach ($v in @('SNYK_TOKEN','ALPACA_PA1_API_KEY','ALPACA_PA1_SECRET','ALPACA_PA1_SECRET_KEY','ALPACA_PA2_API_KEY','ALPACA_PA2_SECRET','ALPACA_PA2_SECRET_KEY','ALPACA_PA3_API_KEY','ALPACA_PA3_SECRET','ALPACA_PA3_SECRET_KEY','APCA_API_KEY_ID','APCA_API_SECRET_KEY','ALPACA_LIVE_API_KEY','ALPACA_LIVE_SECRET_KEY')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }; $targets = @('.mcp.json','.claude/settings.json','.gemini/settings.json','opencode.json','.codex/config.toml','.pi/mcp.json','.claude/skills'); if (Get-Command agent-scan -ErrorAction SilentlyContinue) { agent-scan inspect --opt-out @targets } elseif (Get-Command uvx -ErrorAction SilentlyContinue) { & uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help *> $null; if ($LASTEXITCODE -eq 0) { uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out @targets } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' } } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' }
 
-# Start WSL2/Docker hosted SOTA research stack (-p docker --profile alerting)
+# Start WSL2/Docker hosted SOTA research stack (-p docker --profile alerting) with Tailscale origins & --wait
+[unix]
 docker-up:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d'" } else { "docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d" } }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    read_profile_var() {
+      local key="$1"
+      [[ -r "$HOME/.profile" ]] || return 0
+      sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+    }
+    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+    ts_host="${ts_host:-localhost}"
+    ts_short="${ts_short:-${ts_host%%.*}}"
+    ts_ip="${ts_ip:-127.0.0.1}"
+    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
+      TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+      TIER0_TAILSCALE_HOST="$ts_host" \
+      TIER0_TAILSCALE_SHORT="$ts_short" \
+      TIER0_TAILSCALE_IP="$ts_ip" \
+      docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d --wait --wait-timeout 90
+
+# Start WSL2/Docker hosted SOTA research stack (-p docker --profile alerting) with Tailscale origins & --wait
+[windows]
+docker-up:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just docker-up'; exit $LASTEXITCODE
 
 # Start L14 profile-gated Prometheus Alertmanager (:9093) for 24/5 alert routing (-p docker --profile alerting)
 alerting-up:
     {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d alertmanager'" } else { "TIER0_REPO_ROOT=\"${TIER0_REPO_ROOT:-$PWD}\" TIER0_DATA_ROOT=\"${TIER0_DATA_ROOT:-/mnt/z/sota-data}\" TIER0_STATE_ROOT=\"${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}\" docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d alertmanager" } }}
 
-# Stop hosted SOTA research stack (-p docker)
+# Stop hosted SOTA research stack (-p docker across all profiles)
+[unix]
 docker-down:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml down'" } else { "docker compose -p docker -f docker/compose.sota.yml down" } }}
+    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml --profile '*' down
 
-# Build custom Docker images for SOTA research stack
-docker-build:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml build'" } else { "docker compose -p docker -f docker/compose.sota.yml build" } }}
+# Stop hosted SOTA research stack (-p docker across all profiles)
+[windows]
+docker-down:
+    wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile "*" down'; exit $LASTEXITCODE
+
+# Build custom Docker images for SOTA research stack via Buildx Bake
+[unix]
+docker-build *args:
+    COMPOSE_BAKE=true TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" docker compose -p docker -f docker/compose.sota.yml build {{args}}
+
+# Build custom Docker images for SOTA research stack via Buildx Bake
+[windows]
+docker-build *args:
+    wsl.exe -d Noesis-SOTA -- bash -lc 'COMPOSE_BAKE=true TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml build {{args}}'; exit $LASTEXITCODE
 
 # Show hosted SOTA research stack status
 docker-ps:
     {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml ps'" } else { "docker compose -p docker -f docker/compose.sota.yml ps" } }}
 
-# Validate Docker Compose manifests cleanly (ADR-0032 container proof)
+# Validate Docker Compose manifests cleanly across all profiles (ADR-0032 container proof)
 compose-config:
-    docker compose -f docker/compose.sota.yml config -q
+    docker compose --profile '*' -f docker/compose.sota.yml config -q
     docker compose -f docker/compose.ibkr-paper.yml config -q
+
+# Show unified status across all 3 Compose projects (docker, ibkr-paper, workspace-local)
+[unix]
+stack-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    echo "=== [1/3] SOTA Stack (-p docker) ==="
+    docker compose -p docker -f docker/compose.sota.yml ps --format "table {{`{{.Name}}`}}\t{{`{{.State}}`}}\t{{`{{.Health}}`}}\t{{`{{.Status}}`}}"
+    echo "=== [2/3] IBKR Paper Gateway (-p ibkr-paper) ==="
+    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml ps --format "table {{`{{.Name}}`}}\t{{`{{.State}}`}}\t{{`{{.Health}}`}}\t{{`{{.Status}}`}}"
+    finos_dir="${data_root}/finos-workspace/local"
+    echo "=== [3/3] FINOS Workspace (-p workspace-local) ==="
+    if [[ -f "${finos_dir}/compose.yaml" ]]; then
+      finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
+      [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
+      docker compose "${finos_args[@]}" ps --format "table {{`{{.Name}}`}}\t{{`{{.State}}`}}\t{{`{{.Health}}`}}\t{{`{{.Status}}`}}"
+    else
+      echo "FINOS workspace-local compose not present at ${finos_dir}"
+    fi
+
+# Show unified status across all 3 Compose projects (docker, ibkr-paper, workspace-local)
+[windows]
+stack-status:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just stack-status'; exit $LASTEXITCODE
+
+# Show native WSL2 systemd engine/portal services, timers, user units & live telemetry status
+[unix]
+engine-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "=== Systemd Services ==="
+    for u in tier0-paper-farm-execution tier0-duckdb-ui tier0-openbb-backend tier0-openbb-odp tier0-openbb-odp-docker-bridge tier0-ollama-docker-bridge tier0-openbb-docker-bridge tier0-live-supervisor; do
+      printf "  %-34s %s\n" "$u" "$(systemctl is-active "${u}.service" 2>/dev/null || echo inactive)"
+    done
+    echo "=== Systemd Timers ==="
+    systemctl list-timers --all --no-pager 'tier0-*' 2>/dev/null || true
+    echo "=== User Units ==="
+    for u in tier0-marimo-workbench ibkr-paper-novnc orca-serve; do
+      printf "  %-34s %s\n" "$u" "$(systemctl --user is-active "${u}.service" 2>/dev/null || echo inactive)"
+    done
+    echo "=== Live Tier-1 Telemetry ==="
+    just live-telemetry || true
+
+# Show native WSL2 systemd engine/portal services, timers, user units & live telemetry status
+[windows]
+engine-status:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just engine-status'; exit $LASTEXITCODE
+
+# Tail logs from a Compose service across docker / ibkr-paper / workspace-local
+[unix]
+stack-logs svc="all" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    svc="{{svc}}"
+    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    if [[ "$svc" == "ibkr-paper" ]]; then
+      exec docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml logs --tail=100 {{args}} ibkr-paper
+    elif [[ "$svc" == finos-* || "$svc" == "frontend" || "$svc" == "backend" || "$svc" == "backend-worker" || "$svc" == "mysql" ]]; then
+      finos_dir="${data_root}/finos-workspace/local"
+      finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
+      [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
+      target="${svc#finos-}"
+      [[ "$target" == "all" ]] && target=""
+      exec docker compose "${finos_args[@]}" logs --tail=100 {{args}} ${target:+"$target"}
+    elif [[ "$svc" == "all" ]]; then
+      exec docker compose -p docker -f docker/compose.sota.yml --profile alerting logs --tail=50 {{args}}
+    else
+      exec docker compose -p docker -f docker/compose.sota.yml --profile alerting logs --tail=100 {{args}} "$svc"
+    fi
+
+# Tail logs from a Compose service across docker / ibkr-paper / workspace-local
+[windows]
+stack-logs svc="all" *args:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just stack-logs "{{svc}}" {{args}}'; exit $LASTEXITCODE
+
+# Tail journalctl logs for a system or user systemd unit
+[unix]
+engine-logs unit *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unit="{{unit}}"
+    case "$unit" in
+      tier0-marimo-workbench|tier0-marimo-workbench.service|ibkr-paper-novnc|ibkr-paper-novnc.service|orca-serve|orca-serve.service)
+        exec journalctl --user -u "$unit" -n 100 --no-pager {{args}}
+        ;;
+      *)
+        exec journalctl -u "$unit" -n 100 --no-pager {{args}}
+        ;;
+    esac
+
+# Tail journalctl logs for a system or user systemd unit
+[windows]
+engine-logs unit *args:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just engine-logs "{{unit}}" {{args}}'; exit $LASTEXITCODE
+
+# Recreate/restart a single SOTA Compose service preserving Tailscale origins & --wait
+[unix]
+docker-restart svc:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    read_profile_var() {
+      local key="$1"
+      [[ -r "$HOME/.profile" ]] || return 0
+      sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+    }
+    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+    ts_host="${ts_host:-localhost}"
+    ts_short="${ts_short:-${ts_host%%.*}}"
+    ts_ip="${ts_ip:-127.0.0.1}"
+    TIER0_REPO_ROOT="${TIER0_REPO_ROOT:-$PWD}" \
+      TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+      TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+      TIER0_TAILSCALE_HOST="$ts_host" \
+      TIER0_TAILSCALE_SHORT="$ts_short" \
+      TIER0_TAILSCALE_IP="$ts_ip" \
+      docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d --force-recreate --no-deps --wait --wait-timeout 90 "{{svc}}"
+
+# Recreate/restart a single SOTA Compose service preserving Tailscale origins & --wait
+[windows]
+docker-restart svc:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just docker-restart "{{svc}}"'; exit $LASTEXITCODE
+
+# Start standalone IBKR Paper Gateway (-p ibkr-paper, fail-closed zero live ports)
+[unix]
+ibkr-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ss -lntH | grep -Eq ':(4001|7496|8798|8796)\b'; then
+      echo "ibkr-up FAIL: forbidden live IBKR port listening (4001/7496/8798/8796)" >&2
+      exit 1
+    fi
+    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60
+
+# Start standalone IBKR Paper Gateway (-p ibkr-paper, fail-closed zero live ports)
+[windows]
+ibkr-up:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just ibkr-up'; exit $LASTEXITCODE
+
+# Stop standalone IBKR Paper Gateway (-p ibkr-paper)
+[unix]
+ibkr-down:
+    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml down
+
+# Stop standalone IBKR Paper Gateway (-p ibkr-paper)
+[windows]
+ibkr-down:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just ibkr-down'; exit $LASTEXITCODE
+
+# Show standalone IBKR Paper Gateway status (-p ibkr-paper)
+[unix]
+ibkr-ps:
+    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml ps
+
+# Show standalone IBKR Paper Gateway status (-p ibkr-paper)
+[windows]
+ibkr-ps:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just ibkr-ps'; exit $LASTEXITCODE
+
+# Start off-repo FINOS Workspace (-p workspace-local)
+[unix]
+finos-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
+    [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-up FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
+    finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
+    [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
+    docker compose "${finos_args[@]}" up -d --wait --wait-timeout 90
+
+# Start off-repo FINOS Workspace (-p workspace-local)
+[windows]
+finos-up:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just finos-up'; exit $LASTEXITCODE
+
+# Show off-repo FINOS Workspace status (-p workspace-local)
+[unix]
+finos-ps:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    finos_dir="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/finos-workspace/local"
+    [[ -f "${finos_dir}/compose.yaml" ]] || { echo "finos-ps FAIL: missing ${finos_dir}/compose.yaml" >&2; exit 1; }
+    finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
+    [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
+    docker compose "${finos_args[@]}" ps
+
+# Show off-repo FINOS Workspace status (-p workspace-local)
+[windows]
+finos-ps:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just finos-ps'; exit $LASTEXITCODE
+
+# Run full Docker, Bake, Trivy misconfig, systemd-analyze, Caddy, OTel & disk usage audit
+[unix]
+docker-audit:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker compose --profile '*' -f docker/compose.sota.yml config -q
+    docker compose -f docker/compose.ibkr-paper.yml config -q
+    docker buildx bake -f docker/docker-bake.hcl --check
+    docker buildx build --check -f docker/Dockerfile.research .
+    docker buildx build --check -f docker/Dockerfile.sandbox .
+    docker buildx build --check -f docker/Dockerfile.xerj .
+    if command -v trivy >/dev/null 2>&1; then
+      trivy config --severity HIGH,CRITICAL --exit-code 1 docker/
+    fi
+    if command -v systemd-analyze >/dev/null 2>&1; then
+      systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
+    fi
+    docker run --rm -e TIER0_TAILSCALE_HOST=localhost -v "${PWD}/docker/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+    docker run --rm -v "${PWD}/docker/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro" otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f validate --config=/etc/otelcol-contrib/config.yaml
+    docker system df
+
+# Run full Docker, Bake, Trivy misconfig, systemd-analyze, Caddy, OTel & disk usage audit
+[windows]
+docker-audit:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just docker-audit'; exit $LASTEXITCODE
+
+# Reclaim unused Docker build cache (keeping 10GB) & dangling images safely (never touches named volumes)
+[unix]
+docker-prune:
+    docker builder prune -f --keep-storage=10GB
+    docker image prune -f
+    docker system df
+
+# Reclaim unused Docker build cache (keeping 10GB) & dangling images safely (never touches named volumes)
+[windows]
+docker-prune:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just docker-prune'; exit $LASTEXITCODE
 
 # Fail closed if uv.lock downgrades any package relative to base ref (ADR-0032 Python proof)
 [unix]
@@ -557,6 +824,21 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     if [[ "$research_rebuilt" -eq 1 ]] || printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
       compose_up_wait
     fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.ibkr-paper\.yml$'; then
+      ibkr_attempt=1
+      while true; do
+        if docker compose -p ibkr-paper -f "$repo/docker/compose.ibkr-paper.yml" up -d --wait --wait-timeout 60; then
+          break
+        fi
+        if [[ "$ibkr_attempt" -ge 3 ]]; then
+          echo "prod-sync FAIL: docker compose -p ibkr-paper up failed after 3 attempts" >&2
+          exit 1
+        fi
+        echo "[RETRY] ibkr-paper compose up attempt ${ibkr_attempt}/3 failed; retrying in 5s..." >&2
+        sleep 5
+        ibkr_attempt=$((ibkr_attempt + 1))
+      done
+    fi
     if printf '%s\n' "$changed" | grep -Eq '^docker/Caddyfile$'; then
       compose_up_wait --force-recreate tearsheets
     fi
@@ -598,6 +880,8 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       "tier0-duckdb-ui.service"
       "tier0-early-mover-compound.service"
       "tier0-early-mover-compound.timer"
+      "tier0-live-tier1-telemetry.service"
+      "tier0-live-tier1-telemetry.timer"
       "tier0-multi-runtime-convergence.service"
       "tier0-multi-runtime-convergence.timer"
       "tier0-paper-farm-execution.service"

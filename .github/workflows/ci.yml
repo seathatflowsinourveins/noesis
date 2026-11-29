@@ -111,10 +111,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate Docker Compose manifests (ADR-0032 container proof)
+      - name: Validate Docker Compose manifests & Dockerfiles (ADR-0032 container proof)
         run: |
-          docker compose -f docker/compose.sota.yml config -q
+          docker compose --profile '*' -f docker/compose.sota.yml config -q
           docker compose -f docker/compose.ibkr-paper.yml config -q
+          docker buildx build --check -f docker/Dockerfile.research .
+          docker buildx build --check -f docker/Dockerfile.sandbox .
+          docker buildx build --check -f docker/Dockerfile.xerj .
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -225,10 +228,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate Docker Compose manifests (ADR-0032 container proof)
+      - name: Validate Docker Compose manifests & Dockerfiles (ADR-0032 container proof)
         run: |
-          docker compose -f docker/compose.sota.yml config -q
+          docker compose --profile '*' -f docker/compose.sota.yml config -q
           docker compose -f docker/compose.ibkr-paper.yml config -q
+          docker buildx build --check -f docker/Dockerfile.research .
+          docker buildx build --check -f docker/Dockerfile.sandbox .
+          docker buildx build --check -f docker/Dockerfile.xerj .
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0

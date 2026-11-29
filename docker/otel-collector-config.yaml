@@ -29,6 +29,7 @@ receivers:
   filelog:
     include:
       - /mnt/z/sota-data/manifests/paper_farm_execution.log
+      - /mnt/z/sota-data/live/manifests/*.log
     start_at: end
     include_file_path: true
     include_file_name: true
@@ -38,6 +39,11 @@ processors:
     check_interval: 5s
     limit_mib: 384
     spike_limit_mib: 96
+  resource/filelog:
+    attributes:
+      - key: service.name
+        value: tier0-paper-farm
+        action: insert
   batch:
     send_batch_size: 1024
     timeout: 10s
@@ -71,5 +77,5 @@ service:
       exporters: [prometheus]
     logs:
       receivers: [otlp, filelog]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, resource/filelog, batch]
       exporters: [otlp_http/loki]

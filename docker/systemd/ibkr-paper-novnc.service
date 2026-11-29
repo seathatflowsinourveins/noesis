@@ -1,0 +1,20 @@
+# User-scope systemd unit for the loopback-only noVNC proxy to IBKR Paper Gateway.
+# Install path: ~/.config/systemd/user/ibkr-paper-novnc.service
+# Enable:       systemctl --user daemon-reload && systemctl --user enable --now ibkr-paper-novnc.service
+[Unit]
+Description=Official noVNC + websockify loopback proxy for IBKR Paper Gateway (127.0.0.1:6080 -> 127.0.0.1:5900)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+MemoryHigh=128M
+MemoryMax=256M
+CPUQuota=50%
+Restart=on-failure
+RestartSec=2s
+ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796|9223)\\b" || true)"'
+ExecStart=/usr/bin/env bash -lc 'exec /usr/bin/websockify --web=/usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900'
+
+[Install]
+WantedBy=default.target
