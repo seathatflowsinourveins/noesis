@@ -5,7 +5,7 @@
 import marimo  # ty: ignore[import-not-found]
 
 __generated_with = "0.26.0"
-app = marimo.App(app_title="Pre-wall DuckDB SQL")
+app = marimo.App(app_title="Pre-wall & Per-Symbol DuckDB SQL")
 
 
 @app.cell
@@ -16,23 +16,35 @@ def _():
     import duckdb
     import marimo as mo  # ty: ignore[import-not-found]
 
-    root = Path(os.environ["TIER0_DATA_ROOT"])
-    catalog = root / "manifests/paper_farm_ui/sim_prewall_audit.duckdb"
-    return catalog, duckdb, mo
+    ui_dir = Path(os.environ["TIER0_DATA_ROOT"]) / "manifests/paper_farm_ui"
+    candidates = [
+        name
+        for name in ("persymbol_manifest.duckdb", "sim_prewall_audit.duckdb")
+        if (ui_dir / name).is_file()
+    ]
+    if not candidates:
+        candidates = ["sim_prewall_audit.duckdb"]
+    catalog_picker = mo.ui.dropdown(
+        options=candidates,
+        value=candidates[0],
+        label="Read-only DuckDB catalog",
+    )
+    return catalog_picker, duckdb, mo, ui_dir
 
 
 @app.cell
-def _(mo):
+def _(catalog_picker, mo):
     query = mo.ui.code_editor(value="SHOW TABLES", language="sql", label="DuckDB SQL").form(
         submit_button_label="Run query"
     )
-    mo.output.replace(query)
+    mo.output.replace(mo.vstack([catalog_picker, query]))
     return (query,)
 
 
 @app.cell
-def _(catalog, duckdb, mo, query):
+def _(catalog_picker, duckdb, mo, query, ui_dir):
     mo.stop(query.value is None)
+    catalog = ui_dir / str(catalog_picker.value)
     with duckdb.connect(
         str(catalog), read_only=True, config={"enable_external_access": False}
     ) as _conn:

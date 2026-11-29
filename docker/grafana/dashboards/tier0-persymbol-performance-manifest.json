@@ -1,0 +1,470 @@
+{
+  "uid": "tier0-persymbol-performance-manifest",
+  "title": "Tier-0 SOTA — Per-Symbol 4-Lane Performance Manifest & Parity",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "timezone": "browser",
+  "tags": ["tier0", "persymbol", "4-lane", "parity", "live-tier1"],
+  "templating": {
+    "list": [
+      {
+        "name": "symbol",
+        "label": "Symbol",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values({__name__=~\"tier0_live_position_qty|tier0_persymbol_sim_net_pnl_usd|tier0_persymbol_paper_fills_count|tier0_persymbol_calibrated_min_trailing_pct|tier0_position_profit_lock_tier|tier0_momentum_top_score\"}, symbol)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values({__name__=~\"tier0_live_position_qty|tier0_persymbol_sim_net_pnl_usd|tier0_persymbol_paper_fills_count|tier0_persymbol_calibrated_min_trailing_pct|tier0_position_profit_lock_tier|tier0_momentum_top_score\"}, symbol)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      },
+      {
+        "name": "lane",
+        "label": "Lane",
+        "type": "custom",
+        "query": "sim-backtest,paper,half-auto-tv,live",
+        "options": [
+          {"selected": true, "text": "All", "value": "$__all"},
+          {"selected": false, "text": "sim-backtest", "value": "sim-backtest"},
+          {"selected": false, "text": "paper", "value": "paper"},
+          {"selected": false, "text": "half-auto-tv", "value": "half-auto-tv"},
+          {"selected": false, "text": "live", "value": "live"}
+        ],
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]}
+      },
+      {
+        "name": "regime",
+        "label": "Regime",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values(tier0_persymbol_sim_net_pnl_usd, regime)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(tier0_persymbol_sim_net_pnl_usd, regime)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      },
+      {
+        "name": "strategy_id",
+        "label": "Strategy ID",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values(tier0_persymbol_sim_net_pnl_usd, strategy_id)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(tier0_persymbol_sim_net_pnl_usd, strategy_id)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Live Tier-1 Unprotected Shares ($symbol)",
+      "gridPos": {"h": 5, "w": 6, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 0.0001}
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum(tier0_live_position_unprotected_shares{symbol=~\"$symbol\"}) or vector(0)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Live Tier-1 Rule-612 Non-Compliant ($symbol)",
+      "gridPos": {"h": 5, "w": 6, "x": 6, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 1}
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "count(tier0_live_position_rule612_compliant{symbol=~\"$symbol\"} == 0) or vector(0)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Sim 2020-2026 Net PnL USD ($symbol / $strategy_id / $regime)",
+      "gridPos": {"h": 5, "w": 6, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {"unit": "currencyUSD", "decimals": 2},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "sum(tier0_persymbol_sim_net_pnl_usd{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Paper TCA Max |Mean IS| bps ($symbol)",
+      "gridPos": {"h": 5, "w": 6, "x": 18, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bps",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 8}
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "max(abs(tier0_persymbol_paper_mean_is_bps{symbol=~\"$symbol\"}))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Live Tier-1 Per-Symbol Lossless Coverage ($symbol)",
+      "gridPos": {"h": 8, "w": 14, "x": 0, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "transformations": [
+        {"id": "merge", "options": {}}
+      ],
+      "targets": [
+        {
+          "expr": "tier0_live_position_qty{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_live_position_protected_shares{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_live_position_unprotected_shares{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "C"
+        },
+        {
+          "expr": "tier0_live_position_ext_hours_protected_shares{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "D"
+        },
+        {
+          "expr": "tier0_live_position_rule612_compliant{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "E"
+        },
+        {
+          "expr": "tier0_live_position_unrealized_pl_usd{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "F"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "bargauge",
+      "title": "Live Tier-1 Unprotected Shares & Ext-Hours Gap ($symbol)",
+      "gridPos": {"h": 8, "w": 10, "x": 14, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 0.0001}
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0_live_position_unprotected_shares{symbol=~\"$symbol\"}",
+          "legendFormat": "Unprotected {{symbol}} ({{side}})",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_live_position_qty{symbol=~\"$symbol\"} - tier0_live_position_ext_hours_protected_shares{symbol=~\"$symbol\"}",
+          "legendFormat": "Ext-Hours Uncovered {{symbol}} ({{side}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "Sim 2020-2026 Per-Symbol Net PnL USD ($symbol, $strategy_id, $regime)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {"unit": "currencyUSD", "decimals": 2},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "topk(20, sum by (symbol, strategy_id, leg) (tier0_persymbol_sim_net_pnl_usd{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}))",
+          "legendFormat": "{{symbol}} [{{strategy_id}} | {{leg}}]",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Sim 2020-2026 Per-Symbol Win Rate, PF, Trades, Ratchets & Lock Tier ($symbol)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "transformations": [
+        {"id": "merge", "options": {}}
+      ],
+      "targets": [
+        {
+          "expr": "tier0_persymbol_sim_net_pnl_usd{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_persymbol_sim_win_rate{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_persymbol_sim_profit_factor{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "C"
+        },
+        {
+          "expr": "tier0_persymbol_sim_trades_count{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "D"
+        },
+        {
+          "expr": "tier0_persymbol_sim_trailing_ratchets{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "E"
+        },
+        {
+          "expr": "tier0_persymbol_sim_max_lock_tier{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "F"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Paper TCA Realized IS bps & 60s Markout vs 8.0 bps Envelope ($symbol)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 21},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bps",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 8}
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {"mode": "line"}
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0_persymbol_paper_mean_is_bps{symbol=~\"$symbol\"}",
+          "legendFormat": "Paper Mean IS (bps) {{symbol}}",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_persymbol_paper_p95_is_bps{symbol=~\"$symbol\"}",
+          "legendFormat": "Paper P95 IS (bps) {{symbol}}",
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_persymbol_paper_markout_60s_bps{symbol=~\"$symbol\"}",
+          "legendFormat": "60s Markout (bps) {{symbol}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "Sim Shadow-Replay vs Paper TCA Drift & 8.0 bps 2x Envelope ($symbol)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 21},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "transformations": [
+        {"id": "merge", "options": {}}
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 8}
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0_persymbol_tca_slippage_drift_bps{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_persymbol_tca_fill_rate_drift{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_persymbol_tca_within_2x_envelope{symbol=~\"$symbol\"}",
+          "format": "table",
+          "instant": true,
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "bargauge",
+      "title": "Calibrated 24/5 Min Trailing Floors (RTH / PRE / AFTER / OVN, $symbol)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 29},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {"unit": "percentunit", "decimals": 4},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0_persymbol_calibrated_min_trailing_pct{symbol=~\"$symbol\"}",
+          "legendFormat": "{{symbol}} [{{session}}]",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Active Position Profit-Lock Tier & Fast-Sell Armed ($symbol, $lane)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 29},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_position_profit_lock_tier{symbol=~\"$symbol\"}",
+          "legendFormat": "Lock Tier {{symbol}} ({{account}} / {{session}})",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_position_fast_sell_armed{symbol=~\"$symbol\"}",
+          "legendFormat": "Fast-Sell Armed {{symbol}} ({{account}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "logs",
+      "title": "Correlated Loki Execution Logs ($symbol)",
+      "gridPos": {"h": 9, "w": 24, "x": 0, "y": 37},
+      "datasource": {"type": "loki", "uid": "tier0-loki"},
+      "targets": [
+        {
+          "expr": "{service_name=~\".+\"} |~ \"$symbol\"",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showCommonLabels": false,
+        "showLabels": true,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      }
+    }
+  ]
+}

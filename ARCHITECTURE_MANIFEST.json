@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 290,
+    "repository_files_count": 291,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -386,7 +386,7 @@
     },
     "fitness_bound_accepted_ratio": "28/28",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "149ee1d4aeb3440948379e7d74f5932505089b4d31465f2290e298cf994a2d77"
+    "corpus_sha256": "b9b86b85abb87a289d9fac239098c1f02c1f75ef46d55c6b0dacea78a0472e9d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -982,6 +982,7 @@
     "docker/docker-bake.hcl",
     "docker/duckdb-ui/paper-farm.conf",
     "docker/grafana/dashboards/tier0-order-presets-momentum.json",
+    "docker/grafana/dashboards/tier0-persymbol-performance-manifest.json",
     "docker/grafana/dashboards/tier0-sim-backtest-control-center.json",
     "docker/grafana/dashboards/tier0-sota-observability.json",
     "docker/grafana/dashboards/tier0-workstation-telemetry.json",

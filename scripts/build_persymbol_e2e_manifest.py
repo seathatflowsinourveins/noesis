@@ -25,6 +25,7 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,12 @@ if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from tier0_sota import discovery as disc  # noqa: E402
+from tier0_sota.live.performance import _summarize_tca_fill_details  # noqa: E402
+from tier0_sota.provenance import (  # noqa: E402
+    SplitConfigV1,
+    build_provenance_bundle,
+    read_trial_ledger_cumulative_k,
+)
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 SCHEMA_VERSION = "tier0.persymbol-e2e-2020-2026-manifest.v1"
@@ -125,6 +132,94 @@ PARQUET_ROW_SCHEMA: dict[str, pl.DataType] = {
     "mlflow_run_id": pl.String(),
     "mlflow_run_url": pl.String(),
     "notes": pl.String(),
+}
+
+UNIFIED_SUMMARY_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.String(),
+    "catalog_tier": pl.Int32(),
+    "in_core_symbols": pl.Boolean(),
+    "in_full_prewall_60": pl.Boolean(),
+    "in_bear_2022_2023_13": pl.Boolean(),
+    "in_calibrated_27": pl.Boolean(),
+    "has_tearsheet": pl.Boolean(),
+    "h114_sim_modules_active": pl.Boolean(),
+    "h114_sim_modules_list_json": pl.String(),
+    "category": pl.String(),
+    "archetype": pl.String(),
+    "preferred_side": pl.String(),
+    "natr_pct": pl.Float64(),
+    "mover_score": pl.Float64(),
+    "rth_min_trailing_pct": pl.Float64(),
+    "premarket_min_trailing_pct": pl.Float64(),
+    "afterhours_min_trailing_pct": pl.Float64(),
+    "overnight_min_trailing_pct": pl.Float64(),
+    "primary_bar_interval": pl.String(),
+    "confirmation_bar_interval": pl.String(),
+    "atr_period": pl.Int32(),
+    "rvol_window_bars": pl.Int32(),
+    "r_lock_preset": pl.String(),
+    "min_reentry_lock_tier": pl.Int32(),
+    "reentry_cooldown_secs": pl.Int32(),
+    "adaptive_breakeven_trigger_pct": pl.Float64(),
+    "fast_sell_non_noise_reversal_pct": pl.Float64(),
+    "spread_bps": pl.Float64(),
+    "ultra_liquid_tier": pl.Boolean(),
+    "sim_prewall_only": pl.Boolean(),
+    "sim_strategies_count": pl.Int32(),
+    "sim_rows_count": pl.Int32(),
+    "sim_trades_count": pl.Int64(),
+    "sim_fills_count": pl.Int64(),
+    "sim_wins_count": pl.Int64(),
+    "sim_losses_count": pl.Int64(),
+    "sim_win_rate": pl.Float64(),
+    "sim_net_pnl_usd": pl.Float64(),
+    "sim_gross_pnl_usd": pl.Float64(),
+    "sim_commissions_usd": pl.Float64(),
+    "sim_profit_factor": pl.Float64(),
+    "sim_max_lock_tier_max": pl.Int32(),
+    "sim_trailing_ratchets": pl.Int64(),
+    "sim_nautilus_60d_net_pnl_usd": pl.Float64(),
+    "sim_nautilus_60d_win_rate": pl.Float64(),
+    "sim_nautilus_60d_profit_factor": pl.Float64(),
+    "paper_postwall_observational": pl.Boolean(),
+    "paper_lanes_json": pl.String(),
+    "paper_fills_count": pl.Int64(),
+    "paper_unique_orders_count": pl.Int64(),
+    "paper_mean_is_bps": pl.Float64(),
+    "paper_order_mean_is_bps": pl.Float64(),
+    "paper_notional_weighted_is_bps": pl.Float64(),
+    "paper_p95_is_bps": pl.Float64(),
+    "paper_mean_markout_60s_bps": pl.Float64(),
+    "paper_total_commission_usd": pl.Float64(),
+    "paper_total_borrow_fee_usd": pl.Float64(),
+    "paper_supervised_stops_count": pl.Int64(),
+    "paper_supervised_stops_rule612_compliant": pl.Boolean(),
+    "paper_active_trailed_count": pl.Int32(),
+    "paper_active_max_lock_tier": pl.Int32(),
+    "paper_fast_sell_armed": pl.Boolean(),
+    "tca_parity_strata_count": pl.Int32(),
+    "tca_parity_slippage_drift_bps": pl.Float64(),
+    "tca_parity_fill_rate_drift": pl.Float64(),
+    "tca_parity_within_2x_envelope": pl.Boolean(),
+    "tv_staged_tickets_count": pl.Int32(),
+    "tv_staged_presets_count": pl.Int32(),
+    "tv_movers_rank": pl.Int32(),
+    "tv_movers_score": pl.Float64(),
+    "tv_movers_rvol": pl.Float64(),
+    "tv_darkpool_trf_ratio": pl.Float64(),
+    "tv_calibrated_category": pl.String(),
+    "live_tier1_has_position": pl.Boolean(),
+    "live_tier1_side": pl.String(),
+    "live_tier1_qty": pl.Float64(),
+    "live_tier1_protected_shares": pl.Float64(),
+    "live_tier1_unprotected_shares": pl.Float64(),
+    "live_tier1_ext_hours_protected_shares": pl.Float64(),
+    "live_tier1_rule_612_compliant": pl.Boolean(),
+    "live_tier1_unrealized_pl_usd": pl.Float64(),
+    "tearsheet_html_url": pl.String(),
+    "tearsheet_plotly_json_url": pl.String(),
+    "tearsheet_plotly_json_path": pl.String(),
+    "mlflow_run_url": pl.String(),
 }
 
 
@@ -949,10 +1044,24 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
     return info
 
 
+def _decimal_or_zero(val: Any) -> Decimal:
+    if val is None or isinstance(val, bool):
+        return Decimal("0")
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return Decimal("0")
+    if not math.isfinite(fv):
+        return Decimal("0")
+    return Decimal(str(val))
+
+
 def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, Any]]:
-    """Read live paper TCA per symbol from PA1..PA3 DuckDBs (strictly postwall_observational)."""
+    """Read live paper TCA & supervised stops per symbol (strictly postwall_observational)."""
     manifests = data_root / "manifests"
     agg: dict[str, dict[str, Any]] = {}
+    stops_agg: dict[str, dict[str, Any]] = {}
+
     for lane_num, db_name in (
         ("PA1", "paper_lane_pa1.duckdb"),
         ("PA2", "paper_lane_pa2.duckdb"),
@@ -964,111 +1073,538 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         try:
             with duckdb.connect(str(db_path), read_only=True) as con:
                 tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-                if "paper_tca_fills" not in tables:
-                    continue
-                q_rows = con.execute(
-                    """
-                    SELECT upper(symbol) AS sym,
-                           COUNT(*) AS fills_n,
-                           AVG(implementation_shortfall_bps) AS mean_is,
-                           MEDIAN(implementation_shortfall_bps) AS med_is,
-                           QUANTILE_CONT(implementation_shortfall_bps, 0.95) AS p95_is,
-                           AVG(markout_60s_bps) AS mean_mk60,
-                           AVG(total_net_cost_bps) AS mean_net_cost,
-                           SUM(COALESCE(commission_usd, 0.0)) AS comm_usd,
-                           SUM(COALESCE(borrow_fee_usd, 0.0)) AS borrow_usd,
-                           MIN(ts_utc) AS first_ts,
-                           MAX(ts_utc) AS last_ts
-                    FROM paper_tca_fills
-                    WHERE symbol IS NOT NULL AND trim(symbol) <> ''
-                    GROUP BY upper(symbol)
-                    """
-                ).fetchall()
-            for row in q_rows:
-                sym = str(row[0] or "").strip().upper()
-                if not sym or is_crypto_symbol(sym):
-                    continue
-                fills_n = int(row[1] or 0)
-                if fills_n <= 0:
-                    continue
-                cur = agg.setdefault(
-                    sym,
-                    {
-                        "symbol": sym,
-                        "postwall_observational": True,
-                        "segregated_from_prewall": True,
-                        "lanes": [],
-                        "fills_count": 0,
-                        "_weighted_is": 0.0,
-                        "_weighted_mk60": 0.0,
-                        "_mk60_n": 0,
-                        "_weighted_net_cost": 0.0,
-                        "_net_cost_n": 0,
-                        "p95_is_bps": None,
-                        "total_commission_usd": 0.0,
-                        "total_borrow_fee_usd": 0.0,
-                        "first_fill_utc": None,
-                        "last_fill_utc": None,
-                    },
-                )
-                cur["lanes"].append(lane_num)
-                cur["fills_count"] += fills_n
-                if row[2] is not None and math.isfinite(float(row[2])):
-                    cur["_weighted_is"] += float(row[2]) * fills_n
-                if row[4] is not None and math.isfinite(float(row[4])):
-                    prev_p95 = cur["p95_is_bps"]
-                    val_p95 = float(row[4])
-                    cur["p95_is_bps"] = (
-                        round(max(prev_p95, val_p95), 4)
-                        if prev_p95 is not None
-                        else round(val_p95, 4)
+                if "paper_tca_fills" in tables:
+                    cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
+                    acct_sel = "account" if "account" in cols else f"'{lane_num}' AS account"
+                    oid_sel = (
+                        "broker_order_id"
+                        if "broker_order_id" in cols
+                        else "CAST(rowid AS VARCHAR) AS broker_order_id"
                     )
-                if row[5] is not None and math.isfinite(float(row[5])):
-                    cur["_weighted_mk60"] += float(row[5]) * fills_n
-                    cur["_mk60_n"] += fills_n
-                if row[6] is not None and math.isfinite(float(row[6])):
-                    cur["_weighted_net_cost"] += float(row[6]) * fills_n
-                    cur["_net_cost_n"] += fills_n
-                cur["total_commission_usd"] = round(
-                    cur["total_commission_usd"] + float(row[7] or 0.0), 4
-                )
-                cur["total_borrow_fee_usd"] = round(
-                    cur["total_borrow_fee_usd"] + float(row[8] or 0.0), 4
-                )
-                first_s = str(row[9]) if row[9] is not None else None
-                last_s = str(row[10]) if row[10] is not None else None
-                if first_s and (cur["first_fill_utc"] is None or first_s < cur["first_fill_utc"]):
-                    cur["first_fill_utc"] = first_s
-                if last_s and (cur["last_fill_utc"] is None or last_s > cur["last_fill_utc"]):
-                    cur["last_fill_utc"] = last_s
+                    qty_sel = "filled_qty" if "filled_qty" in cols else "1.0 AS filled_qty"
+                    px_sel = "fill_price" if "fill_price" in cols else "0.0 AS fill_price"
+                    exec_sel = (
+                        "execution_bps" if "execution_bps" in cols else "0.0 AS execution_bps"
+                    )
+                    delay_sel = "delay_bps" if "delay_bps" in cols else "0.0 AS delay_bps"
+                    raw_fills = con.execute(
+                        f"""
+                        SELECT upper(symbol) AS sym,
+                               {acct_sel},
+                               {oid_sel},
+                               {qty_sel},
+                               {px_sel},
+                               implementation_shortfall_bps,
+                               markout_60s_bps,
+                               total_net_cost_bps,
+                               COALESCE(commission_usd, 0.0) AS comm_usd,
+                               COALESCE(borrow_fee_usd, 0.0) AS borrow_usd,
+                               {exec_sel},
+                               {delay_sel},
+                               ts_utc
+                        FROM paper_tca_fills
+                        WHERE symbol IS NOT NULL AND trim(symbol) <> ''
+                        """  # noqa: S608 - fixed allowlisted column names
+                    ).fetchall()
+                    for row in raw_fills:
+                        sym = str(row[0] or "").strip().upper()
+                        if not sym or is_crypto_symbol(sym):
+                            continue
+                        is_val = _clean_float(row[5], 6)
+                        if is_val is None:
+                            continue
+                        cur = agg.setdefault(
+                            sym,
+                            {
+                                "symbol": sym,
+                                "lanes": set(),
+                                "is_vals": [],
+                                "mk60_vals": [],
+                                "net_vals": [],
+                                "fill_details": [],
+                                "total_commission_usd": 0.0,
+                                "total_borrow_fee_usd": 0.0,
+                                "first_fill_utc": None,
+                                "last_fill_utc": None,
+                            },
+                        )
+                        cur["lanes"].add(lane_num)
+                        cur["is_vals"].append(is_val)
+                        mk_val = _clean_float(row[6], 6)
+                        if mk_val is not None:
+                            cur["mk60_vals"].append(mk_val)
+                        nc_val = _clean_float(row[7], 6)
+                        if nc_val is not None:
+                            cur["net_vals"].append(nc_val)
+                        cur["total_commission_usd"] += float(row[8] or 0.0)
+                        cur["total_borrow_fee_usd"] += float(row[9] or 0.0)
+                        first_s = str(row[12]) if row[12] is not None else None
+                        if first_s:
+                            if cur["first_fill_utc"] is None or first_s < cur["first_fill_utc"]:
+                                cur["first_fill_utc"] = first_s
+                            if cur["last_fill_utc"] is None or first_s > cur["last_fill_utc"]:
+                                cur["last_fill_utc"] = first_s
+                        cur["fill_details"].append(
+                            {
+                                "account": str(row[1] or lane_num),
+                                "broker_order_id": str(row[2] or ""),
+                                "filled_qty": _decimal_or_zero(row[3]) or Decimal("1"),
+                                "fill_price": _decimal_or_zero(row[4]),
+                                "execution_bps": _decimal_or_zero(row[10]),
+                                "delay_bps": _decimal_or_zero(row[11]),
+                                "is_bps": _decimal_or_zero(row[5]),
+                            }
+                        )
+
+                if "paper_supervised_stops" in tables:
+                    stop_rows = con.execute(
+                        """
+                        SELECT upper(symbol) AS sym,
+                               broker_order_id,
+                               session,
+                               protective_stop_mode,
+                               collar_bps,
+                               max_loss_pct,
+                               status
+                        FROM paper_supervised_stops
+                        WHERE symbol IS NOT NULL AND trim(symbol) <> ''
+                        """
+                    ).fetchall()
+                    for srow in stop_rows:
+                        sym = str(srow[0] or "").strip().upper()
+                        if not sym or is_crypto_symbol(sym):
+                            continue
+                        scur = stops_agg.setdefault(
+                            sym,
+                            {
+                                "stops_count": 0,
+                                "order_ids": set(),
+                                "sessions": set(),
+                                "collared_count": 0,
+                                "statuses": set(),
+                                "max_loss_pcts": [],
+                            },
+                        )
+                        scur["stops_count"] += 1
+                        if srow[1] is not None and str(srow[1]).strip():
+                            scur["order_ids"].add(str(srow[1]).strip())
+                        if srow[2] is not None and str(srow[2]).strip():
+                            scur["sessions"].add(str(srow[2]).strip().upper())
+                        mode = str(srow[3] or "").strip().upper()
+                        if "COLLARED" in mode or "STOP_LIMIT" in mode:
+                            scur["collared_count"] += 1
+                        ml_pct = _clean_float(srow[5], 6)
+                        if ml_pct is not None:
+                            scur["max_loss_pcts"].append(ml_pct)
+                        if srow[6] is not None and str(srow[6]).strip():
+                            scur["statuses"].add(str(srow[6]).strip().upper())
         except (duckdb.Error, OSError) as exc:
             sys.stderr.write(f"[WARN] skipping unreadable paper TCA db {db_path.name}: {exc}\n")
 
     final: dict[str, dict[str, Any]] = {}
-    for sym, cur in sorted(agg.items()):
-        n = int(cur["fills_count"])
-        final[sym] = {
+    for sym in sorted(set(agg) | set(stops_agg)):
+        cur = agg.get(sym)
+        scur = stops_agg.get(sym)
+        if cur is not None:
+            is_vals: list[float] = cur["is_vals"]
+            n = len(is_vals)
+            sorted_is = sorted(is_vals)
+            if n == 1:
+                p95_is: float | None = round(sorted_is[0], 4)
+            elif n > 1:
+                pos = 0.95 * (n - 1)
+                lo = int(pos)
+                hi = min(lo + 1, n - 1)
+                p95_is = round(sorted_is[lo] + (sorted_is[hi] - sorted_is[lo]) * (pos - lo), 4)
+            else:
+                p95_is = None
+            perold = _summarize_tca_fill_details(cur["fill_details"])
+            mk_vals: list[float] = cur["mk60_vals"]
+            nc_vals: list[float] = cur["net_vals"]
+            entry: dict[str, Any] = {
+                "symbol": sym,
+                "postwall_observational": True,
+                "segregated_from_prewall": True,
+                "lanes": sorted(cur["lanes"]),
+                "fills_count": n,
+                "unique_orders_count": int(perold["unique_orders_count"]),
+                "mean_is_bps": round(sum(is_vals) / n, 4) if n > 0 else None,
+                "order_mean_is_bps": _clean_float(perold["order_mean_is_bps"], 4),
+                "notional_weighted_is_bps": _clean_float(perold["notional_weighted_is_bps"], 4),
+                "liquid_ge10_orders_count": int(perold["liquid_ge10_orders_count"]),
+                "liquid_ge10_order_mean_is_bps": (
+                    _clean_float(perold["liquid_ge10_order_mean_is_bps"], 4)
+                    if int(perold["liquid_ge10_orders_count"]) > 0
+                    else None
+                ),
+                "liquid_ge10_notional_weighted_is_bps": (
+                    _clean_float(perold["liquid_ge10_notional_weighted_is_bps"], 4)
+                    if int(perold["liquid_ge10_orders_count"]) > 0
+                    else None
+                ),
+                "p95_is_bps": p95_is,
+                "mean_markout_60s_bps": round(sum(mk_vals) / len(mk_vals), 4) if mk_vals else None,
+                "mean_total_net_cost_bps": round(sum(nc_vals) / len(nc_vals), 4)
+                if nc_vals
+                else None,
+                "total_commission_usd": round(cur["total_commission_usd"], 4),
+                "total_borrow_fee_usd": round(cur["total_borrow_fee_usd"], 4),
+                "first_fill_utc": cur["first_fill_utc"],
+                "last_fill_utc": cur["last_fill_utc"],
+            }
+        else:
+            entry = {
+                "symbol": sym,
+                "postwall_observational": True,
+                "segregated_from_prewall": True,
+                "lanes": [],
+                "fills_count": 0,
+                "unique_orders_count": 0,
+                "mean_is_bps": None,
+                "order_mean_is_bps": None,
+                "notional_weighted_is_bps": None,
+                "liquid_ge10_orders_count": 0,
+                "liquid_ge10_order_mean_is_bps": None,
+                "liquid_ge10_notional_weighted_is_bps": None,
+                "p95_is_bps": None,
+                "mean_markout_60s_bps": None,
+                "mean_total_net_cost_bps": None,
+                "total_commission_usd": 0.0,
+                "total_borrow_fee_usd": 0.0,
+                "first_fill_utc": None,
+                "last_fill_utc": None,
+                "supervised_stops": {},
+            }
+        if scur is not None:
+            ml_list: list[float] = scur["max_loss_pcts"]
+            max_loss_obs = max(ml_list) if ml_list else None
+            distinct_ord = len(scur["order_ids"])
+            entry["supervised_stops"] = {
+                "stops_count": int(scur["stops_count"]),
+                "distinct_orders_count": distinct_ord,
+                "ratchets_count": max(0, int(scur["stops_count"]) - distinct_ord),
+                "collared_stops_count": int(scur["collared_count"]),
+                "sessions": sorted(scur["sessions"]),
+                "statuses": sorted(scur["statuses"]),
+                "max_loss_pct_observed": _clean_float(max_loss_obs, 6),
+                "rule_612_compliant": (max_loss_obs is None or max_loss_obs <= 0.02 + 1e-9),
+            }
+        else:
+            entry["supervised_stops"] = {
+                "stops_count": 0,
+                "distinct_orders_count": 0,
+                "ratchets_count": 0,
+                "collared_stops_count": 0,
+                "sessions": [],
+                "statuses": [],
+                "max_loss_pct_observed": None,
+                "rule_612_compliant": True,
+            }
+        final[sym] = entry
+    return final
+
+
+def load_per_symbol_tca_parity(
+    data_root: Path,
+    postwall_tca: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Join `tca_parity_reconciliation_manifest.json` strata with Perold TCA & stops."""
+    manifests = data_root / "manifests"
+    parity_doc = _load_json_safe(manifests / "tca_parity_reconciliation_manifest.json")
+    strata_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for item in parity_doc.get("strata") or []:
+        if not isinstance(item, Mapping):
+            continue
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym or is_crypto_symbol(sym):
+            continue
+        strata_by_sym.setdefault(sym, []).append(dict(item))
+
+    out: dict[str, dict[str, Any]] = {}
+    for sym in sorted(set(postwall_tca) | set(strata_by_sym)):
+        tca = dict(postwall_tca.get(sym) or {})
+        strata = strata_by_sym.get(sym, [])
+        notional_sum = sum(
+            max(0.0, float(s.get("notional_usd") or 0.0))
+            for s in strata
+            if isinstance(s.get("notional_usd"), (int, float))
+        )
+        drift_vals = [
+            float(s["slippage_bps_drift"])
+            for s in strata
+            if isinstance(s.get("slippage_bps_drift"), (int, float))
+            and math.isfinite(float(s["slippage_bps_drift"]))
+        ]
+        if strata and notional_sum > 0.0:
+            weighted_drift = sum(
+                float(s["slippage_bps_drift"]) * max(0.0, float(s.get("notional_usd") or 0.0))
+                for s in strata
+                if isinstance(s.get("slippage_bps_drift"), (int, float))
+                and math.isfinite(float(s["slippage_bps_drift"]))
+            )
+            slippage_drift = round(weighted_drift / notional_sum, 4)
+        elif drift_vals:
+            slippage_drift = round(sum(drift_vals) / len(drift_vals), 4)
+        else:
+            slippage_drift = None
+
+        fill_drifts = [
+            float(s["fill_rate_drift"])
+            for s in strata
+            if isinstance(s.get("fill_rate_drift"), (int, float))
+            and math.isfinite(float(s["fill_rate_drift"]))
+        ]
+        stop_drifts = [
+            float(s["stop_trigger_drift"])
+            for s in strata
+            if isinstance(s.get("stop_trigger_drift"), (int, float))
+            and math.isfinite(float(s["stop_trigger_drift"]))
+        ]
+        pnl_drifts = [
+            float(s["pnl_attribution_drift"])
+            for s in strata
+            if isinstance(s.get("pnl_attribution_drift"), (int, float))
+            and math.isfinite(float(s["pnl_attribution_drift"]))
+        ]
+        env_flags = [
+            bool(s["parity_within_2x_envelope"])
+            for s in strata
+            if isinstance(s.get("parity_within_2x_envelope"), bool)
+        ]
+        out[sym] = {
             "symbol": sym,
             "postwall_observational": True,
             "segregated_from_prewall": True,
-            "lanes": sorted(set(cur["lanes"])),
-            "fills_count": n,
-            "mean_is_bps": round(cur["_weighted_is"] / n, 4) if n > 0 else None,
-            "p95_is_bps": cur["p95_is_bps"],
-            "mean_markout_60s_bps": (
-                round(cur["_weighted_mk60"] / cur["_mk60_n"], 4) if cur["_mk60_n"] > 0 else None
-            ),
-            "mean_total_net_cost_bps": (
-                round(cur["_weighted_net_cost"] / cur["_net_cost_n"], 4)
-                if cur["_net_cost_n"] > 0
-                else None
-            ),
-            "total_commission_usd": cur["total_commission_usd"],
-            "total_borrow_fee_usd": cur["total_borrow_fee_usd"],
-            "first_fill_utc": cur["first_fill_utc"],
-            "last_fill_utc": cur["last_fill_utc"],
+            "lanes": tca.get("lanes", []),
+            "fills_count": int(tca.get("fills_count") or 0),
+            "unique_orders_count": int(tca.get("unique_orders_count") or 0),
+            "mean_is_bps": tca.get("mean_is_bps"),
+            "order_mean_is_bps": tca.get("order_mean_is_bps"),
+            "notional_weighted_is_bps": tca.get("notional_weighted_is_bps"),
+            "liquid_ge10_orders_count": int(tca.get("liquid_ge10_orders_count") or 0),
+            "liquid_ge10_order_mean_is_bps": tca.get("liquid_ge10_order_mean_is_bps"),
+            "liquid_ge10_notional_weighted_is_bps": tca.get("liquid_ge10_notional_weighted_is_bps"),
+            "p95_is_bps": tca.get("p95_is_bps"),
+            "mean_markout_60s_bps": tca.get("mean_markout_60s_bps"),
+            "supervised_stops": tca.get("supervised_stops") or {},
+            "strata_count": len(strata),
+            "slippage_bps_drift": slippage_drift,
+            "fill_rate_drift": round(sum(fill_drifts) / len(fill_drifts), 4)
+            if fill_drifts
+            else None,
+            "stop_trigger_drift": round(sum(stop_drifts) / len(stop_drifts), 4)
+            if stop_drifts
+            else None,
+            "pnl_attribution_drift": round(sum(pnl_drifts) / len(pnl_drifts), 4)
+            if pnl_drifts
+            else None,
+            "parity_within_2x_envelope": all(env_flags) if env_flags else None,
+            "strata": strata,
         }
-    return final
+    return out
+
+
+def load_per_symbol_live_tier1(data_root: Path) -> dict[str, dict[str, Any]]:
+    """Read sanitized Tier-1 live account open positions per symbol (strictly read-only)."""
+    doc = _load_json_safe(data_root / "manifests" / "live_account_tier1_telemetry_manifest.json")
+    out: dict[str, dict[str, Any]] = {}
+    for pos in doc.get("open_positions") or []:
+        if not isinstance(pos, Mapping):
+            continue
+        sym = str(pos.get("symbol") or "").strip().upper()
+        if not sym or is_crypto_symbol(sym):
+            continue
+        qty_abs = abs(_clean_float(pos.get("qty"), 6) or 0.0)
+        prot = _clean_float(pos.get("protected_shares"), 6) or 0.0
+        unprot = _clean_float(pos.get("unprotected_shares"), 6)
+        if unprot is None:
+            unprot = max(0.0, qty_abs - prot)
+        ext_prot = _clean_float(pos.get("extended_hours_protective_stop_shares"), 6) or 0.0
+        r612 = pos.get("existing_stops_rule_612_compliant")
+        out[sym] = {
+            "symbol": sym,
+            "lane": "live",
+            "tier": "tier1_read_only",
+            "read_only": True,
+            "postwall_observational": True,
+            "segregated_from_prewall": True,
+            "side": str(pos.get("side") or pos.get("broker_side") or "LONG").strip().upper(),
+            "qty": qty_abs,
+            "protected_shares": prot,
+            "unprotected_shares": unprot,
+            "ext_hours_protected_shares": min(qty_abs, ext_prot),
+            "rule_612_compliant": bool(r612) if isinstance(r612, bool) else None,
+            "unrealized_pl": _clean_float(pos.get("unrealized_pl"), 4),
+            "unrealized_plpc": _clean_float(pos.get("unrealized_plpc"), 6),
+            "resting_protective_stop_orders_count": _clean_int(
+                pos.get("resting_protective_stop_orders_count")
+            ),
+            "other_open_exit_orders_count": _clean_int(pos.get("other_open_exit_orders_count")),
+            "active_session": doc.get("active_session"),
+            "generated_at_utc": doc.get("generated_at_utc"),
+        }
+    return out
+
+
+def load_per_symbol_active_paper_positions(data_root: Path) -> dict[str, dict[str, Any]]:
+    """Read active trailed positions across Paper Farm lanes (strictly postwall_observational)."""
+    manifests = data_root / "manifests"
+    finos_doc = _load_json_safe(manifests / "finos_paper_farm_performance.json")
+    perf_doc = _load_json_safe(manifests / "paper_farm_live_performance_manifest.json")
+    raw_positions = (
+        _as_dict(finos_doc.get("tv_half_auto")).get("active_trailed_positions")
+        or finos_doc.get("active_positions")
+        or perf_doc.get("active_trailed_positions")
+        or []
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for pos in raw_positions:
+        if not isinstance(pos, Mapping):
+            continue
+        sym = str(pos.get("symbol") or "").strip().upper()
+        if not sym or is_crypto_symbol(sym):
+            continue
+        grouped.setdefault(sym, []).append(
+            {
+                "account": str(pos.get("account") or "").strip().upper(),
+                "lane_id": str(pos.get("lane_id") or "").strip(),
+                "side": str(pos.get("side") or "LONG").strip().upper(),
+                "qty": _clean_float(pos.get("qty"), 6),
+                "lock_tier": _clean_int(pos.get("lock_tier")) or 0,
+                "fast_sell_armed": bool(pos.get("fast_sell_armed") is True),
+                "peak_reverse_armed": bool(pos.get("peak_reverse_armed") is True),
+                "rapid_reentry_ready": bool(pos.get("rapid_reentry_ready") is True),
+                "order_mode": str(pos.get("order_mode") or "STOP_LIMIT").strip().upper(),
+                "outside_rth": bool(pos.get("outside_rth") is True),
+                "active_session": str(pos.get("active_session") or "CLOSED").strip().upper(),
+                "active_stop": _clean_float(pos.get("active_stop"), 4),
+                "min_trailing_pct": _clean_float(pos.get("min_trailing_pct"), 6),
+                "unprotected_fractional_qty": _clean_float(
+                    pos.get("unprotected_fractional_qty"), 6
+                ),
+            }
+        )
+    out: dict[str, dict[str, Any]] = {}
+    for sym, plist in sorted(grouped.items()):
+        out[sym] = {
+            "symbol": sym,
+            "postwall_observational": True,
+            "segregated_from_prewall": True,
+            "positions_count": len(plist),
+            "accounts": sorted({p["account"] for p in plist if p["account"]}),
+            "sides": sorted({p["side"] for p in plist if p["side"]}),
+            "total_qty": round(sum(float(p["qty"] or 0.0) for p in plist), 6),
+            "max_lock_tier": max((int(p["lock_tier"]) for p in plist), default=0),
+            "fast_sell_armed": any(p["fast_sell_armed"] for p in plist),
+            "peak_reverse_armed": any(p["peak_reverse_armed"] for p in plist),
+            "rapid_reentry_ready": any(p["rapid_reentry_ready"] for p in plist),
+            "positions": plist,
+        }
+    return out
+
+
+def load_per_symbol_tv_staged(data_root: Path) -> dict[str, dict[str, Any]]:
+    """Read TradingView half-auto staged tickets, presets & scanner mover rank per symbol."""
+    manifests = data_root / "manifests"
+    pack_dir = manifests / "tv_sota_pack"
+    tickets_doc = _load_json_safe(pack_dir / "live_half_auto_tickets.json")
+    staged_tv_doc = _load_json_safe(pack_dir / "staged_tv_presets.json")
+    staged_scan_doc = _load_json_safe(pack_dir / "staged_scan_presets.json")
+    movers_doc = _load_json_safe(manifests / "live_whole_market_movers_manifest.json")
+
+    by_sym: dict[str, dict[str, Any]] = {}
+
+    def _slot(sym: str) -> dict[str, Any]:
+        return by_sym.setdefault(
+            sym,
+            {
+                "symbol": sym,
+                "postwall_observational": True,
+                "segregated_from_prewall": True,
+                "semi_auto_confirmed": False,
+                "staged_tickets_count": 0,
+                "ready_half_auto_count": 0,
+                "standby_presets_count": 0,
+                "staged_presets_count": 0,
+                "_preset_ids": set(),
+                "movers_rank": None,
+                "movers_score": None,
+                "movers_rvol": None,
+                "darkpool_trf_ratio": None,
+                "calibrated_category": None,
+                "setup_archetype": None,
+            },
+        )
+
+    for ticket in tickets_doc.get("tickets") or []:
+        if not isinstance(ticket, Mapping):
+            continue
+        sym = str(ticket.get("symbol") or "").strip().upper()
+        if not sym or is_crypto_symbol(sym):
+            continue
+        sl = _slot(sym)
+        sl["staged_tickets_count"] += 1
+        if str(ticket.get("readiness") or "").strip().upper() == "READY_HALF_AUTO":
+            sl["ready_half_auto_count"] += 1
+
+    for standby in tickets_doc.get("standby_presets") or []:
+        if not isinstance(standby, Mapping):
+            continue
+        sym = str(standby.get("symbol") or "").strip().upper()
+        if not sym or is_crypto_symbol(sym):
+            continue
+        _slot(sym)["standby_presets_count"] += 1
+
+    for preset_list in (staged_tv_doc.get("presets"), staged_scan_doc.get("presets")):
+        for idx, preset in enumerate(preset_list or []):
+            if not isinstance(preset, Mapping):
+                continue
+            sym = str(preset.get("symbol") or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            sl = _slot(sym)
+            pid = str(preset.get("alert_id") or f"{sym}:{idx}")
+            sl["_preset_ids"].add(pid)
+
+    staged_pq = pack_dir / "tv_staged_presets.parquet"
+    if staged_pq.is_file():
+        try:
+            pq_df = pl.read_parquet(staged_pq)
+            if "symbol" in pq_df.columns:
+                for idx, row in enumerate(pq_df.iter_rows(named=True)):
+                    sym = str(row.get("symbol") or "").strip().upper()
+                    if not sym or is_crypto_symbol(sym):
+                        continue
+                    sl = _slot(sym)
+                    pid = str(row.get("alert_id") or f"pq:{sym}:{idx}")
+                    sl["_preset_ids"].add(pid)
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"[WARN] skipping unreadable {staged_pq.name}: {exc}\n")
+
+    for idx, mover in enumerate(movers_doc.get("entries") or [], start=1):
+        if not isinstance(mover, Mapping):
+            continue
+        sym = str(mover.get("symbol") or "").strip().upper()
+        if not sym or is_crypto_symbol(sym):
+            continue
+        sl = _slot(sym)
+        sl["movers_rank"] = _clean_int(mover.get("rank")) or idx
+        sl["movers_score"] = _clean_float(mover.get("score"), 4)
+        sl["movers_rvol"] = _clean_float(mover.get("rvol") or mover.get("rvol_normalized"), 4)
+        sl["darkpool_trf_ratio"] = _clean_float(mover.get("darkpool_trf_ratio"), 4)
+        sl["calibrated_category"] = (
+            str(mover.get("calibrated_category")) if mover.get("calibrated_category") else None
+        )
+        sl["setup_archetype"] = (
+            str(mover.get("setup_archetype")) if mover.get("setup_archetype") else None
+        )
+
+    out: dict[str, dict[str, Any]] = {}
+    for sym, sl in sorted(by_sym.items()):
+        preset_ids = sl.pop("_preset_ids")
+        sl["staged_presets_count"] = len(preset_ids)
+        out[sym] = sl
+    return out
 
 
 def discover_upstream_deep_links(
@@ -1356,10 +1892,11 @@ def _extract_nautilus_per_symbol_rows(
     *,
     sim_cov: Mapping[str, Any],
     h110: Mapping[str, Any],
+    h114: Mapping[str, Any] | None = None,
     bear_cat: Mapping[str, Any],
     deep_links: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Extract per-symbol rows from Nautilus 60d empirical, H110 payoff parity & Bear 2022."""
+    """Extract per-symbol rows from Nautilus 60d empirical, H110, H114 & Bear 2022."""
     rows: list[dict[str, Any]] = []
     by_sym_links = _as_dict(deep_links.get("by_symbol"))
 
@@ -1474,7 +2011,62 @@ def _extract_nautilus_per_symbol_rows(
                 }
             )
 
-    # 3. NAUTILUS_BEAR_2022_SAMPLE per-symbol catalog & tearsheet rows.
+    # 3. H114_WAVE2_SIM_MODULES_CALIB per-symbol telemetry (when present in dossier).
+    if h114:
+        h114_per_sym = _as_dict(h114.get("per_symbol") or h114.get("per_strategy"))
+        h114_verdict = str(_as_dict(h114.get("verdict")).get("overall_verdict") or "DISCARD")
+        h114_arm = str(
+            _as_dict(h114.get("tuning")).get("selected_arm_id") or "H114_WAVE2_SIM_MODULES"
+        )
+        for raw_sym, st in sorted(h114_per_sym.items()):
+            if not isinstance(st, Mapping):
+                continue
+            sym = assert_non_crypto_symbol(str(raw_sym))
+            trades = _clean_int(st.get("trades_count") or st.get("closed_positions_count"))
+            rows.append(
+                {
+                    "symbol": sym,
+                    "strategy_id": "H114_WAVE2_SIM_MODULES_CALIB",
+                    "arm_id": h114_arm,
+                    "leg": str(st.get("leg") or "COMBINED"),
+                    "year": 2026,
+                    "year_regime": YEAR_REGIME_LABELS[2026],
+                    "prewall_only": True,
+                    "postwall_observational": False,
+                    "trades_count": trades,
+                    "fills_count": _clean_int(st.get("fills_count"))
+                    or ((trades * 2) if trades is not None else None),
+                    "wins_count": _clean_int(st.get("wins_count") or st.get("winning_positions")),
+                    "losses_count": _clean_int(
+                        st.get("losses_count") or st.get("losing_positions")
+                    ),
+                    "win_rate": _clean_float(st.get("win_rate"), 6),
+                    "gross_pnl_usd": _clean_float(st.get("gross_pnl_usd"), 4),
+                    "net_pnl_usd": _clean_float(
+                        st.get("net_pnl_usd") or st.get("pnl_total_usd"), 4
+                    ),
+                    "commissions_usd": _clean_float(st.get("commissions_usd"), 4),
+                    "avg_winner_usd": _clean_float(st.get("avg_winner_usd"), 4),
+                    "avg_loser_usd": _clean_float(st.get("avg_loser_usd"), 4),
+                    "payoff_ratio": _clean_float(st.get("payoff_ratio"), 4),
+                    "profit_factor": _clean_float(st.get("profit_factor"), 4),
+                    "expectancy_usd": _clean_float(st.get("expectancy_usd"), 4),
+                    "worst_trade_pct": _clean_float(st.get("worst_trade_pct"), 4),
+                    "stops_attached": _clean_int(st.get("stops_attached")),
+                    "trailing_ratchets": _clean_int(st.get("trailing_ratchets")),
+                    "max_lock_tier_max": _clean_int(
+                        st.get("max_lock_tier_max") or st.get("max_lock_tier")
+                    ),
+                    "lock_tier_dist_json": None,
+                    "exit_cause_dist_json": None,
+                    "six_gate_status": "H114_SIM_MODULES_6GATE",
+                    "six_gate_verdict": h114_verdict,
+                    "l1_markout_bps": _clean_float(st.get("l1_markout_bps"), 4),
+                    "notes": "H114 SimulationModules per-symbol dossier telemetry",
+                }
+            )
+
+    # 4. NAUTILUS_BEAR_2022_SAMPLE per-symbol catalog & tearsheet rows.
     bear_bars = _as_dict(bear_cat.get("bars_by_symbol"))
     bear_syms = {assert_non_crypto_symbol(str(s)) for s in bear_bars}
     for sym, links in by_sym_links.items():
@@ -1527,6 +2119,225 @@ def _extract_nautilus_per_symbol_rows(
     return rows
 
 
+def _build_unified_summary_rows(
+    *,
+    all_symbols: Sequence[str],
+    core_symbols: set[str],
+    symbol_catalog: Sequence[Mapping[str, Any]],
+    enriched_rows: Sequence[Mapping[str, Any]],
+    trailing_map: Mapping[str, Mapping[str, Any]],
+    per_symbol_tca_parity: Mapping[str, Mapping[str, Any]],
+    per_symbol_active_paper: Mapping[str, Mapping[str, Any]],
+    per_symbol_tv_staged: Mapping[str, Mapping[str, Any]],
+    per_symbol_live_tier1: Mapping[str, Mapping[str, Any]],
+    by_sym_links: Mapping[str, Mapping[str, Any]],
+    mlflow_links: Mapping[str, Mapping[str, Any]],
+    h114: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Build flat 1-row-per-symbol summary across all 4 lanes + indicator profiles."""
+    tier_by_sym = {str(item["value"]): int(item["tier"]) for item in symbol_catalog}
+    sim_by_sym: dict[str, list[Mapping[str, Any]]] = {}
+    for r in enriched_rows:
+        if r.get("prewall_only") is True and not r.get("postwall_observational"):
+            sim_by_sym.setdefault(str(r["symbol"]), []).append(r)
+
+    h114_modules = list(_as_dict(h114.get("sim_modules_diagnostics")).get("active_modules") or [])
+    h114_modules_json = json.dumps(h114_modules) if h114_modules else "[]"
+    h114_syms = set(_as_dict(h114.get("per_symbol") or h114.get("per_strategy")).keys())
+    default_mlf_url = (
+        _as_dict(mlflow_links.get("NAUTILUS_PREWALL_60D")).get("run_url")
+        or _as_dict(mlflow_links.get("H114_WAVE2_SIM_MODULES_CALIB")).get("run_url")
+        or _as_dict(mlflow_links.get("S5_PAPER_RULE_REPLAY_V1")).get("run_url")
+    )
+
+    out: list[dict[str, Any]] = []
+    for sym in all_symbols:
+        tinfo = trailing_map.get(sym, {})
+        ip = _as_dict(tinfo.get("indicator_interval_profile"))
+        sim_rows = sim_by_sym.get(sym, [])
+        n60_rows = [r for r in sim_rows if r.get("strategy_id") == "NAUTILUS_PREWALL_60D"]
+        # Aggregate Sim E2E avoiding double-counting multiple S5 arms: prefer NAUTILUS_PREWALL_60D
+        # or headline S5 arm B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL, falling back to all sim rows.
+        s5_head_rows = [
+            r
+            for r in sim_rows
+            if r.get("strategy_id") == "S5_PAPER_RULE_REPLAY_V1"
+            and r.get("arm_id") == "B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL"
+        ]
+        agg_source = s5_head_rows or sim_rows
+
+        trades_vals = [
+            int(r["trades_count"]) for r in agg_source if r.get("trades_count") is not None
+        ]
+        fills_vals = [int(r["fills_count"]) for r in agg_source if r.get("fills_count") is not None]
+        wins_vals = [int(r["wins_count"]) for r in agg_source if r.get("wins_count") is not None]
+        losses_vals = [
+            int(r["losses_count"]) for r in agg_source if r.get("losses_count") is not None
+        ]
+        net_vals = [float(r["net_pnl_usd"]) for r in agg_source if r.get("net_pnl_usd") is not None]
+        gross_vals = [
+            float(r["gross_pnl_usd"]) for r in agg_source if r.get("gross_pnl_usd") is not None
+        ]
+        comm_vals = [
+            float(r["commissions_usd"]) for r in agg_source if r.get("commissions_usd") is not None
+        ]
+        lock_vals = [
+            int(r["max_lock_tier_max"]) for r in sim_rows if r.get("max_lock_tier_max") is not None
+        ]
+        ratchet_vals = [
+            int(r["trailing_ratchets"]) for r in sim_rows if r.get("trailing_ratchets") is not None
+        ]
+        tot_trades = sum(trades_vals) if trades_vals else None
+        tot_wins = sum(wins_vals) if wins_vals else None
+        tot_losses = sum(losses_vals) if losses_vals else None
+        sim_wr = (
+            round(tot_wins / tot_trades, 6)
+            if tot_trades and tot_trades > 0 and tot_wins is not None
+            else None
+        )
+        pf_vals = [
+            float(r["profit_factor"])
+            for r in agg_source
+            if r.get("profit_factor") is not None and math.isfinite(float(r["profit_factor"]))
+        ]
+        sim_pf = round(sum(pf_vals) / len(pf_vals), 4) if pf_vals else None
+        n60_row = n60_rows[0] if n60_rows else {}
+
+        tca_p = per_symbol_tca_parity.get(sym, {})
+        stops = _as_dict(tca_p.get("supervised_stops"))
+        act_p = per_symbol_active_paper.get(sym, {})
+        tv_s = per_symbol_tv_staged.get(sym, {})
+        live_t1 = per_symbol_live_tier1.get(sym, {})
+
+        sym_links = _as_dict(by_sym_links.get(sym))
+        ts_link = _as_dict(
+            sym_links.get("NAUTILUS_PREWALL_60D")
+            or sym_links.get("NAUTILUS_H110_PAYOFF_PARITY")
+            or sym_links.get("NAUTILUS_BEAR_2022_SAMPLE")
+            or (next(iter(sym_links.values()), {}) if sym_links else {})
+        )
+        h114_active = bool(h114_modules) and (
+            sym in h114_syms or bool(tinfo.get("in_full_prewall_60")) or sym in sym_links
+        )
+
+        out.append(
+            {
+                "symbol": sym,
+                "catalog_tier": tier_by_sym.get(sym, 3),
+                "in_core_symbols": sym in core_symbols,
+                "in_full_prewall_60": bool(tinfo.get("in_full_prewall_60", False)),
+                "in_bear_2022_2023_13": bool(tinfo.get("in_bear_2022_2023_13", False)),
+                "in_calibrated_27": bool(tinfo.get("in_calibrated_27", False)),
+                "has_tearsheet": sym in by_sym_links,
+                "h114_sim_modules_active": h114_active,
+                "h114_sim_modules_list_json": h114_modules_json,
+                "category": tinfo.get("category"),
+                "archetype": tinfo.get("archetype"),
+                "preferred_side": tinfo.get("preferred_side"),
+                "natr_pct": tinfo.get("natr_pct"),
+                "mover_score": tinfo.get("mover_score"),
+                "rth_min_trailing_pct": tinfo.get("rth_min_trailing_pct"),
+                "premarket_min_trailing_pct": tinfo.get("premarket_min_trailing_pct"),
+                "afterhours_min_trailing_pct": tinfo.get("afterhours_min_trailing_pct"),
+                "overnight_min_trailing_pct": tinfo.get("overnight_min_trailing_pct"),
+                "primary_bar_interval": ip.get("primary_bar_interval"),
+                "confirmation_bar_interval": ip.get("confirmation_bar_interval"),
+                "atr_period": _clean_int(ip.get("atr_period")),
+                "rvol_window_bars": _clean_int(ip.get("rvol_window_bars")),
+                "r_lock_preset": ip.get("r_lock_preset"),
+                "min_reentry_lock_tier": _clean_int(ip.get("min_reentry_lock_tier")),
+                "reentry_cooldown_secs": _clean_int(ip.get("reentry_cooldown_secs")),
+                "adaptive_breakeven_trigger_pct": _clean_float(
+                    ip.get("adaptive_breakeven_trigger_pct"), 6
+                ),
+                "fast_sell_non_noise_reversal_pct": _clean_float(
+                    ip.get("fast_sell_non_noise_reversal_pct"), 6
+                ),
+                "spread_bps": _clean_float(ip.get("spread_bps"), 4),
+                "ultra_liquid_tier": (
+                    bool(ip["ultra_liquid_tier"]) if "ultra_liquid_tier" in ip else None
+                ),
+                "sim_prewall_only": True,
+                "sim_strategies_count": len({str(r["strategy_id"]) for r in sim_rows}),
+                "sim_rows_count": len(sim_rows),
+                "sim_trades_count": tot_trades,
+                "sim_fills_count": sum(fills_vals) if fills_vals else None,
+                "sim_wins_count": tot_wins,
+                "sim_losses_count": tot_losses,
+                "sim_win_rate": sim_wr,
+                "sim_net_pnl_usd": round(sum(net_vals), 4) if net_vals else None,
+                "sim_gross_pnl_usd": round(sum(gross_vals), 4) if gross_vals else None,
+                "sim_commissions_usd": round(sum(comm_vals), 4) if comm_vals else None,
+                "sim_profit_factor": sim_pf,
+                "sim_max_lock_tier_max": max(lock_vals) if lock_vals else None,
+                "sim_trailing_ratchets": sum(ratchet_vals) if ratchet_vals else None,
+                "sim_nautilus_60d_net_pnl_usd": _clean_float(n60_row.get("net_pnl_usd"), 4),
+                "sim_nautilus_60d_win_rate": _clean_float(n60_row.get("win_rate"), 6),
+                "sim_nautilus_60d_profit_factor": _clean_float(n60_row.get("profit_factor"), 4),
+                "paper_postwall_observational": True,
+                "paper_lanes_json": json.dumps(list(tca_p.get("lanes") or [])),
+                "paper_fills_count": _clean_int(tca_p.get("fills_count")),
+                "paper_unique_orders_count": _clean_int(tca_p.get("unique_orders_count")),
+                "paper_mean_is_bps": _clean_float(tca_p.get("mean_is_bps"), 4),
+                "paper_order_mean_is_bps": _clean_float(tca_p.get("order_mean_is_bps"), 4),
+                "paper_notional_weighted_is_bps": _clean_float(
+                    tca_p.get("notional_weighted_is_bps"), 4
+                ),
+                "paper_p95_is_bps": _clean_float(tca_p.get("p95_is_bps"), 4),
+                "paper_mean_markout_60s_bps": _clean_float(tca_p.get("mean_markout_60s_bps"), 4),
+                "paper_total_commission_usd": _clean_float(
+                    tca_p.get("total_commission_usd") if "total_commission_usd" in tca_p else None,
+                    4,
+                ),
+                "paper_total_borrow_fee_usd": _clean_float(
+                    tca_p.get("total_borrow_fee_usd") if "total_borrow_fee_usd" in tca_p else None,
+                    4,
+                ),
+                "paper_supervised_stops_count": _clean_int(stops.get("stops_count")),
+                "paper_supervised_stops_rule612_compliant": (
+                    bool(stops["rule_612_compliant"])
+                    if isinstance(stops.get("rule_612_compliant"), bool)
+                    else None
+                ),
+                "paper_active_trailed_count": _clean_int(act_p.get("positions_count")),
+                "paper_active_max_lock_tier": _clean_int(act_p.get("max_lock_tier")),
+                "paper_fast_sell_armed": (
+                    bool(act_p["fast_sell_armed"]) if "fast_sell_armed" in act_p else None
+                ),
+                "tca_parity_strata_count": _clean_int(tca_p.get("strata_count")),
+                "tca_parity_slippage_drift_bps": _clean_float(tca_p.get("slippage_bps_drift"), 4),
+                "tca_parity_fill_rate_drift": _clean_float(tca_p.get("fill_rate_drift"), 4),
+                "tca_parity_within_2x_envelope": (
+                    bool(tca_p["parity_within_2x_envelope"])
+                    if isinstance(tca_p.get("parity_within_2x_envelope"), bool)
+                    else None
+                ),
+                "tv_staged_tickets_count": _clean_int(tv_s.get("staged_tickets_count")),
+                "tv_staged_presets_count": _clean_int(tv_s.get("staged_presets_count")),
+                "tv_movers_rank": _clean_int(tv_s.get("movers_rank")),
+                "tv_movers_score": _clean_float(tv_s.get("movers_score"), 4),
+                "tv_movers_rvol": _clean_float(tv_s.get("movers_rvol"), 4),
+                "tv_darkpool_trf_ratio": _clean_float(tv_s.get("darkpool_trf_ratio"), 4),
+                "tv_calibrated_category": tv_s.get("calibrated_category"),
+                "live_tier1_has_position": bool(live_t1),
+                "live_tier1_side": live_t1.get("side"),
+                "live_tier1_qty": _clean_float(live_t1.get("qty"), 6),
+                "live_tier1_protected_shares": _clean_float(live_t1.get("protected_shares"), 6),
+                "live_tier1_unprotected_shares": _clean_float(live_t1.get("unprotected_shares"), 6),
+                "live_tier1_ext_hours_protected_shares": _clean_float(
+                    live_t1.get("ext_hours_protected_shares"), 6
+                ),
+                "live_tier1_rule_612_compliant": live_t1.get("rule_612_compliant"),
+                "live_tier1_unrealized_pl_usd": _clean_float(live_t1.get("unrealized_pl"), 4),
+                "tearsheet_html_url": ts_link.get("html_url"),
+                "tearsheet_plotly_json_url": ts_link.get("plotly_json_url"),
+                "tearsheet_plotly_json_path": ts_link.get("plotly_json_path"),
+                "mlflow_run_url": default_mlf_url,
+            }
+        )
+    return out
+
+
 def build_persymbol_e2e_manifest(
     *,
     data_root: Path | None = None,
@@ -1535,6 +2346,7 @@ def build_persymbol_e2e_manifest(
     cutoff_iso: str = PREWALL_CUTOFF_ISO,
     manifest_path: Path | None = None,
     parquet_path: Path | None = None,
+    summary_parquet_path: Path | None = None,
     tearsheets_base_url: str = "http://127.0.0.1:8793/tearsheets",
     mlflow_base_url: str = "http://127.0.0.1:5000",
     grafana_base_url: str = "http://127.0.0.1:3001",
@@ -1542,7 +2354,7 @@ def build_persymbol_e2e_manifest(
     duckdb_ui_url: str = "http://127.0.0.1:4213",
     marimo_url: str = "http://127.0.0.1:2718",
 ) -> dict[str, Any]:
-    """Build and atomically write the unified Per-Symbol 2020-2026 E2E manifest + Parquet table."""
+    """Build and atomically write the unified Per-Symbol 2020-2026 E2E manifest + Parquets."""
     t0 = time.monotonic()
     risk_sha = verify_risk_kernel_sha256()
     cutoff_date = disc.assert_pre_wall_date(cutoff_iso)
@@ -1551,6 +2363,9 @@ def build_persymbol_e2e_manifest(
     manifests_dir = root / "manifests"
     out_manifest = manifest_path or (manifests_dir / "persymbol_e2e_2020_2026_manifest.json")
     out_parquet = parquet_path or (manifests_dir / "persymbol_e2e_2020_2026_rows.parquet")
+    out_summary_parquet = summary_parquet_path or (
+        manifests_dir / "persymbol_unified_summary.parquet"
+    )
 
     coverage_matrix = build_coverage_matrix_2020_2026(root, cutoff_iso=cutoff_date.isoformat())
     s5_rows, s5_meta = aggregate_s5_paper_rule_replay_rows(
@@ -1561,6 +2376,10 @@ def build_persymbol_e2e_manifest(
     )
     trailing_map = load_per_symbol_trailing_and_catalog(root)
     postwall_tca = load_postwall_paper_tca_by_symbol(root)
+    per_symbol_tca_parity = load_per_symbol_tca_parity(root, postwall_tca)
+    per_symbol_live_tier1 = load_per_symbol_live_tier1(root)
+    per_symbol_active_paper = load_per_symbol_active_paper_positions(root)
+    per_symbol_tv_staged = load_per_symbol_tv_staged(root)
 
     sim_cov = _load_json_safe(manifests_dir / "sim_backtest_coverage_manifest.json")
     h109 = _load_first_json(
@@ -1640,6 +2459,7 @@ def build_persymbol_e2e_manifest(
     naut_rows = _extract_nautilus_per_symbol_rows(
         sim_cov=sim_cov,
         h110=h110,
+        h114=h114,
         bear_cat=bear_cat,
         deep_links=deep_links,
     )
@@ -1701,7 +2521,7 @@ def build_persymbol_e2e_manifest(
         rows_df = pl.DataFrame(schema=PARQUET_ROW_SCHEMA)
     _write_parquet_atomic(out_parquet, rows_df)
 
-    # Identify core symbols (full-prewall 60 ∪ bear 13 ∪ calibrated 27 ∪ tearsheet ∪ active paper).
+    # Identify core symbols (full-prewall 60 ∪ bear 13 ∪ calibrated 27 ∪ tearsheet ∪ paper/live).
     core_symbols: set[str] = set()
     for sym, tinfo in trailing_map.items():
         if (
@@ -1712,8 +2532,13 @@ def build_persymbol_e2e_manifest(
             core_symbols.add(sym)
     core_symbols.update(by_sym_links.keys())
     core_symbols.update(postwall_tca.keys())
+    core_symbols.update(per_symbol_tca_parity.keys())
+    core_symbols.update(per_symbol_live_tier1.keys())
+    core_symbols.update(per_symbol_active_paper.keys())
 
-    all_symbols = sorted(core_symbols | {r["symbol"] for r in enriched_rows})
+    all_symbols = sorted(
+        core_symbols | {r["symbol"] for r in enriched_rows} | set(per_symbol_tv_staged.keys())
+    )
     symbol_catalog: list[dict[str, Any]] = []
     for sym in all_symbols:
         tinfo = trailing_map.get(sym, {})
@@ -1722,8 +2547,11 @@ def build_persymbol_e2e_manifest(
         in_bear = bool(tinfo.get("in_bear_2022_2023_13", False))
         in_cal = bool(tinfo.get("in_calibrated_27", False))
         in_paper = sym in postwall_tca
+        in_live = sym in per_symbol_live_tier1
         s5_n = s5_trades_by_sym.get(sym, 0)
         badges: list[str] = []
+        if in_live:
+            badges.append("LiveTier1")
         if has_ts:
             badges.append("Tearsheet")
         if in_bear:
@@ -1739,7 +2567,7 @@ def build_persymbol_e2e_manifest(
         tier = (
             0
             if (has_ts and in_bear)
-            else (1 if has_ts else (2 if (in_60 or in_cal or in_paper) else 3))
+            else (1 if (has_ts or in_live) else (2 if (in_60 or in_cal or in_paper) else 3))
         )
         symbol_catalog.append(
             {
@@ -1751,12 +2579,60 @@ def build_persymbol_e2e_manifest(
                 "in_bear_2022_2023_13": in_bear,
                 "in_calibrated_27": in_cal,
                 "has_postwall_paper_tca": in_paper,
+                "has_live_tier1_position": in_live,
                 "s5_trades": s5_n,
             }
         )
     symbol_catalog.sort(
         key=lambda item: (int(item["tier"]), -int(item["s5_trades"]), item["value"])
     )
+
+    summary_rows = _build_unified_summary_rows(
+        all_symbols=all_symbols,
+        core_symbols=core_symbols,
+        symbol_catalog=symbol_catalog,
+        enriched_rows=enriched_rows,
+        trailing_map=trailing_map,
+        per_symbol_tca_parity=per_symbol_tca_parity,
+        per_symbol_active_paper=per_symbol_active_paper,
+        per_symbol_tv_staged=per_symbol_tv_staged,
+        per_symbol_live_tier1=per_symbol_live_tier1,
+        by_sym_links=by_sym_links,
+        mlflow_links=mlflow_links,
+        h114=h114,
+    )
+    if summary_rows:
+        summary_df = pl.DataFrame(summary_rows, schema=UNIFIED_SUMMARY_SCHEMA)
+    else:
+        summary_df = pl.DataFrame(schema=UNIFIED_SUMMARY_SCHEMA)
+    _write_parquet_atomic(out_summary_parquet, summary_df)
+
+    n_trials_cum = read_trial_ledger_cumulative_k(manifests_dir / "prewall_trial_ledger.jsonl")
+    provenance_bundle = build_provenance_bundle(
+        study_id="persymbol_e2e_2020_2026_manifest",
+        fill_model="NAUTILUS_L1_PLUS_HFTBACKTEST_QUEUE",
+        latency_model="SIM_CAL_ALPACA_1000RPM",
+        cost_table={
+            "sim_1x_bps": 4.0,
+            "sim_2x_bps": 8.0,
+            "paper_live_observed_tca_symbols": len(postwall_tca),
+        },
+        seed=0,
+        claim_ceiling="PREWALL_FALSIFICATION_PAPER_ONLY",
+        n_trials_cumulative=n_trials_cum,
+        dataset_frame=summary_df if summary_df.height > 0 else rows_df,
+        dataset_metadata={
+            "unique_symbols_count": len(all_symbols),
+            "core_symbols_count": len(core_symbols),
+            "parquet_rows_count": len(enriched_rows),
+            "unified_summary_rows_count": len(summary_rows),
+            "strategies_present": sorted(strategies_seen),
+        },
+        data_root=root,
+        split_config=SplitConfigV1(prewall_cutoff=cutoff_date.isoformat()),
+        repo_root=REPO_ROOT,
+    )
+    provenance_dict = provenance_bundle.model_dump(mode="json")
 
     core_symbol_rows = [r for r in enriched_rows if r["symbol"] in core_symbols]
 
@@ -1772,8 +2648,12 @@ def build_persymbol_e2e_manifest(
         "asset_classes": ["US_EQUITIES", "US_OPTIONS"],
         "crypto_excluded": True,
         "zero_custom_html_js": True,
+        "provenance": provenance_dict["manifest"],
+        "provenance_bundle": provenance_dict,
         "parquet_rows_path": str(out_parquet),
         "parquet_rows_count": len(enriched_rows),
+        "unified_summary_parquet_path": str(out_summary_parquet),
+        "unified_summary_rows_count": len(summary_rows),
         "core_symbol_rows_count": len(core_symbol_rows),
         "unique_symbols_count": len(all_symbols),
         "core_symbols_count": len(core_symbols),
@@ -1785,6 +2665,10 @@ def build_persymbol_e2e_manifest(
         "per_symbol_trailing_and_risk": {sym: trailing_map[sym] for sym in sorted(trailing_map)},
         "core_symbol_rows": core_symbol_rows,
         "postwall_paper_tca_by_symbol": postwall_tca,
+        "per_symbol_tca_parity": per_symbol_tca_parity,
+        "per_symbol_active_paper_positions": per_symbol_active_paper,
+        "per_symbol_tv_staged": per_symbol_tv_staged,
+        "per_symbol_live_tier1": per_symbol_live_tier1,
         "postwall_recent_regime_summary": postwall_recent_regime,
         "upstream_deep_links": deep_links,
         "elapsed_secs": round(time.monotonic() - t0, 2),
@@ -1802,6 +2686,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cutoff-iso", type=str, default=PREWALL_CUTOFF_ISO)
     parser.add_argument("--manifest-path", type=Path, default=None)
     parser.add_argument("--parquet-path", type=Path, default=None)
+    parser.add_argument("--summary-parquet-path", type=Path, default=None)
     return parser.parse_args(argv)
 
 
@@ -1813,6 +2698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cutoff_iso=args.cutoff_iso,
         manifest_path=args.manifest_path,
         parquet_path=args.parquet_path,
+        summary_parquet_path=args.summary_parquet_path,
     )
     print(
         json.dumps(
@@ -1823,10 +2709,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "unique_symbols_count": doc["unique_symbols_count"],
                 "core_symbols_count": doc["core_symbols_count"],
                 "parquet_rows_count": doc["parquet_rows_count"],
+                "unified_summary_rows_count": doc["unified_summary_rows_count"],
                 "strategies_present": doc["strategies_present"],
                 "coverage_years": [r["year"] for r in doc["coverage_matrix_2020_2026"]],
                 "postwall_paper_tca_symbols": len(doc["postwall_paper_tca_by_symbol"]),
+                "tca_parity_symbols": len(doc["per_symbol_tca_parity"]),
+                "live_tier1_symbols": len(doc["per_symbol_live_tier1"]),
+                "tv_staged_symbols": len(doc["per_symbol_tv_staged"]),
                 "parquet_rows_path": doc["parquet_rows_path"],
+                "unified_summary_parquet_path": doc["unified_summary_parquet_path"],
                 "elapsed_secs": doc["elapsed_secs"],
             },
             indent=2,
