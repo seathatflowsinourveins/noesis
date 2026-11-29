@@ -7,13 +7,16 @@ import math
 import os
 import shutil
 import tempfile
+import threading
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import duckdb
 import polars as pl
+from opentelemetry.metrics import Observation
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import (
     InMemoryMetricReader,
@@ -715,7 +718,7 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
             if qty_v is not None and ext_v is not None:
                 ext_v = min(qty_v, ext_v)
             r612_raw = position.get("existing_stops_rule_612_compliant")
-            r612_v = float(1.0 if r612_raw is True else 0.0) if isinstance(r612_raw, bool) else 0.0
+            r612_v = float(r612_raw) if isinstance(r612_raw, bool) else None
             upl_raw = position.get("unrealized_pl")
             upl_v = (
                 float(upl_raw)
@@ -1988,7 +1991,9 @@ def _emit_persymbol_prometheus_gauges(
         sym = str(pos["symbol"]).strip().upper()
         side = str(pos.get("side") or "LONG").strip().upper()
         for key, g in live_gauges.items():
-            g.labels(sym, side).set(float(pos.get(key) or 0.0))
+            value = pos.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                g.labels(sym, side).set(value)
 
     paper_gauges = {
         key: Gauge(prom_name, desc, ("symbol",), registry=reg)
@@ -2344,6 +2349,10 @@ def _otel_name_from_prom(prom_name: str, prefix_dot: str, prefix_prom: str) -> s
     return prefix_dot + prom_name.removeprefix(prefix_prom)
 
 
+_RULE612_OTEL_LOCK = threading.Lock()
+_RULE612_OTEL_SNAPSHOTS: WeakKeyDictionary[Any, dict[tuple[str, str], float]] = WeakKeyDictionary()
+
+
 def _emit_persymbol_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
     live_src = manifest.get("live_tier1_telemetry")
     live_positions = live_src.get("open_positions") if isinstance(live_src, dict) else []
@@ -2356,16 +2365,40 @@ def _emit_persymbol_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
             unit="",
         )
         for key, prom_name, _ in _LIVE_POSITION_GAUGE_SPECS
+        if key != "rule612_compliant"
     }
+    r612_obs: dict[tuple[str, str], float] = {}
     for pos in live_positions or ():
         if not isinstance(pos, dict) or not pos.get("symbol"):
             continue
-        attrs = {
-            "symbol": str(pos["symbol"]).strip().upper(),
-            "side": str(pos.get("side") or "LONG").strip().upper(),
-        }
+        sym = str(pos["symbol"]).strip().upper()
+        side = str(pos.get("side") or "LONG").strip().upper()
+        attrs = {"symbol": sym, "side": side}
         for key, g in live_g.items():
-            g.set(float(pos.get(key) or 0.0), attrs)
+            value = pos.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                g.set(value, attrs)
+        r612_val = pos.get("rule612_compliant")
+        if isinstance(r612_val, (int, float)) and not isinstance(r612_val, bool):
+            r612_obs[(sym, side)] = float(r612_val)
+
+    with _RULE612_OTEL_LOCK:
+        need_register = meter not in _RULE612_OTEL_SNAPSHOTS
+        _RULE612_OTEL_SNAPSHOTS[meter] = r612_obs
+        if need_register:
+
+            def _observe_rule612(_options: Any, m: Any = meter) -> list[Observation]:
+                with _RULE612_OTEL_LOCK:
+                    snap = dict(_RULE612_OTEL_SNAPSHOTS.get(m, {}))
+                return [
+                    Observation(val, {"symbol": s, "side": sd}) for (s, sd), val in snap.items()
+                ]
+
+            meter.create_observable_gauge(
+                "tier0.live.position.rule612_compliant",
+                callbacks=[_observe_rule612],
+                unit="",
+            )
 
     paper_g = {
         key: meter.create_gauge(
