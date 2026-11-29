@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 295,
+    "repository_files_count": 296,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -1202,6 +1202,7 @@
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",
     "tests/test_tca_parity.py",
+    "tests/test_tv_8pm_e2e_readiness.py",
     "tests/test_tv_automation.py",
     "tests/test_xerj_ollama_config.py",
     "upstream-map.toml",

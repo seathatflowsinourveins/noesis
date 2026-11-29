@@ -529,11 +529,35 @@ docker-restart svc:
 ibkr-up:
     #!/usr/bin/env bash
     set -euo pipefail
-    if ss -lntH | grep -Eq ':(4001|7496|8798|8796)\b'; then
-      echo "ibkr-up FAIL: forbidden live IBKR port listening (4001/7496/8798/8796)" >&2
+    ss_out="$(ss -lntH)"
+    if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
+      echo "ibkr-up FAIL: forbidden live IBKR or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     fi
-    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60
+    if ! docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml up -d --wait --wait-timeout 60; then
+      novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
+      ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
+      if [[ "$ibkr_state" == "running" ]]; then
+        echo "ibkr-up NOTICE: ibkr-paper container is running but not healthy yet (human 2FA pending). Complete IBKR Paper 2FA at: ${novnc_url}" >&2
+        if [[ ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) && -z "${CI:-}" && "${NOESIS_LOGIN_DRY_RUN:-0}" != "1" ]]; then
+          if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user start ibkr-paper-novnc.service >/dev/null 2>&1 || true
+          fi
+          chrome_bin=""
+          if [[ -x /usr/bin/google-chrome ]]; then
+            chrome_bin="/usr/bin/google-chrome"
+          else
+            chrome_bin="$(command -v google-chrome 2>/dev/null || true)"
+          fi
+          if [[ -n "$chrome_bin" ]]; then
+            setsid -f "$chrome_bin" --new-window "$novnc_url" </dev/null >/tmp/noesis-login-launch.log 2>&1
+          elif command -v xdg-open >/dev/null 2>&1; then
+            setsid -f xdg-open "$novnc_url" </dev/null >/tmp/noesis-login-launch.log 2>&1
+          fi
+        fi
+      fi
+      exit 1
+    fi
 
 # Start standalone IBKR Paper Gateway (-p ibkr-paper, fail-closed zero live ports)
 [windows]
@@ -877,6 +901,27 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
           break
         fi
         if [[ "$ibkr_attempt" -ge 3 ]]; then
+          novnc_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
+          ibkr_state="$(docker inspect -f '{{ "{{.State.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
+          if [[ "$ibkr_state" == "running" ]]; then
+            echo "prod-sync NOTICE: ibkr-paper container is running but not healthy yet (human 2FA pending). Complete IBKR Paper 2FA at: ${novnc_url}" >&2
+            if [[ ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) && -z "${CI:-}" && "${NOESIS_LOGIN_DRY_RUN:-0}" != "1" ]]; then
+              if command -v systemctl >/dev/null 2>&1; then
+                systemctl --user start ibkr-paper-novnc.service >/dev/null 2>&1 || true
+              fi
+              chrome_bin=""
+              if [[ -x /usr/bin/google-chrome ]]; then
+                chrome_bin="/usr/bin/google-chrome"
+              else
+                chrome_bin="$(command -v google-chrome 2>/dev/null || true)"
+              fi
+              if [[ -n "$chrome_bin" ]]; then
+                setsid -f "$chrome_bin" --new-window "$novnc_url" </dev/null >/tmp/noesis-login-launch.log 2>&1
+              elif command -v xdg-open >/dev/null 2>&1; then
+                setsid -f xdg-open "$novnc_url" </dev/null >/tmp/noesis-login-launch.log 2>&1
+              fi
+            fi
+          fi
           echo "prod-sync FAIL: docker compose -p ibkr-paper up failed after 3 attempts" >&2
           exit 1
         fi
@@ -1331,6 +1376,345 @@ cockpit:
 [windows]
 cockpit:
     wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -e bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; TIER0_REPO_ROOT=/mnt/z/noesis just cockpit'
+
+# Auto-launch needed (or all) human-login portals & dashboards (IBKR 2FA noVNC, TradingView, Alpaca, FINOS) fail-closed
+[unix]
+login-launch mode="needed" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode="{{mode}}"
+    if [[ "$mode" != "needed" && "$mode" != "all" ]]; then
+      echo "login-launch FAIL: mode must be 'needed' or 'all' (got: '${mode}')" >&2
+      exit 2
+    fi
+    dry_run=0
+    if [[ "${NOESIS_LOGIN_DRY_RUN:-0}" == "1" ]]; then
+      dry_run=1
+    fi
+    for arg in {{args}}; do
+      case "$arg" in
+        --dry-run) dry_run=1 ;;
+        *)
+          echo "login-launch FAIL: unknown argument '${arg}' (expected: --dry-run)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    ss_out="$(ss -lntH)"
+    if printf '%s\n' "$ss_out" | grep -Eq ':(4001|7496|8798|8796|9223)\b'; then
+      echo "login-launch FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    fi
+    data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    manifests="${data_root}/manifests"
+    exec_status_path="${manifests}/paper_farm_execution_status.json"
+    tv_receipt_path="${manifests}/tv_sota_pack/tv_mcp_sync_receipt.json"
+    tier1_path="${manifests}/live_account_tier1_telemetry_manifest.json"
+    ibkr_url="http://127.0.0.1:6080/vnc.html?autoconnect=true"
+    tv_url="https://www.tradingview.com/chart/"
+    alpaca_url="https://app.alpaca.markets/"
+    finos_url="http://localhost:1420/"
+    ibkr_needed=0
+    if [[ -n "${NOESIS_LOGIN_IBKR_HEALTH:-}" ]]; then
+      ibkr_health="${NOESIS_LOGIN_IBKR_HEALTH}"
+    elif command -v docker >/dev/null 2>&1; then
+      ibkr_health="$(docker inspect -f '{{ "{{.State.Health.Status}}" }}' ibkr-paper 2>/dev/null || echo "missing")"
+    else
+      ibkr_health="docker_unavailable"
+    fi
+    if [[ "$ibkr_health" != "healthy" ]]; then
+      ibkr_needed=1
+    fi
+    if [[ -r "$exec_status_path" ]]; then
+      if grep -Fq "du_account_unresolved" "$exec_status_path"; then
+        ibkr_needed=1
+      elif jq -e '
+        (.ibkr_gateway_ready == false)
+        or (.venue_order_handles.ibkr_gateway_ready == false)
+        or (.active_ready_rpm == 0)
+        or (.venue_order_handles.active_ready_rpm == 0)
+        or (.venue_order_handles.per_account.IBKR_DU_4002.active_ready_rpm == 0)
+      ' "$exec_status_path" >/dev/null 2>&1; then
+        ibkr_needed=1
+      fi
+    fi
+    tv_needed=0
+    if [[ -r "$tv_receipt_path" ]]; then
+      if jq -e '
+        (.official_tv_mcp.authenticated != true)
+        or (([.pine_cloud_validations[]? | select(type == "object" and .sha256_matches_cloud == false)] | length) > 0)
+      ' "$tv_receipt_path" >/dev/null 2>&1; then
+        tv_needed=1
+      fi
+    fi
+    alpaca_needed=0
+    if [[ -r "$tier1_path" ]]; then
+      if jq -e '
+        ((.live_unprotected_shares_count // 0) > 0)
+        or ((.lossless_coverage_audit.live_unprotected_shares_count // 0) > 0)
+        or (
+          if (.entry_hold | type) == "object" then
+            if (.entry_hold | has("held")) then (.entry_hold.held == true)
+            else ((.entry_hold | length) > 0)
+            end
+          elif (.entry_hold | type) == "array" or (.entry_hold | type) == "string" then
+            ((.entry_hold | length) > 0)
+          elif (.entry_hold | type) == "boolean" then
+            (.entry_hold == true)
+          else
+            false
+          end
+        )
+        or ([(.positions // [])[], (.open_positions // [])[]] | any(type == "object" and .would_exit_immediately == true))
+      ' "$tier1_path" >/dev/null 2>&1; then
+        alpaca_needed=1
+      fi
+    fi
+    needed_count=$((ibkr_needed + tv_needed + alpaca_needed))
+    target_names=()
+    target_labels=()
+    target_urls=()
+    add_target() {
+      target_names+=("$1")
+      target_labels+=("$2")
+      target_urls+=("$3")
+    }
+    if [[ "$mode" == "all" || "$ibkr_needed" -eq 1 ]]; then
+      add_target "ibkr" "IBKR Paper 2FA" "$ibkr_url"
+    fi
+    if [[ "$mode" == "all" || "$tv_needed" -eq 1 ]]; then
+      add_target "tv" "TradingView Cloud" "$tv_url"
+    fi
+    if [[ "$mode" == "all" || "$alpaca_needed" -eq 1 ]]; then
+      add_target "alpaca" "Alpaca Live Dashboard" "$alpaca_url"
+    fi
+    if [[ "$mode" == "all" ]]; then
+      add_target "finos" "FINOS Workspace" "$finos_url"
+    fi
+    if [[ "${#target_names[@]}" -eq 0 ]]; then
+      targets_csv="none"
+    else
+      targets_csv="$(IFS=,; printf '%s' "${target_names[*]}")"
+    fi
+    echo "=== Tier-0 SOTA Login Auto-Launcher (mode=${mode}, dry_run=${dry_run}) ==="
+    if [[ "$tv_needed" -eq 1 ]]; then
+      echo "[HINT] TradingView Cloud/Pine sync needed: run 'claude' -> '/mcp' to re-auth TradingView MCP OAuth or open Pine Editor"
+    fi
+    if [[ "${#target_urls[@]}" -eq 0 ]]; then
+      echo "  All checks clear; zero login portals needed."
+    else
+      for i in "${!target_urls[@]}"; do
+        printf '  %-22s: %s\n' "${target_labels[$i]}" "${target_urls[$i]}"
+      done
+      if [[ "$dry_run" -eq 0 ]]; then
+        if [[ "$ibkr_needed" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+          systemctl --user start ibkr-paper-novnc.service >/dev/null 2>&1 || true
+        fi
+        if [[ ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) && -z "${CI:-}" ]]; then
+          chrome_bin=""
+          if [[ -x /usr/bin/google-chrome ]]; then
+            chrome_bin="/usr/bin/google-chrome"
+          else
+            chrome_bin="$(command -v google-chrome 2>/dev/null || true)"
+          fi
+          if [[ -n "$chrome_bin" ]]; then
+            setsid -f "$chrome_bin" --new-window "${target_urls[@]}" </dev/null >/tmp/noesis-login-launch.log 2>&1
+          elif command -v xdg-open >/dev/null 2>&1; then
+            for u in "${target_urls[@]}"; do
+              setsid -f xdg-open "$u" </dev/null >/tmp/noesis-login-launch.log 2>&1
+            done
+          else
+            echo "[NOTICE] No GUI browser (google-chrome or xdg-open) found on PATH; open URLs above manually."
+          fi
+        else
+          echo "[NOTICE] Headless/CI environment (DISPLAY/WAYLAND_DISPLAY unset or CI set); skipping GUI browser launch."
+        fi
+      fi
+    fi
+    echo "LOGIN_LAUNCH_OK=1 mode=${mode} dry_run=${dry_run} needed_count=${needed_count} targets=${targets_csv}"
+
+# Auto-launch needed (or all) human-login portals & dashboards (IBKR 2FA noVNC, TradingView, Alpaca, FINOS) fail-closed
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+login-launch mode="needed" *args:
+    $ErrorActionPreference = 'Stop'
+    $mode = if ($args.Count -gt 0) { [string]$args[0] } else { 'needed' }
+    if ($mode -ne 'needed' -and $mode -ne 'all') {
+        [Console]::Error.WriteLine("login-launch FAIL: mode must be 'needed' or 'all' (got: '$mode')")
+        exit 2
+    }
+    $dryRun = if ($env:NOESIS_LOGIN_DRY_RUN -eq '1') { 1 } else { 0 }
+    if ($args.Count -gt 1) {
+        foreach ($arg in $args[1..($args.Count - 1)]) {
+            if ($arg -eq '--dry-run') {
+                $dryRun = 1
+            } else {
+                [Console]::Error.WriteLine("login-launch FAIL: unknown argument '$arg' (expected: --dry-run)")
+                exit 2
+            }
+        }
+    }
+    if (Get-Command Get-NetTCPConnection -ErrorAction SilentlyContinue) {
+        $badPorts = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
+        if ($badPorts.Count -gt 0) {
+            [Console]::Error.WriteLine('login-launch FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
+            exit 1
+        }
+    }
+    $dataRoot = if ($env:TIER0_DATA_ROOT) { $env:TIER0_DATA_ROOT } else { 'Z:/sota-data' }
+    $manifests = Join-Path $dataRoot 'manifests'
+    $execStatusPath = Join-Path $manifests 'paper_farm_execution_status.json'
+    $tvReceiptPath = Join-Path $manifests 'tv_sota_pack/tv_mcp_sync_receipt.json'
+    $tier1Path = Join-Path $manifests 'live_account_tier1_telemetry_manifest.json'
+    $ibkrUrl = 'http://127.0.0.1:6080/vnc.html?autoconnect=true'
+    $tvUrl = 'https://www.tradingview.com/chart/'
+    $alpacaUrl = 'https://app.alpaca.markets/'
+    $finosUrl = 'http://localhost:1420/'
+    $ibkrNeeded = 0
+    if ($env:NOESIS_LOGIN_IBKR_HEALTH) {
+        $ibkrHealth = $env:NOESIS_LOGIN_IBKR_HEALTH.Trim()
+    } elseif (Get-Command docker -ErrorAction SilentlyContinue) {
+        try {
+            $rawH = (& docker inspect -f '{{ "{{.State.Health.Status}}" }}' ibkr-paper 2>$null)
+            $ibkrHealth = if ($rawH) { ([string]$rawH).Trim() } else { 'missing' }
+        } catch {
+            $ibkrHealth = 'missing'
+        }
+    } elseif ($dryRun -eq 0 -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        try {
+            $rawH = (& wsl.exe -d Noesis-SOTA -- docker inspect -f '{{ "{{.State.Health.Status}}" }}' ibkr-paper 2>$null)
+            $ibkrHealth = if ($rawH) { ([string]$rawH).Trim() } else { 'missing' }
+        } catch {
+            $ibkrHealth = 'missing'
+        }
+    } else {
+        $ibkrHealth = 'docker_unavailable'
+    }
+    if ($ibkrHealth -ne 'healthy') {
+        $ibkrNeeded = 1
+    }
+    if (Test-Path -LiteralPath $execStatusPath) {
+        $execRaw = Get-Content -LiteralPath $execStatusPath -Raw -Encoding UTF8
+        if ($execRaw -match 'du_account_unresolved') {
+            $ibkrNeeded = 1
+        } else {
+            try {
+                $execDoc = $execRaw | ConvertFrom-Json
+                if (
+                    ($execDoc.ibkr_gateway_ready -eq $false) -or
+                    ($execDoc.venue_order_handles -and $execDoc.venue_order_handles.ibkr_gateway_ready -eq $false) -or
+                    ($null -ne $execDoc.active_ready_rpm -and [int]$execDoc.active_ready_rpm -eq 0) -or
+                    ($execDoc.venue_order_handles -and $null -ne $execDoc.venue_order_handles.active_ready_rpm -and [int]$execDoc.venue_order_handles.active_ready_rpm -eq 0) -or
+                    ($execDoc.venue_order_handles -and $execDoc.venue_order_handles.per_account -and $execDoc.venue_order_handles.per_account.IBKR_DU_4002 -and $null -ne $execDoc.venue_order_handles.per_account.IBKR_DU_4002.active_ready_rpm -and [int]$execDoc.venue_order_handles.per_account.IBKR_DU_4002.active_ready_rpm -eq 0)
+                ) {
+                    $ibkrNeeded = 1
+                }
+            } catch {
+                $ibkrNeeded = $ibkrNeeded
+            }
+        }
+    }
+    $tvNeeded = 0
+    if (Test-Path -LiteralPath $tvReceiptPath) {
+        try {
+            $tvDoc = Get-Content -LiteralPath $tvReceiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $tvDoc.official_tv_mcp -or $tvDoc.official_tv_mcp.authenticated -ne $true) {
+                $tvNeeded = 1
+            } elseif ($tvDoc.pine_cloud_validations) {
+                $vals = if ($tvDoc.pine_cloud_validations -is [System.Array]) {
+                    $tvDoc.pine_cloud_validations
+                } else {
+                    @($tvDoc.pine_cloud_validations.PSObject.Properties | ForEach-Object { $_.Value })
+                }
+                foreach ($v in $vals) {
+                    if ($v -and $v.sha256_matches_cloud -eq $false) {
+                        $tvNeeded = 1
+                        break
+                    }
+                }
+            }
+        } catch {
+            $tvNeeded = $tvNeeded
+        }
+    }
+    $alpacaNeeded = 0
+    if (Test-Path -LiteralPath $tier1Path) {
+        try {
+            $t1Doc = Get-Content -LiteralPath $tier1Path -Raw -Encoding UTF8 | ConvertFrom-Json
+            $unprot = 0.0
+            if ($null -ne $t1Doc.live_unprotected_shares_count) {
+                $unprot = [double]$t1Doc.live_unprotected_shares_count
+            } elseif ($t1Doc.lossless_coverage_audit -and $null -ne $t1Doc.lossless_coverage_audit.live_unprotected_shares_count) {
+                $unprot = [double]$t1Doc.lossless_coverage_audit.live_unprotected_shares_count
+            }
+            if ($unprot -gt 0) {
+                $alpacaNeeded = 1
+            }
+            if ($alpacaNeeded -eq 0 -and $null -ne $t1Doc.entry_hold) {
+                $eh = $t1Doc.entry_hold
+                if ($eh -is [bool]) {
+                    if ($eh) { $alpacaNeeded = 1 }
+                } elseif ($eh -is [string]) {
+                    if ($eh.Length -gt 0) { $alpacaNeeded = 1 }
+                } elseif ($eh -is [System.Array]) {
+                    if ($eh.Count -gt 0) { $alpacaNeeded = 1 }
+                } elseif ($eh.PSObject.Properties.Name -contains 'held') {
+                    if ($eh.held -eq $true) { $alpacaNeeded = 1 }
+                } elseif (@($eh.PSObject.Properties).Count -gt 0) {
+                    $alpacaNeeded = 1
+                }
+            }
+            if ($alpacaNeeded -eq 0) {
+                $posList = @()
+                if ($t1Doc.positions) { $posList += @($t1Doc.positions) }
+                if ($t1Doc.open_positions) { $posList += @($t1Doc.open_positions) }
+                foreach ($p in $posList) {
+                    if ($p -and $p.would_exit_immediately -eq $true) {
+                        $alpacaNeeded = 1
+                        break
+                    }
+                }
+            }
+        } catch {
+            $alpacaNeeded = $alpacaNeeded
+        }
+    }
+    $neededCount = $ibkrNeeded + $tvNeeded + $alpacaNeeded
+    $targetNames = [System.Collections.Generic.List[string]]::new()
+    $targetLabels = [System.Collections.Generic.List[string]]::new()
+    $targetUrls = [System.Collections.Generic.List[string]]::new()
+    if ($mode -eq 'all' -or $ibkrNeeded -eq 1) {
+        $targetNames.Add('ibkr'); $targetLabels.Add('IBKR Paper 2FA'); $targetUrls.Add($ibkrUrl)
+    }
+    if ($mode -eq 'all' -or $tvNeeded -eq 1) {
+        $targetNames.Add('tv'); $targetLabels.Add('TradingView Cloud'); $targetUrls.Add($tvUrl)
+    }
+    if ($mode -eq 'all' -or $alpacaNeeded -eq 1) {
+        $targetNames.Add('alpaca'); $targetLabels.Add('Alpaca Live Dashboard'); $targetUrls.Add($alpacaUrl)
+    }
+    if ($mode -eq 'all') {
+        $targetNames.Add('finos'); $targetLabels.Add('FINOS Workspace'); $targetUrls.Add($finosUrl)
+    }
+    $targetsCsv = if ($targetNames.Count -eq 0) { 'none' } else { ($targetNames -join ',') }
+    Write-Host "=== Tier-0 SOTA Login Auto-Launcher (mode=$mode, dry_run=$dryRun) ==="
+    if ($tvNeeded -eq 1) {
+        Write-Host "[HINT] TradingView Cloud/Pine sync needed: run 'claude' -> '/mcp' to re-auth TradingView MCP OAuth or open Pine Editor"
+    }
+    if ($targetUrls.Count -eq 0) {
+        Write-Host '  All checks clear; zero login portals needed.'
+    } else {
+        for ($i = 0; $i -lt $targetUrls.Count; $i++) {
+            Write-Host ('  {0,-22}: {1}' -f $targetLabels[$i], $targetUrls[$i])
+        }
+        if ($dryRun -eq 0) {
+            foreach ($u in $targetUrls) {
+                Start-Process $u
+            }
+        }
+    }
+    Write-Host "LOGIN_LAUNCH_OK=1 mode=$mode dry_run=$dryRun needed_count=$neededCount targets=$targetsCsv"
 
 # Inspect Orca native multi-account OAuth headroom (read-only)
 account-status:

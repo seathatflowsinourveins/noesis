@@ -2489,3 +2489,205 @@ def test_just_stack_status_template_escaping() -> None:
         )
         assert proc.returncode == 0, f"just {subcmd} stack-status failed: {proc.stderr}"
         assert expected_out in (proc.stdout + proc.stderr)
+
+
+def _extract_parsed_urls(text: str) -> set[tuple[str, str, str, str]]:
+    """Extract exact parsed (scheme, netloc, path, query) tuples from URLs in text."""
+    from urllib.parse import urlparse
+
+    return {
+        (p.scheme, p.netloc, p.path, p.query)
+        for token in re.findall(r"https?://[^\s'\"`]+", text)
+        for p in (urlparse(token),)
+    }
+
+
+def test_ibkr_up_and_prod_sync_fail_closed_novnc_2fa_recipes() -> None:
+    """Verify ibkr-up and prod-sync reference ibkr-paper-novnc/6080 and forbid live/CDP ports."""
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    forbidden_ports = (*LIVE_PORTS, "9223")
+    ibkr_url_tuple = ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true")
+    tv_url_tuple = ("https", "www.tradingview.com", "/chart/", "")
+    alpaca_url_tuple = ("https", "app.alpaca.markets", "/", "")
+    finos_url_tuple = ("http", "localhost:1420", "/", "")
+
+    for recipe_name in ("ibkr-up", "prod-sync"):
+        bodies = _just_recipe_bodies(just_txt, recipe_name)
+        assert "unix" in bodies, f"justfile missing [unix] {recipe_name}"
+        body = bodies["unix"]
+        for port in forbidden_ports:
+            assert port in body, f"{recipe_name} missing forbidden-port guard for {port}"
+        assert "ibkr-paper-novnc.service" in body, f"{recipe_name} missing ibkr-paper-novnc.service"
+        assert ibkr_url_tuple in _extract_parsed_urls(body), (
+            f"{recipe_name} missing 6080/vnc.html?autoconnect=true"
+        )
+        assert "NOESIS_LOGIN_DRY_RUN" in body
+        assert "setsid -f" in body
+
+    login_bodies = _just_recipe_bodies(just_txt, "login-launch")
+    assert set(login_bodies) == {"unix", "windows"}, (
+        f"justfile must define [unix] and [windows] login-launch; got {sorted(login_bodies)}"
+    )
+    for os_name, body in login_bodies.items():
+        for port in forbidden_ports:
+            assert port in body, f"{os_name} login-launch missing forbidden-port guard for {port}"
+        assert "LOGIN_LAUNCH_OK=1" in body, os_name
+        parsed_urls = _extract_parsed_urls(body)
+        assert ibkr_url_tuple in parsed_urls, os_name
+        assert tv_url_tuple in parsed_urls, os_name
+        assert alpaca_url_tuple in parsed_urls, os_name
+        assert finos_url_tuple in parsed_urls, os_name
+
+
+def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
+    """Verify just login-launch --dry-run across all-clear, all-3-needed, and all modes."""
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    data_root = tmp_path / "sota-data"
+    manifests = data_root / "manifests"
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir(parents=True)
+
+    # Shim google-chrome / xdg-open in a private bin dir to prove zero GUI invocations occur.
+    shim_bin = tmp_path / "shim-bin"
+    shim_bin.mkdir()
+    browser_log = tmp_path / "browser_invocations.log"
+    for tool_name in ("google-chrome", "xdg-open"):
+        shim = shim_bin / tool_name
+        shim.write_text(
+            f"#!/usr/bin/env bash\necho '{tool_name}' >> {str(browser_log)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+
+    def _run_login(
+        mode: str, *extra: str, ibkr_health: str = "healthy"
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["TIER0_DATA_ROOT"] = str(data_root)
+        env["NOESIS_LOGIN_IBKR_HEALTH"] = ibkr_health
+        env["DISPLAY"] = ":0"
+        env.pop("CI", None)
+        env["PATH"] = f"{shim_bin}:{env.get('PATH', '')}"
+        return subprocess.run(
+            [just_bin, "login-launch", mode, *extra],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def _assert_no_secrets(text: str) -> None:
+        for bad in ("sk-", "PK", "AKIA", "AGE-SECRET-KEY-", "-----BEGIN"):
+            assert bad not in text, f"Unexpected secret marker {bad!r} in output"
+
+    # 1. All-clear manifests -> needed_count=0 targets=none
+    (manifests / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "venue_order_handles": {
+                    "ibkr_gateway_ready": True,
+                    "active_ready_rpm": 6000,
+                    "per_account": {"IBKR_DU_4002": {"active_ready_rpm": 3000}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps(
+            {
+                "official_tv_mcp": {"authenticated": True, "status": "OK"},
+                "pine_cloud_validations": {
+                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": True}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "live_unprotected_shares_count": 0,
+                "entry_hold": {"held": False, "cause": None, "positions": []},
+                "open_positions": [{"symbol": "NVDA", "would_exit_immediately": False}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res_clear = _run_login("needed", "--dry-run", ibkr_health="healthy")
+    assert res_clear.returncode == 0, res_clear.stdout + res_clear.stderr
+    assert "LOGIN_LAUNCH_OK=1 mode=needed dry_run=1 needed_count=0 targets=none" in res_clear.stdout
+    _assert_no_secrets(res_clear.stdout + res_clear.stderr)
+    assert not browser_log.exists()
+
+    # 2. All-3-needed -> needed_count=3 targets=ibkr,tv,alpaca
+    (manifests / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "DEGRADED",
+                "reason": "du_account_unresolved",
+                "venue_order_handles": {
+                    "ibkr_gateway_ready": False,
+                    "active_ready_rpm": 0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps(
+            {
+                "official_tv_mcp": {"authenticated": False, "status": "UNAUTHENTICATED"},
+                "pine_cloud_validations": {
+                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": False}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "live_unprotected_shares_count": 2,
+                "entry_hold": {"held": True, "cause": "PROTECTION_GAP", "positions": ["ANT"]},
+                "open_positions": [{"symbol": "ANT", "would_exit_immediately": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res_needed = _run_login("needed", "--dry-run", ibkr_health="starting")
+    assert res_needed.returncode == 0, res_needed.stdout + res_needed.stderr
+    assert (
+        "LOGIN_LAUNCH_OK=1 mode=needed dry_run=1 needed_count=3 targets=ibkr,tv,alpaca"
+        in res_needed.stdout
+    )
+    needed_urls = _extract_parsed_urls(res_needed.stdout)
+    assert ("http", "127.0.0.1:6080", "/vnc.html", "autoconnect=true") in needed_urls
+    assert ("https", "www.tradingview.com", "/chart/", "") in needed_urls
+    assert ("https", "app.alpaca.markets", "/", "") in needed_urls
+    assert ("http", "localhost:1420", "/", "") not in needed_urls
+    assert "/mcp" in res_needed.stdout
+    _assert_no_secrets(res_needed.stdout + res_needed.stderr)
+    assert not browser_log.exists()
+
+    # 3. mode=all --dry-run includes FINOS Workspace as well
+    res_all = _run_login("all", "--dry-run", ibkr_health="healthy")
+    assert res_all.returncode == 0, res_all.stdout + res_all.stderr
+    assert (
+        "LOGIN_LAUNCH_OK=1 mode=all dry_run=1 needed_count=3 targets=ibkr,tv,alpaca,finos"
+        in res_all.stdout
+    )
+    assert ("http", "localhost:1420", "/", "") in _extract_parsed_urls(res_all.stdout)
+    _assert_no_secrets(res_all.stdout + res_all.stderr)
+    assert not browser_log.exists()
+
+    # 4. Invalid mode rejected fail-closed with exit code 2
+    res_bad = _run_login("invalid-mode", "--dry-run")
+    assert res_bad.returncode == 2
