@@ -371,7 +371,7 @@ services:
     restart: unless-stopped
 
   telemetry-exporter:
-    image: otel/opentelemetry-collector-contrib:0.166.0
+    image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     cpus: "1.0"
     mem_limit: 512m
     command:
@@ -388,7 +388,7 @@ services:
     restart: unless-stopped
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     cpus: "2.0"
     mem_limit: 1g
     ports:
@@ -416,7 +416,7 @@ services:
     restart: unless-stopped
 
   alertmanager:
-    image: prom/alertmanager:v0.35.1
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
     profiles:
       - alerting
     cpus: "0.25"
@@ -441,7 +441,7 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: grafana/grafana:13.3.2
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     cpus: "2.0"
     mem_limit: 1g
     ports:
@@ -515,7 +515,7 @@ services:
     restart: unless-stopped
 
   tearsheets:
-    image: caddy:2.11.9-alpine
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     cpus: "0.5"
     mem_limit: 256m
     user: "1000:1000"
