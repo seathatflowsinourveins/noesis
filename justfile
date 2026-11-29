@@ -161,7 +161,7 @@ tv-tickets:
 
 # Run one-shot live SIP scan + preset bundle + tv_sota_pack watchlists & order cards (paper-only, zero 60s gap)
 tv-sync: paper-farm
-    @echo 'TV_SYNC_OK=1 watchlist=Z:\sota-data\manifests\tv_sota_pack\tier0_sota_tv_watchlists_live.txt'
+    @echo 'TV_SYNC_OK=1 watchlist={{env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { "/mnt/z/sota-data" }) / "manifests/tv_sota_pack/tier0_sota_tv_movers_first_live.txt"}}'
 
 # Run one-command live TradingView E2E landing (live SIP/BOATS scan -> TV pack & Pine sync -> DuckDB audit)
 [unix]
