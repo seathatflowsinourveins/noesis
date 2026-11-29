@@ -106,10 +106,11 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 8
+    assert len(asset_names) == 9
     assert {
         "adr_governance_and_graph_sync",
         "sim_vs_paper_parity_reconciliation",
+        "shadow_replay_tca_parity_reconciliation",
         "frontier_trigger_telemetry",
         "compounding_self_reflection_snapshot",
     }.issubset(set(asset_names))

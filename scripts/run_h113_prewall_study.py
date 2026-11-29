@@ -27,7 +27,6 @@ Preregistered and locked in `evals/prewall_h113_prereg.json` (`<= 6` arms, `K: 1
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import math
@@ -1540,8 +1539,7 @@ def _log_h113_to_mlflow(
             mlflow.log_metrics(metrics)
             for tp in tearsheet_paths:
                 if tp.is_file():
-                    with contextlib.suppress(OSError):
-                        mlflow.log_artifact(str(tp), artifact_path="tearsheets")
+                    mlflow.log_artifact(str(tp), artifact_path="tearsheets")
             return {
                 "enabled": True,
                 "logged": True,

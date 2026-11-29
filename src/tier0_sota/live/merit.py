@@ -65,6 +65,7 @@ import duckdb
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
+    "CANONICAL_DOSSIER_FILE",
     "CAPITAL_LADDER",
     "LEG_ENTRY_ORIGINS",
     "LIVE_PROMOTION_MERIT_SCHEMA",
@@ -87,6 +88,7 @@ LEGS: Final[tuple[str, ...]] = ("LONG", "SHORT")
 # --- Evidence bindings (file names, schemas and field vocabularies) -------------------------------
 
 DOSSIER_FILE: Final = "prewall_h109_falsification_dossier.json"
+CANONICAL_DOSSIER_FILE: Final = "dossiers/h109_prewall_dossier.json"
 DOSSIER_SCHEMA: Final = "tier0.prewall-h109-falsification-dossier.v1"
 DOSSIER_GATES: Final[tuple[str, ...]] = (
     "1_hftbacktest_l1_markout",
@@ -503,9 +505,24 @@ def _load_source(root: Path, name: str, *, ledger: bool) -> _Source:
     return source
 
 
+def _load_dossier_source(evidence_dir: Path) -> _Source:
+    """Read H109 dossier from canonical `dossiers/h109_prewall_dossier.json` or legacy top-level."""
+    if (evidence_dir / CANONICAL_DOSSIER_FILE).is_file():
+        loaded = _load_source(evidence_dir, CANONICAL_DOSSIER_FILE, ledger=False)
+        return _Source(
+            name=DOSSIER_FILE,
+            found=loaded.found,
+            sha256=loaded.sha256,
+            mtime=loaded.mtime,
+            doc=loaded.doc,
+            tables=loaded.tables,
+        )
+    return _load_source(evidence_dir, DOSSIER_FILE, ledger=False)
+
+
 def _read_evidence(evidence_dir: Path) -> _Evidence:
     return _Evidence(
-        dossier=_load_source(evidence_dir, DOSSIER_FILE, ledger=False),
+        dossier=_load_dossier_source(evidence_dir),
         stage4=_load_source(evidence_dir, STAGE4_FILE, ledger=False),
         reconciliation=_load_source(evidence_dir, RECONCILIATION_FILE, ledger=False),
         paper_ledgers=tuple(

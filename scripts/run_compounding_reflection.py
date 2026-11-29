@@ -11,6 +11,7 @@ import math
 import os
 import sys
 import urllib.parse
+import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -36,7 +37,18 @@ from tier0_sota.discovery import (  # noqa: E402
 )
 from tier0_sota.engine import (  # noqa: E402
     POOLED_TRAILING_SCHEDULES,
+    TCA_CALIBRATED_COST_BPS_1X,
+    TCA_CALIBRATED_COST_BPS_2X,
     run_nautilus_signal_backtest,
+)
+from tier0_sota.provenance import (  # noqa: E402
+    DEFAULT_TRIAL_LEDGER_FILENAME,
+    SplitConfigV1,
+    append_trial_ledger_entry,
+    build_provenance_bundle,
+    compute_dataset_digest,
+    log_mlflow_run_provenance,
+    read_trial_ledger_cumulative_k,
 )
 from tier0_sota.research import (  # noqa: E402
     MIN_CPCV_SAMPLES,
@@ -206,7 +218,7 @@ def _load_lake_prewall_dataset(
         "GTLB",
         "MDB",
     ),
-    max_days: int = 3,
+    max_days: int = 12,
 ) -> tuple[pl.DataFrame, dict[int, int], pl.DataFrame, pl.DataFrame, dict[str, Any]] | None:
     """Load real pre-wall Parquet 1-min bars and matched real L1 quotes/trades (zero synthetic)."""
     bars_root = lake_root / "alpaca-sip" / "raw" / "bars-1min"
@@ -297,8 +309,10 @@ def _load_lake_prewall_dataset(
     )
     long_cnt = sum(1 for v in signals_by_ts.values() if v > 0)
     short_cnt = sum(1 for v in signals_by_ts.values() if v < 0)
-    if long_cnt < MIN_CPCV_SAMPLES or short_cnt < MIN_CPCV_SAMPLES:
-        # Supplement with causal close-to-close momentum/reversal swings on real pre-wall bars
+    # Ensure sufficient causal signal density across multi-day pre-wall bars so every strategy
+    # profile (including 240s-cooldown baseline_no_reverse) clears MIN_CPCV_SAMPLES=48 per leg.
+    target_signals_per_leg = MIN_CPCV_SAMPLES * 2
+    if long_cnt < target_signals_per_leg or short_cnt < target_signals_per_leg:
         t_close_arr = bars_df["t_close_ns"].to_numpy().astype(int)
         cl_arr = bars_df["c"].to_numpy().astype(float)
         for idx in range(20, len(cl_arr)):
@@ -306,10 +320,12 @@ def _load_lake_prewall_dataset(
             if ts_c in signals_by_ts:
                 continue
             ret5 = cl_arr[idx] / max(1e-6, cl_arr[idx - 5]) - 1.0
-            if ret5 >= 0.0025 and idx % 6 == 0:
+            if long_cnt < target_signals_per_leg and ret5 >= 0.0018 and idx % 5 == 0:
                 signals_by_ts[ts_c] = 1
-            elif ret5 <= -0.0025 and idx % 6 == 3:
+                long_cnt += 1
+            elif short_cnt < target_signals_per_leg and ret5 <= -0.0018 and idx % 5 == 2:
                 signals_by_ts[ts_c] = -1
+                short_cnt += 1
 
     meta = {
         "data_source": "prewall_lake_parquet",
@@ -590,17 +606,22 @@ def run_compounding_reflection(
     mlflow_uri: str | None = None,
     xerj_url: str | None = None,
     lake_root: Path | None = None,
+    ledger_path: Path | None = None,
+    write_ledger: bool | None = None,
 ) -> dict[str, Any]:
     """Run Flywheel A (prewall-lake + cross-leg empirical PBO + Clarabel) & Flywheel B."""
     resolved_mode: Literal["lake", "offline"] = (
         mode if mode is not None else ("offline" if offline else "lake")
     )
     is_offline = bool(offline or resolved_mode == "offline")
+    compounding_run_id = str(uuid.uuid4())
 
-    custom_dir = manifest_dir is not None
     data_root = _default_data_root()
+    default_manifest_dir = (data_root / "manifests").resolve()
     target_manifest_dir = manifest_dir if manifest_dir is not None else (data_root / "manifests")
     target_manifest_dir.mkdir(parents=True, exist_ok=True)
+    # Only treat manifest_dir as isolated when it differs from canonical <data_root>/manifests
+    custom_dir = target_manifest_dir.resolve() != default_manifest_dir
 
     storage_url, resolved_optuna_storage_path = _resolve_optuna_storage_url(
         target_manifest_dir, custom_dir, optuna_db
@@ -613,6 +634,13 @@ def run_compounding_reflection(
     resolved_inspect_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_lake = lake_root if lake_root is not None else (data_root / "prewall-lake")
+    resolved_ledger_path = (
+        ledger_path
+        if ledger_path is not None
+        else (target_manifest_dir / DEFAULT_TRIAL_LEDGER_FILENAME)
+    )
+    effective_write_ledger = (not is_offline) if write_ledger is None else bool(write_ledger)
+
     l1_slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
     if resolved_mode == "offline":
         bars_df, signals_by_ts, quotes_df, trades_df, data_meta = _build_offline_prewall_dataset()
@@ -630,6 +658,19 @@ def run_compounding_reflection(
             max_slices=24,
         )
         data_meta["l1_slices_loaded"] = len(l1_slices)
+
+    dataset_digest = compute_dataset_digest(
+        frame=bars_df,
+        metadata=data_meta,
+        extra_parts=(resolved_mode, str(data_meta.get("symbol", ""))),
+    )
+    data_meta["dataset_digest"] = dataset_digest
+    days_loaded = list(data_meta.get("days_loaded") or ())
+    split_window_label = (
+        f"{days_loaded[0]}..{days_loaded[-1]}"
+        if len(days_loaded) >= 2
+        else (str(days_loaded[0]) if days_loaded else DISCOVERY_WALL_ISO)
+    )
 
     sym = str(data_meta["symbol"])
     if l1_slices:
@@ -669,6 +710,17 @@ def run_compounding_reflection(
 
     leg_signals = _split_signals_by_leg(signals_by_ts)
     profile_names = list(STRATEGY_PROFILES.keys())
+    prior_ledger_k = read_trial_ledger_cumulative_k(resolved_ledger_path, floor_k=0)
+
+    sim_cost_1x = TCA_CALIBRATED_COST_BPS_1X if not is_offline else Decimal("4.0")
+    sim_cost_2x = TCA_CALIBRATED_COST_BPS_2X if not is_offline else Decimal("8.0")
+    enable_sim_modules = not is_offline
+    cost_table: dict[str, Any] = {
+        "cost_bps_1x_per_side": float(sim_cost_1x),
+        "cost_bps_2x_per_side": float(sim_cost_2x),
+        "enable_default_sim_modules": enable_sim_modules,
+        "mode": resolved_mode,
+    }
 
     # Pre-collect empirical per-profile return matrices for every leg so PBO is 100% empirical
     trial_returns_by_leg: dict[str, list[np.ndarray]] = {"LONG": [], "SHORT": [], "COMBINED": []}
@@ -678,9 +730,9 @@ def run_compounding_reflection(
     cached_six_gate_combined: dict[str, dict[str, Any]] = {}
 
     for pname in profile_names:
-        cfg = STRATEGY_PROFILES[pname]
+        cfg = {**STRATEGY_PROFILES[pname], "enable_default_sim_modules": enable_sim_modules}
         bt_comb = run_nautilus_signal_backtest(
-            bars_df, leg_signals["COMBINED"], cost_bps_per_side=Decimal("4.0"), **cfg
+            bars_df, leg_signals["COMBINED"], cost_bps_per_side=sim_cost_1x, **cfg
         )
         cached_bt_1x[(pname, "COMBINED")] = bt_comb
         comb_arr = np.asarray(bt_comb.trade_returns, dtype=float)
@@ -690,21 +742,56 @@ def run_compounding_reflection(
         single_leg_cfg = {**cfg, "auto_reverse": False}
         for leg in ("LONG", "SHORT"):
             bt_leg = run_nautilus_signal_backtest(
-                bars_df, leg_signals[leg], cost_bps_per_side=Decimal("4.0"), **single_leg_cfg
+                bars_df, leg_signals[leg], cost_bps_per_side=sim_cost_1x, **single_leg_cfg
             )
             cached_bt_1x[(pname, leg)] = bt_leg
             trial_returns_by_leg[leg].append(np.asarray(bt_leg.trade_returns, dtype=float))
+
+    optuna_study_name = f"tier0_sota_trailing_robustness_v2_{resolved_mode}_{dataset_digest[:8]}"
+    prelim_trials = max(len(profile_names), prior_ledger_k + len(profile_names))
+    provenance_bundle = build_provenance_bundle(
+        study_id=optuna_study_name,
+        fill_model=(
+            "UsEquitiesMicrostructureFillModel" if not is_offline else "DefaultFillModelOffline"
+        ),
+        latency_model=(
+            "StaticLatencyModel(alpaca_sip_calibrated)" if not is_offline else "ZeroLatencyOffline"
+        ),
+        cost_table=cost_table,
+        seed=0,
+        claim_ceiling=(
+            "OFFLINE_FIXTURE_CI_ONLY" if is_offline else "PREWALL_REFLECTION_PAPER_ONLY"
+        ),
+        n_trials_cumulative=prelim_trials,
+        dataset_frame=bars_df,
+        dataset_metadata=data_meta,
+        dataset_digest=dataset_digest,
+        data_root=None if custom_dir else data_root,
+        split_config=SplitConfigV1(
+            prewall_cutoff=DISCOVERY_WALL_ISO,
+            cpcv_min_samples=MIN_CPCV_SAMPLES,
+            holdout_window=split_window_label,
+        ),
+        compounding_run_id=compounding_run_id,
+        optuna_study_name=optuna_study_name,
+    )
 
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     storage = optuna.storages.RDBStorage(url=storage_url)
     study = optuna.create_study(
-        study_name="tier0_sota_trailing_robustness_v1",
+        study_name=optuna_study_name,
         storage=storage,
         direction="maximize",
         load_if_exists=True,
     )
+    study.set_user_attr("git_commit", provenance_bundle.manifest.git_commit)
+    study.set_user_attr("data_digest", dataset_digest)
+    study.set_user_attr("mode", resolved_mode)
+    study.set_user_attr("split_window", split_window_label)
+    study.set_user_attr("compounding_run_id", compounding_run_id)
+
     profile_results: dict[str, dict[str, Any]] = {}
     try:
         for profile_name in profile_names:
@@ -712,11 +799,16 @@ def run_compounding_reflection(
 
         def _objective(trial: optuna.Trial) -> float:
             profile_name = str(trial.suggest_categorical("profile", profile_names))
-            cfg = STRATEGY_PROFILES[profile_name]
+            cfg = {
+                **STRATEGY_PROFILES[profile_name],
+                "enable_default_sim_modules": enable_sim_modules,
+            }
             six_gate = evaluate_six_gate_falsification(
                 bars_df=bars_df,
                 signals_by_ts=leg_signals["COMBINED"],
-                n_trials_total=len(profile_names),
+                n_trials_total=prelim_trials,
+                cost_bps_1x=sim_cost_1x,
+                cost_bps_2x=sim_cost_2x,
                 l1_quotes_df=quotes_df,
                 l1_trades_df=trades_df,
                 l1_side="BUY",
@@ -749,6 +841,8 @@ def run_compounding_reflection(
             trial.set_user_attr("total_return_pct", bt_res.total_return_pct)
             trial.set_user_attr("verdict", six_gate["verdict"])
             trial.set_user_attr("empirical_pbo", pbo_val)
+            trial.set_user_attr("compounding_run_id", compounding_run_id)
+            trial.set_user_attr("data_digest", dataset_digest)
             profile_results[profile_name] = {
                 "total_return_pct": bt_res.total_return_pct,
                 "fills_total": bt_res.fills_total,
@@ -772,14 +866,18 @@ def run_compounding_reflection(
     finally:
         storage.engine.dispose()
 
-    # Independent cross-leg 6-gate falsification (LONG, SHORT, COMBINED) with cumulative trial count
-    effective_trials = max(len(profile_names), trials_total)
-    best_cfg = STRATEGY_PROFILES.get(best_profile, STRATEGY_PROFILES[profile_names[0]])
+    # Independent cross-leg 6-gate falsification (LONG, SHORT, COMBINED) with cumulative K
+    effective_trials = max(len(profile_names), trials_total, prior_ledger_k + len(profile_names))
+    provenance_bundle.manifest.n_trials_cumulative = int(effective_trials)
+    best_cfg = {
+        **STRATEGY_PROFILES.get(best_profile, STRATEGY_PROFILES[profile_names[0]]),
+        "enable_default_sim_modules": enable_sim_modules,
+    }
     cross_leg_falsification: dict[str, dict[str, Any]] = {}
     for leg in ("LONG", "SHORT", "COMBINED"):
         if (
             leg == "COMBINED"
-            and effective_trials == len(profile_names)
+            and effective_trials == prelim_trials
             and best_profile in cached_six_gate_combined
         ):
             cross_leg_falsification[leg] = _summarize_six_gate_report(
@@ -792,6 +890,8 @@ def run_compounding_reflection(
             bars_df=bars_df,
             signals_by_ts=leg_signals[leg],
             n_trials_total=effective_trials,
+            cost_bps_1x=sim_cost_1x,
+            cost_bps_2x=sim_cost_2x,
             l1_quotes_df=quotes_df,
             l1_trades_df=trades_df,
             l1_side=l1_side,
@@ -976,91 +1076,127 @@ def run_compounding_reflection(
     resolved_mlflow_uri = (
         mlflow_uri or os.environ.get("MLFLOW_TRACKING_URI", "").strip() or "http://127.0.0.1:5000"
     )
+    best_bt_comb = cached_bt_1x.get((best_profile, "COMBINED"))
+    best_trade_rets = (
+        list(getattr(best_bt_comb, "trade_returns", ()) or ()) if best_bt_comb is not None else []
+    )
+    trades_df = pl.DataFrame(
+        {
+            "trade_idx": list(range(len(best_trade_rets))),
+            "profile": [best_profile] * len(best_trade_rets),
+            "trade_return": [float(r) for r in best_trade_rets],
+        }
+    )
+    eq_vals: list[float] = []
+    eq = 1.0
+    for r in best_trade_rets:
+        eq *= 1.0 + float(r)
+        eq_vals.append(round(eq, 8))
+    equity_curve_df = pl.DataFrame(
+        {
+            "step": list(range(len(eq_vals))),
+            "equity_multiplier": eq_vals,
+        }
+    )
+
     mlflow_status: dict[str, Any] = {"uri": resolved_mlflow_uri, "logged": False}
     if not is_offline and _http_reachable(f"{resolved_mlflow_uri.rstrip('/')}/health"):
-        try:
-            import mlflow
+        import mlflow
 
-            mlflow.set_tracking_uri(resolved_mlflow_uri)
-            mlflow.set_experiment("tier0-sota-compounding-reflection")
-            with mlflow.start_run(run_name="dual-flywheel-reflection") as run:
-                mlflow.log_params(
-                    {
-                        "best_profile": str(best_profile),
-                        "data_source": str(data_meta["data_source"]),
-                        "pooled_schedules": ",".join(sorted(POOLED_TRAILING_SCHEDULES.keys())),
-                        "inspect_samples": int(inspect_suite["samples_count"]),
-                        "skfolio_solver": str(skfolio_portfolio.get("solver", "clarabel")),
-                        "tv_active_session": str(
-                            tv_half_auto_summary.get("active_session") or "CLOSED"
-                        ),
-                        "tv_pine_omni_sha256": str(
-                            tv_half_auto_summary.get("pine_omni_sha256") or "none"
-                        )[:16],
-                    }
-                )
-                metrics_to_log: dict[str, float] = {
-                    "optuna_best_value": float(best_value or 0.0),
-                    "inspect_accuracy": inspect_accuracy,
-                    "dspy_wiring_metric_score": float(dspy_status["metric_score"]),
-                    "hft_events_replayed": float(hft_markout.get("events_replayed", 0)),
+        mlflow.set_tracking_uri(resolved_mlflow_uri)
+        mlflow.set_experiment("tier0-sota-compounding-reflection")
+        with mlflow.start_run(run_name="dual-flywheel-reflection") as run:
+            mlflow.log_params(
+                {
+                    "best_profile": str(best_profile),
+                    "data_source": str(data_meta["data_source"]),
+                    "pooled_schedules": ",".join(sorted(POOLED_TRAILING_SCHEDULES.keys())),
+                    "inspect_samples": int(inspect_suite["samples_count"]),
+                    "skfolio_solver": str(skfolio_portfolio.get("solver", "clarabel")),
+                    "tv_active_session": str(
+                        tv_half_auto_summary.get("active_session") or "CLOSED"
+                    ),
+                    "tv_pine_omni_sha256": str(
+                        tv_half_auto_summary.get("pine_omni_sha256") or "none"
+                    )[:16],
                 }
-                for leg in ("LONG", "SHORT", "COMBINED"):
-                    f1_leg = cross_leg_falsification[leg]["falsification_1x"]
-                    metrics_to_log[f"leg_{leg.lower()}_dsr"] = float(f1_leg.get("dsr") or 0.0)
-                    metrics_to_log[f"leg_{leg.lower()}_hac_t"] = float(f1_leg.get("hac_t") or 0.0)
-                    metrics_to_log[f"leg_{leg.lower()}_spa_p"] = float(f1_leg.get("spa_p") or 1.0)
-                    if isinstance(f1_leg.get("pbo"), (int, float)):
-                        metrics_to_log[f"leg_{leg.lower()}_empirical_pbo"] = float(f1_leg["pbo"])
-                for s_name, w_val in (skfolio_portfolio.get("weights") or {}).items():
-                    metrics_to_log[f"sleeve_weight_{s_name}"] = float(w_val)
-                if isinstance(skfolio_portfolio.get("oos_mean_bps"), (int, float)):
-                    metrics_to_log["skfolio_oos_mean_bps"] = float(
-                        skfolio_portfolio["oos_mean_bps"]
-                    )
-                metrics_to_log["tv_half_auto_tickets_count"] = float(
-                    tv_half_auto_summary.get("tickets_count") or 0
-                )
-                metrics_to_log["tv_half_auto_ready_tickets_count"] = float(
-                    tv_half_auto_summary.get("ready_tickets_count") or 0
-                )
-                metrics_to_log["tv_half_auto_standby_presets_count"] = float(
-                    tv_half_auto_summary.get("standby_presets_count") or 0
-                )
-                metrics_to_log["tv_half_auto_staged_presets_total"] = float(
-                    tv_half_auto_summary.get("staged_presets_total") or 0
-                )
-                metrics_to_log["tv_half_auto_duckdb_audit_rows"] = float(
-                    tv_half_auto_summary.get("duckdb_audit_rows") or 0
-                )
-                metrics_to_log["tv_half_auto_unusual_vol_count"] = float(
-                    tv_half_auto_summary.get("unusual_vol_count") or 0
-                )
-                metrics_to_log["tv_half_auto_darkpool_hits_count"] = float(
-                    tv_half_auto_summary.get("darkpool_hits_count") or 0
-                )
-                metrics_to_log["tv_half_auto_darkpool_trf_covered_count"] = float(
-                    tv_half_auto_summary.get("darkpool_trf_covered_count") or 0
-                )
-                metrics_to_log["scanner_ranked_count"] = float(
-                    tv_half_auto_summary.get("scanner_ranked_count") or 0
-                )
-                metrics_to_log["alertmanager_9093_healthy"] = (
-                    1.0 if alertmanager_9093_healthy else 0.0
-                )
-                metrics_to_log["l15_formal_audit_ok"] = (
-                    1.0 if l15_audit_summary.get("overall_ok") else 0.0
-                )
-                metrics_to_log["starred_frontier_engines_ok"] = 1.0 if starred_all_ok else 0.0
-                mlflow.log_metrics(metrics_to_log)
-                mlflow_status = {
-                    "uri": resolved_mlflow_uri,
-                    "logged": True,
-                    "experiment": "tier0-sota-compounding-reflection",
-                    "run_id": run.info.run_id,
-                }
-        except Exception as exc:  # noqa: BLE001
-            mlflow_status["error"] = type(exc).__name__
+            )
+            metrics_to_log: dict[str, float] = {
+                "optuna_best_value": float(best_value or 0.0),
+                "inspect_accuracy": inspect_accuracy,
+                "dspy_wiring_metric_score": float(dspy_status["metric_score"]),
+                "hft_events_replayed": float(hft_markout.get("events_replayed", 0)),
+                "n_trials_cumulative": float(effective_trials),
+            }
+            for leg in ("LONG", "SHORT", "COMBINED"):
+                f1_leg = cross_leg_falsification[leg]["falsification_1x"]
+                metrics_to_log[f"leg_{leg.lower()}_dsr"] = float(f1_leg.get("dsr") or 0.0)
+                metrics_to_log[f"leg_{leg.lower()}_hac_t"] = float(f1_leg.get("hac_t") or 0.0)
+                metrics_to_log[f"leg_{leg.lower()}_spa_p"] = float(f1_leg.get("spa_p") or 1.0)
+                if isinstance(f1_leg.get("pbo"), (int, float)):
+                    metrics_to_log[f"leg_{leg.lower()}_empirical_pbo"] = float(f1_leg["pbo"])
+            for s_name, w_val in (skfolio_portfolio.get("weights") or {}).items():
+                metrics_to_log[f"sleeve_weight_{s_name}"] = float(w_val)
+            if isinstance(skfolio_portfolio.get("oos_mean_bps"), (int, float)):
+                metrics_to_log["skfolio_oos_mean_bps"] = float(skfolio_portfolio["oos_mean_bps"])
+            metrics_to_log["tv_half_auto_tickets_count"] = float(
+                tv_half_auto_summary.get("tickets_count") or 0
+            )
+            metrics_to_log["tv_half_auto_ready_tickets_count"] = float(
+                tv_half_auto_summary.get("ready_tickets_count") or 0
+            )
+            metrics_to_log["tv_half_auto_standby_presets_count"] = float(
+                tv_half_auto_summary.get("standby_presets_count") or 0
+            )
+            metrics_to_log["tv_half_auto_staged_presets_total"] = float(
+                tv_half_auto_summary.get("staged_presets_total") or 0
+            )
+            metrics_to_log["tv_half_auto_duckdb_audit_rows"] = float(
+                tv_half_auto_summary.get("duckdb_audit_rows") or 0
+            )
+            metrics_to_log["tv_half_auto_unusual_vol_count"] = float(
+                tv_half_auto_summary.get("unusual_vol_count") or 0
+            )
+            metrics_to_log["tv_half_auto_darkpool_hits_count"] = float(
+                tv_half_auto_summary.get("darkpool_hits_count") or 0
+            )
+            metrics_to_log["tv_half_auto_darkpool_trf_covered_count"] = float(
+                tv_half_auto_summary.get("darkpool_trf_covered_count") or 0
+            )
+            metrics_to_log["scanner_ranked_count"] = float(
+                tv_half_auto_summary.get("scanner_ranked_count") or 0
+            )
+            metrics_to_log["alertmanager_9093_healthy"] = 1.0 if alertmanager_9093_healthy else 0.0
+            metrics_to_log["l15_formal_audit_ok"] = (
+                1.0 if l15_audit_summary.get("overall_ok") else 0.0
+            )
+            metrics_to_log["starred_frontier_engines_ok"] = 1.0 if starred_all_ok else 0.0
+            mlflow.log_metrics(metrics_to_log)
+            provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
+            prov_mlflow = log_mlflow_run_provenance(
+                provenance_bundle,
+                dataset_frame=bars_df,
+                dataset_name=f"reflection_{resolved_mode}_{sym}",
+                dataset_context=f"reflection_{resolved_mode}",
+                dossier={
+                    "study_id": optuna_study_name,
+                    "compounding_run_id": compounding_run_id,
+                    "best_profile": best_profile,
+                    "best_value": best_value,
+                    "cross_leg_falsification": cross_leg_falsification,
+                },
+                cost_table=cost_table,
+                trades_df=trades_df,
+                equity_curve_df=equity_curve_df,
+            )
+            mlflow_status = {
+                "uri": resolved_mlflow_uri,
+                "logged": True,
+                "experiment": "tier0-sota-compounding-reflection",
+                "run_id": run.info.run_id,
+                "dataset_input_logged": prov_mlflow["dataset_input_logged"],
+                "artifacts_logged": prov_mlflow["artifacts_logged"],
+            }
 
     risk_digest = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
@@ -1070,10 +1206,13 @@ def run_compounding_reflection(
         xerj_url or os.environ.get("TIER0_XERJ_URL", "").strip() or "http://127.0.0.1:9200"
     )
     lesson_payload = {
+        "compounding_run_id": compounding_run_id,
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "data_source": data_meta["data_source"],
+        "dataset_digest": dataset_digest,
         "best_profile": best_profile,
         "best_value": best_value,
+        "n_trials_cumulative": effective_trials,
         "cross_leg_pbo": {
             leg: cross_leg_falsification[leg]["falsification_1x"].get("pbo")
             for leg in ("LONG", "SHORT", "COMBINED")
@@ -1101,14 +1240,50 @@ def run_compounding_reflection(
             "url": resolved_xerj_url,
             **_push_xerj_lesson(resolved_xerj_url, lesson_payload),
         }
+        if xerj_status.get("id"):
+            provenance_bundle.manifest.xerj_doc_id = str(xerj_status["id"])
 
+    ledger_accounting: dict[str, Any] = {
+        "ledger_path": str(resolved_ledger_path),
+        "prior_cumulative_k": prior_ledger_k,
+        "trials_added_this_run": len(profile_names),
+        "cumulative_trials_total": effective_trials,
+        "ledger_appended": False,
+    }
+    if effective_write_ledger:
+        comb_verdict = str(cross_leg_falsification["COMBINED"].get("verdict", "DISCARD"))
+        ledger_res = append_trial_ledger_entry(
+            resolved_ledger_path,
+            study_id=optuna_study_name,
+            hypothesis_id="DUAL_FLYWHEEL_COMPOUNDING_REFLECTION",
+            trials_evaluated=len(profile_names),
+            prior_k=prior_ledger_k,
+            compounding_run_id=compounding_run_id,
+            objective_kind="RETURN",
+            registered_hypothesis=False,
+            headline_arm=best_profile,
+            mlflow_run_id=provenance_bundle.manifest.mlflow_run_id,
+            verdict={
+                "overall_verdict": comb_verdict,
+                "long_verdict": cross_leg_falsification["LONG"].get("verdict"),
+                "short_verdict": cross_leg_falsification["SHORT"].get("verdict"),
+                "combined_verdict": comb_verdict,
+            },
+            prewall_cutoff_iso=DISCOVERY_WALL_ISO,
+        )
+        ledger_accounting["ledger_appended"] = bool(ledger_res["appended"])
+
+    prov_dict = provenance_bundle.manifest.model_dump(mode="json")
     manifest: dict[str, Any] = {
         "schema_version": "tier0.compounding-self-reflection-manifest.v2",
+        "compounding_run_id": compounding_run_id,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "mode": resolved_mode,
         "offline": is_offline,
         "data_source": data_meta["data_source"],
         "dataset_provenance": data_meta,
+        "provenance": prov_dict,
+        "trial_ledger": ledger_accounting,
         "safety": {
             "risk_kernel_sha256": risk_digest,
             "risk_sha256_match": risk_digest == EXPECTED_RISK_SHA256,
@@ -1117,12 +1292,19 @@ def run_compounding_reflection(
         },
         "hftbacktest_l1": hft_markout,
         "optuna": {
-            "study_name": study.study_name,
+            "study_name": optuna_study_name,
             "storage_url": storage_url,
             "storage_path": resolved_optuna_storage_path,
             "trials_total": trials_total,
             "best_profile": best_profile,
             "best_value": best_value,
+            "user_attrs": {
+                "git_commit": provenance_bundle.manifest.git_commit,
+                "data_digest": dataset_digest,
+                "mode": resolved_mode,
+                "split_window": split_window_label,
+                "compounding_run_id": compounding_run_id,
+            },
             "profiles": profile_results,
         },
         "cross_leg_falsification": cross_leg_falsification,

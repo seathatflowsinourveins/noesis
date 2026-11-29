@@ -28,7 +28,6 @@ Preregistered and locked in `evals/prewall_h112_prereg.json` (`<= 6` arms, `K: 1
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import json
 import math
@@ -75,7 +74,6 @@ from scripts.run_h111_prewall_study import (  # noqa: E402
     REGIME_BENCHMARKS,
     BlendedGbdtEstimator,
     _append_trial_ledger,
-    _atomic_write_json,
     _evaluate_leg_six_gates,
     _sha256_file,
     ensure_bear_2022_2023_catalog,
@@ -89,6 +87,7 @@ from scripts.run_sim_backtest_tearsheet_suite import (  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
+from tier0_sota import provenance as prov  # noqa: E402
 from tier0_sota import research as res  # noqa: E402
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -946,6 +945,7 @@ def run_h112_backtest_node(
         venue_profile="ALPACA_PAPER_1000",
         bar_adaptive_high_low_ordering=True,
         liquidity_consumption=True,
+        enable_default_sim_modules=True,
         oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
     )
     d_cfg = BacktestDataConfig(
@@ -1802,84 +1802,97 @@ def _log_h112_to_mlflow(
     tracking_uri: str,
     experiment_name: str,
     tearsheet_paths: Sequence[Path],
+    provenance_bundle: prov.ProvenanceBundleV1 | None = None,
+    prereg: Mapping[str, Any] | None = None,
+    cost_table: Mapping[str, Any] | None = None,
+    trades_df: pl.DataFrame | None = None,
+    equity_curve_df: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
-    try:
-        import mlflow
+    import mlflow
 
-        mlflow.set_tracking_uri(tracking_uri)
-        exp = mlflow.set_experiment(experiment_name)
-        with mlflow.start_run(run_name="h112-full-philosophy-autoreverse-6gate") as run:
-            mlflow.set_tags(
-                {
-                    "hypothesis_id": str(dossier["hypothesis_id"]),
-                    "paper_only": "true",
-                    "live_execution_enabled": "false",
-                    "prewall_cutoff_iso": PREWALL_CUTOFF_ISO,
-                    "risk_kernel_sha256": EXPECTED_RISK_SHA256,
-                    "overall_verdict": str(dossier["verdict"]["overall_verdict"]),
-                }
-            )
-            mlflow.log_params(
-                {
-                    "selected_arm_id": str(dossier["tuning"]["selected_arm_id"]),
-                    "arms_evaluated": int(dossier["trial_accounting"]["h112_arms_evaluated"]),
-                    "cumulative_trials_total": int(
-                        dossier["trial_accounting"]["cumulative_trials_total"]
-                    ),
-                }
-            )
-            metrics: dict[str, float] = {
-                "cumulative_trials_total": float(
+    mlflow.set_tracking_uri(tracking_uri)
+    exp = mlflow.set_experiment(experiment_name)
+    with mlflow.start_run(run_name="h112-full-philosophy-autoreverse-6gate") as run:
+        mlflow.set_tags(
+            {
+                "hypothesis_id": str(dossier["hypothesis_id"]),
+                "paper_only": "true",
+                "live_execution_enabled": "false",
+                "prewall_cutoff_iso": PREWALL_CUTOFF_ISO,
+                "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                "overall_verdict": str(dossier["verdict"]["overall_verdict"]),
+            }
+        )
+        mlflow.log_params(
+            {
+                "selected_arm_id": str(dossier["tuning"]["selected_arm_id"]),
+                "arms_evaluated": int(dossier["trial_accounting"]["h112_arms_evaluated"]),
+                "cumulative_trials_total": int(
                     dossier["trial_accounting"]["cumulative_trials_total"]
                 ),
-                "hlz_t_hurdle": float(dossier["trial_accounting"]["hlz_t_hurdle"]),
             }
-            for leg in ("LONG", "SHORT", "COMBINED", "COMBINED_AUTOREVERSE"):
-                ho = dossier["holdout_six_gate"].get(leg)
-                if not isinstance(ho, Mapping):
-                    continue
-                f1 = ho["falsification_1x"]
-                f2 = ho["falsification_2x"]
-                metrics[f"{leg.lower()}_gates_passed"] = float(ho["gates_passed_count"])
-                metrics[f"{leg.lower()}_n_trades"] = float(f1.get("n_trades") or 0)
-                for k_name, val in (
-                    (f"{leg.lower()}_mean_1x_bps", f1.get("mean_bps")),
-                    (f"{leg.lower()}_mean_2x_bps", f2.get("mean_bps")),
-                    (f"{leg.lower()}_dsr", f1.get("dsr")),
-                    (f"{leg.lower()}_hac_t", f1.get("hac_t")),
-                    (f"{leg.lower()}_spa_p", f1.get("spa_p")),
-                    (f"{leg.lower()}_pbo", f1.get("pbo")),
-                ):
-                    if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                        metrics[k_name] = float(val)
-            fp = dossier.get("full_philosophy_autoreverse") or {}
-            for k_name in (
-                "auto_reverses_total",
-                "auto_reentries_total",
-                "unprotected_shares_count",
+        )
+        metrics: dict[str, float] = {
+            "cumulative_trials_total": float(
+                dossier["trial_accounting"]["cumulative_trials_total"]
+            ),
+            "hlz_t_hurdle": float(dossier["trial_accounting"]["hlz_t_hurdle"]),
+        }
+        for leg in ("LONG", "SHORT", "COMBINED", "COMBINED_AUTOREVERSE"):
+            ho = dossier["holdout_six_gate"].get(leg)
+            if not isinstance(ho, Mapping):
+                continue
+            f1 = ho["falsification_1x"]
+            f2 = ho["falsification_2x"]
+            metrics[f"{leg.lower()}_gates_passed"] = float(ho["gates_passed_count"])
+            metrics[f"{leg.lower()}_n_trades"] = float(f1.get("n_trades") or 0)
+            for k_name, val in (
+                (f"{leg.lower()}_mean_1x_bps", f1.get("mean_bps")),
+                (f"{leg.lower()}_mean_2x_bps", f2.get("mean_bps")),
+                (f"{leg.lower()}_dsr", f1.get("dsr")),
+                (f"{leg.lower()}_hac_t", f1.get("hac_t")),
+                (f"{leg.lower()}_spa_p", f1.get("spa_p")),
+                (f"{leg.lower()}_pbo", f1.get("pbo")),
             ):
-                val = fp.get(k_name)
                 if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                    metrics[f"autoreverse_{k_name}"] = float(val)
-            mlflow.log_metrics(metrics)
-            for tp in tearsheet_paths:
-                if tp.is_file():
-                    with contextlib.suppress(OSError):
-                        mlflow.log_artifact(str(tp), artifact_path="tearsheets")
-            return {
-                "enabled": True,
-                "logged": True,
-                "tracking_uri": tracking_uri,
-                "experiment_name": experiment_name,
-                "experiment_id": str(exp.experiment_id),
-                "run_id": str(run.info.run_id),
-            }
-    except Exception as exc:  # noqa: BLE001
+                    metrics[k_name] = float(val)
+        fp = dossier.get("full_philosophy_autoreverse") or {}
+        for k_name in (
+            "auto_reverses_total",
+            "auto_reentries_total",
+            "unprotected_shares_count",
+        ):
+            val = fp.get(k_name)
+            if isinstance(val, (int, float)) and math.isfinite(float(val)):
+                metrics[f"autoreverse_{k_name}"] = float(val)
+        mlflow.log_metrics(metrics)
+        extra_arts = [(tp, "tearsheets") for tp in tearsheet_paths if tp.is_file()]
+        prov_receipt: dict[str, Any] = {}
+        if provenance_bundle is not None:
+            provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
+            prov_receipt = prov.log_mlflow_run_provenance(
+                provenance_bundle,
+                dataset_name="h112_prewall_holdout",
+                dataset_context="h112_prewall_falsification",
+                dossier=dossier,
+                prereg=prereg,
+                cost_table=cost_table,
+                trades_df=trades_df,
+                equity_curve_df=equity_curve_df,
+                extra_artifacts=extra_arts,
+            )
+        else:
+            for art_path, art_sub in extra_arts:
+                mlflow.log_artifact(str(art_path), artifact_path=art_sub)
         return {
             "enabled": True,
-            "logged": False,
+            "logged": True,
             "tracking_uri": tracking_uri,
-            "error": f"{type(exc).__name__}: {exc}",
+            "experiment_name": experiment_name,
+            "experiment_id": str(exp.experiment_id),
+            "run_id": str(run.info.run_id),
+            "dataset_input_logged": bool(prov_receipt.get("dataset_input_logged", False)),
+            "artifacts_logged": list(prov_receipt.get("artifacts_logged") or ()),
         }
 
 
@@ -2653,8 +2666,42 @@ def run_h112_study(
         headline_leg = "LONG" if pf_l > pf_s else "SHORT"
     hl_ns = ho_node_stats.get(headline_leg) or {}
 
+    cost_table: dict[str, Any] = {
+        "cost_1x_bps": float(eng.TCA_CALIBRATED_COST_BPS_1X),
+        "cost_2x_bps": float(eng.TCA_CALIBRATED_COST_BPS_2X),
+        "enable_default_sim_modules": True,
+    }
+    provenance_bundle = prov.build_provenance_bundle(
+        study_id=str(prereg["trial_accounting"]["ledger_study_id"]),
+        fill_model="UsEquitiesMicrostructureFillModel",
+        latency_model="StaticLatencyModel(alpaca_sip_calibrated)",
+        cost_table=cost_table,
+        seed=20261129,
+        claim_ceiling=(
+            "DRY_RUN_SYNTHETIC_NO_CLAIM" if dry_run else "PREWALL_FALSIFICATION_PAPER_ONLY"
+        ),
+        n_trials_cumulative=n_trials_total,
+        prereg_sha256=prereg_sha,
+        dataset_metadata={
+            "tuning_window": f"{tuning_start}..{tuning_end}",
+            "holdout_window": f"{holdout_start}..{holdout_end}",
+            "purge_gap_trading_days": purge_days,
+            "dry_run": dry_run,
+        },
+        catalog_dir=None if dry_run else bear_catalog_dir,
+        split_config=prov.SplitConfigV1(
+            prewall_cutoff=PREWALL_CUTOFF_ISO,
+            cpcv_min_samples=res.MIN_CPCV_SAMPLES,
+            tuning_window=f"{tuning_start}..{tuning_end}",
+            holdout_window=f"{holdout_start}..{holdout_end}",
+            purge_gap_trading_days=purge_days,
+        ),
+    )
+    compounding_run_id = provenance_bundle.manifest.compounding_run_id
+
     dossier: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "compounding_run_id": compounding_run_id,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "hypothesis_id": prereg["hypothesis_id"],
         "prewall_cutoff_iso": PREWALL_CUTOFF_ISO,
@@ -2662,6 +2709,7 @@ def run_h112_study(
         "live_execution_enabled": False,
         "dry_run": dry_run,
         "risk_kernel_sha256": risk_sha,
+        "provenance": provenance_bundle.manifest.model_dump(mode="json"),
         "preregistration": {
             "path": str(prereg_path),
             "prereg_sha256": prereg_sha,
@@ -2729,13 +2777,35 @@ def run_h112_study(
         "elapsed_secs": round(time.monotonic() - t0, 2),
     }
 
+    comb_1x = ho_rets["COMBINED"]["1x"]
+    trades_df = pl.DataFrame(
+        {
+            "trade_idx": list(range(int(comb_1x.size))),
+            "return_1x": [float(x) for x in comb_1x.tolist()],
+        }
+    )
+    eq_curve: list[float] = []
+    eq = 1.0
+    for r_val in comb_1x.tolist():
+        eq *= 1.0 + float(r_val)
+        eq_curve.append(round(eq, 8))
+    equity_curve_df = pl.DataFrame(
+        {"step": list(range(len(eq_curve))), "equity_multiplier": eq_curve}
+    )
+
     if enable_mlflow and not dry_run:
         dossier["mlflow"] = _log_h112_to_mlflow(
             dossier,
             tracking_uri=mlflow_uri,
             experiment_name=DEFAULT_MLFLOW_EXPERIMENT,
             tearsheet_paths=[ts_long, ts_short, ts_ar, ts_bear],
+            provenance_bundle=provenance_bundle,
+            prereg=prereg,
+            cost_table=cost_table,
+            trades_df=trades_df,
+            equity_curve_df=equity_curve_df,
         )
+        dossier["provenance"] = provenance_bundle.manifest.model_dump(mode="json")
 
     if write_ledger and not dry_run:
         raw_run_id = dossier["mlflow"].get("run_id")
@@ -2754,7 +2824,12 @@ def run_h112_study(
         trial_accounting["ledger_appended"] = bool(ledger_res["appended"])
         trial_accounting["ledger_path"] = str(ledger_path)
 
-    _atomic_write_json(output_path, dossier)
+    prov.write_canonical_dossier(
+        dossier,
+        manifests_dir=output_path.parent,
+        study_slug="h112",
+        legacy_path=output_path,
+    )
     _log_stage(
         f"COMPLETE in {dossier['elapsed_secs']}s -> {output_path} "
         f"(verdict={verdict['overall_verdict']})"

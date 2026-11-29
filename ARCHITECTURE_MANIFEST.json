@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 256,
+    "repository_files_count": 260,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -379,7 +379,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "04ad92694b929a32149247bcbde40e05f1104752ad74a2c0b7afdf1135ac4a40"
+    "corpus_sha256": "194fa6d987e4a6efe12557b4725eba371b6ae8d0af0ba68b0a82552e288cc0d1"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -389,7 +389,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "17/17",
+    "src_files_mapped_ratio": "19/19",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 51,
@@ -460,6 +460,9 @@
         "edgartools",
         "fredapi",
         "sqlglot"
+      ],
+      "watches": [
+        "duckdb/ducklake"
       ],
       "rejected_overlaps": [
         "pandas-datareader",
@@ -808,11 +811,11 @@
         "finos-workspace",
         "finos-workspace-plugins",
         "OpenBB",
-        "perspective",
         "lightweight-charts",
         "ag-grid-community"
       ],
       "watches": [
+        "perspective",
         "rerun",
         "mosaic",
         "FDC3",
@@ -1091,6 +1094,8 @@
     "src/tier0_sota/live/performance.py",
     "src/tier0_sota/live/runner.py",
     "src/tier0_sota/live/scanner.py",
+    "src/tier0_sota/live/tca_parity.py",
+    "src/tier0_sota/provenance.py",
     "src/tier0_sota/research.py",
     "src/tier0_sota/risk.py",
     "src/tier0_sota/sim_modules.py",
@@ -1125,12 +1130,14 @@
     "tests/test_nonstop_compounding_loop.py",
     "tests/test_persymbol_e2e_manifest.py",
     "tests/test_prewall_h109.py",
+    "tests/test_provenance_and_ducklake.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",
     "tests/test_sim_modules.py",
     "tests/test_sip_23x5_readiness.py",
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",
+    "tests/test_tca_parity.py",
     "tests/test_tv_automation.py",
     "tests/test_xerj_ollama_config.py",
     "upstream-map.toml",

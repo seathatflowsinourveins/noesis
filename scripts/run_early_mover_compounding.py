@@ -38,6 +38,7 @@ from nautilus_trader.indicators import AverageTrueRange  # noqa: E402
 
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
+from tier0_sota import provenance as prov  # noqa: E402
 from tier0_sota.live.scanner import (  # noqa: E402
     DEFAULT_EARLY_MOVER_TUNING_FILENAME,
     _compute_hidden_volume_ratio,
@@ -471,6 +472,7 @@ def simulate_24x5_lossless_trailing_replay(
         venue_profile=venue_profile,
         bar_adaptive_high_low_ordering=True,
         liquidity_consumption=True,
+        enable_default_sim_modules=True,
         prob_fill_on_limit=1.0,
         prob_slippage=0.0,
         latency_scale=0.0,
@@ -1024,16 +1026,25 @@ def run_early_mover_compounding(
     xerj_url: str | None = None,
     monday_date: date | None = None,
     offline: bool = False,
+    ledger_path: Path | None = None,
+    write_ledger: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one causal pre-wall Optuna tuning + recent-week NVDA replay compounding cycle."""
     risk_sha = _verify_risk_kernel_sha256()
     now_utc = datetime.now(UTC)
 
-    custom_dir = manifest_dir is not None
     data_root = _default_data_root()
+    default_manifest_dir = (data_root / "manifests").resolve()
     target_manifest_dir = manifest_dir if manifest_dir is not None else (data_root / "manifests")
     target_manifest_dir.mkdir(parents=True, exist_ok=True)
+    custom_dir = target_manifest_dir.resolve() != default_manifest_dir
     resolved_lake = lake_root if lake_root is not None else (data_root / "prewall-lake")
+    resolved_ledger_path = (
+        ledger_path
+        if ledger_path is not None
+        else (target_manifest_dir / prov.DEFAULT_TRIAL_LEDGER_FILENAME)
+    )
+    effective_write_ledger = (not offline) if write_ledger is None else bool(write_ledger)
     resolved_optuna_db = (
         optuna_db if optuna_db is not None else _default_optuna_db(target_manifest_dir, custom_dir)
     )
@@ -1056,6 +1067,53 @@ def run_early_mover_compounding(
         data_source = "prewall_lake_parquet"
 
     train_days, purge_days, val_days = split_prewall_days_purged(panel["days"])
+    panel_days = list(panel["days"])
+    split_window_label = (
+        f"{panel_days[0]}..{panel_days[-1]}"
+        if len(panel_days) >= 2
+        else (str(panel_days[0]) if panel_days else disc.DISCOVERY_WALL_ISO)
+    )
+    dataset_digest = prov.compute_dataset_digest(
+        metadata={
+            "data_source": data_source,
+            "days": [str(d) for d in panel_days],
+            "top_k": int(top_k),
+        },
+        extra_parts=(STUDY_NAME,),
+    )
+    prior_ledger_k = prov.read_trial_ledger_cumulative_k(resolved_ledger_path, floor_k=0)
+    n_run = max(1, int(trials))
+    cost_table: dict[str, Any] = {
+        "cost_bps_1x_per_side": float(eng.TCA_CALIBRATED_COST_BPS_1X),
+        "cost_bps_2x_per_side": float(eng.TCA_CALIBRATED_COST_BPS_2X),
+        "enable_default_sim_modules": True,
+    }
+    provenance_bundle = prov.build_provenance_bundle(
+        study_id=STUDY_NAME,
+        fill_model="UsEquitiesMicrostructureFillModel",
+        latency_model="StaticLatencyModel(alpaca_sip_calibrated)",
+        cost_table=cost_table,
+        seed=42,
+        claim_ceiling="OFFLINE_FIXTURE_CI_ONLY" if offline else "PREWALL_DISCOVERY_PAPER_ONLY",
+        n_trials_cumulative=prior_ledger_k + n_run,
+        dataset_metadata={
+            "data_source": data_source,
+            "days": [str(d) for d in panel_days],
+            "train_days_count": len(train_days),
+            "val_days_count": len(val_days),
+        },
+        dataset_digest=dataset_digest,
+        data_root=None if custom_dir else data_root,
+        split_config=prov.SplitConfigV1(
+            prewall_cutoff=disc.DISCOVERY_WALL_ISO,
+            tuning_window=(f"{train_days[0]}..{train_days[-1]}" if train_days else None),
+            holdout_window=(f"{val_days[0]}..{val_days[-1]}" if val_days else None),
+            purge_gap_trading_days=len(purge_days),
+        ),
+        optuna_study_name=STUDY_NAME,
+    )
+    compounding_run_id = provenance_bundle.manifest.compounding_run_id
+
     baseline_weights = dict(disc.DEFAULT_EARLY_MOVER_WEIGHTS)
     baseline_val = disc.evaluate_early_mover_weights(
         panel, baseline_weights, days_subset=val_days, top_k=top_k
@@ -1076,6 +1134,11 @@ def run_early_mover_compounding(
         sampler=sampler,
         load_if_exists=True,
     )
+    study.set_user_attr("git_commit", provenance_bundle.manifest.git_commit)
+    study.set_user_attr("data_digest", dataset_digest)
+    study.set_user_attr("mode", "offline" if offline else "lake")
+    study.set_user_attr("split_window", split_window_label)
+    study.set_user_attr("compounding_run_id", compounding_run_id)
     try:
         if len(study.trials) == 0:
             study.enqueue_trial(baseline_weights)
@@ -1100,9 +1163,9 @@ def run_early_mover_compounding(
             trial.set_user_attr(
                 "train_post_detect_mfe_pct", tr_eval["mean_post_detect_mfe_capture_pct"]
             )
+            trial.set_user_attr("compounding_run_id", compounding_run_id)
             return float(tr_eval["composite_objective"])
 
-        n_run = max(1, int(trials))
         study.optimize(_objective, n_trials=n_run)
         completed = [
             t
@@ -1124,6 +1187,9 @@ def run_early_mover_compounding(
         best_obj = round(float(best_trial.value or 0.0), 6)
     finally:
         storage.engine.dispose()
+
+    cumulative_trials_ledger = max(trials_total, prior_ledger_k + n_run)
+    provenance_bundle.manifest.n_trials_cumulative = int(cumulative_trials_ledger)
 
     # Select best generalizing candidate strictly on purged pre-wall val_days (anti-overfit)
     best_val_eval = baseline_val
@@ -1162,73 +1228,87 @@ def run_early_mover_compounding(
         "logged": False,
         "run_id": None,
     }
-    if not offline and _http_reachable(f"{resolved_mlflow_uri.rstrip('/')}/health"):
-        try:
-            import mlflow
+    is_local_mlflow = resolved_mlflow_uri.startswith(("sqlite://", "file://"))
+    if not offline and (
+        is_local_mlflow or _http_reachable(f"{resolved_mlflow_uri.rstrip('/')}/health")
+    ):
+        import mlflow
 
-            mlflow.set_tracking_uri(resolved_mlflow_uri)
-            mlflow.set_experiment(MLFLOW_EXPERIMENT)
-            with mlflow.start_run(
-                run_name=f"early-mover-compound-{now_utc.strftime('%Y%m%dT%H%M')}"
-            ) as run:
-                mlflow.set_tags(
-                    {
-                        "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
-                        "data_source": data_source,
-                        "oos_recent_replay_excluded_from_training": "true",
-                        "paper_only": "true",
-                        "live_execution_enabled": "false",
-                    }
-                )
-                mlflow.log_params(
-                    {
-                        **{k: round(float(v), 6) for k, v in active_weights.items()},
-                        "study_name": STUDY_NAME,
-                        "trials_this_cycle": int(trials),
-                        "trials_total": int(trials_total),
-                        "train_days_count": len(train_days),
-                        "val_days_count": len(val_days),
-                        "adopted_tuned": str(adopted_tuned),
-                    }
-                )
-                metrics: dict[str, float] = {
-                    "optuna_best_objective": float(best_obj),
-                    "prewall_train_recall_at_top15": float(tuned_train["recall_at_top15"]),
-                    "prewall_val_recall_at_top15": float(active_val["recall_at_top15"]),
-                    "prewall_val_baseline_recall_at_top15": float(baseline_val["recall_at_top15"]),
-                    "prewall_full_recall_at_top15": float(active_full["recall_at_top15"]),
-                    "prewall_full_early_recall_1030": float(
-                        active_full["early_recall_before_1030_et"]
-                    ),
-                    "prewall_full_median_ttd_mins": float(
-                        active_full["median_time_to_first_detect_mins"]
-                    ),
-                    "prewall_full_mean_post_detect_mfe_pct": float(
-                        active_full["mean_post_detect_mfe_capture_pct"]
-                    ),
+        mlflow.set_tracking_uri(resolved_mlflow_uri)
+        mlflow.set_experiment(MLFLOW_EXPERIMENT)
+        with mlflow.start_run(
+            run_name=f"early-mover-compound-{now_utc.strftime('%Y%m%dT%H%M')}"
+        ) as run:
+            mlflow.set_tags(
+                {
+                    "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+                    "data_source": data_source,
+                    "oos_recent_replay_excluded_from_training": "true",
+                    "paper_only": "true",
+                    "live_execution_enabled": "false",
                 }
-                nvda_rep = recent_replay.get("nvda_monday_premarket_audit")
-                if isinstance(nvda_rep, Mapping):
-                    metrics["oos_recent_replay_nvda_mins_from_0400"] = float(
-                        nvda_rep.get("minutes_from_0400_et") or 0.0
-                    )
-                    metrics["oos_recent_replay_nvda_post_detect_mfe_pct"] = float(
-                        nvda_rep.get("post_detect_mfe_pct") or 0.0
-                    )
-                    sim_t = nvda_rep.get("simulated_24x5_lossless_trailing")
-                    if isinstance(sim_t, Mapping) and sim_t.get("simulated"):
-                        metrics["oos_recent_replay_nvda_combined_24x5_ret_pct"] = float(
-                            sim_t.get("combined_24x5_return_pct") or 0.0
-                        )
-                mlflow.log_metrics(metrics)
-                mlflow_status = {
-                    "uri": resolved_mlflow_uri,
-                    "experiment": MLFLOW_EXPERIMENT,
-                    "logged": True,
-                    "run_id": run.info.run_id,
+            )
+            mlflow.log_params(
+                {
+                    **{k: round(float(v), 6) for k, v in active_weights.items()},
+                    "study_name": STUDY_NAME,
+                    "trials_this_cycle": int(trials),
+                    "trials_total": int(trials_total),
+                    "train_days_count": len(train_days),
+                    "val_days_count": len(val_days),
+                    "adopted_tuned": str(adopted_tuned),
                 }
-        except Exception as exc:  # noqa: BLE001
-            mlflow_status["error"] = type(exc).__name__
+            )
+            metrics: dict[str, float] = {
+                "optuna_best_objective": float(best_obj),
+                "prewall_train_recall_at_top15": float(tuned_train["recall_at_top15"]),
+                "prewall_val_recall_at_top15": float(active_val["recall_at_top15"]),
+                "prewall_val_baseline_recall_at_top15": float(baseline_val["recall_at_top15"]),
+                "prewall_full_recall_at_top15": float(active_full["recall_at_top15"]),
+                "prewall_full_early_recall_1030": float(active_full["early_recall_before_1030_et"]),
+                "prewall_full_median_ttd_mins": float(
+                    active_full["median_time_to_first_detect_mins"]
+                ),
+                "prewall_full_mean_post_detect_mfe_pct": float(
+                    active_full["mean_post_detect_mfe_capture_pct"]
+                ),
+                "cumulative_trials_ledger": float(cumulative_trials_ledger),
+            }
+            nvda_rep = recent_replay.get("nvda_monday_premarket_audit")
+            if isinstance(nvda_rep, Mapping):
+                metrics["oos_recent_replay_nvda_mins_from_0400"] = float(
+                    nvda_rep.get("minutes_from_0400_et") or 0.0
+                )
+                metrics["oos_recent_replay_nvda_post_detect_mfe_pct"] = float(
+                    nvda_rep.get("post_detect_mfe_pct") or 0.0
+                )
+                sim_t = nvda_rep.get("simulated_24x5_lossless_trailing")
+                if isinstance(sim_t, Mapping) and sim_t.get("simulated"):
+                    metrics["oos_recent_replay_nvda_combined_24x5_ret_pct"] = float(
+                        sim_t.get("combined_24x5_return_pct") or 0.0
+                    )
+            mlflow.log_metrics(metrics)
+            provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
+            prov_mlflow = prov.log_mlflow_run_provenance(
+                provenance_bundle,
+                dataset_name=f"early_mover_{data_source}",
+                dataset_context="early_mover_prewall_tuning",
+                dossier={
+                    "study_name": STUDY_NAME,
+                    "compounding_run_id": compounding_run_id,
+                    "best_objective_score": best_obj,
+                    "weights": active_weights,
+                },
+                cost_table=cost_table,
+            )
+            mlflow_status = {
+                "uri": resolved_mlflow_uri,
+                "experiment": MLFLOW_EXPERIMENT,
+                "logged": True,
+                "run_id": run.info.run_id,
+                "dataset_input_logged": prov_mlflow["dataset_input_logged"],
+                "artifacts_logged": prov_mlflow["artifacts_logged"],
+            }
 
     tuning_run_id = (
         str(mlflow_status["run_id"])
@@ -1263,15 +1343,48 @@ def run_early_mover_compounding(
         else _push_xerj_lesson(resolved_xerj_url, xerj_payload)
     )
 
+    ledger_info: dict[str, Any] = {
+        "ledger_path": str(resolved_ledger_path),
+        "prior_cumulative_k": prior_ledger_k,
+        "trials_added_this_cycle": n_run,
+        "cumulative_trials_total": cumulative_trials_ledger,
+        "ledger_appended": False,
+    }
+    if effective_write_ledger:
+        lres = prov.append_trial_ledger_entry(
+            resolved_ledger_path,
+            study_id=STUDY_NAME,
+            hypothesis_id="EARLY_MOVER_PREWALL_SCORING_COMPOUNDING",
+            trials_evaluated=n_run,
+            prior_k=prior_ledger_k,
+            compounding_run_id=compounding_run_id,
+            objective_kind="RECALL",
+            registered_hypothesis=False,
+            headline_arm=f"trial_{best_trial_num}",
+            mlflow_run_id=(
+                str(mlflow_status["run_id"])
+                if isinstance(mlflow_status.get("run_id"), str)
+                else None
+            ),
+            verdict="ADOPTED" if adopted_tuned else "BASELINE_RETAINED",
+            prewall_cutoff_iso=disc.DISCOVERY_WALL_ISO,
+        )
+        ledger_info["ledger_appended"] = bool(lres["appended"])
+
+    prov_dict = provenance_bundle.manifest.model_dump(mode="json")
+
     def _strip_timeline(ev: Mapping[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in ev.items() if k != "timeline"}
 
     tuning_manifest: dict[str, Any] = {
         "schema_version": TUNING_SCHEMA_VERSION,
+        "compounding_run_id": compounding_run_id,
         "generated_at_utc": now_utc.isoformat(),
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": risk_sha,
+        "provenance": prov_dict,
+        "trial_ledger": ledger_info,
         "causal_pit_enforced": True,
         "prewall_cutoff": disc.DISCOVERY_WALL_ISO,
         "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
@@ -1331,10 +1444,13 @@ def run_early_mover_compounding(
 
     audit_manifest: dict[str, Any] = {
         "schema_version": AUDIT_SCHEMA_VERSION,
+        "compounding_run_id": compounding_run_id,
         "generated_at_utc": now_utc.isoformat(),
         "paper_only": True,
         "live_execution_enabled": False,
         "risk_kernel_sha256": risk_sha,
+        "provenance": prov_dict,
+        "trial_ledger": ledger_info,
         "prewall_cutoff": disc.DISCOVERY_WALL_ISO,
         "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
         "recent_replay_tag": "out_of_sample_recent_replay",

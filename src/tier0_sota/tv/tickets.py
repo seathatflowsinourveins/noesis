@@ -4453,7 +4453,6 @@ def build_finos_tv_cockpit(
                 }
             )
 
-    syms_x = [r["symbol"] for r in openbb_rows]
     now_sec = int(datetime.now(UTC).timestamp())
     if doc.get("movers_generated_at_utc"):
         with contextlib.suppress(ValueError):
@@ -4614,43 +4613,12 @@ def build_finos_tv_cockpit(
     return {
         "schema_version": "tier0.finos-openbb-tv-cockpit.v1",
         "generated_at_et": doc.get("generated_at_et"),
-        "plugin": "@finos-workspace/plotly-charts@2.5.0",
+        "plugin": "@finos-workspace/ag-grid@2.3.0",
         "venue_profile": vp,
         "paper_only": True,
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
         "qty": 1,
-        "data": [
-            {
-                "type": "bar",
-                "name": "Session Move (%)",
-                "x": syms_x,
-                "y": [r["session_move_pct"] for r in openbb_rows],
-            },
-            {
-                "type": "bar",
-                "name": "RVOL (x)",
-                "x": syms_x,
-                "y": [r["rvol"] for r in openbb_rows],
-            },
-            {
-                "type": "bar",
-                "name": "Darkpool TRF (%)",
-                "x": syms_x,
-                "y": [
-                    round(r["darkpool_trf_ratio"] * 100.0, 2)
-                    if r["darkpool_trf_ratio"] is not None
-                    else 0.0
-                    for r in openbb_rows
-                ],
-            },
-        ],
-        "layout": {
-            "title": f"Tier-0 TV Half-Auto Cockpit ({active_sess} · {vp})",
-            "barmode": "group",
-            "xaxis": {"title": "Symbol"},
-            "yaxis": {"title": "Move % / RVOL / TRF %"},
-        },
         "openbb_rows": openbb_rows,
         "venue_order_handles": build_venue_order_handles_matrix(session=active_sess),
         "active_engine_positions": active_positions,

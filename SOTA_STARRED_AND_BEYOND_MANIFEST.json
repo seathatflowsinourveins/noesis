@@ -385,7 +385,6 @@
         "openbq-org/finos-workspace-plugins (ag-grid@2.3.0, plotly-charts@2.5.0, @finos-workspace/mermaid@1.0.0)",
         "OpenBB-finance/OpenBB",
         "openbq-org/backends-for-openbb",
-        "finos/perspective",
         "tradingview/lightweight-charts",
         "ag-grid/ag-grid (ag-grid-community MIT)"
       ],
@@ -395,6 +394,7 @@
         "@finos-workspace/mermaid@1.0.0"
       ],
       "watches": [
+        "finos/perspective",
         "rerun-io/rerun",
         "uwdata/mosaic",
         "finos/FDC3",
@@ -431,6 +431,7 @@
         "tobymao/sqlglot"
       ],
       "unadmitted_watch_candidates": [
+        "duckdb/ducklake",
         "treeverse/dvc",
         "vortex-data/vortex",
         "apache/iceberg-python",
@@ -438,6 +439,15 @@
         "dlt-hub/dlt"
       ],
       "candidates": [
+        {
+          "slug": "duckdb/ducklake",
+          "owner": "DuckDB Foundation",
+          "spdx": "MIT",
+          "status": "earned_trigger_watch",
+          "priority_ahead_of": "apache/iceberg-python",
+          "pilot_helper": "src/tier0_sota/provenance.py:DuckLakeSnapshotLedger",
+          "trigger": "ACID AT (VERSION => n) snapshot time-travel and multi-writer Parquet metadata natively inside DuckDB (zero JVM/REST overhead; pilot ahead of pyiceberg)"
+        },
         {
           "slug": "treeverse/dvc",
           "spdx": "Apache-2.0",
@@ -1477,11 +1487,6 @@
             "note": "V5+ Apache-2.0 (migrated from V4 AGPL-3.0-only); paired with openbq-org/backends-for-openbb MIT on :6900"
           },
           {
-            "repo": "finos/perspective",
-            "spdx": "Apache-2.0",
-            "note": "WASM/Rust Arrow streaming grid with memory64 & DuckDB/Polars virtual server"
-          },
-          {
             "repo": "tradingview/lightweight-charts",
             "spdx": "Apache-2.0",
             "note": "v5 HTML5 canvas charts"
@@ -1489,7 +1494,7 @@
           {
             "repo": "ag-grid/ag-grid",
             "spdx": "MIT",
-            "note": "ag-grid-community ONLY; Enterprise commercial EULA blocked"
+            "note": "ag-grid-community ONLY (aggrid-livegrid + aggrid-sql DuckDB-WASM); Enterprise commercial EULA blocked"
           }
         ]
       },
@@ -1532,10 +1537,15 @@
         ]
       },
       "form_e_frontier_watches": {
-        "name": "Earned-Trigger 2026 Frontier Backtest UI Watches (ADR-0018 4-Gate Watch; 4 remaining watches after marimo 0.26.0 off-repo admission)",
+        "name": "Earned-Trigger 2026 Frontier Backtest UI Watches (ADR-0018 4-Gate Watch; 5 watches incl. finos/perspective awaiting official FINOS plugin)",
         "admitted_off_repo_workbench_note": "marimo-team/marimo (0.26.0, Apache-2.0) promoted to admitted_off_repo_interactive_workbench live on http://127.0.0.1:2718/ (PEP 723 pure .py, 7 reactive tabs incl. live Optuna RDB / MLflow 3 / Strategy E2E compounding hub, live read-only DuckDB SQL, 18-engine landscape evidence, zero .ipynb, zero raw HTML/JS/Plotly, zero uv.lock bloat; ADR-0021)",
         "storage_watch_cross_reference": "L11 high-volume storage watch (vortex-data/vortex for lake > 100 GB/run) lives canonically under earned_trigger_frontier_l11_to_l15.L11",
         "repos": [
+          {
+            "repo": "finos/perspective",
+            "spdx": "Apache-2.0",
+            "role": "WASM/Rust Arrow streaming pivot grid; moved to L10 watch until an official FINOS Workspace plugin ships upstream (ag-grid@2.3.0 handles aggrid-livegrid + aggrid-sql)"
+          },
           {
             "repo": "rerun-io/rerun",
             "spdx": "MIT OR Apache-2.0",
@@ -2138,7 +2148,7 @@
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
       "accepted_adrs_verified_2026_11_28": "27/27 (100%)",
       "all_31_adrs_7col_evidence_saturated_2026_11_29": "31/31 (100%: 27 accepted + 4 superseded)",
-      "frontier_candidates_spdx_backfilled": "36 backfilled -> 75/75 (0 missing)",
+      "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,
