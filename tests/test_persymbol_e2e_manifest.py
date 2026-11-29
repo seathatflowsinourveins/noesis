@@ -754,3 +754,178 @@ def test_caddy_sse_flush_compose_digests_and_systemd_ops_hardening() -> None:
     )
     assert "ExecStartPost=-" in loop_text
     assert "scripts/build_persymbol_e2e_manifest.py --data-root /mnt/z/sota-data" in loop_text
+
+
+def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
+    tmp_path: Path,
+) -> None:
+    """H114 dossier + append-only latest_* indicator profile views hydrate cleanly."""
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+
+    # Append-only calibration DuckDB with two snapshots (seq=0 legacy, seq=1 latest).
+    cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
+    with duckdb.connect(str(cal_db)) as con:
+        con.execute(
+            """
+            CREATE TABLE per_symbol_min_trailing (
+                symbol VARCHAR, category VARCHAR, archetype VARCHAR, preferred_side VARCHAR,
+                reference_price DOUBLE, natr_pct DOUBLE,
+                rth_min_trailing_pct DOUBLE, premarket_min_trailing_pct DOUBLE,
+                afterhours_min_trailing_pct DOUBLE, overnight_min_trailing_pct DOUBLE,
+                snapshot_seq BIGINT
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO per_symbol_min_trailing VALUES
+            ('NVDA', 'OLD_CAT', 'OLD_ARCH', 'LONG', 100.0, 0.005, 0.0050, 0.006, 0.006, 0.007, 0),
+            ('NVDA', 'PREMARKET_CATALYST_LEADER', 'PREMARKET_EARLY_IGNITION', 'LONG',
+             135.0, 0.0042, 0.0018, 0.0023, 0.0023, 0.0028, 1)
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE per_symbol_indicator_profiles (
+                symbol VARCHAR, primary_bar_interval VARCHAR, confirmation_bar_interval VARCHAR,
+                atr_period INTEGER, rvol_window_bars INTEGER, r_lock_preset VARCHAR,
+                min_reentry_lock_tier INTEGER, reentry_cooldown_secs INTEGER,
+                rth_min_trailing_pct DOUBLE, adaptive_breakeven_trigger_pct DOUBLE,
+                fast_sell_non_noise_reversal_pct DOUBLE, spread_bps DOUBLE,
+                ultra_liquid_tier BOOLEAN, snapshot_seq BIGINT
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO per_symbol_indicator_profiles VALUES
+            ('NVDA', '1m', '5m', 14, 15, 'default_tight', 2, 60,
+             0.0018, 0.0022, 0.0018, 4.0, true, 1)
+            """
+        )
+        con.execute(
+            """
+            CREATE VIEW latest_per_symbol_min_trailing AS
+            SELECT * FROM per_symbol_min_trailing
+            WHERE snapshot_seq = (SELECT MAX(snapshot_seq) FROM per_symbol_min_trailing)
+            """
+        )
+        con.execute(
+            """
+            CREATE VIEW latest_per_symbol_indicator_profiles AS
+            SELECT * FROM per_symbol_indicator_profiles
+            WHERE snapshot_seq = (SELECT MAX(snapshot_seq) FROM per_symbol_indicator_profiles)
+            """
+        )
+
+    (manifests / "h113_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H113_TEST",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 1764, "hlz_t_hurdle": 4.8072},
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "holdout_six_gate": {
+                    "LONG": {"verdict": "DISCARD", "gates_passed_count": 1},
+                    "SHORT": {"verdict": "DISCARD", "gates_passed_count": 1},
+                    "COMBINED": {"verdict": "DISCARD", "gates_passed_count": 1},
+                },
+                "mlflow": {
+                    "experiment_name": "tier0-sota-h113-falsification",
+                    "experiment_id": "14",
+                    "run_id": "run-h113-014",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "h114_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H114_WAVE2_SIM_MODULES_CALIBRATED_FASTSELL_AUTOREVERSE",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 1770, "hlz_t_hurdle": 4.8079},
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "auto_reverses": 18,
+                "auto_reentries": 5,
+                "reentry_loser_blocks": 12,
+                "fast_sell_exits": 42,
+                "unprotected_shares_count": 0,
+                "sim_modules_diagnostics": {
+                    "active_modules": [
+                        "PitCorporateActionsModule",
+                        "RegShoRule201SsrModule",
+                        "LuldHaltReopenModule",
+                        "ShortBorrowCtbRecallModule",
+                    ],
+                    "ssr_triggered_events_count": 4,
+                    "borrow_ctb_accruals_count": 30,
+                },
+                "holdout_six_gate": {
+                    "LONG": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "falsification_1x": {"n_trades": 80, "mean_bps": 4.2, "dsr": 0.12},
+                        "falsification_2x": {"mean_bps": -3.8},
+                    },
+                    "SHORT": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "falsification_1x": {"n_trades": 150, "mean_bps": 6.5, "dsr": 0.31},
+                        "falsification_2x": {"mean_bps": -1.5},
+                    },
+                    "COMBINED": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "falsification_1x": {"n_trades": 230, "mean_bps": 5.7, "dsr": 0.22},
+                        "falsification_2x": {"mean_bps": -2.3},
+                    },
+                    "COMBINED_AUTOREVERSE": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "falsification_1x": {"n_trades": 270, "mean_bps": 7.1, "dsr": 0.28},
+                        "falsification_2x": {"mean_bps": -0.9},
+                    },
+                },
+                "mlflow": {
+                    "experiment_name": "tier0-sota-h114-falsification",
+                    "experiment_id": "15",
+                    "run_id": "run-h114-015",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    nvda = doc["per_symbol_trailing_and_risk"]["NVDA"]
+    assert nvda["category"] == "PREMARKET_CATALYST_LEADER"
+    assert nvda["rth_min_trailing_pct"] == pytest.approx(0.0018)
+    ip = nvda["indicator_interval_profile"]
+    assert ip is not None
+    assert ip["primary_bar_interval"] == "1m"
+    assert ip["confirmation_bar_interval"] == "5m"
+    assert ip["min_reentry_lock_tier"] == 2
+    assert ip["fast_sell_non_noise_reversal_pct"] == pytest.approx(0.0018)
+
+    by_strat = {item["strategy_id"]: item for item in doc["strategy_six_gate_summary"]}
+    assert "H113_CAUSAL_DML_AUTOREVERSE" in by_strat
+    assert "H114_WAVE2_SIM_MODULES_CALIB" in by_strat
+    h114_s = by_strat["H114_WAVE2_SIM_MODULES_CALIB"]
+    assert h114_s["cumulative_trials_total"] == 1770
+    assert h114_s["auto_reverses"] == 18
+    assert h114_s["auto_reentries"] == 5
+    assert h114_s["reentry_loser_blocks"] == 12
+    assert h114_s["fast_sell_exits"] == 42
+    assert h114_s["unprotected_shares_count"] == 0
+    assert len(h114_s["sim_modules_diagnostics"]["active_modules"]) == 4
+    assert "COMBINED_AUTOREVERSE" in h114_s["legs"]
+
+    mlf_links = doc["upstream_deep_links"]["mlflow_experiments"]
+    assert mlf_links["H113_CAUSAL_DML_AUTOREVERSE"]["run_url"].endswith(
+        "/#/experiments/14/runs/run-h113-014"
+    )
+    assert mlf_links["H114_WAVE2_SIM_MODULES_CALIB"]["run_url"].endswith(
+        "/#/experiments/15/runs/run-h114-015"
+    )
