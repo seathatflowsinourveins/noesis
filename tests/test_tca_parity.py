@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import duckdb
+import polars as pl
 import pytest
 
 from tier0_sota.definitions import shadow_replay_tca_parity_reconciliation
+from tier0_sota.discovery import (
+    BAR_DURATION_NS,
+    DISCOVERY_WALL_UTC_NS,
+    PreWallViolationError,
+    df_to_equity_and_bars,
+)
+from tier0_sota.engine import run_nautilus_signal_backtest
 from tier0_sota.live.tca_parity import (
     TCA_PARITY_MANIFEST_FILENAME,
     TCA_PARITY_MANIFEST_SCHEMA,
@@ -167,6 +176,7 @@ def test_tca_parity_stratified_reconciliation_and_nautilus_replay(tmp_path: Path
     validated = TcaParityReconciliationManifestV1.model_validate(disk_doc)
     assert validated.schema_version == TCA_PARITY_MANIFEST_SCHEMA
     assert validated.paper_only is True and validated.live_execution_enabled is False
+    assert validated.observational_postwall_only is True
     assert validated.replay_engine in {"nautilus_backtest_engine", "nautilus_backtest_node"}
     assert validated.lanes_queried == ["paper_lane_pa1", "paper_lane_pa2"]
     assert validated.total_paper_fills == 5
@@ -250,7 +260,186 @@ def test_tca_parity_empty_manifests_graceful(tmp_path: Path) -> None:
     manifests_dir.mkdir(parents=True)
     rep = run_tca_parity_reconciliation(manifests_dir=manifests_dir, write_manifest=True)
     assert rep["replay_engine"] == "no_fills_observed"
+    assert rep["observational_postwall_only"] is True
     assert rep["total_paper_fills"] == 0
     assert rep["parity_within_2x_envelope"] is True
     assert rep["strata"] == []
     assert (manifests_dir / TCA_PARITY_MANIFEST_FILENAME).is_file()
+
+
+def _make_1m_bars_df(symbol: str, start_ts_ns: int, n_bars: int = 24) -> pl.DataFrame:
+    rows: list[dict[str, object]] = []
+    px = 120.0
+    for i in range(n_bars):
+        t_ns = start_ts_ns + i * BAR_DURATION_NS
+        o_px = px
+        c_px = px + (0.20 if i % 2 == 0 else -0.05)
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": t_ns,
+                "o": o_px,
+                "h": max(o_px, c_px) + 0.15,
+                "l": min(o_px, c_px) - 0.15,
+                "c": c_px,
+                "v": 50_000.0,
+            }
+        )
+        px = c_px
+    return pl.DataFrame(rows)
+
+
+def test_signal_backtest_refuses_postwall_by_default_and_allows_observational_opt_in() -> None:
+    postwall_start = int(datetime(2026, 11, 27, 15, 0, tzinfo=UTC).timestamp() * 1_000_000_000)
+    assert postwall_start > DISCOVERY_WALL_UTC_NS
+    postwall_bars = _make_1m_bars_df("NVDA", postwall_start, n_bars=24)
+    postwall_sigs = {postwall_start + 3 * BAR_DURATION_NS: 1}
+
+    prewall_start = int(datetime(2026, 10, 14, 15, 0, tzinfo=UTC).timestamp() * 1_000_000_000)
+    prewall_bars = _make_1m_bars_df("NVDA", prewall_start, n_bars=24)
+    prewall_sigs = {prewall_start + 3 * BAR_DURATION_NS: 1}
+    postwall_market = _make_1m_bars_df("SPY", postwall_start, n_bars=24)
+
+    # Strict fail-closed pre-wall enforcement remains untouched by default.
+    with pytest.raises(PreWallViolationError):
+        df_to_equity_and_bars(postwall_bars, "NVDA")
+    with pytest.raises(PreWallViolationError):
+        run_nautilus_signal_backtest(postwall_bars, postwall_sigs)
+    with pytest.raises(PreWallViolationError):
+        run_nautilus_signal_backtest(
+            postwall_bars,
+            postwall_sigs,
+            allow_observational_postwall_replay=False,
+        )
+    with pytest.raises(PreWallViolationError):
+        run_nautilus_signal_backtest(
+            prewall_bars,
+            prewall_sigs,
+            market_bars_df=postwall_market,
+        )
+
+    # Default pre-wall run is NOT marked observational_only.
+    pre_res = run_nautilus_signal_backtest(
+        prewall_bars,
+        prewall_sigs,
+        auto_reverse=False,
+        auto_reentry=False,
+    )
+    assert pre_res.observational_only is False
+    assert pre_res.bars_processed == 24
+
+    # Explicit observational-only post-wall shadow-replay succeeds and stamps observational_only.
+    obs_res = run_nautilus_signal_backtest(
+        postwall_bars,
+        postwall_sigs,
+        auto_reverse=False,
+        auto_reentry=False,
+        allow_observational_postwall_replay=True,
+    )
+    assert obs_res.observational_only is True
+    assert obs_res.bars_processed == 24
+    assert obs_res.fills_total >= 1
+
+
+def test_tca_parity_reconciliation_postwall_nov_2026_fills(tmp_path: Path) -> None:
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir(parents=True)
+
+    pa1_rows = [
+        (
+            "2026-11-27T13:15:00+00:00",
+            "ALPACA_PA1",
+            "ord-postwall-pre-1",
+            "NVDA",
+            "BUY",
+            "PRE_MARKET",
+            "ALPACA_EXTENDED",
+            "COLLARED_LIMIT_OTO",
+            10.0,
+            10.0,
+            138.00,
+            138.05,
+            138.30,
+            3.6,
+            18.1,
+        ),
+        (
+            "2026-11-27T15:10:00Z",
+            "ALPACA_PA1",
+            "ord-postwall-rth-1",
+            "NVDA",
+            "BUY",
+            "RTH",
+            "ALPACA_PAPER",
+            "NATIVE_STOP_EXIT",
+            10.0,
+            10.0,
+            138.50,
+            138.54,
+            138.90,
+            2.9,
+            26.0,
+        ),
+    ]
+    pa2_rows = [
+        (
+            "2026-11-28T01:45:00+00:00",
+            "ALPACA_PA2",
+            "ord-postwall-ovn-1",
+            "SMCI",
+            "SELL_SHORT",
+            "OVERNIGHT",
+            "BOATS",
+            "COLLARED_STOP_LIMIT_SUPERVISED",
+            20.0,
+            20.0,
+            42.00,
+            41.97,
+            41.70,
+            7.1,
+            64.3,
+        ),
+        (
+            "2026-11-28T21:20:00Z",
+            "ALPACA_PA2",
+            "ord-postwall-aft-1",
+            "SMCI",
+            "SELL",
+            "AFTER_HOURS",
+            "ALPACA_EXTENDED",
+            "STOP_LIMIT",
+            20.0,
+            20.0,
+            41.80,
+            41.77,
+            41.60,
+            7.2,
+            40.7,
+        ),
+    ]
+    _seed_lane_duckdb(manifests_dir / "paper_lane_pa1.duckdb", pa1_rows)
+    _seed_lane_duckdb(manifests_dir / "paper_lane_pa2.duckdb", pa2_rows)
+
+    payload = run_tca_parity_reconciliation(
+        manifests_dir=manifests_dir,
+        sim_cost_bps_1x=Decimal("6.87"),
+        sim_cost_bps_2x=Decimal("13.74"),
+        write_manifest=True,
+    )
+    out_file = manifests_dir / TCA_PARITY_MANIFEST_FILENAME
+    assert out_file.is_file()
+
+    disk_doc = json.loads(out_file.read_text(encoding="utf-8"))
+    validated = TcaParityReconciliationManifestV1.model_validate(disk_doc)
+    assert disk_doc["observational_postwall_only"] is True
+    assert payload["observational_postwall_only"] is True
+    assert validated.observational_postwall_only is True
+    assert validated.paper_only is True
+    assert validated.live_execution_enabled is False
+    assert validated.replay_engine == "nautilus_backtest_engine"
+    assert validated.total_paper_fills == 4
+    assert validated.total_sim_fills >= 1
+    assert validated.symbols_replayed == ["NVDA", "SMCI"]
+    assert set(validated.by_session_bucket.keys()) == {"PRE", "RTH", "AFTER", "OVN"}
+    assert set(validated.by_leg.keys()) == {"LONG", "SHORT"}
+    assert validated.parity_within_2x_envelope is True
