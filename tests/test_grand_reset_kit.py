@@ -2457,3 +2457,33 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
         in ci_text
     )
     assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in ci_text
+
+
+def test_just_stack_status_template_escaping() -> None:
+    """Verify justfile stack-status uses string-literal escaping, never backtick execution."""
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "{{`" not in just_txt
+    unix_body = _just_recipe_bodies(just_txt, "stack-status")["unix"]
+    expected_literal = (
+        'fmt=\'table {{ "{{.Name}}" }}\\t{{ "{{.State}}" }}'
+        '\\t{{ "{{.Health}}" }}\\t{{ "{{.Status}}" }}\''
+    )
+    assert expected_literal in unix_body
+
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    for subcmd, expected_out in (
+        ("--show", "stack-status:"),
+        ("--dry-run", r"fmt='table {{.Name}}\t{{.State}}\t{{.Health}}\t{{.Status}}'"),
+    ):
+        proc = subprocess.run(
+            [just_bin, subcmd, "stack-status"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"just {subcmd} stack-status failed: {proc.stderr}"
+        assert expected_out in (proc.stdout + proc.stderr)
