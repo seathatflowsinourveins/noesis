@@ -635,7 +635,7 @@
           "graduated_to": "L5",
           "version": "1.6.0",
           "adr": "ADR-0028",
-          "trigger": "conformal prediction intervals (GRADUATED to active L5 in ADR-0028: fit_conformal_excursion_intervals in src/tier0_sota/research.py, clamped <= 2.00%)"
+          "trigger": "conformal prediction intervals (GRADUATED to active L5 in ADR-0028: fit_conformal_excursion_intervals in src/tier0_sota/research.py; derived trails clipped to [floor, cap] with cap <= 2.00%)"
         }
       ]
     },
@@ -2128,6 +2128,7 @@
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
       "accepted_adrs_verified_2026_11_28": "27/27 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "31/31 (100%: 27 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled -> 75/75 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",

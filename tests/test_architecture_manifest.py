@@ -1322,3 +1322,42 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
     assert checked_versions >= 15, f"Expected >= 15 ADR locked versions, checked {checked_versions}"
     assert not mismatches, "ADR pin-table drift detected:\n" + "\n".join(mismatches)
+
+
+def test_all_adrs_carry_7col_pinned_upstream_evidence_tables() -> None:
+    """Every ADR (accepted and superseded) must carry a well-formed 7-column evidence table."""
+    canonical_header = (
+        "| Upstream | Pinned version | Pinned where | Native entry point "
+        "| Code anchor | Fitness check | Verified |"
+    )
+    adr_paths = sorted((REPO_ROOT / "docs" / "adr").glob("ADR-*.md"))
+    assert len(adr_paths) >= 31, f"Expected >= 31 ADRs, found {len(adr_paths)}"
+
+    issues: list[str] = []
+    total_rows = 0
+    for adr_path in adr_paths:
+        lines = adr_path.read_text(encoding="utf-8").splitlines()
+        try:
+            idx = lines.index(canonical_header)
+        except ValueError:
+            issues.append(f"{adr_path.name}: missing canonical 7-column evidence table header")
+            continue
+        if idx + 1 >= len(lines) or not lines[idx + 1].startswith("|---"):
+            issues.append(f"{adr_path.name}: missing markdown separator row after 7-column header")
+            continue
+        rows = 0
+        for offset, line in enumerate(lines[idx + 2 :], start=idx + 3):
+            if not line.startswith("|"):
+                break
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) != 7 or any(not c for c in cells):
+                issues.append(
+                    f"{adr_path.name}:{offset}: expected 7 non-empty cells, got {len(cells)}"
+                )
+            rows += 1
+        if rows < 1:
+            issues.append(f"{adr_path.name}: canonical 7-column evidence table has 0 data rows")
+        total_rows += rows
+
+    assert total_rows >= 300, f"Expected >= 300 pinned-upstream evidence rows, got {total_rows}"
+    assert not issues, "ADR 7-column evidence table saturation failure:\n" + "\n".join(issues)

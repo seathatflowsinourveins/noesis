@@ -210,7 +210,7 @@ why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintag
 how = "integrate"
 upstream = "skfolio"
 secondary_upstreams = ["clarabel", "hftbacktest", "ml4t-diagnostic", "arch", "statsmodels", "mlflow", "optuna", "nautilus_trader", "duckdb", "mapie"]
-feature = "6-gate statistical falsification (hftbacktest L1 markout min_l1_fills=16, 1x/2x costs, skfolio 8/3 CPCV 21 OOS paths >=16 with cpcv_min_samples=48 DISCARD_INSUFFICIENT_PATHS, DSR/PBO, Hansen SPA, raw-float Newey-West HAC Gate 6 vs HLZ-inspired Bonferroni hurdle), skfolio+Clarabel.rs portfolio optimization, MAPIE SplitConformalRegressor distribution-free excursion intervals (clamped <=2.00%) & Optuna/MLflow/NautilusTrader v2 calibration CLI"
+feature = "6-gate statistical falsification (hftbacktest L1 markout min_l1_fills=16, 1x/2x costs, skfolio 8/3 CPCV 21 OOS paths >=16 with cpcv_min_samples=48 DISCARD_INSUFFICIENT_PATHS, DSR/PBO, Hansen SPA, raw-float Newey-West HAC Gate 6 vs HLZ-inspired Bonferroni hurdle), skfolio+Clarabel.rs portfolio optimization, MAPIE SplitConformalRegressor distribution-free excursion intervals (derived trails clipped to [floor, cap] with cap <=2.00%) & Optuna/MLflow/NautilusTrader v2 calibration CLI"
 why = "Delegates validation gates, conformal UQ, convex portfolio sizing, Optuna/Nautilus calibration and experiment ledger strictly to pinned upstreams"
 
 [files."src/tier0_sota/definitions.py"]
@@ -460,8 +460,8 @@ why = "One upstream call per report file with run data only: no figure, page, se
 how = "integrate"
 upstream = "grafana"
 secondary_upstreams = ["prometheus", "otel-collector-contrib"]
-feature = "Declarative 3-panel Grafana control-center dashboard (paper TCA cost envelope, risk guardrails, scrape health) provisioned automatically on :3001"
-why = "Shows the harness's own emitted Prometheus metrics through Grafana dashboard JSON (configuration only); panels without an emitted metric were removed 2026-11-27"
+feature = "Declarative 8-panel Grafana control-center dashboard (ids 7, 9-15 with account/symbol template variables covering paper TCA cost envelope, risk guardrails, scrape health, and per-symbol telemetry) provisioned automatically on :3001"
+why = "Shows the harness's own emitted Prometheus metrics through Grafana dashboard JSON (configuration only); panels without an emitted metric were removed 2026-11-27 and live-emitted panels expanded in PR #54 and PR #56"
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
