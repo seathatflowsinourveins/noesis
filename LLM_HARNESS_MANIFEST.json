@@ -10,9 +10,7 @@
       "AGENTS.md",
       "GEMINI.md"
     ],
-    "opencode_instructions": [
-      "AGENTS.md"
-    ],
+    "opencode_agents_md_discovery": "native",
     "orca_config": "orca.yaml",
     "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
@@ -70,8 +68,8 @@
   "zero_self_invented_hooks": true,
   "orca_practice": {
     "config_file": "orca.yaml",
-    "workspaces_dir_env": "ORCA_WORKSPACES_DIR",
     "workspaces_dir": "Z:\\workspaces",
+    "worktree_base_path_command": "orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces",
     "setup_agent_startup_policy": "wait-for-setup",
     "setup_script": "bash scripts/bootstrap_env.sh",
     "setup_script_path": "scripts/bootstrap_env.sh",
@@ -192,12 +190,13 @@
     "codex_agents": "7/7",
     "opencode_agents": "7/7",
     "omp_agents": "7/7",
+    "generated_from_claude_source": true,
     "paper_gatekeeper_read_only_enforced": true,
     "paper_gatekeeper_enforcement": {
-      "claude": "permissionMode=plan + frontmatter disallowedTools(Write,Edit,MultiEdit,NotebookEdit,Bash,Agent,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__xerj__xerj_memory_store)",
-      "codex": "sandbox_mode=read-only + mcp_servers.{nautilus-engine,xerj}.disabled_tools",
-      "opencode": "permission.{edit,shell,subagent,nautilus-engine_stage_semi_auto_order_preset,xerj_xerj_memory_store}=deny",
-      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES; zero spawns/edit/write/bash/lsp/task)"
+      "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan",
+      "codex": "session --sandbox read-only + agent [features] shell_tool=false + project .codex/config.toml disabled_tools (12 MCP write tools)",
+      "opencode": "V2 agents.paper-gatekeeper.permissions denying all 15 write actions (edit, shell, subagent, nautilus-engine_stage_semi_auto_order_preset, 4 codebase-memory_* & 7 xerj_* write tools)",
+      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES; built-ins only \u2014 MCP tools require parent-session restriction per ADR-0033)"
     }
   },
   "compounding_lanes": {
@@ -310,6 +309,7 @@
       "command": ".claude/commands/lane-tv.md",
       "mcp_lane": ".claude/mcp-lanes/tv.mcp.json",
       "mcp_servers": [
+        "codebase-memory",
         "nautilus-engine",
         "xerj"
       ],
@@ -372,6 +372,7 @@
       "mcp_lane": ".claude/mcp-lanes/gate.mcp.json",
       "mcp_servers": [
         "codebase-memory",
+        "nautilus-engine",
         "xerj"
       ],
       "agent_roles": [
@@ -413,7 +414,13 @@
     }
   },
   "mcp_servers": {
-    "transport": "native-uv-stdio",
+    "transport": "stdio",
+    "server_launch_modes": {
+      "codebase-memory": "direct-binary",
+      "edgartools": "uv-run-no-sync",
+      "nautilus-engine": "uv-run-no-sync",
+      "xerj": "direct-binary"
+    },
     "canonical_servers": {
       "codebase-memory": {
         "type": "stdio",
@@ -481,12 +488,6 @@
         "edgartools",
         "nautilus-engine",
         "xerj"
-      ],
-      ".omp/mcp.json": [
-        "codebase-memory",
-        "edgartools",
-        "nautilus-engine",
-        "xerj"
       ]
     },
     "parity_fields_verified": [
@@ -494,7 +495,7 @@
       "args",
       "env"
     ],
-    "parity_count": "6/6"
+    "parity_count": "5/5"
   },
   "skills_summary": {
     "lock_file": "UPSTREAM_SKILLS_LOCK.json",

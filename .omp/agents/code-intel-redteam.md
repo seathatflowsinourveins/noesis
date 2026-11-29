@@ -1,6 +1,6 @@
 ---
 name: code-intel-redteam
-description: Upstream code-intel, ast-grep, just/prek, ruff/ty/deptry/gitleaks/zizmor/trivy, Z3 & Inspect AI verifier.
+description: "Upstream code-intel, ast-grep, just/prek, ruff/ty/deptry/gitleaks/zizmor/trivy, Z3 & Inspect AI verifier."
 tools:
   - read
   - find
@@ -13,5 +13,10 @@ tools:
 thinkingLevel: xhigh
 ---
 
-Follow canonical `AGENTS.md` and enforce zero self-invention mechanically via `just check`, `just adr-check`, `just fnox-check`, `just crosshair`, `just test-report`, `just mutate-risk`, `just security`, `just license-audit`, `prek`, `ast-grep scan --config sgconfig.yml`, `ruff`, `ty`, `deptry`, `pytest -q`, `evals/formal_risk_z3.py`, and `evals/tier0_inspect_eval.py`.
-Verify immutable `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), zero custom hooks, zero banned libs, zero live broker ports (`:4001/:7496/:8798/:8796`), and `live_execution_enabled = False`.
+<!-- Generated from .claude/agents/code-intel-redteam.md by scripts/sync_manifest.py --write. Do not edit by hand. -->
+
+Follow canonical `AGENTS.md`.
+
+Enforce zero self-hallucination strictly via real upstream mechanical gates (`just check`, `just adr-check`, `just fnox-check`, `just crosshair`, `just test-report`, `just mutate-risk`, `prek`, `ast-grep scan --config sgconfig.yml`, `ruff`, `ty`, `deptry`, `pytest -q`, `evals/formal_risk_z3.py`, `evals/tier0_inspect_eval.py`, `gitleaks`, `zizmor`, `trivy`, `scripts/sync_manifest.py --check`, `nautilus_mcp_server.py --smoke`) — zero arbitrary LOC caps.
+- Verify untouched `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `0` banned packages (`yfinance`/`quantstats`), `0` custom hooks, and `0` live ports (`4001/7496/8798/8796`).
+- Run `bash scripts/check.sh` + `bash scripts/preflight_resume.sh` on WSL2 (or `scripts/grand_reset/verify_grand_reset.ps1` on Windows) and report verbatim pass/fail counts.

@@ -7,8 +7,8 @@
       1. Zero live broker ports (:4001/:7496/:8798/:8796)
       2. Immutable risk.py SHA-256 (ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847)
       3. ARCHITECTURE_MANIFEST.json across L0..L10 (11 layers) + all declared repository_files on disk
-      4. Living MADR 4.0 ADRs (ADR-0001+), CATALOG.md, docs/index.md, zensical.toml, and zensical build --clean
-      5. 5/5 native uv MCP parity configs (zero bash -c wrappers) + scripts/nautilus_mcp_server.py --smoke (10/10 tools)
+      4. Living MADR 4.0 ADRs (ADR-0001+), CATALOG.md, docs/index.md, zensical.toml, and zensical build --clean --strict
+      5. 5/5 stdio MCP parity configs (zero bash -c wrappers) + scripts/nautilus_mcp_server.py --smoke (10/10 tools)
       6. 15/15 hosted portals HTTP 200 on 127.0.0.1
       7. TradingView Pine v6 balance + JSON schema_v1.json safety invariants
       8. Paper Farm preflight + Z:\sota-data\manifests\paper_farm_live_performance_manifest.json
@@ -114,7 +114,7 @@ $ZensicalBuildOk = $false
 if ($ZensicalTomlOk -and (Test-Path -LiteralPath $ZensicalExe)) {
     Push-Location $RepoRoot
     try {
-        & $ZensicalExe build --clean *> $null
+        & $ZensicalExe build --clean --strict *> $null
         $ZensicalBuildOk = ($LASTEXITCODE -eq 0)
     } finally {
         Pop-Location
@@ -123,32 +123,36 @@ if ($ZensicalTomlOk -and (Test-Path -LiteralPath $ZensicalExe)) {
 Record-Gate -Name "adrs_and_zensical" -Passed ($AdrsFound -ge 1 -and $AllCataloged -and $CatalogOk -and $IndexOk -and $ZensicalTomlOk -and $ZensicalBuildOk) `
     -Detail "adrs=$AdrsFound(living) cataloged=$AllCataloged catalog=$CatalogOk index=$IndexOk toml=$ZensicalTomlOk build=$ZensicalBuildOk"
 
-# 5. 5/5 native uv MCP parity + zero bash -c wrappers + nautilus_mcp_server.py --smoke
+# 5. 5/5 stdio MCP parity + zero bash -c wrappers + nautilus_mcp_server.py --smoke
 $McpOk = $true
-$NativeUvMcpOk = $true
+$StdioMcpOk = $true
 foreach ($spec in @(
-    @{ Path = (Join-Path $RepoRoot ".mcp.json"); Key = "mcpServers" },
-    @{ Path = (Join-Path $RepoRoot ".claude\settings.json"); Key = "mcpServers" },
-    @{ Path = (Join-Path $RepoRoot ".gemini\settings.json"); Key = "mcpServers" },
-    @{ Path = (Join-Path $RepoRoot "opencode.json"); Key = "mcp" }
+    @{ Name = ".mcp.json"; Path = (Join-Path $RepoRoot ".mcp.json"); Key = "mcpServers" },
+    @{ Name = ".claude/settings.json"; Path = (Join-Path $RepoRoot ".claude\settings.json"); Key = "mcpServers" },
+    @{ Name = ".gemini/settings.json"; Path = (Join-Path $RepoRoot ".gemini\settings.json"); Key = "mcpServers" },
+    @{ Name = "opencode.json"; Path = (Join-Path $RepoRoot "opencode.json"); Key = "mcp" }
 )) {
-    if (-not (Test-Path -LiteralPath $spec.Path)) { $McpOk = $false; $NativeUvMcpOk = $false; continue }
+    if (-not (Test-Path -LiteralPath $spec.Path)) { $McpOk = $false; $StdioMcpOk = $false; continue }
     $rawTxt = Get-Content -LiteralPath $spec.Path -Raw -Encoding UTF8
-    if ($rawTxt -match '"bash"') { $NativeUvMcpOk = $false }
+    if ($rawTxt -match '"bash"') { $StdioMcpOk = $false }
     $obj = $rawTxt | ConvertFrom-Json
-    $names = @($obj.($spec.Key).PSObject.Properties.Name | Sort-Object)
+    $section = $obj.($spec.Key)
+    if ($spec.Name -eq "opencode.json" -and ($section.PSObject.Properties.Name -contains "servers")) {
+        $section = $section.servers
+    }
+    $names = @($section.PSObject.Properties.Name | Sort-Object)
     if (($names -join ",") -ne (($ExpectedMcps | Sort-Object) -join ",")) { $McpOk = $false }
 }
 $CodexCfg = Join-Path $RepoRoot ".codex\config.toml"
 if (Test-Path -LiteralPath $CodexCfg) {
     $cRaw = Get-Content -LiteralPath $CodexCfg -Raw -Encoding UTF8
-    if ($cRaw -match 'command\s*=\s*"bash"') { $NativeUvMcpOk = $false }
+    if ($cRaw -match 'command\s*=\s*"bash"') { $StdioMcpOk = $false }
     $cMcps = @(
         [regex]::Matches($cRaw, '^\[mcp_servers\.([A-Za-z0-9_-]+)\]', [System.Text.RegularExpressions.RegexOptions]::Multiline) |
             ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
     )
     if (($cMcps -join ",") -ne (($ExpectedMcps | Sort-Object) -join ",")) { $McpOk = $false }
-} else { $McpOk = $false; $NativeUvMcpOk = $false }
+} else { $McpOk = $false; $StdioMcpOk = $false }
 
 $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 $McpSmokeScript = Join-Path $RepoRoot "scripts\nautilus_mcp_server.py"
@@ -166,8 +170,8 @@ if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $McpSmokeScrip
         }
     }
 }
-Record-Gate -Name "mcp_parity_and_smoke" -Passed ($McpOk -and $NativeUvMcpOk -and $McpSmokeOk) `
-    -Detail "parity=$McpOk native_uv=$NativeUvMcpOk smoke=$McpSmokeOk tools=$McpToolsCount/10"
+Record-Gate -Name "mcp_parity_and_smoke" -Passed ($McpOk -and $StdioMcpOk -and $McpSmokeOk) `
+    -Detail "parity=$McpOk stdio=$StdioMcpOk smoke=$McpSmokeOk tools=$McpToolsCount/10"
 
 # 6. 15/15 hosted portals HTTP 200
 $PortalUrls = @(
@@ -295,10 +299,22 @@ if (Test-Path -LiteralPath $StarredPath) {
     )
 }
 
-$GatekeeperOk = (Test-Path -LiteralPath $GatekeeperPath) -and ((Get-Content -LiteralPath $GatekeeperPath -Raw -Encoding UTF8) -match 'permissionMode:\s*plan')
+$GatekeeperOk = $false
+if (Test-Path -LiteralPath $GatekeeperPath) {
+    $gkRaw = Get-Content -LiteralPath $GatekeeperPath -Raw -Encoding UTF8
+    $gkToolsMatch = [regex]::Match($gkRaw, '(?m)^tools:\s*(.+)$')
+    $gkToolsLine = if ($gkToolsMatch.Success) { $gkToolsMatch.Groups[1].Value } else { "" }
+    $GatekeeperOk = (
+        ($gkRaw -match 'permissionMode:\s*plan') -and
+        ($gkRaw -match '(?m)^disallowedTools:.*\bWrite\b.*\bEdit\b.*\bBash\b') -and
+        ($gkToolsMatch.Success) -and
+        ($gkToolsLine -notmatch '\b(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Agent)\b') -and
+        ($gkToolsLine -notmatch 'mcp__[a-z0-9_-]+__\*')
+    )
+}
 $RuntimeMetaOk = ($HooksZeroOk -and $McpLanesOk -and $StarredOk -and (Test-Path -LiteralPath $LockPath) -and $GatekeeperOk -and (Test-Path -LiteralPath $OpenCodeCmdDir))
 Record-Gate -Name "zero_hook_runtimes_and_manifests" -Passed $RuntimeMetaOk `
-    -Detail "hooks_zero=$HooksZeroOk mcp_lanes=$McpLanesOk starred_manifest=$StarredOk skills_lock=$(Test-Path $LockPath) gatekeeper_plan=$GatekeeperOk"
+    -Detail "hooks_zero=$HooksZeroOk mcp_lanes=$McpLanesOk starred_manifest=$StarredOk skills_lock=$(Test-Path $LockPath) gatekeeper_ro_allowlist=$GatekeeperOk"
 
 # 10. Gitleaks = 0 leaks
 $GitleaksCfg = Join-Path $RepoRoot ".gitleaks.toml"

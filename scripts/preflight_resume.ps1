@@ -368,11 +368,10 @@ Record-Gate -Name "local_portals_15" `
         down    = $DownPortals
     }
 
-# 7. Disk Z environment variables (persisted User/Machine env + directories on disk)
+# 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
 $ExpectedEnv = [ordered]@{
-    TIER0_REPO_ROOT     = "Z:\noesis"
-    TIER0_DATA_ROOT     = "Z:\sota-data"
-    ORCA_WORKSPACES_DIR = "Z:\workspaces"
+    TIER0_REPO_ROOT = "Z:\noesis"
+    TIER0_DATA_ROOT = "Z:\sota-data"
 }
 $EnvReport = [ordered]@{}
 $EnvOk = $true
@@ -394,11 +393,15 @@ foreach ($k in $ExpectedEnv.Keys) {
         session_stale    = ($processVal -ne $expectedVal)
     }
 }
+$WorkspacesDirExists = Test-Path -LiteralPath "Z:\workspaces"
+if (-not $WorkspacesDirExists) {
+    $EnvOk = $false
+}
 $StaleSessionVars = @($EnvReport.Keys | Where-Object { $EnvReport[$_].session_stale })
 Record-Gate -Name "disk_z_env" `
     -Passed $EnvOk `
-    -Detail ("persisted_3x3={0} session_needs_restart_vars={1}" -f $EnvOk, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
-    -Meta @{ variables = $EnvReport }
+    -Detail ("persisted_2x2={0} workspaces_dir={1} session_needs_restart_vars={2}" -f $EnvOk, $WorkspacesDirExists, $(if ($StaleSessionVars.Count -eq 0) { "none" } else { $StaleSessionVars -join "," })) `
+    -Meta @{ variables = $EnvReport; workspaces_dir = "Z:\workspaces"; workspaces_dir_exists = $WorkspacesDirExists }
 
 # 8. AGY native MCP config ($env:USERPROFILE\.gemini\config\mcp_config.json)
 $AgyMcpPath = Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json"

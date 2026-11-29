@@ -1,6 +1,6 @@
 # Grand-Reset Runbook: Standalone Zero-Hook Clean Disk-Z, WSL2, Fresh AGY, TradingView, 4-Runtime & Orca Setup
 
-This runbook executes a **standalone, non-destructive, zero-hook, fail-closed Grand Reset** anchored on `Z:\noesis` (`$env:TIER0_REPO_ROOT`): archiving superseded Disk-Z clutter, preparing a fresh Antigravity (AGY 2.0) reinstall (preserving official Orca status hooks), initializing clean Disk-Z + WSL2 `Noesis-SOTA`, syncing 4-runtime native `uv` MCPs + `.claude/mcp-lanes/*.mcp.json` + Orca + `46` standalone locked skills (`.agents/skills.json` + zero-copy `~/.gemini/config/skills.json`), bringing up the `15` hosted SOTA portals, syncing TradingView Pine v6 + Paper Farm manifests, and passing all `12/12` gates of the master verifier.
+This runbook executes a **standalone, non-destructive, zero-hook, fail-closed Grand Reset** anchored on `Z:\noesis` (`$env:TIER0_REPO_ROOT`): archiving superseded Disk-Z clutter, preparing a fresh Antigravity (AGY 2.0) reinstall (preserving official Orca status hooks), initializing clean Disk-Z + WSL2 `Noesis-SOTA`, syncing `5/5` stdio MCP parity (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) + `.claude/mcp-lanes/*.mcp.json` (`--strict-mcp-config`) + Orca + `46` standalone locked skills (`.agents/skills.json` + zero-copy `~/.gemini/config/skills.json`), bringing up the `15` hosted SOTA portals, syncing TradingView Pine v6 + Paper Farm manifests, and passing all `12/12` gates of the master verifier.
 
 ## Safety Boundaries (Fail-Closed)
 
@@ -35,7 +35,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File Z:\noesis\scripts\grand_reset\01_d
 
 What this establishes:
 - Clean Disk-Z folder tree: `Z:\noesis`, `Z:\sota-data\{prewall-lake,manifests,mlflow,duckdb,logs}`, `Z:\sota-cache`, `Z:\archive`.
-- WSL2 `Noesis-SOTA` runtime via `scripts/grand_reset/01_wsl_bootstrap.sh` (`uv`, Python `3.13`, `.venv`, `with_lane_env.sh`, and placeholder `~/.config/tier0/.env.{data,paper}` with `chmod 600` if absent).
+- WSL2 `Noesis-SOTA` runtime via `scripts/grand_reset/01_wsl_bootstrap.sh` (`uv`, Python `3.13`, `~/noesis/.venv`, encrypted `fnox` + `age` key `~/.config/fnox/age.txt` with `chmod 600` per [ADR-0023](adr/ADR-0023.md), and removal of legacy `with_lane_env.sh` shims).
 
 ### Step 02: Zero-Hook 4-Runtime Parity, Standalone Locked Skills & Orca Setup
 
@@ -71,12 +71,12 @@ Requires `[VERDICT: PASS]` across all `12/12` gates:
 1. `0` live broker ports (`4001/7496/8798/8796`)
 2. `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`)
 3. `ARCHITECTURE_MANIFEST.json` (`L0..L10`, `11/11` layers)
-4. Living MADR 4.0 ADRs (`ADR-0001..ADR-0022+`) + `zensical build --clean`
-5. `5/5` native `uv` MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`10/10`)
+4. Living MADR 4.0 ADRs (`ADR-0001..ADR-0034+`) + `zensical build --clean --strict`
+5. `5/5` stdio MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`10/10`)
 6. `15/15` hosted portals HTTP `200`
 7. TradingView Pine v6 balance + `schema_v1.json`
 8. Paper Farm preflight + `paper_farm_live_performance_manifest.json`
-9. `hooks_zero = True` + `.claude/mcp-lanes/*.mcp.json` + `SOTA_STARRED_AND_BEYOND_MANIFEST.json` (`spdx_license_firewall`) + `UPSTREAM_SKILLS_LOCK.json` + `paper-gatekeeper.md` (`permissionMode: plan`)
+9. `hooks_zero = True` + `.claude/mcp-lanes/*.mcp.json` + `SOTA_STARRED_AND_BEYOND_MANIFEST.json` (`spdx_license_firewall`) + `UPSTREAM_SKILLS_LOCK.json` + `paper-gatekeeper.md` (explicit read-only `tools` allowlist + `disallowedTools` + `permissionMode: plan`)
 10. `gitleaks` (`0` leaks)
 11. `uv.lock` `0` `yfinance` + `46/46` standalone `.claude/skills/` + `0` legacy references
 12. `evals/formal_risk_z3.py` (`Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1`) + `evals/tier0_inspect_eval.py`

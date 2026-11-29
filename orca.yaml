@@ -1,5 +1,5 @@
-# Official Stably AI Orca workspace configuration (verified against Orca CLI 1.4.280)
-# Workspace root convention: ORCA_WORKSPACES_DIR=Z:\workspaces
+# Official Stably AI Orca workspace configuration (verified against Orca CLI 1.4.281)
+# Configure worktree base path per project setup via: orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces
 setupAgentStartupPolicy: wait-for-setup
 scripts:
   setup: bash scripts/bootstrap_env.sh

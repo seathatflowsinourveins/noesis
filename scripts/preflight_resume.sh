@@ -357,17 +357,17 @@ if [[ "${TIER0_DATA_ROOT:-}" != "/mnt/z/sota-data" || ! -d "/mnt/z/sota-data" ]]
   ENV_OK=false
   ENV_NOTES+=("TIER0_DATA_ROOT=${TIER0_DATA_ROOT:-unset}")
 fi
-if [[ "${ORCA_WORKSPACES_DIR:-}" != "/mnt/z/workspaces" || ! -d "/mnt/z/workspaces" ]]; then
+if [[ ! -d "/mnt/z/workspaces" ]]; then
   ENV_OK=false
-  ENV_NOTES+=("ORCA_WORKSPACES_DIR=${ORCA_WORKSPACES_DIR:-unset}")
+  ENV_NOTES+=("workspaces_dir=/mnt/z/workspaces:missing")
 fi
 if [[ "$ENV_OK" == "true" ]]; then
-  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data ORCA_WORKSPACES_DIR=/mnt/z/workspaces"
+  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data workspaces_dir=/mnt/z/workspaces"
 else
   record_gate "disk_z_env" "false" "mismatches=${ENV_NOTES[*]}"
 fi
 
-# 7. AGY native MCP config (WSL2 Linux ~/.gemini/config/mcp_config.json first; fallback to repo 5/5 native uv parity)
+# 7. AGY native MCP config (WSL2 Linux ~/.gemini/config/mcp_config.json first; fallback to repo 5/5 stdio parity)
 MNT_C_MOUNTED=false
 WIN_USER_HOME=""
 if command -v mountpoint >/dev/null 2>&1 && mountpoint -q /mnt/c 2>/dev/null; then
@@ -414,7 +414,7 @@ else
   if [[ ! -f "${REPO_ROOT}/opencode.json" ]]; then
     MCP_PARITY_OK=false
   else
-    ocservers="$(jq -r '.mcp | keys | sort | join(",")' "${REPO_ROOT}/opencode.json" 2>/dev/null || echo "")"
+    ocservers="$(jq -r '(.mcp.servers // .mcp) | keys | sort | join(",")' "${REPO_ROOT}/opencode.json" 2>/dev/null || echo "")"
     if [[ "$ocservers" != "codebase-memory,edgartools,nautilus-engine,xerj" ]] || grep -q '"bash"' "${REPO_ROOT}/opencode.json"; then
       MCP_PARITY_OK=false
     fi
@@ -423,7 +423,7 @@ else
     MCP_PARITY_OK=false
   fi
   AGY_MCP_OK="$MCP_PARITY_OK"
-  AGY_MCP_DETAIL="scope=repo_5x5_native_uv parity=${MCP_PARITY_OK}"
+  AGY_MCP_DETAIL="scope=repo_5x5_stdio parity=${MCP_PARITY_OK}"
 fi
 WSL_SKILLS_JSON="${HOME}/.gemini/config/skills.json"
 WSL_SKILLS_STATUS="absent"

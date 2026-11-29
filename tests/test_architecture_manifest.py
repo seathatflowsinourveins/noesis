@@ -141,27 +141,26 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
     assert sorted(parity["servers"]) == EXPECTED_MCP_SERVERS
 
     assert not (REPO_ROOT / ".codex/hooks.json").exists()
+    assert not (REPO_ROOT / ".omp/mcp.json").exists()
 
     root_cfg = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))
     claude_cfg = json.loads((REPO_ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
     gemini_cfg = json.loads((REPO_ROOT / ".gemini/settings.json").read_text(encoding="utf-8"))
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
-    omp_cfg = json.loads((REPO_ROOT / ".omp/mcp.json").read_text(encoding="utf-8"))
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex/config.toml").read_text(encoding="utf-8"))
 
     assert "hooks" not in claude_cfg
     assert "hooks" not in gemini_cfg
     assert "hooks" not in codex_cfg
-    assert codex_cfg.get("features", {}).get("hooks", False) is False
+    assert "hooks" not in codex_cfg.get("features", {})
     assert not list((REPO_ROOT / ".omp").glob("hooks*"))
 
     for name, section in (
         (".mcp.json", root_cfg["mcpServers"]),
         (".claude/settings.json", claude_cfg["mcpServers"]),
         (".gemini/settings.json", gemini_cfg["mcpServers"]),
-        ("opencode.json", opencode_cfg["mcp"]),
+        ("opencode.json", opencode_cfg["mcp"]["servers"]),
         (".codex/config.toml", codex_cfg["mcp_servers"]),
-        (".omp/mcp.json", omp_cfg["mcpServers"]),
     ):
         assert sorted(section.keys()) == EXPECTED_MCP_SERVERS, f"MCP mismatch in {name}"
         if name == "opencode.json":
@@ -236,8 +235,8 @@ def test_harness_ssot_and_scoped_mcp_lanes() -> None:
             "xerj",
         ],
         "paper.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
-        "tv.mcp.json": ["nautilus-engine", "xerj"],
-        "gate.mcp.json": ["codebase-memory", "xerj"],
+        "tv.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
+        "gate.mcp.json": ["codebase-memory", "nautilus-engine", "xerj"],
     }
     for fname, expected_servers in expected_lanes.items():
         data = json.loads((REPO_ROOT / ".claude/mcp-lanes" / fname).read_text(encoding="utf-8"))
@@ -399,14 +398,16 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     assert llm["ssot_entrypoints"]["canonical_agents_md"] == "AGENTS.md"
     assert llm["ssot_entrypoints"]["claude_md_pointer"] == "@AGENTS.md"
     assert llm["ssot_entrypoints"]["gemini_context_file_names"] == ["AGENTS.md", "GEMINI.md"]
-    assert llm["ssot_entrypoints"]["opencode_instructions"] == ["AGENTS.md"]
+    assert "opencode_instructions" not in llm["ssot_entrypoints"]
+    assert llm["ssot_entrypoints"]["opencode_agents_md_discovery"] == "native"
     assert set(llm["compounding_lanes"].keys()) == {
         "sim-backtest",
         "paper",
         "half-auto-tv",
         "live",
     }
-    assert llm["mcp_servers"]["parity_count"] == "6/6"
+    assert llm["mcp_servers"]["parity_count"] == "5/5"
+    assert llm["mcp_servers"]["transport"] == "stdio"
     assert llm["live_hosted_portals_count"] == 15
     assert len(llm["live_hosted_portals"]) == 15
 
@@ -428,7 +429,8 @@ def test_philosophy_and_llm_harness_manifests() -> None:
 
     orca_practice = llm["orca_practice"]
     assert orca_practice["config_file"] == "orca.yaml"
-    assert orca_practice["workspaces_dir_env"] == "ORCA_WORKSPACES_DIR"
+    assert "workspaces_dir_env" not in orca_practice
+    assert "--worktree-base-path" in orca_practice["worktree_base_path_command"]
     assert orca_practice["workspaces_dir"] == "Z:\\workspaces"
     assert orca_practice["setup_agent_startup_policy"] == "wait-for-setup"
     assert orca_practice["setup_script"] == "bash scripts/bootstrap_env.sh"

@@ -4,7 +4,7 @@ Single-command recovery and fresh-session grounding guide for the standalone `Z:
 
 - **Canonical Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, origin `seathatflowsinourveins/noesis`, branch `main`)
 - **Shared Data & Manifests:** `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT`)
-- **Orca Workspaces Root:** `Z:\workspaces` (`$env:ORCA_WORKSPACES_DIR`)
+- **Orca Workspaces Root:** `Z:\workspaces` (configured per setup via `orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces`)
 - **Default WSL2 Distro:** `Noesis-SOTA` (WSL2, systemd enabled)
 - **Immutable Safety Invariants:** `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`, `live_execution_enabled = False`, `paper_only = True`, zero live broker ports (`:4001`, `:7496`, `:8798`, `:8796`)
 
@@ -19,7 +19,7 @@ On Windows startup / logon:
 ### Step 1: Open `Z:\noesis` in Antigravity (AGY) or Orca
 
 1. Launch **Antigravity (AGY)** or **Orca** and open `Z:\noesis` as the active workspace (never open superseded paths).
-2. Confirm a fresh terminal inherits the persisted Disk-Z environment (`TIER0_REPO_ROOT=Z:\noesis`, `TIER0_DATA_ROOT=Z:\sota-data`, `ORCA_WORKSPACES_DIR=Z:\workspaces`) and AGY loads native stdio MCPs from `~/.gemini/config/mcp_config.json` (`$env:USERPROFILE\.gemini\config\mcp_config.json`: `codebase-memory`, `xerj`, `nautilus-engine`, `edgartools`), zero-copy skills from `.agents/skills.json` + `~/.gemini/config/skills.json` (`Z:/noesis/.claude/skills`), and preserved official Orca hooks in `~/.gemini/settings.json` (`ADR-0022`).
+2. Confirm a fresh terminal inherits the persisted Disk-Z environment (`TIER0_REPO_ROOT=Z:\noesis`, `TIER0_DATA_ROOT=Z:\sota-data`, with `Z:\workspaces` present and Orca `worktreeBasePath` configured via `orca project setup-update --worktree-base-path`) and AGY loads native stdio MCPs from `~/.gemini/config/mcp_config.json` (`$env:USERPROFILE\.gemini\config\mcp_config.json`: `codebase-memory`, `xerj`, `nautilus-engine`, `edgartools`), zero-copy skills from `.agents/skills.json` + `~/.gemini/config/skills.json` (`Z:/noesis/.claude/skills`), and preserved official Orca hooks in `~/.gemini/settings.json` (`ADR-0022`).
 
 ### Step 2: Run `just resume` (Reconcile & Full 15/15 Portal + OmniRoute + Orca Preflight)
 
@@ -87,7 +87,7 @@ Once `workstation_preflight_resume_manifest.json` reports `verdict: "PASS"` and 
 
 ## 2. Fresh LLM Session Grounding Protocol
 
-Every newly opened session across all **6 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`) grounds immediately in four deterministic steps before editing any file:
+Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`, `oh-my-pi`, `pi`) grounds immediately in four deterministic steps before editing any file:
 
 1. **Read Canonical SSOT Charter:** `AGENTS.md` (`CLAUDE.md` -> `@AGENTS.md`, `0` custom runtime hooks).
 2. **Load Machine-Readable Manifests:**
@@ -136,4 +136,4 @@ Every newly opened session across all **6 supported runtimes** (`Orca`, `Codex` 
 - [Clean Ecosystem Manifest](CLEAN_ECOSYSTEM_MANIFEST.md)
 - [Architecture Layer Manifest (`L0..L10`)](ARCHITECTURE_LAYER_MANIFEST.md)
 - [TradingView Automation Playbook](TV_AUTOMATION_PLAYBOOK.md)
-- [Living MADR 4.0 ADR Catalog (`ADR-0001..ADR-0028+`)](adr/CATALOG.md)
+- [Living MADR 4.0 ADR Catalog (`ADR-0001..ADR-0034+`)](adr/CATALOG.md)

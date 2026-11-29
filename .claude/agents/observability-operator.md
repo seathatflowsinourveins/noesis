@@ -1,7 +1,7 @@
 ---
 name: observability-operator
 description: Upstream 15-portal OTel/Caddy/FINOS/OpenBB observability & half-auto-tv Pydantic v2 lane specialist.
-tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*
+tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*
 disallowedTools: Agent
 model: sonnet
 skills: [tier0-upstream-dashboards-and-observability, ml4t-monitoring-alerting, ml4t-backtest-tearsheet, finos-develop-plugins, finos-administer-via-cli, lightweight-charts, stockbee-episodic-pivot-analyzer, stockbee-momentum-burst-screener, stockbee-exhaustion-hammer-screener, vcp-screener, pead-screener, parabolic-short-trade-planner, breakout-trade-planner, trading-skills-navigator]

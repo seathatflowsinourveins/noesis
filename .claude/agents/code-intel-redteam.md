@@ -1,7 +1,7 @@
 ---
 name: code-intel-redteam
 description: Upstream code-intel, ast-grep, just/prek, ruff/ty/deptry/gitleaks/zizmor/trivy, Z3 & Inspect AI verifier.
-tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*
+tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*
 disallowedTools: Agent
 model: opus
 skills: [tier0-code-intel-and-gates, tier0-upstream-convergence, security-audit, skillevaluator, verification-before-completion, orca-cli]
