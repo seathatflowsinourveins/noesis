@@ -3140,7 +3140,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
                 "schema_version": "tier0.l15-formal-supply-chain-audit.v1",
                 "generated_at_utc": "2026-11-25T13:04:45Z",
                 "z3": {"ok": True, "unsat_count": 5, "total": 5},
-                "crosshair": {"ok": True, "counterexamples": 0},
+                "crosshair": {"ok": True, "symbolic_verified": True, "counterexamples": 0},
                 "inspect_ai": {"ok": True, "passed": 7, "total": 7},
                 "alertmanager": {"healthy": True, "rules_count": 12},
                 "skills": {"ok": True, "locked_skills_count": 46},

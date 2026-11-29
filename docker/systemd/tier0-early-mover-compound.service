@@ -1,0 +1,23 @@
+[Unit]
+Description=Tier-0 SOTA Causal Historical Early-Mover Optuna Compounding Cycle (WSL2 Native)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sota
+WorkingDirectory=/mnt/z/noesis
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=/mnt/z/noesis/src
+Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
+Environment=MLFLOW_TRACKING_URI=http://127.0.0.1:5000
+Environment=TIER0_XERJ_URL=http://127.0.0.1:9200
+Environment=OMP_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=POLARS_MAX_THREADS=4
+CPUQuota=200%
+MemoryHigh=1536M
+MemoryMax=2G
+Nice=10
+IOSchedulingClass=best-effort
+TimeoutStartSec=300
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" TIER0_STATE_ROOT="$HOME/tier0-sota-state" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" && test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && fnox exec --profile paper -- uv run --no-sync python scripts/run_early_mover_compounding.py --once --trials 12'

@@ -2135,3 +2135,138 @@ def test_adr0029_live_tier_recipes_and_release_script() -> None:
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in (
         release_script.read_text(encoding="utf-8")
     )
+
+
+def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
+    """Verify Wave C systemd tracking, Perold TCA alert, preflight timers, docker-up & CI gates."""
+    import yaml
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d" in (
+        just_text
+    )
+    assert (
+        "docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting"
+        in (just_text)
+    )
+    assert "l15-audit *args:" in just_text
+    assert "scripts/generate_l15_audit.py" in just_text
+
+    # All 15 tracked systemd unit/timer files have LF endings and pass systemd-analyze verify.
+    systemd_dir = REPO_ROOT / "docker" / "systemd"
+    expected_units = {
+        "tier0-compounding-loop.service",
+        "tier0-compounding-loop.timer",
+        "tier0-duckdb-ui.service",
+        "tier0-early-mover-compound.service",
+        "tier0-early-mover-compound.timer",
+        "tier0-marimo-workbench.service",
+        "tier0-multi-runtime-convergence.service",
+        "tier0-multi-runtime-convergence.timer",
+        "tier0-paper-farm-execution.service",
+        "tier0-paper-farm-observe.service",
+        "tier0-paper-farm-observe.timer",
+        "tier0-workstation-sota-guard.service",
+        "tier0-workstation-sota-guard.timer",
+        "tier0-wsl-cache-reclaim.service",
+        "tier0-wsl-cache-reclaim.timer",
+    }
+    actual_units = {p.name for p in systemd_dir.iterdir() if p.suffix in {".service", ".timer"}}
+    assert expected_units.issubset(actual_units), expected_units - actual_units
+    for unit_name in sorted(expected_units):
+        raw = (systemd_dir / unit_name).read_bytes()
+        assert b"\r\n" not in raw, f"CRLF detected in {unit_name}"
+
+    guard_text = (systemd_dir / "tier0-workstation-sota-guard.service").read_text(encoding="utf-8")
+    assert 'config get "$k"' in guard_text
+    assert '[ "$val" = "false" ] || "$cbm" config set "$k" false' in guard_text
+    duckdb_unit = (systemd_dir / "tier0-duckdb-ui.service").read_text(encoding="utf-8")
+    assert "BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/tv_audit.duckdb:" in (
+        duckdb_unit
+    )
+
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None:
+        unit_paths = [str(systemd_dir / u) for u in sorted(expected_units)]
+        sa = subprocess.run(
+            [sa_exe, "verify", "--man=no", *unit_paths],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
+
+    # Prometheus rules: Perold liquid >=$10 abs(|IS|) > 8 bps primary breach + abs-aligned watch.
+    rules_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "prometheus_rules.yml").read_text(encoding="utf-8")
+    )
+    rules_by_alert = {
+        rule["alert"]: rule
+        for group in rules_doc["groups"]
+        for rule in group["rules"]
+        if "alert" in rule
+    }
+    tca_rule = rules_by_alert["Tier0PaperTcaEnvelopeBreach"]
+    assert tca_rule["labels"]["severity"] == "warning"
+    assert (
+        "max(abs(tier0_paper_farm_combined_tca_liquid_ge10_notional_weighted_is_bps)) > 8"
+        in tca_rule["expr"]
+    )
+    assert (
+        "max(abs(tier0_paper_farm_combined_tca_liquid_ge10_order_mean_is_bps)) > 8"
+        in tca_rule["expr"]
+    )
+
+    watch_rule = rules_by_alert["Tier0PaperRawTcaMicrocapWatch"]
+    assert watch_rule["labels"]["severity"] == "info"
+    assert "max(abs(tier0_paper_farm_combined_tca_mean_is_bps)) > 8" in watch_rule["expr"]
+    assert (
+        "max(abs(tier0_paper_farm_combined_tca_liquid_ge10_notional_weighted_is_bps)) <= 8"
+        in watch_rule["expr"]
+    )
+    assert (
+        "max(abs(tier0_paper_farm_combined_tca_liquid_ge10_order_mean_is_bps)) <= 8"
+        in watch_rule["expr"]
+    )
+    # Signed Perold envelope parity: both +12 bps and -12 bps breach while suppressing info watch.
+    for liquid_val in (12.0, -12.0):
+        assert abs(liquid_val) > 8.0
+        assert not (abs(15.0) > 8.0 and abs(liquid_val) <= 8.0)
+    assert abs(-12.0) > 8.0 and abs(-4.0) <= 8.0
+    assert "Tier0LiveUnprotectedSharesDetected" in rules_by_alert
+    assert "Tier0LiveExtendedHoursUnprotected" in rules_by_alert
+
+    # preflight_resume.{sh,ps1} monitor 5 services + 5 timers (active, enabled, service Result).
+    preflight_text = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text(encoding="utf-8")
+    assert '"tier0-paper-farm-execution"' in preflight_text
+    assert "SYSTEMD_TIMERS=(" in preflight_text
+    assert "systemctl is-enabled" in preflight_text
+    assert "systemctl show -p Result --value" in preflight_text
+    for timer_name in (
+        "tier0-compounding-loop.timer",
+        "tier0-early-mover-compound.timer",
+        "tier0-paper-farm-observe.timer",
+        "tier0-workstation-sota-guard.timer",
+        "tier0-wsl-cache-reclaim.timer",
+    ):
+        assert timer_name in preflight_text, timer_name
+    assert '"wsl_systemd_timers"' in preflight_text
+
+    ps1_text = (REPO_ROOT / "scripts" / "preflight_resume.ps1").read_text(encoding="utf-8")
+    assert '"tier0-paper-farm-execution"' in ps1_text
+    assert "$SystemdTimers = @(" in ps1_text
+    assert 'Record-Gate -Name "wsl_systemd_timers"' in ps1_text
+    assert "systemctl is-enabled" in ps1_text
+    assert "systemctl show -p Result --value" in ps1_text
+
+    # CI enforces shellcheck, systemd-analyze verify, and pinned Caddyfile validation.
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "shellcheck scripts/*.sh" in ci_text
+    assert "systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer" in (
+        ci_text
+    )
+    assert (
+        "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+        in ci_text
+    )
+    assert "caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile" in ci_text

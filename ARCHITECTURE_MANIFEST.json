@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 273,
+    "repository_files_count": 281,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -386,7 +386,7 @@
     },
     "fitness_bound_accepted_ratio": "28/28",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "e83fc952848f167afe066d00c2583b852a42bd0ede2dfc83817443913c9ef59d"
+    "corpus_sha256": "bea5015c3c46805d51d983c96da9fa26f9a68a162c732b2b3b922a6a3a739b8c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -993,12 +993,19 @@
     "docker/prometheus_rules.yml",
     "docker/systemd/tier0-compounding-loop.service",
     "docker/systemd/tier0-compounding-loop.timer",
+    "docker/systemd/tier0-duckdb-ui.service",
+    "docker/systemd/tier0-early-mover-compound.service",
+    "docker/systemd/tier0-early-mover-compound.timer",
     "docker/systemd/tier0-marimo-workbench.service",
     "docker/systemd/tier0-multi-runtime-convergence.service",
     "docker/systemd/tier0-multi-runtime-convergence.timer",
     "docker/systemd/tier0-paper-farm-execution.service",
+    "docker/systemd/tier0-paper-farm-observe.service",
+    "docker/systemd/tier0-paper-farm-observe.timer",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",
+    "docker/systemd/tier0-wsl-cache-reclaim.service",
+    "docker/systemd/tier0-wsl-cache-reclaim.timer",
     "docker/workspace.yaml",
     "docker/xerj.toml",
     "docs/ARCHITECTURE_LAYER_MANIFEST.md",
@@ -1070,6 +1077,7 @@
     "scripts/check.ps1",
     "scripts/check.sh",
     "scripts/configure_paper_farm_ui.sh",
+    "scripts/generate_l15_audit.py",
     "scripts/generate_ml4t_and_shap_tearsheets.py",
     "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",

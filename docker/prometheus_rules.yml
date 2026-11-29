@@ -25,15 +25,26 @@ groups:
           description: "OTel telemetry scrape is down or combined Paper Farm equity metric is absent for >2m (possible execution fault or stop)."
 
       - alert: Tier0PaperTcaEnvelopeBreach
-        expr: max(tier0_paper_farm_combined_tca_mean_is_bps) > 8
+        expr: max(abs(tier0_paper_farm_combined_tca_liquid_ge10_notional_weighted_is_bps)) > 8 or max(abs(tier0_paper_farm_combined_tca_liquid_ge10_order_mean_is_bps)) > 8
         for: 5m
         labels:
           severity: warning
           category: risk_ops
           lane: paper
         annotations:
-          summary: "Tier-0 Paper Farm TCA IS exceeds 8.0 bps (2x sim cost envelope)"
-          description: "Combined Paper Farm mean implementation shortfall exceeded the 8.0 bps 2x simulation cost calibration envelope."
+          summary: "Tier-0 Paper Farm liquid (>=$10) Perold TCA |IS| exceeds 8.0 bps (2x sim cost envelope)"
+          description: "Combined Paper Farm Perold liquid (>=$10) absolute notional-weighted or order-mean implementation shortfall exceeded the 8.0 bps 2x simulation cost calibration envelope."
+
+      - alert: Tier0PaperRawTcaMicrocapWatch
+        expr: max(abs(tier0_paper_farm_combined_tca_mean_is_bps)) > 8 and max(abs(tier0_paper_farm_combined_tca_liquid_ge10_notional_weighted_is_bps)) <= 8 and max(abs(tier0_paper_farm_combined_tca_liquid_ge10_order_mean_is_bps)) <= 8
+        for: 15m
+        labels:
+          severity: info
+          category: risk_ops
+          lane: paper
+        annotations:
+          summary: "Tier-0 Paper Farm raw all-fill TCA |IS| exceeds 8.0 bps while liquid (>=$10) Perold |IS| is within envelope"
+          description: "Unweighted raw Paper Farm fill mean |IS| exceeded 8.0 bps from sub-$10 / split-fill microcap tail while Perold liquid (>=$10) order and notional-weighted |IS| remain <= 8.0 bps."
 
       - alert: Tier0ExtendedHoursProtectionDrop
         expr: min(tier0_paper_farm_extended_hours_protected_ratio) < 1

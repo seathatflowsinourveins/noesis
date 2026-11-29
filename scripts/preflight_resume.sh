@@ -18,6 +18,14 @@ SYSTEMD_UNITS=(
   "tier0-openbb-backend"
   "tier0-ollama-docker-bridge"
   "tier0-openbb-docker-bridge"
+  "tier0-paper-farm-execution"
+)
+SYSTEMD_TIMERS=(
+  "tier0-compounding-loop.timer"
+  "tier0-early-mover-compound.timer"
+  "tier0-paper-farm-observe.timer"
+  "tier0-workstation-sota-guard.timer"
+  "tier0-wsl-cache-reclaim.timer"
 )
 
 RECONCILE=false
@@ -157,6 +165,15 @@ if [[ "$RECONCILE" == "true" ]]; then
       fi
     fi
   done
+  for tmr in "${SYSTEMD_TIMERS[@]}"; do
+    if ! systemctl is-enabled --quiet "$tmr" 2>/dev/null || ! systemctl is-active --quiet "$tmr" 2>/dev/null; then
+      if [[ "$(id -u)" -eq 0 ]]; then
+        systemctl enable --now "$tmr" || SYS_OK=false
+      else
+        sudo -n systemctl enable --now "$tmr" || SYS_OK=false
+      fi
+    fi
+  done
   if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
     if ! systemctl --user is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
       systemctl --user start tier0-marimo-workbench.service || true
@@ -232,6 +249,36 @@ if [[ "$SYS_ACTIVE" -eq "${#SYSTEMD_UNITS[@]}" ]]; then
   record_gate "wsl_systemd_services" "true" "active=${SYS_ACTIVE}/${#SYSTEMD_UNITS[@]}"
 else
   record_gate "wsl_systemd_services" "false" "active=${SYS_ACTIVE}/${#SYSTEMD_UNITS[@]} inactive=${SYS_INACTIVE[*]}"
+fi
+
+# 3b. Verify WSL2 Tier-0 automation timers (active, enabled, and paired service last Result clean)
+TMR_OK=0
+TMR_ISSUES=()
+for tmr in "${SYSTEMD_TIMERS[@]}"; do
+  tstate="$(systemctl is-active "$tmr" 2>/dev/null || echo inactive)"
+  tenabled="$(systemctl is-enabled "$tmr" 2>/dev/null || echo disabled)"
+  svc="${tmr%.timer}.service"
+  sactive="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null)" || sactive="unknown"
+  sresult_rc=0
+  sresult="$(systemctl show -p Result --value "$svc" 2>/dev/null)" || { sresult="unknown"; sresult_rc=1; }
+  sexec_rc=0
+  sexec_ts="$(systemctl show -p ExecMainStartTimestampMonotonic --value "$svc" 2>/dev/null)" || { sexec_ts="unknown"; sexec_rc=1; }
+  svc_result_ok=false
+  if [[ "$sresult_rc" -eq 0 && "$sactive" != "failed" ]]; then
+    if [[ "$sresult" == "success" ]] || [[ -z "$sresult" && "$sexec_rc" -eq 0 && "$sexec_ts" == "0" ]]; then
+      svc_result_ok=true
+    fi
+  fi
+  if [[ "$tstate" == "active" && "$tenabled" == "enabled" && "$svc_result_ok" == "true" ]]; then
+    TMR_OK=$((TMR_OK + 1))
+  else
+    TMR_ISSUES+=("${tmr}(active=${tstate},enabled=${tenabled},svc_state=${sactive},svc_result=${sresult},exec_ts=${sexec_ts})")
+  fi
+done
+if [[ "$TMR_OK" -eq "${#SYSTEMD_TIMERS[@]}" ]]; then
+  record_gate "wsl_systemd_timers" "true" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]}"
+else
+  record_gate "wsl_systemd_timers" "false" "healthy=${TMR_OK}/${#SYSTEMD_TIMERS[@]} issues=${TMR_ISSUES[*]}"
 fi
 
 # 4. Verify Docker Compose stack

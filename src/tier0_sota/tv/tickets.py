@@ -5252,13 +5252,19 @@ def _summarize_l15_formal_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
         if doc.get("alertmanager_9093_healthy") is not None
         else am_blk.get("healthy_9093", am_blk.get("healthy", am_blk.get("ok", False)))
     )
+    ch_ok = bool(ch_blk.get("ok", False)) and (ch_blk.get("symbolic_verified") is True)
+    ch_ce = _opt_int(ch_blk.get("counterexamples"), min_val=0)
+    if not ch_ok:
+        ch_ce = None
+    elif ch_ce is None:
+        ch_ce = 0
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
         "z3_ok": bool(z3_blk.get("all_unsat", z3_blk.get("ok", False))),
-        "crosshair_ok": bool(ch_blk.get("ok", False)),
-        "crosshair_counterexamples": _opt_int(ch_blk.get("counterexamples"), min_val=0) or 0,
+        "crosshair_ok": ch_ok,
+        "crosshair_counterexamples": ch_ce,
         "inspect_ai_ok": bool(ins_blk.get("ok", False)),
         "alertmanager_healthy": am_healthy,
         "locked_skills_count": _opt_int(
