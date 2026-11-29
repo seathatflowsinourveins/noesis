@@ -11,6 +11,8 @@ name: noesis — Dependabot Auto-Merge
 on:
   pull_request:
     branches: [main]
+    paths:
+      - ".github/workflows/**"
 
 concurrency:
   group: noesis-dependabot-auto-merge-${{ github.event.pull_request.number }}
