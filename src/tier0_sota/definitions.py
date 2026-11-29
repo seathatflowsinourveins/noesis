@@ -1,7 +1,5 @@
 """Upstream-native Dagster Definitions & active Dual-Flywheel compounding asset graph."""
 
-from __future__ import annotations
-
 import contextlib
 import hashlib
 import json
@@ -10,12 +8,14 @@ import re
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from dagster import (
+    Config,
     DefaultScheduleStatus,
     Definitions,
     ScheduleDefinition,
@@ -1121,6 +1121,318 @@ def compounding_self_reflection_snapshot() -> dict[str, object]:
     }
 
 
+_DISALLOWED_CRYPTO_TICKERS = frozenset(
+    {"BTC", "ETH", "SOL", "DOGE", "XRP", "ADA", "AVAX", "BNB", "USDT", "USDC"}
+)
+_HOME_PATH_RE = re.compile(r"/home/[^/\s\"']+")
+
+
+class PrewallBacktestSetupConfig(Config):
+    """Typed Dagster Launchpad setup parameters for pre-wall NautilusTrader v2 backtests."""
+
+    symbols: list[str] = [
+        "SPY",
+        "QQQ",
+        "SOXX",
+        "NVDA",
+        "AMD",
+        "TSLA",
+        "PLTR",
+        "SMCI",
+        "SOXS",
+        "SQQQ",
+    ]
+    max_days: int = 20
+    starting_cash_usd: float = 100000.0
+    cost_bps_per_side: float = 4.0
+    rth_entry_mode: str = "COLLARED_LIMIT_OTO"
+    r_lock_preset: str = "breathing_compound"
+    auto_reverse: bool = True
+    auto_reentry: bool = True
+    use_backtest_node: bool = True
+    reuse_existing_catalog: bool = True
+    log_mlflow: bool = True
+    run_ml4t_shap_tearsheets: bool = False
+    offline_dry_run: bool = False
+
+
+def _validate_backtest_setup_config(config: PrewallBacktestSetupConfig) -> tuple[str, ...]:
+    """Validate US-equities-only symbols and bounded Launchpad parameters."""
+    if not config.symbols:
+        raise ValueError("PrewallBacktestSetupConfig.symbols must not be empty")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_sym in config.symbols:
+        sym = str(raw_sym).strip().upper()
+        if not sym:
+            raise ValueError("Empty symbol in PrewallBacktestSetupConfig.symbols")
+        if (
+            "/" in sym
+            or "-USD" in sym
+            or sym in _DISALLOWED_CRYPTO_TICKERS
+            or (len(sym) > 4 and sym.endswith("USD"))
+        ):
+            raise ValueError(f"Crypto or non-US-equity symbol rejected: {sym}")
+        if sym not in seen:
+            seen.add(sym)
+            normalized.append(sym)
+    if config.max_days < 1 or config.max_days > 252:
+        raise ValueError("PrewallBacktestSetupConfig.max_days must be in [1, 252]")
+    if config.starting_cash_usd <= 0.0:
+        raise ValueError("PrewallBacktestSetupConfig.starting_cash_usd must be > 0")
+    if config.cost_bps_per_side < 0.0:
+        raise ValueError("PrewallBacktestSetupConfig.cost_bps_per_side must be >= 0")
+    if config.rth_entry_mode not in {"COLLARED_LIMIT_OTO", "MARKET"}:
+        raise ValueError(f"Unsupported rth_entry_mode: {config.rth_entry_mode}")
+    if config.r_lock_preset not in {"breathing_compound", "default_tight"}:
+        raise ValueError(f"Unsupported r_lock_preset: {config.r_lock_preset}")
+    return tuple(normalized)
+
+
+def _sanitize_no_home_leaks(obj: Any) -> Any:
+    """Recursively redact `/home/<user>` segments before persisting manifests."""
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_no_home_leaks(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_no_home_leaks(v) for v in obj]
+    if isinstance(obj, str):
+        return _HOME_PATH_RE.sub("<HOME>", obj)
+    return obj
+
+
+@asset(
+    group_name="sim_backtest",
+    deps=[prewall_pit_audit, risk_kernel_sha256_attestation],
+)
+def prewall_backtest_suite_run(config: PrewallBacktestSetupConfig) -> dict[str, object]:
+    """Execute or dry-run a typed pre-wall NautilusTrader v2 backtest from Dagster Launchpad."""
+    from tier0_sota.discovery import DISCOVERY_WALL_ISO
+
+    validated_symbols = _validate_backtest_setup_config(config)
+    risk_rep = risk_kernel_sha256_attestation()
+    if not isinstance(risk_rep, dict) or risk_rep.get("sha256_match") is not True:
+        raise RuntimeError("Immutable risk.py SHA-256 verification failed")
+
+    data_root = _resolve_data_root()
+    manifests_dir = data_root / "manifests"
+    offline = config.offline_dry_run or os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
+
+    config_summary: dict[str, Any] = {
+        "symbols": list(validated_symbols),
+        "max_days": config.max_days,
+        "starting_cash_usd": config.starting_cash_usd,
+        "cost_bps_per_side": config.cost_bps_per_side,
+        "rth_entry_mode": config.rth_entry_mode,
+        "r_lock_preset": config.r_lock_preset,
+        "auto_reverse": config.auto_reverse,
+        "auto_reentry": config.auto_reentry,
+        "use_backtest_node": config.use_backtest_node,
+        "reuse_existing_catalog": config.reuse_existing_catalog,
+        "log_mlflow": config.log_mlflow,
+    }
+
+    if offline:
+        existing = _read_json_optional(manifests_dir / "sim_backtest_coverage_manifest.json")
+        return {
+            "mode": "offline_dry_run",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "symbols": list(validated_symbols),
+            "config": config_summary,
+            "existing_manifest_present": bool(existing),
+            "existing_compounding_run_id": existing.get("compounding_run_id"),
+        }
+
+    from scripts.run_sim_backtest_tearsheet_suite import run_sim_backtest_tearsheet_suite
+
+    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    tearsheet_dir = manifests_dir / "tearsheets"
+    suite_rep = run_sim_backtest_tearsheet_suite(
+        data_root=data_root,
+        symbols=validated_symbols,
+        max_days=config.max_days,
+        starting_cash=Decimal(str(config.starting_cash_usd)),
+        cost_bps_per_side=Decimal(str(config.cost_bps_per_side)),
+        log_mlflow=config.log_mlflow,
+        mlflow_uri=mlflow_uri,
+        use_backtest_node=config.use_backtest_node,
+        rth_entry_mode=cast(Literal["MARKET", "COLLARED_LIMIT_OTO"], config.rth_entry_mode),
+        r_lock_preset=config.r_lock_preset,
+        auto_reverse=config.auto_reverse,
+        auto_reentry=config.auto_reentry,
+        reuse_existing_catalog=config.reuse_existing_catalog,
+        tearsheet_paths=[
+            tearsheet_dir / "nautilus_prewall_empirical_tearsheet.html",
+            tearsheet_dir / "nautilus_prewall_tearsheet.html",
+        ],
+    )
+
+    if config.run_ml4t_shap_tearsheets:
+        from scripts.generate_ml4t_and_shap_tearsheets import main as run_ml4t_shap
+
+        ml4t_args = ["--manifest-out", str(manifests_dir / "ml4t_shap_tearsheet_manifest.json")]
+        if not config.log_mlflow:
+            ml4t_args.append("--no-mlflow")
+        else:
+            ml4t_args.extend(["--mlflow-uri", mlflow_uri])
+        run_ml4t_shap(ml4t_args)
+
+    return {
+        "mode": "live_launchpad",
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+        "compounding_run_id": suite_rep.get("compounding_run_id"),
+        "sessions": suite_rep.get("sessions"),
+        "empirical_backtest": suite_rep.get("empirical_backtest"),
+        "mlflow": suite_rep.get("mlflow"),
+        "caddy_tearsheet_urls": suite_rep.get("caddy_tearsheet_urls"),
+    }
+
+
+@asset(
+    group_name="sim_backtest",
+    deps=[prewall_pit_audit, risk_kernel_sha256_attestation, prewall_backtest_suite_run],
+)
+def unified_sota_backtest_manifest() -> dict[str, object]:
+    """Emit unified upstream-native pre-wall backtest manifest across Nautilus, QC LEAN & TV."""
+    from tier0_sota.discovery import DISCOVERY_WALL_ISO
+
+    data_root = _resolve_data_root()
+    manifests_dir = data_root / "manifests"
+    tearsheet_dir = manifests_dir / "tearsheets"
+
+    sim_cov = _read_json_optional(manifests_dir / "sim_backtest_coverage_manifest.json")
+    sota_native = _read_json_optional(manifests_dir / "sota_upstream_native_manifest.json")
+    tv_v4 = _read_json_optional(manifests_dir / "tv_official_backtest_v4_manifest.json")
+
+    hypotheses: dict[str, Any] = {}
+    for hid in ("h111", "h112", "h113", "h114", "h115"):
+        dossier = _read_json_optional(manifests_dir / f"{hid}_prewall_dossier.json")
+        if dossier:
+            hypotheses[hid] = {
+                "schema_version": dossier.get("schema_version"),
+                "generated_at_utc": dossier.get("generated_at_utc"),
+                "status": dossier.get("status"),
+                "selected_arm_id": (dossier.get("tuning") or {}).get("selected_arm_id"),
+            }
+
+    qc_report_path = tearsheet_dir / "qc_lean_prewall_report.html"
+    qc_summary = (sota_native.get("engine_reports") or {}).get("quantconnect_lean") or {}
+    risk_rep = risk_kernel_sha256_attestation()
+    risk_match = bool(isinstance(risk_rep, dict) and risk_rep.get("sha256_match") is True)
+
+    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    payload: dict[str, Any] = _sanitize_no_home_leaks(
+        {
+            "schema_version": "tier0.unified-sota-backtest-manifest.v1",
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "zero_custom_html_js": True,
+            "zero_crypto": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "risk_kernel_sha256_match": risk_match,
+            "nautilus_v2": {
+                "sim_backtest_coverage_present": bool(sim_cov),
+                "compounding_run_id": sim_cov.get("compounding_run_id"),
+                "sessions": sim_cov.get("sessions"),
+                "empirical_backtest": sim_cov.get("empirical_backtest"),
+                "hypotheses_dossiers": hypotheses,
+                "sota_native_summary": sota_native.get("summary"),
+            },
+            "quantconnect_lean": {
+                "report_present": qc_report_path.is_file(),
+                "report_bytes": qc_report_path.stat().st_size if qc_report_path.is_file() else 0,
+                "report_url": "http://127.0.0.1:8793/tearsheets/qc_lean_prewall_report.html",
+                "summary": qc_summary,
+            },
+            "tradingview_official_v4": {
+                "present": bool(tv_v4),
+                "strategy_sync": tv_v4.get("strategy_sync"),
+                "aggregate_v4_8symbols": tv_v4.get("aggregate_v4_8symbols"),
+                "aggregate_v3_vs_v4_matched7": tv_v4.get("aggregate_v3_vs_v4_matched7"),
+                "mlflow": tv_v4.get("mlflow"),
+            },
+            "upstream_control_planes": {
+                "dagster_launchpad": "http://127.0.0.1:3000/locations/tier0_sota.definitions/jobs/prewall_backtest_launchpad_job/playground",
+                "mlflow_experiments": "http://127.0.0.1:5000/#/experiments/17",
+                "mlflow_tv_backtests": "http://127.0.0.1:5000/#/experiments/16",
+                "optuna_dashboard": "http://127.0.0.1:8080/dashboard",
+                "caddy_tearsheets": "http://127.0.0.1:8793/tearsheets/",
+                "grafana": "http://127.0.0.1:3001/d/tier0-sim-backtest-control-center",
+                "finos_workspace": "http://localhost:1420/",
+            },
+        }
+    )
+
+    out_path = manifests_dir / "unified_sota_backtest_manifest.json"
+    _write_json_atomic(out_path, payload)
+
+    mlflow_logged = False
+    mlflow_run_id: str | None = None
+    mlflow_error: str | None = None
+    offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
+    if not offline:
+        try:
+            import mlflow
+
+            mlflow.set_tracking_uri(mlflow_uri)
+            mlflow.set_experiment("tier0-sota-upstream-backtest-manifest")
+            with mlflow.start_run(run_name="unified-sota-backtest-manifest") as active_run:
+                mlflow_run_id = str(active_run.info.run_id)
+                mlflow.set_tags(
+                    {
+                        "schema_version": "tier0.unified-sota-backtest-manifest.v1",
+                        "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+                        "zero_crypto": "true",
+                        "zero_custom_html_js": "true",
+                        "paper_only": "true",
+                        "live_execution_enabled": "false",
+                        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                    }
+                )
+                emp_bt = (payload.get("nautilus_v2") or {}).get("empirical_backtest") or {}
+                tv_agg = (payload.get("tradingview_official_v4") or {}).get(
+                    "aggregate_v4_8symbols"
+                ) or {}
+                metrics: dict[str, float] = {
+                    "qc_report_bytes": float(
+                        (payload.get("quantconnect_lean") or {}).get("report_bytes") or 0
+                    ),
+                }
+                for key_src, key_dst in (
+                    ("total_orders", "nautilus_total_orders"),
+                    ("total_fills", "nautilus_total_fills"),
+                    ("win_rate", "nautilus_win_rate"),
+                    ("total_return_pct", "nautilus_total_return_pct"),
+                ):
+                    raw_val = emp_bt.get(key_src)
+                    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                        metrics[key_dst] = float(raw_val)
+                if isinstance(tv_agg.get("aggregate_profit_factor"), (int, float)):
+                    metrics["tv_v4_aggregate_pf"] = float(tv_agg["aggregate_profit_factor"])
+                mlflow.log_metrics(metrics)
+                mlflow.log_artifact(str(out_path), artifact_path="unified_manifest")
+                mlflow_logged = True
+        except Exception as exc:
+            mlflow_error = str(exc)
+
+    return {
+        "schema_version": payload["schema_version"],
+        "manifest_path": str(out_path),
+        "generated_at_utc": payload["generated_at_utc"],
+        "risk_kernel_sha256_match": payload["risk_kernel_sha256_match"],
+        "mlflow_logged": mlflow_logged,
+        "mlflow_run_id": mlflow_run_id,
+        "mlflow_error": mlflow_error,
+    }
+
+
 _COMPOUNDING_ASSET_SELECTION = [
     prewall_pit_audit,
     risk_kernel_sha256_attestation,
@@ -1131,6 +1443,13 @@ _COMPOUNDING_ASSET_SELECTION = [
     shadow_replay_tca_parity_reconciliation,
     frontier_trigger_telemetry,
     compounding_self_reflection_snapshot,
+]
+
+_BACKTEST_LAUNCHPAD_ASSET_SELECTION = [
+    prewall_pit_audit,
+    risk_kernel_sha256_attestation,
+    prewall_backtest_suite_run,
+    unified_sota_backtest_manifest,
 ]
 
 NONSTOP_COMPOUNDING_TIMER_SPEC: dict[str, object] = {
@@ -1175,6 +1494,15 @@ frontier_and_parity_job = define_asset_job(
     ),
 )
 
+prewall_backtest_launchpad_job = define_asset_job(
+    name="prewall_backtest_launchpad_job",
+    selection=_BACKTEST_LAUNCHPAD_ASSET_SELECTION,
+    description=(
+        "Interactive Dagster Launchpad setup and unified manifest job orchestrating "
+        "pre-wall NautilusTrader v2 backtests, tearsheets, QC LEAN, and TV v4.0 lineage."
+    ),
+)
+
 daily_compounding_reflection_schedule = ScheduleDefinition(
     name="daily_compounding_reflection_schedule",
     job=compounding_reflection_job,
@@ -1192,7 +1520,16 @@ daily_frontier_and_parity_schedule = ScheduleDefinition(
 )
 
 defs = Definitions(
-    assets=_COMPOUNDING_ASSET_SELECTION,
-    jobs=[compounding_reflection_job, nonstop_compounding_loop_job, frontier_and_parity_job],
+    assets=[
+        *_COMPOUNDING_ASSET_SELECTION,
+        prewall_backtest_suite_run,
+        unified_sota_backtest_manifest,
+    ],
+    jobs=[
+        compounding_reflection_job,
+        nonstop_compounding_loop_job,
+        frontier_and_parity_job,
+        prewall_backtest_launchpad_job,
+    ],
     schedules=[daily_compounding_reflection_schedule, daily_frontier_and_parity_schedule],
 )

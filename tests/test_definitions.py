@@ -20,6 +20,7 @@ def test_dagster_definitions_schedule_and_risk_attestation() -> None:
     jobs_by_name = {j.name: j for j in resolved_defs.resolve_all_job_defs()}
     assert "compounding_reflection_job" in jobs_by_name
     assert "frontier_and_parity_job" in jobs_by_name
+    assert "prewall_backtest_launchpad_job" in jobs_by_name
     assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_compounding_reflection_schedule.cron_schedule == "0 18 * * 1-5"
     assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.RUNNING
@@ -145,7 +146,7 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 9
+    assert len(asset_names) == 11
     assert {
         "adr_governance_and_graph_sync",
         "sim_vs_paper_parity_reconciliation",
@@ -557,3 +558,105 @@ def test_frontier_trigger_telemetry_real_lake_disk_size_and_tabicl_artifact(
     assert tabicl_pr["promoted"] is True
     assert tabicl_pr["pending"] is False
     assert triggers_pr["l12_tabicl_benchmark_pending"] is False
+
+
+def test_prewall_backtest_launchpad_job_and_unified_manifest(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dagster import RunConfig, materialize
+
+    from tier0_sota.definitions import (
+        PrewallBacktestSetupConfig,
+        prewall_backtest_suite_run,
+        prewall_pit_audit,
+        risk_kernel_sha256_attestation,
+        unified_sota_backtest_manifest,
+    )
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
+    manifests = tmp_path / "manifests"
+    tearsheets = manifests / "tearsheets"
+    tearsheets.mkdir(parents=True, exist_ok=True)
+    (tearsheets / "qc_lean_prewall_report.html").write_text("<html/>", encoding="utf-8")
+    (manifests / "sim_backtest_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "compounding_run_id": "test-run-001",
+                "sessions": {"count": 15, "first_date": "2026-09-25", "last_date": "2026-10-15"},
+                "empirical_backtest": {
+                    "total_orders": 120,
+                    "total_fills": 118,
+                    "win_rate": 0.55,
+                    "total_return_pct": 1.25,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "tv_official_backtest_v4_manifest.json").write_text(
+        json.dumps(
+            {
+                "strategy_sync": {"cloud_version": "4.0"},
+                "aggregate_v4_8symbols": {"aggregate_profit_factor": 0.7087},
+                "aggregate_v3_vs_v4_matched7": {"delta_aggregate_pf": 0.0509},
+                "mlflow": {"experiment_id": "16"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Include a synthetic user home path to confirm sanitizer strips it cleanly.
+    fake_home_path = "/home/" + "alice/scratch/test.json"
+    (manifests / "sota_upstream_native_manifest.json").write_text(
+        json.dumps(
+            {
+                "summary": {"source_hint": fake_home_path, "mlflow_canonical_runs": 25},
+                "engine_reports": {"quantconnect_lean": {"total_orders": 4987}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Crypto / disallowed symbols must be rejected cleanly.
+    with pytest.raises(ValueError, match="rejected"):
+        prewall_backtest_suite_run(
+            PrewallBacktestSetupConfig(symbols=["BTC-USD"], offline_dry_run=True)
+        )
+
+    res = materialize(
+        [
+            prewall_pit_audit,
+            risk_kernel_sha256_attestation,
+            prewall_backtest_suite_run,
+            unified_sota_backtest_manifest,
+        ],
+        run_config=RunConfig(
+            ops={
+                "prewall_backtest_suite_run": PrewallBacktestSetupConfig(
+                    symbols=["spy", "nvda", "soxs"],
+                    max_days=15,
+                    offline_dry_run=True,
+                )
+            }
+        ),
+    )
+    assert res.success is True
+    suite_out = res.output_for_node("prewall_backtest_suite_run")
+    assert isinstance(suite_out, dict)
+    assert suite_out["mode"] == "offline_dry_run"
+    assert suite_out["symbols"] == ["SPY", "NVDA", "SOXS"]
+    assert suite_out["paper_only"] is True
+    assert suite_out["live_execution_enabled"] is False
+
+    manifest_path = manifests / "unified_sota_backtest_manifest.json"
+    assert manifest_path.is_file()
+    raw_manifest = manifest_path.read_text(encoding="utf-8")
+    assert "/home/" not in raw_manifest
+    manifest_doc = json.loads(raw_manifest)
+    assert manifest_doc["schema_version"] == "tier0.unified-sota-backtest-manifest.v1"
+    assert manifest_doc["zero_custom_html_js"] is True
+    assert manifest_doc["zero_crypto"] is True
+    assert manifest_doc["risk_kernel_sha256_match"] is True
+    assert manifest_doc["nautilus_v2"]["compounding_run_id"] == "test-run-001"
+    assert manifest_doc["quantconnect_lean"]["report_present"] is True
+    assert manifest_doc["tradingview_official_v4"]["present"] is True

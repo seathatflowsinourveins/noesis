@@ -18,7 +18,7 @@ Canonical AAIF agent SSOT for `Z:\noesis` across all 8 supported runtimes (Antig
 ## 2. Core Trading Philosophy & Cross-Cutting Compounding Layer
 
 - **Trading Philosophy:** Capture extreme movers early; align direction with causal multi-feed regime (`SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`) — short crashes (`regime == -1`) and verified reversal peaks (`DIRECT_SHORT_ETB` or `SOXS`/`SQQQ`); protect every order 24/5 (`RTH` `STOP_MARKET` vs collared `outside_rth` `STOP_LIMIT`) with monotonic `BE+fee` + 4-tier progressive profit-lock trailing (`+1R`/`+2R`/`+3R`), flatten-first climax auto-reverse, and `60s` rapid re-entry bounded by exact `Decimal` Rule-612 stops (`<= 2.00%`), `>= 10%` exit reserve, and `-1.50%` latched fuse — realized exclusively via `NautilusTrader v2` + Rust `hftbacktest` + `ml4t` + `skfolio` + `alpaca-py` + `pydantic` v2.
-- **Compounding Layer:** Every run feeds deterministic manifests and E2E verification across `MLflow` (`:5000`), per-account `DuckDB` (`Z:\sota-data\manifests`), `XERJ` (`:9200`, `tier0-adrs`), `Inspect AI` (7/7) + `DSPy`/`dspy.GEPA` (`evals/`), 9 active `Dagster` assets (`definitions.py`), and `scripts/sync_manifest.py`.
+- **Compounding Layer:** Every run feeds deterministic manifests and E2E verification across `MLflow` (`:5000`), per-account `DuckDB` (`Z:\sota-data\manifests`), `XERJ` (`:9200`, `tier0-adrs`), `Inspect AI` (7/7) + `DSPy`/`dspy.GEPA` (`evals/`), 11 active `Dagster` assets (`definitions.py`), and `scripts/sync_manifest.py`.
 
 ## 3. Four Dedicated Compounding Harness Lanes
 
