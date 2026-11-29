@@ -170,6 +170,7 @@ def test_dagster_conviction_universe_bridge_snapshot_asset(
 
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     absent = defs_mod.conviction_universe_bridge_snapshot()
+    assert isinstance(absent, dict)
     assert absent["status"] == "absent"
     assert absent["paper_only"] is True
     assert absent["live_execution_enabled"] is False
@@ -183,6 +184,7 @@ def test_dagster_conviction_universe_bridge_snapshot_asset(
         rank.model_dump_json(), encoding="utf-8"
     )
     loaded = defs_mod.conviction_universe_bridge_snapshot()
+    assert isinstance(loaded, dict)
     assert loaded["status"] == "loaded"
     assert loaded["ranked_count"] == 1
     assert loaded["paper_only"] is True
