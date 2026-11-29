@@ -449,6 +449,26 @@ upstream = "systemd"
 feature = "WSL2 native systemd timer scheduling tier0-workstation-sota-guard.service"
 why = "Uses native OS systemd timers instead of custom background polling scripts"
 
+[files."scripts/run_multi_runtime_convergence.py"]
+how = "integrate"
+upstream = "orca"
+secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
+feature = "Tracked deterministic multi-runtime parity, egress, generated-agent drift & OmniRoute combo audit CLI retiring the 86.9 KB untracked off-repo Bash convergence scripts"
+why = "Delegates runtime verification, Orca status, and OmniRoute combo probes to official CLIs and sync_manifest SSOT under Git/ruff/ty/pytest governance"
+
+[files."docker/systemd/tier0-multi-runtime-convergence.service"]
+how = "integrate"
+upstream = "systemd"
+secondary_upstreams = ["orca", "omniroute", "uv"]
+feature = "WSL2 native oneshot systemd unit executing tracked scripts/run_multi_runtime_convergence.py under CPU/Memory bounds with passive live-port and immutable risk.py SHA-256 pre-checks"
+why = "Replaces off-repo ad-hoc convergence loops with tracked native OS systemd supervision"
+
+[files."docker/systemd/tier0-multi-runtime-convergence.timer"]
+how = "integrate"
+upstream = "systemd"
+feature = "WSL2 native persistent 2h systemd timer scheduling tier0-multi-runtime-convergence.service"
+why = "Schedules tracked multi-runtime convergence verification natively via OS systemd timers"
+
 [files."scripts/run_stage4_drills.py"]
 how = "integrate"
 upstream = "nautilus_trader"
@@ -496,4 +516,4 @@ tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "t
 pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
 off_repo_paper_plugins = ["tradingview-sota-mcp", "alpaca-sota-mcp"]
-repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 5 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json)"
+repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 6 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json)"

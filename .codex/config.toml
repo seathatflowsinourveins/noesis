@@ -23,7 +23,11 @@ disabled_tools = [
   "xerj_brain_unlink",
   "xerj_corpus_feedback",
   "xerj_field_report",
+  "xerj_hub_ask",
+  "xerj_hub_def",
+  "xerj_hybrid_search",
   "xerj_memory_store",
+  "xerj_search",
   "xerj_sources",
 ]
 

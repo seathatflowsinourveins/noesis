@@ -10,5 +10,5 @@ skills: [ml4t-agent-state-memory, skillevaluator, trading-skills-navigator, tier
 ---
 
 Maintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).
-- Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 5-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.
+- Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 6-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.
 - Verify `uv run --no-sync zensical build --clean --strict`, `scripts/sync_manifest.py --check`, and `pytest -q tests/test_architecture_manifest.py`.

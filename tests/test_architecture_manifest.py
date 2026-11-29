@@ -147,6 +147,7 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
     claude_cfg = json.loads((REPO_ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
     gemini_cfg = json.loads((REPO_ROOT / ".gemini/settings.json").read_text(encoding="utf-8"))
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+    pi_cfg = json.loads((REPO_ROOT / ".pi/mcp.json").read_text(encoding="utf-8"))
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex/config.toml").read_text(encoding="utf-8"))
 
     assert "hooks" not in claude_cfg
@@ -154,6 +155,8 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
     assert "hooks" not in codex_cfg
     assert "hooks" not in codex_cfg.get("features", {})
     assert not list((REPO_ROOT / ".omp").glob("hooks*"))
+    assert len(parity["config_files"]) == 6
+    assert ".pi/mcp.json" in parity["config_files"]
 
     for name, section in (
         (".mcp.json", root_cfg["mcpServers"]),
@@ -161,6 +164,7 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
         (".gemini/settings.json", gemini_cfg["mcpServers"]),
         ("opencode.json", opencode_cfg["mcp"]["servers"]),
         (".codex/config.toml", codex_cfg["mcp_servers"]),
+        (".pi/mcp.json", pi_cfg["mcpServers"]),
     ):
         assert sorted(section.keys()) == EXPECTED_MCP_SERVERS, f"MCP mismatch in {name}"
         if name == "opencode.json":
@@ -406,7 +410,7 @@ def test_philosophy_and_llm_harness_manifests() -> None:
         "half-auto-tv",
         "live",
     }
-    assert llm["mcp_servers"]["parity_count"] == "5/5"
+    assert llm["mcp_servers"]["parity_count"] == "6/6"
     assert llm["mcp_servers"]["transport"] == "stdio"
     assert llm["live_hosted_portals_count"] == 15
     assert len(llm["live_hosted_portals"]) == 15

@@ -1,8 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": {
-    "providerID": "anthropic",
-    "model": "claude-sonnet-5-5"
+    "providerID": "omniroute",
+    "model": "auto/best-coding"
   },
   "plugins": [],
   "agents": {
@@ -28,7 +28,7 @@
       "description": "AAIF AGENTS.md SSOT, XERJ (:9200), Zensical --strict (:8010) ADRs, sync_manifest & skills lock specialist.",
       "mode": "subagent",
       "steps": 40,
-      "system": "Follow canonical AGENTS.md.\nMaintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).\n- Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 5-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.\n- Verify `uv run --no-sync zensical build --clean --strict`, `scripts/sync_manifest.py --check`, and `pytest -q tests/test_architecture_manifest.py`.",
+      "system": "Follow canonical AGENTS.md.\nMaintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).\n- Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 6-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.\n- Verify `uv run --no-sync zensical build --clean --strict`, `scripts/sync_manifest.py --check`, and `pytest -q tests/test_architecture_manifest.py`.",
       "permissions": [
         {
           "action": "subagent",
@@ -462,5 +462,38 @@
       "resource": "src/tier0_sota/risk.py",
       "effect": "ask"
     }
-  ]
+  ],
+  "providers": {
+    "omniroute": {
+      "name": "OmniRoute Local Router",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "encoding": "none",
+        "baseURL": "http://127.0.0.1:20128/v1"
+      },
+      "models": {
+        "auto/best-coding": {
+          "name": "OmniRoute Best Coding",
+          "limit": {
+            "context": 200000,
+            "output": 64000
+          }
+        },
+        "auto/best-reasoning": {
+          "name": "OmniRoute Best Reasoning",
+          "limit": {
+            "context": 200000,
+            "output": 64000
+          }
+        },
+        "auto/best-fast": {
+          "name": "OmniRoute Best Fast",
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          }
+        }
+      }
+    }
+  }
 }

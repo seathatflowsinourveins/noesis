@@ -5,12 +5,12 @@
 .DESCRIPTION
     Syncs strictly from standalone Z:\noesis ($RepoRoot):
       - Preserve official upstream Orca status hooks (~/.orca/agent-hooks/*.cmd) in ~/.gemini/settings.json
-      - 5/5 stdio MCP parity (codebase-memory, xerj direct binaries; nautilus-engine, edgartools via uv run --no-sync)
+      - 6/6 stdio MCP parity (codebase-memory, xerj direct binaries; nautilus-engine, edgartools via uv run --no-sync; incl. .pi/mcp.json)
       - Fresh AGY (~/.gemini/settings.json, ~/.gemini/config/mcp_config.json, zero-copy ~/.gemini/config/skills.json)
       - Claude Code (.claude/settings.json, agents, commands, mcp-lanes, skills, ~/.claude/skills)
       - Codex (.codex/config.toml, .codex/agents/*.toml, ~/.codex/skills)
       - OpenCode (workspace opencode.json V2 + .opencode/commands; global ~/.config/opencode/opencode.json preserved)
-      - oh-my-pi (.omp/agents/*.md) & pi CLI readiness
+      - oh-my-pi (.omp/agents/*.md) & pi (.pi/mcp.json -> ~/.pi/agent/mcp.json) CLI readiness
       - Clean purge of legacy OMC/OMX/codex@openai-codex hook caches
       - Orca (orca.yaml + clean lane launch readiness)
       - All 46 vetted skills synced from $RepoRoot\.claude\skills to Claude/Codex and zero-copy referenced by AGY
@@ -56,20 +56,22 @@ $RepoClaudeSettings = Join-Path $RepoRoot ".claude\settings.json"
 $RepoCodexConfig = Join-Path $RepoRoot ".codex\config.toml"
 $LegacyCodexHooks = Join-Path $RepoRoot ".codex\hooks.json"
 $RepoOpenCode = Join-Path $RepoRoot "opencode.json"
+$RepoPiMcpJson = Join-Path $RepoRoot ".pi\mcp.json"
 $RepoOrcaYaml = Join-Path $RepoRoot "orca.yaml"
 
-foreach ($req in @($RepoGeminiSettings, $RepoMcpJson, $RepoClaudeSettings, $RepoCodexConfig, $RepoOpenCode, $RepoOrcaYaml)) {
+foreach ($req in @($RepoGeminiSettings, $RepoMcpJson, $RepoClaudeSettings, $RepoCodexConfig, $RepoOpenCode, $RepoPiMcpJson, $RepoOrcaYaml)) {
     if (-not (Test-Path -LiteralPath $req)) {
         throw "Required repository config missing: $req"
     }
 }
 
-# Validate repo 5/5 stdio MCP parity strictly before touching user home
+# Validate repo 6/6 stdio MCP parity strictly before touching user home
 foreach ($cfgSpec in @(
     @{ Name = ".mcp.json"; Path = $RepoMcpJson; Key = "mcpServers" },
     @{ Name = ".claude/settings.json"; Path = $RepoClaudeSettings; Key = "mcpServers" },
     @{ Name = ".gemini/settings.json"; Path = $RepoGeminiSettings; Key = "mcpServers" },
-    @{ Name = "opencode.json"; Path = $RepoOpenCode; Key = "mcp" }
+    @{ Name = "opencode.json"; Path = $RepoOpenCode; Key = "mcp" },
+    @{ Name = ".pi/mcp.json"; Path = $RepoPiMcpJson; Key = "mcpServers" }
 )) {
     $obj = Get-Content -LiteralPath $cfgSpec.Path -Raw -Encoding UTF8 | ConvertFrom-Json
     $section = $obj.($cfgSpec.Key)
@@ -205,6 +207,8 @@ $CleanMcpServers = [ordered]@{
 $ClaudeDir = Join-Path $HomeDir ".claude"
 $CodexDir = Join-Path $HomeDir ".codex"
 $OpenCodeConfigDir = Join-Path $HomeDir ".config\opencode"
+$PiAgentDir = Join-Path $HomeDir ".pi\agent"
+$PiMcpTarget = Join-Path $PiAgentDir "mcp.json"
 
 $SkillTargets = @(
     (Join-Path $ClaudeDir "skills"),
@@ -321,7 +325,7 @@ if ($DryRun) {
     Write-Host "[DRY-RUN] Grand-Reset Step 02: Standalone Zero-Hook 8-Runtime + Fresh AGY + Orca Sync" -ForegroundColor Yellow
     Write-Host "  RepoRoot        : $RepoRoot" -ForegroundColor Cyan
     Write-Host "  HomeDir         : $HomeDir" -ForegroundColor Cyan
-    Write-Host "  MCP Parity      : OK (5/5 stdio repo configs -> $($ExpectedMcps -join ', '))" -ForegroundColor Green
+    Write-Host "  MCP Parity      : OK (6/6 stdio repo configs -> $($ExpectedMcps -join ', '))" -ForegroundColor Green
     Write-Host "  Hooks Zero      : $HooksZero (no .codex/hooks.json, no custom repo runtime hooks)" -ForegroundColor Cyan
     Write-Host "  Claude Hooks    : legacy=$($ClaudeHookAudit.LegacyFound) orca_preserved=$($ClaudeHookAudit.OrcaPreserved) ($ClaudeSettingsTarget)" -ForegroundColor Cyan
     Write-Host "  Locked Skills   : $($LockedSkills.Count) skill(s) in UPSTREAM_SKILLS_LOCK.json (source=$SkillsSourceDir)" -ForegroundColor Cyan
@@ -329,6 +333,7 @@ if ($DryRun) {
     Write-Host "  Claude Targets  : $RepoRoot\.claude\, $($SkillTargets[0])" -ForegroundColor Cyan
     Write-Host "  Codex Targets   : $RepoRoot\.codex\, $($SkillTargets[1])" -ForegroundColor Cyan
     Write-Host "  OpenCode Target : $RepoRoot\opencode.json (workspace-scoped; global $OpenCodeConfigDir\opencode.json preserved)" -ForegroundColor Cyan
+    Write-Host "  Pi MCP Target   : $PiMcpTarget (provisioned from $RepoPiMcpJson)" -ForegroundColor Cyan
     Write-Host "  Legacy Purge    : $(@($LegacyHookCaches | Where-Object { Test-Path -LiteralPath $_ }).Count) stale OMC/OMX/codex@openai-codex path(s)" -ForegroundColor Cyan
     Write-Host "  Orca Config     : $RepoOrcaYaml" -ForegroundColor Cyan
     Write-Host "  CLI Availability: $(($CliChecks.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' | ')" -ForegroundColor Gray
@@ -402,6 +407,12 @@ Write-Utf8NoBom -Path $AgySkillsConfigTarget -Content (($AgySkillsPayload | Conv
 
 # 2. Preserve global OpenCode user config (do not overwrite ~/.config/opencode/opencode.json with workspace-relative repo paths)
 New-Item -ItemType Directory -Path $OpenCodeConfigDir -Force | Out-Null
+
+# 2a. Provision pi 1.7.0 global MCP config cleanly from tracked .pi/mcp.json (6/6 stdio MCP parity)
+New-Item -ItemType Directory -Path $PiAgentDir -Force | Out-Null
+Save-BackupIfExists -TargetPath $PiMcpTarget
+$RepoPiMcpRaw = Get-Content -LiteralPath $RepoPiMcpJson -Raw -Encoding UTF8
+Write-Utf8NoBom -Path $PiMcpTarget -Content $RepoPiMcpRaw
 
 # 2b. Purge legacy OMC/OMX/codex@openai-codex hook caches & scrub legacy ~/.claude/settings.json hooks (never touching ~/.orca/agent-hooks)
 $ClaudeScrubResult = Invoke-ScrubClaudeSettingsLegacyHooks -SettingsPath $ClaudeSettingsTarget

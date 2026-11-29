@@ -119,13 +119,14 @@ if (Test-Path -LiteralPath $RiskPath) {
     Write-CheckLine -Tag "WARN" -Message "risk.py not found at $RiskPath" -Color "Yellow"
 }
 
-# 3. 4-runtime MCP parity check (.mcp.json, Claude, Codex, Gemini, OpenCode)
+# 3. Multi-runtime MCP parity check (.mcp.json, Claude, Codex, Gemini, OpenCode, Pi)
 $McpStatus = [ordered]@{}
 $JsonConfigs = [ordered]@{
     root_mcp = @{ Path = (Join-Path $RepoRoot ".mcp.json"); Key = "mcpServers" }
     claude   = @{ Path = (Join-Path $RepoRoot ".claude\settings.json"); Key = "mcpServers" }
     gemini   = @{ Path = (Join-Path $RepoRoot ".gemini\settings.json"); Key = "mcpServers" }
     opencode = @{ Path = (Join-Path $RepoRoot "opencode.json"); Key = "mcp" }
+    pi       = @{ Path = (Join-Path $RepoRoot ".pi\mcp.json"); Key = "mcpServers" }
 }
 foreach ($entry in $JsonConfigs.GetEnumerator()) {
     $cfgPath = $entry.Value.Path
@@ -169,9 +170,9 @@ if (Test-Path -LiteralPath $CodexPath) {
 
 $McpParityOk = (@($McpStatus.Values | Where-Object { -not $_.ok }).Count -eq 0)
 if ($McpParityOk) {
-    Write-CheckLine -Tag "OK" -Message "4-runtime MCP parity verified (5/5 configs -> $($ExpectedMcps -join ', '))" -Color "Green"
+    Write-CheckLine -Tag "OK" -Message "Multi-runtime MCP parity verified (6/6 configs -> $($ExpectedMcps -join ', '))" -Color "Green"
 } else {
-    Write-CheckLine -Tag "FAIL" -Message "4-runtime MCP parity mismatch detected" -Color "Red"
+    Write-CheckLine -Tag "FAIL" -Message "Multi-runtime MCP parity mismatch detected" -Color "Red"
 }
 
 $NautilusMcpScript = Join-Path $RepoRoot "scripts\nautilus_mcp_server.py"
@@ -328,4 +329,4 @@ if ($Failures.Count -gt 0 -or ($Strict -and $Warnings.Count -gt 0)) {
     throw "Clean ecosystem check failed ($($Failures.Count) failure(s), $($Warnings.Count) warning(s))."
 }
 
-Write-CheckLine -Tag "VERDICT: PASS" -Message "Clean ecosystem verified ($HealthyPortals/$($Portals.Count) portals, 5/5 MCP parity, Paper preflight=$PaperPreflightOk, live_ports=0)." -Color "Green"
+Write-CheckLine -Tag "VERDICT: PASS" -Message "Clean ecosystem verified ($HealthyPortals/$($Portals.Count) portals, 6/6 MCP parity, Paper preflight=$PaperPreflightOk, live_ports=0)." -Color "Green"

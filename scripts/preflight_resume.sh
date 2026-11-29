@@ -424,7 +424,7 @@ else
   record_gate "disk_z_env" "false" "mismatches=${ENV_NOTES[*]}"
 fi
 
-# 7. AGY native MCP config (WSL2 Linux ~/.gemini/config/mcp_config.json first; fallback to repo 5/5 stdio parity)
+# 7. AGY native MCP config (WSL2 Linux ~/.gemini/config/mcp_config.json first; fallback to repo 6/6 stdio parity)
 MNT_C_MOUNTED=false
 WIN_USER_HOME=""
 if command -v mountpoint >/dev/null 2>&1 && mountpoint -q /mnt/c 2>/dev/null; then
@@ -457,7 +457,7 @@ if [[ -f "$WSL_AGY_MCP_PATH" ]]; then
   AGY_MCP_DETAIL="scope=wsl2_agy servers=${AGY_SERVERS} missing_bins=${MISSING_BINS}"
 else
   MCP_PARITY_OK=true
-  for cfg in ".mcp.json" ".claude/settings.json" ".gemini/settings.json"; do
+  for cfg in ".mcp.json" ".claude/settings.json" ".gemini/settings.json" ".pi/mcp.json"; do
     cpath="${REPO_ROOT}/${cfg}"
     if [[ ! -f "$cpath" ]]; then
       MCP_PARITY_OK=false
@@ -480,7 +480,7 @@ else
     MCP_PARITY_OK=false
   fi
   AGY_MCP_OK="$MCP_PARITY_OK"
-  AGY_MCP_DETAIL="scope=repo_5x5_stdio parity=${MCP_PARITY_OK}"
+  AGY_MCP_DETAIL="scope=repo_6x6_stdio parity=${MCP_PARITY_OK}"
 fi
 WSL_SKILLS_JSON="${HOME}/.gemini/config/skills.json"
 WSL_SKILLS_STATUS="absent"
