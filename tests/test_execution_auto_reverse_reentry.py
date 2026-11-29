@@ -1050,3 +1050,69 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
     assert len(pa1_r.submitted_requests) == 1
     assert pa1_r.submitted_requests[0].symbol == "NVDA"
     assert pa1_r.submitted_requests[0].side.value == "buy"
+
+
+def test_pending_reverse_preserves_calibrated_min_trailing_pct_on_reversed_guard(
+    tmp_path: Path,
+) -> None:
+    """Flatten-first reverse preserves calibrated per-symbol min_trailing_pct on new Guard."""
+    now = datetime(2026, 10, 15, 14, 30, tzinfo=UTC)
+    pa1 = _FakePaperBroker(etb_symbols={"NVDA"}, overnight_symbols={"NVDA"}, clock_open=True)
+    farm_dir = tmp_path / "rev_cal_farm"
+    farm, _ = _make_farm(farm_dir, pa1=pa1)
+    lane = farm.lanes["ALPACA_PA1"]
+    prev_guard = execution.Guard(
+        lane=lane,
+        client_id="cid-nvda-cal",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("138.00"),
+        stop=Decimal("141.00"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=True,
+        parent=SimpleNamespace(
+            id="p-nvda-1",
+            status=SimpleNamespace(value="filled"),
+            filled_qty="10",
+            filled_avg_price="140.00",
+        ),
+        child=SimpleNamespace(id="c-nvda-1", status=SimpleNamespace(value="filled")),
+        reverse_flatten=True,
+        calibrated_min_trailing_pct=Decimal("0.0055"),
+        spread_bps=Decimal("4"),
+    )
+    pending_reverses: dict[str, execution.PendingReverseCandidate] = {}
+    reentry_cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    rec = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": prev_guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=reentry_cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    assert rec["enqueued_reverses"] == ["NVDA"]
+    assert pending_reverses["NVDA"].calibrated_min_trailing_pct == Decimal("0.0055")
+
+    guards: dict[str, execution.Guard] = {}
+    data = _FakeDataClient({"NVDA": (140.95, 141.00)})
+    data.now_override = now
+    ok, reason = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=farm_dir,
+        data=data,
+        trade=SimpleNamespace(symbol="NVDA", price=140.98, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=guards,
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=reentry_cooldowns,
+        now_utc=now,
+    )
+    assert ok is True and reason == "AUTO_REVERSE_DISPATCHED"
+    assert guards["NVDA"].side == "SHORT"
+    assert guards["NVDA"].calibrated_min_trailing_pct == Decimal("0.0055")
+    assert guards["NVDA"].non_noise_min_trail_pct == Decimal("0.005500")

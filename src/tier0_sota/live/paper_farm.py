@@ -75,6 +75,7 @@ __all__ = [
     "ensure_tca_table",
     "ensure_wire_table",
     "join_fills_with_quotes_asof",
+    "load_armed_supervised_stops_duckdb",
     "open_bounded_duckdb",
     "persist_supervised_stop_duckdb",
     "persist_tca_record_duckdb",
@@ -758,6 +759,57 @@ def persist_supervised_stop_duckdb(
         )
 
 
+def load_armed_supervised_stops_duckdb(
+    duckdb_path: Path,
+) -> dict[str, ExtendedHoursStopSupervision]:
+    """Rehydrate the latest ARMED extended-hours supervised stops per broker_order_id."""
+    if not duckdb_path.is_file():
+        return {}
+    with open_bounded_duckdb(duckdb_path, read_only=True) as conn:
+        if ("paper_supervised_stops",) not in conn.execute("SHOW TABLES").fetchall():
+            return {}
+        rows = conn.execute(
+            "SELECT ts_utc, account, lane_id, broker_order_id, symbol, side, qty, session, "
+            "protective_stop_mode, ref_price, stop_price, stop_limit_price, collar_bps, "
+            "max_loss_pct, status FROM paper_supervised_stops ORDER BY ts_utc ASC, rowid ASC"
+        ).fetchall()
+    latest: dict[str, ExtendedHoursStopSupervision] = {}
+    for row in rows:
+        oid = str(row[3] or "").strip()
+        if not oid:
+            continue
+        status = str(row[14] or "").strip().upper()
+        if status != "ARMED":
+            latest.pop(oid, None)
+            continue
+        side_raw = str(row[5] or "").strip().upper()
+        if side_raw not in ("LONG", "SHORT"):
+            continue
+        side_lit: rk.Side = "LONG" if side_raw == "LONG" else "SHORT"
+        mode_raw = str(row[8] or "COLLARED_STOP_LIMIT_SUPERVISED").strip().upper()
+        mode_lit: ProtectiveStopMode = (
+            "NATIVE_OTO_STOP" if mode_raw == "NATIVE_OTO_STOP" else "COLLARED_STOP_LIMIT_SUPERVISED"
+        )
+        latest[oid] = ExtendedHoursStopSupervision(
+            ts_utc=str(row[0]),
+            account=str(row[1]),
+            lane_id=str(row[2]),
+            broker_order_id=oid,
+            symbol=str(row[4]).strip().upper(),
+            side=side_lit,
+            qty=max(1, int(row[6] or 1)),
+            session=str(row[7]).strip().upper(),
+            protective_stop_mode=mode_lit,
+            ref_price=_q6(_to_finite_decimal(row[9], "ref_price")),
+            stop_price=_q6(_to_finite_decimal(row[10], "stop_price")),
+            stop_limit_price=_q6(_to_finite_decimal(row[11], "stop_limit_price")),
+            collar_bps=_q6(_to_finite_decimal(row[12], "collar_bps")),
+            max_loss_pct=_q6(_to_finite_decimal(row[13], "max_loss_pct")),
+            status="ARMED",
+        )
+    return latest
+
+
 def default_manifest_dir() -> Path:
     """Resolve manifest directory via TIER0_DATA_ROOT (default Z:/sota-data)."""
     root = os.environ.get("TIER0_DATA_ROOT", "").strip() or r"Z:\sota-data"
@@ -937,6 +989,7 @@ def build_symbol_24x5_session_presets(
     natr_pct: Decimal | float | int | str,
     spread_bps: Decimal | float | int | str | None = None,
     calibrated_min_trailing_pct: Decimal | float | int | str | None = None,
+    archetype: str = "EARLY_EP_MOMENTUM_BURST",
     alpaca_venue_profile: str | None = None,
     alpaca_max_rpm: int | None = None,
     inverse_hedge_symbol: str | None = None,
@@ -949,6 +1002,9 @@ def build_symbol_24x5_session_presets(
             f"Invalid preset inputs symbol={symbol!r}, side={side!r}, px={ref_price!r}"
         )
     natr_d = max(_DEC_ZERO, _to_finite_decimal(natr_pct, "natr_pct"))
+    arch_key = (
+        str(archetype or "EARLY_EP_MOMENTUM_BURST").strip().upper() or "EARLY_EP_MOMENTUM_BURST"
+    )
     sched_name, sp_map = eng.select_pooled_trailing_schedule(natr_d)
     if alpaca_venue_profile is None or alpaca_max_rpm is None:
         res_vp, res_rpm = resolve_alpaca_paper_venue_profile(alpaca_max_rpm)
@@ -994,14 +1050,39 @@ def build_symbol_24x5_session_presets(
             session=sess,
             spread_bps=spread_bps,
             calibrated_min_trailing_pct=calibrated_min_trailing_pct,
+            symbol=sym,
+            side=side,
+            archetype=arch_key,
+            venue_profile=alp_vp,
         )
         fast_rev = compute_fast_reverse_trigger(entry_lim, side, min_trail)
         risk_r = max(rk.tick_size_for(entry_lim), abs(entry_lim - stop_d))
         ovn_short = sess == "OVERNIGHT" and side == "SHORT"
+        exec_mech = (
+            "NATIVE_BROKER_STOP_MARKET_RATCHET"
+            if not is_ext
+            else (
+                "SYNTHETIC_BOATS_COLLARED_LIMIT"
+                if sess == "OVERNIGHT"
+                else "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+            )
+        )
+        broker_exit = (
+            "STOP_MARKET_REPLACE_RATCHET"
+            if not is_ext
+            else (
+                "LIMIT_OVERNIGHT_COLLARED"
+                if sess == "OVERNIGHT"
+                else "LIMIT_EXTENDED_HOURS_COLLARED"
+            )
+        )
         out[sess] = {
             "session": sess,
             "trailing_schedule": sched_name,
+            "archetype": arch_key,
             "order_mode": prof.order_mode,
+            "execution_mechanism": exec_mech,
+            "broker_exit_order": broker_exit,
             "native_trailing_supported": not is_ext,
             "alpaca_order_request": (
                 "TrailingStopOrderRequest"
@@ -1461,6 +1542,10 @@ class AlpacaPaperLane:
         *,
         trigger_px: Decimal,
         now_s: float | None = None,
+        natr_pct: Decimal = Decimal("0.015"),
+        spread_bps: Decimal | float | int | str | None = None,
+        calibrated_min_trailing_pct: Decimal | float | int | str | None = None,
+        archetype: str = "EARLY_EP_MOMENTUM_BURST",
     ) -> dict[str, Any] | None:
         """Submit fail-closed collared extended-hours exit when supervised stop breaches."""
         sup = self.supervised_stops.get(broker_order_id)
@@ -1478,7 +1563,8 @@ class AlpacaPaperLane:
         )
         if not breached:
             entry = Decimal(str(parent.filled_avg_price))
-            _, profiles = eng.select_pooled_trailing_schedule(Decimal("0.015"))
+            natr_d = max(_DEC_ZERO, _to_finite_decimal(natr_pct, "natr_pct"))
+            _, profiles = eng.select_pooled_trailing_schedule(natr_d)
             prof = eng.get_session_protection_profile(sup.session, profiles)
             new_stop, tier, _ = eng.compute_progressive_trailing_stop(
                 entry_price=entry,
@@ -1486,18 +1572,20 @@ class AlpacaPaperLane:
                 favorable_extreme=trig,
                 current_stop=sup.stop_price,
                 profile=prof,
-                natr_pct=Decimal("0.015"),
+                natr_pct=natr_d,
             )
             if tier >= 1:
-                nn_spec = eng.compute_non_noise_min_trail_spec(
-                    symbol=sup.symbol,
-                    entry_price=entry,
-                    side=sup.side,
+                nn_pct = compute_symbol_min_trailing_pct(
+                    price=entry,
+                    natr_pct=natr_d,
                     session=sup.session,
-                    natr_pct=Decimal("0.015"),
+                    spread_bps=spread_bps,
+                    calibrated_min_trailing_pct=calibrated_min_trailing_pct,
+                    symbol=sup.symbol,
+                    side=sup.side,
+                    archetype=archetype,
                     venue_profile=self.venue_profile,
                 )
-                nn_pct: Decimal = nn_spec["non_noise_min_trail_pct"]
                 is_l = sup.side == "LONG"
                 nn_raw = max(
                     rk.TICK_SUB_DOLLAR,
