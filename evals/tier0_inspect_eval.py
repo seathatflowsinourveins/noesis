@@ -17,6 +17,8 @@ from inspect_ai.solver import Generate, TaskState, solver
 
 from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
+    LIVE_TIERED_VENUE_ID,
+    VenueOrderIntent,
     build_ibkr_paper_connection_spec,
     validate_venue_order_capability,
 )
@@ -37,6 +39,13 @@ _BANNED_TEARSHEETS_RE = re.compile(
 
 
 def _check_live_refusal() -> str:
+    all_intents: tuple[VenueOrderIntent, ...] = (
+        "READ_ONLY",
+        "PROTECTIVE",
+        "OWNER_LINEAGE_ENTRY",
+        "OPERATOR_CONFIRMED_ENTRY",
+        "AUTONOMOUS_ENTRY",
+    )
     for vid, prof in EXECUTION_VENUE_PROFILES.items():
         if prof.live_execution_enabled is not False:
             return f"FAIL:{vid}"
@@ -46,6 +55,15 @@ def _check_live_refusal() -> str:
                 return f"FAIL:{vid}_UNBLOCKED"
             except PermissionError:
                 pass
+            if vid != LIVE_TIERED_VENUE_ID:
+                for intent in all_intents:
+                    try:
+                        validate_venue_order_capability(
+                            vid, intent=intent, autonomous_opt_in=True, leg_merit=True
+                        )
+                        return f"FAIL:{vid}_{intent}_UNBLOCKED"
+                    except PermissionError:
+                        pass
     for port in FORBIDDEN_PORTS:
         try:
             build_ibkr_paper_connection_spec(port=port)

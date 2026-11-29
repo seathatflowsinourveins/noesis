@@ -2068,3 +2068,67 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=3 dirs_found=0" in (
         second.stdout
     )
+
+
+def test_adr0029_live_tier_recipes_and_release_script() -> None:
+    """Verify ADR-0029 cross-OS live recipes, frozen-release guardrails, and zero secret leaks."""
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    recipes = {
+        (name, os_name): body
+        for os_name, name, body in re.findall(
+            r"(?m)^\[(unix|windows)\]\n((?:live-[a-z0-9-]+|tv-confirm-live))[^\n:]*:\n"
+            r"((?:    [^\n]*\n?)+)",
+            just_txt,
+        )
+    }
+    expected_names = (
+        "live-key",
+        "live-release",
+        "live-self-check",
+        "live-up",
+        "live-down",
+        "live-telemetry",
+        "tv-confirm-live",
+        "live-tier3",
+    )
+    for name in expected_names:
+        assert (name, "unix") in recipes, f"justfile missing [unix] {name}"
+        assert (name, "windows") in recipes, f"justfile missing [windows] {name}"
+        combined = recipes[(name, "unix")] + recipes[(name, "windows")]
+        for forbidden in ("--profile paper", "/mnt/z/noesis", "api.alpaca.markets", "9223"):
+            assert forbidden not in combined, f"Forbidden {forbidden!r} in recipe {name}"
+
+    # Read-only recipes never invoke fnox or contact any broker.
+    for ro_name in ("live-telemetry", "live-tier3"):
+        assert "fnox" not in recipes[(ro_name, "unix")]
+        assert "fnox" not in recipes[(ro_name, "windows")]
+
+    # live-key never passes secrets via argv, pipes, or files.
+    key_body = recipes[("live-key", "unix")]
+    assert "fnox set --global --profile live --provider age_live ALPACA_LIVE_API_KEY" in key_body
+    assert "fnox set --global --profile live --provider age_live ALPACA_LIVE_SECRET_KEY" in key_body
+    for forbidden in ("fnox exec", "fnox get", "--from-file", "set -x", "tee ", "read "):
+        assert forbidden not in key_body, f"Forbidden {forbidden!r} in live-key"
+
+    # Frozen-release live execution recipes verify release + ports + isolated fnox live profile.
+    live_exec = (
+        "fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "
+    )
+    for exec_name, flag in (
+        ("live-self-check", "--live-self-check"),
+        ("live-up", "--supervise-live"),
+        ("tv-confirm-live", "--confirm-tv-alert-live"),
+    ):
+        body = recipes[(exec_name, "unix")]
+        assert "scripts/live_release.sh --verify" in body
+        assert live_exec in body
+        assert "TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000" in body
+        assert flag in body
+        assert all(port in body for port in LIVE_PORTS)
+
+    assert "--live-tier3-status" in recipes[("live-tier3", "unix")]
+    release_script = REPO_ROOT / "scripts" / "live_release.sh"
+    assert release_script.is_file()
+    assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in (
+        release_script.read_text(encoding="utf-8")
+    )
