@@ -111,7 +111,16 @@ _QL = LoggerConfig(stdout_level=LogLevel.OFF, bypass_logging=True)
 IBKR_OUTSIDE_RTH_TAG, EXIT_TAG = 'IBOrderTags:{"outsideRth":true}', "ROLE=EXIT"
 _TOT, _OT, _S = nm.TrailingOffsetType, nm.OrderType, nm.OrderStatus
 _NV = (_S.PENDING_CANCEL, _S.INITIALIZED, _S.RELEASED)
+_WAIT = (_S.SUBMITTED, _S.PENDING_UPDATE)
 SUPPORTED_TRAILING_OFFSET_TYPES = frozenset({_TOT.PRICE, _TOT.BASIS_POINTS})
+
+
+def _is_released_exit(o: Any) -> bool:
+    """Return True if an exit order is triggered, partially filled, or a market/limit close."""
+    pf = o.status == _S.PARTIALLY_FILLED or float(o.filled_qty.as_double()) > 0
+    return o.order_type in (_OT.MARKET, _OT.LIMIT) or pf or bool(getattr(o, "is_triggered", False))
+
+
 TCA_CALIBRATED_COST_BPS_1X = Decimal("6.87")
 TCA_CALIBRATED_COST_BPS_2X = Decimal("13.74")
 VENUE_LATENCY_PROFILES_NS: Mapping[str, Mapping[str, int]] = MappingProxyType(
@@ -1415,6 +1424,9 @@ class SignalExecutionStrategy(Strategy):
         self._last_closed_profit_lock_eligible = True
         self._reentry_count, self._reversing, self._last_closed_ts_ns = 0, False, -1
         self._halt_triggered = self._closing = self._replacing_stop = self._deferred_guard = False
+        self._need_sync = self._sync_trail = False
+        self._pend_ent: tuple[Side, Decimal] | None = None
+        self._rep_plan: tuple[bool, Decimal | None] | None = None
         self._stop_session: SessionOrClosed | None = None
         self._pending_side: Side | None = None
         self._last_closed_side: Side | None = None
@@ -1434,14 +1446,15 @@ class SignalExecutionStrategy(Strategy):
     def _open_pos(self, iid: nm.InstrumentId) -> Any:
         return next(iter(self.cache.positions_open(instrument_id=iid)), None)
 
-    def _active_orders(self, iid: nm.InstrumentId) -> list[Any]:
-        return [o for o in self.cache.orders(None, iid, self.strategy_id) if not o.is_closed]
+    def _active_orders(self, iid: nm.InstrumentId, *, exits: bool | None = None) -> list[Any]:
+        xs = [o for o in self.cache.orders(None, iid, self.strategy_id) if not o.is_closed]
+        return xs if exits is None else [o for o in xs if (EXIT_TAG in (o.tags or ())) is exits]
 
     def _active_stops(self, iid: nm.InstrumentId, *, skip: Any = None, nv: Any = _NV) -> list[Any]:
         return [
             o
-            for o in self._active_orders(iid)
-            if EXIT_TAG in (o.tags or ()) and o.status not in nv and o.client_order_id != skip
+            for o in self._active_orders(iid, exits=True)
+            if o.status not in nv and o.client_order_id != skip
         ]
 
     def _dec(self, m: Any) -> Decimal:
@@ -1452,19 +1465,28 @@ class SignalExecutionStrategy(Strategy):
         b = a.balance_total(self._usd) if a is not None else None
         return self._dec(b) if b is not None else self.cfg.start_equity
 
-    def _cancel_all_quiet(self, iid: nm.InstrumentId) -> None:
-        self._replacing_stop = True
+    def _cancel_all_quiet(self, iid: nm.InstrumentId, keep: Any = ()) -> None:
+        self._replacing_stop, sk = True, {o.client_order_id for o in keep}
         try:
-            self.cancel_all_orders(iid)
+            if not keep:
+                self.cancel_all_orders(iid)
+                return
+            for o in self._active_orders(iid):
+                if o.status != _S.PENDING_CANCEL and o.client_order_id not in sk:
+                    self.cancel_order(o.client_order_id)
         finally:
             self._replacing_stop = False
 
     def _flatten(self, iid: nm.InstrumentId, sess: SessionOrClosed, ack: Any = None) -> None:
-        xs = [o for o in (*self._active_orders(iid), ack) if o and EXIT_TAG in (o.tags or ())]
-        mx = [o for o in xs if o.order_type == _OT.MARKET]
-        if not mx and ack is None:
-            self._closing, self._pending_side, self._reversing = True, None, False
-            self._cancel_all_quiet(iid)
+        ex = self._active_orders(iid, exits=True)
+        es = [*ex, ack] if ack and EXIT_TAG in (ack.tags or ()) else ex
+        mx = [o for o in es if o.order_type == _OT.MARKET]
+        if ack is None:
+            self._rep_plan, self._pend_ent = None, None
+            self._need_sync = self._sync_trail = False
+            if not mx:
+                self._closing, self._pending_side, self._reversing = True, None, False
+            self._cancel_all_quiet(iid, keep=mx)
         act = bool(self._active_orders(iid))
         self._deferred_guard = act or any(o is ack for o in mx)
         self._closing = act or not self.portfolio.is_net_flat(iid)
@@ -1490,7 +1512,21 @@ class SignalExecutionStrategy(Strategy):
             self._last_closed_profit_lock_eligible = True
         self._session_date = sday
 
-    def _submit_entry(self, iid: nm.InstrumentId, side: Side, ref: Decimal, ts_ns: int) -> bool:
+    def _submit_entry(
+        self, iid: nm.InstrumentId, side: Side, ref: Decimal, ts_ns: int, *, re: bool = False
+    ) -> bool:
+        if re and (self._halt_triggered or not self.breaker.allow_entry()):
+            return False
+        if re and self._last_closed_side == side:
+            if self.cfg.min_reentry_lock_tier > 0 and not self._last_closed_profit_lock_eligible:
+                self.reentry_loser_blocks += 1
+                return False
+            cd_ns = self.cfg.reentry_cooldown_secs * 1_000_000_000
+            no_cd = self._last_closed_ts_ns >= 0 and ts_ns - self._last_closed_ts_ns < cd_ns
+            mx = self.cfg.max_reentries
+            at_max = mx is not None and self._reentry_count >= mx
+            if not self.cfg.auto_reentry or no_cd or at_max:
+                return False
         if not self.cfg.semi_auto_confirmed:
             return False
         sess, prof = self._sess_prof(ts_ns)
@@ -1597,6 +1633,11 @@ class SignalExecutionStrategy(Strategy):
             )
             self.rth_market_entries += 1
             self.submit_order(ord_)
+        if re:
+            if self._last_closed_side == side:
+                self.auto_reentries += 1
+                self._reentry_count += 1
+            self._last_closed_side = None
         return True
 
     def _adaptive_trail_spec(
@@ -1622,16 +1663,12 @@ class SignalExecutionStrategy(Strategy):
             calibrated_min_trailing_pct=self.cfg.min_trailing_pct_override,
         )
 
-    def _replace_stop(self, pos: Any, sess: SessionOrClosed, ts_ns: int, *, trailing: bool) -> None:
-        if self._closing:
-            return
+    def _stop_plan(
+        self, pos: Any, sess: SessionOrClosed, trailing: bool, prev: Decimal | None
+    ) -> tuple[Decimal, SessionProtectionProfile, bool, nm.OrderType, Decimal | None] | None:
         iid, is_l, entry = pos.instrument_id, pos.is_long, Decimal(str(pos.avg_px_open))
         side: Side = "LONG" if is_l else "SHORT"
         prof = get_session_protection_profile(sess, self.session_protection)
-        old = self._active_stops(iid, nv=_NV[:1])
-        prev = next(
-            (Decimal(str(o.trigger_price)) for o in old if o.trigger_price is not None), None
-        )
         _, hard = _hard_stop(entry, side, prof)
         spx = (max(hard, prev) if is_l else min(hard, prev)) if prev is not None else hard
         ref_px = self._last_close_px or entry
@@ -1685,7 +1722,7 @@ class SignalExecutionStrategy(Strategy):
             if trailing and self.cfg.enable_non_noise_fast_sell and self._cur_trade_lock_tier >= 1:
                 self.fast_sell_exits += 1
             self._flatten(iid, sess)
-            return
+            return None
         is_lim = prof.order_mode == "STOP_LIMIT"
         lim = (
             _to_increment(
@@ -1697,53 +1734,106 @@ class SignalExecutionStrategy(Strategy):
             else None
         )
         ot = _OT.STOP_LIMIT if is_lim else _OT.STOP_MARKET
-        if (
-            len(old) == 1
-            and self._stop_session in (None, sess)
-            and old[0].order_type == ot
-            and old[0].status not in _NV
-        ):
-            o, tp, lp = old[0], self._fmt(spx), (self._fmt(lim) if lim is not None else None)
-            if o.quantity != pos.quantity or tp != o.trigger_price or (is_lim and lp != o.price):
-                if not self.rate_budget.try_consume(float(ts_ns) / 1e9, is_exit=True):
-                    self._halt_triggered = True
-                    self._flatten(iid, sess)
-                    return
-                self.trailing_ratchets += 1
-                self.modify_order(
-                    o.client_order_id, quantity=pos.quantity, price=lp, trigger_price=tp
-                )
-            self._stop_session = sess
+        return spx, prof, is_lim, ot, lim
+
+    def _attach_stop(
+        self,
+        pos: Any,
+        sess: SessionOrClosed,
+        ts_ns: int,
+        *,
+        trailing: bool,
+        min_stop: Decimal | None = None,
+    ) -> None:
+        if (plan := self._stop_plan(pos, sess, trailing, min_stop)) is None:
             return
+        spx, prof, is_lim, _, lim = plan
+        iid, is_l = pos.instrument_id, pos.is_long
+        if not self.rate_budget.try_consume(float(ts_ns) / 1e9, is_exit=True):
+            self._halt_triggered = True
+            self._flatten(iid, sess)
+            return
+        out_tag = [IBKR_OUTSIDE_RTH_TAG] if prof.outside_rth else []
+        tags = [f"SESSION={sess}", *out_tag, EXIT_TAG]
+        kw: dict[str, Any] = {
+            "instrument_id": iid,
+            "order_side": nm.OrderSide.SELL if is_l else nm.OrderSide.BUY,
+            "quantity": pos.quantity,
+            "trigger_price": self._fmt(spx),
+            "trigger_type": nm.TriggerType.LAST_PRICE,
+            "time_in_force": nm.TimeInForce.GTC,
+            "tags": tags,
+        }
+        if is_lim and lim is not None:
+            kw["price"] = self._fmt(lim)
+        if trailing and min_stop is not None and ((spx > min_stop) if is_l else (spx < min_stop)):
+            self.trailing_ratchets += 1
+        self.stops_attached += 1
+        self._stop_session = sess
+        fn = self.order_factory.stop_limit if is_lim else self.order_factory.stop_market
+        self.submit_order(fn(**kw))
+
+    def _replace_stop(self, pos: Any, sess: SessionOrClosed, ts_ns: int, *, trailing: bool) -> None:
+        iid = pos.instrument_id
+        old = [] if self._closing else self._active_stops(iid, nv=_NV[:1])
+        if self._closing or self._rep_plan is not None or any(_is_released_exit(o) for o in old):
+            return
+        ok = [o for o in old if (o.side == nm.OrderSide.SELL) == pos.is_long]
+        prev = next((Decimal(str(p)) for o in ok if (p := o.trigger_price) is not None), None)
+        if (plan := self._stop_plan(pos, sess, trailing, prev)) is None:
+            return
+        spx, _, is_lim, ot, lim = plan
+        if len(old) == len(ok) == 1 and self._stop_session in (None, sess):
+            o = old[0]
+            if o.order_type == ot and o.status in _WAIT:
+                self._need_sync = True
+                self._sync_trail = self._sync_trail or trailing
+                return
+            if o.order_type == ot and o.status not in _NV:
+                tp = self._fmt(spx)
+                lp = self._fmt(lim) if is_lim and lim is not None else None
+                if (
+                    o.quantity != pos.quantity
+                    or tp != o.trigger_price
+                    or (is_lim and lp != o.price)
+                ):
+                    if not self.rate_budget.try_consume(float(ts_ns) / 1e9, is_exit=True):
+                        self._halt_triggered = True
+                        self._flatten(iid, sess)
+                        return
+                    self.trailing_ratchets += 1
+                    self.modify_order(
+                        o.client_order_id, quantity=pos.quantity, price=lp, trigger_price=tp
+                    )
+                self._stop_session = sess
+                return
+        dead = all(o.status in (_S.INITIALIZED, _S.CANCELED, _S.EMULATED) for o in old)
+        self._rep_plan = None if dead else (trailing, prev)
         self._replacing_stop = True
         try:
             for o in old:
                 self.cancel_order(o.client_order_id)
-            if not self.rate_budget.try_consume(float(ts_ns) / 1e9, is_exit=True):
-                self._halt_triggered = True
-                self._flatten(iid, sess)
-                return
-            out_tag = [IBKR_OUTSIDE_RTH_TAG] if prof.outside_rth else []
-            tags = [f"SESSION={sess}", *out_tag, EXIT_TAG]
-            kw: dict[str, Any] = {
-                "instrument_id": iid,
-                "order_side": nm.OrderSide.SELL if is_l else nm.OrderSide.BUY,
-                "quantity": pos.quantity,
-                "trigger_price": self._fmt(spx),
-                "trigger_type": nm.TriggerType.LAST_PRICE,
-                "time_in_force": nm.TimeInForce.GTC,
-                "tags": tags,
-            }
-            if is_lim and lim is not None:
-                kw["price"] = self._fmt(lim)
-            if trailing and prev is not None and ((spx > prev) if is_l else (spx < prev)):
-                self.trailing_ratchets += 1
-            self.stops_attached += 1
-            self._stop_session = sess
-            fn = self.order_factory.stop_limit if is_lim else self.order_factory.stop_market
-            self.submit_order(fn(**kw))
+            if dead:
+                self._attach_stop(pos, sess, ts_ns, trailing=trailing, min_stop=prev)
         finally:
             self._replacing_stop = False
+        if dead and not self._closing:
+            self._deferred_guard = not self._active_stops(iid, nv=())
+
+    def _entry_stale(self, o: Any, side: Side, cl: Decimal, prof: SessionProtectionProfile) -> bool:
+        tif = nm.TimeInForce.GTC if prof.outside_rth else nm.TimeInForce.DAY
+        if o.time_in_force != tif:
+            return True
+        if prof.outside_rth or self.cfg.rth_entry_mode == "COLLARED_LIMIT_OTO":
+            collar = (
+                prof.limit_collar_pct
+                if prof.outside_rth
+                else max(prof.limit_collar_pct, Decimal("0.0035"))
+            )
+            lim_raw = compute_collared_entry_limit_price(cl, side, collar)
+            exp_px = self._fmt(_to_increment(lim_raw, self.price_increment, up=(side == "SHORT")))
+            return o.order_type != _OT.LIMIT or getattr(o, "price", None) != exp_px
+        return o.order_type != _OT.MARKET
 
     def _apply_signal(
         self,
@@ -1763,27 +1853,22 @@ class SignalExecutionStrategy(Strategy):
             if des is not None and self.cfg.auto_reverse and self.cfg.semi_auto_confirmed:
                 self._pending_side, self._reversing = des, True
             return True
-        can_enter = cur is None and not (self._closing or self._halt_triggered)
-        if can_enter and des and self.breaker.allow_entry():
-            if same := (self._last_closed_side == des):
-                if (
-                    self.cfg.min_reentry_lock_tier > 0
-                    and not self._last_closed_profit_lock_eligible
-                ):
-                    self.reentry_loser_blocks += 1
-                    return False
-                cd_ns = self.cfg.reentry_cooldown_secs * 1_000_000_000
-                no_cd = self._last_closed_ts_ns >= 0 and ts - self._last_closed_ts_ns < cd_ns
-                mx = self.cfg.max_reentries
-                at_max = mx is not None and self._reentry_count >= mx
-                if not self.cfg.auto_reentry or no_cd or at_max:
-                    return False
-            if self._submit_entry(iid, des, cl, ts):
-                if same:
-                    self.auto_reentries += 1
-                    self._reentry_count += 1
-                self._last_closed_side = None
-                return True
+        if cur is not None or self._closing:
+            return False
+        prof = get_session_protection_profile(sess, self.session_protection)
+        nex = [o for o in self._active_orders(iid, exits=False) if o.status != _S.INITIALIZED]
+        if des and not nex:
+            self._pend_ent = None
+            return self._submit_entry(iid, des, cl, ts, re=True)
+        self._pend_ent = (des, cl) if des and not self._halt_triggered else None
+        cing = any(o.status == _S.PENDING_CANCEL for o in nex)
+        for o in (x for x in nex if x.status not in _NV):
+            osd: Side = "LONG" if o.side == nm.OrderSide.BUY else "SHORT"
+            if self._halt_triggered or des != osd or self._entry_stale(o, osd, cl, prof):
+                cing = True
+                self.rate_budget.try_consume(float(ts) / 1e9, is_exit=False)
+                self.cancel_order(o.client_order_id)
+        self._pend_ent = self._pend_ent if cing else None
         return False
 
     def on_start(self) -> None:
@@ -1921,6 +2006,7 @@ class SignalExecutionStrategy(Strategy):
         self.oto_emulated_stops += 1
 
     def on_position_opened(self, event: nm.PositionOpened) -> None:
+        self._pend_ent = None
         ts, o = int(event.ts_event), self.cache.order(event.opening_order_id)
         if self._halt_triggered or self._closing or EXIT_TAG in (getattr(o, "tags", None) or ()):
             self._flatten(event.instrument_id, self._sess_prof(ts)[0])
@@ -1964,6 +2050,23 @@ class SignalExecutionStrategy(Strategy):
             _, self._init_stop_px = _hard_stop(entry, sd, prof)
             self._replace_stop(pos, sess, ts, trailing=False)
 
+    def _reconcile_stop(self, event: Any) -> None:
+        if self._closing or self._rep_plan is not None or not self._need_sync:
+            return
+        cid = getattr(event, "client_order_id", None)
+        o = self.cache.order(cid) if cid is not None else None
+        if o is None or EXIT_TAG not in (o.tags or ()) or o.status in _WAIT:
+            return
+        self._need_sync, tr, self._sync_trail = False, self._sync_trail, False
+        if pos := self._open_pos(iid := event.instrument_id):
+            stops, ts = self._active_stops(iid, nv=_NV[:1]), int(event.ts_event)
+            if not any(_is_released_exit(s) for s in stops):
+                self._replace_stop(
+                    pos, self._sess_prof(ts)[0], ts, trailing=tr or self._cur_trade_lock_tier >= 1
+                )
+
+    on_order_accepted = on_order_updated = _reconcile_stop
+
     def on_position_closed(self, event: nm.PositionClosed) -> None:
         iid, ts = event.instrument_id, int(event.ts_event)
         closed_tier = self._cur_trade_lock_tier
@@ -1974,15 +2077,16 @@ class SignalExecutionStrategy(Strategy):
         notl = float(event.avg_px_open) * float(event.peak_qty.as_double())
         if notl > 0.0 and event.realized_pnl is not None:
             self._trade_returns.append(closed_pnl / notl)
-        self._fav_ext = self._stop_session = self._init_stop_px = None
-        self._closing = self._deferred_guard = False
+        self._fav_ext = self._stop_session = self._init_stop_px = self._rep_plan = None
+        self._closing = self._deferred_guard = self._need_sync = self._sync_trail = False
         self._cancel_all_quiet(iid)
         self._sync_session(ts, iid, delta=self._dec(event.realized_pnl))
         sd, px, self._pending_side = self._pending_side, self._last_close_px, None
         was_rev, self._reversing = self._reversing, False
         rpnl = self._dec(self.portfolio.realized_pnl(iid)) - self._day_start_rpnl
         ok_b = self.breaker.update(realized_pnl=rpnl, unrealized_pnl=_ZERO)
-        ok = ok_b and not self._halt_triggered
+        shut = self._halt_triggered or bool(self._active_orders(iid))
+        ok = ok_b and not shut
         if was_rev and ok and sd and px and self._submit_entry(iid, sd, px, ts):
             self.auto_reverses += 1
             self._last_closed_side, self._reentry_count = None, 0
@@ -2010,14 +2114,29 @@ class SignalExecutionStrategy(Strategy):
         except RuntimeError:
             self._deferred_guard = True
 
-    on_order_canceled = on_order_denied = on_order_rejected = on_order_expired = _guard_unprotected
+    def on_order_canceled(self, event: nm.OrderCanceled) -> None:
+        iid, ts = self.bar_type.instrument_id, int(event.ts_event)
+        if not (self._closing or self._halt_triggered) and (self._pend_ent or self._rep_plan):
+            pos = self._open_pos(iid)
+            if self._pend_ent and not pos and not self._active_orders(iid, exits=False):
+                pe, self._pend_ent = self._pend_ent, None
+                pos = self._submit_entry(iid, *pe, ts, re=True) and self._open_pos(iid)
+            if self._rep_plan and pos:
+                if not self._active_stops(iid, nv=(_S.INITIALIZED,)):
+                    (tr, prev), self._rep_plan = self._rep_plan, None
+                    self._attach_stop(pos, self._sess_prof(ts)[0], ts, trailing=tr, min_stop=prev)
+                return
+        self._rep_plan = None
+        self._guard_unprotected(event)
+
+    on_order_denied = on_order_rejected = on_order_expired = _guard_unprotected
+    on_order_modify_denied = on_order_modify_rejected = _guard_unprotected
+    on_order_cancel_denied = on_order_cancel_rejected = _guard_unprotected
 
     def on_stop(self) -> None:
-        iid = self.bar_type.instrument_id
-        held = self._open_pos(iid) is not None
-        for o in self._active_orders(iid):
-            if not (held and EXIT_TAG in (o.tags or ())):
-                self.cancel_order(o.client_order_id)
+        self._pend_ent, self._rep_plan, iid = None, None, self.bar_type.instrument_id
+        for o in self._active_orders(iid, exits=False if self._open_pos(iid) is not None else None):
+            self.cancel_order(o.client_order_id)
 
 
 def build_sota_fill_and_latency_models(
