@@ -1608,6 +1608,175 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
         assert expected_cmd in cmds, f"Missing recipe in LLM_HARNESS_MANIFEST: {expected_cmd}"
 
 
+def test_agy_mcp_payload_matches_repo_servers() -> None:
+    """The AGY mcp_config.json that 02_runtimes writes declares the repository's MCP servers: the
+    same direct binaries and env, and the repository venv's entry points for the two uv servers."""
+    ps1 = (REPO_ROOT / "scripts" / "grand_reset" / "02_runtimes_agy_orca_setup.ps1").read_text(
+        encoding="utf-8"
+    )
+    repo = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+
+    def hashtable(name: str) -> str:
+        match = re.search(rf"(?ms)^\${name} = \[ordered\]@\{{\n(.*?)\n\}}$", ps1)
+        assert match is not None, name
+        return match.group(1)
+
+    def server_spec(body: str) -> dict[str, Any]:
+        command = re.search(r'(?m)^\s*command\s*=\s*"([^"]*)"$', body)
+        args = re.search(r"(?m)^\s*args\s*=\s*@\(([^)]*)\)$", body)
+        env = re.search(r"(?ms)^\s*env\s*=\s*\[ordered\]@\{\n(.*?)\n\s*\}$", body)
+        assert command is not None and args is not None, body
+        return {
+            "command": command.group(1),
+            "args": re.findall(r'"([^"]*)"', args.group(1)),
+            "env": dict(re.findall(r'(?m)^\s*(\w+)\s*=\s*"([^"]*)"$', env.group(1))) if env else {},
+        }
+
+    servers_text = hashtable("CleanMcpServers")
+    edgar_text = hashtable("EdgarServerSpec")
+    servers: dict[str, dict[str, Any]] = {}
+    for name, body, ref in re.findall(
+        r'(?ms)^    "([a-z-]+)" = (?:\[ordered\]@\{\n(.*?)\n    \}|\$(\w+))$', servers_text
+    ):
+        servers[name] = server_spec(edgar_text if ref == "EdgarServerSpec" else body)
+    expected = re.search(r"(?m)^\$ExpectedMcps = @\(([^)]*)\)$", ps1)
+    assert expected is not None
+    assert set(re.findall(r'"([^"]+)"', expected.group(1))) == set(servers) == set(repo)
+
+    for name in ("codebase-memory", "xerj"):
+        assert servers[name] == {
+            "command": repo[name]["command"],
+            "args": repo[name]["args"],
+            "env": repo[name].get("env", {}),
+        }, name
+    root = "$RepoRootSlash"
+    assert "$RepoRootSlash = ($RepoRoot.Replace('\\', '/').TrimEnd('/'))" in ps1
+    nautilus = repo["nautilus-engine"]
+    assert nautilus["command"] == "uv" and nautilus["args"][:3] == ["run", "--no-sync", "python"]
+    assert servers["nautilus-engine"]["command"] == f"{root}/.venv/Scripts/python.exe"
+    assert servers["nautilus-engine"]["args"] == [f"{root}/{nautilus['args'][3]}"]
+    assert servers["nautilus-engine"]["env"]["PYTHONPATH"] == f"{root}/src;{root}"
+    edgar = repo["edgartools"]
+    assert edgar["command"] == "uv" and edgar["args"][:2] == ["run", "--no-sync"]
+    assert servers["edgartools"] == {
+        "command": f"{root}/.venv/Scripts/{edgar['args'][2]}.exe",
+        "args": [],
+        "env": {},
+    }
+    # EDGAR_IDENTITY is read from the user's environment at reset time, never written here.
+    assert '$EdgarIdentityVal = Get-PersistedEnvVar -Name "EDGAR_IDENTITY"' in ps1
+    assert re.search(r"(?m)^\s*EDGAR_IDENTITY = \$EdgarIdentityVal$", ps1)
+    payload = servers_text + edgar_text
+    assert "bash" not in payload and not re.search(r"\b[A-Za-z]:[\\/]", payload)
+    assert "$AgyMcpPayload = [ordered]@{ mcpServers = $CleanMcpServers }" in ps1
+    assert '$AgyMcpTarget = Join-Path $AgyConfigDir "mcp_config.json"' in ps1
+    # the payload is written to that target
+    assert re.search(
+        r"(?m)^Write-Utf8NoBom -Path \$AgyMcpTarget "
+        r"-Content \(\(\$AgyMcpPayload \| ConvertTo-Json\b",
+        ps1,
+    )
+
+
+def test_edgartools_mcp_entry_point_resolves() -> None:
+    """The edgartools MCP command the runtimes start is a console script of the locked L1 winner
+    edgartools, and it loads."""
+    from importlib.metadata import entry_points
+
+    server = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"][
+        "edgartools"
+    ]
+    assert server["command"] == "uv" and server["args"][:2] == ["run", "--no-sync"]
+    (script,) = server["args"][2:]
+    matches = list(entry_points(group="console_scripts", name=script))
+    assert len(matches) == 1, (script, matches)
+    (entry,) = matches
+    assert entry.dist is not None
+    dist = re.sub(r"[-_.]+", "-", entry.dist.name).lower()
+    upstream = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    assert dist == "edgartools" and dist in upstream["layers"]["L1"]["winners"]
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert entry.dist.version == {pkg["name"]: pkg["version"] for pkg in lock["package"]}[dist]
+    assert callable(entry.load())
+
+
+def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
+    """00 (with -Execute -CleanAgyReinstall) and 02 each write a user-level AGY skills.json on
+    Windows and 01 writes one in WSL; each holds one entry, the repository's .claude/skills, scoped
+    to the same seven locked Governance Spine skills."""
+    reset_dir = REPO_ROOT / "scripts" / "grand_reset"
+    repo_root_param = "[string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),"
+    spines: dict[str, list[str]] = {}
+    for script, spine_var, target in (
+        (
+            "00_clean_disk_z_and_agy_reset.ps1",
+            "globalGovernanceSpineSkills",
+            '$AgySkillsConfigTarget = Join-Path $AgyDir "config\\skills.json"',
+        ),
+        (
+            "02_runtimes_agy_orca_setup.ps1",
+            "GlobalGovernanceSpineSkills",
+            '$AgySkillsConfigTarget = Join-Path $AgyConfigDir "skills.json"',
+        ),
+    ):
+        text = (reset_dir / script).read_text(encoding="utf-8")
+        assert repo_root_param in text, script
+        assert '$SkillsSourceDir = Join-Path $RepoRoot ".claude\\skills"' in text
+        assert "$SkillsSourceSlash = ($SkillsSourceDir.Replace('\\', '/').TrimEnd('/'))" in text
+        assert target in text, script
+        # user-level: the target sits under the Windows user's profile; each link is set once
+        chain = ["[string]$HomeDir = $env:USERPROFILE,", '$AgyDir = Join-Path $HomeDir ".gemini"']
+        if script.startswith("02_"):
+            chain.append('$AgyConfigDir = Join-Path $AgyDir "config"')
+        for link in chain:
+            assert link in text, (script, link)
+        for var in ("HomeDir", "AgyDir", "AgyConfigDir", "AgySkillsConfigTarget"):
+            assert len(re.findall(rf"(?m)^\s*(?:\[string\])?\${var}\s*=", text)) <= 1, (script, var)
+        array = re.search(rf"(?ms)^\s*\${spine_var} = @\((.*?)\)$", text)
+        assert array is not None, script
+        spines[script] = re.findall(r'"([^"]+)"', array.group(1))
+        payload = re.search(
+            # exactly one entry: the entries list closes right after the first entry
+            r"(?ms)^\s*\$agySkillsPayload = \[ordered\]@\{\s*entries = @\(\s*"
+            r"\[ordered\]@\{([^{}]*)\}\s*\)",
+            text,
+            re.IGNORECASE,
+        )
+        assert payload is not None, script
+        fields = dict(re.findall(r"(?m)^\s*(\w+)\s*=\s*(\S+)\s*$", payload.group(1)))
+        assert fields == {"path": "$SkillsSourceSlash", "include_only": f"${spine_var}"}, script
+        assert re.search(
+            r"\$AgySkillsConfigTarget,?\s+(?:-Content\s+)?\(\(\$agySkillsPayload \| ConvertTo-Json",
+            text,
+            re.IGNORECASE,
+        ), script
+
+    bootstrap = (reset_dir / "01_wsl_bootstrap.sh").read_text(encoding="utf-8")
+    assert 'REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"' in bootstrap
+    assert 'SKILLS_JSON="$HOME/.gemini/config/skills.json"' in bootstrap
+    printf = re.search(
+        r"""(?m)^printf '(\{"entries":.*\})\\n' "\$\{REPO_ROOT%/\}" >"\$SKILLS_TMP"$""", bootstrap
+    )
+    assert printf is not None
+    assert 'mv -f "$SKILLS_TMP" "$SKILLS_JSON"' in bootstrap
+    (entry,) = json.loads(printf.group(1).replace("%s", "/mnt/z/noesis"))["entries"]
+    assert set(entry) == {"path", "include_only"}
+    assert entry["path"] == "/mnt/z/noesis/.claude/skills"
+    spines["01_wsl_bootstrap.sh"] = entry["include_only"]
+
+    assert len({tuple(spine) for spine in spines.values()}) == 1, spines
+    (spine,) = {tuple(spine) for spine in spines.values()}
+    locked = {
+        item["skill"]
+        for item in json.loads((REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json").read_text("utf-8"))[
+            "skills"
+        ]
+    }
+    assert len(spine) == 7 and set(spine) <= locked
+    for name in spine:
+        assert (REPO_ROOT / ".claude" / "skills" / name / "SKILL.md").is_file(), name
+
+
 def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Path) -> None:
     """Verify 9/9 multi-runtime worker parity (historical test name preserved for ADR bindings)."""
     expected_roles = sorted(p.stem for p in (REPO_ROOT / ".claude" / "agents").glob("*.md"))
