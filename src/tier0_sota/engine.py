@@ -1316,6 +1316,8 @@ class SignalExecutionConfig(StrategyConfig):
         min_trailing_pct_override: Decimal | None = None,
         calibrated_min_trailing_pct: Decimal | None = None,
         enable_non_noise_fast_sell: bool = False,
+        eod_flatten_shorts: bool = False,
+        eod_flatten_minute_et: int = 955,
     ) -> None:
         del strategy_id, order_id_tag
         super().__init__()
@@ -1377,6 +1379,8 @@ class SignalExecutionConfig(StrategyConfig):
             self.min_trailing_pct_override = None
         self.calibrated_min_trailing_pct = self.min_trailing_pct_override
         self.enable_non_noise_fast_sell = bool(enable_non_noise_fast_sell)
+        self.eod_flatten_shorts = bool(eod_flatten_shorts)
+        self.eod_flatten_minute_et = max(900, min(959, int(eod_flatten_minute_et)))
 
 
 class SignalExecutionStrategy(Strategy):
@@ -1406,6 +1410,7 @@ class SignalExecutionStrategy(Strategy):
         self.outside_rth_limit_entries = self.rth_market_entries = 0
         self.rth_limit_oto_entries = self.oto_emulated_stops = 0
         self.reentry_loser_blocks = self.fast_sell_exits = 0
+        self.eod_short_flattens = 0
         self._cur_trade_lock_tier = 0
         self._last_closed_profit_lock_eligible = True
         self._reentry_count, self._reversing, self._last_closed_ts_ns = 0, False, -1
@@ -1492,6 +1497,13 @@ class SignalExecutionStrategy(Strategy):
         short_ban = not self.cfg.shortable or (
             self.venue_spec.broker == "ALPACA" and sess == "OVERNIGHT"
         )
+        if self.cfg.eod_flatten_shorts and side == "SHORT":
+            dt_now = _et_dt(ts_ns)
+            if (
+                sess in ("AFTER_HOURS", "OVERNIGHT")
+                or dt_now.hour * 60 + dt_now.minute >= self.cfg.eod_flatten_minute_et - 10
+            ):
+                short_ban = True
         if sess == "CLOSED" or (side == "SHORT" and short_ban):
             return False
         if self.cfg.fixed_qty is None:
@@ -1834,6 +1846,15 @@ class SignalExecutionStrategy(Strategy):
         if self._closing or (pos and dg and not self._active_stops(iid, nv=_NV[:1])):
             self._flatten(iid, sess)
             return
+        if self.cfg.eod_flatten_shorts and pos is not None and not pos.is_long:
+            dt_now = _et_dt(ts)
+            if (
+                sess in ("AFTER_HOURS", "OVERNIGHT")
+                or dt_now.hour * 60 + dt_now.minute >= self.cfg.eod_flatten_minute_et
+            ):
+                self.eod_short_flattens += 1
+                self._flatten(iid, sess)
+                return
         sig = self.signals_by_ts.get(ts) if self.signals_by_ts is not None else None
         did = self._apply_signal(iid, sig, cl, ts, sess, pos)
         if did or pos is None:
@@ -2813,6 +2834,7 @@ def run_nautilus_catalog_backtest_node(
                 "auto_reentries": st.auto_reentries,
                 "reentry_loser_blocks": st.reentry_loser_blocks,
                 "fast_sell_exits": st.fast_sell_exits,
+                "eod_short_flattens": st.eod_short_flattens,
                 "outside_rth_limit_entries": st.outside_rth_limit_entries,
                 "rth_limit_oto_entries": st.rth_limit_oto_entries,
                 "rth_market_entries": st.rth_market_entries,
@@ -2888,6 +2910,7 @@ def run_nautilus_catalog_backtest_node(
                 st.reentry_loser_blocks for st in strategies.values()
             ),
             "fast_sell_exits_total": sum(st.fast_sell_exits for st in strategies.values()),
+            "eod_short_flattens_total": sum(st.eod_short_flattens for st in strategies.values()),
             "outside_rth_limit_entries": sum(
                 st.outside_rth_limit_entries for st in strategies.values()
             ),

@@ -1198,6 +1198,7 @@ def _extract_six_gate_summary(
     h112: Mapping[str, Any] | None = None,
     h113: Mapping[str, Any] | None = None,
     h114: Mapping[str, Any] | None = None,
+    h115: Mapping[str, Any] | None = None,
     sim_cov: Mapping[str, Any],
     ml4t_man: Mapping[str, Any],
     s5_meta: Mapping[str, Any],
@@ -1269,6 +1270,8 @@ def _extract_six_gate_summary(
             entry["reentry_loser_blocks"] = _clean_int(doc.get("reentry_loser_blocks"))
         if "fast_sell_exits" in doc:
             entry["fast_sell_exits"] = _clean_int(doc.get("fast_sell_exits"))
+        if "eod_short_flattens" in doc:
+            entry["eod_short_flattens"] = _clean_int(doc.get("eod_short_flattens"))
         sm_diag = _as_dict(doc.get("sim_modules_diagnostics"))
         if sm_diag:
             entry["sim_modules_diagnostics"] = sm_diag
@@ -1280,6 +1283,7 @@ def _extract_six_gate_summary(
     _summarize_dossier("H112_FULL_PHILOSOPHY_AUTOREVERSE", h112)
     _summarize_dossier("H113_CAUSAL_DML_AUTOREVERSE", h113)
     _summarize_dossier("H114_WAVE2_SIM_MODULES_CALIB", h114)
+    _summarize_dossier("H115_WAVE3_DECOUPLED_SSR_INVERSE", h115)
 
     if sim_cov:
         mlf_sim = _as_dict(sim_cov.get("mlflow"))
@@ -1583,6 +1587,10 @@ def build_persymbol_e2e_manifest(
         manifests_dir,
         ("h114_prewall_dossier.json", "prewall_h114_falsification_dossier.json"),
     )
+    h115 = _load_first_json(
+        manifests_dir,
+        ("h115_prewall_dossier.json", "prewall_h115_falsification_dossier.json"),
+    )
     ml4t_man = _load_json_safe(manifests_dir / "ml4t_shap_tearsheet_manifest.json")
     bear_cat = _load_json_safe(manifests_dir / "nautilus_bear_2022_2023_catalog_manifest.json")
     postwall_regime_raw = _load_json_safe(manifests_dir / "postwall_recent_regime_manifest.json")
@@ -1613,6 +1621,7 @@ def build_persymbol_e2e_manifest(
         h112=h112,
         h113=h113,
         h114=h114,
+        h115=h115,
         sim_cov=sim_cov,
         ml4t_man=ml4t_man,
         s5_meta=s5_meta,

@@ -897,6 +897,66 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
         ),
         encoding="utf-8",
     )
+    (manifests / "h115_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H115_DECOUPLED_SSR_UPTICK_INVERSE_ETF_EOD_GUARD",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 1782, "hlz_t_hurdle": 4.8091},
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "auto_reverses": 6,
+                "auto_reentries": 3,
+                "reentry_loser_blocks": 4,
+                "fast_sell_exits": 10,
+                "eod_short_flattens": 14,
+                "unprotected_shares_count": 0,
+                "sim_modules_diagnostics": {
+                    "active_modules": [
+                        "PitCorporateActionsModule",
+                        "RegShoRule201SsrModule",
+                        "LuldHaltReopenModule",
+                        "ShortBorrowCtbRecallModule",
+                    ],
+                    "ssr_triggered_events_count": 4,
+                    "ssr_rejected_short_orders": 0,
+                    "ssr_repriced_short_orders": 6,
+                    "borrow_ctb_accruals_count": 0,
+                },
+                "holdout_six_gate": {
+                    "LONG": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 3,
+                        "falsification_1x": {"n_trades": 115, "mean_bps": 14.2, "dsr": 0.62},
+                        "falsification_2x": {"mean_bps": 6.1},
+                    },
+                    "SHORT": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 2,
+                        "falsification_1x": {"n_trades": 140, "mean_bps": 8.5, "dsr": 0.41},
+                        "falsification_2x": {"mean_bps": 0.5},
+                    },
+                    "COMBINED": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 2,
+                        "falsification_1x": {"n_trades": 255, "mean_bps": 11.1, "dsr": 0.52},
+                        "falsification_2x": {"mean_bps": 3.0},
+                    },
+                    "COMBINED_AUTOREVERSE": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 2,
+                        "falsification_1x": {"n_trades": 280, "mean_bps": 10.4, "dsr": 0.48},
+                        "falsification_2x": {"mean_bps": 2.4},
+                    },
+                },
+                "mlflow": {
+                    "experiment_name": "tier0-sota-h115-falsification",
+                    "experiment_id": "16",
+                    "run_id": "run-h115-016",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
 
     doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
     nvda = doc["per_symbol_trailing_and_risk"]["NVDA"]
@@ -912,6 +972,7 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
     by_strat = {item["strategy_id"]: item for item in doc["strategy_six_gate_summary"]}
     assert "H113_CAUSAL_DML_AUTOREVERSE" in by_strat
     assert "H114_WAVE2_SIM_MODULES_CALIB" in by_strat
+    assert "H115_WAVE3_DECOUPLED_SSR_INVERSE" in by_strat
     h114_s = by_strat["H114_WAVE2_SIM_MODULES_CALIB"]
     assert h114_s["cumulative_trials_total"] == 1770
     assert h114_s["auto_reverses"] == 18
@@ -922,10 +983,20 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
     assert len(h114_s["sim_modules_diagnostics"]["active_modules"]) == 4
     assert "COMBINED_AUTOREVERSE" in h114_s["legs"]
 
+    h115_s = by_strat["H115_WAVE3_DECOUPLED_SSR_INVERSE"]
+    assert h115_s["cumulative_trials_total"] == 1782
+    assert h115_s["eod_short_flattens"] == 14
+    assert h115_s["unprotected_shares_count"] == 0
+    assert h115_s["sim_modules_diagnostics"]["ssr_rejected_short_orders"] == 0
+    assert h115_s["sim_modules_diagnostics"]["ssr_repriced_short_orders"] == 6
+
     mlf_links = doc["upstream_deep_links"]["mlflow_experiments"]
     assert mlf_links["H113_CAUSAL_DML_AUTOREVERSE"]["run_url"].endswith(
         "/#/experiments/14/runs/run-h113-014"
     )
     assert mlf_links["H114_WAVE2_SIM_MODULES_CALIB"]["run_url"].endswith(
         "/#/experiments/15/runs/run-h114-015"
+    )
+    assert mlf_links["H115_WAVE3_DECOUPLED_SSR_INVERSE"]["run_url"].endswith(
+        "/#/experiments/16/runs/run-h115-016"
     )
