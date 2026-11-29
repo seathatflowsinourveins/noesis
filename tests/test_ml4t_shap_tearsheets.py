@@ -390,19 +390,10 @@ def test_grafana_sim_backtest_dashboard_declarative_json() -> None:
 
 
 def test_mlflow_log_skips_missing_values_and_records_report_generators(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, mlflow_uri: str
 ) -> None:
     """Without a dossier arm or trial count the run logs no invented param or metric."""
     import mlflow
-    import mlflow.tracking._tracking_service.utils as tracking_utils
-    import mlflow.tracking.fluent as fluent
-
-    # log_suite_to_mlflow sets MLflow's process-wide tracking URI and experiment; restore both
-    # (and the env vars MLflow exports for subprocesses) so later tests are unaffected.
-    monkeypatch.setattr(tracking_utils, "_tracking_uri", tracking_utils._tracking_uri)
-    monkeypatch.setattr(fluent, "_active_experiment_id", fluent._active_experiment_id)
-    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
-    monkeypatch.delenv("MLFLOW_EXPERIMENT_ID", raising=False)
 
     df = _make_synthetic_prewall_df(80)
     dates, mat, spy, arm_ids = mod.build_multiarm_daily_returns(df)
@@ -410,9 +401,8 @@ def test_mlflow_log_skips_missing_values_and_records_report_generators(
     reports = mod.generate_h109_upstream_reports(
         dates=dates, benchmark_returns=spy, cpcv_result=cpcv, output_dir=tmp_path / "reports"
     )
-    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
     logged = mod.log_suite_to_mlflow(
-        tracking_uri=uri,
+        tracking_uri=mlflow_uri,
         experiment_name="test-upstream-reports",
         cpcv_summary=cpcv["summary"],
         attribution={
@@ -423,7 +413,7 @@ def test_mlflow_log_skips_missing_values_and_records_report_generators(
         reports=reports,
         cpcv_summary_path=Path(cpcv["summary"]["artifacts"]["summary_json"]),
     )
-    run = mlflow.MlflowClient(tracking_uri=uri).get_run(logged["run_id"])
+    run = mlflow.MlflowClient(tracking_uri=mlflow_uri).get_run(logged["run_id"])
     assert "selected_arm_id" not in run.data.params and "n_trials_total" not in run.data.params
     assert "cpcv_dsr_probability" not in run.data.metrics
     assert "cpcv_observed_sharpe_ann" not in run.data.metrics

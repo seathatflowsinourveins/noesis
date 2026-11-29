@@ -618,30 +618,15 @@ def test_load_causal_fred_vintages_network_path_respects_vintage_cutoff(
     assert len(requests) == 6
 
 
-def test_log_falsification_to_mlflow_sqlite_store_roundtrip(
-    tmp_path: Path, monkeypatch: object
-) -> None:
+def test_log_falsification_to_mlflow_sqlite_store_roundtrip(mlflow_uri: str) -> None:
     from types import SimpleNamespace
 
     import numpy as np
     import polars as pl
-    import pytest
     from mlflow.tracking import MlflowClient
 
     from tier0_sota.research import evaluate_six_gate_falsification
 
-    assert isinstance(monkeypatch, pytest.MonkeyPatch)
-    # `log_falsification_to_mlflow` sets MLflow's process-wide tracking URI and experiment;
-    # monkeypatch restores both after the test.
-    for name in ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr("mlflow.tracking._tracking_service.utils._tracking_uri", None)
-    monkeypatch.setattr("mlflow.tracking.fluent._active_experiment_id", None)
-
-    # MLflow 3.18 keeps the `./mlruns` FileStore in maintenance mode (it raises unless
-    # MLFLOW_ALLOW_FILE_STORE=true), so the test logs to a local SQLite store, the backend that
-    # `docker/compose.sota.yml` gives `mlflow server`.
-    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
     rng = np.random.default_rng(7)
     leg = SimpleNamespace(
         trade_returns=(0.012 + 0.003 * rng.standard_normal(96)).tolist(), total_return_pct=0.5
@@ -655,13 +640,13 @@ def test_log_falsification_to_mlflow_sqlite_store_roundtrip(
             precomputed_bt_1x=leg,
             precomputed_bt_2x=leg,
             precomputed_l1_markout={"passive_fills": 16, "mean_markout_bps": 12.0},
-            mlflow_tracking_uri=uri,
+            mlflow_tracking_uri=mlflow_uri,
             run_name=run_name,
         )
         for run_name, pbo in (("pbo-0.1", 0.1), ("pbo-0.9", 0.9))
     }
 
-    client = MlflowClient(tracking_uri=uri)
+    client = MlflowClient(tracking_uri=mlflow_uri)
     experiment = client.get_experiment_by_name("tier0-sota-falsification")
     assert experiment is not None
     runs = client.search_runs([experiment.experiment_id])

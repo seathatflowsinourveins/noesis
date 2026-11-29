@@ -153,7 +153,8 @@
         "jdx/mise",
         "casey/just",
         "jdx/fnox",
-        "FiloSottile/age"
+        "FiloSottile/age",
+        "abhinav/git-spice"
       ],
       "artifacts": [
         "pyproject.toml",
@@ -276,6 +277,8 @@
         "gitleaks/gitleaks",
         "HypothesisWorks/hypothesis",
         "pytest-dev/pytest",
+        "pytest-dev/pytest-xdist",
+        "reviewdog/reviewdog",
         "Z3Prover/z3 (z3-solver)",
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
         "boxed/mutmut (v3.9.0 isolated WSL report-only)",
@@ -759,13 +762,13 @@
         "snyk/agent-scan",
         "alpacahq/alpaca-mcp-server",
         "paulieb89/pinescript-mcp",
-        "tradingview/mcp-official"
+        "tradingview/mcp-official",
+        "pytest-dev/pytest-xdist"
       ],
       "unadmitted_watch_candidates": [
         "schemathesis/schemathesis",
         "microsoft/playwright",
         "ctrf-io/ctrf",
-        "pytest-dev/pytest-xdist",
         "nextest-rs/nextest",
         "opengrep/opengrep",
         "sigstore/cosign",
@@ -852,8 +855,9 @@
         {
           "slug": "pytest-dev/pytest-xdist",
           "spdx": "MIT",
-          "status": "earned_trigger_watch",
-          "trigger": "conditional ADR-0026 parallel execution only after -n 4 --dist loadfile passes 3 consecutive runs cleanly with isolated DuckDB/MLflow state"
+          "status": "admitted_dev_dependency",
+          "trigger": "Parallel CI and local pytest via -n auto --dist worksteal",
+          "adr": "ADR-0024 / ADR-0026"
         },
         {
           "slug": "nextest-rs/nextest",
@@ -1740,7 +1744,8 @@
       "s1_core_runner": {
         "tool": "pytest==9.2.0",
         "spdx": "MIT",
-        "ci_junitxml": "test-results/junit.xml via actions/upload-artifact v7.0.2"
+        "ci_junitxml": "test-results/junit.xml via actions/upload-artifact v7.0.2",
+        "parallel": "pytest-xdist>=3.8.0 (-n auto --dist worksteal)"
       },
       "s2_formal_symbolic_mutation": [
         {
@@ -1833,11 +1838,6 @@
         "tool": "microsoft/playwright",
         "spdx": "Apache-2.0",
         "trigger": "Repo authors an owned FINOS plugin or UI"
-      },
-      {
-        "tool": "pytest-dev/pytest-xdist",
-        "spdx": "MIT",
-        "trigger": "Passes -n 4 --dist loadfile 3 consecutive runs under ADR-0026 thread caps cleanly"
       },
       {
         "tool": "ctrf-io/ctrf",

@@ -245,7 +245,7 @@ def run_chernozhukov_plr_dml(
 ) -> dict[str, Any]:
     """Exact K-fold temporally purged Chernozhukov Partialling-Out PLR DML on Tuning only.
 
-    Fits cross-fitted LightGBM nuisance learners (`n_jobs=4`, zero lock bloat):
+    Fits cross-fitted LightGBM nuisance learners (four threads by default):
       Y_tilde = Y - l_hat(W_y)      (orthogonalized outcome target on Tuning)
       D_tilde = D - m_hat(W_pre)    (orthogonalized treatment signals using pre-open PIT only)
       theta   = sum(D_tilde * Y_tilde) / sum(D_tilde^2)
@@ -254,6 +254,7 @@ def run_chernozhukov_plr_dml(
     """
     import lightgbm as lgb
 
+    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
     elig_col = "h112_long_eligible" if leg == "LONG" else "h112_short_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("fwd3_oc_bps").is_not_null()).sort(
         ["trade_date", "symbol"]
@@ -294,7 +295,7 @@ def run_chernozhukov_plr_dml(
             num_leaves=15,
             min_child_samples=max(10, min(25, int(np.sum(tr_m)) // 15)),
             random_state=random_state + k,
-            n_jobs=4,
+            n_jobs=lgbm_threads,
             verbose=-1,
         )
         mdl_y.fit(w_y[tr_m], y_vec[tr_m])
@@ -324,7 +325,7 @@ def run_chernozhukov_plr_dml(
                 num_leaves=15,
                 min_child_samples=max(10, min(25, int(np.sum(tr_m)) // 15)),
                 random_state=random_state + 100 + j * 10 + k,
-                n_jobs=4,
+                n_jobs=lgbm_threads,
                 verbose=-1,
             )
             mdl_d.fit(w_pre[tr_m], d_vec[tr_m])
@@ -361,7 +362,7 @@ def run_chernozhukov_plr_dml(
             num_leaves=15,
             min_child_samples=max(10, min(25, w_pre.shape[0] // 15)),
             random_state=random_state + 500 + j,
-            n_jobs=4,
+            n_jobs=lgbm_threads,
             verbose=-1,
         )
         mdl_full.fit(w_pre, d_vec)
@@ -422,6 +423,9 @@ def fit_h113_dml_conformal_model(
     import shap
     from catboost import CatBoostRegressor
 
+    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
+    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+
     leg = str(dml_bundle["leg"])
     sub: pl.DataFrame = dml_bundle["tuning_eligible_with_dml"].sort(["trade_date", "symbol"])
     uniq_dates = sorted(str(d) for d in sub["trade_date"].unique().to_list())
@@ -466,7 +470,7 @@ def fit_h113_dml_conformal_model(
         colsample_bytree=0.8,
         reg_lambda=2.5,
         random_state=random_state,
-        n_jobs=4,
+        n_jobs=lgbm_threads,
         verbose=-1,
     )
     lgb_full.fit(x_tr_full, y_tr)
@@ -533,7 +537,7 @@ def fit_h113_dml_conformal_model(
         colsample_bytree=0.85,
         reg_lambda=3.0,
         random_state=random_state,
-        n_jobs=4,
+        n_jobs=lgbm_threads,
         verbose=-1,
     )
     lgb_pruned.fit(x_tr, y_tr)
@@ -541,6 +545,8 @@ def fit_h113_dml_conformal_model(
     cb_task = "GPU" if (use_gpu and x_tr.shape[0] >= 128) else "CPU"
     try:
         cb_pruned = CatBoostRegressor(
+            allow_writing_files=False,
+            thread_count=cb_threads,
             iterations=320,
             depth=5,
             learning_rate=0.035,
@@ -553,6 +559,8 @@ def fit_h113_dml_conformal_model(
     except Exception:  # noqa: BLE001
         cb_task = "CPU"
         cb_pruned = CatBoostRegressor(
+            allow_writing_files=False,
+            thread_count=cb_threads,
             iterations=220,
             depth=5,
             learning_rate=0.035,
