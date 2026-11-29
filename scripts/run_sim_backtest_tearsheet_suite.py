@@ -45,6 +45,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
+from tier0_sota import provenance as prov  # noqa: E402
 
 _NY_TZ = ZoneInfo("America/New_York")
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -939,110 +940,115 @@ def _log_to_mlflow(
     backtest_meta: Mapping[str, Any],
     signal_meta: Mapping[str, Any],
     primary_tearsheet: Path | None,
+    provenance_bundle: prov.ProvenanceBundleV1 | None = None,
+    dataset_frame: pl.DataFrame | None = None,
+    cost_table: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    try:
-        import mlflow
+    import mlflow
 
-        mlflow.set_tracking_uri(tracking_uri)
-        exp = mlflow.set_experiment(experiment_name)
-        with mlflow.start_run(run_name="nautilus-prewall-empirical-tearsheet") as run:
-            mlflow.set_tags(
-                {
-                    "lane": "sim-backtest",
-                    "paper_only": "true",
-                    "live_execution_enabled": "false",
-                    "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
-                    "risk_kernel_sha256": EXPECTED_RISK_SHA256,
-                    "tearsheet_generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
-                    "tearsheet_caddy_url": (
-                        "http://127.0.0.1:8793/tearsheets/nautilus_prewall_empirical_tearsheet.html"
-                    ),
-                    "tearsheet_sha256": (
-                        _sha256_file(primary_tearsheet)
-                        if primary_tearsheet is not None and primary_tearsheet.is_file()
-                        else ""
-                    ),
-                }
-            )
-            mlflow.log_params(
-                {
-                    "catalog_instruments": catalog_meta["instruments_count"],
-                    "catalog_bars_total": catalog_meta["bars_read_back_total"],
-                    "prewall_first_utc": catalog_meta["first_bar_utc"],
-                    "prewall_last_utc": catalog_meta["last_bar_utc"],
-                    "cost_bps_per_side": backtest_meta["cost_bps_per_side"],
-                    "venue_profile": backtest_meta["venue_profile"],
-                    "risk_engine_bypass": bool(backtest_meta["risk_engine_bypass"]),
-                }
-            )
-            metrics: dict[str, float] = {
-                "catalog_bars_total": float(catalog_meta["bars_read_back_total"]),
-                "catalog_size_mb": float(catalog_meta["catalog_size_mb"]),
-                "total_orders": float(backtest_meta["total_orders"]),
-                "total_fills": float(backtest_meta["total_fills"]),
-                "round_trip_trades_count": float(backtest_meta["round_trip_trades_count"]),
-                "closed_positions_count": float(backtest_meta["closed_positions_count"]),
-                "stops_attached_total": float(backtest_meta["stops_attached_total"]),
-                "trailing_ratchets_total": float(backtest_meta["trailing_ratchets_total"]),
-                "total_return_pct": float(backtest_meta["total_return_pct"]),
-                "total_long_signals": float(signal_meta["total_long_signals"]),
-                "total_short_signals": float(signal_meta["total_short_signals"]),
+    mlflow.set_tracking_uri(tracking_uri)
+    exp = mlflow.set_experiment(experiment_name)
+    with mlflow.start_run(run_name="nautilus-prewall-empirical-tearsheet") as run:
+        mlflow.set_tags(
+            {
+                "lane": "sim-backtest",
+                "paper_only": "true",
+                "live_execution_enabled": "false",
+                "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+                "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                "tearsheet_generator": "nautilus_trader.analysis.tearsheet.create_tearsheet",
+                "tearsheet_caddy_url": (
+                    "http://127.0.0.1:8793/tearsheets/nautilus_prewall_empirical_tearsheet.html"
+                ),
+                "tearsheet_sha256": (
+                    _sha256_file(primary_tearsheet)
+                    if primary_tearsheet is not None and primary_tearsheet.is_file()
+                    else ""
+                ),
             }
-            for k in (
-                "win_rate",
-                "max_drawdown_pct",
-                "sharpe_ratio_252",
-                "sortino_ratio_252",
-                "profit_factor",
-                "expectancy_usd",
-                "pnl_total_usd",
-            ):
-                if (v := _clean_float(backtest_meta.get(k))) is not None:
-                    metrics[k] = v
-            if (spy_ret := _clean_float(signal_meta.get("spy_benchmark_total_return_pct"))) is not (
-                None
-            ):
-                metrics["spy_benchmark_total_return_pct"] = spy_ret
-            mlflow.log_metrics(metrics)
+        )
+        mlflow.log_params(
+            {
+                "catalog_instruments": catalog_meta["instruments_count"],
+                "catalog_bars_total": catalog_meta["bars_read_back_total"],
+                "prewall_first_utc": catalog_meta["first_bar_utc"],
+                "prewall_last_utc": catalog_meta["last_bar_utc"],
+                "cost_bps_per_side": backtest_meta["cost_bps_per_side"],
+                "venue_profile": backtest_meta["venue_profile"],
+                "risk_engine_bypass": bool(backtest_meta["risk_engine_bypass"]),
+            }
+        )
+        metrics: dict[str, float] = {
+            "catalog_bars_total": float(catalog_meta["bars_read_back_total"]),
+            "catalog_size_mb": float(catalog_meta["catalog_size_mb"]),
+            "total_orders": float(backtest_meta["total_orders"]),
+            "total_fills": float(backtest_meta["total_fills"]),
+            "round_trip_trades_count": float(backtest_meta["round_trip_trades_count"]),
+            "closed_positions_count": float(backtest_meta["closed_positions_count"]),
+            "stops_attached_total": float(backtest_meta["stops_attached_total"]),
+            "trailing_ratchets_total": float(backtest_meta["trailing_ratchets_total"]),
+            "total_return_pct": float(backtest_meta["total_return_pct"]),
+            "total_long_signals": float(signal_meta["total_long_signals"]),
+            "total_short_signals": float(signal_meta["total_short_signals"]),
+        }
+        for k in (
+            "win_rate",
+            "max_drawdown_pct",
+            "sharpe_ratio_252",
+            "sortino_ratio_252",
+            "profit_factor",
+            "expectancy_usd",
+            "pnl_total_usd",
+        ):
+            if (v := _clean_float(backtest_meta.get(k))) is not None:
+                metrics[k] = v
+        if (spy_ret := _clean_float(signal_meta.get("spy_benchmark_total_return_pct"))) is not (
+            None
+        ):
+            metrics["spy_benchmark_total_return_pct"] = spy_ret
+        mlflow.log_metrics(metrics)
+        artifact_uri = str(run.info.artifact_uri or "")
+        extra_arts: list[tuple[Path, str]] = (
+            [(primary_tearsheet, "tearsheets")]
+            if primary_tearsheet is not None and primary_tearsheet.is_file()
+            else []
+        )
+        prov_receipt: dict[str, Any] = {}
+        if provenance_bundle is not None:
+            provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
+            prov_receipt = prov.log_mlflow_run_provenance(
+                provenance_bundle,
+                dataset_frame=dataset_frame,
+                dataset_name="sim_backtest_tearsheet_suite_prewall",
+                dataset_context="sim_backtest_suite",
+                dossier={
+                    "catalog": dict(catalog_meta),
+                    "backtest": dict(backtest_meta),
+                    "signals": dict(signal_meta),
+                },
+                cost_table=cost_table,
+                extra_artifacts=extra_arts,
+            )
+            artifact_logged = bool(extra_arts)
+            artifact_mode = "mlflow_api"
+        elif extra_arts:
+            mlflow.log_artifact(str(extra_arts[0][0]), artifact_path="tearsheets")
+            artifact_logged = True
+            artifact_mode = "mlflow_api"
+        else:
             artifact_logged = False
             artifact_mode = "none"
-            artifact_uri = str(run.info.artifact_uri or "")
-            if primary_tearsheet is not None and primary_tearsheet.is_file():
-                try:
-                    mlflow.log_artifact(str(primary_tearsheet), artifact_path="tearsheets")
-                    artifact_logged = True
-                    artifact_mode = "mlflow_api"
-                except OSError:
-                    # Docker MLflow server uses `/state/mlflow/mlartifacts` mounted from host state.
-                    cleaned_uri = artifact_uri.removeprefix("file://")
-                    if cleaned_uri.startswith("/state/mlflow/"):
-                        state_root = Path(
-                            os.environ.get("TIER0_STATE_ROOT", "").strip()
-                            or str(Path.home() / "tier0-sota-state")
-                        )
-                        host_mlflow_root = state_root / "mlflow"
-                        if host_mlflow_root.is_dir():
-                            rel_sub = cleaned_uri.removeprefix("/state/mlflow/")
-                            dst = host_mlflow_root / rel_sub / "tearsheets" / primary_tearsheet.name
-                            _copy_atomic(primary_tearsheet, dst)
-                            artifact_logged = True
-                            artifact_mode = "host_bind_mount"
-            return {
-                "logged": True,
-                "tracking_uri": tracking_uri,
-                "experiment_name": experiment_name,
-                "experiment_id": str(exp.experiment_id),
-                "run_id": str(run.info.run_id),
-                "artifact_uri": artifact_uri,
-                "tearsheet_artifact_logged": artifact_logged,
-                "artifact_log_mode": artifact_mode,
-            }
-    except Exception as exc:  # noqa: BLE001
         return {
-            "logged": False,
+            "logged": True,
             "tracking_uri": tracking_uri,
             "experiment_name": experiment_name,
-            "error": f"{type(exc).__name__}: {exc}",
+            "experiment_id": str(exp.experiment_id),
+            "run_id": str(run.info.run_id),
+            "artifact_uri": artifact_uri,
+            "tearsheet_artifact_logged": artifact_logged,
+            "artifact_log_mode": artifact_mode,
+            "dataset_input_logged": bool(prov_receipt.get("dataset_input_logged", False)),
+            "artifacts_logged": list(prov_receipt.get("artifacts_logged") or ()),
         }
 
 
@@ -1065,6 +1071,7 @@ def run_sim_backtest_tearsheet_suite(
     r_lock_preset: str | None = "breathing_compound",
     auto_reverse: bool = True,
     auto_reentry: bool = True,
+    enable_default_sim_modules: bool = True,
     reuse_existing_catalog: bool = False,
 ) -> dict[str, Any]:
     """Execute end-to-end pre-wall ParquetDataCatalog build, backtest, tearsheet & manifest."""
@@ -1138,7 +1145,41 @@ def run_sim_backtest_tearsheet_suite(
         r_lock_preset=r_lock_preset,
         auto_reverse=auto_reverse,
         auto_reentry=auto_reentry,
+        enable_default_sim_modules=enable_default_sim_modules,
     )
+    cost_table: dict[str, Any] = {
+        "cost_bps_per_side": float(cost_bps_per_side),
+        "tca_calibrated_cost_bps_1x": float(eng.TCA_CALIBRATED_COST_BPS_1X),
+        "tca_calibrated_cost_bps_2x": float(eng.TCA_CALIBRATED_COST_BPS_2X),
+        "enable_default_sim_modules": bool(enable_default_sim_modules),
+        "rth_entry_mode": rth_entry_mode,
+        "r_lock_preset": r_lock_preset or "default_tight",
+    }
+    ledger_path = resolved_manifest.parent / prov.DEFAULT_TRIAL_LEDGER_FILENAME
+    prior_k = prov.read_trial_ledger_cumulative_k(ledger_path, floor_k=0)
+    provenance_bundle = prov.build_provenance_bundle(
+        study_id="SIM_BACKTEST_TEARSHEET_SUITE_V1",
+        fill_model="UsEquitiesMicrostructureFillModel",
+        latency_model="StaticLatencyModel(alpaca_sip_calibrated)",
+        cost_table=cost_table,
+        seed=0,
+        claim_ceiling="PREWALL_EMPIRICAL_SUITE_PAPER_ONLY",
+        n_trials_cumulative=prior_k,
+        dataset_frame=bars_df,
+        dataset_metadata={
+            "sessions_count": len(days),
+            "first_date": days[0].isoformat(),
+            "last_date": days[-1].isoformat(),
+            "symbols": list(symbols),
+        },
+        catalog_dir=resolved_catalog,
+        split_config=prov.SplitConfigV1(
+            prewall_cutoff=disc.DISCOVERY_WALL_ISO,
+            holdout_window=f"{days[0].isoformat()}..{days[-1].isoformat()}",
+        ),
+    )
+    compounding_run_id = provenance_bundle.manifest.compounding_run_id
+
     mlflow_meta = (
         _log_to_mlflow(
             tracking_uri=mlflow_uri,
@@ -1147,6 +1188,9 @@ def run_sim_backtest_tearsheet_suite(
             backtest_meta=backtest_meta,
             signal_meta=signal_meta,
             primary_tearsheet=resolved_tearsheets[0] if resolved_tearsheets else None,
+            provenance_bundle=provenance_bundle,
+            dataset_frame=bars_df,
+            cost_table=cost_table,
         )
         if log_mlflow
         else {"logged": False, "skipped": True}
@@ -1154,6 +1198,7 @@ def run_sim_backtest_tearsheet_suite(
 
     payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "compounding_run_id": compounding_run_id,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "paper_only": True,
         "live_execution_enabled": False,
@@ -1161,6 +1206,7 @@ def run_sim_backtest_tearsheet_suite(
         "risk_kernel_sha256_match": risk_sha == EXPECTED_RISK_SHA256,
         "causal_pit_enforced": True,
         "prewall_cutoff_iso": disc.DISCOVERY_WALL_ISO,
+        "provenance": provenance_bundle.manifest.model_dump(mode="json"),
         "sessions": {
             "count": len(days),
             "first_date": days[0].isoformat(),

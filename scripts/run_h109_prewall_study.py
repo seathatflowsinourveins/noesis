@@ -32,6 +32,7 @@ import polars as pl
 
 from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
+from tier0_sota import provenance as prov
 from tier0_sota import research as res
 from tier0_sota import risk as rk
 
@@ -43,6 +44,7 @@ DEFAULT_PREREG_PATH = REPO_ROOT / "evals" / "prewall_h109_multifeed_prereg.json"
 DEFAULT_LAKE_ROOT = Path("/mnt/z/sota-data/prewall-lake")
 DEFAULT_TCA_MANIFEST_PATH = Path("/mnt/z/sota-data/manifests/tca_calibration_manifest.json")
 DEFAULT_DOSSIER_PATH = Path("/mnt/z/sota-data/manifests/prewall_h109_falsification_dossier.json")
+DEFAULT_LEDGER_PATH = Path("/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl")
 DEFAULT_MLFLOW_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 DEFAULT_MLFLOW_EXPERIMENT = "tier0-sota-h109-falsification"
 DEFAULT_XERJ_URL = os.environ.get("XERJ_URL", "http://127.0.0.1:9200")
@@ -1006,6 +1008,7 @@ def _run_arm_on_bundles_nautilus(
             "reentry_cooldown_secs": int(arm.get("reentry_cooldown_secs", 300)),
             "auto_reverse": False,
             "shortable": (leg == "SHORT" and not is_inv),
+            "enable_default_sim_modules": bool(arm.get("enable_default_sim_modules", True)),
         }
         if use_conf and conformal_profiles is not None:
             bt_kwargs["session_protection_24x5"] = conformal_profiles
@@ -1096,9 +1099,15 @@ def log_h109_to_mlflow(
     *,
     tracking_uri: str = DEFAULT_MLFLOW_URI,
     experiment_name: str = DEFAULT_MLFLOW_EXPERIMENT,
+    provenance_bundle: prov.ProvenanceBundleV1 | None = None,
+    prereg: Mapping[str, Any] | None = None,
+    cost_table: Mapping[str, Any] | None = None,
+    trades_df: pl.DataFrame | None = None,
+    equity_curve_df: pl.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Log H109 preregistration, ADR-0028 receipts, L1 markout, and 6-gate verdict to MLflow."""
-    if not _http_probe_ok(tracking_uri, "/health", timeout=12.0):
+    is_local_uri = tracking_uri.startswith(("sqlite://", "file://"))
+    if not is_local_uri and not _http_probe_ok(tracking_uri, "/health", timeout=12.0):
         return {
             "enabled": True,
             "tracking_uri": tracking_uri,
@@ -1145,6 +1154,19 @@ def log_h109_to_mlflow(
             ),
         }
         mlflow.log_metrics(metrics)
+        prov_receipt: dict[str, Any] = {}
+        if provenance_bundle is not None:
+            provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
+            prov_receipt = prov.log_mlflow_run_provenance(
+                provenance_bundle,
+                dataset_name="h109_prewall_holdout",
+                dataset_context="h109_prewall_falsification",
+                dossier=dossier,
+                prereg=prereg,
+                cost_table=cost_table,
+                trades_df=trades_df,
+                equity_curve_df=equity_curve_df,
+            )
         return {
             "enabled": True,
             "tracking_uri": tracking_uri,
@@ -1152,6 +1174,8 @@ def log_h109_to_mlflow(
             "experiment_id": str(exp.experiment_id),
             "run_id": str(run.info.run_id),
             "status": "LOGGED",
+            "dataset_input_logged": bool(prov_receipt.get("dataset_input_logged", False)),
+            "artifacts_logged": list(prov_receipt.get("artifacts_logged") or ()),
         }
 
 
@@ -1243,11 +1267,14 @@ def run_h109_study(
     prereg_path: Path = DEFAULT_PREREG_PATH,
     lake_root: Path = DEFAULT_LAKE_ROOT,
     output_path: Path = DEFAULT_DOSSIER_PATH,
+    ledger_path: Path = DEFAULT_LEDGER_PATH,
     max_tuning_bundles: int = 36,
     max_holdout_bundles: int = 48,
     max_l1_slices: int = 36,
     enable_mlflow: bool = True,
+    mlflow_uri: str = DEFAULT_MLFLOW_URI,
     enable_xerj: bool = True,
+    write_ledger: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Execute preregistered H109 pre-wall 6-gate falsification end-to-end."""
@@ -1423,7 +1450,12 @@ def run_h109_study(
     pbo_comb = _compute_empirical_pbo_from_arms(tuning_comb_arrays)
 
     # 4. Single-Pass Untouched Holdout Evaluation on Selected Arm (1x, Calibrated Liquid, 2x).
-    n_trials_total = PRIOR_CUMULATIVE_TRIALS_BASE + len(arms)
+    prior_k = (
+        PRIOR_CUMULATIVE_TRIALS_BASE
+        if dry_run
+        else prov.read_trial_ledger_cumulative_k(ledger_path, PRIOR_CUMULATIVE_TRIALS_BASE)
+    )
+    n_trials_total = prior_k + len(arms)
     ho_rets: dict[str, dict[str, np.ndarray]] = {"LONG": {}, "SHORT": {}, "COMBINED": {}}
     ho_nautilus_stats: dict[str, Any] = {}
     for leg in ("LONG", "SHORT"):
@@ -1481,8 +1513,53 @@ def run_h109_study(
         if k not in ("sec_active_set_tuning", "sec_active_set_holdout", "skchange_anomaly_dates")
     }
 
+    cost_table: dict[str, Any] = {
+        "cost_1x_bps": float(cost_1x),
+        "cost_calibrated_bps": float(cost_cal),
+        "cost_2x_bps": float(cost_2x),
+        "enable_default_sim_modules": True,
+    }
+    provenance_bundle = prov.build_provenance_bundle(
+        study_id="H109_MULTIFEED_ADR0028_V1",
+        fill_model="UsEquitiesMicrostructureFillModel",
+        latency_model="StaticLatencyModel(alpaca_sip_calibrated)",
+        cost_table=cost_table,
+        seed=20261127,
+        claim_ceiling=(
+            "DRY_RUN_SYNTHETIC_NO_CLAIM" if dry_run else "PREWALL_FALSIFICATION_PAPER_ONLY"
+        ),
+        n_trials_cumulative=n_trials_total,
+        prereg_sha256=prereg_sha,
+        dataset_metadata={
+            "tuning_window": f"{tuning_start}..{tuning_end}",
+            "holdout_window": f"{holdout_start}..{holdout_end}",
+            "tuning_bundles_count": len(tuning_bundles),
+            "holdout_bundles_count": len(holdout_bundles),
+            "dry_run": dry_run,
+        },
+        data_root=None if dry_run else lake_root.parent,
+        split_config=prov.SplitConfigV1(
+            prewall_cutoff=PREWALL_CUTOFF_ISO,
+            cpcv_min_samples=res.MIN_CPCV_SAMPLES,
+            tuning_window=f"{tuning_start}..{tuning_end}",
+            holdout_window=f"{holdout_start}..{holdout_end}",
+            purge_gap_trading_days=int(splits["purge_gap_trading_days"]),
+        ),
+    )
+    compounding_run_id = provenance_bundle.manifest.compounding_run_id
+
+    trial_accounting: dict[str, Any] = {
+        "prior_cumulative_trials_base": prior_k,
+        "h109_arms_evaluated": len(arms),
+        "cumulative_trials_total": n_trials_total,
+        "hlz_t_hurdle": _hlz_t_hurdle(n_trials_total),
+        "ledger_appended": False,
+        "ledger_path": str(ledger_path),
+    }
+
     dossier: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "compounding_run_id": compounding_run_id,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "hypothesis_id": prereg["hypothesis_id"],
         "prewall_cutoff_iso": PREWALL_CUTOFF_ISO,
@@ -1490,17 +1567,13 @@ def run_h109_study(
         "live_execution_enabled": False,
         "dry_run": dry_run,
         "risk_kernel_sha256": risk_sha,
+        "provenance": provenance_bundle.manifest.model_dump(mode="json"),
         "preregistration": {
             "path": str(prereg_path),
             "prereg_sha256": prereg_sha,
             "xerj_prereg_doc_id": DEFAULT_XERJ_PREREG_DOC_ID,
         },
-        "trial_accounting": {
-            "prior_cumulative_trials_base": PRIOR_CUMULATIVE_TRIALS_BASE,
-            "h109_arms_evaluated": len(arms),
-            "cumulative_trials_total": n_trials_total,
-            "hlz_t_hurdle": _hlz_t_hurdle(n_trials_total),
-        },
+        "trial_accounting": trial_accounting,
         "tca_cost_anchor": tca_anchor,
         "sandbox_live_node_parity": sandbox_parity,
         "adr0028_primitives": adr0028_clean,
@@ -1545,12 +1618,60 @@ def run_h109_study(
         "xerj": {"enabled": False, "doc_id": None, "status": "SKIPPED"},
     }
 
+    comb_1x = ho_rets["COMBINED"]["1x"]
+    trades_df = pl.DataFrame(
+        {
+            "trade_idx": list(range(int(comb_1x.size))),
+            "return_1x": [float(x) for x in comb_1x.tolist()],
+        }
+    )
+    eq_curve: list[float] = []
+    eq = 1.0
+    for r_val in comb_1x.tolist():
+        eq *= 1.0 + float(r_val)
+        eq_curve.append(round(eq, 8))
+    equity_curve_df = pl.DataFrame(
+        {"step": list(range(len(eq_curve))), "equity_multiplier": eq_curve}
+    )
+
     if enable_mlflow and not dry_run:
-        dossier["mlflow"] = log_h109_to_mlflow(dossier)
+        dossier["mlflow"] = log_h109_to_mlflow(
+            dossier,
+            tracking_uri=mlflow_uri,
+            provenance_bundle=provenance_bundle,
+            prereg=prereg,
+            cost_table=cost_table,
+            trades_df=trades_df,
+            equity_curve_df=equity_curve_df,
+        )
+        dossier["provenance"] = provenance_bundle.manifest.model_dump(mode="json")
     if enable_xerj and not dry_run:
         dossier["xerj"] = push_h109_to_xerj(dossier)
 
-    _atomic_write_json(output_path, dossier)
+    if write_ledger and not dry_run:
+        raw_run_id = dossier["mlflow"].get("run_id")
+        ledger_res = prov.append_trial_ledger_entry(
+            ledger_path,
+            study_id="H109_MULTIFEED_ADR0028_V1",
+            hypothesis_id=str(prereg["hypothesis_id"]),
+            trials_evaluated=len(arms),
+            prior_k=prior_k,
+            compounding_run_id=compounding_run_id,
+            prereg_path=prereg_path,
+            prereg_sha256=prereg_sha,
+            headline_arm=str(best_arm["arm_id"]),
+            mlflow_run_id=raw_run_id if isinstance(raw_run_id, str) else None,
+            verdict=dossier["verdict"],
+            prewall_cutoff_iso=PREWALL_CUTOFF_ISO,
+        )
+        trial_accounting["ledger_appended"] = bool(ledger_res["appended"])
+
+    prov.write_canonical_dossier(
+        dossier,
+        manifests_dir=output_path.parent,
+        study_slug="h109",
+        legacy_path=output_path,
+    )
     return dossier
 
 
@@ -1561,11 +1682,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--prereg-path", type=Path, default=DEFAULT_PREREG_PATH)
     parser.add_argument("--lake-root", type=Path, default=DEFAULT_LAKE_ROOT)
     parser.add_argument("--output-path", type=Path, default=DEFAULT_DOSSIER_PATH)
+    parser.add_argument("--ledger-path", type=Path, default=DEFAULT_LEDGER_PATH)
     parser.add_argument("--max-tuning-bundles", type=int, default=72)
     parser.add_argument("--max-holdout-bundles", type=int, default=120)
     parser.add_argument("--max-l1-slices", type=int, default=36)
     parser.add_argument("--mlflow", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--mlflow-uri", type=str, default=DEFAULT_MLFLOW_URI)
     parser.add_argument("--xerj", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--write-ledger", action="store_true", default=False)
     parser.add_argument("--dry-run", action="store_true", default=False)
     return parser.parse_args(argv)
 
@@ -1576,11 +1700,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         prereg_path=args.prereg_path,
         lake_root=args.lake_root,
         output_path=args.output_path,
+        ledger_path=args.ledger_path,
         max_tuning_bundles=args.max_tuning_bundles,
         max_holdout_bundles=args.max_holdout_bundles,
         max_l1_slices=args.max_l1_slices,
         enable_mlflow=bool(args.mlflow),
+        mlflow_uri=args.mlflow_uri,
         enable_xerj=bool(args.xerj),
+        write_ledger=bool(args.write_ledger),
         dry_run=bool(args.dry_run),
     )
     print(

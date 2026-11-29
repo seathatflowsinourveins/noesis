@@ -1020,7 +1020,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
-    """Enforce 75/75 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
+    """Enforce 76/76 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1053,8 +1053,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         for layer_doc in sota["earned_trigger_frontier_l11_to_l15"].values()
         for cand in layer_doc.get("candidates", [])
     ]
-    assert len(frontier_cands) == 75, (
-        f"Expected exact 75 frontier candidates: {len(frontier_cands)}"
+    assert len(frontier_cands) == 76, (
+        f"Expected exact 76 frontier candidates: {len(frontier_cands)}"
     )
     policy_violations: list[tuple[str, str, str]] = []
     for cand in frontier_cands:

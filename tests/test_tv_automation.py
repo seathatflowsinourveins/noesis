@@ -1626,10 +1626,11 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     assert "NASDAQ:SNDK" in cards_md and "NASDAQ:MSTR" in cards_md and "NYSE:CRWV" in cards_md
 
-    # FINOS / OpenBB / Lightweight-Charts v5 declarative cockpit JSON (UTCTimestamp seconds!).
+    # FINOS / OpenBB / Lightweight-Charts v5 declarative cockpit JSON (ADR-0021, zero Plotly specs).
     cockpit = json.loads((out_dir / "finos_tv_cockpit.json").read_text(encoding="utf-8"))
     assert cockpit["schema_version"] == "tier0.finos-openbb-tv-cockpit.v1"
-    assert cockpit["plugin"] == "@finos-workspace/plotly-charts@2.5.0"
+    assert cockpit["plugin"] == "@finos-workspace/ag-grid@2.3.0"
+    assert "data" not in cockpit and "layout" not in cockpit
     assert cockpit["semi_auto_confirmed"] is False and cockpit["live_execution_enabled"] is False
     lwc = cockpit["lightweight_charts_v5"]
     assert lwc["api_version"] == "5" and lwc["time_unit"] == "utc_timestamp_seconds"

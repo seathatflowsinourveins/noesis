@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -46,6 +47,9 @@ _PROMPTFOO_AUDIT_CADENCE_DAYS = 90
 _XERJ_PINNED_VERSION = "1.0.0-rc.105"
 _XERJ_LAST_AUDITED_DATE = date(2026, 11, 29)
 _XERJ_AUDIT_CADENCE_DAYS = 90
+_DUCKLAKE_LAST_AUDITED_DATE = date(2026, 11, 29)
+_DUCKLAKE_AUDIT_CADENCE_DAYS = 90
+PREWALL_LAKE_MANIFEST_SCHEMA = "tier0.prewall-lake-manifest.v2"
 
 
 def _installed_pkg_version(dist_name: str) -> str:
@@ -81,6 +85,10 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
 
     xerj_days = max(0, (ref_day - _XERJ_LAST_AUDITED_DATE).days)
     xerj_due = xerj_days >= _XERJ_AUDIT_CADENCE_DAYS
+
+    ducklake_days = max(0, (ref_day - _DUCKLAKE_LAST_AUDITED_DATE).days)
+    ducklake_due = ducklake_days >= _DUCKLAKE_AUDIT_CADENCE_DAYS
+    duckdb_ver = _installed_pkg_version("duckdb")
 
     return {
         "nautilus_ga_reverification": {
@@ -123,6 +131,21 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "days_since_audit": xerj_days,
             "review_due": xerj_due,
             "adr_ref": "ADR-0024",
+        },
+        "ducklake_l11_pilot": {
+            "check_kind": "calendar_review_timer",
+            "upstream": "duckdb/ducklake",
+            "owner": "DuckDB Foundation",
+            "layer": "L11",
+            "spdx_license": "MIT",
+            "duckdb_version": duckdb_ver,
+            "pilot_helper": "tier0_sota.provenance:DuckLakeSnapshotLedger",
+            "priority_ahead_of": "apache/iceberg-python",
+            "last_audited_utc": _DUCKLAKE_LAST_AUDITED_DATE.isoformat(),
+            "cadence_days": _DUCKLAKE_AUDIT_CADENCE_DAYS,
+            "days_since_audit": ducklake_days,
+            "review_due": ducklake_due,
+            "adr_ref": "ADR-0018",
         },
     }
 
@@ -518,32 +541,141 @@ def _scan_dir_bytes(root_path: str) -> int:
     return total
 
 
+def measure_prewall_lake_storage(
+    data_root: Path,
+    *,
+    write_manifest: bool = False,
+) -> dict[str, Any]:
+    """Measure complete prewall-lake + catalog byte footprint without tar_bytes truncation.
+
+    Sums every non-symlink lake subtree (`alpaca-sip`, `derived`, `public-tables`, `published-orb`,
+    `receipts`, `universe`, root files) plus sibling `nautilus-catalog*` directories under
+    `data_root`. Never short-circuits to legacy `tar_bytes` when `alpaca-sip/` or `derived/` exist.
+    """
+    lake_dir = data_root / "prewall-lake"
+    lake_manifest = lake_dir / "PREWALL_LAKE_MANIFEST.json"
+    existing_doc = _read_json_optional(lake_manifest)
+    raw_tar_bytes = existing_doc.get("tar_bytes")
+    tar_bytes = int(raw_tar_bytes) if isinstance(raw_tar_bytes, (int, float)) else 0
+
+    scan_targets: list[tuple[str, str]] = []
+    root_files_bytes = 0
+    orb_dir_present = False
+    if lake_dir.is_dir():
+        try:
+            with os.scandir(lake_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name == "published-orb":
+                                orb_dir_present = True
+                            scan_targets.append((f"prewall-lake/{entry.name}", entry.path))
+                        else:
+                            root_files_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    if data_root.is_dir():
+        for cat_dir in sorted(data_root.glob("nautilus-catalog*")):
+            if cat_dir.is_dir() and not cat_dir.is_symlink():
+                scan_targets.append((cat_dir.name, str(cat_dir)))
+
+    scan_targets.sort(key=lambda item: item[0])
+    subtrees_bytes: dict[str, int] = {}
+    if len(scan_targets) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(scan_targets))) as pool:
+            measured = list(
+                pool.map(lambda item: (item[0], _scan_dir_bytes(item[1])), scan_targets)
+            )
+        for key, sz in measured:
+            subtrees_bytes[key] = int(sz)
+    elif scan_targets:
+        key, path_s = scan_targets[0]
+        subtrees_bytes[key] = int(_scan_dir_bytes(path_s))
+
+    if root_files_bytes > 0:
+        subtrees_bytes["prewall-lake/_root_files"] = root_files_bytes
+
+    disk_total_bytes = sum(subtrees_bytes.values())
+    # If published-orb/ is absent on disk while legacy tar_bytes is declared, include tar_bytes
+    # alongside all real subtrees (alpaca-sip/, derived/, nautilus-catalog*); when published-orb/
+    # IS present on disk, disk_total_bytes already measures every subtree with zero double-counting.
+    tar_unpacked_floor_bytes = 0 if orb_dir_present else tar_bytes
+    effective_total_bytes = disk_total_bytes + tar_unpacked_floor_bytes
+
+    alpaca_sip_bytes = int(subtrees_bytes.get("prewall-lake/alpaca-sip", 0))
+    derived_bytes = int(subtrees_bytes.get("prewall-lake/derived", 0))
+    nautilus_catalogs_bytes = sum(
+        sz for name, sz in subtrees_bytes.items() if name.startswith("nautilus-catalog")
+    )
+    gib = 1024.0**3
+    generated_at = datetime.now(UTC).isoformat()
+
+    breakdown: dict[str, Any] = {
+        "schema_version": PREWALL_LAKE_MANIFEST_SCHEMA,
+        "generated_at_utc": generated_at,
+        "tar_bytes": tar_bytes,
+        "tar_gb": round(tar_bytes / gib, 4),
+        "disk_total_bytes": disk_total_bytes,
+        "total_lake_bytes": effective_total_bytes,
+        "total_lake_gb": round(effective_total_bytes / gib, 4),
+        "alpaca_sip_bytes": alpaca_sip_bytes,
+        "alpaca_sip_gb": round(alpaca_sip_bytes / gib, 4),
+        "derived_bytes": derived_bytes,
+        "derived_gb": round(derived_bytes / gib, 4),
+        "nautilus_catalogs_bytes": nautilus_catalogs_bytes,
+        "nautilus_catalogs_gb": round(nautilus_catalogs_bytes / gib, 4),
+        "subtrees_bytes": dict(sorted(subtrees_bytes.items())),
+        "subtrees_gb": {k: round(v / gib, 4) for k, v in sorted(subtrees_bytes.items())},
+    }
+
+    if write_manifest and lake_dir.is_dir():
+        merged = {
+            **existing_doc,
+            "schema_version": PREWALL_LAKE_MANIFEST_SCHEMA,
+            "generated_at_utc": generated_at,
+            "total_lake_bytes": effective_total_bytes,
+            "total_lake_gb": breakdown["total_lake_gb"],
+            "disk_total_bytes": disk_total_bytes,
+            "alpaca_sip_bytes": alpaca_sip_bytes,
+            "derived_bytes": derived_bytes,
+            "nautilus_catalogs_bytes": nautilus_catalogs_bytes,
+            "subtrees_bytes": breakdown["subtrees_bytes"],
+            "subtrees_gb": breakdown["subtrees_gb"],
+        }
+        with contextlib.suppress(OSError):
+            _write_json_atomic(lake_manifest, merged)
+    return breakdown
+
+
+_LAST_LAKE_STORAGE: dict[str, dict[str, Any]] = {}
+
+
 def _measure_prewall_lake_disk_gb(lake_dir: Path) -> float:
-    """Measure non-symlink byte footprint of local prewall-lake directory in GiB via os.scandir."""
+    """Measure complete non-symlink prewall-lake + nautilus-catalog* byte footprint in GiB."""
     if not lake_dir.is_dir():
         return 0.0
-    top_dirs: list[str] = []
-    total_bytes = 0
-    try:
-        with os.scandir(lake_dir) as it:
-            for entry in it:
-                try:
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        top_dirs.append(entry.path)
-                    else:
-                        total_bytes += entry.stat(follow_symlinks=False).st_size
-                except OSError:
-                    continue
-    except OSError:
-        return 0.0
-    if len(top_dirs) > 1:
-        with ThreadPoolExecutor(max_workers=min(8, len(top_dirs))) as pool:
-            total_bytes += sum(pool.map(_scan_dir_bytes, top_dirs))
-    elif top_dirs:
-        total_bytes += _scan_dir_bytes(top_dirs[0])
-    return round(total_bytes / (1024.0**3), 4)
+    storage = measure_prewall_lake_storage(lake_dir.parent, write_manifest=True)
+    _LAST_LAKE_STORAGE[str(lake_dir.resolve())] = storage
+    return float(storage["total_lake_gb"])
+
+
+@asset(deps=[paper_farm_performance_snapshot, sim_vs_paper_parity_reconciliation])
+def shadow_replay_tca_parity_reconciliation() -> dict[str, object]:
+    """Replay live/paper fills through NautilusTrader v2 and emit stratified TCA parity manifest."""
+    from tier0_sota.live.tca_parity import run_tca_parity_reconciliation
+
+    data_root = _resolve_data_root()
+    manifests_dir = data_root / "manifests"
+    return run_tca_parity_reconciliation(
+        manifests_dir=manifests_dir,
+        data_root=data_root,
+        write_manifest=True,
+    )
 
 
 _DEFAULT_LAKE_CACHE_TTL_SECONDS = 24 * 3600
@@ -665,6 +797,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
     prior_doc = _read_json_optional(out_path)
     now_utc = datetime.now(UTC)
 
+    lm_doc: dict[str, Any] = {}
     prewall_lake_manifest_gb = 0.0
     prewall_lake_manifest_disk_gb = 0.0
     if lake_manifest.is_file():
@@ -693,9 +826,19 @@ def frontier_trigger_telemetry() -> dict[str, object]:
     )
 
     prewall_lake_disk_scanned_at_utc: str | None = None
+    lake_storage: dict[str, Any] = {}
     if prewall_lake_manifest_disk_gb > 0.0 and not deep_scan:
         prewall_lake_disk_gb = prewall_lake_manifest_disk_gb
         prewall_lake_disk_source = "manifest_disk_bytes"
+        lake_storage = {
+            "schema_version": str(lm_doc.get("schema_version") or PREWALL_LAKE_MANIFEST_SCHEMA),
+            "generated_at_utc": str(lm_doc.get("generated_at_utc") or now_utc.isoformat()),
+            "tar_gb": prewall_lake_manifest_gb,
+            "total_lake_gb": prewall_lake_disk_gb,
+            "subtrees_bytes": lm_doc.get("subtrees_bytes")
+            if isinstance(lm_doc.get("subtrees_bytes"), dict)
+            else {},
+        }
     elif (
         not deep_scan
         and cache_fresh
@@ -709,8 +852,12 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         prewall_lake_disk_gb = round(float(prior_disk_gb), 4)
         prewall_lake_disk_source = "cached_disk_scan"
         prewall_lake_disk_scanned_at_utc = prior_scanned_at.isoformat()
+        prior_storage = prior_doc.get("prewall_lake_storage")
+        lake_storage = prior_storage if isinstance(prior_storage, dict) else {}
     elif lake_dir.is_dir():
         prewall_lake_disk_gb = _measure_prewall_lake_disk_gb(lake_dir)
+        lake_storage = _LAST_LAKE_STORAGE.get(str(lake_dir.resolve()), {})
+        lake_fp = _lake_top_level_fingerprint(lake_dir)
         prewall_lake_disk_source = "live_disk_scan"
         prewall_lake_disk_scanned_at_utc = now_utc.isoformat()
     else:
@@ -811,6 +958,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
         "prewall_lake_disk_scanned_at_utc": prewall_lake_disk_scanned_at_utc,
         "prewall_lake_disk_cache_ttl_seconds": cache_ttl_seconds,
         "prewall_lake_manifest_gb": prewall_lake_manifest_gb,
+        "prewall_lake_storage": lake_storage,
         "max_concurrent_positions": max_concurrent_positions,
         "adr_count": adr_count,
         "spdx_firewall_count": spdx_firewall_count,
@@ -864,6 +1012,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
                 upstream_watches["promptfoo_quarterly_license_audit"]["audit_due"]
             ),
             "xerj_rc_freshness": bool(upstream_watches["xerj_rc_freshness"]["review_due"]),
+            "ducklake_l11_pilot": bool(upstream_watches["ducklake_l11_pilot"]["review_due"]),
         },
     }
     _write_json_atomic(out_path, payload)
@@ -917,6 +1066,7 @@ def _summarize_nonstop_compounding_state(manifests_dir: Path) -> dict[str, Any]:
         inspect_safety_and_philosophy_eval,
         adr_governance_and_graph_sync,
         sim_vs_paper_parity_reconciliation,
+        shadow_replay_tca_parity_reconciliation,
         frontier_trigger_telemetry,
     ]
 )
@@ -978,6 +1128,7 @@ _COMPOUNDING_ASSET_SELECTION = [
     inspect_safety_and_philosophy_eval,
     adr_governance_and_graph_sync,
     sim_vs_paper_parity_reconciliation,
+    shadow_replay_tca_parity_reconciliation,
     frontier_trigger_telemetry,
     compounding_self_reflection_snapshot,
 ]

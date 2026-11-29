@@ -123,6 +123,7 @@ rejected_overlaps = ["poetry", "pipenv", "conda", "pip-tools", "custom-env-shell
 [layers.L1]
 name = "Data, Schema Validation, Calendars & Causal PIT"
 winners = ["polars", "duckdb", "pandera", "pydantic", "exchange_calendars", "pandas_market_calendars", "edgartools", "fredapi", "sqlglot"]
+watches = ["duckdb/ducklake"]
 rejected_overlaps = ["pandas-datareader", "yfinance", "clickhouse-local-server"]
 
 [layers.L2]
@@ -169,9 +170,15 @@ rejected_overlaps = ["third-party-agent-wrappers", "custom-mcp-launchers", "self
 
 [layers.L10]
 name = "Institutional UI & Visual Analytics"
-winners = ["finos-workspace", "finos-workspace-plugins", "OpenBB", "perspective", "lightweight-charts", "ag-grid-community"]
-watches = ["rerun", "mosaic", "FDC3", "evidence"]
+winners = ["finos-workspace", "finos-workspace-plugins", "OpenBB", "lightweight-charts", "ag-grid-community"]
+watches = ["perspective", "rerun", "mosaic", "FDC3", "evidence"]
 rejected_overlaps = ["streamlit", "dash", "gradio", "nicegui", "custom-react-blotter", "tradingview/charting_library", "louisnw01/lightweight-charts-python"]
+
+[layers.L11]
+name = "High-Volume Data Lake, Multimodal Filings, Versioning & SQL Lint (Earned-Trigger Frontier Watches)"
+winners = []
+watches = ["duckdb/ducklake", "vortex-data/vortex", "apache/iceberg-python", "treeverse/dvc", "lancedb/lancedb", "dlt-hub/dlt"]
+rejected_overlaps = ["treeverse/lakeFS"]
 
 [files."src/tier0_sota/__init__.py"]
 how = "install"
@@ -213,11 +220,18 @@ secondary_upstreams = ["clarabel", "hftbacktest", "ml4t-diagnostic", "arch", "st
 feature = "6-gate statistical falsification (hftbacktest L1 markout min_l1_fills=16, 1x/2x costs, skfolio 8/3 CPCV 21 OOS paths >=16 with cpcv_min_samples=48 DISCARD_INSUFFICIENT_PATHS, DSR/PBO, Hansen SPA, raw-float Newey-West HAC Gate 6 vs HLZ-inspired Bonferroni hurdle), skfolio+Clarabel.rs portfolio optimization, MAPIE SplitConformalRegressor distribution-free excursion intervals (derived trails clipped to [floor, cap] with cap <=2.00%), DoubleML DoubleMLPLR temporally purged & session-clustered causal deconfounding (zero mypy in uv.lock) & Optuna/MLflow/NautilusTrader v2 calibration CLI"
 why = "Delegates validation gates, conformal UQ, convex portfolio sizing, Optuna/Nautilus calibration and experiment ledger strictly to pinned upstreams"
 
+[files."src/tier0_sota/provenance.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["mlflow", "duckdb", "polars", "nautilus_trader", "hftbacktest", "skfolio"]
+feature = "Unified BacktestRunManifestV1 / ProvenanceBundleV1 Pydantic v2 provenance contracts, Nautilus ParquetDataCatalog directory fingerprinting, canonical manifests/dossiers/ writer, unified prewall_trial_ledger.jsonl cumulative K accounting, fail-loud MLflow 3 dataset/artifact lineage (mlflow.log_input + mlflow.log_artifact) & OSI DuckLake (MIT) AT (VERSION => n) snapshot ledger helper"
+why = "Delegates schema validation, dataset/artifact lineage, catalog fingerprinting and ACID time-travel snapshots strictly to pinned Pydantic v2, MLflow 3 and DuckDB/DuckLake upstreams"
+
 [files."src/tier0_sota/definitions.py"]
 how = "integrate"
 upstream = "dagster"
 secondary_upstreams = ["systemd", "mlflow", "duckdb"]
-feature = "Upstream-native Dagster Definitions, 8-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, frontier triggers incl. starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
+feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, shadow-replay TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake L11 watch, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
 why = "Exposes a clean Dagster Definitions entrypoint and native schedule/job without duplicating scheduler/UI scaffolding"
 
 [files."src/tier0_sota/live/__init__.py"]
@@ -261,6 +275,13 @@ upstream = "polars"
 secondary_upstreams = ["duckdb", "prometheus-client", "opentelemetry-sdk", "opentelemetry-exporter-otlp"]
 feature = "Paper Farm live performance & TCA manifest aggregator, FINOS/OpenBB JSON export & unitless OTel/Prometheus telemetry (combined equity, momentum top-score/RVOL/TRF/ignition/climax, profit-lock tier, fast-sell armed & active/stale staged alerts)"
 why = "Aggregates Paper Farm metrics and emits declarative JSON & OTel/Prometheus metrics without custom UI servers"
+
+[files."src/tier0_sota/live/tca_parity.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+secondary_upstreams = ["duckdb", "polars", "pydantic"]
+feature = "Shadow-replay live/paper-vs-backtest TCA parity reconciliation replaying Paper Farm fills & tape through NautilusTrader v2 BacktestNode/BacktestEngine -> stratified tca_parity_reconciliation_manifest.json (symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT]) & closed-loop FillModel/BE+fee recommendations"
+why = "Closes the live/paper-to-simulation execution calibration loop directly inside NautilusTrader v2 and read-only per-lane DuckDB ledgers"
 
 [files."src/tier0_sota/live/merit.py"]
 how = "integrate"
