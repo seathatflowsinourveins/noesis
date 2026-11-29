@@ -268,29 +268,39 @@ def probe_pi_project_trust(
             list_output = str(exc)
 
     global_mcp = pi_agent_mcp_path or (Path.home() / ".pi" / "agent" / "mcp.json")
-    hardcoded_prod_fields: list[str] = []
+    has_prod_cwd = False
+    has_prod_uv_env = False
     if global_mcp.is_file():
         try:
             gdoc = json.loads(global_mcp.read_text(encoding="utf-8"))
-            for srv_name, spec in (gdoc.get("mcpServers") or {}).items():
+            for spec in (gdoc.get("mcpServers") or {}).values():
                 if not isinstance(spec, Mapping):
                     continue
                 cwd_val = str(spec.get("cwd") or "")
                 env_map = spec.get("env") if isinstance(spec.get("env"), Mapping) else {}
-                uv_env = str(env_map.get("UV_PROJECT_ENVIRONMENT") or "")
                 if "/mnt/z/noesis" in cwd_val or "Z:\\noesis" in cwd_val:
-                    hardcoded_prod_fields.append(f"{srv_name}.cwd")
-                if uv_env.replace("\\", "/").endswith("/noesis/.venv"):
-                    hardcoded_prod_fields.append(f"{srv_name}.env.UV_PROJECT_ENVIRONMENT")
+                    has_prod_cwd = True
+                if (
+                    str(env_map.get("UV_PROJECT_ENVIRONMENT") or "")
+                    .replace("\\", "/")
+                    .endswith("/noesis/.venv")
+                ):
+                    has_prod_uv_env = True
         except (OSError, json.JSONDecodeError):
             pass
 
-    global_worktree_safe = len(hardcoded_prod_fields) == 0
+    hardcoded_prod_fields: list[str] = []
+    if has_prod_cwd:
+        hardcoded_prod_fields.append("cwd")
+    if has_prod_uv_env:
+        hardcoded_prod_fields.append("UV_PROJECT_ENVIRONMENT")
+
+    global_worktree_safe = not (has_prod_cwd or has_prod_uv_env)
     drift_reasons: list[str] = []
     if installed and project_trusted is False:
         drift_reasons.append("pi_project_untrusted")
     if not global_worktree_safe:
-        drift_reasons.append(f"pi_global_mcp_hardcodes_prod:{','.join(hardcoded_prod_fields)}")
+        drift_reasons.append("pi_global_mcp_hardcodes_prod")
     return {
         "installed": installed,
         "path": resolved,
@@ -409,7 +419,7 @@ def run_repo_parity_audit(
         checks["worker_and_egress_parity"] = {
             "ok": True,
             "roles_count": len(canonical_roles),
-            "claude_secret_path_denies_ok": claude_denies_ok,
+            "claude_fnox_tier0_denies_ok": claude_denies_ok,
             "enforcement": worker_parity["paper_gatekeeper_enforcement"],
         }
     except Exception as exc:  # noqa: BLE001

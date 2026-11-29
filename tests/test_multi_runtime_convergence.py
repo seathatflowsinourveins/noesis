@@ -52,7 +52,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert report["checks"]["ssot_and_byte_budget"]["agents_md_bytes"] <= 20_000
     assert report["checks"]["mcp_parity_6x6"]["parity_count"] == "6/6"
     assert report["checks"]["worker_and_egress_parity"]["ok"] is True
-    assert report["checks"]["worker_and_egress_parity"]["claude_secret_path_denies_ok"] is True
+    assert report["checks"]["worker_and_egress_parity"]["claude_fnox_tier0_denies_ok"] is True
     assert report["checks"]["generated_runtime_copies"]["ok"] is True
     assert report["checks"]["generated_runtime_copies"]["checked_files"] == 19
     assert report["checks"]["cross_runtime_surfaces"]["ok"] is True
