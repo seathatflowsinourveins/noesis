@@ -1,7 +1,7 @@
 # Official upstream OpenTelemetry Collector Contrib config (v0.166.0).
 # Routes live application OTLP metrics (gRPC :4317, HTTP :4318), collector self-telemetry
-# (:8888), and host_metrics (CPU/memory/load) through memory_limiter + batch into the
-# unprefixed Prometheus scrape exporter (:9464/metrics).
+# (:8888), and host_metrics (CPU/memory/load) into the unprefixed Prometheus scrape
+# exporter (:9464/metrics), and ships OTLP + execution filelog logs to loopback Loki OTLP.
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
@@ -26,6 +26,12 @@ receivers:
       cpu: {}
       memory: {}
       load: {}
+  filelog:
+    include:
+      - /mnt/z/sota-data/manifests/paper_farm_execution.log
+    start_at: end
+    include_file_path: true
+    include_file_name: true
 
 processors:
   memory_limiter:
@@ -42,6 +48,10 @@ exporters:
     send_timestamps: true
     metric_expiration: 5m
     enable_open_metrics: true
+  otlp_http/loki:
+    endpoint: http://loki:3100/otlp
+    tls:
+      insecure: true
 
 service:
   extensions: [health_check]
@@ -59,3 +69,7 @@ service:
       receivers: [otlp, prometheus, host_metrics]
       processors: [memory_limiter, batch]
       exporters: [prometheus]
+    logs:
+      receivers: [otlp, filelog]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/loki]

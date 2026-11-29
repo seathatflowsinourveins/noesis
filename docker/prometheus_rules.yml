@@ -173,3 +173,28 @@ groups:
         annotations:
           summary: "Tier-0 WSL2 workstation used memory exceeded 85% for 10m"
           description: "Sustained WSL2 RAM usage exceeded 85% of host capacity via OTel host_metrics."
+
+  - name: tier0_sota_live_tier1_alerts
+    interval: 30s
+    rules:
+      - alert: Tier0LiveUnprotectedSharesDetected
+        expr: max(tier0_live_unprotected_shares_count) > 0
+        for: 30s
+        labels:
+          severity: critical
+          category: lossless_trailing
+          lane: live
+        annotations:
+          summary: "Tier-0 LIVE Tier-1 unprotected shares detected ({{ $value }} shares)"
+          description: "Read-only Tier-1 live account telemetry detected open shares lacking active protective stop coverage (ADR-0029 lossless invariant violated)."
+
+      - alert: Tier0LiveExtendedHoursUnprotected
+        expr: min(tier0_live_extended_hours_protected_ratio) < 1 and max(tier0_live_open_positions_count) > 0
+        for: 1m
+        labels:
+          severity: warning
+          category: lossless_trailing
+          lane: live
+        annotations:
+          summary: "Tier-0 LIVE Tier-1 extended-hours protective stop coverage below 100% ({{ $value | humanizePercentage }})"
+          description: "Open live Tier-1 positions exist while extended-hours protective stop share coverage ratio is below 100%."

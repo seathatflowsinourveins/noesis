@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 242,
+    "repository_files_count": 245,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -379,7 +379,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "b89a9db00dbe409c73a4ec182dcf72cc8480fddd839b2c58a665f30f14acbea8"
+    "corpus_sha256": "50b0178510a3fec349636ebcf47375bbcbb5e6a75f44b3a36b170fa60f9df9db"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -946,12 +946,15 @@
     "docker/grafana/dashboards/tier0-sota-observability.json",
     "docker/grafana/dashboards/tier0-workstation-telemetry.json",
     "docker/grafana/provisioning/dashboards/provider.yml",
+    "docker/grafana/provisioning/datasources/loki.yml",
     "docker/grafana/provisioning/datasources/prometheus.yml",
+    "docker/loki-config.yaml",
     "docker/otel-collector-config.yaml",
     "docker/prometheus.yml",
     "docker/prometheus_rules.yml",
     "docker/systemd/tier0-compounding-loop.service",
     "docker/systemd/tier0-compounding-loop.timer",
+    "docker/systemd/tier0-marimo-workbench.service",
     "docker/systemd/tier0-paper-farm-execution.service",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",

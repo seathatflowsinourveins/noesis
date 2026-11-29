@@ -13,8 +13,11 @@ services:
       - server
       - --backend-store-uri
       - sqlite:////state/mlflow/mlflow.db
-      - --default-artifact-root
+      - --serve-artifacts
+      - --artifacts-destination
       - /state/mlflow/mlartifacts
+      - --default-artifact-root
+      - mlflow-artifacts:/
       - --host
       - 0.0.0.0
       - --port
@@ -383,6 +386,26 @@ services:
       - "127.0.0.1:13133:13133"
     volumes:
       - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+    environment:
+      - GOMAXPROCS=1
+    depends_on:
+      - loki
+    restart: unless-stopped
+
+  # Strictly unmodified loopback-only Docker container (AGPL-3.0-only carveout per ADR-0016/ADR-0017;
+  # never imported in src/ or uv.lock). Receives OTLP/filelog logs from telemetry-exporter.
+  loki:
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+    cpus: "0.5"
+    mem_limit: 512m
+    command:
+      - -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - ./loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki_data:/loki
     environment:
       - GOMAXPROCS=1
     restart: unless-stopped
@@ -415,6 +438,38 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  # Local loopback-only ntfy push sink (OSI Apache-2.0 OR GPL-2.0-only, profile alerting).
+  # Receives Alertmanager webhooks at http://ntfy:8090/tier0-alerts?template=alertmanager
+  # and serves the local subscription stream/UI strictly on 127.0.0.1:8090.
+  ntfy:
+    image: binwiederhier/ntfy:v2.38.3@sha256:874299b207a9815e7a0cf551b3a094241db7604fa2d274bbd86f569154b6ea51
+    profiles:
+      - alerting
+    cpus: "0.25"
+    mem_limit: 128m
+    command:
+      - serve
+      - --listen-http
+      - 0.0.0.0:8090
+      - --cache-file
+      - /var/cache/ntfy/cache.db
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ntfy_data:/var/cache/ntfy
+    environment:
+      - TZ=America/New_York
+      - NTFY_BASE_URL=http://127.0.0.1:8090
+      - NTFY_UPSTREAM_BASE_URL=
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8090/v1/health | grep -q '\"healthy\":true' || exit 1"]
+      interval: 60s
+      start_interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
   alertmanager:
     image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
     profiles:
@@ -431,6 +486,10 @@ services:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     environment:
       - GOMAXPROCS=1
+      - TIER0_ALERT_NTFY_URL=http://ntfy:8090/tier0-alerts?template=alertmanager
+      - TIER0_ALERT_EXTERNAL_WEBHOOK_URL=${TIER0_ALERT_EXTERNAL_WEBHOOK_URL:-}
+    depends_on:
+      - ntfy
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1"]
       interval: 60s
@@ -461,17 +520,18 @@ services:
       - GF_ANALYTICS_CHECK_FOR_UPDATES=false
       - GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
       - GF_PLUGINS_PLUGIN_ADMIN_ENABLED=false
-      - GF_PLUGINS_DISABLE_PLUGINS=cloudwatch,elasticsearch,grafana-postgresql-datasource,grafana-pyroscope-datasource,influxdb,jaeger,loki,mssql,mysql,opentsdb,stackdriver,tempo,zipkin
+      - GF_PLUGINS_DISABLE_PLUGINS=cloudwatch,elasticsearch,grafana-postgresql-datasource,grafana-pyroscope-datasource,influxdb,jaeger,mssql,mysql,opentsdb,stackdriver,tempo,zipkin
       # Metrics Drilldown is a catalog plugin Grafana preinstalls on startup (not in the image);
       # pin the version so the default preinstall_auto_update cannot change it on recreate.
       - GF_PLUGINS_PREINSTALL=grafana-metricsdrilldown-app@3.2.0
       - GF_UNIFIED_ALERTING_ENABLED=false
-      - GF_LIVE_MAX_CONNECTIONS=0
+      - GF_LIVE_MAX_CONNECTIONS=64
       - GF_NEWS_NEWS_FEED_ENABLED=false
       - GF_LOG_LEVEL=warn
       - GF_LOG_FILTERS=search-manifest-watcher:error
     depends_on:
       - prometheus
+      - loki
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/health || exit 1"]
       interval: 120s
@@ -603,3 +663,5 @@ services:
 volumes:
   prometheus_data:
   grafana_data:
+  loki_data:
+  ntfy_data:

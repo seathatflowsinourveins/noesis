@@ -572,7 +572,7 @@ def test_prometheus_premarket_session_gate_and_alertmanager_momentum_grouping() 
         "calibrated_category",
         "severity",
     ]
-    assert momentum_route["receiver"] == "tier0-local-null"
+    assert momentum_route["receiver"] == "tier0-ntfy-local"
 
 
 def test_scanner_split_adjustment_spread_gate_adv20_tod_rvol_vwap_cap_and_vixy(

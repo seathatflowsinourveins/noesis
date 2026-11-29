@@ -191,6 +191,50 @@ function Invoke-PortalProbes {
     return @($results)
 }
 
+function Invoke-ExtendedPortalProbes {
+    $extendedSpecs = @(
+        @{ Name = "marimo-workbench"; Url = "http://127.0.0.1:2718/" },
+        @{ Name = "alertmanager";     Url = "http://127.0.0.1:9093/-/healthy" },
+        @{ Name = "ntfy";             Url = "http://127.0.0.1:8090/v1/health" },
+        @{ Name = "loki";             Url = "http://127.0.0.1:3100/ready" }
+    )
+    $results = [System.Collections.Generic.List[object]]::new()
+    foreach ($spec in $extendedSpecs) {
+        $statusCode = 0
+        $ok = $false
+        $note = ""
+        try {
+            $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+            $statusCode = [int]$resp.StatusCode
+            $ok = ($statusCode -ge 200 -and $statusCode -lt 400)
+            $note = "http_code=$statusCode"
+        } catch {
+            $respProp = $_.Exception.PSObject.Properties["Response"]
+            if ($null -ne $respProp -and $null -ne $respProp.Value) {
+                $statusCode = [int]$respProp.Value.StatusCode
+            }
+            if ($statusCode -ge 200 -and $statusCode -lt 400) {
+                $ok = $true
+                $note = if ($spec.Name -eq "marimo-workbench" -and ($statusCode -eq 302 -or $statusCode -eq 303)) {
+                    "token_guarded=true http_code=$statusCode"
+                } else {
+                    "http_code=$statusCode"
+                }
+            } else {
+                $note = $_.Exception.Message
+            }
+        }
+        $results.Add([ordered]@{
+            name        = $spec.Name
+            url         = $spec.Url
+            status_code = $statusCode
+            ok          = $ok
+            note        = $note
+        })
+    }
+    return @($results)
+}
+
 # 1. Fail-closed zero live broker ports (4001/7496/8798/8796)
 $LiveListeners = @(
     Get-NetTCPConnection -ErrorAction SilentlyContinue |
@@ -367,6 +411,13 @@ Record-Gate -Name "local_portals_15" `
         total   = $PortalResults.Count
         down    = $DownPortals
     }
+
+# Companion extended loopback portals (non-blocking: Marimo :2718, Alertmanager :9093, ntfy :8090, Loki :3100)
+$ExtendedPortalResults = Invoke-ExtendedPortalProbes
+$HealthyExtendedPortals = @($ExtendedPortalResults | Where-Object { $_.ok }).Count
+foreach ($ep in $ExtendedPortalResults) {
+    Write-InfoLine -Tag "INFO" -Message ("extended_portal.{0}: ok={1} {2}" -f $ep.name, $ep.ok, $ep.note) -Color "DarkCyan"
+}
 
 # 7. Disk Z environment variables (persisted User/Machine env + directories on disk; Orca worktree base path is configured via `orca project setup-update --worktree-base-path`)
 $ExpectedEnv = [ordered]@{
@@ -757,6 +808,9 @@ $ManifestObj = [ordered]@{
     portals_healthy               = $HealthyPortals
     portals_total                 = $PortalResults.Count
     portals                       = $PortalResults
+    extended_portals_healthy      = $HealthyExtendedPortals
+    extended_portals_total        = $ExtendedPortalResults.Count
+    extended_portals              = $ExtendedPortalResults
     reconcile_actions             = @($ReconcileActions)
     failures                      = @($Failures)
     gates                         = $Gates

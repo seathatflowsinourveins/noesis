@@ -47,7 +47,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null",
+          "pgrep -f 'ibcalpha\\.ibc\\.IbcGateway' >/dev/null && pgrep -x x11vnc >/dev/null && pgrep -f 'socat TCP-LISTEN:4004' >/dev/null && grep -Eiq '[[:space:]][0-9A-F]+:0FA2[[:space:]]+[0-9A-F]+:0000[[:space:]]+0A[[:space:]]' /proc/net/tcp /proc/net/tcp6",
         ]
       interval: 30s
       start_interval: 5s

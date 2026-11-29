@@ -4639,3 +4639,46 @@ def test_bridge_clamps_min_trailing_pct_and_propagates_archetype_across_4_sessio
         active_lo = staged_lo["session_order_presets"][sess]
         assert staged_lo["min_trailing_pct"] == pytest.approx(active_lo["min_trailing_pct"])
         assert staged_lo["min_trailing_pct"] >= 0.0009  # >= 1.5 * 6bps spread floor
+
+
+def test_tv_console_ps1_defines_tv_audit_and_matches_windows_just_tv_land() -> None:
+    """Windows `just tv-land` must call only functions defined in scripts/tv_console.ps1."""
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    ps1_path = repo_root / "scripts" / "tv_console.ps1"
+    ps1_text = ps1_path.read_text(encoding="utf-8")
+    defined_fns = set(re.findall(r"(?im)^\s*function\s+(tv-[a-z0-9-]+)\b", ps1_text))
+    assert "tv-audit" in defined_fns
+    assert "load_tv_audit_summary" in ps1_text
+    assert "tv_half_auto_audit.duckdb" in ps1_text
+
+    just_text = (repo_root / "justfile").read_text(encoding="utf-8")
+    win_tv_land = re.search(
+        r"(?ms)^\[windows\]\s*\ntv-land[^\n]*:\s*[^\n]*\n((?:[ \t]+[^\n]*\n)+)",
+        just_text,
+    )
+    assert win_tv_land is not None
+    invoked_fns = set(re.findall(r"\b(tv-[a-z0-9-]+)\b", win_tv_land.group(1)))
+    assert {"tv-tickets", "tv-sync-pine", "tv-audit"}.issubset(invoked_fns)
+    assert invoked_fns.issubset(defined_fns), (
+        f"Undefined Windows tv-land functions: {sorted(invoked_fns - defined_fns)}"
+    )
+
+    pwsh_exe = shutil.which("pwsh")
+    if pwsh_exe is not None:
+        ast_cmd = (
+            "$ErrorActionPreference='Stop'; "
+            "$tok=$null; $err=$null; "
+            "[void][System.Management.Automation.Language.Parser]::ParseFile("
+            f"'{ps1_path}',[ref]$tok,[ref]$err); "
+            "if($err.Count -gt 0){ throw ($err | Out-String) }"
+        )
+        proc = subprocess.run(
+            [pwsh_exe, "-NoProfile", "-Command", ast_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"tv_console.ps1 AST error: {proc.stderr or proc.stdout}"

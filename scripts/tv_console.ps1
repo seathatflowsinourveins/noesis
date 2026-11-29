@@ -312,6 +312,17 @@ function tv-prune-stale {
     if ($LASTEXITCODE -ne 0) { throw "tier0_sota.tv.bridge --prune-stale exited with code $LASTEXITCODE" }
 }
 
+function tv-audit {
+    [CmdletBinding()]
+    param(
+        [string]$OutDir = $script:Tier0PackDir
+    )
+    $auditPath = Join-Path $OutDir 'tv_half_auto_audit.duckdb'
+    $pyCode = 'import json, sys; from pathlib import Path; from tier0_sota.tv.bridge import load_tv_audit_summary; print(json.dumps(load_tv_audit_summary(Path(sys.argv[1])), indent=2))'
+    Invoke-Tier0Python -Arguments @('-B', '-c', $pyCode, $auditPath)
+    if ($LASTEXITCODE -ne 0) { throw "tier0_sota.tv.bridge load_tv_audit_summary exited with code $LASTEXITCODE" }
+}
+
 function tv-preset-setup {
     [CmdletBinding()]
     param(
@@ -445,4 +456,4 @@ function tv-e2e {
     }
 }
 
-Write-Host "[TV-SOTA] Loaded: tv-land | tv-tickets | tv-presets | tv-preset-setup | tv-prune-stale | tv-layout | tv-watchlist-payload | tv-mcp-status | tv-handles | tv-stage | tv-ingest | tv-confirm-paper | tv-sync-pine | tv-copy-omni | tv-copy-strategy | tv-copy-regime | tv-copy-darkpool | tv-copy-watchlist | tv-portals | tv-e2e" -ForegroundColor Cyan
+Write-Host "[TV-SOTA] Loaded: tv-land | tv-tickets | tv-presets | tv-preset-setup | tv-prune-stale | tv-audit | tv-layout | tv-watchlist-payload | tv-mcp-status | tv-handles | tv-stage | tv-ingest | tv-confirm-paper | tv-sync-pine | tv-copy-omni | tv-copy-strategy | tv-copy-regime | tv-copy-darkpool | tv-copy-watchlist | tv-portals | tv-e2e" -ForegroundColor Cyan
