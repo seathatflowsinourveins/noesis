@@ -1609,12 +1609,55 @@ daily_frontier_and_parity_schedule = ScheduleDefinition(
     default_status=DefaultScheduleStatus.RUNNING,
 )
 
+
+@asset(group_name="paper_farm")
+def conviction_universe_bridge_snapshot() -> dict[str, object]:
+    """Read fail-closed conviction_potential_universe.json and project TV watchlist overlay."""
+    from tier0_sota.conviction import (
+        load_conviction_universe_file,
+        to_tv_watchlist_conviction_overlay,
+    )
+
+    manifests_dir = _resolve_data_root() / "manifests"
+    universe_path = manifests_dir / "conviction_potential_universe.json"
+    if not universe_path.is_file():
+        return {
+            "schema_version": "tier0.conviction-universe-bridge-snapshot.v1",
+            "status": "absent",
+            "manifest_path": str(universe_path),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "unprotected_shares_count": 0,
+            "ranked_count": 0,
+        }
+    rank = load_conviction_universe_file(universe_path)
+    overlay = to_tv_watchlist_conviction_overlay(rank)
+    return cast(
+        dict[str, object],
+        _sanitize_no_home_leaks(
+            {
+                "schema_version": "tier0.conviction-universe-bridge-snapshot.v1",
+                "status": "loaded",
+                "manifest_path": str(universe_path),
+                "paper_only": rank.paper_only,
+                "live_execution_enabled": rank.live_execution_enabled,
+                "unprotected_shares_count": rank.unprotected_shares_count,
+                "risk_kernel_sha256": rank.risk_kernel_sha256,
+                "prewall_cutoff_date": rank.prewall_cutoff_date,
+                "ranked_count": rank.ranked_count,
+                "tv_watchlist_overlay": overlay,
+            }
+        ),
+    )
+
+
 defs = Definitions(
     assets=[
         *_COMPOUNDING_ASSET_SELECTION,
         prewall_backtest_suite_run,
         unified_sota_backtest_manifest,
         persymbol_performance_manifest,
+        conviction_universe_bridge_snapshot,
     ],
     jobs=[
         compounding_reflection_job,
