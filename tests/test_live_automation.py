@@ -8434,8 +8434,9 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
         "tier0.live.open_positions_count",
         "tier0.live.all_shares_protected",
         "tier0.live.position.unprotected_shares",
-        "tier0.live.position.rule612_compliant",
     }.issubset(set(tel_gap["otel_metric_names"]))
+    assert "tier0.live.position.rule612_compliant" not in tel_gap["otel_metric_names"]
+    assert "tier0_live_position_rule612_compliant{" not in prom_txt
     assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="ANT"} 1.0' in prom_txt
     assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="NVDA"} 0.0' in prom_txt
 

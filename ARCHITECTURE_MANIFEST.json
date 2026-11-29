@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 294,
+    "repository_files_count": 295,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -1182,6 +1182,7 @@
     "tests/test_h113_study.py",
     "tests/test_h114_study.py",
     "tests/test_h115_study.py",
+    "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
     "tests/test_live_runner_modes.py",
