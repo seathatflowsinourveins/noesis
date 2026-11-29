@@ -445,3 +445,42 @@ def test_research_levered_conviction_falsification_bridge_and_classifier(
     assert rep["is_leveraged_or_inverse"] is True
     assert len(captured_calls) == 2
     assert captured_calls[1][0] < captured_calls[0][0]
+
+
+def test_rank_conviction_universe_rate_budget_order_invariant() -> None:
+    sig_ibm = _make_signal(
+        symbol="IBM",
+        exchange="NYSE",
+        research_conviction_score=Decimal("55.00"),
+        daily_scanner_score=Decimal("40.00"),
+    )
+    sig_aapl = _make_signal(
+        symbol="AAPL",
+        exchange="NASDAQ",
+        research_conviction_score=Decimal("95.00"),
+        daily_scanner_score=Decimal("85.00"),
+    )
+
+    budget_a = rk.ProtectiveExitRateBudget(max_rpm=10)
+    budget_b = rk.ProtectiveExitRateBudget(max_rpm=10)
+    for idx in range(8):
+        assert budget_a.try_consume(float(idx), is_exit=False) is True
+        assert budget_b.try_consume(float(idx), is_exit=False) is True
+
+    rank_ibm_first = conv.rank_conviction_universe(
+        [sig_ibm, sig_aapl],
+        top_k=1,
+        rate_budget=budget_a,
+    )
+    rank_aapl_first = conv.rank_conviction_universe(
+        [sig_aapl, sig_ibm],
+        top_k=1,
+        rate_budget=budget_b,
+    )
+
+    assert rank_ibm_first.ranked_count == 1
+    assert rank_aapl_first.ranked_count == 1
+    assert rank_ibm_first.entries[0].symbol == "AAPL"
+    assert rank_aapl_first.entries[0].symbol == "AAPL"
+    assert rank_ibm_first.entries[0].leverage_resolution.entry_allowed is True
+    assert rank_aapl_first.entries[0].leverage_resolution.entry_allowed is True

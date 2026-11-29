@@ -696,9 +696,7 @@ def rank_conviction_universe(
         if isinstance(row, Mapping) and row.get("symbol")
     }
 
-    preliminary: list[
-        tuple[Decimal, str, ConvictionSignalInput, Decimal, AutoLeverageResolution]
-    ] = []
+    preliminary: list[tuple[Decimal, str, ConvictionSignalInput, Decimal]] = []
     max_as_of = 0
     for sig in signals:
         if sig.enforce_prewall != enforce_prewall and enforce_prewall:
@@ -725,6 +723,13 @@ def rank_conviction_universe(
             research_weight=research_weight,
             scanner_weight=scanner_weight,
         )
+        preliminary.append((blended, sig.symbol, sig, raw_scan_score))
+
+    preliminary.sort(key=lambda item: (-item[0], item[1]))
+    capped = preliminary[: max(1, int(top_k))] if preliminary else []
+
+    entries: list[ConvictionRankEntry] = []
+    for idx, (blended, sym, sig, scan_score) in enumerate(capped, start=1):
         res = resolve_two_stage_auto_leverage(
             sig,
             drawdown_breaker=drawdown_breaker,
@@ -732,13 +737,6 @@ def rank_conviction_universe(
             prefer_etf_proxy=prefer_etf_proxy,
             proxy_registry=proxy_registry,
         )
-        preliminary.append((blended, sig.symbol, sig, raw_scan_score, res))
-
-    preliminary.sort(key=lambda item: (-item[0], item[1]))
-    capped = preliminary[: max(1, int(top_k))] if preliminary else []
-
-    entries: list[ConvictionRankEntry] = []
-    for idx, (blended, sym, sig, scan_score, res) in enumerate(capped, start=1):
         category = (
             "CONVICTION_LEVERAGED_ENTRY"
             if res.is_leveraged_or_inverse or res.leverage_factor > _ONE
