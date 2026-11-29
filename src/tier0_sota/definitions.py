@@ -784,7 +784,7 @@ def _summarize_l12_tabicl_benchmark(manifests_dir: Path) -> dict[str, Any]:
     }
 
 
-@asset(deps=[prewall_pit_audit, adr_governance_and_graph_sync])
+@asset(deps=[prewall_pit_audit, adr_governance_and_graph_sync, sim_vs_paper_parity_reconciliation])
 def frontier_trigger_telemetry() -> dict[str, object]:
     """Measure quantified L11..L15 earned-trigger counters and emit status manifest."""
     from scripts.sync_manifest import audit_zero_paper_winners
@@ -924,7 +924,7 @@ def frontier_trigger_telemetry() -> dict[str, object]:
     insp_block = _sub_dict(l15_doc, "inspect_ai")
     sk_block = _sub_dict(l15_doc, "skills_lock")
 
-    crosshair_ok = bool(ch_block.get("ok", False))
+    crosshair_ok = bool(ch_block.get("ok", False)) and (ch_block.get("symbolic_verified") is True)
     z3_all_unsat = bool(z3_block.get("all_unsat", False))
     inspect_audit_ok = bool(insp_block.get("ok", False))
     skills_46_ok = bool(sk_block.get("parity_ok", False))
@@ -1143,6 +1143,14 @@ NONSTOP_COMPOUNDING_TIMER_SPEC: dict[str, object] = {
     "live_execution_enabled": False,
 }
 
+_FRONTIER_AND_PARITY_ASSET_SELECTION = [
+    prewall_pit_audit,
+    paper_farm_performance_snapshot,
+    adr_governance_and_graph_sync,
+    sim_vs_paper_parity_reconciliation,
+    frontier_trigger_telemetry,
+]
+
 compounding_reflection_job = define_asset_job(
     name="compounding_reflection_job",
     selection=_COMPOUNDING_ASSET_SELECTION,
@@ -1157,6 +1165,16 @@ nonstop_compounding_loop_job = define_asset_job(
     ),
 )
 
+frontier_and_parity_job = define_asset_job(
+    name="frontier_and_parity_job",
+    selection=_FRONTIER_AND_PARITY_ASSET_SELECTION,
+    description=(
+        "7-day lightweight Dagster job materializing frontier_trigger_telemetry "
+        "(full prewall-lake disk sizing & 4 upstream watch triggers) and "
+        "sim_vs_paper_parity_reconciliation across weekends without heavy reflection."
+    ),
+)
+
 daily_compounding_reflection_schedule = ScheduleDefinition(
     name="daily_compounding_reflection_schedule",
     job=compounding_reflection_job,
@@ -1165,8 +1183,16 @@ daily_compounding_reflection_schedule = ScheduleDefinition(
     default_status=DefaultScheduleStatus.RUNNING,
 )
 
+daily_frontier_and_parity_schedule = ScheduleDefinition(
+    name="daily_frontier_and_parity_schedule",
+    job=frontier_and_parity_job,
+    cron_schedule="0 6 * * *",
+    execution_timezone="America/New_York",
+    default_status=DefaultScheduleStatus.RUNNING,
+)
+
 defs = Definitions(
     assets=_COMPOUNDING_ASSET_SELECTION,
-    jobs=[compounding_reflection_job, nonstop_compounding_loop_job],
-    schedules=[daily_compounding_reflection_schedule],
+    jobs=[compounding_reflection_job, nonstop_compounding_loop_job, frontier_and_parity_job],
+    schedules=[daily_compounding_reflection_schedule, daily_frontier_and_parity_schedule],
 )

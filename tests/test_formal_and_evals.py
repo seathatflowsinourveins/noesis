@@ -149,8 +149,11 @@ def test_dspy_reflection_module_and_dagster_definitions() -> None:
         "shadow_replay_tca_parity_reconciliation",
         "sim_vs_paper_parity_reconciliation",
     ]
-    schedule_names = [s.name for s in (defs.schedules or [])]
-    assert schedule_names == ["daily_compounding_reflection_schedule"]
+    schedule_names = sorted(s.name for s in (defs.schedules or []))
+    assert schedule_names == [
+        "daily_compounding_reflection_schedule",
+        "daily_frontier_and_parity_schedule",
+    ]
 
 
 def test_compounding_reflection_offline_tmp_path(tmp_path: Path) -> None:
@@ -824,7 +827,7 @@ def test_scanner_sec_pit_catalysts_and_frontier_telemetry_wiring(
                 "overall_ok": True,
                 "alertmanager_9093_healthy": True,
                 "z3_formal_proofs": {"all_unsat": True, "proofs_count": 5},
-                "crosshair": {"ok": True, "contracts_count": 5},
+                "crosshair": {"ok": True, "symbolic_verified": True, "contracts_count": 5},
                 "inspect_ai": {"ok": True, "samples_count": 7},
                 "skills_lock": {"parity_ok": True, "skills_count": 46},
                 "alertmanager": {"healthy_9093": True},
@@ -858,3 +861,287 @@ def test_scanner_sec_pit_catalysts_and_frontier_telemetry_wiring(
     assert refl_rep["alertmanager_9093_healthy"] is True
     assert refl_rep["starred_frontier_landscape"]["present"] is True
     assert refl_rep["l15_formal_supply_chain_audit"]["crosshair_ok"] is True
+
+
+def test_generate_l15_audit_offline_and_loopback_guard(tmp_path: Path, monkeypatch: object) -> None:
+    import hashlib
+    import shutil
+    import subprocess as sp
+
+    import pytest
+    import scripts.generate_l15_audit as l15_mod
+    from scripts.generate_l15_audit import _parse_loopback_url, generate_l15_audit
+
+    from tier0_sota.definitions import frontier_trigger_telemetry
+    from tier0_sota.tv.tickets import _summarize_l15_formal_audit
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+
+    # 1. Loopback guard refuses any non-loopback host or non-HTTP scheme.
+    assert _parse_loopback_url("http://127.0.0.1:9093/-/healthy") == (
+        "127.0.0.1",
+        9093,
+        "/-/healthy",
+    )
+    for bad_url in (
+        "http://example.com:9093/-/healthy",
+        "https://127.0.0.1:9093/-/healthy",
+        "http://10.0.0.1:9090/api/v1/rules",
+    ):
+        with pytest.raises(ValueError):
+            _parse_loopback_url(bad_url)
+
+    # 2. Unexecuted CrossHair must NEVER certify crosshair.ok=True or counterexamples=0.
+    manifests_dir = tmp_path / "manifests"
+    rep_unverified = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=True,
+        run_crosshair_cli=False,
+    )
+    out_file = manifests_dir / "l15_supply_chain_and_formal_audit.json"
+    assert out_file.is_file()
+    assert rep_unverified["schema_version"] == "tier0.l15-formal-supply-chain-audit.v1"
+    assert rep_unverified["risk_kernel_sha256_match"] is True
+    assert rep_unverified["z3_formal_proofs"]["all_unsat"] is True
+    assert rep_unverified["inspect_ai"]["ok"] is True
+    assert rep_unverified["skills_lock"]["parity_ok"] is True
+    assert rep_unverified["crosshair"]["runtime_parity_ok"] is True
+    assert rep_unverified["crosshair"]["symbolic_verified"] is False
+    assert rep_unverified["crosshair"]["ok"] is False
+    assert rep_unverified["crosshair"]["counterexamples"] is None
+    assert rep_unverified["crosshair"]["verification_source"] == "not_executed"
+    assert rep_unverified["overall_ok"] is False
+
+    ticket_summary = _summarize_l15_formal_audit(rep_unverified)
+    assert ticket_summary["crosshair_ok"] is False
+    assert ticket_summary["crosshair_counterexamples"] is None
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    ft_unverified = frontier_trigger_telemetry()
+    assert isinstance(ft_unverified, dict)
+    ft_unv_triggers = ft_unverified["triggers"]
+    assert isinstance(ft_unv_triggers, dict)
+    assert ft_unv_triggers["l15_crosshair_symbolic_verified"] is False
+
+    # 3. Missing uvx when run_crosshair_cli=True fails closed (cli_unavailable).
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    rep_no_uvx = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=True,
+        run_crosshair_cli=True,
+    )
+    assert rep_no_uvx["crosshair"]["ok"] is False
+    assert rep_no_uvx["crosshair"]["cli_executed"] is False
+    assert rep_no_uvx["crosshair"]["verification_source"] == "cli_unavailable"
+    assert rep_no_uvx["overall_ok"] is False
+
+    # 4. --offline + run_crosshair_cli=True passes --offline to uvx and certifies when exit=0.
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> sp.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/uvx")
+    monkeypatch.setattr(sp, "run", _fake_run)
+    rep_verified = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=True,
+        run_crosshair_cli=True,
+    )
+    assert captured_cmds and "--offline" in captured_cmds[0]
+    assert rep_verified["crosshair"]["ok"] is True
+    assert rep_verified["crosshair"]["symbolic_verified"] is True
+    assert rep_verified["crosshair"]["counterexamples"] == 0
+    assert rep_verified["crosshair"]["verification_source"] == "fresh_cli_run"
+    assert rep_verified["overall_ok"] is True
+
+    # 5. Prior receipt with matching risk.py + symbolic_risk_crosshair.py SHA-256 preserves
+    #    symbolic certification AND security_suite/agent_scan provenance when regenerating.
+    ch_sha = hashlib.sha256(
+        (REPO_ROOT / "evals" / "symbolic_risk_crosshair.py").read_bytes()
+    ).hexdigest()
+    seeded = json.loads(out_file.read_text(encoding="utf-8"))
+    seeded["crosshair"]["symbolic_script_sha256"] = ch_sha
+    seeded["security_suite"] = {"command": "just security", "passed": True, "exit_code": 0}
+    seeded["agent_scan"] = {"recipe": "just agent-scan", "status": "PASSED", "exit_code": 0}
+    out_file.write_text(json.dumps(seeded), encoding="utf-8")
+
+    rep_preserved = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=True,
+        run_crosshair_cli=False,
+    )
+    assert rep_preserved["crosshair"]["ok"] is True
+    assert rep_preserved["crosshair"]["verification_source"] == "preserved_matching_sha_receipt"
+    assert rep_preserved["crosshair"]["counterexamples"] == 0
+    assert rep_preserved["security_suite"]["passed"] is True
+    assert rep_preserved["security_suite"]["provenance"]["source"] == "preserved_prior_receipt"
+    assert rep_preserved["agent_scan"]["status"] == "PASSED"
+    assert rep_preserved["overall_ok"] is True
+
+    ft_rep = frontier_trigger_telemetry()
+    assert isinstance(ft_rep, dict)
+    ft_triggers = ft_rep["triggers"]
+    assert isinstance(ft_triggers, dict)
+    assert ft_triggers["l15_crosshair_symbolic_verified"] is True
+
+    # 5b. Legacy receipt with ONLY crosshair.ok=True (without symbolic_verified=True)
+    #     must NOT certify crosshair_ok or counterexamples=0 in consumers.
+    legacy_doc = {"crosshair": {"ok": True}}
+    legacy_ticket = _summarize_l15_formal_audit(legacy_doc)
+    assert legacy_ticket["crosshair_ok"] is False
+    assert legacy_ticket["crosshair_counterexamples"] is None
+    out_file.write_text(json.dumps(legacy_doc), encoding="utf-8")
+    ft_legacy = frontier_trigger_telemetry()
+    assert isinstance(ft_legacy, dict)
+    ft_legacy_triggers = ft_legacy["triggers"]
+    assert isinstance(ft_legacy_triggers, dict)
+    assert ft_legacy_triggers["l15_crosshair_symbolic_verified"] is False
+    # Restore certified SHA-bound receipt for online alerting probe checks below.
+    out_file.write_text(json.dumps(seeded), encoding="utf-8")
+
+    # 6. Online alerting probes fail closed on connection error, Alertmanager /-/ready 503,
+    #    Prometheus HTTP 500, or empty rules/AMs, and pass only when all probes succeed.
+    def _mock_conn_err(_url: str, _path: str, *, timeout: float = 3.0) -> tuple[int, str]:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(l15_mod, "_http_get_loopback", _mock_conn_err)
+    rep_err = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=False,
+        run_crosshair_cli=False,
+    )
+    assert rep_err["alertmanager"]["alerting_stack_ok"] is False
+    assert rep_err["alertmanager"]["prometheus_probe_ok"] is False
+    assert rep_err["alertmanager"]["probe_errors"]
+    assert rep_err["overall_ok"] is False
+
+    am_ok_status = json.dumps(
+        {"versionInfo": {"version": "0.35.1"}, "cluster": {"status": "ready"}}
+    )
+    prom_am_ok = json.dumps(
+        {
+            "status": "success",
+            "data": {"activeAlertmanagers": [{"url": "http://alertmanager:9093/api/v2/alerts"}]},
+        }
+    )
+    prom_rules_ok = json.dumps(
+        {
+            "status": "success",
+            "data": {
+                "groups": [
+                    {
+                        "rules": [
+                            {
+                                "name": "Tier0PaperTcaEnvelopeBreach",
+                                "health": "ok",
+                                "alerts": [],
+                            }
+                        ]
+                    }
+                ]
+            },
+        }
+    )
+
+    def _mock_am_ready_503(_url: str, path: str, *, timeout: float = 3.0) -> tuple[int, str]:
+        if path == "/-/healthy":
+            return 200, "OK"
+        if path == "/-/ready":
+            return 503, "not ready"
+        if path == "/api/v2/status":
+            return 200, am_ok_status
+        if path == "/api/v1/alertmanagers":
+            return 200, prom_am_ok
+        if path == "/api/v1/rules":
+            return 200, prom_rules_ok
+        return 200, "[]"
+
+    monkeypatch.setattr(l15_mod, "_http_get_loopback", _mock_am_ready_503)
+    rep_ready_503 = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=False,
+        run_crosshair_cli=False,
+    )
+    assert rep_ready_503["alertmanager"]["healthy_9093"] is False
+    assert rep_ready_503["alertmanager"]["alerting_stack_ok"] is False
+    assert "alertmanager_ready:HTTP_503" in rep_ready_503["alertmanager"]["probe_errors"]
+    assert rep_ready_503["overall_ok"] is False
+
+    def _mock_prom_500(_url: str, path: str, *, timeout: float = 3.0) -> tuple[int, str]:
+        if path in {"/-/healthy", "/-/ready"}:
+            return 200, "OK"
+        if path == "/api/v2/status":
+            return 200, am_ok_status
+        if path == "/api/v1/alertmanagers":
+            return 200, prom_am_ok
+        if path == "/api/v1/rules":
+            return 500, "internal error"
+        return 200, "[]"
+
+    monkeypatch.setattr(l15_mod, "_http_get_loopback", _mock_prom_500)
+    rep_500 = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=False,
+        run_crosshair_cli=False,
+    )
+    assert rep_500["alertmanager"]["healthy_9093"] is True
+    assert rep_500["alertmanager"]["prometheus_probe_ok"] is False
+    assert any("HTTP_500" in e for e in rep_500["alertmanager"]["probe_errors"])
+    assert rep_500["overall_ok"] is False
+
+    def _mock_empty_rules(_url: str, path: str, *, timeout: float = 3.0) -> tuple[int, str]:
+        if path in {"/-/healthy", "/-/ready"}:
+            return 200, "OK"
+        if path == "/api/v2/status":
+            return 200, am_ok_status
+        if path == "/api/v1/alertmanagers":
+            return 200, prom_am_ok
+        if path == "/api/v1/rules":
+            return 200, json.dumps({"status": "success", "data": {"groups": []}})
+        return 200, "[]"
+
+    monkeypatch.setattr(l15_mod, "_http_get_loopback", _mock_empty_rules)
+    rep_empty = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=False,
+        run_crosshair_cli=False,
+    )
+    assert rep_empty["alertmanager"]["prometheus_rules_total"] == 0
+    assert rep_empty["alertmanager"]["prometheus_probe_ok"] is False
+    assert any("zero_rules_loaded" in e for e in rep_empty["alertmanager"]["probe_errors"])
+    assert rep_empty["overall_ok"] is False
+
+    def _mock_all_healthy(_url: str, path: str, *, timeout: float = 3.0) -> tuple[int, str]:
+        if path in {"/-/healthy", "/-/ready"}:
+            return 200, "OK"
+        if path == "/api/v2/status":
+            return 200, am_ok_status
+        if path == "/api/v1/alertmanagers":
+            return 200, prom_am_ok
+        if path == "/api/v1/rules":
+            return 200, prom_rules_ok
+        return 200, "[]"
+
+    monkeypatch.setattr(l15_mod, "_http_get_loopback", _mock_all_healthy)
+    rep_ok = generate_l15_audit(
+        repo_root=REPO_ROOT,
+        manifest_dir=manifests_dir,
+        offline=False,
+        run_crosshair_cli=False,
+    )
+    assert rep_ok["alertmanager"]["healthy_9093"] is True
+    assert rep_ok["alertmanager"]["prometheus_probe_ok"] is True
+    assert rep_ok["alertmanager"]["alerting_stack_ok"] is True
+    assert rep_ok["alertmanager"]["prometheus_rules_total"] == 1
+    assert rep_ok["alertmanager"]["probe_errors"] == []
+    assert rep_ok["overall_ok"] is True

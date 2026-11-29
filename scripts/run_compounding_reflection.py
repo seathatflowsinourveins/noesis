@@ -1053,7 +1053,7 @@ def run_compounding_reflection(
         "generated_at_utc": l15_doc.get("generated_at_utc"),
         "overall_ok": bool(l15_doc.get("overall_ok", False)),
         "z3_all_unsat": bool(l15_z3.get("all_unsat", False)),
-        "crosshair_ok": bool(l15_ch.get("ok", False)),
+        "crosshair_ok": bool(l15_ch.get("ok", False)) and (l15_ch.get("symbolic_verified") is True),
         "alertmanager_9093_healthy": alertmanager_9093_healthy,
     }
 

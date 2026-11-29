@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic WSL2 Page-Cache High-Water Trim
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=15m
+RandomizedDelaySec=60s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

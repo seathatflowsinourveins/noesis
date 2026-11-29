@@ -8,6 +8,7 @@ from dagster import DefaultScheduleStatus
 
 from tier0_sota.definitions import (
     daily_compounding_reflection_schedule,
+    daily_frontier_and_parity_schedule,
     defs,
     paper_farm_performance_snapshot,
     risk_kernel_sha256_attestation,
@@ -16,9 +17,47 @@ from tier0_sota.definitions import (
 
 def test_dagster_definitions_schedule_and_risk_attestation() -> None:
     resolved_defs = defs
-    assert resolved_defs.resolve_all_job_defs()
+    jobs_by_name = {j.name: j for j in resolved_defs.resolve_all_job_defs()}
+    assert "compounding_reflection_job" in jobs_by_name
+    assert "frontier_and_parity_job" in jobs_by_name
     assert daily_compounding_reflection_schedule.default_status == DefaultScheduleStatus.RUNNING
     assert daily_compounding_reflection_schedule.cron_schedule == "0 18 * * 1-5"
+    assert daily_frontier_and_parity_schedule.default_status == DefaultScheduleStatus.RUNNING
+    assert daily_frontier_and_parity_schedule.cron_schedule == "0 6 * * *"
+    assert daily_frontier_and_parity_schedule.execution_timezone == "America/New_York"
+    frontier_job = jobs_by_name["frontier_and_parity_job"]
+    frontier_job_assets = {
+        k.to_user_string() for k in frontier_job.asset_layer.executable_asset_keys
+    }
+    assert frontier_job_assets == {
+        "prewall_pit_audit",
+        "paper_farm_performance_snapshot",
+        "adr_governance_and_graph_sync",
+        "sim_vs_paper_parity_reconciliation",
+        "frontier_trigger_telemetry",
+    }
+    # frontier_trigger_telemetry must depend on sim_vs_paper_parity_reconciliation so daily runs
+    # always write fresh tca_calibration_manifest.json before reading it.
+    from dagster import AssetKey
+
+    ft_parents = {
+        k.to_user_string()
+        for k in frontier_job.asset_layer.asset_graph.get(
+            AssetKey("frontier_trigger_telemetry")
+        ).parent_keys
+    }
+    assert "sim_vs_paper_parity_reconciliation" in ft_parents
+    toposort_layers = [
+        {k.to_user_string() for k in layer}
+        for layer in frontier_job.asset_layer.asset_graph.toposorted_asset_keys_by_level
+    ]
+    parity_lvl = next(
+        i for i, lvl in enumerate(toposort_layers) if "sim_vs_paper_parity_reconciliation" in lvl
+    )
+    frontier_lvl = next(
+        i for i, lvl in enumerate(toposort_layers) if "frontier_trigger_telemetry" in lvl
+    )
+    assert parity_lvl < frontier_lvl
 
     risk_rep = risk_kernel_sha256_attestation()
     assert isinstance(risk_rep, dict)

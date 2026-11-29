@@ -8,8 +8,9 @@
       - Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
       - Default WSL2 distribution == Noesis-SOTA
       - Optional -Reconcile: starts inactive WSL2 systemd services (tier0-duckdb-ui,
-        tier0-openbb-backend, tier0-ollama-docker-bridge, tier0-openbb-docker-bridge) and runs
-        docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d
+        tier0-openbb-backend, tier0-ollama-docker-bridge, tier0-openbb-docker-bridge,
+        tier0-paper-farm-execution) & automation timers and runs
+        docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d
       - Optional -CleanLegacyLocked: invokes Z:\workspaces\finish_post_restart_cleanup.ps1 cleanly
       - Probes all 15/15 local portals (including real otelcol_* lines on :9464/metrics and
         Server: Caddy header on :8793)
@@ -40,7 +41,15 @@ $SystemdUnits = @(
     "tier0-duckdb-ui",
     "tier0-openbb-backend",
     "tier0-ollama-docker-bridge",
-    "tier0-openbb-docker-bridge"
+    "tier0-openbb-docker-bridge",
+    "tier0-paper-farm-execution"
+)
+$SystemdTimers = @(
+    "tier0-compounding-loop.timer",
+    "tier0-early-mover-compound.timer",
+    "tier0-paper-farm-observe.timer",
+    "tier0-workstation-sota-guard.timer",
+    "tier0-wsl-cache-reclaim.timer"
 )
 $ReadyLanes = @("sim-backtest", "paper", "half-auto-tv", "live")
 $CleanupScriptPath = "Z:\workspaces\finish_post_restart_cleanup.ps1"
@@ -308,19 +317,20 @@ if ($CleanLegacyLocked) {
 # 4. Optional -Reconcile (WSL2 systemd services + Docker Compose stack)
 if ($Reconcile) {
     if ($WslCheckOk) {
-        Write-InfoLine -Tag "RECONCILE" -Message "Ensuring WSL2 systemd services in $ExpectedWslDistro..."
+        Write-InfoLine -Tag "RECONCILE" -Message "Ensuring WSL2 systemd services and timers in $ExpectedWslDistro..."
         $unitList = ($SystemdUnits -join " ")
-        $systemdReconcileCmd = "set -eu; for u in $unitList; do systemctl is-active --quiet `$u || systemctl start `$u; done"
+        $timerList = ($SystemdTimers -join " ")
+        $systemdReconcileCmd = "set -eu; for u in $unitList; do systemctl is-active --quiet `$u || systemctl start `$u; done; for t in $timerList; do (systemctl is-enabled --quiet `$t && systemctl is-active --quiet `$t) || systemctl enable --now `$t; done"
         $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root -- sh -c $systemdReconcileCmd 2>&1) -join "; "
         $sysRecOk = ($LASTEXITCODE -eq 0)
         $ReconcileActions.Add([ordered]@{
             action = "wsl_systemd_reconcile"
             ok     = $sysRecOk
-            detail = if ($sysRecOk) { "units ensured active ($unitList)" } else { $sysRecOut }
+            detail = if ($sysRecOk) { "units/timers ensured active ($unitList; $timerList)" } else { $sysRecOut }
         })
 
-        Write-InfoLine -Tag "RECONCILE" -Message "Running Docker Compose up -d in $ExpectedWslDistro..."
-        $composeReconcileCmd = 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d'
+        Write-InfoLine -Tag "RECONCILE" -Message "Running Docker Compose --profile alerting up -d in $ExpectedWslDistro..."
+        $composeReconcileCmd = 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT="$HOME/tier0-sota-state" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d'
         $compRecOut = (& wsl.exe -d $ExpectedWslDistro -- bash -lc $composeReconcileCmd 2>&1) -join "; "
         $compRecOk = ($LASTEXITCODE -eq 0)
         $ReconcileActions.Add([ordered]@{
@@ -358,6 +368,45 @@ Record-Gate -Name "wsl_systemd_services" `
     -Passed ($SystemdActiveCount -eq $SystemdUnits.Count) `
     -Detail "active=$SystemdActiveCount/$($SystemdUnits.Count)" `
     -Meta @{ units = $SystemdStates }
+
+$TimerStates = [ordered]@{}
+$TimerHealthyCount = 0
+if ($WslCheckOk) {
+    $timerStatusCmd = ($SystemdTimers | ForEach-Object {
+        $svc = $_ -replace '\.timer$', '.service'
+        "s_act=`$(systemctl show -p ActiveState --value '$svc' 2>/dev/null || echo unknown); s_rc=0; s_res=`$(systemctl show -p Result --value '$svc' 2>/dev/null) || { s_res=unknown; s_rc=1; }; s_ts=`$(systemctl show -p ExecMainStartTimestampMonotonic --value '$svc' 2>/dev/null || echo unknown); printf '%s|%s|%s|%s|%s|%s|%s\n' '$_' `"`$(systemctl is-active '$_' 2>/dev/null || echo inactive)`" `"`$(systemctl is-enabled '$_' 2>/dev/null || echo disabled)`" `"`$s_act`" `"`$s_res`" `"`$s_ts`" `"`$s_rc`""
+    }) -join "; "
+    $timerLines = @(& wsl.exe -d $ExpectedWslDistro -- bash -lc $timerStatusCmd 2>&1)
+    foreach ($tl in $timerLines) {
+        $parts = ([string]$tl).Split("|")
+        if ($parts.Count -eq 7) {
+            $tName = $parts[0]
+            $tActive = $parts[1]
+            $tEnabled = $parts[2]
+            $sActive = $parts[3]
+            $sResult = $parts[4]
+            $sExecTs = $parts[5]
+            $sShowRc = $parts[6]
+            $svcResultOk = ($sShowRc -eq "0" -and $sActive -ne "failed" -and ($sResult -eq "success" -or ([string]::IsNullOrEmpty($sResult) -and $sExecTs -eq "0")))
+            $tOk = ($tActive -eq "active" -and $tEnabled -eq "enabled" -and $svcResultOk)
+            $TimerStates[$tName] = [ordered]@{
+                active     = $tActive
+                enabled    = $tEnabled
+                svc_state  = $sActive
+                svc_result = $sResult
+                exec_ts    = $sExecTs
+                ok         = $tOk
+            }
+            if ($tOk) {
+                $TimerHealthyCount++
+            }
+        }
+    }
+}
+Record-Gate -Name "wsl_systemd_timers" `
+    -Passed ($TimerHealthyCount -eq $SystemdTimers.Count) `
+    -Detail "healthy=$TimerHealthyCount/$($SystemdTimers.Count)" `
+    -Meta @{ timers = $TimerStates }
 
 $DockerRunning = 0
 $DockerTotal = 0
