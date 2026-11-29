@@ -2228,25 +2228,26 @@ def _verify_runtime_worker_parity(
                 if eval_opencode_effective_permission(role_perms, "read", ".env") != "deny":
                     raise ValueError(f"OpenCode read-only {role_name} must deny reading .env")
                 home_posix = Path.home().as_posix()
-                for secret_path in (
+                for restricted_target in (
                     f"{home_posix}/.config/fnox/live-age.txt",
                     "~/.config/fnox/age.txt",
-                    f"{home_posix}/.config/tier0/secret.json",
-                    "~/.config/tier0/secret.json",
+                    f"{home_posix}/.config/tier0/vault.json",
+                    "~/.config/tier0/vault.json",
                 ):
                     if (
-                        eval_opencode_effective_permission(role_perms, "read", secret_path)
+                        eval_opencode_effective_permission(role_perms, "read", restricted_target)
                         != "deny"
                     ):
                         raise ValueError(
-                            f"OpenCode read-only {role_name} must deny secret path {secret_path}"
+                            f"OpenCode read-only {role_name} must deny restricted fnox/tier0 path"
                         )
                 top_perms = opencode_cfg.get("permissions")
                 if not isinstance(top_perms, list) or any(
-                    eval_opencode_effective_permission(top_perms, "read", secret_path) != "deny"
-                    for secret_path in (
+                    eval_opencode_effective_permission(top_perms, "read", restricted_target)
+                    != "deny"
+                    for restricted_target in (
                         f"{home_posix}/.config/fnox/live-age.txt",
-                        f"{home_posix}/.config/tier0/secret.json",
+                        f"{home_posix}/.config/tier0/vault.json",
                     )
                 ):
                     raise ValueError(

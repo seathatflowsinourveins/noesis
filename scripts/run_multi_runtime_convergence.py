@@ -299,7 +299,6 @@ def probe_pi_project_trust(
         "hardcoded_prod_fields": hardcoded_prod_fields,
         "parity_ok": (project_trusted is not False) and global_worktree_safe,
         "drift": ";".join(drift_reasons) if drift_reasons else None,
-        "sample_output": list_output.strip()[:300] if list_output else "",
     }
 
 
@@ -399,8 +398,10 @@ def run_repo_parity_audit(
             codex_cfg=codex_cfg,
         )
         claude_denies = set((claude_cfg.get("permissions") or {}).get("deny") or ())
-        fnox_claude_ok = {"Read(~/.config/fnox/**)", "Read(~/.config/tier0/**)"} <= claude_denies
-        if not fnox_claude_ok:
+        claude_denies_ok = bool(
+            {"Read(~/.config/fnox/**)", "Read(~/.config/tier0/**)"} <= claude_denies
+        )
+        if not claude_denies_ok:
             raise ValueError(
                 ".claude/settings.json permissions.deny must include Read(~/.config/fnox/**) "
                 "and Read(~/.config/tier0/**)"
@@ -408,7 +409,7 @@ def run_repo_parity_audit(
         checks["worker_and_egress_parity"] = {
             "ok": True,
             "roles_count": len(canonical_roles),
-            "claude_secret_path_denies_ok": fnox_claude_ok,
+            "claude_secret_path_denies_ok": claude_denies_ok,
             "enforcement": worker_parity["paper_gatekeeper_enforcement"],
         }
     except Exception as exc:  # noqa: BLE001
