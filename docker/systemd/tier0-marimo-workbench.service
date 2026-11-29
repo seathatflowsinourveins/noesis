@@ -26,8 +26,8 @@ CPUQuota=150%
 Nice=5
 Restart=on-failure
 RestartSec=3
-ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test -f "$HOME/tier0-sota-state/marimo_token" && test -f /mnt/z/noesis/docker/marimo/scratchpad.py'
-ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" && exec uv tool run --from "marimo[sql]==0.26.0" --with duckdb==2.0.1 --with pyarrow==26.0.1 marimo run /mnt/z/noesis/docker/marimo/scratchpad.py --no-sandbox --host 127.0.0.1 --port 2718 --headless --token --token-password-file "$HOME/tier0-sota-state/marimo_token"'
+ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && test -f /mnt/z/noesis/docker/marimo/scratchpad.py'
+ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" && exec uv tool run --from "marimo[sql]==0.26.0" --with duckdb==2.0.1 --with pyarrow==26.0.1 marimo run /mnt/z/noesis/docker/marimo/scratchpad.py --no-sandbox --host 127.0.0.1 --port 2718 --headless --no-token'
 
 [Install]
 WantedBy=default.target
