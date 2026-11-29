@@ -2,7 +2,7 @@
   "uid": "tier0-sim-backtest-control-center",
   "title": "Tier-0 SOTA — Sim-Backtest, Falsification & Upstream Control Center",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "30s",
   "timezone": "browser",
   "tags": ["tier0", "sim-backtest", "falsification", "control-center"],
@@ -68,13 +68,151 @@
       "id": 10,
       "type": "timeseries",
       "title": "Upstream Control Center Scrape Targets Health",
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8},
+      "gridPos": {"h": 7, "w": 24, "x": 0, "y": 8},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "targets": [
         {
           "expr": "up{exported_job=\"\"}",
           "legendFormat": "Up: {{job}} ({{instance}})",
           "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Per-Lane Paper Farm TCA IS bps vs 8.0 bps Target (PA1 / PA2 / PA3)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 15},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bps",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "red", "value": 8}
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {"mode": "line"}
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "expr": "tier0_paper_farm_tca_mean_is_bps",
+          "legendFormat": "Mean IS (bps) — {{account}}",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_paper_farm_tca_p95_is_bps",
+          "legendFormat": "P95 IS (bps) — {{account}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Causal Macro Regime & Extreme-Mover Ignition / Climax Reversals",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 15},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_scanner_macro_regime",
+          "legendFormat": "Macro Regime (-1 Crash / 0 Neutral / +1 Trend)",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_momentum_ignition_count",
+          "legendFormat": "Momentum Ignition Count",
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_momentum_climax_reversal_count",
+          "legendFormat": "Parabolic Climax Reversal Count",
+          "refId": "C"
+        },
+        {
+          "expr": "tier0_scanner_extreme_eligible_count",
+          "legendFormat": "Extreme Eligible Movers",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Per-Account Paper Farm Equity & Drawdown vs -1.50% Daily Fuse",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 23},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {
+        "defaults": {"decimals": 4},
+        "overrides": [
+          {
+            "matcher": {"id": "byFrameRefID", "options": "A"},
+            "properties": [{"id": "unit", "value": "currencyUSD"}]
+          },
+          {
+            "matcher": {"id": "byFrameRefID", "options": "B"},
+            "properties": [
+              {"id": "unit", "value": "percentunit"},
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {"color": "green", "value": null},
+                    {"color": "red", "value": 0.015}
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "expr": "tier0_paper_farm_equity_usd_USD",
+          "legendFormat": "Equity USD — {{account}}",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_paper_farm_drawdown_pct",
+          "legendFormat": "Drawdown Ratio — {{account}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Paper Farm Order Flow, Trailed Positions & Sliding-60s RPM Utilization",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 23},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_paper_farm_orders_submitted_total",
+          "legendFormat": "Orders Submitted — {{account}}",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_paper_farm_fills_confirmed_total",
+          "legendFormat": "Fills Confirmed — {{account}}",
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_paper_farm_active_trailed_positions",
+          "legendFormat": "Active Trailed Positions",
+          "refId": "C"
+        },
+        {
+          "expr": "tier0_paper_farm_live_rpm_utilization_pct",
+          "legendFormat": "60s RPM Utilization (%) — {{account}}",
+          "refId": "D"
         }
       ]
     }

@@ -363,8 +363,9 @@ def test_grafana_sim_backtest_dashboard_declarative_json() -> None:
     doc = json.loads(raw)
     assert doc["uid"] == "tier0-sim-backtest-control-center"
     assert doc["schemaVersion"] == 39
-    # Only panels whose metrics are emitted today (TCA envelope, risk guardrails, scrape health).
-    assert [panel["id"] for panel in doc["panels"]] == [7, 9, 10]
+    # Only panels whose metrics are actively emitted today (TCA envelope, risk guardrails,
+    # scrape health, per-lane TCA vs 8 bps, macro regime/movers, per-account equity/DD, order/RPM).
+    assert [panel["id"] for panel in doc["panels"]] == [7, 9, 10, 11, 12, 13, 14]
     exprs = [target["expr"] for panel in doc["panels"] for target in panel["targets"]]
     for never_emitted in (
         "tier0_prewall_trials_total",
