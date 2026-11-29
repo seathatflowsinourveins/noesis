@@ -39,6 +39,7 @@ from tier0_sota.discovery import (
     compute_causal_market_regime,
     df_to_equity_and_bars,
     generate_upstream_reversal_signals,
+    load_minute_bars_day,
     previous_xnys_session,
     validate_causal_bars,
 )
@@ -122,6 +123,29 @@ def _synth_bars(
             }
         )
     return pl.DataFrame(rows)
+
+
+def test_load_minute_bars_day_resolves_roots_at_call_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = "2026-10-15"
+    data = tmp_path / "data"
+    market = tmp_path / "market"
+    explicit = tmp_path / "explicit"
+    for root, symbol in ((data / "prewall-lake", "DATA"), (market, "MARKET"), (explicit, "ARG")):
+        partition = root / "alpaca-sip" / "raw" / "bars-1min" / day
+        partition.mkdir(parents=True)
+        _synth_bars(symbol, [100.0]).write_parquet(partition / "part.parquet")
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(data))
+    assert load_minute_bars_day(day)["symbol"].item() == "DATA"
+    monkeypatch.setenv("TIER0_MARKET_DATA_ROOT", str(market))
+    assert load_minute_bars_day(day)["symbol"].item() == "MARKET"
+    assert load_minute_bars_day(day, root=explicit)["symbol"].item() == "ARG"
+    monkeypatch.delenv("TIER0_MARKET_DATA_ROOT")
+    monkeypatch.delenv("TIER0_DATA_ROOT")
+    monkeypatch.setattr("tier0_sota.discovery.DEFAULT_MARKET_DATA_ROOT", explicit)
+    assert load_minute_bars_day(day)["symbol"].item() == "ARG"
 
 
 def test_risk_sha256_and_invariants() -> None:
@@ -302,7 +326,7 @@ def test_causal_pit_regime_and_upstream_signals() -> None:
     assert any(v == -1 for v in sigs.values())
 
 
-def test_six_gate_falsification_and_hftbacktest(tmp_path: Path) -> None:
+def test_six_gate_falsification_and_hftbacktest(mlflow_uri: str) -> None:
     t0 = _et_ns(2026, 10, 15, 9, 30)
     n_q = 40
     q_df = pl.DataFrame(
@@ -341,7 +365,6 @@ def test_six_gate_falsification_and_hftbacktest(tmp_path: Path) -> None:
     bars = _synth_bars("AAPL", closes)
     ts_l = bars["t_close_ns"].to_list()
     sigs = {ts_l[i]: (1 if i % 2 == 0 else 0) for i in range(40)}
-    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
     rep = evaluate_six_gate_falsification(
         bars_df=bars,
         signals_by_ts=sigs,
@@ -349,7 +372,7 @@ def test_six_gate_falsification_and_hftbacktest(tmp_path: Path) -> None:
         pbo=0.2,
         l1_quotes_df=q_df,
         l1_trades_df=t_df,
-        mlflow_tracking_uri=uri,
+        mlflow_tracking_uri=mlflow_uri,
     )
     assert set(rep["gates"]) == {
         "1_hftbacktest_l1_markout",

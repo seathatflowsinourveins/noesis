@@ -140,6 +140,208 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
     assert step_conditions == REQUIRED_JOB_STEP_CONDITIONS
 
 
+def test_merge_groups_run_quality_security_and_docs() -> None:
+    workflows = _load_workflows()
+    for name in ("ci.yml", "security.yml", "docs.yml"):
+        assert _triggers(workflows[name])["merge_group"] == {"types": ["checks_requested"]}, name
+
+    # The gitleaks Action rejects merge_group before scanning. The CLI must scan the checked-out
+    # history on every event, not just declare a successful required context for the queue.
+    checkout, scan = workflows["security.yml"]["jobs"]["gitleaks"]["steps"]
+    assert checkout["with"]["fetch-depth"] == 0
+    assert scan["env"]["BASE_SHA"] == (
+        "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || "
+        "github.event.before }}"
+    )
+    assert 'range="$BASE_SHA..HEAD"' in scan["run"] and 'range="--all HEAD"' in scan["run"]
+    assert (
+        '"$GITLEAKS_IMAGE" git --redact --config .gitleaks.toml --log-opts="-m $range"'
+        in scan["run"]
+    )
+
+    # Exercise the actual range selection with docker replaced by an argv printer.
+    if os.name != "nt":
+        bash = shutil.which("bash")
+        assert bash is not None
+        sha = "a" * 40
+        for event, base, expected in (
+            ("push", sha, f"{sha}..HEAD"),
+            ("pull_request", sha, f"{sha}..HEAD"),
+            ("merge_group", sha, f"{sha}..HEAD"),
+            ("push", "0" * 40, "--all HEAD"),
+            ("workflow_dispatch", "", "--all HEAD"),
+            ("schedule", "", "--all"),
+            ("pull_request", "", None),
+        ):
+            proc = subprocess.run(
+                [bash, "-eu", "-c", "docker() { printf '%s\\n' \"$@\"; }\n" + scan["run"]],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "GITHUB_EVENT_NAME": event,
+                    "BASE_SHA": base,
+                    "GITLEAKS_IMAGE": "offline",
+                },
+                capture_output=True,
+                text=True,
+            )
+            if expected is None:
+                assert proc.returncode != 0
+            else:
+                assert proc.returncode == 0, proc.stderr
+                assert f"--log-opts=-m {expected}" in proc.stdout.splitlines()
+
+
+def test_pr_automation_tool_pins_and_parallel_gates() -> None:
+    tools = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))["tools"]
+    assert tools["github:abhinav/git-spice"] == "0.33"
+    assert tools["reviewdog"] == "0.21"
+    groups = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "dependency-groups"
+    ]
+    assert "pytest-xdist>=3.8.0" in groups["dev"]
+    thread_vars = {
+        "OPENBLAS_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "RAYON_NUM_THREADS",
+        "TIER0_DUCKDB_THREADS",
+        "TIER0_LGBM_THREADS",
+        "TIER0_CATBOOST_THREAD_COUNT",
+    }
+    unix_flags = '-n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal'
+    win_flags = "-n auto --maxprocesses=$maxProcesses --dist worksteal"
+    win_cap = "if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }"
+
+    gate = _load_workflows()["ci.yml"]["jobs"]["sota-quality-and-safety-gate"]
+    (pytest_step,) = [s for s in gate["steps"] if "pytest " in s.get("run", "")]
+    assert f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
+    assert all(pytest_step["env"][name] == "1" for name in thread_vars)
+
+    just = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    env_list = re.search(r'^pytest_thread_vars := "([^"]+)"$', just, re.MULTILINE)
+    assert env_list and set(env_list[1].split()) == thread_vars
+    for platform in ("unix", "windows"):
+        unix = platform == "unix"
+        argv = '"$@"' if unix else "@args"
+        for name in ("test", "test-report"):
+            body = _extract_just_os_recipe(just, name, platform)
+            assert f"pytest {unix_flags if unix else win_flags} -q" in body
+            assert argv in body and "{{args}}" not in body
+            if unix:
+                assert 'for name in {{pytest_thread_vars}}; do export "$name=1"; done' in body
+            else:
+                assert win_cap in body
+                assert (
+                    """'{{pytest_thread_vars}}'.Split(' ')""" in body
+                    and 'Set-Item "Env:$name" 1' in body
+                )
+
+        deps = f"[{platform}]\ncheck-fast *args: fmt-check lint typecheck ast z3\n"
+        assert deps in just and "[parallel]" in just.split(deps)[0].rsplit("\n\n", 1)[-1]
+        assert f"just test {argv}" in _extract_just_os_recipe(just, "check-fast", platform)
+        full = _extract_just_os_recipe(just, "check", platform)
+        assert full.index("gitleaks") < full.index("just docs-build") < full.index("just test")
+
+    scripts = REPO_ROOT / "scripts"
+    check_sh = (scripts / "check.sh").read_text(encoding="utf-8")
+    release = (scripts / "live_release.sh").read_text(encoding="utf-8")
+    assert (
+        f'gate pytest uv run --no-sync pytest {unix_flags} -q -p no:cacheprovider "$@"' in release
+    )
+    for body in (release, check_sh):
+        setup, _ = body.split(f"pytest {unix_flags}", 1)
+        exports = re.findall(r"^\s*export (.+)$", setup, re.MULTILINE)
+        assert {f"{name}=1" for name in thread_vars} <= set(" ".join(exports).split())
+    check_ps1 = (scripts / "check.ps1").read_text(encoding="utf-8")
+    setup, _ = check_ps1.split(f'"pytest.exe") {win_flags}', 1)
+    assert win_cap in setup and all(f'$env:{name} = "1"' in setup for name in thread_vars)
+
+
+def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
+    steps = _load_workflows()["ci.yml"]["jobs"]["sota-quality-and-safety-gate"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    (static,) = [run for run in runs if "ruff check ." in run]
+    commands = [
+        *(
+            f"uv run --no-sync {cmd}"
+            for cmd in (
+                "ruff check .",
+                "ruff format --check src tests scripts evals",
+                "ty check",
+                "deptry .",
+                "ast-grep scan --config sgconfig.yml",
+                "python evals/formal_risk_z3.py",
+                "python scripts/sync_manifest.py --check",
+                "python scripts/nautilus_mcp_server.py --smoke",
+            )
+        ),
+        "shellcheck scripts/*.sh",
+        "systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer",
+    ]
+    assert {line for line in static.splitlines() if line.startswith("gate ")} == {
+        f"gate {cmd}" for cmd in commands
+    }
+    assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
+    downstream = "\n".join(runs[runs.index(static) + 1 :])
+    for cmd in (
+        "pytest ",
+        "zensical build --clean --strict",
+        "verify_inspect_safety_suite",
+        "crosshair check",
+        "caddy validate",
+    ):
+        assert cmd in downstream
+
+    if os.name != "nt":
+        bash = shutil.which("bash")
+        assert bash is not None
+        # A successful last child must not mask an earlier failed child.
+        stubs = (
+            'uv() { [[ "$*" != "$FAIL_CMD" ]]; }; shellcheck() { :; }; systemd-analyze() { :; }\n'
+        )
+        for failing, expected_rc in (("", 0), ("run --no-sync ruff check .", 1)):
+            proc = subprocess.run(
+                [bash, "-c", stubs + static],
+                env={"PATH": os.environ["PATH"], "FAIL_CMD": failing},
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+
+
+def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
+    just = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    for os_name in ("unix", "windows"):
+        body = _extract_just_os_recipe(just, "pr-review-parallel", os_name)
+        assert f'[{os_name}]\npr-review-parallel base="origin/main":' in just
+        assert "git rev-parse --verify --end-of-options" in body and "{{base}}" not in body
+        assert "git merge-base HEAD" in body and "changes.patch" in body
+        (diff,) = [line for line in body.splitlines() if line.startswith("git diff ")]
+        assert diff.startswith("git diff --no-ext-diff --no-textconv ")
+        assert diff.endswith(" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'")
+        assert "just --jobs 4 _pr-reviews" in body
+
+    assert "[parallel]\n_pr-reviews: _pr-codex _pr-claude _pr-pi _pr-reviewdog" in just
+    assert "_pr-codex:\n    just codex-review " in just
+    assert "_pr-pi:\n    just review-pi " in just
+    assert "claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob" in just
+    claude = just.split("_pr-claude:\n", 1)[1].split("\n\n", 1)[0]
+    assert '--add-dir "{{review_dir}}" --no-session-persistence' in claude
+    dog = just.split("_pr-reviewdog:\n", 1)[1].split("\n\n", 1)[0]
+    for arg in (
+        "--output-format=rdjson",
+        "-f=rdjson",
+        "-reporter=local",
+        "-filter-mode=added",
+        "-fail-level=any",
+    ):
+        assert arg in dog
+    assert "|| true" not in dog
+
+
 def _uses_values(doc: dict[str, Any]) -> list[str]:
     refs: list[str] = []
     for job in doc["jobs"].values():
@@ -219,8 +421,13 @@ def test_ci_tool_versions_match_mise_pins() -> None:
                     used.append(("zizmor", str(inputs["version"])))
                 elif uses.startswith("anchore/sbom-action@"):
                     used.append(("syft", str(inputs["syft-version"])))
-                elif uses.startswith("gitleaks/gitleaks-action@"):
-                    used.append(("gitleaks", str(env["GITLEAKS_VERSION"])))
+                elif "GITLEAKS_IMAGE" in env:
+                    image = re.fullmatch(
+                        r"ghcr\.io/gitleaks/gitleaks:v([0-9.]+)@sha256:[0-9a-f]{64}",
+                        env["GITLEAKS_IMAGE"],
+                    )
+                    assert image, env["GITLEAKS_IMAGE"]
+                    used.append(("gitleaks", image[1]))
     docker_uv_pins: list[str] = []
     for dockerfile in sorted((REPO_ROOT / "docker").glob("Dockerfile.*")):
         for ver in re.findall(
@@ -496,6 +703,10 @@ def test_trivy_scanners_match_between_ci_and_just() -> None:
     (required,) = trivy_inputs("trivy")
     assert required["scanners"] == "vuln,secret"
     ci_scanners = set(str(required["scanners"]).split(","))
+    license_job = jobs["trivy-license-audit"]
+    assert license_job["if"] == "github.event_name != 'pull_request'"
+    assert license_job["name"] not in REQUIRED_CHECKS
+    assert len(trivy_inputs("trivy-license-audit")) == 2
     for license_scan in trivy_inputs("trivy-license-audit"):
         assert license_scan["scanners"] == "license"
     justfile = (REPO_ROOT / "justfile").read_text(encoding="utf-8")

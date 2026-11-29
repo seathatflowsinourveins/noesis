@@ -38,6 +38,8 @@ pytest_cache_flag := if os_family() == "windows" {
 } else {
     "-o cache_dir=" + cache_root + "/pytest"
 }
+# Scope these limits to pytest, not research or other recipes.
+pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
 uv_run := cache_prefix + uv_prefix + "uv run --no-sync"
 
 # Show available upstream tasks
@@ -116,15 +118,32 @@ manifest-sync:
 manifest-check:
     {{uv_run}} python scripts/sync_manifest.py --check
 
-# Run full pytest suite
+# Run the full suite, or forward a pytest selection verbatim.
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
 test *args:
-    {{uv_run}} pytest -q {{pytest_cache_flag}} {{args}}
+    for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    {{uv_run}} pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q {{pytest_cache_flag}} "$@"
+
+# Run the full suite, or forward a pytest selection verbatim.
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+test *args:
+    $ErrorActionPreference = 'Stop'
+    foreach ($name in '{{pytest_thread_vars}}'.Split(' ')) { Set-Item "Env:$name" 1 }
+    $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
+    {{uv_run}} pytest -n auto --maxprocesses=$maxProcesses --dist worksteal -q @args
+    exit $LASTEXITCODE
 
 # Run pytest with JUnit XML + Allure Report 3 single-file HTML dashboard served via Caddy :8793/test-reports/allure/
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
 [unix]
 test-report *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
+    for name in {{pytest_thread_vars}}; do export "$name=1"; done
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
     report_root="${data_root}/manifests/test-reports"
     allure_out="${report_root}/allure"
@@ -132,7 +151,7 @@ test-report *args:
     trap 'rm -rf "$allure_res"' EXIT
     mkdir -p "$allure_out"
     rc=0
-    {{uv_run}} --with allure-pytest==2.16.2 pytest -q {{pytest_cache_flag}} --alluredir="$allure_res" --junitxml="$report_root/junit.xml" {{args}} || rc=$?
+    {{uv_run}} --with allure-pytest==2.16.2 pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q {{pytest_cache_flag}} --alluredir="$allure_res" --junitxml="$report_root/junit.xml" "$@" || rc=$?
     PATH="$HOME/.local/bin:$PATH" npx --yes allure@3.33.0 awesome "$allure_res" --output "$allure_out" --single-file --report-name "noesis Tier-0 SOTA Verification"
     chmod 755 "$report_root" "$allure_out"
     find "$report_root" -type f -exec chmod 644 {} +
@@ -140,9 +159,29 @@ test-report *args:
     exit "$rc"
 
 # Run pytest with JUnit XML + Allure Report 3 single-file HTML dashboard served via Caddy :8793/test-reports/allure/
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
 [windows]
 test-report *args:
-    $ErrorActionPreference = 'Stop'; $dataRoot = if ($env:TIER0_DATA_ROOT) { $env:TIER0_DATA_ROOT } else { 'Z:\sota-data' }; $reportRoot = Join-Path $dataRoot 'manifests\test-reports'; $allureOut = Join-Path $reportRoot 'allure'; $allureRes = Join-Path ([System.IO.Path]::GetTempPath()) ('noesis-allure-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $allureRes, $allureOut -Force | Out-Null; try { uv run --no-sync --with allure-pytest==2.16.2 pytest -q --alluredir="$allureRes" --junitxml="$(Join-Path $reportRoot 'junit.xml')" {{args}}; $rc = $LASTEXITCODE; npx --yes allure@3.33.0 awesome "$allureRes" --output "$allureOut" --single-file --report-name 'noesis Tier-0 SOTA Verification'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host ('TEST_REPORT_OK=1 rc=' + $rc + ' url=http://127.0.0.1:8793/test-reports/allure/'); exit $rc } finally { if (Test-Path -LiteralPath $allureRes) { Remove-Item -LiteralPath $allureRes -Recurse -Force -ErrorAction SilentlyContinue } }
+    $ErrorActionPreference = 'Stop'
+    foreach ($name in '{{pytest_thread_vars}}'.Split(' ')) { Set-Item "Env:$name" 1 }
+    $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
+    $dataRoot = if ($env:TIER0_DATA_ROOT) { $env:TIER0_DATA_ROOT } else { 'Z:\sota-data' }
+    $reportRoot = Join-Path $dataRoot 'manifests\test-reports'
+    $allureOut = Join-Path $reportRoot 'allure'
+    $allureRes = Join-Path ([IO.Path]::GetTempPath()) ('noesis-allure-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Path $allureRes, $allureOut -Force | Out-Null
+    try {
+        {{uv_run}} --with allure-pytest==2.16.2 pytest -n auto --maxprocesses=$maxProcesses --dist worksteal -q --alluredir="$allureRes" --junitxml="$(Join-Path $reportRoot 'junit.xml')" @args
+        $rc = $LASTEXITCODE
+        npx --yes allure@3.33.0 awesome "$allureRes" --output "$allureOut" --single-file --report-name 'noesis Tier-0 SOTA Verification'
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "TEST_REPORT_OK=1 rc=$rc url=http://127.0.0.1:8793/test-reports/allure/"
+        exit $rc
+    } finally {
+        Remove-Item -LiteralPath $allureRes -Recurse -Force
+    }
 
 # Run isolated WSL-only report-only mutmut 3 mutation audit on a temp copy of risk.py (never mutates tracked risk.py)
 [unix]
@@ -1360,6 +1399,65 @@ claude-lane-research *args:
     finally:
         tmp_path.unlink(missing_ok=True)
 
+# Review the tracked diff since the merge base; keep one private artifact directory per run.
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+pr-review-parallel base="origin/main":
+    target="$(git rev-parse --verify --end-of-options "$1^{commit}")"
+    base_sha="$(git merge-base HEAD "$target")"
+    umask 077
+    root="${TMPDIR:-/tmp}/pr-review-parallel"
+    mkdir -p "$root"
+    [[ ! -L "$root" && -O "$root" && -d "$root" ]] || { echo "Unsafe review directory: $root" >&2; exit 1; }
+    chmod 700 "$root"
+    out="$(mktemp -d "$root/run.XXXXXXXX")"
+    echo "Review artifacts: $out"
+    if git diff --name-only "$base_sha" -- | grep -Eq '(^|/)\.env(\.|$)|(^|/)auth\.json$|\.(pem|key)$|(^|/)(live-)?age\.txt$'; then echo "Refusing protected credential path in review diff" >&2; exit 1; fi
+    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
+    PR_REVIEW_DIR="$out" PR_REVIEW_BASE="$base_sha" just --jobs 4 _pr-reviews
+
+# Native Windows equivalent: pass the base as data, not interpolated PowerShell source.
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+pr-review-parallel base="origin/main":
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandUseErrorActionPreference = $true
+    $target = git rev-parse --verify --end-of-options "$($args[0])^{commit}"
+    $env:PR_REVIEW_BASE = git merge-base HEAD $target
+    $root = Join-Path ([IO.Path]::GetTempPath()) 'pr-review-parallel'
+    $env:PR_REVIEW_DIR = (New-Item -ItemType Directory -Path (Join-Path $root ([guid]::NewGuid())) -Force).FullName
+    Write-Host "Review artifacts: $env:PR_REVIEW_DIR"
+    $secretHits = @(git diff --name-only $env:PR_REVIEW_BASE -- | Where-Object { $_ -match '(^|/)\.env(\.|$)|(^|/)auth\.json$|\.(pem|key)$|(^|/)(live-)?age\.txt$' })
+    if ($secretHits.Count -gt 0) { throw "Refusing protected credential path in review diff: $($secretHits -join ', ')" }
+    git diff --no-ext-diff --no-textconv "--output=$env:PR_REVIEW_DIR/changes.patch" $env:PR_REVIEW_BASE -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
+    just --jobs 4 _pr-reviews
+    exit $LASTEXITCODE
+
+# Native just parallel dependencies: one failed reviewer fails the recipe.
+[parallel]
+_pr-reviews: _pr-codex _pr-claude _pr-pi _pr-reviewdog
+
+# Only shell variable references are interpolated; paths are expanded by the native shell.
+review_dir := if os_family() == "windows" { "$env:PR_REVIEW_DIR" } else { "$PR_REVIEW_DIR" }
+review_base := if os_family() == "windows" { "$env:PR_REVIEW_BASE" } else { "$PR_REVIEW_BASE" }
+review_prompt := "Review " + review_dir + "/changes.patch for defects and missing tests. Report file and line; do not edit."
+
+_pr-codex:
+    just codex-review "{{review_dir}}/codex.md" "{{review_prompt}}" --ephemeral > "{{review_dir}}/codex.log" 2>&1
+
+_pr-claude:
+    claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "{{review_dir}}" --no-session-persistence -- "{{review_prompt}}" > "{{review_dir}}/claude.md" 2> "{{review_dir}}/claude.log"
+
+_pr-pi:
+    just review-pi "{{review_prompt}}" > "{{review_dir}}/pi.json" 2> "{{review_dir}}/pi.log"
+
+_pr-reviewdog:
+    {{uv_run}} ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "{{review_dir}}/ruff.rdjson" 2> "{{review_dir}}/ruff.log"
+    {{if os_family() == "windows" { "Get-Content -Raw -LiteralPath" } else { "cat" }}} "{{review_dir}}/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff {{review_base}} --" > "{{review_dir}}/reviewdog.log" 2>&1
+
 # Run tracked multi-runtime convergence & parity audit (retires off-repo Bash loop, ADR-0033 R5)
 convergence-audit *args:
     {{uv_run}} python scripts/run_multi_runtime_convergence.py {{args}}
@@ -1862,6 +1960,24 @@ open-agy-wsl:
 [unix]
 open-agy-wsl:
     setsid -f "$HOME/.local/bin/antigravity-desktop" /mnt/z/noesis </dev/null >/tmp/antigravity-wsl.log 2>&1
+
+# Run the five fast gates in parallel, then the selected tests.
+[parallel]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+check-fast *args: fmt-check lint typecheck ast z3
+    just test "$@"
+
+# Run the five fast gates in parallel, then the selected tests.
+[parallel]
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+check-fast *args: fmt-check lint typecheck ast z3
+    just test @args
+    exit $LASTEXITCODE
 
 # Run complete local SOTA verification suite (parallel read-only gates -> docs-build -> single full pytest)
 [unix]

@@ -1,5 +1,4 @@
-"""Shared pytest fixtures. One autouse fixture only unsets TIER0_OPTUNA_STORAGE (Optuna stays
-in memory under test); everything else here is opt-in, so existing tests are unaffected."""
+"""Offline test state is local to each test; the live-access guard is opt-in."""
 
 from __future__ import annotations
 
@@ -9,6 +8,7 @@ import re
 import socket
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -105,6 +105,28 @@ def no_live_broker_access(monkeypatch: pytest.MonkeyPatch) -> Iterator[LiveBroke
 
 
 @pytest.fixture(autouse=True)
-def _optuna_in_memory_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep Optuna studies in memory under test even if TIER0_OPTUNA_STORAGE is exported."""
+def _isolate_workstation_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never share the workstation's runtime data root, Optuna DB or DuckDB spill directory."""
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-root"))
+    # A workstation market-root override would otherwise outrank this test's data root.
+    monkeypatch.delenv("TIER0_MARKET_DATA_ROOT", raising=False)
     monkeypatch.delenv("TIER0_OPTUNA_STORAGE", raising=False)
+    monkeypatch.delenv("TIER0_OPTUNA_STORAGE_URL", raising=False)
+    # Let DuckDB derive a private .tmp path from each file-backed database.
+    monkeypatch.delenv("DUCKDB_TEMP_DIRECTORY", raising=False)
+
+
+@pytest.fixture
+def mlflow_uri(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Isolate MLflow's SQLite metadata, cwd-relative artifacts and process-wide fluent state."""
+    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
+    # Exercise the explicit tracking URI, not an inherited default. Record even initially
+    # absent keys because MLflow exports both values for subprocesses.
+    for name in ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.setattr("mlflow.tracking._tracking_service.utils._tracking_uri", None)
+    monkeypatch.setattr("mlflow.tracking.fluent._active_experiment_id", None)
+    return uri

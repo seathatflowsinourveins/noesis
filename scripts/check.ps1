@@ -15,7 +15,7 @@
       9. ast-grep scan
      10. evals/formal_risk_z3.py (Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1)
      11. scripts/nautilus_mcp_server.py --smoke
-     12. pytest -q
+     12. Bounded work-stealing pytest suite
      13. gitleaks detect --no-git (if installed)
 #>
 [CmdletBinding()]
@@ -168,8 +168,19 @@ try {
 
     # 13. Pytest suite
     if (-not $SkipPytest) {
-        & (Join-Path $VenvScripts "pytest.exe") -q
-        if ($LASTEXITCODE -ne 0) { throw "pytest -q failed" }
+        $env:OPENBLAS_NUM_THREADS = "1"
+        $env:OMP_NUM_THREADS = "1"
+        $env:MKL_NUM_THREADS = "1"
+        $env:NUMEXPR_NUM_THREADS = "1"
+        $env:BLIS_NUM_THREADS = "1"
+        $env:POLARS_MAX_THREADS = "1"
+        $env:RAYON_NUM_THREADS = "1"
+        $env:TIER0_DUCKDB_THREADS = "1"
+        $env:TIER0_LGBM_THREADS = "1"
+        $env:TIER0_CATBOOST_THREAD_COUNT = "1"
+        $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
+        & (Join-Path $VenvScripts "pytest.exe") -n auto --maxprocesses=$maxProcesses --dist worksteal -q
+        if ($LASTEXITCODE -ne 0) { throw "pytest failed (exit=$LASTEXITCODE)" }
     }
 
     Write-Host "[CHECK-PS1 VERDICT: PASS]" -ForegroundColor Green

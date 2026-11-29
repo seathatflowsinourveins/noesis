@@ -5344,6 +5344,18 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
     stop_ev = threading.Event()
     tv_submitted = threading.Event()
     nvda_subscribed = threading.Event()
+    initial_refresh = threading.Event()
+    supervisor_wait = execution.wait
+    ticks = 0
+
+    def wait_for_tick(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 2:  # The first refresh has returned; no ledger edits during its snapshot.
+            initial_refresh.set()
+        return supervisor_wait(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "wait", wait_for_tick)
 
     class _AdoptStream:
         def __init__(self, *_a: Any, feed: Any) -> None:
@@ -5358,9 +5370,7 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
 
         def run(self) -> None:
             if self.feed.value == "sip":
-                # Wait briefly for initial run_execution refresh() to lock scan_generation,
-                # then submit confirmed TV preset WITHOUT changing movers manifest!
-                time.sleep(0.2)
+                assert initial_refresh.wait(10), "supervisor never completed initial refresh"
                 if not tv_submitted.is_set():
                     tv_submitted.set()
                     receipt = execution.submit_confirmed_tv_preset_paper(

@@ -1,5 +1,5 @@
 # Upstream directives:
-#   - https://github.com/gitleaks/gitleaks-action
+#   - https://github.com/gitleaks/gitleaks
 #   - https://github.com/aquasecurity/trivy-action
 #   - https://github.com/zizmorcore/zizmor-action
 # SBOM artifact generation lives exclusively in release.yml; CodeQL runs via GitHub Default Setup.
@@ -7,6 +7,8 @@
 name: noesis — Tier-0 SOTA Security
 
 on:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
   pull_request:
@@ -41,13 +43,23 @@ jobs:
           persist-credentials: false
 
       - name: Run gitleaks
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GITLEAKS_CONFIG: .gitleaks.toml
-          GITLEAKS_ENABLE_COMMENTS: "false"
-          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
-          GITLEAKS_VERSION: "8.30.1"
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+        run: |
+          zero_sha=0000000000000000000000000000000000000000
+          if [[ "$BASE_SHA" =~ ^[[:xdigit:]]{40}$ && "$BASE_SHA" != "$zero_sha" ]]; then
+            range="$BASE_SHA..HEAD"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || ( "$GITHUB_EVENT_NAME" == push && "$BASE_SHA" == "$zero_sha" ) ]]; then
+            range="--all HEAD"
+          elif [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            range="--all"  # Weekly full-history audit, not an incremental event.
+          else
+            echo "Missing or invalid base SHA for $GITHUB_EVENT_NAME" >&2
+            exit 1
+          fi
+          docker run --rm --network none --user "$(id -u):$(id -g)" -v "$PWD:/repo:ro" -w /repo \
+            "$GITLEAKS_IMAGE" git --redact --config .gitleaks.toml --log-opts="-m $range" .
 
   trivy:
     name: Filesystem Vulnerability Scan (Trivy)
@@ -135,6 +147,7 @@ jobs:
 
   trivy-license-audit:
     name: SPDX License Audit (Trivy)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

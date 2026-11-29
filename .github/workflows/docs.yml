@@ -4,6 +4,8 @@
 name: noesis — Tier-0 SOTA Docs
 
 on:
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
     paths:

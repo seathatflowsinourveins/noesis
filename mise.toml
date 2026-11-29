@@ -1,5 +1,5 @@
 # noesis — Tier-0 SOTA — Declarative Upstream CLI Toolchain Manifest
-# Managed via official mise registry backends (core/aqua/packslip, recorded per tool in mise.lock) with minor-version pins
+# Managed via native mise backends (core/aqua/packslip and GitHub Releases, recorded per tool in mise.lock) with minor-version pins
 # compatible across Windows 11, WSL2 Noesis-SOTA, and Ubuntu GitHub Actions runners.
 # Python virtual environments remain managed natively by `uv` (.venv on Windows,
 # $HOME/noesis/.venv on WSL2) to preserve cross-OS parity.
@@ -19,6 +19,8 @@ prek = "0.5"
 ast-grep = "0.51"
 fnox = "1.50"
 age = "1.3"
+"github:abhinav/git-spice" = "0.33"
+reviewdog = "0.21"
 
 [env]
 PYTHONDONTWRITEBYTECODE = "1"
