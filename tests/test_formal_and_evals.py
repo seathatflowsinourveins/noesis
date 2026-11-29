@@ -480,6 +480,216 @@ def test_skfolio_clarabel_portfolio_optimization_and_causal_ml_discovery(tmp_pat
         )
 
 
+def test_load_causal_fred_vintages_network_path_respects_vintage_cutoff(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import io
+    from datetime import date
+    from urllib.parse import parse_qs, urlsplit
+
+    import fredapi.fred
+    import polars as pl
+    import pytest
+
+    from tier0_sota.discovery import PreWallViolationError, load_causal_fred_vintages
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+
+    # ALFRED `series/observations` rows (realtime_start, realtime_end, date, value), served
+    # through fredapi's own `urlopen` so the shipped `Fred.get_series_all_releases` parser runs.
+    alfred = {
+        "VIXCLS": [
+            ("2026-10-01", "2026-10-04", "2026-09-30", "18.0"),
+            ("2026-10-05", "2026-10-19", "2026-09-30", "18.4"),
+            ("2026-10-20", "9999-12-31", "2026-09-30", "99.9"),  # revised after the wall
+            ("2026-10-13", "9999-12-31", "2026-10-12", "."),  # FRED missing value
+            ("2026-10-14", "2026-10-14", "2026-10-13", "19.1"),
+            ("2026-10-15", "9999-12-31", "2026-10-13", "19.3"),  # revised after the cutoff
+            ("2026-10-16", "9999-12-31", "2026-10-15", "21.5"),  # first published after the wall
+        ],
+        "DGS10": [
+            ("2026-10-02", "9999-12-31", "2026-10-01", "4.10"),
+            # observed and first published after the cutoff
+            ("2026-10-15", "9999-12-31", "2026-10-15", "4.15"),
+        ],
+    }
+    requests: list[str] = []
+
+    def _alfred_urlopen(url: str) -> io.BytesIO:
+        requests.append(url)
+        rows = "".join(
+            f'<observation realtime_start="{rs}" realtime_end="{re_}" date="{d}" value="{v}"/>'
+            for rs, re_, d, v in alfred[parse_qs(urlsplit(url).query)["series_id"][0]]
+        )
+        return io.BytesIO(f"<observations>{rows}</observations>".encode())
+
+    monkeypatch.setattr(fredapi.fred, "urlopen", _alfred_urlopen)
+    absent = tmp_path / "absent_alfred_vintages.parquet"
+
+    history = load_causal_fred_vintages(
+        series_ids=["vixcls", "DGS10"],
+        cutoff_date="2026-10-14",
+        snapshot_path=absent,
+        allow_network=True,
+        api_key="offline",
+        keep_all_vintages=True,
+    )
+    assert len(requests) == 2
+    for url, sid in zip(requests, ("VIXCLS", "DGS10"), strict=True):
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        assert (parts.scheme, parts.netloc, parts.path) == (
+            "https",
+            "api.stlouisfed.org",
+            "/fred/series/observations",
+        )
+        assert query["series_id"] == [sid]
+        assert (query["realtime_start"], query["realtime_end"]) == (["1776-07-04"], ["9999-12-31"])
+    assert history.columns == ["series_id", "observation_date", "vintage_date", "value"]
+    assert history.rows() == [
+        ("DGS10", date(2026, 10, 1), date(2026, 10, 2), 4.10),
+        ("VIXCLS", date(2026, 9, 30), date(2026, 10, 1), 18.0),
+        ("VIXCLS", date(2026, 9, 30), date(2026, 10, 5), 18.4),
+        ("VIXCLS", date(2026, 10, 13), date(2026, 10, 14), 19.1),
+    ]
+
+    latest = load_causal_fred_vintages(
+        series_ids=["VIXCLS", "DGS10"],
+        cutoff_date="2026-10-14",
+        snapshot_path=absent,
+        allow_network=True,
+        api_key="offline",
+    )
+    assert latest.rows() == [
+        ("DGS10", date(2026, 10, 1), date(2026, 10, 2), 4.10),
+        ("VIXCLS", date(2026, 9, 30), date(2026, 10, 5), 18.4),
+        ("VIXCLS", date(2026, 10, 13), date(2026, 10, 14), 19.1),
+    ]
+
+    # The default cutoff is the wall: one more day of vintages, nothing published after it.
+    at_wall = load_causal_fred_vintages(
+        series_ids=["VIXCLS", "DGS10"], snapshot_path=absent, allow_network=True, api_key="offline"
+    )
+    assert at_wall.rows() == [
+        ("DGS10", date(2026, 10, 1), date(2026, 10, 2), 4.10),
+        ("DGS10", date(2026, 10, 15), date(2026, 10, 15), 4.15),
+        ("VIXCLS", date(2026, 9, 30), date(2026, 10, 5), 18.4),
+        ("VIXCLS", date(2026, 10, 13), date(2026, 10, 15), 19.3),
+    ]
+    assert len(requests) == 6
+
+    # A cutoff past the wall fails closed before any request.
+    with pytest.raises(PreWallViolationError):
+        load_causal_fred_vintages(
+            series_ids=["VIXCLS"],
+            cutoff_date="2026-10-16",
+            snapshot_path=absent,
+            allow_network=True,
+            api_key="offline",
+        )
+    assert len(requests) == 6
+
+    # Offline first: a present snapshot is read even when the network is allowed.
+    snap = tmp_path / "alfred_vintages.parquet"
+    pl.DataFrame(
+        {
+            "series_id": ["VIXCLS"],
+            "observation_date": [date(2026, 9, 30)],
+            "vintage_date": [date(2026, 10, 1)],
+            "value": [18.0],
+        }
+    ).write_parquet(snap)
+    offline = load_causal_fred_vintages(
+        series_ids=["VIXCLS"],
+        cutoff_date="2026-10-14",
+        snapshot_path=snap,
+        allow_network=True,
+        api_key="offline",
+    )
+    assert offline.rows() == [("VIXCLS", date(2026, 9, 30), date(2026, 10, 1), 18.0)]
+    assert len(requests) == 6
+
+
+def test_log_falsification_to_mlflow_sqlite_store_roundtrip(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+    import polars as pl
+    import pytest
+    from mlflow.tracking import MlflowClient
+
+    from tier0_sota.research import evaluate_six_gate_falsification
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    # `log_falsification_to_mlflow` sets MLflow's process-wide tracking URI and experiment;
+    # monkeypatch restores both after the test.
+    for name in ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("mlflow.tracking._tracking_service.utils._tracking_uri", None)
+    monkeypatch.setattr("mlflow.tracking.fluent._active_experiment_id", None)
+
+    # MLflow 3.18 keeps the `./mlruns` FileStore in maintenance mode (it raises unless
+    # MLFLOW_ALLOW_FILE_STORE=true), so the test logs to a local SQLite store, the backend that
+    # `docker/compose.sota.yml` gives `mlflow server`.
+    uri = f"sqlite:///{(tmp_path / 'mlflow.db').as_posix()}"
+    rng = np.random.default_rng(7)
+    leg = SimpleNamespace(
+        trade_returns=(0.012 + 0.003 * rng.standard_normal(96)).tolist(), total_return_pct=0.5
+    )
+    reports = {
+        run_name: evaluate_six_gate_falsification(
+            bars_df=pl.DataFrame(),
+            signals_by_ts=None,
+            n_trials_total=211,
+            pbo=pbo,
+            precomputed_bt_1x=leg,
+            precomputed_bt_2x=leg,
+            precomputed_l1_markout={"passive_fills": 16, "mean_markout_bps": 12.0},
+            mlflow_tracking_uri=uri,
+            run_name=run_name,
+        )
+        for run_name, pbo in (("pbo-0.1", 0.1), ("pbo-0.9", 0.9))
+    }
+
+    client = MlflowClient(tracking_uri=uri)
+    experiment = client.get_experiment_by_name("tier0-sota-falsification")
+    assert experiment is not None
+    runs = client.search_runs([experiment.experiment_id])
+    assert {r.info.run_id for r in runs} == {rep["mlflow_run_id"] for rep in reports.values()}
+    for run_name, rep in reports.items():
+        assert set(rep["gates"]) == {
+            "1_hftbacktest_l1_markout",
+            "2_cost_1x_2x_survival",
+            "3_cpcv_oos_positive",
+            "4_dsr_pbo_credible",
+            "5_hansen_spa_significant",
+            "6_hac_t_stat_significant",
+        }
+        run = client.get_run(rep["mlflow_run_id"])
+        assert (run.info.run_name, run.info.status) == (run_name, "FINISHED")
+        assert run.info.experiment_id == experiment.experiment_id
+        assert run.data.params == {"verdict": rep["verdict"], "n_trials_total": "211"}
+        assert run.data.metrics == {
+            **{f"gate_{gate}": float(passed) for gate, passed in rep["gates"].items()},
+            "promoted": float(rep["promoted"]),
+        }
+
+    # PBO 0.9 fails Gate 4 only: the logged run reads back as a DISCARD with mixed gates.
+    overfit = reports["pbo-0.9"]
+    overfit_data = client.get_run(overfit["mlflow_run_id"]).data
+    assert overfit_data.params["verdict"] == "DISCARD"
+    assert overfit_data.metrics["gate_4_dsr_pbo_credible"] == 0.0
+    assert overfit_data.metrics["gate_6_hac_t_stat_significant"] == 1.0
+    assert overfit_data.metrics["promoted"] == 0.0
+    discarded = client.search_runs(
+        [experiment.experiment_id], filter_string="params.verdict = 'DISCARD'"
+    )
+    assert overfit["mlflow_run_id"] in {r.info.run_id for r in discarded}
+
+
 def test_crosshair_symbolic_risk_contracts_and_parity() -> None:
     import shutil
 
