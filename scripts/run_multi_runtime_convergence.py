@@ -560,6 +560,63 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+_STDOUT_CHECK_NAMES: tuple[str, ...] = (
+    "live_ports_zero",
+    "risk_kernel_sha256",
+    "ssot_and_byte_budget",
+    "mcp_parity_6x6",
+    "worker_and_egress_parity",
+    "generated_runtime_copies",
+    "cross_runtime_surfaces",
+)
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict[str, Any]:
+    """Build a strictly non-sensitive scalar/boolean CLI stdout summary from `report`."""
+    raw_checks = _as_mapping(report.get("checks"))
+    checks_summary: dict[str, dict[str, bool]] = {}
+    for name in _STDOUT_CHECK_NAMES:
+        entry = raw_checks.get(name)
+        if isinstance(entry, Mapping):
+            checks_summary[name] = {"ok": bool(entry.get("ok"))}
+    raw_hosts = _as_mapping(report.get("host_probes"))
+    omni = _as_mapping(raw_hosts.get("omniroute"))
+    xerj = _as_mapping(raw_hosts.get("xerj_parity"))
+    pi_trust = _as_mapping(raw_hosts.get("pi_project_trust"))
+    drift_items = raw_hosts.get("drift_items")
+    drift_count = (
+        len(drift_items)
+        if isinstance(drift_items, Sequence) and not isinstance(drift_items, str)
+        else 0
+    )
+    errors_list = report.get("errors")
+    errors_count = (
+        len(errors_list)
+        if isinstance(errors_list, Sequence) and not isinstance(errors_list, str)
+        else 0
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "offline": bool(offline),
+        "ok": bool(report.get("ok")),
+        "open_gaps_count": errors_count,
+        "checks": checks_summary,
+        "host_probes": {
+            "mode": "offline" if offline else "live",
+            "drift_count": drift_count,
+            "omniroute_reachable": bool(omni.get("reachable")) if not offline else None,
+            "omniroute_combo_count": int(omni.get("combo_count") or 0) if not offline else 0,
+            "xerj_parity_ok": bool(xerj.get("parity_ok")) if not offline else None,
+            "pi_parity_ok": bool(pi_trust.get("parity_ok")) if not offline else None,
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for tracked multi-runtime convergence verification."""
     parser = argparse.ArgumentParser(
@@ -601,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(_build_cli_json_summary(report, offline=args.offline), indent=2))
     else:
         status_tag = "OK" if report["ok"] else "FAIL"
         agents_bytes = report["checks"]["ssot_and_byte_budget"]["agents_md_bytes"]
