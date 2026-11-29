@@ -3418,11 +3418,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
         encoding="utf-8",
     )
 
-    # Exact 11 Dagster assets preserved + TV compounding telemetry surfaced.
+    # Exact 12 Dagster assets preserved + TV compounding telemetry surfaced.
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 11
+    assert len(asset_names) == 12
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
     tv_snap = snap["tv_half_auto"]
@@ -8413,7 +8413,11 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
         "tier0.live.extended_hours_protected_ratio",
         "tier0.live.open_positions_count",
         "tier0.live.all_shares_protected",
+        "tier0.live.position.unprotected_shares",
+        "tier0.live.position.rule612_compliant",
     }.issubset(set(tel_gap["otel_metric_names"]))
+    assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="ANT"} 1.0' in prom_txt
+    assert 'tier0_live_position_unprotected_shares{side="LONG",symbol="NVDA"} 0.0' in prom_txt
 
     # An incomplete row set cannot establish a flat account or complete coverage.
     tier1_path.write_text('{"live_open_positions_count": 1, "open_positions": []}')
@@ -8426,6 +8430,95 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
     flat = aggregate_paper_farm_performance(tmp_path)["live_tier1_telemetry"]
     assert flat["unprotected_shares_count"] == 0
     assert flat["all_shares_protected"] is True
+
+
+def test_persymbol_bounded_prometheus_and_otel_cardinality_cap(tmp_path: Path) -> None:
+    """Bounded per-symbol Sim/Paper/TCA/Calibration gauges cap core symbols at <=100."""
+    import json
+
+    from tier0_sota.live.performance import (
+        MAX_PERSYMBOL_TELEMETRY_CORE_SYMBOLS,
+        record_paper_farm_telemetry,
+    )
+
+    assert MAX_PERSYMBOL_TELEMETRY_CORE_SYMBOLS == 100
+    catalog = [
+        {"value": f"SYM{i:03d}", "has_tearsheet": True, "in_full_prewall_60": True}
+        for i in range(130)
+    ]
+    core_rows = [
+        {
+            "symbol": f"SYM{i:03d}",
+            "strategy_id": "NAUTILUS_PREWALL_60D",
+            "arm_id": "default_tight",
+            "leg": "COMBINED",
+            "year_regime": "2026_PREWALL_LE_1015",
+            "net_pnl_usd": float(i),
+            "win_rate": 0.55,
+            "profit_factor": 1.4,
+            "trades_count": 5,
+            "trailing_ratchets": 2,
+            "max_lock_tier_max": 2,
+        }
+        for i in range(130)
+    ]
+    (tmp_path / "persymbol_e2e_2020_2026_manifest.json").write_text(
+        json.dumps(
+            {
+                "symbol_catalog": catalog,
+                "core_symbol_rows": core_rows,
+                "postwall_paper_tca_by_symbol": {
+                    "NVDA": {
+                        "fills_count": 4,
+                        "mean_is_bps": 3.5,
+                        "p95_is_bps": 6.2,
+                        "mean_markout_60s_bps": 4.1,
+                    }
+                },
+                "per_symbol_trailing_and_risk": {
+                    "NVDA": {"rth_min_trailing_pct": 0.0018, "overnight_min_trailing_pct": 0.0028}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "tca_parity_reconciliation_manifest.json").write_text(
+        json.dumps(
+            {
+                "strata": [
+                    {
+                        "symbol": "NVDA",
+                        "leg": "LONG",
+                        "session_bucket": "RTH",
+                        "notional_usd": 10000.0,
+                        "slippage_bps_drift": -1.2,
+                        "fill_rate_drift": 0.02,
+                        "parity_within_2x_envelope": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    m = aggregate_paper_farm_performance(tmp_path)
+    assert m["persymbol_telemetry"]["core_symbols_count"] == 100
+    tel = record_paper_farm_telemetry(m)
+    prom = tel["prometheus_text"]
+    assert 'tier0_persymbol_paper_fills_count{symbol="NVDA"} 4.0' in prom
+    assert (
+        'tier0_persymbol_tca_within_2x_envelope{leg="LONG",session_bucket="RTH",symbol="NVDA"} 1.0'
+        in prom
+    )
+    assert 'tier0_persymbol_calibrated_min_trailing_pct{session="RTH",symbol="NVDA"} 0.0018' in prom
+    assert 'symbol="SYM099"' in prom
+    assert 'symbol="SYM100"' not in prom
+    assert {
+        "tier0.persymbol.paper.fills_count",
+        "tier0.persymbol.tca.slippage_drift_bps",
+        "tier0.persymbol.sim.net_pnl_usd",
+        "tier0.persymbol.calibrated_min_trailing_pct",
+    }.issubset(set(tel["otel_metric_names"]))
 
 
 def test_paper_farm_active_ready_rpm_excludes_unready_ibkr(tmp_path: Path) -> None:

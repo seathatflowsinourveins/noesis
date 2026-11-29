@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -699,6 +700,45 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
         except (OverflowError, ValueError):
             session = None
 
+    per_sym_positions: list[dict[str, Any]] = []
+    if rows_available:
+        for position in positions:
+            sym = str(position.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            qty_v = _live_quantity(position.get("qty"), absolute=True)
+            prot_v = _live_quantity(position.get("protected_shares"))
+            unprot_v = _live_quantity(position.get("unprotected_shares"))
+            if unprot_v is None and qty_v is not None and prot_v is not None:
+                unprot_v = max(0.0, qty_v - prot_v)
+            ext_v = _live_quantity(position.get("extended_hours_protective_stop_shares"))
+            if qty_v is not None and ext_v is not None:
+                ext_v = min(qty_v, ext_v)
+            r612_raw = position.get("existing_stops_rule_612_compliant")
+            r612_v = float(1.0 if r612_raw is True else 0.0) if isinstance(r612_raw, bool) else 0.0
+            upl_raw = position.get("unrealized_pl")
+            upl_v = (
+                float(upl_raw)
+                if isinstance(upl_raw, (int, float))
+                and not isinstance(upl_raw, bool)
+                and math.isfinite(float(upl_raw))
+                else 0.0
+            )
+            per_sym_positions.append(
+                {
+                    "symbol": sym,
+                    "side": str(position.get("side") or position.get("broker_side") or "LONG")
+                    .strip()
+                    .upper(),
+                    "qty": qty_v if qty_v is not None else 0.0,
+                    "protected_shares": prot_v if prot_v is not None else 0.0,
+                    "unprotected_shares": unprot_v if unprot_v is not None else 0.0,
+                    "ext_hours_protected_shares": ext_v if ext_v is not None else 0.0,
+                    "rule612_compliant": r612_v,
+                    "unrealized_pl_usd": upl_v,
+                }
+            )
+
     return {
         "present": bool(doc),
         "read_only": doc.get("read_only"),
@@ -713,6 +753,266 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
         "extended_hours_protected_shares": extended,
         "extended_hours_protected_ratio": ratio,
         "all_shares_protected": all_protected,
+        "open_positions": per_sym_positions,
+    }
+
+
+MAX_PERSYMBOL_TELEMETRY_CORE_SYMBOLS = 100
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _collect_persymbol_telemetry(
+    manifest_dir: Path,
+    live_tier1: dict[str, Any],
+    active_trailed: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Collect bounded per-symbol Sim/Paper/TCA/Calibration telemetry for Prometheus & OTel."""
+    live_syms = {
+        str(p["symbol"]).strip().upper()
+        for p in (live_tier1.get("open_positions") or [])
+        if isinstance(p, dict) and p.get("symbol")
+    }
+    active_syms = {
+        str(p["symbol"]).strip().upper()
+        for p in active_trailed
+        if isinstance(p, dict) and p.get("symbol")
+    }
+
+    ps_manifest = _read_json_safe(manifest_dir / "persymbol_e2e_2020_2026_manifest.json")
+    parity_doc = _read_json_safe(manifest_dir / "tca_parity_reconciliation_manifest.json")
+
+    paper_tca_map: dict[str, dict[str, Any]] = {}
+    raw_ptca = ps_manifest.get("postwall_paper_tca_by_symbol")
+    if isinstance(raw_ptca, dict):
+        for sym, row in raw_ptca.items():
+            if isinstance(row, dict):
+                paper_tca_map[str(sym).strip().upper()] = row
+
+    # Aggregate TCA parity strata uniquely by (symbol, leg, session_bucket).
+    parity_grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for item in parity_doc.get("strata") or []:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        leg = str(item.get("leg") or "COMBINED").strip().upper()
+        sess = str(item.get("session_bucket") or "RTH").strip().upper()
+        bucket = parity_grouped.setdefault(
+            (sym, leg, sess),
+            {"notional_sum": 0.0, "slip_num": 0.0, "slip_vals": [], "fill_vals": [], "env": []},
+        )
+        notional = max(0.0, _finite_float(item.get("notional_usd")) or 0.0)
+        slip = _finite_float(item.get("slippage_bps_drift"))
+        fill_d = _finite_float(item.get("fill_rate_drift"))
+        env_v = item.get("parity_within_2x_envelope")
+        if slip is not None:
+            bucket["slip_vals"].append(slip)
+            if notional > 0.0:
+                bucket["notional_sum"] += notional
+                bucket["slip_num"] += slip * notional
+        if fill_d is not None:
+            bucket["fill_vals"].append(fill_d)
+        if isinstance(env_v, bool):
+            bucket["env"].append(env_v)
+
+    tca_parity_rows: list[dict[str, Any]] = []
+    parity_syms: set[str] = set()
+    for (sym, leg, sess), b in sorted(parity_grouped.items()):
+        parity_syms.add(sym)
+        if b["notional_sum"] > 0.0:
+            slip_val = b["slip_num"] / b["notional_sum"]
+        elif b["slip_vals"]:
+            slip_val = sum(b["slip_vals"]) / len(b["slip_vals"])
+        else:
+            slip_val = 0.0
+        fill_val = sum(b["fill_vals"]) / len(b["fill_vals"]) if b["fill_vals"] else 0.0
+        within_2x = 1.0 if (b["env"] and all(b["env"])) else 0.0
+        tca_parity_rows.append(
+            {
+                "symbol": sym,
+                "leg": leg,
+                "session_bucket": sess,
+                "slippage_drift_bps": slip_val,
+                "fill_rate_drift": fill_val,
+                "within_2x_envelope": within_2x,
+            }
+        )
+
+    # Determine bounded symbol allowlist: active paper + live + <=100 core sim symbols.
+    core_candidates: list[str] = []
+    seen_core: set[str] = set()
+    for item in ps_manifest.get("symbol_catalog") or []:
+        if not isinstance(item, dict) or not item.get("value"):
+            continue
+        sym = str(item["value"]).strip().upper()
+        is_core = bool(
+            item.get("has_tearsheet")
+            or item.get("in_full_prewall_60")
+            or item.get("in_bear_2022_2023_13")
+            or item.get("in_calibrated_27")
+            or item.get("has_postwall_paper_tca")
+            or item.get("has_live_tier1_position")
+        )
+        if is_core and sym not in seen_core:
+            seen_core.add(sym)
+            core_candidates.append(sym)
+    bounded_core = core_candidates[:MAX_PERSYMBOL_TELEMETRY_CORE_SYMBOLS]
+    allowed_symbols = live_syms | active_syms | parity_syms | set(paper_tca_map) | set(bounded_core)
+
+    # Read summary parquet if available to hydrate paper TCA fallback & calibrated floors.
+    summary_pq = manifest_dir / "persymbol_unified_summary.parquet"
+    rows_pq = manifest_dir / "persymbol_e2e_2020_2026_rows.parquet"
+    trailing_rows: list[dict[str, Any]] = []
+    trailing_src = ps_manifest.get("per_symbol_trailing_and_risk")
+    if isinstance(trailing_src, dict):
+        for sym, tinfo in sorted(trailing_src.items()):
+            s_up = str(sym).strip().upper()
+            if s_up not in allowed_symbols or not isinstance(tinfo, dict):
+                continue
+            for sess_col, sess_lbl in (
+                ("rth_min_trailing_pct", "RTH"),
+                ("premarket_min_trailing_pct", "PRE_MARKET"),
+                ("afterhours_min_trailing_pct", "AFTER_HOURS"),
+                ("overnight_min_trailing_pct", "OVERNIGHT"),
+            ):
+                fv = _finite_float(tinfo.get(sess_col))
+                if fv is not None:
+                    trailing_rows.append(
+                        {"symbol": s_up, "session": sess_lbl, "min_trailing_pct": fv}
+                    )
+
+    if not paper_tca_map and summary_pq.is_file():
+        try:
+            sdf = pl.read_parquet(summary_pq)
+            for r in sdf.iter_rows(named=True):
+                sym = str(r.get("symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                if (r.get("paper_fills_count") or 0) > 0:
+                    paper_tca_map[sym] = {
+                        "fills_count": r.get("paper_fills_count"),
+                        "mean_is_bps": r.get("paper_mean_is_bps"),
+                        "p95_is_bps": r.get("paper_p95_is_bps"),
+                        "mean_markout_60s_bps": r.get("paper_mean_markout_60s_bps"),
+                    }
+                    allowed_symbols.add(sym)
+        except Exception as exc:  # noqa: BLE001
+            _ = exc
+
+    paper_rows: list[dict[str, Any]] = []
+    for sym in sorted(paper_tca_map):
+        row = paper_tca_map[sym]
+        fills_v = _finite_float(row.get("fills_count")) or 0.0
+        mean_is_v = _finite_float(row.get("mean_is_bps"))
+        p95_is_v = _finite_float(row.get("p95_is_bps"))
+        mk60_v = _finite_float(row.get("mean_markout_60s_bps"))
+        if fills_v <= 0 and mean_is_v is None:
+            continue
+        paper_rows.append(
+            {
+                "symbol": sym,
+                "fills_count": fills_v,
+                "mean_is_bps": mean_is_v if mean_is_v is not None else 0.0,
+                "p95_is_bps": p95_is_v if p95_is_v is not None else 0.0,
+                "markout_60s_bps": mk60_v if mk60_v is not None else 0.0,
+            }
+        )
+
+    # Sim E2E rows (bounded to allowed_symbols and deduplicated per symbol/strategy/leg/regime).
+    sim_dedup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    raw_sim_rows: list[dict[str, Any]] = []
+    if rows_pq.is_file() and allowed_symbols:
+        try:
+            qdf = (
+                pl.scan_parquet(str(rows_pq))
+                .filter(
+                    pl.col("prewall_only").fill_null(False)
+                    & ~pl.col("postwall_observational").fill_null(False)
+                    & pl.col("symbol").is_in(sorted(allowed_symbols))
+                )
+                .select(
+                    [
+                        "symbol",
+                        "strategy_id",
+                        "arm_id",
+                        "leg",
+                        "year_regime",
+                        "net_pnl_usd",
+                        "win_rate",
+                        "profit_factor",
+                        "trades_count",
+                        "trailing_ratchets",
+                        "max_lock_tier_max",
+                    ]
+                )
+                .collect()
+            )
+            raw_sim_rows = qdf.to_dicts()
+        except Exception as exc:  # noqa: BLE001
+            _ = exc
+    if not raw_sim_rows:
+        core_rows = ps_manifest.get("core_symbol_rows")
+        if isinstance(core_rows, list):
+            raw_sim_rows = [
+                r
+                for r in core_rows
+                if isinstance(r, dict)
+                and str(r.get("symbol") or "").strip().upper() in allowed_symbols
+            ]
+
+    for r in raw_sim_rows:
+        sym = str(r.get("symbol") or "").strip().upper()
+        strat = str(r.get("strategy_id") or "").strip()
+        leg = str(r.get("leg") or "COMBINED").strip().upper()
+        regime = str(r.get("year_regime") or "ALL_PREWALL").strip()
+        arm_id = str(r.get("arm_id") or "")
+        if not sym or not strat:
+            continue
+        # Prefer headline S5 arm over secondary arms when deduplicating to protect cardinality.
+        is_headline = (
+            arm_id == "B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL" or strat != "S5_PAPER_RULE_REPLAY_V1"
+        )
+        key = (sym, strat, leg, regime)
+        if key in sim_dedup and not is_headline:
+            continue
+        net_v = _finite_float(r.get("net_pnl_usd"))
+        wr_v = _finite_float(r.get("win_rate"))
+        pf_v = _finite_float(r.get("profit_factor"))
+        tr_v = _finite_float(r.get("trades_count"))
+        rat_v = _finite_float(r.get("trailing_ratchets"))
+        mlt_v = _finite_float(r.get("max_lock_tier_max"))
+        if net_v is None and tr_v is None and rat_v is None and mlt_v is None:
+            continue
+        sim_dedup[key] = {
+            "symbol": sym,
+            "strategy_id": strat,
+            "leg": leg,
+            "regime": regime,
+            "net_pnl_usd": net_v if net_v is not None else 0.0,
+            "win_rate": wr_v if wr_v is not None else 0.0,
+            "profit_factor": pf_v if pf_v is not None else 0.0,
+            "trades_count": tr_v if tr_v is not None else 0.0,
+            "trailing_ratchets": rat_v if rat_v is not None else 0.0,
+            "max_lock_tier": mlt_v if mlt_v is not None else 0.0,
+        }
+
+    return {
+        "core_symbols_cap": MAX_PERSYMBOL_TELEMETRY_CORE_SYMBOLS,
+        "core_symbols_count": len(bounded_core),
+        "paper_tca": paper_rows,
+        "tca_parity_strata": tca_parity_rows,
+        "sim_metrics": [sim_dedup[k] for k in sorted(sim_dedup)],
+        "calibrated_trailing": trailing_rows,
     }
 
 
@@ -1126,6 +1426,9 @@ class PaperPerformanceAggregator:
         combined["ibkr_account_id"] = ibkr.get("account_id") if ibkr_ready else None
 
         live_tier1 = _collect_live_tier1_telemetry(self.manifest_dir)
+        persymbol_telemetry = _collect_persymbol_telemetry(
+            self.manifest_dir, live_tier1, active_trailed
+        )
 
         finos_doc = build_finos_openbb_export(
             lanes,
@@ -1153,6 +1456,7 @@ class PaperPerformanceAggregator:
             "tca_summary": tca_summary,
             "tv_half_auto": tv_half_auto,
             "live_tier1_telemetry": live_tier1,
+            "persymbol_telemetry": persymbol_telemetry,
             "per_lane": lanes,
             "finos_openbb": finos_doc,
         }
@@ -1577,10 +1881,165 @@ def export_prometheus_metrics(
     ):
         Gauge(f"tier0_live_{key}", description, registry=reg).set(live_gauges[key])
 
+    _emit_persymbol_prometheus_gauges(manifest, reg)
+
     prom_text = generate_latest(reg).decode("utf-8")
     if output_path is not None:
         _atomic_write_text(output_path, prom_text)
     return reg, prom_text
+
+
+_LIVE_POSITION_GAUGE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("qty", "tier0_live_position_qty", "Live Tier-1 open shares quantity by symbol and side"),
+    (
+        "protected_shares",
+        "tier0_live_position_protected_shares",
+        "Live Tier-1 protected shares by symbol and side",
+    ),
+    (
+        "unprotected_shares",
+        "tier0_live_position_unprotected_shares",
+        "Live Tier-1 unprotected shares by symbol and side",
+    ),
+    (
+        "ext_hours_protected_shares",
+        "tier0_live_position_ext_hours_protected_shares",
+        "Live Tier-1 extended-hours protected shares by symbol and side",
+    ),
+    (
+        "rule612_compliant",
+        "tier0_live_position_rule612_compliant",
+        "Live Tier-1 Rule-612 stop compliance (1=compliant, 0=non-compliant)",
+    ),
+    (
+        "unrealized_pl_usd",
+        "tier0_live_position_unrealized_pl_usd",
+        "Live Tier-1 position unrealized P&L in USD",
+    ),
+)
+
+_PERSYMBOL_PAPER_GAUGE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("fills_count", "tier0_persymbol_paper_fills_count", "Post-wall Paper Farm fills count"),
+    (
+        "mean_is_bps",
+        "tier0_persymbol_paper_mean_is_bps",
+        "Post-wall Paper Farm mean implementation shortfall (bps)",
+    ),
+    (
+        "p95_is_bps",
+        "tier0_persymbol_paper_p95_is_bps",
+        "Post-wall Paper Farm p95 implementation shortfall (bps)",
+    ),
+    (
+        "markout_60s_bps",
+        "tier0_persymbol_paper_markout_60s_bps",
+        "Post-wall Paper Farm 60s markout (bps)",
+    ),
+)
+
+_PERSYMBOL_TCA_PARITY_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "slippage_drift_bps",
+        "tier0_persymbol_tca_slippage_drift_bps",
+        "Sim shadow-replay vs Paper TCA slippage drift (bps)",
+    ),
+    (
+        "fill_rate_drift",
+        "tier0_persymbol_tca_fill_rate_drift",
+        "Sim shadow-replay vs Paper TCA fill-rate drift",
+    ),
+    (
+        "within_2x_envelope",
+        "tier0_persymbol_tca_within_2x_envelope",
+        "Whether symbol/leg/session parity stays within 2x sim envelope (1=yes, 0=no)",
+    ),
+)
+
+_PERSYMBOL_SIM_GAUGE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("net_pnl_usd", "tier0_persymbol_sim_net_pnl_usd", "Pre-wall Sim E2E net P&L (USD)"),
+    ("win_rate", "tier0_persymbol_sim_win_rate", "Pre-wall Sim E2E win rate"),
+    ("profit_factor", "tier0_persymbol_sim_profit_factor", "Pre-wall Sim E2E profit factor"),
+    ("trades_count", "tier0_persymbol_sim_trades_count", "Pre-wall Sim E2E trades count"),
+    (
+        "trailing_ratchets",
+        "tier0_persymbol_sim_trailing_ratchets",
+        "Pre-wall Sim E2E trailing ratchets count",
+    ),
+    ("max_lock_tier", "tier0_persymbol_sim_max_lock_tier", "Pre-wall Sim E2E max lock tier"),
+)
+
+
+def _emit_persymbol_prometheus_gauges(
+    manifest: dict[str, Any],
+    reg: CollectorRegistry,
+) -> None:
+    live_src = manifest.get("live_tier1_telemetry")
+    live_positions = live_src.get("open_positions") if isinstance(live_src, dict) else []
+    ps_src = manifest.get("persymbol_telemetry")
+    ps = ps_src if isinstance(ps_src, dict) else {}
+
+    live_gauges = {
+        key: Gauge(prom_name, desc, ("symbol", "side"), registry=reg)
+        for key, prom_name, desc in _LIVE_POSITION_GAUGE_SPECS
+    }
+    for pos in live_positions or ():
+        if not isinstance(pos, dict) or not pos.get("symbol"):
+            continue
+        sym = str(pos["symbol"]).strip().upper()
+        side = str(pos.get("side") or "LONG").strip().upper()
+        for key, g in live_gauges.items():
+            g.labels(sym, side).set(float(pos.get(key) or 0.0))
+
+    paper_gauges = {
+        key: Gauge(prom_name, desc, ("symbol",), registry=reg)
+        for key, prom_name, desc in _PERSYMBOL_PAPER_GAUGE_SPECS
+    }
+    for row in ps.get("paper_tca") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        sym = str(row["symbol"]).strip().upper()
+        for key, g in paper_gauges.items():
+            g.labels(sym).set(float(row.get(key) or 0.0))
+
+    parity_gauges = {
+        key: Gauge(prom_name, desc, ("symbol", "leg", "session_bucket"), registry=reg)
+        for key, prom_name, desc in _PERSYMBOL_TCA_PARITY_SPECS
+    }
+    for row in ps.get("tca_parity_strata") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        sym = str(row["symbol"]).strip().upper()
+        leg = str(row.get("leg") or "COMBINED").strip().upper()
+        sess = str(row.get("session_bucket") or "RTH").strip().upper()
+        for key, g in parity_gauges.items():
+            g.labels(sym, leg, sess).set(float(row.get(key) or 0.0))
+
+    sim_gauges = {
+        key: Gauge(prom_name, desc, ("symbol", "strategy_id", "leg", "regime"), registry=reg)
+        for key, prom_name, desc in _PERSYMBOL_SIM_GAUGE_SPECS
+    }
+    for row in ps.get("sim_metrics") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        sym = str(row["symbol"]).strip().upper()
+        strat = str(row.get("strategy_id") or "UNKNOWN").strip()
+        leg = str(row.get("leg") or "COMBINED").strip().upper()
+        regime = str(row.get("regime") or "ALL_PREWALL").strip()
+        for key, g in sim_gauges.items():
+            g.labels(sym, strat, leg, regime).set(float(row.get(key) or 0.0))
+
+    g_cal = Gauge(
+        "tier0_persymbol_calibrated_min_trailing_pct",
+        "Pre-wall calibrated 24/5 minimum trailing stop percentage by symbol and session",
+        ("symbol", "session"),
+        registry=reg,
+    )
+    for row in ps.get("calibrated_trailing") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        sym = str(row["symbol"]).strip().upper()
+        sess = str(row.get("session") or "RTH").strip().upper()
+        g_cal.labels(sym, sess).set(float(row.get("min_trailing_pct") or 0.0))
 
 
 def record_otel_metrics(
@@ -1858,6 +2317,8 @@ def record_otel_metrics(
         for key, value in _live_coverage_gauges(manifest).items():
             meter.create_gauge(f"tier0.live.{key}", unit="").set(value, t1_attrs)
 
+        _emit_persymbol_otel_gauges(manifest, meter)
+
         recorded_names: list[str] = []
         point_count = 0
         if owned_provider:
@@ -1877,6 +2338,95 @@ def record_otel_metrics(
         "otel_data_points": point_count,
         "otel_otlp_exported": otlp_exported,
     }
+
+
+def _otel_name_from_prom(prom_name: str, prefix_dot: str, prefix_prom: str) -> str:
+    return prefix_dot + prom_name.removeprefix(prefix_prom)
+
+
+def _emit_persymbol_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
+    live_src = manifest.get("live_tier1_telemetry")
+    live_positions = live_src.get("open_positions") if isinstance(live_src, dict) else []
+    ps_src = manifest.get("persymbol_telemetry")
+    ps = ps_src if isinstance(ps_src, dict) else {}
+
+    live_g = {
+        key: meter.create_gauge(
+            _otel_name_from_prom(prom_name, "tier0.live.position.", "tier0_live_position_"),
+            unit="",
+        )
+        for key, prom_name, _ in _LIVE_POSITION_GAUGE_SPECS
+    }
+    for pos in live_positions or ():
+        if not isinstance(pos, dict) or not pos.get("symbol"):
+            continue
+        attrs = {
+            "symbol": str(pos["symbol"]).strip().upper(),
+            "side": str(pos.get("side") or "LONG").strip().upper(),
+        }
+        for key, g in live_g.items():
+            g.set(float(pos.get(key) or 0.0), attrs)
+
+    paper_g = {
+        key: meter.create_gauge(
+            _otel_name_from_prom(prom_name, "tier0.persymbol.paper.", "tier0_persymbol_paper_"),
+            unit="",
+        )
+        for key, prom_name, _ in _PERSYMBOL_PAPER_GAUGE_SPECS
+    }
+    for row in ps.get("paper_tca") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        attrs = {"symbol": str(row["symbol"]).strip().upper()}
+        for key, g in paper_g.items():
+            g.set(float(row.get(key) or 0.0), attrs)
+
+    parity_g = {
+        key: meter.create_gauge(
+            _otel_name_from_prom(prom_name, "tier0.persymbol.tca.", "tier0_persymbol_tca_"),
+            unit="",
+        )
+        for key, prom_name, _ in _PERSYMBOL_TCA_PARITY_SPECS
+    }
+    for row in ps.get("tca_parity_strata") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        attrs = {
+            "symbol": str(row["symbol"]).strip().upper(),
+            "leg": str(row.get("leg") or "COMBINED").strip().upper(),
+            "session_bucket": str(row.get("session_bucket") or "RTH").strip().upper(),
+        }
+        for key, g in parity_g.items():
+            g.set(float(row.get(key) or 0.0), attrs)
+
+    sim_g = {
+        key: meter.create_gauge(
+            _otel_name_from_prom(prom_name, "tier0.persymbol.sim.", "tier0_persymbol_sim_"),
+            unit="",
+        )
+        for key, prom_name, _ in _PERSYMBOL_SIM_GAUGE_SPECS
+    }
+    for row in ps.get("sim_metrics") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        attrs = {
+            "symbol": str(row["symbol"]).strip().upper(),
+            "strategy_id": str(row.get("strategy_id") or "UNKNOWN").strip(),
+            "leg": str(row.get("leg") or "COMBINED").strip().upper(),
+            "regime": str(row.get("regime") or "ALL_PREWALL").strip(),
+        }
+        for key, g in sim_g.items():
+            g.set(float(row.get(key) or 0.0), attrs)
+
+    g_cal = meter.create_gauge("tier0.persymbol.calibrated_min_trailing_pct", unit="")
+    for row in ps.get("calibrated_trailing") or ():
+        if not isinstance(row, dict) or not row.get("symbol"):
+            continue
+        attrs = {
+            "symbol": str(row["symbol"]).strip().upper(),
+            "session": str(row.get("session") or "RTH").strip().upper(),
+        }
+        g_cal.set(float(row.get("min_trailing_pct") or 0.0), attrs)
 
 
 def record_paper_farm_telemetry(

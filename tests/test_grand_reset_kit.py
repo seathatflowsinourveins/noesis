@@ -2359,7 +2359,20 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
         assert not (abs(15.0) > 8.0 and abs(liquid_val) <= 8.0)
     assert abs(-12.0) > 8.0 and abs(-4.0) <= 8.0
     assert "Tier0LiveUnprotectedSharesDetected" in rules_by_alert
+    assert "Tier0LiveSymbolUnprotectedShares" in rules_by_alert
     assert "Tier0LiveExtendedHoursUnprotected" in rules_by_alert
+    assert (
+        REPO_ROOT
+        / "docker"
+        / "grafana"
+        / "dashboards"
+        / "tier0-persymbol-performance-manifest.json"
+    ).is_file()
+    scratchpad_src = (REPO_ROOT / "docker" / "marimo" / "scratchpad.py").read_text(encoding="utf-8")
+    assert "persymbol_manifest.duckdb" in scratchpad_src
+    assert "enable_external_access" in scratchpad_src
+    cfg_ui_src = (REPO_ROOT / "scripts" / "configure_paper_farm_ui.sh").read_text(encoding="utf-8")
+    assert "persymbol_manifest.duckdb" in cfg_ui_src
 
     # preflight_resume.{sh,ps1} monitor 7 services + 7 timers (active, enabled, service Result)
     # and enforce Docker container health != unhealthy.

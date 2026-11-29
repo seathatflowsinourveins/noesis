@@ -36,6 +36,7 @@ def test_dagster_definitions_schedule_and_risk_attestation() -> None:
         "adr_governance_and_graph_sync",
         "sim_vs_paper_parity_reconciliation",
         "frontier_trigger_telemetry",
+        "persymbol_performance_manifest",
     }
     # frontier_trigger_telemetry must depend on sim_vs_paper_parity_reconciliation so daily runs
     # always write fresh tca_calibration_manifest.json before reading it.
@@ -146,13 +147,14 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 11
+    assert len(asset_names) == 12
     assert {
         "adr_governance_and_graph_sync",
         "sim_vs_paper_parity_reconciliation",
         "shadow_replay_tca_parity_reconciliation",
         "frontier_trigger_telemetry",
         "compounding_self_reflection_snapshot",
+        "persymbol_performance_manifest",
     }.issubset(set(asset_names))
 
     manifests_dir = tmp_path / "manifests"
@@ -660,3 +662,41 @@ def test_prewall_backtest_launchpad_job_and_unified_manifest(
     assert manifest_doc["nautilus_v2"]["compounding_run_id"] == "test-run-001"
     assert manifest_doc["quantconnect_lean"]["report_present"] is True
     assert manifest_doc["tradingview_official_v4"]["present"] is True
+
+
+def test_persymbol_performance_manifest_dagster_asset_offline(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dagster import materialize
+
+    from tier0_sota.definitions import (
+        paper_farm_performance_snapshot,
+        persymbol_performance_manifest,
+        prewall_pit_audit,
+        risk_kernel_sha256_attestation,
+        shadow_replay_tca_parity_reconciliation,
+        unified_sota_backtest_manifest,
+    )
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
+    res = materialize(
+        [
+            prewall_pit_audit,
+            risk_kernel_sha256_attestation,
+            paper_farm_performance_snapshot,
+            shadow_replay_tca_parity_reconciliation,
+            unified_sota_backtest_manifest,
+            persymbol_performance_manifest,
+        ]
+    )
+    assert res.success is True
+    out = res.output_for_node("persymbol_performance_manifest")
+    assert isinstance(out, dict)
+    assert out["paper_only"] is True
+    assert out["live_execution_enabled"] is False
+    assert out["risk_kernel_sha256_match"] is True
+    manifests = tmp_path / "manifests"
+    assert (manifests / "persymbol_e2e_2020_2026_manifest.json").is_file()
+    assert (manifests / "persymbol_e2e_2020_2026_rows.parquet").is_file()
+    assert (manifests / "persymbol_unified_summary.parquet").is_file()

@@ -580,8 +580,31 @@ def test_grafana_dashboards_templating_and_justfile_persymbol_wiring() -> None:
 
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "persymbol-e2e-manifest *args:" in just_text
+    assert "persymbol-inspect symbol=" in just_text
+    assert "persymbol-dashboard-audit backend=" in just_text
     assert "scripts/build_persymbol_e2e_manifest.py" in just_text
     assert "compose_up_wait --force-recreate grafana" in just_text
+
+    ps_dash = json.loads(
+        (
+            REPO_ROOT
+            / "docker"
+            / "grafana"
+            / "dashboards"
+            / "tier0-persymbol-performance-manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert ps_dash["uid"] == "tier0-persymbol-performance-manifest"
+    assert ps_dash["version"] == 1
+    ps_vars = {v["name"]: v for v in ps_dash["templating"]["list"]}
+    assert {"symbol", "lane", "regime", "strategy_id"}.issubset(set(ps_vars))
+    assert ps_vars["symbol"]["multi"] is True and ps_vars["symbol"]["includeAll"] is True
+    ps_panels = ps_dash["panels"]
+    assert len(ps_panels) == 13
+    assert all(p.get("type") != "text" for p in ps_panels)
+    loki_panels = [p for p in ps_panels if (p.get("datasource") or {}).get("uid") == "tier0-loki"]
+    assert len(loki_panels) == 1
+    assert "$symbol" in loki_panels[0]["targets"][0]["expr"]
 
 
 def test_persymbol_manifest_ingests_h111_h112_autoreverse_and_mlflow_links(
@@ -1000,3 +1023,243 @@ def test_persymbol_manifest_hydrates_h114_and_append_only_indicator_profiles(
     assert mlf_links["H115_WAVE3_DECOUPLED_SSR_INVERSE"]["run_url"].endswith(
         "/#/experiments/16/runs/run-h115-016"
     )
+
+
+def test_persymbol_4lane_unified_summary_provenance_and_tca_parity(
+    tmp_path: Path,
+) -> None:
+    """Verify BacktestRunManifestV1 provenance, 4-lane join & persymbol_unified_summary.parquet."""
+    manifests = tmp_path / "manifests"
+    pack_dir = manifests / "tv_sota_pack"
+    pack_dir.mkdir(parents=True)
+
+    # 1. Pre-wall calibration DuckDB + H114 per_symbol dossier.
+    cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
+    with duckdb.connect(str(cal_db)) as con:
+        con.execute(
+            """
+            CREATE TABLE latest_per_symbol_min_trailing (
+                symbol VARCHAR, category VARCHAR, archetype VARCHAR, preferred_side VARCHAR,
+                natr_pct DOUBLE, rth_min_trailing_pct DOUBLE, premarket_min_trailing_pct DOUBLE,
+                afterhours_min_trailing_pct DOUBLE, overnight_min_trailing_pct DOUBLE
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO latest_per_symbol_min_trailing VALUES "
+            "('NVDA', 'PREMARKET_CATALYST_LEADER', 'EARLY_IGNITION', 'LONG', "
+            "0.0062, 0.0018, 0.0023, 0.0023, 0.0028)"
+        )
+        con.execute(
+            """
+            CREATE TABLE latest_per_symbol_indicator_profiles (
+                symbol VARCHAR, primary_bar_interval VARCHAR, confirmation_bar_interval VARCHAR,
+                atr_period INTEGER, rvol_window_bars INTEGER, r_lock_preset VARCHAR,
+                min_reentry_lock_tier INTEGER, reentry_cooldown_secs INTEGER,
+                rth_min_trailing_pct DOUBLE, adaptive_breakeven_trigger_pct DOUBLE,
+                fast_sell_non_noise_reversal_pct DOUBLE, spread_bps DOUBLE,
+                ultra_liquid_tier BOOLEAN
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO latest_per_symbol_indicator_profiles VALUES "
+            "('NVDA', '1m', '5m', 14, 10, 'default_tight', 2, 60, "
+            "0.0018, 0.0025, 0.0018, 5.0, true)"
+        )
+
+    (manifests / "h114_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H114_WAVE2",
+                "prewall_cutoff_iso": "2026-10-15",
+                "verdict": {"overall_verdict": "DISCARD"},
+                "sim_modules_diagnostics": {"active_modules": ["RegShoRule201SsrModule"]},
+                "per_symbol": {
+                    "NVDA": {
+                        "trades_count": 12,
+                        "wins_count": 8,
+                        "losses_count": 4,
+                        "win_rate": 0.6667,
+                        "net_pnl_usd": 310.5,
+                        "profit_factor": 2.1,
+                        "trailing_ratchets": 5,
+                        "max_lock_tier": 3,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Post-wall Paper TCA fills + supervised stops + shadow-replay parity strata.
+    with duckdb.connect(str(manifests / "paper_lane_pa1.duckdb")) as con:
+        con.execute(
+            """
+            CREATE TABLE paper_tca_fills (
+                ts_utc VARCHAR, account VARCHAR, broker_order_id VARCHAR, symbol VARCHAR,
+                filled_qty DOUBLE, fill_price DOUBLE, execution_bps DOUBLE, delay_bps DOUBLE,
+                implementation_shortfall_bps DOUBLE, markout_60s_bps DOUBLE,
+                total_net_cost_bps DOUBLE, commission_usd DOUBLE, borrow_fee_usd DOUBLE
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO paper_tca_fills VALUES
+            ('2026-11-28T15:00:00Z', 'ALPACA_PA1', 'ord-1', 'NVDA', 100.0, 130.0,
+             2.0, 1.0, 3.0, 4.0, 3.2, 0.0, 0.0),
+            ('2026-11-28T15:05:00Z', 'ALPACA_PA1', 'ord-2', 'NVDA', 1.0, 130.0,
+             20.0, 1.0, 21.0, 1.0, 21.2, 0.0, 0.0)
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE paper_supervised_stops (
+                ts_utc VARCHAR, account VARCHAR, lane_id VARCHAR, broker_order_id VARCHAR,
+                symbol VARCHAR, side VARCHAR, qty DOUBLE, session VARCHAR,
+                protective_stop_mode VARCHAR, ref_price DOUBLE, stop_price DOUBLE,
+                stop_limit_price DOUBLE, collar_bps DOUBLE, max_loss_pct DOUBLE, status VARCHAR
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO paper_supervised_stops VALUES
+            ('2026-11-28T15:00:01Z', 'ALPACA_PA1', 'L1', 'ord-1', 'NVDA', 'LONG', 100.0,
+             'RTH', 'COLLARED_STOP_LIMIT_SUPERVISED', 130.0, 128.0, 127.6, 35.0, 0.015, 'ACTIVE')
+            """
+        )
+
+    (manifests / "tca_parity_reconciliation_manifest.json").write_text(
+        json.dumps(
+            {
+                "strata": [
+                    {
+                        "symbol": "NVDA",
+                        "leg": "LONG",
+                        "session_bucket": "RTH",
+                        "notional_usd": 13000.0,
+                        "slippage_bps_drift": -1.5,
+                        "fill_rate_drift": 0.05,
+                        "stop_trigger_drift": 0.0,
+                        "pnl_attribution_drift": 2.0,
+                        "parity_within_2x_envelope": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. Active Paper trailed positions + TV staged + Live Tier-1 telemetry.
+    (manifests / "finos_paper_farm_performance.json").write_text(
+        json.dumps(
+            {
+                "tv_half_auto": {
+                    "active_trailed_positions": [
+                        {
+                            "symbol": "SNDK",
+                            "account": "ALPACA_PA3",
+                            "lane_id": "L3",
+                            "side": "LONG",
+                            "qty": 1.0,
+                            "lock_tier": 2,
+                            "fast_sell_armed": True,
+                            "order_mode": "STOP_LIMIT",
+                            "outside_rth": True,
+                            "active_session": "OVERNIGHT",
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pack_dir / "live_half_auto_tickets.json").write_text(
+        json.dumps({"tickets": [{"symbol": "NVDA", "readiness": "READY_HALF_AUTO"}]}),
+        encoding="utf-8",
+    )
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "NVDA",
+                        "rank": 1,
+                        "score": 88.5,
+                        "rvol": 3.4,
+                        "darkpool_trf_ratio": 0.42,
+                        "calibrated_category": "PREMARKET_CATALYST_LEADER",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_session": "CLOSED",
+                "generated_at_utc": "2026-11-29T17:00:00Z",
+                "open_positions": [
+                    {
+                        "symbol": "ANT",
+                        "side": "LONG",
+                        "qty": 9,
+                        "protected_shares": 8,
+                        "unprotected_shares": 1,
+                        "extended_hours_protective_stop_shares": 0,
+                        "existing_stops_rule_612_compliant": False,
+                        "unrealized_pl": 10.07,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    prov = doc["provenance"]
+    assert prov["schema_version"] == "tier0.backtest_run_manifest.v1"
+    assert prov["risk_kernel_sha256"] == mod.EXPECTED_RISK_SHA256
+    assert prov["split_config"]["prewall_cutoff"] == "2026-10-15"
+    assert prov["paper_only"] is True and prov["live_execution_enabled"] is False
+    assert len(prov["dataset_digest"]) >= 16
+
+    # Verify Perold order/notional-weighted IS & stops joined in per_symbol_tca_parity.
+    nvda_tca = doc["per_symbol_tca_parity"]["NVDA"]
+    assert nvda_tca["postwall_observational"] is True
+    assert nvda_tca["segregated_from_prewall"] is True
+    assert nvda_tca["mean_is_bps"] == pytest.approx(12.0)
+    assert nvda_tca["notional_weighted_is_bps"] < 4.0
+    assert nvda_tca["supervised_stops"]["stops_count"] == 1
+    assert nvda_tca["supervised_stops"]["rule_612_compliant"] is True
+    assert nvda_tca["parity_within_2x_envelope"] is True
+
+    assert doc["per_symbol_live_tier1"]["ANT"]["unprotected_shares"] == 1.0
+    assert doc["per_symbol_live_tier1"]["ANT"]["rule_612_compliant"] is False
+    assert doc["per_symbol_active_paper_positions"]["SNDK"]["max_lock_tier"] == 2
+    assert doc["per_symbol_tv_staged"]["NVDA"]["movers_rank"] == 1
+
+    summary_path = manifests / "persymbol_unified_summary.parquet"
+    assert summary_path.is_file()
+    sdf = pl.read_parquet(summary_path)
+    assert dict(sdf.schema) == mod.UNIFIED_SUMMARY_SCHEMA
+    assert sdf.height == 3  # ANT, NVDA, SNDK (1 row per symbol across all 4 lanes)
+    assert sdf.filter(~pl.col("sim_prewall_only")).height == 0
+    assert sdf.filter(~pl.col("paper_postwall_observational")).height == 0
+
+    nvda_s = sdf.filter(pl.col("symbol") == "NVDA").to_dicts()[0]
+    assert nvda_s["primary_bar_interval"] == "1m"
+    assert nvda_s["atr_period"] == 14
+    assert nvda_s["h114_sim_modules_active"] is True
+    assert nvda_s["sim_net_pnl_usd"] == pytest.approx(310.5)
+    assert nvda_s["paper_notional_weighted_is_bps"] < 4.0
+    assert nvda_s["tv_staged_tickets_count"] == 1
+    assert nvda_s["tv_movers_rank"] == 1
+
+    ant_s = sdf.filter(pl.col("symbol") == "ANT").to_dicts()[0]
+    assert ant_s["live_tier1_has_position"] is True
+    assert ant_s["live_tier1_unprotected_shares"] == pytest.approx(1.0)
+    assert ant_s["live_tier1_rule_612_compliant"] is False

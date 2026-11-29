@@ -1433,6 +1433,94 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     }
 
 
+@asset(
+    group_name="sim_backtest",
+    deps=[
+        prewall_pit_audit,
+        paper_farm_performance_snapshot,
+        shadow_replay_tca_parity_reconciliation,
+        unified_sota_backtest_manifest,
+    ],
+)
+def persymbol_performance_manifest() -> dict[str, object]:
+    """Materialize unified 4-lane Per-Symbol E2E manifest & Parquet summary (12th active asset)."""
+    from scripts.build_persymbol_e2e_manifest import build_persymbol_e2e_manifest
+
+    data_root = _resolve_data_root()
+    manifests_dir = data_root / "manifests"
+    out_manifest = manifests_dir / "persymbol_e2e_2020_2026_manifest.json"
+    doc = build_persymbol_e2e_manifest(data_root=data_root, manifest_path=out_manifest)
+
+    mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    mlflow_logged = False
+    mlflow_run_id: str | None = None
+    mlflow_error: str | None = None
+    offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
+    if not offline:
+        try:
+            import mlflow
+
+            mlflow.set_tracking_uri(mlflow_uri)
+            mlflow.set_experiment("tier0-sota-persymbol-performance-manifest")
+            with mlflow.start_run(run_name="persymbol-performance-manifest") as active_run:
+                mlflow_run_id = str(active_run.info.run_id)
+                mlflow.set_tags(
+                    {
+                        "schema_version": str(doc.get("schema_version") or ""),
+                        "prewall_cutoff_iso": str(doc.get("prewall_cutoff_iso") or ""),
+                        "zero_crypto": "true",
+                        "zero_custom_html_js": "true",
+                        "paper_only": "true",
+                        "live_execution_enabled": "false",
+                        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                    }
+                )
+                mlflow.log_metrics(
+                    {
+                        "unique_symbols_count": float(doc.get("unique_symbols_count") or 0),
+                        "core_symbols_count": float(doc.get("core_symbols_count") or 0),
+                        "parquet_rows_count": float(doc.get("parquet_rows_count") or 0),
+                        "unified_summary_rows_count": float(
+                            doc.get("unified_summary_rows_count") or 0
+                        ),
+                        "tca_parity_symbols_count": float(
+                            len(doc.get("per_symbol_tca_parity") or {})
+                        ),
+                        "live_tier1_symbols_count": float(
+                            len(doc.get("per_symbol_live_tier1") or {})
+                        ),
+                    }
+                )
+                mlflow.log_artifact(str(out_manifest), artifact_path="persymbol_manifest")
+                mlflow_logged = True
+        except Exception as exc:
+            mlflow_error = str(exc)
+
+    return cast(
+        dict[str, object],
+        _sanitize_no_home_leaks(
+            {
+                "schema_version": doc.get("schema_version"),
+                "manifest_path": str(out_manifest),
+                "parquet_rows_path": doc.get("parquet_rows_path"),
+                "unified_summary_parquet_path": doc.get("unified_summary_parquet_path"),
+                "generated_at_utc": doc.get("generated_at_utc"),
+                "prewall_cutoff_iso": doc.get("prewall_cutoff_iso"),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "risk_kernel_sha256_match": doc.get("risk_kernel_sha256_match"),
+                "unique_symbols_count": doc.get("unique_symbols_count"),
+                "core_symbols_count": doc.get("core_symbols_count"),
+                "parquet_rows_count": doc.get("parquet_rows_count"),
+                "unified_summary_rows_count": doc.get("unified_summary_rows_count"),
+                "mlflow_logged": mlflow_logged,
+                "mlflow_run_id": mlflow_run_id,
+                "mlflow_error": mlflow_error,
+            }
+        ),
+    )
+
+
 _COMPOUNDING_ASSET_SELECTION = [
     prewall_pit_audit,
     risk_kernel_sha256_attestation,
@@ -1450,6 +1538,7 @@ _BACKTEST_LAUNCHPAD_ASSET_SELECTION = [
     risk_kernel_sha256_attestation,
     prewall_backtest_suite_run,
     unified_sota_backtest_manifest,
+    persymbol_performance_manifest,
 ]
 
 NONSTOP_COMPOUNDING_TIMER_SPEC: dict[str, object] = {
@@ -1468,6 +1557,7 @@ _FRONTIER_AND_PARITY_ASSET_SELECTION = [
     adr_governance_and_graph_sync,
     sim_vs_paper_parity_reconciliation,
     frontier_trigger_telemetry,
+    persymbol_performance_manifest,
 ]
 
 compounding_reflection_job = define_asset_job(
@@ -1524,6 +1614,7 @@ defs = Definitions(
         *_COMPOUNDING_ASSET_SELECTION,
         prewall_backtest_suite_run,
         unified_sota_backtest_manifest,
+        persymbol_performance_manifest,
     ],
     jobs=[
         compounding_reflection_job,

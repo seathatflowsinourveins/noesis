@@ -199,6 +199,17 @@ groups:
           summary: "Tier-0 LIVE Tier-1 unprotected shares detected ({{ $value }} shares)"
           description: "Read-only Tier-1 live account telemetry detected open shares lacking active protective stop coverage (ADR-0029 lossless invariant violated)."
 
+      - alert: Tier0LiveSymbolUnprotectedShares
+        expr: tier0_live_position_unprotected_shares > 0
+        for: 30s
+        labels:
+          severity: critical
+          category: lossless_trailing
+          lane: live
+        annotations:
+          summary: "Tier-0 LIVE Tier-1 unprotected shares on {{ $labels.symbol }} ({{ $labels.side }}): {{ $value }} shares"
+          description: "Read-only Tier-1 live account telemetry detected {{ $value }} unprotected shares on {{ $labels.symbol }} ({{ $labels.side }}), violating ADR-0029 lossless coverage."
+
       - alert: Tier0LiveExtendedHoursUnprotected
         expr: min(tier0_live_extended_hours_protected_ratio) < 1 and max(tier0_live_open_positions_count) > 0
         for: 1m

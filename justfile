@@ -1462,6 +1462,98 @@ sim-tearsheets:
 persymbol-e2e-manifest *args:
     {{uv_run}} python scripts/build_persymbol_e2e_manifest.py {{args}}
 
+# Inspect 4-lane Per-Symbol scorecard (Sim, Paper TCA/Parity, TV Half-Auto, Live Tier-1) + portal URLs
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+persymbol-inspect symbol="NVDA":
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    import polars as pl
+
+    sym = (sys.argv[1] if len(sys.argv) > 1 else "NVDA").strip().upper()
+    root = Path(
+        os.environ.get("TIER0_DATA_ROOT", "").strip()
+        or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+    )
+    manifests = root / "manifests"
+    m_path = manifests / "persymbol_e2e_2020_2026_manifest.json"
+    s_path = manifests / "persymbol_unified_summary.parquet"
+    doc = json.loads(m_path.read_text(encoding="utf-8")) if m_path.is_file() else {}
+    row: dict[str, object] = {}
+    if s_path.is_file():
+        hits = pl.scan_parquet(str(s_path)).filter(pl.col("symbol") == sym).collect()
+        if hits.height > 0:
+            row = hits.to_dicts()[0]
+    scorecard = {
+        "symbol": sym,
+        "summary_row": row,
+        "trailing_and_risk": (doc.get("per_symbol_trailing_and_risk") or {}).get(sym),
+        "tca_parity": (doc.get("per_symbol_tca_parity") or {}).get(sym),
+        "active_paper_positions": (doc.get("per_symbol_active_paper_positions") or {}).get(sym),
+        "tv_staged": (doc.get("per_symbol_tv_staged") or {}).get(sym),
+        "live_tier1": (doc.get("per_symbol_live_tier1") or {}).get(sym),
+        "portal_urls": {
+            "finos_workspace": "http://localhost:1420/",
+            "grafana_persymbol": f"http://127.0.0.1:3001/d/tier0-persymbol-performance-manifest?var-symbol={sym}",
+            "duckdb_ui": "http://127.0.0.1:4213/",
+            "caddy_tearsheet": row.get("tearsheet_html_url") or "http://127.0.0.1:8793/tearsheets/",
+            "mlflow_run": row.get("mlflow_run_url") or "http://127.0.0.1:5000/",
+        },
+    }
+    print(json.dumps(scorecard, indent=2, default=str))
+
+# Audit Per-Symbol Grafana dashboard JSON, PromQL metric parity, Prometheus alert rules & optional OpenBB backend
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+persymbol-dashboard-audit backend="":
+    import json
+    import re
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+    import yaml
+
+    arg_backend = sys.argv[1].strip() if len(sys.argv) > 1 else ""
+    backend_dir = Path(arg_backend) if arg_backend else (Path.home() / "sota-data" / "openbb-tier0-backend")
+    dash = json.loads(
+        Path("docker/grafana/dashboards/tier0-persymbol-performance-manifest.json").read_text(encoding="utf-8")
+    )
+    vars_by_name = {v["name"]: v for v in dash["templating"]["list"]}
+    assert {"symbol", "lane", "regime", "strategy_id"}.issubset(vars_by_name), list(vars_by_name)
+    panels = dash["panels"]
+    assert len(panels) == 13, f"Expected 13 panels, got {len(panels)}"
+    assert all(p.get("type") != "text" for p in panels)
+    loki_panels = [p for p in panels if (p.get("datasource") or {}).get("uid") == "tier0-loki"]
+    assert loki_panels and any("$symbol" in str(t.get("expr", "")) for t in loki_panels[0].get("targets", []))
+    perf_src = Path("src/tier0_sota/live/performance.py").read_text(encoding="utf-8")
+    prom_metrics = set(re.findall(r"tier0_[a-z0-9_]+", perf_src))
+    referenced = {
+        m
+        for p in panels
+        if (p.get("datasource") or {}).get("uid") == "tier0-prometheus"
+        for t in p.get("targets", [])
+        for m in re.findall(r"\btier0_[a-z0-9_]+\b", str(t.get("expr", "")))
+    }
+    missing = sorted(m for m in referenced if m not in prom_metrics)
+    assert not missing, f"PromQL references metrics not emitted in performance.py: {missing}"
+    rules_doc = yaml.safe_load(Path("docker/prometheus_rules.yml").read_text(encoding="utf-8"))
+    alerts = {r["alert"] for g in rules_doc["groups"] for r in g["rules"] if "alert" in r}
+    assert "Tier0LiveSymbolUnprotectedShares" in alerts
+    print(
+        f"PERSYMBOL_DASHBOARD_AUDIT_OK panels={len(panels)} "
+        f"promql_metrics={len(referenced)} alerts={len(alerts)}"
+    )
+    if backend_dir.is_dir():
+        just_exe = shutil.which("just") or "just"
+        rc = subprocess.run([just_exe, "dashboard-audit", str(backend_dir)], check=False).returncode
+        if rc != 0:
+            raise SystemExit(rc)
+    else:
+        print(f"SKIP_EXTERNAL_BACKEND_NOT_FOUND={backend_dir}")
+
 # Run causal pre-wall early-mover Optuna/MLflow compounding & NVDA premarket historical audit
 compound-early-movers *args:
     {{uv_run}} python scripts/run_early_mover_compounding.py {{if args == "" { "--once" } else { args }}}
