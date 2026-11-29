@@ -82,6 +82,10 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
         "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
         "scripts/grand_reset/01_wsl_bootstrap.sh",
+        "scripts/grand_reset/clean_legacy_hooks.sh",
+        "scripts/remote/setup_noesis_wsl_remote_host.sh",
+        "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
+        "scripts/remote/noesis_remote_doctor.sh",
     ],
     "L1": [
         "src/tier0_sota/discovery.py",
@@ -243,9 +247,13 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "grand_reset_00": "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "grand_reset_01": "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
     "grand_reset_01_wsl": "scripts/grand_reset/01_wsl_bootstrap.sh",
+    "grand_reset_clean_legacy_hooks": "scripts/grand_reset/clean_legacy_hooks.sh",
     "grand_reset_02": "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
     "grand_reset_03": "scripts/grand_reset/03_hosted_stack_tv_paper.ps1",
     "grand_reset_verify": "scripts/grand_reset/verify_grand_reset.ps1",
+    "remote_wsl_setup": "scripts/remote/setup_noesis_wsl_remote_host.sh",
+    "remote_windows_tailscale_serve": "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
+    "remote_doctor": "scripts/remote/noesis_remote_doctor.sh",
     "preflight_resume_ps1": "scripts/preflight_resume.ps1",
     "preflight_resume_sh": "scripts/preflight_resume.sh",
     "post_restart_resume_playbook": "docs/POST_RESTART_RESUME_PLAYBOOK.md",
@@ -2311,6 +2319,12 @@ def build_llm_harness_manifest(
         "orca_practice": {
             "config_file": "orca.yaml",
             "workspaces_dir": "Z:\\workspaces",
+            "wsl_workspaces_dir": "/mnt/z/workspaces",
+            "wsl_ext4_vhdx_path": "Z:\\WSL\\Noesis-SOTA\\ext4.vhdx",
+            "wsl_orca_serve_endpoint": "127.0.0.1:6768",
+            "windows_orca_desktop_port": 6770,
+            "browser_capability": "browser.headless.v1",
+            "agent_permission_default": "auto",
             "worktree_base_path_command": (
                 "orca project setup-update --setup <setup-id> --worktree-base-path "
                 "/mnt/z/workspaces"
@@ -2322,7 +2336,7 @@ def build_llm_harness_manifest(
             "zero_self_invented_hooks": zero_hooks,
             "hooks_policy": (
                 "Preserve only official upstream Orca status hooks "
-                "(~/.orca/agent-hooks/ -> orca-agent-hook.exe); zero custom repo runtime hooks."
+                "(~/.orca/agent-hooks/ on WSL2/macOS/Windows); zero custom repo runtime hooks."
             ),
             "governance_spine_agent": "tier0-grand-central",
             "governance_spine_skills": governance_spine_skills,
@@ -2400,6 +2414,7 @@ def build_llm_harness_manifest(
             "strict_docs_build": "just docs-build",
             "security_suite": "just security",
             "fnox_check": "just fnox-check",
+            "orca_doctor": "just orca-doctor",
             "symbolic_crosshair": "just crosshair",
             "allure_test_report": "just test-report",
             "mutation_audit_risk": "just mutate-risk",

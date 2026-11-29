@@ -4,7 +4,8 @@ Single-command recovery and fresh-session grounding guide for the standalone `Z:
 
 - **Canonical Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, origin `seathatflowsinourveins/noesis`, branch `main`)
 - **Shared Data & Manifests:** `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT`)
-- **Orca Workspaces Root:** `Z:\workspaces` (configured per setup via `orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces`)
+- **Orca Disk-Z Split:** Runtime, SQLite profile DBs & Unix sockets stay on WSL2 `ext4` (`Z:\WSL\Noesis-SOTA\ext4.vhdx` -> `~/.config/orca`, `~/.orca`); shared repos & worktrees live on `Z:\workspaces` (`/mnt/z/workspaces`, configured via `orca project setup-update --setup <setup-id> --worktree-base-path /mnt/z/workspaces`)
+- **Orca Endpoints (WSL2 `:6768` vs Windows `:6770`):** WSL2 user-systemd `orca-serve.service` binds headless `127.0.0.1:6768` (`browser.headless.v1` via `/opt/Orca/orca-ide` + `xvfb` + `DISPLAY=:0`; never launch WSLg Orca Desktop GUI concurrently against `~/.config/orca`); Windows Orca Desktop uses `:6770` (`ensure-noesis-orca-6770.pyw`) and pairs with WSL2 `:6768` per [ADR-0034](adr/ADR-0034.md)
 - **Default WSL2 Distro:** `Noesis-SOTA` (WSL2, systemd enabled)
 - **Immutable Safety Invariants:** `src/tier0_sota/risk.py` SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`, `live_execution_enabled = False`, `paper_only = True`, zero live broker ports (`:4001`, `:7496`, `:8798`, `:8796`)
 
@@ -34,15 +35,17 @@ What `just resume` executes (`scripts/preflight_resume.ps1 -Reconcile` on Window
 1. Verifies `0` forbidden live broker ports (`:4001`, `:7496`, `:8798`, `:8796`) and default WSL2 distro == `Noesis-SOTA`.
 2. Ensures all 4 WSL2 systemd units are active (`tier0-duckdb-ui`, `tier0-openbb-backend`, `tier0-ollama-docker-bridge`, `tier0-openbb-docker-bridge`), brings up `docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d`, and reconciles OmniRoute (`http://127.0.0.1:20128/api/health`).
 3. Probes all `15/15` local portals on `127.0.0.1`, including real `otelcol_*` metrics on `:9464/metrics` and `Server: Caddy` on `:8793`.
-4. Verifies Disk-Z environment variables, AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`9fa037355c3942201e3c0813acaa7b01c590e6294cd5e85787ae1bdcef55a7b8`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, and unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides).
+4. Verifies Disk-Z environment variables, AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`9fa037355c3942201e3c0813acaa7b01c590e6294cd5e85787ae1bdcef55a7b8`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides), and WSL2 Gate #14 `orca_wsl_runtime_readiness` (`orca-serve.service` `:6768`, `browser.headless.v1`, `degradations` clean, `/mnt/z/workspaces`).
 5. Atomically writes `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` (`schema_version: "tier0.workstation-preflight-resume.v1"`, `verdict: "PASS"`).
 
-For a read-only check anytime without restarting services:
+For read-only checks or cross-OS hook hygiene anytime without restarting services:
 
 ```powershell
 just preflight
+just orca-doctor      # Read-only 11/11 WSL2 remote & Orca v1.4.281 readiness doctor
 just account-status   # Read-only Orca native Claude/Codex OAuth headroom check
 just account-switch   # Optional: fail over active Orca account only when rate-limited/exhausted
+bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run  # Cross-OS macOS/WSL2 legacy hook audit (preserves ~/.orca/agent-hooks/)
 ```
 
 ---

@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 248,
+    "repository_files_count": 249,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -379,7 +379,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "50b0178510a3fec349636ebcf47375bbcbb5e6a75f44b3a36b170fa60f9df9db"
+    "corpus_sha256": "c82486d7c2bb55cd0eb3463d4e2ebcea5a3245a8e5f6ce8f979f4a1e70854905"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -440,7 +440,11 @@
         "scripts/preflight_resume.sh",
         "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
         "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
-        "scripts/grand_reset/01_wsl_bootstrap.sh"
+        "scripts/grand_reset/01_wsl_bootstrap.sh",
+        "scripts/grand_reset/clean_legacy_hooks.sh",
+        "scripts/remote/setup_noesis_wsl_remote_host.sh",
+        "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
+        "scripts/remote/noesis_remote_doctor.sh"
       ]
     },
     "L1": {
@@ -856,9 +860,13 @@
     "grand_reset_00": "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "grand_reset_01": "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
     "grand_reset_01_wsl": "scripts/grand_reset/01_wsl_bootstrap.sh",
+    "grand_reset_clean_legacy_hooks": "scripts/grand_reset/clean_legacy_hooks.sh",
     "grand_reset_02": "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
     "grand_reset_03": "scripts/grand_reset/03_hosted_stack_tv_paper.ps1",
     "grand_reset_verify": "scripts/grand_reset/verify_grand_reset.ps1",
+    "remote_wsl_setup": "scripts/remote/setup_noesis_wsl_remote_host.sh",
+    "remote_windows_tailscale_serve": "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
+    "remote_doctor": "scripts/remote/noesis_remote_doctor.sh",
     "preflight_resume_ps1": "scripts/preflight_resume.ps1",
     "preflight_resume_sh": "scripts/preflight_resume.sh",
     "post_restart_resume_playbook": "docs/POST_RESTART_RESUME_PLAYBOOK.md",
@@ -1033,6 +1041,7 @@
     "scripts/grand_reset/01_wsl_bootstrap.sh",
     "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
     "scripts/grand_reset/03_hosted_stack_tv_paper.ps1",
+    "scripts/grand_reset/clean_legacy_hooks.sh",
     "scripts/grand_reset/verify_grand_reset.ps1",
     "scripts/launch_clean_lanes.ps1",
     "scripts/nautilus_mcp_server.py",

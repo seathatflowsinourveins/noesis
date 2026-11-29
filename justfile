@@ -625,6 +625,16 @@ upstream-watch:
 preflight *args:
     {{ if os_family() == "windows" { "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/preflight_resume.ps1" } else { "bash scripts/preflight_resume.sh" } }} {{args}}
 
+# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
+[unix]
+orca-doctor *args:
+    bash scripts/remote/noesis_remote_doctor.sh {{args}}
+
+# Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor via WSL2 Noesis-SOTA (11/11 checks, ADR-0034)
+[windows]
+orca-doctor *args:
+    wsl.exe -d Noesis-SOTA -- bash -lc 'cd /mnt/z/noesis && bash scripts/remote/noesis_remote_doctor.sh {{args}}'
+
 # Reconcile WSL2 systemd services + Docker Compose stack and verify 15/15 portals post-restart
 resume *args:
     {{ if os_family() == "windows" { "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/preflight_resume.ps1 -Reconcile" } else { "bash scripts/preflight_resume.sh --reconcile" } }} {{args}}

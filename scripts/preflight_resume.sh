@@ -198,6 +198,17 @@ if [[ "$RECONCILE" == "true" ]]; then
   else
     record_action "docker_compose_up" "false" "docker compose -p docker --profile alerting up -d --wait failed after ${COMPOSE_ATTEMPTS} attempts"
   fi
+
+  if [[ -f "${HOME}/.config/systemd/user/orca-serve.service" ]] && command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl --user is-active --quiet orca-serve.service 2>/dev/null; then
+      log_line "RECONCILE" "Starting user-systemd orca-serve.service..."
+      if systemctl --user start orca-serve.service 2>/dev/null; then
+        record_action "orca_serve_reconcile" "true" "unit=orca-serve.service started=true"
+      else
+        record_action "orca_serve_reconcile" "false" "unit=orca-serve.service start_failed=true"
+      fi
+    fi
+  fi
 fi
 
 # 3. Verify WSL2 systemd services
@@ -604,7 +615,7 @@ if jq -e '.status == "ok"' <<<"$OMNI_BODY" >/dev/null 2>&1; then
 fi
 record_gate "omniroute_local_router" "$OMNI_OK" "$OMNI_DETAIL"
 
-# 13. Native OAuth & unrestricted Claude models (WSL2 counterpart to .ps1 gate #13 orca_multi_account_readiness; 13 always-on gates)
+# 13. Native OAuth & unrestricted Claude models (WSL2 counterpart to .ps1 gate #13 orca_multi_account_readiness)
 CLAUDE_MODEL_UNRESTRICTED=false
 if [[ -f "${HOME}/.claude/settings.json" ]] && jq -e 'has("availableModels") | not' "${HOME}/.claude/settings.json" >/dev/null 2>&1; then
   CLAUDE_MODEL_UNRESTRICTED=true
@@ -619,6 +630,64 @@ if [[ "$CLAUDE_MODEL_UNRESTRICTED" == "true" && "$LEAKED_ENV" -eq 0 ]]; then
   record_gate "claude_native_auth_and_models" "true" "model_unrestricted=true leaked_global_keys=0"
 else
   record_gate "claude_native_auth_and_models" "false" "model_unrestricted=${CLAUDE_MODEL_UNRESTRICTED} leaked_global_keys=${LEAKED_ENV}"
+fi
+
+# 14. Orca WSL2 headless runtime & Disk-Z worktree readiness (CI-safe skip when Orca absent; strict when installed)
+ORCA_CLI_BIN=""
+for cand in "${ORCA_CLI_COMMAND:-}" "${HOME}/.local/opt/orca-server/bin/orca-ide" "${HOME}/.local/bin/orca-ide" "${HOME}/.local/bin/orca"; do
+  [[ -z "$cand" ]] && continue
+  if [[ -x "$cand" && "$(readlink -f "$cand" 2>/dev/null || true)" != "/usr/bin/orca" ]]; then
+    ORCA_CLI_BIN="$cand"
+    break
+  fi
+done
+ORCA_UNIT_FILE="${HOME}/.config/systemd/user/orca-serve.service"
+if [[ -z "$ORCA_CLI_BIN" && ! -f "$ORCA_UNIT_FILE" ]]; then
+  record_gate "orca_wsl_runtime_readiness" "true" "orca_not_installed_ci_skip"
+else
+  ORCA_UNIT_STATE="$(systemctl --user is-active orca-serve.service 2>/dev/null || echo inactive)"
+  ORCA_SS_OUT="$(ss -lntH 2>/dev/null || true)"
+  ORCA_PORT_LOOPBACK=false
+  ORCA_PORT_WILDCARD=false
+  if grep -Eq '(^|[[:space:]])127\.0\.0\.1:6768[[:space:]]' <<<"$ORCA_SS_OUT"; then
+    ORCA_PORT_LOOPBACK=true
+  fi
+  if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]):6768[[:space:]]' <<<"$ORCA_SS_OUT"; then
+    ORCA_PORT_WILDCARD=true
+  fi
+  ORCA_STATUS_JSON=""
+  ORCA_SETUPS_JSON=""
+  if [[ -n "$ORCA_CLI_BIN" ]]; then
+    ORCA_STATUS_JSON="$("$ORCA_CLI_BIN" status --json 2>/dev/null || true)"
+    ORCA_SETUPS_JSON="$("$ORCA_CLI_BIN" project setups --json 2>/dev/null || true)"
+  fi
+  ORCA_HEADLESS_OK=false
+  ORCA_DEGRADATIONS_CLEAN=false
+  ORCA_RUNTIME_STATE="unknown"
+  if [[ -n "$ORCA_STATUS_JSON" ]] && jq -e '.ok == true' <<<"$ORCA_STATUS_JSON" >/dev/null 2>&1; then
+    ORCA_RUNTIME_STATE="$(jq -r '.result.runtime.state // "unknown"' <<<"$ORCA_STATUS_JSON" 2>/dev/null || echo "unknown")"
+    if jq -e '((.result.runtime.capabilities // .result.capabilities // []) | index("browser.headless.v1")) != null' <<<"$ORCA_STATUS_JSON" >/dev/null 2>&1; then
+      ORCA_HEADLESS_OK=true
+    fi
+    if jq -e '((.result.degradations // []) | length) == 0 and ((.result.runtime.degradations // []) | length) == 0' <<<"$ORCA_STATUS_JSON" >/dev/null 2>&1; then
+      ORCA_DEGRADATIONS_CLEAN=true
+    fi
+  fi
+  ORCA_NOESIS_WT_BASE="missing"
+  if [[ -n "$ORCA_SETUPS_JSON" ]] && jq -e '.ok == true' <<<"$ORCA_SETUPS_JSON" >/dev/null 2>&1; then
+    ORCA_NOESIS_WT_BASE="$(jq -r '([.result.setups[]? | select(.path == "/mnt/z/noesis" or .displayName == "noesis") | .worktreeBasePath][0]) // "missing"' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || echo "missing")"
+  fi
+  if [[ "$ORCA_UNIT_STATE" == "active" \
+      && "$ORCA_PORT_LOOPBACK" == "true" \
+      && "$ORCA_PORT_WILDCARD" == "false" \
+      && "$ORCA_RUNTIME_STATE" == "ready" \
+      && "$ORCA_HEADLESS_OK" == "true" \
+      && "$ORCA_DEGRADATIONS_CLEAN" == "true" \
+      && "$ORCA_NOESIS_WT_BASE" == "/mnt/z/workspaces" ]]; then
+    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true worktreeBasePath=/mnt/z/workspaces"
+  else
+    record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_6768=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
+  fi
 fi
 
 # Atomically write workstation_preflight_resume_manifest.json

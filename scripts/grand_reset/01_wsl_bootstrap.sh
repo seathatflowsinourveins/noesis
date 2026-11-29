@@ -3,9 +3,10 @@ set -euo pipefail
 
 REPO_ROOT="${1:-${TIER0_REPO_ROOT:-/mnt/z/noesis}}"
 DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-/mnt/z/workspaces}"
 WSL_DISTRO="${TIER0_WSL_DISTRO:-Noesis-SOTA}"
 DRY_RUN="${DRY_RUN:-0}"
-export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 
 for port in 4001 7496 8798 8796; do
@@ -16,12 +17,53 @@ for port in 4001 7496 8798 8796; do
 done
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, sync zero-copy WSL2 ~/.gemini/config/skills.json, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
+  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory (/mnt/z/noesis, /mnt/z/workspaces/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
   exit 0
 fi
 
 mkdir -p "$HOME/.config/fnox"
 chmod 700 "$HOME/.config/fnox"
+
+# Ensure Disk-Z shared workspaces root and idempotent git safe.directory entries.
+if [[ -d "/mnt/z" ]]; then
+  mkdir -p "$WORKSPACES_ROOT"
+fi
+if command -v git >/dev/null 2>&1; then
+  EXISTING_SAFE="$(git config --global --get-all safe.directory 2>/dev/null || true)"
+  for safe_entry in "/mnt/z/noesis" "/mnt/z/workspaces/*"; do
+    if ! grep -Fqx "$safe_entry" <<<"$EXISTING_SAFE"; then
+      git config --global --add safe.directory "$safe_entry"
+    fi
+  done
+fi
+
+# Align user-systemd ext4 UV cache/python paths & multi-worker thread bounds (Disk-Z VHDX ext4).
+ENV_D_DIR="$HOME/.config/environment.d"
+mkdir -p "$ENV_D_DIR"
+ENV_D_CONF="${ENV_D_DIR}/99-tier0-sota-runtime.conf"
+ENV_D_TMP="$(mktemp "${ENV_D_CONF}.tmp.XXXXXX")"
+cat >"$ENV_D_TMP" <<EOF
+# Managed by noesis scripts/grand_reset/01_wsl_bootstrap.sh (ext4 on Disk-Z VHDX)
+UV_CACHE_DIR=${HOME}/.cache/uv
+UV_PYTHON_INSTALL_DIR=${HOME}/.local/share/uv/python
+POLARS_MAX_THREADS=12
+RAYON_NUM_THREADS=12
+TOKIO_WORKER_THREADS=12
+GOMAXPROCS=12
+UV_THREADPOOL_SIZE=12
+OMP_NUM_THREADS=8
+OPENBLAS_NUM_THREADS=8
+MKL_NUM_THREADS=8
+NUMEXPR_NUM_THREADS=8
+BLIS_NUM_THREADS=8
+NUMBA_NUM_THREADS=8
+TIER0_CATBOOST_THREAD_COUNT=8
+TIER0_LGBM_THREADS=8
+TIER0_DUCKDB_THREADS=8
+TRIVY_CACHE_DIR=/mnt/z/sota-cache/trivy
+BASH_ENV=/etc/profile.d/99-tier0-sota-runtime.sh
+EOF
+mv -f "$ENV_D_TMP" "$ENV_D_CONF"
 
 # Retire legacy custom shell wrapper (replaced by upstream jdx/fnox + age profiles per ADR-0023)
 rm -f "$HOME/.config/tier0/with_lane_env.sh"
@@ -72,14 +114,48 @@ if command -v codebase-memory-mcp >/dev/null 2>&1; then
 fi
 
 "$PY" - "$WSL_VENV" "$REPO_ROOT" "$DATA_ROOT" "$STATE_ROOT" <<'PYEOF'
+import datetime as dt
+import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
 wsl_venv, repo_root, data_root, state_root = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 venv_bin = f"{wsl_venv.rstrip('/')}/bin"
 home = Path.home()
+
+# Migrate any legacy V1 global OpenCode config (~/.config/opencode/opencode.json) to clean V2.
+oc_path = home / ".config" / "opencode" / "opencode.json"
+if oc_path.is_file():
+    try:
+        oc_doc = json.loads(oc_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        oc_doc = None
+    if isinstance(oc_doc, dict):
+        v1_keys = {"agent", "plugin", "permission", "instructions"}
+        has_v1_mcp = isinstance(oc_doc.get("mcp"), dict) and "servers" not in oc_doc["mcp"]
+        has_bad_plugins = isinstance(oc_doc.get("plugins"), list) and len(oc_doc["plugins"]) > 0
+        if (v1_keys & set(oc_doc.keys())) or has_v1_mcp or has_bad_plugins:
+            ts = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+            bak = oc_path.with_name(f"{oc_path.name}.bak-v1-migrate-{ts}")
+            shutil.copy2(oc_path, bak)
+            v2_doc: dict[str, object] = {
+                "$schema": "https://opencode.ai/config.json",
+                "plugins": [],
+            }
+            model_val = oc_doc.get("model")
+            if (isinstance(model_val, str) and model_val.strip()) or (
+                isinstance(model_val, dict) and bool(model_val)
+            ):
+                v2_doc["model"] = model_val
+            providers_val = oc_doc.get("providers")
+            if isinstance(providers_val, dict) and bool(providers_val):
+                v2_doc["providers"] = providers_val
+            tmp_oc = oc_path.with_name(f"{oc_path.name}.tmp")
+            tmp_oc.write_text(json.dumps(v2_doc, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_oc, oc_path)
 
 start_marker = "# >>> noesis env >>>"
 end_marker = "# <<< noesis env <<<"
@@ -89,7 +165,7 @@ block = (
     f'export TIER0_DATA_ROOT="{data_root}"\n'
     f'export TIER0_STATE_ROOT="{state_root}"\n'
     'export FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}"\n'
-    'export PATH="$HOME/.local/share/mise/shims:$HOME/noesis/.venv/bin:$HOME/.local/bin:$PATH"\n'
+    'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/noesis/.venv/bin:$PATH"\n'
     f"{end_marker}\n"
 )
 
@@ -113,4 +189,4 @@ for name in (".bashrc", ".profile"):
     os.replace(tmp_path, rc_path)
 PYEOF
 
-echo "[WSL-BOOTSTRAP-OK] repo=$REPO_ROOT venv=$WSL_VENV fnox_dir=$HOME/.config/fnox skills_json=$SKILLS_JSON"
+echo "[WSL-BOOTSTRAP-OK] repo=$REPO_ROOT venv=$WSL_VENV workspaces=$WORKSPACES_ROOT env_d=$ENV_D_CONF fnox_dir=$HOME/.config/fnox skills_json=$SKILLS_JSON"

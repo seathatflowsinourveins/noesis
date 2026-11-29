@@ -34,8 +34,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File Z:\noesis\scripts\grand_reset\01_d
 ```
 
 What this establishes:
-- Clean Disk-Z folder tree: `Z:\noesis`, `Z:\sota-data\{prewall-lake,manifests,mlflow,duckdb,logs}`, `Z:\sota-cache`, `Z:\archive`.
-- WSL2 `Noesis-SOTA` runtime via `scripts/grand_reset/01_wsl_bootstrap.sh` (`uv`, Python `3.13`, `~/noesis/.venv`, encrypted `fnox` + `age` key `~/.config/fnox/age.txt` with `chmod 600` per [ADR-0023](adr/ADR-0023.md), and removal of legacy `with_lane_env.sh` shims).
+- Clean Disk-Z folder tree: `Z:\noesis`, `Z:\workspaces`, `Z:\sota-data\{prewall-lake,manifests,mlflow,duckdb,logs}`, `Z:\sota-cache`, `Z:\archive` (with WSL2 `Noesis-SOTA` `ext4` VHDX physically stored on Disk Z at `Z:\WSL\Noesis-SOTA\ext4.vhdx` so Orca SQLite DBs, Unix sockets, and `.venv`/UV caches stay on fast `ext4` while shared repos/worktrees live on `/mnt/z/workspaces`).
+- WSL2 `Noesis-SOTA` runtime via `scripts/grand_reset/01_wsl_bootstrap.sh` (`uv`, Python `3.13`, `~/noesis/.venv`, `/mnt/z/workspaces` + `git safe.directory` for `/mnt/z/noesis` and `/mnt/z/workspaces/*`, ext4 `~/.config/environment.d/99-tier0-sota-runtime.conf`, global V1 -> V2 `~/.config/opencode/opencode.json` migration, canonical login `PATH` order `mise/shims` -> `.local/bin` -> `.local/npm-global/bin`, encrypted `fnox` + `age` key `~/.config/fnox/age.txt` with `chmod 600` per [ADR-0023](adr/ADR-0023.md), and removal of legacy `with_lane_env.sh` shims).
+- Portable cross-OS (macOS + Linux/WSL2) surgical legacy hook & V1 OpenCode audit/cleaner: `bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run` (default-safe; pass `--apply` to scrub legacy `harness_directive_hook`, `rtk`, and OMC/OMX entries while strictly preserving official `~/.orca/agent-hooks/` status hooks).
 
 ### Step 02: Zero-Hook 4-Runtime Parity, Standalone Locked Skills & Orca Setup
 
@@ -45,9 +46,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File Z:\noesis\scripts\grand_reset\02_r
 ```
 
 What this establishes:
-- Confirms `hooks_zero = True` (no `.codex/hooks.json`, no `"hooks"` keys in `.claude/settings.json`, `.gemini/settings.json`, or `.codex/config.toml`).
+- Confirms `hooks_zero = True` (no `.codex/hooks.json`, no `"hooks"` keys in `.claude/settings.json`, `.gemini/settings.json`, or `.codex/config.toml`), purges legacy OMC/OMX caches, and surgically scrubs legacy hook commands from user `~/.claude/settings.json` while preserving official `~/.orca/agent-hooks/`.
 - Syncs AGY (`~/.gemini/settings.json` preserving official Orca hooks, `~/.gemini/config/mcp_config.json`, zero-copy `~/.gemini/config/skills.json` -> `Z:/noesis/.claude/skills`) + Claude Code (`.claude/agents`, `.claude/commands`, `.claude/mcp-lanes/*.mcp.json`) + Codex + OpenCode wiring strictly the 4 vetted native MCPs (`codebase-memory`, `xerj`, `nautilus-engine`, `edgartools`).
-- Syncs the `46` standalone locked skills strictly from `Z:\noesis\.claude\skills\` to Claude and Codex (while AGY discovers them zero-copy via `.agents/skills.json` and `~/.gemini/config/skills.json`), and verifies `orca.yaml`.
+- Syncs the `46` standalone locked skills strictly from `Z:\noesis\.claude\skills\` to Claude and Codex (while AGY discovers them zero-copy via `.agents/skills.json` and `~/.gemini/config/skills.json`), and verifies `orca.yaml` (paired with WSL2 `orca-serve.service` `:6768` verified via `just orca-doctor`).
 
 ### Step 03: Hosted Stack (`15/15` Portals), TradingView Pine v6 & Paper Farm Sync
 
