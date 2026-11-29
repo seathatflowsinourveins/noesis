@@ -1880,6 +1880,95 @@ def evaluate_levered_conviction_falsification(
     }
 
 
+def write_conviction_leverage_prewall_dossier(
+    *,
+    unlevered_trade_returns: Sequence[float],
+    resolution: Any,
+    n_trials_total: int,
+    output_path: Path | None = None,
+    data_root: Path | None = None,
+    returns_are_unlevered: bool = True,
+    pbo: float | None = None,
+    trial_returns: Sequence[np.ndarray] | None = None,
+    l1_quotes_df: pl.DataFrame | None = None,
+    l1_trades_df: pl.DataFrame | None = None,
+    l1_side: str = "BUY",
+    min_l1_fills: int = MIN_CPCV_SAMPLES,
+    precomputed_l1_markout: dict[str, Any] | None = None,
+    prewall_cutoff_iso: str = "2026-10-15",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run levered conviction 6-gate falsification and write pre-wall dossier atomically."""
+    assert_pre_wall_date(prewall_cutoff_iso)
+    risk_sha = _verify_risk_kernel_immutable()
+    eval_rep = evaluate_levered_conviction_falsification(
+        unlevered_trade_returns=unlevered_trade_returns,
+        resolution=resolution,
+        n_trials_total=n_trials_total,
+        returns_are_unlevered=returns_are_unlevered,
+        pbo=pbo,
+        trial_returns=trial_returns,
+        l1_quotes_df=l1_quotes_df,
+        l1_trades_df=l1_trades_df,
+        l1_side=l1_side,
+        min_l1_fills=min_l1_fills,
+        precomputed_l1_markout=precomputed_l1_markout,
+    )
+    resolved_root = data_root if data_root is not None else disc.DEFAULT_DATA_ROOT
+    target_path = (
+        Path(output_path)
+        if output_path is not None
+        else (resolved_root / "manifests" / "dossiers" / "conviction_leverage_prewall_dossier.json")
+    )
+    f1 = eval_rep["falsification_1x"]
+    f2 = eval_rep["falsification_2x"]
+    leg_key = (
+        "SHORT" if str(getattr(resolution, "requested_side", "LONG")).upper() == "SHORT" else "LONG"
+    )
+    g1_ok = bool(eval_rep["gate1_l1_markout_passed"])
+    g1x = f1.get("gate_checks") or {}
+    g2x = f2.get("gate_checks") or {}
+    combined_gates = {
+        "1_hftbacktest_l1_markout": g1_ok,
+        "2_cost_1x_2x_survival": bool(
+            g1x.get("2_return_positive") and g2x.get("2_return_positive")
+        ),
+        "3_cpcv_oos_positive": bool(
+            g1x.get("3_cpcv_oos_positive") and g2x.get("3_cpcv_oos_positive")
+        ),
+        "4_dsr_pbo_credible": bool(g1x.get("4_dsr_pbo_credible") and g2x.get("4_dsr_pbo_credible")),
+        "5_hansen_spa_significant": bool(
+            g1x.get("5_hansen_spa_significant") and g2x.get("5_hansen_spa_significant")
+        ),
+        "6_hac_t_stat_significant": bool(
+            g1x.get("6_hac_t_stat_significant") and g2x.get("6_hac_t_stat_significant")
+        ),
+    }
+    promoted = bool(eval_rep["promoted_1x_and_2x"])
+    dossier: dict[str, Any] = {
+        "schema_version": "tier0.conviction-leverage-prewall-dossier.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "prewall_cutoff_iso": prewall_cutoff_iso,
+        "dry_run": bool(dry_run),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": risk_sha,
+        "manifest_path": str(target_path),
+        **eval_rep,
+        "holdout_six_gate": {
+            leg_key: {
+                "promoted": promoted,
+                "verdict": "PROMOTE" if promoted else "DISCARD",
+                "gates": combined_gates,
+                "falsification_1x": f1,
+                "falsification_2x": f2,
+            }
+        },
+    }
+    _atomic_write_json_manifest(target_path, dossier)
+    return dossier
+
+
 _NY_TZ = ZoneInfo("America/New_York")
 _EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 _OBSERVATIONAL_WEEKDAY_REPLAY_DATES: dict[int, date] = {
@@ -3706,6 +3795,7 @@ __all__ = [
     "replay_mover_with_nautilus_v2",
     "run_historical_extreme_mover_calibration",
     "run_starred_frontier_landscape_benchmark",
+    "write_conviction_leverage_prewall_dossier",
 ]
 
 

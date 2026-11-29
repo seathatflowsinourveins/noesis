@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 299,
+    "repository_files_count": 300,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -747,6 +747,7 @@
         "tests/test_starred_frontier_landscape.py",
         "tests/test_stage4_drills.py",
         "tests/test_conviction_leverage.py",
+        "tests/test_conviction_wave_d_bridge.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1168,6 +1169,7 @@
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
     "tests/test_conviction_leverage.py",
+    "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
