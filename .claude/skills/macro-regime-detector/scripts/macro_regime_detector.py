@@ -73,7 +73,7 @@ HISTORY_DAYS = 600  # ~2.4 years of daily data
 # Third-party packages required at runtime (see requirements.txt alongside
 # SKILL.md). Probed at startup so a broken install fails with an actionable
 # message (exit 2) instead of a silent all-zero report (issue #311).
-REQUIRED_PACKAGES = ("requests", "yfinance")
+REQUIRED_PACKAGES = ("requests",)
 
 
 def missing_required_packages() -> list[str]:
@@ -138,16 +138,17 @@ def main():
         )
         sys.exit(2)
 
-    # Initialize market-data client. FMP is optional; without a key, ETF
-    # history is fetched directly through yfinance.
+    # Initialize market-data client (fail-closed FMP-only; yfinance fallback disabled).
     client = FMPClient(api_key=args.api_key)
     data_mode = client.get_data_mode()
-    if data_mode == "yfinance_only":
-        print("Market data client initialized (yfinance-only mode)")
-        data_source = "yfinance"
-    else:
-        print("Market data client initialized (FMP with yfinance fallback)")
-        data_source = "FMP API with yfinance fallback"
+    if data_mode == "fmp_unconfigured":
+        print(
+            "ERROR: FMP_API_KEY is required (yfinance fallback is disabled under Tier-0 policy).",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    print("Market data client initialized (FMP API)")
+    data_source = "FMP API"
 
     # ================================================================
     # Step 1: Fetch Market Data (9 ETFs + Treasury rates = 10 API calls)
