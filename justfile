@@ -366,16 +366,17 @@ stack-status:
     #!/usr/bin/env bash
     set -euo pipefail
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    fmt='table {{ "{{.Name}}" }}\t{{ "{{.State}}" }}\t{{ "{{.Health}}" }}\t{{ "{{.Status}}" }}'
     echo "=== [1/3] SOTA Stack (-p docker) ==="
-    docker compose -p docker -f docker/compose.sota.yml ps --format "table {{`{{.Name}}`}}\t{{`{{.State}}`}}\t{{`{{.Health}}`}}\t{{`{{.Status}}`}}"
+    docker compose -p docker -f docker/compose.sota.yml ps --format "${fmt}"
     echo "=== [2/3] IBKR Paper Gateway (-p ibkr-paper) ==="
-    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml ps --format "table {{`{{.Name}}`}}\t{{`{{.State}}`}}\t{{`{{.Health}}`}}\t{{`{{.Status}}`}}"
+    docker compose -p ibkr-paper -f docker/compose.ibkr-paper.yml ps --format "${fmt}"
     finos_dir="${data_root}/finos-workspace/local"
     echo "=== [3/3] FINOS Workspace (-p workspace-local) ==="
     if [[ -f "${finos_dir}/compose.yaml" ]]; then
       finos_args=(-p workspace-local -f "${finos_dir}/compose.yaml")
       [[ -f "${finos_dir}/compose.loopback.yaml" ]] && finos_args+=(-f "${finos_dir}/compose.loopback.yaml")
-      docker compose "${finos_args[@]}" ps --format "table {{`{{.Name}}`}}\t{{`{{.State}}`}}\t{{`{{.Health}}`}}\t{{`{{.Status}}`}}"
+      docker compose "${finos_args[@]}" ps --format "${fmt}"
     else
       echo "FINOS workspace-local compose not present at ${finos_dir}"
     fi
