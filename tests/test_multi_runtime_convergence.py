@@ -52,9 +52,13 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert report["checks"]["ssot_and_byte_budget"]["agents_md_bytes"] <= 20_000
     assert report["checks"]["mcp_parity_6x6"]["parity_count"] == "6/6"
     assert report["checks"]["worker_and_egress_parity"]["ok"] is True
+    assert report["checks"]["worker_and_egress_parity"]["claude_fnox_tier0_denies_ok"] is True
     assert report["checks"]["generated_runtime_copies"]["ok"] is True
     assert report["checks"]["generated_runtime_copies"]["checked_files"] == 19
     assert report["checks"]["cross_runtime_surfaces"]["ok"] is True
+    assert report["checks"]["cross_runtime_surfaces"]["codex_review_surface_ok"] is True
+    assert report["checks"]["cross_runtime_surfaces"]["pi_review_surface_ok"] is True
+    assert report["checks"]["cross_runtime_surfaces"]["gemini_review_surface_ok"] is True
     assert out_file.is_file()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["ok"] is True
@@ -290,3 +294,86 @@ def test_multi_model_ci_workflow_defaults_away_from_loopback_omniroute() -> None
     assert "ANTHROPIC_API_KEY" in wf_text
     assert "OPENAI_API_KEY" in wf_text
     assert "GEMINI_API_KEY" not in wf_text
+
+
+def test_probe_xerj_version_parity_and_pi_project_trust(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify host xerj binary drift detection and pi project trust / worktree CWD probes."""
+    docker_dir = tmp_path / "docker"
+    docker_dir.mkdir(parents=True)
+    (docker_dir / "Dockerfile.xerj").write_text("ARG XERJ_VERSION=1.0.0-rc.105\n", encoding="utf-8")
+
+    drift_xerj = conv_mod.probe_xerj_version_parity(
+        tmp_path,
+        xerj_probe={
+            "installed": True,
+            "path": "/usr/local/bin/xerj",
+            "version": "xerj v1.0.0-rc.104",
+        },
+    )
+    assert drift_xerj["parity_ok"] is False
+    assert drift_xerj["drift"] == "xerj_host_version_drift:1.0.0-rc.104!=1.0.0-rc.105"
+
+    ok_xerj = conv_mod.probe_xerj_version_parity(
+        tmp_path,
+        xerj_probe={
+            "installed": True,
+            "path": "/usr/local/bin/xerj",
+            "version": "xerj v1.0.0-rc.105",
+        },
+    )
+    assert ok_xerj["parity_ok"] is True
+    assert ok_xerj["drift"] is None
+
+    # Stub pi CLI + global ~/.pi/agent/mcp.json to test untrusted project & hardcoded prod CWD.
+    stub_pi_untrusted = tmp_path / "pi_untrusted"
+    stub_pi_untrusted.write_text(
+        f"#!{sys.executable}\n"
+        "print('Project MCP config in .pi/mcp.json is not trusted; skipped.')\n",
+        encoding="utf-8",
+    )
+    stub_pi_untrusted.chmod(0o755)
+    bad_global_mcp = tmp_path / "global_mcp_bad.json"
+    bad_global_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "cwd": "/mnt/z/noesis",
+                        "env": {
+                            "UV_PROJECT_ENVIRONMENT": (
+                                f"{pathlib.Path.home().as_posix()}/noesis/.venv"
+                            )
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_pi = conv_mod.probe_pi_project_trust(
+        tmp_path, pi_bin=str(stub_pi_untrusted), pi_agent_mcp_path=bad_global_mcp
+    )
+    assert bad_pi["project_trusted"] is False
+    assert bad_pi["global_worktree_safe"] is False
+    assert bad_pi["parity_ok"] is False
+    assert "pi_project_untrusted" in str(bad_pi["drift"])
+    assert "pi_global_mcp_hardcodes_prod" in str(bad_pi["drift"])
+
+    stub_pi_ok = tmp_path / "pi_ok"
+    stub_pi_ok.write_text(
+        f"#!{sys.executable}\n"
+        "print('nautilus-engine (project)\\ncodebase-memory (project)\\nxerj (project)')\n",
+        encoding="utf-8",
+    )
+    stub_pi_ok.chmod(0o755)
+    clean_global_mcp = tmp_path / "global_mcp_ok.json"
+    clean_global_mcp.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+    ok_pi = conv_mod.probe_pi_project_trust(
+        tmp_path, pi_bin=str(stub_pi_ok), pi_agent_mcp_path=clean_global_mcp
+    )
+    assert ok_pi["project_trusted"] is True
+    assert ok_pi["global_worktree_safe"] is True
+    assert ok_pi["parity_ok"] is True
+    assert ok_pi["drift"] is None

@@ -352,14 +352,16 @@
           "opencode.json agents",
           ".omp/agents/*.md"
         ],
-        "mcp_parity": "5/5 exact stdio parity (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json; duplicate .omp/mcp.json removed per ADR-0033)",
+        "mcp_parity": "6/6 exact stdio parity (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json; duplicate .omp/mcp.json removed per ADR-0033)",
         "paper_gatekeeper_enforcement": {
           "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + effort=xhigh + maxTurns=25 + permissionMode=plan",
-          "codex": "session --sandbox read-only (just codex-review) + agent model_reasoning_effort=xhigh + [features] shell_tool=false + project .codex/config.toml disabled_tools (12 MCP write tools; zero ignored parent-only agent keys)",
-          "opencode": "V2 agents.paper-gatekeeper (steps=25) default-deny (* -> deny) + explicit zero-wildcard read-only allowlist (6 built-ins with .env denied + 31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools); non-orchestrator roles deny subagent and non-sim roles deny edgartools_*",
-          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; built-ins only — use just omp-review with --no-tools --tools read,find,grep,glob,ast_grep for strict read-only session enforcement per ADR-0033)"
+          "codex": "session --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false (just codex-review) + agent model_reasoning_effort=xhigh + [features] shell_tool=false + project .codex/config.toml disabled_tools (16 MCP write/off-node tools; zero ignored parent-only agent keys)",
+          "opencode": "V2 agents.paper-gatekeeper (steps=25) default-deny (* -> deny) + explicit zero-wildcard read-only allowlist (6 built-ins with .env, **/.config/fnox/**, & **/.config/tier0/** denied + 32 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools); non-orchestrator roles deny subagent and non-sim roles deny edgartools_*",
+          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; built-ins only — use just omp-review with --no-tools --tools read,find,grep,glob,ast_grep for strict read-only session enforcement per ADR-0033)",
+          "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and all 16 MCP write/off-node tools",
+          "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj"
         },
-        "clean_host_reset_policy": "Purged ~/.codex/plugins/cache/{oh-my-codex-local,openai-api-curated} and stale codex@0.169.0 mise shim; zero legacy OMX/OMC agents or codex@openai-codex 900s stop-hooks; superpowers disabled; Codex [features] hooks left at upstream default true so user-level Orca status hooks stay active (zero repo hooks); zero .omp/hooks*; omp 19.3.0 + pi 1.7.0 via OmniRoute :20128; 28/28 synced host tier0-* skills across 7 trees; 6/6 global charter SHA-256 match"
+        "clean_host_reset_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9 oh-my-claudecode@omc, OMX oh-my-codex@0.22.29 oh-my-codex@oh-my-codex-local, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping superpowers disabled and zero custom repo hooks/overrides (.codex/hooks.json, .claude/CLAUDE.md, .claude/rules, .omp/hooks* banned); Codex [features] hooks left at upstream default true; omp 19.3.0 + pi 1.7.0 + gemini 0.71.1 via OmniRoute :20128"
       },
       "artifacts": [
         "AGENTS.md",
@@ -715,7 +717,7 @@
           "version": "0.35.1",
           "recipe": "just alerting-up",
           "port": 9093,
-          "live_verified": false,
+          "live_verified": true,
           "inhibit_rules_count": 2,
           "prometheus_rules_count": 18,
           "artifacts": [

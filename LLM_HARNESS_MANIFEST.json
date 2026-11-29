@@ -144,6 +144,10 @@
       "pead-screener",
       "parabolic-short-trade-planner",
       "breakout-trade-planner",
+      "position-sizer",
+      "exposure-coach",
+      "drawdown-circuit-breaker",
+      "pre-trade-discipline-gate",
       "trading-skills-navigator"
     ],
     "paper-gatekeeper": [
@@ -191,6 +195,11 @@
       "lightweight-charts",
       "breakout-trade-planner",
       "parabolic-short-trade-planner",
+      "stockbee-episodic-pivot-analyzer",
+      "stockbee-momentum-burst-screener",
+      "stockbee-exhaustion-hammer-screener",
+      "vcp-screener",
+      "pead-screener",
       "position-sizer",
       "pre-trade-discipline-gate",
       "trading-skills-navigator"
@@ -216,10 +225,11 @@
     "paper_gatekeeper_read_only_enforced": true,
     "paper_gatekeeper_enforcement": {
       "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan + effort=xhigh + maxTurns=25",
-      "codex": "session --sandbox read-only + agent [features] shell_tool=false + model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools (16 MCP write/off-node tools)",
-      "opencode": "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit zero-wildcard read-only inspection allowlist (6 built-ins with .env denied + 31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25",
+      "codex": "session --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false + agent [features] shell_tool=false + model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools (16 MCP write/off-node tools)",
+      "opencode": "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit zero-wildcard read-only inspection allowlist (6 built-ins with .env, **/.config/fnox/**, and **/.config/tier0/** denied + 32 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25",
       "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)",
-      "pi": "just review-pi: pi -p --mode json --no-session --exclude-tools blocking edit, write, bash, and all 16 MCP write/off-node tools"
+      "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and 16 MCP write/off-node tools",
+      "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj"
     }
   },
   "upstream_native_hooks": {
@@ -344,6 +354,7 @@
   },
   "lead_lanes_topology": {
     "control_plane": {
+      "governance_spine_role": "tier0-grand-central",
       "agy_swarm_coordinator": "Antigravity /swarm",
       "orca_orchestration": "127.0.0.1:6768",
       "claude_main_lead": "/mnt/z/noesis (main)"
@@ -432,6 +443,10 @@
       "primary_scripts": [
         "scripts/launch_clean_lanes.ps1",
         "scripts/nautilus_mcp_server.py",
+        "scripts/run_compounding_reflection.py",
+        "scripts/run_sim_backtest_tearsheet_suite.py",
+        "scripts/generate_ml4t_and_shap_tearsheets.py",
+        "scripts/build_persymbol_e2e_manifest.py",
         "evals/formal_risk_z3.py"
       ],
       "manifest_artifacts": [
@@ -466,9 +481,15 @@
         "drawdown-circuit-breaker",
         "pre-trade-discipline-gate",
         "ml4t-monitoring-alerting",
+        "ml4t-backtest-tearsheet",
+        "ml4t-agent-state-memory",
         "finos-develop-plugins",
         "finos-administer-via-cli",
+        "dagster-docs-skill",
         "tier0-upstream-dashboards-and-observability",
+        "tier0-upstream-convergence",
+        "tier0-code-intel-and-gates",
+        "skillevaluator",
         "trading-skills-navigator"
       ],
       "upstream_gates": [
@@ -478,6 +499,8 @@
         "pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1"
       ],
       "primary_scripts": [
+        "justfile (just paper-farm)",
+        "src/tier0_sota/live/tca_parity.py",
         "scripts/run_live_paper_farm.ps1",
         "scripts/launch_clean_lanes.ps1",
         "scripts/setup_clean_ecosystem.ps1"
@@ -528,12 +551,16 @@
       ],
       "paper_confirm_entrypoint": "just tv-confirm-paper",
       "paper_confirm_api": "src/tier0_sota/live/execution.py::submit_confirmed_tv_preset_paper",
+      "live_confirm_entrypoint": "just tv-confirm-live",
+      "live_confirm_api": "src/tier0_sota/live/execution.py::submit_confirmed_tv_preset_live",
+      "live_confirm_venue": "ALPACA_LIVE_PRO_LINE_1000",
       "paper_only": true,
       "live_execution_enabled": false,
-      "paper_farm_combined_rpm": 3600,
+      "paper_farm_combined_rpm": 6000,
+      "paper_farm_exit_reserve_rpm": 600,
       "stage5_sandbox_spec_venue": "ALPACA_LIVE_PRO_LINE_1000",
       "stage5_sandbox_spec_rpm": 1000,
-      "stage5_sandbox_spec_status": "LIVE_REFUSED_PAPER_ONLY_SANDBOX_SPEC",
+      "stage5_sandbox_spec_status": "ADR_0029_TIERS_1_2_STANDING_TIER3_GATED",
       "manifest_artifacts": [
         "Z:\\sota-data\\manifests\\tv_sota_pack\\live_half_auto_tickets.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\LIVE_HALF_AUTO_ORDER_TICKETS.md",
@@ -575,27 +602,66 @@
         "tier0-upstream-convergence",
         "security-audit",
         "skillevaluator",
-        "verification-before-completion"
+        "verification-before-completion",
+        "orca-cli"
       ],
       "upstream_gates": [
         "just check",
+        "just adr-check",
         "just fnox-check",
         "just docs-build",
+        "just live-self-check",
+        "just live-telemetry",
+        "just live-tier3",
         "prek run --all-files",
         "zizmor --offline --persona=pedantic .",
         "pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1"
       ],
       "primary_scripts": [
+        "scripts/live_release.sh",
+        "src/tier0_sota/live/runner.py",
+        "src/tier0_sota/live/merit.py",
         "evals/formal_risk_z3.py",
         "evals/tier0_inspect_eval.py",
         "scripts/sync_manifest.py",
         "scripts/grand_reset/verify_grand_reset.ps1"
       ],
+      "adr_0029_tiers": {
+        "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
+        "fnox_profile": "live",
+        "live_execution_enabled_default": false,
+        "tier1_unattended": [
+          "just live-telemetry",
+          "just live-self-check",
+          "just live-up",
+          "just live-down"
+        ],
+        "tier2_operator_confirmed": [
+          "just tv-confirm-live"
+        ],
+        "tier3_merit_gated": [
+          "just live-tier3",
+          "src/tier0_sota/live/merit.py"
+        ],
+        "hard_refused_venues": [
+          "IBKR_LIVE_3000",
+          "ALPACA_LIVE_ELITE_SMART_ROUTER"
+        ],
+        "forbidden_live_ports": [
+          4001,
+          7496,
+          8798,
+          8796
+        ]
+      },
       "manifest_artifacts": [
         "ARCHITECTURE_MANIFEST.json",
         "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
         "LLM_HARNESS_MANIFEST.json",
-        "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
+        "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
+        "Z:\\sota-data\\manifests\\live_account_tier1_telemetry_manifest.json",
+        "Z:\\sota-data\\live\\manifests\\lossless_coverage_manifest.json",
+        "Z:\\sota-data\\live\\manifests\\live_promotion_state.json"
       ]
     }
   },
