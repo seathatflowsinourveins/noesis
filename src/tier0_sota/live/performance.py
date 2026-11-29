@@ -620,6 +620,118 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
     }
 
 
+def _safe_nonneg_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val != val or val in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, val)
+
+
+def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
+    """Read-only Tier-1 live coverage summary from live_account_tier1_telemetry_manifest.json."""
+    doc = _read_json_safe(manifest_dir / "live_account_tier1_telemetry_manifest.json")
+    if not doc:
+        return {
+            "present": False,
+            "read_only": True,
+            "live_execution_enabled": False,
+            "generated_at_utc": None,
+            "active_session": None,
+            "open_positions_count": 0,
+            "total_open_shares": 0.0,
+            "protected_shares_count": 0.0,
+            "unprotected_shares_count": 0.0,
+            "extended_hours_protected_shares": 0.0,
+            "extended_hours_protected_ratio": 1.0,
+            "all_shares_protected": True,
+        }
+
+    raw_audit = doc.get("lossless_coverage_audit")
+    audit: dict[str, Any] = raw_audit if isinstance(raw_audit, dict) else {}
+    raw_positions = doc.get("open_positions")
+    positions = (
+        [p for p in raw_positions if isinstance(p, dict)] if isinstance(raw_positions, list) else []
+    )
+
+    raw_pos_cnt = doc.get("live_open_positions_count", audit.get("live_open_positions_count"))
+    open_positions_count = (
+        int(raw_pos_cnt)
+        if isinstance(raw_pos_cnt, (int, float)) and not isinstance(raw_pos_cnt, bool)
+        else len(positions)
+    )
+    open_positions_count = max(0, open_positions_count)
+
+    pos_qty_sum = 0.0
+    pos_prot_sum = 0.0
+    pos_unprot_sum = 0.0
+    ext_prot_sum = 0.0
+    for pos in positions:
+        raw_qty = pos.get("qty")
+        qty_v = (
+            _safe_nonneg_float(abs(float(raw_qty)))
+            if isinstance(raw_qty, (int, float)) and not isinstance(raw_qty, bool)
+            else 0.0
+        )
+        pos_qty_sum += qty_v or 0.0
+        prot_v = _safe_nonneg_float(pos.get("protected_shares")) or 0.0
+        unprot_v = _safe_nonneg_float(pos.get("unprotected_shares")) or 0.0
+        ext_v = _safe_nonneg_float(pos.get("extended_hours_protective_stop_shares")) or 0.0
+        pos_prot_sum += prot_v
+        pos_unprot_sum += unprot_v
+        ext_prot_sum += min(ext_v, qty_v or 0.0) if (qty_v or 0.0) > 0.0 else ext_v
+
+    total_shares = _safe_nonneg_float(
+        doc.get("live_total_open_shares", audit.get("live_total_open_shares"))
+    )
+    if total_shares is None:
+        total_shares = pos_qty_sum
+
+    protected_shares = _safe_nonneg_float(
+        doc.get("live_protected_shares_count", audit.get("live_protected_shares_count"))
+    )
+    if protected_shares is None:
+        protected_shares = pos_prot_sum
+
+    unprotected_shares = _safe_nonneg_float(
+        doc.get("live_unprotected_shares_count", audit.get("live_unprotected_shares_count"))
+    )
+    if unprotected_shares is None:
+        unprotected_shares = pos_unprot_sum
+
+    explicit_ext_ratio = _safe_nonneg_float(
+        doc.get("extended_hours_protected_ratio", audit.get("extended_hours_protected_ratio"))
+    )
+    if explicit_ext_ratio is not None:
+        ext_ratio = min(1.0, explicit_ext_ratio)
+    elif total_shares > 0.0:
+        ext_ratio = round(min(ext_prot_sum, total_shares) / total_shares, 6)
+    else:
+        ext_ratio = 1.0
+
+    explicit_all_prot = doc.get("all_live_shares_protected", audit.get("all_live_shares_protected"))
+    all_protected = (unprotected_shares == 0.0) and (explicit_all_prot is not False)
+
+    return {
+        "present": True,
+        "read_only": True,
+        "live_execution_enabled": False,
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "active_session": doc.get("active_session"),
+        "open_positions_count": open_positions_count,
+        "total_open_shares": round(total_shares, 6),
+        "protected_shares_count": round(protected_shares, 6),
+        "unprotected_shares_count": round(unprotected_shares, 6),
+        "extended_hours_protected_shares": round(ext_prot_sum, 6),
+        "extended_hours_protected_ratio": round(ext_ratio, 6),
+        "all_shares_protected": all_protected,
+    }
+
+
 class PaperPerformanceAggregator:
     """Aggregate isolated per-lane status, TCA & DuckDB telemetry into manifest + FINOS JSON."""
 
@@ -972,8 +1084,25 @@ class PaperPerformanceAggregator:
             vh_dict.get("combined_max_rpm")
             or sum(int(m.get("rate_budget_max_rpm") or 0) for m in lanes.values())
         )
+        configured_max_rpm = int(vh_dict.get("configured_max_rpm") or combined_max_rpm)
+        ibkr_lane_rpm = int(lanes.get(IBKR_PAPER_ACCOUNT, {}).get("rate_budget_max_rpm") or 0)
+        alpaca_lanes_rpm = sum(
+            int(lanes[a].get("rate_budget_max_rpm") or 0)
+            for a in ALPACA_LANE_PROFILES
+            if a in lanes
+        )
+        if "active_ready_rpm" in vh_dict and vh_dict.get("ibkr_gateway_ready") is ibkr_ready:
+            active_ready_rpm = int(vh_dict["active_ready_rpm"])
+        elif ibkr_ready:
+            active_ready_rpm = configured_max_rpm
+        elif vh_dict.get("configured_max_rpm") or vh_dict.get("combined_max_rpm"):
+            active_ready_rpm = max(0, configured_max_rpm - ibkr_lane_rpm)
+        else:
+            active_ready_rpm = alpaca_lanes_rpm
         combined["alpaca_venue_profile"] = alpaca_vp
         combined["combined_max_rpm"] = combined_max_rpm
+        combined["configured_max_rpm"] = configured_max_rpm
+        combined["active_ready_rpm"] = active_ready_rpm
         live_rpm_doc = tv_half_auto.get("rate_budget_live_rpm")
         live_rpm_map = dict(live_rpm_doc) if isinstance(live_rpm_doc, dict) else {}
         per_acct_rpm = live_rpm_map.get("per_account")
@@ -995,12 +1124,15 @@ class PaperPerformanceAggregator:
         combined["ibkr_gateway_ready"] = ibkr_ready
         combined["ibkr_account_id"] = ibkr.get("account_id") if ibkr_ready else None
 
+        live_tier1 = _collect_live_tier1_telemetry(self.manifest_dir)
+
         finos_doc = build_finos_openbb_export(
             lanes,
             combined,
             generated_at_utc=now_iso,
             tca_summary=tca_summary,
             tv_half_auto=tv_half_auto,
+            live_tier1_telemetry=live_tier1,
         )
         manifest: dict[str, Any] = {
             "schema_version": "tier0.paper-farm-live-performance.v1",
@@ -1012,11 +1144,14 @@ class PaperPerformanceAggregator:
             "execution_status": worker.get("status"),
             "alpaca_venue_profile": alpaca_vp,
             "combined_max_rpm": combined_max_rpm,
+            "configured_max_rpm": configured_max_rpm,
+            "active_ready_rpm": active_ready_rpm,
             "rate_budget_live_rpm": live_rpm_map,
             "active_trailed_positions": active_trailed,
             "summary": combined,
             "tca_summary": tca_summary,
             "tv_half_auto": tv_half_auto,
+            "live_tier1_telemetry": live_tier1,
             "per_lane": lanes,
             "finos_openbb": finos_doc,
         }
@@ -1042,34 +1177,16 @@ def build_finos_openbb_export(
     generated_at_utc: str | None = None,
     tca_summary: dict[str, Any] | None = None,
     tv_half_auto: dict[str, Any] | None = None,
+    live_tier1_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build declarative FINOS Workspace Plotly + OpenBB tabular JSON export."""
+    """Build declarative FINOS/OpenBB tabular JSON export (ADR-0021, zero figure specs)."""
     accts = list(per_lane.keys())
     return {
         "schema_version": "tier0.finos-openbb-paper-farm.v1",
         "generated_at_utc": generated_at_utc or datetime.now(UTC).isoformat(),
-        "plugin": "@finos-workspace/plotly-charts@2.5.0",
+        "plugin": "@finos-workspace/ag-grid@2.3.0",
         "paper_only": True,
         "live_execution_enabled": False,
-        "data": [
-            {
-                "type": "bar",
-                "name": "Paper Farm Equity (USD)",
-                "x": accts,
-                "y": [per_lane[a]["equity"] for a in accts],
-            },
-            {
-                "type": "bar",
-                "name": "Realized PnL (USD)",
-                "x": accts,
-                "y": [per_lane[a]["realized_pnl_usd"] for a in accts],
-            },
-        ],
-        "layout": {
-            "title": "Tier-0 Paper Farm Live Performance",
-            "xaxis": {"title": "Paper Lane Account"},
-            "yaxis": {"title": "USD"},
-        },
         "openbb_rows": [per_lane[a] for a in accts],
         "tv_openbb_rows": list((tv_half_auto or {}).get("tv_openbb_rows") or []),
         "active_positions": list((tv_half_auto or {}).get("active_trailed_positions") or []),
@@ -1077,6 +1194,7 @@ def build_finos_openbb_export(
         "summary": summary,
         "tca_summary": tca_summary or {},
         "tv_half_auto": tv_half_auto or {},
+        "live_tier1_telemetry": dict(live_tier1_telemetry or {}),
     }
 
 
@@ -1448,6 +1566,40 @@ def export_prometheus_metrics(
         registry=reg,
     ).set(float(tv_doc.get("staged_alert_stale_count") or 0))
 
+    live_t1 = manifest.get("live_tier1_telemetry")
+    t1_map: dict[str, Any] = live_t1 if isinstance(live_t1, dict) else {}
+    t1_unprot = float(t1_map.get("unprotected_shares_count") or 0.0)
+    t1_open_pos = float(t1_map.get("open_positions_count") or 0.0)
+    t1_ext_ratio = float(
+        t1_map["extended_hours_protected_ratio"]
+        if "extended_hours_protected_ratio" in t1_map
+        and t1_map["extended_hours_protected_ratio"] is not None
+        else 1.0
+    )
+    t1_all_prot = (
+        1.0 if (t1_unprot == 0.0 and t1_map.get("all_shares_protected") is not False) else 0.0
+    )
+    Gauge(
+        "tier0_live_unprotected_shares_count",
+        "Read-only Tier-1 live account open shares lacking active protective stop coverage",
+        registry=reg,
+    ).set(t1_unprot)
+    Gauge(
+        "tier0_live_extended_hours_protected_ratio",
+        "Read-only Tier-1 live account ratio of open shares covered by extended-hours stops",
+        registry=reg,
+    ).set(t1_ext_ratio)
+    Gauge(
+        "tier0_live_open_positions_count",
+        "Read-only Tier-1 live account open positions count",
+        registry=reg,
+    ).set(t1_open_pos)
+    Gauge(
+        "tier0_live_all_shares_protected",
+        "Read-only Tier-1 live account lossless coverage status (1=all shares protected, 0=gap)",
+        registry=reg,
+    ).set(t1_all_prot)
+
     prom_text = generate_latest(reg).decode("utf-8")
     if output_path is not None:
         _atomic_write_text(output_path, prom_text)
@@ -1724,6 +1876,27 @@ def record_otel_metrics(
         meter.create_gauge("tier0.staged_alert.stale_count", unit="").set(
             float(tv_doc.get("staged_alert_stale_count") or 0), tv_attrs
         )
+
+        live_t1 = manifest.get("live_tier1_telemetry")
+        t1_map: dict[str, Any] = live_t1 if isinstance(live_t1, dict) else {}
+        t1_unprot = float(t1_map.get("unprotected_shares_count") or 0.0)
+        t1_open_pos = float(t1_map.get("open_positions_count") or 0.0)
+        t1_ext_ratio = float(
+            t1_map["extended_hours_protected_ratio"]
+            if "extended_hours_protected_ratio" in t1_map
+            and t1_map["extended_hours_protected_ratio"] is not None
+            else 1.0
+        )
+        t1_all_prot = (
+            1.0 if (t1_unprot == 0.0 and t1_map.get("all_shares_protected") is not False) else 0.0
+        )
+        t1_attrs = {"lane": "live", "tier": "tier1_read_only"}
+        meter.create_gauge("tier0.live.unprotected_shares_count", unit="").set(t1_unprot, t1_attrs)
+        meter.create_gauge("tier0.live.extended_hours_protected_ratio", unit="").set(
+            t1_ext_ratio, t1_attrs
+        )
+        meter.create_gauge("tier0.live.open_positions_count", unit="").set(t1_open_pos, t1_attrs)
+        meter.create_gauge("tier0.live.all_shares_protected", unit="").set(t1_all_prot, t1_attrs)
 
         recorded_names: list[str] = []
         point_count = 0

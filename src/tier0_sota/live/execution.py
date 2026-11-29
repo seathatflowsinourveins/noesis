@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+import os
+import queue
 import threading
 import time
 from collections.abc import Mapping
@@ -91,6 +94,351 @@ _SEMI_SECTOR_SYMBOLS = frozenset(
 _ADOPTED_EXTERNAL_ORIGIN = "ADOPTED_EXTERNAL_POSITION"
 _FRESH_FILL_SETTLE_SECS = 10.0
 EXIT_REPEG_MIN_AGE_SECS = 15.0
+STEADY_STATE_REPORT_INTERVAL_SECS = 3.0
+DEFAULT_VALKEY_HOST = "127.0.0.1"
+DEFAULT_VALKEY_PORT = 6379
+DEFAULT_VALKEY_EXECUTION_CHANNEL = "tier0:live:execution"
+_VALKEY_FORBIDDEN_PORTS = frozenset({4001, 7496, 8798, 8796})
+
+
+def encode_resp_publish(channel: str, payload: str) -> bytes:
+    """Encode a Redis/Valkey RESP2 PUBLISH command using stdlib bytes only."""
+    parts = (b"PUBLISH", channel.encode("utf-8"), payload.encode("utf-8"))
+    chunks = [f"*{len(parts)}\r\n".encode("ascii")]
+    for part in parts:
+        chunks.append(f"${len(part)}\r\n".encode("ascii"))
+        chunks.append(part + b"\r\n")
+    return b"".join(chunks)
+
+
+async def _publish_resp_once(
+    payload_json: str,
+    *,
+    host: str = DEFAULT_VALKEY_HOST,
+    port: int = DEFAULT_VALKEY_PORT,
+    channel: str = DEFAULT_VALKEY_EXECUTION_CHANNEL,
+    timeout_s: float = 0.25,
+) -> bool:
+    """Best-effort single RESP2 PUBLISH to local Valkey over asyncio TCP streams."""
+    if port in _VALKEY_FORBIDDEN_PORTS:
+        return False
+    writer: asyncio.StreamWriter | None = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout_s
+        )
+        writer.write(encode_resp_publish(channel, payload_json))
+        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+        reply = await asyncio.wait_for(reader.readline(), timeout=timeout_s)
+        return reply.startswith(b":")
+    except (OSError, TimeoutError):
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.05)
+
+
+def publish_valkey_once(
+    payload: Mapping[str, Any] | str,
+    *,
+    host: str = DEFAULT_VALKEY_HOST,
+    port: int = DEFAULT_VALKEY_PORT,
+    channel: str = DEFAULT_VALKEY_EXECUTION_CHANNEL,
+    timeout_s: float = 0.25,
+) -> bool:
+    """Synchronously publish one JSON payload to Valkey (best-effort, never raises)."""
+    body = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
+    try:
+        return asyncio.run(
+            _publish_resp_once(body, host=host, port=port, channel=channel, timeout_s=timeout_s)
+        )
+    except (OSError, RuntimeError, TimeoutError):
+        return False
+
+
+def build_valkey_execution_payload(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Attach OpenBB /ws/live_positions `rows` (keyed by `POS:<acct>:<sym>`) to execution state."""
+    rows: list[dict[str, Any]] = []
+    status = snapshot.get("status")
+    event_type = snapshot.get("event_type")
+    generated_at_utc = snapshot.get("generated_at_utc")
+    active_session = snapshot.get("active_session")
+    active_positions = snapshot.get("active_positions")
+    if isinstance(active_positions, list):
+        for pos in active_positions:
+            if not isinstance(pos, Mapping):
+                continue
+            acct = str(pos.get("account") or "UNKNOWN").strip().upper()
+            sym = str(pos.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            rows.append(
+                {
+                    **dict(pos),
+                    "row_id": f"POS:{acct}:{sym}",
+                    "row_kind": "ACTIVE_POSITION",
+                    "status": status,
+                    "event_type": event_type,
+                    "generated_at_utc": generated_at_utc,
+                    "active_session": active_session,
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                }
+            )
+    if not rows:
+        rpm_doc = snapshot.get("rate_budget_live_rpm")
+        per_acct = rpm_doc.get("per_account") if isinstance(rpm_doc, Mapping) else None
+        if isinstance(per_acct, Mapping):
+            for acct_raw, acct_meta in sorted(per_acct.items()):
+                acct = str(acct_raw).strip().upper()
+                if not acct:
+                    continue
+                meta_map = dict(acct_meta) if isinstance(acct_meta, Mapping) else {}
+                rows.append(
+                    {
+                        "row_id": f"ACCT:{acct}",
+                        "row_kind": "ACCOUNT_STATUS",
+                        "account": acct,
+                        "lane_id": meta_map.get("lane_id"),
+                        "venue_profile": meta_map.get("venue_profile"),
+                        "used_rpm_60s": meta_map.get("used_rpm_60s", 0),
+                        "max_rpm": meta_map.get("max_rpm", 0),
+                        "status": status,
+                        "event_type": event_type,
+                        "generated_at_utc": generated_at_utc,
+                        "active_session": active_session,
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                    }
+                )
+    return {**dict(snapshot), "rows": rows}
+
+
+class ValkeyExecutionPublisher:
+    """Non-blocking best-effort Valkey Pub/Sub publisher for execution state deltas."""
+
+    def __init__(
+        self,
+        *,
+        host: str = DEFAULT_VALKEY_HOST,
+        port: int = DEFAULT_VALKEY_PORT,
+        channel: str = DEFAULT_VALKEY_EXECUTION_CHANNEL,
+        enabled: bool = True,
+        timeout_s: float = 0.25,
+        retry_backoff_secs: float = 2.0,
+        max_queue_size: int = 64,
+    ) -> None:
+        if port in _VALKEY_FORBIDDEN_PORTS:
+            raise PermissionError(f"Refused forbidden live broker port {port} for Valkey publish")
+        self.host = host
+        self.port = int(port)
+        self.channel = channel
+        self.enabled = bool(enabled)
+        self.timeout_s = max(0.05, float(timeout_s))
+        self.retry_backoff_secs = max(0.0, float(retry_backoff_secs))
+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=max(1, int(max_queue_size)))
+        self._closed = False
+        self._backoff_until = 0.0
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.published_count = 0
+        self.failed_count = 0
+        self.dropped_count = 0
+        if self.enabled:
+            self._thread = threading.Thread(
+                target=self._run_worker,
+                name="tier0-valkey-exec-pub",
+                daemon=True,
+            )
+            self._thread.start()
+
+    @classmethod
+    def from_env(cls) -> ValkeyExecutionPublisher:
+        raw_enabled = os.environ.get("TIER0_VALKEY_ENABLED", "").strip().lower()
+        if raw_enabled in {"0", "false", "no", "off"}:
+            enabled = False
+        elif raw_enabled in {"1", "true", "yes", "on"}:
+            enabled = True
+        else:
+            # Avoid publishing synthetic pytest fixtures onto the live host Valkey channel.
+            enabled = "PYTEST_CURRENT_TEST" not in os.environ
+        host = os.environ.get("TIER0_VALKEY_HOST", "").strip() or DEFAULT_VALKEY_HOST
+        raw_port = os.environ.get("TIER0_VALKEY_PORT", "").strip()
+        try:
+            port = int(raw_port) if raw_port else DEFAULT_VALKEY_PORT
+        except ValueError:
+            port = DEFAULT_VALKEY_PORT
+        channel = (
+            os.environ.get("TIER0_VALKEY_CHANNEL", "").strip() or DEFAULT_VALKEY_EXECUTION_CHANNEL
+        )
+        return cls(host=host, port=port, channel=channel, enabled=enabled)
+
+    def publish(self, payload: Mapping[str, Any] | str) -> bool:
+        """Enqueue a JSON payload for non-blocking background Valkey publish."""
+        if not self.enabled or self._closed:
+            return False
+        if isinstance(payload, str):
+            body = payload
+        else:
+            normalized = (
+                build_valkey_execution_payload(payload)
+                if "rows" not in payload
+                and ("active_positions" in payload or "rate_budget_live_rpm" in payload)
+                else payload
+            )
+            body = json.dumps(normalized, separators=(",", ":"))
+        try:
+            self._queue.put_nowait(body)
+            return True
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+                self.dropped_count += 1
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(body)
+                return True
+            except queue.Full:
+                self.dropped_count += 1
+                return False
+
+    def _run_worker(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            while True:
+                item = self._queue.get()
+                try:
+                    if item is None:
+                        return
+                    now_mono = time.monotonic()
+                    if now_mono < self._backoff_until:
+                        self.dropped_count += 1
+                        continue
+                    ok = loop.run_until_complete(
+                        _publish_resp_once(
+                            item,
+                            host=self.host,
+                            port=self.port,
+                            channel=self.channel,
+                            timeout_s=self.timeout_s,
+                        )
+                    )
+                    if ok:
+                        self.published_count += 1
+                        self._backoff_until = 0.0
+                    else:
+                        self.failed_count += 1
+                        self._backoff_until = time.monotonic() + self.retry_backoff_secs
+                finally:
+                    self._queue.task_done()
+        finally:
+            loop.close()
+
+    def flush(self, timeout_s: float = 1.0) -> None:
+        """Wait boundedly for queued publish items to drain (used in tests/shutdown)."""
+        if not self.enabled or self._thread is None:
+            return
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while self._queue.unfinished_tasks > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def close(self, timeout_s: float = 1.0) -> None:
+        """Signal the background worker to exit cleanly."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        if not self.enabled or self._thread is None:
+            return
+        while True:
+            try:
+                self._queue.put_nowait(None)
+                break
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                    self._queue.task_done()
+                except queue.Empty:
+                    break
+        self._thread.join(timeout=max(0.05, timeout_s))
+
+
+def compute_execution_transition_signature(
+    *,
+    status: str,
+    entry_fault: bool,
+    guards: Mapping[str, Any],
+    pending_reverses: Mapping[str, Any],
+    reentry_cooldowns: Mapping[str, Any],
+    lanes: Mapping[str, Any],
+) -> tuple[Any, ...]:
+    """Deterministic fingerprint of execution transitions that bypass steady-state throttling."""
+    guard_sig = tuple(
+        (
+            sym,
+            g.lane.account,
+            g.side,
+            int(g.lock_tier),
+            str(g.stop),
+            bool(g.triggered),
+            bool(g.reverse_flatten),
+            bool(g.fast_sell_armed),
+            bool(g.peak_reverse_armed),
+            int(g.exit_repeg_count),
+            g.reverse_candidate is not None,
+            g.reentry_eligible_after_utc,
+            str(getattr(g.parent, "filled_qty", "") or ""),
+            str(getattr(g.child, "id", "") or ""),
+            str(getattr(g.child, "stop_price", "") or ""),
+        )
+        for sym, g in sorted(guards.items())
+    )
+    lane_sig = tuple(
+        (
+            acct,
+            int(ln.counters.get("entries", 0)),
+            int(ln.counters.get("fills", 0)),
+            int(ln.counters.get("stop_replaces", 0)),
+            int(ln.counters.get("fast_sells", 0)),
+            int(ln.counters.get("reverses", 0)),
+            int(ln.counters.get("reentries", 0)),
+            int(ln.counters.get("exit_repegs", 0)),
+            int(ln.counters.get("auto_reverses_dispatched", 0)),
+            int(ln.counters.get("rapid_reentries_admitted", 0)),
+            int(ln.counters.get("reentry_cooldown_blocks", 0)),
+        )
+        for acct, ln in sorted(lanes.items())
+    )
+    return (
+        status,
+        bool(entry_fault),
+        guard_sig,
+        tuple(sorted(pending_reverses)),
+        tuple(sorted(reentry_cooldowns)),
+        lane_sig,
+    )
+
+
+def should_flush_execution_report(
+    *,
+    transition_sig: tuple[Any, ...],
+    previous_transition_sig: tuple[Any, ...] | None,
+    elapsed_secs: float,
+    steady_state_interval_secs: float = STEADY_STATE_REPORT_INTERVAL_SECS,
+    force: bool = False,
+) -> tuple[bool, str]:
+    """Return (should_flush, event_type) with immediate transition flushes and <=3s steady state."""
+    if force or previous_transition_sig is None or transition_sig != previous_transition_sig:
+        return True, "STATE_TRANSITION"
+    if elapsed_secs >= steady_state_interval_secs:
+        return True, "HEARTBEAT"
+    return False, "THROTTLED"
+
+
 MAX_SUPERVISED_EXIT_ATTEMPTS = 12
 PENDING_REVERSE_TTL_SECS = 300.0
 RAPID_REENTRY_COOLDOWN_SECS = 60.0
@@ -2210,7 +2558,12 @@ def _load_calibration_trails_from_dir(manifest_dir: Path) -> dict[str, float]:
     return sym_trails
 
 
-def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) -> None:
+def run_execution(
+    manifest_dir: Path,
+    *,
+    stop: threading.Event | None = None,
+    valkey_publisher: ValkeyExecutionPublisher | None = None,
+) -> None:
     """One exclusive execution process. Each entry requires a fresh trade on its routed feed."""
     verify_paper_environment()
     manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -2231,6 +2584,10 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
     cal_path = manifest_dir / "historical_extreme_mover_calibration_manifest.json"
     tca_path = manifest_dir / "tca_calibration_manifest.json"
     state_path = manifest_dir / "paper_farm_execution_status.json"
+    owned_valkey_pub = valkey_publisher is None
+    valkey_pub = (
+        valkey_publisher if valkey_publisher is not None else ValkeyExecutionPublisher.from_env()
+    )
     lock = threading.Lock()
     watching = {"SPY", "QQQ"}
     guards: dict[str, Guard] = {}
@@ -2239,7 +2596,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
     attempts: set[str] = set()
     last_feed_trade: dict[DataFeed, datetime] = {}
-    previous_status = ""
+    previous_transition_sig: tuple[Any, ...] | None = None
     last_report = 0.0
     scan_generation = ""
     cached_scan_sig: tuple[int, int, int] | None = None
@@ -2333,11 +2690,27 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                         )
         cached_ledger_sig = _ledger_sig()
 
-    def report(status: str) -> None:
-        nonlocal previous_status, last_report
-        if status == previous_status and time.monotonic() - last_report < 30:
+    def report(status: str, *, force: bool = False) -> None:
+        nonlocal previous_transition_sig, last_report
+        now_mono = time.monotonic()
+        transition_sig = compute_execution_transition_signature(
+            status=status,
+            entry_fault=entry_fault,
+            guards=guards,
+            pending_reverses=pending_reverses,
+            reentry_cooldowns=reentry_cooldowns,
+            lanes=farm.lanes,
+        )
+        should_flush, event_type = should_flush_execution_report(
+            transition_sig=transition_sig,
+            previous_transition_sig=previous_transition_sig,
+            elapsed_secs=now_mono - last_report,
+            steady_state_interval_secs=STEADY_STATE_REPORT_INTERVAL_SECS,
+            force=force,
+        )
+        if not should_flush:
             return
-        previous_status, last_report = status, time.monotonic()
+        previous_transition_sig, last_report = transition_sig, now_mono
         curr_sess = engine.classify_us_equity_session_et(time.time_ns())
         active_positions = [guards[s].to_position_snapshot(curr_sess) for s in sorted(guards)]
         adopted_external_n = sum(1 for p in active_positions if p.get("adopted_external") is True)
@@ -2396,57 +2769,54 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 "utilization_pct": round((used_60s / max_rpm_i) * 100.0, 2) if max_rpm_i else 0.0,
                 "counters": {k: int(v) for k, v in acct_lane.counters.items()},
             }
-        _atomic_write_json(
-            state_path,
-            {
-                "generated_at_utc": datetime.now(UTC).isoformat(),
-                "status": status,
-                "active_session": curr_sess,
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "managed_symbols": sorted(guards),
-                "active_positions": active_positions,
-                "active_positions_count": len(active_positions),
-                "adopted_external_positions_count": adopted_external_n,
-                "synthetic_offhours_trailed_count": synthetic_offhours_n,
-                "peak_reverse_armed_count": peak_reverse_n,
-                "rapid_reentry_ready_count": rapid_reentry_n,
-                "reverse_candidates": reverse_candidates,
-                "pending_reverse_queue": [p.to_dict() for _, p in sorted(pending_reverses.items())],
-                "pending_reverse_count": len(pending_reverses),
-                "reentry_cooldowns": {s: c.to_dict() for s, c in sorted(reentry_cooldowns.items())},
-                "auto_reverses_dispatched_total": sum(
-                    int(ln.counters.get("auto_reverses_dispatched", 0))
-                    for ln in farm.lanes.values()
-                ),
-                "rapid_reentries_admitted_total": sum(
-                    int(ln.counters.get("rapid_reentries_admitted", 0))
-                    for ln in farm.lanes.values()
-                ),
-                "reentry_cooldown_blocks_total": sum(
-                    int(ln.counters.get("reentry_cooldown_blocks", 0)) for ln in farm.lanes.values()
-                ),
-                "opposing_pair_conflicts": opposing_pair_conflicts,
-                "rate_budget_live_rpm": {
-                    "window_secs": 60,
-                    "alpaca_used_rpm_60s": total_used_rpm_60s,
-                    "alpaca_max_rpm": total_alpaca_max_rpm,
-                    "alpaca_exit_reserve_rpm": total_alpaca_exit_reserve_rpm,
-                    "alpaca_utilization_pct": round(
-                        (total_used_rpm_60s / total_alpaca_max_rpm) * 100.0, 2
-                    )
-                    if total_alpaca_max_rpm
-                    else 0.0,
-                    "per_account": live_rpm_per_account,
-                },
-                "venue_order_handles": farm.venue_order_handles(session=curr_sess),
-                "streams": ["sip", "boats"],
-                "last_trade_utc": {
-                    feed.value: ts.isoformat() for feed, ts in last_feed_trade.items()
-                },
-                "entry_fault": entry_fault,
+        payload = {
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "status": status,
+            "event_type": event_type,
+            "report_interval_secs": STEADY_STATE_REPORT_INTERVAL_SECS,
+            "active_session": curr_sess,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "managed_symbols": sorted(guards),
+            "active_positions": active_positions,
+            "active_positions_count": len(active_positions),
+            "adopted_external_positions_count": adopted_external_n,
+            "synthetic_offhours_trailed_count": synthetic_offhours_n,
+            "peak_reverse_armed_count": peak_reverse_n,
+            "rapid_reentry_ready_count": rapid_reentry_n,
+            "reverse_candidates": reverse_candidates,
+            "pending_reverse_queue": [p.to_dict() for _, p in sorted(pending_reverses.items())],
+            "pending_reverse_count": len(pending_reverses),
+            "reentry_cooldowns": {s: c.to_dict() for s, c in sorted(reentry_cooldowns.items())},
+            "auto_reverses_dispatched_total": sum(
+                int(ln.counters.get("auto_reverses_dispatched", 0)) for ln in farm.lanes.values()
+            ),
+            "rapid_reentries_admitted_total": sum(
+                int(ln.counters.get("rapid_reentries_admitted", 0)) for ln in farm.lanes.values()
+            ),
+            "reentry_cooldown_blocks_total": sum(
+                int(ln.counters.get("reentry_cooldown_blocks", 0)) for ln in farm.lanes.values()
+            ),
+            "opposing_pair_conflicts": opposing_pair_conflicts,
+            "rate_budget_live_rpm": {
+                "window_secs": 60,
+                "alpaca_used_rpm_60s": total_used_rpm_60s,
+                "alpaca_max_rpm": total_alpaca_max_rpm,
+                "alpaca_exit_reserve_rpm": total_alpaca_exit_reserve_rpm,
+                "alpaca_utilization_pct": round(
+                    (total_used_rpm_60s / total_alpaca_max_rpm) * 100.0, 2
+                )
+                if total_alpaca_max_rpm
+                else 0.0,
+                "per_account": live_rpm_per_account,
             },
-        )
+            "venue_order_handles": farm.venue_order_handles(session=curr_sess),
+            "streams": ["sip", "boats"],
+            "last_trade_utc": {feed.value: ts.isoformat() for feed, ts in last_feed_trade.items()},
+            "entry_fault": entry_fault,
+        }
+        _atomic_write_json(state_path, payload)
+        valkey_pub.publish(build_valkey_execution_payload(payload))
 
     def refresh() -> None:
         nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts
@@ -2585,6 +2955,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
         last_feed_trade[feed] = max(trade.timestamp, last_feed_trade.get(feed, trade.timestamp))
         if sym in guards:
             guards[sym].on_price(Decimal(str(trade.price)), session)
+            report("SUPERVISING" if not entry_fault else "ENTRY_HELD")
             return
         if entry_fault:
             return
@@ -2933,7 +3304,9 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
             finally:
                 for stream in streams.values():
                     stream.stop()
-                report("STOPPED")
+                report("STOPPED", force=True)
+                if owned_valkey_pub:
+                    valkey_pub.close()
 
 
 def _load_staged_tv_preset(manifest_dir: Path, alert_id: str) -> tuple[dict[str, Any], Path]:

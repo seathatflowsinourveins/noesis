@@ -151,6 +151,19 @@ if [[ "$RECONCILE" == "true" ]]; then
       fi
     fi
   done
+  if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
+    if ! systemctl --user is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
+      systemctl --user start tier0-marimo-workbench.service || true
+    fi
+  elif systemctl list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
+    if ! systemctl is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
+      if [[ "$(id -u)" -eq 0 ]]; then
+        systemctl start tier0-marimo-workbench.service || true
+      else
+        sudo -n systemctl start tier0-marimo-workbench.service || true
+      fi
+    fi
+  fi
   record_action "wsl_systemd_reconcile" "$SYS_OK" "units=${SYSTEMD_UNITS[*]}"
 
   log_line "RECONCILE" "Running Docker Compose --profile alerting up -d --wait..."
@@ -345,6 +358,39 @@ if [[ "$PORTALS_HEALTHY" -eq 15 ]]; then
 else
   record_gate "local_portals_15" "false" "healthy=${PORTALS_HEALTHY}/15 ${OTEL_NOTE} ${CADDY_NOTE} down=${PORTALS_DOWN[*]}"
 fi
+
+# Companion extended loopback portals (non-blocking observability & off-repo Marimo :2718)
+EXTENDED_PORTAL_SPECS=(
+  "marimo-workbench|http://127.0.0.1:2718/"
+  "alertmanager|http://127.0.0.1:9093/-/healthy"
+  "ntfy|http://127.0.0.1:8090/v1/health"
+  "loki|http://127.0.0.1:3100/ready"
+)
+EXTENDED_PORTALS_JSON="[]"
+EXTENDED_PORTALS_HEALTHY=0
+for espec in "${EXTENDED_PORTAL_SPECS[@]}"; do
+  epname="${espec%%|*}"
+  epurl="${espec#*|}"
+  epcode="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$epurl" 2>/dev/null || echo "000")"
+  epok="false"
+  epnote="http_code=${epcode}"
+  if [[ "$epcode" =~ ^[23][0-9][0-9]$ ]]; then
+    epok="true"
+    EXTENDED_PORTALS_HEALTHY=$((EXTENDED_PORTALS_HEALTHY + 1))
+    if [[ "$epname" == "marimo-workbench" && "$epcode" =~ ^30[23]$ ]]; then
+      epnote="token_guarded=true http_code=${epcode}"
+    fi
+  fi
+  log_line "INFO" "extended_portal.${epname}: ok=${epok} ${epnote}"
+  EXTENDED_PORTALS_JSON="$(jq \
+    --arg name "$epname" \
+    --arg url "$epurl" \
+    --argjson status_code "$((10#${epcode:-0}))" \
+    --argjson ok "$epok" \
+    --arg note "$epnote" \
+    '. + [{name: $name, url: $url, status_code: $status_code, ok: $ok, note: $note}]' \
+    <<<"$EXTENDED_PORTALS_JSON")"
+done
 
 # 6. Disk Z environment variables (WSL2 mount paths)
 ENV_OK=true
@@ -602,6 +648,9 @@ MANIFEST_CONTENT="$(jq -n \
   --argjson portals_healthy "$PORTALS_HEALTHY" \
   --argjson portals_total 15 \
   --argjson portals "$PORTALS_JSON" \
+  --argjson extended_portals_healthy "$EXTENDED_PORTALS_HEALTHY" \
+  --argjson extended_portals_total "${#EXTENDED_PORTAL_SPECS[@]}" \
+  --argjson extended_portals "$EXTENDED_PORTALS_JSON" \
   --argjson reconcile_actions "$ACTIONS_JSON" \
   --argjson failures "$FAILURES_JSON" \
   --argjson gates "$GATES_JSON" \
@@ -624,6 +673,9 @@ MANIFEST_CONTENT="$(jq -n \
     portals_healthy: $portals_healthy,
     portals_total: $portals_total,
     portals: $portals,
+    extended_portals_healthy: $extended_portals_healthy,
+    extended_portals_total: $extended_portals_total,
+    extended_portals: $extended_portals,
     reconcile_actions: $reconcile_actions,
     failures: $failures,
     gates: $gates

@@ -563,7 +563,9 @@ def test_performance_aggregator_and_finos_openbb_export(tmp_path: Path) -> None:
     assert manifest["summary"]["fast_sells"] == 9
     assert manifest["summary"]["realized_pnl_usd"] == 376.5
     finos = json.loads(finos_file.read_text(encoding="utf-8"))
-    assert finos["plugin"] == "@finos-workspace/plotly-charts@2.5.0"
+    assert finos["plugin"] == "@finos-workspace/ag-grid@2.3.0"
+    assert "data" not in finos
+    assert "layout" not in finos
     assert finos["paper_only"] is True
     assert finos["live_execution_enabled"] is False
     assert len(finos["openbb_rows"]) == 4
@@ -8325,3 +8327,297 @@ def test_24x5_calibrated_guard_rth_fast_sell_restart_rehydration_and_closed_pres
     dec = coord_doc["coordination_decisions"][0]
     assert dec["non_noise_trail_spec"]["non_noise_min_trail_pct"] == pytest.approx(0.005723)
     assert dec["nautilus_sandbox_parity"]["non_noise_min_trail_pct"] == pytest.approx(0.005723)
+
+
+def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: Path) -> None:
+    """Read-only Tier-1 manifest drives Prometheus/OTel gauges cleanly; legacy Plotly retired."""
+    import json
+
+    from tier0_sota.live.performance import record_paper_farm_telemetry
+
+    # 1. Absent manifest -> graceful zero/protected defaults (no false alert firing).
+    m_absent = aggregate_paper_farm_performance(tmp_path)
+    assert m_absent["live_tier1_telemetry"]["present"] is False
+    assert m_absent["live_tier1_telemetry"]["unprotected_shares_count"] == 0.0
+    assert m_absent["live_tier1_telemetry"]["extended_hours_protected_ratio"] == 1.0
+    assert m_absent["live_tier1_telemetry"]["all_shares_protected"] is True
+    assert "data" not in m_absent["finos_openbb"]
+    assert "layout" not in m_absent["finos_openbb"]
+    tel_absent = record_paper_farm_telemetry(m_absent)
+    assert "tier0_live_unprotected_shares_count 0.0" in tel_absent["prometheus_text"]
+    assert "tier0_live_extended_hours_protected_ratio 1.0" in tel_absent["prometheus_text"]
+    assert "tier0_live_open_positions_count 0.0" in tel_absent["prometheus_text"]
+    assert "tier0_live_all_shares_protected 1.0" in tel_absent["prometheus_text"]
+
+    # 2. Live Tier-1 manifest with 1 unprotected share & 0 extended-hours stop shares.
+    tier1_path = tmp_path / "live_account_tier1_telemetry_manifest.json"
+    tier1_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "generated_at_utc": "2026-11-29T07:12:17+00:00",
+                "active_session": "OVERNIGHT",
+                "read_only": True,
+                "live_execution_enabled": False,
+                "live_open_positions_count": 2,
+                "live_total_open_shares": 19,
+                "live_protected_shares_count": 18,
+                "live_unprotected_shares_count": 1,
+                "all_live_shares_protected": False,
+                "open_positions": [
+                    {
+                        "symbol": "ANT",
+                        "qty": 9,
+                        "protected_shares": 8,
+                        "unprotected_shares": 1,
+                        "extended_hours_protective_stop_shares": 0,
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "qty": 10,
+                        "protected_shares": 10,
+                        "unprotected_shares": 0,
+                        "extended_hours_protective_stop_shares": 0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_gap = aggregate_paper_farm_performance(tmp_path)
+    t1 = m_gap["live_tier1_telemetry"]
+    assert t1["present"] is True
+    assert t1["open_positions_count"] == 2
+    assert t1["unprotected_shares_count"] == 1.0
+    assert t1["extended_hours_protected_ratio"] == 0.0
+    assert t1["all_shares_protected"] is False
+
+    tel_gap = record_paper_farm_telemetry(m_gap)
+    prom_txt = tel_gap["prometheus_text"]
+    assert "tier0_live_unprotected_shares_count 1.0" in prom_txt
+    assert "tier0_live_extended_hours_protected_ratio 0.0" in prom_txt
+    assert "tier0_live_open_positions_count 2.0" in prom_txt
+    assert "tier0_live_all_shares_protected 0.0" in prom_txt
+    assert {
+        "tier0.live.unprotected_shares_count",
+        "tier0.live.extended_hours_protected_ratio",
+        "tier0.live.open_positions_count",
+        "tier0.live.all_shares_protected",
+    }.issubset(set(tel_gap["otel_metric_names"]))
+
+
+def test_paper_farm_active_ready_rpm_excludes_unready_ibkr(tmp_path: Path) -> None:
+    """Unready IBKR (:4002) must NOT count toward active_ready_rpm while keeping configured RPM."""
+    clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    coord = PaperFarmCoordinator(tmp_path, alpaca_clients=clients, alpaca_rate_budget_max_rpm=1000)
+
+    # 1. IBKR status unready -> configured=6000, active_ready_rpm=3000 (3x1000 Alpaca only).
+    coord.ibkr.write_status(gateway_ready=False, equity=None, tcp_reachable=True)
+    h_unready = coord.venue_order_handles(session="RTH")
+    assert h_unready["ibkr_gateway_ready"] is False
+    assert h_unready["configured_max_rpm"] == 6000
+    assert h_unready["combined_max_rpm"] == 6000
+    assert h_unready["active_ready_rpm"] == 3000
+    assert h_unready["active_ready_exit_reserve_rpm"] == 300
+    assert h_unready["per_account"]["IBKR_DU_4002"]["ready"] is False
+    assert h_unready["per_account"]["IBKR_DU_4002"]["active_ready_rpm"] == 0
+
+    for lane in coord.lanes.values():
+        lane.write_status(equity=100_000.0, session="RTH")
+    perf_unready = aggregate_paper_farm_performance(tmp_path)
+    assert perf_unready["configured_max_rpm"] == 6000
+    assert perf_unready["active_ready_rpm"] == 3000
+    assert perf_unready["summary"]["active_ready_rpm"] == 3000
+    assert perf_unready["summary"]["ibkr_gateway_ready"] is False
+
+    # 2. IBKR handshake verified -> configured=6000, active_ready_rpm=6000.
+    coord.ibkr.write_status(gateway_ready=True, equity=250_000.0, tcp_reachable=True)
+    h_ready = coord.venue_order_handles(session="RTH")
+    assert h_ready["ibkr_gateway_ready"] is True
+    assert h_ready["configured_max_rpm"] == 6000
+    assert h_ready["active_ready_rpm"] == 6000
+    assert h_ready["active_ready_exit_reserve_rpm"] == 600
+    assert h_ready["per_account"]["IBKR_DU_4002"]["ready"] is True
+    assert h_ready["per_account"]["IBKR_DU_4002"]["active_ready_rpm"] == 3000
+
+    perf_ready = aggregate_paper_farm_performance(tmp_path)
+    assert perf_ready["configured_max_rpm"] == 6000
+    assert perf_ready["active_ready_rpm"] == 6000
+    assert perf_ready["summary"]["active_ready_rpm"] == 6000
+
+
+def test_execution_transition_flushes_and_nonblocking_valkey_pubsub() -> None:
+    """Execution transitions flush immediately (<3s steady-state) and publish via Valkey RESP."""
+    import asyncio
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from tier0_sota.live.execution import (
+        STEADY_STATE_REPORT_INTERVAL_SECS,
+        ValkeyExecutionPublisher,
+        build_valkey_execution_payload,
+        compute_execution_transition_signature,
+        encode_resp_publish,
+        should_flush_execution_report,
+    )
+
+    assert STEADY_STATE_REPORT_INTERVAL_SECS == 3.0
+
+    # 1. Immediate transition flushes on lock_tier / fast_sell / stop_replace / reverse / fill.
+    lane_stub = SimpleNamespace(
+        account="ALPACA_PA1",
+        counters={"entries": 1, "fills": 1, "stop_replaces": 0, "fast_sells": 0},
+    )
+    guard_stub = SimpleNamespace(
+        lane=lane_stub,
+        side="LONG",
+        lock_tier=0,
+        stop=Decimal("98.50"),
+        triggered=False,
+        reverse_flatten=False,
+        fast_sell_armed=False,
+        peak_reverse_armed=False,
+        exit_repeg_count=0,
+        reverse_candidate=None,
+        reentry_eligible_after_utc=None,
+        parent=SimpleNamespace(filled_qty="10"),
+        child=SimpleNamespace(id="stop-1", stop_price="98.50"),
+    )
+    sig0 = compute_execution_transition_signature(
+        status="SUPERVISING",
+        entry_fault=False,
+        guards={"NVDA": guard_stub},
+        pending_reverses={},
+        reentry_cooldowns={},
+        lanes={"ALPACA_PA1": lane_stub},
+    )
+    assert should_flush_execution_report(
+        transition_sig=sig0, previous_transition_sig=sig0, elapsed_secs=0.5
+    ) == (False, "THROTTLED")
+    assert should_flush_execution_report(
+        transition_sig=sig0, previous_transition_sig=sig0, elapsed_secs=3.0
+    ) == (True, "HEARTBEAT")
+
+    # Mutating lock_tier or fast_sell_armed or stop_replaces or reverse_flatten flushes at t=0.05s.
+    guard_stub.lock_tier = 1
+    guard_stub.fast_sell_armed = True
+    lane_stub.counters["stop_replaces"] = 1
+    sig1 = compute_execution_transition_signature(
+        status="SUPERVISING",
+        entry_fault=False,
+        guards={"NVDA": guard_stub},
+        pending_reverses={"NVDA": object()},
+        reentry_cooldowns={},
+        lanes={"ALPACA_PA1": lane_stub},
+    )
+    assert should_flush_execution_report(
+        transition_sig=sig1, previous_transition_sig=sig0, elapsed_secs=0.05
+    ) == (True, "STATE_TRANSITION")
+
+    # 2. RESP2 wire format & OpenBB /ws/live_positions `rows` contract check.
+    wire = encode_resp_publish("tier0:live:execution", '{"ok":true}')
+    assert wire == b'*3\r\n$7\r\nPUBLISH\r\n$20\r\ntier0:live:execution\r\n$11\r\n{"ok":true}\r\n'
+
+    active_snap = {
+        "status": "SUPERVISING",
+        "event_type": "STATE_TRANSITION",
+        "active_session": "RTH",
+        "generated_at_utc": "2026-11-29T07:55:00+00:00",
+        "active_positions": [
+            {
+                "symbol": "nvda",
+                "account": "alpaca_pa1",
+                "side": "LONG",
+                "qty": 10.0,
+                "lock_tier": 2,
+                "fast_sell_armed": True,
+            }
+        ],
+    }
+    norm_active = build_valkey_execution_payload(active_snap)
+    assert len(norm_active["rows"]) == 1
+    assert norm_active["rows"][0]["row_id"] == "POS:ALPACA_PA1:NVDA"
+    assert norm_active["rows"][0]["row_kind"] == "ACTIVE_POSITION"
+    assert norm_active["rows"][0]["lock_tier"] == 2
+    assert norm_active["rows"][0]["paper_only"] is True
+    assert norm_active["rows"][0]["live_execution_enabled"] is False
+
+    flat_snap = {
+        "status": "SUPERVISING",
+        "event_type": "HEARTBEAT",
+        "active_session": "RTH",
+        "generated_at_utc": "2026-11-29T07:55:03+00:00",
+        "active_positions": [],
+        "rate_budget_live_rpm": {
+            "per_account": {
+                "ALPACA_PA1": {"lane_id": "L1_ORB_BURST", "used_rpm_60s": 4, "max_rpm": 1000}
+            }
+        },
+    }
+    norm_flat = build_valkey_execution_payload(flat_snap)
+    assert len(norm_flat["rows"]) == 1
+    assert norm_flat["rows"][0]["row_id"] == "ACCT:ALPACA_PA1"
+    assert norm_flat["rows"][0]["row_kind"] == "ACCOUNT_STATUS"
+
+    # 3. Live non-blocking loopback RESP publish against an ephemeral local asyncio server.
+    received: list[bytes] = []
+    ready = threading.Event()
+    stop_srv = threading.Event()
+    port_holder: list[int] = []
+
+    async def _run_fake_valkey() -> None:
+        async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            data = await asyncio.wait_for(reader.read(4096), timeout=1.0)
+            received.append(data)
+            writer.write(b":1\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        sock = server.sockets[0]
+        port_holder.append(int(sock.getsockname()[1]))
+        ready.set()
+        async with server:
+            while not stop_srv.is_set():
+                await asyncio.sleep(0.02)
+
+    srv_thread = threading.Thread(target=lambda: asyncio.run(_run_fake_valkey()), daemon=True)
+    srv_thread.start()
+    assert ready.wait(timeout=2.0)
+
+    pub = ValkeyExecutionPublisher(
+        host="127.0.0.1", port=port_holder[0], channel="tier0:live:execution", enabled=True
+    )
+    try:
+        assert pub.publish(active_snap) is True
+        pub.flush(timeout_s=2.0)
+        assert pub.published_count == 1
+        assert pub.failed_count == 0
+    finally:
+        pub.close()
+        stop_srv.set()
+        srv_thread.join(timeout=2.0)
+
+    assert len(received) == 1
+    assert b"tier0:live:execution" in received[0]
+    payload_str = received[0].decode("utf-8").splitlines()[-1]
+    parsed_wire = json.loads(payload_str)
+    assert parsed_wire["event_type"] == "STATE_TRANSITION"
+    assert parsed_wire["rows"][0]["row_id"] == "POS:ALPACA_PA1:NVDA"
+
+    # 4. Unreachable Valkey degrades silently with zero exceptions.
+    closed_pub = ValkeyExecutionPublisher(
+        host="127.0.0.1",
+        port=port_holder[0],
+        channel="tier0:live:execution",
+        enabled=True,
+        timeout_s=0.1,
+    )
+    try:
+        assert closed_pub.publish({"status": "SUPERVISING"}) is True
+        closed_pub.flush(timeout_s=1.0)
+        assert closed_pub.failed_count >= 1
+    finally:
+        closed_pub.close()

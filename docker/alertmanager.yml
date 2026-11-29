@@ -2,29 +2,36 @@ global:
   resolve_timeout: 5m
 
 route:
-  receiver: tier0-local-null
+  receiver: tier0-ntfy-local
   group_by: ["alertname", "category", "lane", "severity"]
   group_wait: 15s
   group_interval: 2m
   repeat_interval: 2h
   routes:
     - matchers:
+        - lane="live"
+      receiver: tier0-ntfy-local
+      group_by: ["alertname", "lane", "severity"]
+      group_wait: 5s
+      group_interval: 30s
+      repeat_interval: 15m
+    - matchers:
         - category="momentum"
-      receiver: tier0-local-null
+      receiver: tier0-ntfy-local
       group_by: ["alertname", "session", "calibrated_category", "severity"]
       group_wait: 20s
       group_interval: 5m
       repeat_interval: 1h
     - matchers:
         - category="lossless_trailing"
-      receiver: tier0-local-null
+      receiver: tier0-ntfy-local
       group_by: ["alertname", "symbol", "account", "session"]
       group_wait: 10s
       group_interval: 1m
       repeat_interval: 30m
     - matchers:
         - category="risk_ops"
-      receiver: tier0-local-null
+      receiver: tier0-ntfy-local
       group_by: ["alertname", "lane", "severity"]
       group_wait: 15s
       group_interval: 2m
@@ -45,6 +52,10 @@ inhibit_rules:
     equal: ["lane"]
 
 receivers:
-  # Clean local null/default receiver template (zero secrets).
-  # Provide encrypted webhook/paging secrets via fnox before enabling external notification routes.
-  - name: tier0-local-null
+  # Local loopback-only ntfy push sink (Apache-2.0 OR GPL-2.0-only, zero secrets).
+  # Host loopback subscription UI/SSE stream: http://127.0.0.1:8090/tier0-alerts
+  # Optional external paging webhooks are supplied out-of-band via fnox config override.
+  - name: tier0-ntfy-local
+    webhook_configs:
+      - url: http://ntfy:8090/tier0-alerts?template=alertmanager
+        send_resolved: true

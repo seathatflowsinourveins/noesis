@@ -8,7 +8,10 @@
       - TCP  2222  -> tcp://127.0.0.1:2222  (WSL2 loopback-only OpenSSH)
       - TCP  6768  -> tcp://127.0.0.1:6768  (WSL2 headless Linux Orca Server)
       - HTTPS port-matched -> http://127.0.0.1:<port> for:
-        8793, 5000, 8080, 3000, 3001, 8010, 9200, 2718, 20128, 7575, 6900
+        8793, 5000, 8080, 3000, 3001, 8010, 9200, 2718, 20128, 7575, 6900, 1420, 9090, 9093, 8090
+        (incl. FINOS Workspace :1420, Prometheus :9090, Alertmanager :9093, and ntfy :8090;
+         CSRF-guarded DuckDB SQL UI :4213 and FINOS API :8000 remain loopback/SSH-tunnel-only
+         via `ssh -fN noesis-portals`)
     Strictly enforces:
       - Zero Tailscale Funnel (public Internet exposure) on any port
       - Zero live/paper broker ports (4001, 4002, 7496, 7497, 8796, 8798) in Tailscale Serve
@@ -26,7 +29,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $TcpServePorts = @(2222, 6768)
-$HttpsServePorts = @(8793, 5000, 8080, 3000, 3001, 8010, 9200, 2718, 20128, 7575, 6900)
+$HttpsServePorts = @(8793, 5000, 8080, 3000, 3001, 8010, 9200, 2718, 20128, 7575, 6900, 1420, 9090, 9093, 8090)
 $ForbiddenLiveBrokerPorts = @(4001, 7496, 8798, 8796)
 $ForbiddenTailscaleBrokerPorts = @(4001, 4002, 7496, 7497, 8796, 8798)
 

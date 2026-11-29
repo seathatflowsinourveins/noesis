@@ -218,6 +218,34 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         in services["prometheus"]["volumes"]
     )
 
+    ntfy_svc = services["ntfy"]
+    assert re.fullmatch(
+        r"binwiederhier/ntfy:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", ntfy_svc["image"]
+    ), ntfy_svc["image"]
+    assert ntfy_svc["profiles"] == ["alerting"]
+    assert ntfy_svc["ports"] == ["127.0.0.1:8090:8090"]
+    assert ntfy_svc["cpus"] == "0.25"
+    assert ntfy_svc["mem_limit"] == "128m"
+    assert ntfy_svc["restart"] == "unless-stopped"
+
+    loki_svc = services["loki"]
+    assert re.fullmatch(r"grafana/loki:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", loki_svc["image"]), (
+        loki_svc["image"]
+    )
+    assert loki_svc["ports"] == ["127.0.0.1:3100:3100"]
+    assert loki_svc["cpus"] == "0.5"
+    assert loki_svc["mem_limit"] == "512m"
+    assert "./loki-config.yaml:/etc/loki/local-config.yaml:ro" in loki_svc["volumes"]
+    assert loki_svc["restart"] == "unless-stopped"
+
+    ibkr_compose = yaml.safe_load(
+        (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
+    )
+    ibkr_hc = " ".join(
+        str(x) for x in ibkr_compose["services"]["ibkr-paper"]["healthcheck"]["test"]
+    )
+    assert ":0FA2" in ibkr_hc and "/proc/net/tcp" in ibkr_hc and "/proc/net/tcp6" in ibkr_hc
+
     am_svc = services["alertmanager"]
     # Exact release tag (optionally digest-pinned), never a floating tag such as latest or v0.
     assert re.fullmatch(
@@ -229,10 +257,20 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert am_svc["ports"] == ["127.0.0.1:9093:9093"]
     assert "GOMAXPROCS=1" in am_svc["environment"]
     assert "./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro" in am_svc["volumes"]
+    assert "ntfy" in am_svc.get("depends_on", [])
     assert am_svc["restart"] == "unless-stopped"
 
-    # Loopback-only host publication for unauthenticated local services (xerj, grafana).
-    for local_svc in ("xerj", "grafana"):
+    grafana_env = [str(item) for item in services["grafana"].get("environment", [])]
+    assert "GF_LIVE_MAX_CONNECTIONS=64" in grafana_env
+    disabled_line = next(e for e in grafana_env if e.startswith("GF_PLUGINS_DISABLE_PLUGINS="))
+    disabled_plugins = {
+        tok.strip() for tok in disabled_line.split("=", 1)[1].split(",") if tok.strip()
+    }
+    assert "loki" not in disabled_plugins
+    assert {"tempo", "grafana-pyroscope-datasource"}.issubset(disabled_plugins)
+
+    # Loopback-only host publication for unauthenticated local services (xerj, grafana, loki, ntfy).
+    for local_svc in ("xerj", "grafana", "loki", "ntfy"):
         svc_ports = services[local_svc].get("ports", [])
         assert svc_ports and all(str(p).startswith("127.0.0.1:") for p in svc_ports), (
             f"{local_svc} must bind host ports strictly to 127.0.0.1: {svc_ports}"
@@ -263,12 +301,36 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         "docker/prometheus.yml",
         "docker/prometheus_rules.yml",
         "docker/alertmanager.yml",
+        "docker/loki-config.yaml",
         "docker/dagster.yaml",
         "docker/grafana/dashboards/tier0-sota-observability.json",
         "docker/grafana/provisioning/datasources/prometheus.yml",
+        "docker/grafana/provisioning/datasources/loki.yml",
         "docker/grafana/provisioning/dashboards/provider.yml",
+        "docker/systemd/tier0-marimo-workbench.service",
     ):
         assert (REPO_ROOT / rel).is_file(), f"Missing docker asset {rel}"
+
+    loki_cfg = yaml.safe_load((REPO_ROOT / "docker" / "loki-config.yaml").read_text("utf-8"))
+    assert loki_cfg["auth_enabled"] is False
+    assert loki_cfg["limits_config"]["allow_structured_metadata"] is True
+    assert loki_cfg["schema_config"]["configs"][0]["schema"] == "v13"
+
+    loki_ds = yaml.safe_load(
+        (REPO_ROOT / "docker" / "grafana" / "provisioning" / "datasources" / "loki.yml").read_text(
+            "utf-8"
+        )
+    )
+    assert loki_ds["datasources"][0]["type"] == "loki"
+    assert loki_ds["datasources"][0]["url"] == "http://loki:3100"
+
+    otel_cfg = yaml.safe_load(
+        (REPO_ROOT / "docker" / "otel-collector-config.yaml").read_text("utf-8")
+    )
+    logs_pipe = otel_cfg["service"]["pipelines"]["logs"]
+    assert "filelog" in logs_pipe["receivers"] and "otlp" in logs_pipe["receivers"]
+    assert "otlp_http/loki" in logs_pipe["exporters"]
+    assert otel_cfg["exporters"]["otlp_http/loki"]["endpoint"] == "http://loki:3100/otlp"
 
     prom_cfg = yaml.safe_load((REPO_ROOT / "docker" / "prometheus.yml").read_text("utf-8"))
     assert "/etc/prometheus/prometheus_rules.yml" in prom_cfg.get("rule_files", [])
@@ -283,14 +345,22 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
         "Tier0DailyDrawdownBreakerTripped",
         "Tier0PaperTelemetryOrExecutionDown",
         "Tier0PaperTcaEnvelopeBreach",
+        "Tier0LiveUnprotectedSharesDetected",
+        "Tier0LiveExtendedHoursUnprotected",
     }.issubset(rule_names)
 
     am_raw = (REPO_ROOT / "docker" / "alertmanager.yml").read_text("utf-8")
     for bad in ("sk-", "PK", "AKIA", "-----BEGIN", "hooks.slack.com", "https://"):
         assert bad not in am_raw
     am_doc = yaml.safe_load(am_raw)
-    assert am_doc["route"]["receiver"] == "tier0-local-null"
-    assert [r["name"] for r in am_doc["receivers"]] == ["tier0-local-null"]
+    assert am_doc["route"]["receiver"] == "tier0-ntfy-local"
+    assert [r["name"] for r in am_doc["receivers"]] == ["tier0-ntfy-local"]
+    ntfy_wh = am_doc["receivers"][0]["webhook_configs"][0]
+    assert ntfy_wh["url"] == "http://ntfy:8090/tier0-alerts?template=alertmanager"
+    assert ntfy_wh["send_resolved"] is True
+    assert any(
+        'lane="live"' in (route.get("matchers") or []) for route in am_doc["route"]["routes"]
+    )
 
 
 def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
@@ -380,6 +450,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "workstation_preflight_resume_manifest.json",
         "tier0.workstation-preflight-resume.v1",
         "finish_post_restart_cleanup.ps1",
+        "marimo-workbench",
+        "127.0.0.1:2718",
     ):
         assert token in ps1_txt, f"preflight_resume.ps1 missing required token {token!r}"
     assert all(port in ps1_txt for port in LIVE_PORTS)
@@ -426,8 +498,32 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0.workstation-preflight-resume.v1",
         "WSL_AGY_MCP_PATH",
         "scope=wsl2_agy",
+        "marimo-workbench",
+        "127.0.0.1:2718",
+        "tier0-marimo-workbench.service",
+        "systemctl --user",
     ):
         assert token in sh_txt, f"preflight_resume.sh missing required token {token!r}"
+
+    marimo_unit = (REPO_ROOT / "docker" / "systemd" / "tier0-marimo-workbench.service").read_text(
+        encoding="utf-8"
+    )
+    for tok in (
+        "mise/shims",
+        "uv tool run",
+        "marimo[sql]==0.26.0",
+        "--host 127.0.0.1",
+        "--port 2718",
+        "--token-password-file",
+        "LIVE_EXECUTION_ENABLED=false",
+        "PAPER_ONLY=true",
+        "MemoryMax=",
+        "CPUQuota=",
+        "WantedBy=default.target",
+    ):
+        assert tok in marimo_unit, f"tier0-marimo-workbench.service missing {tok!r}"
+    assert "User=" not in marimo_unit
+    assert all(port in marimo_unit for port in LIVE_PORTS)
     assert all(port in sh_txt for port in LIVE_PORTS)
     for forbidden in ("mkfs", "rm -rf /mnt/z", "wsl --shutdown"):
         assert forbidden not in sh_txt
@@ -1291,6 +1387,8 @@ def test_compose_l6_portal_commands_and_loopback_ports() -> None:
             ["server"],
             {
                 "--backend-store-uri": "sqlite:////state/mlflow/mlflow.db",
+                "--artifacts-destination": "/state/mlflow/mlartifacts",
+                "--default-artifact-root": "mlflow-artifacts:/",
                 "--host": any_host,
                 "--port": "5000",
                 "--workers": "1",
@@ -1335,6 +1433,9 @@ def test_compose_l6_portal_commands_and_loopback_ports() -> None:
         assert (re.sub(r"[-_.]+", "-", dist.name).lower(), dist.version) in locked, cli
         assert svc["ports"] == [f"127.0.0.1:{host_port}:{container_port}"], name
         assert f"http://127.0.0.1:{container_port}/" in " ".join(svc["healthcheck"]["test"]), name
+
+    mlflow_cmd = [str(part) for part in services["mlflow"]["command"]]
+    assert "--serve-artifacts" in mlflow_cmd
 
     xerj = services["xerj"]
     assert xerj["build"]["dockerfile"] == "docker/Dockerfile.xerj"

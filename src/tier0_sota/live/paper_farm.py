@@ -2209,8 +2209,22 @@ class IbkrPaperAdapter:
         persist_tca_record_duckdb(self.duckdb_path, record)
         return record
 
+    def is_gateway_ready(self) -> bool:
+        """Return True iff the IBKR :4002 status manifest confirms a verified live handshake."""
+        if not self.status_path.is_file():
+            return False
+        try:
+            doc = json.loads(self.status_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(doc, dict) and doc.get("ready") is True
+
     def order_handle_spec(
-        self, session: str = "RTH", trailing_schedule: str = "baseline"
+        self,
+        session: str = "RTH",
+        trailing_schedule: str = "baseline",
+        *,
+        gateway_ready: bool | None = None,
     ) -> dict[str, Any]:
         """Return deterministic SOTA IBKR :4002 3000rpm 24/5 venue order-handle spec."""
         spec = eng.build_venue_order_handle_spec(
@@ -2218,9 +2232,13 @@ class IbkrPaperAdapter:
         )
         eff_rpm = self.rate_budget.max_rpm
         eff_exit = self.rate_budget.exit_reserve_rpm
+        ready = self.is_gateway_ready() if gateway_ready is None else bool(gateway_ready)
         return spec | {
             "account": IBKR_PAPER_ACCOUNT,
             "lane_id": "IBKR_SMART_24X5",
+            "ready": ready,
+            "configured_max_rpm": eff_rpm,
+            "active_ready_rpm": eff_rpm if ready else 0,
             "effective_max_rpm": eff_rpm,
             "effective_exit_reserve_rpm": eff_exit,
             "effective_entry_modify_rpm_budget": eff_rpm - eff_exit,
@@ -2308,21 +2326,41 @@ class PaperFarmCoordinator:
         )
 
     def venue_order_handles(
-        self, session: str = "RTH", trailing_schedule: str = "baseline"
+        self,
+        session: str = "RTH",
+        trailing_schedule: str = "baseline",
+        *,
+        ibkr_gateway_ready: bool | None = None,
     ) -> dict[str, Any]:
         """Return unified SOTA 1000rpm/3000rpm Paper Farm venue order-handle specs & budgets."""
+        ibkr_ready = (
+            self.ibkr.is_gateway_ready() if ibkr_gateway_ready is None else bool(ibkr_gateway_ready)
+        )
         per_account: dict[str, dict[str, Any]] = {
             acct: lane.order_handle_spec(session=session, trailing_schedule=trailing_schedule)
+            | {
+                "ready": True,
+                "configured_max_rpm": lane.rate_budget.max_rpm,
+                "active_ready_rpm": lane.rate_budget.max_rpm,
+            }
             for acct, lane in self.lanes.items()
         }
         per_account[IBKR_PAPER_ACCOUNT] = self.ibkr.order_handle_spec(
-            session=session, trailing_schedule=trailing_schedule
+            session=session,
+            trailing_schedule=trailing_schedule,
+            gateway_ready=ibkr_ready,
         )
-        combined_max_rpm = self.ibkr.rate_budget.max_rpm + sum(
-            lane.rate_budget.max_rpm for lane in self.lanes.values()
-        )
-        combined_exit_reserve_rpm = self.ibkr.rate_budget.exit_reserve_rpm + sum(
+        alpaca_max_rpm = sum(lane.rate_budget.max_rpm for lane in self.lanes.values())
+        alpaca_exit_reserve_rpm = sum(
             lane.rate_budget.exit_reserve_rpm for lane in self.lanes.values()
+        )
+        configured_max_rpm = self.ibkr.rate_budget.max_rpm + alpaca_max_rpm
+        configured_exit_reserve_rpm = (
+            self.ibkr.rate_budget.exit_reserve_rpm + alpaca_exit_reserve_rpm
+        )
+        active_ready_rpm = configured_max_rpm if ibkr_ready else alpaca_max_rpm
+        active_ready_exit_reserve_rpm = (
+            configured_exit_reserve_rpm if ibkr_ready else alpaca_exit_reserve_rpm
         )
         return {
             "schema_version": "tier0.paper-farm-venue-handles.v1",
@@ -2333,9 +2371,16 @@ class PaperFarmCoordinator:
             "alpaca_venue_profile": self.alpaca_venue_profile,
             "alpaca_per_lane_max_rpm": self.alpaca_max_rpm,
             "ibkr_venue_profile": "IBKR_PAPER_4002",
-            "combined_max_rpm": combined_max_rpm,
-            "combined_exit_reserve_rpm": combined_exit_reserve_rpm,
-            "combined_entry_modify_rpm_budget": combined_max_rpm - combined_exit_reserve_rpm,
+            "ibkr_gateway_ready": ibkr_ready,
+            "configured_max_rpm": configured_max_rpm,
+            "active_ready_rpm": active_ready_rpm,
+            "active_ready_exit_reserve_rpm": active_ready_exit_reserve_rpm,
+            "active_ready_entry_modify_rpm_budget": (
+                active_ready_rpm - active_ready_exit_reserve_rpm
+            ),
+            "combined_max_rpm": configured_max_rpm,
+            "combined_exit_reserve_rpm": configured_exit_reserve_rpm,
+            "combined_entry_modify_rpm_budget": configured_max_rpm - configured_exit_reserve_rpm,
             "venues": {
                 "IBKR_PAPER_4002": eng.build_venue_order_handle_spec(
                     "IBKR_PAPER_4002", session=session, trailing_schedule=trailing_schedule
@@ -2535,12 +2580,17 @@ class PaperFarmCoordinator:
         for rec in admitted:
             acct = str(rec["account"])
             by_account[acct] = by_account.get(acct, 0) + 1
+        alpaca_max_rpm = sum(lane.rate_budget.max_rpm for lane in self.lanes.values())
+        configured_max_rpm = self.ibkr.rate_budget.max_rpm + alpaca_max_rpm
+        ibkr_ready = include_ibkr and self.ibkr.is_gateway_ready()
         return {
             "admitted_count": len(admitted),
             "rejected_count": rejected,
             "by_account": by_account,
-            "combined_max_rpm": self.ibkr.rate_budget.max_rpm
-            + sum(lane.rate_budget.max_rpm for lane in self.lanes.values()),
+            "ibkr_gateway_ready": ibkr_ready,
+            "configured_max_rpm": configured_max_rpm,
+            "active_ready_rpm": configured_max_rpm if ibkr_ready else alpaca_max_rpm,
+            "combined_max_rpm": configured_max_rpm,
             "combined_exit_reserve_rpm": self.ibkr.rate_budget.exit_reserve_rpm
             + sum(lane.rate_budget.exit_reserve_rpm for lane in self.lanes.values()),
             "admitted": admitted,
