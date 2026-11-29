@@ -183,6 +183,50 @@ def test_pine_omni_4tier_rlock_climax_reverse_and_60s_reentry() -> None:
     assert '"#.####"' not in src and '"#.######"' not in src
 
 
+@pytest.mark.parametrize(
+    "pine_name",
+    ["tier0_sota_strategy_24x5.pine", "tier0_omni_sota_24x5.pine"],
+)
+def test_pine_v6_breathing_compound_and_default_tight_engine_parity(pine_name: str) -> None:
+    """Verify Pine v6 scripts default to breathing_compound matching engine tiers."""
+    from tier0_sota.engine import BREATHING_R_LOCK_TIERS, DEFAULT_R_LOCK_TIERS
+
+    src = (REPO_ROOT / "pine" / pine_name).read_text(encoding="utf-8")
+    assert (
+        'i_trail_preset  = input.string("breathing_compound", '
+        '"R-Lock Trailing Preset (Engine Parity)", '
+        'options=["breathing_compound", "default_tight"], group=grp_fsm)'
+    ) in src
+    assert 'is_breathing  = i_trail_preset == "breathing_compound"' in src
+    assert (
+        "be_trig       = is_breathing ? math.min(sess_init_cap, "
+        "math.max(be_trig_base, math.max(trail_pct, 0.010))) : be_trig_tight"
+    ) in src
+
+    # Exact numeric parity with engine BREATHING_R_LOCK_TIERS & DEFAULT_R_LOCK_TIERS.
+    for r_thr, lock_k, mult, flr in BREATHING_R_LOCK_TIERS:
+        assert f"r_mult >= {float(r_thr):.1f}" in src
+        assert f"{float(lock_k):.2f} * leg_risk" in src
+        assert (
+            f"math.min(trail_pct, math.max({float(flr):.4f}, trail_pct * {float(mult):.2f}))" in src
+        )
+
+    for r_thr, lock_k, mult, flr in DEFAULT_R_LOCK_TIERS:
+        assert f"r_mult >= {float(r_thr):.1f}" in src
+        assert f"{float(lock_k):.2f} * leg_risk" in src
+        assert (
+            f"math.min(trail_pct, math.max({float(flr):.4f}, trail_pct * {float(mult):.2f}))" in src
+        )
+
+    # Immutable risk & half-auto compliance preserved across both presets.
+    assert "cap_bps = math.min(200," in src
+    assert r"\"qty\":1" in src
+    assert r"\"semi_auto_confirmed\":false" in src
+    if pine_name == "tier0_sota_strategy_24x5.pine":
+        assert "maxval=1.50" in src
+        assert "strategy.risk.max_intraday_loss(" in src
+
+
 def test_bridge_validates_all_sessions_rule612_and_refuses_violations() -> None:
     rth = validate_tv_alert_payload(
         _valid_alert(session="RTH", order_type="STOP_MARKET", limit_collar_bps=0.0)
