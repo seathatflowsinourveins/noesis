@@ -1886,7 +1886,7 @@ def test_test_report_recipe_pins_allure_versions() -> None:
 
 
 def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path) -> None:
-    """Verify portable clean_legacy_hooks.sh strips legacy hooks/V1 configs & preserves Orca."""
+    """Verify clean_legacy_hooks.sh strips stale legacy hooks & preserves Orca/OMC/OMX."""
     script_path = REPO_ROOT / "scripts" / "grand_reset" / "clean_legacy_hooks.sh"
     assert script_path.is_file(), f"Missing {script_path}"
     raw_bytes = script_path.read_bytes()
@@ -1910,12 +1910,24 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
 
     fake_home = tmp_path / "fake_home"
     (fake_home / ".claude").mkdir(parents=True)
-    (fake_home / ".gemini").mkdir(parents=True)
+    (fake_home / ".gemini" / "config").mkdir(parents=True)
     (fake_home / ".codex").mkdir(parents=True)
     (fake_home / ".config" / "opencode").mkdir(parents=True)
-    legacy_dir = fake_home / ".claude" / "plugins" / "cache" / "omc"
+    legacy_dir = fake_home / ".claude" / "plugins" / "cache" / "openai-codex"
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "stale.txt").write_text("legacy", encoding="utf-8")
+
+    # Clean user-scope upstream OMC & OMX cache dirs MUST be preserved.
+    omc_cache_dir = (
+        fake_home / ".claude" / "plugins" / "cache" / "omc" / "oh-my-claudecode" / "5.8.9"
+    )
+    omc_cache_dir.mkdir(parents=True)
+    (omc_cache_dir / "hooks.json").write_text("{}", encoding="utf-8")
+    omx_cache_dir = (
+        fake_home / ".codex" / "plugins" / "cache" / "oh-my-codex-local" / "oh-my-codex" / "0.22.29"
+    )
+    omx_cache_dir.mkdir(parents=True)
+    (omx_cache_dir / "hooks.json").write_text("{}", encoding="utf-8")
 
     legacy_slug = "tier0" + "-quant"
     claude_cfg = {
@@ -1923,6 +1935,7 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         "statusLine": {"type": "command", "command": "echo ok"},
         "enabledPlugins": {
             "codex@openai-codex": True,
+            "oh-my-claudecode@omc": True,
             "my-safe-plugin": True,
         },
         "hooks": {
@@ -1935,6 +1948,13 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
                             "command": (
                                 f"sh {fake_home}/.orca/agent-hooks/claude-stop.sh "
                                 "orca-agent-hook-form=2"
+                            ),
+                        },
+                        {
+                            "type": "command",
+                            "command": (
+                                f"node {fake_home}/.claude/plugins/cache/omc/"
+                                "oh-my-claudecode/5.8.9/hooks/run.mjs"
                             ),
                         },
                         {
@@ -1970,10 +1990,17 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
                         },
                         {
                             "type": "command",
-                            "command": "node ~/.claude/plugins/cache/oh-my-claudecode/run.js",
+                            "command": f"python3 {fake_home}/scripts/harness_directive_hook.py",
                         },
                     ]
                 }
+            ]
+        }
+    }
+    agy_hooks_cfg = {
+        "orca-status": {
+            "PreInvocation": [
+                {"type": "command", "command": f"/bin/sh {orca_root}/antigravity-hook.sh"}
             ]
         }
     }
@@ -1981,7 +2008,14 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         "hooks": {
             "Stop": [
                 {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
-                {"type": "command", "command": "node ~/.codex/plugins/oh-my-codex/stop.js"},
+                {
+                    "type": "command",
+                    "command": (
+                        f"node {fake_home}/.codex/plugins/cache/oh-my-codex-local/"
+                        "oh-my-codex/0.22.29/hooks/stop.mjs"
+                    ),
+                },
+                {"type": "command", "command": "/usr/local/bin/rtk hook"},
             ]
         }
     }
@@ -1995,11 +2029,13 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
 
     claude_path = fake_home / ".claude" / "settings.json"
     gemini_path = fake_home / ".gemini" / "settings.json"
+    agy_hooks_path = fake_home / ".gemini" / "config" / "hooks.json"
     codex_path = fake_home / ".codex" / "hooks.json"
     opencode_path = fake_home / ".config" / "opencode" / "opencode.json"
 
     claude_path.write_text(json.dumps(claude_cfg, indent=2) + "\n", encoding="utf-8")
     gemini_path.write_text(json.dumps(gemini_cfg, indent=2) + "\n", encoding="utf-8")
+    agy_hooks_path.write_text(json.dumps(agy_hooks_cfg, indent=2) + "\n", encoding="utf-8")
     codex_path.write_text(json.dumps(codex_hooks, indent=2) + "\n", encoding="utf-8")
     opencode_path.write_text(json.dumps(opencode_v1, indent=2) + "\n", encoding="utf-8")
 
@@ -2013,13 +2049,14 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert dry.returncode == 0, f"--dry-run failed: {dry.stderr}\n{dry.stdout}"
     assert "CLEAN_LEGACY_HOOKS_OK=1 mode=dry-run" in dry.stdout
     assert "files_changed=4" in dry.stdout
-    assert "orca_hooks_preserved=3" in dry.stdout
+    assert "orca_hooks_preserved=4" in dry.stdout
+    assert "upstream_omc_omx_preserved=3" in dry.stdout
     assert "dirs_found=1" in dry.stdout
     assert legacy_dir.is_dir()
     assert json.loads(claude_path.read_text(encoding="utf-8")) == claude_cfg
 
     # 2. --apply must surgically strip legacy items, migrate OpenCode V2, create backups,
-    #    and strictly preserve all official Orca hooks and non-legacy user settings.
+    #    and strictly preserve all official Orca + clean user-scope OMC/OMX hooks.
     applied = subprocess.run(
         [bash_exe, str(script_path), "--apply", "--home", str(fake_home)],
         capture_output=True,
@@ -2029,27 +2066,36 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
     assert applied.returncode == 0, f"--apply failed: {applied.stderr}\n{applied.stdout}"
     assert "CLEAN_LEGACY_HOOKS_OK=1 mode=apply" in applied.stdout
     assert "files_changed=4" in applied.stdout
-    assert "orca_hooks_preserved=3" in applied.stdout
+    assert "orca_hooks_preserved=4" in applied.stdout
+    assert "upstream_omc_omx_preserved=3" in applied.stdout
     assert "dirs_found=1" in applied.stdout
     assert not legacy_dir.exists()
+    assert (omc_cache_dir / "hooks.json").is_file()
+    assert (omx_cache_dir / "hooks.json").is_file()
 
     cleaned_claude = json.loads(claude_path.read_text(encoding="utf-8"))
     assert cleaned_claude["model"] == "opus"
     assert cleaned_claude["statusLine"] == {"type": "command", "command": "echo ok"}
-    assert cleaned_claude["enabledPlugins"] == {"my-safe-plugin": True}
+    assert cleaned_claude["enabledPlugins"] == {
+        "oh-my-claudecode@omc": True,
+        "my-safe-plugin": True,
+    }
     stop_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
-    assert len(stop_hooks) == 2
+    assert len(stop_hooks) == 3
     assert ".orca/agent-hooks/claude-stop.sh" in stop_hooks[0]["command"]
-    assert "tier0-quant-falsification-check" in stop_hooks[1]["command"]
+    assert "oh-my-claudecode/5.8.9/hooks/run.mjs" in stop_hooks[1]["command"]
+    assert "tier0-quant-falsification-check" in stop_hooks[2]["command"]
 
     cleaned_gemini = json.loads(gemini_path.read_text(encoding="utf-8"))
     gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
     assert len(gem_hooks) == 1
     assert "ORCA_AGENT_HOOK_ROOT" in gem_hooks[0]["command"]
+    assert json.loads(agy_hooks_path.read_text(encoding="utf-8")) == agy_hooks_cfg
 
     cleaned_codex = json.loads(codex_path.read_text(encoding="utf-8"))
-    assert len(cleaned_codex["hooks"]["Stop"]) == 1
+    assert len(cleaned_codex["hooks"]["Stop"]) == 2
     assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
+    assert "oh-my-codex/0.22.29/hooks/stop.mjs" in cleaned_codex["hooks"]["Stop"][1]["command"]
 
     cleaned_oc = json.loads(opencode_path.read_text(encoding="utf-8"))
     assert cleaned_oc["plugins"] == []
@@ -2068,9 +2114,10 @@ def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path)
         check=False,
     )
     assert second.returncode == 0, f"idempotent --apply failed: {second.stderr}\n{second.stdout}"
-    assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=3 dirs_found=0" in (
+    assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=4 dirs_found=0" in (
         second.stdout
     )
+    assert "upstream_omc_omx_preserved=3" in second.stdout
 
 
 def test_adr0029_live_tier_recipes_and_release_script() -> None:

@@ -3,12 +3,13 @@ set -euo pipefail
 
 # Portable cross-OS (macOS + Linux/WSL2) surgical legacy hook & V1 config cleaner.
 # Default-safe (--dry-run): inspects user-level Claude/Gemini/Codex/OpenCode configs and
-# legacy OMC/OMX caches without mutating anything until --apply is explicitly passed.
+# stale legacy caches without mutating anything until --apply is explicitly passed.
 #
-# Surgically removes stale legacy hooks (harness_directive_hook.py, prior-era repo paths,
-# rtk hook wrappers, omc/omx/codex@openai-codex) and migrates V1 OpenCode global configs
-# to clean V2 (plugins: []), while strictly PRESERVING official upstream Orca status hooks
-# (~/.orca/agent-hooks/, orca-agent-hook-form=2, ORCA_AGENT_HOOK_ROOT).
+# Surgically removes ONLY truly stale/self-invented legacy hooks (harness_directive_hook.py,
+# prior-era repo slugs, rtk hook wrappers, stale codex@openai-codex plugin key/cache) and
+# migrates V1 OpenCode global configs to clean V2 (plugins: []), while strictly PRESERVING
+# all official upstream native hooks (Orca ~/.orca/agent-hooks/*, clean user-scope OMC
+# oh-my-claudecode/oh-my-claude-sisyphus, and clean user-scope OMX oh-my-codex).
 
 MODE="dry-run"
 TARGET_HOME="${HOME}"
@@ -108,21 +109,27 @@ ORCA_HOOK_RE = re.compile(
     r"[/\\]\.orca[/\\]agent-hooks[/\\]|orca-agent-hook-form=2|ORCA_AGENT_HOOK_ROOT|orca-agent-hook",
     re.IGNORECASE,
 )
+UPSTREAM_OMC_OMX_RE = re.compile(
+    r"oh-my-claudecode|oh-my-claude-sisyphus|oh-my-codex"
+    r"|plugins[/\\]cache[/\\](?:omc|oh-my-codex-local)",
+    re.IGNORECASE,
+)
 LEGACY_HOOK_RE = re.compile(
     r"harness_directive_hook"
     r"|" + re.escape(LEGACY_REPO_SLUG) + r"(?!-falsification)"
     + r"|" + re.escape(LEGACY_HARNESS_NAME)
     + r"|" + re.escape(LEGACY_TV_NAME)
     + r"|codex@openai-codex"
-    r"|oh-my-claudecode"
-    r"|oh-my-codex"
-    r"|plugins[/\\]cache[/\\](?:omc|openai-codex|oh-my-codex-local)"
-    r"|[/\\](?:omc|omx)[/\\]"
+    r"|plugins[/\\]cache[/\\]openai-codex"
     r"|(?:^|[/\\\s\"'])rtk(?:-[A-Za-z0-9_.-]+|\s+(?:hook|rewrite)|\.sh|\.py|\.exe)?(?:\s|$|[\"'])",
     re.IGNORECASE,
 )
 LEGACY_PLUGIN_KEY_RE = re.compile(
-    r"(?:^|@)(?:omc|oh-my-claudecode|oh-my-codex|openai-codex|omx)(?:$|@|-)",
+    r"^codex@openai-codex$|(?:^|@)openai-codex(?:$|@|-)",
+    re.IGNORECASE,
+)
+UPSTREAM_PLUGIN_KEY_RE = re.compile(
+    r"^(?:oh-my-claudecode@omc|oh-my-codex@oh-my-codex-local)$",
     re.IGNORECASE,
 )
 
@@ -134,17 +141,18 @@ HOOK_CONFIG_SPECS: list[tuple[Path, bool]] = [
 ]
 
 LEGACY_CACHE_DIRS: list[Path] = [
-    home / ".claude" / "plugins" / "cache" / "omc",
     home / ".claude" / "plugins" / "cache" / "openai-codex",
-    home / ".codex" / "plugins" / "cache" / "oh-my-codex-local",
-    home / ".config" / "omc",
-    home / ".config" / "claude-omc",
-    home / ".cache" / "oh-my-codex",
 ]
 
 
 def is_official_orca_cmd(cmd: str) -> bool:
     return bool(ORCA_HOOK_RE.search(cmd))
+
+
+def is_upstream_omc_omx_cmd(cmd: str) -> bool:
+    if not cmd or is_official_orca_cmd(cmd) or LEGACY_HOOK_RE.search(cmd):
+        return False
+    return bool(UPSTREAM_OMC_OMX_RE.search(cmd))
 
 
 def is_legacy_cmd(cmd: str) -> bool:
@@ -175,7 +183,60 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 files_changed = 0
 legacy_entries_found = 0
 orca_hooks_preserved = 0
+upstream_omc_omx_preserved = 0
 dirs_found = 0
+
+
+def _scrub_hook_event_map(hooks_obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    global legacy_entries_found, orca_hooks_preserved, upstream_omc_omx_preserved
+    map_dirty = False
+    new_hooks: dict[str, Any] = {}
+    for event_name, event_items in hooks_obj.items():
+        if not isinstance(event_items, list):
+            new_hooks[event_name] = event_items
+            continue
+        kept_matchers: list[Any] = []
+        for matcher_item in event_items:
+            if isinstance(matcher_item, dict) and isinstance(matcher_item.get("hooks"), list):
+                kept_inner: list[Any] = []
+                for sub in matcher_item["hooks"]:
+                    cmd = extract_cmd(sub)
+                    if is_official_orca_cmd(cmd):
+                        orca_hooks_preserved += 1
+                        kept_inner.append(sub)
+                    elif is_upstream_omc_omx_cmd(cmd):
+                        upstream_omc_omx_preserved += 1
+                        kept_inner.append(sub)
+                    elif is_legacy_cmd(cmd):
+                        legacy_entries_found += 1
+                        map_dirty = True
+                    else:
+                        kept_inner.append(sub)
+                if kept_inner:
+                    updated_matcher = dict(matcher_item)
+                    updated_matcher["hooks"] = kept_inner
+                    kept_matchers.append(updated_matcher)
+                elif matcher_item["hooks"]:
+                    map_dirty = True
+            else:
+                cmd = extract_cmd(matcher_item)
+                if is_official_orca_cmd(cmd):
+                    orca_hooks_preserved += 1
+                    kept_matchers.append(matcher_item)
+                elif is_upstream_omc_omx_cmd(cmd):
+                    upstream_omc_omx_preserved += 1
+                    kept_matchers.append(matcher_item)
+                elif is_legacy_cmd(cmd):
+                    legacy_entries_found += 1
+                    map_dirty = True
+                else:
+                    kept_matchers.append(matcher_item)
+        if kept_matchers:
+            new_hooks[event_name] = kept_matchers
+        elif event_items:
+            map_dirty = True
+    return new_hooks, map_dirty
+
 
 for cfg_path, is_dedicated_hooks_file in HOOK_CONFIG_SPECS:
     if not cfg_path.is_file():
@@ -189,55 +250,23 @@ for cfg_path, is_dedicated_hooks_file in HOOK_CONFIG_SPECS:
         continue
 
     file_dirty = False
-    hooks_obj = doc.get("hooks")
-    if isinstance(hooks_obj, dict):
-        new_hooks: dict[str, Any] = {}
-        for event_name, event_items in hooks_obj.items():
-            if not isinstance(event_items, list):
-                new_hooks[event_name] = event_items
-                continue
-            kept_matchers: list[Any] = []
-            for matcher_item in event_items:
-                if isinstance(matcher_item, dict) and isinstance(matcher_item.get("hooks"), list):
-                    kept_inner: list[Any] = []
-                    for sub in matcher_item["hooks"]:
-                        cmd = extract_cmd(sub)
-                        if is_official_orca_cmd(cmd):
-                            orca_hooks_preserved += 1
-                            kept_inner.append(sub)
-                        elif is_legacy_cmd(cmd):
-                            legacy_entries_found += 1
-                            file_dirty = True
-                        else:
-                            kept_inner.append(sub)
-                    if kept_inner:
-                        updated_matcher = dict(matcher_item)
-                        updated_matcher["hooks"] = kept_inner
-                        kept_matchers.append(updated_matcher)
-                    elif matcher_item["hooks"]:
-                        file_dirty = True
-                else:
-                    cmd = extract_cmd(matcher_item)
-                    if is_official_orca_cmd(cmd):
-                        orca_hooks_preserved += 1
-                        kept_matchers.append(matcher_item)
-                    elif is_legacy_cmd(cmd):
-                        legacy_entries_found += 1
-                        file_dirty = True
-                    else:
-                        kept_matchers.append(matcher_item)
-            if kept_matchers:
-                new_hooks[event_name] = kept_matchers
-            elif event_items:
-                file_dirty = True
-        if file_dirty:
+    for hooks_key in ("hooks", "orca-status"):
+        hooks_obj = doc.get(hooks_key)
+        if not isinstance(hooks_obj, dict):
+            continue
+        new_hooks, section_dirty = _scrub_hook_event_map(hooks_obj)
+        if section_dirty:
+            file_dirty = True
             if new_hooks or is_dedicated_hooks_file:
-                doc["hooks"] = new_hooks
+                doc[hooks_key] = new_hooks
             else:
-                doc.pop("hooks", None)
+                doc.pop(hooks_key, None)
 
     enabled_plugins = doc.get("enabledPlugins")
     if isinstance(enabled_plugins, dict):
+        for pk, pval in enabled_plugins.items():
+            if UPSTREAM_PLUGIN_KEY_RE.search(str(pk)) and pval:
+                upstream_omc_omx_preserved += 1
         legacy_pkeys = [k for k in enabled_plugins if LEGACY_PLUGIN_KEY_RE.search(str(k))]
         if legacy_pkeys:
             legacy_entries_found += len(legacy_pkeys)
@@ -296,6 +325,7 @@ for cache_dir in LEGACY_CACHE_DIRS:
 print(
     f"CLEAN_LEGACY_HOOKS_OK=1 mode={mode} home={home} "
     f"files_changed={files_changed} legacy_entries_found={legacy_entries_found} "
-    f"orca_hooks_preserved={orca_hooks_preserved} dirs_found={dirs_found}"
+    f"orca_hooks_preserved={orca_hooks_preserved} dirs_found={dirs_found} "
+    f"upstream_omc_omx_preserved={upstream_omc_omx_preserved}"
 )
 PYEOF
