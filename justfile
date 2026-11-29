@@ -383,7 +383,7 @@ docker-proof tag="pr-proof": compose-config
 docker-proof tag="pr-proof": compose-config
     $ErrorActionPreference = 'Stop'; $tag = '{{tag}}'; if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq 'latest' -or $tag -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "docker-proof FAIL: tag must be a non-latest valid Docker tag (got: '$tag')" }; docker build -f docker/Dockerfile.research -t "tier0-sota-research:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.sandbox -t "tier0-sota-aideml-sandbox:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; docker build -f docker/Dockerfile.xerj -t "tier0-sota-xerj:$tag" .; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Host "DOCKER_PROOF_OK=1 tag=$tag images=tier0-sota-research,tier0-sota-aideml-sandbox,tier0-sota-xerj"
 
-# Safely fast-forward production checkout on main, verify risk.py SHA-256, refresh changed Compose services & run preflight
+# Safely fast-forward production checkout on main, verify risk.py SHA-256, sync lockfiles/services & run preflight
 [unix]
 prod-sync repo="/mnt/z/noesis" mode="apply":
     #!/usr/bin/env bash
@@ -442,16 +442,98 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       echo "prod-sync FAIL: risk.py SHA-256 mismatch (${actual_risk_sha})" >&2
       exit 1
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
-      TIER0_REPO_ROOT="$repo" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" TIER0_TAILSCALE_HOST="${TIER0_TAILSCALE_HOST:-localhost}" \
-        docker compose -p docker -f "$repo/docker/compose.sota.yml" up -d
+    read_profile_var() {
+      local key="$1"
+      [[ -r "$HOME/.profile" ]] || return 0
+      sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+    }
+    ts_host="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+    ts_short="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+    ts_ip="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+    ts_host="${ts_host:-localhost}"
+    if [[ -z "$ts_short" ]]; then
+      ts_short="${ts_host%%.*}"
+    fi
+    ts_ip="${ts_ip:-127.0.0.1}"
+    compose_up_wait() {
+      local attempt=1
+      while true; do
+        if TIER0_REPO_ROOT="$repo" \
+           TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+           TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+           TIER0_TAILSCALE_HOST="$ts_host" \
+           TIER0_TAILSCALE_SHORT="$ts_short" \
+           TIER0_TAILSCALE_IP="$ts_ip" \
+           docker compose -p docker -f "$repo/docker/compose.sota.yml" --profile alerting up -d --wait --wait-timeout 90 "$@"; then
+          return 0
+        fi
+        if [[ "$attempt" -ge 3 ]]; then
+          return 1
+        fi
+        echo "[RETRY] docker compose up attempt ${attempt}/3 failed (e.g. WSL2 mirrored port release); retrying in 5s..." >&2
+        sleep 5
+        attempt=$((attempt + 1))
+      done
+    }
+    if printf '%s\n' "$changed" | grep -Eq '^(mise\.toml|mise\.lock)$'; then
+      MISE_IGNORED_CONFIG_PATHS="${MISE_IGNORED_CONFIG_PATHS:+${MISE_IGNORED_CONFIG_PATHS}:}${HOME}/.config/mise" \
+        mise -C "$repo" install --locked
+    fi
+    research_rebuilt=0
+    if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock|docker/Dockerfile\.research)$'; then
+      TIER0_REPO_ROOT="$repo" \
+        TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+        TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+        docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow
+      research_rebuilt=1
+    fi
+    if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock)$'; then
+      venv_dir="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"
+      if pgrep -f "${venv_dir}/bin/[p]ython" >/dev/null 2>&1; then
+        echo "[NOTICE] skipping uv sync --frozen: active Python processes are using ${venv_dir}; run 'just sync' when idle."
+      else
+        (cd "$repo" && UV_PROJECT_ENVIRONMENT="$venv_dir" uv sync --frozen)
+      fi
+    fi
+    if [[ "$research_rebuilt" -eq 1 ]] || printf '%s\n' "$changed" | grep -Eq '^docker/compose\.sota\.yml$'; then
+      compose_up_wait
     fi
     if printf '%s\n' "$changed" | grep -Eq '^docker/Caddyfile$'; then
-      TIER0_REPO_ROOT="$repo" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" TIER0_TAILSCALE_HOST="${TIER0_TAILSCALE_HOST:-localhost}" \
-        docker compose -p docker -f "$repo/docker/compose.sota.yml" up -d --force-recreate tearsheets
+      compose_up_wait --force-recreate tearsheets
     fi
-    if printf '%s\n' "$changed" | grep -Eq '^docker/(Dockerfile\.|systemd/)'; then
-      echo "[NOTICE] Dockerfiles or systemd units changed; review rebuild/unit-install steps manually."
+    if printf '%s\n' "$changed" | grep -Eq '^(src/tier0_sota/|pyproject\.toml|uv\.lock)'; then
+      if [[ "$research_rebuilt" -eq 0 ]]; then
+        compose_up_wait --force-recreate dagster-code-server dagster-daemon dagster-webserver
+      fi
+      openbb_restarted=0
+      for unit in tier0-paper-farm-execution.service tier0-openbb-backend.service; do
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
+          unit_restarted=0
+          if [[ "$(id -u)" -eq 0 ]]; then
+            systemctl restart "$unit"
+            unit_restarted=1
+          elif sudo -n true 2>/dev/null; then
+            sudo -n systemctl restart "$unit"
+            unit_restarted=1
+          else
+            echo "[NOTICE] unable to restart ${unit} without passwordless sudo; restart manually."
+          fi
+          if [[ "$unit_restarted" -eq 1 && "$unit" == "tier0-openbb-backend.service" ]]; then
+            openbb_restarted=1
+          fi
+        fi
+      done
+      if [[ "$openbb_restarted" -eq 1 ]]; then
+        for _ in $(seq 1 30); do
+          if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:6900/; then
+            break
+          fi
+          sleep 1
+        done
+      fi
+    fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/(Dockerfile\.(sandbox|xerj)|systemd/)'; then
+      echo "[NOTICE] Sandbox/XERJ Dockerfiles or systemd units changed; review rebuild/unit-install steps manually."
     fi
     bash "$repo/scripts/preflight_resume.sh"
     echo "PROD_SYNC_OK=1 repo=${repo} head=${after:0:7}"

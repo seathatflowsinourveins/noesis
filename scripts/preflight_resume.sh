@@ -108,6 +108,12 @@ record_action() {
     '. + [{action: $action, ok: $ok, detail: $detail}]' <<<"$ACTIONS_JSON")"
 }
 
+read_profile_var() {
+  local key="$1"
+  [[ -r "$HOME/.profile" ]] || return 0
+  sed -nE "s/^[[:space:]]*export[[:space:]]+${key}=[\"']?([^\"'#[:space:]]+)[\"']?.*$/\1/p" "$HOME/.profile" | tail -n 1
+}
+
 # 1. Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
 LIVE_HITS=()
 if command -v ss >/dev/null 2>&1; then
@@ -147,12 +153,37 @@ if [[ "$RECONCILE" == "true" ]]; then
   done
   record_action "wsl_systemd_reconcile" "$SYS_OK" "units=${SYSTEMD_UNITS[*]}"
 
-  log_line "RECONCILE" "Running Docker Compose up -d..."
-  if TIER0_REPO_ROOT="$REPO_ROOT" TIER0_DATA_ROOT="$DATA_ROOT" TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
-      docker compose -p docker -f "${REPO_ROOT}/docker/compose.sota.yml" up -d >/dev/null 2>&1; then
-    record_action "docker_compose_up" "true" "docker compose -p docker up -d succeeded"
+  log_line "RECONCILE" "Running Docker Compose --profile alerting up -d --wait..."
+  TS_HOST="${TIER0_TAILSCALE_HOST:-$(read_profile_var TIER0_TAILSCALE_HOST)}"
+  TS_SHORT="${TIER0_TAILSCALE_SHORT:-$(read_profile_var TIER0_TAILSCALE_SHORT)}"
+  TS_IP="${TIER0_TAILSCALE_IP:-$(read_profile_var TIER0_TAILSCALE_IP)}"
+  TS_HOST="${TS_HOST:-localhost}"
+  if [[ -z "$TS_SHORT" ]]; then
+    TS_SHORT="${TS_HOST%%.*}"
+  fi
+  TS_IP="${TS_IP:-127.0.0.1}"
+  COMPOSE_OK=false
+  COMPOSE_ATTEMPTS=0
+  for _attempt in 1 2 3; do
+    COMPOSE_ATTEMPTS="$_attempt"
+    if TIER0_REPO_ROOT="$REPO_ROOT" \
+        TIER0_DATA_ROOT="$DATA_ROOT" \
+        TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+        TIER0_TAILSCALE_HOST="$TS_HOST" \
+        TIER0_TAILSCALE_SHORT="$TS_SHORT" \
+        TIER0_TAILSCALE_IP="$TS_IP" \
+        docker compose -p docker -f "${REPO_ROOT}/docker/compose.sota.yml" --profile alerting up -d --wait --wait-timeout 45 >/dev/null 2>&1; then
+      COMPOSE_OK=true
+      break
+    fi
+    if [[ "$_attempt" -lt 3 ]]; then
+      sleep 5
+    fi
+  done
+  if [[ "$COMPOSE_OK" == "true" ]]; then
+    record_action "docker_compose_up" "true" "docker compose -p docker --profile alerting up -d --wait succeeded (attempts=${COMPOSE_ATTEMPTS})"
   else
-    record_action "docker_compose_up" "false" "docker compose -p docker up -d failed"
+    record_action "docker_compose_up" "false" "docker compose -p docker --profile alerting up -d --wait failed after ${COMPOSE_ATTEMPTS} attempts"
   fi
 fi
 

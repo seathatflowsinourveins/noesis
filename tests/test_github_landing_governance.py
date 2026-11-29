@@ -8,8 +8,10 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import textwrap
@@ -862,9 +864,232 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert prod_body.index(pre_merge_risk) < prod_body.index("PROD_SYNC_DRY_RUN_OK=1")
     assert "merge --ff-only origin/main" in prod_body
     assert "--force-recreate tearsheets" in prod_body
+    assert "--profile alerting up -d --wait --wait-timeout" in prod_body
+    assert "MISE_IGNORED_CONFIG_PATHS" in prod_body
+    assert 'mise -C "$repo" install --locked' in prod_body
+    assert 'docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow' in prod_body
+    assert 'pgrep -f "${venv_dir}/bin/[p]ython"' in prod_body
+    assert "uv sync --frozen" in prod_body
+    assert "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in prod_body
+    assert "tier0-paper-farm-execution.service tier0-openbb-backend.service" in prod_body
+    assert "http://127.0.0.1:6900/" in prod_body
+    assert "TIER0_TAILSCALE_HOST" in prod_body
+    assert "TIER0_TAILSCALE_SHORT" in prod_body
+    assert "TIER0_TAILSCALE_IP" in prod_body
+    assert ".ts.net" not in prod_body
     assert "dry-run" in prod_body
     assert "preflight_resume.sh" in prod_body
     assert "s5-panel-chain" not in prod_body
+
+    preflight_sh = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text(encoding="utf-8")
+    assert "--profile alerting up -d --wait --wait-timeout" in preflight_sh
+    assert "for _attempt in 1 2 3;" in preflight_sh
+    assert "TIER0_TAILSCALE_HOST" in preflight_sh
+    assert "TIER0_TAILSCALE_SHORT" in preflight_sh
+    assert "TIER0_TAILSCALE_IP" in preflight_sh
+    assert ".ts.net" not in preflight_sh
+
+
+def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) -> None:
+    """Offline E2E proof for prod-sync lockfiles, busy-venv guard, daemons & EADDRINUSE retry."""
+    if os.name == "nt":
+        return
+    bash_exe = shutil.which("bash")
+    git_exe = shutil.which("git")
+    assert bash_exe is not None and git_exe is not None
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    prod_template = _extract_just_os_recipe(just_text, "prod-sync", "unix")
+
+    def render_script(repo_dir: Path, mode: str) -> Path:
+        rendered = prod_template.replace("{{repo}}", str(repo_dir)).replace("{{mode}}", mode)
+        script_path = tmp_path / f"prod_sync_{mode}.sh"
+        script_path.write_text(rendered + "\n", encoding="utf-8")
+        return script_path
+
+    # Static syntax + shellcheck verification on the rendered prod-sync script itself.
+    lint_script = render_script(tmp_path / "repo", "apply")
+    syntax = subprocess.run([bash_exe, "-n", str(lint_script)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    shellcheck_exe = shutil.which("shellcheck")
+    if shellcheck_exe is not None:
+        sc = subprocess.run([shellcheck_exe, str(lint_script)], capture_output=True, text=True)
+        assert sc.returncode == 0, sc.stdout + sc.stderr
+
+    # Build synthetic origin + seed + production checkout on main with real risk.py SHA-256.
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    prod_repo = tmp_path / "prod"
+
+    def git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run([git_exe, *args], cwd=cwd, capture_output=True, text=True)
+        assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", str(origin), str(seed))
+    git(seed, "config", "user.email", "test@example.com")
+    git(seed, "config", "user.name", "Test")
+    (seed / "src" / "tier0_sota").mkdir(parents=True)
+    (seed / "docker").mkdir(parents=True)
+    (seed / "scripts").mkdir(parents=True)
+    shutil.copyfile(REPO_ROOT / "src" / "tier0_sota" / "risk.py", seed / "src/tier0_sota/risk.py")
+    (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 1\n", encoding="utf-8")
+    (seed / "mise.lock").write_text("lockfile_version = 4\n", encoding="utf-8")
+    (seed / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (seed / "docker" / "compose.sota.yml").write_text("services: {}\n", encoding="utf-8")
+    (seed / "docker" / "Caddyfile").write_text("# v1\n", encoding="utf-8")
+    preflight_stub = seed / "scripts" / "preflight_resume.sh"
+    preflight_stub.write_text("#!/usr/bin/env bash\necho PREFLIGHT_STUB_OK\n", encoding="utf-8")
+    preflight_stub.chmod(preflight_stub.stat().st_mode | stat.S_IXUSR)
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "init")
+    git(seed, "push", "-u", "origin", "main")
+    git(tmp_path, "clone", "-b", "main", str(origin), str(prod_repo))
+
+    # Build isolated HOME with .profile Tailscale exports and mock CLI shims on PATH.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / ".profile").write_text(
+        'export TIER0_TAILSCALE_HOST="demo.example.ts.net"\n'
+        'export TIER0_TAILSCALE_SHORT="demo"\n'
+        'export TIER0_TAILSCALE_IP="100.64.0.9"\n',
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "calls.log"
+    fail_count_file = tmp_path / "docker_up_fail_remaining"
+    pgrep_rc_file = tmp_path / "pgrep_rc"
+
+    def write_shim(name: str, body: str) -> None:
+        path = bin_dir / name
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    write_shim("ss", "exit 0")
+    write_shim("sleep", "exit 0")
+    write_shim("sudo", 'if [[ "${1:-}" == "-n" ]]; then shift; fi\nexec "$@"')
+    write_shim(
+        "mise",
+        f'printf "mise MISE_IGNORED=%s %s\\n" '
+        f'"${{MISE_IGNORED_CONFIG_PATHS:-}}" "$*" >> "{log_file}"',
+    )
+    write_shim(
+        "uv",
+        f'printf "uv VENV=%s %s\\n" "${{UV_PROJECT_ENVIRONMENT:-}}" "$*" >> "{log_file}"',
+    )
+    write_shim("pgrep", f'rc="$(cat "{pgrep_rc_file}")"; exit "$rc"')
+    write_shim(
+        "systemctl",
+        f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
+        f'printf "systemctl %s\\n" "$*" >> "{log_file}"',
+    )
+    write_shim("curl", f'printf "curl %s\\n" "$*" >> "{log_file}"')
+    write_shim(
+        "docker",
+        f'printf "docker HOST=%s SHORT=%s IP=%s %s\\n" '
+        f'"${{TIER0_TAILSCALE_HOST:-}}" "${{TIER0_TAILSCALE_SHORT:-}}" "${{TIER0_TAILSCALE_IP:-}}" '
+        f'"$*" >> "{log_file}"\n'
+        f'if [[ "$*" == *" up "* ]]; then\n'
+        f'  rem="$(cat "{fail_count_file}")"\n'
+        f'  if [[ "$rem" -gt 0 ]]; then\n'
+        f'    echo $((rem - 1)) > "{fail_count_file}"\n'
+        f"    exit 1\n"
+        f"  fi\n"
+        f"fi\n",
+    )
+
+    def run_sync(
+        mode: str, *, pgrep_rc: int, docker_up_fails: int
+    ) -> subprocess.CompletedProcess[str]:
+        log_file.write_text("", encoding="utf-8")
+        pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
+        fail_count_file.write_text(f"{docker_up_fails}\n", encoding="utf-8")
+        env = {
+            "HOME": str(fake_home),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        }
+        script = render_script(prod_repo, mode)
+        return subprocess.run([bash_exe, str(script)], env=env, capture_output=True, text=True)
+
+    # Scenario A: full multi-layer update with busy venv + transient EADDRINUSE retry on attempt 1.
+    (seed / "mise.lock").write_text("lockfile_version = 4\n# bump\n", encoding="utf-8")
+    (seed / "uv.lock").write_text("version = 1\n# bump\n", encoding="utf-8")
+    (seed / "docker" / "compose.sota.yml").write_text("services: {} # bump\n", encoding="utf-8")
+    (seed / "docker" / "Caddyfile").write_text("# v2\n", encoding="utf-8")
+    (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 2\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "full update")
+    git(seed, "push", "origin", "main")
+
+    dry = run_sync("dry-run", pgrep_rc=0, docker_up_fails=0)
+    assert dry.returncode == 0, dry.stderr
+    assert "PROD_SYNC_DRY_RUN_OK=1" in dry.stdout
+    assert log_file.read_text(encoding="utf-8") == ""
+
+    res_a = run_sync("apply", pgrep_rc=0, docker_up_fails=1)
+    assert res_a.returncode == 0, res_a.stdout + res_a.stderr
+    assert "PROD_SYNC_OK=1" in res_a.stdout
+    assert "skipping uv sync --frozen: active Python processes" in res_a.stdout
+    assert "[RETRY] docker compose up attempt 1/3 failed" in res_a.stderr
+    calls_a = log_file.read_text(encoding="utf-8").splitlines()
+    assert any(
+        f"mise MISE_IGNORED={fake_home}/.config/mise -C {prod_repo} install --locked" in c
+        for c in calls_a
+    ), calls_a
+    assert any("build mlflow" in c for c in calls_a), calls_a
+    assert not any(c.startswith("uv ") for c in calls_a), calls_a
+    up_calls = [
+        c
+        for c in calls_a
+        if "--profile alerting up -d --wait --wait-timeout 90" in c and "--force-recreate" not in c
+    ]
+    assert len(up_calls) == 2, calls_a
+    for c in up_calls:
+        assert "HOST=demo.example.ts.net SHORT=demo IP=100.64.0.9" in c, c
+    assert any("--force-recreate tearsheets" in c for c in calls_a), calls_a
+    assert not any("dagster-code-server" in c for c in calls_a), calls_a
+    assert "systemctl restart tier0-paper-farm-execution.service" in calls_a
+    assert "systemctl restart tier0-openbb-backend.service" in calls_a
+    assert any("http://127.0.0.1:6900/" in c for c in calls_a), calls_a
+
+    # Scenario B: src/tier0_sota/* only -> refreshes Dagster + host daemons without image rebuild.
+    (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 3\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "src only")
+    git(seed, "push", "origin", "main")
+
+    res_b = run_sync("apply", pgrep_rc=0, docker_up_fails=0)
+    assert res_b.returncode == 0, res_b.stdout + res_b.stderr
+    calls_b = log_file.read_text(encoding="utf-8").splitlines()
+    assert not any("build mlflow" in c for c in calls_b), calls_b
+    assert any(
+        "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in c
+        for c in calls_b
+    ), calls_b
+    assert "systemctl restart tier0-paper-farm-execution.service" in calls_b
+    assert "systemctl restart tier0-openbb-backend.service" in calls_b
+
+    # Scenario C: uv.lock with idle venv -> runs uv sync --frozen.
+    (seed / "uv.lock").write_text("version = 1\n# idle\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "uv lock idle")
+    git(seed, "push", "origin", "main")
+
+    res_c = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
+    assert res_c.returncode == 0, res_c.stdout + res_c.stderr
+    calls_c = log_file.read_text(encoding="utf-8").splitlines()
+    assert any(f"uv VENV={fake_home}/noesis/.venv sync --frozen" in c for c in calls_c), calls_c
+
+    # Scenario D: persistent Compose failure exhausts 3 attempts and fails closed.
+    (seed / "docker" / "compose.sota.yml").write_text("services: {} # fail\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "compose fail")
+    git(seed, "push", "origin", "main")
+
+    res_d = run_sync("apply", pgrep_rc=0, docker_up_fails=5)
+    assert res_d.returncode != 0
+    assert "[RETRY] docker compose up attempt 2/3 failed" in res_d.stderr
 
 
 def test_bootstrap_env_orders_mise_shims_before_local_bin() -> None:
