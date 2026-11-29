@@ -4568,6 +4568,92 @@ def test_native_stop_422_waits_for_fresh_evidence_when_position_mark_disagrees(
     assert guard.stop == Decimal("104.00")
 
 
+def test_closed_session_counts_dormant_stops_but_holds_only_the_missing_cover(
+    tmp_path: Path,
+) -> None:
+    sims = _paper_sims()
+    sims[_PA1].open_position("SOXL", 66_667, "36.50")
+    sims["ALPACA_PA3"].open_position("SNDK", 1, "85.30")
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="CLOSED")
+    sims["ALPACA_PA3"].submit_order(_sell_stop("SNDK", 1, 85))
+    record = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {acct: {p.symbol: p for p in sim.get_all_positions()} for acct, sim in sims.items()},
+        session="CLOSED",
+        now_utc=datetime(2026, 11, 29, 17, tzinfo=UTC),
+        last_feed_trade={},
+    )
+    assert record["unprotected_shares_count"] == 66_668
+    assert record["entry_hold_positions"] == [f"{_PA1}:SOXL"]
+    assert [
+        (r["symbol"], r["resting_stop_shares"], r["mode"]) for r in record["share_protection_table"]
+    ] == [("SOXL", 0, "UNPROTECTED:MARKET_CLOSED"), ("SNDK", 1, "UNPROTECTED:MARKET_CLOSED")]
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("status", [403, 422, 500])
+def test_guarded_entry_journals_broker_outcome_without_scanner(
+    tmp_path: Path, status: int, batched: bool
+) -> None:
+    # Direct and reverse dispatches do not go through the scanner's exception handler.
+    sims = _paper_sims()
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    lane = farm.lanes[_PA1]
+    sims[_PA1].fail_next("submit_order", status)
+    with (
+        lane.batch_ledger_conn() if batched else contextlib.nullcontext(),
+        pytest.raises(APIError),
+    ):
+        lane.submit_guarded_entry(
+            symbol="SOXS",
+            side="LONG",
+            ref_price=Decimal("55"),
+            client_order_id="noesis-refused",
+        )
+    # Restart against flat broker snapshots: a parent 404 is not itself a confirmed reject.
+    assert execution.restore_guards(farm, {acct: {} for acct in sims}) == {}
+    assert execution._ledger_broker_delta(lane, {})["ledger_open_not_at_broker"] == (
+        ["SOXS"] if status == 500 else []
+    )
+    with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
+        (row,) = db.execute(
+            "SELECT closed_at IS NOT NULL, close_cause FROM paper_entry_decisions"
+        ).fetchall()
+    if status == 500:
+        assert row == (False, None)
+        assert lane.symbol_lock.snapshot() == {"SOXS": lane.account}
+    else:
+        assert row == (True, f"ENTRY_REJECTED_HTTP_{status}")
+        assert lane.symbol_lock.snapshot() == {}
+        assert lane.counters["entry_rejected_total"] == 1
+
+
+def test_duplicate_client_id_is_not_a_flat_or_rejected_lifecycle(tmp_path: Path) -> None:
+    sim = FaultInjectingAlpacaSim()
+    lane = _paper_lane(tmp_path, sim)
+    request = LimitOrderRequest(
+        symbol="SOXS",
+        qty=1,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.DAY,
+        limit_price=55,
+        client_order_id="already-at-broker",
+    )
+    sim.submit_order(request)
+    with pytest.raises(APIError, match="client_order_id must be unique"):
+        lane.submit_guarded_entry(
+            symbol="SOXS",
+            side="LONG",
+            ref_price=Decimal("55"),
+            client_order_id="already-at-broker",
+        )
+    assert _open_ledger_rows(lane) == 1
+    assert lane.symbol_lock.snapshot() == {"SOXS": lane.account}
+
+
 def test_entry_rejection_closes_row_and_does_not_hold_entries(tmp_path: Path) -> None:
     # Paper farm: the broker refuses the first entry (HTTP 403, as for insufficient buying
     # power). That is the outcome of that one order: its row is closed with the code, its
@@ -4662,18 +4748,18 @@ def test_entry_rejection_closes_row_and_does_not_hold_entries(tmp_path: Path) ->
     # Live lane: the same function closes the row with its code and releases the symbol.
     live_sim = _live_sim(session="RTH")
     live_farm, live_lane = _live_farm(tmp_path / "live", live_sim)
-    live_lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
-    with duckdb.connect(str(live_lane.duckdb_path)) as db:
-        pf._ensure_entry_decisions_table(db)
-        db.execute(
-            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
-            "arrival_price, session, origin, annual_rate, initial_stop, natr_pct) "
-            "VALUES ('noesis-refused', 'NVDA', 'LONG', 100, 100, 'RTH', 'T', 0, 98, 0.012)"
+    live_lane.equity_verified_at = time.time()
+    live_sim.fail_next("submit_order", 422)
+    with pytest.raises(APIError):
+        live_lane.submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100"),
+            entry_authority="OWNER_LINEAGE",
+            client_order_id="noesis-refused",
         )
-    assert live_farm.symbol_lock.try_claim("NVDA", _LIVE_ACCOUNT) is True
-    cause = execution._close_rejected_entry(live_farm, live_lane, "noesis-refused", "NVDA", 422)
-    assert cause == "ENTRY_REJECTED_HTTP_422" and live_farm.symbol_lock.snapshot() == {}
-    assert _open_ledger_rows(live_lane) == 0 and live_sim.mutating_call_count == 0
+    assert live_farm.symbol_lock.snapshot() == {}
+    assert _open_ledger_rows(live_lane) == 0 and live_sim.inspect_orders("all") == []
     assert live_lane.counters["entry_rejected_total"] == 1
     assert execution._collect_open_symbol_sides(live_farm) == {}
 

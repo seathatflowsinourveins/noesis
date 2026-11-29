@@ -42,6 +42,7 @@ from tier0_sota import engine, risk
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner
 from tier0_sota.live.paper_farm import (
+    _ENTRY_REJECT_CAUSE_PREFIX,
     ALPACA_LANE_PROFILES,
     INVERSE_HEDGE_SYMBOLS,
     RTH_ENTRY_COLLAR_PCT,
@@ -53,6 +54,7 @@ from tier0_sota.live.paper_farm import (
     _atomic_write_json,
     _duckdb_filename,
     _ensure_entry_decisions_table,
+    _entry_refusal_http,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
     compute_fast_reverse_trigger,
@@ -497,10 +499,6 @@ LOSSLESS_COVERAGE_GENERATOR = "tier0_sota.live.execution.build_lossless_coverage
 LOSSLESS_COVERAGE_REPORT_SECS = 5.0
 SYNTHETIC_PRICE_AGE_MAX_SECS = 5.0
 SYNTHETIC_HEARTBEAT_MAX_SECS = 10.0
-# Broker refusals of an entry submit that are final for that order (R13): the ledger row is
-# closed with the code and entries continue.
-_ENTRY_REJECT_HTTP_CODES = frozenset({403, 422})
-_ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
 _SUPERVISION_FAULT_PREFIX = "SUPERVISION_ERROR_"
 # Fault codes that alert on their first occurrence: the guard has nothing left to try.
 _IMMEDIATE_ALERT_FAULT_CODES = frozenset({"EXIT_LADDER_EXHAUSTED"})
@@ -2040,39 +2038,6 @@ def _measure_broker_clock_skew(broker: Any) -> Decimal | None:
         return None
     host_mid = (Decimal(str(sent)) + Decimal(str(received))) / 2
     return (Decimal(str(stamp.timestamp())) - host_mid).quantize(Decimal("0.001"))
-
-
-def _close_rejected_entry(
-    farm: PaperFarmCoordinator,
-    lane: AlpacaPaperLane,
-    client_order_id: str,
-    symbol: str,
-    status_code: int,
-) -> str:
-    """A broker refusal of an entry submit is that order's outcome (R13), not a farm fault.
-
-    The entry-decision row is closed with the reject code, which also ends its claim on the
-    opposing leveraged/inverse family, and the symbol lock is released. Returns the code.
-    """
-    cause = f"{_ENTRY_REJECT_CAUSE_PREFIX}{status_code}"
-    with open_bounded_duckdb(lane.duckdb_path) as db:
-        _ensure_entry_decisions_table(db)
-        db.execute(
-            "UPDATE paper_entry_decisions SET closed_at=current_timestamp, close_cause=? "
-            "WHERE client_order_id=? AND closed_at IS NULL",
-            [cause, client_order_id],
-        )
-    farm.symbol_lock.release(symbol, lane.account)
-    for counter in ("entry_rejected_total", f"entry_rejected_http_{status_code}"):
-        lane.counters[counter] = lane.counters.get(counter, 0) + 1
-    LOG.warning(
-        "Entry %s for %s on %s refused by the broker (HTTP %s): row closed, entries continue",
-        client_order_id,
-        symbol,
-        lane.account,
-        status_code,
-    )
-    return cause
 
 
 def _exit_collar_mult(attempt: int, refusals: int) -> int:
@@ -5603,12 +5568,10 @@ def run_execution(
                 leg_merit=resolved_merit,
             )
         except APIError as exc:
-            reject_code = exc.status_code
-            if reject_code is None or reject_code not in _ENTRY_REJECT_HTTP_CODES:
+            reject_code = _entry_refusal_http(exc)
+            if reject_code is None:
                 raise
-            # R13: the broker refused this one order. Its row is closed with the code, its
-            # symbol is released, and entries on every other symbol continue.
-            _close_rejected_entry(farm, lane, cid, sym, reject_code)
+            # The lane already closed this decision and released the symbol.
             entry_rejections[str(reject_code)] = entry_rejections.get(str(reject_code), 0) + 1
             return
         if res:
@@ -6324,7 +6287,7 @@ def submit_confirmed_tv_preset_paper(
                     natr_d,
                 ),
             )
-        order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY")
+        order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
         now_iso = now.isoformat()
         broker_order_id = str(getattr(order, "id", ""))
         order_status = str(getattr(order, "status", "SUBMITTED"))
@@ -6715,7 +6678,7 @@ def submit_confirmed_tv_preset_live(
                     "OPERATOR_CONFIRMED",
                 ),
             )
-        order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY")
+        order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
         now_iso = now.isoformat()
         broker_order_id = str(getattr(order, "id", ""))
         order_status = str(getattr(order, "status", "SUBMITTED"))
