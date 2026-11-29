@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Tracked multi-runtime convergence & parity audit runner (ADR-0033 R5).
+
+Retires the untracked 86.9 KB off-repo Bash convergence scripts by running
+deterministic cross-runtime parity, drift, read-only command surface, and
+OmniRoute combo availability verification inside Git/CI/ruff/ty/pytest.
+
+All checks are strictly read-only and fail-closed on:
+- Forbidden live broker ports (`4001`, `7496`, `8798`, `8796`) via passive `/proc/net/tcp*`.
+- Immutable `src/tier0_sota/risk.py` SHA-256 mismatch.
+- `AGENTS.md` byte budget (`<= 20,000 B` safe margin under Antigravity's `24,000 B` cap).
+- `6/6` exact stdio MCP parity (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`,
+  `.gemini/settings.json`, `opencode.json`, `.pi/mcp.json`) & banned `.omp/mcp.json`.
+- Generated runtime agent copy drift (19/19 files from `.claude/agents/*.md`), Codex 16
+  `disabled_tools`, OpenCode V2 19 `paper-gatekeeper` deny rules + OmniRoute model alignment.
+- Read-only CLI surface checks (`orca-ide`, `codex exec --sandbox read-only`,
+  `claude --permission-mode plan --mcp-config .claude/mcp-lanes/gate.mcp.json --strict-mcp-config`,
+  `pi --exclude-tools`) and loopback OmniRoute `:20128/v1/models` combo availability.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.orca_account_failover import (  # noqa: E402
+    DEFAULT_OMNIROUTE_BASE_URL,
+    _resolve_orca_executable,
+    probe_omniroute_health,
+)
+from scripts.sync_manifest import (  # noqa: E402
+    EXPECTED_RISK_SHA256,
+    _verify_codex_project_config,
+    _verify_mcp_config_parity,
+    _verify_runtime_worker_parity,
+    render_generated_runtime_agent_files,
+)
+
+SCHEMA_VERSION = "tier0.multi-runtime-convergence.v1"
+AGENTS_MD_MAX_BYTES = 20_000
+AGY_HARD_BYTE_CAP = 24_000
+FORBIDDEN_LIVE_PORTS: tuple[int, ...] = (4001, 7496, 8798, 8796)
+DEFAULT_PROC_NET_PATHS: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
+_DEFAULT_DATA_ROOT = Path(
+    os.environ.get("TIER0_DATA_ROOT", "").strip()
+    or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+)
+DEFAULT_OUTPUT_PATH = _DEFAULT_DATA_ROOT / "manifests" / "multi_runtime_convergence_status.json"
+FORBIDDEN_SECONDARY_ARTIFACTS: tuple[str, ...] = (
+    "GEMINI.md",
+    ".omp/AGENTS.md",
+    ".omp/mcp.json",
+    "RULES.md",
+    ".claude/CLAUDE.md",
+    ".claude/rules",
+    ".omp/hooks",
+    ".omp/hooks.json",
+    ".codex/hooks.json",
+)
+READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
+    "codex_review": ("codex", "exec", "--sandbox", "read-only"),
+    "claude_gate_plan": (
+        "claude",
+        "--permission-mode",
+        "plan",
+        "--mcp-config",
+        ".claude/mcp-lanes/gate.mcp.json",
+        "--strict-mcp-config",
+    ),
+    "pi_review": ("pi", "-p", "--mode", "json", "--no-session", "--exclude-tools"),
+    "orca_status": ("orca-ide", "status", "--json"),
+}
+
+
+def inspect_passive_live_ports(
+    proc_net_paths: Sequence[Path] = DEFAULT_PROC_NET_PATHS,
+) -> list[int]:
+    """Passively inspect `/proc/net/tcp*` for forbidden live ports without opening sockets."""
+    detected: set[int] = set()
+    forbidden_set = set(FORBIDDEN_LIVE_PORTS)
+    for proc_path in proc_net_paths:
+        if not proc_path.is_file():
+            continue
+        try:
+            lines = proc_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            for endpoint in (parts[1], parts[2]):
+                if ":" not in endpoint:
+                    continue
+                _, hex_port = endpoint.rsplit(":", 1)
+                try:
+                    port = int(hex_port, 16)
+                except ValueError:
+                    continue
+                if port in forbidden_set:
+                    detected.add(port)
+    return sorted(detected)
+
+
+def _probe_cli_version(binary_name: str) -> dict[str, Any]:
+    """Safely check whether a runtime CLI exists on PATH and read its `--version`."""
+    resolved = shutil.which(binary_name)
+    if resolved is None:
+        return {"binary": binary_name, "installed": False, "path": None, "version": None}
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [resolved, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        raw_out = (proc.stdout or proc.stderr or "").strip().splitlines()
+        version = raw_out[0].strip() if raw_out else ""
+        return {
+            "binary": binary_name,
+            "installed": True,
+            "path": resolved,
+            "version": version or None,
+            "returncode": proc.returncode,
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "binary": binary_name,
+            "installed": True,
+            "path": resolved,
+            "version": None,
+            "error": str(exc),
+        }
+
+
+def _probe_orca_runtime() -> dict[str, Any]:
+    """Probe Orca CLI status safely via `_resolve_orca_executable` (refusing GNOME orca)."""
+    try:
+        orca_bin = _resolve_orca_executable()
+    except FileNotFoundError as exc:
+        return {"installed": False, "healthy": False, "error": str(exc)}
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [orca_bin, "status", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=8,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"installed": True, "path": orca_bin, "healthy": False, "error": str(exc)}
+    if proc.returncode != 0:
+        return {
+            "installed": True,
+            "path": orca_bin,
+            "healthy": False,
+            "error": f"exit={proc.returncode}",
+        }
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return {"installed": True, "path": orca_bin, "healthy": False, "error": "invalid_json"}
+    return {
+        "installed": True,
+        "path": orca_bin,
+        "healthy": bool(isinstance(data, dict) and data.get("ok")),
+        "error": None if (isinstance(data, dict) and data.get("ok")) else "not_ok",
+    }
+
+
+def run_repo_parity_audit(
+    repo_root: Path = REPO_ROOT,
+    *,
+    proc_net_paths: Sequence[Path] = DEFAULT_PROC_NET_PATHS,
+) -> dict[str, Any]:
+    """Run deterministic offline multi-runtime SSOT, MCP, egress & drift checks."""
+    checks: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    # 1. Passive forbidden live-port check
+    active_live_ports = inspect_passive_live_ports(proc_net_paths)
+    live_ports_ok = len(active_live_ports) == 0
+    checks["live_ports_zero"] = {"ok": live_ports_ok, "active_live_ports": active_live_ports}
+    if not live_ports_ok:
+        errors.append(f"forbidden_live_ports_active:{active_live_ports}")
+
+    # 2. Immutable risk.py SHA-256
+    risk_path = repo_root / "src" / "tier0_sota" / "risk.py"
+    risk_sha = hashlib.sha256(risk_path.read_bytes()).hexdigest() if risk_path.is_file() else ""
+    risk_ok = risk_sha == EXPECTED_RISK_SHA256
+    checks["risk_kernel_sha256"] = {
+        "ok": risk_ok,
+        "sha256": risk_sha,
+        "expected": EXPECTED_RISK_SHA256,
+    }
+    if not risk_ok:
+        errors.append(f"risk_sha256_mismatch:{risk_sha}")
+
+    # 3. Single instruction source, AGENTS.md byte budget & banned copies
+    agents_path = repo_root / "AGENTS.md"
+    claude_md_path = repo_root / "CLAUDE.md"
+    agents_bytes = len(agents_path.read_bytes()) if agents_path.is_file() else -1
+    claude_md_ok = (
+        claude_md_path.is_file()
+        and claude_md_path.read_text(encoding="utf-8").replace("\r\n", "\n") == "@AGENTS.md\n"
+    )
+    forbidden_present = [rel for rel in FORBIDDEN_SECONDARY_ARTIFACTS if (repo_root / rel).exists()]
+    ssot_ok = (
+        0 < agents_bytes <= AGENTS_MD_MAX_BYTES and claude_md_ok and len(forbidden_present) == 0
+    )
+    checks["ssot_and_byte_budget"] = {
+        "ok": ssot_ok,
+        "agents_md_bytes": agents_bytes,
+        "max_bytes": AGENTS_MD_MAX_BYTES,
+        "agy_hard_cap_bytes": AGY_HARD_BYTE_CAP,
+        "headroom_below_agy_cap_bytes": (
+            AGY_HARD_BYTE_CAP - agents_bytes if agents_bytes > 0 else 0
+        ),
+        "claude_md_pointer_ok": claude_md_ok,
+        "forbidden_artifacts_present": forbidden_present,
+    }
+    if not ssot_ok:
+        errors.append(
+            f"ssot_or_budget_failed:bytes={agents_bytes},claude_md={claude_md_ok},"
+            f"forbidden={forbidden_present}"
+        )
+
+    # 4. 6/6 exact stdio MCP parity (.mcp.json, Claude, Codex, Gemini, OpenCode, Pi)
+    try:
+        root_mcp = json.loads((repo_root / ".mcp.json").read_text(encoding="utf-8"))
+        claude_cfg = json.loads(
+            (repo_root / ".claude" / "settings.json").read_text(encoding="utf-8")
+        )
+        codex_cfg = tomllib.loads(
+            (repo_root / ".codex" / "config.toml").read_text(encoding="utf-8")
+        )
+        gemini_cfg = json.loads(
+            (repo_root / ".gemini" / "settings.json").read_text(encoding="utf-8")
+        )
+        opencode_cfg = json.loads((repo_root / "opencode.json").read_text(encoding="utf-8"))
+        pi_cfg = json.loads((repo_root / ".pi" / "mcp.json").read_text(encoding="utf-8"))
+        parity = _verify_mcp_config_parity(
+            root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
+        )
+        checks["mcp_parity_6x6"] = {
+            "ok": len(parity) == 6,
+            "parity_count": f"{len(parity)}/{len(parity)}",
+            "configs": sorted(parity.keys()),
+        }
+    except Exception as exc:  # noqa: BLE001
+        codex_cfg = {}
+        opencode_cfg = {}
+        checks["mcp_parity_6x6"] = {"ok": False, "error": str(exc)}
+        errors.append(f"mcp_parity_failed:{exc}")
+
+    # 5. Codex 16 disabled_tools + OpenCode V2 default-deny GK + 4-runtime 9/9 worker parity
+    try:
+        _verify_codex_project_config(codex_cfg)
+        canonical_roles = sorted(p.stem for p in (repo_root / ".claude" / "agents").glob("*.md"))
+        worker_parity = _verify_runtime_worker_parity(
+            repo_root,
+            canonical_roles,
+            opencode_cfg,
+            codex_cfg=codex_cfg,
+        )
+        checks["worker_and_egress_parity"] = {
+            "ok": True,
+            "roles_count": len(canonical_roles),
+            "enforcement": worker_parity["paper_gatekeeper_enforcement"],
+        }
+    except Exception as exc:  # noqa: BLE001
+        checks["worker_and_egress_parity"] = {"ok": False, "error": str(exc)}
+        errors.append(f"worker_parity_failed:{exc}")
+
+    # 6. Generated runtime agent copy byte-exact drift check (19 files)
+    try:
+        rendered = render_generated_runtime_agent_files(repo_root)
+        drifted: list[str] = []
+        for target_path, expected_text in rendered.items():
+            if not target_path.is_file():
+                drifted.append(target_path.relative_to(repo_root).as_posix())
+                continue
+            actual_text = target_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+            if actual_text != expected_text:
+                drifted.append(target_path.relative_to(repo_root).as_posix())
+        gen_ok = len(drifted) == 0
+        checks["generated_runtime_copies"] = {
+            "ok": gen_ok,
+            "checked_files": len(rendered),
+            "drifted_files": drifted,
+        }
+        if not gen_ok:
+            errors.append(f"generated_agent_drift:{drifted}")
+    except Exception as exc:  # noqa: BLE001
+        checks["generated_runtime_copies"] = {"ok": False, "error": str(exc)}
+        errors.append(f"generated_agent_error:{exc}")
+
+    # 7. Research opt-in MCP profile & read-only review recipes present
+    research_mcp_path = repo_root / ".claude" / "mcp-lanes" / "research-plugins.mcp.json"
+    justfile_path = repo_root / "justfile"
+    just_txt = justfile_path.read_text(encoding="utf-8") if justfile_path.is_file() else ""
+    surface_ok = (
+        research_mcp_path.is_file()
+        and "review-codex" in just_txt
+        and "review-pi" in just_txt
+        and "claude-lane-research" in just_txt
+    )
+    checks["cross_runtime_surfaces"] = {
+        "ok": surface_ok,
+        "research_plugins_mcp_present": research_mcp_path.is_file(),
+        "read_only_command_profiles": {
+            key: list(cmd) for key, cmd in READ_ONLY_COMMAND_PROFILES.items()
+        },
+    }
+    if not surface_ok:
+        errors.append("cross_runtime_surfaces_incomplete")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "checks": checks,
+    }
+
+
+def run_convergence_audit(
+    *,
+    repo_root: Path = REPO_ROOT,
+    offline: bool = False,
+    omniroute_base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+    output_path: Path | None = None,
+    proc_net_paths: Sequence[Path] = DEFAULT_PROC_NET_PATHS,
+) -> dict[str, Any]:
+    """Run full multi-runtime convergence audit and optionally write atomic JSON manifest."""
+    repo_audit = run_repo_parity_audit(repo_root, proc_net_paths=proc_net_paths)
+    host_probes: dict[str, Any]
+    if offline:
+        host_probes = {
+            "mode": "offline",
+            "orca": {"skipped": True},
+            "omniroute": {"skipped": True},
+            "runtimes": {},
+        }
+    else:
+        host_probes = {
+            "mode": "live",
+            "orca": _probe_orca_runtime(),
+            "omniroute": probe_omniroute_health(omniroute_base_url),
+            "runtimes": {
+                name: _probe_cli_version(name)
+                for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy")
+            },
+        }
+
+    report: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "repo_root": str(repo_root),
+        "offline": offline,
+        "ok": bool(repo_audit["ok"]),
+        "open_gaps_count": len(repo_audit["errors"]),
+        "errors": repo_audit["errors"],
+        "checks": repo_audit["checks"],
+        "host_probes": host_probes,
+    }
+    if output_path is not None:
+        _atomic_write_json(output_path, report)
+    return report
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for tracked multi-runtime convergence verification."""
+    parser = argparse.ArgumentParser(
+        description="Deterministic multi-runtime parity, egress, drift & OmniRoute audit."
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=str(REPO_ROOT),
+        help="Repository root to verify (default: current repository)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip live CLI/Orca/OmniRoute host probes (deterministic repo-only audit)",
+    )
+    parser.add_argument(
+        "--omniroute-url",
+        default=DEFAULT_OMNIROUTE_BASE_URL,
+        help="Loopback OmniRoute base URL (default: http://127.0.0.1:20128)",
+    )
+    parser.add_argument(
+        "--output",
+        default=str(DEFAULT_OUTPUT_PATH),
+        help="JSON manifest output path (pass empty string to skip writing)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit full JSON report to stdout",
+    )
+    args = parser.parse_args(argv)
+
+    out_path = Path(args.output) if args.output else None
+    report = run_convergence_audit(
+        repo_root=Path(args.repo_root),
+        offline=args.offline,
+        omniroute_base_url=args.omniroute_url,
+        output_path=out_path,
+    )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status_tag = "OK" if report["ok"] else "FAIL"
+        agents_bytes = report["checks"]["ssot_and_byte_budget"]["agents_md_bytes"]
+        mcp_count = report["checks"]["mcp_parity_6x6"].get("parity_count", "0/6")
+        omni = report["host_probes"].get("omniroute", {})
+        omni_summary = (
+            "offline"
+            if args.offline
+            else f"reachable={omni.get('reachable')} combos={omni.get('combo_count', 0)}"
+        )
+        print(
+            f"MULTI_RUNTIME_CONVERGENCE_{status_tag}=1 "
+            f"open_gaps={report['open_gaps_count']} "
+            f"agents_md_bytes={agents_bytes}/{AGENTS_MD_MAX_BYTES} "
+            f"mcp_parity={mcp_count} "
+            f"omniroute=({omni_summary})"
+        )
+        if report["errors"]:
+            for err in report["errors"]:
+                print(f"  - {err}", file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

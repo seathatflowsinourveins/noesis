@@ -17,7 +17,7 @@ for port in 4001 7496 8798 8796; do
 done
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory (/mnt/z/noesis, /mnt/z/workspaces/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
+  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory (/mnt/z/noesis, /mnt/z/workspaces/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, provision ~/.pi/agent/mcp.json from $REPO_ROOT/.pi/mcp.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
   exit 0
 fi
 
@@ -74,6 +74,16 @@ SKILLS_JSON="$HOME/.gemini/config/skills.json"
 SKILLS_TMP="$(mktemp "${SKILLS_JSON}.tmp.XXXXXX")"
 printf '{"entries":[{"path":"%s/.claude/skills","include_only":["orca-cli","orca-per-workspace-env","orchestration","tier0-code-intel-and-gates","tier0-quant-falsification","tier0-upstream-convergence","verification-before-completion"]}]}\n' "${REPO_ROOT%/}" >"$SKILLS_TMP"
 mv -f "$SKILLS_TMP" "$SKILLS_JSON"
+
+# Idempotently provision pi 1.7.0 global MCP config from tracked .pi/mcp.json (6/6 stdio MCP parity)
+PI_MCP_SRC="${REPO_ROOT%/}/.pi/mcp.json"
+PI_MCP_DST="$HOME/.pi/agent/mcp.json"
+if [[ -f "$PI_MCP_SRC" ]]; then
+  mkdir -p "$HOME/.pi/agent"
+  PI_MCP_TMP="$(mktemp "${PI_MCP_DST}.tmp.XXXXXX")"
+  cp "$PI_MCP_SRC" "$PI_MCP_TMP"
+  mv -f "$PI_MCP_TMP" "$PI_MCP_DST"
+fi
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "uv is required inside WSL2 ${WSL_DISTRO}." >&2

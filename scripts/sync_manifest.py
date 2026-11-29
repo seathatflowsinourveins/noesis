@@ -205,12 +205,17 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".claude/mcp-lanes/paper.mcp.json",
         ".claude/mcp-lanes/tv.mcp.json",
         ".claude/mcp-lanes/gate.mcp.json",
+        ".claude/mcp-lanes/research-plugins.mcp.json",
         ".codex/config.toml",
         ".gemini/settings.json",
+        ".pi/mcp.json",
         "opencode.json",
         ".opencode/commands/verify-tier0.md",
         "scripts/nautilus_mcp_server.py",
         "scripts/orca_account_failover.py",
+        "scripts/run_multi_runtime_convergence.py",
+        "docker/systemd/tier0-multi-runtime-convergence.service",
+        "docker/systemd/tier0-multi-runtime-convergence.timer",
         "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
         ".agents/skills.json",
     ],
@@ -245,6 +250,7 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "tv_console_sh": "scripts/tv_console.sh",
     "mcp_server": "scripts/nautilus_mcp_server.py",
     "orca_account_failover": "scripts/orca_account_failover.py",
+    "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -1479,6 +1485,7 @@ def build_manifest(
                 ".codex/config.toml",
                 ".gemini/settings.json",
                 "opencode.json",
+                ".pi/mcp.json",
             ],
             "mcp_lanes": mcp_lanes,
         },
@@ -1610,12 +1617,44 @@ _CODEX_REQUIRED_DISABLED_TOOLS: dict[str, tuple[str, ...]] = {
         "xerj_brain_unlink",
         "xerj_corpus_feedback",
         "xerj_field_report",
+        "xerj_hub_ask",
+        "xerj_hub_def",
+        "xerj_hybrid_search",
         "xerj_memory_store",
+        "xerj_search",
         "xerj_sources",
     ),
     "nautilus-engine": ("stage_semi_auto_order_preset",),
 }
 _ALLOWED_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_OPENCODE_DEFAULT_MODEL: dict[str, str] = {
+    "providerID": "omniroute",
+    "model": "auto/best-coding",
+}
+_OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
+    "omniroute": {
+        "name": "OmniRoute Local Router",
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {
+            "encoding": "none",
+            "baseURL": "http://127.0.0.1:20128/v1",
+        },
+        "models": {
+            "auto/best-coding": {
+                "name": "OmniRoute Best Coding",
+                "limit": {"context": 200000, "output": 64000},
+            },
+            "auto/best-reasoning": {
+                "name": "OmniRoute Best Reasoning",
+                "limit": {"context": 200000, "output": 64000},
+            },
+            "auto/best-fast": {
+                "name": "OmniRoute Best Fast",
+                "limit": {"context": 200000, "output": 32000},
+            },
+        },
+    }
+}
 _OPENCODE_GATEKEEPER_READ_ONLY_BUILTINS: tuple[str, ...] = (
     "read",
     "grep",
@@ -1641,13 +1680,13 @@ _OPENCODE_GATEKEEPER_MUST_BE_DENIED_ACTIONS: tuple[str, ...] = (
     "xerj_xerj_brain_unlink",
     "xerj_xerj_corpus_feedback",
     "xerj_xerj_field_report",
-    "xerj_xerj_memory_store",
-    "xerj_xerj_sources",
-    "edgartools_edgar_text_search",
-    "xerj_xerj_search",
-    "xerj_xerj_hybrid_search",
     "xerj_xerj_hub_ask",
     "xerj_xerj_hub_def",
+    "xerj_xerj_hybrid_search",
+    "xerj_xerj_memory_store",
+    "xerj_xerj_search",
+    "xerj_xerj_sources",
+    "edgartools_edgar_text_search",
     "webfetch",
     "websearch",
     "unknown_future_tool",
@@ -1919,6 +1958,9 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
     opencode_doc.pop("agent", None)
     opencode_doc.pop("plugin", None)
     opencode_doc.pop("instructions", None)
+    opencode_doc.pop("provider", None)
+    opencode_doc["model"] = dict(_OPENCODE_DEFAULT_MODEL)
+    opencode_doc["providers"] = json.loads(json.dumps(_OPENCODE_DEFAULT_PROVIDERS))
     opencode_doc["agents"] = build_opencode_agents_v2(repo_root)
     rendered[opencode_path] = render_manifest_json(opencode_doc)
     return rendered
@@ -1941,8 +1983,9 @@ def _verify_mcp_config_parity(
     codex_cfg: dict[str, Any],
     gemini_cfg: dict[str, Any],
     opencode_cfg: dict[str, Any],
+    pi_cfg: dict[str, Any],
 ) -> dict[str, list[str]]:
-    """Verify exact (command, args, env) parity across all 5 runtime MCP configs."""
+    """Verify exact (command, args, env) parity across all 6 runtime MCP configs."""
     canonical_raw = root_mcp.get("mcpServers") or {}
     canonical = {name: _normalize_mcp_server_entry(spec) for name, spec in canonical_raw.items()}
     raw_by_config: list[tuple[str, dict[str, Any], bool]] = [
@@ -1951,6 +1994,7 @@ def _verify_mcp_config_parity(
         (".codex/config.toml", codex_cfg.get("mcp_servers") or {}, False),
         (".gemini/settings.json", gemini_cfg.get("mcpServers") or {}, False),
         ("opencode.json", _extract_opencode_mcp_servers(opencode_cfg), True),
+        (".pi/mcp.json", pi_cfg.get("mcpServers") or {}, False),
     ]
     parity_names: dict[str, list[str]] = {}
     for cfg_name, servers_map, is_opencode in raw_by_config:
@@ -2099,11 +2143,26 @@ def _verify_runtime_worker_parity(
     if not codex_gk_shell_disabled:
         raise ValueError("Codex paper-gatekeeper.toml must set [features] shell_tool = false")
 
-    # 3. OpenCode (opencode.json -> V2 "agents", "plugins", "permissions")
-    if "agent" in opencode_cfg or "plugin" in opencode_cfg or "instructions" in opencode_cfg:
+    # 3. OpenCode (opencode.json -> V2 "agents", "providers", "plugins", "permissions")
+    if (
+        "agent" in opencode_cfg
+        or "plugin" in opencode_cfg
+        or "instructions" in opencode_cfg
+        or "provider" in opencode_cfg
+    ):
         raise ValueError(
-            "opencode.json must use native V2 schema (agents, plugins, mcp.servers; "
-            "no legacy agent/plugin/instructions keys)"
+            "opencode.json must use native V2 schema (agents, providers, plugins, mcp.servers; "
+            "no legacy agent/plugin/instructions/provider keys)"
+        )
+    if opencode_cfg.get("model") != _OPENCODE_DEFAULT_MODEL:
+        raise ValueError(
+            f"opencode.json model drifted from OmniRoute default: "
+            f"{opencode_cfg.get('model')!r} != {_OPENCODE_DEFAULT_MODEL!r}"
+        )
+    if opencode_cfg.get("providers") != _OPENCODE_DEFAULT_PROVIDERS:
+        raise ValueError(
+            "opencode.json must define native V2 loopback providers.omniroute matching "
+            "_OPENCODE_DEFAULT_PROVIDERS"
         )
     oc_agents = opencode_cfg.get("agents")
     if not isinstance(oc_agents, dict):
@@ -2243,7 +2302,7 @@ def _verify_runtime_worker_parity(
             "codex": (
                 "session --sandbox read-only + agent [features] shell_tool=false + "
                 "model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools "
-                "(12 MCP write tools)"
+                "(16 MCP write/off-node tools)"
             ),
             "opencode": (
                 "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit "
@@ -2255,6 +2314,10 @@ def _verify_runtime_worker_parity(
                 f"isReadOnlyAgent=true (tools={','.join(omp_gk_tools)} subset of "
                 "READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` "
                 "`--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)"
+            ),
+            "pi": (
+                "just review-pi: pi -p --mode json --no-session --exclude-tools blocking "
+                "edit, write, bash, and all 16 MCP write/off-node tools"
             ),
         },
     }
@@ -2277,8 +2340,9 @@ def build_llm_harness_manifest(
     claude_cfg = json.loads((repo_root / ".claude" / "settings.json").read_text(encoding="utf-8"))
     gemini_cfg = json.loads((repo_root / ".gemini" / "settings.json").read_text(encoding="utf-8"))
     opencode_cfg = json.loads((repo_root / "opencode.json").read_text(encoding="utf-8"))
+    pi_cfg = json.loads((repo_root / ".pi" / "mcp.json").read_text(encoding="utf-8"))
     if (repo_root / ".omp" / "mcp.json").exists():
-        raise ValueError("Duplicate .omp/mcp.json must stay absent (5/5 MCP parity per ADR-0033)")
+        raise ValueError("Duplicate .omp/mcp.json must stay absent (6/6 MCP parity per ADR-0033)")
     codex_cfg = tomllib.loads((repo_root / ".codex" / "config.toml").read_text(encoding="utf-8"))
     phil_doc = shared.setdefault(
         "phil_doc", json.loads(PHILOSOPHY_MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -2459,7 +2523,7 @@ def build_llm_harness_manifest(
 
     all_portals = [*HOSTED_PORTALS, *COMPANION_PORTALS]
     mcp_configs = _verify_mcp_config_parity(
-        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg
+        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
     )
     runtime_worker_parity = _verify_runtime_worker_parity(
         repo_root,

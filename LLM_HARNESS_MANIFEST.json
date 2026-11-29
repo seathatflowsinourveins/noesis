@@ -216,9 +216,10 @@
     "paper_gatekeeper_read_only_enforced": true,
     "paper_gatekeeper_enforcement": {
       "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan + effort=xhigh + maxTurns=25",
-      "codex": "session --sandbox read-only + agent [features] shell_tool=false + model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools (12 MCP write tools)",
+      "codex": "session --sandbox read-only + agent [features] shell_tool=false + model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools (16 MCP write/off-node tools)",
       "opencode": "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit zero-wildcard read-only inspection allowlist (6 built-ins with .env denied + 31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25",
-      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)"
+      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)",
+      "pi": "just review-pi: pi -p --mode json --no-session --exclude-tools blocking edit, write, bash, and all 16 MCP write/off-node tools"
     }
   },
   "compounding_lanes": {
@@ -511,6 +512,12 @@
         "edgartools",
         "nautilus-engine",
         "xerj"
+      ],
+      ".pi/mcp.json": [
+        "codebase-memory",
+        "edgartools",
+        "nautilus-engine",
+        "xerj"
       ]
     },
     "parity_fields_verified": [
@@ -518,7 +525,7 @@
       "args",
       "env"
     ],
-    "parity_count": "5/5"
+    "parity_count": "6/6"
   },
   "skills_summary": {
     "lock_file": "UPSTREAM_SKILLS_LOCK.json",

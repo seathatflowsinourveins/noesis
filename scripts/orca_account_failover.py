@@ -10,6 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +24,12 @@ _DEFAULT_DATA_ROOT = Path(
     or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
-SUPPORTED_AGENTS = ("claude", "codex")
+DEFAULT_OMNIROUTE_BASE_URL = (
+    os.environ.get("OMNIROUTE_BASE_URL", "").strip() or "http://127.0.0.1:20128"
+)
+FAILOVER_AGENTS = ("claude", "codex")
+SUPPORTED_AGENTS = ("claude", "codex", "antigravity")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _LINUX_GNOME_ORCA_PATH = Path("/usr/bin/orca")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _CRED_KEY_PATTERN = r"(?:token|secret|key|password|authorization|cookie|bearer)"
@@ -127,6 +136,179 @@ def _candidate_sort_key(cand: dict[str, Any]) -> tuple[int, float, float, int]:
     return (healthy_rank, weekly_rank, session_rank, default_rank)
 
 
+def evaluate_antigravity_health(
+    orca_payload: dict[str, Any],
+    *,
+    threshold_pct: float = 95.0,
+) -> dict[str, Any]:
+    """Evaluate Antigravity account readiness & rate-limit status from Orca JSON payload."""
+    result = _as_dict(orca_payload.get("result"))
+    section = _as_dict(result.get("antigravity"))
+    rate_root = _as_dict(result.get("rateLimits"))
+    active_id = (
+        str(section.get("activeAccountId") or section.get("selectedAccountId") or "").strip()
+        or None
+    )
+    accounts = _as_list(section.get("accounts"))
+    rl_map: dict[str, dict[str, Any]] = {}
+    for item in _as_list(rate_root.get("antigravityAccounts")):
+        if isinstance(item, dict) and item.get("accountId"):
+            rl_map[str(item["accountId"])] = _as_dict(item.get("rateLimits") or item)
+
+    candidates: list[dict[str, Any]] = []
+    seen_dedup_keys: set[str] = set()
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        acc_id = str(acc.get("id") or acc.get("accountId") or "").strip()
+        if not acc_id:
+            continue
+        dedup_k = _account_dedup_key(acc)
+        if dedup_k and dedup_k in seen_dedup_keys:
+            continue
+        if dedup_k:
+            seen_dedup_keys.add(dedup_k)
+        candidates.append(
+            _parse_candidate_health(
+                acc_id,
+                label=_mask_email(acc.get("email") or acc.get("label")),
+                plan_type=str(acc.get("planType") or ""),
+                rate_limits=rl_map.get(acc_id),
+                is_active=(acc_id == active_id),
+                threshold_pct=threshold_pct,
+                include_fable=False,
+            )
+        )
+
+    active_health = next((c for c in candidates if c["is_active"]), None)
+    signed_out = bool(section.get("chatAgySignedOut"))
+    chat_uses_agy = bool(section.get("chatUsesAgy"))
+    if active_health is not None:
+        active_status = str(active_health["status"])
+    elif signed_out or not accounts:
+        active_status = "signed_out" if signed_out else "unconfigured"
+    else:
+        active_status = "configured"
+
+    needs_switch = bool(active_health["needs_switch"]) if active_health else False
+    alternates = sorted(
+        [c for c in candidates if not c["is_active"]],
+        key=_candidate_sort_key,
+    )
+    healthy_alternates = [c for c in alternates if c["healthy"]]
+    recommended_target = healthy_alternates[0]["account_id"] if healthy_alternates else None
+
+    return {
+        "agent": "antigravity",
+        "active_account_id": active_id,
+        "active_label": active_health["label"] if active_health else "",
+        "active_status": active_status,
+        "active_session_used_pct": active_health["session_used_pct"] if active_health else None,
+        "active_weekly_used_pct": active_health["weekly_used_pct"] if active_health else None,
+        "active_fable_weekly_used_pct": None,
+        "chat_uses_agy": chat_uses_agy,
+        "chat_agy_signed_out": signed_out,
+        "needs_switch": needs_switch,
+        "recommended_target": recommended_target if needs_switch else None,
+        "healthy_alternates_count": len(healthy_alternates),
+        "candidates": candidates,
+        "switched": False,
+        "switch_result": None,
+    }
+
+
+def probe_omniroute_health(
+    base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+    *,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Probe loopback OmniRoute `/v1/models` for combo availability (read-only, fail-soft)."""
+    clean_base = str(base_url or DEFAULT_OMNIROUTE_BASE_URL).strip().rstrip("/")
+    parsed = urllib.parse.urlparse(clean_base)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or host not in _LOOPBACK_HOSTS:
+        return {
+            "base_url": clean_base,
+            "reachable": False,
+            "healthy": False,
+            "total_models": 0,
+            "combo_count": 0,
+            "combos": [],
+            "default_coding_combo_available": False,
+            "latency_ms": None,
+            "error": "non_loopback_base_url_refused",
+        }
+
+    models_url = f"{clean_base}/v1/models"
+    req = urllib.request.Request(models_url, headers={"Accept": "application/json"})  # noqa: S310
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+            raw_body = resp.read().decode("utf-8", errors="replace")
+            status_code = getattr(resp, "status", 200)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return {
+            "base_url": clean_base,
+            "reachable": False,
+            "healthy": False,
+            "total_models": 0,
+            "combo_count": 0,
+            "combos": [],
+            "default_coding_combo_available": False,
+            "latency_ms": round((time.monotonic() - started) * 1000.0, 2),
+            "error": _redact_sensitive_text(str(exc)),
+        }
+
+    latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+    if int(status_code) >= 400:
+        return {
+            "base_url": clean_base,
+            "reachable": True,
+            "healthy": False,
+            "total_models": 0,
+            "combo_count": 0,
+            "combos": [],
+            "default_coding_combo_available": False,
+            "latency_ms": latency_ms,
+            "error": f"http_status={status_code}",
+        }
+
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        return {
+            "base_url": clean_base,
+            "reachable": True,
+            "healthy": False,
+            "total_models": 0,
+            "combo_count": 0,
+            "combos": [],
+            "default_coding_combo_available": False,
+            "latency_ms": latency_ms,
+            "error": f"invalid_json: {exc.msg}",
+        }
+
+    items = _as_list(_as_dict(payload).get("data"))
+    combos = sorted(
+        str(item["id"])
+        for item in items
+        if isinstance(item, dict) and item.get("owned_by") == "combo" and item.get("id")
+    )
+    total_models = len(items)
+    combo_count = len(combos)
+    return {
+        "base_url": clean_base,
+        "reachable": True,
+        "healthy": bool(total_models > 0 and combo_count > 0),
+        "total_models": total_models,
+        "combo_count": combo_count,
+        "combos": combos,
+        "default_coding_combo_available": "auto/best-coding" in combos,
+        "latency_ms": latency_ms,
+        "error": None,
+    }
+
+
 def evaluate_agent_failover(
     orca_payload: dict[str, Any],
     agent: str,
@@ -135,6 +317,8 @@ def evaluate_agent_failover(
     include_fable: bool = False,
 ) -> dict[str, Any]:
     """Evaluate active account health and pick the healthiest failover target if needed."""
+    if agent == "antigravity":
+        return evaluate_antigravity_health(orca_payload, threshold_pct=threshold_pct)
     result = _as_dict(orca_payload.get("result"))
     section = _as_dict(result.get(agent))
     rate_root = _as_dict(result.get("rateLimits"))
@@ -478,8 +662,11 @@ def run_failover_check(
     include_fable: bool,
     apply: bool,
     manifest_path: Path | None,
+    probe_omniroute: bool = True,
+    omniroute_base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
 ) -> dict[str, Any]:
-    """Query `orca account list --json`, evaluate headroom, and optionally fail over."""
+    """Query `orca account list --json`, probe OmniRoute combos, and optionally fail over."""
+    omniroute_status = probe_omniroute_health(omniroute_base_url) if probe_omniroute else None
     try:
         orca_data = _run_orca_json(["account", "list"])
     except FileNotFoundError:
@@ -492,6 +679,8 @@ def run_failover_check(
                 include_fable=include_fable,
             )
             if cached_report is not None:
+                if omniroute_status is not None:
+                    cached_report["omniroute"] = omniroute_status
                 return cached_report
         raise
     decisions: dict[str, dict[str, Any]] = {}
@@ -502,7 +691,12 @@ def run_failover_check(
             threshold_pct=threshold_pct,
             include_fable=include_fable,
         )
-        if apply and decision["needs_switch"] and decision["recommended_target"]:
+        if (
+            apply
+            and agent in FAILOVER_AGENTS
+            and decision["needs_switch"]
+            and decision["recommended_target"]
+        ):
             target = str(decision["recommended_target"])
             select_res = _run_orca_json(
                 ["account", "select", "--agent", agent, "--account", target]
@@ -522,19 +716,21 @@ def run_failover_check(
         "include_fable": include_fable,
         "agents": decisions,
     }
+    if omniroute_status is not None:
+        report["omniroute"] = omniroute_status
     if manifest_path is not None:
         _atomic_write_json(manifest_path, report)
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Orca native multi-account health & seamless rate-limit failover."""
+    """CLI entrypoint for Orca native multi-account health, OmniRoute probe & failover."""
     parser = argparse.ArgumentParser(
-        description="Inspect Orca native OAuth headroom and fail over on rate-limit."
+        description="Inspect Orca native OAuth headroom, OmniRoute combos, and fail over."
     )
     parser.add_argument(
         "--agent",
-        choices=("claude", "codex", "all"),
+        choices=("claude", "codex", "antigravity", "all"),
         default="all",
         help="Target agent provider (default: all)",
     )
@@ -553,6 +749,16 @@ def main(argv: list[str] | None = None) -> int:
         "--apply",
         action="store_true",
         help="Call `orca account select` when active account needs failover (default: dry-run)",
+    )
+    parser.add_argument(
+        "--omniroute-url",
+        default=DEFAULT_OMNIROUTE_BASE_URL,
+        help="Loopback OmniRoute base URL to probe /v1/models (default: http://127.0.0.1:20128)",
+    )
+    parser.add_argument(
+        "--no-omniroute",
+        action="store_true",
+        help="Skip probing local OmniRoute /v1/models",
     )
     parser.add_argument(
         "--json",
@@ -576,6 +782,8 @@ def main(argv: list[str] | None = None) -> int:
             include_fable=args.include_fable,
             apply=args.apply,
             manifest_path=manifest_path,
+            probe_omniroute=not args.no_omniroute,
+            omniroute_base_url=args.omniroute_url,
         )
     except Exception as exc:
         print(f"ORCA_ACCOUNT_FAILOVER_ERR: {_redact_sensitive_text(str(exc))}", file=sys.stderr)
@@ -606,6 +814,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"fable={dec['active_fable_weekly_used_pct']}% "
                 f"alternates_ok={dec['healthy_alternates_count']} action={action}"
                 f"{source_suffix}"
+            )
+        omni = report.get("omniroute")
+        if isinstance(omni, dict):
+            print(
+                f"[omniroute] base={omni.get('base_url')} reachable={omni.get('reachable')} "
+                f"healthy={omni.get('healthy')} models={omni.get('total_models')} "
+                f"combos={omni.get('combo_count')} "
+                f"best_coding={omni.get('default_coding_combo_available')} "
+                f"error={omni.get('error')}"
             )
     return 0
 

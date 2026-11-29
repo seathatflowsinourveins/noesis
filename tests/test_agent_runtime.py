@@ -196,7 +196,7 @@ def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
 
 @pytest.mark.skipif(shutil.which("opencode") is None, reason="opencode CLI not installed")
 def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
-    """Verify live OpenCode compiles default-deny + read-only allowlist & effective permissions."""
+    """Verify live OpenCode compiles default-deny + read-only allowlist & OmniRoute provider."""
     from scripts.sync_manifest import eval_opencode_effective_permission
 
     opencode_bin = shutil.which("opencode")
@@ -226,6 +226,17 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
         info = raw
     assert info.get("plugins") == []
     assert "instructions" not in info
+    assert "provider" not in info
+    assert info.get("model") == {"providerID": "omniroute", "model": "auto/best-coding"}
+    providers = info.get("providers")
+    assert isinstance(providers, dict) and "omniroute" in providers
+    omni = providers["omniroute"]
+    assert isinstance(omni, dict)
+    assert omni.get("package") == "@opencode/ai/providers/openai-compatible"
+    assert isinstance(omni.get("settings"), dict)
+    assert omni["settings"].get("baseURL") == "http://127.0.0.1:20128/v1"
+    assert isinstance(omni.get("models"), dict)
+    assert "auto/best-coding" in omni["models"]
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
     assert len(agents) == 9
@@ -435,8 +446,9 @@ def test_single_instruction_source_no_forbidden_copies() -> None:
     claude_md = (REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8").replace("\r\n", "\n")
     assert claude_md == "@AGENTS.md\n"
     agents_bytes = (REPO_ROOT / "AGENTS.md").read_bytes()
-    assert len(agents_bytes) <= 24_000, (
-        f"AGENTS.md exceeds Antigravity 24,000-byte per-file cap ({len(agents_bytes)} bytes)"
+    assert len(agents_bytes) <= 20_000, (
+        f"AGENTS.md exceeds 20,000-byte safe budget margin under Antigravity's 24,000-byte cap "
+        f"({len(agents_bytes)} bytes)"
     )
     forbidden = (
         "GEMINI.md",
@@ -464,9 +476,10 @@ def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() ->
     _nautilus_ro, nautilus_other = _nautilus_mcp_tools()
     expected_disabled = {
         "codebase-memory": WRITE_MCP_TOOLS["codebase-memory"],
-        "xerj": WRITE_MCP_TOOLS["xerj"],
+        "xerj": WRITE_MCP_TOOLS["xerj"] | OFF_NODE_READ_MCP_TOOLS["xerj"],
         "nautilus-engine": nautilus_other,
     }
+    assert sum(len(tools) for tools in expected_disabled.values()) == 16
     mcp_servers = codex_cfg.get("mcp_servers", {})
     assert isinstance(mcp_servers, dict)
     for server, req_tools in expected_disabled.items():
@@ -551,6 +564,33 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
 
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "claude-lane" in just_text and "--strict-mcp-config" in just_text
+    assert "claude-lane-research" in just_text and "--with-plugins" in just_text
+    assert "review-codex" in just_text and "codex exec --sandbox read-only -o" in just_text
+    assert "review-pi" in just_text and "--exclude-tools" in just_text
+    assert (
+        "convergence-audit" in just_text and "scripts/run_multi_runtime_convergence.py" in just_text
+    )
+    for blocked_tool in (
+        "edit",
+        "write",
+        "bash",
+        "mcp__nautilus-engine__stage_semi_auto_order_preset",
+        "mcp__xerj__xerj_hub_ask",
+        "mcp__xerj__xerj_hybrid_search",
+        "mcp__xerj__xerj_search",
+    ):
+        assert blocked_tool in just_text, f"just review-pi missing excluded tool {blocked_tool}"
+
+    research_mcp_path = REPO_ROOT / ".claude" / "mcp-lanes" / "research-plugins.mcp.json"
+    assert research_mcp_path.is_file(), "Missing opt-in research-plugins.mcp.json"
+    research_raw = research_mcp_path.read_text(encoding="utf-8")
+    assert re.search(r"(?:^|//|[^a-z0-9.-])api\.alpaca\.markets", research_raw) is None
+    research_doc = json.loads(research_raw)["mcpServers"]
+    assert {"mlflow", "optuna", "alpaca-paper", "tradingview"}.issubset(research_doc.keys())
+    assert research_doc["alpaca-paper"]["env"]["LIVE_EXECUTION_ENABLED"] == "false"
+    assert research_doc["alpaca-paper"]["env"]["APCA_API_BASE_URL"] == (
+        "https://paper-api.alpaca.markets"
+    )
 
 
 def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:

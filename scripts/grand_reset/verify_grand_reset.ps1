@@ -8,7 +8,7 @@
       2. Immutable risk.py SHA-256 (ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847)
       3. ARCHITECTURE_MANIFEST.json across L0..L10 (11 layers) + all declared repository_files on disk
       4. Living MADR 4.0 ADRs (ADR-0001+), CATALOG.md, docs/index.md, zensical.toml, and zensical build --clean --strict
-      5. 5/5 stdio MCP parity configs (zero bash -c wrappers) + scripts/nautilus_mcp_server.py --smoke (10/10 tools)
+      5. 6/6 stdio MCP parity configs (incl. .pi/mcp.json; zero bash -c wrappers) + scripts/nautilus_mcp_server.py --smoke (10/10 tools)
       6. 15/15 hosted portals HTTP 200 on 127.0.0.1
       7. TradingView Pine v6 balance + JSON schema_v1.json safety invariants
       8. Paper Farm preflight + Z:\sota-data\manifests\paper_farm_live_performance_manifest.json
@@ -123,14 +123,15 @@ if ($ZensicalTomlOk -and (Test-Path -LiteralPath $ZensicalExe)) {
 Record-Gate -Name "adrs_and_zensical" -Passed ($AdrsFound -ge 1 -and $AllCataloged -and $CatalogOk -and $IndexOk -and $ZensicalTomlOk -and $ZensicalBuildOk) `
     -Detail "adrs=$AdrsFound(living) cataloged=$AllCataloged catalog=$CatalogOk index=$IndexOk toml=$ZensicalTomlOk build=$ZensicalBuildOk"
 
-# 5. 5/5 stdio MCP parity + zero bash -c wrappers + nautilus_mcp_server.py --smoke
+# 5. 6/6 stdio MCP parity + zero bash -c wrappers + nautilus_mcp_server.py --smoke
 $McpOk = $true
 $StdioMcpOk = $true
 foreach ($spec in @(
     @{ Name = ".mcp.json"; Path = (Join-Path $RepoRoot ".mcp.json"); Key = "mcpServers" },
     @{ Name = ".claude/settings.json"; Path = (Join-Path $RepoRoot ".claude\settings.json"); Key = "mcpServers" },
     @{ Name = ".gemini/settings.json"; Path = (Join-Path $RepoRoot ".gemini\settings.json"); Key = "mcpServers" },
-    @{ Name = "opencode.json"; Path = (Join-Path $RepoRoot "opencode.json"); Key = "mcp" }
+    @{ Name = "opencode.json"; Path = (Join-Path $RepoRoot "opencode.json"); Key = "mcp" },
+    @{ Name = ".pi/mcp.json"; Path = (Join-Path $RepoRoot ".pi\mcp.json"); Key = "mcpServers" }
 )) {
     if (-not (Test-Path -LiteralPath $spec.Path)) { $McpOk = $false; $StdioMcpOk = $false; continue }
     $rawTxt = Get-Content -LiteralPath $spec.Path -Raw -Encoding UTF8

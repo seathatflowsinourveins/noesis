@@ -50,8 +50,9 @@ def test_zero_self_invented_hooks_and_native_uv_mcps() -> None:
         assert codex_cfg["mcp_servers"][srv]["command"] == "uv"
 
     mcp_root = json.loads((REPO_ROOT / ".mcp.json").read_text("utf-8"))["mcpServers"]
+    pi_mcp = json.loads((REPO_ROOT / ".pi" / "mcp.json").read_text("utf-8"))["mcpServers"]
     opencode_mcp = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))["mcp"]["servers"]
-    for cfg_map in (mcp_root, claude_cfg["mcpServers"], gemini_cfg["mcpServers"]):
+    for cfg_map in (mcp_root, claude_cfg["mcpServers"], gemini_cfg["mcpServers"], pi_mcp):
         for srv in ("nautilus-engine", "edgartools"):
             assert cfg_map[srv]["command"] == "uv"
             assert "bash" not in cfg_map[srv]["command"]
@@ -64,6 +65,7 @@ def test_zero_self_invented_hooks_and_native_uv_mcps() -> None:
         ".gemini/settings.json",
         ".codex/config.toml",
         "opencode.json",
+        ".pi/mcp.json",
     ):
         assert "bash -c" not in (REPO_ROOT / p).read_text(encoding="utf-8")
 
@@ -993,6 +995,7 @@ def test_fnox_age_secret_profiles_and_wsl_bootstrap_convergence() -> None:
     assert 'cat >"$LANE_ENV"' not in wsl_sh and "create_placeholder_env" not in wsl_sh
     assert "FNOX_AGE_KEY_FILE" in wsl_sh and ".config/fnox" in wsl_sh
     assert ".gemini/config/skills.json" in wsl_sh
+    assert ".pi/agent/mcp.json" in wsl_sh and ".pi/mcp.json" in wsl_sh
     for token in (
         "/mnt/z/workspaces",
         "safe.directory",
@@ -1462,12 +1465,14 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text("utf-8"))
     gemini_cfg = json.loads((REPO_ROOT / ".gemini" / "settings.json").read_text("utf-8"))
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
+    pi_cfg = json.loads((REPO_ROOT / ".pi" / "mcp.json").read_text("utf-8"))
     assert not (REPO_ROOT / ".omp" / "mcp.json").exists()
 
     parity = sync_mod._verify_mcp_config_parity(
-        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg
+        root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
     )
-    assert len(parity) == 5
+    assert len(parity) == 6
+    assert ".pi/mcp.json" in parity
     assert ".omp/mcp.json" not in parity
 
     # Mutating args or env in any runtime config must fail parity verification.
@@ -1475,7 +1480,14 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     drifted_codex["mcp_servers"]["xerj"]["args"] = ["--drifted"]
     with pytest.raises(ValueError, match=r"\.codex/config\.toml"):
         sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, drifted_codex, gemini_cfg, opencode_cfg
+            root_mcp, claude_cfg, drifted_codex, gemini_cfg, opencode_cfg, pi_cfg
+        )
+
+    drifted_pi = json.loads((REPO_ROOT / ".pi" / "mcp.json").read_text("utf-8"))
+    drifted_pi["mcpServers"]["xerj"]["args"] = ["--drifted-pi"]
+    with pytest.raises(ValueError, match=r"\.pi/mcp\.json"):
+        sync_mod._verify_mcp_config_parity(
+            root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, drifted_pi
         )
 
     drifted_opencode = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
@@ -1483,7 +1495,7 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     drifted_opencode["mcp"]["servers"]["edgartools"]["environment"] = {"DRIFT_KEY": env_sentinel}
     with pytest.raises(ValueError, match=r"opencode\.json") as env_exc:
         sync_mod._verify_mcp_config_parity(
-            root_mcp, claude_cfg, codex_cfg, gemini_cfg, drifted_opencode
+            root_mcp, claude_cfg, codex_cfg, gemini_cfg, drifted_opencode, pi_cfg
         )
     env_err = str(env_exc.value)
     assert "edgartools" in env_err
@@ -1494,13 +1506,15 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     disabled_oc = json.loads((REPO_ROOT / "opencode.json").read_text("utf-8"))
     disabled_oc["mcp"]["servers"]["xerj"]["disabled"] = True
     with pytest.raises(ValueError, match="disabled"):
-        sync_mod._verify_mcp_config_parity(root_mcp, claude_cfg, codex_cfg, gemini_cfg, disabled_oc)
+        sync_mod._verify_mcp_config_parity(
+            root_mcp, claude_cfg, codex_cfg, gemini_cfg, disabled_oc, pi_cfg
+        )
 
     http_claude = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text("utf-8"))
     http_claude["mcpServers"]["xerj"]["type"] = "http"
     with pytest.raises(ValueError, match="stdio/local transport"):
         sync_mod._verify_mcp_config_parity(
-            root_mcp, http_claude, codex_cfg, gemini_cfg, opencode_cfg
+            root_mcp, http_claude, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
         )
 
     # _check_zero_hooks allows omitted `[features].hooks` (and explicit false),
@@ -1531,7 +1545,7 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     assert llm_doc["live_hosted_portals_count"] == 15
     assert llm_doc["extended_portals_count"] == 3
     assert llm_doc["total_live_portals_count"] == 18
-    assert llm_doc["mcp_servers"]["parity_count"] == "5/5"
+    assert llm_doc["mcp_servers"]["parity_count"] == "6/6"
     assert llm_doc["mcp_servers"]["transport"] == "stdio"
     assert llm_doc["mcp_servers"]["parity_fields_verified"] == ["command", "args", "env"]
     cmds = set(llm_doc["upstream_verification_commands"].values())
@@ -1555,14 +1569,21 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     assert "paper-gatekeeper" in expected_roles
 
     # 1. All 9 Codex project-level worker definitions parse cleanly with zero parent-only keys;
-    #    project .codex/config.toml enforces sandbox_mode + 12 disabled_tools.
+    #    project .codex/config.toml enforces sandbox_mode + 16 disabled_tools (write + off-node).
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     assert codex_cfg["sandbox_mode"] == "workspace-write"
     assert (
         "stage_semi_auto_order_preset"
         in codex_cfg["mcp_servers"]["nautilus-engine"]["disabled_tools"]
     )
-    assert "xerj_memory_store" in codex_cfg["mcp_servers"]["xerj"]["disabled_tools"]
+    xerj_disabled = set(codex_cfg["mcp_servers"]["xerj"]["disabled_tools"])
+    assert {
+        "xerj_memory_store",
+        "xerj_hub_ask",
+        "xerj_hub_def",
+        "xerj_hybrid_search",
+        "xerj_search",
+    }.issubset(xerj_disabled)
     assert "manage_adr" in codex_cfg["mcp_servers"]["codebase-memory"]["disabled_tools"]
 
     sync_mod = _load_script_module("sync_manifest_worker_parity", "scripts/sync_manifest.py")
@@ -1587,10 +1608,17 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         if path.stem == "paper-gatekeeper":
             assert doc.get("features", {}).get("shell_tool") is False
 
-    # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies & default-deny GK.
+    # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies, default-deny GK,
+    #    and model/providers aligned to local OmniRoute (never stale anthropic/claude-sonnet-5-5).
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     assert opencode_cfg.get("plugins") == []
+    assert opencode_cfg.get("model") == {"providerID": "omniroute", "model": "auto/best-coding"}
+    assert (
+        opencode_cfg.get("providers", {}).get("omniroute", {}).get("settings", {}).get("baseURL")
+        == "http://127.0.0.1:20128/v1"
+    )
     assert "plugin" not in opencode_cfg
+    assert "provider" not in opencode_cfg
     assert "agent" not in opencode_cfg
     assert "instructions" not in opencode_cfg
     oc_agents = opencode_cfg.get("agents")
@@ -1643,6 +1671,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         "codex",
         "opencode",
         "omp",
+        "pi",
     }
 
     # Weakening OpenCode paper-gatekeeper (including adding bash=allow) must fail closed.

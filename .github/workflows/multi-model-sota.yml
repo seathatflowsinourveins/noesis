@@ -1,6 +1,6 @@
 # Upstream directives:
-#   - https://github.com/anthropics/claude-code-action (OmniRoute default via OMNIROUTE_API_KEY + OMNIROUTE_BASE_URL, or banked ANTHROPIC_API_KEY strictly for high-quality SOTA runs)
-#   - https://github.com/openai/codex-action (OmniRoute default via OMNIROUTE_API_KEY + OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
+#   - https://github.com/anthropics/claude-code-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or automatic fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
+#   - https://github.com/openai/codex-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
 
 name: Tier-0 Multi-Model SOTA Automation
 
@@ -8,10 +8,10 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: "Auth/routing tier (omniroute default, anthropic-banked-sota high-quality only, openai-codex, or all-available)"
+        description: "Auth/routing tier (all-available default with remote-OmniRoute -> banked fallback, omniroute, anthropic-banked-sota, or openai-codex)"
         type: choice
-        options: [omniroute, anthropic-banked-sota, openai-codex, all-available]
-        default: omniroute
+        options: [all-available, omniroute, anthropic-banked-sota, openai-codex]
+        default: all-available
       model:
         description: "Optional explicit model override (leave blank for runtime default / OmniRoute combo)"
         type: string
@@ -29,15 +29,15 @@ permissions: {}
 
 jobs:
   claude-omniroute-or-anthropic-banked:
-    name: Claude Code (OmniRoute Primary / Banked Anthropic SOTA)
-    if: inputs.provider == 'omniroute' || inputs.provider == 'anthropic-banked-sota' || inputs.provider == 'all-available'
+    name: Claude Code (Remote OmniRoute / Banked Anthropic SOTA)
+    if: inputs.provider == 'all-available' || inputs.provider == 'omniroute' || inputs.provider == 'anthropic-banked-sota'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       id-token: write # Required by official anthropics/claude-code-action OIDC handshake
     steps:
-      - name: Select OmniRoute or Banked Anthropic SOTA secret cleanly
+      - name: Select Remote OmniRoute or Banked Anthropic SOTA secret cleanly
         id: auth-check
         env:
           PROVIDER_CHOICE: ${{ inputs.provider }}
@@ -45,6 +45,21 @@ jobs:
           OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
         run: |
+          is_remote_omniroute() {
+            [ -n "$OMNIROUTE_API_KEY" ] || return 1
+            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
+            case "$OMNIROUTE_BASE_URL" in
+              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
+                return 1
+                ;;
+              http://*|https://*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
           if [ "$PROVIDER_CHOICE" = "anthropic-banked-sota" ]; then
             if [ -n "$ANTHROPIC_API_KEY" ]; then
               echo "has_key=true" >> "$GITHUB_OUTPUT"
@@ -52,17 +67,19 @@ jobs:
             else
               echo "has_key=false" >> "$GITHUB_OUTPUT"
               echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              echo "Skipped banked Anthropic SOTA lane cleanly: configure ANTHROPIC_API_KEY (reserved for high-quality SOTA runs only)."
+              echo "Skipped banked Anthropic SOTA lane cleanly: configure ANTHROPIC_API_KEY."
             fi
+          elif is_remote_omniroute; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+            echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to banked ANTHROPIC_API_KEY."
           else
-            if [ -n "$OMNIROUTE_API_KEY" ] && [ -n "$OMNIROUTE_BASE_URL" ]; then
-              echo "has_key=true" >> "$GITHUB_OUTPUT"
-              echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "has_key=false" >> "$GITHUB_OUTPUT"
-              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              echo "Skipped Claude OmniRoute lane cleanly: configure OMNIROUTE_API_KEY + OMNIROUTE_BASE_URL (or run provider=anthropic-banked-sota with ANTHROPIC_API_KEY for SOTA tasks)."
-            fi
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped Claude lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or banked ANTHROPIC_API_KEY."
           fi
 
       - name: Checkout repository
@@ -94,14 +111,14 @@ jobs:
           prompt: ${{ inputs.task }}
 
   codex-omniroute-or-openai:
-    name: OpenAI Codex (OmniRoute Primary / Direct OpenAI)
-    if: inputs.provider == 'omniroute' || inputs.provider == 'openai-codex' || inputs.provider == 'all-available'
+    name: OpenAI Codex (Remote OmniRoute / Direct OpenAI)
+    if: inputs.provider == 'all-available' || inputs.provider == 'omniroute' || inputs.provider == 'openai-codex'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - name: Select OmniRoute or Direct OpenAI secret cleanly
+      - name: Select Remote OmniRoute or Direct OpenAI secret cleanly
         id: auth-check
         env:
           PROVIDER_CHOICE: ${{ inputs.provider }}
@@ -109,6 +126,21 @@ jobs:
           OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
         run: |
+          is_remote_omniroute() {
+            [ -n "$OMNIROUTE_API_KEY" ] || return 1
+            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
+            case "$OMNIROUTE_BASE_URL" in
+              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
+                return 1
+                ;;
+              http://*|https://*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
           if [ "$PROVIDER_CHOICE" = "openai-codex" ]; then
             if [ -n "$OPENAI_API_KEY" ]; then
               echo "has_key=true" >> "$GITHUB_OUTPUT"
@@ -118,16 +150,17 @@ jobs:
               echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
               echo "Skipped direct OpenAI Codex lane cleanly: configure OPENAI_API_KEY in repository secrets."
             fi
-          elif [ -n "$OMNIROUTE_API_KEY" ] && [ -n "$OMNIROUTE_BASE_URL" ]; then
+          elif is_remote_omniroute; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
-          elif [ "$PROVIDER_CHOICE" = "all-available" ] && [ -n "$OPENAI_API_KEY" ]; then
+          elif [ -n "$OPENAI_API_KEY" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to direct OPENAI_API_KEY."
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            echo "Skipped Codex lane cleanly: configure OMNIROUTE_API_KEY + OMNIROUTE_BASE_URL (or OPENAI_API_KEY for direct OpenAI)."
+            echo "Skipped Codex lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or direct OPENAI_API_KEY."
           fi
 
       - name: Checkout repository

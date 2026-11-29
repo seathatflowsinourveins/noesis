@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 260,
+    "repository_files_count": 266,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -104,11 +104,13 @@
       ".claude/settings.json",
       ".codex/config.toml",
       ".gemini/settings.json",
-      "opencode.json"
+      "opencode.json",
+      ".pi/mcp.json"
     ],
     "mcp_lanes": {
       "gate": ".claude/mcp-lanes/gate.mcp.json",
       "paper": ".claude/mcp-lanes/paper.mcp.json",
+      "research-plugins": ".claude/mcp-lanes/research-plugins.mcp.json",
       "sim": ".claude/mcp-lanes/sim.mcp.json",
       "tv": ".claude/mcp-lanes/tv.mcp.json"
     }
@@ -379,7 +381,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "194fa6d987e4a6efe12557b4725eba371b6ae8d0af0ba68b0a82552e288cc0d1"
+    "corpus_sha256": "e1e2bb1e1b1cd66a0d611f084bfb811b605691b8051030bb1338dd28c960302b"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -795,12 +797,17 @@
         ".claude/mcp-lanes/paper.mcp.json",
         ".claude/mcp-lanes/tv.mcp.json",
         ".claude/mcp-lanes/gate.mcp.json",
+        ".claude/mcp-lanes/research-plugins.mcp.json",
         ".codex/config.toml",
         ".gemini/settings.json",
+        ".pi/mcp.json",
         "opencode.json",
         ".opencode/commands/verify-tier0.md",
         "scripts/nautilus_mcp_server.py",
         "scripts/orca_account_failover.py",
+        "scripts/run_multi_runtime_convergence.py",
+        "docker/systemd/tier0-multi-runtime-convergence.service",
+        "docker/systemd/tier0-multi-runtime-convergence.timer",
         "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
         ".agents/skills.json"
       ]
@@ -861,6 +868,7 @@
     "tv_console_sh": "scripts/tv_console.sh",
     "mcp_server": "scripts/nautilus_mcp_server.py",
     "orca_account_failover": "scripts/orca_account_failover.py",
+    "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -900,6 +908,7 @@
     ".claude/commands/lane-tv.md",
     ".claude/mcp-lanes/gate.mcp.json",
     ".claude/mcp-lanes/paper.mcp.json",
+    ".claude/mcp-lanes/research-plugins.mcp.json",
     ".claude/mcp-lanes/sim.mcp.json",
     ".claude/mcp-lanes/tv.mcp.json",
     ".claude/settings.json",
@@ -943,6 +952,7 @@
     ".omp/agents/tier0-grand-central.md",
     ".omp/agents/tv-pine-specialist.md",
     ".opencode/commands/verify-tier0.md",
+    ".pi/mcp.json",
     ".pre-commit-config.yaml",
     ".python-version",
     ".vscode/tasks.json",
@@ -977,6 +987,8 @@
     "docker/systemd/tier0-compounding-loop.service",
     "docker/systemd/tier0-compounding-loop.timer",
     "docker/systemd/tier0-marimo-workbench.service",
+    "docker/systemd/tier0-multi-runtime-convergence.service",
+    "docker/systemd/tier0-multi-runtime-convergence.timer",
     "docker/systemd/tier0-paper-farm-execution.service",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",
@@ -1075,6 +1087,7 @@
     "scripts/run_h112_prewall_study.py",
     "scripts/run_h113_prewall_study.py",
     "scripts/run_live_paper_farm.ps1",
+    "scripts/run_multi_runtime_convergence.py",
     "scripts/run_nonstop_compounding_loop.py",
     "scripts/run_sim_backtest_tearsheet_suite.py",
     "scripts/run_stage4_drills.py",
@@ -1127,6 +1140,7 @@
     "tests/test_live_merit.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
+    "tests/test_multi_runtime_convergence.py",
     "tests/test_nonstop_compounding_loop.py",
     "tests/test_persymbol_e2e_manifest.py",
     "tests/test_prewall_h109.py",

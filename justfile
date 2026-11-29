@@ -255,7 +255,7 @@ agent-scan:
     unset SNYK_TOKEN ALPACA_PA1_API_KEY ALPACA_PA1_SECRET ALPACA_PA1_SECRET_KEY ALPACA_PA2_API_KEY ALPACA_PA2_SECRET ALPACA_PA2_SECRET_KEY ALPACA_PA3_API_KEY ALPACA_PA3_SECRET ALPACA_PA3_SECRET_KEY APCA_API_KEY_ID APCA_API_SECRET_KEY ALPACA_LIVE_API_KEY ALPACA_LIVE_SECRET_KEY
     export SNYK_CFG_TELEMETRY=0
     export SNYK_DISABLE_ANALYTICS=1
-    targets=(.mcp.json .claude/settings.json .gemini/settings.json opencode.json .codex/config.toml .claude/skills)
+    targets=(.mcp.json .claude/settings.json .gemini/settings.json opencode.json .codex/config.toml .pi/mcp.json .claude/skills)
     if command -v agent-scan >/dev/null 2>&1; then
       agent-scan inspect --opt-out "${targets[@]}"
     elif command -v uvx >/dev/null 2>&1 && uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help >/dev/null 2>&1; then
@@ -267,7 +267,7 @@ agent-scan:
 # Run guarded offline static MCP & skills supply-chain audit via snyk/agent-scan (L15; telemetry off, zero secrets)
 [windows]
 agent-scan:
-    $env:SNYK_CFG_TELEMETRY = '0'; $env:SNYK_DISABLE_ANALYTICS = '1'; foreach ($v in @('SNYK_TOKEN','ALPACA_PA1_API_KEY','ALPACA_PA1_SECRET','ALPACA_PA1_SECRET_KEY','ALPACA_PA2_API_KEY','ALPACA_PA2_SECRET','ALPACA_PA2_SECRET_KEY','ALPACA_PA3_API_KEY','ALPACA_PA3_SECRET','ALPACA_PA3_SECRET_KEY','APCA_API_KEY_ID','APCA_API_SECRET_KEY','ALPACA_LIVE_API_KEY','ALPACA_LIVE_SECRET_KEY')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }; $targets = @('.mcp.json','.claude/settings.json','.gemini/settings.json','opencode.json','.codex/config.toml','.claude/skills'); if (Get-Command agent-scan -ErrorAction SilentlyContinue) { agent-scan inspect --opt-out @targets } elseif (Get-Command uvx -ErrorAction SilentlyContinue) { & uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help *> $null; if ($LASTEXITCODE -eq 0) { uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out @targets } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' } } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' }
+    $env:SNYK_CFG_TELEMETRY = '0'; $env:SNYK_DISABLE_ANALYTICS = '1'; foreach ($v in @('SNYK_TOKEN','ALPACA_PA1_API_KEY','ALPACA_PA1_SECRET','ALPACA_PA1_SECRET_KEY','ALPACA_PA2_API_KEY','ALPACA_PA2_SECRET','ALPACA_PA2_SECRET_KEY','ALPACA_PA3_API_KEY','ALPACA_PA3_SECRET','ALPACA_PA3_SECRET_KEY','APCA_API_KEY_ID','APCA_API_SECRET_KEY','ALPACA_LIVE_API_KEY','ALPACA_LIVE_SECRET_KEY')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }; $targets = @('.mcp.json','.claude/settings.json','.gemini/settings.json','opencode.json','.codex/config.toml','.pi/mcp.json','.claude/skills'); if (Get-Command agent-scan -ErrorAction SilentlyContinue) { agent-scan inspect --opt-out @targets } elseif (Get-Command uvx -ErrorAction SilentlyContinue) { & uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help *> $null; if ($LASTEXITCODE -eq 0) { uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out @targets } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' } } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' }
 
 # Start WSL2/Docker hosted SOTA research stack (-p docker)
 docker-up:
@@ -825,7 +825,7 @@ account-status:
 account-switch:
     {{uv_run}} python scripts/orca_account_failover.py --apply
 
-# Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, ADR-0033)
+# Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, optional --with-plugins, ADR-0033)
 [unix]
 claude-lane lane *args:
     #!/usr/bin/env bash
@@ -835,14 +835,58 @@ claude-lane lane *args:
       paper) profile="paper" ;;
       tv|half-auto-tv) profile="tv" ;;
       live|gate) profile="gate" ;;
-      *) echo "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate)" >&2; exit 2 ;;
+      research|research-plugins) profile="research-plugins" ;;
+      *) echo "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate, research)" >&2; exit 2 ;;
     esac
-    exec claude --mcp-config ".claude/mcp-lanes/${profile}.mcp.json" --strict-mcp-config {{args}}
+    mcp_configs=(".claude/mcp-lanes/${profile}.mcp.json")
+    pass_args=()
+    for arg in {{args}}; do
+      if [[ "$arg" == "--with-plugins" ]]; then
+        mcp_configs+=(".claude/mcp-lanes/research-plugins.mcp.json")
+      else
+        pass_args+=("$arg")
+      fi
+    done
+    exec claude --mcp-config "${mcp_configs[@]}" --strict-mcp-config ${pass_args[@]+"${pass_args[@]}"}
 
-# Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, ADR-0033)
+# Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, optional --with-plugins, ADR-0033)
 [windows]
 claude-lane lane *args:
-    $ErrorActionPreference = 'Stop'; $map = @{ sim = 'sim'; 'sim-backtest' = 'sim'; paper = 'paper'; tv = 'tv'; 'half-auto-tv' = 'tv'; live = 'gate'; gate = 'gate' }; if (-not $map.ContainsKey('{{lane}}')) { throw "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate)" }; $cfg = ".claude/mcp-lanes/$($map['{{lane}}']).mcp.json"; & claude --mcp-config $cfg --strict-mcp-config {{args}}; exit $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'; $map = @{ sim = 'sim'; 'sim-backtest' = 'sim'; paper = 'paper'; tv = 'tv'; 'half-auto-tv' = 'tv'; live = 'gate'; gate = 'gate'; research = 'research-plugins'; 'research-plugins' = 'research-plugins' }; if (-not $map.ContainsKey('{{lane}}')) { throw "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate, research)" }; $cfgs = @(".claude/mcp-lanes/$($map['{{lane}}']).mcp.json"); $rawArgs = @({{args}}); $passArgs = @(); foreach ($a in $rawArgs) { if ($a -eq '--with-plugins') { $cfgs += '.claude/mcp-lanes/research-plugins.mcp.json' } else { $passArgs += $a } }; & claude --mcp-config @cfgs --strict-mcp-config @passArgs; exit $LASTEXITCODE
+
+# Launch Claude Code with opt-in read-only/paper research MCP plugins (mlflow, optuna, alpaca-paper, tradingview; ADR-0033 R7)
+[unix]
+claude-lane-research *args:
+    exec claude --mcp-config .claude/mcp-lanes/sim.mcp.json .claude/mcp-lanes/research-plugins.mcp.json --strict-mcp-config {{args}}
+
+# Launch Claude Code with opt-in read-only/paper research MCP plugins (mlflow, optuna, alpaca-paper, tradingview; ADR-0033 R7)
+[windows]
+claude-lane-research *args:
+    & claude --mcp-config .claude/mcp-lanes/sim.mcp.json .claude/mcp-lanes/research-plugins.mcp.json --strict-mcp-config {{args}}; exit $LASTEXITCODE
+
+# Run a mechanically read-only Codex conformance review writing the final report to `out` (ADR-0033)
+[unix]
+review-codex out prompt *args:
+    exec codex exec --sandbox read-only -o "{{out}}" {{args}} "{{prompt}}"
+
+# Run a mechanically read-only Codex conformance review writing the final report to `out` (ADR-0033)
+[windows]
+review-codex out prompt *args:
+    & codex exec --sandbox read-only -o '{{out}}' {{args}} '{{prompt}}'; exit $LASTEXITCODE
+
+# Run a mechanically read-only Pi 1.7.0 JSON review blocking edit/write/bash and all 16 MCP write/off-node tools (ADR-0033 R3)
+[unix]
+review-pi prompt *args:
+    exec pi -p --mode json --no-session --exclude-tools "edit,write,bash,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__codebase-memory__delete_project,mcp__codebase-memory__index_repository,mcp__codebase-memory__ingest_traces,mcp__codebase-memory__manage_adr,mcp__xerj__xerj_autoindex_remove,mcp__xerj__xerj_brain_link,mcp__xerj__xerj_brain_unlink,mcp__xerj__xerj_corpus_feedback,mcp__xerj__xerj_field_report,mcp__xerj__xerj_hub_ask,mcp__xerj__xerj_hub_def,mcp__xerj__xerj_hybrid_search,mcp__xerj__xerj_memory_store,mcp__xerj__xerj_search,mcp__xerj__xerj_sources" {{args}} "{{prompt}}"
+
+# Run a mechanically read-only Pi 1.7.0 JSON review blocking edit/write/bash and all 16 MCP write/off-node tools (ADR-0033 R3)
+[windows]
+review-pi prompt *args:
+    & pi -p --mode json --no-session --exclude-tools 'edit,write,bash,mcp__nautilus-engine__stage_semi_auto_order_preset,mcp__codebase-memory__delete_project,mcp__codebase-memory__index_repository,mcp__codebase-memory__ingest_traces,mcp__codebase-memory__manage_adr,mcp__xerj__xerj_autoindex_remove,mcp__xerj__xerj_brain_link,mcp__xerj__xerj_brain_unlink,mcp__xerj__xerj_corpus_feedback,mcp__xerj__xerj_field_report,mcp__xerj__xerj_hub_ask,mcp__xerj__xerj_hub_def,mcp__xerj__xerj_hybrid_search,mcp__xerj__xerj_memory_store,mcp__xerj__xerj_search,mcp__xerj__xerj_sources' {{args}} '{{prompt}}'; exit $LASTEXITCODE
+
+# Run tracked multi-runtime convergence & parity audit (retires off-repo Bash loop, ADR-0033 R5)
+convergence-audit *args:
+    {{uv_run}} python scripts/run_multi_runtime_convergence.py {{args}}
 
 # Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, ADR-0033)
 [unix]
