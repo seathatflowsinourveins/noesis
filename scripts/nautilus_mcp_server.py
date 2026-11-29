@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -289,6 +289,65 @@ _ADMITTED_WATCHLIST_SCHEMAS = frozenset(
 )
 
 
+_ALLOWED_WATCHLIST_FILENAMES = frozenset(
+    {
+        "live_watchlist_manifest.json",
+        "live_whole_market_movers_manifest.json",
+        "live_half_auto_tickets.json",
+        "live_lane_order_preset_bundle.json",
+        "tv_compounding_manifest.json",
+        "tv_engine_coordination_manifest.json",
+        "tv_order_presets.json",
+        "staged_tv_presets.json",
+    }
+)
+_ALLOWED_PERFORMANCE_FILENAMES = frozenset(
+    {
+        "paper_farm_live_performance_manifest.json",
+        "live_performance_manifest.json",
+        "perf.json",
+    }
+)
+_ALLOWED_LIVE_TIER_FILENAMES = frozenset(
+    {
+        "live_account_tier1_telemetry_manifest.json",
+        "lossless_coverage_manifest.json",
+        "live_promotion_state.json",
+    }
+)
+
+
+def _resolve_data_root() -> Path:
+    env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    return Path(env_root or ("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data"))
+
+
+def _allowed_manifest_roots() -> tuple[Path, ...]:
+    data_root = _resolve_data_root()
+    return (
+        (data_root / "manifests").resolve(strict=False),
+        (data_root / "live" / "manifests").resolve(strict=False),
+        DEFAULT_MANIFEST_DIR.resolve(strict=False),
+        Path(gettempdir()).resolve(strict=False),
+    )
+
+
+def _resolve_confined_manifest_path(
+    raw_path: str | Path,
+    *,
+    allowed_filenames: frozenset[str],
+    allowed_roots: tuple[Path, ...] | None = None,
+) -> Path:
+    """Resolve `raw_path` with realpath and confine to approved manifest roots & filenames."""
+    target = Path(raw_path).expanduser().resolve(strict=False)
+    if target.name not in allowed_filenames:
+        raise PermissionError(f"Refused unapproved manifest filename: {target.name!r}")
+    roots = allowed_roots if allowed_roots is not None else _allowed_manifest_roots()
+    if not any(target.is_relative_to(root) for root in roots):
+        raise PermissionError(f"Refused manifest path outside allowed roots: {target}")
+    return target
+
+
 def _read_optional_json_dict(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
@@ -308,7 +367,17 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
     default_p = (
         DEFAULT_WATCHLIST_PATH if DEFAULT_WATCHLIST_PATH.is_file() else _FALLBACK_MOVERS_PATH
     )
-    target = Path(manifest_path or env_p or str(default_p))
+    raw_target = manifest_path or env_p
+    try:
+        target = (
+            _resolve_confined_manifest_path(
+                raw_target, allowed_filenames=_ALLOWED_WATCHLIST_FILENAMES
+            )
+            if raw_target is not None
+            else default_p.resolve(strict=False)
+        )
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
     if not target.is_file():
         return {"ok": False, "error": f"Watchlist manifest not found: {target}"}
     try:
@@ -401,7 +470,17 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
         "TIER0_LIVE_PERFORMANCE_MANIFEST"
     )
     default_p = _DEFAULT_PERF_PATH if _DEFAULT_PERF_PATH.is_file() else _FALLBACK_PERF_PATH
-    target = Path(manifest_path or env_p or str(default_p))
+    raw_target = manifest_path or env_p
+    try:
+        target = (
+            _resolve_confined_manifest_path(
+                raw_target, allowed_filenames=_ALLOWED_PERFORMANCE_FILENAMES
+            )
+            if raw_target is not None
+            else default_p.resolve(strict=False)
+        )
+    except PermissionError as exc:
+        return {"ok": False, "error": str(exc)}
     if not target.is_file():
         return {"ok": False, "error": f"Performance manifest not found: {target}"}
     try:
@@ -410,6 +489,9 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
         return {"ok": False, "error": f"Invalid performance manifest JSON: {exc}"}
     if not isinstance(data, dict):
         return {"ok": False, "error": "Invalid performance manifest JSON: expected object"}
+    schema = data.get("schema_version")
+    if not isinstance(schema, str) or not schema.startswith("tier0."):
+        return {"ok": False, "error": f"Unexpected schema_version: {schema!r}"}
     res: dict[str, Any] = {"ok": True, **data}
     comp = _read_optional_json_dict(target.parent / "tv_sota_pack" / "tv_compounding_manifest.json")
     if comp is not None:
@@ -426,45 +508,43 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
-def get_live_tier_status_manifest(
-    data_root: str | None = None,
-    observer_path: str | None = None,
-    coverage_path: str | None = None,
-    promotion_path: str | None = None,
-) -> dict[str, Any]:
+def get_live_tier_status_manifest() -> dict[str, Any]:
     """Read local ADR-0029 Tier-1 observer, coverage & Tier-3 merit manifests."""
-    env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
-    resolved_root = Path(
-        data_root or env_root or ("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
-    )
-    obs_p = (
-        Path(observer_path)
-        if observer_path
-        else resolved_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
-    )
-    cov_p = (
-        Path(coverage_path)
-        if coverage_path
-        else resolved_root / "live" / "manifests" / "lossless_coverage_manifest.json"
-    )
-    prom_p = (
-        Path(promotion_path)
-        if promotion_path
-        else resolved_root / "live" / "manifests" / "live_promotion_state.json"
-    )
+    resolved_root = _resolve_data_root()
+    obs_root = (resolved_root / "manifests").resolve(strict=False)
+    live_root = (resolved_root / "live" / "manifests").resolve(strict=False)
 
-    observer = _read_optional_json_dict(obs_p)
-    coverage = _read_optional_json_dict(cov_p)
-    promotion = _read_optional_json_dict(prom_p)
+    specs = (
+        ("observer", obs_root / "live_account_tier1_telemetry_manifest.json", (obs_root,)),
+        ("lossless_coverage", live_root / "lossless_coverage_manifest.json", (live_root,)),
+        ("live_promotion_state", live_root / "live_promotion_state.json", (live_root,)),
+    )
+    loaded: dict[str, dict[str, Any] | None] = {}
+    resolved_paths: dict[str, str] = {}
+    refused: dict[str, str] = {}
+
+    for label, candidate, roots in specs:
+        try:
+            confined = _resolve_confined_manifest_path(
+                candidate,
+                allowed_filenames=_ALLOWED_LIVE_TIER_FILENAMES,
+                allowed_roots=roots,
+            )
+            resolved_paths[label] = str(confined)
+            loaded[label] = _read_optional_json_dict(confined)
+        except PermissionError as exc:
+            resolved_paths[label] = str(candidate)
+            loaded[label] = None
+            refused[label] = str(exc)
+
+    observer = loaded["observer"]
+    coverage = loaded["lossless_coverage"]
+    promotion = loaded["live_promotion_state"]
 
     missing = [
         label
-        for label, doc in (
-            ("observer", observer),
-            ("lossless_coverage", coverage),
-            ("live_promotion_state", promotion),
-        )
-        if doc is None
+        for label in ("observer", "lossless_coverage", "live_promotion_state")
+        if loaded[label] is None
     ]
 
     tier3_legs: dict[str, dict[str, Any]] = {}
@@ -491,7 +571,8 @@ def get_live_tier_status_manifest(
     )
 
     return {
-        "ok": observer is not None or coverage is not None or promotion is not None,
+        "ok": (not refused)
+        and (observer is not None or coverage is not None or promotion is not None),
         "read_only": True,
         "broker_calls": 0,
         "live_execution_enabled": live_exec_enabled,
@@ -501,11 +582,8 @@ def get_live_tier_status_manifest(
         "tier3_promotion_present": promotion is not None,
         "tier3_legs": tier3_legs,
         "missing": missing,
-        "paths": {
-            "observer": str(obs_p),
-            "lossless_coverage": str(cov_p),
-            "live_promotion_state": str(prom_p),
-        },
+        "refused": refused,
+        "paths": resolved_paths,
         "observer": observer,
         "lossless_coverage": coverage,
         "live_promotion_state": promotion,
@@ -847,7 +925,17 @@ def run_smoke_check() -> dict[str, Any]:
         )
         wl_miss = get_live_watchlist_manifest(str(Path(tmp) / "missing_wl.json"))
         pf_miss = get_live_performance_manifest(str(Path(tmp) / "missing_perf.json"))
-        lt_miss = get_live_tier_status_manifest(data_root=tmp)
+        wl_refused = get_live_watchlist_manifest("~/.codex/auth.json")
+        pf_refused = get_live_performance_manifest("~/.claude/.credentials.json")
+        prev_data_root = os.environ.get("TIER0_DATA_ROOT")
+        os.environ["TIER0_DATA_ROOT"] = tmp
+        try:
+            lt_miss = get_live_tier_status_manifest()
+        finally:
+            if prev_data_root is None:
+                os.environ.pop("TIER0_DATA_ROOT", None)
+            else:
+                os.environ["TIER0_DATA_ROOT"] = prev_data_root
         l1_miss = evaluate_l1_queue_markout("NVDA", day="2026-10-15", root=tmp)
         rk_miss = rank_symbols_advisory(day="2026-10-15", root=tmp)
 
@@ -876,6 +964,8 @@ def run_smoke_check() -> dict[str, Any]:
         and staged["semi_auto_confirmed"] is False
         and wl_miss["ok"] is False
         and pf_miss["ok"] is False
+        and wl_refused["ok"] is False
+        and pf_refused["ok"] is False
         and lt_miss["ok"] is False
         and lt_miss["read_only"] is True
         and lt_miss["broker_calls"] == 0

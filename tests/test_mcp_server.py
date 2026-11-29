@@ -240,9 +240,16 @@ def test_mcp_server_smoke_cli(
     assert sub["ok"] is True and sub["tools_count"] == 11
 
 
-def test_get_live_tier_status_manifest_read_only(tmp_path: Path) -> None:
+def test_get_live_tier_status_manifest_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify get_live_tier_status_manifest reads local ADR-0029 manifests read-only."""
-    miss = mcp_srv.get_live_tier_status_manifest(data_root=str(tmp_path))
+    tools = {t.name: t for t in asyncio.run(mcp_srv.mcp.list_tools())}
+    lt_schema = tools["get_live_tier_status_manifest"].inputSchema
+    assert lt_schema.get("properties", {}) == {}
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    miss = mcp_srv.get_live_tier_status_manifest()
     assert miss["ok"] is False
     assert miss["read_only"] is True
     assert miss["broker_calls"] == 0
@@ -285,15 +292,64 @@ def test_get_live_tier_status_manifest_read_only(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    ok_res = mcp_srv.get_live_tier_status_manifest(data_root=str(tmp_path))
+    ok_res = mcp_srv.get_live_tier_status_manifest()
     assert ok_res["ok"] is True
     assert ok_res["read_only"] is True
     assert ok_res["broker_calls"] == 0
     assert ok_res["live_execution_enabled"] is False
     assert ok_res["unprotected_shares_count"] == 1
     assert ok_res["missing"] == []
+    assert ok_res["refused"] == {}
     assert ok_res["tier3_legs"]["LONG"]["status"] == "PAPER"
     assert ok_res["tier3_legs"]["SHORT"]["live_entry_eligible"] is False
+
+
+def test_manifest_tools_refuse_secret_and_out_of_root_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify manifest MCP tools reject credential paths, non-manifest names, and symlinks."""
+    secret_file = tmp_path / "auth.json"
+    secret_file.write_text(json.dumps({"token": "do-not-expose"}), encoding="utf-8")
+
+    # 1. Credential paths & unapproved filenames are refused on watchlist & performance tools.
+    for bad_path in (
+        "~/.codex/auth.json",
+        "~/.claude/.credentials.json",
+        "~/.config/fnox/live-age.txt",
+        str(secret_file),
+        str(Path.home() / ".codex" / "auth.json"),
+    ):
+        wl_bad = mcp_srv.get_live_watchlist_manifest(bad_path)
+        assert wl_bad["ok"] is False
+        assert "Refused" in wl_bad["error"]
+
+        pf_bad = mcp_srv.get_live_performance_manifest(bad_path)
+        assert pf_bad["ok"] is False
+        assert "Refused" in pf_bad["error"]
+
+    # 2. Outside-temp non-manifest path (even with a valid manifest filename) is refused.
+    outside_named = Path.home() / "live_watchlist_manifest.json"
+    wl_out = mcp_srv.get_live_watchlist_manifest(str(outside_named))
+    assert wl_out["ok"] is False
+    assert "Refused" in wl_out["error"]
+
+    # 3. Symlink escape inside TIER0_DATA_ROOT/manifests -> outside secret is refused via realpath.
+    outside_root = tmp_path / "outside_root"
+    outside_root.mkdir()
+    outside_secret = outside_root / "live_account_tier1_telemetry_manifest.json"
+    outside_secret.write_text(json.dumps({"secret": "leaked"}), encoding="utf-8")
+
+    data_root = tmp_path / "data_root"
+    (data_root / "manifests").mkdir(parents=True)
+    (data_root / "live" / "manifests").mkdir(parents=True)
+    escape_link = data_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
+    escape_link.symlink_to(outside_secret)
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(data_root))
+    escaped_res = mcp_srv.get_live_tier_status_manifest()
+    assert escaped_res["ok"] is False
+    assert "observer" in escaped_res["refused"]
+    assert escaped_res["observer"] is None
 
 
 def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Path) -> None:
