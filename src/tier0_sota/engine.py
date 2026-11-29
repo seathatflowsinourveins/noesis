@@ -1076,6 +1076,8 @@ _ARCHETYPE_TRAIL_MULTS: dict[str, Decimal] = {
     "VCP_BREAKOUT": Decimal("0.35"),
     "VCP_STAGE2_BREAKOUT": Decimal("0.35"),
     "PEAD_DRIFT": Decimal("0.35"),
+    "LONG_TERM_CONVICTION_LEADER": Decimal("0.35"),
+    "CONVICTION_LEVERAGED_ENTRY": Decimal("0.25"),
 }
 _SESSION_NOISE_BPS: dict[SessionOrClosed, Decimal] = {
     "RTH": Decimal("0"),

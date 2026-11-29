@@ -132,8 +132,11 @@
         "HIDDEN_VOL_ACCUM",
         "PARABOLIC_TOP",
         "PEAK_REVERSAL",
-        "CRASH_ALIGNMENT"
+        "CRASH_ALIGNMENT",
+        "LONG_TERM_CONVICTION_LEADER",
+        "CONVICTION_LEVERAGED_ENTRY"
       ],
+      "conviction_universe_rank_contract": "tier0.conviction-universe-rank.v1",
       "tv_order_preset_contract": "tier0.tv-order-presets.v1",
       "non_noise_min_trail_contract": "tier0.non-noise-min-trail.v1",
       "tv_engine_coordination_contract": "tier0.tv-engine-coordination.v1",
@@ -153,6 +156,7 @@
         "pine/tier0_darkpool_uv_buildup.pine"
       ],
       "modules": [
+        "src/tier0_sota/conviction.py",
         "src/tier0_sota/engine.py",
         "src/tier0_sota/live/scanner.py",
         "src/tier0_sota/live/paper_farm.py",

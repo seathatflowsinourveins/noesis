@@ -7007,6 +7007,15 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
 
     stop_evt = threading.Event()
     tick_done = threading.Event()
+    hold_reported = threading.Event()
+    write_json = execution._atomic_write_json
+
+    def observe_report(path: Path, payload: dict[str, Any]) -> None:
+        write_json(path, payload)
+        if path.name == "paper_farm_execution_status.json" and payload["status"] == "ENTRY_HELD":
+            hold_reported.set()
+
+    monkeypatch.setattr(execution, "_atomic_write_json", observe_report)
 
     class _RaceStream:
         def __init__(self, *_a: Any, feed: Any) -> None:
@@ -7021,6 +7030,7 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
         def run(self) -> None:
             assert self.subscribed.wait(15)
             if self.feed.value == "sip":
+                assert hold_reported.wait(15)
                 asyncio.run(
                     self.callback(
                         SimpleNamespace(symbol="SOXL", price=32.00, timestamp=datetime.now(UTC))

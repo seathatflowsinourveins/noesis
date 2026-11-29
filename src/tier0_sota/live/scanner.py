@@ -3514,6 +3514,42 @@ def build_live_lane_preset_bundle(
     return bundle
 
 
+def blend_scanner_entries_with_conviction(
+    scanner_entries: Sequence[Mapping[str, Any]],
+    conviction_signals: Sequence[Any],
+    *,
+    research_weight: Decimal = Decimal("0.40"),
+    scanner_weight: Decimal = Decimal("0.60"),
+    top_k: int = 15,
+    enforce_prewall: bool = True,
+    prefer_etf_proxy: bool = True,
+) -> dict[str, Any]:
+    """Fuse live scanner entries with PIT-validated research conviction via conviction.py."""
+    from tier0_sota.conviction import (
+        ConvictionSignalInput,
+        rank_conviction_universe,
+        to_tv_watchlist_conviction_overlay,
+    )
+
+    validated = [
+        sig if isinstance(sig, ConvictionSignalInput) else ConvictionSignalInput.model_validate(sig)
+        for sig in conviction_signals
+    ]
+    ranked = rank_conviction_universe(
+        validated,
+        scanner_entries=scanner_entries,
+        enforce_prewall=enforce_prewall,
+        research_weight=research_weight,
+        scanner_weight=scanner_weight,
+        top_k=top_k,
+        prefer_etf_proxy=prefer_etf_proxy,
+    )
+    return {
+        "conviction_universe_rank": ranked.model_dump(mode="json"),
+        "tv_watchlist_overlay": to_tv_watchlist_conviction_overlay(ranked),
+    }
+
+
 def scan_extreme_movers(**kw: Any) -> dict[str, Any]:
     """Convenience entrypoint running `ExtremeMoverScanner.from_env().scan(...)`."""
     acct = str(kw.pop("account", "ALPACA_PA1"))
