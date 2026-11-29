@@ -3539,6 +3539,9 @@ class _P3TradeUpdates:
         self.drops = drops
         self.runs = 0
         self.handler: Callable[[Any], Any] | None = None
+        self.restarted = threading.Event()
+        if drops == 0:
+            self.restarted.set()
 
     def subscribe_trade_updates(self, handler: Callable[[Any], Any]) -> None:
         self.handler = handler
@@ -3547,6 +3550,7 @@ class _P3TradeUpdates:
         self.runs += 1
         if self.runs <= self.drops:
             raise ConnectionError("scripted socket drop")
+        self.restarted.set()
         assert self.drive.finished.wait(60), "the supervisor loop never finished its ticks"
 
     def stop(self) -> None:
@@ -3606,6 +3610,8 @@ class _P3Drive:
         else:
             done = self.until() or time.monotonic() > self.deadline
         if done:
+            if self.trade_updates.handler is not None and self.trade_updates.drops > 0:
+                self.trade_updates.restarted.wait(5.0)
             self.finished.set()
             return futures_wait(futures, timeout=30, return_when=return_when)
         return futures_wait(futures, timeout=0.005, return_when=return_when)
