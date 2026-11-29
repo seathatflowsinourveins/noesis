@@ -582,3 +582,166 @@ def test_grafana_dashboards_templating_and_justfile_persymbol_wiring() -> None:
     assert "persymbol-e2e-manifest *args:" in just_text
     assert "scripts/build_persymbol_e2e_manifest.py" in just_text
     assert "compose_up_wait --force-recreate grafana" in just_text
+
+
+def test_persymbol_manifest_ingests_h111_h112_autoreverse_and_mlflow_links(
+    tmp_path: Path,
+) -> None:
+    """H111 and H112 (incl. COMBINED_AUTOREVERSE & Bear stress) hydrate six-gate + MLflow links."""
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+    (manifests / "h111_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H111_TEST",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 1752, "hlz_t_hurdle": 4.8058},
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "holdout_six_gate": {
+                    "LONG": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "empirical_pbo": 0.5179,
+                        "falsification_1x": {"n_trades": 134, "mean_bps": -31.633, "dsr": 0.0},
+                        "falsification_2x": {"mean_bps": -39.633},
+                    },
+                    "SHORT": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 2,
+                        "empirical_pbo": 0.1964,
+                        "falsification_1x": {"n_trades": 191, "mean_bps": 16.749, "dsr": 0.0},
+                        "falsification_2x": {"mean_bps": 8.749},
+                    },
+                    "COMBINED": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 0,
+                        "empirical_pbo": 0.4286,
+                        "falsification_1x": {"n_trades": 325, "mean_bps": -3.2, "dsr": 0.0},
+                        "falsification_2x": {"mean_bps": -11.2},
+                    },
+                },
+                "bear_2022_2023_stress_block": {
+                    "executed": True,
+                    "n_trades": 280,
+                    "mean_1x_bps": -13.339,
+                    "win_rate_pct": 65.0,
+                    "total_return_pct": -7.8029,
+                    "max_drawdown_pct": -15.2301,
+                },
+                "mlflow": {
+                    "experiment_name": "tier0-sota-h111-falsification",
+                    "experiment_id": "12",
+                    "run_id": "run-h111-012",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "h112_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H112_TEST",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 1758, "hlz_t_hurdle": 4.8065},
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "auto_reverses": 24,
+                "auto_reentries": 467,
+                "unprotected_shares_count": 0,
+                "holdout_six_gate": {
+                    "LONG": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "empirical_pbo": 0.5714,
+                        "falsification_1x": {"n_trades": 232, "mean_bps": -0.669, "dsr": 0.1541},
+                    },
+                    "SHORT": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "empirical_pbo": 0.6964,
+                        "falsification_1x": {"n_trades": 398, "mean_bps": 5.61, "dsr": 0.4839},
+                    },
+                    "COMBINED": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "empirical_pbo": 0.6786,
+                        "falsification_1x": {"n_trades": 630, "mean_bps": 3.298, "dsr": 0.0124},
+                    },
+                    "COMBINED_AUTOREVERSE": {
+                        "verdict": "DISCARD",
+                        "gates_passed_count": 1,
+                        "empirical_pbo": 0.6786,
+                        "falsification_1x": {"n_trades": 725, "mean_bps": -12.347, "dsr": 0.0},
+                    },
+                },
+                "bear_2022_2023_stress_block": {
+                    "executed": True,
+                    "n_trades": 282,
+                    "mean_1x_bps": -12.507,
+                    "win_rate_pct": 65.25,
+                    "total_return_pct": -7.4166,
+                    "max_drawdown_pct": -15.2301,
+                },
+                "mlflow": {
+                    "experiment_name": "tier0-sota-h112-falsification",
+                    "experiment_id": "13",
+                    "run_id": "run-h112-013",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    by_strat = {item["strategy_id"]: item for item in doc["strategy_six_gate_summary"]}
+    assert "H111_CONFORMAL_MULTIDAY_PREWALL" in by_strat
+    assert "H112_FULL_PHILOSOPHY_AUTOREVERSE" in by_strat
+
+    h111_s = by_strat["H111_CONFORMAL_MULTIDAY_PREWALL"]
+    assert h111_s["cumulative_trials_total"] == 1752
+    assert h111_s["legs"]["SHORT"]["mean_1x_bps"] == pytest.approx(16.749)
+    assert h111_s["bear_2022_2023_stress_block"]["n_trades"] == 280
+
+    h112_s = by_strat["H112_FULL_PHILOSOPHY_AUTOREVERSE"]
+    assert h112_s["cumulative_trials_total"] == 1758
+    assert h112_s["auto_reverses"] == 24
+    assert h112_s["auto_reentries"] == 467
+    assert h112_s["unprotected_shares_count"] == 0
+    assert "COMBINED_AUTOREVERSE" in h112_s["legs"]
+    assert h112_s["legs"]["COMBINED_AUTOREVERSE"]["n_trades"] == 725
+
+    mlf_links = doc["upstream_deep_links"]["mlflow_experiments"]
+    assert mlf_links["H111_CONFORMAL_MULTIDAY_PREWALL"]["run_url"].endswith(
+        "/#/experiments/12/runs/run-h111-012"
+    )
+    assert mlf_links["H112_FULL_PHILOSOPHY_AUTOREVERSE"]["run_url"].endswith(
+        "/#/experiments/13/runs/run-h112-013"
+    )
+
+
+def test_caddy_sse_flush_compose_digests_and_systemd_ops_hardening() -> None:
+    """Pin DuckDB SSE flush_interval, SHA-256 compose digests, and systemd guard/refresh hooks."""
+    import re
+
+    import yaml
+
+    caddy_text = (REPO_ROOT / "docker" / "Caddyfile").read_text(encoding="utf-8")
+    assert caddy_text.count("flush_interval -1") == 2
+
+    compose = yaml.safe_load((REPO_ROOT / "docker" / "compose.sota.yml").read_text("utf-8"))
+    services = compose["services"]
+    for svc_name in ("telemetry-exporter", "prometheus", "alertmanager", "grafana", "tearsheets"):
+        assert re.search(r"@sha256:[0-9a-f]{64}$", services[svc_name]["image"]), (
+            f"{svc_name} image must be digest-pinned: {services[svc_name]['image']}"
+        )
+
+    guard_text = (
+        REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service"
+    ).read_text(encoding="utf-8")
+    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh" in guard_text
+    assert "/usr/bin/bash /mnt/z/noesis/scripts/preflight_resume.sh --reconcile" in guard_text
+
+    loop_text = (REPO_ROOT / "docker" / "systemd" / "tier0-compounding-loop.service").read_text(
+        encoding="utf-8"
+    )
+    assert "ExecStartPost=-" in loop_text
+    assert "scripts/build_persymbol_e2e_manifest.py --data-root /mnt/z/sota-data" in loop_text
