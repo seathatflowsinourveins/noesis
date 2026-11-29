@@ -1,0 +1,584 @@
+"""Offline tests for Per-Symbol 2020-2026 E2E Strategy Manifest & Grafana variables."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import polars as pl
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import build_persymbol_e2e_manifest as mod  # noqa: E402
+
+from tier0_sota import discovery as disc  # noqa: E402
+
+
+def _write_s5_day_parquet(
+    day_dir: Path,
+    filename: str,
+    rows: list[dict[str, Any]],
+) -> None:
+    day_dir.mkdir(parents=True, exist_ok=True)
+    df = pl.DataFrame(rows).with_columns(pl.col("day").cast(pl.Date))
+    df.write_parquet(day_dir / filename)
+
+
+def test_pit_cutoff_rejects_postwall_dates_and_s5_rows(tmp_path: Path) -> None:
+    with pytest.raises(disc.PreWallViolationError):
+        mod.build_coverage_matrix_2020_2026(tmp_path, cutoff_iso="2026-10-16")
+
+    with pytest.raises(disc.PreWallViolationError):
+        mod.build_persymbol_e2e_manifest(data_root=tmp_path, cutoff_iso="2026-10-20")
+
+    # Post-wall S5 directory must fail closed.
+    bad_run = tmp_path / "research-runs" / "paper-rule-replay" / "hash1" / "run1"
+    _write_s5_day_parquet(
+        bad_run / "baseline" / "days" / "2026-10-16",
+        "B1_AS_TRADED_REPLAYABLE__POP_PAPERLIKE.parquet",
+        [
+            {
+                "day": date(2026, 10, 16),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "NVDA",
+                "leg": "LONG",
+                "gross_pnl": "120.00",
+                "commissions": "2.00",
+                "net_pnl": "118.00",
+                "max_lock_tier": 2,
+                "exit_cause": "NN_TRAIL",
+                "entry_px": "100.00",
+                "qty": 100,
+            }
+        ],
+    )
+    with pytest.raises(disc.PreWallViolationError):
+        mod.aggregate_s5_paper_rule_replay_rows(tmp_path, s5_run_dir=bad_run)
+
+    # Post-wall date hidden inside a pre-wall folder name must also fail closed.
+    sneaky_run = tmp_path / "research-runs" / "paper-rule-replay" / "hash2" / "run2"
+    _write_s5_day_parquet(
+        sneaky_run / "baseline" / "days" / "2026-10-15",
+        "B1_AS_TRADED_REPLAYABLE__POP_PAPERLIKE.parquet",
+        [
+            {
+                "day": date(2026, 10, 17),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "NVDA",
+                "leg": "LONG",
+                "gross_pnl": "120.00",
+                "commissions": "2.00",
+                "net_pnl": "118.00",
+                "max_lock_tier": 2,
+                "exit_cause": "NN_TRAIL",
+                "entry_px": "100.00",
+                "qty": 100,
+            }
+        ],
+    )
+    with pytest.raises(disc.PreWallViolationError):
+        mod.aggregate_s5_paper_rule_replay_rows(tmp_path, s5_run_dir=sneaky_run)
+
+
+def test_zero_crypto_enforcement_allows_us_equities_and_refuses_crypto_pairs(
+    tmp_path: Path,
+) -> None:
+    for equity in ("NVDA", "COIN", "MSTR", "SOXL", "SOXS", "USD", "SOL", "LINK", "BRK.B"):
+        assert mod.is_crypto_symbol(equity) is False
+        assert mod.assert_non_crypto_symbol(equity) == equity
+
+    for crypto in (
+        "BTC/USD",
+        "BTC-USD",
+        "BTCUSD",
+        "ETH-USD",
+        "ETHUSDT",
+        "SOLUSD",
+        "DOGE-USD",
+        "BTC-PERP",
+        "XRPUSDC",
+    ):
+        assert mod.is_crypto_symbol(crypto) is True
+        with pytest.raises(ValueError, match="Crypto symbol refused"):
+            mod.assert_non_crypto_symbol(crypto)
+
+    bad_run = tmp_path / "research-runs" / "paper-rule-replay" / "hash3" / "run3"
+    _write_s5_day_parquet(
+        bad_run / "baseline" / "days" / "2025-04-02",
+        "B1_AS_TRADED_REPLAYABLE__POP_PAPERLIKE.parquet",
+        [
+            {
+                "day": date(2025, 4, 2),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "BTC-USD",
+                "leg": "LONG",
+                "gross_pnl": "50.00",
+                "commissions": "1.00",
+                "net_pnl": "49.00",
+                "max_lock_tier": 1,
+                "exit_cause": "NN_TRAIL",
+                "entry_px": "80000.00",
+                "qty": 1,
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="Crypto symbol refused"):
+        mod.aggregate_s5_paper_rule_replay_rows(tmp_path, s5_run_dir=bad_run)
+
+
+def test_coverage_matrix_2020_2026_reports_gaps_honestly(tmp_path: Path) -> None:
+    lake = tmp_path / "prewall-lake"
+    (lake / "alpaca-sip" / "raw" / "bars-1min-bear-2022-2023" / "2022-06-15").mkdir(parents=True)
+    (lake / "alpaca-sip" / "raw" / "bars-1min-bear-2022-2023" / "2023-05-10").mkdir(parents=True)
+    (lake / "alpaca-sip" / "raw" / "bars-1min" / "2024-03-04").mkdir(parents=True)
+    (lake / "alpaca-sip" / "raw" / "bars-1min" / "2026-10-15").mkdir(parents=True)
+    # Post-wall partition must be excluded and counted transparently.
+    (lake / "alpaca-sip" / "raw" / "bars-1min" / "2026-10-16").mkdir(parents=True)
+    # Published-ORB <SYMBOL>/<YYYY-MM-DD>_<HHMM>.parquet layout + post-wall file exclusion.
+    orb_nvda = lake / "published-orb" / "quotes" / "NVDA"
+    orb_nvda.mkdir(parents=True)
+    (orb_nvda / "2024-03-04_0936.parquet").write_bytes(b"")
+    (orb_nvda / "2026-10-15_0936.parquet").write_bytes(b"")
+    (orb_nvda / "2026-10-16_0936.parquet").write_bytes(b"")
+
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+    (manifests / "nautilus_bear_2022_2023_catalog_manifest.json").write_text(
+        json.dumps({"instruments_count": 13, "bars_by_symbol": {"NVDA": 1000, "SPY": 1000}}),
+        encoding="utf-8",
+    )
+
+    matrix = mod.build_coverage_matrix_2020_2026(tmp_path)
+    assert [row["year"] for row in matrix] == [2020, 2021, 2022, 2023, 2024, 2025, 2026]
+    by_yr = {row["year"]: row for row in matrix}
+
+    assert by_yr[2020]["xnys_sessions_expected"] == 253
+    assert by_yr[2021]["xnys_sessions_expected"] == 252
+    assert by_yr[2022]["xnys_sessions_expected"] == 251
+    assert by_yr[2023]["xnys_sessions_expected"] == 250
+    assert by_yr[2024]["xnys_sessions_expected"] == 252
+    assert by_yr[2025]["xnys_sessions_expected"] == 250
+    assert by_yr[2026]["xnys_sessions_expected"] == 198
+
+    # 2020 and 2021 US equities must be honestly marked MISSING with Alpaca SIP provider.
+    for yr in (2020, 2021):
+        assert by_yr[yr]["equities_1m_status"] == "MISSING"
+        assert "Alpaca SIP" in by_yr[yr]["equities_backfill_provider"]
+        assert by_yr[yr]["options_opra_status"] == "MISSING"
+        assert by_yr[yr]["options_opra_bytes"] == 0
+        assert "ORATS" in by_yr[yr]["options_backfill_provider"]
+
+    # 2022 bear core 13 partial status.
+    assert by_yr[2022]["equities_1m_status"] == "PARTIAL_CORE_13_ONLY"
+    assert by_yr[2022]["bars_1min_bear_core_sessions"] == 1
+    assert by_yr[2022]["nautilus_catalog_source"] == "nautilus-catalog-bear-2022-2023"
+
+    # 2024 ORB L1 symbol/date scan works cleanly.
+    assert by_yr[2024]["orb_l1_quotes_sessions"] == 1
+    assert by_yr[2024]["orb_l1_unique_symbols"] == 1
+
+    # 2026 excludes post-wall 2026-10-16 cleanly (1 bar dir + 1 ORB file = 2 excluded).
+    assert by_yr[2026]["bars_1min_full_universe_sessions"] == 1
+    assert by_yr[2026]["orb_l1_quotes_sessions"] == 1
+    assert by_yr[2026]["postwall_dates_excluded_total"] == 2
+
+    # When 2020-2021 core backfill lands, coverage upgrades to PARTIAL_CORE_13_ONLY.
+    (lake / "alpaca-sip" / "raw" / "bars-1min-2020-2021" / "2020-03-16").mkdir(parents=True)
+    (manifests / "prewall_2020_2021_manifest.json").write_text(
+        json.dumps({"status": "BACKFILLED_OK", "symbols_count": 13}), encoding="utf-8"
+    )
+    matrix2 = {r["year"]: r for r in mod.build_coverage_matrix_2020_2026(tmp_path)}
+    assert matrix2[2020]["equities_1m_status"] == "PARTIAL_CORE_13_ONLY"
+    assert matrix2[2020]["bars_1min_core_2020_2021_sessions"] == 1
+    assert matrix2[2021]["equities_1m_status"] == "MISSING"
+
+
+def test_end_to_end_persymbol_manifest_s5_trailing_tearsheets_and_segregated_paper_tca(
+    tmp_path: Path,
+) -> None:
+    manifests = tmp_path / "manifests"
+    tearsheets = manifests / "tearsheets"
+    tearsheets.mkdir(parents=True)
+
+    # 1. Synthetic S5 PAPER_RULE_REPLAY_V1 parquet days (2024 + 2025, B1 & B2 headline arms).
+    s5_run = tmp_path / "research-runs" / "paper-rule-replay" / "hashA" / "runA"
+    _write_s5_day_parquet(
+        s5_run / "baseline" / "days" / "2024-05-10",
+        "B1_AS_TRADED_REPLAYABLE__POP_PAPERLIKE.parquet",
+        [
+            {
+                "day": date(2024, 5, 10),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "NVDA",
+                "leg": "LONG",
+                "gross_pnl": "250.00",
+                "commissions": "4.00",
+                "net_pnl": "246.00",
+                "max_lock_tier": 3,
+                "exit_cause": "NN_TRAIL",
+                "entry_px": "100.00",
+                "qty": 50,
+            },
+            {
+                "day": date(2024, 5, 10),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "NVDA",
+                "leg": "LONG",
+                "gross_pnl": "-96.00",
+                "commissions": "4.00",
+                "net_pnl": "-100.00",
+                "max_lock_tier": 0,
+                "exit_cause": "KERNEL_STOP",
+                "entry_px": "100.00",
+                "qty": 50,
+            },
+            {
+                "day": date(2024, 5, 10),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "SOXS",
+                "leg": "SHORT",
+                "gross_pnl": "85.00",
+                "commissions": "5.00",
+                "net_pnl": "80.00",
+                "max_lock_tier": 2,
+                "exit_cause": "FLIP_FLATTEN",
+                "entry_px": "25.00",
+                "qty": 100,
+            },
+        ],
+    )
+    _write_s5_day_parquet(
+        s5_run / "baseline" / "days" / "2025-03-14",
+        "B2_LEAK_FREE_VARIANT__POP_PAPERLIKE.parquet",
+        [
+            {
+                "day": date(2025, 3, 14),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[1],
+                "symbol": "NVDA",
+                "leg": "SHORT",
+                "gross_pnl": "144.00",
+                "commissions": "4.00",
+                "net_pnl": "140.00",
+                "max_lock_tier": 4,
+                "exit_cause": "EOD_FLATTEN",
+                "entry_px": "120.00",
+                "qty": 40,
+            }
+        ],
+    )
+
+    # 2. Calibrated trailing floors DuckDB.
+    cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
+    with duckdb.connect(str(cal_db)) as con:
+        con.execute(
+            """
+            CREATE TABLE per_symbol_min_trailing (
+                symbol VARCHAR, category VARCHAR, archetype VARCHAR, preferred_side VARCHAR,
+                reference_price DOUBLE, natr_pct DOUBLE,
+                rth_min_trailing_pct DOUBLE, premarket_min_trailing_pct DOUBLE,
+                afterhours_min_trailing_pct DOUBLE, overnight_min_trailing_pct DOUBLE
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO per_symbol_min_trailing VALUES
+            ('NVDA', 'PREMARKET_CATALYST_LEADER', 'PREMARKET_EARLY_IGNITION', 'LONG',
+             135.0, 0.0042, 0.0018, 0.0023, 0.0023, 0.0028)
+            """
+        )
+
+    # 3. Full prewall 60 + Bear 2022 catalogs + Sim 60d + H109 + H110 dossiers.
+    (manifests / "nautilus_full_prewall_catalog_manifest.json").write_text(
+        json.dumps(
+            {
+                "symbols": ["NVDA", "SOXS"],
+                "instruments_count": 2,
+                "ranked_extreme_mover_metrics": [{"symbol": "NVDA", "mover_score": 2.95}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "nautilus_bear_2022_2023_catalog_manifest.json").write_text(
+        json.dumps(
+            {
+                "prewall_cutoff_iso": "2026-10-15",
+                "instruments_count": 2,
+                "bars_written_total": 5000,
+                "bars_by_symbol": {"NVDA": 2500, "SOXS": 2500},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "sim_backtest_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "prewall_cutoff_iso": "2026-10-15",
+                "nautilus_catalog": {"instruments_count": 2},
+                "causal_signals": {"signal_counts_by_symbol": {"NVDA": {"long": 5, "short": 1}}},
+                "empirical_backtest": {
+                    "r_lock_preset": "default_tight",
+                    "round_trip_trades_count": 6,
+                    "win_rate": 0.6667,
+                    "total_return_pct": 1.25,
+                    "max_drawdown_pct": -0.85,
+                    "sharpe_ratio_252": 1.45,
+                    "per_strategy": {
+                        "NVDA": {
+                            "bars_processed": 20000,
+                            "stops_attached": 6,
+                            "trailing_ratchets": 14,
+                            "max_lock_tier": 2,
+                            "trade_returns_count": 6,
+                            "closed_positions_count": 6,
+                            "winning_positions": 4,
+                            "losing_positions": 2,
+                            "win_rate": 0.666667,
+                            "pnl_total_usd": 420.5,
+                            "avg_winner_usd": 160.25,
+                            "avg_loser_usd": -110.25,
+                            "payoff_ratio": 1.4535,
+                            "profit_factor": 2.907,
+                            "expectancy_usd": 70.0833,
+                            "halt_triggered": False,
+                        }
+                    },
+                },
+                "mlflow": {
+                    "experiment_name": "tier0-sota-sim-tearsheet-suite",
+                    "experiment_id": "9",
+                    "run_id": "run-sim-999",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "prewall_h110_falsification_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H110_TEST",
+                "prewall_cutoff_iso": "2026-10-15",
+                "trial_accounting": {"cumulative_trials_total": 1746, "hlz_t_hurdle": 4.8051},
+                "payoff_asymmetry": {
+                    "symbols_traded": ["NVDA"],
+                    "arm_id": "H110_BREATHING_COLLARED_LIMIT_OTO",
+                    "max_lock_tier": 2,
+                },
+                "l1_queue_markout": {
+                    "LONG": {"passive_filled": 33, "mean_markout_bps": 36.251},
+                    "SHORT": {"passive_filled": 30, "mean_markout_bps": -21.889},
+                    "COMBINED": {"passive_filled": 63, "mean_markout_bps": 8.565},
+                },
+                "holdout_six_gate": {
+                    "LONG": {"verdict": "DISCARD", "gates_passed_count": 1},
+                    "SHORT": {"verdict": "DISCARD", "gates_passed_count": 0},
+                    "COMBINED": {"verdict": "DISCARD", "gates_passed_count": 1},
+                },
+                "verdict": {"overall_verdict": "DISCARD", "cross_leg_promoted": False},
+                "mlflow": {
+                    "experiment_name": "tier0-sota-h110-falsification",
+                    "experiment_id": "11",
+                    "run_id": "run-h110-111",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 4. Tearsheets (.html + .plotly.json).
+    (tearsheets / "nautilus_prewall_bars_with_fills_NVDA.html").write_text(
+        "<html>ok</html>", encoding="utf-8"
+    )
+    (tearsheets / "nautilus_prewall_bars_with_fills_NVDA.plotly.json").write_text(
+        json.dumps({"data": [], "layout": {"title": "NVDA"}}), encoding="utf-8"
+    )
+    (tearsheets / "nautilus_bear2022_bars_with_fills_NVDA.html").write_text(
+        "<html>bear</html>", encoding="utf-8"
+    )
+
+    # 5. Post-wall observational Paper Farm DuckDB & recent regime manifest (strictly segregated).
+    (manifests / "postwall_recent_regime_manifest.json").write_text(
+        json.dumps(
+            {
+                "strict_isolation_from_prewall_lake": True,
+                "window": ["2026-10-16", "2026-11-28"],
+                "generated_at_utc": "2026-11-29T04:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    pa1_db = manifests / "paper_lane_pa1.duckdb"
+    with duckdb.connect(str(pa1_db)) as con:
+        con.execute(
+            """
+            CREATE TABLE paper_tca_fills (
+                ts_utc VARCHAR, symbol VARCHAR, implementation_shortfall_bps DOUBLE,
+                markout_60s_bps DOUBLE, total_net_cost_bps DOUBLE,
+                commission_usd DOUBLE, borrow_fee_usd DOUBLE
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO paper_tca_fills VALUES
+            ('2026-11-27T15:00:00Z', 'NVDA', 3.5, 4.2, 4.1, 0.25, 0.0),
+            ('2026-11-27T15:10:00Z', 'NVDA', 5.5, 6.8, 6.1, 0.25, 0.0)
+            """
+        )
+
+    doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    out_manifest = manifests / "persymbol_e2e_2020_2026_manifest.json"
+    out_parquet = manifests / "persymbol_e2e_2020_2026_rows.parquet"
+    assert out_manifest.is_file()
+    assert out_parquet.is_file()
+
+    assert doc["schema_version"] == mod.SCHEMA_VERSION
+    assert doc["paper_only"] is True
+    assert doc["live_execution_enabled"] is False
+    assert doc["risk_kernel_sha256"] == mod.EXPECTED_RISK_SHA256
+    assert doc["prewall_cutoff_iso"] == "2026-10-15"
+    assert doc["crypto_excluded"] is True
+    assert doc["zero_custom_html_js"] is True
+    assert doc["asset_classes"] == ["US_EQUITIES", "US_OPTIONS"]
+
+    # Verify Parquet schema, strict pre-wall isolation, and exact aggregated numbers.
+    df = pl.read_parquet(out_parquet)
+    assert dict(df.schema) == mod.PARQUET_ROW_SCHEMA
+    assert df.filter(pl.col("postwall_observational")).height == 0
+    assert df.filter(pl.col("year") > 2026).height == 0
+
+    nvda_b1_2024 = df.filter(
+        (pl.col("symbol") == "NVDA")
+        & (pl.col("strategy_id") == "S5_PAPER_RULE_REPLAY_V1")
+        & (pl.col("arm_id") == "B1_PL_FIXED_OHLC_CENTRAL_ETB_ALL")
+        & (pl.col("year") == 2024)
+        & (pl.col("leg") == "LONG")
+    )
+    assert nvda_b1_2024.height == 1
+    row_dict = nvda_b1_2024.to_dicts()[0]
+    assert row_dict["trades_count"] == 2
+    assert row_dict["fills_count"] == 4
+    assert row_dict["win_rate"] == pytest.approx(0.5)
+    assert row_dict["net_pnl_usd"] == pytest.approx(146.0)
+    assert row_dict["payoff_ratio"] == pytest.approx(2.46)
+    assert row_dict["profit_factor"] == pytest.approx(2.46)
+    assert row_dict["max_lock_tier_max"] == 3
+    assert row_dict["rth_min_trailing_pct"] == pytest.approx(0.0018)
+    assert row_dict["in_full_prewall_60"] is True
+    assert row_dict["in_bear_2022_2023_13"] is True
+    assert json.loads(row_dict["exit_cause_dist_json"])["NN_TRAIL"] == 1
+    assert json.loads(row_dict["exit_cause_dist_json"])["KERNEL_STOP"] == 1
+
+    # Verify Nautilus 60d row carries real per-symbol PnL & unmodified plotly JSON pointer.
+    nvda_naut = df.filter(
+        (pl.col("symbol") == "NVDA") & (pl.col("strategy_id") == "NAUTILUS_PREWALL_60D")
+    ).to_dicts()[0]
+    assert nvda_naut["net_pnl_usd"] == pytest.approx(420.5)
+    assert nvda_naut["payoff_ratio"] == pytest.approx(1.4535)
+    assert nvda_naut["tearsheet_html_url"].endswith("nautilus_prewall_bars_with_fills_NVDA.html")
+    assert nvda_naut["tearsheet_plotly_json_path"].endswith(".plotly.json")
+    assert nvda_naut["mlflow_run_id"] == "run-sim-999"
+
+    # Verify post-wall live paper TCA and recent regime archive stay strictly segregated.
+    paper_nvda = doc["postwall_paper_tca_by_symbol"]["NVDA"]
+    assert paper_nvda["postwall_observational"] is True
+    assert paper_nvda["segregated_from_prewall"] is True
+    assert paper_nvda["fills_count"] == 2
+    assert paper_nvda["mean_is_bps"] == pytest.approx(4.5)
+    assert paper_nvda["lanes"] == ["PA1"]
+    pw_reg = doc["postwall_recent_regime_summary"]
+    assert pw_reg["available"] is True
+    assert pw_reg["postwall_observational"] is True
+    assert pw_reg["segregated_from_prewall"] is True
+    assert pw_reg["window"] == ["2026-10-16", "2026-11-28"]
+
+    # Verify dynamic symbol_catalog puts tearsheet+bear symbols first.
+    assert doc["symbol_catalog"][0]["value"] == "NVDA"
+    assert doc["symbol_catalog"][0]["has_tearsheet"] is True
+
+
+def test_build_persymbol_script_has_zero_ast_grep_or_custom_ui_violations() -> None:
+    src = (REPO_ROOT / "scripts" / "build_persymbol_e2e_manifest.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "<!doctype",
+        "<html",
+        "<script",
+        "<div",
+        "import plotly",
+        "from plotly",
+        "import fastapi",
+        "from fastapi",
+        "go.figure",
+        "add_trace(",
+        ".to_html(",
+    ):
+        assert forbidden not in src.lower(), forbidden
+
+    ast_grep = shutil.which("ast-grep")
+    assert ast_grep is not None
+    proc = subprocess.run(  # noqa: S603 - fixed argv
+        [
+            ast_grep,
+            "scan",
+            "--config",
+            str(REPO_ROOT / "sgconfig.yml"),
+            "--json=compact",
+            "scripts/build_persymbol_e2e_manifest.py",
+            "scripts/run_sim_backtest_tearsheet_suite.py",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert json.loads(proc.stdout or "[]") == []
+
+
+def test_grafana_dashboards_templating_and_justfile_persymbol_wiring() -> None:
+    sim_dash = json.loads(
+        (
+            REPO_ROOT
+            / "docker"
+            / "grafana"
+            / "dashboards"
+            / "tier0-sim-backtest-control-center.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert sim_dash["version"] == 4
+    sim_vars = {v["name"]: v for v in sim_dash["templating"]["list"]}
+    assert set(sim_vars) == {"account", "symbol"}
+    assert sim_vars["account"]["multi"] is True and sim_vars["account"]["includeAll"] is True
+    assert sim_vars["symbol"]["multi"] is True and sim_vars["symbol"]["includeAll"] is True
+    sim_panels = {p["id"]: p for p in sim_dash["panels"]}
+    assert 15 in sim_panels
+    for pid in (11, 13):
+        assert all("$account" in t["expr"] for t in sim_panels[pid]["targets"])
+    assert any("$symbol" in t["expr"] for t in sim_panels[15]["targets"])
+
+    ord_dash = json.loads(
+        (
+            REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-order-presets-momentum.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert ord_dash["version"] == 2
+    ord_vars = {v["name"]: v for v in ord_dash["templating"]["list"]}
+    assert set(ord_vars) == {"account", "symbol"}
+    ord_panels = {p["id"]: p for p in ord_dash["panels"]}
+    assert "$account" in ord_panels[6]["targets"][0]["expr"]
+    for pid in (7, 8, 9):
+        assert all("$symbol" in t["expr"] for t in ord_panels[pid]["targets"])
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "persymbol-e2e-manifest *args:" in just_text
+    assert "scripts/build_persymbol_e2e_manifest.py" in just_text
+    assert "compose_up_wait --force-recreate grafana" in just_text

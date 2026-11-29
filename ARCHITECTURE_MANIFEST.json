@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 228,
+    "repository_files_count": 230,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -1012,6 +1012,7 @@
     "rules/zero_self_invention.yml",
     "scripts/bootstrap_env.ps1",
     "scripts/bootstrap_env.sh",
+    "scripts/build_persymbol_e2e_manifest.py",
     "scripts/check.ps1",
     "scripts/check.sh",
     "scripts/configure_paper_farm_ui.sh",
@@ -1081,6 +1082,7 @@
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
     "tests/test_nonstop_compounding_loop.py",
+    "tests/test_persymbol_e2e_manifest.py",
     "tests/test_prewall_h109.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",

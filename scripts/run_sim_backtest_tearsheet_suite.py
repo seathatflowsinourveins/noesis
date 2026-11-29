@@ -732,7 +732,7 @@ def run_empirical_backtest_from_catalog(
                 )
             for sym in sorted(parsed_bar_types):
                 sym_bwf_path = primary_ts.parent / f"nautilus_prewall_bars_with_fills_{sym}.html"
-                create_bars_with_fills(
+                sym_bwf_fig = create_bars_with_fills(
                     engine,
                     bar_type=parsed_bar_types[sym],
                     title=(
@@ -743,8 +743,16 @@ def run_empirical_backtest_from_catalog(
                     theme="nautilus_dark",
                     output_path=str(sym_bwf_path),
                 )
+                sym_plotly_path = sym_bwf_path.with_suffix(".plotly.json")
+                sym_plotly_tmp = sym_plotly_path.with_name(
+                    f".{sym_plotly_path.name}.{os.getpid()}.tmp"
+                )
+                sym_plotly_tmp.write_text(str(sym_bwf_fig.to_json()), encoding="utf-8")
+                os.replace(sym_plotly_tmp, sym_plotly_path)
                 sym_receipt = {
                     "path": str(sym_bwf_path),
+                    "plotly_json_path": str(sym_plotly_path),
+                    "plotly_json_size_bytes": sym_plotly_path.stat().st_size,
                     "symbol": sym,
                     "size_bytes": sym_bwf_path.stat().st_size,
                     "sha256": _sha256_file(sym_bwf_path),
@@ -765,9 +773,16 @@ def run_empirical_backtest_from_catalog(
                     bwf_path = primary_ts.parent / "nautilus_prewall_bars_with_fills.html"
                     top_sym_path = Path(str(bars_with_fills_by_symbol[top_sym]["path"]))
                     _copy_atomic(top_sym_path, bwf_path)
+                    bwf_plotly_path = bwf_path.with_suffix(".plotly.json")
+                    top_sym_plotly = Path(
+                        str(bars_with_fills_by_symbol[top_sym]["plotly_json_path"])
+                    )
+                    _copy_atomic(top_sym_plotly, bwf_plotly_path)
                     tearsheet_receipts.append(
                         {
                             "path": str(bwf_path),
+                            "plotly_json_path": str(bwf_plotly_path),
+                            "plotly_json_size_bytes": bwf_plotly_path.stat().st_size,
                             "symbol": top_sym,
                             "size_bytes": bwf_path.stat().st_size,
                             "sha256": _sha256_file(bwf_path),
@@ -778,8 +793,38 @@ def run_empirical_backtest_from_catalog(
                         }
                     )
 
-        per_strategy = {
-            sym: {
+        closed_pnls_by_symbol: dict[str, list[float]] = {}
+        seen_closed_keys: set[tuple[str, int, int]] = set()
+        for pos in (*closed_positions, *engine.cache.position_snapshots()):
+            if not pos.is_closed or pos.realized_pnl is None:
+                continue
+            pos_key = (str(pos.id), int(pos.ts_opened), int(pos.ts_closed))
+            if pos_key in seen_closed_keys:
+                continue
+            seen_closed_keys.add(pos_key)
+            pos_sym = str(pos.instrument_id.symbol).upper()
+            pnl_val = float(pos.realized_pnl.as_double())
+            if math.isfinite(pnl_val):
+                closed_pnls_by_symbol.setdefault(pos_sym, []).append(pnl_val)
+
+        per_strategy: dict[str, dict[str, Any]] = {}
+        for sym, st in sorted(strategies.items()):
+            sym_pnls = closed_pnls_by_symbol.get(sym.upper(), [])
+            sym_wins = [v for v in sym_pnls if v > 0.0]
+            sym_losses = [v for v in sym_pnls if v <= 0.0]
+            sym_avg_w = round(sum(sym_wins) / len(sym_wins), 4) if sym_wins else None
+            sym_avg_l = round(sum(sym_losses) / len(sym_losses), 4) if sym_losses else None
+            sym_sum_w = sum(sym_wins)
+            sym_sum_l = abs(sum(sym_losses))
+            sym_payoff = (
+                round(sym_avg_w / abs(sym_avg_l), 4)
+                if sym_avg_w is not None and sym_avg_l is not None and abs(sym_avg_l) > 1e-9
+                else None
+            )
+            sym_pf = (
+                round(sym_sum_w / sym_sum_l, 4) if sym_sum_w > 0.0 and sym_sum_l > 1e-9 else None
+            )
+            per_strategy[sym] = {
                 "bars_processed": st.bars_processed,
                 "bars_5m_processed": st.bars_5m_processed,
                 "signals_received": st.signals_received,
@@ -787,10 +832,18 @@ def run_empirical_backtest_from_catalog(
                 "trailing_ratchets": st.trailing_ratchets,
                 "max_lock_tier": st.max_lock_tier,
                 "trade_returns_count": len(st._trade_returns),
+                "closed_positions_count": len(sym_pnls),
+                "winning_positions": len(sym_wins),
+                "losing_positions": len(sym_losses),
+                "win_rate": round(len(sym_wins) / len(sym_pnls), 6) if sym_pnls else None,
+                "pnl_total_usd": round(sum(sym_pnls), 4) if sym_pnls else None,
+                "avg_winner_usd": sym_avg_w,
+                "avg_loser_usd": sym_avg_l,
+                "payoff_ratio": sym_payoff,
+                "profit_factor": sym_pf,
+                "expectancy_usd": round(sum(sym_pnls) / len(sym_pnls), 4) if sym_pnls else None,
                 "halt_triggered": bool(st._halt_triggered),
             }
-            for sym, st in sorted(strategies.items())
-        }
 
         return {
             "engine": "NautilusTrader v2 BacktestEngine (ParquetDataCatalog read-back)",

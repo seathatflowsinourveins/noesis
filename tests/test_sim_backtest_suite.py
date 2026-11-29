@@ -156,8 +156,20 @@ def test_parquet_catalog_roundtrip_and_official_nautilus_tearsheet(tmp_path: Pat
     assert bwf_canonical.is_file() and bwf_canonical.stat().st_size > 50_000
     for sym in ("NVDA", "QQQ", "SOXX", "SPY"):
         sym_html = ts_empirical.parent / f"nautilus_prewall_bars_with_fills_{sym}.html"
+        sym_plotly = sym_html.with_suffix(".plotly.json")
         assert sym_html.is_file() and sym_html.stat().st_size > 50_000
+        assert sym_plotly.is_file() and sym_plotly.stat().st_size > 500
         assert bwf_index[sym]["symbol"] == sym
         assert bwf_index[sym]["path"] == str(sym_html)
+        assert bwf_index[sym]["plotly_json_path"] == str(sym_plotly)
     nvda_html = ts_empirical.parent / "nautilus_prewall_bars_with_fills_NVDA.html"
     assert bwf_canonical.read_bytes() == nvda_html.read_bytes()
+    bwf_canonical_plotly = bwf_canonical.with_suffix(".plotly.json")
+    assert bwf_canonical_plotly.is_file()
+    assert bwf_canonical_plotly.read_bytes() == nvda_html.with_suffix(".plotly.json").read_bytes()
+
+    nvda_stats = bt_meta["per_strategy"]["NVDA"]
+    assert nvda_stats["closed_positions_count"] >= 1
+    assert nvda_stats["win_rate"] is not None and 0.0 <= nvda_stats["win_rate"] <= 1.0
+    assert nvda_stats["pnl_total_usd"] is not None
+    assert nvda_stats["expectancy_usd"] is not None

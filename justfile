@@ -501,6 +501,9 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     if printf '%s\n' "$changed" | grep -Eq '^docker/Caddyfile$'; then
       compose_up_wait --force-recreate tearsheets
     fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/grafana/'; then
+      compose_up_wait --force-recreate grafana
+    fi
     if printf '%s\n' "$changed" | grep -Eq '^(src/tier0_sota/|pyproject\.toml|uv\.lock)'; then
       if [[ "$research_rebuilt" -eq 0 ]]; then
         compose_up_wait --force-recreate dagster-code-server dagster-daemon dagster-webserver
@@ -567,6 +570,10 @@ reflect *args:
 sim-tearsheets:
     {{uv_run}} python scripts/run_sim_backtest_tearsheet_suite.py
     {{uv_run}} python scripts/generate_ml4t_and_shap_tearsheets.py
+
+# Build unified Per-Symbol 2020-2026 E2E Strategy Performance Manifest & Parquet table (pre-wall <= 2026-10-15)
+persymbol-e2e-manifest *args:
+    {{uv_run}} python scripts/build_persymbol_e2e_manifest.py {{args}}
 
 # Run causal pre-wall early-mover Optuna/MLflow compounding & NVDA premarket historical audit
 compound-early-movers *args:

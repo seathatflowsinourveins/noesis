@@ -2,10 +2,50 @@
   "uid": "tier0-sim-backtest-control-center",
   "title": "Tier-0 SOTA — Sim-Backtest, Falsification & Upstream Control Center",
   "schemaVersion": 39,
-  "version": 3,
+  "version": 4,
   "refresh": "30s",
   "timezone": "browser",
   "tags": ["tier0", "sim-backtest", "falsification", "control-center"],
+  "templating": {
+    "list": [
+      {
+        "name": "account",
+        "label": "Account",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values(tier0_paper_farm_equity_usd_USD, account)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(tier0_paper_farm_equity_usd_USD, account)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      },
+      {
+        "name": "symbol",
+        "label": "Symbol",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values({__name__=~\"tier0_position_profit_lock_tier|tier0_momentum_rvol|tier0_momentum_top_score\"}, symbol)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values({__name__=~\"tier0_position_profit_lock_tier|tier0_momentum_rvol|tier0_momentum_top_score\"}, symbol)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      }
+    ]
+  },
   "panels": [
     {
       "id": 7,
@@ -103,12 +143,12 @@
       },
       "targets": [
         {
-          "expr": "tier0_paper_farm_tca_mean_is_bps",
+          "expr": "tier0_paper_farm_tca_mean_is_bps{account=~\"$account\"}",
           "legendFormat": "Mean IS (bps) — {{account}}",
           "refId": "A"
         },
         {
-          "expr": "tier0_paper_farm_tca_p95_is_bps",
+          "expr": "tier0_paper_farm_tca_p95_is_bps{account=~\"$account\"}",
           "legendFormat": "P95 IS (bps) — {{account}}",
           "refId": "B"
         }
@@ -176,12 +216,12 @@
       },
       "targets": [
         {
-          "expr": "tier0_paper_farm_equity_usd_USD",
+          "expr": "tier0_paper_farm_equity_usd_USD{account=~\"$account\"}",
           "legendFormat": "Equity USD — {{account}}",
           "refId": "A"
         },
         {
-          "expr": "tier0_paper_farm_drawdown_pct",
+          "expr": "tier0_paper_farm_drawdown_pct{account=~\"$account\"}",
           "legendFormat": "Drawdown Ratio — {{account}}",
           "refId": "B"
         }
@@ -195,12 +235,12 @@
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "targets": [
         {
-          "expr": "tier0_paper_farm_orders_submitted_total",
+          "expr": "tier0_paper_farm_orders_submitted_total{account=~\"$account\"}",
           "legendFormat": "Orders Submitted — {{account}}",
           "refId": "A"
         },
         {
-          "expr": "tier0_paper_farm_fills_confirmed_total",
+          "expr": "tier0_paper_farm_fills_confirmed_total{account=~\"$account\"}",
           "legendFormat": "Fills Confirmed — {{account}}",
           "refId": "B"
         },
@@ -210,9 +250,33 @@
           "refId": "C"
         },
         {
-          "expr": "tier0_paper_farm_live_rpm_utilization_pct",
+          "expr": "tier0_paper_farm_live_rpm_utilization_pct{account=~\"$account\"}",
           "legendFormat": "60s RPM Utilization (%) — {{account}}",
           "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Per-Symbol Active Profit-Lock Tier, Fast-Sell & Momentum RVOL ($symbol)",
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 31},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\"}",
+          "legendFormat": "Lock Tier {{symbol}} ({{account}} / {{session}})",
+          "refId": "A"
+        },
+        {
+          "expr": "tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\"}",
+          "legendFormat": "Fast-Sell Armed {{symbol}} ({{account}})",
+          "refId": "B"
+        },
+        {
+          "expr": "tier0_momentum_rvol{symbol=~\"$symbol\"}",
+          "legendFormat": "Momentum RVOL {{symbol}} ({{session}})",
+          "refId": "C"
         }
       ]
     }
