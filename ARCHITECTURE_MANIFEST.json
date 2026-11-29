@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 236,
+    "repository_files_count": 237,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -379,7 +379,7 @@
     },
     "fitness_bound_accepted_ratio": "27/27",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "9cbdc1c3558f3287e9eb12a42ce3bcf3ed55a73f4ab200e2276b488d20411bfb"
+    "corpus_sha256": "b89a9db00dbe409c73a4ec182dcf72cc8480fddd839b2c58a665f30f14acbea8"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1097,6 +1097,7 @@
     "tests/test_prewall_h109.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",
+    "tests/test_sip_23x5_readiness.py",
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",
     "tests/test_tv_automation.py",
