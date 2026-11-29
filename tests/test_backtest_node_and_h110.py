@@ -1,0 +1,398 @@
+"""Tests for NautilusTrader v2 BacktestNode, COLLARED_LIMIT_OTO parity, breathing trail & H110."""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import polars as pl
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.run_compounding_reflection import _resolve_optuna_storage_url  # noqa: E402
+from scripts.run_h110_prewall_study import (  # noqa: E402
+    DEFAULT_PREREG_PATH,
+    EXPECTED_RISK_SHA256,
+    load_preregistration,
+    run_h110_study,
+)
+from scripts.run_sim_backtest_tearsheet_suite import (  # noqa: E402
+    build_causal_multi_session_signals,
+    populate_nautilus_parquet_catalog,
+    run_empirical_backtest_from_catalog,
+)
+
+from tier0_sota import discovery as disc  # noqa: E402
+from tier0_sota import engine as eng  # noqa: E402
+from tier0_sota import research as res  # noqa: E402
+from tier0_sota import risk as rk  # noqa: E402
+
+_NY_TZ = ZoneInfo("America/New_York")
+
+
+def _build_prewall_bars_df() -> pl.DataFrame:
+    rows: list[dict[str, object]] = []
+    days = (
+        datetime(2026, 10, 13, 9, 30, tzinfo=_NY_TZ),
+        datetime(2026, 10, 14, 9, 30, tzinfo=_NY_TZ),
+        datetime(2026, 10, 15, 9, 30, tzinfo=_NY_TZ),
+    )
+    for d_idx, day_open in enumerate(days):
+        for minute in range(60):
+            ts_utc = (day_open + timedelta(minutes=minute)).astimezone(UTC)
+            t_ns = int(ts_utc.timestamp() * 1_000_000_000)
+            for bm, base_px in (("SPY", 580.0), ("QQQ", 495.0), ("SOXX", 230.0)):
+                px = base_px + d_idx * 1.2 + minute * 0.03
+                rows.append(
+                    {
+                        "symbol": bm,
+                        "t_ns": t_ns,
+                        "o": px - 0.02,
+                        "h": px + 0.05,
+                        "l": px - 0.05,
+                        "c": px,
+                        "v": 50_000.0 + minute * 100.0,
+                    }
+                )
+            base_nv = 130.0 + d_idx * 1.0
+            if minute < 20:
+                nv_px = base_nv + (minute % 3) * 0.03
+                nv_vol = 20_000.0
+            elif minute == 20:
+                nv_px = base_nv + 0.70
+                nv_vol = 190_000.0
+            elif d_idx == 1:
+                nv_px = base_nv + 0.70 - (minute - 20) * 0.14
+                nv_vol = 35_000.0
+            else:
+                nv_px = base_nv + 0.70 + (minute - 20) * 0.10
+                nv_vol = 30_000.0
+            rows.append(
+                {
+                    "symbol": "NVDA",
+                    "t_ns": t_ns,
+                    "o": nv_px - 0.03,
+                    "h": nv_px + 0.08,
+                    "l": nv_px - 0.08,
+                    "c": nv_px,
+                    "v": nv_vol,
+                }
+            )
+    return pl.DataFrame(rows).sort(["symbol", "t_ns"])
+
+
+def test_backtest_node_catalog_streaming_and_fail_closed_prewall(tmp_path: Path) -> None:
+    bars_df = _build_prewall_bars_df()
+    cat_dir = tmp_path / "catalog"
+    cat_meta = populate_nautilus_parquet_catalog(bars_df, cat_dir, clear_existing=True)
+    signals, spy_bench, _ = build_causal_multi_session_signals(
+        bars_df,
+        traded_symbols=("NVDA",),
+        benchmark_symbols=("SPY", "QQQ", "SOXX"),
+        rvol_threshold=2.0,
+    )
+
+    ts_path = tmp_path / "tearsheets" / "node_tearsheet.html"
+    node_rep = eng.run_nautilus_catalog_backtest_node(
+        cat_dir,
+        symbols=("NVDA",),
+        benchmark_symbols=("SPY", "QQQ", "SOXX"),
+        signals_by_symbol=signals,
+        venue_profile="ALPACA_PAPER_1000",
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=True,
+        r_lock_preset="breathing_compound",
+        strategy_kwargs={"auto_reverse": False, "auto_reentry": False},
+        tearsheet_output_path=ts_path,
+        benchmark_returns=spy_bench,
+    )
+    assert "BacktestNode" in node_rep["engine"]
+    assert node_rep["risk_engine_bypass"] is False
+    assert node_rep["paper_only"] is True
+    assert node_rep["live_execution_enabled"] is False
+    assert node_rep["rth_entry_mode"] == "COLLARED_LIMIT_OTO"
+    assert node_rep["r_lock_preset"] == "breathing_compound"
+    assert node_rep["rth_limit_oto_entries"] >= 1
+    assert node_rep["oto_emulated_stops"] >= 1
+    assert node_rep["stops_attached_total"] >= 1
+    assert node_rep["fills_total"] >= 2
+    assert ts_path.is_file() and ts_path.stat().st_size > 50_000
+    assert "nautilus" in ts_path.read_text(encoding="utf-8").lower()
+
+    # Suite entrypoint with use_backtest_node=True also succeeds cleanly.
+    suite_ts = tmp_path / "tearsheets" / "suite_node_tearsheet.html"
+    suite_rep = run_empirical_backtest_from_catalog(
+        cat_dir,
+        catalog_meta=cat_meta,
+        signals_by_symbol=signals,
+        spy_benchmark_returns=spy_bench,
+        tearsheet_paths=(suite_ts,),
+        venue_profile="ALPACA_PAPER_1000",
+        benchmark_symbols=("SPY", "QQQ", "SOXX"),
+        use_backtest_node=True,
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=True,
+        r_lock_preset="breathing_compound",
+    )
+    assert "BacktestNode" in suite_rep["engine"]
+    assert suite_rep["rth_limit_oto_entries_total"] >= 1
+    assert suite_ts.is_file() and suite_ts.stat().st_size > 50_000
+
+    # Fail closed on post-wall end_time.
+    post_wall_ns = int(datetime(2026, 10, 16, 14, 0, tzinfo=UTC).timestamp() * 1_000_000_000)
+    with pytest.raises(disc.PreWallViolationError):
+        eng.run_nautilus_catalog_backtest_node(
+            cat_dir,
+            symbols=("NVDA",),
+            end_time=post_wall_ns,
+        )
+
+
+def test_collared_limit_oto_and_order_emulator_rth_parity() -> None:
+    t0 = int(datetime(2026, 10, 14, 9, 35, tzinfo=_NY_TZ).timestamp() * 1_000_000_000)
+    rows: list[dict[str, object]] = []
+    px = 100.0
+    for i in range(40):
+        t_ns = t0 + i * disc.BAR_DURATION_NS
+        step = 0.25 if i < 20 else -0.35
+        o_px = px
+        c_px = max(50.0, px + step)
+        rows.append(
+            {
+                "symbol": "NVDA",
+                "t_ns": t_ns,
+                "o": o_px,
+                "h": max(o_px, c_px) + 0.10,
+                "l": min(o_px, c_px) - 0.10,
+                "c": c_px,
+                "v": 40_000.0,
+            }
+        )
+        px = c_px
+    df = pl.DataFrame(rows)
+    sigs = {t0 + 2 * disc.BAR_DURATION_NS: 1}
+
+    bt_mkt = eng.run_nautilus_signal_backtest(
+        df,
+        sigs,
+        venue_profile="ALPACA_PAPER_1000",
+        rth_entry_mode="MARKET",
+        auto_reverse=False,
+        auto_reentry=False,
+    )
+    bt_oto = eng.run_nautilus_signal_backtest(
+        df,
+        sigs,
+        venue_profile="ALPACA_PAPER_1000",
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=False,
+        auto_reverse=False,
+        auto_reentry=False,
+    )
+    bt_emu = eng.run_nautilus_signal_backtest(
+        df,
+        sigs,
+        venue_profile="ALPACA_PAPER_1000",
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=True,
+        auto_reverse=False,
+        auto_reentry=False,
+    )
+    assert bt_mkt.rth_market_entries >= 1 and bt_mkt.rth_limit_oto_entries == 0
+    assert bt_oto.rth_limit_oto_entries >= 1 and bt_oto.rth_market_entries == 0
+    assert bt_oto.stops_attached >= 1 and bt_oto.oto_emulated_stops == 0
+    assert bt_emu.rth_limit_oto_entries >= 1 and bt_emu.oto_emulated_stops >= 1
+    assert bt_emu.stops_attached >= 1
+
+
+def test_breathing_r_lock_tiers_and_risk_cap_invariant() -> None:
+    prof = eng.SESSION_PROTECTION_24X5["RTH"]
+    entry = Decimal("100.00")
+    init_stop = rk.compute_capped_stop_price(entry, "LONG")
+
+    # At +0.35R (+0.70% above $100), default_tight already locks BE+fee (tier=1, stop > entry),
+    # while breathing_compound stays in tier=0 (giving noise breathing room strictly inside <= 2%).
+    tight_early, tier_t0, _ = eng.compute_progressive_trailing_stop(
+        entry_price=entry,
+        favorable_extreme=Decimal("100.70"),
+        side="LONG",
+        profile=prof,
+        current_stop=init_stop,
+        initial_stop=init_stop,
+        r_lock_tiers=eng.DEFAULT_R_LOCK_TIERS,
+        enable_half_r_micro_lock=True,
+        min_trail_floor_mult=Decimal("1.0"),
+    )
+    breath_early, tier_b0, _ = eng.compute_progressive_trailing_stop(
+        entry_price=entry,
+        favorable_extreme=Decimal("100.70"),
+        side="LONG",
+        profile=prof,
+        current_stop=init_stop,
+        initial_stop=init_stop,
+        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
+        enable_half_r_micro_lock=False,
+        min_trail_floor_mult=Decimal("1.5"),
+    )
+    assert tier_t0 == 1 and tight_early > entry
+    assert tier_b0 == 0 and breath_early == init_stop
+    assert (entry - breath_early) / entry <= rk.MAX_STOP_LOSS_PCT
+
+    # Monotonic tier progression on breathing_compound: BE (1) -> +1.5R (2) -> +3R (3) -> +5R (4).
+    b_t1, t1, _ = eng.compute_progressive_trailing_stop(
+        entry_price=entry,
+        favorable_extreme=Decimal("102.00"),
+        side="LONG",
+        profile=prof,
+        current_stop=breath_early,
+        initial_stop=init_stop,
+        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
+        enable_half_r_micro_lock=False,
+        min_trail_floor_mult=Decimal("1.5"),
+    )
+    b_t2, t2, _ = eng.compute_progressive_trailing_stop(
+        entry_price=entry,
+        favorable_extreme=Decimal("104.00"),
+        side="LONG",
+        profile=prof,
+        current_stop=b_t1,
+        initial_stop=init_stop,
+        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
+        enable_half_r_micro_lock=False,
+        min_trail_floor_mult=Decimal("1.5"),
+    )
+    b_t3, t3, _ = eng.compute_progressive_trailing_stop(
+        entry_price=entry,
+        favorable_extreme=Decimal("107.00"),
+        side="LONG",
+        profile=prof,
+        current_stop=b_t2,
+        initial_stop=init_stop,
+        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
+        enable_half_r_micro_lock=False,
+        min_trail_floor_mult=Decimal("1.5"),
+    )
+    b_t4, t4, _ = eng.compute_progressive_trailing_stop(
+        entry_price=entry,
+        favorable_extreme=Decimal("111.00"),
+        side="LONG",
+        profile=prof,
+        current_stop=b_t3,
+        initial_stop=init_stop,
+        r_lock_tiers=eng.BREATHING_R_LOCK_TIERS,
+        enable_half_r_micro_lock=False,
+        min_trail_floor_mult=Decimal("1.5"),
+    )
+    assert (t1, t2, t3, t4) == (1, 2, 3, 4)
+    assert entry < b_t1 < b_t2 < b_t3 < b_t4
+
+
+def test_hftbacktest_multi_order_risk_adverse_and_prob_queue_sensitivity() -> None:
+    t0 = int(datetime(2026, 10, 14, 9, 30, tzinfo=_NY_TZ).timestamp() * 1_000_000_000)
+    qdf = pl.DataFrame(
+        {
+            "t_ns": [t0 + i * 1_000_000_000 for i in range(60)],
+            "bp": [100.00 + (0.03 if i > 30 else 0.0) for i in range(60)],
+            "bs": [300.0] * 60,
+            "ap": [100.02 + (0.03 if i > 30 else 0.0) for i in range(60)],
+            "as": [300.0] * 60,
+        }
+    )
+    tdf = pl.DataFrame(
+        {
+            "t_ns": [t0 + i * 2_000_000_000 + 500_000_000 for i in range(25)],
+            "p": [100.00 if i % 2 == 0 else 100.02 for i in range(25)],
+            "s": [500.0] * 25,
+        }
+    )
+    rep_buy = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=qdf,
+        trades_df=tdf,
+        symbol="NVDA",
+        side="BUY",
+        include_prob_queue_sensitivity=True,
+    )
+    assert rep_buy["queue_model"] == "RiskAdverseQueueModel"
+    assert rep_buy["orders_evaluated"] >= 5
+    assert rep_buy["passive_orders_submitted"] >= 5
+    assert rep_buy["passive_fills"] >= 1
+    assert "prob_queue_sensitivity" in rep_buy
+    assert "PowerProbQueueModel" in rep_buy["prob_queue_sensitivity"]["queue_model"]
+    assert rep_buy["prob_queue_sensitivity"]["orders_evaluated"] == rep_buy["orders_evaluated"]
+
+    slices = [("NVDA", qdf, tdf), ("AMD", qdf, tdf)]
+    rep_slices = res.evaluate_hftbacktest_multi_order_markout(
+        slices=slices,
+        side="SELL",
+        include_prob_queue_sensitivity=True,
+    )
+    assert rep_slices["orders_evaluated"] == 2
+    assert rep_slices["side"] == "SELL"
+
+
+def test_compounding_reflection_unified_optuna_storage_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_url = f"sqlite:///{(tmp_path / 'env_optuna.db').as_posix()}"
+    monkeypatch.setenv("TIER0_OPTUNA_STORAGE_URL", env_url)
+    url, path_s = _resolve_optuna_storage_url(tmp_path, custom_manifest_dir=False)
+    assert url == env_url and path_s == env_url
+
+    # Custom manifest dir (CI tests) must stay isolated inside manifest_dir/state/optuna.db
+    iso_url, iso_path = _resolve_optuna_storage_url(tmp_path, custom_manifest_dir=True)
+    assert iso_url.endswith("/state/optuna.db")
+    assert Path(iso_path).parent == tmp_path / "state"
+
+    # Without env URL, default non-custom resolves to TIER0_STATE_ROOT/mlflow/optuna.db
+    monkeypatch.delenv("TIER0_OPTUNA_STORAGE_URL", raising=False)
+    monkeypatch.delenv("TIER0_OPTUNA_STORAGE", raising=False)
+    state_root = tmp_path / "state_root"
+    monkeypatch.setenv("TIER0_STATE_ROOT", str(state_root))
+    def_url, def_path = _resolve_optuna_storage_url(tmp_path, custom_manifest_dir=False)
+    assert def_url.endswith("/mlflow/optuna.db")
+    assert Path(def_path) == state_root / "mlflow" / "optuna.db"
+
+
+def test_h110_preregistration_fail_closed_and_dry_run_dossier(tmp_path: Path) -> None:
+    doc, sha = load_preregistration(DEFAULT_PREREG_PATH)
+    assert len(sha) == 64
+    assert doc["prewall_cutoff_iso"] == "2026-10-15"
+    assert doc["paper_only"] is True
+    assert doc["live_execution_enabled"] is False
+    assert len(doc["candidate_arms"]) == 12
+
+    # Post-wall preregistration MUST fail closed.
+    bad_prereg = tmp_path / "bad_prereg.json"
+    bad_doc = dict(doc)
+    bad_doc["prewall_cutoff_iso"] = "2026-10-16"
+    bad_prereg.write_text(json.dumps(bad_doc), encoding="utf-8")
+    with pytest.raises(disc.PreWallViolationError):
+        load_preregistration(bad_prereg)
+
+    # Dry-run study writes dossier atomically and NEVER appends to trial ledger.
+    out_dossier = tmp_path / "h110_dossier.json"
+    ledger = tmp_path / "ledger.jsonl"
+    dossier = run_h110_study(
+        prereg_path=DEFAULT_PREREG_PATH,
+        output_path=out_dossier,
+        ledger_path=ledger,
+        enable_mlflow=False,
+        write_ledger=True,  # must still be ignored under dry_run=True!
+        dry_run=True,
+    )
+    assert out_dossier.is_file()
+    assert not ledger.exists()
+    assert dossier["paper_only"] is True
+    assert dossier["live_execution_enabled"] is False
+    assert dossier["risk_kernel_sha256"] == EXPECTED_RISK_SHA256
+    assert dossier["trial_accounting"]["ledger_appended"] is False
+    assert set(dossier["holdout_six_gate"].keys()) == {"LONG", "SHORT", "COMBINED"}
+    assert set(dossier["l1_prob_queue_sensitivity"].keys()) == {"LONG", "SHORT", "COMBINED"}
+    assert dossier["verdict"]["overall_verdict"] in ("PROMOTE", "DISCARD")

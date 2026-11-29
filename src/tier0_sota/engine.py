@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from functools import lru_cache
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, Self, overload
 from zoneinfo import ZoneInfo
@@ -17,10 +19,19 @@ from nautilus_trader import indicators as _ni
 from nautilus_trader import model as nm
 from nautilus_trader.adapters import interactive_brokers as _ib
 from nautilus_trader.adapters import sandbox as _sbx
-from nautilus_trader.backtest import BacktestEngine, BacktestEngineConfig
+from nautilus_trader.backtest import (
+    BacktestDataConfig,
+    BacktestEngine,
+    BacktestEngineConfig,
+    BacktestNode,
+    BacktestRunConfig,
+    BacktestVenueConfig,
+)
 from nautilus_trader.common import Environment, LoggerConfig, LogLevel
+from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.live import LiveNode
+from nautilus_trader.persistence import DataCatalogConfig, ParquetDataCatalog
 from nautilus_trader.trading import Strategy, StrategyConfig
 
 from tier0_sota import risk as _rk
@@ -35,11 +46,14 @@ from tier0_sota.discovery import (
 from tier0_sota.risk import Side
 
 __all__ = [
+    "BREATHING_R_LOCK_TIERS",
+    "DEFAULT_R_LOCK_TIERS",
     "EXECUTION_VENUE_PROFILES",
     "EXIT_TAG",
     "FORBIDDEN_LIVE_IBKR_PORTS",
     "IBKR_OUTSIDE_RTH_TAG",
     "POOLED_TRAILING_SCHEDULES",
+    "R_LOCK_TIER_PRESETS",
     "SESSION_PROTECTION_24X5",
     "SIP_23X5_CUTOVER_DATE",
     "SUPPORTED_TRAILING_OFFSET_TYPES",
@@ -65,6 +79,7 @@ __all__ = [
     "get_session_protection_profile",
     "inspect_venue_capability",
     "is_sip_dark_boats_overnight_window_et",
+    "run_nautilus_catalog_backtest_node",
     "run_nautilus_signal_backtest",
     "select_pooled_trailing_schedule",
     "session_calendar_consistency",
@@ -775,6 +790,26 @@ def _hard_stop(
     return cap, _rk.compute_capped_stop_price(entry, side, max_loss_pct=cap)
 
 
+DEFAULT_R_LOCK_TIERS: tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...] = (
+    (Decimal("3"), Decimal("2.35"), Decimal("0.25"), Decimal("0.0010")),
+    (Decimal("2"), Decimal("1.35"), Decimal("0.40"), Decimal("0.0012")),
+    (Decimal("1"), Decimal("0.45"), Decimal("0.65"), Decimal("0.0015")),
+)
+BREATHING_R_LOCK_TIERS: tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...] = (
+    (Decimal("5"), Decimal("3.50"), Decimal("0.35"), Decimal("0.0025")),
+    (Decimal("3"), Decimal("1.85"), Decimal("0.50"), Decimal("0.0030")),
+    (Decimal("1.5"), Decimal("0.60"), Decimal("0.75"), Decimal("0.0035")),
+)
+R_LOCK_TIER_PRESETS: Mapping[str, tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...]] = (
+    MappingProxyType(
+        {
+            "default_tight": DEFAULT_R_LOCK_TIERS,
+            "breathing_compound": BREATHING_R_LOCK_TIERS,
+        }
+    )
+)
+
+
 def compute_progressive_trailing_stop(
     *,
     entry_price: Decimal,
@@ -787,14 +822,18 @@ def compute_progressive_trailing_stop(
     natr_pct: Decimal = _ZERO,
     initial_stop: Decimal | None = None,
     breakeven_trigger_override: Decimal | None = None,
+    r_lock_tiers: Sequence[tuple[Decimal, Decimal, Decimal, Decimal]] | None = None,
+    enable_half_r_micro_lock: bool = True,
+    min_trail_floor_mult: Decimal = _ONE,
 ) -> tuple[Decimal, int, Decimal]:
-    """4-tier progressive lossless trailing (Tier 1 BE+fee/+0.5R, +1R, +2R, +3R)."""
+    """4-tier progressive lossless trailing bounded strictly by immutable risk.py cap."""
     prof = profile or (get_session_protection_profile(session) if session is not None else None)
     if prof is None or side not in ("LONG", "SHORT"):
         raise ValueError(f"Invalid profile={prof!r} or side={side!r}")
     entry, fav, cur = (Decimal(str(v)) for v in (entry_price, favorable_extreme, current_stop))
     cost_bps = max(_ZERO, Decimal(str(cost_bps_per_side)))
     natr = max(_ZERO, Decimal(str(natr_pct)))
+    floor_mult = max(_ONE, Decimal(str(min_trail_floor_mult)))
     if not all(v.is_finite() and v > _ZERO for v in (entry, fav, cur)):
         raise ValueError("entry_price, favorable_extreme, current_stop must be > 0")
     cap, hard = _hard_stop(entry, side, prof)
@@ -802,7 +841,7 @@ def compute_progressive_trailing_stop(
     behind = (lambda a, b: a < b) if is_l else (lambda a, b: a > b)
     q_stop = lambda p: _rk.quantize_rule_612(p, side=side, is_stop=True)  # noqa: E731
     fav_, cand = better(entry, fav), better(hard, q_stop(cur))
-    base_trail = min(cap, max(prof.min_trail_pct, natr * prof.natr_trail_mult))
+    base_trail = min(cap, max(prof.min_trail_pct * floor_mult, natr * prof.natr_trail_mult))
     eff_trail, tier = base_trail, 0
     fav_gain = (fav_ - entry) if is_l else (entry - fav_)
     eff_be_trigger = (
@@ -810,6 +849,13 @@ def compute_progressive_trailing_stop(
         if breakeven_trigger_override is not None
         else prof.breakeven_trigger_pct
     )
+    if not enable_half_r_micro_lock:
+        # Breathing mode waits for at least a non-noise leg (>= base_trail) before snapping to BE.
+        eff_be_trigger = min(
+            cap,
+            max(prof.breakeven_trigger_pct * floor_mult, base_trail, Decimal("0.010")),
+        )
+    active_tiers = tuple(r_lock_tiers) if r_lock_tiers is not None else DEFAULT_R_LOCK_TIERS
     if fav_gain / entry >= eff_be_trigger:
         tier = 1
         fee_buf = (cost_bps * Decimal("2") + Decimal("2")) / _BPS_DIV
@@ -819,19 +865,20 @@ def compute_progressive_trailing_stop(
         init_s = Decimal(str(initial_stop)) if initial_stop else hard
         leg_risk = max(_rk.tick_size_for(entry), abs(entry - init_s))
         r_mult = fav_gain / leg_risk
-        if breakeven_trigger_override is not None and r_mult >= Decimal("0.5"):
+        if (
+            enable_half_r_micro_lock
+            and breakeven_trigger_override is not None
+            and r_mult >= Decimal("0.5")
+        ):
             lk05 = (
                 entry + Decimal("0.20") * leg_risk if is_l else entry - Decimal("0.20") * leg_risk
             )
             if behind(lk05_s := q_stop(max(_rk.TICK_SUB_DOLLAR, lk05)), fav_):
                 cand = better(cand, lk05_s)
-        for r_thr, lock_k, mult, flr in (
-            (Decimal("3"), Decimal("2.35"), Decimal("0.25"), Decimal("0.0010")),
-            (Decimal("2"), Decimal("1.35"), Decimal("0.40"), Decimal("0.0012")),
-            (Decimal("1"), Decimal("0.45"), Decimal("0.65"), Decimal("0.0015")),
-        ):
+        n_tiers = len(active_tiers)
+        for idx, (r_thr, lock_k, mult, flr) in enumerate(active_tiers):
             if r_mult >= r_thr:
-                tier = int(r_thr) + 1
+                tier = (n_tiers - idx) + 1
                 eff_trail = min(base_trail, max(flr, base_trail * mult))
                 lk = entry + lock_k * leg_risk if is_l else entry - lock_k * leg_risk
                 if behind(lk_s := q_stop(max(_rk.TICK_SUB_DOLLAR, lk)), fav_):
@@ -1057,6 +1104,8 @@ class SignalBacktestResult:
     outside_rth_limit_entries: int = 0
     outside_rth_market_entries: int = 0
     rth_market_entries: int = 0
+    rth_limit_oto_entries: int = 0
+    oto_emulated_stops: int = 0
 
 
 class SignalExecutionConfig(StrategyConfig):
@@ -1091,9 +1140,19 @@ class SignalExecutionConfig(StrategyConfig):
         fixed_qty: int | None = None,
         enable_adaptive_lossless_be: bool = True,
         spread_bps: Decimal = Decimal("5.0"),
+        rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "MARKET",
+        emulate_oto_stop: bool = False,
+        r_lock_tiers: tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...] | None = None,
+        r_lock_preset: str | None = None,
+        enable_half_r_micro_lock: bool = True,
+        min_trail_floor_mult: Decimal = _ONE,
     ) -> None:
         del strategy_id, order_id_tag
         super().__init__()
+        if rth_entry_mode not in ("MARKET", "COLLARED_LIMIT_OTO"):
+            raise ValueError(f"Unsupported rth_entry_mode: {rth_entry_mode!r}")
+        if r_lock_preset is not None and r_lock_preset not in R_LOCK_TIER_PRESETS:
+            raise ValueError(f"Unknown r_lock_preset: {r_lock_preset!r}")
         self.bar_type, self.signals_by_ts, self.signal_name = bar_type, signals_by_ts, signal_name
         self.start_equity = start_equity
         self.price_precision = _chk_n(price_precision, "price_precision", 0)
@@ -1112,6 +1171,23 @@ class SignalExecutionConfig(StrategyConfig):
         self.fixed_qty = None if fixed_qty is None else _chk_n(fixed_qty, "fixed_qty", 1)
         self.enable_adaptive_lossless_be = bool(enable_adaptive_lossless_be)
         self.spread_bps = _dec_nonneg(spread_bps, "spread_bps")
+        self.rth_entry_mode = rth_entry_mode
+        self.emulate_oto_stop = bool(emulate_oto_stop)
+        self.r_lock_preset = r_lock_preset
+        if r_lock_tiers is not None:
+            self.r_lock_tiers: tuple[tuple[Decimal, Decimal, Decimal, Decimal], ...] | None = (
+                r_lock_tiers
+            )
+        elif r_lock_preset is not None:
+            self.r_lock_tiers = R_LOCK_TIER_PRESETS[r_lock_preset]
+        else:
+            self.r_lock_tiers = None
+        self.enable_half_r_micro_lock = (
+            bool(enable_half_r_micro_lock) if r_lock_preset != "breathing_compound" else False
+        )
+        self.min_trail_floor_mult = max(
+            _ONE, _dec_nonneg(min_trail_floor_mult, "min_trail_floor_mult", strict_pos=True)
+        )
 
 
 class SignalExecutionStrategy(Strategy):
@@ -1139,6 +1215,7 @@ class SignalExecutionStrategy(Strategy):
         self.stops_attached = self.trailing_ratchets = self.session_transitions = 0
         self.auto_reverses = self.auto_reentries = self.max_lock_tier = 0
         self.outside_rth_limit_entries = self.rth_market_entries = 0
+        self.rth_limit_oto_entries = self.oto_emulated_stops = 0
         self._reentry_count, self._reversing, self._last_closed_ts_ns = 0, False, -1
         self._halt_triggered = self._closing = self._replacing_stop = self._deferred_guard = False
         self._stop_session: SessionOrClosed | None = None
@@ -1252,12 +1329,69 @@ class SignalExecutionStrategy(Strategy):
                 tags=tags,
             )
             self.outside_rth_limit_entries += 1
+            self.submit_order(ord_)
+        elif self.cfg.rth_entry_mode == "COLLARED_LIMIT_OTO":
+            collar = max(prof.limit_collar_pct, Decimal("0.0035"))
+            lim_raw = compute_collared_entry_limit_price(ref, side, collar)
+            lim_px = _to_increment(lim_raw, self.price_increment, up=(side == "SHORT"))
+            _, hard_sl = _hard_stop(lim_px, side, prof)
+            sl_px = _to_increment(hard_sl, self.price_increment, up=(side == "LONG"))
+            olid = self.order_factory.generate_order_list_id()
+            e_cid = self.order_factory.generate_client_order_id()
+            s_cid = self.order_factory.generate_client_order_id()
+            tid = self.trader_id or nm.TraderId("BACKTESTER-001")
+            entry_ord = nm.LimitOrder(
+                trader_id=tid,
+                strategy_id=self.strategy_id,
+                instrument_id=iid,
+                client_order_id=e_cid,
+                order_side=os,
+                quantity=nm.Quantity.from_int(qty),
+                price=self._fmt(lim_px),
+                time_in_force=tif,
+                post_only=False,
+                reduce_only=False,
+                quote_quantity=False,
+                init_id=UUID4(),
+                ts_init=ts_ns,
+                order_list_id=olid,
+                contingency_type=nm.ContingencyType.OTO,
+                linked_order_ids=[s_cid],
+                tags=[*tags, "ENTRY_OTO"],
+            )
+            exit_side = nm.OrderSide.SELL if side == "LONG" else nm.OrderSide.BUY
+            emu_trig = (
+                nm.TriggerType.DEFAULT if self.cfg.emulate_oto_stop else nm.TriggerType.NO_TRIGGER
+            )
+            stop_ord = nm.StopMarketOrder(
+                trader_id=tid,
+                strategy_id=self.strategy_id,
+                instrument_id=iid,
+                client_order_id=s_cid,
+                order_side=exit_side,
+                quantity=nm.Quantity.from_int(qty),
+                trigger_price=self._fmt(sl_px),
+                trigger_type=nm.TriggerType.LAST_PRICE,
+                time_in_force=nm.TimeInForce.GTC,
+                reduce_only=False,
+                quote_quantity=False,
+                init_id=UUID4(),
+                ts_init=ts_ns,
+                order_list_id=olid,
+                parent_order_id=e_cid,
+                emulation_trigger=emu_trig,
+                tags=[*tags, EXIT_TAG],
+            )
+            self.rth_limit_oto_entries += 1
+            self.stops_attached += 1
+            self._stop_session = sess
+            self.submit_order_list([entry_ord, stop_ord])
         else:
             ord_ = self.order_factory.market(
                 iid, os, nm.Quantity.from_int(qty), time_in_force=tif, tags=tags
             )
             self.rth_market_entries += 1
-        self.submit_order(ord_)
+            self.submit_order(ord_)
         return True
 
     def _adaptive_trail_spec(
@@ -1297,10 +1431,9 @@ class SignalExecutionStrategy(Strategy):
         atr_dec = Decimal(str(self._atr.value)) if self._atr.initialized else _ZERO
         natr = max(_ZERO, atr_dec / ref_px)
         if trailing and self._fav_ext is not None:
+            use_adapt = self.cfg.enable_adaptive_lossless_be and self.cfg.enable_half_r_micro_lock
             tspec = (
-                self._adaptive_trail_spec(iid, entry, side, sess, natr, prof)
-                if self.cfg.enable_adaptive_lossless_be
-                else None
+                self._adaptive_trail_spec(iid, entry, side, sess, natr, prof) if use_adapt else None
             )
             eff_be_ovr: Decimal | None = (
                 tspec["adaptive_breakeven_trigger_pct"] if tspec is not None else None
@@ -1315,6 +1448,9 @@ class SignalExecutionStrategy(Strategy):
                 natr_pct=natr,
                 initial_stop=self._init_stop_px,
                 breakeven_trigger_override=eff_be_ovr,
+                r_lock_tiers=self.cfg.r_lock_tiers,
+                enable_half_r_micro_lock=self.cfg.enable_half_r_micro_lock,
+                min_trail_floor_mult=self.cfg.min_trail_floor_mult,
             )
             self.max_lock_tier = max(self.max_lock_tier, tier)
         spx = _to_increment(spx, self.price_increment, up=is_l)
@@ -1481,7 +1617,11 @@ class SignalExecutionStrategy(Strategy):
         ex_px = Decimal(str(bar.high)) if is_l else Decimal(str(bar.low))
         fav = self._fav_ext = (max if is_l else min)(self._fav_ext or entry, ex_px)
         eff_be_trig = prof.breakeven_trigger_pct
-        if self.cfg.enable_adaptive_lossless_be and sess != "CLOSED":
+        if (
+            self.cfg.enable_adaptive_lossless_be
+            and self.cfg.enable_half_r_micro_lock
+            and sess != "CLOSED"
+        ):
             atr_dec = Decimal(str(self._atr.value)) if self._atr.initialized else _ZERO
             natr_bar = max(_ZERO, atr_dec / cl)
             eff_be_trig = self._adaptive_trail_spec(
@@ -1495,6 +1635,10 @@ class SignalExecutionStrategy(Strategy):
                 self.session_transitions += 1
             self._replace_stop(pos, sess, ts, trailing=be_hit)
 
+    def on_order_emulated(self, event: nm.OrderEmulated) -> None:
+        del event
+        self.oto_emulated_stops += 1
+
     def on_position_opened(self, event: nm.PositionOpened) -> None:
         ts, o = int(event.ts_event), self.cache.order(event.opening_order_id)
         if self._halt_triggered or self._closing or EXIT_TAG in (getattr(o, "tags", None) or ()):
@@ -1507,6 +1651,20 @@ class SignalExecutionStrategy(Strategy):
             prof = get_session_protection_profile(sess, self.session_protection)
             sd: Side = "LONG" if pos.is_long else "SHORT"
             _, self._init_stop_px = _hard_stop(self._fav_ext, sd, prof)
+            existing_stops = self._active_stops(event.instrument_id, nv=_NV[:1])
+            if (
+                len(existing_stops) == 1
+                and existing_stops[0].trigger_price is not None
+                and self._stop_session == sess
+            ):
+                cur_sl = Decimal(str(existing_stops[0].trigger_price))
+                safe = (
+                    (cur_sl >= self._init_stop_px)
+                    if pos.is_long
+                    else (cur_sl <= self._init_stop_px)
+                )
+                if safe and existing_stops[0].quantity == pos.quantity:
+                    return
             self._replace_stop(pos, sess, ts, trailing=False)
 
     def on_position_changed(self, event: nm.PositionChanged) -> None:
@@ -1607,6 +1765,7 @@ def run_nautilus_signal_backtest(
             usd,
             fee_model=fm,
             use_reduce_only=False,
+            support_contingent_orders=True,
         )
         for ins in (inst, *ex_i):
             engine.add_instrument(ins)
@@ -1627,6 +1786,12 @@ def run_nautilus_signal_backtest(
             "enable_native_5m_bars",
             "enable_adaptive_lossless_be",
             "spread_bps",
+            "rth_entry_mode",
+            "emulate_oto_stop",
+            "r_lock_tiers",
+            "r_lock_preset",
+            "enable_half_r_micro_lock",
+            "min_trail_floor_mult",
         )
         skw = {k: o[k] for k in opt_keys if k in o}
         cfg = SignalExecutionConfig(
@@ -1648,6 +1813,7 @@ def run_nautilus_signal_backtest(
         outside_rth_limit_entries = 0
         outside_rth_market_entries = 0
         rth_market_entries = 0
+        rth_limit_oto_entries = 0
         for ord_ in orders:
             ord_tags = tuple(ord_.tags or ())
             if EXIT_TAG in ord_tags:
@@ -1659,6 +1825,8 @@ def run_nautilus_signal_backtest(
                 outside_rth_market_entries += 1
             elif not is_outside and ord_.order_type == _OT.MARKET:
                 rth_market_entries += 1
+            elif not is_outside and ord_.order_type == _OT.LIMIT and "ENTRY_OTO" in ord_tags:
+                rth_limit_oto_entries += 1
         bal = acct.balance_total(usd) if acct is not None else None
         end_eq, rets = (float(bal.as_double()) if bal is not None else c0), list(st._trade_returns)
         if bool(o.get("mark_open_positions_at_eof", True)):
@@ -1686,6 +1854,326 @@ def run_nautilus_signal_backtest(
             outside_rth_limit_entries,
             outside_rth_market_entries,
             rth_market_entries,
+            rth_limit_oto_entries,
+            st.oto_emulated_stops,
         )
     finally:
         engine.dispose()
+
+
+def _assert_catalog_prewall(catalog_dir: Path, bar_types: Sequence[str]) -> tuple[int, int]:
+    """Fail-closed PIT verification: assert every bar in catalog_dir is <= 2026-10-15."""
+    bars_root = catalog_dir / "data" / "bars"
+    if not bars_root.is_dir():
+        raise FileNotFoundError(f"ParquetDataCatalog missing data/bars directory: {bars_root}")
+    allowed_dirs = set(bar_types)
+    min_ns: int | None = None
+    max_ns: int | None = None
+    for sub in sorted(bars_root.iterdir()):
+        if not sub.is_dir():
+            continue
+        if allowed_dirs and sub.name not in allowed_dirs:
+            continue
+        for pq in sorted(sub.glob("*.parquet")):
+            stats = (
+                pl.scan_parquet(pq)
+                .select(
+                    [
+                        pl.col("ts_event").cast(pl.Int64).min().alias("mn"),
+                        pl.col("ts_event").cast(pl.Int64).max().alias("mx"),
+                    ]
+                )
+                .collect()
+            )
+            mn, mx = stats["mn"][0], stats["mx"][0]
+            if isinstance(mx, int):
+                assert_pre_wall_ns(mx)
+                max_ns = mx if max_ns is None else max(max_ns, mx)
+            if isinstance(mn, int):
+                min_ns = mn if min_ns is None else min(min_ns, mn)
+    if min_ns is None or max_ns is None:
+        raise ValueError(f"No matching bar Parquet rows found in catalog: {catalog_dir}")
+    return min_ns, max_ns
+
+
+def run_nautilus_catalog_backtest_node(
+    catalog_dir: Path,
+    *,
+    symbols: Sequence[str] | None = None,
+    benchmark_symbols: Sequence[str] = (),
+    signals_by_symbol: Mapping[str, dict[int, int]] | None = None,
+    venue_profile: str = "ALPACA_PAPER_1000",
+    starting_cash: Decimal = Decimal("100000"),
+    cost_bps_per_side: Decimal = Decimal("4.0"),
+    chunk_size: int | None = 50_000,
+    rth_entry_mode: Literal["MARKET", "COLLARED_LIMIT_OTO"] = "COLLARED_LIMIT_OTO",
+    emulate_oto_stop: bool = False,
+    r_lock_preset: str | None = None,
+    strategy_kwargs: Mapping[str, Any] | None = None,
+    start_time: int | None = None,
+    end_time: int | None = None,
+    tearsheet_output_path: Path | None = None,
+    tearsheet_title: str | None = None,
+    benchmark_returns: Any = None,
+    benchmark_name: str = "SPY (Pre-Wall)",
+) -> dict[str, Any]:
+    """Stream a pre-wall ParquetDataCatalog through official NautilusTrader v2 BacktestNode."""
+    cat_path = Path(catalog_dir)
+    if not cat_path.is_dir():
+        raise FileNotFoundError(f"ParquetDataCatalog directory does not exist: {cat_path}")
+    validate_venue_order_capability(venue_profile)
+    if end_time is not None:
+        assert_pre_wall_ns(int(end_time))
+
+    catalog = ParquetDataCatalog(str(cat_path))
+    instruments = list(catalog.instruments())
+    if not instruments:
+        raise ValueError(f"ParquetDataCatalog at {cat_path} contains zero instruments")
+
+    bm_syms = tuple(str(s).strip().upper() for s in benchmark_symbols if str(s).strip())
+    req_syms = ({str(s).strip().upper() for s in symbols} | set(bm_syms)) if symbols else None
+    inst_by_sym: dict[str, Any] = {}
+    for inst in instruments:
+        sym = str(inst.id.symbol).upper()
+        if req_syms is None or sym in req_syms:
+            inst_by_sym[sym] = inst
+    if not inst_by_sym:
+        raise ValueError(f"No catalog instruments matched symbols={symbols!r} in {cat_path}")
+
+    bars_root = cat_path / "data" / "bars"
+    bar_type_by_sym: dict[str, str] = {}
+    for sym, inst in sorted(inst_by_sym.items()):
+        cand_bt = f"{inst.id}-1-MINUTE-LAST-EXTERNAL"
+        if (bars_root / cand_bt).is_dir():
+            bar_type_by_sym[sym] = cand_bt
+    if not bar_type_by_sym:
+        raise ValueError(f"No 1-MINUTE-LAST-EXTERNAL bar types matched in {bars_root}")
+
+    min_ts_ns, max_ts_ns = _assert_catalog_prewall(cat_path, list(bar_type_by_sym.values()))
+
+    usd = nm.Currency.from_str("USD")
+    fee_r = Decimal(str(cost_bps_per_side)) / _BPS_DIV
+    c0 = float(starting_cash)
+    run_id = "tier0-prewall-backtest-node"
+    cat_cfg = DataCatalogConfig(path=str(cat_path), read_only=True)
+    v_cfg = BacktestVenueConfig(
+        name=str(VENUE_XNAS),
+        oms_type=nm.OmsType.NETTING,
+        account_type=nm.AccountType.MARGIN,
+        starting_balances=[f"{c0:.2f} USD"],
+        base_currency=usd,
+        fee_model=MakerTakerFeeModel(fee_r, fee_r),
+        use_reduce_only=False,
+        support_contingent_orders=True,
+        oto_trigger_mode=nm.OtoTriggerMode.PARTIAL,
+    )
+    d_cfg = BacktestDataConfig(
+        data_type=nm.NautilusDataType.Bar,
+        catalog=cat_cfg,
+        bar_types=list(bar_type_by_sym.values()),
+        start_time=start_time,
+        end_time=end_time,
+    )
+    re_cfg = build_venue_risk_engine_config(venue_profile)
+    e_cfg = BacktestEngineConfig(logging=_QL, risk_engine=re_cfg, run_analysis=True)
+    r_cfg = BacktestRunConfig(
+        id=run_id,
+        venues=[v_cfg],
+        data=[d_cfg],
+        engine=e_cfg,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+    node = BacktestNode([r_cfg])
+    try:
+        node.build()
+        bm_bar_types = tuple(
+            nm.BarType.from_str(bar_type_by_sym[s]) for s in bm_syms if s in bar_type_by_sym
+        )
+        if bm_bar_types:
+            node.add_actor(
+                run_id, MarketRegimeActor(MarketRegimeActorConfig(bar_types=bm_bar_types))
+            )
+
+        strategies: dict[str, SignalExecutionStrategy] = {}
+        extra_kw = dict(strategy_kwargs or {})
+        sig_map_all = signals_by_symbol or {}
+        for idx, (sym, bt_str) in enumerate(sorted(bar_type_by_sym.items()), start=1):
+            sym_sigs = sig_map_all.get(sym)
+            if sig_map_all and not sym_sigs:
+                continue
+            inst = inst_by_sym[sym]
+            scfg = SignalExecutionConfig(
+                nm.BarType.from_str(bt_str),
+                dict(sym_sigs) if sym_sigs else {},
+                starting_cash,
+                int(inst.price_precision),
+                Decimal(str(cost_bps_per_side)),
+                strategy_id=nm.StrategyId(f"TIER0-NODE-{sym}"),
+                order_id_tag=f"{idx:03d}",
+                market_bar_types=bm_bar_types,
+                venue_profile=venue_profile,
+                rth_entry_mode=rth_entry_mode,
+                emulate_oto_stop=emulate_oto_stop,
+                r_lock_preset=r_lock_preset,
+                **extra_kw,
+            )
+            strat = SignalExecutionStrategy(scfg)
+            node.add_strategy(run_id, strat)
+            strategies[sym] = strat
+
+        results = node.run()
+        bt_result = results[0] if results else None
+        cache = node.get_engine_cache(run_id)
+        acct = cache.account_for_venue(VENUE_XNAS)
+        bal = acct.balance_total(usd) if acct is not None else None
+        end_eq = float(bal.as_double()) if bal is not None else c0
+        orders = list(cache.orders())
+        fills = sum(1 for o in orders if int(o.filled_qty.as_double()) > 0)
+        closed_positions = list(cache.positions_closed())
+        open_positions = list(cache.positions_open())
+
+        stats_returns = dict(bt_result.stats_returns) if bt_result is not None else {}
+        stats_general = dict(bt_result.stats_general) if bt_result is not None else {}
+        stats_pnls_raw = dict(bt_result.stats_pnls) if bt_result is not None else {}
+        usd_pnls = (
+            dict(stats_pnls_raw.get("USD") or {})
+            if isinstance(stats_pnls_raw.get("USD"), Mapping)
+            else {}
+        )
+
+        max_dd_pct: float | None = None
+        acct_report = node.generate_account_report(run_id, venue=VENUE_XNAS)
+        if acct_report is not None and len(acct_report) > 0 and "total" in acct_report.columns:
+            totals = [float(x) for x in acct_report["total"].tolist() if math.isfinite(float(x))]
+            if totals:
+                peak = totals[0]
+                worst = 0.0
+                for eq in totals:
+                    peak = max(peak, eq)
+                    if peak > 0.0:
+                        worst = min(worst, (eq - peak) / peak)
+                max_dd_pct = round(worst * 100.0, 4)
+
+        tearsheet_written: str | None = None
+        if tearsheet_output_path is not None and bt_result is not None:
+            from nautilus_trader.analysis.tearsheet import TearsheetConfig, create_tearsheet
+
+            ts_out = Path(tearsheet_output_path)
+            ts_out.parent.mkdir(parents=True, exist_ok=True)
+            title = tearsheet_title or (
+                f"Tier-0 SOTA Pre-Wall BacktestNode ({rth_entry_mode}, "
+                f"{r_lock_preset or 'default_tight'}, {len(strategies)} Symbols)"
+            )
+            ts_cfg = TearsheetConfig(
+                theme="nautilus_dark",
+                title=title,
+                include_benchmark=benchmark_returns is not None,
+                benchmark_name=benchmark_name,
+                height=1600,
+                show_logo=True,
+            )
+            create_tearsheet(
+                bt_result,
+                output_path=str(ts_out),
+                title=title,
+                currency=usd,
+                config=ts_cfg,
+                benchmark_returns=benchmark_returns,
+                benchmark_name=benchmark_name,
+                node=node,
+                run_config_id=run_id,
+            )
+            tearsheet_written = str(ts_out)
+
+        all_trade_rets = [r for st in strategies.values() for r in st._trade_returns]
+        wins = [r for r in all_trade_rets if r > 0.0]
+        losses = [r for r in all_trade_rets if r <= 0.0]
+        sum_wins = sum(wins)
+        sum_losses = abs(sum(losses))
+        pf = (sum_wins / sum_losses) if sum_losses > 1e-12 else (float("inf") if wins else 0.0)
+
+        def _fopt(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                return None
+            return round(fv, 6) if math.isfinite(fv) else None
+
+        avg_win_usd = _fopt(usd_pnls.get("Avg Winner"))
+        avg_loss_usd = _fopt(usd_pnls.get("Avg Loser"))
+        payoff_ratio = (
+            round(avg_win_usd / abs(avg_loss_usd), 4)
+            if avg_win_usd is not None and avg_loss_usd is not None and abs(avg_loss_usd) > 1e-9
+            else None
+        )
+        return {
+            "engine": "NautilusTrader v2 BacktestNode (ParquetDataCatalog streaming)",
+            "catalog_dir": str(cat_path),
+            "venue_profile": venue_profile,
+            "rth_entry_mode": rth_entry_mode,
+            "emulate_oto_stop": bool(emulate_oto_stop),
+            "r_lock_preset": r_lock_preset or "default_tight",
+            "chunk_size": chunk_size,
+            "prewall_min_ts_ns": min_ts_ns,
+            "prewall_max_ts_ns": max_ts_ns,
+            "risk_engine_bypass": bool(re_cfg.bypass),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "iterations": int(bt_result.iterations) if bt_result is not None else 0,
+            "starting_equity_usd": c0,
+            "ending_equity_usd": round(end_eq, 2),
+            "total_return_pct": round(((end_eq - c0) / c0) * 100.0, 4),
+            "orders_total": len(orders),
+            "fills_total": fills,
+            "closed_positions_count": len(closed_positions),
+            "open_positions_at_eof": len(open_positions),
+            "round_trip_trades_count": len(all_trade_rets),
+            "winning_round_trips": len(wins),
+            "losing_round_trips": len(losses),
+            "win_rate": round(len(wins) / len(all_trade_rets), 6) if all_trade_rets else 0.0,
+            "avg_win_pct": round((sum_wins / len(wins)) * 100.0, 4) if wins else 0.0,
+            "avg_loss_pct": round((sum(losses) / len(losses)) * 100.0, 4) if losses else 0.0,
+            "avg_winner_usd": avg_win_usd,
+            "avg_loser_usd": avg_loss_usd,
+            "payoff_ratio": payoff_ratio,
+            "profit_factor": _fopt(stats_returns.get("Profit Factor"))
+            or (round(pf, 4) if pf != float("inf") else None),
+            "sharpe_ratio_252": _fopt(stats_returns.get("Sharpe Ratio (252 days)")),
+            "sortino_ratio_252": _fopt(stats_returns.get("Sortino Ratio (252 days)")),
+            "expectancy_usd": _fopt(usd_pnls.get("Expectancy")),
+            "pnl_total_usd": _fopt(usd_pnls.get("PnL (total)")),
+            "max_drawdown_pct": max_dd_pct,
+            "stops_attached_total": sum(st.stops_attached for st in strategies.values()),
+            "trailing_ratchets_total": sum(st.trailing_ratchets for st in strategies.values()),
+            "rth_limit_oto_entries": sum(st.rth_limit_oto_entries for st in strategies.values()),
+            "rth_market_entries": sum(st.rth_market_entries for st in strategies.values()),
+            "oto_emulated_stops": sum(st.oto_emulated_stops for st in strategies.values()),
+            "max_lock_tier": max((st.max_lock_tier for st in strategies.values()), default=0),
+            "tearsheet_path": tearsheet_written,
+            "stats_returns": stats_returns,
+            "stats_general": stats_general,
+            "stats_pnls_usd": usd_pnls,
+            "trade_returns": tuple(all_trade_rets),
+            "per_strategy": {
+                sym: {
+                    "bars_processed": st.bars_processed,
+                    "bars_5m_processed": st.bars_5m_processed,
+                    "signals_received": st.signals_received,
+                    "stops_attached": st.stops_attached,
+                    "trailing_ratchets": st.trailing_ratchets,
+                    "rth_limit_oto_entries": st.rth_limit_oto_entries,
+                    "rth_market_entries": st.rth_market_entries,
+                    "oto_emulated_stops": st.oto_emulated_stops,
+                    "max_lock_tier": st.max_lock_tier,
+                    "trade_returns_count": len(st._trade_returns),
+                    "halt_triggered": bool(st._halt_triggered),
+                }
+                for sym, st in sorted(strategies.items())
+            },
+        }
+    finally:
+        node.dispose()

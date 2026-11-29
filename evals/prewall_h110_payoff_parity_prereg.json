@@ -1,0 +1,216 @@
+{
+  "schema_version": "tier0.prewall-h110-prereg.v1",
+  "hypothesis_id": "H110_PAYOFF_PARITY_BREATHING_TRAIL_OTO_DUAL_LEG_FALSIFICATION",
+  "registered_at_utc": "2026-11-28T21:30:00+00:00",
+  "prewall_cutoff_iso": "2026-10-15",
+  "paper_only": true,
+  "live_execution_enabled": false,
+  "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+  "forbidden_live_ports": [
+    4001,
+    7496,
+    8796,
+    8798
+  ],
+  "temporal_splits": {
+    "tuning_start": "2024-06-03",
+    "tuning_end": "2025-10-31",
+    "purge_gap_trading_days": 6,
+    "holdout_start": "2025-11-11",
+    "holdout_end": "2026-10-15",
+    "causal_bar_visibility": "t_close_ns = t_ns + 60_000_000_000 <= decision_ts_ns",
+    "calendar": "XNYS"
+  },
+  "trial_accounting": {
+    "prior_ledger_cumulative_k_base": 1734,
+    "h110_preregistered_arms": 12,
+    "cumulative_trials_total_floor": 1746,
+    "ledger_path": "/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl",
+    "ledger_study_id": "H110_PAYOFF_PARITY_V1"
+  },
+  "payoff_asymmetry_hypothesis": {
+    "diagnosed_baseline": {
+      "source": "sim_backtest_coverage_manifest.json (60-session pre-wall ParquetDataCatalog)",
+      "avg_winner_usd": 61.33,
+      "avg_loser_usd": -224.90,
+      "payoff_ratio": 0.2727,
+      "win_rate_pct": 72.0,
+      "profit_factor": 0.5764,
+      "total_return_pct": -3.2931
+    },
+    "treatment": "Replace premature +0.5R micro-lock and tight +1R/+2R/+3R ratcheting (default_tight) with NATR-scaled breathing tiers (+1.5R/+3.0R/+5.0R, 1.5x non-noise floor, zero +0.5R micro-lock) strictly capped <= 2.00% by immutable src/tier0_sota/risk.py, paired with Alpaca-parity collared LIMIT + contingent OTO STOP_MARKET via NautilusTrader v2 BacktestNode and OrderEmulator."
+  },
+  "execution_and_microstructure": {
+    "backtest_engine": "NautilusTrader v2 BacktestNode (ParquetDataCatalog streaming, RiskEngineConfig bypass=False)",
+    "rth_parity_modes": [
+      "MARKET",
+      "COLLARED_LIMIT_OTO"
+    ],
+    "l1_queue_engine_primary": "Rust hftbacktest RiskAdverseQueueModel",
+    "l1_queue_engine_sensitivity": "Rust hftbacktest PowerProbQueueModel(n=2)",
+    "l1_data_source": "/mnt/z/sota-data/prewall-lake/published-orb/{quotes,trades}",
+    "synthetic_l1_allowed": false,
+    "min_l1_passive_fills_per_leg": 16,
+    "l1_markout_floor_bps": -20.0,
+    "cost_bps_1x_per_side": 4.0,
+    "cost_bps_2x_per_side": 8.0
+  },
+  "legs": {
+    "LONG": {
+      "thesis": "Causal early-ignition extreme-mover LONG breakouts above intraday VWAP & opening range gated by regime >= 0 (SPY/QQQ/SOXX) with breathing progressive R-lock trailing <= 2.00% hard stop.",
+      "target_min_holdout_trades": 48,
+      "short_borrow_required": false
+    },
+    "SHORT": {
+      "thesis": "Causal regime == -1 crash breakdowns + climax peak reversals above VWAP (non-RegSHO ETB direct short) paired with SOXS/SQQQ inverse ETF hedges in bearish/neutral regimes.",
+      "target_min_holdout_trades": 48,
+      "short_borrow_required": true
+    }
+  },
+  "candidate_arms": [
+    {
+      "arm_id": "H110_A01",
+      "r_lock_preset": "default_tight",
+      "enable_half_r_micro_lock": true,
+      "min_trail_floor_mult": "1.0",
+      "rth_entry_mode": "MARKET",
+      "emulate_oto_stop": false,
+      "signal_mode": "ignition_rvol_1p8",
+      "min_rvol": 1.8,
+      "min_move_pct": 1.2
+    },
+    {
+      "arm_id": "H110_A02",
+      "r_lock_preset": "default_tight",
+      "enable_half_r_micro_lock": true,
+      "min_trail_floor_mult": "1.0",
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "signal_mode": "ignition_rvol_1p8",
+      "min_rvol": 1.8,
+      "min_move_pct": 1.2
+    },
+    {
+      "arm_id": "H110_A03",
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5",
+      "rth_entry_mode": "MARKET",
+      "emulate_oto_stop": false,
+      "signal_mode": "ignition_rvol_1p8",
+      "min_rvol": 1.8,
+      "min_move_pct": 1.2
+    },
+    {
+      "arm_id": "H110_A04",
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5",
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "signal_mode": "ignition_rvol_1p8",
+      "min_rvol": 1.8,
+      "min_move_pct": 1.2
+    },
+    {
+      "arm_id": "H110_A05",
+      "r_lock_preset": "default_tight",
+      "enable_half_r_micro_lock": true,
+      "min_trail_floor_mult": "1.0",
+      "rth_entry_mode": "MARKET",
+      "emulate_oto_stop": false,
+      "signal_mode": "ignition_rvol_2p2_vwap",
+      "min_rvol": 2.2,
+      "min_move_pct": 1.6
+    },
+    {
+      "arm_id": "H110_A06",
+      "r_lock_preset": "default_tight",
+      "enable_half_r_micro_lock": true,
+      "min_trail_floor_mult": "1.0",
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "signal_mode": "ignition_rvol_2p2_vwap",
+      "min_rvol": 2.2,
+      "min_move_pct": 1.6
+    },
+    {
+      "arm_id": "H110_A07",
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5",
+      "rth_entry_mode": "MARKET",
+      "emulate_oto_stop": false,
+      "signal_mode": "ignition_rvol_2p2_vwap",
+      "min_rvol": 2.2,
+      "min_move_pct": 1.6
+    },
+    {
+      "arm_id": "H110_A08",
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5",
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "signal_mode": "ignition_rvol_2p2_vwap",
+      "min_rvol": 2.2,
+      "min_move_pct": 1.6
+    },
+    {
+      "arm_id": "H110_A09",
+      "r_lock_preset": "default_tight",
+      "enable_half_r_micro_lock": true,
+      "min_trail_floor_mult": "1.0",
+      "rth_entry_mode": "MARKET",
+      "emulate_oto_stop": false,
+      "signal_mode": "climax_reversal_regime_aligned",
+      "min_rvol": 1.6,
+      "min_move_pct": 1.0
+    },
+    {
+      "arm_id": "H110_A10",
+      "r_lock_preset": "default_tight",
+      "enable_half_r_micro_lock": true,
+      "min_trail_floor_mult": "1.0",
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "signal_mode": "climax_reversal_regime_aligned",
+      "min_rvol": 1.6,
+      "min_move_pct": 1.0
+    },
+    {
+      "arm_id": "H110_A11",
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5",
+      "rth_entry_mode": "MARKET",
+      "emulate_oto_stop": false,
+      "signal_mode": "climax_reversal_regime_aligned",
+      "min_rvol": 1.6,
+      "min_move_pct": 1.0
+    },
+    {
+      "arm_id": "H110_A12",
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5",
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "signal_mode": "climax_reversal_regime_aligned",
+      "min_rvol": 1.6,
+      "min_move_pct": 1.0
+    }
+  ],
+  "six_gate_promotion_contract": {
+    "cpcv_n_folds": 8,
+    "cpcv_n_test_folds": 3,
+    "cpcv_min_samples": 48,
+    "cpcv_oos_paths_required": 16,
+    "dsr_min": 0.95,
+    "pbo_max": 0.50,
+    "spa_p_max": 0.05,
+    "l1_min_fills_per_leg": 16,
+    "l1_markout_floor_bps": -20.0,
+    "promote_rule": "PROMOTE only if BOTH LONG and SHORT independently pass 6/6 gates on untouched pre-wall Holdout at cumulative K >= 1746."
+  }
+}
