@@ -426,14 +426,14 @@ why = "Adds bounded symbolic contract exploration and mutation testing via isola
 how = "integrate"
 upstream = "prometheus"
 secondary_upstreams = ["prometheus/alertmanager", "otel-collector-contrib"]
-feature = "15 declarative Prometheus alerting rules routed to profile-gated Alertmanager (:9093), covering drawdown fuse, telemetry health, TCA envelope, 24/5 extended-hours & adopted-position protection, momentum ignition/darkpool/climax, profit-lock/fast-sell arming, staged-alert staleness & workstation saturation"
+feature = "18 declarative Prometheus alerting rules across 4 groups routed to profile-gated Alertmanager (:9093), covering drawdown fuse, telemetry health, Perold liquid TCA envelope & raw microcap watch, 24/5 extended-hours & adopted-position protection, Live Tier-1 unprotected-share coverage, momentum ignition/darkpool/climax, profit-lock/fast-sell arming, staged-alert staleness & workstation saturation"
 why = "Enforces 24/5 trading momentum and operational alerting purely via official Prometheus + Alertmanager declarative rules"
 
 [files."docker/alertmanager.yml"]
 how = "integrate"
 upstream = "prometheus/alertmanager"
 secondary_upstreams = ["prometheus"]
-feature = "Declarative Alertmanager category routing (momentum, lossless_trailing, risk_ops) with zero-secret loopback receiver tier0-local-null"
+feature = "Declarative Alertmanager lane=live and category routing (momentum, lossless_trailing, risk_ops) with 2 inhibit_rules and zero-secret loopback receiver tier0-ntfy-local (http://ntfy:8090/tier0-alerts?template=alertmanager)"
 why = "Routes Prometheus momentum, lossless trailing and risk alerts strictly through official Alertmanager without custom notification daemons"
 
 [files."docker/systemd/tier0-workstation-sota-guard.service"]
