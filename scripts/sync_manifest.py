@@ -2347,7 +2347,7 @@ def _verify_runtime_worker_parity(
             "omp": (
                 f"isReadOnlyAgent=true (tools={','.join(omp_gk_tools)} subset of "
                 "READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` "
-                "`--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)"
+                "`--no-tools --tools read,grep,glob` for zero-MCP read-only reviews)"
             ),
             "pi": (
                 "just review-pi: pi -p --mode json --no-session --approve --exclude-tools "
