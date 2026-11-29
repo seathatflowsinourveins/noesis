@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import pathlib
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -384,9 +385,11 @@ def test_research_levered_conviction_falsification_bridge_and_classifier(
 
     captured_calls: list[list[float]] = []
 
-    def _fake_falsify(rets: object, *, n_trials_total: int, **kwargs: object) -> dict[str, object]:
+    def _fake_falsify(
+        rets: Iterable[float], *, n_trials_total: int, **kwargs: object
+    ) -> dict[str, object]:
         del n_trials_total, kwargs
-        captured_calls.append([float(x) for x in rets])  # type: ignore[attr-defined]
+        captured_calls.append([float(x) for x in rets])
         return {"promoted": True, "verdict": "PROMOTE", "hac_t_raw": 4.2}
 
     monkeypatch.setattr(res_mod, "falsify_trade_returns", _fake_falsify)
