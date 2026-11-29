@@ -502,3 +502,110 @@ def test_discovery_session_rvol_matches_live_scanner_bb0eb23_semantics() -> None
         assert checked_open_exclusion
         if rth_close_m < 960:
             assert "AFTER_HOURS" in set(out["sess"].to_list())
+
+
+def test_per_symbol_indicator_interval_profiles_and_nautilus_parity_replay(
+    tmp_path: Path,
+) -> None:
+    """Verify per-symbol indicator/interval calibration, DuckDB persistence & Nautilus parity."""
+    from decimal import Decimal
+
+    import duckdb
+
+    rows = [
+        {
+            "symbol": "SOXL",
+            "category": "PREMARKET_CATALYST_LEADER",
+            "archetype": "PREMARKET_EARLY_IGNITION",
+            "preferred_side": "LONG",
+            "first_detect_price": 36.50,
+            "natr_pct_at_detect": 0.0085,
+            "spread_bps": 2.5,
+            "session_peak_move_pct": 9.4,
+        },
+        {
+            "symbol": "SMCI",
+            "category": "EXTREME_MOVER_CONTINUATION",
+            "archetype": "EARLY_EP_MOMENTUM_BURST",
+            "preferred_side": "SHORT",
+            "first_detect_price": 48.20,
+            "natr_pct_at_detect": 0.0320,
+            "spread_bps": 12.0,
+            "session_peak_move_pct": -11.2,
+        },
+    ]
+    tbl = res.compute_per_symbol_min_trailing_table(rows, venue_profile="ALPACA_PAPER_1000")
+    assert len(tbl) == 2
+    by_sym = {r["symbol"]: r for r in tbl}
+    assert by_sym["SOXL"]["spread_bps"] == pytest.approx(2.5)
+    assert by_sym["SMCI"]["spread_bps"] == pytest.approx(12.0)
+    assert by_sym["SOXL"]["rth_min_trailing_pct"] < by_sym["SMCI"]["rth_min_trailing_pct"]
+
+    for sym, r in by_sym.items():
+        ip = r["indicator_interval_profile"]
+        assert ip["schema_version"] == "tier0.symbol-indicator-interval-profile.v1"
+        assert ip["symbol"] == sym
+        assert ip["confirmation_bar_interval"] == "5m"
+        assert ip["rth_entry_mode"] == "COLLARED_LIMIT_OTO"
+        assert ip["emulate_oto_stop"] is False
+        assert ip["min_reentry_lock_tier"] == 2
+        assert ip["reentry_cooldown_secs"] == 60
+        for sess_spec in r["sessions"].values():
+            assert "adaptive_breakeven_trigger_pct" in sess_spec
+            assert "fast_sell_non_noise_reversal_pct" in sess_spec
+            assert "fee_and_spread_noise_floor" in sess_spec
+            assert "peak_climax_reverse_trigger_pct" in sess_spec
+            assert "ultra_liquid_tier" in sess_spec
+
+    assert by_sym["SOXL"]["indicator_interval_profile"]["primary_bar_interval"] == "1m"
+    assert by_sym["SOXL"]["indicator_interval_profile"]["r_lock_preset"] == "default_tight"
+    assert by_sym["SMCI"]["indicator_interval_profile"]["primary_bar_interval"] == "5m"
+    assert by_sym["SMCI"]["indicator_interval_profile"]["r_lock_preset"] == "breathing_compound"
+
+    db_path = tmp_path / "ind_profiles.duckdb"
+    counts = res.persist_calibration_to_duckdb(
+        {
+            "schema_version": "tier0.historical-extreme-mover-calibration.v1",
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "prewall_wall_date": disc.DISCOVERY_WALL_ISO,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "risk_kernel_sha256": res._EXPECTED_RISK_SHA256,
+            "optuna": {"n_trials": 4},
+            "categorized_mover_taxonomy": res._build_categorized_taxonomy_spec(),
+            "per_symbol_min_trailing_floor": tbl,
+            "holdout_metrics": {"calibrated": {"latency_table": []}},
+            "postwall_observational_current_week": {"early_detection_latency_table": []},
+            "nvda_monday_premarket_e2e_replay": {"milestones": []},
+            "mlflow": {"logged": False, "run_id": None},
+        },
+        db_path,
+    )
+    assert counts["per_symbol_indicator_profiles_rows"] == 2
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        stored_syms = [
+            row[0]
+            for row in con.execute(
+                "SELECT symbol FROM per_symbol_indicator_profiles ORDER BY symbol"
+            ).fetchall()
+        ]
+    assert stored_syms == ["SMCI", "SOXL"]
+
+    bars = _make_synthetic_session_bars(
+        symbol="SOXL", day=date(2026, 10, 12), prior_close=36.50, extreme_surge=True
+    )
+    rep = res.replay_mover_with_nautilus_v2(
+        bars,
+        symbol="SOXL",
+        prior_close=36.50,
+        baseline_vol=25_000_000.0,
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        emulate_oto_stop=False,
+        min_reentry_lock_tier=2,
+        min_trailing_pct_override=Decimal(str(by_sym["SOXL"]["rth_min_trailing_pct"])),
+        archetype="PREMARKET_EARLY_IGNITION",
+        enable_non_noise_fast_sell=True,
+    )
+    assert rep["nautilus_1x_4bps"]["unprotected_shares_count"] == 0
+    assert "reentry_loser_blocks" in rep["nautilus_1x_4bps"]
+    assert "fast_sell_exits" in rep["nautilus_1x_4bps"]

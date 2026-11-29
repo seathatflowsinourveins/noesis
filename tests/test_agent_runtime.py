@@ -550,3 +550,95 @@ def test_justfile_uv_prefix_respects_preset_uv_project_environment(
         check=True,
     )
     assert proc.stdout.strip() == "", f"Expected empty uv_prefix override, got: {proc.stdout!r}"
+
+
+def test_orca_account_failover_handles_wsl_system_default_live_limits() -> None:
+    """Headless WSL2 `orca-ide` reports `activeAccountId=None` with live `rateLimits`."""
+    from scripts.orca_account_failover import evaluate_agent_failover
+
+    wsl_payload = {
+        "ok": True,
+        "result": {
+            "claude": {"accounts": [], "activeAccountId": None},
+            "codex": {
+                "accounts": [],
+                "activeAccountId": None,
+                "systemDefault": {"hasAuth": True, "email": "owner@example.com"},
+            },
+            "rateLimits": {
+                "claude": {
+                    "status": "ok",
+                    "planType": "max_20x",
+                    "weekly": {"usedPercent": 61},
+                    "fableWeekly": {"usedPercent": 1},
+                },
+                "codex": {
+                    "status": "ok",
+                    "planType": "promax",
+                    "weekly": {"usedPercent": 24},
+                },
+            },
+        },
+    }
+    claude_dec = evaluate_agent_failover(wsl_payload, "claude")
+    assert claude_dec["active_account_id"] == "system"
+    assert claude_dec["active_status"] == "ok"
+    assert claude_dec["active_weekly_used_pct"] == 61.0
+    assert claude_dec["active_fable_weekly_used_pct"] == 1.0
+    assert claude_dec["needs_switch"] is False
+    assert [c["account_id"] for c in claude_dec["candidates"]] == ["system"]
+
+    codex_dec = evaluate_agent_failover(wsl_payload, "codex")
+    assert codex_dec["active_account_id"] == "system"
+    assert codex_dec["active_label"] == "ow***@example.com"
+    assert codex_dec["active_status"] == "ok"
+    assert codex_dec["active_weekly_used_pct"] == 24.0
+    assert [c["account_id"] for c in codex_dec["candidates"]] == ["system"]
+
+    # When system-default is active and rate-limited alongside a healthy managed account, fail over.
+    failover_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "accounts": [{"id": "acc-healthy", "email": "alt@example.com"}],
+                "activeAccountId": None,
+                "systemDefault": {"hasAuth": True, "email": "owner@example.com"},
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "rate-limited"},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "acc-healthy",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 12}},
+                    }
+                ],
+            },
+        },
+    }
+    switch_dec = evaluate_agent_failover(failover_payload, "codex")
+    assert switch_dec["active_account_id"] == "system"
+    assert switch_dec["needs_switch"] is True
+    assert switch_dec["recommended_target"] == "acc-healthy"
+    assert [c["account_id"] for c in switch_dec["candidates"]] == ["system", "acc-healthy"]
+
+
+def test_owned_runtime_shell_scripts_are_executable_and_charter_6x6() -> None:
+    """POSIX shell entrypoints retain +x bit and preflight_resume.sh verifies 6/6 WSL2 charters."""
+    preflight_sh = REPO_ROOT / "scripts" / "preflight_resume.sh"
+    wsl_bootstrap_sh = REPO_ROOT / "scripts" / "grand_reset" / "01_wsl_bootstrap.sh"
+    text = preflight_sh.read_text(encoding="utf-8")
+    for rel in (
+        ".claude/CLAUDE.md",
+        ".codex/AGENTS.md",
+        ".gemini/GEMINI.md",
+        ".config/opencode/AGENTS.md",
+        ".omp/agent/AGENTS.md",
+        ".pi/agent/AGENTS.md",
+    ):
+        assert rel in text, f"scripts/preflight_resume.sh missing WSL2 charter {rel}"
+    if os.name != "nt":
+        for script_path in (preflight_sh, wsl_bootstrap_sh):
+            assert os.access(script_path, os.X_OK), f"{script_path.name} must have executable bit"

@@ -757,6 +757,8 @@ emit_alert_json(string sig_side, float trig_px, float stp_px) =>
     bool force_ibkr_on = vh.broker == "ALPACA" and sig_side == "SELL" and sess_label == "OVERNIGHT"
     string eff_venue = force_ibkr_on ? "IBKR" : vh.broker
     string eff_venue_profile = force_ibkr_on ? "IBKR_PAPER_4002" : i_venue_profile
+    float nn_trail_out = math.min(auto_init_cap, math.max(0.0001, nz(min_non_noise_trail_pct, 0.0025)))
+    string exec_mech_str = is_rth ? "NATIVE_BROKER_STOP_MARKET_RATCHET" : is_ext ? "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT" : "SYNTHETIC_BOATS_COLLARED_LIMIT"
     string pair_json = pair_sym != "" ? ",\"pair_symbol\":\"" + pair_sym + "\"" : ""
     (
         "{\"schema_version\":\"tier0.tv-alert.v1\"" +
@@ -775,6 +777,9 @@ emit_alert_json(string sig_side, float trig_px, float stp_px) =>
         ",\"limit_collar_bps\":" + str.tostring(collar_bps, "0") +
         ",\"trailing_schedule\":\"" + auto_sched + "\"" +
         ",\"natr_pct\":" + str.tostring(natr_out, "0.######") +
+        ",\"min_trailing_pct\":" + str.tostring(nn_trail_out, "0.######") +
+        ",\"execution_mechanism\":\"" + exec_mech_str + "\"" +
+        ",\"auto_reverse_policy\":\"FLATTEN_FIRST_PEAK_CLIMAX_REVERSE\"" +
         ",\"auto_reverse\":" + str.tostring(i_auto_reverse) +
         ",\"auto_reentry\":" + str.tostring(i_auto_reentry) +
         ",\"reentry_cooldown_secs\":" + str.tostring(i_cooldown_sec, "0") +

@@ -36,6 +36,7 @@ from tier0_sota.live.paper_farm import (
     IbkrPaperAdapter,
     PaperFarmCoordinator,
     _atomic_write_json,
+    compute_symbol_min_trailing_pct,
     default_manifest_dir,
     ensure_tca_table,
     ensure_wire_table,
@@ -1123,23 +1124,45 @@ def reconcile_staged_tv_presets_for_engine(
                         rule612_stop = float(stop_d)
                         arch_name = str(
                             raw.get("archetype")
+                            or raw.get("setup_archetype")
                             or mover.get("potential_category")
                             or "EARLY_EP_MOMENTUM_BURST"
                         )
+                        mover_spread = mover.get("spread_bps")
+                        spread_d = Decimal("5")
+                        if mover_spread not in (None, "") and not isinstance(mover_spread, bool):
+                            cand_sp = Decimal(str(mover_spread))
+                            if cand_sp.is_finite() and cand_sp >= Decimal("0"):
+                                spread_d = cand_sp
                         nn_raw = engine.compute_non_noise_min_trail_spec(
                             symbol=sym or "SPY",
                             entry_price=ref_d,
                             side=route_side,
                             session=session,
                             natr_pct=natr_d,
+                            spread_bps=spread_d,
+                            archetype=arch_name,
+                            venue_profile=resolved_vp,
+                        )
+                        cal_trail_raw = (
+                            raw.get("min_trailing_pct")
+                            if raw.get("min_trailing_pct") is not None
+                            else mover.get("min_trailing_pct")
+                        )
+                        eff_nn_trail = compute_symbol_min_trailing_pct(
+                            price=ref_d,
+                            natr_pct=natr_d,
+                            session=session,
+                            spread_bps=spread_d,
+                            calibrated_min_trailing_pct=cal_trail_raw,
+                            symbol=sym or "SPY",
+                            side=route_side,
                             archetype=arch_name,
                             venue_profile=resolved_vp,
                         )
                         non_noise_trail = {
-                            "non_noise_min_trail_pct": float(nn_raw["non_noise_min_trail_pct"]),
-                            "fast_sell_non_noise_reversal_pct": float(
-                                nn_raw["fast_sell_non_noise_reversal_pct"]
-                            ),
+                            "non_noise_min_trail_pct": float(eff_nn_trail),
+                            "fast_sell_non_noise_reversal_pct": float(eff_nn_trail),
                             "peak_climax_reverse_trigger_pct": float(
                                 nn_raw["peak_climax_reverse_trigger_pct"]
                             ),

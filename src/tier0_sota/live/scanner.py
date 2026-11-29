@@ -2862,16 +2862,22 @@ class ExtremeMoverScanner:
                     )
                 )
             )
+            ref_preset_px = px if px > 0.0 else _f(prior_close, 0.0)
+            row_spread_bps = sm.get("spread_bps")
             min_trail_pct = (
                 float(
                     compute_symbol_min_trailing_pct(
-                        price=Decimal(f"{px:.4f}"),
+                        price=Decimal(f"{ref_preset_px:.4f}"),
                         natr_pct=natr if natr is not None else Decimal("0.015"),
                         session=sess,
+                        spread_bps=row_spread_bps,
                         calibrated_min_trailing_pct=symbol_min_trails.get(sym),
+                        symbol=sym,
+                        side=side,
+                        archetype=potential_category,
                     )
                 )
-                if px > 0.0
+                if ref_preset_px > 0.0
                 else float(prof.min_trail_pct)
             )
             calibrated_category = _classify_calibrated_category(
@@ -2906,11 +2912,13 @@ class ExtremeMoverScanner:
                 build_symbol_24x5_session_presets(
                     symbol=sym,
                     side=side,
-                    ref_price=Decimal(f"{px:.4f}"),
+                    ref_price=Decimal(f"{ref_preset_px:.4f}"),
                     natr_pct=natr if natr is not None else Decimal("0.015"),
+                    spread_bps=row_spread_bps,
                     calibrated_min_trailing_pct=symbol_min_trails.get(sym),
+                    archetype=potential_category,
                 )
-                if px > 0.0
+                if ref_preset_px > 0.0
                 else {}
             )
             archetype = _infer_setup_archetype(
@@ -3358,18 +3366,35 @@ def build_live_lane_preset_bundle(
             entry_eligible = True
 
         px_val = _f(row.get("last_price"), 0.0)
+        ref_px_val = px_val if px_val > 0.0 else _f(row.get("prior_close"), 0.0)
         be_plus_fee_px: float | None = None
         fast_sell_rev_trigger: float | None = None
         min_trail_d = Decimal(str(prof.min_trail_pct))
         session_presets: dict[str, dict[str, Any]] = {}
-        if px_val > 0.0:
-            px_d = Decimal(f"{px_val:.4f}")
+        bundle_arch = (
+            str(
+                row.get("potential_category")
+                or row.get("setup_archetype")
+                or "EARLY_EP_MOMENTUM_BURST"
+            )
+            .strip()
+            .upper()
+            or "EARLY_EP_MOMENTUM_BURST"
+        )
+        if ref_px_val > 0.0:
+            px_d = Decimal(f"{ref_px_val:.4f}")
             cal_trail = row.get("min_trailing_pct")
+            row_spread = row.get("spread_bps")
             min_trail_d = compute_symbol_min_trailing_pct(
                 price=px_d,
                 natr_pct=natr_d,
                 session=sess,
+                spread_bps=row_spread,
                 calibrated_min_trailing_pct=cal_trail,
+                symbol=sym,
+                side=routed_side,
+                archetype=bundle_arch,
+                venue_profile=alpaca_venue_profile,
             )
             be_mult = Decimal("1.0010") if routed_side == "LONG" else Decimal("0.9990")
             be_plus_fee_px = float(
@@ -3385,7 +3410,9 @@ def build_live_lane_preset_bundle(
                 side=routed_side,
                 ref_price=px_d,
                 natr_pct=natr_d,
+                spread_bps=row_spread,
                 calibrated_min_trailing_pct=cal_trail,
+                archetype=bundle_arch,
                 alpaca_venue_profile=alpaca_venue_profile,
                 alpaca_max_rpm=alpaca_max_rpm,
             )
