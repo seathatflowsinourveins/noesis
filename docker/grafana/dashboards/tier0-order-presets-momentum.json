@@ -2,9 +2,49 @@
   "uid": "tier0-order-presets-momentum",
   "title": "Tier-0 SOTA — 24/5 Order Presets, Positions & Momentum Alerts",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "15s",
   "timezone": "browser",
+  "templating": {
+    "list": [
+      {
+        "name": "account",
+        "label": "Account",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values(tier0_paper_farm_equity_usd_USD, account)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values(tier0_paper_farm_equity_usd_USD, account)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".+",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      },
+      {
+        "name": "symbol",
+        "label": "Symbol",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "definition": "label_values({__name__=~\"tier0_position_profit_lock_tier|tier0_momentum_rvol|tier0_momentum_top_score\"}, symbol)",
+        "query": {
+          "qryType": 1,
+          "query": "label_values({__name__=~\"tier0_position_profit_lock_tier|tier0_momentum_rvol|tier0_momentum_top_score\"}, symbol)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "sort": 1
+      }
+    ]
+  },
   "panels": [
     {
       "id": 1,
@@ -93,7 +133,7 @@
       },
       "targets": [
         {
-          "expr": "tier0_paper_farm_equity_usd_USD{account!=\"\"}",
+          "expr": "tier0_paper_farm_equity_usd_USD{account=~\"$account\"}",
           "legendFormat": "{{account}} ({{lane_id}})",
           "refId": "A"
         }
@@ -102,17 +142,17 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Active 24/5 Trailed Positions — Profit-Lock Tier & Fast-Sell Armed",
+      "title": "Active 24/5 Trailed Positions — Profit-Lock Tier & Fast-Sell Armed ($symbol)",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 6},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "targets": [
         {
-          "expr": "tier0_position_profit_lock_tier or vector(0)",
+          "expr": "tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\"} or vector(0)",
           "legendFormat": "Lock Tier {{symbol}} ({{account}} / {{session}} / {{order_mode}})",
           "refId": "A"
         },
         {
-          "expr": "tier0_position_fast_sell_armed or vector(0)",
+          "expr": "tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\"} or vector(0)",
           "legendFormat": "Fast-Sell Armed {{symbol}} ({{account}})",
           "refId": "B"
         }
@@ -121,12 +161,12 @@
     {
       "id": 8,
       "type": "bargauge",
-      "title": "Top SOTA Momentum Leader Scores (Calibrated Category)",
+      "title": "Top SOTA Momentum Leader Scores (Calibrated Category, $symbol)",
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 14},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "targets": [
         {
-          "expr": "topk(10, tier0_momentum_top_score)",
+          "expr": "topk(10, tier0_momentum_top_score{symbol=~\"$symbol\"})",
           "legendFormat": "{{symbol}} [{{calibrated_category}} | {{session}}]",
           "refId": "A"
         }
@@ -135,17 +175,17 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Momentum Leader RVOL & FINRA TRF Darkpool Ratio",
+      "title": "Momentum Leader RVOL & FINRA TRF Darkpool Ratio ($symbol)",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 14},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "targets": [
         {
-          "expr": "topk(8, tier0_momentum_rvol)",
+          "expr": "topk(8, tier0_momentum_rvol{symbol=~\"$symbol\"})",
           "legendFormat": "RVOL {{symbol}} ({{session}})",
           "refId": "A"
         },
         {
-          "expr": "topk(8, tier0_momentum_darkpool_trf_ratio)",
+          "expr": "topk(8, tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\"})",
           "legendFormat": "TRF Ratio {{symbol}}",
           "refId": "B"
         }
