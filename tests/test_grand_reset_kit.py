@@ -178,8 +178,39 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     compose_path = REPO_ROOT / "docker" / "compose.sota.yml"
     doc = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
     assert isinstance(doc, dict) and "services" in doc
+    assert doc.get("name") == "docker"
+    assert doc["networks"]["default"]["ipam"]["config"] == [
+        {"subnet": "172.18.0.0/16", "gateway": "172.18.0.1"}
+    ]
+    assert "alertmanager_data" in doc.get("volumes", {})
     services = doc["services"]
     assert len(services) >= 10
+
+    for ro_svc in (
+        "mlflow",
+        "optuna-dashboard",
+        "dagster-code-server",
+        "dagster-webserver",
+        "dagster-daemon",
+        "inspect-view",
+    ):
+        assert "${TIER0_REPO_ROOT:-..}:/workspace:ro" in services[ro_svc].get("volumes", []), ro_svc
+    assert services["dagster-code-server"]["mem_limit"] == "4g"
+    assert (
+        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/nautilus-catalog:/mnt/z/sota-data/nautilus-catalog"
+        in services["dagster-code-server"]["volumes"]
+    )
+    for hardened_name, hardened_svc in services.items():
+        assert hardened_svc.get("init") is True, hardened_name
+        assert "ALL" in hardened_svc.get("cap_drop", []), hardened_name
+        assert "no-new-privileges:true" in hardened_svc.get("security_opt", []), hardened_name
+        assert hardened_svc.get("pids_limit") in (256, 512), hardened_name
+        assert hardened_svc.get("stop_grace_period") == "30s", hardened_name
+    assert "alertmanager_data:/alertmanager" in services["alertmanager"].get("volumes", [])
+    assert (
+        "${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro"
+        in services["telemetry-exporter"].get("volumes", [])
+    )
 
     raw_text = compose_path.read_text(encoding="utf-8")
     assert "/mnt/z/sota-data" in raw_text
@@ -250,14 +281,19 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert valkey_svc["ports"] == ["127.0.0.1:6379:6379"]
     assert valkey_svc["cpus"] == "0.5"
     assert valkey_svc["mem_limit"] == "256m"
+    assert valkey_svc["user"] == "999:1000"
     assert valkey_svc["restart"] == "unless-stopped"
 
     ibkr_compose = yaml.safe_load(
         (REPO_ROOT / "docker" / "compose.ibkr-paper.yml").read_text(encoding="utf-8")
     )
-    ibkr_hc = " ".join(
-        str(x) for x in ibkr_compose["services"]["ibkr-paper"]["healthcheck"]["test"]
-    )
+    assert ibkr_compose.get("name") == "ibkr-paper"
+    ibkr_svc = ibkr_compose["services"]["ibkr-paper"]
+    assert ibkr_svc.get("init") is True
+    assert "no-new-privileges:true" in ibkr_svc.get("security_opt", [])
+    assert ibkr_svc.get("pids_limit") == 256
+    assert ibkr_svc.get("stop_grace_period") == "30s"
+    ibkr_hc = " ".join(str(x) for x in ibkr_svc["healthcheck"]["test"])
     assert ":0FA2" in ibkr_hc and "/proc/net/tcp" in ibkr_hc and "/proc/net/tcp6" in ibkr_hc
 
     am_svc = services["alertmanager"]
@@ -343,8 +379,13 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     )
     logs_pipe = otel_cfg["service"]["pipelines"]["logs"]
     assert "filelog" in logs_pipe["receivers"] and "otlp" in logs_pipe["receivers"]
+    assert "resource/filelog" in logs_pipe["processors"]
     assert "otlp_http/loki" in logs_pipe["exporters"]
     assert otel_cfg["exporters"]["otlp_http/loki"]["endpoint"] == "http://loki:3100/otlp"
+    assert "/mnt/z/sota-data/live/manifests/*.log" in otel_cfg["receivers"]["filelog"]["include"]
+    assert otel_cfg["processors"]["resource/filelog"]["attributes"] == [
+        {"key": "service.name", "value": "tier0-paper-farm", "action": "insert"}
+    ]
 
     prom_cfg = yaml.safe_load((REPO_ROOT / "docker" / "prometheus.yml").read_text("utf-8"))
     assert "/etc/prometheus/prometheus_rules.yml" in prom_cfg.get("rule_files", [])
@@ -2196,17 +2237,38 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
         "docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting"
         in (just_text)
     )
+    assert "--profile '*'" in just_text
+    assert "COMPOSE_BAKE=true" in just_text
+    for op_recipe in (
+        "stack-status",
+        "engine-status",
+        "stack-logs",
+        "engine-logs",
+        "docker-restart",
+        "ibkr-up",
+        "ibkr-down",
+        "ibkr-ps",
+        "finos-up",
+        "finos-ps",
+        "docker-audit",
+        "docker-prune",
+    ):
+        assert set(_just_recipe_bodies(just_text, op_recipe)) == {"unix", "windows"}, op_recipe
     assert "l15-audit *args:" in just_text
     assert "scripts/generate_l15_audit.py" in just_text
 
-    # All 15 tracked systemd unit/timer files have LF endings and pass systemd-analyze verify.
+    # All 19 tracked systemd unit/timer files have LF endings and pass systemd-analyze verify.
     systemd_dir = REPO_ROOT / "docker" / "systemd"
     expected_units = {
+        "ibkr-paper-novnc.service",
         "tier0-compounding-loop.service",
         "tier0-compounding-loop.timer",
         "tier0-duckdb-ui.service",
         "tier0-early-mover-compound.service",
         "tier0-early-mover-compound.timer",
+        "tier0-live-supervisor.service",
+        "tier0-live-tier1-telemetry.service",
+        "tier0-live-tier1-telemetry.timer",
         "tier0-marimo-workbench.service",
         "tier0-multi-runtime-convergence.service",
         "tier0-multi-runtime-convergence.timer",
@@ -2224,7 +2286,23 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
         raw = (systemd_dir / unit_name).read_bytes()
         assert b"\r\n" not in raw, f"CRLF detected in {unit_name}"
 
+    live_sup_text = (systemd_dir / "tier0-live-supervisor.service").read_text(encoding="utf-8")
+    assert "live-age.txt" in live_sup_text
+    assert "--no-defaults" in live_sup_text
+    assert "tier0-live-releases/current" in live_sup_text
+    assert "LIVE_EXECUTION_ENABLED=false" in live_sup_text
+    assert "scripts/live_release.sh --verify" in live_sup_text
+    assert all(port in live_sup_text for port in LIVE_PORTS)
+
+    live_tel_text = (systemd_dir / "tier0-live-tier1-telemetry.service").read_text(encoding="utf-8")
+    assert "live-age.txt" in live_tel_text
+    assert "--no-defaults" in live_tel_text
+    assert "scripts/refresh_live_tier1_telemetry.py" in live_tel_text
+    assert "noesis-tier-model" not in live_tel_text
+    assert "/fnox/age.txt" not in live_tel_text
+
     guard_text = (systemd_dir / "tier0-workstation-sota-guard.service").read_text(encoding="utf-8")
+    assert "docker builder prune -f --keep-storage=10GB" in guard_text
     assert 'config get "$k"' in guard_text
     assert '[ "$val" = "false" ] || "$cbm" config set "$k" false' in guard_text
     duckdb_unit = (systemd_dir / "tier0-duckdb-ui.service").read_text(encoding="utf-8")
@@ -2283,15 +2361,21 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert "Tier0LiveUnprotectedSharesDetected" in rules_by_alert
     assert "Tier0LiveExtendedHoursUnprotected" in rules_by_alert
 
-    # preflight_resume.{sh,ps1} monitor 5 services + 5 timers (active, enabled, service Result).
+    # preflight_resume.{sh,ps1} monitor 7 services + 7 timers (active, enabled, service Result)
+    # and enforce Docker container health != unhealthy.
     preflight_text = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text(encoding="utf-8")
     assert '"tier0-paper-farm-execution"' in preflight_text
+    assert '"tier0-openbb-odp"' in preflight_text
+    assert '"tier0-openbb-odp-docker-bridge"' in preflight_text
     assert "SYSTEMD_TIMERS=(" in preflight_text
     assert "systemctl is-enabled" in preflight_text
     assert "systemctl show -p Result --value" in preflight_text
+    assert "{{.Health}}" in preflight_text and "unhealthy" in preflight_text
     for timer_name in (
         "tier0-compounding-loop.timer",
         "tier0-early-mover-compound.timer",
+        "tier0-live-tier1-telemetry.timer",
+        "tier0-multi-runtime-convergence.timer",
         "tier0-paper-farm-observe.timer",
         "tier0-workstation-sota-guard.timer",
         "tier0-wsl-cache-reclaim.timer",
@@ -2301,10 +2385,23 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
 
     ps1_text = (REPO_ROOT / "scripts" / "preflight_resume.ps1").read_text(encoding="utf-8")
     assert '"tier0-paper-farm-execution"' in ps1_text
+    assert '"tier0-openbb-odp"' in ps1_text
+    assert '"tier0-openbb-odp-docker-bridge"' in ps1_text
+    assert '"tier0-live-tier1-telemetry.timer"' in ps1_text
+    assert '"tier0-multi-runtime-convergence.timer"' in ps1_text
+    assert "{{.Health}}" in ps1_text and "unhealthy" in ps1_text
+    assert "TIER0_TAILSCALE_HOST" in ps1_text
+    assert "orca-serve.service" in ps1_text
+    assert "tier0-marimo-workbench.service" in ps1_text
     assert "$SystemdTimers = @(" in ps1_text
     assert 'Record-Gate -Name "wsl_systemd_timers"' in ps1_text
     assert "systemctl is-enabled" in ps1_text
     assert "systemctl show -p Result --value" in ps1_text
+
+    gr03_text = (REPO_ROOT / "scripts" / "grand_reset" / "03_hosted_stack_tv_paper.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert gr03_text.count("--profile alerting") == 2
 
     # CI enforces shellcheck, systemd-analyze verify, and pinned Caddyfile validation.
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

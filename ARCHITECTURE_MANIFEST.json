@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 283,
+    "repository_files_count": 290,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -386,7 +386,7 @@
     },
     "fitness_bound_accepted_ratio": "28/28",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "7b0f4a266745d3308dc32038cd336e9676ede60751dca5260b34007f7993acea"
+    "corpus_sha256": "149ee1d4aeb3440948379e7d74f5932505089b4d31465f2290e298cf994a2d77"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -928,6 +928,7 @@
     ".codex/agents/tier0-grand-central.toml",
     ".codex/agents/tv-pine-specialist.toml",
     ".codex/config.toml",
+    ".dockerignore",
     ".editorconfig",
     ".env.example",
     ".gemini/settings.json",
@@ -978,6 +979,7 @@
     "docker/compose.ibkr-paper.yml",
     "docker/compose.sota.yml",
     "docker/dagster.yaml",
+    "docker/docker-bake.hcl",
     "docker/duckdb-ui/paper-farm.conf",
     "docker/grafana/dashboards/tier0-order-presets-momentum.json",
     "docker/grafana/dashboards/tier0-sim-backtest-control-center.json",
@@ -991,11 +993,15 @@
     "docker/otel-collector-config.yaml",
     "docker/prometheus.yml",
     "docker/prometheus_rules.yml",
+    "docker/systemd/ibkr-paper-novnc.service",
     "docker/systemd/tier0-compounding-loop.service",
     "docker/systemd/tier0-compounding-loop.timer",
     "docker/systemd/tier0-duckdb-ui.service",
     "docker/systemd/tier0-early-mover-compound.service",
     "docker/systemd/tier0-early-mover-compound.timer",
+    "docker/systemd/tier0-live-supervisor.service",
+    "docker/systemd/tier0-live-tier1-telemetry.service",
+    "docker/systemd/tier0-live-tier1-telemetry.timer",
     "docker/systemd/tier0-marimo-workbench.service",
     "docker/systemd/tier0-multi-runtime-convergence.service",
     "docker/systemd/tier0-multi-runtime-convergence.timer",
@@ -1093,6 +1099,7 @@
     "scripts/paper_farm_loop_hidden.pyw",
     "scripts/preflight_resume.ps1",
     "scripts/preflight_resume.sh",
+    "scripts/refresh_live_tier1_telemetry.py",
     "scripts/remote/noesis_remote_doctor.sh",
     "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
     "scripts/remote/setup_noesis_wsl_remote_host.sh",

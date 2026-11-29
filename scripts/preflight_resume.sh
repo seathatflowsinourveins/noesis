@@ -16,6 +16,8 @@ FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796)
 SYSTEMD_UNITS=(
   "tier0-duckdb-ui"
   "tier0-openbb-backend"
+  "tier0-openbb-odp"
+  "tier0-openbb-odp-docker-bridge"
   "tier0-ollama-docker-bridge"
   "tier0-openbb-docker-bridge"
   "tier0-paper-farm-execution"
@@ -23,6 +25,8 @@ SYSTEMD_UNITS=(
 SYSTEMD_TIMERS=(
   "tier0-compounding-loop.timer"
   "tier0-early-mover-compound.timer"
+  "tier0-live-tier1-telemetry.timer"
+  "tier0-multi-runtime-convergence.timer"
   "tier0-paper-farm-observe.timer"
   "tier0-workstation-sota-guard.timer"
   "tier0-wsl-cache-reclaim.timer"
@@ -284,19 +288,22 @@ fi
 # 4. Verify Docker Compose stack
 DOCKER_RUNNING=0
 DOCKER_TOTAL=0
+DOCKER_UNHEALTHY=()
 if command -v docker >/dev/null 2>&1; then
-  while IFS='|' read -r _cname cstate; do
+  while IFS='|' read -r _cname cstate chealth; do
     [[ -z "${_cname}" ]] && continue
     DOCKER_TOTAL=$((DOCKER_TOTAL + 1))
-    if [[ "$cstate" == "running" ]]; then
+    if [[ "$cstate" == "running" && "$chealth" != "unhealthy" ]]; then
       DOCKER_RUNNING=$((DOCKER_RUNNING + 1))
+    elif [[ "$chealth" == "unhealthy" ]]; then
+      DOCKER_UNHEALTHY+=("$_cname")
     fi
-  done < <(docker compose -p docker -f "${REPO_ROOT}/docker/compose.sota.yml" ps --format '{{.Name}}|{{.State}}' 2>/dev/null || true)
+  done < <(docker compose -p docker -f "${REPO_ROOT}/docker/compose.sota.yml" ps --format '{{.Name}}|{{.State}}|{{.Health}}' 2>/dev/null || true)
 fi
-if [[ "$DOCKER_TOTAL" -ge 10 && "$DOCKER_RUNNING" -eq "$DOCKER_TOTAL" ]]; then
+if [[ "$DOCKER_TOTAL" -ge 10 && "$DOCKER_RUNNING" -eq "$DOCKER_TOTAL" && "${#DOCKER_UNHEALTHY[@]}" -eq 0 ]]; then
   record_gate "docker_compose_stack" "true" "running=${DOCKER_RUNNING}/${DOCKER_TOTAL}"
 else
-  record_gate "docker_compose_stack" "false" "running=${DOCKER_RUNNING}/${DOCKER_TOTAL}"
+  record_gate "docker_compose_stack" "false" "running=${DOCKER_RUNNING}/${DOCKER_TOTAL} unhealthy=${DOCKER_UNHEALTHY[*]:-none}"
 fi
 
 # 5. Probe all 15/15 local portals

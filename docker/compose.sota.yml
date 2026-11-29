@@ -1,8 +1,33 @@
+name: docker
+
+x-research-env: &research-env
+  HOME: /tmp
+  USER: sota
+  LOGNAME: sota
+  OMP_NUM_THREADS: "2"
+  OPENBLAS_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+  NUMEXPR_NUM_THREADS: "2"
+  BLIS_NUM_THREADS: "2"
+  POLARS_MAX_THREADS: "2"
+  RAYON_NUM_THREADS: "2"
+
+x-hardened: &hardened
+  init: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 256
+  stop_grace_period: 30s
+
 services:
   mlflow:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "2.0"
     mem_limit: 1536m
+    pids_limit: 512
     build:
       context: ..
       dockerfile: docker/Dockerfile.research
@@ -31,24 +56,15 @@ services:
     ports:
       - "127.0.0.1:5000:5000"
     volumes:
-      - ${TIER0_REPO_ROOT:-..}:/workspace
+      - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/mlflow:/state/mlflow
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/mlflow-assistant:/tmp/.mlflow/assistant
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - MLFLOW_SERVER_ENABLE_JOB_EXECUTION=false
-      - MLFLOW_GATEWAY_API_BASE_ALLOW_PRIVATE_IPS=true
-      - MLFLOW_ENABLE_REMOTE_ASSISTANT=true
-      - MLFLOW_ENABLE_ASSISTANT_SANDBOX=true
-      - OMP_NUM_THREADS=2
-      - OPENBLAS_NUM_THREADS=2
-      - MKL_NUM_THREADS=2
-      - NUMEXPR_NUM_THREADS=2
-      - BLIS_NUM_THREADS=2
-      - POLARS_MAX_THREADS=2
-      - RAYON_NUM_THREADS=2
+      <<: *research-env
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+      MLFLOW_GATEWAY_API_BASE_ALLOW_PRIVATE_IPS: "true"
+      MLFLOW_ENABLE_REMOTE_ASSISTANT: "true"
+      MLFLOW_ENABLE_ASSISTANT_SANDBOX: "true"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:5000/health"]
       interval: 120s
@@ -59,6 +75,7 @@ services:
     restart: unless-stopped
 
   optuna-dashboard:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "1.0"
     mem_limit: 768m
@@ -75,22 +92,14 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ${TIER0_REPO_ROOT:-..}:/workspace
+      - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/mlflow:/state/mlflow
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/mlflow-assistant:/tmp/.mlflow/assistant
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - OMP_NUM_THREADS=2
-      - OPENBLAS_NUM_THREADS=2
-      - MKL_NUM_THREADS=2
-      - NUMEXPR_NUM_THREADS=2
-      - BLIS_NUM_THREADS=2
-      - POLARS_MAX_THREADS=2
-      - RAYON_NUM_THREADS=2
+      <<: *research-env
     depends_on:
-      - mlflow
+      mlflow:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 120s
@@ -101,9 +110,11 @@ services:
     restart: unless-stopped
 
   dagster-code-server:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "2.0"
     mem_limit: 4g
+    pids_limit: 512
     pull_policy: never
     user: "1000:1000"
     working_dir: /workspace
@@ -122,7 +133,7 @@ services:
       - --max-workers
       - "4"
     volumes:
-      - ${TIER0_REPO_ROOT:-..}:/workspace
+      - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/prewall-lake:/mnt/z/sota-data/prewall-lake:ro
@@ -130,25 +141,25 @@ services:
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - DAGSTER_HOME=/var/dagster_home
-      - TIER0_MARKET_DATA_ROOT=/mnt/z/sota-data/prewall-lake
-      - MLFLOW_TRACKING_URI=http://mlflow:5000
-      - XERJ_URL=http://xerj:9200
-      - PYTHONPATH=/workspace/src:/workspace
-      - OMP_NUM_THREADS=4
-      - OPENBLAS_NUM_THREADS=4
-      - MKL_NUM_THREADS=4
-      - NUMEXPR_NUM_THREADS=4
-      - BLIS_NUM_THREADS=4
-      - POLARS_MAX_THREADS=4
-      - RAYON_NUM_THREADS=4
-      - TIER0_DUCKDB_THREADS=4
+      <<: *research-env
+      DAGSTER_HOME: /var/dagster_home
+      TIER0_MARKET_DATA_ROOT: /mnt/z/sota-data/prewall-lake
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      XERJ_URL: http://xerj:9200
+      PYTHONPATH: /workspace/src:/workspace
+      OMP_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      NUMEXPR_NUM_THREADS: "4"
+      BLIS_NUM_THREADS: "4"
+      POLARS_MAX_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      TIER0_DUCKDB_THREADS: "4"
     depends_on:
-      - mlflow
-      - xerj
+      mlflow:
+        condition: service_healthy
+      xerj:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/4266'"]
       interval: 120s
@@ -159,9 +170,11 @@ services:
     restart: unless-stopped
 
   dagster-webserver:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "1.0"
     mem_limit: 1g
+    pids_limit: 512
     pull_policy: never
     user: "1000:1000"
     working_dir: /workspace
@@ -176,7 +189,7 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
-      - ${TIER0_REPO_ROOT:-..}:/workspace
+      - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
       - ./workspace.yaml:/var/dagster_home/workspace.yaml:ro
@@ -184,28 +197,19 @@ services:
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - DAGSTER_HOME=/var/dagster_home
-      - TIER0_MARKET_DATA_ROOT=/mnt/z/sota-data/prewall-lake
-      - MLFLOW_TRACKING_URI=http://mlflow:5000
-      - XERJ_URL=http://xerj:9200
-      - PYTHONPATH=/workspace/src:/workspace
-      - OMP_NUM_THREADS=2
-      - OPENBLAS_NUM_THREADS=2
-      - MKL_NUM_THREADS=2
-      - NUMEXPR_NUM_THREADS=2
-      - BLIS_NUM_THREADS=2
-      - POLARS_MAX_THREADS=2
-      - RAYON_NUM_THREADS=2
+      <<: *research-env
+      DAGSTER_HOME: /var/dagster_home
+      TIER0_MARKET_DATA_ROOT: /mnt/z/sota-data/prewall-lake
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      XERJ_URL: http://xerj:9200
+      PYTHONPATH: /workspace/src:/workspace
     depends_on:
       dagster-code-server:
         condition: service_healthy
       mlflow:
-        condition: service_started
+        condition: service_healthy
       xerj:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:3000/server_info"]
       interval: 120s
@@ -216,9 +220,11 @@ services:
     restart: unless-stopped
 
   dagster-daemon:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "1.5"
     mem_limit: 1g
+    pids_limit: 512
     pull_policy: never
     user: "1000:1000"
     working_dir: /workspace
@@ -228,7 +234,7 @@ services:
       - -w
       - /var/dagster_home/workspace.yaml
     volumes:
-      - ${TIER0_REPO_ROOT:-..}:/workspace
+      - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
       - ./dagster.yaml:/var/dagster_home/dagster.yaml:ro
       - ./workspace.yaml:/var/dagster_home/workspace.yaml:ro
@@ -236,28 +242,19 @@ services:
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/duckdb:/mnt/z/sota-data/duckdb:ro
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - DAGSTER_HOME=/var/dagster_home
-      - TIER0_MARKET_DATA_ROOT=/mnt/z/sota-data/prewall-lake
-      - MLFLOW_TRACKING_URI=http://mlflow:5000
-      - XERJ_URL=http://xerj:9200
-      - PYTHONPATH=/workspace/src:/workspace
-      - OMP_NUM_THREADS=2
-      - OPENBLAS_NUM_THREADS=2
-      - MKL_NUM_THREADS=2
-      - NUMEXPR_NUM_THREADS=2
-      - BLIS_NUM_THREADS=2
-      - POLARS_MAX_THREADS=2
-      - RAYON_NUM_THREADS=2
+      <<: *research-env
+      DAGSTER_HOME: /var/dagster_home
+      TIER0_MARKET_DATA_ROOT: /mnt/z/sota-data/prewall-lake
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      XERJ_URL: http://xerj:9200
+      PYTHONPATH: /workspace/src:/workspace
     depends_on:
       dagster-code-server:
         condition: service_healthy
       dagster-webserver:
-        condition: service_started
+        condition: service_healthy
       xerj:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "dagster-daemon", "liveness-check"]
       interval: 600s
@@ -268,6 +265,7 @@ services:
     restart: unless-stopped
 
   inspect-view:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "1.0"
     mem_limit: 768m
@@ -308,21 +306,13 @@ services:
     ports:
       - "127.0.0.1:7575:7575"
     volumes:
-      - ${TIER0_REPO_ROOT:-..}:/workspace
+      - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/inspect-logs:/state/inspect-logs
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - OMP_NUM_THREADS=2
-      - OPENBLAS_NUM_THREADS=2
-      - MKL_NUM_THREADS=2
-      - NUMEXPR_NUM_THREADS=2
-      - BLIS_NUM_THREADS=2
-      - POLARS_MAX_THREADS=2
-      - RAYON_NUM_THREADS=2
+      <<: *research-env
     depends_on:
-      - mlflow
+      mlflow:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:7575/"]
       interval: 120s
@@ -333,6 +323,7 @@ services:
     restart: unless-stopped
 
   zensical:
+    <<: *hardened
     image: tier0-sota-research:latest
     cpus: "1.0"
     mem_limit: 512m
@@ -353,18 +344,10 @@ services:
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/zensical-site:/workspace/site
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/zensical-cache:/workspace/.cache
     environment:
-      - HOME=/tmp
-      - USER=sota
-      - LOGNAME=sota
-      - OMP_NUM_THREADS=2
-      - OPENBLAS_NUM_THREADS=2
-      - MKL_NUM_THREADS=2
-      - NUMEXPR_NUM_THREADS=2
-      - BLIS_NUM_THREADS=2
-      - POLARS_MAX_THREADS=2
-      - RAYON_NUM_THREADS=2
+      <<: *research-env
     depends_on:
-      - mlflow
+      mlflow:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "--max-time", "3", "-o", "/dev/null", "http://127.0.0.1:8000/"]
       interval: 120s
@@ -374,7 +357,10 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  # Scratch/distroless upstream image (no sh/wget/curl); gated externally via :13133/ HTTP health_check
+  # rather than adding a shell wrapper image.
   telemetry-exporter:
+    <<: *hardened
     image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     cpus: "1.0"
     mem_limit: 512m
@@ -388,15 +374,18 @@ services:
     volumes:
       - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
       - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/manifests:/mnt/z/sota-data/manifests:ro
+      - ${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests:/mnt/z/sota-data/live/manifests:ro
     environment:
       - GOMAXPROCS=1
     depends_on:
       - loki
     restart: unless-stopped
 
-  # Strictly unmodified loopback-only Docker container (AGPL-3.0-only carveout per ADR-0016/ADR-0017;
-  # never imported in src/ or uv.lock). Receives OTLP/filelog logs from telemetry-exporter.
+  # Strictly unmodified loopback-only Docker distroless container (AGPL-3.0-only carveout per
+  # ADR-0016/ADR-0017; never imported in src/ or uv.lock). No sh/wget/curl in image; gated
+  # externally via 127.0.0.1:3100/ready so the upstream image remains unmodified.
   loki:
+    <<: *hardened
     image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
     cpus: "0.5"
     mem_limit: 512m
@@ -412,9 +401,11 @@ services:
     restart: unless-stopped
 
   prometheus:
+    <<: *hardened
     image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     cpus: "2.0"
     mem_limit: 1g
+    pids_limit: 512
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
@@ -442,7 +433,9 @@ services:
   # Local loopback-only ntfy push sink (OSI Apache-2.0 OR GPL-2.0-only, profile alerting).
   # Receives Alertmanager webhooks at http://ntfy:8090/tier0-alerts?template=alertmanager
   # and serves the local subscription stream/UI strictly on 127.0.0.1:8090.
+  # Keeps default image UID so existing root-owned docker_ntfy_data (/var/cache/ntfy) remains writable.
   ntfy:
+    <<: *hardened
     image: binwiederhier/ntfy:v2.38.3@sha256:874299b207a9815e7a0cf551b3a094241db7604fa2d274bbd86f569154b6ea51
     profiles:
       - alerting
@@ -472,6 +465,7 @@ services:
     restart: unless-stopped
 
   alertmanager:
+    <<: *hardened
     image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
     profiles:
       - alerting
@@ -485,12 +479,14 @@ services:
       - "127.0.0.1:9093:9093"
     volumes:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
     environment:
       - GOMAXPROCS=1
       - TIER0_ALERT_NTFY_URL=http://ntfy:8090/tier0-alerts?template=alertmanager
       - TIER0_ALERT_EXTERNAL_WEBHOOK_URL=${TIER0_ALERT_EXTERNAL_WEBHOOK_URL:-}
     depends_on:
-      - ntfy
+      ntfy:
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9093/-/healthy || exit 1"]
       interval: 60s
@@ -501,9 +497,11 @@ services:
     restart: unless-stopped
 
   grafana:
+    <<: *hardened
     image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     cpus: "2.0"
     mem_limit: 1g
+    pids_limit: 512
     ports:
       - "127.0.0.1:3001:3000"
     volumes:
@@ -531,8 +529,10 @@ services:
       - GF_LOG_LEVEL=warn
       - GF_LOG_FILTERS=search-manifest-watcher:error
     depends_on:
-      - prometheus
-      - loki
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:3000/api/health || exit 1"]
       interval: 120s
@@ -543,12 +543,14 @@ services:
     restart: unless-stopped
 
   xerj:
+    <<: *hardened
     image: tier0-sota-xerj:latest
     build:
       context: ..
       dockerfile: docker/Dockerfile.xerj
     cpus: "2.0"
     mem_limit: 1g
+    pids_limit: 512
     user: "1000:1000"
     ports:
       - "127.0.0.1:9200:9200"
@@ -578,6 +580,7 @@ services:
     restart: unless-stopped
 
   tearsheets:
+    <<: *hardened
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     cpus: "0.5"
     mem_limit: 256m
@@ -612,6 +615,7 @@ services:
   # Live FINOS Workspace (:1420/:8000) is served by WSL2 workspace-local, and :6900 is owned
   # exclusively by WSL2 systemd unit tier0-openbb-backend per ADR-0017 (never bind :6900 here).
   finos-workspace:
+    <<: *hardened
     image: tier0-sota-research:latest
     profiles:
       - portals
@@ -637,20 +641,18 @@ services:
     restart: "no"
 
   aideml-sandbox:
+    <<: *hardened
     profiles:
       - sandbox
     image: tier0-sota-aideml-sandbox:latest
     cpus: "4.0"
     mem_limit: 8g
+    pids_limit: 512
     build:
       context: ..
       dockerfile: docker/Dockerfile.sandbox
     network_mode: "none"
     read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
     tmpfs:
       - /tmp
     user: "1000:1000"
@@ -665,11 +667,13 @@ services:
   # Mirrors live host workspace-local-valkey-1 for standalone Compose execution streaming
   # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
   valkey:
+    <<: *hardened
     image: valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11
     profiles:
       - streaming
     cpus: "0.5"
     mem_limit: 256m
+    user: "999:1000"
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -686,3 +690,11 @@ volumes:
   grafana_data:
   loki_data:
   ntfy_data:
+  alertmanager_data:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.18.0.0/16
+          gateway: 172.18.0.1
