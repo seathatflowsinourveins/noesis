@@ -18,6 +18,9 @@ DOCTOR_SH = REMOTE_DIR / "noesis_remote_doctor.sh"
 
 EXPECTED_ORCA_VERSION = "1.4.281"
 EXPECTED_ORCA_SHA256 = "5076e46d55d4221e55d2b3eec307be37c1f55a645b6535bb4b2fef378a759620"
+EXPECTED_ORCA_DESKTOP_DEB_SHA256 = (
+    "5155625ba9320909b43092e764c5e0b7fd6d2f175b55d1b458590e5bd116742d"
+)
 EXPECTED_TCP_PORTS = (2222, 6768)
 EXPECTED_HTTPS_PORTS = (
     8793,
@@ -86,7 +89,19 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
     assert "set -euo pipefail" in text
     assert f'ORCA_VERSION="{EXPECTED_ORCA_VERSION}"' in text
     assert f'ORCA_SHA256="{EXPECTED_ORCA_SHA256}"' in text
+    assert f'ORCA_DESKTOP_SHA256="{EXPECTED_ORCA_DESKTOP_DEB_SHA256}"' in text
     assert "orca-server-linux-x64.tar.gz" in text
+    assert "orca-ide_${ORCA_VERSION}_amd64.deb" in text
+    assert "/opt/Orca/orca-ide" in text
+    assert "xvfb" in text
+    assert "20-browser-provider.conf" in text
+    assert "Environment=DISPLAY=" in text
+    assert "/mnt/z/workspaces" in text
+    assert "--worktree-base-path" in text
+    assert 'ORCA_AGENT_PERMISSION_DEFAULT="auto"' in text
+    assert "full-access" in text
+    assert ".local/share/mise/shims" in text
+    assert ".local/npm-global/bin" in text
     assert "sha256sum -c" in text
     assert "/usr/bin/orca" in text, "Must explicitly refuse Linux GNOME /usr/bin/orca"
 
@@ -136,6 +151,11 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         assert dry.returncode == 0, f"--dry-run failed: {dry.stderr}\n{dry.stdout}"
         assert "[DRY-RUN-OK]" in dry.stdout
         assert EXPECTED_ORCA_SHA256 in dry.stdout
+        assert EXPECTED_ORCA_DESKTOP_DEB_SHA256 in dry.stdout
+        assert "20-browser-provider.conf" in dry.stdout
+        assert "/mnt/z/workspaces" in dry.stdout
+        assert "agentPermissionDefault=auto" in dry.stdout
+        assert "mise/shims" in dry.stdout
         assert "127.0.0.1" in dry.stdout
 
 
@@ -193,8 +213,23 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
         "loopback_portals_15",
         "live_broker_and_cdp_ports_zero",
         "zero_wildcard_tcp_exposures",
+        "orca_headless_browser_ready",
+        "orca_worktree_base_path",
+        "orca_agent_permission_safe",
     ):
         assert check_id in text, f"Missing remote doctor check: {check_id}"
+
+    for token in (
+        "browser.headless.v1",
+        "degradations",
+        "worktreeBasePath",
+        "mode=ro",
+        "full-access",
+        "20-browser-provider.conf",
+        "/opt/Orca/orca-ide",
+        "/mnt/z/workspaces",
+    ):
+        assert token in text, f"Doctor script missing required invariant token: {token}"
 
     # Ensure doctor never performs mutating systemctl/apt/tailscale writes.
     assert "apt-get" not in text

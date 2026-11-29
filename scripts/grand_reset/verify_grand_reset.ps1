@@ -312,9 +312,56 @@ if (Test-Path -LiteralPath $GatekeeperPath) {
         ($gkToolsLine -notmatch 'mcp__[a-z0-9_-]+__\*')
     )
 }
-$RuntimeMetaOk = ($HooksZeroOk -and $McpLanesOk -and $StarredOk -and (Test-Path -LiteralPath $LockPath) -and $GatekeeperOk -and (Test-Path -LiteralPath $OpenCodeCmdDir))
+$UserHooksCleanOk = $true
+$UserLegacyHookHits = 0
+$OrcaHookAllowRx = '[/\\]\.orca[/\\]agent-hooks[/\\]|orca-agent-hook-form=2|ORCA_AGENT_HOOK_ROOT|orca-agent-hook'
+$UserLegacyHookRx = [string]::Join('|', @(
+    'harness_directive_hook',
+    ("tier0" + "-quant(?!-falsification)"),
+    'codex@openai-codex',
+    'oh-my-claudecode',
+    'oh-my-codex'
+))
+if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    foreach ($userCfg in @(
+        (Join-Path $env:USERPROFILE ".claude\settings.json"),
+        (Join-Path $env:USERPROFILE ".gemini\settings.json")
+    )) {
+        if (-not (Test-Path -LiteralPath $userCfg)) { continue }
+        try {
+            $uObj = Get-Content -LiteralPath $userCfg -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $uObj -and ($uObj.PSObject.Properties.Name -contains "hooks") -and $null -ne $uObj.hooks) {
+                foreach ($evtProp in $uObj.hooks.PSObject.Properties) {
+                    foreach ($mItem in @($evtProp.Value)) {
+                        if ($null -eq $mItem) { continue }
+                        $cmdList = @()
+                        if ($mItem.PSObject.Properties.Name -contains "hooks") {
+                            foreach ($sub in @($mItem.hooks)) {
+                                if ($sub -and ($sub.PSObject.Properties.Name -contains "command")) {
+                                    $cmdList += [string]$sub.command
+                                }
+                            }
+                        } elseif ($mItem.PSObject.Properties.Name -contains "command") {
+                            $cmdList += [string]$mItem.command
+                        }
+                        foreach ($cmdText in $cmdList) {
+                            if ($cmdText -match $OrcaHookAllowRx) { continue }
+                            if ($cmdText -match $UserLegacyHookRx) {
+                                $UserLegacyHookHits++
+                                $UserHooksCleanOk = $false
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            $UserHooksCleanOk = $false
+        }
+    }
+}
+$RuntimeMetaOk = ($HooksZeroOk -and $UserHooksCleanOk -and $McpLanesOk -and $StarredOk -and (Test-Path -LiteralPath $LockPath) -and $GatekeeperOk -and (Test-Path -LiteralPath $OpenCodeCmdDir))
 Record-Gate -Name "zero_hook_runtimes_and_manifests" -Passed $RuntimeMetaOk `
-    -Detail "hooks_zero=$HooksZeroOk mcp_lanes=$McpLanesOk starred_manifest=$StarredOk skills_lock=$(Test-Path $LockPath) gatekeeper_ro_allowlist=$GatekeeperOk"
+    -Detail "hooks_zero=$HooksZeroOk user_hooks_clean=$UserHooksCleanOk(legacy_hits=$UserLegacyHookHits) mcp_lanes=$McpLanesOk starred_manifest=$StarredOk skills_lock=$(Test-Path $LockPath) gatekeeper_ro_allowlist=$GatekeeperOk"
 
 # 10. Gitleaks = 0 leaks
 $GitleaksCfg = Join-Path $RepoRoot ".gitleaks.toml"

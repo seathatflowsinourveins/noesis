@@ -502,6 +502,9 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "127.0.0.1:2718",
         "tier0-marimo-workbench.service",
         "systemctl --user",
+        "orca_wsl_runtime_readiness",
+        "orca_not_installed_ci_skip",
+        "browser.headless.v1",
     ):
         assert token in sh_txt, f"preflight_resume.sh missing required token {token!r}"
 
@@ -564,6 +567,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "live",
         "finish_post_restart_cleanup.ps1",
         "gh auth refresh",
+        "just orca-doctor",
+        "clean_legacy_hooks.sh",
     ):
         assert token in playbook_txt, f"POST_RESTART_RESUME_PLAYBOOK.md missing {token!r}"
     assert not BANNED_IMPORT_RE.search(playbook_txt)
@@ -579,6 +584,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "preflight" in just_txt and "scripts/preflight_resume.ps1" in just_txt
     assert "resume" in just_txt and "scripts/preflight_resume.sh" in just_txt
+    assert "orca-doctor" in just_txt and "scripts/remote/noesis_remote_doctor.sh" in just_txt
     assert "account-status" in just_txt and "scripts/orca_account_failover.py" in just_txt
     assert "account-switch" in just_txt and "--apply" in just_txt
 
@@ -704,6 +710,34 @@ def test_fnox_age_secret_profiles_and_wsl_bootstrap_convergence() -> None:
     assert 'cat >"$LANE_ENV"' not in wsl_sh and "create_placeholder_env" not in wsl_sh
     assert "FNOX_AGE_KEY_FILE" in wsl_sh and ".config/fnox" in wsl_sh
     assert ".gemini/config/skills.json" in wsl_sh
+    for token in (
+        "/mnt/z/workspaces",
+        "safe.directory",
+        "environment.d",
+        "99-tier0-sota-runtime.conf",
+        "opencode.json",
+        "$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin",
+    ):
+        assert token in wsl_sh, f"01_wsl_bootstrap.sh missing convergence token {token!r}"
+    if os.name != "nt":
+        bash_exe = shutil.which("bash")
+        if bash_exe is not None:
+            chk = subprocess.run(
+                [bash_exe, "-n", str(wsl_sh_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert chk.returncode == 0, f"01_wsl_bootstrap.sh bash -n failed: {chk.stderr}"
+        sc_exe = shutil.which("shellcheck")
+        if sc_exe is not None:
+            sc = subprocess.run(
+                [sc_exe, str(wsl_sh_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert sc.returncode == 0, f"01_wsl_bootstrap.sh shellcheck failed:\n{sc.stdout}"
 
     just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     for token in (
@@ -1120,10 +1154,10 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     mise_cfg = tomllib.loads((REPO_ROOT / "mise.toml").read_text("utf-8"))
     assert mise_cfg["tools"]["node"] == "24"
 
-    # Verify scripts/preflight_resume.sh has unique # 1..# 13 gate headers (no duplicate # 12.).
+    # Verify scripts/preflight_resume.sh has unique # 1..# 14 gate headers (incl. Gate #14 Orca).
     preflight_text = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_text("utf-8")
     gate_nums = [int(m) for m in re.findall(r"(?m)^# (\d+)\.\s+", preflight_text)]
-    assert gate_nums == list(range(1, 14)), f"Unexpected preflight gate numbering: {gate_nums}"
+    assert gate_nums == list(range(1, 15)), f"Unexpected preflight gate numbering: {gate_nums}"
 
     sync_mod = _load_script_module("sync_manifest_test", "scripts/sync_manifest.py")
     root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text("utf-8"))
@@ -1206,6 +1240,7 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
         "just adr-check",
         "just security",
         "just fnox-check",
+        "just orca-doctor",
         "just crosshair",
         "just test-report",
         "just mutate-risk",
@@ -1508,3 +1543,191 @@ def test_test_report_recipe_pins_allure_versions() -> None:
         cli_specs.update(specs)
     assert len(cli_specs) == 1, f"Allure CLI pins differ across platforms: {cli_specs}"
     assert re.fullmatch(r"allure@3\.\d+\.\d+", cli_specs.pop())
+
+
+def test_clean_legacy_hooks_sh_dry_run_and_surgical_preservation(tmp_path: Path) -> None:
+    """Verify portable clean_legacy_hooks.sh strips legacy hooks/V1 configs & preserves Orca."""
+    script_path = REPO_ROOT / "scripts" / "grand_reset" / "clean_legacy_hooks.sh"
+    assert script_path.is_file(), f"Missing {script_path}"
+    raw_bytes = script_path.read_bytes()
+    assert b"\r\n" not in raw_bytes, "clean_legacy_hooks.sh must use LF line endings"
+    text = raw_bytes.decode("utf-8")
+    assert text.startswith("#!/usr/bin/env bash\n")
+    assert all(port in text for port in LIVE_PORTS)
+
+    if os.name == "nt":
+        return
+
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+    syn = subprocess.run([bash_exe, "-n", str(script_path)], capture_output=True, text=True)
+    assert syn.returncode == 0, f"bash -n failed: {syn.stderr}"
+
+    sc_exe = shutil.which("shellcheck")
+    if sc_exe is not None:
+        sc = subprocess.run([sc_exe, str(script_path)], capture_output=True, text=True)
+        assert sc.returncode == 0, f"shellcheck failed:\n{sc.stdout}\n{sc.stderr}"
+
+    fake_home = tmp_path / "fake_home"
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".gemini").mkdir(parents=True)
+    (fake_home / ".codex").mkdir(parents=True)
+    (fake_home / ".config" / "opencode").mkdir(parents=True)
+    legacy_dir = fake_home / ".claude" / "plugins" / "cache" / "omc"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "stale.txt").write_text("legacy", encoding="utf-8")
+
+    legacy_slug = "tier0" + "-quant"
+    claude_cfg = {
+        "model": "opus",
+        "statusLine": {"type": "command", "command": "echo ok"},
+        "enabledPlugins": {
+            "codex@openai-codex": True,
+            "my-safe-plugin": True,
+        },
+        "hooks": {
+            "Stop": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": (
+                                f"sh {fake_home}/.orca/agent-hooks/claude-stop.sh "
+                                "orca-agent-hook-form=2"
+                            ),
+                        },
+                        {
+                            "type": "command",
+                            "command": f"python3 {fake_home}/scripts/harness_directive_hook.py",
+                        },
+                        {
+                            "type": "command",
+                            "command": f"bash /mnt/z/{legacy_slug}/scripts/hook.sh",
+                        },
+                        {
+                            "type": "command",
+                            "command": "echo tier0-quant-falsification-check",
+                        },
+                        {
+                            "type": "command",
+                            "command": "/usr/local/bin/rtk-rewrite.sh",
+                        },
+                    ],
+                }
+            ]
+        },
+    }
+    orca_root = f"{fake_home}/.orca/agent-hooks"
+    gemini_cfg = {
+        "hooks": {
+            "SessionEnd": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'ORCA_AGENT_HOOK_ROOT="{orca_root}" sh hook.sh',
+                        },
+                        {
+                            "type": "command",
+                            "command": "node ~/.claude/plugins/cache/oh-my-claudecode/run.js",
+                        },
+                    ]
+                }
+            ]
+        }
+    }
+    codex_hooks = {
+        "hooks": {
+            "Stop": [
+                {"type": "command", "command": f"{orca_root}/codex-stop.sh"},
+                {"type": "command", "command": "node ~/.codex/plugins/oh-my-codex/stop.js"},
+            ]
+        }
+    }
+    opencode_v1 = {
+        "model": {"providerID": "omniroute", "model": "auto/best-coding"},
+        "providers": {"omniroute": {"baseURL": "http://127.0.0.1:20128/v1"}},
+        "agent": {"hephaestus": {"description": "legacy"}},
+        "plugin": ["legacy-plugin"],
+        "instructions": ["AGENTS.md"],
+    }
+
+    claude_path = fake_home / ".claude" / "settings.json"
+    gemini_path = fake_home / ".gemini" / "settings.json"
+    codex_path = fake_home / ".codex" / "hooks.json"
+    opencode_path = fake_home / ".config" / "opencode" / "opencode.json"
+
+    claude_path.write_text(json.dumps(claude_cfg, indent=2) + "\n", encoding="utf-8")
+    gemini_path.write_text(json.dumps(gemini_cfg, indent=2) + "\n", encoding="utf-8")
+    codex_path.write_text(json.dumps(codex_hooks, indent=2) + "\n", encoding="utf-8")
+    opencode_path.write_text(json.dumps(opencode_v1, indent=2) + "\n", encoding="utf-8")
+
+    # 1. --dry-run must detect all legacy items without mutating any file or directory.
+    dry = subprocess.run(
+        [bash_exe, str(script_path), "--dry-run", "--home", str(fake_home)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry.returncode == 0, f"--dry-run failed: {dry.stderr}\n{dry.stdout}"
+    assert "CLEAN_LEGACY_HOOKS_OK=1 mode=dry-run" in dry.stdout
+    assert "files_changed=4" in dry.stdout
+    assert "orca_hooks_preserved=3" in dry.stdout
+    assert "dirs_found=1" in dry.stdout
+    assert legacy_dir.is_dir()
+    assert json.loads(claude_path.read_text(encoding="utf-8")) == claude_cfg
+
+    # 2. --apply must surgically strip legacy items, migrate OpenCode V2, create backups,
+    #    and strictly preserve all official Orca hooks and non-legacy user settings.
+    applied = subprocess.run(
+        [bash_exe, str(script_path), "--apply", "--home", str(fake_home)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert applied.returncode == 0, f"--apply failed: {applied.stderr}\n{applied.stdout}"
+    assert "CLEAN_LEGACY_HOOKS_OK=1 mode=apply" in applied.stdout
+    assert "files_changed=4" in applied.stdout
+    assert "orca_hooks_preserved=3" in applied.stdout
+    assert "dirs_found=1" in applied.stdout
+    assert not legacy_dir.exists()
+
+    cleaned_claude = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert cleaned_claude["model"] == "opus"
+    assert cleaned_claude["statusLine"] == {"type": "command", "command": "echo ok"}
+    assert cleaned_claude["enabledPlugins"] == {"my-safe-plugin": True}
+    stop_hooks = cleaned_claude["hooks"]["Stop"][0]["hooks"]
+    assert len(stop_hooks) == 2
+    assert ".orca/agent-hooks/claude-stop.sh" in stop_hooks[0]["command"]
+    assert "tier0-quant-falsification-check" in stop_hooks[1]["command"]
+
+    cleaned_gemini = json.loads(gemini_path.read_text(encoding="utf-8"))
+    gem_hooks = cleaned_gemini["hooks"]["SessionEnd"][0]["hooks"]
+    assert len(gem_hooks) == 1
+    assert "ORCA_AGENT_HOOK_ROOT" in gem_hooks[0]["command"]
+
+    cleaned_codex = json.loads(codex_path.read_text(encoding="utf-8"))
+    assert len(cleaned_codex["hooks"]["Stop"]) == 1
+    assert ".orca/agent-hooks/codex-stop.sh" in cleaned_codex["hooks"]["Stop"][0]["command"]
+
+    cleaned_oc = json.loads(opencode_path.read_text(encoding="utf-8"))
+    assert cleaned_oc["plugins"] == []
+    assert cleaned_oc["model"] == {"providerID": "omniroute", "model": "auto/best-coding"}
+    assert cleaned_oc["providers"] == {"omniroute": {"baseURL": "http://127.0.0.1:20128/v1"}}
+    for v1_key in ("agent", "plugin", "instructions"):
+        assert v1_key not in cleaned_oc
+
+    assert list((fake_home / ".claude").glob("settings.json.bak-clean-legacy-hooks-*"))
+
+    # 3. Second --apply run must be an idempotent no-op.
+    second = subprocess.run(
+        [bash_exe, str(script_path), "--apply", "--home", str(fake_home)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert second.returncode == 0, f"idempotent --apply failed: {second.stderr}\n{second.stdout}"
+    assert "files_changed=0 legacy_entries_found=0 orca_hooks_preserved=3 dirs_found=0" in (
+        second.stdout
+    )
