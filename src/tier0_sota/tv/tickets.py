@@ -255,7 +255,7 @@ _R_LOCK_POLICY_STD = (
 )
 
 TV_CLOUD_WATCHLIST_IDS: dict[str, str] = {
-    "active": "357054653",
+    "active": "357553990",
     "alert_bound": "357055160",
 }
 
@@ -5542,34 +5542,24 @@ def build_tv_watchlist_sync_payload(
             exchange_map=merged_ex,
         )
 
+    def _qualified_symbols(candidates: Sequence[str]) -> list[str]:
+        """Only send exchange-qualified US listings to the official watchlist tool."""
+        qualified = []
+        for candidate in candidates:
+            prefix, _, ticker = candidate.partition(":")
+            if prefix in {"NYSEARCA", "NYSEAMERICAN"}:
+                prefix = EXCHANGE_PREFIX_ALIASES[prefix]
+            if prefix in EXCHANGE_PREFIX_ALIASES.values() and ticker and ":" not in ticker:
+                qualified.append(f"{prefix}:{ticker}")
+        return list(dict.fromkeys(qualified))
+
     macro_core = ["AMEX:SPY", "NASDAQ:QQQ", "NASDAQ:SOXX", "AMEX:SOXS", "NASDAQ:SQQQ"]
-    active_syms = list(
-        dict.fromkeys(
-            [
-                *macro_core,
-                *(_tv_sym(r) for r in tickets_list),
-                *(_tv_sym(r) for r in standby_list),
-                *(_tv_sym(r) for r in movers_entries[:15]),
-                *(
-                    resolve_tv_exchange_symbol(s, exchange_map=merged_ex)
-                    for s in (doc.get("pin_symbols") or ())
-                ),
-            ]
-        )
-    )
-    alert_candidates = [
-        *(_tv_sym(r) for r in tickets_list),
-        *(_tv_sym(r) for r in staged_list),
+    pins = [
+        resolve_tv_exchange_symbol(s, exchange_map=merged_ex) for s in doc.get("pin_symbols") or ()
     ]
-    if not alert_candidates:
-        alert_candidates = [
-            *(_tv_sym(r) for r in standby_list[:5]),
-            *(
-                resolve_tv_exchange_symbol(s, exchange_map=merged_ex)
-                for s in (doc.get("pin_symbols") or ())[:4]
-            ),
-        ]
-    alert_syms = list(dict.fromkeys([s for s in alert_candidates if s]))
+    alert_syms = _qualified_symbols([_tv_sym(r) for r in (*tickets_list, *staged_list)])
+    if not alert_syms:
+        alert_syms = _qualified_symbols([*(_tv_sym(r) for r in standby_list[:5]), *pins[:4]])
 
     categorized: list[dict[str, Any]] = []
     seen_cats: set[str] = set()
@@ -5644,14 +5634,16 @@ def build_tv_watchlist_sync_payload(
         for r in ((movers or {}).get("early_stage_ignition_movers") or ())
         if isinstance(r, Mapping)
     ]
-    active_syms = list(
-        dict.fromkeys(
-            [
-                *(_tv_sym(r) for r in full_market_movers[:15]),
-                *(_tv_sym(r) for r in early_stage_movers[:10]),
-                *active_syms,
-            ]
-        )
+    active_syms = _qualified_symbols(
+        [
+            *(_tv_sym(r) for r in full_market_movers[:15]),
+            *(_tv_sym(r) for r in early_stage_movers[:10]),
+            *macro_core,
+            *(_tv_sym(r) for r in tickets_list),
+            *(_tv_sym(r) for r in standby_list),
+            *(_tv_sym(r) for r in movers_entries[:15]),
+            *pins,
+        ]
     )
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
@@ -5677,7 +5669,7 @@ def build_tv_watchlist_sync_payload(
         "watchlists": {
             "active": {
                 "watchlist_id": TV_CLOUD_WATCHLIST_IDS["active"],
-                "name": "Tier-0 Active Categorized Movers",
+                "name": "tier0_sota_tv_movers_first_live",
                 "mcp_tool": "mcp-watchlist-update-watchlist",
                 "mcp_symbol_sync_tool": "mcp-watchlist-add-to-watchlist",
                 "symbols": active_syms,
