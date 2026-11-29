@@ -149,6 +149,7 @@ class RegShoRule201SsrConfig(BaseModel):
     prior_close_by_symbol: dict[str, Decimal] = Field(default_factory=dict)
     trigger_drop_pct: Decimal = Field(default=Decimal("0.10"), gt=_ZERO, lt=_ONE)
     enforce_mode: Literal["REPRICE_UPTICK", "REJECT_AT_OR_BELOW_NBB"] = "REPRICE_UPTICK"
+    reprice_aggressive_limits: bool = False
 
     @field_validator("prior_close_by_symbol", mode="before")
     @classmethod
@@ -321,8 +322,14 @@ class RegShoRule201SsrModule(SimulationModule):
                 reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
             )
 
-        # REPRICE_UPTICK: market short reprices to NBB + 1 tick; aggressive limit <= NBB rejected.
-        if not is_market and order_price is not None and order_price <= best_bid:
+        # REPRICE_UPTICK: market short (or aggressive limit when reprice_aggressive_limits=True)
+        # reprices to NBB + 1 tick; otherwise aggressive limit <= NBB is rejected.
+        if (
+            not is_market
+            and not self.config.reprice_aggressive_limits
+            and order_price is not None
+            and order_price <= best_bid
+        ):
             if record_stats:
                 self.rejected_short_orders += 1
             return SsrOrderEvaluation(

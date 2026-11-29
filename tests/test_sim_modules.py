@@ -203,6 +203,27 @@ def test_reg_sho_ssr_engine_integration_reject_and_reprice() -> None:
     assert ssr_reprice.repriced_short_orders >= 1
     assert res_rep.fills_total >= 1
 
+    # Mode C: COLLARED_LIMIT_OTO with reprice_aggressive_limits=True reprices to NBB + 1 tick
+    ssr_reprice_lim = RegShoRule201SsrModule(
+        RegShoRule201SsrConfig(
+            prior_close_by_symbol={"AMD": Decimal("100.00")},
+            enforce_mode="REPRICE_UPTICK",
+            reprice_aggressive_limits=True,
+        )
+    )
+    res_rep_lim = eng.run_nautilus_signal_backtest(
+        df,
+        sigs,
+        rth_entry_mode="COLLARED_LIMIT_OTO",
+        auto_reverse=False,
+        auto_reentry=False,
+        fixed_qty=10,
+        modules=[ssr_reprice_lim],
+    )
+    assert ssr_reprice_lim.rejected_short_orders == 0
+    assert ssr_reprice_lim.repriced_short_orders >= 1
+    assert res_rep_lim.fills_total >= 1
+
 
 @given(
     prior_close=st.decimals(min_value=Decimal("5.00"), max_value=Decimal("1000.00"), places=2),

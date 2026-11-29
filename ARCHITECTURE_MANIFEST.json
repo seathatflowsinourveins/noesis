@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 281,
+    "repository_files_count": 283,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -1104,6 +1104,7 @@
     "scripts/run_h112_prewall_study.py",
     "scripts/run_h113_prewall_study.py",
     "scripts/run_h114_prewall_study.py",
+    "scripts/run_h115_prewall_study.py",
     "scripts/run_live_paper_farm.ps1",
     "scripts/run_multi_runtime_convergence.py",
     "scripts/run_nonstop_compounding_loop.py",
@@ -1155,6 +1156,7 @@
     "tests/test_h112_study.py",
     "tests/test_h113_study.py",
     "tests/test_h114_study.py",
+    "tests/test_h115_study.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
     "tests/test_live_runner_modes.py",
