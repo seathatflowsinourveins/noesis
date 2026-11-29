@@ -65,6 +65,7 @@ from tier0_sota.discovery import (  # noqa: E402
 from tier0_sota.engine import (  # noqa: E402
     POOLED_TRAILING_SCHEDULES,
     SESSION_PROTECTION_24X5,
+    VenueOrderIntent,
     build_sandbox_live_node,
     build_venue_live_node_config,
     build_venue_order_handle_spec,
@@ -148,13 +149,15 @@ def inspect_venue_profile(
     require_24x5_overnight: bool = False,
     session: str = "RTH",
     trailing_schedule: str = "baseline",
+    intent: VenueOrderIntent = "AUTONOMOUS_ENTRY",
 ) -> dict[str, Any]:
-    """Inspect multi-venue RPM pacing, order-handle spec, algo support & fail-closed LIVE gate."""
+    """Inspect multi-venue RPM pacing, order-handle spec, algo support & ADR-0029 LIVE tier gate."""
     cap = inspect_venue_capability(
         venue_profile,
         algo=algo,
         requested_rpm=requested_rpm,
         require_24x5_overnight=require_24x5_overnight,
+        intent=intent,
     )
     cap["order_handle_spec"] = build_venue_order_handle_spec(
         venue_profile, session=session, trailing_schedule=trailing_schedule
@@ -741,6 +744,9 @@ def run_smoke_check() -> dict[str, Any]:
     st = get_engine_backbone_status()
     vp = inspect_venue_profile()
     vp_alp1000 = inspect_venue_profile("ALPACA_PAPER_1000")
+    vp_live_t1 = inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000", intent="PROTECTIVE")
+    vp_live_t3 = inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000")
+    vp_ibkr_live = inspect_venue_profile("IBKR_LIVE_3000", intent="PROTECTIVE")
     stop = compute_risk_sized_stop("100.00", "LONG", "100000")
     pit = check_prewall_pit_session("2026-10-15")
     par = run_prewall_native_backbone_parity()
@@ -767,6 +773,13 @@ def run_smoke_check() -> dict[str, Any]:
         and vp_alp1000["exit_reserve_rpm"] == 100
         and vp_alp1000["live_execution_enabled"] is False
         and vp_alp1000["order_handle_spec"]["trailing_modify_cadence_secs"] >= 1.0
+        and vp_live_t1["allowed"] is True
+        and vp_live_t1["executable_now"] is True
+        and vp_live_t1["live_execution_enabled"] is False
+        and vp_live_t3["allowed"] is False
+        and vp_live_t3["executable_now"] is False
+        and vp_ibkr_live["allowed"] is False
+        and vp_ibkr_live["executable_now"] is False
         and int(stop["shares"]) > 0
         and pit["pre_wall_ok"] is True
         and par["overall_ok"] is True

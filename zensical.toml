@@ -41,6 +41,7 @@ nav = [
   { "ADR-0026: Workstation CPU, 9p I/O, Thread Bounds & Dev-Loop" = "adr/ADR-0026.md" },
   { "ADR-0027: Full-Landscape SOTA TradingView 24/5 Practice & Cockpit" = "adr/ADR-0027.md" },
   { "ADR-0028: Starred Repos & L10-L15 Frontier Convergence" = "adr/ADR-0028.md" },
+  { "ADR-0029: Lossless Trailing Harness & Three-Tier Live Ops" = "adr/ADR-0029.md" },
   { "ADR-0032: Landing Through PRs & Upstream Maintenance" = "adr/ADR-0032.md" },
   { "ADR-0033: Agent Runtime Operation & Runtime Updates" = "adr/ADR-0033.md" },
   { "ADR-0034: Dual-Machine Ecosystem & Tailscale Control Plane" = "adr/ADR-0034.md" },

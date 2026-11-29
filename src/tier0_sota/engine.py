@@ -13,7 +13,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Literal, NamedTuple, Self, overload
+from typing import Any, Literal, NamedTuple, Self, get_args, overload
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -56,7 +56,12 @@ __all__ = [
     "EXIT_TAG",
     "FORBIDDEN_LIVE_IBKR_PORTS",
     "IBKR_OUTSIDE_RTH_TAG",
+    "LIVE_TIERED_VENUE_ID",
+    "LIVE_VENUE_INTENT_GRANTS",
     "POOLED_TRAILING_SCHEDULES",
+    "REENTRY_MAX_ATTEMPTS_PER_SESSION",
+    "REGIME_FLIP_MIN_GENERATIONS",
+    "REGIME_FLIP_MIN_SECONDS",
     "R_LOCK_TIER_PRESETS",
     "SESSION_PROTECTION_24X5",
     "SIP_23X5_CUTOVER_DATE",
@@ -71,6 +76,7 @@ __all__ = [
     "SignalExecutionConfig",
     "SignalExecutionStrategy",
     "UsEquitySessionBoundsET",
+    "VenueOrderIntent",
     "build_ibkr_paper_connection_spec",
     "build_sandbox_live_node",
     "build_sota_fill_and_latency_models",
@@ -139,6 +145,27 @@ VenueProfileId = Literal[
     "ALPACA_LIVE_PRO_LINE_1000",
     "ALPACA_LIVE_ELITE_SMART_ROUTER",
 ]
+VenueOrderIntent = Literal[
+    "READ_ONLY",
+    "PROTECTIVE",
+    "OWNER_LINEAGE_ENTRY",
+    "OPERATOR_CONFIRMED_ENTRY",
+    "AUTONOMOUS_ENTRY",
+]
+_VENUE_ORDER_INTENTS: tuple[VenueOrderIntent, ...] = get_args(VenueOrderIntent)
+LIVE_TIERED_VENUE_ID = "ALPACA_LIVE_PRO_LINE_1000"
+# Tiers 1-2 on the single tiered LIVE venue. AUTONOMOUS_ENTRY (tier 3) is never a standing
+# grant: it needs the owner opt-in and a per-leg paper-merit record on every call.
+LIVE_VENUE_INTENT_GRANTS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        LIVE_TIERED_VENUE_ID: frozenset(
+            {"READ_ONLY", "PROTECTIVE", "OWNER_LINEAGE_ENTRY", "OPERATOR_CONFIRMED_ENTRY"}
+        )
+    }
+)
+REENTRY_MAX_ATTEMPTS_PER_SESSION = 3
+REGIME_FLIP_MIN_GENERATIONS = 3
+REGIME_FLIP_MIN_SECONDS = 180
 
 
 @dataclass(frozen=True)
@@ -216,6 +243,41 @@ def _resolve_venue(venue_id: str) -> ExecutionVenueProfile:
     return prof
 
 
+def _default_authorized_intents(p: ExecutionVenueProfile) -> frozenset[str]:
+    """Intents a venue accepts with both tier-3 flags False (LIVE: never AUTONOMOUS_ENTRY)."""
+    if p.environment == "LIVE":
+        return LIVE_VENUE_INTENT_GRANTS.get(p.venue_id, frozenset()) - {"AUTONOMOUS_ENTRY"}
+    return frozenset() if p.live_execution_enabled else frozenset(_VENUE_ORDER_INTENTS)
+
+
+def _venue_intent_posture(p: ExecutionVenueProfile) -> dict[str, Any]:
+    ok, live = _default_authorized_intents(p), p.environment == "LIVE"
+    return {
+        "authorized_intents": sorted(ok),
+        "live_tiers": {
+            "tier1_protective": live and "PROTECTIVE" in ok,
+            "tier2_operator_confirmed": live and "OPERATOR_CONFIRMED_ENTRY" in ok,
+            "tier3_autonomous_default": False,
+        },
+    }
+
+
+def _intent_granted(
+    p: ExecutionVenueProfile,
+    *,
+    intent: VenueOrderIntent = "AUTONOMOUS_ENTRY",
+    autonomous_opt_in: bool = False,
+    leg_merit: bool = False,
+) -> bool:
+    if p.environment != "LIVE":
+        return not p.live_execution_enabled
+    if intent == "AUTONOMOUS_ENTRY":
+        return (
+            p.venue_id == LIVE_TIERED_VENUE_ID and autonomous_opt_in is True and leg_merit is True
+        )
+    return isinstance(intent, str) and intent in _default_authorized_intents(p)
+
+
 def _chk_n(v: Any, name: str, lo: int = 1, *, hi: int | None = None) -> int:
     if isinstance(v, bool) or not isinstance(v, int) or v < lo or (hi is not None and v > hi):
         raise ValueError(f"{name} out of bounds [{lo}, {hi}]: {v!r}")
@@ -245,8 +307,15 @@ def build_venue_live_node_config(
     return _nc.LiveNodeConfig(environment=Environment.SANDBOX, risk_engine=re)
 
 
-def inspect_venue_capability(venue_id: str, **o: Any) -> dict[str, Any]:
-    """Evaluate venue routing, algo, RPM headroom & fail-closed live posture."""
+def inspect_venue_capability(
+    venue_id: str,
+    *,
+    intent: VenueOrderIntent = "AUTONOMOUS_ENTRY",
+    autonomous_opt_in: bool = False,
+    leg_merit: bool = False,
+    **o: Any,
+) -> dict[str, Any]:
+    """Evaluate venue routing, algo, RPM headroom & ADR-0029 three-tier live posture."""
     p = _resolve_venue(venue_id)
     algo, rr = o.get("algo", "STOP_LIMIT"), o.get("requested_rpm")
     req24 = bool(o.get("require_24x5_overnight", False))
@@ -261,9 +330,26 @@ def inspect_venue_capability(venue_id: str, **o: Any) -> dict[str, Any]:
         rsn.append(f"algo={algo} restricted to IBKR routing")
     if req24 and not p.supports_extended_overnight_24x5:
         rsn.append(f"24/5 overnight session unsupported on {p.routing_tier}")
-    cap_ok, exec_now = not rsn, p.environment == "PAPER" and not p.live_execution_enabled
+    cap_ok = not rsn
+    exec_now = _intent_granted(
+        p,
+        intent=intent,
+        autonomous_opt_in=autonomous_opt_in,
+        leg_merit=leg_merit,
+    )
     if not exec_now:
-        rsn.append("LIVE execution hard-refused (live_execution_enabled=False)")
+        if p.environment == "LIVE" and p.venue_id == LIVE_TIERED_VENUE_ID:
+            if intent == "AUTONOMOUS_ENTRY":
+                rsn.append(
+                    "LIVE Tier 3 autonomous entry refused "
+                    "(live_execution_enabled=False; Tiers 1-2 granted via ADR-0029)"
+                )
+            else:
+                rsn.append(
+                    f"LIVE intent {intent!r} refused on {p.venue_id} (live_execution_enabled=False)"
+                )
+        else:
+            rsn.append("LIVE execution hard-refused (live_execution_enabled=False)")
     return {
         "venue_id": p.venue_id,
         "broker": p.broker,
@@ -279,16 +365,34 @@ def inspect_venue_capability(venue_id: str, **o: Any) -> dict[str, Any]:
         "reasons": rsn,
         "exit_reserve_rpm": res_rpm,
         "active_entry_rpm": p.max_rpm - res_rpm,
+        **_venue_intent_posture(p),
     }
 
 
-def validate_venue_order_capability(venue_id: str, **o: Any) -> ExecutionVenueProfile:
-    """Enforce venue capabilities and fail closed on LIVE execution profiles."""
-    st = inspect_venue_capability(venue_id, **o)
+def validate_venue_order_capability(
+    venue_id: str,
+    *,
+    intent: VenueOrderIntent = "AUTONOMOUS_ENTRY",
+    autonomous_opt_in: bool = False,
+    leg_merit: bool = False,
+    **o: Any,
+) -> ExecutionVenueProfile:
+    """Enforce venue capabilities; LIVE returns only for a tier-granted intent (default refuses).
+
+    PAPER ignores ``intent``. LIVE returns for an intent in ``LIVE_VENUE_INTENT_GRANTS``, or for
+    ``AUTONOMOUS_ENTRY`` on the tiered venue when both flags are literally ``True``.
+    """
+    st = inspect_venue_capability(
+        venue_id,
+        intent=intent,
+        autonomous_opt_in=autonomous_opt_in,
+        leg_merit=leg_merit,
+        **o,
+    )
     if not st["capability_ok"]:
         raise ValueError("; ".join(st["reasons"]))
     prof = _resolve_venue(venue_id)
-    if prof.environment == "LIVE" or not st["executable_now"]:
+    if not st["executable_now"]:
         raise PermissionError(f"Refused live profile {venue_id!r}: live_execution_enabled=False")
     return prof
 
@@ -480,6 +584,7 @@ def build_venue_order_handle_spec(
         "paper_only": prof.environment == "PAPER",
         "live_execution_enabled": prof.live_execution_enabled,
         "executable_now": prof.environment == "PAPER" and not prof.live_execution_enabled,
+        **_venue_intent_posture(prof),
     }
 
 
@@ -1089,7 +1194,7 @@ def compute_non_noise_min_trail_spec(
         "max_rpm": int(venue_handle["max_rpm"]),
         "exit_reserve_rpm": int(venue_handle["exit_reserve_rpm"]),
         "trailing_modify_cadence_secs": float(venue_handle["trailing_modify_cadence_secs"]),
-        "reentry_max_attempts_per_session": 3,
+        "reentry_max_attempts_per_session": REENTRY_MAX_ATTEMPTS_PER_SESSION,
         "exit_reserve_protected": True,
     }
     return {

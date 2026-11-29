@@ -91,16 +91,35 @@ def test_engine_backbone_and_venue_live_refusals() -> None:
         assert st["risk_engine"]["bypass"] is False
         assert st["sessions_24x5"] == ["AFTER_HOURS", "OVERNIGHT", "PRE_MARKET", "RTH"]
 
-    for live_venue in (
-        "IBKR_LIVE_3000",
-        "ALPACA_LIVE_PRO_LINE_1000",
-        "ALPACA_LIVE_ELITE_SMART_ROUTER",
-    ):
+    for live_venue in ("IBKR_LIVE_3000", "ALPACA_LIVE_ELITE_SMART_ROUTER"):
         with pytest.raises(PermissionError):
             mcp_srv.get_engine_backbone_status(live_venue)
         rep = mcp_srv.inspect_venue_profile(live_venue)
         assert rep["allowed"] is False and rep["executable_now"] is False
         assert "LIVE execution hard-refused (live_execution_enabled=False)" in rep["reasons"]
+        rep_prot = mcp_srv.inspect_venue_profile(live_venue, intent="PROTECTIVE")
+        assert rep_prot["allowed"] is False and rep_prot["executable_now"] is False
+
+    # ADR-0029: ALPACA_LIVE_PRO_LINE_1000 refuses default Tier-3 autonomous entry while granting
+    # Tiers 1-2 standing authorization (READ_ONLY, PROTECTIVE, OWNER_LINEAGE_ENTRY,
+    # OPERATOR_CONFIRMED_ENTRY) with live_execution_enabled=False.
+    with pytest.raises(PermissionError):
+        mcp_srv.get_engine_backbone_status("ALPACA_LIVE_PRO_LINE_1000")
+    pro_t3 = mcp_srv.inspect_venue_profile("ALPACA_LIVE_PRO_LINE_1000")
+    assert pro_t3["allowed"] is False and pro_t3["executable_now"] is False
+    assert pro_t3["live_execution_enabled"] is False
+    assert any("Tiers 1-2 granted via ADR-0029" in r for r in pro_t3["reasons"])
+    assert pro_t3["live_tiers"] == {
+        "tier1_protective": True,
+        "tier2_operator_confirmed": True,
+        "tier3_autonomous_default": False,
+    }
+    for standing_intent in ("READ_ONLY", "PROTECTIVE", "OPERATOR_CONFIRMED_ENTRY"):
+        pro_standing = mcp_srv.inspect_venue_profile(
+            "ALPACA_LIVE_PRO_LINE_1000", intent=standing_intent
+        )
+        assert pro_standing["allowed"] is True and pro_standing["executable_now"] is True
+        assert pro_standing["reasons"] == [] and pro_standing["live_execution_enabled"] is False
 
     assert mcp_srv.inspect_venue_profile("ALPACA_PAPER_200", algo="DMA")["allowed"] is False
     assert (
