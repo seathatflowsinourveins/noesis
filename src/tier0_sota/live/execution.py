@@ -462,8 +462,7 @@ REBUILD_RETRY_HOLD_SECS = 60.0
 # Exit ladder (R4): the collar widens one rung per EXIT_LADDER_ATTEMPTS_PER_RUNG spent exit
 # orders and per rejected or refused exit, up to EXIT_LADDER_MAX_COLLAR_MULT times the session
 # collar. After MAX_SUPERVISED_EXIT_ATTEMPTS orders or EXIT_LADDER_MAX_REFUSALS refusals the
-# exit becomes a close-position-equivalent market order (at most CLOSE_RUNG_MAX_ATTEMPTS of
-# them); after that the guard carries a protection fault and sends nothing more.
+# final attempts use the most aggressive session-eligible order; exhaustion raises a guard fault.
 EXIT_LADDER_ATTEMPTS_PER_RUNG = 4
 EXIT_LADDER_MAX_COLLAR_MULT = 3
 EXIT_LADDER_MAX_REFUSALS = 3
@@ -508,8 +507,8 @@ _IMMEDIATE_ALERT_FAULT_CODES = frozenset({"EXIT_LADDER_EXHAUSTED"})
 # Stated in the coverage record: what an off-hours exit can and cannot do.
 _OFFHOURS_EXIT_NOTE = (
     "Outside the regular session a resting stop or trailing stop does not trigger: the exits "
-    "are the supervisor's collared limit orders. The last ladder rung is a market DAY order, "
-    "which the broker queues for the next regular open."
+    "are the supervisor's collared limit orders, including the final rung. Resting stops "
+    "arm at the next regular open."
 )
 _HARNESS_STOP_PREFIX = "stop-"
 _HARNESS_EXIT_PREFIX = "exit-"
@@ -662,6 +661,11 @@ def _should_cancel_stale_exit_for_repeg(
             return True, f"CROSS_SESSION_{created_session}_TO_{session}"
     if session == "RTH" and getattr(existing, "extended_hours", False) is True:
         return True, "EXTENDED_HOURS_EXIT_IN_RTH"
+    if (
+        session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
+        and _order_type_text(existing) == "market"
+    ):
+        return True, "MARKET_EXIT_OUTSIDE_RTH"
     age_secs = _order_age_secs(existing, now_utc, last_submit_mono)
     if age_secs is None or age_secs < min_age_secs:
         return False, ""
@@ -833,6 +837,7 @@ class Guard:
     next_exit_attempt_mono: float = 0.0
     stop_attach_fault_count: int = 0
     next_stop_attach_mono: float = 0.0
+    native_stop_waiting_for_price: bool = False
     last_stop_replace_mono: float = 0.0
     side_flip_detected: bool = False
     lifecycle_closed: bool = False
@@ -1558,8 +1563,7 @@ class Guard:
         """Drive the triggered exit to flat from broker truth, up a bounded ladder.
 
         The quantity is what the broker says is held, never ``filled - covered``. A rejected,
-        refused or spent exit climbs the ladder (wider collar, then a close-position-equivalent
-        market order, then a protection fault) instead of raising or returning forever.
+        refused or spent exit climbs the ladder within the current session's order types.
         """
         long = self.side == "LONG"
         self.fetch()
@@ -1730,7 +1734,7 @@ class Guard:
         exit_req: LimitOrderRequest | MarketOrderRequest
         exit_order_type: str
         exit_record_price: float
-        if session == "RTH" or closing:
+        if session == "RTH":
             exit_req = MarketOrderRequest(
                 symbol=self.symbol,
                 qty=float(qty),
@@ -1955,6 +1959,7 @@ def drive_guard_price(
     *,
     trade_ts: Any,
     source: Literal["STREAM", "REST"] = "STREAM",
+    now_utc: datetime | None = None,
 ) -> bool:
     """Feed one print to a guard (R2); True when the guard acted on it.
 
@@ -1998,6 +2003,18 @@ def drive_guard_price(
     if (guard.protection_fault_code or "").startswith(_SUPERVISION_FAULT_PREFIX):
         guard.protection_fault_code = None
         guard.protection_fault_count = 0
+    if (
+        guard.native_stop_waiting_for_price
+        and session != "CLOSED"
+        and stamp is not None
+        and (last is None or stamp > last)
+        and 0
+        <= ((now_utc or datetime.now(UTC)) - stamp).total_seconds()
+        <= SYNTHETIC_PRICE_AGE_MAX_SECS
+        and engine.classify_us_equity_session_et(int(stamp.timestamp() * 1_000_000_000)) == session
+        and not runner._at_or_through(price, guard.stop, long=guard.side == "LONG")
+    ):
+        guard.native_stop_waiting_for_price = False
     return True
 
 
@@ -2239,6 +2256,18 @@ def _note_stop_fault(
     """Count a refused stop order, back the guard off and return the action tag."""
     guard.stop_attach_fault_count += 1
     msg = str(exc).lower()
+    if exc.status_code == 422 and (
+        "stop price must be less than current price" in msg
+        or "stop price must be greater than current price" in msg
+    ):
+        # The broker's native stop validation price can differ from Position.current_price.
+        # A new session-eligible print must supersede this refusal before another attach.
+        guard.native_stop_waiting_for_price = True
+        lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
+        LOG.warning(
+            "Native stop crossed broker validation price for %s on %s", guard.symbol, lane.account
+        )
+        return "STOP_AT_OR_THROUGH_BROKER_PRICE"
     insufficient_qty = "insufficient qty" in msg or "held_for_orders" in msg
     opposite_side = "wash trade" in msg or (
         exc.status_code == 403 and opposite_side_resting and not insufficient_qty
@@ -2291,6 +2320,7 @@ def _ensure_guard_stop_coverage(
     *,
     position_qty: Decimal,
     qty_available: Decimal | None,
+    current_price: Decimal | None,
     open_orders: list[Any],
     session: str,
     now_utc: datetime,
@@ -2418,6 +2448,13 @@ def _ensure_guard_stop_coverage(
         attach_qty = min(target_own, available)
         if attach_qty < 1:
             return [tag + "UNCOVERED_NO_QTY_AVAILABLE"]
+        if guard.native_stop_waiting_for_price or (
+            current_price is not None
+            and runner._at_or_through(current_price, guard.stop, long=guard.side == "LONG")
+        ):
+            # A resting stop at this level is invalid. Preserve the ratchet and let a
+            # session-eligible trade print drive the supervised exit.
+            return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
         if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
             return [tag + gate]
         stop_req = StopOrderRequest(
@@ -2498,6 +2535,12 @@ def _ensure_guard_stop_coverage(
             lane.counters.get("stop_replace_deferred_total", 0) + 1
         )
         return [tag + "REPLACE_THROTTLED"]
+    replace_price = guard.stop if behind else stop_px
+    if guard.native_stop_waiting_for_price or (
+        current_price is not None
+        and runner._at_or_through(current_price, replace_price, long=guard.side == "LONG")
+    ):
+        return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
     if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
         return [tag + gate]
     filled = Decimal(str(getattr(stop_order, "filled_qty", None) or "0"))
@@ -2506,7 +2549,7 @@ def _ensure_guard_stop_coverage(
             stop_order.id,
             ReplaceOrderRequest(
                 qty=int(new_qty + filled),
-                stop_price=float(guard.stop if behind else stop_px),
+                stop_price=float(replace_price),
                 # The replacement is a new order: it keeps the harness's own id form.
                 client_order_id=guard._next_stop_client_id(),
             ),
@@ -2609,6 +2652,7 @@ def ensure_native_protective_stops(
                     guard,
                     position_qty=abs_qty,
                     qty_available=_available_qty(pos, long=side == "LONG"),
+                    current_price=runner._positive_decimal(getattr(pos, "current_price", None)),
                     open_orders=open_orders,
                     session=session,
                     now_utc=now_utc,
@@ -2705,6 +2749,45 @@ def _position_identity(pos: Any) -> tuple[str, risk.Side, Decimal] | None:
     return sym, side, abs(raw_qty)
 
 
+def _synthetic_coverage_gap(
+    guard: Guard | None, session: str, now_utc: datetime, now_mono: float
+) -> str:
+    """Explain which current-session evidence is missing for a supervised whole-share exit."""
+    if session == "CLOSED":
+        return "MARKET_CLOSED"
+    if guard is None:
+        return "NO_GUARD"
+    if guard.protection_fault_code:
+        return guard.protection_fault_code
+    stamp = guard.last_trade_ts
+    if stamp is None or not guard.last_price_mono:
+        return "NO_CONFIRMED_PRICE"
+    age = (now_utc - stamp).total_seconds()
+    if not 0 <= age <= SYNTHETIC_PRICE_AGE_MAX_SECS or (
+        guard.price_age_secs(now_mono) > SYNTHETIC_PRICE_AGE_MAX_SECS
+    ):
+        return "DATA_STALE"
+    if engine.classify_us_equity_session_et(int(stamp.timestamp() * 1_000_000_000)) != session:
+        return "PRICE_OUTSIDE_SESSION"
+    if guard.heartbeat_age_secs(now_mono) > SYNTHETIC_HEARTBEAT_MAX_SECS:
+        return "HEARTBEAT_STALE"
+    if session == "OVERNIGHT":
+        if not _consume_read_slot(guard.lane, time.time()):
+            return "OVERNIGHT_ELIGIBILITY_UNVERIFIED"
+        try:
+            asset = guard.lane.trading_client.get_asset(guard.symbol)
+        except (APIError, OSError):
+            return "OVERNIGHT_ELIGIBILITY_UNVERIFIED"
+        attrs = getattr(asset, "attributes", None) or ()
+        if (
+            not getattr(asset, "tradable", False)
+            or "overnight_tradable" not in attrs
+            or "overnight_halted" in attrs
+        ):
+            return "ASSET_NOT_OVERNIGHT_TRADABLE"
+    return ""
+
+
 def _coverage_rows(
     farm: PaperFarmCoordinator,
     guards: Mapping[str, Guard],
@@ -2712,13 +2795,14 @@ def _coverage_rows(
     open_orders: Mapping[str, list[Any] | None],
     *,
     session: str,
+    now_utc: datetime,
     ineligible: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Per-position share protection from broker truth, and the positions that hold entries.
 
-    Native cover is the unfilled quantity of resting exit-side GTC stops (stop, stop-limit or
-    trailing; never a DAY stop or a ``held`` leg), capped at the whole-share position. What it
-    leaves open is synthetically supervised when a guard of the same lane and side has a
+    Native cover in RTH is the unfilled quantity of resting exit-side GTC stops (stop, stop-limit
+    or trailing), capped at the whole-share position. Outside RTH those stops are dormant.
+    The remainder is synthetically supervised when a guard of the same lane and side has a
     confirmed price no older than ``SYNTHETIC_PRICE_AGE_MAX_SECS`` and was looked at within
     ``SYNTHETIC_HEARTBEAT_MAX_SECS``, in a session in which an exit can execute; the rest is
     unprotected. Guards only classify that remainder: no share count comes from a guard.
@@ -2741,22 +2825,38 @@ def _coverage_rows(
             whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
             exit_side = "sell" if side == "LONG" else "buy"
             working = _exit_side_orders(lane_orders or (), sym, exit_side)
-            native = Decimal("0")
+            resting = Decimal("0")
+            exit_qty = Decimal("0")
             stop_ids: list[str] = []
             for order in working:
-                if not _is_resting_cover_stop(order):
+                if _enum_text(getattr(order, "status", "")) not in {
+                    "new",
+                    "accepted",
+                    "partially_filled",
+                    "pending_replace",
+                }:
+                    # A replacement successor holds no shares until accepted.
                     continue
-                if _enum_text(getattr(order, "status", "")) == "pending_new":
-                    # Replacement successor holds 0 shares until active; predecessor holds.
+                remaining = _order_remaining_qty(order) or Decimal("0")
+                kind = _order_type_text(order)
+                tif = _enum_text(getattr(order, "time_in_force", None))
+                if tif == "gtc" and (
+                    kind in _STOP_ORDER_TYPES or kind == _TRAILING_STOP_ORDER_TYPE
+                ):
+                    resting += remaining
+                    stop_ids.append(str(getattr(order, "id", "") or ""))
                     continue
-                remaining = _order_remaining_qty(order)
-                native += remaining if remaining is not None else Decimal(whole)
-                stop_ids.append(str(getattr(order, "id", "") or ""))
-            native_shares = min(whole, int(native.to_integral_value(rounding=ROUND_FLOOR)))
-            exit_in_flight = any(
-                str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
-                for order in working
-            )
+                if not str(getattr(order, "client_order_id", "")).startswith(_HARNESS_EXIT_PREFIX):
+                    continue
+                if (session == "RTH" and kind in {"market", "limit"}) or (
+                    session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
+                    and kind == "limit"
+                    and getattr(order, "extended_hours", False) is True
+                    and tif in {"day", "gtc"}
+                ):
+                    exit_qty += remaining
+            resting_shares = min(whole, int(resting))
+            native_shares = resting_shares if session == "RTH" else 0
             guard = guards.get(sym)
             if guard is not None and (
                 guard.lane is not lane or guard.lifecycle_closed or guard.side != side
@@ -2766,14 +2866,12 @@ def _coverage_rows(
             heartbeat_age = guard.heartbeat_age_secs(now_mono) if guard is not None else None
             remainder = whole - native_shares
             reason = ""
-            if guard is None:
-                reason = "NO_GUARD"
-            elif session == "CLOSED":
-                reason = "MARKET_CLOSED_NO_NATIVE_STOP"
-            elif price_age is not None and price_age > SYNTHETIC_PRICE_AGE_MAX_SECS:
-                reason = "DATA_STALE"
-            elif heartbeat_age is not None and heartbeat_age > SYNTHETIC_HEARTBEAT_MAX_SECS:
-                reason = "HEARTBEAT_STALE"
+            if remainder:
+                reason = (
+                    _synthetic_coverage_gap(guard, session, now_utc, now_mono)
+                    if lane_orders is not None
+                    else "ORDERS_UNREADABLE"
+                )
             synthetic_shares = 0 if reason else remainder
             unprotected_shares = remainder - synthetic_shares
             if whole < 1:
@@ -2793,13 +2891,15 @@ def _coverage_rows(
                     "side": side,
                     "position_qty": str(abs_qty),
                     "whole_shares": whole,
+                    "resting_stop_shares": resting_shares,
                     "natively_protected_shares": native_shares,
                     "synthetically_supervised_shares": synthetic_shares,
                     "unprotected_shares_count": unprotected_shares,
                     "fractional_unprotected_qty": str(abs_qty - whole),
                     "mode": mode,
                     "unprotected_reason": reason if unprotected_shares else None,
-                    "exit_in_flight": exit_in_flight,
+                    "exit_in_flight": exit_qty > 0,
+                    "exit_in_flight_shares": min(whole, int(exit_qty)),
                     "orders_readable": lane_orders is not None,
                     "native_stop_order_ids": sorted(stop_ids),
                     "guard_client_order_id": guard.client_id if guard is not None else None,
@@ -2819,7 +2919,11 @@ def _coverage_rows(
             if (
                 whole >= 1
                 and key not in skipped
-                and (guard is None or (native_shares < whole and not exit_in_flight))
+                and (
+                    guard is None
+                    or resting_shares + exit_qty < whole
+                    or (session != "CLOSED" and unprotected_shares > 0)
+                )
             ):
                 gaps.append(key)
     rows.sort(key=lambda row: (row["account"], row["symbol"]))
@@ -2870,6 +2974,7 @@ def build_lossless_coverage_record(
     last_feed_trade: Mapping[Any, datetime],
     open_orders: Mapping[str, list[Any] | None] | None = None,
     ineligible: Mapping[str, Any] | None = None,
+    coverage_rows: tuple[list[dict[str, Any]], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Lossless coverage record (R12), schema ``tier0.lossless-coverage.v1``.
 
@@ -2891,8 +2996,14 @@ def build_lossless_coverage_record(
         )
         for acct, lane in farm.lanes.items()
     }
-    rows, gaps = _coverage_rows(
-        farm, guards, positions, orders_by_acct, session=session, ineligible=ineligible
+    rows, gaps = coverage_rows or _coverage_rows(
+        farm,
+        guards,
+        positions,
+        orders_by_acct,
+        session=session,
+        now_utc=now_utc,
+        ineligible=ineligible,
     )
     fractional = sum((Decimal(row["fractional_unprotected_qty"]) for row in rows), Decimal("0"))
     unprotected = sum(row["unprotected_shares_count"] for row in rows)
@@ -2943,7 +3054,12 @@ def build_lossless_coverage_record(
         "inputs_hash": hashlib.sha256(
             json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest(),
-        "all_shares_protected": unprotected == 0 and fractional == 0,
+        "all_shares_protected": (
+            unprotected == 0
+            and fractional == 0
+            and not inputs["orders_unreadable"]
+            and set(positions) >= set(farm.required_accounts)
+        ),
         "position_shares_total": sum(row["whole_shares"] for row in rows),
         "natively_protected_shares": sum(row["natively_protected_shares"] for row in rows),
         "synthetically_supervised_shares": sum(
@@ -3475,6 +3591,7 @@ def adopt_unmanaged_broker_positions(
                     guard,
                     position_qty=abs_qty,
                     qty_available=_available_qty(pos, long=is_long),
+                    current_price=runner._positive_decimal(getattr(pos, "current_price", None)),
                     open_orders=lane_open_orders,
                     session=active_session,
                     now_utc=now,
@@ -3531,6 +3648,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.next_exit_attempt_mono = prev.next_exit_attempt_mono
     guard.stop_attach_fault_count = int(prev.stop_attach_fault_count)
     guard.next_stop_attach_mono = prev.next_stop_attach_mono
+    guard.native_stop_waiting_for_price = prev.native_stop_waiting_for_price
     guard.last_stop_replace_mono = prev.last_stop_replace_mono
     # Data-plane and regime-flip state belongs to the lifecycle, not to one guard object.
     guard.last_trade_ts = prev.last_trade_ts
@@ -3983,7 +4101,9 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         sym = raw_sym.strip().upper()
         if sym in active_guards:
             continue
-        if not _guard_broker_flat_confirmed(prev_guard, positions=positions):
+        if not set(farm.required_accounts).issubset(positions) or not _guard_broker_flat_confirmed(
+            prev_guard, positions=positions
+        ):
             continue
         # Confirm CrossLaneSymbolLock is released on flat close.
         if farm.symbol_lock.snapshot().get(sym) == prev_guard.lane.account:
@@ -3992,10 +4112,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             continue
 
         closed_symbols.append(sym)
-        eligible_after = (
-            prev_guard.reentry_eligible_after_utc
-            or (now + timedelta(seconds=RAPID_REENTRY_COOLDOWN_SECS)).isoformat()
-        )
+        eligible_after = (now + timedelta(seconds=RAPID_REENTRY_COOLDOWN_SECS)).isoformat()
         reentry_cooldowns[sym] = RapidReentryCooldown(
             symbol=sym,
             closed_side=prev_guard.side,
@@ -4168,7 +4285,8 @@ def admit_pending_reverse_on_tick(
     positions = refresh_accounts(farm, now, session, publish=False) or {}
     lock_snap_live = farm.symbol_lock.snapshot()
     if (
-        sym in lock_snap_live
+        not set(farm.required_accounts).issubset(positions)
+        or sym in lock_snap_live
         or src_sym in lock_snap_live
         or any(
             sym in (acct_pos or {}) or src_sym in (acct_pos or {})
@@ -4783,9 +4901,15 @@ def run_execution(
             orders: dict[str, list[Any] | None] = {
                 acct: lane_orders for acct, (_positions, lane_orders) in snapshots.items()
             }
-            complete = set(snapshots) == set(farm.lanes)
+            complete = set(snapshots) >= set(farm.required_accounts)
             rows, gaps = _coverage_rows(
-                farm, guards, positions, orders, session=sess, ineligible=adoption_skips
+                farm,
+                guards,
+                positions,
+                orders,
+                session=sess,
+                now_utc=now_dt + timedelta(microseconds=clock_offset_ns // 1000),
+                ineligible=adoption_skips,
             )
             if complete:
                 if gaps:
@@ -4832,9 +4956,10 @@ def run_execution(
                 last_feed_trade=last_feed_trade,
                 open_orders=orders,
                 ineligible=adoption_skips,
+                coverage_rows=(rows, gaps),
             )
             record["complete"] = complete
-            record["accounts_not_read"] = sorted(set(farm.lanes) - set(snapshots))
+            record["accounts_not_read"] = sorted(set(farm.required_accounts) - set(snapshots))
             if not complete:
                 # A lane that was not read attests nothing about its shares.
                 record["all_shares_protected"] = False
@@ -5239,7 +5364,11 @@ def run_execution(
             # R2: a guard acts on any print that is not older than the last one it saw. No
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
             if drive_guard_price(
-                guards[sym], Decimal(str(trade.price)), session, trade_ts=trade.timestamp
+                guards[sym],
+                Decimal(str(trade.price)),
+                session,
+                trade_ts=trade.timestamp,
+                now_utc=datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000),
             ):
                 stamp = _as_utc(trade.timestamp)
                 if stamp is not None:
@@ -5649,6 +5778,7 @@ def run_execution(
                 sess,
                 trade_ts=getattr(trade, "timestamp", None),
                 source="REST",
+                now_utc=datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000),
             )
 
     def refresh_data_stale(sess: str) -> None:

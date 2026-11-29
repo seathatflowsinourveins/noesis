@@ -5411,13 +5411,8 @@ def build_tv_compounding_manifest(
         "starred_frontier_landscape_summary": frontier_sum,
         "l15_formal_audit_summary": l15_sum,
         "finos_command_center_summary": {
-            "tabs_count": 5,
-            "widgets_count": 26,
-            "plugins": [
-                "@finos-workspace/ag-grid@2.3.0",
-                "@finos-workspace/plotly-charts@2.5.0",
-                "@finos-workspace/mermaid@1.0.0",
-            ],
+            "widget_catalog_url": "http://127.0.0.1:6900/widgets.json",
+            "plugins": ["@finos-workspace/ag-grid@2.3.0"],
         },
         "active_engine_positions_count": int(lanes_sum.get("active_positions_count") or 0),
         "coordinated_presets_count": int(lanes_sum.get("coordinated_presets_count") or 0),
@@ -6403,19 +6398,9 @@ def build_tv_layout_blueprints(
             "duckdb_sql_ui_url": "http://127.0.0.1:4213/",
             "grafana_url": "http://127.0.0.1:3001/",
             "alertmanager_url": "http://127.0.0.1:9093/",
-            "widgets_count": 26,
-            "plugins": [
-                "@finos-workspace/ag-grid@2.3.0",
-                "@finos-workspace/plotly-charts@2.5.0",
-                "@finos-workspace/mermaid@1.0.0",
-            ],
-            "tabs": [
-                "Live Movers & 24/5 Execution",
-                "TV Half-Auto Cockpit & Watchlist",
-                "Order Presets Landscape (24/5 & 8-Setup)",
-                "Engine Sync, Layouts, Pine v6 & MCPs",
-                "Starred Repos & Frontier Landscape (L10-L15)",
-            ],
+            "app_catalog_url": "http://127.0.0.1:6900/apps.json",
+            "widget_catalog_url": "http://127.0.0.1:6900/widgets.json",
+            "plugins": ["@finos-workspace/ag-grid@2.3.0"],
         },
         "mcp_ecosystem": {
             "repo_4_stdio_parity": ["codebase-memory", "xerj", "nautilus-engine", "edgartools"],
@@ -6588,25 +6573,12 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         f"{cloud_line}"
         f"{frontier_line}"
         f"{l15_line}\n"
-        "## 1. Real FINOS / OpenBB Workspace 5-Tab Command Center "
-        "(`http://localhost:1420/`, 26 Widgets · `@finos-workspace/ag-grid`, "
-        "`@finos-workspace/plotly-charts`, `@finos-workspace/mermaid`)\n"
-        "- **Tab 1 — Live Movers & 24/5 Execution:** Macro regime KPIs + Plotly "
-        "Movers/RVOL/Darkpool TRF chart + Live Movers + 24/5 Guards + Paper Farm + "
-        "Historical Early-Mover First-Detection Audit (`tier0_early_mover_historical_audit`).\n"
-        "- **Tab 2 — TV Half-Auto Cockpit & Watchlist:** Live Order Tickets + Plotly "
-        "4-Tier R-Lock Stop Envelope chart + Staged Presets + 7-Section Watchlist.\n"
-        "- **Tab 3 — Order Presets Landscape (24/5 & 8-Setup):** 1000/3000 rpm Venue "
-        "Handle Matrix + 3x4 Session Matrix + 4-Tier R-Lock Ladder + 8-Setup Playbook "
-        "+ 24/5 Lossless Trailing Presets (`tier0_tv_lossless_24x5_presets`) + Per-Symbol Cards.\n"
-        "- **Tab 4 — Engine Sync, Layouts, Pine v6 & MCPs:** Bidirectional TV <-> "
-        "Paper Farm Coordination + Live TradingView Cloud MCP Sync Receipt "
-        "(`tier0_tv_cloud_mcp_sync`) + this live Layout/MCP Quickstart.\n"
-        "- **Tab 5 — Starred Repos & Frontier Landscape (L10-L15):** Live Architecture "
-        "Mermaid Flowchart (`tier0_live_architecture_mermaid`, `@finos-workspace/mermaid`) + "
-        "NVDA Premarket Candlestick & 4-Tier Rungs (`tier0_nvda_premarket_candlestick_rungs`) + "
-        "Starred Frontier Alpha Matrix (`tier0_starred_frontier_alpha_matrix`) + "
-        "L15 Formal & Alertmanager `:9093` Audit (`tier0_l15_formal_and_alerting_audit`).\n\n"
+        "## 1. FINOS Workspace and OpenBB\n\n"
+        "Open FINOS Workspace at `http://localhost:1420/` for native data grids. "
+        "The backend publishes its current layout at `http://127.0.0.1:6900/apps.json` "
+        "and its widget catalog at `http://127.0.0.1:6900/widgets.json`. "
+        "Use TradingView Supercharts for price charts and Dagster Asset Lineage "
+        "for asset dependencies.\n\n"
         "## 2. Native TradingView Multi-Pane Layouts (Zero CDP)\n"
         "- **Layout A (Default 4-Pane Active):** Top-Left `AMEX:SPY` `5m` "
         "(`tier0_market_regime.pine`) · "

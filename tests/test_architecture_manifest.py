@@ -130,8 +130,13 @@ def test_layers_l0_to_l10_and_spdx_firewall() -> None:
 
     ast_rules_text = (REPO_ROOT / "rules" / "zero_self_invention.yml").read_text(encoding="utf-8")
     rule_ids = re.findall(r"(?m)^id:\s*(\S+)", ast_rules_text)
-    assert len(rule_ids) == 24 and len(set(rule_ids)) == 24
+    assert len(rule_ids) == 27 and len(set(rule_ids)) == 27
     assert "no-handbuilt-plotly-chart" in rule_ids
+    assert {
+        "no-custom-dashboard-client",
+        "no-custom-dashboard-widget",
+        "no-custom-dashboard-markdown",
+    } <= set(rule_ids)
     assert "no-broker-mutation-outside-lane-choke-point" in rule_ids
     assert "single-live-broker-client-site" in rule_ids
 
@@ -1217,7 +1222,8 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     assert qc["native_24x5_boats_overnight_supported"] is False
 
     marimo = res["honest_marimo_boundary"]
-    assert marimo["off_repo_only"] is True
+    assert marimo["isolated_tool_environment"] is True
+    assert (REPO_ROOT / marimo["source"]).is_file()
     assert marimo["replaces_upstream_dashboards"] is False
 
     carveout = res["active_loopback_docker_agpl_carveout"]

@@ -356,6 +356,19 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
     # 2. Broker confirms flat: position gone, child order filled -> lock released, reverse enqueued.
     pa1.positions.clear()
     guard.child.status = SimpleNamespace(value="filled")
+    # The exit spent two minutes awaiting settlement after its first stop trigger.
+    guard.reentry_eligible_after_utc = (now - timedelta(seconds=60)).isoformat()
+    incomplete = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={"ALPACA_PA2": {}},
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    assert incomplete["closed_symbols"] == [] and cooldowns == {} and pending_reverses == {}
     rec_flat = execution.reconcile_closed_guards_for_reverse_and_reentry(
         farm,
         prev_guards={"NVDA": guard},
@@ -373,6 +386,8 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
     assert pending_reverses["NVDA"].reverse_side == "SHORT"
     assert pending_reverses["NVDA"].reverse_origin == "DIRECT_SHORT_ETB"
     assert cooldowns["NVDA"].closed_side == "LONG"
+    assert not cooldowns["NVDA"].is_ready(now + timedelta(seconds=59))
+    assert cooldowns["NVDA"].is_ready(now + timedelta(seconds=60))
 
     # 3. Next fresh tick dispatches NVDA SHORT with native OTO stop & increments counter.
     active_guards: dict[str, execution.Guard] = {}

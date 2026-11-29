@@ -8341,19 +8341,20 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
 
     from tier0_sota.live.performance import record_paper_farm_telemetry
 
-    # 1. Absent manifest -> graceful zero/protected defaults (no false alert firing).
+    # Without an observer, coverage and even the number of open positions are unknown.
     m_absent = aggregate_paper_farm_performance(tmp_path)
     assert m_absent["live_tier1_telemetry"]["present"] is False
-    assert m_absent["live_tier1_telemetry"]["unprotected_shares_count"] == 0.0
-    assert m_absent["live_tier1_telemetry"]["extended_hours_protected_ratio"] == 1.0
-    assert m_absent["live_tier1_telemetry"]["all_shares_protected"] is True
+    assert m_absent["live_tier1_telemetry"]["unprotected_shares_count"] is None
+    assert m_absent["live_tier1_telemetry"]["extended_hours_protected_ratio"] is None
+    assert m_absent["live_tier1_telemetry"]["all_shares_protected"] is None
     assert "data" not in m_absent["finos_openbb"]
     assert "layout" not in m_absent["finos_openbb"]
     tel_absent = record_paper_farm_telemetry(m_absent)
-    assert "tier0_live_unprotected_shares_count 0.0" in tel_absent["prometheus_text"]
-    assert "tier0_live_extended_hours_protected_ratio 1.0" in tel_absent["prometheus_text"]
-    assert "tier0_live_open_positions_count 0.0" in tel_absent["prometheus_text"]
-    assert "tier0_live_all_shares_protected 1.0" in tel_absent["prometheus_text"]
+    assert "tier0_live_telemetry_present 0.0" in tel_absent["prometheus_text"]
+    assert "tier0_live_unprotected_shares_count NaN" in tel_absent["prometheus_text"]
+    assert "tier0_live_extended_hours_protected_ratio NaN" in tel_absent["prometheus_text"]
+    assert "tier0_live_open_positions_count NaN" in tel_absent["prometheus_text"]
+    assert "tier0_live_all_shares_protected NaN" in tel_absent["prometheus_text"]
 
     # 2. Live Tier-1 manifest with 1 unprotected share & 0 extended-hours stop shares.
     tier1_path = tmp_path / "live_account_tier1_telemetry_manifest.json"
@@ -8393,6 +8394,8 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
     m_gap = aggregate_paper_farm_performance(tmp_path)
     t1 = m_gap["live_tier1_telemetry"]
     assert t1["present"] is True
+    assert t1["observer_reported_session"] == "OVERNIGHT"
+    assert t1["active_session"] == "CLOSED"
     assert t1["open_positions_count"] == 2
     assert t1["unprotected_shares_count"] == 1.0
     assert t1["extended_hours_protected_ratio"] == 0.0
@@ -8400,6 +8403,7 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
 
     tel_gap = record_paper_farm_telemetry(m_gap)
     prom_txt = tel_gap["prometheus_text"]
+    assert "tier0_live_telemetry_present 1.0" in prom_txt
     assert "tier0_live_unprotected_shares_count 1.0" in prom_txt
     assert "tier0_live_extended_hours_protected_ratio 0.0" in prom_txt
     assert "tier0_live_open_positions_count 2.0" in prom_txt
@@ -8410,6 +8414,18 @@ def test_live_tier1_unprotected_share_gauges_and_retired_plotly_dict(tmp_path: P
         "tier0.live.open_positions_count",
         "tier0.live.all_shares_protected",
     }.issubset(set(tel_gap["otel_metric_names"]))
+
+    # An incomplete row set cannot establish a flat account or complete coverage.
+    tier1_path.write_text('{"live_open_positions_count": 1, "open_positions": []}')
+    partial = aggregate_paper_farm_performance(tmp_path)["live_tier1_telemetry"]
+    assert partial["open_positions_count"] == 1
+    assert partial["all_shares_protected"] is None
+    assert partial["unprotected_shares_count"] is None
+
+    tier1_path.write_text('{"live_open_positions_count": 0, "open_positions": []}')
+    flat = aggregate_paper_farm_performance(tmp_path)["live_tier1_telemetry"]
+    assert flat["unprotected_shares_count"] == 0
+    assert flat["all_shares_protected"] is True
 
 
 def test_paper_farm_active_ready_rpm_excludes_unready_ibkr(tmp_path: Path) -> None:

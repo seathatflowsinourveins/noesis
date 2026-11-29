@@ -620,116 +620,117 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
     }
 
 
-def _safe_nonneg_float(raw: Any) -> float | None:
-    if isinstance(raw, bool) or raw is None or raw == "":
+def _live_quantity(raw: Any, *, absolute: bool = False) -> float | None:
+    if isinstance(raw, bool):
         return None
     try:
-        val = float(raw)
-    except (TypeError, ValueError):
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
         return None
-    if val != val or val in (float("inf"), float("-inf")):
-        return None
-    return max(0.0, val)
+    if absolute:
+        value = abs(value)
+    return value if 0 <= value < float("inf") else None
 
 
 def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
-    """Read-only Tier-1 live coverage summary from live_account_tier1_telemetry_manifest.json."""
+    """Summarize the observer snapshot. Missing observations stay unknown."""
     doc = _read_json_safe(manifest_dir / "live_account_tier1_telemetry_manifest.json")
-    if not doc:
-        return {
-            "present": False,
-            "read_only": True,
-            "live_execution_enabled": False,
-            "generated_at_utc": None,
-            "active_session": None,
-            "open_positions_count": 0,
-            "total_open_shares": 0.0,
-            "protected_shares_count": 0.0,
-            "unprotected_shares_count": 0.0,
-            "extended_hours_protected_shares": 0.0,
-            "extended_hours_protected_ratio": 1.0,
-            "all_shares_protected": True,
-        }
+    audit = doc.get("lossless_coverage_audit")
+    totals = (audit if isinstance(audit, dict) else {}) | doc
 
-    raw_audit = doc.get("lossless_coverage_audit")
-    audit: dict[str, Any] = raw_audit if isinstance(raw_audit, dict) else {}
     raw_positions = doc.get("open_positions")
-    positions = (
-        [p for p in raw_positions if isinstance(p, dict)] if isinstance(raw_positions, list) else []
-    )
+    positions = raw_positions if isinstance(raw_positions, list) else []
+    count = _live_quantity(totals.get("live_open_positions_count"))
+    rows_available = isinstance(raw_positions, list) and all(isinstance(p, dict) for p in positions)
+    if rows_available and count is None:
+        count = len(positions)
+    complete_rows = rows_available and count == len(positions)
 
-    raw_pos_cnt = doc.get("live_open_positions_count", audit.get("live_open_positions_count"))
-    open_positions_count = (
-        int(raw_pos_cnt)
-        if isinstance(raw_pos_cnt, (int, float)) and not isinstance(raw_pos_cnt, bool)
-        else len(positions)
-    )
-    open_positions_count = max(0, open_positions_count)
+    def position_sum(field: str) -> float | None:
+        if not complete_rows:
+            return None
+        result = 0.0
+        for position in positions:
+            value = _live_quantity(position.get(field), absolute=field == "qty")
+            if value is None:
+                return None
+            if field == "extended_hours_protective_stop_shares":
+                qty = _live_quantity(position.get("qty"), absolute=True)
+                if qty is None:
+                    return None
+                value = min(value, qty)
+            result += value
+        return result
 
-    pos_qty_sum = 0.0
-    pos_prot_sum = 0.0
-    pos_unprot_sum = 0.0
-    ext_prot_sum = 0.0
-    for pos in positions:
-        raw_qty = pos.get("qty")
-        qty_v = (
-            _safe_nonneg_float(abs(float(raw_qty)))
-            if isinstance(raw_qty, (int, float)) and not isinstance(raw_qty, bool)
-            else 0.0
-        )
-        pos_qty_sum += qty_v or 0.0
-        prot_v = _safe_nonneg_float(pos.get("protected_shares")) or 0.0
-        unprot_v = _safe_nonneg_float(pos.get("unprotected_shares")) or 0.0
-        ext_v = _safe_nonneg_float(pos.get("extended_hours_protective_stop_shares")) or 0.0
-        pos_prot_sum += prot_v
-        pos_unprot_sum += unprot_v
-        ext_prot_sum += min(ext_v, qty_v or 0.0) if (qty_v or 0.0) > 0.0 else ext_v
+    def share_count(total_field: str, position_field: str) -> float | None:
+        value = _live_quantity(totals.get(total_field))
+        return value if value is not None else position_sum(position_field)
 
-    total_shares = _safe_nonneg_float(
-        doc.get("live_total_open_shares", audit.get("live_total_open_shares"))
-    )
-    if total_shares is None:
-        total_shares = pos_qty_sum
+    total = share_count("live_total_open_shares", "qty")
+    protected = share_count("live_protected_shares_count", "protected_shares")
+    unprotected = share_count("live_unprotected_shares_count", "unprotected_shares")
+    if total is not None and protected is not None:
+        unprotected = max(unprotected or 0.0, total - protected)
 
-    protected_shares = _safe_nonneg_float(
-        doc.get("live_protected_shares_count", audit.get("live_protected_shares_count"))
-    )
-    if protected_shares is None:
-        protected_shares = pos_prot_sum
+    extended = position_sum("extended_hours_protective_stop_shares")
+    ratio = _live_quantity(totals.get("extended_hours_protected_ratio"))
+    if ratio is not None:
+        ratio = min(ratio, 1.0)
+    elif total == 0:
+        ratio = 1.0
+    elif total is not None and extended is not None:
+        ratio = round(min(total, extended) / total, 6)
 
-    unprotected_shares = _safe_nonneg_float(
-        doc.get("live_unprotected_shares_count", audit.get("live_unprotected_shares_count"))
-    )
-    if unprotected_shares is None:
-        unprotected_shares = pos_unprot_sum
+    all_protected = None
+    if unprotected is not None:
+        all_protected = unprotected == 0 and totals.get("all_live_shares_protected") is not False
+    elif totals.get("all_live_shares_protected") is False:
+        all_protected = False
 
-    explicit_ext_ratio = _safe_nonneg_float(
-        doc.get("extended_hours_protected_ratio", audit.get("extended_hours_protected_ratio"))
-    )
-    if explicit_ext_ratio is not None:
-        ext_ratio = min(1.0, explicit_ext_ratio)
-    elif total_shares > 0.0:
-        ext_ratio = round(min(ext_prot_sum, total_shares) / total_shares, 6)
-    else:
-        ext_ratio = 1.0
-
-    explicit_all_prot = doc.get("all_live_shares_protected", audit.get("all_live_shares_protected"))
-    all_protected = (unprotected_shares == 0.0) and (explicit_all_prot is not False)
+    generated_at = doc.get("generated_at_utc")
+    session = doc.get("active_session")
+    if isinstance(generated_at, str):
+        try:
+            observed = datetime.fromisoformat(generated_at)
+            if observed.utcoffset() is not None:
+                session = eng.classify_us_equity_session_et(
+                    int(observed.timestamp() * 1_000_000_000)
+                )
+        except (OverflowError, ValueError):
+            session = None
 
     return {
-        "present": True,
-        "read_only": True,
-        "live_execution_enabled": False,
-        "generated_at_utc": doc.get("generated_at_utc"),
-        "active_session": doc.get("active_session"),
-        "open_positions_count": open_positions_count,
-        "total_open_shares": round(total_shares, 6),
-        "protected_shares_count": round(protected_shares, 6),
-        "unprotected_shares_count": round(unprotected_shares, 6),
-        "extended_hours_protected_shares": round(ext_prot_sum, 6),
-        "extended_hours_protected_ratio": round(ext_ratio, 6),
+        "present": bool(doc),
+        "read_only": doc.get("read_only"),
+        "live_execution_enabled": doc.get("live_execution_enabled"),
+        "generated_at_utc": generated_at,
+        "active_session": session,
+        "observer_reported_session": doc.get("active_session"),
+        "open_positions_count": int(count) if count is not None else None,
+        "total_open_shares": total,
+        "protected_shares_count": protected,
+        "unprotected_shares_count": unprotected,
+        "extended_hours_protected_shares": extended,
+        "extended_hours_protected_ratio": ratio,
         "all_shares_protected": all_protected,
     }
+
+
+def _live_coverage_gauges(manifest: dict[str, Any]) -> dict[str, float]:
+    """Use NaN for unknown observations, including archived missing-manifest defaults."""
+    source = manifest.get("live_tier1_telemetry")
+    telemetry = source if isinstance(source, dict) else {}
+    present = telemetry.get("present") is True
+    values = {"telemetry_present": float(present)}
+    for key in (
+        "unprotected_shares_count",
+        "extended_hours_protected_ratio",
+        "open_positions_count",
+        "all_shares_protected",
+    ):
+        value = telemetry.get(key) if present else None
+        values[key] = float(value) if value is not None else float("nan")
+    return values
 
 
 class PaperPerformanceAggregator:
@@ -1566,39 +1567,15 @@ def export_prometheus_metrics(
         registry=reg,
     ).set(float(tv_doc.get("staged_alert_stale_count") or 0))
 
-    live_t1 = manifest.get("live_tier1_telemetry")
-    t1_map: dict[str, Any] = live_t1 if isinstance(live_t1, dict) else {}
-    t1_unprot = float(t1_map.get("unprotected_shares_count") or 0.0)
-    t1_open_pos = float(t1_map.get("open_positions_count") or 0.0)
-    t1_ext_ratio = float(
-        t1_map["extended_hours_protected_ratio"]
-        if "extended_hours_protected_ratio" in t1_map
-        and t1_map["extended_hours_protected_ratio"] is not None
-        else 1.0
-    )
-    t1_all_prot = (
-        1.0 if (t1_unprot == 0.0 and t1_map.get("all_shares_protected") is not False) else 0.0
-    )
-    Gauge(
-        "tier0_live_unprotected_shares_count",
-        "Read-only Tier-1 live account open shares lacking active protective stop coverage",
-        registry=reg,
-    ).set(t1_unprot)
-    Gauge(
-        "tier0_live_extended_hours_protected_ratio",
-        "Read-only Tier-1 live account ratio of open shares covered by extended-hours stops",
-        registry=reg,
-    ).set(t1_ext_ratio)
-    Gauge(
-        "tier0_live_open_positions_count",
-        "Read-only Tier-1 live account open positions count",
-        registry=reg,
-    ).set(t1_open_pos)
-    Gauge(
-        "tier0_live_all_shares_protected",
-        "Read-only Tier-1 live account lossless coverage status (1=all shares protected, 0=gap)",
-        registry=reg,
-    ).set(t1_all_prot)
+    live_gauges = _live_coverage_gauges(manifest)
+    for key, description in (
+        ("telemetry_present", "Whether a readable Tier-1 broker observer manifest is present"),
+        ("unprotected_shares_count", "Live shares lacking active protective stop coverage"),
+        ("extended_hours_protected_ratio", "Live share coverage ratio from extended-hours stops"),
+        ("open_positions_count", "Live account open positions count"),
+        ("all_shares_protected", "Live account coverage (1=all shares protected, 0=gap)"),
+    ):
+        Gauge(f"tier0_live_{key}", description, registry=reg).set(live_gauges[key])
 
     prom_text = generate_latest(reg).decode("utf-8")
     if output_path is not None:
@@ -1877,26 +1854,9 @@ def record_otel_metrics(
             float(tv_doc.get("staged_alert_stale_count") or 0), tv_attrs
         )
 
-        live_t1 = manifest.get("live_tier1_telemetry")
-        t1_map: dict[str, Any] = live_t1 if isinstance(live_t1, dict) else {}
-        t1_unprot = float(t1_map.get("unprotected_shares_count") or 0.0)
-        t1_open_pos = float(t1_map.get("open_positions_count") or 0.0)
-        t1_ext_ratio = float(
-            t1_map["extended_hours_protected_ratio"]
-            if "extended_hours_protected_ratio" in t1_map
-            and t1_map["extended_hours_protected_ratio"] is not None
-            else 1.0
-        )
-        t1_all_prot = (
-            1.0 if (t1_unprot == 0.0 and t1_map.get("all_shares_protected") is not False) else 0.0
-        )
         t1_attrs = {"lane": "live", "tier": "tier1_read_only"}
-        meter.create_gauge("tier0.live.unprotected_shares_count", unit="").set(t1_unprot, t1_attrs)
-        meter.create_gauge("tier0.live.extended_hours_protected_ratio", unit="").set(
-            t1_ext_ratio, t1_attrs
-        )
-        meter.create_gauge("tier0.live.open_positions_count", unit="").set(t1_open_pos, t1_attrs)
-        meter.create_gauge("tier0.live.all_shares_protected", unit="").set(t1_all_prot, t1_attrs)
+        for key, value in _live_coverage_gauges(manifest).items():
+            meter.create_gauge(f"tier0.live.{key}", unit="").set(value, t1_attrs)
 
         recorded_names: list[str] = []
         point_count = 0

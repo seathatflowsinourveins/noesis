@@ -186,12 +186,36 @@ files: [src/tier0_sota/**/*.py]
 id: no-handbuilt-plotly-chart
 language: python
 severity: error
-message: Hand-built figure, page or table rendering is prohibited (Plotly / matplotlib.pyplot figure code, figure stitching, DataFrame or Styler to_html); call the upstream library's own report or plot function (Nautilus create_tearsheet, ml4t-diagnostic generate_backtest_tearsheet / FeatureImportanceDashboard, skfolio plot_*, FINOS/OpenBB/Grafana) and write its output as-is.
+message: Publish the upstream report or figure unchanged. Custom Plotly, Altair, React Flow, Mermaid and Markdown dashboard construction also fails in off-repo adapters and marimo.
 rule:
   any:
-    - { kind: import_statement, regex: '\bplotly\b|\bmatplotlib\.pyplot\b' }
-    - { kind: import_from_statement, regex: '^from\s+(?:plotly\b|matplotlib\.pyplot\b|ml4t\.diagnostic\.visualization\.core\s+import\s+.*\bgo\b|ml4t\.diagnostic\.visualization\.report_generation\s+import\s+.*\bcombine_figures_to_html\b)|^from\s+matplotlib\s+import\s+[^#]*\bpyplot\b' }
-    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:plotly(?:\..*)?|matplotlib\.pyplot)$', stopBy: end } }]
+    - { kind: import_statement, regex: '\b(?:plotly|altair|matplotlib\.pyplot)\b' }
+    - { kind: import_from_statement, regex: '^from\s+(?:plotly\b|altair\b|matplotlib\.pyplot\b|ml4t\.diagnostic\.visualization\.core\s+import\s+.*\bgo\b|ml4t\.diagnostic\.visualization\.report_generation\s+import\s+.*\bcombine_figures_to_html\b)|^from\s+matplotlib\s+import\s+[^#]*\bpyplot\b' }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:(?:plotly|altair)(?:\..*)?|matplotlib\.pyplot)$', stopBy: end } }]
+    - { pattern: 'alt.Chart($$$)' }
+    - { pattern: 'mo.md($$$)' }
+    - { pattern: 'marimo.md($$$)' }
+    - { kind: string_content, regex: '(?m)^\s*(?:graph|flowchart)\s+(?:TD|TB|LR|RL|BT)\b' }
+    - all:
+        - { kind: pair, regex: '^["'']type["'']\s*:\s*["''](?:markdown|mermaid|reactflow)["'']$' }
+        - inside: { kind: dictionary, has: { kind: pair, regex: '^["''](?:endpoint|gridData|content)["'']\s*:' } }
+    # Literal Plotly and React Flow payloads otherwise bypass the import rules.
+    - all:
+        - kind: dictionary
+        - has: { kind: pair, regex: '^["'']data["'']\s*:' }
+        - has: { kind: pair, regex: '^["'']layout["'']\s*:' }
+    - all:
+        - { pattern: 'dict($$$)' }
+        - has:
+            field: arguments
+            all:
+              - has: { kind: keyword_argument, regex: '^data\s*=' }
+              - has: { kind: keyword_argument, regex: '^layout\s*=' }
+    - all:
+        - kind: dictionary
+        - has: { kind: pair, regex: '^["'']nodes["'']\s*:' }
+        - has: { kind: pair, regex: '^["'']edges["'']\s*:' }
+        - has: { kind: pair, regex: '^["''](?:position|sourceHandle|targetHandle|sourcePosition|targetPosition)["'']\s*:', stopBy: end }
     - { pattern: 'go.Figure($$$)' }
     - { pattern: 'make_subplots($$$)' }
     - { pattern: '$MOD.make_subplots($$$)' }
@@ -199,7 +223,42 @@ rule:
     - { pattern: '$MOD.combine_figures_to_html($$$)' }
     - { pattern: '$FIG.add_trace($$$)' }
     - { pattern: '$FRAME.to_html($$$)' }
-files: [src/**/*.py, scripts/**/*.py]
+ignores: [tests/**/*.py]
+---
+id: no-custom-dashboard-client
+language: Tsx
+severity: error
+# Published upstream HTML reports also embed Plotly.newPlot. Scan their producers here
+# and compare the served report bytes with the upstream artifact.
+message: Use the official upstream portal or embed the unmodified upstream artifact.
+rule:
+  any:
+    - all:
+        - kind: import_statement
+        - has: { field: source, regex: '["''](?:@xyflow/react|reactflow|react-flow-renderer|mermaid|(?:react-)?plotly\.js(?:-dist(?:-min)?)?|vega-(?:lite|embed))[/"'']' }
+    - { kind: call_expression, regex: '^(?:require|import)\(\s*["''](?:@xyflow/react|reactflow|react-flow-renderer|mermaid|(?:react-)?plotly\.js(?:-dist(?:-min)?)?|vega-(?:lite|embed))[/"'']' }
+    - { pattern: 'Plotly.newPlot($$$)' }
+    - { pattern: 'Plotly.react($$$)' }
+    - { pattern: 'mermaid.render($$$)' }
+    - { kind: jsx_opening_element, has: { field: name, regex: '^ReactFlow$' } }
+    - { kind: jsx_self_closing_element, has: { field: name, regex: '^ReactFlow$' } }
+---
+id: no-custom-dashboard-widget
+language: Json
+severity: error
+message: Route diagrams to Dagster or Zensical and prose to documentation. FINOS widgets consume native upstream artifacts and structured data.
+rule:
+  all:
+    - { kind: pair, regex: '^"type"\s*:\s*"(?:markdown|mermaid|reactflow)"$' }
+    - inside: { kind: object, has: { kind: pair, regex: '^"(?:endpoint|gridData|content)"\s*:' } }
+---
+id: no-custom-dashboard-markdown
+language: Markdown
+severity: error
+message: Publish operator dashboards through a native portal. Keep Markdown in documentation.
+rule: { kind: document, regex: '\S' }
+files: ['**/dashboards/**/*.md', '**/dashboard.md', '**/*_dashboard.md', '**/*-dashboard.md']
+ignores: ['**/docs/**/*.md', '**/README.md']
 ---
 id: no-broker-mutation-outside-lane-choke-point
 language: python

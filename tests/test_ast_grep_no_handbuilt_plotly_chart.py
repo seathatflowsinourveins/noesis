@@ -46,6 +46,16 @@ FLAGGED_FIXTURES: dict[str, str] = {
     "add_trace.py": "fig.add_trace(trace)\n",
     "dataframe_to_html.py": "html = frame.to_html()\n",
     "styler_to_html.py": "html = frame.style.to_html()\n",
+    "import_altair.py": "import altair as a\n",
+    "from_altair.py": "from altair import Chart as custom\n",
+    "dynamic_altair.py": 'importlib.import_module("altair.vegalite")\n',
+    "marimo_chart.py": "alt.Chart(rows).mark_bar()\n",
+    "marimo_prose.py": 'mo.md(f"# Performance {score}")\n',
+    "plotly_fallback.py": 'return_value = {"layout": {}, "data": [{"type": "bar"}]}\n',
+    "plotly_constructor.py": 'chart = dict(layout={"title": "Custom"}, data=[trace])\n',
+    "reactflow_payload.py": "payload = {'nodes': [{'position': pos}], 'edges': edges}\n",
+    "mermaid_source.py": 'diagram = f"flowchart LR\\n A --> {node}"\n',
+    "prose_widget.py": "widget = {'type': 'markdown', 'endpoint': '/narrative'}\n",
 }
 
 CLEAN_FIXTURE = (
@@ -54,6 +64,11 @@ CLEAN_FIXTURE = (
     'generate_backtest_tearsheet(returns=returns, output_path="tearsheet.html")\n'
     'FeatureImportanceDashboard(title="t").save("importance.html", results)\n'
     'cpcv.plot_train_test_folds().write_html("folds.html")\n'
+    "figure = json.loads(report_path.read_text())\n"
+    'widget = {"type": "plotly", "endpoint": "/native-tearsheet"}\n'
+    'lineage = {"nodes": assets, "edges": lineage_edges}\n'
+    'inputs = dict(data=source, panel=load_panel(layout="wide"))\n'
+    'mo.sql("SELECT * FROM positions", engine=connection)\n'
 )
 
 
@@ -70,7 +85,7 @@ def _rule_document() -> str:
     return matching[0]
 
 
-def _scan(project: Path, *paths: str) -> list[dict[str, Any]]:
+def _scan(project: Path, *paths: str, rule_filter: str = f"^{RULE_ID}$") -> list[dict[str, Any]]:
     proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
         [
             _ast_grep(),
@@ -78,7 +93,7 @@ def _scan(project: Path, *paths: str) -> list[dict[str, Any]]:
             "--config",
             str(project / "sgconfig.yml"),
             "--filter",
-            f"^{RULE_ID}$",
+            rule_filter,
             "--json=compact",
             *paths,
         ],
@@ -104,10 +119,9 @@ def rule_project(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_rule_is_the_only_figure_rule_with_error_severity_on_src_and_scripts() -> None:
+def test_python_figure_rule_has_error_severity() -> None:
     doc = _rule_document()
     assert re.search(r"(?m)^severity:\s*error\s*$", doc)
-    assert re.search(r"(?m)^files:\s*\[src/\*\*/\*\.py, scripts/\*\*/\*\.py\]\s*$", doc)
     rule_ids = re.findall(r"(?m)^id:\s*(\S+)", RULES_PATH.read_text(encoding="utf-8"))
     assert "no-handbuilt-figure" not in rule_ids  # one rule, extended in place
 
@@ -117,6 +131,32 @@ def test_every_handbuilt_figure_pattern_is_flagged(rule_project: Path) -> None:
     flagged = {Path(m["file"]).name for m in matches if m.get("ruleId") == RULE_ID}
     assert flagged == set(FLAGGED_FIXTURES)
     assert all(m.get("severity") == "error" for m in matches)
+
+
+def test_external_dashboard_assets_use_repository_rules(tmp_path: Path) -> None:
+    # Scan absolute paths outside the ast-grep project, as on the deployment host.
+    sources = {
+        "backend.py": "import altair as a\n",
+        "imports.ts": 'import Flow from "@xyflow/react";',
+        "embed.tsx": "export const Diagram = () => <ReactFlow nodes={nodes} />;",
+        "diagram.jsx": 'const draw = () => mermaid.render("id", source);',
+        "bars.js": "Plotly.newPlot(node, data);",
+        "widget.json": '{"name": "Story", "type":"markdown", "endpoint": "/prose"}',
+        "farm_dashboard.md": "# Farm summary\n\nThe market posture is...",
+    }
+    clean = {
+        "readme.md": "# How to use the data backend",
+        "native.json": '{"chart":{"type":"plotly","endpoint":"/raw"},"field":{"type":"markdown"}}',
+        "adapter.py": "return_value = json.loads(path.read_bytes())\n",
+        "link.ts": 'export const lineage = "http://127.0.0.1:3000";',
+    }
+    for filename, content in (sources | clean).items():
+        (tmp_path / filename).write_text(content, encoding="utf-8")
+    matches = _scan(
+        REPO_ROOT, str(tmp_path), rule_filter="^no-(handbuilt-plotly-chart|custom-dashboard-)"
+    )
+    assert {Path(match["file"]).name for match in matches} == set(sources)
+    assert all(match["severity"] == "error" for match in matches)
 
 
 def test_repository_sources_generator_and_suite_are_clean() -> None:
