@@ -43,9 +43,9 @@ WRITE_CAPABLE_BUILTIN_TOOLS = frozenset(
 
 # Every tool of the two binary MCP servers, classed once.
 # - codebase-memory-mcp 0.12.1: `readOnlyHint` in TOOL_ANNOTATIONS (src/mcp/mcp.c).
-# - xerj v1.0.0-rc.104: its tools/list carries no annotations, so the classes follow the
-#   server's own tool descriptions. A read-only tool also takes no per-call argument that
-#   sends document text or a review off the node.
+# - xerj v1.0.0-rc.105: its tools/list (25 tools, adding read-only `xerj_references`) carries no
+#   annotations, so the classes follow the server's own tool descriptions. A read-only tool also
+#   takes no per-call argument that sends document text or a review off the node.
 READ_ONLY_MCP_TOOLS: dict[str, frozenset[str]] = {
     "codebase-memory": frozenset(
         {
@@ -76,6 +76,7 @@ READ_ONLY_MCP_TOOLS: dict[str, frozenset[str]] = {
             "xerj_map",
             "xerj_memory_recall",
             "xerj_plan",
+            "xerj_references",
             "xerj_semantic_search",
             "xerj_status",
             "xerj_vector_search",
@@ -105,7 +106,7 @@ OFF_NODE_READ_MCP_TOOLS: dict[str, frozenset[str]] = {
     "codebase-memory": frozenset(),
     "xerj": frozenset({"xerj_hub_ask", "xerj_hub_def", "xerj_hybrid_search", "xerj_search"}),
 }
-MCP_SERVER_TOOL_COUNTS = {"codebase-memory": 17, "xerj": 24}
+MCP_SERVER_TOOL_COUNTS = {"codebase-memory": 17, "xerj": 25}
 
 
 def _frontmatter(path: pathlib.Path) -> dict[str, object]:

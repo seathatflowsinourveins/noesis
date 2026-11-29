@@ -658,11 +658,11 @@
       "graduated_or_admitted_entries": [
         "prometheus/alertmanager",
         "allure-framework/allure3",
-        "marimo-team/marimo"
+        "marimo-team/marimo",
+        "grafana/loki"
       ],
       "unadmitted_watch_candidates": [
         "temporalio/temporal",
-        "grafana/loki",
         "grafana/tempo",
         "grafana/pyroscope",
         "langfuse/langfuse"
@@ -689,8 +689,11 @@
         {
           "slug": "grafana/loki",
           "spdx": "AGPL-3.0-only",
-          "status": "earned_trigger_watch",
-          "trigger": "24/5 centralized logs"
+          "status": "admitted_loopback_docker_carveout",
+          "version": "3.7.11",
+          "port": 3100,
+          "adr": "ADR-0017",
+          "trigger": "24/5 centralized logs (strictly unmodified loopback-only Docker container in docker/compose.sota.yml, never imported in src/ or uv.lock)"
         },
         {
           "slug": "grafana/tempo",
@@ -714,7 +717,7 @@
           "port": 9093,
           "live_verified": false,
           "inhibit_rules_count": 2,
-          "prometheus_rules_count": 15,
+          "prometheus_rules_count": 18,
           "artifacts": [
             "docker/compose.sota.yml",
             "docker/prometheus.yml",

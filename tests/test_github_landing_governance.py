@@ -607,6 +607,14 @@ def test_compose_images_have_no_unpinned_floating_tags() -> None:
             image = str(svc.get("image", ""))
             assert image, (compose_path.name, svc_name)
             if image.startswith("tier0-sota-"):
+                has_local_build = isinstance(svc.get("build"), dict) and bool(
+                    svc["build"].get("dockerfile")
+                )
+                assert has_local_build or svc.get("pull_policy") == "never", (
+                    compose_path.name,
+                    svc_name,
+                    image,
+                )
                 continue
             checked_external += 1
             if "@sha256:" in image:
