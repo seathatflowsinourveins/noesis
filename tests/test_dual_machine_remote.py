@@ -100,6 +100,7 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         assert str(bad_port) in text, f"Must fail-closed guard live broker port {bad_port}"
 
     if os.name != "nt":
+        assert os.access(WSL_SETUP_SH, os.X_OK), f"{WSL_SETUP_SH.name} must have executable bit"
         bash = shutil.which("bash")
         assert bash is not None
         syntax = subprocess.run(
@@ -186,6 +187,7 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
     assert "systemctl enable" not in text
 
     if os.name != "nt":
+        assert os.access(DOCTOR_SH, os.X_OK), f"{DOCTOR_SH.name} must have executable bit"
         bash = shutil.which("bash")
         assert bash is not None
         syntax = subprocess.run(
