@@ -22,6 +22,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -374,6 +375,46 @@ class ConvictionUniverseRankV1(BaseModel):
     unprotected_shares_count: int = Field(default=0, ge=0, le=0)
     ranked_count: int = Field(ge=0)
     entries: list[ConvictionRankEntry] = Field(default_factory=list)
+
+
+ConvictionUniverseRank = ConvictionUniverseRankV1
+
+
+def load_conviction_universe_file(path: Path) -> ConvictionUniverseRankV1:
+    """Load and fail-closed validate a ``tier0.conviction-universe-rank.v1`` JSON file."""
+    resolved_path = Path(path)
+    if not resolved_path.is_file():
+        raise FileNotFoundError(f"Conviction universe file not found: {resolved_path}")
+    raw_text = resolved_path.read_text(encoding="utf-8")
+    rank = ConvictionUniverseRankV1.model_validate_json(raw_text)
+    if not rank.paper_only:
+        raise ValueError("Conviction universe must enforce paper_only=True")
+    if rank.live_execution_enabled:
+        raise ValueError("Conviction universe forbids live_execution_enabled=True")
+    if rank.unprotected_shares_count != 0:
+        raise ValueError(
+            "Conviction universe must have unprotected_shares_count == 0, "
+            f"got {rank.unprotected_shares_count}"
+        )
+    if not rank.enforce_prewall:
+        raise ValueError("Conviction universe must enforce pre-wall PIT boundary (enforce_prewall)")
+    validate_pit_timestamps(
+        as_of_ns=rank.generated_at_ns,
+        prewall_cutoff_date=rank.prewall_cutoff_date,
+        enforce_prewall=True,
+    )
+    for entry in rank.entries:
+        validate_pit_timestamps(
+            as_of_ns=entry.as_of_ns,
+            sec_accepted_ns=entry.sec_accepted_ns,
+            prewall_cutoff_date=rank.prewall_cutoff_date,
+            enforce_prewall=True,
+        )
+        if entry.leverage_resolution.unprotected_shares_count != 0:
+            raise ValueError(f"Entry {entry.symbol} violates unprotected_shares_count == 0")
+    if rank.ranked_count != len(rank.entries):
+        raise ValueError(f"ranked_count={rank.ranked_count} != len(entries)={len(rank.entries)}")
+    return rank
 
 
 def blend_conviction_and_scanner_score(
@@ -855,11 +896,13 @@ __all__ = [
     "CarryAndDecayCostModel",
     "ConvictionRankEntry",
     "ConvictionSignalInput",
+    "ConvictionUniverseRank",
     "ConvictionUniverseRankV1",
     "LeveragedProxySpec",
     "apply_leverage_costs_to_trade_returns",
     "blend_conviction_and_scanner_score",
     "compute_carry_and_decay_costs",
+    "load_conviction_universe_file",
     "rank_conviction_universe",
     "resolve_two_stage_auto_leverage",
     "to_tv_watchlist_conviction_overlay",

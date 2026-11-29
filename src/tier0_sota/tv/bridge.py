@@ -369,6 +369,14 @@ def refuse_live_endpoints(payload: Mapping[str, Any]) -> None:
             _check_endpoint_str(str(val), key_is_endpoint=in_endpoint_ctx)
 
 
+def _check_bar_start(ts_utc_ms: int, session: str) -> None:
+    opened_in = _eng.classify_us_equity_session_et((ts_utc_ms - 60_000) * 1_000_000)
+    if opened_in == "CLOSED":
+        raise ValueError("Alert minute began while XNYS was closed")
+    if session == "OVERNIGHT" and opened_in != session:
+        raise ValueError(f"OVERNIGHT alert minute began in {opened_in}")
+
+
 def _check_live_intake(
     m: TvAlertV1,
     venue: str,
@@ -391,8 +399,7 @@ def _check_live_intake(
         raise ValueError("Expected a recent confirmed whole-minute bar close")
     if _eng.classify_us_equity_session_et(m.ts_utc_ms * 1_000_000) != m.session:
         raise ValueError("Alert session disagrees with XNYS bar close")
-    if _eng.classify_us_equity_session_et((m.ts_utc_ms - 60_000) * 1_000_000) == "CLOSED":
-        raise ValueError("Alert minute began while XNYS was closed")
+    _check_bar_start(m.ts_utc_ms, m.session)
     if _eng.classify_us_equity_session_et(now_ms * 1_000_000) != m.session:
         raise ValueError("Alert session disagrees with current XNYS session")
     route_side: _risk.Side = "LONG" if m.side == "BUY" else "SHORT"
@@ -1197,6 +1204,16 @@ def stage_tv_alert_preset(
         live_intake=live_intake,
         expected_source=expected_source,
     )
+    # Preview may replay a historical bar under an overnight profile, but cannot
+    # stage a sub-minute, closed-market, or cross-session bell bar.
+    if not live_intake and preset["session"] == "OVERNIGHT":
+        close_ms = preset["ts_utc_ms"]
+        if close_ms % 60_000 != 0:
+            raise ValueError("Expected a confirmed whole-minute bar close")
+        close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
+        if close_session == "CLOSED":
+            raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
+        _check_bar_start(close_ms, close_session)
     if live_intake and staged_path.is_file():
         prune_and_archive_staged_presets(
             staged_path=staged_path,

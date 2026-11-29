@@ -67,6 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field
 __all__ = [
     "CANONICAL_DOSSIER_FILE",
     "CAPITAL_LADDER",
+    "CONVICTION_DOSSIER_FILE",
     "LEG_ENTRY_ORIGINS",
     "LIVE_PROMOTION_MERIT_SCHEMA",
     "LIVE_PROMOTION_STATE_SCHEMA",
@@ -89,6 +90,7 @@ LEGS: Final[tuple[str, ...]] = ("LONG", "SHORT")
 
 DOSSIER_FILE: Final = "prewall_h109_falsification_dossier.json"
 CANONICAL_DOSSIER_FILE: Final = "dossiers/h109_prewall_dossier.json"
+CONVICTION_DOSSIER_FILE: Final = "dossiers/conviction_leverage_prewall_dossier.json"
 DOSSIER_SCHEMA: Final = "tier0.prewall-h109-falsification-dossier.v1"
 DOSSIER_GATES: Final[tuple[str, ...]] = (
     "1_hftbacktest_l1_markout",
@@ -126,8 +128,22 @@ LIVE_LEDGER: Final = "live/manifests/paper_lane_live1.duckdb"
 # Which ledger ``origin`` values belong to which leg (one ``_AUTO_REVERSE`` / ``_REENTRY`` suffix
 # is stripped first). Anything else, including every ``INVERSE_HEDGE_*`` origin, is unattributed.
 LEG_ENTRY_ORIGINS: Final[Mapping[str, frozenset[str]]] = {
-    "LONG": frozenset({"TREND_ALIGNED_LONG", "DIRECT_LONG_REVERSAL"}),
-    "SHORT": frozenset({"DIRECT_SHORT_ETB"}),
+    "LONG": frozenset(
+        {
+            "TREND_ALIGNED_LONG",
+            "DIRECT_LONG_REVERSAL",
+            "conviction_rank",
+            "conviction_etf_proxy",
+            "conviction_vol_margin",
+        }
+    ),
+    "SHORT": frozenset(
+        {
+            "DIRECT_SHORT_ETB",
+            "conviction_inverse_hedge",
+            "conviction_short",
+        }
+    ),
 }
 _ORIGIN_SUFFIXES: Final[tuple[str, ...]] = ("_AUTO_REVERSE", "_REENTRY")
 PAPER_ENTRY_AUTHORITY: Final = "AUTONOMOUS"

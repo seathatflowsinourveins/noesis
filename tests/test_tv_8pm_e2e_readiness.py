@@ -1,0 +1,329 @@
+"""20:00 ET operator replay (no quotes, confirmations, clipboard or cloud calls).
+
+Do not stage a Sunday opening alert at 19:59:59 (CLOSED) or 20:00:00 (no
+completed overnight bar). At 20:01 a confirmed 20:00–20:01 bar can stage one
+unconfirmed paper preset. A weeknight AFTER_HOURS bar ending at 20:00 is not
+overnight either. Use strict intake for current bars; local replay is not a
+freshness check or authorization to execute.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import duckdb
+import pytest
+
+from tier0_sota.live.execution import RapidReentryCooldown, resolve_reverse_candidate_for_session
+from tier0_sota.tv import bridge
+from tier0_sota.tv.tickets import current_et_session, refresh_tickets_from_paths
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
+_BELL = datetime(2026, 11, 29, 20, tzinfo=ZoneInfo("America/New_York"))
+_FIRST_CLOSE = _BELL + timedelta(minutes=1)
+_CONSOLE = Path(__file__).resolve().parents[1] / "scripts" / "tv_console.sh"
+
+
+def _at(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: int(now.timestamp()) * 10**9)
+
+
+def _alert(close: datetime = _FIRST_CLOSE, **fields: Any) -> dict[str, Any]:
+    return {
+        "schema_version": "tier0.tv-alert.v1",
+        "strategy_id": "SignalExecutionStrategy",
+        "data_source": "tradingview_pine_v6",
+        "symbol": "SOXX",
+        "ts_utc_ms": int(round(close.timestamp() * 1000)),
+        "bar_confirmed": True,
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_1000",
+        "side": "BUY",
+        "session": "OVERNIGHT",
+        "order_type": "STOP_LIMIT",
+        "trigger_price": "100.01",
+        "stop_price": "99.01",  # 99.0099 rounded inward to the cent
+        "limit_collar_bps": 50,
+        "natr_pct": "0.012",
+        "trailing_schedule": "tight_near_lossless",
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "qty": 1,
+        "semi_auto_confirmed": False,
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    ("bell", "prior_session"),
+    [(_BELL, "CLOSED"), (_BELL + timedelta(days=1), "AFTER_HOURS")],
+    ids=["sunday-reopen", "monday-handoff"],
+)
+def test_first_completed_overnight_bar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bell: datetime, prior_session: str
+) -> None:
+    staged = tmp_path / "staged_tv_presets.json"
+    audit = tmp_path / "tv_half_auto_audit.duckdb"
+
+    def stage(close: datetime) -> dict[str, Any]:
+        return bridge.stage_tv_alert_preset(
+            _alert(close),
+            staged_path=staged,
+            watchlist_path=tmp_path / "watchlist.json",
+            venue="ALPACA",
+            live_intake=True,
+        )
+
+    before = bell - timedelta(seconds=1)
+    _at(monkeypatch, before)
+    assert current_et_session(before) == prior_session
+    with pytest.raises(ValueError, match="XNYS bar close"):
+        stage(bell - timedelta(minutes=1))
+
+    _at(monkeypatch, bell)
+    assert current_et_session(bell) == "OVERNIGHT"
+    with pytest.raises(ValueError, match="minute began"):
+        stage(bell)
+    with pytest.raises(ValueError, match="recent confirmed whole-minute bar close"):
+        stage(bell + timedelta(minutes=1))
+    assert not staged.exists() and not audit.exists()
+
+    first_close = bell + timedelta(minutes=1)
+    _at(monkeypatch, first_close)
+    row = stage(first_close)
+    bundle = json.loads(staged.read_text())
+    assert bundle["paper_only"] is True and bundle["live_execution_enabled"] is False
+    assert bundle["presets"] == [row]
+    assert row["symbol"] == "SOXX" and row["side"] == "BUY" and row["session"] == "OVERNIGHT"
+    assert row["qty"] == 1 and row["semi_auto_confirmed"] is False
+    assert row["stop_price"] == 99.01 and row["limit_collar_bps"] == 50
+    assert row["order_type"] == "STOP_LIMIT"
+    on = row["session_order_presets"]["OVERNIGHT"]
+    assert on["outside_rth"] is True and on["collar_bps"] == 50
+    assert on["order_mode"] == "STOP_LIMIT"
+    assert on["execution_mechanism"] == "SYNTHETIC_BOATS_COLLARED_LIMIT"
+    for preset in row["session_order_presets"].values():
+        entry = Decimal(str(preset["entry_limit_price"]))
+        stop = Decimal(str(preset["initial_stop_price"]))
+        assert stop % Decimal("0.01") == 0 and 0 < (entry - stop) / entry <= Decimal("0.02")
+    with duckdb.connect(str(audit), read_only=True) as conn:
+        assert conn.sql(
+            "SELECT alert_id, session, order_type, limit_collar_bps, qty, semi_auto_confirmed, "
+            "status FROM tv_staged_presets"
+        ).fetchall() == [
+            (row["alert_id"], "OVERNIGHT", "STOP_LIMIT", 50, 1, False, "ACTIVE_STAGED")
+        ]
+
+
+@pytest.mark.parametrize(("underlying", "inverse"), [("SOXX", "SOXS"), ("QQQ", "SQQQ")])
+def test_peak_reverse_routes_a_separate_inverse_long_or_etb_short(
+    monkeypatch: pytest.MonkeyPatch, underlying: str, inverse: str
+) -> None:
+    _at(monkeypatch, _FIRST_CLOSE)
+    peak = _alert(
+        symbol=underlying,
+        side="SELL",
+        stop_price="101.01",
+        setup_archetype="PEAK_REVERSAL",
+        peak_confirmed=True,
+        pair_symbol=inverse,
+        auto_reverse_policy="FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
+    )
+    with pytest.raises(
+        ValueError, match="ALPACA_OVERNIGHT_SHORT_UNSUPPORTED_ROUTE_IBKR_OR_INVERSE"
+    ):
+        bridge.validate_tv_alert_payload(peak, venue="ALPACA", live_intake=True)
+
+    target, side, origin = resolve_reverse_candidate_for_session(
+        {"source_symbol": underlying, "source_side": "LONG"},
+        session="OVERNIGHT",
+        venue_profile="ALPACA_PAPER_1000",
+        borrow_etb=True,
+    )
+    assert (target, side, origin) == (inverse, "LONG", f"INVERSE_HEDGE_{inverse}")
+    hedge = bridge.validate_tv_alert_payload(
+        _alert(symbol=target), venue="ALPACA", live_intake=True
+    )
+    assert (hedge["symbol"], hedge["side"], hedge["venue_profile"]) == (
+        inverse,
+        "BUY",
+        "ALPACA_PAPER_1000",
+    )
+
+    direct = {**peak, "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"}
+    borrow = {
+        "symbol": underlying,
+        "shortable": True,
+        "easy_to_borrow": True,
+        "borrow_source": "ibkr_paper_4002",
+        "borrow_as_of_utc": _BELL.isoformat(),
+    }
+    for entry, error in [
+        ({}, "affirmative IBKR"),
+        ({**borrow, "easy_to_borrow": False}, "watchlist borrow gate"),
+        ({**borrow, "borrow_source": "alpaca_paper_asset"}, "affirmative IBKR"),
+        ({**borrow, "borrow_as_of_utc": (_BELL - timedelta(minutes=16)).isoformat()}, "Stale"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            bridge.validate_tv_alert_payload(
+                direct, venue="IBKR", watchlist_manifest={"entries": [entry]}, live_intake=True
+            )
+    row = bridge.validate_tv_alert_payload(
+        direct, venue="IBKR", watchlist_manifest={"entries": [borrow]}, live_intake=True
+    )
+    assert (row["symbol"], row["side"], row["venue_profile"]) == (
+        underlying,
+        "SELL",
+        "IBKR_PAPER_4002",
+    )
+    assert row["stop_price"] == 101.01
+    assert row["peak_confirmed"] is True and row["setup_archetype"] == "PEAK_REVERSAL"
+    assert row["auto_reverse_policy"] == "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE"
+    assert row["auto_reverse"] is True and row["auto_reentry"] is True
+    assert row["reentry_cooldown_secs"] == 60
+    assert row["qty"] == 1 and row["semi_auto_confirmed"] is False
+
+
+def test_same_side_reentry_waits_a_full_minute_after_flatten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _at(monkeypatch, _FIRST_CLOSE)
+    row = bridge.validate_tv_alert_payload(_alert(), venue="ALPACA", live_intake=True)
+    assert row["auto_reverse_policy"] == "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE"
+    # Model the close acknowledgment, not a fill or confirmation from a broker.
+    flat_at = _FIRST_CLOSE.astimezone(UTC)
+    cooldown = RapidReentryCooldown(
+        symbol=row["symbol"],
+        closed_side="LONG",
+        closed_at_utc=flat_at.isoformat(),
+        reentry_eligible_after_utc=(
+            flat_at + timedelta(seconds=row["reentry_cooldown_secs"])
+        ).isoformat(),
+        source_client_id=row["alert_id"],
+        account=row["venue_profile"],
+    )
+    assert not cooldown.is_ready(flat_at + timedelta(milliseconds=59_999))
+    assert cooldown.is_ready(flat_at + timedelta(seconds=60))
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"bar_confirmed": False}, "bar_confirmed"),
+        ({"limit_collar_bps": 35}, "collar"),
+        ({"order_type": "STOP_MARKET"}, "requires STOP_LIMIT"),
+        ({"stop_price": "98.00"}, "Stop distance"),
+        ({"stop_price": "99.0099"}, "Rule-612 initial stop"),
+        ({"qty": 2}, "qty"),
+        ({"semi_auto_confirmed": True}, "semi_auto_confirmed"),
+        ({"reentry_cooldown_secs": 59}, "reentry_cooldown_secs"),
+        ({"auto_reentry": False}, "auto-reverse settings invalid"),
+    ],
+)
+def test_first_bar_does_not_relax_staging_guards(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any], error: str
+) -> None:
+    _at(monkeypatch, _FIRST_CLOSE)
+    with pytest.raises(ValueError, match=error):
+        bridge.validate_tv_alert_payload(_alert(**fields), venue="ALPACA", live_intake=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="WSL/Linux operator console")
+def test_console_shellcheck() -> None:
+    shellcheck = shutil.which("shellcheck")
+    assert shellcheck is not None, "ShellCheck is required for the overnight readiness check"
+    subprocess.run([shellcheck, str(_CONSOLE)], check=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="WSL/Linux operator console")
+def test_console_replays_into_isolated_data_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    # No inherited manifest/pack overrides, credentials, shell init or clipboard.
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": os.defpath,
+        "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        "TIER0_DATA_ROOT": str(tmp_path / "data"),
+    }
+    cmd = [bash, str(_CONSOLE), "ingest", "-", "ALPACA"]
+    # Replay skips wall-clock freshness, not whole-minute alignment or bell boundaries.
+    mon_bell = _BELL + timedelta(days=1)
+    for close, expected_msg in (
+        (_BELL - timedelta(minutes=1), "closed"),
+        (_BELL, "closed"),
+        (mon_bell, "after_hours"),
+        (_FIRST_CLOSE + timedelta(milliseconds=500), "whole-minute"),
+    ):
+        rejected = subprocess.run(
+            cmd, input=json.dumps(_alert(close)), text=True, capture_output=True, env=env
+        )
+        assert rejected.returncode != 0 and expected_msg in rejected.stderr.lower()
+    # Strict intake also rejects a Monday 19:59 ET AFTER_HOURS close labeled OVERNIGHT.
+    _at(monkeypatch, mon_bell - timedelta(minutes=1))
+    with pytest.raises(ValueError, match="XNYS bar close"):
+        bridge.validate_tv_alert_payload(
+            _alert(mon_bell - timedelta(minutes=1)), venue="ALPACA", live_intake=True
+        )
+    assert not (tmp_path / "data" / "manifests" / "tv_sota_pack").exists()
+    result = subprocess.run(
+        cmd, input=json.dumps(_alert()), text=True, capture_output=True, check=True, env=env
+    )
+    pack = tmp_path / "data" / "manifests" / "tv_sota_pack"
+    bundle = json.loads((pack / "staged_tv_presets.json").read_text())
+    assert bundle["presets"] == json.loads(result.stdout)["presets"]
+    (row,) = bundle["presets"]
+    assert (row["ts_utc_ms"], row["symbol"]) == (_alert()["ts_utc_ms"], "SOXX")
+    assert row["qty"] == 1 and row["semi_auto_confirmed"] is False
+    result = subprocess.run(
+        [bash, str(_CONSOLE), "audit"], env=env, capture_output=True, text=True, check=True
+    )
+    audit = json.loads(result.stdout)
+    assert audit["audit_rows"] == 1 and audit["by_status"] == {"ACTIVE_STAGED": 1}
+
+    # Refresh at the replay timestamp keeps the same alert_id staged and active.
+    manifests = pack.parent
+    movers = {"entries": [], "generated_at_utc": _FIRST_CLOSE.astimezone(UTC).isoformat()}
+    movers_path = manifests / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(json.dumps(movers))
+    bundle_path = manifests / "live_lane_order_preset_bundle.json"
+    bundle_path.write_text(json.dumps({"presets": []}))
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        bundle_path=bundle_path,
+        out_dir=pack,
+        venue="ALPACA",
+        now_utc=_FIRST_CLOSE.astimezone(UTC),
+    )
+    refreshed_bundle = json.loads((pack / "staged_tv_presets.json").read_text())
+    assert [p["alert_id"] for p in refreshed_bundle["presets"]] == [row["alert_id"]]
+    refreshed_audit = json.loads(
+        subprocess.run(
+            [bash, str(_CONSOLE), "audit"], env=env, capture_output=True, text=True, check=True
+        ).stdout
+    )
+    assert refreshed_audit["by_status"] == {"ACTIVE_STAGED": 1}
+
+    # Exercise the operator E2E without the authenticated scan or recursion into pytest.
+    subprocess.run(
+        [bash, str(_CONSOLE), "e2e", "--skip-live-scan", "--skip-tests"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    watchlist = json.loads((pack / "tv_watchlist_sync_payload.json").read_text())
+    assert watchlist["movers_generated_at_utc"] == movers["generated_at_utc"]
+    assert watchlist["zero_cdp"] is True and watchlist["live_execution_enabled"] is False

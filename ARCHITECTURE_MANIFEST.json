@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 295,
+    "repository_files_count": 299,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -747,6 +747,7 @@
         "tests/test_starred_frontier_landscape.py",
         "tests/test_stage4_drills.py",
         "tests/test_conviction_leverage.py",
+        "tests/test_conviction_wave_d_bridge.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1128,6 +1129,7 @@
     "scripts/run_h113_prewall_study.py",
     "scripts/run_h114_prewall_study.py",
     "scripts/run_h115_prewall_study.py",
+    "scripts/run_h117_prewall_study.py",
     "scripts/run_live_paper_farm.ps1",
     "scripts/run_multi_runtime_convergence.py",
     "scripts/run_nonstop_compounding_loop.py",
@@ -1167,6 +1169,7 @@
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
     "tests/test_conviction_leverage.py",
+    "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
@@ -1182,6 +1185,7 @@
     "tests/test_h113_study.py",
     "tests/test_h114_study.py",
     "tests/test_h115_study.py",
+    "tests/test_h117_study.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
@@ -1201,6 +1205,7 @@
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",
     "tests/test_tca_parity.py",
+    "tests/test_tv_8pm_e2e_readiness.py",
     "tests/test_tv_automation.py",
     "tests/test_xerj_ollama_config.py",
     "upstream-map.toml",
