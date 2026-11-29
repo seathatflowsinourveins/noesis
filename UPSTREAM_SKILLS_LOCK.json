@@ -191,7 +191,7 @@
         "fred"
       ],
       "skill_sha256": "46a19fdf3b718a51cdc869ac6d04cf63a3e77e31e6db85ff8650a3d19670b2a1",
-      "dir_sha256": "53a9ad31a0d62a5ef57b1dced8fc43ad8d3e57f0b277205c9e5ba58b77d11c29"
+      "dir_sha256": "689f432b850ce2c0327e211def7cafcbefe2894028e0e4703ac03749eb1ab116"
     },
     {
       "skill": "market-breadth-analyzer",
@@ -224,7 +224,7 @@
         "crash"
       ],
       "skill_sha256": "29b6dc36a5aa184911ea0201325e006152db955102440286450334f1a30e35cd",
-      "dir_sha256": "b751f2cd6dfea081f34e92ab88c5606f53ed0819fe3b8966d3bde6bed14cef46"
+      "dir_sha256": "019035eed78c09576ee37d532ba0d92cfbe8fd9f81c5001f76dedf111621d47d"
     },
     {
       "skill": "ml4t-agent-state-memory",
@@ -823,5 +823,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "2438c4fcb6ee6467b32656c269f5ee460b3c904c5025e5543a3930660b6c1ae8"
+  "lock_sha256": "501c8702203f99d49438aa3a002432c2164a49fd339ac23a1d57b739e6a9757f"
 }

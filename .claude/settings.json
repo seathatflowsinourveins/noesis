@@ -53,6 +53,7 @@
   "permissions": {
     "deny": [
       "Edit(~/Documents/upstream/**)",
+      "Read(~/Documents/upstream/**)",
       "Read(~/Documents/upstream/.git/**)",
       "Read(.env)",
       "Read(.env.local)",
