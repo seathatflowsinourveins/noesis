@@ -2,7 +2,7 @@
 name = "memory-rag-evolution"
 description = "AAIF AGENTS.md SSOT, XERJ (:9200), Zensical --strict (:8010) ADRs, sync_manifest & skills lock specialist."
 model = "gpt-6.2-astra"
-model_reasoning_effort = "xhigh"
+model_reasoning_effort = "high"
 developer_instructions = """
 Follow canonical AGENTS.md.
 Maintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).

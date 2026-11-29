@@ -12,3 +12,4 @@
 setupAgentStartupPolicy: wait-for-setup
 scripts:
   setup: bash scripts/bootstrap_env.sh
+  archive: bash scripts/archive_worktree_env.sh

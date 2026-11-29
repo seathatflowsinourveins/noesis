@@ -13,6 +13,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 
 import pytest
@@ -195,7 +196,9 @@ def test_reviewer_roles_are_read_only_by_tool_allowlist() -> None:
 
 @pytest.mark.skipif(shutil.which("opencode") is None, reason="opencode CLI not installed")
 def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
-    """Verify live OpenCode compiles all 15 V2 paper-gatekeeper deny rules."""
+    """Verify live OpenCode compiles default-deny + read-only allowlist & effective permissions."""
+    from scripts.sync_manifest import eval_opencode_effective_permission
+
     opencode_bin = shutil.which("opencode")
     assert opencode_bin is not None
     proc = subprocess.run(  # noqa: S603
@@ -225,27 +228,91 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert "instructions" not in info
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
+    assert len(agents) == 9
     gk = agents.get("paper-gatekeeper")
     assert isinstance(gk, dict), "Missing compiled paper-gatekeeper agent in opencode debug config"
+    assert gk.get("steps") == 25
     perms = gk.get("permissions")
-    assert isinstance(perms, list), "Missing compiled V2 permissions list for paper-gatekeeper"
-    denied_actions = {
-        str(rule.get("action"))
-        for rule in perms
-        if isinstance(rule, dict) and rule.get("effect") == "deny"
-    }
-    expected_denies = {
+    assert isinstance(perms, list) and perms, "Missing compiled V2 permissions for paper-gatekeeper"
+    assert perms[0] == {"action": "*", "resource": "*", "effect": "deny"}
+
+    # Evaluate merged effective permissions directly from `opencode debug agents`.
+    agents_proc = subprocess.run(  # noqa: S603
+        [opencode_bin, "debug", "agents"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    compiled_agents = json.loads(agents_proc.stdout)
+    compiled_gk = next(
+        a for a in compiled_agents if isinstance(a, dict) and a.get("name") == "paper-gatekeeper"
+    )
+    effective_perms = compiled_gk.get("permissions")
+    assert isinstance(effective_perms, list) and effective_perms
+    must_be_denied = {
+        "generate_image",
         "edit",
+        "write",
         "shell",
+        "bash",
         "subagent",
+        "webfetch",
+        "websearch",
+        "edgartools_edgar_text_search",
         "nautilus-engine_stage_semi_auto_order_preset",
+        "unknown_future_tool",
         *(f"codebase-memory_{tool}" for tool in WRITE_MCP_TOOLS["codebase-memory"]),
         *(f"xerj_{tool}" for tool in WRITE_MCP_TOOLS["xerj"]),
+        *(f"xerj_{tool}" for tool in OFF_NODE_READ_MCP_TOOLS["xerj"]),
     }
-    assert len(expected_denies) == 15
-    assert expected_denies.issubset(denied_actions), (
-        f"OpenCode paper-gatekeeper missing deny rules: {sorted(expected_denies - denied_actions)}"
+    leaked = sorted(
+        act
+        for act in must_be_denied
+        if eval_opencode_effective_permission(effective_perms, act) != "deny"
     )
+    assert not leaked, f"OpenCode paper-gatekeeper effective policy permits: {leaked}"
+    assert eval_opencode_effective_permission(effective_perms, "read", ".env") == "deny"
+    assert eval_opencode_effective_permission(effective_perms, "read", ".env.local") == "deny"
+    assert eval_opencode_effective_permission(effective_perms, "read", ".env.example") == "allow"
+    assert (
+        eval_opencode_effective_permission(effective_perms, "read", "src/tier0_sota/risk.py")
+        == "allow"
+    )
+    gk_meta = _frontmatter(AGENTS_DIR / "paper-gatekeeper.md")
+    expected_ro_mcp = {
+        f"{parts[1]}_{parts[2]}"
+        for tool in _tool_list(gk_meta.get("tools"))
+        if tool.startswith("mcp__") and len(parts := tool.split("__", 2)) == 3
+    }
+    expected_ro_allows = {"grep", "glob", "list", "lsp", "todoread", *expected_ro_mcp}
+    blocked_ro = sorted(
+        act
+        for act in expected_ro_allows
+        if eval_opencode_effective_permission(effective_perms, act) != "allow"
+    )
+    assert not blocked_ro, f"OpenCode paper-gatekeeper unexpectedly blocks read-only: {blocked_ro}"
+    for non_orch in (
+        "code-intel-redteam",
+        "memory-rag-evolution",
+        "observability-operator",
+        "paper-farm-operator",
+        "pit-data-engineer",
+        "quant-falsifier",
+        "tv-pine-specialist",
+    ):
+        role_cfg = agents.get(non_orch)
+        assert isinstance(role_cfg, dict), f"Missing OpenCode compiled role {non_orch}"
+        assert isinstance(role_cfg.get("steps"), int) and role_cfg["steps"] > 0
+        role_denies = {
+            str(r.get("action"))
+            for r in (role_cfg.get("permissions") or [])
+            if isinstance(r, dict) and r.get("effect") == "deny"
+        }
+        assert "subagent" in role_denies, f"OpenCode {non_orch} missing subagent deny"
+        if non_orch not in {"pit-data-engineer", "quant-falsifier"}:
+            assert "edgartools_*" in role_denies, f"OpenCode {non_orch} missing edgartools_* deny"
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
@@ -411,11 +478,13 @@ def test_codex_project_config_sandbox_disabled_tools_and_no_agent_overrides() ->
 
     parent_only_keys = {"sandbox_mode", "approval_policy", "model_provider", "mcp_servers"}
     codex_agents = sorted((REPO_ROOT / ".codex" / "agents").glob("*.toml"))
-    assert len(codex_agents) == 7
+    assert len(codex_agents) == 9
     for agent_path in codex_agents:
         doc = tomllib.loads(agent_path.read_text(encoding="utf-8"))
         present = sorted(parent_only_keys & set(doc.keys()))
         assert not present, f"{agent_path.name} carries ignored parent-only keys: {present}"
+        claude_meta = _frontmatter(AGENTS_DIR / f"{agent_path.stem}.md")
+        assert doc.get("model_reasoning_effort") == claude_meta.get("effort")
         if agent_path.stem == "paper-gatekeeper":
             assert doc.get("features", {}).get("shell_tool") is False
 
@@ -436,12 +505,12 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
         "paper": (
             ".claude/mcp-lanes/paper.mcp.json",
             ".claude/commands/lane-paper.md",
-            ("observability-operator", "memory-rag-evolution"),
+            ("paper-farm-operator", "observability-operator", "memory-rag-evolution"),
         ),
         "half-auto-tv": (
             ".claude/mcp-lanes/tv.mcp.json",
             ".claude/commands/lane-tv.md",
-            ("observability-operator",),
+            ("tv-pine-specialist",),
         ),
         "live": (
             ".claude/mcp-lanes/gate.mcp.json",
@@ -475,6 +544,11 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
                 f"Role {role} declares MCP servers {outside} absent from {lane_name} ({mcp_rel})"
             )
 
+    qf_tools = set(_tool_list(_frontmatter(AGENTS_DIR / "quant-falsifier.md").get("tools")))
+    assert {"mcp__mlflow__*", "mcp__optuna__*"}.issubset(qf_tools)
+    pit_tools = set(_tool_list(_frontmatter(AGENTS_DIR / "pit-data-engineer.md").get("tools")))
+    assert "mcp__mlflow__*" in pit_tools
+
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "claude-lane" in just_text and "--strict-mcp-config" in just_text
 
@@ -497,6 +571,7 @@ def test_orca_config_bans_undocumented_workspaces_dir_env() -> None:
     assert not hits, f"Undocumented ORCA_WORKSPACES_DIR found in: {hits}"
     orca_yaml = (REPO_ROOT / "orca.yaml").read_text(encoding="utf-8")
     assert "--worktree-base-path" in orca_yaml
+    assert "archive: bash scripts/archive_worktree_env.sh" in orca_yaml
 
 
 def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Path) -> None:
@@ -505,14 +580,14 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
 
     rendered = render_generated_runtime_agent_files(REPO_ROOT)
     expected_claude_roles = sorted(p.stem for p in AGENTS_DIR.glob("*.md"))
-    assert len(expected_claude_roles) == 7
+    assert len(expected_claude_roles) == 9
     assert sorted(p.stem for p in (REPO_ROOT / ".codex" / "agents").glob("*.toml")) == (
         expected_claude_roles
     )
     assert sorted(p.stem for p in (REPO_ROOT / ".omp" / "agents").glob("*.md")) == (
         expected_claude_roles
     )
-    assert len(rendered) == 15  # 7 Codex + 7 OMP + opencode.json
+    assert len(rendered) == 19  # 9 Codex + 9 OMP + opencode.json
 
     for target_path, expected_text in rendered.items():
         actual_text = target_path.read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -629,6 +704,7 @@ def test_owned_runtime_shell_scripts_are_executable_and_charter_6x6() -> None:
     """POSIX shell entrypoints retain +x bit and preflight_resume.sh verifies 6/6 WSL2 charters."""
     preflight_sh = REPO_ROOT / "scripts" / "preflight_resume.sh"
     wsl_bootstrap_sh = REPO_ROOT / "scripts" / "grand_reset" / "01_wsl_bootstrap.sh"
+    archive_sh = REPO_ROOT / "scripts" / "archive_worktree_env.sh"
     text = preflight_sh.read_text(encoding="utf-8")
     for rel in (
         ".claude/CLAUDE.md",
@@ -640,5 +716,393 @@ def test_owned_runtime_shell_scripts_are_executable_and_charter_6x6() -> None:
     ):
         assert rel in text, f"scripts/preflight_resume.sh missing WSL2 charter {rel}"
     if os.name != "nt":
-        for script_path in (preflight_sh, wsl_bootstrap_sh):
+        for script_path in (preflight_sh, wsl_bootstrap_sh, archive_sh):
             assert os.access(script_path, os.X_OK), f"{script_path.name} must have executable bit"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="Unix bash required")
+def test_archive_worktree_env_is_fail_closed_and_cleans_only_isolated_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Orca scripts.archive removes only physical isolated cache venvs and refuses any symlink."""
+    bash_bin = shutil.which("bash")
+    assert bash_bin is not None
+    archive_src = REPO_ROOT / "scripts" / "archive_worktree_env.sh"
+    assert archive_src.is_file()
+    assert b"\r\n" not in archive_src.read_bytes()
+
+    def _run_archive(fn: str, repo_dir: str, home_dir: pathlib.Path) -> subprocess.CompletedProcess:
+        cmd = f'source "$1" && {fn} "$2" "$3"'
+        return subprocess.run(  # noqa: S603
+            [
+                bash_bin,
+                "-c",
+                cmd,
+                "test-archive",
+                archive_src.as_posix(),
+                repo_dir,
+                home_dir.as_posix(),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Real isolated worker cache deletion preserves prod $HOME/noesis/.venv & sibling venvs.
+    home_ok = tmp_path / "home_ok"
+    shared_venv = home_ok / "noesis" / ".venv"
+    shared_venv.mkdir(parents=True)
+    (shared_venv / "sentinel").write_text("keep", encoding="utf-8")
+    assert (
+        _run_archive("resolve_archive_venv_target", "/mnt/z/noesis", home_ok).stdout.strip() == ""
+    )
+    assert (
+        _run_archive(
+            "resolve_archive_venv_target", (tmp_path / "ext4-worker").as_posix(), home_ok
+        ).stdout.strip()
+        == ""
+    )
+    worker_repo = "/mnt/z/noesis-worker-archive-test"
+    target_str = _run_archive("resolve_archive_venv_target", worker_repo, home_ok).stdout.strip()
+    assert target_str.startswith(f"{home_ok.as_posix()}/.cache/noesis-venvs/noesis-worker-archive-")
+    target_dir = pathlib.Path(target_str)
+    target_dir.mkdir(parents=True)
+    (target_dir / "pyvenv.cfg").write_text("isolated", encoding="utf-8")
+    sibling_dir = target_dir.parent / "noesis-other-worker-123456789abc"
+    sibling_dir.mkdir(parents=True)
+    (sibling_dir / "keep").write_text("keep", encoding="utf-8")
+
+    skip_prod = _run_archive("archive_worktree_venv", "/mnt/z/noesis", home_ok)
+    assert skip_prod.returncode == 0 and "[ARCHIVE-ENV SKIP]" in skip_prod.stdout
+    assert shared_venv.is_dir() and (shared_venv / "sentinel").is_file()
+
+    del_proc = _run_archive("archive_worktree_venv", worker_repo, home_ok)
+    assert del_proc.returncode == 0, del_proc.stderr
+    assert "[ARCHIVE-ENV OK] removed" in del_proc.stdout
+    assert not target_dir.exists()
+    assert sibling_dir.is_dir() and (sibling_dir / "keep").is_file()
+    assert shared_venv.is_dir() and (shared_venv / "sentinel").is_file()
+
+    # 2. Leaf symlink refusal: target venv is a symlink to victim outside cache.
+    home_leaf = tmp_path / "home_leaf"
+    victim_leaf = tmp_path / "victim_leaf"
+    victim_leaf.mkdir()
+    (victim_leaf / "important").write_text("keep", encoding="utf-8")
+    leaf_target = pathlib.Path(
+        _run_archive("resolve_archive_venv_target", worker_repo, home_leaf).stdout.strip()
+    )
+    leaf_target.parent.mkdir(parents=True)
+    leaf_target.symlink_to(victim_leaf, target_is_directory=True)
+    leaf_proc = _run_archive("archive_worktree_venv", worker_repo, home_leaf)
+    assert leaf_proc.returncode != 0 and "[ARCHIVE-ENV REFUSED]" in leaf_proc.stderr
+    assert victim_leaf.is_dir() and (victim_leaf / "important").is_file()
+
+    # 3. Parent symlink refusal: $HOME/.cache/noesis-venvs is a symlink to victim root.
+    home_parent = tmp_path / "home_parent"
+    victim_parent_root = tmp_path / "victim_parent_root"
+    parent_target = pathlib.Path(
+        _run_archive("resolve_archive_venv_target", worker_repo, home_parent).stdout.strip()
+    )
+    victim_parent_leaf = victim_parent_root / parent_target.name
+    victim_parent_leaf.mkdir(parents=True)
+    (victim_parent_leaf / "important").write_text("keep", encoding="utf-8")
+    (home_parent / ".cache").mkdir(parents=True)
+    (home_parent / ".cache" / "noesis-venvs").symlink_to(
+        victim_parent_root, target_is_directory=True
+    )
+    parent_proc = _run_archive("archive_worktree_venv", worker_repo, home_parent)
+    assert parent_proc.returncode != 0 and "[ARCHIVE-ENV REFUSED]" in parent_proc.stderr
+    assert victim_parent_leaf.is_dir() and (victim_parent_leaf / "important").is_file()
+
+    # 4. Grandparent symlink refusal: $HOME/.cache is a symlink to victim cache.
+    home_gp = tmp_path / "home_gp"
+    victim_cache = tmp_path / "victim_cache"
+    gp_target = pathlib.Path(
+        _run_archive("resolve_archive_venv_target", worker_repo, home_gp).stdout.strip()
+    )
+    victim_gp_leaf = victim_cache / "noesis-venvs" / gp_target.name
+    victim_gp_leaf.mkdir(parents=True)
+    (victim_gp_leaf / "important").write_text("keep", encoding="utf-8")
+    home_gp.mkdir(parents=True)
+    (home_gp / ".cache").symlink_to(victim_cache, target_is_directory=True)
+    gp_proc = _run_archive("archive_worktree_venv", worker_repo, home_gp)
+    assert gp_proc.returncode != 0 and "[ARCHIVE-ENV REFUSED]" in gp_proc.stderr
+    assert victim_gp_leaf.is_dir() and (victim_gp_leaf / "important").is_file()
+
+    # 5. Symlink ABOVE $HOME refusal: ancestor above $HOME is a symlink.
+    real_above = tmp_path / "real_above"
+    sym_above = tmp_path / "sym_above"
+    sym_above.symlink_to(real_above, target_is_directory=True)
+    home_above = sym_above / "home"
+    above_target = pathlib.Path(
+        _run_archive("resolve_archive_venv_target", worker_repo, home_above).stdout.strip()
+    )
+    real_above_leaf = real_above / "home" / ".cache" / "noesis-venvs" / above_target.name
+    real_above_leaf.mkdir(parents=True)
+    (real_above_leaf / "important").write_text("keep", encoding="utf-8")
+    above_proc = _run_archive("archive_worktree_venv", worker_repo, home_above)
+    assert above_proc.returncode != 0 and "[ARCHIVE-ENV REFUSED]" in above_proc.stderr
+    assert real_above_leaf.is_dir() and (real_above_leaf / "important").is_file()
+
+
+def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify .claude/settings.json MCP approval and positional-argument just recipes."""
+    import textwrap
+
+    root_mcp = json.loads((REPO_ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]
+    claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    enabled = claude_cfg.get("enabledMcpjsonServers")
+    assert isinstance(enabled, list)
+    assert sorted(enabled) == sorted(root_mcp.keys())
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    for recipe_sig in (
+        "codex-review out prompt *args:",
+        "opencode-agent role prompt *args:",
+        "omp-review prompt *args:",
+    ):
+        assert just_text.count(recipe_sig) == 2, f"Expected [unix]+[windows] for {recipe_sig}"
+    assert '[script("uv", "run", "--no-sync", "python")]' in just_text
+    assert '[script("bash", "-euo", "pipefail")]' in just_text
+    # Ensure zero shell string interpolation of user parameters in the 6 cross-runtime recipes.
+    section_start = just_text.index(
+        "# Run a read-only cross-family OpenAI Codex conformance review"
+    )
+    section_end = just_text.index("# Run Dual-Flywheel compounding self-reflection")
+    recipes_block = just_text[section_start:section_end]
+    assert recipes_block.count("[positional-arguments]") == 6
+    for forbidden_interp in ("{{out}}", "{{prompt}}", "{{role}}", "{{args}}"):
+        assert forbidden_interp not in recipes_block, (
+            f"Forbidden string interpolation {forbidden_interp} in cross-runtime just recipes"
+        )
+
+    # Stub records exact sys.argv[1:] + stdin payload for both Unix and Windows recipe checks.
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir()
+    capture_file = tmp_path / "captured_call.json"
+    stub_code = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        'stdin_data = "" if sys.stdin.isatty() else sys.stdin.read()\n'
+        'pathlib.Path(os.environ["TIER0_STUB_OUT"]).write_text('
+        'json.dumps({"argv": sys.argv[1:], "stdin": stdin_data}), encoding="utf-8")\n'
+    )
+    for cli_name in ("codex", "opencode", "omp"):
+        stub_path = stub_dir / cli_name
+        stub_path.write_text(stub_code, encoding="utf-8")
+        stub_path.chmod(0o755)
+
+    hostile_prompts = (
+        """Audit $HOME `id` $(uname -a) "double" 'apostrophe' ; echo pwned""",
+        "--help",
+        "- Review:",
+    )
+    out_path = (tmp_path / "dir with space" / "report's.md").as_posix()
+    env = dict(os.environ)
+    env["PATH"] = f"{stub_dir.as_posix()}{os.pathsep}{env.get('PATH', '')}"
+    env["TIER0_STUB_OUT"] = capture_file.as_posix()
+    # Strictly isolated PATH for [windows] recipe subprocess tests (zero host CLI fallback).
+    win_isolated_env = dict(os.environ)
+    win_isolated_env["PATH"] = stub_dir.as_posix()
+    win_isolated_env["TIER0_STUB_OUT"] = capture_file.as_posix()
+
+    # Extract all 3 [windows] Python recipe bodies directly from justfile.
+    win_bodies: dict[str, str] = {}
+    for sig, key in (
+        ("codex-review out prompt *args:", "codex-review"),
+        ("opencode-agent role prompt *args:", "opencode-agent"),
+        ("omp-review prompt *args:", "omp-review"),
+    ):
+        pattern = (
+            r"\[windows\]\n\[positional-arguments\]\n"
+            r'\[script\("uv", "run", "--no-sync", "python"\)\]\n'
+            + re.escape(sig)
+            + r"\n((?:    .*\n?)+)"
+        )
+        m = re.search(pattern, recipes_block)
+        assert m is not None, f"Missing [windows] Python recipe body for {key}"
+        win_bodies[key] = textwrap.dedent(m.group(1))
+
+    # Verify fail-closed refusal of .cmd/.bat shims on all 3 [windows] recipes (zero host PATH).
+    for recipe_key, cli_name, sample_args in (
+        ("codex-review", "codex", [out_path, "--help"]),
+        ("opencode-agent", "opencode", ["paper-gatekeeper", "--help"]),
+        ("omp-review", "omp", ["--help"]),
+    ):
+        shim_guard_code = (
+            "import shutil, subprocess, sys\n"
+            f"def _bad_which(name): return r'C:\\shims\\{cli_name}.cmd' "
+            f"if name == '{cli_name}' else None\n"
+            "def _never_run(*a, **kw): raise AssertionError('subprocess.run called on .cmd shim')\n"
+            "shutil.which = _bad_which\n"
+            "subprocess.run = _never_run\n"
+            f"exec(compile({win_bodies[recipe_key]!r}, '<win-{recipe_key}>', 'exec'), {{}})\n"
+        )
+        refused = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", shim_guard_code, *sample_args],
+            env={"PATH": "", "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert refused.returncode != 0
+        assert "Refusing missing or cmd.exe shim launcher" in refused.stderr
+
+    def _run_win_recipe(recipe_key: str, cli_name: str, args: list[str]) -> dict[str, object]:
+        if os.name != "nt":
+            subprocess.run(  # noqa: S603
+                [sys.executable, "-c", win_bodies[recipe_key], *args],
+                env=win_isolated_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return json.loads(capture_file.read_text(encoding="utf-8"))
+        # On Windows CI, isolate completely from host CLIs/PATHEXT via native .exe mock capture.
+        win_harness = (
+            "import json, os, pathlib, shutil, subprocess, sys\n"
+            "from types import SimpleNamespace\n"
+            f"exe_path = r'C:\\isolated-stubs\\{cli_name}.exe'\n"
+            f"shutil.which = lambda n: exe_path if n in ('{cli_name}.exe', '{cli_name}') "
+            "else None\n"
+            "def _rec(cmd, **kw):\n"
+            "    assert cmd[0] == exe_path\n"
+            '    pathlib.Path(os.environ["TIER0_STUB_OUT"]).write_text('
+            'json.dumps({"argv": cmd[1:], "stdin": kw.get("input") or ""}), encoding="utf-8")\n'
+            "    return SimpleNamespace(returncode=0)\n"
+            "subprocess.run = _rec\n"
+            f"exec(compile({win_bodies[recipe_key]!r}, '<win-{recipe_key}>', 'exec'), {{}})\n"
+        )
+        subprocess.run(  # noqa: S603
+            [sys.executable, "-c", win_harness, *args],
+            env={
+                "PATH": "",
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                "TIER0_STUB_OUT": capture_file.as_posix(),
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(capture_file.read_text(encoding="utf-8"))
+
+    for prompt in hostile_prompts:
+        win_codex = _run_win_recipe(
+            "codex-review", "codex", [out_path, prompt, "--model", "gpt-6.2-astra"]
+        )
+        assert win_codex == {
+            "argv": [
+                "exec",
+                "--sandbox",
+                "read-only",
+                "--strict-config",
+                "-o",
+                out_path,
+                "--model",
+                "gpt-6.2-astra",
+                "-",
+            ],
+            "stdin": prompt,
+        }
+        win_oc = _run_win_recipe("opencode-agent", "opencode", ["paper-gatekeeper", prompt])
+        assert win_oc["argv"] == [
+            "run",
+            "--agent",
+            "paper-gatekeeper",
+            "--",
+            prompt,
+        ]
+        win_omp = _run_win_recipe(
+            "omp-review", "omp", [prompt, "--model", "omniroute/auto/best-reasoning"]
+        )
+        assert win_omp == {
+            "argv": [
+                "--no-tools",
+                "--tools",
+                "read,find,grep,glob,ast_grep",
+                "--thinking",
+                "xhigh",
+                "-p",
+                "--model",
+                "omniroute/auto/best-reasoning",
+            ],
+            "stdin": prompt,
+        }
+
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    # Execute all 3 [unix] recipes live via `just` against stubs with hostile & option-like prompts.
+    for prompt in hostile_prompts:
+        subprocess.run(  # noqa: S603
+            [
+                just_bin,
+                "codex-review",
+                out_path,
+                prompt,
+                "--model",
+                "gpt-6.2-astra",
+                "--config",
+                "two words",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(capture_file.read_text(encoding="utf-8"))["argv"] == [
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--strict-config",
+            "-o",
+            out_path,
+            "--model",
+            "gpt-6.2-astra",
+            "--config",
+            "two words",
+            "--",
+            prompt,
+        ]
+
+        subprocess.run(  # noqa: S603
+            [just_bin, "opencode-agent", "paper-gatekeeper", prompt],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(capture_file.read_text(encoding="utf-8"))["argv"] == [
+            "run",
+            "--agent",
+            "paper-gatekeeper",
+            "--",
+            prompt,
+        ]
+
+        subprocess.run(  # noqa: S603
+            [just_bin, "omp-review", prompt, "--model", "omniroute/auto/best-reasoning"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(capture_file.read_text(encoding="utf-8")) == {
+            "argv": [
+                "--no-tools",
+                "--tools",
+                "read,find,grep,glob,ast_grep",
+                "--thinking",
+                "xhigh",
+                "-p",
+                "--model",
+                "omniroute/auto/best-reasoning",
+            ],
+            "stdin": prompt,
+        }

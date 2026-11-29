@@ -9,114 +9,337 @@
     "code-intel-redteam": {
       "description": "Upstream code-intel, ast-grep, just/prek, ruff/ty/deptry/gitleaks/zizmor/trivy, Z3 & Inspect AI verifier.",
       "mode": "subagent",
-      "system": "Follow canonical AGENTS.md.\nEnforce zero self-hallucination strictly via real upstream mechanical gates (`just check`, `just adr-check`, `just fnox-check`, `just crosshair`, `just test-report`, `just mutate-risk`, `prek`, `ast-grep scan --config sgconfig.yml`, `ruff`, `ty`, `deptry`, `pytest -q`, `evals/formal_risk_z3.py`, `evals/tier0_inspect_eval.py`, `gitleaks`, `zizmor`, `trivy`, `scripts/sync_manifest.py --check`, `nautilus_mcp_server.py --smoke`) \u2014 zero arbitrary LOC caps.\n- Verify untouched `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `0` banned packages (`yfinance`/`quantstats`), `0` custom hooks, and `0` live ports (`4001/7496/8798/8796`).\n- Run `bash scripts/check.sh` + `bash scripts/preflight_resume.sh` on WSL2 (or `scripts/grand_reset/verify_grand_reset.ps1` on Windows) and report verbatim pass/fail counts."
-    },
-    "memory-rag-evolution": {
-      "description": "AAIF AGENTS.md SSOT, XERJ (:9200), Zensical --strict (:8010) ADRs, sync_manifest & skills lock specialist.",
-      "mode": "subagent",
-      "system": "Follow canonical AGENTS.md.\nMaintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).\n- Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 5-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.\n- Verify `uv run --no-sync zensical build --clean --strict`, `scripts/sync_manifest.py --check`, and `pytest -q tests/test_architecture_manifest.py`."
-    },
-    "observability-operator": {
-      "description": "Upstream 15-portal OTel/Caddy/FINOS/OpenBB observability & half-auto-tv Pydantic v2 lane specialist.",
-      "mode": "subagent",
-      "system": "Follow canonical AGENTS.md.\nOwn the `half-auto-tv` compounding lane (`pine/` Pine v6, `src/tier0_sota/tv/` `Pydantic v2` `TvAlertV1` bridge & staged tickets) and `15/15` baseline + extended hosted upstream portals (`docker/compose.sota.yml`, real `otel/opentelemetry-collector-contrib` `:9464`/`:13133`, `Caddy` `:8793` tearsheets + `Allure 3` `:8793/test-reports/allure/`, `Grafana`, `Prometheus`, `Alertmanager :9093`, `FINOS`/`OpenBB`, `DuckDB UI :4213`).\n- Strictly upstream platforms only \u2014 never write custom HTML/JS/FastAPI/Flask/Dash/Gradio or inline Python HTTP/telemetry shims; zero self-hallucination or arbitrary LOC caps.\n- Feed closed-loop TV & Paper Farm fill/markout compounding manifests (`Z:\\sota-data\\manifests`, `MLflow`) and verify E2E via `scripts/run_live_paper_farm.ps1 -Mode performance` and `just check`."
-    },
-    "paper-gatekeeper": {
-      "description": "Mechanically read-only gatekeeper for paper & live promotion lanes and live-port isolation.",
-      "mode": "subagent",
-      "system": "Follow canonical AGENTS.md.\nAudit `Z:\\noesis` strictly in `plan` mode across the `paper` and `live` promotion-readiness lanes with zero file mutations, zero shell calls, and zero live broker access (live Alpaca endpoints, `:4001`, `:7496`, `:8798`, `:8796`).\n- Verify `live_execution_enabled == False`, `paper_only == True`, `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `ALPACA_PA1..PA3` + `IBKR_DU_4002`, `Pydantic v2` `TvAlertV1` (`semi_auto_confirmed = false`), and formal `Z3` proofs.\n- Keep Stage-5 real-capital Live `LIVE REFUSED` until all `6` falsification gates clear independently on long and reversal-short legs in compounding `MLflow` manifests.",
+      "steps": 40,
+      "system": "Follow canonical AGENTS.md.\nEnforce zero self-hallucination strictly via real upstream mechanical gates (`just check`, `just adr-check`, `just fnox-check`, `just crosshair`, `just test-report`, `just mutate-risk`, `prek`, `ast-grep scan --config sgconfig.yml`, `ruff`, `ty`, `deptry`, `pytest -q`, `evals/formal_risk_z3.py`, `evals/tier0_inspect_eval.py`, `gitleaks`, `zizmor`, `trivy`, `scripts/sync_manifest.py --check`, `nautilus_mcp_server.py --smoke`) \u2014 zero arbitrary LOC caps.\n- Verify untouched `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `0` banned packages (`yfinance`/`quantstats`), `0` custom hooks, and `0` live ports (`4001/7496/8798/8796`).\n- Run `bash scripts/check.sh` + `bash scripts/preflight_resume.sh` on WSL2 (or `scripts/grand_reset/verify_grand_reset.ps1` on Windows) and report verbatim pass/fail counts.",
       "permissions": [
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "deny"
-        },
         {
           "action": "subagent",
           "resource": "*",
           "effect": "deny"
         },
         {
-          "action": "nautilus-engine_stage_semi_auto_order_preset",
+          "action": "edgartools_*",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
+    },
+    "memory-rag-evolution": {
+      "description": "AAIF AGENTS.md SSOT, XERJ (:9200), Zensical --strict (:8010) ADRs, sync_manifest & skills lock specialist.",
+      "mode": "subagent",
+      "steps": 40,
+      "system": "Follow canonical AGENTS.md.\nMaintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).\n- Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 5-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.\n- Verify `uv run --no-sync zensical build --clean --strict`, `scripts/sync_manifest.py --check`, and `pytest -q tests/test_architecture_manifest.py`.",
+      "permissions": [
+        {
+          "action": "subagent",
           "resource": "*",
           "effect": "deny"
         },
         {
-          "action": "codebase-memory_delete_project",
+          "action": "edgartools_*",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
+    },
+    "observability-operator": {
+      "description": "Upstream 15+3 portal OTel, Prometheus, Alertmanager, Grafana, Caddy, FINOS, OpenBB, DuckDB UI, Dagster & systemd SRE.",
+      "mode": "subagent",
+      "steps": 40,
+      "system": "Follow canonical AGENTS.md.\nOwn the `15/15` baseline + `3` extended hosted upstream portals (`docker/compose.sota.yml`, real `otel/opentelemetry-collector-contrib` `:9464`/`:13133`, `Caddy` `:8793` tearsheets + `Allure 3` `:8793/test-reports/allure/`, `Grafana`, `Prometheus`, `Alertmanager :9093`, `FINOS`/`OpenBB`, `DuckDB UI :4213`), `Dagster` asset schedules (`src/tier0_sota/definitions.py`), and `docker/systemd/` units.\n- Strictly upstream platforms only \u2014 never write custom HTML/JS/FastAPI/Flask/Dash/Gradio or inline Python HTTP/telemetry shims; zero self-hallucination or arbitrary LOC caps.\n- Verify portal freshness, alert rules, and telemetry manifests cleanly via `just preflight`, `just compose-config`, and `just check`.",
+      "permissions": [
+        {
+          "action": "subagent",
           "resource": "*",
           "effect": "deny"
         },
         {
-          "action": "codebase-memory_index_repository",
+          "action": "edgartools_*",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
+    },
+    "paper-farm-operator": {
+      "description": "4-account Paper Farm (ALPACA_PA1..PA3 + IBKR_DU_4002), extreme-mover scanner, 24/5 trailing & DuckDB TCA specialist.",
+      "mode": "subagent",
+      "steps": 40,
+      "system": "Follow canonical AGENTS.md.\nOwn the `paper` compounding lane (`src/tier0_sota/live/{scanner,paper_farm,execution,runner,performance}.py`) across `IBKR_DU_4002` (`:4002`) and non-overlapping `ALPACA_PA1..PA3` via `CrossLaneSymbolLock` (`paper_only = True`, `live_execution_enabled = False`, zero live ports `:4001/:7496/:8798/:8796`).\n- Compound real-time extreme-mover scanning (`Alpaca SIP` + `FINRA TRF`), ETB/inverse routing, and 24/5 lossless `BE+fee` + 4-tier trailing, flatten-first auto-reverse, and `60s` re-entry atop untouched `risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`).\n- Refresh per-account `DuckDB` TCA/markout manifests in `Z:\\sota-data\\manifests\\` and verify E2E via `just test tests/test_live_automation.py` and `just check`.",
+      "permissions": [
+        {
+          "action": "subagent",
           "resource": "*",
           "effect": "deny"
         },
         {
-          "action": "codebase-memory_ingest_traces",
+          "action": "edgartools_*",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
+    },
+    "paper-gatekeeper": {
+      "description": "Mechanically read-only gatekeeper for paper & live promotion lanes and live-port isolation.",
+      "mode": "subagent",
+      "steps": 25,
+      "system": "Follow canonical AGENTS.md.\nAudit `Z:\\noesis` strictly in `plan` mode across the `paper` and `live` promotion-readiness lanes with zero file mutations, zero shell calls, and zero live broker access (live Alpaca endpoints, `:4001`, `:7496`, `:8798`, `:8796`).\n- Verify `live_execution_enabled == False`, `paper_only == True`, `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `ALPACA_PA1..PA3` + `IBKR_DU_4002`, `Pydantic v2` `TvAlertV1` (`semi_auto_confirmed = false`), and formal `Z3` proofs.\n- Keep Stage-5 real-capital Live `LIVE REFUSED` until all `6` falsification gates clear independently on long and reversal-short legs in compounding `MLflow` manifests.",
+      "permissions": [
+        {
+          "action": "*",
           "resource": "*",
           "effect": "deny"
         },
         {
-          "action": "codebase-memory_manage_adr",
+          "action": "read",
           "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
           "effect": "deny"
         },
         {
-          "action": "xerj_xerj_autoindex_remove",
-          "resource": "*",
+          "action": "read",
+          "resource": "*.env.*",
           "effect": "deny"
         },
         {
-          "action": "xerj_xerj_brain_link",
-          "resource": "*",
-          "effect": "deny"
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
         },
         {
-          "action": "xerj_xerj_brain_unlink",
+          "action": "grep",
           "resource": "*",
-          "effect": "deny"
+          "effect": "allow"
         },
         {
-          "action": "xerj_xerj_corpus_feedback",
+          "action": "glob",
           "resource": "*",
-          "effect": "deny"
+          "effect": "allow"
         },
         {
-          "action": "xerj_xerj_field_report",
+          "action": "list",
           "resource": "*",
-          "effect": "deny"
+          "effect": "allow"
         },
         {
-          "action": "xerj_xerj_memory_store",
+          "action": "lsp",
           "resource": "*",
-          "effect": "deny"
+          "effect": "allow"
         },
         {
-          "action": "xerj_xerj_sources",
+          "action": "todoread",
           "resource": "*",
-          "effect": "deny"
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_search_graph",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_search_code",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_query_graph",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_trace_path",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_get_code_snippet",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_get_file_outline",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_get_architecture",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_get_graph_schema",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_detect_changes",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_check_index_coverage",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_index_status",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "codebase-memory_list_projects",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_batch_search",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_semantic_search",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_vector_search",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_code_search",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_def",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_map",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_status",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_memory_recall",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_brain_overview",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "xerj_xerj_brain_ego",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_get_engine_backbone_status",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_inspect_venue_profile",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_compute_risk_sized_stop",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_run_prewall_native_backbone_parity",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_check_prewall_pit_session",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_evaluate_l1_queue_markout",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_get_live_watchlist_manifest",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_get_live_performance_manifest",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_rank_symbols_advisory",
+          "resource": "*",
+          "effect": "allow"
         }
       ]
     },
     "pit-data-engineer": {
       "description": "Causal PIT (<= 2026-10-15) Polars, DuckDB, Pandera, XNYS & EDGAR specialist for sim-backtest & paper lanes.",
       "mode": "subagent",
-      "system": "Follow canonical AGENTS.md.\nOwn causal pre-wall PIT (`<= 2026-10-15`, `t_ns + 60s`, FINRA `T-1`, SEC `accepted_ns <= as_of_ns`, `XNYS`) and real-time extreme-mover / causal regime data pipelines across `sim-backtest` and `paper` in `src/tier0_sota/discovery.py`.\n- Delegate strictly to upstream `Polars`, `DuckDB`, `Pandera`, `exchange_calendars`, `edgartools`, and `fredapi` (zero self-hallucination, zero arbitrary LOC caps).\n- Read only `Z:\\sota-data\\prewall-lake` and approved PIT roots; write deterministic compounding manifests to `Z:\\sota-data\\manifests\\` and verify E2E via `just check`."
+      "steps": 40,
+      "system": "Follow canonical AGENTS.md.\nOwn causal pre-wall PIT (`<= 2026-10-15`, `t_ns + 60s`, FINRA `T-1`, SEC `accepted_ns <= as_of_ns`, `XNYS`) and real-time extreme-mover / causal regime data pipelines across `sim-backtest` and `paper` in `src/tier0_sota/discovery.py`.\n- Delegate strictly to upstream `Polars`, `DuckDB`, `Pandera`, `exchange_calendars`, `edgartools`, and `fredapi` (zero self-hallucination, zero arbitrary LOC caps).\n- Read only `Z:\\sota-data\\prewall-lake` and approved PIT roots; write deterministic compounding manifests to `Z:\\sota-data\\manifests\\` and verify E2E via `just check`.",
+      "permissions": [
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
     },
     "quant-falsifier": {
       "description": "NautilusTrader v2, hftbacktest, Optuna & 6-gate falsification specialist for sim-backtest, paper & live lanes.",
       "mode": "subagent",
-      "system": "Follow canonical AGENTS.md.\nOwn `sim-backtest`, `paper`, and `live` parity strategy compounding inside `NautilusTrader v2` + Rust `hftbacktest` atop untouched `risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`) with zero arbitrary LOC caps and zero self-hallucination.\n- Compound early extreme-mover entries, causal regime/crash-reversal alignment, and 24/5 near-lossless breakeven+fee trailing, flatten-first auto-reverse, and rapid re-entry via `Optuna`, `ml4t`, `skfolio`, and `alpaca-py`.\n- Require 6-gate falsification (`1x`/`2x` costs, markout, `skfolio` CPCV `>= 16` OOS paths / `8/3 = 21` paths / `cpcv_min_samples=48`, `ml4t-diagnostic` DSR/PBO, `arch` SPA, `statsmodels` HAC) logged to `MLflow` across long & short legs; verify via `just check` and `live_execution_enabled = False`."
+      "steps": 40,
+      "system": "Follow canonical AGENTS.md.\nOwn `sim-backtest`, `paper`, and `live` parity strategy compounding inside `NautilusTrader v2` + Rust `hftbacktest` atop untouched `risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`) with zero arbitrary LOC caps and zero self-hallucination.\n- Compound early extreme-mover entries, causal regime/crash-reversal alignment, and 24/5 near-lossless breakeven+fee trailing, flatten-first auto-reverse, and rapid re-entry via `Optuna`, `ml4t`, `skfolio`, and `alpaca-py`.\n- Require 6-gate falsification (`1x`/`2x` costs, markout, `skfolio` CPCV `>= 16` OOS paths / `8/3 = 21` paths / `cpcv_min_samples=48`, `ml4t-diagnostic` DSR/PBO, `arch` SPA, `statsmodels` HAC) logged to `MLflow` across long & short legs; verify via `just check` and `live_execution_enabled = False`.",
+      "permissions": [
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
     },
     "tier0-grand-central": {
       "description": "Grand Central orchestrator for Z:\\noesis 4 compounding harness lanes and upstream MCPs.",
       "mode": "primary",
+      "steps": 60,
       "system": "Follow canonical AGENTS.md.\nCoordinate `pit-data-engineer`, `quant-falsifier`, `observability-operator`, `code-intel-redteam`, `memory-rag-evolution`, and read-only `paper-gatekeeper` across the 4 compounding lanes (`sim-backtest`, `paper`, `half-auto-tv`, `live`) in `Z:\\noesis`.\n- Start with `codebase-memory`, `xerj` (`:9200`), `nautilus-engine`, and `edgartools` MCPs; defer to canonical `AGENTS.md` (zero self-hallucination, zero arbitrary LOC caps).\n- Compound early extreme-mover discovery, causal regime/crash-reversal alignment, and 24/5 near-lossless trailing/auto-reverse/re-entry exclusively via upstream strategies (`NautilusTrader v2`, `hftbacktest`, `ml4t`, `skfolio`, `alpaca-py`, `Pydantic v2`) and deterministic manifests (`MLflow`, `DuckDB`, `Z:\\sota-data\\manifests`, `XERJ`).\n- Verify E2E via `just check`, `prek`, `rules/zero_self_invention.yml` (`ast-grep`), untouched `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), and `live_execution_enabled = False`."
+    },
+    "tv-pine-specialist": {
+      "description": "TradingView Pine v6 non-repainting cockpit, Pydantic v2 TvAlertV1 bridge & half-auto staged ticket specialist.",
+      "mode": "subagent",
+      "steps": 35,
+      "system": "Follow canonical AGENTS.md.\nOwn the `half-auto-tv` compounding lane (`pine/*.pine` Pine v6 suite, `src/tier0_sota/tv/{bridge,tickets}.py`, `scripts/tv_console.{ps1,sh}`) strictly ToU-compliant with zero CDP `:9223` and zero unofficial scrapers.\n- Enforce `barstate.isconfirmed`, `lookahead_off`, strict `Pydantic v2` (`TvAlertV1`), `qty = 1`, `semi_auto_confirmed = false`, Rule-612 near-lossless rungs, and `DIRECT_SHORT_ETB` vs `INVERSE_HEDGE_SOXS_SQQQ` routing.\n- Refresh staged semi-auto tickets, watchlists, and `tv_half_auto_audit.duckdb` in `Z:\\sota-data\\manifests\\tv_sota_pack\\` and verify E2E via `just tv-e2e` and `just check`.",
+      "permissions": [
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "edgartools_*",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ]
     }
   },
   "mcp": {

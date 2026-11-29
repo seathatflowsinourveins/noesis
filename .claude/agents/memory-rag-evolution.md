@@ -4,6 +4,8 @@ description: AAIF AGENTS.md SSOT, XERJ (:9200), Zensical --strict (:8010) ADRs, 
 tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*
 disallowedTools: Agent
 model: sonnet
+effort: high
+maxTurns: 40
 skills: [ml4t-agent-state-memory, skillevaluator, trading-skills-navigator, tier0-upstream-convergence, tier0-code-intel-and-gates, ml4t-monitoring-alerting]
 ---
 

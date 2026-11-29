@@ -159,6 +159,20 @@ def evaluate_agent_failover(
         if dedup_k:
             seen_dedup_keys.add(dedup_k)
 
+    active_rl = _as_dict(rate_root.get(agent))
+    active_rl_status = str(active_rl.get("status") or "")
+    active_rl_meta = _as_dict(active_rl.get("usageMetadata"))
+    active_rl_failure_kind = str(active_rl_meta.get("failureKind") or "")
+    active_rl_is_system = str(active_rl_meta.get("authProvenance") or "") == "system"
+    active_rl_is_unauthenticated = (
+        active_rl_status == "error" and active_rl_failure_kind == "missing-credentials"
+    )
+    active_rl_is_live = active_rl_status == "ok" or (
+        active_rl_status == "error"
+        and not active_rl_is_unauthenticated
+        and (active_rl_failure_kind == "rate-limited" or active_rl_is_system)
+    )
+
     sys_rl_key = f"{agent}-system-default"
     sys_default_email: str | None = None
     has_system = False
@@ -170,8 +184,24 @@ def evaluate_agent_failover(
         sys_default_email = str(sys_default_doc.get("email") or "")
         has_system = True
 
-    active_rl = _as_dict(rate_root.get(agent))
-    active_rl_status = str(active_rl.get("status") or "")
+    system_is_active = (
+        active_id is None and not active_rl_is_unauthenticated and (has_system or active_rl_is_live)
+    )
+    norm_sys_email = (sys_default_email or "").strip().lower()
+    sys_identity_ids = {
+        val
+        for val in (
+            str(section.get("systemDefaultOrganizationUuid") or "").strip(),
+            str(section.get("systemDefaultProviderAccountId") or "").strip(),
+            str(sys_default_doc.get("organizationUuid") or "").strip(),
+            str(sys_default_doc.get("providerAccountId") or "").strip(),
+        )
+        if val
+    }
+    if system_is_active:
+        seen_dedup_keys.update(sys_identity_ids)
+        if norm_sys_email:
+            seen_dedup_keys.add(norm_sys_email)
 
     candidates: list[dict[str, Any]] = []
     if active_entry is not None and active_id is not None:
@@ -186,7 +216,7 @@ def evaluate_agent_failover(
                 include_fable=include_fable,
             )
         )
-    elif has_system or active_rl_status in {"ok", "error"}:
+    elif system_is_active:
         active_id = "system"
         candidates.append(
             _parse_candidate_health(
@@ -206,6 +236,19 @@ def evaluate_agent_failover(
         acc_id = str(acc.get("id") or "").strip()
         if not acc_id or acc_id == active_id:
             continue
+        if system_is_active:
+            if bool(acc.get("runsOnSystemDefault")):
+                continue
+            acc_email = str(acc.get("email") or "").strip().lower()
+            acc_org_ids = {
+                str(acc.get(field) or "").strip()
+                for field in ("organizationUuid", "providerAccountId")
+                if str(acc.get(field) or "").strip()
+            }
+            if sys_identity_ids and (acc_org_ids & sys_identity_ids):
+                continue
+            if not sys_identity_ids and norm_sys_email and acc_email == norm_sys_email:
+                continue
         dedup_k = _account_dedup_key(acc)
         if dedup_k and dedup_k in seen_dedup_keys:
             continue
@@ -223,7 +266,24 @@ def evaluate_agent_failover(
             )
         )
 
-    if has_system and active_id != "system":
+    active_email = (
+        str(active_entry.get("email") or "").strip().lower() if active_entry is not None else ""
+    )
+    active_org_ids = (
+        {
+            str(active_entry.get(field) or "").strip()
+            for field in ("organizationUuid", "providerAccountId")
+            if str(active_entry.get(field) or "").strip()
+        }
+        if active_entry is not None
+        else set()
+    )
+    active_is_system_alias = active_entry is not None and (
+        bool(active_entry.get("runsOnSystemDefault"))
+        or bool(sys_identity_ids and (active_org_ids & sys_identity_ids))
+        or (not sys_identity_ids and bool(norm_sys_email) and active_email == norm_sys_email)
+    )
+    if has_system and not system_is_active and not active_is_system_alias:
         candidates.append(
             _parse_candidate_health(
                 "system",

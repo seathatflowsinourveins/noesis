@@ -7,6 +7,7 @@ import argparse
 import ast
 import datetime as dt
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -77,6 +78,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "fnox.toml",
         "scripts/bootstrap_env.ps1",
         "scripts/bootstrap_env.sh",
+        "scripts/archive_worktree_env.sh",
         "scripts/preflight_resume.ps1",
         "scripts/preflight_resume.sh",
         "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
@@ -188,10 +190,12 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".claude/agents/code-intel-redteam.md",
         ".claude/agents/memory-rag-evolution.md",
         ".claude/agents/observability-operator.md",
+        ".claude/agents/paper-farm-operator.md",
         ".claude/agents/paper-gatekeeper.md",
         ".claude/agents/pit-data-engineer.md",
         ".claude/agents/quant-falsifier.md",
         ".claude/agents/tier0-grand-central.md",
+        ".claude/agents/tv-pine-specialist.md",
         ".claude/commands/grand-reset-verify.md",
         ".claude/commands/lane-sim.md",
         ".claude/commands/lane-paper.md",
@@ -226,6 +230,7 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "llm_harness_manifest": "LLM_HARNESS_MANIFEST.json",
     "bootstrap_ps1": "scripts/bootstrap_env.ps1",
     "bootstrap_sh": "scripts/bootstrap_env.sh",
+    "archive_worktree_env_sh": "scripts/archive_worktree_env.sh",
     "check_ps1": "scripts/check.ps1",
     "check_sh": "scripts/check.sh",
     "ci_workflow": ".github/workflows/ci.yml",
@@ -1531,9 +1536,11 @@ def _parse_orca_yaml(repo_root: Path) -> dict[str, str]:
     text = orca_path.read_text(encoding="utf-8")
     policy_match = re.search(r"(?m)^setupAgentStartupPolicy:\s*(\S+)", text)
     setup_match = re.search(r"(?m)^\s+setup:\s*(.+?)\s*$", text)
+    archive_match = re.search(r"(?m)^\s+archive:\s*(.+?)\s*$", text)
     return {
         "setup_agent_startup_policy": policy_match.group(1) if policy_match else "",
         "setup_script": setup_match.group(1).strip() if setup_match else "",
+        "archive_script": archive_match.group(1).strip() if archive_match else "",
     }
 
 
@@ -1608,9 +1615,21 @@ _CODEX_REQUIRED_DISABLED_TOOLS: dict[str, tuple[str, ...]] = {
     ),
     "nautilus-engine": ("stage_semi_auto_order_preset",),
 }
-_OPENCODE_GATEKEEPER_DENY_ACTIONS: tuple[str, ...] = (
+_ALLOWED_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_OPENCODE_GATEKEEPER_READ_ONLY_BUILTINS: tuple[str, ...] = (
+    "read",
+    "grep",
+    "glob",
+    "list",
+    "lsp",
+    "todoread",
+)
+_OPENCODE_GATEKEEPER_MUST_BE_DENIED_ACTIONS: tuple[str, ...] = (
+    "generate_image",
     "edit",
+    "write",
     "shell",
+    "bash",
     "subagent",
     "nautilus-engine_stage_semi_auto_order_preset",
     "codebase-memory_delete_project",
@@ -1624,6 +1643,14 @@ _OPENCODE_GATEKEEPER_DENY_ACTIONS: tuple[str, ...] = (
     "xerj_xerj_field_report",
     "xerj_xerj_memory_store",
     "xerj_xerj_sources",
+    "edgartools_edgar_text_search",
+    "xerj_xerj_search",
+    "xerj_xerj_hybrid_search",
+    "xerj_xerj_hub_ask",
+    "xerj_xerj_hub_def",
+    "webfetch",
+    "websearch",
+    "unknown_future_tool",
 )
 
 
@@ -1673,6 +1700,15 @@ def _load_canonical_claude_agents(
             raise ValueError(f"Claude agent name mismatch in {path.name}: {fm.get('name')!r}")
         if not str(fm.get("description") or "").strip():
             raise ValueError(f"Claude agent missing description in {path.name}")
+        effort = str(fm.get("effort") or "").strip()
+        if effort not in _ALLOWED_CLAUDE_EFFORTS:
+            raise ValueError(
+                f"Claude agent invalid/missing effort in {path.name}: {fm.get('effort')!r} "
+                f"(expected one of {sorted(_ALLOWED_CLAUDE_EFFORTS)})"
+            )
+        max_turns = fm.get("maxTurns")
+        if isinstance(max_turns, bool) or not isinstance(max_turns, int) or max_turns <= 0:
+            raise ValueError(f"Claude agent invalid/missing maxTurns in {path.name}: {max_turns!r}")
         if not body:
             raise ValueError(f"Claude agent missing markdown body in {path.name}")
         tools = set(_parse_tool_list(fm.get("tools")))
@@ -1721,7 +1757,7 @@ def _render_omp_agent_markdown(
 ) -> str:
     """Deterministically render `.omp/agents/<role>.md` from canonical Claude role."""
     desc = str(fm["description"]).strip()
-    thinking = "xhigh" if str(fm.get("model", "")).strip() == "opus" else "high"
+    thinking = str(fm["effort"]).strip()
     if is_read_only:
         tools = ["read", "find", "grep", "glob", "ast_grep"]
     elif is_orchestrator:
@@ -1754,6 +1790,79 @@ def _render_omp_agent_markdown(
     return "\n".join(lines) + "\n"
 
 
+def eval_opencode_effective_permission(
+    rules: list[dict[str, Any]],
+    action: str,
+    resource: str = "src/tier0_sota/risk.py",
+) -> str:
+    """Evaluate OpenCode V2 last-match-wins permission ruleset (global baseline is allow)."""
+    effect = "allow"
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        r_action = str(rule.get("action") or "")
+        r_resource = str(rule.get("resource") or "*")
+        r_effect = str(rule.get("effect") or "")
+        if not r_action or not r_effect:
+            continue
+        if fnmatch.fnmatchcase(action, r_action) and fnmatch.fnmatchcase(resource, r_resource):
+            effect = r_effect
+    return effect
+
+
+def _expected_opencode_agent_deny_actions(
+    fm: dict[str, Any], *, is_read_only: bool
+) -> tuple[str, ...]:
+    """Derive deterministic OpenCode V2 deny actions for non-read-only roles."""
+    if is_read_only:
+        return ("*",)
+    disallowed = set(_parse_tool_list(fm.get("disallowedTools")))
+    declared_servers = {
+        tool.split("__")[1]
+        for tool in _parse_tool_list(fm.get("tools"))
+        if tool.startswith("mcp__") and len(tool.split("__")) >= 3
+    }
+    deny_actions: list[str] = []
+    if "Agent" in disallowed:
+        deny_actions.append("subagent")
+    if "edgartools" not in declared_servers:
+        deny_actions.append("edgartools_*")
+    return tuple(deny_actions)
+
+
+def _expected_opencode_agent_permissions(
+    fm: dict[str, Any], *, is_read_only: bool
+) -> list[dict[str, str]]:
+    """Derive deterministic OpenCode V2 permissions (default-deny + allowlist for reviewers)."""
+    if not is_read_only:
+        return [
+            {"action": action, "resource": "*", "effect": "deny"}
+            for action in _expected_opencode_agent_deny_actions(fm, is_read_only=False)
+        ]
+
+    # Fail-closed default-deny first, then explicit zero-wildcard inspection allowances.
+    perms: list[dict[str, str]] = [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "read", "resource": "*.env", "effect": "deny"},
+        {"action": "read", "resource": "*.env.*", "effect": "deny"},
+        {"action": "read", "resource": "*.env.example", "effect": "allow"},
+    ]
+    for builtin in _OPENCODE_GATEKEEPER_READ_ONLY_BUILTINS:
+        if builtin != "read":
+            perms.append({"action": builtin, "resource": "*", "effect": "allow"})
+    for tool in _parse_tool_list(fm.get("tools")):
+        if not tool.startswith("mcp__"):
+            continue
+        parts = tool.split("__", 2)
+        if len(parts) != 3 or "*" in parts[1] or "*" in parts[2]:
+            raise ValueError(
+                f"Read-only OpenCode agent forbids wildcard/malformed MCP tool: {tool}"
+            )
+        perms.append({"action": f"{parts[1]}_{parts[2]}", "resource": "*", "effect": "allow"})
+    return perms
+
+
 def build_opencode_agents_v2(repo_root: Path) -> dict[str, Any]:
     """Deterministically build OpenCode V2 `agents` map from canonical `.claude/agents/*.md`."""
     specs = _load_canonical_claude_agents(repo_root)
@@ -1762,13 +1871,12 @@ def build_opencode_agents_v2(repo_root: Path) -> dict[str, Any]:
         entry: dict[str, Any] = {
             "description": str(fm["description"]).strip(),
             "mode": "primary" if is_orchestrator else "subagent",
+            "steps": int(fm["maxTurns"]),
             "system": f"Follow canonical AGENTS.md.\n{body}",
         }
-        if is_read_only:
-            entry["permissions"] = [
-                {"action": action, "resource": "*", "effect": "deny"}
-                for action in _OPENCODE_GATEKEEPER_DENY_ACTIONS
-            ]
+        perms = _expected_opencode_agent_permissions(fm, is_read_only=is_read_only)
+        if perms:
+            entry["permissions"] = perms
         agents[role] = entry
     return agents
 
@@ -1784,17 +1892,17 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
         else {}
     )
     codex_model = str(codex_cfg.get("model") or "gpt-6.2-astra")
-    codex_effort = str(codex_cfg.get("model_reasoning_effort") or "xhigh")
 
     rendered: dict[Path, str] = {}
     for role, fm, body, is_orchestrator, is_read_only in specs:
         other_roles = [r for r in all_roles if r != role]
+        role_effort = str(fm["effort"]).strip()
         rendered[repo_root / ".codex" / "agents" / f"{role}.toml"] = _render_codex_agent_toml(
             role,
             fm,
             body,
             model=codex_model,
-            reasoning_effort=codex_effort,
+            reasoning_effort=role_effort,
             is_read_only=is_read_only,
         )
         rendered[repo_root / ".omp" / "agents" / f"{role}.md"] = _render_omp_agent_markdown(
@@ -1912,11 +2020,11 @@ def _verify_runtime_worker_parity(
     forbidden_live_hosts: list[str] | None = None,
     codex_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verify 7/7 worker role parity and paper-gatekeeper read-only posture across 4 runtimes."""
+    """Verify 9/9 worker role parity and paper-gatekeeper read-only posture across 4 runtimes."""
     expected_set = set(canonical_roles)
-    if len(canonical_roles) != 7 or "paper-gatekeeper" not in expected_set:
+    if len(canonical_roles) != 9 or "paper-gatekeeper" not in expected_set:
         raise ValueError(
-            f"Expected 7 canonical agent roles incl. paper-gatekeeper: {canonical_roles}"
+            f"Expected 9 canonical agent roles incl. paper-gatekeeper: {canonical_roles}"
         )
 
     if forbidden_live_hosts is None:
@@ -1927,10 +2035,14 @@ def _verify_runtime_worker_parity(
 
     # 1. Claude Code (.claude/agents/*.md) — strict YAML frontmatter allowlist + disallowedTools
     claude_dir = repo_root / ".claude" / "agents"
-    claude_files = sorted(claude_dir.glob("*.md"))
-    claude_roles = sorted(p.stem for p in claude_files)
+    claude_specs = _load_canonical_claude_agents(repo_root)
+    claude_roles = [role for role, *_ in claude_specs]
     if claude_roles != canonical_roles:
         raise ValueError(f"Claude agent role drift: {claude_roles} != {canonical_roles}")
+    canonical_by_role = {
+        role: (fm, is_orchestrator, is_read_only)
+        for role, fm, _body, is_orchestrator, is_read_only in claude_specs
+    }
     claude_gk_fm = _parse_markdown_frontmatter(claude_dir / "paper-gatekeeper.md")
     claude_disallowed = set(_parse_tool_list(claude_gk_fm.get("disallowedTools")))
     claude_allowed = set(_parse_tool_list(claude_gk_fm.get("tools")))
@@ -1963,6 +2075,12 @@ def _verify_runtime_worker_parity(
         doc = tomllib.loads(raw_text)
         if doc.get("name") != path.stem:
             raise ValueError(f"Codex agent name mismatch in {path.name}: {doc.get('name')!r}")
+        expected_effort = str(canonical_by_role[path.stem][0]["effort"]).strip()
+        if doc.get("model_reasoning_effort") != expected_effort:
+            raise ValueError(
+                f"Codex agent {path.name} effort drift: "
+                f"{doc.get('model_reasoning_effort')!r} != {expected_effort!r}"
+            )
         forbidden_present = sorted(_CODEX_FORBIDDEN_AGENT_KEYS & set(doc.keys()))
         if forbidden_present:
             raise ValueError(
@@ -1993,30 +2111,81 @@ def _verify_runtime_worker_parity(
     oc_roles = sorted(str(k) for k in oc_agents)
     if oc_roles != canonical_roles:
         raise ValueError(f"OpenCode agent role drift: {oc_roles} != {canonical_roles}")
-    oc_gk = oc_agents.get("paper-gatekeeper")
-    oc_gk_perms = oc_gk.get("permissions") if isinstance(oc_gk, dict) else None
-    if not isinstance(oc_gk_perms, list):
-        raise ValueError(
-            "OpenCode paper-gatekeeper must declare a V2 permissions list denying all 15 write "
-            "actions"
-        )
-    denied_actions: set[str] = set()
-    allowed_forbidden_actions: set[str] = set()
-    for rule in oc_gk_perms:
-        if not isinstance(rule, dict):
-            continue
-        action = str(rule.get("action") or "")
-        effect = str(rule.get("effect") or "")
-        if effect == "deny":
-            denied_actions.add(action)
-        elif effect == "allow" and action in {"edit", "write", "shell", "bash", "subagent"}:
-            allowed_forbidden_actions.add(action)
-    missing_oc_denies = sorted(set(_OPENCODE_GATEKEEPER_DENY_ACTIONS) - denied_actions)
-    if missing_oc_denies or allowed_forbidden_actions:
-        raise ValueError(
-            "OpenCode paper-gatekeeper must explicitly deny all 15 write actions "
-            f"(missing={missing_oc_denies}, allowed_forbidden={sorted(allowed_forbidden_actions)})"
-        )
+    for role_name, (role_fm, _is_orch, is_ro) in canonical_by_role.items():
+        oc_role = oc_agents.get(role_name)
+        if not isinstance(oc_role, dict):
+            raise ValueError(f"OpenCode agent {role_name} must be an object")
+        expected_steps = int(role_fm["maxTurns"])
+        if oc_role.get("steps") != expected_steps:
+            actual_steps = oc_role.get("steps")
+            raise ValueError(
+                f"OpenCode agent {role_name} steps drift: {actual_steps!r} != {expected_steps}"
+            )
+        expected_perms = _expected_opencode_agent_permissions(role_fm, is_read_only=is_ro)
+        role_perms = oc_role.get("permissions")
+        if expected_perms:
+            if not isinstance(role_perms, list):
+                raise ValueError(
+                    f"OpenCode {role_name} must declare V2 permissions "
+                    f"({len(expected_perms)} rules expected)"
+                )
+            if is_ro:
+                if role_perms != expected_perms:
+                    raise ValueError(
+                        f"OpenCode read-only {role_name} permissions drifted from default-deny "
+                        "allowlist generated from .claude/agents/"
+                    )
+                if not role_perms or role_perms[0] != {
+                    "action": "*",
+                    "resource": "*",
+                    "effect": "deny",
+                }:
+                    raise ValueError(
+                        f"OpenCode read-only {role_name} must start with default-deny (* -> deny)"
+                    )
+                wildcard_allows = [
+                    str(rule.get("action") or "")
+                    for rule in role_perms
+                    if isinstance(rule, dict)
+                    and rule.get("effect") == "allow"
+                    and "*" in str(rule.get("action") or "")
+                ]
+                if wildcard_allows:
+                    raise ValueError(
+                        f"OpenCode read-only {role_name} forbids wildcard allow actions: "
+                        f"{wildcard_allows}"
+                    )
+                leaked = [
+                    action
+                    for action in _OPENCODE_GATEKEEPER_MUST_BE_DENIED_ACTIONS
+                    if eval_opencode_effective_permission(role_perms, action) != "deny"
+                ]
+                if leaked:
+                    raise ValueError(
+                        f"OpenCode read-only {role_name} permits restricted actions: {leaked}"
+                    )
+                if eval_opencode_effective_permission(role_perms, "read", ".env") != "deny":
+                    raise ValueError(f"OpenCode read-only {role_name} must deny reading .env")
+                if (
+                    eval_opencode_effective_permission(role_perms, "read", "src/tier0_sota/risk.py")
+                    != "allow"
+                ):
+                    raise ValueError(f"OpenCode read-only {role_name} must allow repo file reads")
+            else:
+                expected_role_denies = _expected_opencode_agent_deny_actions(
+                    role_fm, is_read_only=False
+                )
+                role_denied = {
+                    str(rule.get("action") or "")
+                    for rule in role_perms
+                    if isinstance(rule, dict) and str(rule.get("effect") or "") == "deny"
+                }
+                missing_role_denies = sorted(set(expected_role_denies) - role_denied)
+                if missing_role_denies:
+                    raise ValueError(
+                        f"OpenCode {role_name} missing required V2 deny rules: "
+                        f"{missing_role_denies}"
+                    )
 
     # 4. OMP / oh-my-pi (.omp/agents/*.md) — pure inspection read-only built-in allowlist
     omp_dir = repo_root / ".omp" / "agents"
@@ -2034,6 +2203,12 @@ def _verify_runtime_worker_parity(
             raise ValueError(f"OMP agent name mismatch in {path.name}: {fm.get('name')!r}")
         if not str(fm.get("description") or "").strip():
             raise ValueError(f"OMP agent missing description in {path.name}")
+        expected_thinking = str(canonical_by_role[path.stem][0]["effort"]).strip()
+        if fm.get("thinkingLevel") != expected_thinking:
+            raise ValueError(
+                f"OMP agent {path.name} thinkingLevel drift: "
+                f"{fm.get('thinkingLevel')!r} != {expected_thinking!r}"
+            )
         if bool(fm.get("hooks")):
             raise ValueError(f"Forbidden hooks key in OMP agent {path.name}")
         for host in live_hosts:
@@ -2063,21 +2238,23 @@ def _verify_runtime_worker_parity(
         "paper_gatekeeper_enforcement": {
             "claude": (
                 "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + "
-                "permissionMode=plan"
+                "permissionMode=plan + effort=xhigh + maxTurns=25"
             ),
             "codex": (
                 "session --sandbox read-only + agent [features] shell_tool=false + "
-                "project .codex/config.toml disabled_tools (12 MCP write tools)"
+                "model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools "
+                "(12 MCP write tools)"
             ),
             "opencode": (
-                "V2 agents.paper-gatekeeper.permissions denying all 15 write actions "
-                "(edit, shell, subagent, nautilus-engine_stage_semi_auto_order_preset, "
-                "4 codebase-memory_* & 7 xerj_* write tools)"
+                "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit "
+                "zero-wildcard read-only inspection allowlist (6 built-ins with .env denied + "
+                "31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, "
+                "webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25"
             ),
             "omp": (
                 f"isReadOnlyAgent=true (tools={','.join(omp_gk_tools)} subset of "
-                "READ_ONLY_TOOL_NAMES; built-ins only — MCP tools require parent-session "
-                "restriction per ADR-0033)"
+                "READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` "
+                "`--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)"
             ),
         },
     }
@@ -2146,7 +2323,11 @@ def build_llm_harness_manifest(
             "command": ".claude/commands/lane-paper.md",
             "mcp_lane": ".claude/mcp-lanes/paper.mcp.json",
             "mcp_servers": _load_lane_mcp_servers(repo_root, ".claude/mcp-lanes/paper.mcp.json"),
-            "agent_roles": ["observability-operator", "memory-rag-evolution"],
+            "agent_roles": [
+                "paper-farm-operator",
+                "observability-operator",
+                "memory-rag-evolution",
+            ],
             "curated_skills": _parse_lane_curated_skills(
                 repo_root, ".claude/commands/lane-paper.md"
             ),
@@ -2174,7 +2355,7 @@ def build_llm_harness_manifest(
             "command": ".claude/commands/lane-tv.md",
             "mcp_lane": ".claude/mcp-lanes/tv.mcp.json",
             "mcp_servers": _load_lane_mcp_servers(repo_root, ".claude/mcp-lanes/tv.mcp.json"),
-            "agent_roles": ["observability-operator"],
+            "agent_roles": ["tv-pine-specialist"],
             "curated_skills": _parse_lane_curated_skills(repo_root, ".claude/commands/lane-tv.md"),
             "upstream_gates": [
                 "just tv-e2e",
@@ -2332,6 +2513,8 @@ def build_llm_harness_manifest(
             "setup_agent_startup_policy": orca_cfg["setup_agent_startup_policy"],
             "setup_script": orca_cfg["setup_script"],
             "setup_script_path": "scripts/bootstrap_env.sh",
+            "archive_script": orca_cfg["archive_script"],
+            "archive_script_path": "scripts/archive_worktree_env.sh",
             "official_upstream_orca_hooks_only": True,
             "zero_self_invented_hooks": zero_hooks,
             "hooks_policy": (

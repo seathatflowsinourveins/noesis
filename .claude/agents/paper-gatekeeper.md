@@ -5,6 +5,8 @@ tools: Read, Grep, Glob, SendMessage, mcp__codebase-memory__search_graph, mcp__c
 disallowedTools: Write, Edit, MultiEdit, NotebookEdit, Bash, Agent, mcp__nautilus-engine__stage_semi_auto_order_preset, mcp__xerj__xerj_memory_store, PowerShell, Monitor, mcp__codebase-memory__delete_project, mcp__codebase-memory__index_repository, mcp__codebase-memory__ingest_traces, mcp__codebase-memory__manage_adr, mcp__xerj__xerj_autoindex_remove, mcp__xerj__xerj_brain_link, mcp__xerj__xerj_brain_unlink, mcp__xerj__xerj_corpus_feedback, mcp__xerj__xerj_field_report, mcp__xerj__xerj_sources
 permissionMode: plan
 model: opus
+effort: xhigh
+maxTurns: 25
 skills: [drawdown-circuit-breaker, tier0-quant-falsification, exposure-coach, position-sizer, pre-trade-discipline-gate]
 ---
 

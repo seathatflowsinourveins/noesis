@@ -76,6 +76,8 @@ def test_few_line_harnesses_mcp_lanes_and_sota_manifest() -> None:
         "quant-falsifier.md",
         "code-intel-redteam.md",
         "observability-operator.md",
+        "paper-farm-operator.md",
+        "tv-pine-specialist.md",
         "memory-rag-evolution.md",
         "paper-gatekeeper.md",
     }
@@ -640,6 +642,277 @@ def test_orca_account_failover_and_ci_auth_policy() -> None:
     res_switch = evaluate_agent_failover(limited_payload, "claude")
     assert res_switch["needs_switch"] is True
     assert res_switch["recommended_target"] == "acc-3"
+
+    # 2b. System-default active credentials (activeAccountId == None with live rateLimits)
+    sys_default_payload = {
+        "ok": True,
+        "result": {
+            "claude": {"accounts": [], "activeAccountId": None},
+            "codex": {
+                "accounts": [],
+                "activeAccountId": None,
+                "systemDefault": {"hasAuth": True, "email": "owner@example.com"},
+            },
+            "rateLimits": {
+                "claude": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 7},
+                    "fableWeekly": {"usedPercent": 7},
+                    "planType": "max_20x",
+                    "usageMetadata": {"authProvenance": "system"},
+                },
+                "codex": {
+                    "status": "ok",
+                    "weekly": {"usedPercent": 19},
+                    "planType": "promax",
+                },
+                "inactiveClaudeAccounts": [],
+                "inactiveCodexAccounts": [],
+            },
+        },
+    }
+    res_sys_claude = evaluate_agent_failover(sys_default_payload, "claude")
+    assert res_sys_claude["active_account_id"] == "system"
+    assert res_sys_claude["active_label"] == "system-default"
+    assert res_sys_claude["active_status"] == "ok"
+    assert res_sys_claude["active_weekly_used_pct"] == 7.0
+    assert res_sys_claude["active_fable_weekly_used_pct"] == 7.0
+    assert res_sys_claude["needs_switch"] is False
+
+    res_sys_codex = evaluate_agent_failover(sys_default_payload, "codex")
+    assert res_sys_codex["active_account_id"] == "system"
+    assert res_sys_codex["active_label"] == "ow***@example.com"
+    assert res_sys_codex["active_status"] == "ok"
+    assert res_sys_codex["active_weekly_used_pct"] == 19.0
+    assert res_sys_codex["needs_switch"] is False
+    assert [c["account_id"] for c in res_sys_codex["candidates"]] == ["system"]
+
+    # System-default rate-limited with a healthy managed alternate triggers failover cleanly.
+    sys_limited_payload = json.loads(json.dumps(sys_default_payload))
+    sys_limited_payload["result"]["claude"]["accounts"] = [
+        {"id": "acc-backup", "email": "backup@example.com", "organizationUuid": "org-b"}
+    ]
+    sys_limited_payload["result"]["rateLimits"]["claude"] = {
+        "status": "error",
+        "usageMetadata": {"failureKind": "rate-limited", "authProvenance": "system"},
+    }
+    sys_limited_payload["result"]["rateLimits"]["inactiveClaudeAccounts"] = [
+        {"accountId": "acc-backup", "rateLimits": {"status": "ok", "weekly": {"usedPercent": 4}}}
+    ]
+    res_sys_failover = evaluate_agent_failover(sys_limited_payload, "claude")
+    assert res_sys_failover["active_account_id"] == "system"
+    assert res_sys_failover["needs_switch"] is True
+    assert res_sys_failover["recommended_target"] == "acc-backup"
+
+    # System-default alias (runsOnSystemDefault or matching email) is excluded from alternates.
+    sys_alias_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": None,
+                "systemDefault": {"hasAuth": True, "email": "owner@example.com"},
+                "accounts": [
+                    {
+                        "id": "alias-sys",
+                        "email": "owner@example.com",
+                        "organizationUuid": "org-sys",
+                        "runsOnSystemDefault": True,
+                    },
+                    {
+                        "id": "alias-email-only",
+                        "email": "OWNER@example.com",
+                        "organizationUuid": "org-sys-2",
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "rate-limited", "authProvenance": "system"},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "alias-sys",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 5}},
+                    },
+                    {
+                        "accountId": "alias-email-only",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 8}},
+                    },
+                ],
+            },
+        },
+    }
+    res_sys_alias = evaluate_agent_failover(sys_alias_payload, "codex")
+    assert res_sys_alias["active_account_id"] == "system"
+    assert res_sys_alias["needs_switch"] is True
+    assert res_sys_alias["recommended_target"] is None
+    assert [c["account_id"] for c in res_sys_alias["candidates"]] == ["system"]
+
+    # Unauthenticated missing-credentials (even with authProvenance=system) stays unavailable.
+    missing_creds_payload = {
+        "ok": True,
+        "result": {
+            "claude": {"accounts": [], "activeAccountId": None},
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": {
+                        "authProvenance": "system",
+                        "failureKind": "missing-credentials",
+                    },
+                }
+            },
+        },
+    }
+    res_missing = evaluate_agent_failover(missing_creds_payload, "claude")
+    assert res_missing["active_account_id"] is None
+    assert res_missing["active_status"] == "unavailable"
+    assert res_missing["needs_switch"] is False
+
+    # Provider/server error on system-default preserves system/error telemetry (PR #65 parity).
+    server_err_payload = {
+        "ok": True,
+        "result": {
+            "claude": {"accounts": [], "activeAccountId": None},
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": {
+                        "authProvenance": "system",
+                        "failureKind": "server",
+                    },
+                }
+            },
+        },
+    }
+    res_server_err = evaluate_agent_failover(server_err_payload, "claude")
+    assert res_server_err["active_account_id"] == "system"
+    assert res_server_err["active_status"] == "error"
+    assert res_server_err["needs_switch"] is False
+
+    # Distinct organizations sharing the same email remain distinct failover targets.
+    shared_email_orgs_payload = {
+        "ok": True,
+        "result": {
+            "claude": {
+                "activeAccountId": "acc-org1",
+                "accounts": [
+                    {"id": "acc-org1", "email": "shared@example.com", "organizationUuid": "org-1"},
+                    {"id": "acc-org2", "email": "shared@example.com", "organizationUuid": "org-2"},
+                ],
+            },
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "rate-limited"},
+                },
+                "inactiveClaudeAccounts": [
+                    {
+                        "accountId": "acc-org2",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 9}},
+                    }
+                ],
+            },
+        },
+    }
+    res_shared_orgs = evaluate_agent_failover(shared_email_orgs_payload, "claude")
+    assert res_shared_orgs["needs_switch"] is True
+    assert res_shared_orgs["recommended_target"] == "acc-org2"
+
+    # Claude top-level systemDefaultOrganizationUuid distinguishes same-email org B from org A.
+    claude_sys_org_payload = {
+        "ok": True,
+        "result": {
+            "claude": {
+                "activeAccountId": None,
+                "systemDefaultEmail": "owner@example.com",
+                "systemDefaultOrganizationUuid": "org-a",
+                "accounts": [
+                    {
+                        "id": "acc-same-org-a",
+                        "email": "owner@example.com",
+                        "organizationUuid": "org-a",
+                    },
+                    {
+                        "id": "acc-healthy-org-b",
+                        "email": "owner@example.com",
+                        "organizationUuid": "org-b",
+                    },
+                ],
+            },
+            "rateLimits": {
+                "claude": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "rate-limited", "authProvenance": "system"},
+                },
+                "inactiveClaudeAccounts": [
+                    {
+                        "accountId": "acc-same-org-a",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 3}},
+                    },
+                    {
+                        "accountId": "acc-healthy-org-b",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 11}},
+                    },
+                ],
+            },
+        },
+    }
+    res_claude_sys_org = evaluate_agent_failover(claude_sys_org_payload, "claude")
+    assert res_claude_sys_org["active_account_id"] == "system"
+    assert res_claude_sys_org["needs_switch"] is True
+    assert res_claude_sys_org["recommended_target"] == "acc-healthy-org-b"
+    assert [c["account_id"] for c in res_claude_sys_org["candidates"]] == [
+        "system",
+        "acc-healthy-org-b",
+    ]
+
+    # Inactive alias sharing sys_default_email must NOT suppress healthy system alternate.
+    inactive_alias_sys_payload = {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "acc-active-other",
+                "systemDefault": {"hasAuth": True, "email": "owner@example.com"},
+                "accounts": [
+                    {
+                        "id": "acc-active-other",
+                        "email": "other@example.com",
+                        "organizationUuid": "org-other",
+                    },
+                    {
+                        "id": "acc-inactive-alias",
+                        "email": "owner@example.com",
+                        "organizationUuid": "org-sys",
+                        "runsOnSystemDefault": True,
+                    },
+                ],
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "error",
+                    "usageMetadata": {"failureKind": "rate-limited"},
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "codex-system-default",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 6}},
+                    }
+                ],
+            },
+        },
+    }
+    res_inactive_alias_sys = evaluate_agent_failover(inactive_alias_sys_payload, "codex")
+    assert res_inactive_alias_sys["needs_switch"] is True
+    assert res_inactive_alias_sys["recommended_target"] == "system"
+
+    # Truly unauthenticated empty payload stays unavailable cleanly.
+    empty_payload = {"ok": True, "result": {"claude": {"accounts": [], "activeAccountId": None}}}
+    res_empty = evaluate_agent_failover(empty_payload, "claude")
+    assert res_empty["active_account_id"] is None
+    assert res_empty["active_status"] == "unavailable"
+    assert res_empty["needs_switch"] is False
 
     # 3. CI workflow strictly excludes GEMINI_API_KEY and reserves banked Anthropic for SOTA lane
     ci_mm = (REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml").read_text(
@@ -1250,11 +1523,12 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
 
 
 def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Path) -> None:
+    """Verify 9/9 multi-runtime worker parity (historical test name preserved for ADR bindings)."""
     expected_roles = sorted(p.stem for p in (REPO_ROOT / ".claude" / "agents").glob("*.md"))
-    assert len(expected_roles) == 7
+    assert len(expected_roles) == 9
     assert "paper-gatekeeper" in expected_roles
 
-    # 1. All 7 Codex project-level worker definitions parse cleanly with zero parent-only keys;
+    # 1. All 9 Codex project-level worker definitions parse cleanly with zero parent-only keys;
     #    project .codex/config.toml enforces sandbox_mode + 12 disabled_tools.
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     assert codex_cfg["sandbox_mode"] == "workspace-write"
@@ -1264,6 +1538,9 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     )
     assert "xerj_memory_store" in codex_cfg["mcp_servers"]["xerj"]["disabled_tools"]
     assert "manage_adr" in codex_cfg["mcp_servers"]["codebase-memory"]["disabled_tools"]
+
+    sync_mod = _load_script_module("sync_manifest_worker_parity", "scripts/sync_manifest.py")
+    canonical_fm = {role: fm for role, fm, *_ in sync_mod._load_canonical_claude_agents(REPO_ROOT)}
 
     codex_agents_dir = REPO_ROOT / ".codex" / "agents"
     codex_files = sorted(codex_agents_dir.glob("*.toml"))
@@ -1275,7 +1552,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         assert doc["name"] == path.stem
         assert doc["description"].strip()
         assert doc["model"] == "gpt-6.2-astra"
-        assert doc["model_reasoning_effort"] == "xhigh"
+        assert doc["model_reasoning_effort"] == canonical_fm[path.stem]["effort"]
         assert "AGENTS.md" in doc["developer_instructions"]
         assert not (forbidden_parent_keys & set(doc.keys())), path.name
         assert not bool(doc.get("hooks"))
@@ -1284,7 +1561,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         if path.stem == "paper-gatekeeper":
             assert doc.get("features", {}).get("shell_tool") is False
 
-    # 2. OpenCode V2 defines the exact same 7 roles with paper-gatekeeper denying all 15 actions.
+    # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies & default-deny GK.
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     assert opencode_cfg.get("plugins") == []
     assert "plugin" not in opencode_cfg
@@ -1293,18 +1570,22 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     oc_agents = opencode_cfg.get("agents")
     assert isinstance(oc_agents, dict)
     assert sorted(oc_agents.keys()) == expected_roles
+    for role_name in expected_roles:
+        assert oc_agents[role_name].get("steps") == canonical_fm[role_name]["maxTurns"]
     gk_perms = oc_agents["paper-gatekeeper"].get("permissions")
-    assert isinstance(gk_perms, list)
-    gk_denied = {
-        str(rule.get("action"))
-        for rule in gk_perms
-        if isinstance(rule, dict) and rule.get("effect") == "deny"
-    }
-    sync_mod = _load_script_module("sync_manifest_worker_parity", "scripts/sync_manifest.py")
-    assert set(sync_mod._OPENCODE_GATEKEEPER_DENY_ACTIONS).issubset(gk_denied)
-    assert len(sync_mod._OPENCODE_GATEKEEPER_DENY_ACTIONS) == 15
+    assert isinstance(gk_perms, list) and gk_perms
+    assert gk_perms[0] == {"action": "*", "resource": "*", "effect": "deny"}
+    for forbidden_act in sync_mod._OPENCODE_GATEKEEPER_MUST_BE_DENIED_ACTIONS:
+        assert sync_mod.eval_opencode_effective_permission(gk_perms, forbidden_act) == "deny", (
+            f"OpenCode paper-gatekeeper must deny {forbidden_act}"
+        )
+    assert sync_mod.eval_opencode_effective_permission(gk_perms, "read", ".env") == "deny"
+    assert (
+        sync_mod.eval_opencode_effective_permission(gk_perms, "read", "src/tier0_sota/risk.py")
+        == "allow"
+    )
 
-    # 3. OMP (.omp/agents/*.md) defines all 7 roles with paper-gatekeeper strictly read-only.
+    # 3. OMP (.omp/agents/*.md) defines all 9 roles with paper-gatekeeper strictly read-only.
     omp_agents_dir = REPO_ROOT / ".omp" / "agents"
     omp_files = sorted(omp_agents_dir.glob("*.md"))
     assert [p.stem for p in omp_files] == expected_roles
@@ -1312,6 +1593,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         fm = sync_mod._parse_markdown_frontmatter(path)
         assert fm["name"] == path.stem
         assert str(fm["description"]).strip()
+        assert fm["thinkingLevel"] == canonical_fm[path.stem]["effort"]
         assert not bool(fm.get("hooks"))
         if path.stem != "tier0-grand-central":
             assert not fm.get("spawns")
@@ -1320,14 +1602,14 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
             assert tools == ["read", "find", "grep", "glob", "ast_grep"]
             assert set(tools).issubset(sync_mod._OMP_GATEKEEPER_PURE_INSPECTION_TOOLS)
 
-    # 4. sync_manifest emits 4-runtime 7/7 worker parity + honest enforcement breakdown.
+    # 4. sync_manifest emits 4-runtime 9/9 worker parity + honest enforcement breakdown.
     llm_doc = sync_mod.build_llm_harness_manifest(REPO_ROOT)
     parity = llm_doc["runtime_worker_parity"]
     assert parity["canonical_roles"] == expected_roles
-    assert parity["claude_agents"] == "7/7"
-    assert parity["codex_agents"] == "7/7"
-    assert parity["opencode_agents"] == "7/7"
-    assert parity["omp_agents"] == "7/7"
+    assert parity["claude_agents"] == "9/9"
+    assert parity["codex_agents"] == "9/9"
+    assert parity["opencode_agents"] == "9/9"
+    assert parity["omp_agents"] == "9/9"
     assert parity["generated_from_claude_source"] is True
     assert parity["paper_gatekeeper_read_only_enforced"] is True
     assert set(parity["paper_gatekeeper_enforcement"].keys()) == {
