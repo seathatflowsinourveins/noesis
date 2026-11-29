@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -20,6 +21,8 @@ import numpy as np
 import polars as pl
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -38,7 +41,7 @@ from tier0_sota.engine import (  # noqa: E402
 from tier0_sota.research import (  # noqa: E402
     MIN_CPCV_SAMPLES,
     compute_skfolio_portfolio_weights,
-    evaluate_hftbacktest_queue_markout,
+    evaluate_hftbacktest_multi_order_markout,
     evaluate_six_gate_falsification,
 )
 
@@ -86,9 +89,33 @@ def _resolve_state_root() -> Path:
 
 def _default_optuna_db(manifest_dir: Path, custom_manifest_dir: bool) -> Path:
     state_mlflow = _resolve_state_root() / "mlflow"
-    if not custom_manifest_dir and state_mlflow.is_dir() and os.access(state_mlflow, os.W_OK):
-        return state_mlflow / "optuna.db"
+    if not custom_manifest_dir:
+        with contextlib.suppress(OSError):
+            state_mlflow.mkdir(parents=True, exist_ok=True)
+        if state_mlflow.is_dir() and os.access(state_mlflow, os.W_OK):
+            return state_mlflow / "optuna.db"
     return manifest_dir / "state" / "optuna.db"
+
+
+def _resolve_optuna_storage_url(
+    manifest_dir: Path,
+    custom_manifest_dir: bool,
+    optuna_db: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve unified Optuna storage URL (`TIER0_OPTUNA_STORAGE_URL` -> state mlflow/optuna.db)."""
+    if optuna_db is not None:
+        optuna_db.parent.mkdir(parents=True, exist_ok=True)
+        return f"sqlite:///{optuna_db.as_posix()}", str(optuna_db)
+    if not custom_manifest_dir:
+        env_url = (
+            os.environ.get("TIER0_OPTUNA_STORAGE_URL", "").strip()
+            or os.environ.get("TIER0_OPTUNA_STORAGE", "").strip()
+        )
+        if env_url:
+            return env_url, env_url
+    db_path = _default_optuna_db(manifest_dir, custom_manifest_dir)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{db_path.as_posix()}", str(db_path)
 
 
 def _default_inspect_log_dir(manifest_dir: Path, custom_manifest_dir: bool) -> Path:
@@ -295,6 +322,60 @@ def _load_lake_prewall_dataset(
         "lake_root": str(lake_root),
     }
     return bars_df, signals_by_ts, quotes_df, trades_df, meta
+
+
+def _load_lake_multi_l1_slices(
+    lake_root: Path,
+    *,
+    preferred_symbols: tuple[str, ...],
+    max_slices: int = 24,
+) -> list[tuple[str, pl.DataFrame, pl.DataFrame]]:
+    """Load up to `max_slices` strictly pre-wall (`<= 2026-10-15`) published-orb L1 slices."""
+    slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
+    q_base = lake_root / "published-orb" / "quotes"
+    t_base = lake_root / "published-orb" / "trades"
+    if not (q_base.is_dir() and t_base.is_dir()):
+        return slices
+    seen_syms = list(preferred_symbols)
+    extra_syms = sorted(
+        p.name for p in q_base.iterdir() if p.is_dir() and p.name not in set(seen_syms)
+    )
+    for cand in (*seen_syms, *extra_syms):
+        if len(slices) >= max_slices:
+            break
+        q_dir = q_base / cand
+        t_dir = t_base / cand
+        if not (q_dir.is_dir() and t_dir.is_dir()):
+            continue
+        common_l1 = sorted(
+            {p.name for p in q_dir.glob("*.parquet")} & {p.name for p in t_dir.glob("*.parquet")}
+        )
+        per_sym = 0
+        for fname in reversed(common_l1):
+            if len(slices) >= max_slices or per_sym >= 3:
+                break
+            try:
+                assert_pre_wall_date(fname[:10])
+            except ValueError:
+                continue
+            q_cand = (
+                pl.scan_parquet(q_dir / fname)
+                .select(["t_ns", "bp", "bs", "ap", "as"])
+                .filter(pl.col("t_ns") <= DISCOVERY_WALL_UTC_NS)
+                .head(5000)
+                .collect()
+            )
+            t_cand = (
+                pl.scan_parquet(t_dir / fname)
+                .select(["t_ns", "p", "s"])
+                .filter(pl.col("t_ns") <= DISCOVERY_WALL_UTC_NS)
+                .head(2000)
+                .collect()
+            )
+            if q_cand.height >= 10 and t_cand.height >= 5:
+                slices.append((cand, q_cand, t_cand))
+                per_sym += 1
+    return slices
 
 
 def _http_request(
@@ -521,10 +602,9 @@ def run_compounding_reflection(
     target_manifest_dir = manifest_dir if manifest_dir is not None else (data_root / "manifests")
     target_manifest_dir.mkdir(parents=True, exist_ok=True)
 
-    resolved_optuna_db = (
-        optuna_db if optuna_db is not None else _default_optuna_db(target_manifest_dir, custom_dir)
+    storage_url, resolved_optuna_storage_path = _resolve_optuna_storage_url(
+        target_manifest_dir, custom_dir, optuna_db
     )
-    resolved_optuna_db.parent.mkdir(parents=True, exist_ok=True)
     resolved_inspect_dir = (
         inspect_log_dir
         if inspect_log_dir is not None
@@ -533,6 +613,7 @@ def run_compounding_reflection(
     resolved_inspect_dir.mkdir(parents=True, exist_ok=True)
 
     resolved_lake = lake_root if lake_root is not None else (data_root / "prewall-lake")
+    l1_slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
     if resolved_mode == "offline":
         bars_df, signals_by_ts, quotes_df, trades_df, data_meta = _build_offline_prewall_dataset()
     else:
@@ -543,10 +624,48 @@ def run_compounding_reflection(
                 "refused silent offline fixture fallback (pass --offline explicitly)."
             )
         bars_df, signals_by_ts, quotes_df, trades_df, data_meta = loaded_lake
+        l1_slices = _load_lake_multi_l1_slices(
+            resolved_lake,
+            preferred_symbols=("SMCI", "ASTS", "ROKU", "MU", "PLTR", "META", "GTLB", "MDB"),
+            max_slices=24,
+        )
+        data_meta["l1_slices_loaded"] = len(l1_slices)
 
     sym = str(data_meta["symbol"])
-    hft_markout = evaluate_hftbacktest_queue_markout(quotes_df, trades_df, symbol=sym, side="BUY")
-    hft_markout_by_side: dict[str, dict[str, Any]] = {"BUY": hft_markout}
+    if l1_slices:
+        hft_markout_buy = evaluate_hftbacktest_multi_order_markout(
+            slices=l1_slices,
+            side="BUY",
+            include_prob_queue_sensitivity=True,
+        )
+        hft_markout_sell = evaluate_hftbacktest_multi_order_markout(
+            slices=l1_slices,
+            side="SELL",
+            include_prob_queue_sensitivity=True,
+        )
+    else:
+        hft_markout_buy = evaluate_hftbacktest_multi_order_markout(
+            quotes_df=quotes_df,
+            trades_df=trades_df,
+            symbol=sym,
+            side="BUY",
+            include_prob_queue_sensitivity=True,
+        )
+        hft_markout_sell = evaluate_hftbacktest_multi_order_markout(
+            quotes_df=quotes_df,
+            trades_df=trades_df,
+            symbol=sym,
+            side="SELL",
+            include_prob_queue_sensitivity=True,
+        )
+    hft_markout: dict[str, Any] = {
+        **hft_markout_buy,
+        "by_side": {"BUY": hft_markout_buy, "SELL": hft_markout_sell},
+    }
+    hft_markout_by_side: dict[str, dict[str, Any]] = {
+        "BUY": hft_markout_buy,
+        "SELL": hft_markout_sell,
+    }
 
     leg_signals = _split_signals_by_leg(signals_by_ts)
     profile_names = list(STRATEGY_PROFILES.keys())
@@ -579,7 +698,6 @@ def run_compounding_reflection(
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    storage_url = f"sqlite:///{resolved_optuna_db.as_posix()}"
     storage = optuna.storages.RDBStorage(url=storage_url)
     study = optuna.create_study(
         study_name="tier0_sota_trailing_robustness_v1",
@@ -670,10 +788,6 @@ def run_compounding_reflection(
             continue
         leg_cfg = best_cfg if leg == "COMBINED" else {**best_cfg, "auto_reverse": False}
         l1_side: Literal["BUY", "SELL"] = "SELL" if leg == "SHORT" else "BUY"
-        if l1_side not in hft_markout_by_side:
-            hft_markout_by_side[l1_side] = evaluate_hftbacktest_queue_markout(
-                quotes_df, trades_df, symbol=sym, side=l1_side
-            )
         leg_rep = evaluate_six_gate_falsification(
             bars_df=bars_df,
             signals_by_ts=leg_signals[leg],
@@ -1004,7 +1118,8 @@ def run_compounding_reflection(
         "hftbacktest_l1": hft_markout,
         "optuna": {
             "study_name": study.study_name,
-            "storage_path": str(resolved_optuna_db),
+            "storage_url": storage_url,
+            "storage_path": resolved_optuna_storage_path,
             "trials_total": trials_total,
             "best_profile": best_profile,
             "best_value": best_value,

@@ -81,12 +81,16 @@ def evaluate_hftbacktest_queue_markout(
     horizon_ns: int | None = None,
     maker_fee_rate: float = 0.0,
     taker_fee_rate: float = 0.0004,
+    queue_model: Literal["risk_adverse", "power_prob", "log_prob"] = "risk_adverse",
+    prob_queue_power: float = 2.0,
 ) -> dict[str, Any]:
-    """Run Rust hftbacktest RiskAdverseQueueModel passive GTX limit markout on pre-wall L1."""
+    """Run Rust hftbacktest RiskAdverse/ProbQueueModel passive GTX limit markout on pre-wall L1."""
     import hftbacktest as hft
 
     if side not in ("BUY", "SELL"):
         raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
+    if queue_model not in ("risk_adverse", "power_prob", "log_prob"):
+        raise ValueError(f"Unsupported queue_model {queue_model!r}")
     if quotes_df.is_empty() or trades_df.is_empty():
         raise ValueError("quotes_df and trades_df must be non-empty")
     q_s, t_s = quotes_df.sort("t_ns"), trades_df.sort("t_ns")
@@ -115,12 +119,21 @@ def evaluate_hftbacktest_queue_markout(
     ets[pos:], lts[pos:] = t_ts, t_ts + FEED_LATENCY_NS
     ev = np.ascontiguousarray(ev[np.argsort(ets, kind="mergesort")])
     t0, t_end = int(ev[0]["local_ts"]), int(ev[-1]["local_ts"])
+    qm_label = (
+        "RiskAdverseQueueModel"
+        if queue_model == "risk_adverse"
+        else (
+            f"PowerProbQueueModel(n={prob_queue_power:g})"
+            if queue_model == "power_prob"
+            else "LogProbQueueModel"
+        )
+    )
     out: dict[str, Any] = {
         "symbol": symbol.upper(),
         "side": side,
         "qty": float(qty),
         "events_replayed": len(ev),
-        "queue_model": "RiskAdverseQueueModel",
+        "queue_model": qm_label,
         "maker_fee_rate": maker_fee_rate,
         "taker_fee_rate": taker_fee_rate,
     }
@@ -138,8 +151,15 @@ def evaluate_hftbacktest_queue_markout(
         .tick_size(tk)
         .lot_size(1.0)
         .constant_order_latency(100_000, 100_000)
-        .risk_adverse_queue_model()
-        .no_partial_fill_exchange()
+    )
+    if queue_model == "risk_adverse":
+        asset = asset.risk_adverse_queue_model()
+    elif queue_model == "power_prob":
+        asset = asset.power_prob_queue_model(float(prob_queue_power))
+    else:
+        asset = asset.log_prob_queue_model()
+    asset = (
+        asset.no_partial_fill_exchange()
         .trading_value_fee_model(maker_fee_rate, taker_fee_rate)
         .data(ev)
     )
@@ -172,6 +192,104 @@ def evaluate_hftbacktest_queue_markout(
         }
     finally:
         hbt.close()
+
+
+def evaluate_hftbacktest_multi_order_markout(
+    slices: Sequence[tuple[str, pl.DataFrame, pl.DataFrame]] | None = None,
+    *,
+    quotes_df: pl.DataFrame | None = None,
+    trades_df: pl.DataFrame | None = None,
+    symbol: str | None = None,
+    entry_timestamps_ns: Sequence[int] | None = None,
+    side: str = "BUY",
+    qty: float = 1.0,
+    horizon_ns: int = 30_000_000_000,
+    maker_fee_rate: float = 0.0,
+    taker_fee_rate: float = 0.0004,
+    include_prob_queue_sensitivity: bool = True,
+    prob_queue_power: float = 2.0,
+) -> dict[str, Any]:
+    """Replay multiple passive GTX orders across L1 slices/timestamps with queue sensitivity."""
+    if side not in ("BUY", "SELL"):
+        raise ValueError(f"Unsupported side {side!r}; expected 'BUY' or 'SELL'")
+
+    tasks: list[tuple[str, pl.DataFrame, pl.DataFrame, int | None]] = []
+    if slices:
+        for sym_s, qdf, tdf in slices:
+            if not qdf.is_empty() and not tdf.is_empty():
+                tasks.append((str(sym_s).upper(), qdf, tdf, None))
+    elif quotes_df is not None and trades_df is not None:
+        sym_u = str(symbol or "TEST").upper()
+        q_s = quotes_df.sort("t_ns")
+        t_s = trades_df.sort("t_ns")
+        if not q_s.is_empty() and not t_s.is_empty():
+            t0_q = int(q_s["t_ns"][0]) + FEED_LATENCY_NS
+            t1_q = int(q_s["t_ns"][-1]) + FEED_LATENCY_NS
+            if entry_timestamps_ns:
+                cand_ts = [int(t) for t in entry_timestamps_ns if t0_q <= int(t) < t1_q]
+            else:
+                span = max(1, t1_q - t0_q)
+                n_pts = min(20, max(1, t_s.height))
+                cand_ts = [t0_q + int(span * (i + 1) / (n_pts + 2)) for i in range(n_pts)]
+            if not cand_ts:
+                cand_ts = [t0_q + max(1, (t1_q - t0_q) // 4)]
+            for ts_e in cand_ts:
+                tasks.append((sym_u, q_s, t_s, ts_e))
+    else:
+        raise ValueError("Provide either slices or (quotes_df, trades_df)")
+
+    def _run_model(qm: Literal["risk_adverse", "power_prob"]) -> dict[str, Any]:
+        submitted = 0
+        filled_cnt = 0
+        markouts: list[float] = []
+        events_total = 0
+        for sym_t, qdf, tdf, ts_e in tasks:
+            r = evaluate_hftbacktest_queue_markout(
+                qdf,
+                tdf,
+                symbol=sym_t,
+                side=side,
+                qty=qty,
+                entry_ts_ns=ts_e,
+                horizon_ns=horizon_ns if ts_e is not None else None,
+                maker_fee_rate=maker_fee_rate,
+                taker_fee_rate=taker_fee_rate,
+                queue_model=qm,
+                prob_queue_power=prob_queue_power,
+            )
+            events_total += int(r.get("events_replayed", 0))
+            if r.get("passive_order_submitted"):
+                submitted += 1
+            if r.get("passive_filled"):
+                filled_cnt += 1
+                mk = float(r.get("markout_bps", 0.0))
+                if math.isfinite(mk):
+                    markouts.append(mk)
+        mean_mk = round(float(np.mean(markouts)), 3) if markouts else float("nan")
+        med_mk = round(float(np.median(markouts)), 3) if markouts else float("nan")
+        return {
+            "side": side,
+            "queue_model": (
+                "RiskAdverseQueueModel"
+                if qm == "risk_adverse"
+                else f"PowerProbQueueModel(n={prob_queue_power:g})"
+            ),
+            "orders_evaluated": len(tasks),
+            "passive_order_submitted": submitted > 0,
+            "passive_orders_submitted": submitted,
+            "passive_fills": filled_cnt,
+            "passive_filled": filled_cnt,
+            "fill_rate": round(filled_cnt / submitted, 4) if submitted > 0 else 0.0,
+            "markout_bps": mean_mk,
+            "mean_markout_bps": mean_mk,
+            "median_markout_bps": med_mk,
+            "events_replayed": events_total,
+        }
+
+    primary = _run_model("risk_adverse")
+    if include_prob_queue_sensitivity:
+        primary["prob_queue_sensitivity"] = _run_model("power_prob")
+    return primary
 
 
 def _compute_cpcv_pbo(trial_returns: Sequence[np.ndarray]) -> float | None:
@@ -2587,6 +2705,7 @@ __all__ = [
     "compute_per_symbol_min_trailing_table",
     "compute_skfolio_portfolio_weights",
     "cpcv_min_samples",
+    "evaluate_hftbacktest_multi_order_markout",
     "evaluate_hftbacktest_queue_markout",
     "evaluate_six_gate_falsification",
     "falsify_trade_returns",
