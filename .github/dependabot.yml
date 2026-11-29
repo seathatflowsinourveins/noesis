@@ -55,6 +55,7 @@ updates:
           - "astral-sh/setup-uv"
           - "gitleaks/gitleaks-action"
           - "aquasecurity/trivy-action"
+          - "step-security/harden-runner"
           - "zizmorcore/zizmor-action"
         update-types:
           - "minor"
