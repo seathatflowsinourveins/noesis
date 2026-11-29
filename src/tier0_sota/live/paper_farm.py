@@ -10,13 +10,14 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 import tempfile
 import threading
 import time
 from collections.abc import Generator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -31,6 +32,7 @@ import alpaca.trading as at
 import duckdb
 import polars as pl
 from alpaca.common.enums import BaseURL
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockQuotesRequest
 from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
@@ -316,6 +318,17 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "profit_lock_high": 0.75,
     },
 }
+
+_ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
+
+
+def _entry_refusal_http(exc: APIError) -> int | None:
+    # A duplicate client id can identify an order already at the broker. Like a timeout,
+    # that is *not* evidence the durable claim can be released.
+    if exc.status_code in (403, 422) and "client_order_id must be unique" not in str(exc).lower():
+        return exc.status_code
+    return None
+
 
 EntryAuthority = Literal["AUTONOMOUS", "OWNER_LINEAGE"]
 _ENTRY_AUTHORITY_INTENTS: Mapping[str, eng.VenueOrderIntent] = {
@@ -1599,11 +1612,47 @@ class AlpacaPaperLane:
             raise PermissionError(f"Refused {intent} on {self.account}: {reason}")
 
     def broker_submit(
-        self, request: Any, *, intent: eng.VenueOrderIntent, leg_merit: bool = False
+        self,
+        request: Any,
+        *,
+        intent: eng.VenueOrderIntent,
+        leg_merit: bool = False,
+        journaled_entry: bool = False,
     ) -> Any:
-        """Choke point: the only place this lane sends a new order to its broker."""
+        """Send through the tier gate; settle a journaled entry only on a definitive refusal."""
         self._authorize_broker_mutation(intent, leg_merit=leg_merit)
-        return self.trading_client.submit_order(request)
+        try:
+            return self.trading_client.submit_order(request)
+        except APIError as exc:
+            if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
+                # All entry paths (scanner, reverse, TV and batch) journal before sending.
+                # Commit the outcome before releasing the symbol. Never infer it from a 404.
+                with (
+                    nullcontext(self._batch_conn)
+                    if self._batch_conn is not None
+                    else open_bounded_duckdb(self.duckdb_path)
+                ) as db:
+                    closed = db.execute(
+                        "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
+                        "close_cause=? WHERE client_order_id=? AND symbol=? "
+                        "AND closed_at IS NULL RETURNING symbol",
+                        [
+                            f"{_ENTRY_REJECT_CAUSE_PREFIX}{code}",
+                            request.client_order_id,
+                            request.symbol,
+                        ],
+                    ).fetchone()
+                if closed:
+                    self.symbol_lock.release(request.symbol, self.account)
+                    for key in ("entry_rejected_total", f"entry_rejected_http_{code}"):
+                        self.counters[key] = self.counters.get(key, 0) + 1
+                    logging.getLogger(__name__).warning(
+                        "Entry refused for %s on %s (HTTP %s): ledger row closed",
+                        request.symbol,
+                        self.account,
+                        code,
+                    )
+            raise
 
     def broker_replace(
         self, order_id: Any, request: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
@@ -1853,7 +1902,9 @@ class AlpacaPaperLane:
             with open_bounded_duckdb(self.duckdb_path) as conn:
                 _ensure_entry_decisions_table(conn)
                 conn.execute(entry_sql, entry_params)
-        order = self.broker_submit(request, intent=intent, leg_merit=leg_merit)
+        order = self.broker_submit(
+            request, intent=intent, leg_merit=leg_merit, journaled_entry=True
+        )
         now_iso = datetime.now(UTC).isoformat()
         broker_order_id = str(getattr(order, "id", ""))
         order_status = str(getattr(order, "status", "SUBMITTED"))

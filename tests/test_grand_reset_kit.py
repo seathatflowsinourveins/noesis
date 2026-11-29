@@ -2184,6 +2184,35 @@ def test_adr0029_live_tier_recipes_and_release_script() -> None:
     )
 
 
+def test_live_supervisor_starts_only_the_verified_frozen_release() -> None:
+    unit = (REPO_ROOT / "docker/systemd/tier0-live-supervisor.service").read_text(encoding="utf-8")
+    pre = unit.split("ExecStartPre=", 1)[1].splitlines()[0]
+    assert "ss -H -lnt" in pre and 'test -z "$listeners"' in pre
+    for port in (*LIVE_PORTS, "9223"):
+        assert f"sport = :{port}" in pre
+    # The guards and exec share one physical cwd. fnox cannot override the tier-3 hold.
+    launch = unit.split("ExecStart=", 1)[1].split("[Install]", 1)[0]
+    required_in_order = (
+        ":/usr/bin/env bash -lc 'set -euo pipefail;",
+        'cd -P "$HOME/tier0-live-releases/current"',
+        'scripts/live_release.sh --verify "$PWD"',
+        "sha256sum --check --status",
+        "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py",
+        'PYTHONPATH="$PWD/src"',
+        'FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt"',
+        "u.find_spec(sys.argv[1]).origin",
+        "tier0_sota src;",
+        "fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY",
+        "LIVE_EXECUTION_ENABLED=false",
+        "TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000",
+        "TIER0_DATA_ROOT=/mnt/z/sota-data",
+        '"$HOME/noesis/.venv/bin/python" -P -B -m tier0_sota.live.runner --supervise-live',
+    )
+    for part in required_in_order:
+        assert part in launch
+        launch = launch.split(part, 1)[1]
+
+
 def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     """Verify Wave C systemd tracking, Perold TCA alert, preflight timers, docker-up & CI gates."""
     import yaml
@@ -2199,7 +2228,7 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert "l15-audit *args:" in just_text
     assert "scripts/generate_l15_audit.py" in just_text
 
-    # All 15 tracked systemd unit/timer files have LF endings and pass systemd-analyze verify.
+    # Tracked systemd unit/timer files have LF endings and pass systemd-analyze verify.
     systemd_dir = REPO_ROOT / "docker" / "systemd"
     expected_units = {
         "tier0-compounding-loop.service",
@@ -2207,6 +2236,7 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
         "tier0-duckdb-ui.service",
         "tier0-early-mover-compound.service",
         "tier0-early-mover-compound.timer",
+        "tier0-live-supervisor.service",
         "tier0-marimo-workbench.service",
         "tier0-multi-runtime-convergence.service",
         "tier0-multi-runtime-convergence.timer",
