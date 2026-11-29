@@ -33,7 +33,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $ExpectedRiskSha = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
-$ExpectedCharterSha = "9fa037355c3942201e3c0813acaa7b01c590e6294cd5e85787ae1bdcef55a7b8"
+$ExpectedCharterSha = "06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2"
 $ExpectedOriginSlug = "seathatflowsinourveins/noesis"
 $ExpectedMcps = @("codebase-memory", "edgartools", "nautilus-engine", "xerj")
 $ForbiddenLivePorts = @(4001, 7496, 8798, 8796)
@@ -324,11 +324,13 @@ if ($Reconcile) {
         Write-InfoLine -Tag "RECONCILE" -Message "Ensuring WSL2 systemd services and timers in $ExpectedWslDistro..."
         $unitList = ($SystemdUnits -join " ")
         $timerList = ($SystemdTimers -join " ")
-        $systemdReconcileCmd = "set -eu; for u in $unitList; do systemctl is-active --quiet `$u || systemctl start `$u; done; for t in $timerList; do (systemctl is-enabled --quiet `$t && systemctl is-active --quiet `$t) || systemctl enable --now `$t; done"
-        $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root -- sh -c $systemdReconcileCmd 2>&1) -join "; "
+        $systemdReconcileScript = "set -eu; for u in $unitList; do systemctl is-active --quiet `$u || systemctl start `$u; done; for t in $timerList; do (systemctl is-enabled --quiet `$t && systemctl is-active --quiet `$t) || systemctl enable --now `$t; done`n"
+        $systemdReconcileB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($systemdReconcileScript))
+        $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root --exec sh -c "printf '%s' '$systemdReconcileB64' | base64 -d | sh -eu" 2>&1) -join "; "
         $sysRecOk = ($LASTEXITCODE -eq 0)
         $userUnitsCmd = 'if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q "tier0-marimo-workbench.service"; then systemctl --user is-active --quiet tier0-marimo-workbench.service || systemctl --user start tier0-marimo-workbench.service || true; fi; if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
-        & wsl.exe -d $ExpectedWslDistro -- bash -lc $userUnitsCmd *> $null
+        $userUnitsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($userUnitsCmd + "`n"))
+        & wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$userUnitsB64' | base64 -d | bash" *> $null
         $ReconcileActions.Add([ordered]@{
             action = "wsl_systemd_reconcile"
             ok     = $sysRecOk
@@ -363,7 +365,9 @@ for _attempt in 1 2 3; do
 done
 exit 1
 '@
-        $compRecOut = (& wsl.exe -d $ExpectedWslDistro -- bash -lc $composeReconcileCmd 2>&1) -join "; "
+        $composeReconcileScript = ($composeReconcileCmd -replace "`r", "") + "`n"
+        $composeReconcileB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($composeReconcileScript))
+        $compRecOut = (& wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$composeReconcileB64' | base64 -d | bash" 2>&1) -join "; "
         $compRecOk = ($LASTEXITCODE -eq 0)
         $ReconcileActions.Add([ordered]@{
             action = "docker_compose_up"
@@ -408,7 +412,9 @@ if ($WslCheckOk) {
         $svc = $_ -replace '\.timer$', '.service'
         "s_act=`$(systemctl show -p ActiveState --value '$svc' 2>/dev/null || echo unknown); s_rc=0; s_res=`$(systemctl show -p Result --value '$svc' 2>/dev/null) || { s_res=unknown; s_rc=1; }; s_ts=`$(systemctl show -p ExecMainStartTimestampMonotonic --value '$svc' 2>/dev/null || echo unknown); printf '%s|%s|%s|%s|%s|%s|%s\n' '$_' `"`$(systemctl is-active '$_' 2>/dev/null || echo inactive)`" `"`$(systemctl is-enabled '$_' 2>/dev/null || echo disabled)`" `"`$s_act`" `"`$s_res`" `"`$s_ts`" `"`$s_rc`""
     }) -join "; "
-    $timerLines = @(& wsl.exe -d $ExpectedWslDistro -- bash -lc $timerStatusCmd 2>&1)
+    $timerStatusScript = ($timerStatusCmd -replace "`r", "") + "`n"
+    $timerStatusB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($timerStatusScript))
+    $timerLines = @(& wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$timerStatusB64' | base64 -d | bash" 2>&1)
     foreach ($tl in $timerLines) {
         $parts = ([string]$tl).Split("|")
         if ($parts.Count -eq 7) {

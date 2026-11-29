@@ -80,8 +80,9 @@ function Invoke-WslTier0 {
   } else {
     $prefix += "`$PY_BIN $quotedArgs"
   }
-  & wsl.exe -d Noesis-SOTA -- bash -lc ($prefix -join "; ")
-  return $LASTEXITCODE
+  $wslScript = ($prefix -join "`n") + "`n"
+  $wslScriptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($wslScript))
+  & wsl.exe -d Noesis-SOTA --exec bash -lc "printf '%s' '$wslScriptB64' | base64 -d | bash"
 }
 
 $CleanPins = @(
@@ -141,7 +142,8 @@ switch ($Mode) {
     if ($UseWslFallback) {
       $wslManifest = ConvertTo-WslPath -WinPath $ManifestDir
       $pySnippet = "from pathlib import Path; from tier0_sota import engine, risk; from tier0_sota.live import ALPACA_LANE_PROFILES, PAPER_ALPACA_ENDPOINT, IbkrPaperAdapter; ibkr = IbkrPaperAdapter(Path('$wslManifest')); assert PAPER_ALPACA_ENDPOINT == 'https://paper-api.alpaca.markets'; print('PREFLIGHT_OK', list(ALPACA_LANE_PROFILES.keys()), ibkr.connection_spec['port'], risk.MAX_STOP_LOSS_PCT)"
-      exit (Invoke-WslTier0 -PythonArgs @("-c", $pySnippet))
+      Invoke-WslTier0 -PythonArgs @("-c", $pySnippet)
+      exit $LASTEXITCODE
     }
     & $PyExe -c @"
 from pathlib import Path
@@ -157,7 +159,8 @@ print('PREFLIGHT_OK', list(ALPACA_LANE_PROFILES.keys()), ibkr.connection_spec['p
     if ($UseWslFallback) {
       $wslManifest = ConvertTo-WslPath -WinPath $ManifestDir
       $pySnippet = "from pathlib import Path; from tier0_sota.live.scanner import scan_extreme_movers; pins = tuple('$PinArg'.split(',')); out = Path('$wslManifest') / 'live_whole_market_movers_manifest.json'; doc = scan_extreme_movers(top_k=$TopK, pin_symbols=pins, output_path=out); print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])"
-      exit (Invoke-WslTier0 -WithFnoxPaper -PythonArgs @("-c", $pySnippet))
+      Invoke-WslTier0 -WithFnoxPaper -PythonArgs @("-c", $pySnippet)
+      exit $LASTEXITCODE
     }
     & $PyExe -c @"
 from pathlib import Path
@@ -187,7 +190,8 @@ print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])
     if ($Mode -eq "ibkr-paper" -or $Account -eq "IBKR_DU_4002") {
       if ($UseWslFallback) {
         $wslManifest = ConvertTo-WslPath -WinPath $ManifestDir
-        exit (Invoke-WslTier0 -IbkrTcpReachable $env:IBKR_PAPER_TCP_REACHABLE -PythonArgs @("-m", "tier0_sota.live.runner", "--ibkr-health", "--manifest-dir", $wslManifest))
+        Invoke-WslTier0 -IbkrTcpReachable $env:IBKR_PAPER_TCP_REACHABLE -PythonArgs @("-m", "tier0_sota.live.runner", "--ibkr-health", "--manifest-dir", $wslManifest)
+        exit $LASTEXITCODE
       }
       & $PyExe -m tier0_sota.live.runner --ibkr-health --manifest-dir $ManifestDir
       exit $LASTEXITCODE
@@ -197,7 +201,8 @@ print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])
     $intent = if ($Observe) { "--observe" } else { "--confirm-paper" }
     if ($UseWslFallback) {
       $wslManifest = ConvertTo-WslPath -WinPath $ManifestDir
-      exit (Invoke-WslTier0 -WithFnoxPaper -IbkrTcpReachable $env:IBKR_PAPER_TCP_REACHABLE -PythonArgs @("-m", "tier0_sota.live.runner", $intent, "--manifest-dir", $wslManifest, "--top-k", "$TopK", "--pin-symbols", $PinArg))
+      Invoke-WslTier0 -WithFnoxPaper -IbkrTcpReachable $env:IBKR_PAPER_TCP_REACHABLE -PythonArgs @("-m", "tier0_sota.live.runner", $intent, "--manifest-dir", $wslManifest, "--top-k", "$TopK", "--pin-symbols", $PinArg)
+      exit $LASTEXITCODE
     }
     if (-not $env:FNOX_AGE_KEY_FILE) {
       $env:FNOX_AGE_KEY_FILE = [Environment]::GetEnvironmentVariable("FNOX_AGE_KEY_FILE", "User")
@@ -214,7 +219,8 @@ print('SCAN_OK', doc['ranked_count'], doc['macro_regime'])
     if ($UseWslFallback) {
       $wslManifest = ConvertTo-WslPath -WinPath $ManifestDir
       $pySnippet = "import json, os; from pathlib import Path; from tier0_sota.live.performance import aggregate_paper_farm_performance; mdir = Path('$wslManifest'); otlp_url = os.environ.get('TIER0_OTLP_METRICS_URL', 'http://127.0.0.1:4318/v1/metrics').strip() or None; perf = aggregate_paper_farm_performance(mdir, prom_output_path=mdir / 'paper_farm_metrics.prom', otlp_endpoint=otlp_url); lanes = {k: {f: v[f] for f in ('equity','entries','fills','tca_fills_count','mean_is_bps','auto_shorts','reverses','reentries','stop_replaces','fast_sells','status_present')} for k, v in perf['per_lane'].items()}; print('PERF_OK', json.dumps({'summary': perf['summary'], 'per_lane': lanes}))"
-      exit (Invoke-WslTier0 -PythonArgs @("-c", $pySnippet))
+      Invoke-WslTier0 -PythonArgs @("-c", $pySnippet)
+      exit $LASTEXITCODE
     }
     & $PyExe -c @"
 import json, os
