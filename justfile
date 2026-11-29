@@ -94,6 +94,10 @@ crosshair:
 crosshair:
     $env:PYTHONPATH = Join-Path $PWD 'src'; uvx --from crosshair-tool==0.0.114 crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py; exit $LASTEXITCODE
 
+# Generate reproducible L15 formal & supply-chain audit manifest (Z3, CrossHair, Inspect 7/7, 46 skills, Alertmanager :9093)
+l15-audit *args:
+    {{uv_run}} python scripts/generate_l15_audit.py {{args}}
+
 # Smoke-test all 10 FastMCP stdio tools offline
 mcp-smoke:
     {{uv_run}} python scripts/nautilus_mcp_server.py --smoke
@@ -282,9 +286,9 @@ agent-scan:
 agent-scan:
     $env:SNYK_CFG_TELEMETRY = '0'; $env:SNYK_DISABLE_ANALYTICS = '1'; foreach ($v in @('SNYK_TOKEN','ALPACA_PA1_API_KEY','ALPACA_PA1_SECRET','ALPACA_PA1_SECRET_KEY','ALPACA_PA2_API_KEY','ALPACA_PA2_SECRET','ALPACA_PA2_SECRET_KEY','ALPACA_PA3_API_KEY','ALPACA_PA3_SECRET','ALPACA_PA3_SECRET_KEY','APCA_API_KEY_ID','APCA_API_SECRET_KEY','ALPACA_LIVE_API_KEY','ALPACA_LIVE_SECRET_KEY')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }; $targets = @('.mcp.json','.claude/settings.json','.gemini/settings.json','opencode.json','.codex/config.toml','.pi/mcp.json','.claude/skills'); if (Get-Command agent-scan -ErrorAction SilentlyContinue) { agent-scan inspect --opt-out @targets } elseif (Get-Command uvx -ErrorAction SilentlyContinue) { & uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help *> $null; if ($LASTEXITCODE -eq 0) { uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out @targets } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' } } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' }
 
-# Start WSL2/Docker hosted SOTA research stack (-p docker)
+# Start WSL2/Docker hosted SOTA research stack (-p docker --profile alerting)
 docker-up:
-    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d'" } else { "docker compose -p docker -f docker/compose.sota.yml up -d" } }}
+    {{ if os_family() == "windows" { "wsl.exe -d Noesis-SOTA -- bash -lc 'TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_STATE_ROOT=\"$HOME/tier0-sota-state\" docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml --profile alerting up -d'" } else { "docker compose -p docker -f docker/compose.sota.yml --profile alerting up -d" } }}
 
 # Start L14 profile-gated Prometheus Alertmanager (:9093) for 24/5 alert routing (-p docker --profile alerting)
 alerting-up:
@@ -449,8 +453,17 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       echo "prod-sync FAIL: incoming origin/main risk.py SHA-256 mismatch (${incoming_risk_sha})" >&2
       exit 1
     fi
-    changed="$(git -C "$repo" diff --name-only "$before..$after")"
-    echo "prod-sync repo=${repo} mode=${mode} before=${before:0:7} after=${after:0:7}"
+    state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
+    last_applied_file="${state_root}/prod_sync_last_applied_sha"
+    diff_base="$before"
+    if [[ -r "$last_applied_file" ]]; then
+      last_applied="$(tr -d '[:space:]' < "$last_applied_file")"
+      if [[ "$last_applied" =~ ^[0-9a-f]{40}$ ]] && git -C "$repo" merge-base --is-ancestor "$last_applied" "$after" 2>/dev/null; then
+        diff_base="$last_applied"
+      fi
+    fi
+    changed="$(git -C "$repo" diff --name-only "$diff_base..$after")"
+    echo "prod-sync repo=${repo} mode=${mode} before=${before:0:7} diff_base=${diff_base:0:7} after=${after:0:7}"
     if [[ -n "$changed" ]]; then
       printf '%s\n' "$changed"
     fi
@@ -459,6 +472,20 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       exit 0
     fi
     if [[ "$before" != "$after" ]]; then
+      if [[ ! -r "$last_applied_file" ]] || ! grep -Eq '^[0-9a-f]{40}$' "$last_applied_file" || ! git -C "$repo" merge-base --is-ancestor "$(tr -d '[:space:]' < "$last_applied_file")" "$after" 2>/dev/null; then
+        if ! mkdir -p "$state_root"; then
+          echo "prod-sync FAIL: unable to create state dir ${state_root} before fast-forward" >&2
+          exit 1
+        fi
+        if ! (printf '%s\n' "$before" > "${last_applied_file}.tmp"); then
+          echo "prod-sync FAIL: unable to write ${last_applied_file}.tmp before fast-forward" >&2
+          exit 1
+        fi
+        if ! mv -f "${last_applied_file}.tmp" "$last_applied_file"; then
+          echo "prod-sync FAIL: unable to rename ${last_applied_file} before fast-forward" >&2
+          exit 1
+        fi
+      fi
       git -C "$repo" merge --ff-only origin/main
     fi
     actual_risk_sha="$(sha256sum "$repo/src/tier0_sota/risk.py" | cut -d' ' -f1)"
@@ -511,9 +538,11 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         docker compose -p docker -f "$repo/docker/compose.sota.yml" build mlflow
       research_rebuilt=1
     fi
+    uv_sync_deferred=0
     if printf '%s\n' "$changed" | grep -Eq '^(pyproject\.toml|uv\.lock)$'; then
       venv_dir="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"
       if pgrep -f "${venv_dir}/bin/[p]ython" >/dev/null 2>&1; then
+        uv_sync_deferred=1
         echo "[NOTICE] skipping uv sync --frozen: active Python processes are using ${venv_dir}; run 'just sync' when idle."
       else
         (cd "$repo" && UV_PROJECT_ENVIRONMENT="$venv_dir" uv sync --frozen)
@@ -528,55 +557,87 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     if printf '%s\n' "$changed" | grep -Eq '^docker/grafana/'; then
       compose_up_wait --force-recreate grafana
     fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/prometheus(\.yml|_rules\.yml)$'; then
+      compose_up_wait --force-recreate prometheus
+    fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/alertmanager\.yml$'; then
+      compose_up_wait --force-recreate alertmanager
+    fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/otel-collector-config\.yaml$'; then
+      compose_up_wait --force-recreate telemetry-exporter
+    fi
+    if printf '%s\n' "$changed" | grep -Eq '^docker/loki-config\.yaml$'; then
+      compose_up_wait --force-recreate loki
+    fi
+    if printf '%s\n' "$changed" | grep -Eq '^(docs/|zensical\.toml$)'; then
+      compose_up_wait --force-recreate zensical
+    fi
+    dagster_recreated=0
+    if printf '%s\n' "$changed" | grep -Eq '^docker/(dagster|workspace)\.yaml$'; then
+      compose_up_wait --force-recreate dagster-code-server dagster-daemon dagster-webserver
+      dagster_recreated=1
+    fi
+    code_or_lock_changed=0
     if printf '%s\n' "$changed" | grep -Eq '^(src/tier0_sota/|pyproject\.toml|uv\.lock)'; then
-      if [[ "$research_rebuilt" -eq 0 ]]; then
+      code_or_lock_changed=1
+      if [[ "$research_rebuilt" -eq 0 && "$dagster_recreated" -eq 0 ]]; then
         compose_up_wait --force-recreate dagster-code-server dagster-daemon dagster-webserver
       fi
-      openbb_restarted=0
-      for unit in tier0-paper-farm-execution.service tier0-openbb-backend.service; do
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
-          if [[ "$(id -u)" -eq 0 ]]; then
-            if ! systemctl restart "$unit"; then
-              echo "prod-sync FAIL: systemctl restart ${unit} failed" >&2
-              exit 1
-            fi
-          else
-            if ! sudo -n systemctl restart "$unit"; then
-              echo "prod-sync FAIL: systemctl restart ${unit} failed via sudo -n" >&2
-              exit 1
-            fi
-          fi
-          if [[ "$unit" == "tier0-openbb-backend.service" ]]; then
-            openbb_restarted=1
-          fi
+    fi
+    # Explicit system-owned unit allowlist under docker/systemd/ (never wildcard-install user-scope
+    # tier0-marimo-workbench.service or future live units such as tier0-live-supervisor.service).
+    system_owned_units=(
+      "tier0-compounding-loop.service"
+      "tier0-compounding-loop.timer"
+      "tier0-duckdb-ui.service"
+      "tier0-early-mover-compound.service"
+      "tier0-early-mover-compound.timer"
+      "tier0-multi-runtime-convergence.service"
+      "tier0-multi-runtime-convergence.timer"
+      "tier0-paper-farm-execution.service"
+      "tier0-paper-farm-observe.service"
+      "tier0-paper-farm-observe.timer"
+      "tier0-workstation-sota-guard.service"
+      "tier0-workstation-sota-guard.timer"
+      "tier0-wsl-cache-reclaim.service"
+      "tier0-wsl-cache-reclaim.timer"
+    )
+    is_system_owned_unit() {
+      local candidate="$1"
+      local owned
+      for owned in "${system_owned_units[@]}"; do
+        if [[ "$owned" == "$candidate" ]]; then
+          return 0
         fi
       done
-      if [[ "$openbb_restarted" -eq 1 ]]; then
-        for _ in $(seq 1 30); do
-          if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:6900/; then
-            break
-          fi
-          sleep 1
-        done
-      fi
-    fi
+      return 1
+    }
     systemd_dir="/etc/systemd/system"
     systemd_synced=0
     systemd_reload_needed=0
+    changed_system_units=()
+    timers_to_enable=()
     unit_tmp_dir="$(mktemp -d)"
     trap 'rm -rf "$unit_tmp_dir"' EXIT
-    for unit in tier0-workstation-sota-guard.service tier0-compounding-loop.service; do
-      unit_rel="docker/systemd/${unit}"
-      unit_dst="${systemd_dir}/${unit}"
-      if git -C "$repo" cat-file -e "${after}:${unit_rel}" 2>/dev/null && command -v systemctl >/dev/null 2>&1; then
-        repo_real="$(realpath -m "$repo")"
-        origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
-        if [[ "$repo_real" != "/mnt/z/noesis" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
-          echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}) or origin (${origin_url})" >&2
-          exit 1
-        fi
+    tracked_units=()
+    for unit in "${system_owned_units[@]}"; do
+      if git -C "$repo" cat-file -e "${after}:docker/systemd/${unit}" 2>/dev/null; then
+        tracked_units+=("$unit")
+      fi
+    done
+    if [[ "${#tracked_units[@]}" -gt 0 ]] && command -v systemctl >/dev/null 2>&1; then
+      repo_real="$(realpath -m "$repo")"
+      origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
+      if [[ "$repo_real" != "/mnt/z/noesis" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
+        echo "prod-sync FAIL: refusing to sync /etc/systemd/system from non-canonical checkout (${repo_real}) or origin (${origin_url})" >&2
+        exit 1
+      fi
+      for unit in "${tracked_units[@]}"; do
+        unit_rel="docker/systemd/${unit}"
+        unit_dst="${systemd_dir}/${unit}"
         unit_tmp="${unit_tmp_dir}/${unit}"
         git -C "$repo" show "${after}:${unit_rel}" > "$unit_tmp"
+        unit_updated=0
         if [[ ! -f "$unit_dst" ]] || ! cmp -s "$unit_tmp" "$unit_dst"; then
           if [[ "$(id -u)" -eq 0 ]]; then
             if ! install -m 0644 "$unit_tmp" "$unit_dst"; then
@@ -590,12 +651,19 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
             fi
           fi
           systemd_synced=1
+          unit_updated=1
+        fi
+        if [[ "$unit_updated" -eq 1 ]] || printf '%s\n' "$changed" | grep -Fxq "$unit_rel"; then
+          changed_system_units+=("$unit")
+          if [[ "$unit" == *.timer ]]; then
+            timers_to_enable+=("$unit")
+          fi
         fi
         if ! reload_val="$(systemctl show -p NeedDaemonReload --value "$unit" 2>/dev/null)" || [[ "$reload_val" != "no" ]]; then
           systemd_reload_needed=1
         fi
-      fi
-    done
+      done
+    fi
     if [[ "$systemd_synced" -eq 1 || "$systemd_reload_needed" -eq 1 ]]; then
       if [[ "$(id -u)" -eq 0 ]]; then
         if ! systemctl daemon-reload; then
@@ -610,23 +678,121 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
       fi
       echo "[OK] synced systemd unit(s) into ${systemd_dir} and ran systemctl daemon-reload"
     fi
+    # Restart affected persistent services AFTER unit install & daemon-reload.
+    services_to_restart=()
+    add_restart_service() {
+      local svc="$1"
+      local existing
+      for existing in "${services_to_restart[@]}"; do
+        [[ "$existing" == "$svc" ]] && return 0
+      done
+      services_to_restart+=("$svc")
+    }
+    if [[ "$code_or_lock_changed" -eq 1 ]]; then
+      add_restart_service "tier0-paper-farm-execution.service"
+      add_restart_service "tier0-openbb-backend.service"
+    fi
+    for unit in "${changed_system_units[@]}"; do
+      case "$unit" in
+        tier0-paper-farm-execution.service|tier0-duckdb-ui.service)
+          add_restart_service "$unit"
+          ;;
+      esac
+    done
+    # Also restart persistent services whose installed unit file is newer than ActiveEnterTimestamp
+    # (recovers restarts after local unit drift if an earlier daemon-reload or restart failed).
+    for psvc in tier0-paper-farm-execution.service tier0-duckdb-ui.service; do
+      if [[ -f "${systemd_dir}/${psvc}" ]] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$psvc" 2>/dev/null; then
+        active_enter_wall="$(systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value "$psvc" 2>/dev/null || true)"
+        unit_mtime_ns="$(date -r "${systemd_dir}/${psvc}" +%s%N 2>/dev/null || echo 0)"
+        if [[ -n "$active_enter_wall" && "$active_enter_wall" != "n/a" && "$active_enter_wall" != "no" ]]; then
+          active_enter_ns="$(date -d "$active_enter_wall" +%s%N 2>/dev/null || echo 0)"
+          if [[ "$active_enter_ns" =~ ^[0-9]+$ && "$unit_mtime_ns" =~ ^[0-9]+$ && "$active_enter_ns" -gt 0 && "$unit_mtime_ns" -gt "$active_enter_ns" ]]; then
+            add_restart_service "$psvc"
+          fi
+        fi
+      fi
+    done
+    openbb_restarted=0
+    for unit in "${services_to_restart[@]}"; do
+      if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+          if ! systemctl restart "$unit"; then
+            echo "prod-sync FAIL: systemctl restart ${unit} failed" >&2
+            exit 1
+          fi
+        else
+          if ! sudo -n systemctl restart "$unit"; then
+            echo "prod-sync FAIL: systemctl restart ${unit} failed via sudo -n" >&2
+            exit 1
+          fi
+        fi
+        if [[ "$unit" == "tier0-openbb-backend.service" ]]; then
+          openbb_restarted=1
+        fi
+      fi
+    done
+    if [[ "$openbb_restarted" -eq 1 ]]; then
+      for _ in $(seq 1 30); do
+        if curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:6900/; then
+          break
+        fi
+        sleep 1
+      done
+    fi
+    # Enable & start newly installed or updated system timers AFTER daemon-reload.
+    for tmr in "${timers_to_enable[@]}"; do
+      if command -v systemctl >/dev/null 2>&1; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+          if ! systemctl enable --now "$tmr"; then
+            echo "prod-sync FAIL: systemctl enable --now ${tmr} failed" >&2
+            exit 1
+          fi
+        else
+          if ! sudo -n systemctl enable --now "$tmr"; then
+            echo "prod-sync FAIL: systemctl enable --now ${tmr} failed via sudo -n" >&2
+            exit 1
+          fi
+        fi
+      fi
+    done
     other_manual_changed=0
     while IFS= read -r rel; do
       [[ -z "$rel" ]] && continue
       case "$rel" in
-        docker/systemd/tier0-workstation-sota-guard.service|docker/systemd/tier0-compounding-loop.service)
-          if ! git -C "$repo" cat-file -e "${after}:${rel}" 2>/dev/null; then
+        docker/Dockerfile.sandbox|docker/Dockerfile.xerj)
+          other_manual_changed=1
+          break
+          ;;
+        docker/systemd/*)
+          base_rel="$(basename "$rel")"
+          if ! is_system_owned_unit "$base_rel" || ! git -C "$repo" cat-file -e "${after}:${rel}" 2>/dev/null; then
             other_manual_changed=1
             break
           fi
           ;;
-        docker/Dockerfile.sandbox|docker/Dockerfile.xerj|docker/systemd/*) other_manual_changed=1; break ;;
       esac
     done <<< "$changed"
     if [[ "$other_manual_changed" -eq 1 ]]; then
-      echo "[NOTICE] Sandbox/XERJ Dockerfiles or systemd units changed; review rebuild/unit-install steps manually."
+      echo "[NOTICE] Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed; review rebuild/unit-install steps manually."
     fi
     bash "$repo/scripts/preflight_resume.sh"
+    if [[ "$uv_sync_deferred" -eq 1 ]]; then
+      echo "[NOTICE] retaining ${last_applied_file} (${diff_base:0:7}) because uv sync --frozen was deferred; rerun 'just prod-sync' when idle."
+    else
+      if ! mkdir -p "$state_root"; then
+        echo "prod-sync FAIL: unable to create state dir ${state_root}" >&2
+        exit 1
+      fi
+      if ! (printf '%s\n' "$after" > "${last_applied_file}.tmp"); then
+        echo "prod-sync FAIL: unable to write ${last_applied_file}.tmp" >&2
+        exit 1
+      fi
+      if ! mv -f "${last_applied_file}.tmp" "$last_applied_file"; then
+        echo "prod-sync FAIL: unable to rename ${last_applied_file}" >&2
+        exit 1
+      fi
+    fi
     echo "PROD_SYNC_OK=1 repo=${repo} head=${after:0:7}"
 
 # Report upstream dependency drift (majors/caps hidden by lockfile-only) and Dagster upstream watch triggers

@@ -871,7 +871,13 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert 'pgrep -f "${venv_dir}/bin/[p]ython"' in prod_body
     assert "uv sync --frozen" in prod_body
     assert "--force-recreate dagster-code-server dagster-daemon dagster-webserver" in prod_body
-    assert "tier0-paper-farm-execution.service tier0-openbb-backend.service" in prod_body
+    assert "tier0-paper-farm-execution.service" in prod_body
+    assert "tier0-openbb-backend.service" in prod_body
+    assert "tier0-duckdb-ui.service" in prod_body
+    assert "prod_sync_last_applied_sha" in prod_body
+    assert "system_owned_units=(" in prod_body
+    assert "systemctl enable --now" in prod_body
+    assert "--timestamp=us+utc -p ActiveEnterTimestamp" in prod_body
     assert "http://127.0.0.1:6900/" in prod_body
     assert "TIER0_TAILSCALE_HOST" in prod_body
     assert "TIER0_TAILSCALE_SHORT" in prod_body
@@ -969,10 +975,12 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     need_reload_file = tmp_path / "need_daemon_reload"
     show_rc_file = tmp_path / "systemctl_show_rc"
     restart_fail_file = tmp_path / "systemctl_restart_fail"
+    active_enter_file = tmp_path / "systemctl_active_enter"
     reload_fail_file.write_text("0\n", encoding="utf-8")
     need_reload_file.write_text("no\n", encoding="utf-8")
     show_rc_file.write_text("0\n", encoding="utf-8")
     restart_fail_file.write_text("0\n", encoding="utf-8")
+    active_enter_file.write_text("no\n", encoding="utf-8")
 
     def write_shim(name: str, body: str) -> None:
         path = bin_dir / name
@@ -1006,6 +1014,10 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         "systemctl",
         f'if [[ "${{1:-}}" == "is-active" ]]; then exit 0; fi\n'
         f'if [[ "${{1:-}}" == "show" ]]; then\n'
+        f'  if [[ "$*" == *"ActiveEnterTimestamp"* ]]; then\n'
+        f'    cat "{active_enter_file}"\n'
+        f"    exit 0\n"
+        f"  fi\n"
         f'  cat "{need_reload_file}"\n'
         f'  src="$(cat "{show_rc_file}")"\n'
         f'  exit "$src"\n'
@@ -1094,6 +1106,20 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert "systemctl restart tier0-paper-farm-execution.service" in calls_a
     assert "systemctl restart tier0-openbb-backend.service" in calls_a
     assert any("http://127.0.0.1:6900/" in c for c in calls_a), calls_a
+    assert "uv sync --frozen was deferred" in res_a.stdout
+    sha_a = subprocess.run(
+        [git_exe, "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    marker_file = fake_home / "tier0-sota-state" / "prod_sync_last_applied_sha"
+    assert marker_file.is_file()
+    assert marker_file.read_text(encoding="utf-8").strip() != sha_a
+
+    # Scenario A2: idle retry replays deferred uv sync --frozen and advances last-applied SHA.
+    res_a2 = run_sync("apply", pgrep_rc=1, docker_up_fails=0)
+    assert res_a2.returncode == 0, res_a2.stdout + res_a2.stderr
+    calls_a2 = log_file.read_text(encoding="utf-8").splitlines()
+    assert any(f"uv VENV={fake_home}/noesis/.venv sync --frozen" in c for c in calls_a2), calls_a2
+    assert marker_file.read_text(encoding="utf-8").strip() == sha_a
 
     # Scenario B: src/tier0_sota/* only -> refreshes Dagster + host daemons without image rebuild.
     (seed / "src" / "tier0_sota" / "demo.py").write_text("V = 3\n", encoding="utf-8")
@@ -1277,6 +1303,202 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert "prod-sync FAIL: systemctl restart tier0-paper-farm-execution.service failed" in (
         res_e5.stderr
     )
+
+    # E6: Config-diff recreates, explicit system-unit allowlist (installs convergence/timers,
+    # excludes marimo & future live supervisor), unit install + daemon-reload BEFORE restarts,
+    # persistent service restart on unit change (duckdb-ui & paper-farm), and timer enable --now.
+    (seed / "docker" / "prometheus_rules.yml").write_text("groups: []\n", encoding="utf-8")
+    (seed / "docker" / "alertmanager.yml").write_text("route: {}\n", encoding="utf-8")
+    (seed / "docker" / "otel-collector-config.yaml").write_text("receivers: {}\n", encoding="utf-8")
+    (seed / "docker" / "loki-config.yaml").write_text("auth_enabled: false\n", encoding="utf-8")
+    (seed / "docker" / "dagster.yaml").write_text(
+        "telemetry:\n  enabled: false\n", encoding="utf-8"
+    )
+    (seed / "docs").mkdir(parents=True, exist_ok=True)
+    (seed / "docs" / "index.md").write_text("# Docs\n", encoding="utf-8")
+    duckdb_body = "[Unit]\nDescription=DuckDB Test\n[Service]\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-duckdb-ui.service").write_text(
+        duckdb_body, encoding="utf-8"
+    )
+    exec_body = "[Unit]\nDescription=Paper Exec Test\n[Service]\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-paper-farm-execution.service").write_text(
+        exec_body, encoding="utf-8"
+    )
+    timer_body = "[Unit]\nDescription=Timer Test\n[Timer]\nOnCalendar=hourly\n"
+    (seed / "docker" / "systemd" / "tier0-early-mover-compound.timer").write_text(
+        timer_body, encoding="utf-8"
+    )
+    conv_timer_body = "[Unit]\nDescription=Conv Timer\n[Timer]\nOnCalendar=*:0/120\n"
+    (seed / "docker" / "systemd" / "tier0-multi-runtime-convergence.timer").write_text(
+        conv_timer_body, encoding="utf-8"
+    )
+    marimo_body = "[Unit]\nDescription=User Unit\n[Service]\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-marimo-workbench.service").write_text(
+        marimo_body, encoding="utf-8"
+    )
+    live_body = "[Unit]\nDescription=Unlisted Live Unit\n[Service]\nExecStart=/usr/bin/true\n"
+    (seed / "docker" / "systemd" / "tier0-live-supervisor.service").write_text(
+        live_body, encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "wave c config recreates and allowlisted systemd sync")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    show_rc_file.write_text("0\n", encoding="utf-8")
+    restart_fail_file.write_text("0\n", encoding="utf-8")
+    need_reload_file.write_text("no\n", encoding="utf-8")
+    res_e6 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e6.returncode == 0, res_e6.stdout + res_e6.stderr
+    assert "PROD_SYNC_OK=1" in res_e6.stdout
+    calls_e6 = log_file.read_text(encoding="utf-8").splitlines()
+    for expected_recreate in (
+        "--force-recreate prometheus",
+        "--force-recreate alertmanager",
+        "--force-recreate telemetry-exporter",
+        "--force-recreate loki",
+        "--force-recreate zensical",
+        "--force-recreate dagster-code-server dagster-daemon dagster-webserver",
+    ):
+        assert any(expected_recreate in c for c in calls_e6), (expected_recreate, calls_e6)
+    installed_timer = systemd_out_dir / "tier0-early-mover-compound.timer"
+    assert installed_timer.is_file() and installed_timer.read_text(encoding="utf-8") == timer_body
+    installed_conv = systemd_out_dir / "tier0-multi-runtime-convergence.timer"
+    assert (
+        installed_conv.is_file() and installed_conv.read_text(encoding="utf-8") == conv_timer_body
+    )
+    installed_duckdb = systemd_out_dir / "tier0-duckdb-ui.service"
+    assert (
+        installed_duckdb.is_file() and installed_duckdb.read_text(encoding="utf-8") == duckdb_body
+    )
+    assert not (systemd_out_dir / "tier0-marimo-workbench.service").exists()
+    assert not (systemd_out_dir / "tier0-live-supervisor.service").exists()
+    # Ordering proof: daemon-reload strictly precedes service restarts, and timers enable.
+    reload_idx = calls_e6.index("systemctl daemon-reload")
+    paper_restart_idx = calls_e6.index("systemctl restart tier0-paper-farm-execution.service")
+    duckdb_restart_idx = calls_e6.index("systemctl restart tier0-duckdb-ui.service")
+    assert reload_idx < paper_restart_idx
+    assert reload_idx < duckdb_restart_idx
+    assert "systemctl enable --now tier0-early-mover-compound.timer" in calls_e6
+    assert "systemctl enable --now tier0-multi-runtime-convergence.timer" in calls_e6
+    assert "Sandbox/XERJ Dockerfiles or non-system/removed systemd units changed" in res_e6.stdout
+
+    # E7: First-run (NO pre-existing marker) failed recreate after HEAD fast-forward seeds
+    # marker with `before`, so retrying when before == after still replays `--force-recreate`.
+    last_applied_file = fake_home / "tier0-sota-state" / "prod_sync_last_applied_sha"
+    sha_before_e7 = subprocess.run(
+        [git_exe, "rev-parse", "HEAD"], cwd=prod_repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    last_applied_file.unlink(missing_ok=True)
+    assert not last_applied_file.exists()
+
+    (seed / "docker" / "prometheus_rules.yml").write_text(
+        "groups: [] # retry test\n", encoding="utf-8"
+    )
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "trigger failed prometheus recreate")
+    git(seed, "push", "origin", "main")
+    sha_e7 = subprocess.run(
+        [git_exe, "rev-parse", "HEAD"], cwd=seed, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    state_dir = fake_home / "tier0-sota-state"
+    state_dir.chmod(0o555)
+    try:
+        res_e7_ro = subprocess.run(
+            [bash_exe, str(fixture_script)],
+            env=env_e,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        state_dir.chmod(0o755)
+    assert res_e7_ro.returncode != 0
+    assert "unable to write" in res_e7_ro.stderr
+    head_after_ro = subprocess.run(
+        [git_exe, "rev-parse", "HEAD"], cwd=prod_repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    assert head_after_ro == sha_before_e7
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("5\n", encoding="utf-8")
+    res_e7_fail = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e7_fail.returncode != 0
+    assert "PROD_SYNC_OK=1" not in res_e7_fail.stdout
+    assert last_applied_file.is_file()
+    assert last_applied_file.read_text(encoding="utf-8").strip() == sha_before_e7
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("0\n", encoding="utf-8")
+    res_e7_retry = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e7_retry.returncode == 0, res_e7_retry.stdout + res_e7_retry.stderr
+    assert "PROD_SYNC_OK=1" in res_e7_retry.stdout
+    calls_e7_retry = log_file.read_text(encoding="utf-8").splitlines()
+    assert any("--force-recreate prometheus" in c for c in calls_e7_retry), calls_e7_retry
+    assert last_applied_file.read_text(encoding="utf-8").strip() == sha_e7
+
+    # E8: Subsecond unit mtime (+781 ms after whole-second ActiveEnterTimestamp) triggers
+    # restart even when before == after; activation 1s later does NOT redundantly restart.
+    os.utime(installed_duckdb, ns=(1700000000_781_000_000, 1700000000_781_000_000))
+    os.utime(
+        systemd_out_dir / "tier0-paper-farm-execution.service",
+        ns=(1699999999_000_000_000, 1699999999_000_000_000),
+    )
+    log_file.write_text("", encoding="utf-8")
+    active_enter_file.write_text("2023-11-14 22:13:20 UTC\n", encoding="utf-8")
+    res_e8 = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e8.returncode == 0, res_e8.stdout + res_e8.stderr
+    calls_e8 = log_file.read_text(encoding="utf-8").splitlines()
+    assert "systemctl restart tier0-duckdb-ui.service" in calls_e8, calls_e8
+    assert "systemctl restart tier0-paper-farm-execution.service" not in calls_e8, calls_e8
+
+    log_file.write_text("", encoding="utf-8")
+    active_enter_file.write_text("2023-11-14 22:13:20.900000 UTC\n", encoding="utf-8")
+    res_e8_same_sec_after = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e8_same_sec_after.returncode == 0, (
+        res_e8_same_sec_after.stdout + res_e8_same_sec_after.stderr
+    )
+    calls_e8_same_sec = log_file.read_text(encoding="utf-8").splitlines()
+    assert "systemctl restart tier0-duckdb-ui.service" not in calls_e8_same_sec, calls_e8_same_sec
+
+    log_file.write_text("", encoding="utf-8")
+    active_enter_file.write_text("2023-11-14 22:13:21 UTC\n", encoding="utf-8")
+    res_e8_settled = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_e8_settled.returncode == 0, res_e8_settled.stdout + res_e8_settled.stderr
+    calls_e8_settled = log_file.read_text(encoding="utf-8").splitlines()
+    assert "systemctl restart tier0-duckdb-ui.service" not in calls_e8_settled, calls_e8_settled
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:

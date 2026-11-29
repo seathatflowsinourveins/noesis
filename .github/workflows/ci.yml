@@ -78,6 +78,16 @@ jobs:
           PYTHONPATH="$PWD/src" uvx --from crosshair-tool==0.0.114
           crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py
 
+      - name: Validate shell scripts, systemd units & Caddyfile (shellcheck, systemd-analyze, caddy)
+        run: |
+          shellcheck scripts/*.sh
+          systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
+          docker run --rm \
+            -e TIER0_TAILSCALE_HOST=localhost \
+            -v "${PWD}/docker/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
       - name: Upload JUnit XML test report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
