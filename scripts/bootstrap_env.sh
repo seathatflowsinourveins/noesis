@@ -1,6 +1,47 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+resolve_wsl_uv_project_env() {
+  local repo_dir="${1%/}"
+  local current_env="${2:-}"
+  local home_dir="${3:-$HOME}"
+  local shared_env="${home_dir%/}/noesis/.venv"
+  local norm_current="${current_env%/}"
+
+  if [[ "$repo_dir" == "/mnt/z/noesis" ]]; then
+    if [[ -n "$current_env" ]]; then
+      printf '%s\n' "$current_env"
+    else
+      printf '%s\n' "$shared_env"
+    fi
+    return 0
+  fi
+
+  if [[ -n "$norm_current" && "$norm_current" != "$shared_env" ]]; then
+    printf '%s\n' "$current_env"
+    return 0
+  fi
+
+  if [[ "$repo_dir" == /mnt/* ]]; then
+    local base slug hash
+    base="$(basename "$repo_dir")"
+    slug="$(printf '%s' "$base" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')"
+    [[ -n "$slug" ]] || slug="worktree"
+    if command -v sha256sum >/dev/null 2>&1; then
+      hash="$(printf '%s' "$repo_dir" | sha256sum | cut -c1-12)"
+    else
+      hash="$(printf '%s' "$repo_dir" | cksum | awk '{print $1}')"
+    fi
+    printf '%s/.cache/noesis-venvs/%s-%s\n' "${home_dir%/}" "$slug" "$hash"
+  else
+    printf '%s/.venv\n' "$repo_dir"
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
@@ -15,15 +56,19 @@ if [[ "$IS_WIN_BASH" -eq 0 ]] && { [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi m
   IS_WSL=1
 fi
 
-if [[ "$IS_WSL" -eq 1 && "$PWD" == /mnt/* ]]; then
-  # Keep WSL2 Python venv and caches on native Linux ext4 so WSL2 uv never contaminates Windows .venv on /mnt/z.
-  export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv}"
+if [[ "$IS_WSL" -eq 1 ]]; then
+  # Keep WSL2 Python venv and caches on native Linux ext4, and isolate every non-production tree from $HOME/noesis/.venv (ADR-0033).
+  REPO_DIR="$(pwd -P)"
+  UV_PROJECT_ENVIRONMENT="$(resolve_wsl_uv_project_env "$REPO_DIR" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME")"
+  export UV_PROJECT_ENVIRONMENT
   mkdir -p "$(dirname "$UV_PROJECT_ENVIRONMENT")" "$HOME/.cache/uv" "$HOME/.local/share/uv/python" 2>/dev/null || true
   export UV_CACHE_DIR="${UV_CACHE_DIR:-$HOME/.cache/uv}"
   export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$HOME/.local/share/uv/python}"
   export UV_LINK_MODE="${UV_LINK_MODE:-hardlink}"
 elif [[ "$IS_WIN_BASH" -eq 0 && -f ".venv/Scripts/python.exe" && ! -x ".venv/bin/python" && -z "${UV_PROJECT_ENVIRONMENT:-}" ]]; then
-  export UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv"
+  REPO_DIR="$(pwd -P)"
+  UV_PROJECT_ENVIRONMENT="$(resolve_wsl_uv_project_env "$REPO_DIR" "" "$HOME")"
+  export UV_PROJECT_ENVIRONMENT
   mkdir -p "$(dirname "$UV_PROJECT_ENVIRONMENT")" 2>/dev/null || true
 elif [[ "$IS_WIN_BASH" -eq 1 || "$PWD" == /mnt/* ]]; then
   for uv_cache in "/mnt/z/sota-cache/uv" "/z/sota-cache/uv"; do

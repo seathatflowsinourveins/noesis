@@ -1,6 +1,6 @@
 ---
 name: paper-gatekeeper
-description: Mechanically read-only gatekeeper for paper & live promotion lanes and live-port isolation.
+description: Read-only audit role for paper & live promotion lanes (built-in tools restricted via READ_ONLY_TOOL_NAMES; MCP write tools require parent-session restriction per ADR-0033).
 tools:
   - read
   - find
