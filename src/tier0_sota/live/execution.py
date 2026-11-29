@@ -4896,11 +4896,8 @@ def run_execution(
                         positions=[],
                         last_cleared_utc=now_dt.isoformat(),
                     )
-                    resumed = entry_hold.pop("status_before", None)
-                    report(
-                        resumed if base_status == "ENTRY_HELD" and resumed else base_status,
-                        force=True,
-                    )
+                    entry_hold.pop("status_before", None)
+                    report(base_status, force=True)
             unprotected = sum(row["unprotected_shares_count"] for row in rows)
             # What the record states, without the ages that move on every cycle.
             stated = [
@@ -5010,7 +5007,11 @@ def run_execution(
     def report(status: str, *, force: bool = False) -> None:
         nonlocal base_status, previous_status, previous_transition_sig, last_report
         if status != "STOPPED":
-            base_status = status
+            if status != "ENTRY_HELD":
+                base_status = status
+            # Keep the underlying feed state current while a protection gap holds entries.
+            if entry_hold["held"] and status in {"AWAITING_MARKET_DATA", "SUPERVISING"}:
+                status = "ENTRY_HELD"
             if data_stale_symbols and status != "CLOSED":
                 # A guard has had no confirmed price for GUARD_DATA_STALE_SECS (R2).
                 status = "DATA_STALE"
@@ -5221,7 +5222,7 @@ def run_execution(
                 cur_sess = current_session()
                 rows_cached = {r["symbol"]: r for r in doc["entries"]}
                 _reconcile_live_guards(now, cur_sess, rows_cached)
-                report("ENTRY_HELD" if entry_hold["held"] else "SUPERVISING")
+                report("SUPERVISING")
             if not calibration_ok:
                 candidates.clear()
                 report("TCA_RECALIBRATION_REQUIRED")
@@ -5311,8 +5312,6 @@ def run_execution(
         report(
             "CLOSED"
             if session == "CLOSED"
-            else "ENTRY_HELD"
-            if entry_hold["held"]
             else "SUPERVISING"
             if last and (now - last).total_seconds() < 60
             else "AWAITING_MARKET_DATA"
@@ -5338,7 +5337,7 @@ def run_execution(
                 stamp = _as_utc(trade.timestamp)
                 if stamp is not None:
                     last_feed_trade[feed] = max(stamp, last_feed_trade.get(feed, stamp))
-            report("ENTRY_HELD" if entry_hold["held"] else "SUPERVISING")
+            report("SUPERVISING")
             return
         # Entries only: the wall-clock freshness gate stays.
         if (

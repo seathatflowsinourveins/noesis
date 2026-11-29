@@ -7,7 +7,7 @@
   "git_metadata": {
     "branch": "main",
     "is_git_repo": true,
-    "repository_files_count": 292,
+    "repository_files_count": 295,
     "vendored_skills_count": 46
   },
   "risk_kernel": {
@@ -179,9 +179,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 32,
+    "total_adrs": 33,
     "counts_by_status": {
-      "accepted": 28,
+      "accepted": 29,
       "superseded": 4
     },
     "supersession_edges": [
@@ -232,7 +232,8 @@
         "ADR-0025",
         "ADR-0026",
         "ADR-0027",
-        "ADR-0028"
+        "ADR-0028",
+        "ADR-0035"
       ],
       "L10": [
         "ADR-0001",
@@ -243,7 +244,8 @@
         "ADR-0021",
         "ADR-0027",
         "ADR-0028",
-        "ADR-0034"
+        "ADR-0034",
+        "ADR-0035"
       ],
       "L11": [
         "ADR-0001",
@@ -301,7 +303,8 @@
         "ADR-0019",
         "ADR-0020",
         "ADR-0027",
-        "ADR-0029"
+        "ADR-0029",
+        "ADR-0035"
       ],
       "L4": [
         "ADR-0001",
@@ -314,7 +317,8 @@
         "ADR-0019",
         "ADR-0020",
         "ADR-0027",
-        "ADR-0029"
+        "ADR-0029",
+        "ADR-0035"
       ],
       "L5": [
         "ADR-0001",
@@ -326,7 +330,8 @@
         "ADR-0020",
         "ADR-0025",
         "ADR-0026",
-        "ADR-0028"
+        "ADR-0028",
+        "ADR-0035"
       ],
       "L6": [
         "ADR-0001",
@@ -384,9 +389,9 @@
         "ADR-0034"
       ]
     },
-    "fitness_bound_accepted_ratio": "28/28",
+    "fitness_bound_accepted_ratio": "29/29",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "1d0cdb15d0130b152e62504a5f933fe1ccd23bb7a56710ee7adf4c4b12256a4e"
+    "corpus_sha256": "a166fd9d2f44d5c6bb1bc8e3429e9111fd04ed2c11c1180d0ed90ce3b8e727a7"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -396,7 +401,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "19/19",
+    "src_files_mapped_ratio": "20/20",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -553,6 +558,7 @@
         "proprietary-tv-webhook-relays"
       ],
       "repo_artifacts": [
+        "src/tier0_sota/conviction.py",
         "src/tier0_sota/live/scanner.py",
         "src/tier0_sota/live/paper_farm.py",
         "scripts/run_live_paper_farm.ps1",
@@ -669,7 +675,8 @@
         "docs/adr/ADR-0029.md",
         "docs/adr/ADR-0032.md",
         "docs/adr/ADR-0033.md",
-        "docs/adr/ADR-0034.md"
+        "docs/adr/ADR-0034.md",
+        "docs/adr/ADR-0035.md"
       ]
     },
     "L7": {
@@ -714,6 +721,8 @@
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
         ".github/workflows/multi-model-sota.yml",
+        ".github/workflows/dependabot-auto-merge.yml",
+        ".github/workflows/dependency-review.yml",
         ".github/dependabot.yml",
         ".github/CODEOWNERS",
         ".github/pull_request_template.md",
@@ -737,6 +746,7 @@
         "tests/test_formal_and_evals.py",
         "tests/test_starred_frontier_landscape.py",
         "tests/test_stage4_drills.py",
+        "tests/test_conviction_leverage.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1057,6 +1067,7 @@
     "docs/adr/ADR-0032.md",
     "docs/adr/ADR-0033.md",
     "docs/adr/ADR-0034.md",
+    "docs/adr/ADR-0035.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1128,6 +1139,7 @@
     "scripts/tv_console.sh",
     "sgconfig.yml",
     "src/tier0_sota/__init__.py",
+    "src/tier0_sota/conviction.py",
     "src/tier0_sota/definitions.py",
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
@@ -1154,6 +1166,7 @@
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
+    "tests/test_conviction_leverage.py",
     "tests/test_core_engine.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
