@@ -1,0 +1,168 @@
+{
+  "schema_version": "tier0.prewall-h111-prereg.v1",
+  "hypothesis_id": "H111_ASYMMETRIC_PIT_CATALYST_CONFORMAL_MULTIDAY_DUAL_LEG",
+  "registered_at_utc": "2026-11-28T22:36:00+00:00",
+  "prewall_cutoff_iso": "2026-10-15",
+  "paper_only": true,
+  "live_execution_enabled": false,
+  "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+  "forbidden_live_ports": [
+    4001,
+    7496,
+    8796,
+    8798
+  ],
+  "temporal_splits": {
+    "tuning_start": "2024-01-31",
+    "tuning_end": "2025-10-31",
+    "purge_gap_trading_days": 6,
+    "holdout_start": "2025-11-11",
+    "holdout_end": "2026-10-15",
+    "bear_stress_start": "2022-01-03",
+    "bear_stress_end": "2023-12-29",
+    "causal_bar_visibility": "t_close_ns = t_ns + 60_000_000_000 <= decision_ts_ns",
+    "calendar": "XNYS"
+  },
+  "trial_accounting": {
+    "prior_ledger_cumulative_k_base": 1746,
+    "h111_preregistered_arms": 6,
+    "max_allowed_arms": 6,
+    "cumulative_trials_total_floor": 1752,
+    "ledger_path": "/mnt/z/sota-data/manifests/prewall_trial_ledger.jsonl",
+    "ledger_study_id": "H111_ASYMMETRIC_CONFORMAL_V1"
+  },
+  "pit_data_sources": [
+    "derived/df10_daily_20d_baselines.parquet",
+    "derived/sec_filings_clean_prewall.parquet",
+    "public-tables/short_volume.parquet",
+    "derived/df8_short_interest_clean_prewall.parquet",
+    "public-tables/sec_float.parquet",
+    "public-tables/sec_shares.parquet",
+    "public-tables/sec_symbols.parquet",
+    "derived/df6_regsho_threshold_pit.parquet",
+    "public-tables/alfred_macro_vintages.parquet",
+    "alpaca-sip/raw/bars-1min",
+    "alpaca-sip/raw/bars-1min-bear-2022-2023",
+    "published-orb/{quotes,trades}"
+  ],
+  "upstream_ml_and_execution_stack": {
+    "sql_guard": "sqlglot (validate_pit_duckdb_sql)",
+    "ranker_ensemble": [
+      "CatBoostRegressor (GPU RTX 4090)",
+      "LGBMRegressor (Threadripper CPU)"
+    ],
+    "feature_selection": "SHAP TreeExplainer + shapiq k-SII top-12 orthogonal features per leg",
+    "selectivity_gate": "MAPIE 1.6.0 SplitConformalRegressor lower bound q_alpha > 2 * cost_bps",
+    "backtest_engine": "NautilusTrader v2 BacktestNode (ParquetDataCatalog streaming, RiskEngineConfig bypass=False)",
+    "rth_entry_mode": "COLLARED_LIMIT_OTO",
+    "emulate_oto_stop": true,
+    "r_lock_preset": "breathing_compound",
+    "l1_queue_engine_primary": "Rust hftbacktest RiskAdverseQueueModel",
+    "l1_queue_engine_sensitivity": "Rust hftbacktest PowerProbQueueModel(n=2)",
+    "synthetic_l1_allowed": false,
+    "min_l1_slices_per_leg": 36,
+    "min_l1_passive_fills_per_leg": 16,
+    "l1_markout_floor_bps": -20.0,
+    "cost_bps_1x_per_side": 4.0,
+    "cost_bps_tca_liquid_per_side": 6.87,
+    "cost_bps_2x_per_side": 8.0
+  },
+  "legs": {
+    "LONG": {
+      "thesis": "Asymmetric event/catalyst Episodic Pivot (SEC 8-K Item 2.02/1.01 accepted <= open) + tight VCP/coil breakout + short-squeeze fuel (DTC/SI-to-shares/Reg-SHO pressure), strictly blocking 30d S-3/424B5/S-1 dilution traps, gated by MAPIE conformal lower bound and regime >= 0.",
+      "dilution_veto_days": 30,
+      "short_borrow_required": false
+    },
+    "SHORT": {
+      "thesis": "Asymmetric multi-day parabolic exhaustion (prior_ret_5d >= 18% + elevated FINRA short_volume or dilution shelf, passive VWAP/lower-high retest entry) + bear-regime (regime == -1) crash hedges (SOXS/SQQQ + ETB breakdowns across 2022-2023 bear & 2024-2026), strictly blocking PIT df6 Reg-SHO threshold symbols.",
+      "regsho_hard_block": true,
+      "short_borrow_required": true
+    }
+  },
+  "candidate_arms": [
+    {
+      "arm_id": "H111_A01",
+      "selectivity_profile": "conformal_q90_top10",
+      "mapie_confidence_level": 0.80,
+      "max_select_quantile": 0.12,
+      "hold_sessions": 1,
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5"
+    },
+    {
+      "arm_id": "H111_A02",
+      "selectivity_profile": "conformal_q90_top10",
+      "mapie_confidence_level": 0.80,
+      "max_select_quantile": 0.12,
+      "hold_sessions": 3,
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5"
+    },
+    {
+      "arm_id": "H111_A03",
+      "selectivity_profile": "conformal_q90_top10",
+      "mapie_confidence_level": 0.80,
+      "max_select_quantile": 0.12,
+      "hold_sessions": 5,
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5"
+    },
+    {
+      "arm_id": "H111_A04",
+      "selectivity_profile": "conformal_q80_top20",
+      "mapie_confidence_level": 0.60,
+      "max_select_quantile": 0.22,
+      "hold_sessions": 1,
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5"
+    },
+    {
+      "arm_id": "H111_A05",
+      "selectivity_profile": "conformal_q80_top20",
+      "mapie_confidence_level": 0.60,
+      "max_select_quantile": 0.22,
+      "hold_sessions": 3,
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5"
+    },
+    {
+      "arm_id": "H111_A06",
+      "selectivity_profile": "conformal_q80_top20",
+      "mapie_confidence_level": 0.60,
+      "max_select_quantile": 0.22,
+      "hold_sessions": 5,
+      "rth_entry_mode": "COLLARED_LIMIT_OTO",
+      "emulate_oto_stop": true,
+      "r_lock_preset": "breathing_compound",
+      "enable_half_r_micro_lock": false,
+      "min_trail_floor_mult": "1.5"
+    }
+  ],
+  "six_gate_promotion_contract": {
+    "cpcv_n_folds": 8,
+    "cpcv_n_test_folds": 3,
+    "cpcv_min_samples": 48,
+    "cpcv_oos_paths_required": 16,
+    "dsr_min": 0.95,
+    "pbo_max": 0.50,
+    "spa_p_max": 0.05,
+    "l1_min_fills_per_leg": 16,
+    "l1_markout_floor_bps": -20.0,
+    "promote_rule": "PROMOTE only if BOTH LONG and SHORT independently pass 6/6 gates on untouched pre-wall Holdout (2025-11-11..2026-10-15) at cumulative K >= 1752 (HLZ t >= 4.8060)."
+  }
+}
