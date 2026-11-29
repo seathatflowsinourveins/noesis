@@ -19,6 +19,15 @@ from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
 DEFAULT_OMNIROUTE_MODEL = "openai/auto/best-coding"
 DEFAULT_OMNIROUTE_API_BASE = "http://127.0.0.1:20128/v1"
 
+
+def configure_safe_dspy_cache() -> dict[str, bool]:
+    """Disable DSPy diskcache pickle persistence (CVE-2025-69872) and keep memory cache."""
+    dspy.configure_cache(enable_disk_cache=False, enable_memory_cache=True)
+    return {"enable_disk_cache": False, "enable_memory_cache": True}
+
+
+configure_safe_dspy_cache()
+
 _BANNED_OR_NON_OSI_TOKENS = (
     "yfinance",
     "vectorbt",
@@ -122,6 +131,7 @@ def build_omniroute_dspy_lm(
     api_key: str | None = None,
 ) -> dspy.LM:
     """Construct a DSPy LM routed through local OmniRoute :20128 OpenAI-compatible gateway."""
+    configure_safe_dspy_cache()
     resolved_auth = (
         api_key
         if api_key is not None

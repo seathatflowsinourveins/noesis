@@ -3418,11 +3418,11 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
         encoding="utf-8",
     )
 
-    # Exact 12 Dagster assets preserved + TV compounding telemetry surfaced.
+    # Exact 13 Dagster assets preserved + TV compounding telemetry surfaced.
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 12
+    assert len(asset_names) == 13
     snap = paper_farm_performance_snapshot()
     assert isinstance(snap, dict)
     tv_snap = snap["tv_half_auto"]
