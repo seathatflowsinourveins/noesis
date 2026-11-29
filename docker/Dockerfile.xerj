@@ -1,11 +1,11 @@
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS fetch
-ARG XERJ_VERSION=1.0.0-rc.104
+ARG XERJ_VERSION=1.0.0-rc.105
 ARG TARGETARCH
 RUN apk add --no-cache curl ca-certificates
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) triple=x86_64-unknown-linux-musl; expected_sha=1628ee401a9a121156cc380950f9d48923e6e856458ae1e6648f0ef18db7b693 ;; \
-      arm64) triple=aarch64-unknown-linux-musl; expected_sha=cd3acf3b37d7f942157bebb05efa4221651b25f07b18a85beeacb5757647ea4f ;; \
+      amd64) triple=x86_64-unknown-linux-musl; expected_sha=52917124e506d9d25eaa0d8386c094f18a599fdd29a17b8c7c0bb2dd9ba21144 ;; \
+      arm64) triple=aarch64-unknown-linux-musl; expected_sha=691f1bab98cf35ecca1ccc658cec81ffc195e6bb7c363c92c38c11d0bea6c027 ;; \
       *) echo "unsupported arch ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     name="xerj-${XERJ_VERSION}-${triple}.tar.gz"; \

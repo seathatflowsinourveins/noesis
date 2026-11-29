@@ -278,13 +278,13 @@ def test_frontier_trigger_telemetry_mechanized_upstream_watches(
     assert pf["audit_due"] == (pf["days_since_audit"] >= 90)
     assert triggers["promptfoo_quarterly_license_audit"] is pf["audit_due"]
 
-    # 4. XERJ RC tarball freshness review (calendar timer, 90d cadence from 2026-11-28).
+    # 4. XERJ RC tarball freshness review (calendar timer, 90d cadence from 2026-11-29).
     xr = watches["xerj_rc_freshness"]
     assert xr["check_kind"] == "calendar_review_timer"
     assert xr["upstream"] == "xerj-org/xerj"
-    assert xr["pinned_version"] == "1.0.0-rc.104"
+    assert xr["pinned_version"] == "1.0.0-rc.105"
     assert xr["spdx_license"] == "Apache-2.0"
-    assert xr["last_audited_utc"] == "2026-11-28"
+    assert xr["last_audited_utc"] == "2026-11-29"
     assert xr["cadence_days"] == 90
     assert isinstance(xr["days_since_audit"], int)
     assert xr["review_due"] == (xr["days_since_audit"] >= 90)
@@ -338,9 +338,182 @@ def test_frontier_trigger_telemetry_mechanized_upstream_watches(
     assert due["hftbacktest_release_freshness"]["staleness_review_due"] is True
     assert due["promptfoo_quarterly_license_audit"]["days_since_audit"] == 90
     assert due["promptfoo_quarterly_license_audit"]["audit_due"] is True
-    assert due["xerj_rc_freshness"]["days_since_audit"] == 89
+    assert due["xerj_rc_freshness"]["days_since_audit"] == 88
     assert due["xerj_rc_freshness"]["review_due"] is False
 
-    xerj_due = _evaluate_upstream_watch_triggers(today_utc=date(2027, 2, 26))
+    xerj_due = _evaluate_upstream_watch_triggers(today_utc=date(2027, 2, 27))
     assert xerj_due["xerj_rc_freshness"]["days_since_audit"] == 90
     assert xerj_due["xerj_rc_freshness"]["review_due"] is True
+
+
+def test_frontier_trigger_telemetry_real_lake_disk_size_and_tabicl_artifact(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real disk scan must not be masked by tar_bytes; TabICL pending must be artifact-backed."""
+    import tier0_sota.definitions as defs_mod
+    from tier0_sota.definitions import frontier_trigger_telemetry
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.delenv("TIER0_LAKE_DEEP_SCAN", raising=False)
+
+    lake_dir = tmp_path / "prewall-lake"
+    (lake_dir / "orb_1m_bars").mkdir(parents=True, exist_ok=True)
+    # Write a small tar_bytes manifest alongside a larger real file on disk.
+    (lake_dir / "PREWALL_LAKE_MANIFEST.json").write_text(
+        json.dumps({"tar_bytes": 1024 * 1024}),
+        encoding="utf-8",
+    )
+    (lake_dir / "orb_1m_bars" / "sample.bin").write_bytes(b"x" * (4 * 1024 * 1024))
+
+    rep1 = frontier_trigger_telemetry()
+    assert isinstance(rep1, dict)
+    assert rep1["prewall_lake_manifest_gb"] == round((1024 * 1024) / (1024.0**3), 4)
+    assert rep1["prewall_lake_disk_source"] == "live_disk_scan"
+    assert isinstance(rep1["prewall_lake_disk_gb"], (int, float))
+    assert isinstance(rep1["prewall_lake_manifest_gb"], (int, float))
+    assert float(rep1["prewall_lake_disk_gb"]) > float(rep1["prewall_lake_manifest_gb"])
+    assert rep1["prewall_lake_gb"] == rep1["prewall_lake_disk_gb"]
+
+    # Without lake changes, second call reuses the fingerprint cache without re-scanning.
+    calls = {"scan": 0}
+    orig_scan = defs_mod._measure_prewall_lake_disk_gb
+
+    def _counting_scan(path: pathlib.Path) -> float:
+        calls["scan"] += 1
+        return orig_scan(path)
+
+    monkeypatch.setattr(defs_mod, "_measure_prewall_lake_disk_gb", _counting_scan)
+    rep2 = frontier_trigger_telemetry()
+    assert isinstance(rep2, dict)
+    assert rep2["prewall_lake_disk_source"] == "cached_disk_scan"
+    assert rep2["prewall_lake_disk_gb"] == rep1["prewall_lake_disk_gb"]
+    assert rep2["prewall_lake_disk_scanned_at_utc"] == rep1["prewall_lake_disk_scanned_at_utc"]
+    assert calls["scan"] == 0
+
+    # Appending to a depth-1 nested file invalidates the fingerprint cache immediately.
+    with (lake_dir / "orb_1m_bars" / "sample.bin").open("ab") as fh:
+        fh.write(b"y" * (4 * 1024 * 1024))
+    rep_nested1 = frontier_trigger_telemetry()
+    assert isinstance(rep_nested1, dict)
+    assert rep_nested1["prewall_lake_disk_source"] == "live_disk_scan"
+    assert isinstance(rep_nested1["prewall_lake_disk_gb"], (int, float))
+    assert float(rep_nested1["prewall_lake_disk_gb"]) > float(rep1["prewall_lake_disk_gb"])
+    assert calls["scan"] == 1
+
+    # Appending to a deeply nested file is bounded by cache TTL (never stays stale forever).
+    deep_file = lake_dir / "orb_1m_bars" / "2026" / "10" / "deep.bin"
+    deep_file.parent.mkdir(parents=True, exist_ok=True)
+    deep_file.write_bytes(b"z" * (2 * 1024 * 1024))
+    rep_deep_init = frontier_trigger_telemetry()
+    assert isinstance(rep_deep_init, dict)
+    assert rep_deep_init["prewall_lake_disk_source"] == "live_disk_scan"
+    assert isinstance(rep_deep_init["prewall_lake_disk_gb"], (int, float))
+    # In-place append at depth >= 2 leaves depth-1 metadata unchanged; expire TTL to verify rescan.
+    with deep_file.open("ab") as fh:
+        fh.write(b"z" * (6 * 1024 * 1024))
+    status_path = tmp_path / "manifests" / "frontier_trigger_status.json"
+    stale_doc = json.loads(status_path.read_text(encoding="utf-8"))
+    stale_doc["prewall_lake_disk_scanned_at_utc"] = "2020-01-01T00:00:00+00:00"
+    status_path.write_text(json.dumps(stale_doc), encoding="utf-8")
+    rep_ttl_expired = frontier_trigger_telemetry()
+    assert isinstance(rep_ttl_expired, dict)
+    assert rep_ttl_expired["prewall_lake_disk_source"] == "live_disk_scan"
+    assert isinstance(rep_ttl_expired["prewall_lake_disk_gb"], (int, float))
+    assert float(rep_ttl_expired["prewall_lake_disk_gb"]) > float(
+        rep_deep_init["prewall_lake_disk_gb"]
+    )
+
+    # TIER0_LAKE_DEEP_SCAN=1 forces a live rescan.
+    scans_before_deep = calls["scan"]
+    monkeypatch.setenv("TIER0_LAKE_DEEP_SCAN", "1")
+    rep3 = frontier_trigger_telemetry()
+    assert isinstance(rep3, dict)
+    assert rep3["prewall_lake_disk_source"] == "live_disk_scan"
+    assert calls["scan"] == scans_before_deep + 1
+    monkeypatch.delenv("TIER0_LAKE_DEEP_SCAN", raising=False)
+
+    # Explicit disk_bytes in PREWALL_LAKE_MANIFEST.json takes O(1) precedence over tar_bytes.
+    disk_bytes_28g = int(28.5405 * (1024.0**3))
+    (lake_dir / "PREWALL_LAKE_MANIFEST.json").write_text(
+        json.dumps({"tar_bytes": 1648465920, "disk_bytes": disk_bytes_28g}),
+        encoding="utf-8",
+    )
+    rep4 = frontier_trigger_telemetry()
+    assert isinstance(rep4, dict)
+    assert rep4["prewall_lake_disk_source"] == "manifest_disk_bytes"
+    assert rep4["prewall_lake_disk_gb"] == pytest.approx(28.5405, abs=0.001)
+    assert rep4["prewall_lake_gb"] == rep4["prewall_lake_disk_gb"]
+    triggers4 = rep4["triggers"]
+    tabicl4 = rep4["l12_tabicl_benchmark"]
+    assert isinstance(triggers4, dict) and isinstance(tabicl4, dict)
+    assert triggers4["l11_vortex_lake_gt_100gb"] is False
+
+    # TabICLv2 trigger is empirical and artifact-backed: pending=True until completed receipt.
+    assert tabicl4["present"] is False
+    assert tabicl4["pending"] is True
+    assert triggers4["l12_tabicl_benchmark_pending"] is True
+
+    # Stringified "false", non-terminal PENDING, and unrecognized statuses (e.g. CANCELLED)
+    # must NEVER produce completed=True / promoted=True / pending=False.
+    tabicl_path = tmp_path / "manifests" / "l12_tabicl_benchmark_manifest.json"
+    for bad_payload in (
+        {"status": "PENDING", "completed": "false", "promoted": "false"},
+        {"status": "PENDING", "completed": True, "promoted": True},
+        {"status": "CANCELLED", "completed": True, "promoted": True},
+        {"status": "PROMOTE", "completed": False, "promoted": True},
+        {"status": "UNKNOWN", "completed": "false", "promoted": "false"},
+    ):
+        tabicl_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        rep_bad = frontier_trigger_telemetry()
+        assert isinstance(rep_bad, dict)
+        tabicl_b = rep_bad["l12_tabicl_benchmark"]
+        triggers_b = rep_bad["triggers"]
+        assert isinstance(tabicl_b, dict) and isinstance(triggers_b, dict)
+        assert tabicl_b["present"] is True
+        assert tabicl_b["completed"] is False
+        assert tabicl_b["promoted"] is False
+        assert tabicl_b["pending"] is True
+        assert triggers_b["l12_tabicl_benchmark_pending"] is True
+
+    # DISCARD cannot claim promoted=True even if a contradictory promoted flag is set.
+    tabicl_path.write_text(
+        json.dumps(
+            {
+                "status": "DISCARD",
+                "completed": True,
+                "promoted": True,
+                "generated_at_utc": "2026-11-29T08:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_done = frontier_trigger_telemetry()
+    assert isinstance(rep_done, dict)
+    tabicl_d = rep_done["l12_tabicl_benchmark"]
+    triggers_d = rep_done["triggers"]
+    assert isinstance(tabicl_d, dict) and isinstance(triggers_d, dict)
+    assert tabicl_d["completed"] is True
+    assert tabicl_d["promoted"] is False
+    assert triggers_d["l12_tabicl_benchmark_pending"] is False
+
+    # Genuine terminal PROMOTE receipt sets completed=True, promoted=True, pending=False.
+    tabicl_path.write_text(
+        json.dumps(
+            {
+                "status": "PROMOTE",
+                "completed": True,
+                "promoted": True,
+                "generated_at_utc": "2026-11-29T08:05:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_promote = frontier_trigger_telemetry()
+    assert isinstance(rep_promote, dict)
+    tabicl_pr = rep_promote["l12_tabicl_benchmark"]
+    triggers_pr = rep_promote["triggers"]
+    assert isinstance(tabicl_pr, dict) and isinstance(triggers_pr, dict)
+    assert tabicl_pr["completed"] is True
+    assert tabicl_pr["promoted"] is True
+    assert tabicl_pr["pending"] is False
+    assert triggers_pr["l12_tabicl_benchmark_pending"] is False

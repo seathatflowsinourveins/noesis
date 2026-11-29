@@ -152,8 +152,8 @@ mutate-risk *args:
     pytest_add_cli_args = ["-q", "-p", "no:cacheprovider", "-k", "test_rule_612_stop_cap_property or test_24x5_session_protection_and_4tier_progressive_trailing or test_compute_non_noise_min_trail_spec_24x5_and_invariants"]
     EOF
     cd "$tmp_work"
-    {{uv_prefix}}uv run --no-sync --with mutmut==3.8.1 mutmut run --max-children 4 {{args}} || true
-    {{uv_prefix}}uv run --no-sync --with mutmut==3.8.1 mutmut results || true
+    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}} || true
+    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut results || true
 
 # Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false)
 tv-tickets:

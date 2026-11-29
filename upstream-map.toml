@@ -142,7 +142,7 @@ rejected_overlaps = ["custom-rest-polling-loops", "raw-unfiltered-alpaca-mcp-ser
 
 [layers.L5]
 name = "Statistical Falsification & Portfolio Construction"
-winners = ["skfolio", "ml4t-diagnostic", "arch", "statsmodels", "clarabel", "mapie"]
+winners = ["skfolio", "ml4t-diagnostic", "arch", "statsmodels", "clarabel", "mapie", "doubleml"]
 rejected_overlaps = ["pyportfolioopt", "riskfolio-lib", "alphalens-reloaded", "mlfinlab", "quantstats"]
 
 [layers.L6]
@@ -209,8 +209,8 @@ why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintag
 [files."src/tier0_sota/research.py"]
 how = "integrate"
 upstream = "skfolio"
-secondary_upstreams = ["clarabel", "hftbacktest", "ml4t-diagnostic", "arch", "statsmodels", "mlflow", "optuna", "nautilus_trader", "duckdb", "mapie"]
-feature = "6-gate statistical falsification (hftbacktest L1 markout min_l1_fills=16, 1x/2x costs, skfolio 8/3 CPCV 21 OOS paths >=16 with cpcv_min_samples=48 DISCARD_INSUFFICIENT_PATHS, DSR/PBO, Hansen SPA, raw-float Newey-West HAC Gate 6 vs HLZ-inspired Bonferroni hurdle), skfolio+Clarabel.rs portfolio optimization, MAPIE SplitConformalRegressor distribution-free excursion intervals (derived trails clipped to [floor, cap] with cap <=2.00%) & Optuna/MLflow/NautilusTrader v2 calibration CLI"
+secondary_upstreams = ["clarabel", "hftbacktest", "ml4t-diagnostic", "arch", "statsmodels", "mlflow", "optuna", "nautilus_trader", "duckdb", "mapie", "doubleml"]
+feature = "6-gate statistical falsification (hftbacktest L1 markout min_l1_fills=16, 1x/2x costs, skfolio 8/3 CPCV 21 OOS paths >=16 with cpcv_min_samples=48 DISCARD_INSUFFICIENT_PATHS, DSR/PBO, Hansen SPA, raw-float Newey-West HAC Gate 6 vs HLZ-inspired Bonferroni hurdle), skfolio+Clarabel.rs portfolio optimization, MAPIE SplitConformalRegressor distribution-free excursion intervals (derived trails clipped to [floor, cap] with cap <=2.00%), DoubleML DoubleMLPLR temporally purged & session-clustered causal deconfounding (zero mypy in uv.lock) & Optuna/MLflow/NautilusTrader v2 calibration CLI"
 why = "Delegates validation gates, conformal UQ, convex portfolio sizing, Optuna/Nautilus calibration and experiment ledger strictly to pinned upstreams"
 
 [files."src/tier0_sota/definitions.py"]
@@ -398,7 +398,7 @@ why = "Renders live momentum, lossless trailing and order-preset telemetry stric
 how = "integrate"
 upstream = "pschanely/CrossHair"
 secondary_upstreams = ["z3-solver", "boxed/mutmut"]
-feature = "Isolated uvx CrossHair PEP-316 bounded symbolic exploration harness (5 contracts + 30 runtime parity cases) complementing exhaustive Z3 SMT UNSAT proofs and isolated WSL report-only mutmut 3.8.1 audit (just mutate-risk) on immutable risk.py with zero mypy in uv.lock"
+feature = "Isolated uvx CrossHair PEP-316 bounded symbolic exploration harness (5 contracts + 30 runtime parity cases) complementing exhaustive Z3 SMT UNSAT proofs and isolated WSL report-only mutmut 3.9.0 audit (just mutate-risk) on immutable risk.py with zero mypy in uv.lock"
 why = "Adds bounded symbolic contract exploration and mutation testing via isolated temporary environments without introducing banned mypy into uv.lock"
 
 [files."docker/prometheus_rules.yml"]

@@ -233,7 +233,8 @@
         "bashtage/arch",
         "statsmodels/statsmodels",
         "oxfordcontrol/Clarabel.rs (clarabel)",
-        "scikit-learn-contrib/MAPIE"
+        "scikit-learn-contrib/MAPIE",
+        "DoubleML/doubleml-for-py"
       ],
       "artifacts": [
         "src/tier0_sota/research.py"
@@ -277,7 +278,7 @@
         "pytest-dev/pytest",
         "Z3Prover/z3 (z3-solver)",
         "pschanely/CrossHair (isolated uvx crosshair-tool==0.0.114)",
-        "boxed/mutmut (v3.8.1 isolated WSL report-only)",
+        "boxed/mutmut (v3.9.0 isolated WSL report-only)",
         "osprey-oss/deptry",
         "aquasecurity/trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security)",
         "anchore/syft",
@@ -333,12 +334,12 @@
       },
       "xerj_pin": {
         "repo": "xerj-org/xerj",
-        "pinned": "1.0.0-rc.104",
+        "pinned": "1.0.0-rc.105",
         "spdx": "Apache-2.0",
         "dockerfile": "docker/Dockerfile.xerj",
         "alpine_base": "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
-        "amd64_sha256": "1628ee401a9a121156cc380950f9d48923e6e856458ae1e6648f0ef18db7b693",
-        "arm64_sha256": "cd3acf3b37d7f942157bebb05efa4221651b25f07b18a85beeacb5757647ea4f"
+        "amd64_sha256": "52917124e506d9d25eaa0d8386c094f18a599fdd29a17b8c7c0bb2dd9ba21144",
+        "arm64_sha256": "691f1bab98cf35ecca1ccc658cec81ffc195e6bb7c363c92c38c11d0bea6c027"
       },
       "cross_layer_mcp_references": [
         "dgunning/edgartools (canonical L1 package exposed in L9 via edgartools-mcp)"
@@ -569,14 +570,14 @@
     "L13": {
       "name": "Zero-Copy IPC, Generative L2 Sim, Portfolio Opt, Causal & UQ",
       "graduated_or_admitted_entries": [
-        "scikit-learn-contrib/MAPIE"
+        "scikit-learn-contrib/MAPIE",
+        "DoubleML/doubleml-for-py"
       ],
       "unadmitted_watch_candidates": [
         "eclipse-iceoryx/iceoryx2",
         "microsoft/MarS",
         "cvxgrp/cvxportfolio",
         "ERGO-Code/HiGHS",
-        "DoubleML/doubleml-for-py",
         "meta-pytorch/botorch",
         "meta/Ax"
       ],
@@ -610,8 +611,12 @@
           "slug": "DoubleML/doubleml-for-py",
           "alias": "DoubleML",
           "spdx": "BSD-3-Clause",
-          "status": "earned_trigger_watch",
-          "trigger": "causal factor neutralization"
+          "status": "graduated",
+          "graduated_to": "L5",
+          "version": "0.11.4",
+          "zero_mypy_in_uv_lock": true,
+          "adr": "ADR-0028",
+          "trigger": "causal factor neutralization (GRADUATED to active L5 in ADR-0028: estimate_doubleml_plr_causal_effect in src/tier0_sota/research.py with [tool.uv].exclude-dependencies=['mypy'])"
         },
         {
           "slug": "meta-pytorch/botorch",
@@ -800,7 +805,7 @@
           "slug": "boxed/mutmut",
           "spdx": "BSD-3-Clause",
           "status": "admitted_isolated_uvx_cli",
-          "version": "3.8.1",
+          "version": "3.9.0",
           "recipe": "just mutate-risk",
           "wsl_only_fork": true,
           "never_mutates_tracked_risk_py": true,
@@ -1375,7 +1380,7 @@
           },
           {
             "repo": "skfolio/skfolio",
-            "version": "1.14.6",
+            "version": "1.15.6",
             "spdx": "BSD-3-Clause",
             "api": "skfolio.model_selection.CombinatorialPurgedCV.plot_train_test_folds + skfolio.population.Population.plot_distribution (the upstream Plotly figures written with write_html)"
           },
@@ -1435,7 +1440,7 @@
           },
           {
             "repo": "zensical/zensical",
-            "version": "0.1.3",
+            "version": "0.1.4",
             "spdx": "MIT",
             "endpoint": "http://127.0.0.1:8010"
           },
@@ -1726,7 +1731,7 @@
       },
       "s2_formal_symbolic_mutation": [
         {
-          "tool": "Hypothesis==6.170.17",
+          "tool": "Hypothesis==6.170.24",
           "spdx": "MPL-2.0",
           "note": "File-level weak copyleft, unmodified"
         },
@@ -1744,7 +1749,7 @@
           "isolated_uvx": true
         },
         {
-          "tool": "boxed/mutmut==3.8.1",
+          "tool": "boxed/mutmut==3.9.0",
           "spdx": "BSD-3-Clause",
           "proof_kind": "isolated_wsl_mktemp_report_only",
           "recipe": "just mutate-risk",
@@ -1786,7 +1791,7 @@
         "nautilus_ga_reverification (check_kind=installed_package_metadata via PEP-440 grammar against nautilus_trader, ADR-0016)",
         "hftbacktest_release_freshness (check_kind=calendar_review_timer, >365d staleness review from 2025-12-10, ADR-0016)",
         "promptfoo_quarterly_license_audit (check_kind=calendar_review_timer, 90d MIT/neutrality cadence from 2026-11-27, ADR-0024)",
-        "xerj_rc_freshness (check_kind=calendar_review_timer, 90d RC->GA review cadence from 2026-11-28 for docker/Dockerfile.xerj 1.0.0-rc.104, ADR-0024)"
+        "xerj_rc_freshness (check_kind=calendar_review_timer, 90d RC->GA review cadence from 2026-11-29 for docker/Dockerfile.xerj 1.0.0-rc.105, ADR-0024)"
       ]
     },
     "not_applicable": [

@@ -96,6 +96,51 @@ checksum_source = "mise-versions"
 url = "https://github.com/ast-grep/ast-grep/releases/download/0.51.3/app-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/ast-grep/ast-grep/releases/assets/753401129"
 
+[[tools.duckdb]]
+version = "2.0.1"
+backend = "aqua:duckdb/duckdb"
+specifiers = ["2.0"]
+
+[tools.duckdb."platforms.linux-arm64"]
+checksum = "sha256:84e37891fcc45c887e30220f51a4914995cd8174139e87f8efd311ac83c956a7"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954263"
+
+[tools.duckdb."platforms.linux-arm64-musl"]
+checksum = "sha256:70b9c629688ba8a76e15021b4b9e2ee5687e04d835d2d2f14367ea698bcca913"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-arm64-musl.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954181"
+
+[tools.duckdb."platforms.linux-x64"]
+checksum = "sha256:b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954061"
+
+[tools.duckdb."platforms.linux-x64-musl"]
+checksum = "sha256:a4b71ca703c143b1ee198a1d2d4c49778fc6660157098782acb94973a3ebcea1"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64-musl.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771953960"
+
+[tools.duckdb."platforms.macos-arm64"]
+checksum = "sha256:7809dc1ea9215db53f76bdd539e38186c2310b6a3b5800581bf65876048556aa"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-arm64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954432"
+
+[tools.duckdb."platforms.macos-x64"]
+checksum = "sha256:f63131b6e1e69ded1a55e0b96f2f1d77658e4cf5b666346487c927820a4d53c5"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-osx-amd64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954338"
+
+[tools.duckdb."platforms.windows-x64"]
+checksum = "sha256:8e40d1e9c53dfd70dd671c1f886506211bd054272e7eed35e8aa979ad7bcc9b7"
+checksum_source = "mise-versions"
+url = "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-windows-amd64.tar.gz"
+url_api = "https://api.github.com/repos/duckdb/duckdb/releases/assets/771954589"
+
 [[tools.fnox]]
 version = "1.50.0"
 backend = "packslip:github.com/jdx/fnox"
