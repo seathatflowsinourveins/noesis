@@ -2582,8 +2582,11 @@ def build_llm_harness_manifest(
             "official_upstream_orca_hooks_only": True,
             "zero_self_invented_hooks": zero_hooks,
             "hooks_policy": (
-                "Preserve only official upstream Orca status hooks "
-                "(~/.orca/agent-hooks/ on WSL2/macOS/Windows); zero custom repo runtime hooks."
+                "Preserve official user-scope upstream native hooks/plugins in $HOME "
+                "(Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9, "
+                "OMX oh-my-codex@0.22.29, OpenCode V2 orca-opencode-status.js, "
+                "Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping "
+                "superpowers disabled and zero custom repo runtime hooks."
             ),
             "governance_spine_agent": "tier0-grand-central",
             "governance_spine_skills": governance_spine_skills,
@@ -2596,6 +2599,147 @@ def build_llm_harness_manifest(
         "agent_roles": agent_roles,
         "agent_skills": agent_skills,
         "runtime_worker_parity": runtime_worker_parity,
+        "upstream_native_hooks": {
+            "zero_custom_repo_hooks": zero_hooks,
+            "superpowers_disabled": True,
+            "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
+            "orca": {
+                "version": "1.4.281",
+                "hook_root": "~/.orca/agent-hooks",
+                "claude_hooks_count": 16,
+                "codex_hooks_count": 9,
+                "antigravity_hooks_path": "~/.gemini/config/hooks.json",
+                "antigravity_hooks_count": 5,
+                "opencode_plugin_path": "~/.config/opencode/plugins/orca-opencode-status.js",
+                "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts",
+            },
+            "omc": {
+                "package": "oh-my-claude-sisyphus",
+                "version": "5.8.9",
+                "plugin_id": "oh-my-claudecode@omc",
+                "scope": "user",
+                "repo_artifacts_banned": [".claude/CLAUDE.md", ".claude/rules", ".omc"],
+            },
+            "omx": {
+                "package": "oh-my-codex",
+                "version": "0.22.29",
+                "plugin_id": "oh-my-codex@oh-my-codex-local",
+                "scope": "user",
+                "repo_artifacts_banned": [".codex/hooks.json"],
+            },
+            "omp": {
+                "version": "19.3.0",
+                "repo_hooks_banned": [".omp/hooks*"],
+            },
+            "opencode": {
+                "version": "2.4.2",
+                "schema": "v2",
+                "repo_plugins": [],
+                "standalone_cli_inspected": "oh-my-opencode@5.1.86 / omo-ai@5.1.86",
+            },
+            "pi": {
+                "version": "1.7.0",
+                "extension": "~/.pi/agent/extensions/orca-agent-status.ts",
+            },
+            "antigravity": {
+                "cli_version": "1.5.20",
+                "hooks_config": "~/.gemini/config/hooks.json",
+            },
+        },
+        "cross_session_messaging": {
+            "tier1_cross_runtime": {
+                "runtime": "orca",
+                "version": "1.4.281",
+                "endpoint": "127.0.0.1:6768",
+                "cli": "orca orchestration",
+                "primitives": [
+                    "run-create",
+                    "task-create",
+                    "worker-start",
+                    "send",
+                    "ask",
+                    "reply",
+                    "inbox",
+                    "gate-create",
+                ],
+                "federation_capabilities": [
+                    "orchestration.federation.v1",
+                    "orchestration.federation-control-mail.v1",
+                    "orchestration.federation-lifecycle-settlement.v1",
+                    "orchestration.federation-structured-read.v1",
+                    "orchestration.federation-fleet-snapshot.v1",
+                    "orchestration.federation-release-archive.v1",
+                ],
+                "terminal_send_reserved_for_shells": True,
+            },
+            "tier2_intra_family": {
+                "claude_code": {
+                    "version": "2.1.332",
+                    "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
+                    "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
+                    "teams_dir": "~/.claude/teams",
+                    "omc_team_cli": "omc team",
+                },
+                "codex": {
+                    "version": "0.172.0",
+                    "feature": "multi_agent_v2",
+                    "omx_team_cli": "omx team",
+                },
+                "antigravity": {
+                    "mechanism": "/swarm",
+                    "conversations_rpc": "ConversationService/ListConversations",
+                },
+                "oh_my_pi": {
+                    "version": "19.3.0",
+                    "primitives": ["task", "wait", "--from-claude", "--from-codex"],
+                },
+                "opencode": {
+                    "version": "2.4.2",
+                    "cli": "opencode run --agent",
+                },
+            },
+            "tier3_shared_spine": {
+                "xerj_url": "http://127.0.0.1:9200/",
+                "codebase_memory_mcp": "6/6",
+                "mlflow_url": "http://127.0.0.1:5000/",
+                "disk_z_manifests_dir": "Z:\\sota-data\\manifests",
+                "github_prs": "gh pr list",
+            },
+        },
+        "lead_lanes_topology": {
+            "control_plane": {
+                "agy_swarm_coordinator": "Antigravity /swarm",
+                "orca_orchestration": "127.0.0.1:6768",
+                "claude_main_lead": "/mnt/z/noesis (main)",
+            },
+            "worktree_base_path": "/mnt/z/workspaces",
+            "lanes": {
+                "sim-backtest": {
+                    "command": ".claude/commands/lane-sim.md",
+                    "mcp_profile": ".claude/mcp-lanes/sim.mcp.json",
+                    "agent_roles": ["pit-data-engineer", "quant-falsifier"],
+                },
+                "paper": {
+                    "command": ".claude/commands/lane-paper.md",
+                    "mcp_profile": ".claude/mcp-lanes/paper.mcp.json",
+                    "agent_roles": [
+                        "paper-farm-operator",
+                        "observability-operator",
+                        "memory-rag-evolution",
+                    ],
+                },
+                "half-auto-tv": {
+                    "command": ".claude/commands/lane-tv.md",
+                    "mcp_profile": ".claude/mcp-lanes/tv.mcp.json",
+                    "agent_roles": ["tv-pine-specialist"],
+                },
+                "live": {
+                    "command": ".claude/commands/lane-live.md",
+                    "mcp_profile": ".claude/mcp-lanes/gate.mcp.json",
+                    "agent_roles": ["paper-gatekeeper", "code-intel-redteam"],
+                },
+            },
+        },
         "compounding_lanes": lane_specs,
         "mcp_servers": {
             "transport": "stdio",
