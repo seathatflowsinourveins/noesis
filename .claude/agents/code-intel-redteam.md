@@ -4,6 +4,8 @@ description: Upstream code-intel, ast-grep, just/prek, ruff/ty/deptry/gitleaks/z
 tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*
 disallowedTools: Agent
 model: opus
+effort: xhigh
+maxTurns: 40
 skills: [tier0-code-intel-and-gates, tier0-upstream-convergence, security-audit, skillevaluator, verification-before-completion, orca-cli]
 ---
 

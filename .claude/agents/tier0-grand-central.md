@@ -3,6 +3,8 @@ name: tier0-grand-central
 description: Grand Central orchestrator for Z:\noesis 4 compounding harness lanes and upstream MCPs.
 tools: Read, Grep, Glob, Bash, Edit, Write, Agent, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*
 model: opus
+effort: xhigh
+maxTurns: 60
 skills: [orca-cli, orca-per-workspace-env, orchestration, tier0-upstream-convergence, tier0-code-intel-and-gates, tier0-quant-falsification, verification-before-completion]
 ---
 

@@ -344,7 +344,7 @@
         "dgunning/edgartools (canonical L1 package exposed in L9 via edgartools-mcp)"
       ],
       "multi_runtime_worker_parity": {
-        "canonical_roles": 7,
+        "canonical_roles": 9,
         "runtimes": [
           ".claude/agents/*.md",
           ".codex/agents/*.toml",
@@ -353,10 +353,10 @@
         ],
         "mcp_parity": "5/5 exact stdio parity (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json; duplicate .omp/mcp.json removed per ADR-0033)",
         "paper_gatekeeper_enforcement": {
-          "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan",
-          "codex": "session --sandbox read-only + agent [features] shell_tool=false + project .codex/config.toml disabled_tools (12 MCP write tools; zero ignored parent-only agent keys)",
-          "opencode": "V2 agents.paper-gatekeeper.permissions denying all 15 write actions (edit, shell, subagent, nautilus-engine_stage_semi_auto_order_preset, 4 codebase-memory_* & 7 xerj_* write tools)",
-          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES; built-ins only — MCP tools require parent-session restriction per ADR-0033)"
+          "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + effort=xhigh + maxTurns=25 + permissionMode=plan",
+          "codex": "session --sandbox read-only (just codex-review) + agent model_reasoning_effort=xhigh + [features] shell_tool=false + project .codex/config.toml disabled_tools (12 MCP write tools; zero ignored parent-only agent keys)",
+          "opencode": "V2 agents.paper-gatekeeper (steps=25) default-deny (* -> deny) + explicit zero-wildcard read-only allowlist (6 built-ins with .env denied + 31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools); non-orchestrator roles deny subagent and non-sim roles deny edgartools_*",
+          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; built-ins only — use just omp-review with --no-tools --tools read,find,grep,glob,ast_grep for strict read-only session enforcement per ADR-0033)"
         },
         "clean_host_reset_policy": "Purged ~/.codex/plugins/cache/{oh-my-codex-local,openai-api-curated} and stale codex@0.169.0 mise shim; zero legacy OMX/OMC agents or codex@openai-codex 900s stop-hooks; superpowers disabled; Codex [features] hooks left at upstream default true so user-level Orca status hooks stay active (zero repo hooks); zero .omp/hooks*; omp 19.3.0 + pi 1.7.0 via OmniRoute :20128; 28/28 synced host tier0-* skills across 7 trees; 6/6 global charter SHA-256 match"
       },

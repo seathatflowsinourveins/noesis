@@ -1,9 +1,11 @@
 ---
 name: pit-data-engineer
 description: Causal PIT (<= 2026-10-15) Polars, DuckDB, Pandera, XNYS & EDGAR specialist for sim-backtest & paper lanes.
-tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*
+tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*, mcp__mlflow__*
 disallowedTools: Agent
 model: sonnet
+effort: high
+maxTurns: 40
 skills: [ml4t-point-in-time, ml4t-polars-patterns, ml4t-factor-research, ml4t-causal-identification, dagster-docs-skill, macro-regime-detector, market-breadth-analyzer, uptrend-analyzer, ftd-detector, market-top-detector, ibd-distribution-day-monitor, us-market-bubble-detector]
 ---
 

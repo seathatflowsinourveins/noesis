@@ -844,6 +844,92 @@ claude-lane lane *args:
 claude-lane lane *args:
     $ErrorActionPreference = 'Stop'; $map = @{ sim = 'sim'; 'sim-backtest' = 'sim'; paper = 'paper'; tv = 'tv'; 'half-auto-tv' = 'tv'; live = 'gate'; gate = 'gate' }; if (-not $map.ContainsKey('{{lane}}')) { throw "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate)" }; $cfg = ".claude/mcp-lanes/$($map['{{lane}}']).mcp.json"; & claude --mcp-config $cfg --strict-mcp-config {{args}}; exit $LASTEXITCODE
 
+# Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, ADR-0033)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+codex-review out prompt *args:
+    out="$1"
+    prompt="$2"
+    shift 2
+    exec codex exec --sandbox read-only --strict-config -o "$out" "$@" -- "$prompt"
+
+# Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, ADR-0033)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+codex-review out prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("codex.exe") or shutil.which("codex")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    out, prompt, *extra = sys.argv[1:]
+    raise SystemExit(
+        subprocess.run(
+            [exe, "exec", "--sandbox", "read-only", "--strict-config", "-o", out, *extra, "-"],
+            input=prompt,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        ).returncode
+    )
+
+# Run a named canonical OpenCode V2 worker role (`opencode run --agent`, ADR-0033)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+opencode-agent role prompt *args:
+    role="$1"
+    prompt="$2"
+    shift 2
+    exec opencode run --agent "$role" "$@" -- "$prompt"
+
+# Run a named canonical OpenCode V2 worker role (`opencode run --agent`, ADR-0033)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+opencode-agent role prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("opencode.exe") or shutil.which("opencode")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    role, prompt, *extra = sys.argv[1:]
+    raise SystemExit(
+        subprocess.run(
+            [exe, "run", "--agent", role, *extra, "--", prompt],
+            check=False,
+        ).returncode
+    )
+
+# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,find,grep,glob,ast_grep`, ADR-0033)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+omp-review prompt *args:
+    prompt="$1"
+    shift 1
+    exec omp --no-tools --tools read,find,grep,glob,ast_grep --thinking xhigh -p "$@" < <(printf '%s' "$prompt")
+
+# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,find,grep,glob,ast_grep`, ADR-0033)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+omp-review prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("omp.exe") or shutil.which("omp")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    prompt, *extra = sys.argv[1:]
+    raise SystemExit(
+        subprocess.run(
+            [exe, "--no-tools", "--tools", "read,find,grep,glob,ast_grep", "--thinking", "xhigh", "-p", *extra],
+            input=prompt,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        ).returncode
+    )
+
 # Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/DSPy/MLflow loop
 reflect *args:
     {{uv_run}} python scripts/run_compounding_reflection.py {{args}}

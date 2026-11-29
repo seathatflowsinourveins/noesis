@@ -79,6 +79,8 @@
     "setup_agent_startup_policy": "wait-for-setup",
     "setup_script": "bash scripts/bootstrap_env.sh",
     "setup_script_path": "scripts/bootstrap_env.sh",
+    "archive_script": "bash scripts/archive_worktree_env.sh",
+    "archive_script_path": "scripts/archive_worktree_env.sh",
     "official_upstream_orca_hooks_only": true,
     "zero_self_invented_hooks": true,
     "hooks_policy": "Preserve only official upstream Orca status hooks (~/.orca/agent-hooks/ on WSL2/macOS/Windows); zero custom repo runtime hooks.",
@@ -102,10 +104,12 @@
     "code-intel-redteam",
     "memory-rag-evolution",
     "observability-operator",
+    "paper-farm-operator",
     "paper-gatekeeper",
     "pit-data-engineer",
     "quant-falsifier",
-    "tier0-grand-central"
+    "tier0-grand-central",
+    "tv-pine-specialist"
   ],
   "agent_skills": {
     "code-intel-redteam": [
@@ -130,7 +134,9 @@
       "ml4t-backtest-tearsheet",
       "finos-develop-plugins",
       "finos-administer-via-cli",
-      "lightweight-charts",
+      "dagster-docs-skill"
+    ],
+    "paper-farm-operator": [
       "stockbee-episodic-pivot-analyzer",
       "stockbee-momentum-burst-screener",
       "stockbee-exhaustion-hammer-screener",
@@ -180,6 +186,14 @@
       "tier0-code-intel-and-gates",
       "tier0-quant-falsification",
       "verification-before-completion"
+    ],
+    "tv-pine-specialist": [
+      "lightweight-charts",
+      "breakout-trade-planner",
+      "parabolic-short-trade-planner",
+      "position-sizer",
+      "pre-trade-discipline-gate",
+      "trading-skills-navigator"
     ]
   },
   "runtime_worker_parity": {
@@ -187,22 +201,24 @@
       "code-intel-redteam",
       "memory-rag-evolution",
       "observability-operator",
+      "paper-farm-operator",
       "paper-gatekeeper",
       "pit-data-engineer",
       "quant-falsifier",
-      "tier0-grand-central"
+      "tier0-grand-central",
+      "tv-pine-specialist"
     ],
-    "claude_agents": "7/7",
-    "codex_agents": "7/7",
-    "opencode_agents": "7/7",
-    "omp_agents": "7/7",
+    "claude_agents": "9/9",
+    "codex_agents": "9/9",
+    "opencode_agents": "9/9",
+    "omp_agents": "9/9",
     "generated_from_claude_source": true,
     "paper_gatekeeper_read_only_enforced": true,
     "paper_gatekeeper_enforcement": {
-      "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan",
-      "codex": "session --sandbox read-only + agent [features] shell_tool=false + project .codex/config.toml disabled_tools (12 MCP write tools)",
-      "opencode": "V2 agents.paper-gatekeeper.permissions denying all 15 write actions (edit, shell, subagent, nautilus-engine_stage_semi_auto_order_preset, 4 codebase-memory_* & 7 xerj_* write tools)",
-      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES; built-ins only \u2014 MCP tools require parent-session restriction per ADR-0033)"
+      "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + permissionMode=plan + effort=xhigh + maxTurns=25",
+      "codex": "session --sandbox read-only + agent [features] shell_tool=false + model_reasoning_effort=xhigh + project .codex/config.toml disabled_tools (12 MCP write tools)",
+      "opencode": "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit zero-wildcard read-only inspection allowlist (6 built-ins with .env denied + 31 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25",
+      "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,find,grep,glob,ast_grep` for zero-MCP read-only reviews)"
     }
   },
   "compounding_lanes": {
@@ -270,6 +286,7 @@
         "xerj"
       ],
       "agent_roles": [
+        "paper-farm-operator",
         "observability-operator",
         "memory-rag-evolution"
       ],
@@ -320,7 +337,7 @@
         "xerj"
       ],
       "agent_roles": [
-        "observability-operator"
+        "tv-pine-specialist"
       ],
       "curated_skills": [
         "lightweight-charts",

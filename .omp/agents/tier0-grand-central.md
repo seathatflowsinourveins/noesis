@@ -15,9 +15,11 @@ spawns:
   - code-intel-redteam
   - memory-rag-evolution
   - observability-operator
+  - paper-farm-operator
   - paper-gatekeeper
   - pit-data-engineer
   - quant-falsifier
+  - tv-pine-specialist
 thinkingLevel: xhigh
 ---
 

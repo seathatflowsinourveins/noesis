@@ -190,13 +190,13 @@ def test_harness_ssot_and_scoped_mcp_lanes() -> None:
 
     agent_files = sorted((REPO_ROOT / ".claude/agents").glob("*.md"))
     command_files = sorted((REPO_ROOT / ".claude/commands").glob("*.md"))
-    assert len(agent_files) == 7
+    assert len(agent_files) == 9
     assert len(command_files) == 5
 
     for agent_file in agent_files:
         text = agent_file.read_text(encoding="utf-8")
         assert text.strip(), agent_file.name
-        assert len(text.splitlines()) <= 16, f"{agent_file.name} exceeds 16 lines"
+        assert len(text.splitlines()) <= 20, f"{agent_file.name} exceeds 20 lines"
     for cmd_file in command_files:
         text = cmd_file.read_text(encoding="utf-8")
         assert text.strip(), cmd_file.name
@@ -425,7 +425,9 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     )
     assert "setupAgentStartupPolicy: wait-for-setup" in orca_yaml_text
     assert "setup: bash scripts/bootstrap_env.sh" in orca_yaml_text
+    assert "archive: bash scripts/archive_worktree_env.sh" in orca_yaml_text
     assert (REPO_ROOT / "scripts" / "bootstrap_env.sh").is_file()
+    assert (REPO_ROOT / "scripts" / "archive_worktree_env.sh").is_file()
 
     orca_practice = llm["orca_practice"]
     assert orca_practice["config_file"] == "orca.yaml"
@@ -434,6 +436,7 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     assert orca_practice["workspaces_dir"] == "Z:\\workspaces"
     assert orca_practice["setup_agent_startup_policy"] == "wait-for-setup"
     assert orca_practice["setup_script"] == "bash scripts/bootstrap_env.sh"
+    assert orca_practice["archive_script"] == "bash scripts/archive_worktree_env.sh"
     assert orca_practice["official_upstream_orca_hooks_only"] is True
     assert orca_practice["zero_self_invented_hooks"] is True
     assert orca_practice["governance_spine_agent"] == "tier0-grand-central"

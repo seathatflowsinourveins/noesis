@@ -1,9 +1,11 @@
 ---
 name: quant-falsifier
 description: NautilusTrader v2, hftbacktest, Optuna & 6-gate falsification specialist for sim-backtest, paper & live lanes.
-tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*
+tools: Read, Grep, Glob, Bash, Edit, Write, SendMessage, mcp__codebase-memory__*, mcp__xerj__*, mcp__nautilus-engine__*, mcp__edgartools__*, mcp__mlflow__*, mcp__optuna__*
 disallowedTools: Agent
 model: opus
+effort: xhigh
+maxTurns: 40
 skills: [tier0-quant-falsification, ml4t-research-operator, ml4t-cpcv, ml4t-deflated-sharpe, ml4t-backtest-tearsheet, ml4t-shap-analysis, ml4t-drift-detection, ml4t-agent-state-memory, backtest-expert]
 ---
 
