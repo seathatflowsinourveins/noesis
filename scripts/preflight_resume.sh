@@ -10,7 +10,7 @@ DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
 MANIFEST_PATH="${DATA_ROOT}/manifests/workstation_preflight_resume_manifest.json"
 EXPECTED_WSL_DISTRO="Noesis-SOTA"
 EXPECTED_RISK_SHA="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
-EXPECTED_CHARTER_SHA="9fa037355c3942201e3c0813acaa7b01c590e6294cd5e85787ae1bdcef55a7b8"
+EXPECTED_CHARTER_SHA="06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2"
 EXPECTED_ORIGIN_SLUG="seathatflowsinourveins/noesis"
 FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796)
 SYSTEMD_UNITS=(
@@ -180,16 +180,10 @@ if [[ "$RECONCILE" == "true" ]]; then
   done
   if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
     if ! systemctl --user is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
-      systemctl --user start tier0-marimo-workbench.service || true
+      systemctl --user start tier0-marimo-workbench.service || log_line "WARN" "tier0-marimo-workbench.service failed to start in user systemd"
     fi
-  elif systemctl list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
-    if ! systemctl is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
-      if [[ "$(id -u)" -eq 0 ]]; then
-        systemctl start tier0-marimo-workbench.service || true
-      else
-        sudo -n systemctl start tier0-marimo-workbench.service || true
-      fi
-    fi
+  elif ! systemctl --user list-unit-files >/dev/null 2>&1; then
+    log_line "WARN" "user systemd bus unavailable; skipping tier0-marimo-workbench.service reconcile"
   fi
   record_action "wsl_systemd_reconcile" "$SYS_OK" "units=${SYSTEMD_UNITS[*]}"
 

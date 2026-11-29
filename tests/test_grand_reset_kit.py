@@ -499,7 +499,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0-openbb-docker-bridge",
         "otelcol_",
         "Caddy",
-        "9fa037355c3942201e3c0813acaa7b01c590e6294cd5e85787ae1bdcef55a7b8",
+        "06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2",
         "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
         "seathatflowsinourveins/noesis",
         "workstation_preflight_resume_manifest.json",
@@ -546,7 +546,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0-openbb-docker-bridge",
         "otelcol_",
         "caddy",
-        "9fa037355c3942201e3c0813acaa7b01c590e6294cd5e85787ae1bdcef55a7b8",
+        "06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2",
         "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
         "seathatflowsinourveins/noesis",
         "workstation_preflight_resume_manifest.json",
@@ -562,6 +562,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "browser.headless.v1",
     ):
         assert token in sh_txt, f"preflight_resume.sh missing required token {token!r}"
+    assert "systemctl list-unit-files tier0-marimo-workbench.service" not in sh_txt
+    assert "systemctl start tier0-marimo-workbench.service" not in sh_txt
 
     marimo_unit = (REPO_ROOT / "docker" / "systemd" / "tier0-marimo-workbench.service").read_text(
         encoding="utf-8"

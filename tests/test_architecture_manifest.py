@@ -1431,3 +1431,20 @@ def test_all_adrs_carry_7col_pinned_upstream_evidence_tables() -> None:
 
     assert total_rows >= 300, f"Expected >= 300 pinned-upstream evidence rows, got {total_rows}"
     assert not issues, "ADR 7-column evidence table saturation failure:\n" + "\n".join(issues)
+
+
+def test_sync_manifest_collect_files_excludes_ephemeral_omx_and_omc_state(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Ephemeral .omx/ and .omc/ session trees must never enter ARCHITECTURE_MANIFEST.json."""
+    from scripts.sync_manifest import _collect_repository_files
+
+    (tmp_path / "AGENTS.md").write_text("# test\n", encoding="utf-8")
+    (tmp_path / ".omx" / "state").mkdir(parents=True)
+    (tmp_path / ".omx" / "state" / "session.json").write_text("{}", encoding="utf-8")
+    (tmp_path / ".omc" / "logs").mkdir(parents=True)
+    (tmp_path / ".omc" / "logs" / "run.log").write_text("ok\n", encoding="utf-8")
+
+    collected = _collect_repository_files(tmp_path)
+    assert "AGENTS.md" in collected
+    assert not any(p.startswith((".omx/", ".omc/")) for p in collected)
