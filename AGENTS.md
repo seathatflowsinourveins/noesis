@@ -31,16 +31,17 @@ Canonical AAIF agent SSOT for `Z:\noesis` across all 8 supported runtimes (Antig
 
 | Layers | Pinned OSI Upstream Winners (exact versions in `mise.toml`, `uv.lock`, `ADR-0033`) | Anchors |
 |---|---|---|
-| **L0–L2** | `uv`, `mise` (14 CLIs incl. `node` & `duckdb`), `just`, `fnox`, `age`, `Polars`, `DuckDB`, `Pandera`, `Pydantic` v2, `XNYS`, `pandas_market_calendars`, `EdgarTools`, `sqlglot`, `FRED`, `ml4t-engineer`, `River`, `Ruptures`, `skchange`, `stumpy`, `LightGBM`, `CatBoost`, `SHAP`, `shapiq` | `pyproject.toml`, `uv.lock`, `mise.toml`, `justfile`, `fnox.toml`, `src/tier0_sota/discovery.py` |
+| **L0–L2** | `uv`, `mise` (16 CLIs incl. `node`, `duckdb`, `git-spice` & `reviewdog`), `just`, `fnox`, `age`, `Polars`, `DuckDB`, `Pandera`, `Pydantic` v2, `XNYS`, `pandas_market_calendars`, `EdgarTools`, `sqlglot`, `FRED`, `ml4t-engineer`, `River`, `Ruptures`, `skchange`, `stumpy`, `LightGBM`, `CatBoost`, `SHAP`, `shapiq` | `pyproject.toml`, `uv.lock`, `mise.toml`, `justfile`, `fnox.toml`, `src/tier0_sota/discovery.py` |
 | **L3–L5** | `NautilusTrader v2`, Rust `hftbacktest`, `alpaca-py`, `skfolio`, `ml4t-diagnostic`, `arch`, `statsmodels`, `Clarabel.rs`, `MAPIE`, `DoubleML` | `src/tier0_sota/{engine,risk,research}.py`, `src/tier0_sota/{live,tv}/` |
 | **L6 & L10** | `MLflow` (`:5000`), `Dagster` (`:3000`), `Optuna` (`:8080`), `Inspect` (`:7575`), `Zensical` (`:8010`), `Prometheus` (`:9090`, 18 rules), `Alertmanager` (`:9093`, profile-gated -> `ntfy` `:8090`), `Loki` (`:3100`), `Grafana` (`:3001`), `OTel` + `otel-collector-contrib` (`:9464`/`:13133`), `Caddy` (`:8793` incl. `Allure 3` + `:4213->:4214` DuckDB CSRF proxy), `FINOS` (`:1420`/`:8000`), `OpenBB` (`:6900`), `DuckDB UI` (`:4213`) | `docker/compose.sota.yml`, `docker/Caddyfile`, `docker/{prometheus_rules,alertmanager,otel-collector-config}.y*ml`, `zensical.toml`, `docs/adr/CATALOG.md` |
-| **L7–L9** | `ruff`, `ty`, `deptry`, `ast-grep`, `prek`, `gitleaks`, `zizmor`, `trivy` (+ `license-audit`), `syft`, `CodeQL`, `Dependabot`, `shellcheck`, `z3-solver`, `Hypothesis`, `pytest`, `CrossHair` (`uvx crosshair-tool==0.0.114`), `mutmut`, `snyk/agent-scan`, `Inspect AI`, `DSPy`, `GEPA`, `Orca`, `OmniRoute` (`:20128`), `oh-my-pi` (`omp`), `pi`, `codebase-memory`, `XERJ` (`:9200`), `FastMCP` | `.github/workflows/*.yml`, `rules/zero_self_invention.yml`, `.pre-commit-config.yaml`, `orca.yaml`, `.mcp.json`, `.pi/mcp.json`, `.claude/agents/*.md`, `.codex/agents/*.toml`, `opencode.json`, `.omp/agents/*.md`, `scripts/run_multi_runtime_convergence.py` |
+| **L7–L9** | `ruff`, `ty`, `deptry`, `ast-grep`, `prek`, `gitleaks`, `zizmor`, `trivy` (+ `license-audit`), `syft`, `CodeQL`, `Dependabot`, `shellcheck`, `z3-solver`, `Hypothesis`, `pytest` + `pytest-xdist`, `CrossHair` (`uvx crosshair-tool==0.0.114`), `mutmut`, `snyk/agent-scan`, `Inspect AI`, `DSPy`, `GEPA`, `Orca`, `OmniRoute` (`:20128`), `oh-my-pi` (`omp`), `pi`, `codebase-memory`, `XERJ` (`:9200`), `FastMCP` | `.github/workflows/*.yml`, `rules/zero_self_invention.yml`, `.pre-commit-config.yaml`, `orca.yaml`, `.mcp.json`, `.pi/mcp.json`, `.claude/agents/*.md`, `.codex/agents/*.toml`, `opencode.json`, `.omp/agents/*.md`, `scripts/run_multi_runtime_convergence.py` |
 | **L11–L15** | Earned-trigger frontier watches (incl. `DuckLake` MIT) + 4 mechanized Dagster `upstream_watch_triggers` + optional `allure-pytest` group (full catalog in `SOTA_STARRED_AND_BEYOND_MANIFEST.json`) | `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `src/tier0_sota/definitions.py` (`frontier_trigger_telemetry`) |
 
 ## 5. Upstream Verification Commands
 
 ```bash
 just check                                     # parallel fmt/lint/ty/deptry/ast/manifest/z3/mcp-smoke/gitleaks -> docs-build -> pytest
+just check-fast [pytest args]                  # parallel fmt/lint/ty/ast/z3 -> selected tests
 just adr-check                                 # manifest-check, strict Zensical docs build, ADR & Clean SOTA Harness pytest gates
 just fnox-check                                # validate encrypted fnox + age profiles (default, data, paper, live)
 just docs-build                                # uv run --no-sync zensical build --clean --strict
@@ -53,6 +54,7 @@ just license-audit                             # trivy fs --license-full + trivy
 just preflight                                 # 13/13 workstation & 15/15 baseline (+3 extended = 18) portal preflight
 just reflect                                   # Dual-Flywheel Optuna/Inspect/DSPy/MLflow compounding reflection loop
 just convergence-audit                         # tracked multi-runtime parity & OmniRoute combo audit (replaces off-repo Bash loop)
+just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
 just review-codex /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)

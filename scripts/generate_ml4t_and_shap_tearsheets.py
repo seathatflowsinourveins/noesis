@@ -1001,6 +1001,7 @@ def generate_prewall_attribution_reports(
         learning_rate=0.05,
         random_seed=42,
         thread_count=n_threads,
+        allow_writing_files=False,
         verbose=0,
     )
     cat_model.fit(x_train, y_train)

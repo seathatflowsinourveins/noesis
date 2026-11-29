@@ -109,7 +109,8 @@ class BlendedGbdtEstimator:
 
     def predict(self, X: np.ndarray) -> np.ndarray:  # noqa: N803
         p1 = np.asarray(self.lgbm_model.predict(X), dtype=float)
-        p2 = np.asarray(self.catboost_model.predict(X), dtype=float)
+        threads = self.catboost_model.get_params().get("thread_count", -1)
+        p2 = np.asarray(self.catboost_model.predict(X, thread_count=threads), dtype=float)
         return 0.5 * (p1 + p2)
 
 
@@ -319,6 +320,9 @@ def fit_pruned_conformal_leg_model(
     import shap
     from catboost import CatBoostRegressor
 
+    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "-1"))
+    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+
     elig_col = "long_setup_eligible" if leg == "LONG" else "short_setup_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("fwd3_oc_bps").is_not_null()).sort(
         ["trade_date", "symbol"]
@@ -365,7 +369,7 @@ def fit_pruned_conformal_leg_model(
         subsample=0.8,
         colsample_bytree=0.8,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=lgbm_threads,
         verbose=-1,
     )
     lgb_full.fit(x_tr_full, y_tr)
@@ -433,7 +437,7 @@ def fit_pruned_conformal_leg_model(
         colsample_bytree=0.85,
         reg_lambda=2.0,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=lgbm_threads,
         verbose=-1,
     )
     lgb_pruned.fit(x_tr, y_tr)
@@ -441,6 +445,8 @@ def fit_pruned_conformal_leg_model(
     cb_task = "GPU" if (use_gpu and x_tr.shape[0] >= 128) else "CPU"
     try:
         cb_pruned = CatBoostRegressor(
+            allow_writing_files=False,
+            thread_count=cb_threads,
             iterations=320,
             depth=5,
             learning_rate=0.04,
@@ -453,6 +459,8 @@ def fit_pruned_conformal_leg_model(
     except Exception:  # noqa: BLE001
         cb_task = "CPU"
         cb_pruned = CatBoostRegressor(
+            allow_writing_files=False,
+            thread_count=cb_threads,
             iterations=220,
             depth=5,
             learning_rate=0.04,

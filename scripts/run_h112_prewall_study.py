@@ -220,6 +220,9 @@ def fit_h112_deconfounded_conformal_model(
     import shap
     from catboost import CatBoostRegressor
 
+    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "-1"))
+    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+
     elig_col = "h112_long_eligible" if leg == "LONG" else "h112_short_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("resid3_bps").is_not_null()).sort(
         ["trade_date", "symbol"]
@@ -266,7 +269,7 @@ def fit_h112_deconfounded_conformal_model(
         colsample_bytree=0.8,
         reg_lambda=2.5,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=lgbm_threads,
         verbose=-1,
     )
     lgb_full.fit(x_tr_full, y_tr)
@@ -333,7 +336,7 @@ def fit_h112_deconfounded_conformal_model(
         colsample_bytree=0.85,
         reg_lambda=3.0,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=lgbm_threads,
         verbose=-1,
     )
     lgb_pruned.fit(x_tr, y_tr)
@@ -341,6 +344,8 @@ def fit_h112_deconfounded_conformal_model(
     cb_task = "GPU" if (use_gpu and x_tr.shape[0] >= 128) else "CPU"
     try:
         cb_pruned = CatBoostRegressor(
+            allow_writing_files=False,
+            thread_count=cb_threads,
             iterations=320,
             depth=5,
             learning_rate=0.035,
@@ -353,6 +358,8 @@ def fit_h112_deconfounded_conformal_model(
     except Exception:  # noqa: BLE001
         cb_task = "CPU"
         cb_pruned = CatBoostRegressor(
+            allow_writing_files=False,
+            thread_count=cb_threads,
             iterations=220,
             depth=5,
             learning_rate=0.035,

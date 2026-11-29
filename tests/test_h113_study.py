@@ -8,6 +8,7 @@ from datetime import date, datetime
 from datetime import time as dt_time
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -17,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from scripts import run_h111_prewall_study as h111  # noqa: E402
 from scripts import run_h112_prewall_study as h112  # noqa: E402
 from scripts import run_h113_prewall_study as h113  # noqa: E402
 from scripts.run_sim_backtest_tearsheet_suite import (  # noqa: E402
@@ -24,6 +26,47 @@ from scripts.run_sim_backtest_tearsheet_suite import (  # noqa: E402
 )
 
 ET_TZ = ZoneInfo("America/New_York")
+
+
+@pytest.mark.parametrize("study", ["h111", "h112", "h113"])
+def test_study_models_respect_parallel_worker_settings(
+    study: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import catboost
+    import lightgbm
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TIER0_LGBM_THREADS", "1")
+    monkeypatch.setenv("TIER0_CATBOOST_THREAD_COUNT", "1")
+    lgb_fit = lightgbm.LGBMRegressor.fit
+    cb_fit = catboost.CatBoostRegressor.fit
+    attempts = []
+
+    def check_lgb(model: Any, *args: Any, **kwargs: Any) -> Any:
+        assert model.get_params()["n_jobs"] == 1
+        return lgb_fit(model, *args, **kwargs)
+
+    def check_cb(model: Any, *args: Any, **kwargs: Any) -> Any:
+        attempts.append(model.get_params())
+        if len(attempts) == 1:
+            raise catboost.CatBoostError("exercise the CPU retry without a GPU")
+        return cb_fit(model, *args, **kwargs)
+
+    monkeypatch.setattr(lightgbm.LGBMRegressor, "fit", check_lgb)
+    monkeypatch.setattr(catboost.CatBoostRegressor, "fit", check_cb)
+    panel = h112._build_h112_dry_run_panel("2025-05-01", 45, 113)
+    if study == "h111":
+        h111.fit_pruned_conformal_leg_model(panel, leg="LONG")
+    elif study == "h112":
+        h112.fit_h112_deconfounded_conformal_model(panel, leg="LONG")
+    else:
+        bundle = h113.run_chernozhukov_plr_dml(h113.attach_dml_confounders(panel), leg="LONG")
+        h113.fit_h113_dml_conformal_model(bundle)
+
+    assert len(attempts) == 2
+    assert attempts[-1]["task_type"] == "CPU"
+    assert all(p["allow_writing_files"] is False and p["thread_count"] == 1 for p in attempts)
+    assert not (tmp_path / "catboost_info").exists()
 
 
 def test_h113_prereg_contract_and_arm_cap_enforced(tmp_path: Path) -> None:

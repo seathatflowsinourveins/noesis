@@ -188,6 +188,53 @@ url = "https://github.com/jdx/fnox/releases/download/v1.50.0/fnox-x86_64-pc-wind
 signer = "sigstore-oidc:https://github.com/jdx/fnox/.github/workflows/release.yml"
 repository_ids = { repository = "1078762196" }
 
+[[tools."github:abhinav/git-spice"]]
+version = "0.33.0"
+backend = "github:abhinav/git-spice"
+specifiers = ["0.33"]
+
+[tools."github:abhinav/git-spice"."platforms.linux-arm64"]
+checksum = "sha256:0f7de2493c5843d72de6fd5993f76c884b9a9f627cb51a7010901635f16b8979"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Linux-aarch64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998840"
+
+[tools."github:abhinav/git-spice"."platforms.linux-arm64-musl"]
+checksum = "sha256:0f7de2493c5843d72de6fd5993f76c884b9a9f627cb51a7010901635f16b8979"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Linux-aarch64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998840"
+
+[tools."github:abhinav/git-spice"."platforms.linux-x64"]
+checksum = "sha256:5d659cccfbbe0d17964a809dfc66d6e284926c38c332df587f0663d5d7419cbe"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998781"
+
+[tools."github:abhinav/git-spice"."platforms.linux-x64-musl"]
+checksum = "sha256:5d659cccfbbe0d17964a809dfc66d6e284926c38c332df587f0663d5d7419cbe"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998781"
+
+[tools."github:abhinav/git-spice"."platforms.macos-arm64"]
+checksum = "sha256:0bbc55b8c29ef9737705f40a7213aaade0c32803dfe778bb227903d1bf675a34"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998780"
+
+[tools."github:abhinav/git-spice"."platforms.macos-x64"]
+checksum = "sha256:7aefb1c42f3f765a552a135c2ef38a3ba224b7c61c97bc9bdb199e8e039b299f"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Darwin-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998834"
+
+[tools."github:abhinav/git-spice"."platforms.windows-x64"]
+checksum = "sha256:2210fa931ab296f36cbd86076d6430cd7e45dad5b2d1748a7dd478f84ecd1e4f"
+checksum_source = "mise-versions"
+url = "https://github.com/abhinav/git-spice/releases/download/v0.33.0/git-spice.Windows-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/abhinav/git-spice/releases/assets/676998862"
+
 [[tools.gitleaks]]
 version = "8.30.1"
 backend = "aqua:gitleaks/gitleaks"
@@ -401,6 +448,53 @@ provenance = "github-attestations"
 checksum = "sha256:a455077dd29dd8637b3ab6d745fc0a210d3504a0dd6bd31195ce1e11a81ec9ae"
 url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.13.18+20261124-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
 provenance = "github-attestations"
+
+[[tools.reviewdog]]
+version = "0.21.3"
+backend = "aqua:reviewdog/reviewdog"
+specifiers = ["0.21"]
+
+[tools.reviewdog."platforms.linux-arm64"]
+checksum = "sha256:bf84e546444cbb0325f1f2c6151549c79673117573b737884ba8ecbe9d04dc85"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779771"
+
+[tools.reviewdog."platforms.linux-arm64-musl"]
+checksum = "sha256:bf84e546444cbb0325f1f2c6151549c79673117573b737884ba8ecbe9d04dc85"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779771"
+
+[tools.reviewdog."platforms.linux-x64"]
+checksum = "sha256:7029c2faf54e1237454cae8f1adf876c965b3d13d054f1a392206459091af4a1"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Linux_x86_64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779739"
+
+[tools.reviewdog."platforms.linux-x64-musl"]
+checksum = "sha256:7029c2faf54e1237454cae8f1adf876c965b3d13d054f1a392206459091af4a1"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Linux_x86_64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779739"
+
+[tools.reviewdog."platforms.macos-arm64"]
+checksum = "sha256:c2a393e438e1d6dfe64e4a5ee103f1f1e839fff605f26686d6a7083770cd0afd"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779780"
+
+[tools.reviewdog."platforms.macos-x64"]
+checksum = "sha256:ca114007f4562062b4b54b422d8d2d21317b548ec64b7848e7e2aea52e490abd"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Darwin_x86_64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779737"
+
+[tools.reviewdog."platforms.windows-x64"]
+checksum = "sha256:055ef6db0cbe744a118fc67e6f5927cbe1f2e7b4d60ab2a68934d8492ff1569a"
+checksum_source = "mise-versions"
+url = "https://github.com/reviewdog/reviewdog/releases/download/v0.21.3/reviewdog_0.21.3_Windows_x86_64.tar.gz"
+url_api = "https://api.github.com/repos/reviewdog/reviewdog/releases/assets/720779784"
 
 [[tools.ruff]]
 version = "0.17.6"
