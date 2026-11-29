@@ -159,6 +159,20 @@ def evaluate_agent_failover(
         if dedup_k:
             seen_dedup_keys.add(dedup_k)
 
+    sys_rl_key = f"{agent}-system-default"
+    sys_default_email: str | None = None
+    has_system = False
+    sys_default_doc = _as_dict(section.get("systemDefault"))
+    if agent == "claude" and section.get("systemDefaultEmail"):
+        sys_default_email = str(section.get("systemDefaultEmail"))
+        has_system = True
+    elif agent == "codex" and sys_default_doc.get("hasAuth"):
+        sys_default_email = str(sys_default_doc.get("email") or "")
+        has_system = True
+
+    active_rl = _as_dict(rate_root.get(agent))
+    active_rl_status = str(active_rl.get("status") or "")
+
     candidates: list[dict[str, Any]] = []
     if active_entry is not None and active_id is not None:
         candidates.append(
@@ -166,7 +180,20 @@ def evaluate_agent_failover(
                 active_id,
                 label=_mask_email(active_entry.get("email")),
                 plan_type=None,
-                rate_limits=_as_dict(rate_root.get(agent)),
+                rate_limits=active_rl,
+                is_active=True,
+                threshold_pct=threshold_pct,
+                include_fable=include_fable,
+            )
+        )
+    elif has_system or active_rl_status in {"ok", "error"}:
+        active_id = "system"
+        candidates.append(
+            _parse_candidate_health(
+                "system",
+                label=_mask_email(sys_default_email) or "system-default",
+                plan_type=None,
+                rate_limits=active_rl,
                 is_active=True,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
@@ -196,18 +223,7 @@ def evaluate_agent_failover(
             )
         )
 
-    sys_rl_key = f"{agent}-system-default"
-    sys_default_email: str | None = None
-    has_system = False
-    sys_default_doc = _as_dict(section.get("systemDefault"))
-    if agent == "claude" and section.get("systemDefaultEmail"):
-        sys_default_email = str(section.get("systemDefaultEmail"))
-        has_system = True
-    elif agent == "codex" and sys_default_doc.get("hasAuth"):
-        sys_default_email = str(sys_default_doc.get("email") or "")
-        has_system = True
-
-    if has_system:
+    if has_system and active_id != "system":
         candidates.append(
             _parse_candidate_health(
                 "system",
