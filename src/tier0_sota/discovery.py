@@ -1522,6 +1522,8 @@ POTENTIAL_CATEGORIES: tuple[str, ...] = (
     "PEAD_DRIFT",
     "PARABOLIC_PEAK_REVERSAL",
     "CRASH_INVERSE_HEDGE",
+    "LONG_TERM_CONVICTION_LEADER",
+    "CONVICTION_LEVERAGED_ENTRY",
     "EXTREME_MOVER_WATCH",
 )
 INVERSE_HEDGE_SYMBOLS: frozenset[str] = frozenset({"SOXS", "SQQQ", "SPXS", "SDOW"})
@@ -1769,13 +1771,19 @@ def classify_potential_category(
     breakout_20d: bool = False,
     coil_ratio: float | None = None,
     post_earnings_gap: bool = False,
+    research_conviction_score: float | None = None,
+    has_leveraged_proxy: bool = False,
 ) -> str:
-    """Deterministically classify a candidate into one of the 9 Tier-0 potential categories."""
+    """Deterministically classify a candidate into one of the Tier-0 potential categories."""
     sym = str(symbol).strip().upper()
     if peak_confirmed:
         return "PARABOLIC_PEAK_REVERSAL"
     if macro_regime == -1 or (sym in INVERSE_HEDGE_SYMBOLS and move_pct >= 1.5):
         return "CRASH_INVERSE_HEDGE"
+    if research_conviction_score is not None and float(research_conviction_score) >= 70.0:
+        if has_leveraged_proxy:
+            return "CONVICTION_LEVERAGED_ENTRY"
+        return "LONG_TERM_CONVICTION_LEADER"
     if premarket_ignition or (
         str(session).strip().upper() == "PRE_MARKET"
         and abs(move_pct) >= 3.0
