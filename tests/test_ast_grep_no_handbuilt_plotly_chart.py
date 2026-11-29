@@ -125,3 +125,60 @@ def test_repository_sources_generator_and_suite_are_clean() -> None:
         assert path.is_file()
         assert _scan(REPO_ROOT, f"scripts/{script}") == []
     assert _scan(REPO_ROOT, "src", "scripts") == []
+
+
+def test_no_banned_library_import_blocks_crypto_frameworks(tmp_path: Path) -> None:
+    """US-equities-only firewall: ccxt, hummingbot, and jesse imports must be flagged as error."""
+    banned_rule_id = "no-banned-library-import"
+    documents = RULES_PATH.read_text(encoding="utf-8").split("\n---\n")
+    matching = [doc for doc in documents if re.search(rf"(?m)^id:\s*{banned_rule_id}\s*$", doc)]
+    assert len(matching) == 1
+
+    (tmp_path / "sgconfig.yml").write_text("ruleDirs:\n  - rules\n", encoding="utf-8")
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules" / f"{banned_rule_id}.yml").write_text(matching[0], encoding="utf-8")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+
+    crypto_fixtures: dict[str, str] = {
+        "import_ccxt.py": "import ccxt\n",
+        "from_ccxt.py": "from ccxt.pro import binance\n",
+        "dynamic_ccxt.py": (
+            'import importlib\n\nmod = importlib.import_module("ccxt.async_support")\n'
+        ),
+        "import_hummingbot.py": "import hummingbot\n",
+        "from_hummingbot.py": "from hummingbot.strategy import StrategyBase\n",
+        "dynamic_hummingbot.py": (
+            'import importlib\n\nmod = importlib.import_module("hummingbot.core")\n'
+        ),
+        "import_jesse.py": "import jesse\n",
+        "from_jesse.py": "from jesse.strategies import Strategy\n",
+        "dynamic_jesse.py": 'import importlib\n\nmod = importlib.import_module("jesse.research")\n',
+    }
+    for name, source in crypto_fixtures.items():
+        (src_dir / name).write_text(source, encoding="utf-8")
+    (src_dir / "clean_us_equities.py").write_text(
+        "import polars as pl\nimport duckdb\n", encoding="utf-8"
+    )
+
+    proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [
+            _ast_grep(),
+            "scan",
+            "--config",
+            str(tmp_path / "sgconfig.yml"),
+            "--filter",
+            f"^{banned_rule_id}$",
+            "--json=compact",
+            "src",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode in (0, 1), proc.stderr
+    matches = list(json.loads(proc.stdout or "[]"))
+    flagged = {Path(m["file"]).name for m in matches if m.get("ruleId") == banned_rule_id}
+    assert flagged == set(crypto_fixtures)
+    assert all(m.get("severity") == "error" for m in matches)
