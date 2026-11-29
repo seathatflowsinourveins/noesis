@@ -1,0 +1,1052 @@
+"""Unit & E2E FSM tests for flatten-first auto-reverse dispatch & 60s rapid re-entry gating."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from alpaca.common.exceptions import APIError
+from alpaca.data.enums import DataFeed
+from alpaca.trading.requests import LimitOrderRequest
+
+from tier0_sota import risk
+from tier0_sota.live import execution
+from tier0_sota.live.paper_farm import (
+    PaperFarmCoordinator,
+    _ensure_entry_decisions_table,
+    open_bounded_duckdb,
+)
+
+
+def _write_clean_tca_manifest(manifest_dir: Path, *, allow: bool = True) -> None:
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    (manifest_dir / "tca_calibration_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.tca-calibration-manifest.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "duckdb_errors": [],
+                "parity_within_2x_envelope": allow,
+                "liquid_ge10_within_2x_envelope": allow,
+                "liquid_ge10_tca_rows": 25,
+                "min_liquid_entry_price_usd": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class _FakePaperBroker:
+    """In-memory paper-only Alpaca broker mock tracking positions, OTO orders & borrow state."""
+
+    def __init__(
+        self,
+        *,
+        positions: list[SimpleNamespace] | None = None,
+        etb_symbols: set[str] | None = None,
+        overnight_symbols: set[str] | None = None,
+        clock_open: bool = True,
+        equity: str = "100000",
+        last_equity: str = "100000",
+    ) -> None:
+        self._base_url = "https://paper-api.alpaca.markets"
+        self.identity = uuid4()
+        self.positions: dict[str, SimpleNamespace] = {
+            p.symbol.upper(): p for p in (positions or [])
+        }
+        self.etb_symbols = {s.upper() for s in (etb_symbols or set())}
+        self.overnight_symbols = {s.upper() for s in (overnight_symbols or set())}
+        self.clock_open = clock_open
+        self.equity = equity
+        self.last_equity = last_equity
+        self.submitted_requests: list[Any] = []
+        self._orders_by_id: dict[str, SimpleNamespace] = {}
+        self._orders_by_cid: dict[str, SimpleNamespace] = {}
+        self._seq = 0
+
+    def get_account(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=self.identity,
+            status=SimpleNamespace(value="ACTIVE"),
+            account_blocked=False,
+            trading_blocked=False,
+            trade_suspended_by_user=False,
+            equity=self.equity,
+            last_equity=self.last_equity,
+            cash=self.equity,
+            buying_power="200000",
+        )
+
+    def get_clock(self) -> SimpleNamespace:
+        return SimpleNamespace(is_open=self.clock_open)
+
+    def get_all_positions(self) -> list[SimpleNamespace]:
+        return list(self.positions.values())
+
+    def get_open_position(self, symbol: str) -> SimpleNamespace:
+        sym = symbol.upper()
+        if sym not in self.positions:
+            raise APIError(json.dumps({"code": 40410000, "message": "not found"}))
+        return self.positions[sym]
+
+    def get_asset(self, symbol: str) -> SimpleNamespace:
+        sym = symbol.upper()
+        attrs = ["overnight_tradable"] if sym in self.overnight_symbols else []
+        return SimpleNamespace(
+            symbol=sym,
+            tradable=True,
+            shortable=sym in self.etb_symbols,
+            easy_to_borrow=sym in self.etb_symbols,
+            attributes=attrs,
+        )
+
+    def get_orders(self, *_a: Any, **_kw: Any) -> list[SimpleNamespace]:
+        return [
+            o
+            for o in self._orders_by_id.values()
+            if getattr(getattr(o, "status", None), "value", "") not in execution.TERMINAL
+        ]
+
+    def get_order_by_id(self, order_id: str, *_a: Any, **_kw: Any) -> SimpleNamespace:
+        if order_id not in self._orders_by_id:
+            err = APIError(json.dumps({"code": 40410000, "message": "order not found"}))
+            err._http_error = SimpleNamespace(response=SimpleNamespace(status_code=404))
+            raise err
+        return self._orders_by_id[order_id]
+
+    def get_order_by_client_id(self, client_order_id: str) -> SimpleNamespace:
+        if client_order_id not in self._orders_by_cid:
+            err = APIError(json.dumps({"code": 40410000, "message": "client order not found"}))
+            err._http_error = SimpleNamespace(response=SimpleNamespace(status_code=404))
+            raise err
+        return self._orders_by_cid[client_order_id]
+
+    def cancel_order_by_id(self, order_id: str) -> None:
+        if order_id in self._orders_by_id:
+            self._orders_by_id[order_id].status = SimpleNamespace(value="canceled")
+
+    def submit_order(self, req: Any) -> SimpleNamespace:
+        self._seq += 1
+        oid = f"ord-{self._seq}"
+        self.submitted_requests.append(req)
+        sym = str(req.symbol).upper()
+        side_val = str(getattr(req.side, "value", req.side)).lower()
+        cid = str(getattr(req, "client_order_id", "") or f"cid-{oid}")
+        legs: list[SimpleNamespace] = []
+        stop_loss = getattr(req, "stop_loss", None)
+        if stop_loss is not None and getattr(stop_loss, "stop_price", None) is not None:
+            child_id = f"child-{oid}"
+            exit_side = "sell" if side_val == "buy" else "buy"
+            child = SimpleNamespace(
+                id=child_id,
+                symbol=sym,
+                side=SimpleNamespace(value=exit_side),
+                status=SimpleNamespace(value="new"),
+                stop_price=str(stop_loss.stop_price),
+                replaced_by=None,
+                filled_qty="0",
+            )
+            self._orders_by_id[child_id] = child
+            legs.append(child)
+        fill_px = getattr(req, "limit_price", None) or getattr(req, "stop_price", None) or 100.0
+        order = SimpleNamespace(
+            id=oid,
+            client_order_id=cid,
+            symbol=sym,
+            side=SimpleNamespace(value=side_val),
+            status=SimpleNamespace(value="filled"),
+            filled_qty=str(req.qty),
+            filled_avg_price=str(fill_px),
+            stop_price=str(getattr(req, "stop_price", "") or ""),
+            legs=legs,
+            replaced_by=None,
+            submitted_at=datetime.now(UTC),
+            filled_at=datetime.now(UTC) - timedelta(seconds=30),
+        )
+        self._orders_by_id[oid] = order
+        self._orders_by_cid[cid] = order
+        if isinstance(req, LimitOrderRequest):
+            qty_signed = str(req.qty if side_val == "buy" else -float(req.qty))
+            self.positions[sym] = SimpleNamespace(
+                symbol=sym,
+                qty=qty_signed,
+                qty_available=str(req.qty),
+                side="long" if side_val == "buy" else "short",
+                avg_entry_price=str(fill_px),
+                current_price=str(fill_px),
+            )
+        return order
+
+
+class _FakeDataClient:
+    def __init__(self, quotes: dict[str, tuple[float, float]]) -> None:
+        self.quotes = quotes
+        self.now_override: datetime | None = None
+
+    def get_stock_latest_quote(self, req: Any) -> dict[str, SimpleNamespace]:
+        sym = str(req.symbol_or_symbols).upper()
+        bid, ask = self.quotes[sym]
+        ts = self.now_override or datetime.now(UTC)
+        return {sym: SimpleNamespace(bid_price=bid, ask_price=ask, timestamp=ts)}
+
+
+def _make_farm(
+    tmp_path: Path,
+    *,
+    pa1: _FakePaperBroker | None = None,
+    pa2: _FakePaperBroker | None = None,
+    pa3: _FakePaperBroker | None = None,
+) -> tuple[PaperFarmCoordinator, dict[str, _FakePaperBroker]]:
+    brokers = {
+        "ALPACA_PA1": pa1 or _FakePaperBroker(),
+        "ALPACA_PA2": pa2 or _FakePaperBroker(),
+        "ALPACA_PA3": pa3 or _FakePaperBroker(),
+    }
+    _write_clean_tca_manifest(tmp_path, allow=True)
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=brokers)
+    return farm, brokers
+
+
+def _make_closed_or_open_guard(
+    farm: PaperFarmCoordinator,
+    *,
+    account: str = "ALPACA_PA1",
+    symbol: str = "NVDA",
+    side: risk.Side = "LONG",
+    entry_px: str = "140.00",
+    stop_px: str = "137.20",
+    session: str = "RTH",
+    parent_status: str = "filled",
+    child_status: str = "filled",
+    reverse_flatten: bool = True,
+    now_utc: datetime | None = None,
+) -> execution.Guard:
+    now = now_utc or datetime.now(UTC)
+    lane = farm.lanes[account]
+    child = SimpleNamespace(
+        id=f"child-{symbol}",
+        symbol=symbol,
+        side=SimpleNamespace(value="sell" if side == "LONG" else "buy"),
+        status=SimpleNamespace(value=child_status),
+        stop_price=stop_px,
+        replaced_by=None,
+        filled_qty="10" if child_status == "filled" else "0",
+    )
+    parent = SimpleNamespace(
+        id=f"parent-{symbol}",
+        client_order_id=f"cid-{symbol.lower()}-1",
+        symbol=symbol,
+        status=SimpleNamespace(value=parent_status),
+        filled_qty="10",
+        filled_avg_price=entry_px,
+        legs=[child],
+        submitted_at=now - timedelta(minutes=5),
+        filled_at=now - timedelta(minutes=5),
+    )
+    guard = execution.Guard(
+        lane=lane,
+        client_id=f"cid-{symbol.lower()}-1",
+        symbol=symbol,
+        side=side,
+        initial=Decimal(stop_px),
+        stop=Decimal(stop_px),
+        natr=Decimal("0.020"),
+        entered_session=session,
+        triggered=True,
+        parent=parent,
+        child=child,
+        reverse_flatten=reverse_flatten,
+    )
+    if reverse_flatten:
+        spec = guard._trail_spec(session, Decimal(entry_px))
+        guard._record_reverse_candidate(Decimal(entry_px), session, spec, now_utc=now)
+        guard.reentry_eligible_after_utc = (now + timedelta(seconds=60)).isoformat()
+    return guard
+
+
+def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path) -> None:
+    """Reverse candidate is NOT enqueued or dispatched until broker-side flat is confirmed."""
+    now = datetime.now(UTC)
+    nvda_pos = SimpleNamespace(
+        symbol="NVDA",
+        qty="10",
+        qty_available="10",
+        side="long",
+        avg_entry_price="140.00",
+        current_price="143.00",
+    )
+    pa1 = _FakePaperBroker(positions=[nvda_pos], etb_symbols={"NVDA"})
+    farm, _ = _make_farm(tmp_path, pa1=pa1)
+    farm.symbol_lock.try_claim("NVDA", "ALPACA_PA1")
+
+    # 1. While NVDA LONG position is still open on broker, flatten-first blocks queueing & dispatch.
+    guard = _make_closed_or_open_guard(
+        farm,
+        symbol="NVDA",
+        side="LONG",
+        session="RTH",
+        parent_status="filled",
+        child_status="new",
+        reverse_flatten=True,
+        now_utc=now,
+    )
+    pending_reverses: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    rec_open = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {"NVDA": nvda_pos}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    assert rec_open["closed_symbols"] == []
+    assert rec_open["enqueued_reverses"] == []
+    assert pending_reverses == {}
+    assert "NVDA" in farm.symbol_lock.snapshot()
+
+    # Even if a pending reverse were forcibly placed while position still open, admission refuses!
+    fake_pending = execution.PendingReverseCandidate(
+        source_symbol="NVDA",
+        source_side="LONG",
+        source_client_id=guard.client_id,
+        reverse_symbol="NVDA",
+        reverse_side="SHORT",
+        reverse_origin="DIRECT_SHORT_ETB",
+        fallback_inverse_symbol="NVDS",
+        session="RTH",
+        natr_pct=Decimal("0.020"),
+        spread_bps=Decimal("5"),
+        trigger_px=Decimal("143.00"),
+        armed_at_utc=now.isoformat(),
+        enqueued_at_utc=now.isoformat(),
+        preferred_account="ALPACA_PA1",
+    )
+    data = _FakeDataClient({"NVDA": (142.98, 143.02)})
+    data.now_override = now
+    trade = SimpleNamespace(symbol="NVDA", price=143.00, timestamp=now)
+    ok_still_open, reason_open = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=trade,
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses={"NVDA": fake_pending},
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_still_open is False
+    assert reason_open == "NOT_CONFIRMED_FLAT"
+    assert pa1.submitted_requests == []
+
+    # 2. Broker confirms flat: position gone, child order filled -> lock released, reverse enqueued.
+    pa1.positions.clear()
+    guard.child.status = SimpleNamespace(value="filled")
+    rec_flat = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    assert rec_flat["closed_symbols"] == ["NVDA"]
+    assert rec_flat["enqueued_reverses"] == ["NVDA"]
+    assert "NVDA" not in farm.symbol_lock.snapshot()
+    assert "NVDA" in pending_reverses
+    assert pending_reverses["NVDA"].reverse_side == "SHORT"
+    assert pending_reverses["NVDA"].reverse_origin == "DIRECT_SHORT_ETB"
+    assert cooldowns["NVDA"].closed_side == "LONG"
+
+    # 3. Next fresh tick dispatches NVDA SHORT with native OTO stop & increments counter.
+    active_guards: dict[str, execution.Guard] = {}
+    ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=trade,
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=active_guards,
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_rev is True
+    assert reason_rev == "AUTO_REVERSE_DISPATCHED"
+    assert pending_reverses == {}
+    assert farm.lanes["ALPACA_PA1"].counters["auto_reverses_dispatched"] == 1
+    assert "NVDA" in active_guards
+    assert active_guards["NVDA"].side == "SHORT"
+    assert active_guards["NVDA"].child is not None
+    assert len(pa1.submitted_requests) == 1
+    assert pa1.submitted_requests[0].side.value == "sell"
+
+
+def test_overnight_alpaca_inverse_etf_substitution_soxs_and_sqqq(tmp_path: Path) -> None:
+    """OVERNIGHT Alpaca reverses substitute SOXS/SQQQ LONG and respect opposing pair guard."""
+    now = datetime.now(UTC)
+    pa1 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
+    pa3 = _FakePaperBroker(overnight_symbols={"SOXS", "SQQQ", "AMD", "QQQ"})
+    farm, _ = _make_farm(tmp_path, pa1=pa1, pa3=pa3)
+
+    # Case A: AMD (semi sector) LONG climax reverse in OVERNIGHT -> SOXS LONG via BOATS.
+    amd_guard = _make_closed_or_open_guard(
+        farm,
+        account="ALPACA_PA1",
+        symbol="AMD",
+        side="LONG",
+        entry_px="150.00",
+        stop_px="148.50",
+        session="OVERNIGHT",
+        reverse_flatten=True,
+        now_utc=now,
+    )
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    rec = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"AMD": amd_guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=now,
+    )
+    assert rec["enqueued_reverses"] == ["SOXS"]
+    assert pending["SOXS"].reverse_side == "LONG"
+    assert pending["SOXS"].reverse_origin == "INVERSE_HEDGE_SOXS"
+
+    data = _FakeDataClient(
+        {"SOXS": (24.99, 25.01), "SQQQ": (12.99, 13.01), "QQQ": (499.98, 500.02)}
+    )
+    data.now_override = now
+    active_guards: dict[str, execution.Guard] = {}
+    ok_soxs, reason_soxs = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_soxs is True
+    assert reason_soxs == "AUTO_REVERSE_DISPATCHED"
+    assert "SOXS" in active_guards
+    assert active_guards["SOXS"].side == "LONG"
+    assert farm.lanes["ALPACA_PA1"].counters["auto_reverses_dispatched"] == 1
+    assert pa1.submitted_requests[0].symbol == "SOXS"
+    assert pa1.submitted_requests[0].side.value == "buy"
+    assert pa1.submitted_requests[0].extended_hours is True
+
+    # Case B: QQQ reverse staged in AFTER_HOURS as QQQ SHORT transitions to OVERNIGHT -> SQQQ LONG.
+    qqq_guard = _make_closed_or_open_guard(
+        farm,
+        account="ALPACA_PA3",
+        symbol="QQQ",
+        side="LONG",
+        entry_px="500.00",
+        stop_px="495.00",
+        session="AFTER_HOURS",
+        reverse_flatten=True,
+        now_utc=now,
+    )
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"QQQ": qqq_guard},
+        active_guards=active_guards,
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="AFTER_HOURS",
+        now_utc=now,
+    )
+    assert "QQQ" in pending and pending["QQQ"].reverse_side == "SHORT"
+
+    # Tick arrives during OVERNIGHT on BOATS -> re-routed from QQQ SHORT to SQQQ LONG.
+    ok_reroute, reason_reroute = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="QQQ", price=500.00, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_reroute is False
+    assert reason_reroute == "REROUTED_TO_SQQQ"
+    assert "QQQ" not in pending
+    assert "SQQQ" in pending and pending["SQQQ"].reverse_origin == "INVERSE_HEDGE_SQQQ"
+
+    # Case C: Opposing inverse pair guard blocks SQQQ LONG while TQQQ LONG is open on another lane.
+    tqqq_pos = SimpleNamespace(
+        symbol="TQQQ",
+        qty="5",
+        qty_available="5",
+        side="long",
+        avg_entry_price="80.00",
+        current_price="80.00",
+    )
+    farm.lanes["ALPACA_PA2"].trading_client.positions["TQQQ"] = tqqq_pos
+    ok_conflict, reason_conflict = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="SQQQ", price=13.00, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_conflict is False
+    assert reason_conflict == "OPPOSING_INVERSE_PAIR_CONFLICT"
+
+    # Once TQQQ closes, SQQQ dispatches cleanly on the next BOATS tick!
+    farm.lanes["ALPACA_PA2"].trading_client.positions.clear()
+    ok_sqqq, reason_sqqq = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="SQQQ", price=13.00, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_sqqq is True
+    assert reason_sqqq == "AUTO_REVERSE_DISPATCHED"
+    assert "SQQQ" in active_guards
+    assert farm.lanes["ALPACA_PA3"].counters["auto_reverses_dispatched"] == 1
+
+
+def test_htb_short_reverse_reroutes_to_inverse_etf_and_direct_long_reversal(tmp_path: Path) -> None:
+    """RTH HTB short reverse falls back to SOXS; SHORT guard reverses to DIRECT_LONG_REVERSAL."""
+    now = datetime.now(UTC)
+    # AMD is NOT in etb_symbols (HTB), PLTR is regular equity.
+    pa1 = _FakePaperBroker(etb_symbols=set())
+    farm, _ = _make_farm(tmp_path, pa1=pa1)
+    data = _FakeDataClient(
+        {"AMD": (149.98, 150.02), "SOXS": (24.99, 25.01), "PLTR": (60.00, 60.02)}
+    )
+    data.now_override = now
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    active_guards: dict[str, execution.Guard] = {}
+
+    # 1. HTB AMD LONG -> AMD SHORT reroutes cleanly to SOXS LONG.
+    amd_guard = _make_closed_or_open_guard(
+        farm, symbol="AMD", side="LONG", session="RTH", reverse_flatten=True, now_utc=now
+    )
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"AMD": amd_guard},
+        active_guards=active_guards,
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    ok_htb, reason_htb = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="AMD", price=150.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_htb is False
+    assert reason_htb == "HTB_REROUTED_TO_SOXS"
+    assert "SOXS" in pending and pending["SOXS"].reverse_origin == "INVERSE_HEDGE_SOXS"
+
+    ok_soxs, reason_soxs = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="SOXS", price=25.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_soxs is True
+    assert reason_soxs == "AUTO_REVERSE_DISPATCHED"
+
+    # 2. SHORT guard on PLTR reverses to DIRECT_LONG_REVERSAL.
+    pltr_guard = _make_closed_or_open_guard(
+        farm,
+        symbol="PLTR",
+        side="SHORT",
+        entry_px="60.00",
+        stop_px="61.20",
+        session="RTH",
+        reverse_flatten=True,
+        now_utc=now,
+    )
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"PLTR": pltr_guard},
+        active_guards=active_guards,
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    assert pending["PLTR"].reverse_side == "LONG"
+    assert pending["PLTR"].reverse_origin == "DIRECT_LONG_REVERSAL"
+    ok_long, reason_long = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="PLTR", price=60.01, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=active_guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert ok_long is True
+    assert reason_long == "AUTO_REVERSE_DISPATCHED"
+    assert active_guards["PLTR"].side == "LONG"
+    assert farm.lanes["ALPACA_PA1"].counters["auto_reverses_dispatched"] == 2
+
+
+def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: Path) -> None:
+    """Fail-closed blocking on -1.50% breaker, exit RPM reserve, adverse TCA, wide quote, & live."""
+    now = datetime.now(UTC)
+    pa1 = _FakePaperBroker(etb_symbols={"NVDA"})
+    farm, _ = _make_farm(tmp_path, pa1=pa1)
+    data = _FakeDataClient({"NVDA": (140.00, 140.02)})
+    data.now_override = now
+
+    cooldown = execution.RapidReentryCooldown(
+        symbol="NVDA",
+        closed_side="LONG",
+        reentry_eligible_after_utc=(now + timedelta(seconds=60)).isoformat(),
+        closed_at_utc=now.isoformat(),
+        source_client_id="cid-1",
+        account="ALPACA_PA1",
+    )
+
+    # 1. Premature same-side churn (< 60s) blocked; >= 60s admitted.
+    ok_early, r_early = execution.is_rapid_reentry_ready_for_lane(
+        farm.lanes["ALPACA_PA1"], cooldown, side="LONG", now_utc=now + timedelta(seconds=30)
+    )
+    assert (ok_early, r_early) == (False, "REENTRY_COOLDOWN_ACTIVE")
+
+    ok_ready, r_ready = execution.is_rapid_reentry_ready_for_lane(
+        farm.lanes["ALPACA_PA1"], cooldown, side="LONG", now_utc=now + timedelta(seconds=60)
+    )
+    assert (ok_ready, r_ready) == (True, "RAPID_REENTRY_READY")
+
+    # Opposite side is NOT blocked by same-side rapid re-entry cooldown.
+    ok_opp, r_opp = execution.is_rapid_reentry_ready_for_lane(
+        farm.lanes["ALPACA_PA1"], cooldown, side="SHORT", now_utc=now + timedelta(seconds=10)
+    )
+    assert (ok_opp, r_opp) == (True, "NO_SAME_SIDE_COOLDOWN")
+
+    # 2. -1.50% daily drawdown breaker tripped across all lanes blocks BOTH reverse & re-entry.
+    for lane in farm.lanes.values():
+        lane.trading_client.equity = "98400"
+        lane.breaker.update(realized_pnl=Decimal("-1600"))
+        assert lane.breaker.allow_entry() is False
+
+    ok_brk, r_brk = execution.is_rapid_reentry_ready_for_lane(
+        farm.lanes["ALPACA_PA1"], cooldown, side="LONG", now_utc=now + timedelta(seconds=65)
+    )
+    assert (ok_brk, r_brk) == (False, "BREAKER_TRIPPED")
+
+    pending = {
+        "NVDA": execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="cid-1",
+            reverse_symbol="NVDA",
+            reverse_side="SHORT",
+            reverse_origin="DIRECT_SHORT_ETB",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.02"),
+            spread_bps=Decimal("5"),
+            trigger_px=Decimal("140.00"),
+            armed_at_utc=now.isoformat(),
+            enqueued_at_utc=now.isoformat(),
+            preferred_account="ALPACA_PA1",
+        )
+    }
+    ok_rev_brk, r_rev_brk = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=dict(pending),
+        reentry_cooldowns={},
+        now_utc=now,
+    )
+    assert (ok_rev_brk, r_rev_brk) == (False, "BREAKER_TRIPPED")
+
+    # 3. Exhausting entry RPM (leaving >= 10% exit reserve) blocks BOTH reverse & re-entry.
+    farm2, _ = _make_farm(tmp_path / "rpm_exhaust", pa1=_FakePaperBroker(etb_symbols={"NVDA"}))
+    t_after_cd = now + timedelta(seconds=65)
+    ts_now = t_after_cd.timestamp()
+    for lane in farm2.lanes.values():
+        entry_cap = lane.rate_budget.max_rpm - lane.rate_budget.exit_reserve_rpm
+        for _ in range(entry_cap):
+            assert lane.rate_budget.try_consume(ts_now, is_exit=False) is True
+        # Confirm entry slot refused while protective exit slot still permitted!
+        assert lane.rate_budget.try_consume(ts_now, is_exit=False) is False
+
+    ok_rpm, r_rpm = execution.is_rapid_reentry_ready_for_lane(
+        farm2.lanes["ALPACA_PA1"], cooldown, side="LONG", now_utc=t_after_cd
+    )
+    assert (ok_rpm, r_rpm) == (False, "EXIT_RESERVE_EXHAUSTED")
+
+    data2 = _FakeDataClient({"NVDA": (140.00, 140.02)})
+    data2.now_override = t_after_cd
+    ok_rev_rpm, r_rev_rpm = execution.admit_pending_reverse_on_tick(
+        farm=farm2,
+        manifest_dir=tmp_path / "rpm_exhaust",
+        data=data2,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=t_after_cd),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=dict(pending),
+        reentry_cooldowns={},
+        now_utc=t_after_cd,
+    )
+    assert (ok_rev_rpm, r_rev_rpm) == (False, "EXIT_RESERVE_EXHAUSTED")
+    # Exit reserve slots remain usable for protective exits!
+    assert farm2.lanes["ALPACA_PA1"].rate_budget.try_consume(ts_now, is_exit=True) is True
+
+    # 4. Adverse TCA manifest & wide quote spread both fail closed.
+    farm3, _ = _make_farm(tmp_path / "tca_quote", pa1=_FakePaperBroker(etb_symbols={"NVDA"}))
+    _write_clean_tca_manifest(tmp_path / "tca_quote", allow=False)
+    ok_tca, r_tca = execution.admit_pending_reverse_on_tick(
+        farm=farm3,
+        manifest_dir=tmp_path / "tca_quote",
+        data=data,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=dict(pending),
+        reentry_cooldowns={},
+        now_utc=now,
+    )
+    assert (ok_tca, r_tca) == (False, "TCA_RECALIBRATION_REQUIRED")
+
+    _write_clean_tca_manifest(tmp_path / "tca_quote", allow=True)
+    wide_data = _FakeDataClient({"NVDA": (139.00, 141.00)})  # ~143 bps > 12 bps RTH limit
+    wide_data.now_override = now
+    ok_q, r_q = execution.admit_pending_reverse_on_tick(
+        farm=farm3,
+        manifest_dir=tmp_path / "tca_quote",
+        data=wide_data,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=dict(pending),
+        reentry_cooldowns={},
+        now_utc=now,
+    )
+    assert (ok_q, r_q) == (False, "QUOTE_MICROSTRUCTURE_REJECTED")
+
+    # 5. Non-paper / live_execution_enabled=True raises PermissionError fail-closed.
+    bad_pending = execution.PendingReverseCandidate(
+        source_symbol="NVDA",
+        source_side="LONG",
+        source_client_id="cid-1",
+        reverse_symbol="NVDA",
+        reverse_side="SHORT",
+        reverse_origin="DIRECT_SHORT_ETB",
+        fallback_inverse_symbol="NVDS",
+        session="RTH",
+        natr_pct=Decimal("0.02"),
+        spread_bps=Decimal("5"),
+        trigger_px=Decimal("140.00"),
+        armed_at_utc=now.isoformat(),
+        enqueued_at_utc=now.isoformat(),
+        preferred_account="ALPACA_PA1",
+        paper_only=False,
+        live_execution_enabled=False,
+    )
+    with pytest.raises(PermissionError, match="paper_only=True"):
+        execution.admit_pending_reverse_on_tick(
+            farm=farm3,
+            manifest_dir=tmp_path / "tca_quote",
+            data=data,
+            trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=now),
+            feed=DataFeed.SIP,
+            session="RTH",
+            guards={},
+            pending_reverses={"NVDA": bad_pending},
+            reentry_cooldowns={},
+            now_utc=now,
+        )
+
+
+def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E run_execution(): on-close flatten-first SOXS reverse & <60s block -> >=60s re-entry."""
+    # --- Subtest 1: Flatten-first OVERNIGHT auto-reverse AMD LONG -> SOXS LONG ---
+    rev_dir = tmp_path / "e2e_reverse"
+    amd_pos = SimpleNamespace(
+        symbol="AMD",
+        qty="10",
+        qty_available="10",
+        side="long",
+        avg_entry_price="150.00",
+        current_price="150.00",
+    )
+    pa1 = _FakePaperBroker(positions=[amd_pos], overnight_symbols={"AMD", "SOXS"})
+    pa2 = _FakePaperBroker(overnight_symbols={"AMD", "SOXS"})
+    pa3 = _FakePaperBroker(overnight_symbols={"AMD", "SOXS"})
+    farm, _ = _make_farm(rev_dir, pa1=pa1, pa2=pa2, pa3=pa3)
+    stop_evt = threading.Event()
+    soxs_subscribed = threading.Event()
+    amd_subscribed = threading.Event()
+
+    # Bearish macro regime (-1) flips AMD LONG guard into reverse_flatten=True on first refresh.
+    now_iso = datetime.now(UTC).isoformat()
+    (rev_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_iso,
+                "macro_regime": {"regime": -1},
+                "entries": [
+                    {
+                        "symbol": "AMD",
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        "last_price": 150.00,
+                        "prior_close": 150.00,
+                        "natr_pct": 0.02,
+                        "extreme_mover_eligible": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    data_client = _FakeDataClient({"AMD": (149.98, 150.02), "SOXS": (24.99, 25.01)})
+
+    class _ReverseStream:
+        def __init__(self, *_a: Any, feed: Any) -> None:
+            self.feed = feed
+            self.callback: Any = None
+
+        def subscribe_trades(self, callback: Any, *symbols: str) -> None:
+            self.callback = callback
+            if "AMD" in symbols:
+                amd_subscribed.set()
+            if "SOXS" in symbols and self.feed == DataFeed.BOATS:
+                soxs_subscribed.set()
+
+        def unsubscribe_trades(self, *_symbols: str) -> None:
+            return None
+
+        def run(self) -> None:
+            if self.feed == DataFeed.BOATS:
+                assert amd_subscribed.wait(10)
+                # Wait briefly for initial refresh() to arm reverse_flatten=True on AMD LONG.
+                time.sleep(1.3)
+                # Simulate broker-side flat settlement (AMD position closed on broker).
+                pa1.positions.clear()
+                # Wait for refresh() to reconcile flat -> enqueue SOXS -> subscribe SOXS.
+                assert soxs_subscribed.wait(10)
+                asyncio.run(
+                    self.callback(
+                        SimpleNamespace(symbol="SOXS", price=25.00, timestamp=datetime.now(UTC))
+                    )
+                )
+                stop_evt.set()
+            assert stop_evt.wait(15)
+
+        def stop(self) -> None:
+            stop_evt.set()
+
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _d: farm)
+    monkeypatch.setattr(execution, "StockDataStream", _ReverseStream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner,
+        "from_env",
+        lambda *_a, **_kw: SimpleNamespace(data_client=data_client),
+    )
+    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "OVERNIGHT")
+
+    execution.run_execution(rev_dir, stop=stop_evt)
+
+    status_doc = json.loads(
+        (rev_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8")
+    )
+    assert status_doc["auto_reverses_dispatched_total"] == 1
+    assert farm.lanes["ALPACA_PA1"].counters["auto_reverses_dispatched"] == 1
+    assert any(r.symbol == "SOXS" and r.side.value == "buy" for r in pa1.submitted_requests)
+    assert "AMD" in status_doc["reentry_cooldowns"]
+    assert status_doc["reentry_cooldowns"]["AMD"]["closed_side"] == "LONG"
+
+    # --- Subtest 2: Strict 60s Rapid Re-Entry (<60s blocked, >=60s admitted) in run_execution() ---
+    re_dir = tmp_path / "e2e_reentry"
+    pa1_r = _FakePaperBroker(etb_symbols={"NVDA"})
+    farm_r, _ = _make_farm(re_dir, pa1=pa1_r)
+    lane_r = farm_r.lanes["ALPACA_PA1"]
+
+    # Seed a recently closed NVDA LONG decision in DuckDB (closed 5s ago -> inside 60s window).
+    lane_r.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    with open_bounded_duckdb(lane_r.duckdb_path) as db:
+        _ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions "
+            "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
+            "annual_rate,prior_close,initial_stop,natr_pct,closed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, current_timestamp)",
+            (
+                "cid-prior-nvda",
+                "NVDA",
+                "LONG",
+                Decimal("140.00"),
+                Decimal("140.00"),
+                "RTH",
+                "AUTO_ENTRY",
+                Decimal("0"),
+                Decimal("139.00"),
+                Decimal("137.20"),
+                Decimal("0.025"),
+            ),
+        )
+
+    now_r = datetime.now(UTC)
+    (re_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_r.isoformat(),
+                "macro_regime": {"regime": 1},
+                "entries": [
+                    {
+                        "symbol": "NVDA",
+                        "side": "BUY",
+                        "session": "RTH",
+                        "bar_close_utc": now_r.isoformat(),
+                        "last_price": 141.00,
+                        "prior_close": 139.00,
+                        "natr_pct": 0.035,
+                        "rvol_normalized": 4.0,
+                        "extreme_mover_eligible": True,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    data_r = _FakeDataClient({"NVDA": (140.98, 141.02)})
+    stop_r = threading.Event()
+    nvda_sub_r = threading.Event()
+
+    class _ReentryStream:
+        def __init__(self, *_a: Any, feed: Any) -> None:
+            self.feed = feed
+            self.callback: Any = None
+
+        def subscribe_trades(self, callback: Any, *symbols: str) -> None:
+            self.callback = callback
+            if "NVDA" in symbols and self.feed == DataFeed.SIP:
+                nvda_sub_r.set()
+
+        def unsubscribe_trades(self, *_symbols: str) -> None:
+            return None
+
+        def run(self) -> None:
+            if self.feed == DataFeed.SIP:
+                assert nvda_sub_r.wait(10)
+                # Tick 1 (< 60s since closed_at): blocked as premature churn!
+                asyncio.run(
+                    self.callback(
+                        SimpleNamespace(symbol="NVDA", price=141.00, timestamp=datetime.now(UTC))
+                    )
+                )
+                assert pa1_r.submitted_requests == []
+                assert lane_r.counters.get("reentry_cooldown_blocks", 0) == 1
+
+                # Advance closed_at > 60s into past (>= 60s elapsed) -> Tick 2 admits!
+                with open_bounded_duckdb(lane_r.duckdb_path) as db_u:
+                    db_u.execute(
+                        "UPDATE paper_entry_decisions "
+                        "SET closed_at = current_timestamp - INTERVAL '65 seconds' "
+                        "WHERE client_order_id = 'cid-prior-nvda'"
+                    )
+                asyncio.run(
+                    self.callback(
+                        SimpleNamespace(symbol="NVDA", price=141.00, timestamp=datetime.now(UTC))
+                    )
+                )
+                stop_r.set()
+            assert stop_r.wait(15)
+
+        def stop(self) -> None:
+            stop_r.set()
+
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _d: farm_r)
+    monkeypatch.setattr(execution, "StockDataStream", _ReentryStream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner,
+        "from_env",
+        lambda *_a, **_kw: SimpleNamespace(data_client=data_r),
+    )
+    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "RTH")
+
+    execution.run_execution(re_dir, stop=stop_r)
+
+    status_r = json.loads((re_dir / "paper_farm_execution_status.json").read_text(encoding="utf-8"))
+    assert lane_r.counters["reentry_cooldown_blocks"] == 1
+    assert lane_r.counters["rapid_reentries_admitted"] == 1
+    assert status_r["reentry_cooldown_blocks_total"] == 1
+    assert status_r["rapid_reentries_admitted_total"] == 1
+    assert len(pa1_r.submitted_requests) == 1
+    assert pa1_r.submitted_requests[0].symbol == "NVDA"
+    assert pa1_r.submitted_requests[0].side.value == "buy"

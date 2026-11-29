@@ -89,6 +89,8 @@ _ADOPTED_EXTERNAL_ORIGIN = "ADOPTED_EXTERNAL_POSITION"
 _FRESH_FILL_SETTLE_SECS = 10.0
 EXIT_REPEG_MIN_AGE_SECS = 15.0
 MAX_SUPERVISED_EXIT_ATTEMPTS = 12
+PENDING_REVERSE_TTL_SECS = 300.0
+RAPID_REENTRY_COOLDOWN_SECS = 60.0
 _OPPOSING_INVERSE_FAMILIES: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
     (frozenset({"TQQQ", "QQQ", "QLD"}), frozenset({"SQQQ", "QID", "PSQ"})),
     (frozenset({"SOXL", "SOXX", "SMH"}), frozenset({"SOXS", "SSG"})),
@@ -779,7 +781,7 @@ class Guard:
             return
 
         now_utc = datetime.now(UTC)
-        if self.peak_reverse_armed and self.reverse_candidate is None:
+        if (self.peak_reverse_armed or force_exit) and self.reverse_candidate is None:
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
             self.reentry_eligible_after_utc = (now_utc + timedelta(seconds=60)).isoformat()
@@ -1465,6 +1467,590 @@ def restore_guards(
     return guards
 
 
+@dataclass(frozen=True)
+class PendingReverseCandidate:
+    """Staged flatten-first reverse queued ONLY after broker-side flat confirmation."""
+
+    source_symbol: str
+    source_side: risk.Side
+    source_client_id: str
+    reverse_symbol: str
+    reverse_side: risk.Side
+    reverse_origin: str
+    fallback_inverse_symbol: str
+    session: str
+    natr_pct: Decimal
+    spread_bps: Decimal
+    trigger_px: Decimal
+    armed_at_utc: str
+    enqueued_at_utc: str
+    preferred_account: str
+    paper_only: bool = True
+    live_execution_enabled: bool = False
+    flatten_first: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_symbol": self.source_symbol,
+            "source_side": self.source_side,
+            "source_client_id": self.source_client_id,
+            "reverse_symbol": self.reverse_symbol,
+            "reverse_side": self.reverse_side,
+            "reverse_origin": self.reverse_origin,
+            "fallback_inverse_symbol": self.fallback_inverse_symbol,
+            "session": self.session,
+            "natr_pct": float(self.natr_pct),
+            "spread_bps": float(self.spread_bps),
+            "trigger_px": float(self.trigger_px),
+            "armed_at_utc": self.armed_at_utc,
+            "enqueued_at_utc": self.enqueued_at_utc,
+            "preferred_account": self.preferred_account,
+            "paper_only": self.paper_only,
+            "live_execution_enabled": self.live_execution_enabled,
+            "flatten_first": self.flatten_first,
+        }
+
+
+@dataclass(frozen=True)
+class RapidReentryCooldown:
+    """Per-symbol 60s rapid re-entry cooldown recorded on confirmed guard close."""
+
+    symbol: str
+    closed_side: risk.Side
+    reentry_eligible_after_utc: str
+    closed_at_utc: str
+    source_client_id: str
+    account: str
+
+    def is_ready(self, now_utc: datetime | None = None) -> bool:
+        now = now_utc or datetime.now(UTC)
+        try:
+            eligible_at = datetime.fromisoformat(self.reentry_eligible_after_utc)
+        except ValueError:
+            return False
+        if eligible_at.tzinfo is None:
+            eligible_at = eligible_at.replace(tzinfo=UTC)
+        return now >= eligible_at
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "closed_side": self.closed_side,
+            "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
+            "closed_at_utc": self.closed_at_utc,
+            "source_client_id": self.source_client_id,
+            "account": self.account,
+        }
+
+
+def _lane_exit_reserve_intact(lane: AlpacaPaperLane, now_s: float | None = None) -> bool:
+    """Return True iff lane retains entry budget strictly outside the >= 10% exit reserve."""
+    rb = lane.rate_budget
+    entry_cap = int(rb.max_rpm) - int(rb.exit_reserve_rpm)
+    if entry_cap <= 0:
+        return False
+    ts_now = time.time() if now_s is None else now_s
+    cutoff = ts_now - 60.0
+    used_60s = sum(1 for ts in getattr(rb, "_timestamps", ()) if ts > cutoff)
+    return used_60s < entry_cap
+
+
+def is_rapid_reentry_ready_for_lane(
+    lane: AlpacaPaperLane,
+    cooldown: RapidReentryCooldown | None,
+    *,
+    side: risk.Side,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str]:
+    """Enforce Guard.is_rapid_reentry_ready() semantics for same-side rapid re-entry admission."""
+    if not lane.paper_only or lane.live_execution_enabled:
+        raise PermissionError("Live execution disabled; paper_only=True enforced.")
+    if not lane.breaker.allow_entry():
+        return False, "BREAKER_TRIPPED"
+    now = now_utc or datetime.now(UTC)
+    if not _lane_exit_reserve_intact(lane, now.timestamp()):
+        return False, "EXIT_RESERVE_EXHAUSTED"
+    if cooldown is None or cooldown.closed_side != side:
+        return True, "NO_SAME_SIDE_COOLDOWN"
+    if not cooldown.is_ready(now):
+        return False, "REENTRY_COOLDOWN_ACTIVE"
+    return True, "RAPID_REENTRY_READY"
+
+
+def resolve_reverse_candidate_for_session(
+    candidate: Mapping[str, Any],
+    *,
+    session: str,
+    venue_profile: str,
+    borrow_etb: bool | None = None,
+) -> tuple[str, risk.Side, str]:
+    """Resolve reverse target symbol/side/origin for the active session and ETB state."""
+    source_sym = str(candidate.get("source_symbol") or "").strip().upper()
+    source_side = str(candidate.get("source_side") or "").strip().upper()
+    staged_sym = str(candidate.get("reverse_symbol") or source_sym).strip().upper()
+    staged_origin = str(candidate.get("reverse_origin") or "").strip().upper()
+    fallback_inv = (
+        str(
+            candidate.get("fallback_inverse_symbol")
+            or SINGLE_STOCK_INVERSE_ETF_MAP.get(
+                source_sym, "SOXS" if source_sym in _SEMI_SECTOR_SYMBOLS else "SQQQ"
+            )
+        )
+        .strip()
+        .upper()
+    )
+
+    if source_side == "SHORT":
+        return source_sym, "LONG", "DIRECT_LONG_REVERSAL"
+    if session == "OVERNIGHT" and venue_profile.strip().upper().startswith("ALPACA"):
+        return fallback_inv, "LONG", f"INVERSE_HEDGE_{fallback_inv}"
+    if borrow_etb is False:
+        return fallback_inv, "LONG", f"INVERSE_HEDGE_{fallback_inv}"
+    if staged_origin.startswith("INVERSE_HEDGE_"):
+        return staged_sym, "LONG", staged_origin
+    return source_sym, "SHORT", "DIRECT_SHORT_ETB"
+
+
+def _guard_broker_flat_confirmed(
+    guard: Guard,
+    *,
+    positions: Mapping[str, Mapping[str, Any]],
+) -> bool:
+    """Return True iff broker position is flat and resting parent/child orders are terminal."""
+    sym = guard.symbol.strip().upper()
+    for acct_positions in positions.values():
+        if sym in (acct_positions or {}):
+            return False
+    parent_status = str(getattr(getattr(guard.parent, "status", None), "value", "") or "").lower()
+    if not guard._synthetic_parent and parent_status not in TERMINAL:
+        return False
+    if guard.child is not None:
+        child_status = str(getattr(getattr(guard.child, "status", None), "value", "") or "").lower()
+        if child_status not in TERMINAL:
+            return False
+    return True
+
+
+def reconcile_closed_guards_for_reverse_and_reentry(
+    farm: PaperFarmCoordinator,
+    *,
+    prev_guards: Mapping[str, Guard],
+    active_guards: Mapping[str, Guard],
+    positions: Mapping[str, Mapping[str, Any]],
+    pending_reverses: dict[str, PendingReverseCandidate],
+    reentry_cooldowns: dict[str, RapidReentryCooldown],
+    session: str,
+    now_utc: datetime | None = None,
+) -> dict[str, list[str]]:
+    """Record 60s cooldowns and enqueue flatten-first reverse candidates on confirmed flat close."""
+    now = now_utc or datetime.now(UTC)
+    now_iso = now.isoformat()
+    closed_symbols: list[str] = []
+    enqueued_reverses: list[str] = []
+    recorded_cooldowns: list[str] = []
+
+    # Prune expired pending reverse candidates so stale entries never linger across sessions.
+    for rev_sym in list(pending_reverses):
+        item = pending_reverses[rev_sym]
+        try:
+            enq_dt = datetime.fromisoformat(item.enqueued_at_utc)
+            if enq_dt.tzinfo is None:
+                enq_dt = enq_dt.replace(tzinfo=UTC)
+            age_s = (now - enq_dt).total_seconds()
+        except ValueError:
+            age_s = PENDING_REVERSE_TTL_SECS + 1.0
+        if age_s < 0 or age_s > PENDING_REVERSE_TTL_SECS:
+            pending_reverses.pop(rev_sym, None)
+
+    for raw_sym, prev_guard in prev_guards.items():
+        sym = raw_sym.strip().upper()
+        if sym in active_guards:
+            continue
+        if not _guard_broker_flat_confirmed(prev_guard, positions=positions):
+            continue
+        # Confirm CrossLaneSymbolLock is released on flat close.
+        if farm.symbol_lock.snapshot().get(sym) == prev_guard.lane.account:
+            farm.symbol_lock.release(sym, prev_guard.lane.account)
+        if sym in farm.symbol_lock.snapshot():
+            continue
+
+        closed_symbols.append(sym)
+        eligible_after = (
+            prev_guard.reentry_eligible_after_utc
+            or (now + timedelta(seconds=RAPID_REENTRY_COOLDOWN_SECS)).isoformat()
+        )
+        reentry_cooldowns[sym] = RapidReentryCooldown(
+            symbol=sym,
+            closed_side=prev_guard.side,
+            reentry_eligible_after_utc=eligible_after,
+            closed_at_utc=now_iso,
+            source_client_id=prev_guard.client_id,
+            account=prev_guard.lane.account,
+        )
+        recorded_cooldowns.append(sym)
+
+        if not (prev_guard.reverse_flatten or prev_guard.reverse_candidate is not None):
+            continue
+        if not prev_guard.lane.paper_only or prev_guard.lane.live_execution_enabled:
+            raise PermissionError("Live execution disabled; paper_only=True enforced.")
+        raw_cand = prev_guard.reverse_candidate
+        if raw_cand is None:
+            entry_ref = prev_guard._filled_entry_price() or prev_guard.initial
+            raw_cand = prev_guard._record_reverse_candidate(
+                prev_guard.stop,
+                session,
+                prev_guard._trail_spec(session, entry_ref),
+                now_utc=now,
+            )
+        rev_sym, rev_side, rev_origin = resolve_reverse_candidate_for_session(
+            raw_cand,
+            session=session,
+            venue_profile=prev_guard.lane.venue_profile,
+        )
+        fallback_inv = (
+            str(
+                raw_cand.get("fallback_inverse_symbol")
+                or SINGLE_STOCK_INVERSE_ETF_MAP.get(
+                    sym, "SOXS" if sym in _SEMI_SECTOR_SYMBOLS else "SQQQ"
+                )
+            )
+            .strip()
+            .upper()
+        )
+        trig_raw = raw_cand.get("trigger_px")
+        trig_px = (
+            Decimal(str(trig_raw))
+            if trig_raw not in (None, "", 0) and not isinstance(trig_raw, bool)
+            else (prev_guard._filled_entry_price() or prev_guard.initial)
+        )
+        if not trig_px.is_finite() or trig_px <= Decimal("0"):
+            trig_px = prev_guard.initial
+        pending_reverses[rev_sym] = PendingReverseCandidate(
+            source_symbol=sym,
+            source_side=prev_guard.side,
+            source_client_id=prev_guard.client_id,
+            reverse_symbol=rev_sym,
+            reverse_side=rev_side,
+            reverse_origin=rev_origin,
+            fallback_inverse_symbol=fallback_inv,
+            session=session,
+            natr_pct=prev_guard.natr,
+            spread_bps=prev_guard.spread_bps,
+            trigger_px=trig_px,
+            armed_at_utc=str(raw_cand.get("armed_at_utc") or now_iso),
+            enqueued_at_utc=now_iso,
+            preferred_account=prev_guard.lane.account,
+            paper_only=True,
+            live_execution_enabled=False,
+            flatten_first=True,
+        )
+        enqueued_reverses.append(rev_sym)
+
+    return {
+        "closed_symbols": closed_symbols,
+        "enqueued_reverses": enqueued_reverses,
+        "recorded_cooldowns": recorded_cooldowns,
+    }
+
+
+def _select_reverse_lane(
+    farm: PaperFarmCoordinator,
+    pending_rev: PendingReverseCandidate,
+    *,
+    origin: str,
+    now_s: float,
+) -> tuple[AlpacaPaperLane | None, str]:
+    """Select an eligible paper lane with both breaker OK and >= 10% exit RPM reserve intact."""
+    ordered: list[AlpacaPaperLane] = []
+    pref = farm.lanes.get(pending_rev.preferred_account)
+    if pref is not None:
+        ordered.append(pref)
+    sit = select_situation_lane(farm.lanes, origin=origin, natr_pct=pending_rev.natr_pct)
+    if sit is not None and sit not in ordered:
+        ordered.append(sit)
+    for acct in sorted(farm.lanes):
+        ln = farm.lanes[acct]
+        if ln not in ordered:
+            ordered.append(ln)
+
+    any_breaker_ok = False
+    for lane in ordered:
+        if not lane.paper_only or lane.live_execution_enabled:
+            raise PermissionError("Live execution disabled; paper_only=True enforced.")
+        if not lane.breaker.allow_entry():
+            continue
+        any_breaker_ok = True
+        if _lane_exit_reserve_intact(lane, now_s):
+            return lane, "OK"
+    return None, ("EXIT_RESERVE_EXHAUSTED" if any_breaker_ok else "BREAKER_TRIPPED")
+
+
+def admit_pending_reverse_on_tick(
+    *,
+    farm: PaperFarmCoordinator,
+    manifest_dir: Path,
+    data: Any,
+    trade: Any,
+    feed: DataFeed,
+    session: str,
+    guards: dict[str, Guard],
+    pending_reverses: dict[str, PendingReverseCandidate],
+    reentry_cooldowns: Mapping[str, RapidReentryCooldown],
+    now_utc: datetime | None = None,
+) -> tuple[bool, str]:
+    """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
+    sym = str(getattr(trade, "symbol", "") or "").strip().upper()
+    pending_rev = pending_reverses.get(sym)
+    if pending_rev is None:
+        return False, "NO_PENDING_REVERSE"
+    if not pending_rev.paper_only or pending_rev.live_execution_enabled:
+        raise PermissionError("Live execution disabled; paper_only=True enforced.")
+
+    now = now_utc or datetime.now(UTC)
+    if session == "CLOSED" or (session == "OVERNIGHT") != (feed == DataFeed.BOATS):
+        return False, "SESSION_OR_FEED_MISMATCH"
+    if not 0 <= (now - trade.timestamp).total_seconds() <= 5 or trade.price <= 0:
+        return False, "STALE_OR_INVALID_TRADE"
+
+    try:
+        enq_dt = datetime.fromisoformat(pending_rev.enqueued_at_utc)
+        if enq_dt.tzinfo is None:
+            enq_dt = enq_dt.replace(tzinfo=UTC)
+        enq_age = (now - enq_dt).total_seconds()
+    except ValueError:
+        enq_age = PENDING_REVERSE_TTL_SECS + 1.0
+    if enq_age < 0 or enq_age > PENDING_REVERSE_TTL_SECS:
+        pending_reverses.pop(sym, None)
+        return False, "PENDING_REVERSE_EXPIRED"
+
+    # Strict flatten-first check: never permit simultaneous opposing legs.
+    src_sym = pending_rev.source_symbol
+    lock_snap = farm.symbol_lock.snapshot()
+    if sym in guards or src_sym in guards or sym in lock_snap or src_sym in lock_snap:
+        return False, "NOT_CONFIRMED_FLAT"
+
+    # Respect external farm heartbeat ownership before touching broker APIs.
+    for other in farm.lanes.values():
+        if other.status_path.exists():
+            hb = json.loads(other.status_path.read_text("utf-8")).get("heartbeat_utc")
+            if hb and (now - datetime.fromisoformat(hb)).total_seconds() < 120:
+                return False, "EXTERNAL_FARM_ACTIVE"
+
+    # Re-verify live broker inventory immediately before admission.
+    positions = refresh_accounts(farm, now, session, publish=False) or {}
+    lock_snap_live = farm.symbol_lock.snapshot()
+    if (
+        sym in lock_snap_live
+        or src_sym in lock_snap_live
+        or any(
+            sym in (acct_pos or {}) or src_sym in (acct_pos or {})
+            for acct_pos in positions.values()
+        )
+    ):
+        return False, "NOT_CONFIRMED_FLAT"
+
+    # Re-resolve route for the live session (e.g., AFTER_HOURS -> OVERNIGHT inverse substitution).
+    pref_lane = farm.lanes.get(pending_rev.preferred_account) or next(iter(farm.lanes.values()))
+    eff_sym, eff_side, eff_origin = resolve_reverse_candidate_for_session(
+        pending_rev.to_dict(),
+        session=session,
+        venue_profile=pref_lane.venue_profile,
+    )
+    if eff_sym != sym:
+        pending_reverses.pop(sym, None)
+        pending_reverses[eff_sym] = PendingReverseCandidate(
+            source_symbol=pending_rev.source_symbol,
+            source_side=pending_rev.source_side,
+            source_client_id=pending_rev.source_client_id,
+            reverse_symbol=eff_sym,
+            reverse_side=eff_side,
+            reverse_origin=eff_origin,
+            fallback_inverse_symbol=pending_rev.fallback_inverse_symbol,
+            session=session,
+            natr_pct=pending_rev.natr_pct,
+            spread_bps=pending_rev.spread_bps,
+            trigger_px=pending_rev.trigger_px,
+            armed_at_utc=pending_rev.armed_at_utc,
+            enqueued_at_utc=now.isoformat(),
+            preferred_account=pending_rev.preferred_account,
+            paper_only=True,
+            live_execution_enabled=False,
+            flatten_first=True,
+        )
+        return False, f"REROUTED_TO_{eff_sym}"
+
+    open_sides = _collect_open_symbol_sides(farm, positions=positions, guards=guards)
+    if find_opposing_inverse_pair_conflict(eff_sym, eff_side, open_sides) is not None:
+        return False, "OPPOSING_INVERSE_PAIR_CONFLICT"
+
+    lane, lane_reason = _select_reverse_lane(
+        farm, pending_rev, origin=eff_origin, now_s=now.timestamp()
+    )
+    if lane is None:
+        return False, lane_reason
+
+    # If target (eff_sym, eff_side) matches a recent same-side close < 60s, honor cooldown.
+    target_cd = reentry_cooldowns.get(eff_sym)
+    cd_ok, cd_reason = is_rapid_reentry_ready_for_lane(lane, target_cd, side=eff_side, now_utc=now)
+    if not cd_ok:
+        if cd_reason == "REENTRY_COOLDOWN_ACTIVE":
+            lane.counters["reentry_cooldown_blocks"] = (
+                lane.counters.get("reentry_cooldown_blocks", 0) + 1
+            )
+        return False, cd_reason
+
+    if not cost_calibration_allows_entry(manifest_dir):
+        return False, "TCA_RECALIBRATION_REQUIRED"
+
+    broker = lane.trading_client
+    if session == "RTH" and not broker.get_clock().is_open:
+        return False, "MARKET_CLOCK_CLOSED"
+
+    asset = broker.get_asset(eff_sym)
+    attrs = getattr(asset, "attributes", None) or []
+    overnight = "overnight_tradable" in attrs and "overnight_halted" not in attrs
+    if not getattr(asset, "tradable", False) or (session == "OVERNIGHT" and not overnight):
+        return False, "ASSET_NOT_TRADABLE"
+
+    if eff_side == "SHORT":
+        if session == "OVERNIGHT":
+            return False, "OVERNIGHT_SHORT_REFUSED"
+        is_etb = (
+            lookup_alpaca_paper_borrow([eff_sym], broker).get(eff_sym, {}).get("easy_to_borrow")
+        )
+        if is_etb is not True:
+            fb_sym, fb_side, fb_origin = resolve_reverse_candidate_for_session(
+                pending_rev.to_dict(),
+                session=session,
+                venue_profile=lane.venue_profile,
+                borrow_etb=False,
+            )
+            if fb_sym != eff_sym:
+                pending_reverses.pop(sym, None)
+                pending_reverses[fb_sym] = PendingReverseCandidate(
+                    source_symbol=pending_rev.source_symbol,
+                    source_side=pending_rev.source_side,
+                    source_client_id=pending_rev.source_client_id,
+                    reverse_symbol=fb_sym,
+                    reverse_side=fb_side,
+                    reverse_origin=fb_origin,
+                    fallback_inverse_symbol=pending_rev.fallback_inverse_symbol,
+                    session=session,
+                    natr_pct=pending_rev.natr_pct,
+                    spread_bps=pending_rev.spread_bps,
+                    trigger_px=pending_rev.trigger_px,
+                    armed_at_utc=pending_rev.armed_at_utc,
+                    enqueued_at_utc=now.isoformat(),
+                    preferred_account=lane.account,
+                    paper_only=True,
+                    live_execution_enabled=False,
+                    flatten_first=True,
+                )
+                return False, f"HTB_REROUTED_TO_{fb_sym}"
+            return False, "SHORT_NOT_ETB"
+
+    quote = data.get_stock_latest_quote(
+        StockLatestQuoteRequest(symbol_or_symbols=eff_sym, feed=feed)
+    )[eff_sym]
+    quote_now = now_utc or datetime.now(UTC)
+    bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
+    if (
+        not Decimal("0") < bid <= ask
+        or not 0 <= (quote_now - quote.timestamp).total_seconds() <= 5
+        or not quote_microstructure_allows_entry(bid, ask, session)
+    ):
+        return False, "QUOTE_MICROSTRUCTURE_REJECTED"
+
+    cid = (
+        "noesis-rev-"
+        + hashlib.sha256(
+            f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
+        ).hexdigest()[:28]
+    )
+    for other in farm.lanes.values():
+        if not other.duckdb_path.is_file():
+            continue
+        with open_bounded_duckdb(other.duckdb_path, read_only=True) as db:
+            if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
+                continue
+            if db.execute(
+                "SELECT 1 FROM paper_entry_decisions WHERE client_order_id=? OR "
+                "(symbol=? AND closed_at IS NULL)",
+                [cid, eff_sym],
+            ).fetchone():
+                pending_reverses.pop(sym, None)
+                return False, "DUPLICATE_OR_OPEN_IN_LEDGER"
+            if db.execute(
+                "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
+                "AND closed_at>now()-INTERVAL '60 seconds'",
+                [eff_sym, eff_side],
+            ).fetchone():
+                lane.counters["reentry_cooldown_blocks"] = (
+                    lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                )
+                return False, "REENTRY_COOLDOWN_ACTIVE"
+
+    effective_origin = eff_origin
+    if "REVERSE" not in effective_origin:
+        effective_origin = f"{effective_origin}_AUTO_REVERSE"
+
+    annual_borrow_rate: Decimal | None = None
+    prior_close: Decimal | None = None
+    if effective_origin.startswith("INVERSE_HEDGE_"):
+        annual_borrow_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(eff_sym, 0.0)))
+        prior_close = _lookup_mover_prior_close(manifest_dir, eff_sym) or Decimal(str(trade.price))
+
+    if not cost_calibration_allows_entry(manifest_dir):
+        return False, "TCA_RECALIBRATION_REQUIRED"
+
+    res = lane.submit_guarded_entry(
+        symbol=eff_sym,
+        side=eff_side,
+        ref_price=ask if eff_side == "LONG" else bid,
+        arrival_price=(bid + ask) / Decimal("2"),
+        decision_price=Decimal(str(trade.price)),
+        natr_pct=pending_rev.natr_pct,
+        session=session,
+        origin=effective_origin,
+        client_order_id=cid,
+        overnight_tradable=overnight,
+        annual_borrow_rate=annual_borrow_rate,
+        prior_close=prior_close,
+        now_s=now.timestamp(),
+    )
+    if not res:
+        return False, "SUBMIT_REJECTED"
+
+    pending_reverses.pop(sym, None)
+    lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
+    parent = broker.get_order_by_id(res["broker_order_id"], GetOrderByIdRequest(nested=True))
+    stop = Decimal(str(res["stop_price"]))
+    guards[eff_sym] = Guard(
+        lane,
+        cid,
+        eff_sym,
+        eff_side,
+        stop,
+        stop,
+        pending_rev.natr_pct,
+        session,
+        False,
+        parent,
+    )
+    guards[eff_sym].fetch()
+    if session == "RTH":
+        guard = guards[eff_sym]
+        if not guard.child or (
+            Decimal(guard.child.stop_price) < stop
+            if eff_side == "LONG"
+            else Decimal(guard.child.stop_price) > stop
+        ):
+            if guard.parent.status.value not in TERMINAL | {"pending_cancel"}:
+                broker.cancel_order_by_id(guard.parent.id)
+            raise RuntimeError("Broker did not confirm the requested OTO stop")
+    return True, "AUTO_REVERSE_DISPATCHED"
+
+
 def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) -> None:
     """One exclusive execution process. Each entry requires a fresh trade on its routed feed."""
     verify_paper_environment()
@@ -1489,6 +2075,8 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
     watching = {"SPY", "QQQ"}
     guards: dict[str, Guard] = {}
     candidates: dict[str, tuple[AlpacaPaperLane, dict[str, Any], risk.Side, str]] = {}
+    pending_reverses: dict[str, PendingReverseCandidate] = {}
+    reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
     attempts: set[str] = set()
     last_feed_trade: dict[DataFeed, datetime] = {}
     previous_status = ""
@@ -1523,8 +2111,9 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
         now_dt: datetime, sess: str, rows_map: dict[str, dict[str, Any]] | None = None
     ) -> None:
         nonlocal cached_ledger_sig, guards
+        prev_guards = dict(guards)
         with open_bounded_duckdb(manifest_dir / "paper_farm_runner.duckdb"):
-            positions = refresh_accounts(farm, now_dt, sess, publish=False)
+            positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
             guards = restore_guards(farm, positions, existing_guards=guards)
             adopt_unmanaged_broker_positions(
                 farm,
@@ -1532,6 +2121,16 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 positions=positions,
                 session=sess,
                 movers_by_symbol=rows_map,
+                now_utc=now_dt,
+            )
+            reconcile_closed_guards_for_reverse_and_reentry(
+                farm,
+                prev_guards=prev_guards,
+                active_guards=guards,
+                positions=positions,
+                pending_reverses=pending_reverses,
+                reentry_cooldowns=reentry_cooldowns,
+                session=sess,
                 now_utc=now_dt,
             )
             if rows_map:
@@ -1625,6 +2224,20 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 "peak_reverse_armed_count": peak_reverse_n,
                 "rapid_reentry_ready_count": rapid_reentry_n,
                 "reverse_candidates": reverse_candidates,
+                "pending_reverse_queue": [p.to_dict() for _, p in sorted(pending_reverses.items())],
+                "pending_reverse_count": len(pending_reverses),
+                "reentry_cooldowns": {s: c.to_dict() for s, c in sorted(reentry_cooldowns.items())},
+                "auto_reverses_dispatched_total": sum(
+                    int(ln.counters.get("auto_reverses_dispatched", 0))
+                    for ln in farm.lanes.values()
+                ),
+                "rapid_reentries_admitted_total": sum(
+                    int(ln.counters.get("rapid_reentries_admitted", 0))
+                    for ln in farm.lanes.values()
+                ),
+                "reentry_cooldown_blocks_total": sum(
+                    int(ln.counters.get("reentry_cooldown_blocks", 0)) for ln in farm.lanes.values()
+                ),
                 "opposing_pair_conflicts": opposing_pair_conflicts,
                 "rate_budget_live_rpm": {
                     "window_secs": 60,
@@ -1670,8 +2283,9 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
         now = datetime.now(UTC)
         cur_ledger_sig = _ledger_sig()
         ledger_changed = cached_ledger_sig is not None and cur_ledger_sig != cached_ledger_sig
+        has_closing_guard = any(g.triggered or g.reverse_flatten for g in guards.values())
         if not 0 <= (now - scan_ts).total_seconds() < 90:
-            if ledger_changed:
+            if ledger_changed or has_closing_guard:
                 cur_sess = engine.classify_us_equity_session_et(time.time_ns())
                 _reconcile_live_guards(now, cur_sess)
             candidates.clear()
@@ -1687,7 +2301,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
             cached_tca_sig = tca_sig
         calibration_ok = cached_tca_ok
         if doc["generated_at_utc"] == scan_generation:
-            if ledger_changed:
+            if ledger_changed or has_closing_guard:
                 cur_sess = engine.classify_us_equity_session_et(time.time_ns())
                 rows_cached = {r["symbol"]: r for r in doc["entries"]}
                 _reconcile_live_guards(now, cur_sess, rows_cached)
@@ -1709,6 +2323,22 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                 guard, market_regime=macro_regime, rows=rows, session=session
             ):
                 guard.reverse_flatten = True
+                if guard.reverse_candidate is None:
+                    entry_ref = guard._filled_entry_price() or guard.initial
+                    row_px = rows.get(guard.symbol, {}).get("last_price")
+                    trig_px = (
+                        Decimal(str(row_px))
+                        if row_px not in (None, "", 0) and not isinstance(row_px, bool)
+                        else entry_ref
+                    )
+                    if not trig_px.is_finite() or trig_px <= Decimal("0"):
+                        trig_px = entry_ref
+                    guard._record_reverse_candidate(
+                        trig_px,
+                        session,
+                        guard._trail_spec(session, entry_ref),
+                        now_utc=now,
+                    )
         if not calibration_ok:
             report("TCA_RECALIBRATION_REQUIRED")
             return
@@ -1768,7 +2398,24 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
         if sym in guards:
             guards[sym].on_price(Decimal(str(trade.price)), session)
             return
-        if entry_fault or sym not in candidates or sym in attempts:
+        if entry_fault:
+            return
+        if sym in pending_reverses:
+            dispatched, _rev_reason = admit_pending_reverse_on_tick(
+                farm=farm,
+                manifest_dir=manifest_dir,
+                data=data,
+                trade=trade,
+                feed=feed,
+                session=session,
+                guards=guards,
+                pending_reverses=pending_reverses,
+                reentry_cooldowns=reentry_cooldowns,
+            )
+            if dispatched:
+                report("ORDER_ACKNOWLEDGED")
+            return
+        if sym not in candidates or sym in attempts:
             return
         lane, row, side, origin = candidates[sym]
         now = datetime.now(UTC)
@@ -1788,7 +2435,16 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
             is not None
         ):
             return
-        if not lane.breaker.allow_entry():
+        sym_cooldown = reentry_cooldowns.get(sym)
+        reentry_ok, reentry_reason = is_rapid_reentry_ready_for_lane(
+            lane, sym_cooldown, side=side, now_utc=now
+        )
+        if reentry_reason == "REENTRY_COOLDOWN_ACTIVE":
+            lane.counters["reentry_cooldown_blocks"] = (
+                lane.counters.get("reentry_cooldown_blocks", 0) + 1
+            )
+            return
+        if not reentry_ok:
             fallback = select_situation_lane(
                 farm.lanes,
                 origin=origin,
@@ -1797,7 +2453,18 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
             )
             if fallback is None:
                 return
+            reentry_ok, reentry_reason = is_rapid_reentry_ready_for_lane(
+                fallback, sym_cooldown, side=side, now_utc=now
+            )
+            if reentry_reason == "REENTRY_COOLDOWN_ACTIVE":
+                fallback.counters["reentry_cooldown_blocks"] = (
+                    fallback.counters.get("reentry_cooldown_blocks", 0) + 1
+                )
+                return
+            if not reentry_ok:
+                return
             lane = fallback
+        is_rapid_reentry = reentry_reason == "RAPID_REENTRY_READY"
         attempts.add(sym)
         for other in farm.lanes.values():
             if other.status_path.exists():
@@ -1868,10 +2535,19 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                     continue
                 if db.execute(
                     "SELECT 1 FROM paper_entry_decisions WHERE client_order_id=? OR "
-                    "(symbol=? AND (closed_at IS NULL OR "
-                    "(side=? AND closed_at>now()-INTERVAL '60 seconds')))",
-                    [cid, sym, side],
+                    "(symbol=? AND closed_at IS NULL)",
+                    [cid, sym],
                 ).fetchone():
+                    return
+                if db.execute(
+                    "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
+                    "AND closed_at>now()-INTERVAL '60 seconds'",
+                    [sym, side],
+                ).fetchone():
+                    lane.counters["reentry_cooldown_blocks"] = (
+                        lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                    )
+                    attempts.discard(sym)
                     return
                 if db.execute(
                     "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
@@ -1887,7 +2563,7 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                     prior_opp_closed = True
         if prior_opp_closed and "REVERSE" not in effective_origin:
             effective_origin = f"{effective_origin}_AUTO_REVERSE"
-        elif prior_same_closed and "REENTRY" not in effective_origin:
+        elif (is_rapid_reentry or prior_same_closed) and "REENTRY" not in effective_origin:
             effective_origin = f"{effective_origin}_REENTRY"
         if (
             engine.classify_us_equity_session_et(time.time_ns()) != session
@@ -1920,6 +2596,11 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
             ),
         )
         if res:
+            if is_rapid_reentry or prior_same_closed:
+                lane.counters["rapid_reentries_admitted"] = (
+                    lane.counters.get("rapid_reentries_admitted", 0) + 1
+                )
+                reentry_cooldowns.pop(sym, None)
             parent = broker.get_order_by_id(
                 res["broker_order_id"], GetOrderByIdRequest(nested=True)
             )
@@ -2006,7 +2687,9 @@ def run_execution(manifest_dir: Path, *, stop: threading.Event | None = None) ->
                             entry_fault = True
                             report("ENTRY_HELD")
                             LOG.exception("Paper reconciliation failed")
-                        desired = {"SPY", "QQQ"} | set(guards) | set(candidates)
+                        desired = (
+                            {"SPY", "QQQ"} | set(guards) | set(candidates) | set(pending_reverses)
+                        )
                     if added := desired - watching:
                         subscribe(added)
                     if removed := watching - desired:
