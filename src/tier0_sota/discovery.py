@@ -3179,6 +3179,764 @@ def compute_shapiq_interactions(
     }
 
 
+H111_FEATURE_COLS: tuple[str, ...] = (
+    "open_gap_pct",
+    "coil_5d_20d_range_ratio",
+    "vdu_5d_20d_ratio",
+    "prev_close_to_20d_high",
+    "prior_ret_5d",
+    "prior_ret_20d",
+    "prev_ret_1d",
+    "prev_rvol_20d",
+    "prev_vol_z_20d",
+    "mean_20d_range_pct",
+    "mean_5d_range_pct_prior",
+    "log_mean_20d_dvol",
+    "has_8k_202_ep_pit",
+    "has_8k_101_catalyst_pit",
+    "has_dilution_30d_pit",
+    "prev_short_vol_ratio",
+    "prev_short_exempt_ratio",
+    "pit_days_to_cover",
+    "pit_si_change_pct",
+    "pit_si_to_shares",
+    "pit_log_mktcap",
+    "regsho_restricted_pit",
+    "prev_vix",
+    "prev_vix_5d_chg",
+    "prev_hy_oas",
+    "prev_t10y2y",
+)
+
+_H111_DILUTION_FORMS: tuple[str, ...] = ("424B5", "S-3", "S-1", "424B3", "S-3ASR")
+
+
+def _rth_open_utc_epoch_s(trade_date_iso: str) -> int:
+    """Exact UTC epoch seconds of 09:30 America/New_York RTH open for `trade_date_iso`."""
+    d = date.fromisoformat(trade_date_iso)
+    dt_ny = datetime(d.year, d.month, d.day, 9, 30, tzinfo=ZoneInfo("America/New_York"))
+    return int(dt_ny.astimezone(UTC).timestamp())
+
+
+def _exec_validated_duckdb_polars(
+    con: Any,
+    sql: str,
+    params: Sequence[Any] = (),
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Validate SQL via sqlglot AST guard then execute read-only in DuckDB into Polars."""
+    audit = validate_pit_duckdb_sql(sql, read_only=True, require_pit_safe=True)
+    if not audit.get("ok") or not audit.get("pit_safe"):
+        raise ValueError(f"DuckDB PIT SQL rejected by sqlglot: {audit.get('violations')}")
+    rel = con.execute(sql, list(params)) if params else con.execute(sql)
+    arrow_tbl = rel.to_arrow_table()
+    df_raw = pl.from_arrow(arrow_tbl)
+    df = df_raw if isinstance(df_raw, pl.DataFrame) else pl.DataFrame()
+    return df, {
+        "ok": bool(audit["ok"]),
+        "pit_safe": bool(audit["pit_safe"]),
+        "sqlglot_version": str(audit.get("sqlglot_version", "unknown")),
+        "rows": int(df.height),
+    }
+
+
+def build_h111_pit_event_panel(
+    lake_root: Path | None = None,
+    *,
+    start_date: str | date = "2024-01-31",
+    end_date: str | date = DISCOVERY_WALL_ISO,
+    min_price: float = 10.0,
+    min_20d_dvol: float = 10_000_000.0,
+    min_prior_sessions: int = 20,
+    symbols: Sequence[str] | None = None,
+    dilution_veto_days: int = 30,
+    ep_lookback_hours: int = 48,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Build strictly causal PIT H111 panel joining all 7 Disk-Z tables via sqlglot DuckDB+Polars.
+
+    Strict PIT guarantees enforced for every `(symbol, trade_date)` decision at `09:30 ET` open:
+    - `start_date` and `end_date` must be `<= DISCOVERY_WALL_DATE` (`2026-10-15`).
+    - `df10`: lagged `prev_ret_1d`/`prev_rvol_20d`/`prev_vol_z_20d` strictly from prior session;
+      same-day close columns are NEVER included in `H111_FEATURE_COLS`.
+    - `sec_filings_clean_prewall`: exact `accepted` UTC timestamp `<= 09:30 ET` open UTC;
+      post-open filings excluded; `8-K` Item `2.02`/`1.01` vs 30d dilution (`424B5`/`S-3`/`S-1`).
+    - `short_volume`, `df8_short_interest_clean_prewall` (`known_from`), `sec_float`/`sec_shares`
+      (`filed`), and `alfred_macro_vintages` (`observation_date`) all join strictly backward
+      with `allow_exact_matches=False` (`right_date < trade_date`).
+    - `df6_regsho_threshold_pit`: matches `effective_trade_date == trade_date` with
+      `published_ts_utc <= 09:30 ET` open UTC.
+    """
+    import duckdb
+
+    d_start = assert_pre_wall_date(start_date)
+    d_end = assert_pre_wall_date(end_date)
+    if d_start > d_end:
+        raise ValueError(f"start_date ({d_start}) > end_date ({d_end})")
+
+    root = Path(lake_root) if lake_root is not None else DEFAULT_MARKET_DATA_ROOT
+    df10_pq = root / "derived" / "df10_daily_20d_baselines.parquet"
+    if not df10_pq.is_file():
+        raise FileNotFoundError(f"Missing required PIT baseline table: {df10_pq}")
+
+    buf_start_iso = (d_start - timedelta(days=14)).isoformat()
+    start_iso = d_start.isoformat()
+    end_iso = d_end.isoformat()
+    sec_start_iso = (d_start - timedelta(days=max(45, int(dilution_veto_days) + 15))).isoformat()
+    req_syms = [str(s).strip().upper() for s in symbols if str(s).strip()] if symbols else []
+
+    con = duckdb.connect(":memory:")
+    sqlglot_audits: dict[str, dict[str, Any]] = {}
+    tables_joined: list[str] = []
+    try:
+        con.execute("SET threads TO 8")
+
+        # 1. df10_daily_20d_baselines (buffered 14d before start_date so LAG is populated cleanly)
+        sym_clause = " AND UPPER(symbol) IN (SELECT UNNEST(?))" if req_syms else ""
+        sql_df10 = (
+            "SELECT UPPER(symbol) AS symbol, CAST(trade_date AS VARCHAR) AS trade_date, "
+            "CAST(raw_open AS DOUBLE) AS raw_open, CAST(split_open AS DOUBLE) AS split_open, "
+            "CAST(split_close AS DOUBLE) AS split_close, "
+            "CAST(prev_split_close AS DOUBLE) AS prev_split_close, "
+            "CAST(prev_raw_close AS DOUBLE) AS prev_raw_close, "
+            "CAST(prior_sessions_count AS INTEGER) AS prior_sessions_count, "
+            "CAST(mean_20d_vol AS DOUBLE) AS mean_20d_vol, "
+            "CAST(mean_20d_dvol AS DOUBLE) AS mean_20d_dvol, "
+            "CAST(mean_20d_range_pct AS DOUBLE) AS mean_20d_range_pct, "
+            "CAST(mean_5d_range_pct_prior AS DOUBLE) AS mean_5d_range_pct_prior, "
+            "CAST(vdu_5d_20d_ratio AS DOUBLE) AS vdu_5d_20d_ratio, "
+            "CAST(coil_5d_20d_range_ratio AS DOUBLE) AS coil_5d_20d_range_ratio, "
+            "CAST(prev_close_to_20d_high AS DOUBLE) AS prev_close_to_20d_high, "
+            "CAST(prior_ret_5d AS DOUBLE) AS prior_ret_5d, "
+            "CAST(prior_ret_20d AS DOUBLE) AS prior_ret_20d, "
+            "CAST(ret_1d AS DOUBLE) AS _ret_1d_raw, "
+            "CAST(rvol_20d AS DOUBLE) AS _rvol_20d_raw, "
+            "CAST(vol_z_20d AS DOUBLE) AS _vol_z_20d_raw, "
+            "CAST(next1_split_close AS DOUBLE) AS next1_split_close, "
+            "CAST(next3_split_close AS DOUBLE) AS next3_split_close, "
+            "CAST(next5_split_close AS DOUBLE) AS next5_split_close "
+            "FROM read_parquet(?) "
+            "WHERE CAST(trade_date AS VARCHAR) >= ? AND CAST(trade_date AS VARCHAR) <= ? "
+            "AND raw_open >= ? AND mean_20d_dvol >= ? AND prior_sessions_count >= ? "
+            "AND split_open > 0 AND prev_split_close > 0" + sym_clause
+        )
+        p_df10: list[Any] = [
+            str(df10_pq),
+            buf_start_iso,
+            end_iso,
+            float(min_price),
+            float(min_20d_dvol),
+            int(min_prior_sessions),
+        ]
+        if req_syms:
+            p_df10.append(req_syms)
+        panel, sqlglot_audits["df10_daily_20d_baselines"] = _exec_validated_duckdb_polars(
+            con, sql_df10, p_df10
+        )
+        tables_joined.append("df10_daily_20d_baselines")
+
+        if panel.is_empty():
+            return panel, {
+                "tables_joined": tables_joined,
+                "sqlglot_audits": sqlglot_audits,
+                "rows": 0,
+                "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+            }
+
+        # Strictly lag same-day close features by 1 trading session within symbol, then trim window
+        panel = (
+            panel.sort(["symbol", "trade_date"])
+            .with_columns(
+                [
+                    pl.col("_ret_1d_raw")
+                    .shift(1)
+                    .over("symbol")
+                    .fill_null(0.0)
+                    .alias("prev_ret_1d"),
+                    pl.col("_rvol_20d_raw")
+                    .shift(1)
+                    .over("symbol")
+                    .fill_null(1.0)
+                    .alias("prev_rvol_20d"),
+                    pl.col("_vol_z_20d_raw")
+                    .shift(1)
+                    .over("symbol")
+                    .fill_null(0.0)
+                    .alias("prev_vol_z_20d"),
+                    ((pl.col("split_open") / pl.col("prev_split_close")) - 1.0).alias(
+                        "open_gap_pct"
+                    ),
+                    pl.col("mean_20d_dvol").clip(lower_bound=1.0).log().alias("log_mean_20d_dvol"),
+                    pl.when(pl.col("split_close") > 0)
+                    .then(((pl.col("split_close") / pl.col("split_open")) - 1.0) * 10_000.0)
+                    .otherwise(None)
+                    .alias("fwd1_oc_bps"),
+                    pl.when(pl.col("next3_split_close") > 0)
+                    .then(((pl.col("next3_split_close") / pl.col("split_open")) - 1.0) * 10_000.0)
+                    .otherwise(None)
+                    .alias("fwd3_oc_bps"),
+                    pl.when(pl.col("next5_split_close") > 0)
+                    .then(((pl.col("next5_split_close") / pl.col("split_open")) - 1.0) * 10_000.0)
+                    .otherwise(None)
+                    .alias("fwd5_oc_bps"),
+                ]
+            )
+            .drop(["_ret_1d_raw", "_rvol_20d_raw", "_vol_z_20d_raw"])
+            .filter(pl.col("trade_date") >= start_iso)
+            .with_columns(pl.col("trade_date").str.to_date("%Y-%m-%d").alias("trade_date_dt"))
+        )
+
+        # Attach exact RTH open UTC epoch seconds for every distinct trade_date
+        uniq_dates = sorted(str(d) for d in panel["trade_date"].unique().to_list())
+        open_map_df = pl.DataFrame(
+            {
+                "trade_date": uniq_dates,
+                "open_utc_s": [_rth_open_utc_epoch_s(d) for d in uniq_dates],
+            }
+        )
+        panel = panel.join(open_map_df, on="trade_date", how="left")
+
+        # 2. SEC symbols + filings (strict accepted_utc_s <= open_utc_s PIT check)
+        sec_sym_pq = root / "public-tables" / "sec_symbols.parquet"
+        sec_fil_pq = root / "derived" / "sec_filings_clean_prewall.parquet"
+        if not sec_fil_pq.is_file():
+            sec_fil_pq = root / "public-tables" / "sec_filings.parquet"
+
+        sec_sym_df = pl.DataFrame(
+            schema={"cik": pl.Int64, "symbol": pl.Utf8, "sic": pl.Utf8, "entity_type": pl.Utf8}
+        )
+        if sec_sym_pq.is_file():
+            sql_ss = (
+                "SELECT CAST(cik AS BIGINT) AS cik, UPPER(symbol) AS symbol, "
+                "CAST(sic AS VARCHAR) AS sic, CAST(entity_type AS VARCHAR) AS entity_type "
+                "FROM read_parquet(?) WHERE symbol IS NOT NULL"
+            )
+            sec_sym_df, sqlglot_audits["sec_symbols"] = _exec_validated_duckdb_polars(
+                con, sql_ss, [str(sec_sym_pq)]
+            )
+            sec_sym_df = sec_sym_df.unique(subset=["symbol"], keep="first")
+            tables_joined.append("sec_symbols")
+            panel = panel.join(
+                sec_sym_df.select(["symbol", "sic", "entity_type"]), on="symbol", how="left"
+            )
+        else:
+            panel = panel.with_columns([pl.lit("").alias("sic"), pl.lit("").alias("entity_type")])
+
+        if sec_fil_pq.is_file() and not sec_sym_df.is_empty():
+            sql_sec = (
+                "SELECT CAST(cik AS BIGINT) AS cik, CAST(filed AS VARCHAR) AS filed, "
+                "CAST(accepted AS VARCHAR) AS accepted, UPPER(CAST(form AS VARCHAR)) AS form, "
+                "COALESCE(CAST(items AS VARCHAR), '') AS items "
+                "FROM read_parquet(?) "
+                "WHERE CAST(filed AS VARCHAR) >= ? AND CAST(filed AS VARCHAR) <= ? "
+                "AND UPPER(CAST(form AS VARCHAR)) IN "
+                "('8-K', '8-K/A', '424B5', 'S-3', 'S-1', '424B3', 'S-3ASR')"
+            )
+            sec_df, sqlglot_audits["sec_filings_clean_prewall"] = _exec_validated_duckdb_polars(
+                con, sql_sec, [str(sec_fil_pq), sec_start_iso, end_iso]
+            )
+            tables_joined.append("sec_filings_clean_prewall")
+            if not sec_df.is_empty():
+                acc_s_list: list[int | None] = []
+                for raw_acc in sec_df["accepted"].to_list():
+                    dt_acc = _parse_utc_timestamp(raw_acc)
+                    acc_s_list.append(int(dt_acc.timestamp()) if dt_acc is not None else None)
+                sec_enriched = (
+                    sec_df.with_columns(pl.Series("accepted_utc_s", acc_s_list, dtype=pl.Int64))
+                    .drop_nulls(subset=["accepted_utc_s"])
+                    .join(sec_sym_df.select(["cik", "symbol"]), on="cik", how="inner")
+                )
+                ep_win_s = int(ep_lookback_hours) * 3600
+                dil_win_s = int(dilution_veto_days) * 86400
+
+                # Strict accepted_utc_s <= open_utc_s within lookback window via join_asof
+                def _attach_sec_flag(
+                    base_df: pl.DataFrame, sub_sec: pl.DataFrame, col_name: str, win_s: int
+                ) -> pl.DataFrame:
+                    if sub_sec.is_empty():
+                        return base_df.with_columns(pl.lit(0).cast(pl.Int8).alias(col_name))
+                    ev = (
+                        sub_sec.select(["symbol", "accepted_utc_s"])
+                        .unique()
+                        .sort(["symbol", "accepted_utc_s"])
+                        .rename({"accepted_utc_s": "_ev_ts"})
+                    )
+                    joined = base_df.sort(["symbol", "open_utc_s"]).join_asof(
+                        ev,
+                        left_on="open_utc_s",
+                        right_on="_ev_ts",
+                        by="symbol",
+                        strategy="backward",
+                        allow_exact_matches=True,
+                    )
+                    return joined.with_columns(
+                        pl.when(
+                            pl.col("_ev_ts").is_not_null()
+                            & ((pl.col("open_utc_s") - pl.col("_ev_ts")) >= 0)
+                            & ((pl.col("open_utc_s") - pl.col("_ev_ts")) <= win_s)
+                        )
+                        .then(1)
+                        .otherwise(0)
+                        .cast(pl.Int8)
+                        .alias(col_name)
+                    ).drop("_ev_ts")
+
+                sec_202 = sec_enriched.filter(
+                    pl.col("form").is_in(["8-K", "8-K/A"]) & pl.col("items").str.contains("2.02")
+                )
+                sec_101 = sec_enriched.filter(
+                    pl.col("form").is_in(["8-K", "8-K/A"]) & pl.col("items").str.contains("1.01")
+                )
+                sec_dil = sec_enriched.filter(pl.col("form").is_in(list(_H111_DILUTION_FORMS)))
+                panel = _attach_sec_flag(panel, sec_202, "has_8k_202_ep_pit", ep_win_s)
+                panel = _attach_sec_flag(panel, sec_101, "has_8k_101_catalyst_pit", ep_win_s)
+                panel = _attach_sec_flag(panel, sec_dil, "has_dilution_30d_pit", dil_win_s)
+            else:
+                panel = panel.with_columns(
+                    [
+                        pl.lit(0).cast(pl.Int8).alias("has_8k_202_ep_pit"),
+                        pl.lit(0).cast(pl.Int8).alias("has_8k_101_catalyst_pit"),
+                        pl.lit(0).cast(pl.Int8).alias("has_dilution_30d_pit"),
+                    ]
+                )
+        else:
+            panel = panel.with_columns(
+                [
+                    pl.lit(0).cast(pl.Int8).alias("has_8k_202_ep_pit"),
+                    pl.lit(0).cast(pl.Int8).alias("has_8k_101_catalyst_pit"),
+                    pl.lit(0).cast(pl.Int8).alias("has_dilution_30d_pit"),
+                ]
+            )
+
+        # 3. FINRA short_volume (strictly day < trade_date via allow_exact_matches=False)
+        sv_pq = root / "public-tables" / "short_volume.parquet"
+        if sv_pq.is_file():
+            sql_sv = (
+                "SELECT UPPER(symbol) AS symbol, CAST(day AS VARCHAR) AS sv_day, "
+                "SUM(CAST(short_volume AS DOUBLE)) AS sv_short, "
+                "SUM(CAST(short_exempt_volume AS DOUBLE)) AS sv_exempt, "
+                "SUM(CAST(total_volume AS DOUBLE)) AS sv_total "
+                "FROM read_parquet(?) "
+                "WHERE CAST(day AS VARCHAR) >= ? AND CAST(day AS VARCHAR) <= ? "
+                "GROUP BY UPPER(symbol), CAST(day AS VARCHAR)"
+            )
+            sv_df, sqlglot_audits["short_volume"] = _exec_validated_duckdb_polars(
+                con, sql_sv, [str(sv_pq), buf_start_iso, end_iso]
+            )
+            tables_joined.append("short_volume")
+            if not sv_df.is_empty():
+                sv_ready = (
+                    sv_df.with_columns(
+                        [
+                            pl.col("sv_day").str.to_date("%Y-%m-%d").alias("sv_date_dt"),
+                            (pl.col("sv_short") / pl.col("sv_total").clip(lower_bound=1.0))
+                            .clip(0.0, 1.0)
+                            .alias("prev_short_vol_ratio"),
+                            (pl.col("sv_exempt") / pl.col("sv_total").clip(lower_bound=1.0))
+                            .clip(0.0, 1.0)
+                            .alias("prev_short_exempt_ratio"),
+                        ]
+                    )
+                    .select(
+                        ["symbol", "sv_date_dt", "prev_short_vol_ratio", "prev_short_exempt_ratio"]
+                    )
+                    .sort(["symbol", "sv_date_dt"])
+                )
+                panel = (
+                    panel.sort(["symbol", "trade_date_dt"])
+                    .join_asof(
+                        sv_ready,
+                        left_on="trade_date_dt",
+                        right_on="sv_date_dt",
+                        by="symbol",
+                        strategy="backward",
+                        allow_exact_matches=False,
+                    )
+                    .drop("sv_date_dt")
+                    .with_columns(
+                        [
+                            pl.col("prev_short_vol_ratio").fill_null(0.45),
+                            pl.col("prev_short_exempt_ratio").fill_null(0.0),
+                        ]
+                    )
+                )
+            else:
+                panel = panel.with_columns(
+                    [
+                        pl.lit(0.45).alias("prev_short_vol_ratio"),
+                        pl.lit(0.0).alias("prev_short_exempt_ratio"),
+                    ]
+                )
+        else:
+            panel = panel.with_columns(
+                [
+                    pl.lit(0.45).alias("prev_short_vol_ratio"),
+                    pl.lit(0.0).alias("prev_short_exempt_ratio"),
+                ]
+            )
+
+        # 4. df8_short_interest_clean_prewall (strict known_from < trade_date)
+        df8_pq = root / "derived" / "df8_short_interest_clean_prewall.parquet"
+        if df8_pq.is_file():
+            sql_df8 = (
+                "SELECT UPPER(symbol) AS symbol, CAST(known_from AS VARCHAR) AS known_from, "
+                "CAST(short_shares AS DOUBLE) AS short_shares, "
+                "CAST(short_shares_before AS DOUBLE) AS short_shares_before, "
+                "CAST(days_to_cover AS DOUBLE) AS days_to_cover "
+                "FROM read_parquet(?) "
+                "WHERE known_from IS NOT NULL AND CAST(known_from AS VARCHAR) <= ?"
+            )
+            df8_df, sqlglot_audits["df8_short_interest_clean_prewall"] = (
+                _exec_validated_duckdb_polars(con, sql_df8, [str(df8_pq), end_iso])
+            )
+            tables_joined.append("df8_short_interest_clean_prewall")
+            if not df8_df.is_empty():
+                si_ready = (
+                    df8_df.with_columns(
+                        [
+                            pl.col("known_from").str.to_date("%Y-%m-%d").alias("kf_dt"),
+                            pl.col("short_shares").fill_null(0.0).alias("pit_short_shares"),
+                            pl.col("days_to_cover")
+                            .fill_null(0.0)
+                            .clip(0.0, 50.0)
+                            .alias("pit_days_to_cover"),
+                            (
+                                (pl.col("short_shares") - pl.col("short_shares_before"))
+                                / pl.col("short_shares_before").clip(lower_bound=1.0)
+                            )
+                            .fill_null(0.0)
+                            .clip(-1.0, 5.0)
+                            .alias("pit_si_change_pct"),
+                        ]
+                    )
+                    .sort(["symbol", "kf_dt"])
+                    .unique(subset=["symbol", "kf_dt"], keep="last")
+                    .select(
+                        [
+                            "symbol",
+                            "kf_dt",
+                            "pit_short_shares",
+                            "pit_days_to_cover",
+                            "pit_si_change_pct",
+                        ]
+                    )
+                    .sort(["symbol", "kf_dt"])
+                )
+                panel = (
+                    panel.sort(["symbol", "trade_date_dt"])
+                    .join_asof(
+                        si_ready,
+                        left_on="trade_date_dt",
+                        right_on="kf_dt",
+                        by="symbol",
+                        strategy="backward",
+                        allow_exact_matches=False,
+                    )
+                    .drop("kf_dt")
+                    .with_columns(
+                        [
+                            pl.col("pit_short_shares").fill_null(0.0),
+                            pl.col("pit_days_to_cover").fill_null(0.0),
+                            pl.col("pit_si_change_pct").fill_null(0.0),
+                        ]
+                    )
+                )
+            else:
+                panel = panel.with_columns(
+                    [
+                        pl.lit(0.0).alias("pit_short_shares"),
+                        pl.lit(0.0).alias("pit_days_to_cover"),
+                        pl.lit(0.0).alias("pit_si_change_pct"),
+                    ]
+                )
+        else:
+            panel = panel.with_columns(
+                [
+                    pl.lit(0.0).alias("pit_short_shares"),
+                    pl.lit(0.0).alias("pit_days_to_cover"),
+                    pl.lit(0.0).alias("pit_si_change_pct"),
+                ]
+            )
+
+        # 5. sec_shares & sec_float (strict filed < trade_date)
+        sec_sh_pq = root / "public-tables" / "sec_shares.parquet"
+        sec_fl_pq = root / "public-tables" / "sec_float.parquet"
+        if sec_sh_pq.is_file() and not sec_sym_df.is_empty():
+            sql_sh = (
+                "SELECT CAST(cik AS BIGINT) AS cik, CAST(filed AS VARCHAR) AS filed, "
+                "CAST(value AS DOUBLE) AS shares_out "
+                "FROM read_parquet(?) "
+                "WHERE filed IS NOT NULL AND CAST(filed AS VARCHAR) <= ? AND value > 0"
+            )
+            sh_df, sqlglot_audits["sec_shares"] = _exec_validated_duckdb_polars(
+                con, sql_sh, [str(sec_sh_pq), end_iso]
+            )
+            tables_joined.append("sec_shares")
+            if not sh_df.is_empty():
+                sh_ready = (
+                    sh_df.join(sec_sym_df.select(["cik", "symbol"]), on="cik", how="inner")
+                    .with_columns(pl.col("filed").str.to_date("%Y-%m-%d").alias("sh_dt"))
+                    .sort(["symbol", "sh_dt"])
+                    .unique(subset=["symbol", "sh_dt"], keep="last")
+                    .select(["symbol", "sh_dt", pl.col("shares_out").alias("pit_shares_out")])
+                    .sort(["symbol", "sh_dt"])
+                )
+                panel = (
+                    panel.sort(["symbol", "trade_date_dt"])
+                    .join_asof(
+                        sh_ready,
+                        left_on="trade_date_dt",
+                        right_on="sh_dt",
+                        by="symbol",
+                        strategy="backward",
+                        allow_exact_matches=False,
+                    )
+                    .drop("sh_dt")
+                )
+            else:
+                panel = panel.with_columns(pl.lit(None).cast(pl.Float64).alias("pit_shares_out"))
+        else:
+            panel = panel.with_columns(pl.lit(None).cast(pl.Float64).alias("pit_shares_out"))
+
+        if sec_fl_pq.is_file() and not sec_sym_df.is_empty():
+            sql_fl = (
+                "SELECT CAST(cik AS BIGINT) AS cik, CAST(filed AS VARCHAR) AS filed, "
+                "CAST(value AS DOUBLE) AS float_usd "
+                "FROM read_parquet(?) "
+                "WHERE filed IS NOT NULL AND CAST(filed AS VARCHAR) <= ? AND value > 0"
+            )
+            fl_df, sqlglot_audits["sec_float"] = _exec_validated_duckdb_polars(
+                con, sql_fl, [str(sec_fl_pq), end_iso]
+            )
+            tables_joined.append("sec_float")
+            if not fl_df.is_empty():
+                fl_ready = (
+                    fl_df.join(sec_sym_df.select(["cik", "symbol"]), on="cik", how="inner")
+                    .with_columns(pl.col("filed").str.to_date("%Y-%m-%d").alias("fl_dt"))
+                    .sort(["symbol", "fl_dt"])
+                    .unique(subset=["symbol", "fl_dt"], keep="last")
+                    .select(["symbol", "fl_dt", pl.col("float_usd").alias("pit_float_usd")])
+                    .sort(["symbol", "fl_dt"])
+                )
+                panel = (
+                    panel.sort(["symbol", "trade_date_dt"])
+                    .join_asof(
+                        fl_ready,
+                        left_on="trade_date_dt",
+                        right_on="fl_dt",
+                        by="symbol",
+                        strategy="backward",
+                        allow_exact_matches=False,
+                    )
+                    .drop("fl_dt")
+                )
+            else:
+                panel = panel.with_columns(pl.lit(None).cast(pl.Float64).alias("pit_float_usd"))
+        else:
+            panel = panel.with_columns(pl.lit(None).cast(pl.Float64).alias("pit_float_usd"))
+
+        panel = panel.with_columns(
+            [
+                pl.when(pl.col("pit_shares_out").is_not_null() & (pl.col("pit_shares_out") > 0))
+                .then((pl.col("pit_short_shares") / pl.col("pit_shares_out")).clip(0.0, 2.0))
+                .otherwise(0.0)
+                .alias("pit_si_to_shares"),
+                pl.when(pl.col("pit_shares_out").is_not_null() & (pl.col("pit_shares_out") > 0))
+                .then((pl.col("raw_open") * pl.col("pit_shares_out")).clip(lower_bound=1.0).log())
+                .when(pl.col("pit_float_usd").is_not_null() & (pl.col("pit_float_usd") > 0))
+                .then(pl.col("pit_float_usd").clip(lower_bound=1.0).log())
+                .otherwise(21.0)
+                .alias("pit_log_mktcap"),
+            ]
+        )
+
+        # 6. df6_regsho_threshold_pit (effective_trade_date == trade_date & published <= open_utc_s)
+        df6_pq = root / "derived" / "df6_regsho_threshold_pit.parquet"
+        if df6_pq.is_file():
+            sql_df6 = (
+                "SELECT UPPER(symbol) AS symbol, "
+                "CAST(effective_trade_date AS VARCHAR) AS trade_date, "
+                "CAST(published_ts_utc AS VARCHAR) AS published_ts_utc "
+                "FROM read_parquet(?) "
+                "WHERE CAST(effective_trade_date AS VARCHAR) >= ? "
+                "AND CAST(effective_trade_date AS VARCHAR) <= ?"
+            )
+            df6_df, sqlglot_audits["df6_regsho_threshold_pit"] = _exec_validated_duckdb_polars(
+                con, sql_df6, [str(df6_pq), start_iso, end_iso]
+            )
+            tables_joined.append("df6_regsho_threshold_pit")
+            if not df6_df.is_empty():
+                pub_s = [
+                    int(dt_p.timestamp()) if (dt_p := _parse_utc_timestamp(x)) is not None else None
+                    for x in df6_df["published_ts_utc"].to_list()
+                ]
+                df6_ready = (
+                    df6_df.with_columns(pl.Series("pub_utc_s", pub_s, dtype=pl.Int64))
+                    .join(open_map_df, on="trade_date", how="inner")
+                    .filter(
+                        pl.col("pub_utc_s").is_null()
+                        | (pl.col("pub_utc_s") <= pl.col("open_utc_s"))
+                    )
+                    .select(["symbol", "trade_date"])
+                    .unique()
+                    .with_columns(pl.lit(1).cast(pl.Int8).alias("regsho_restricted_pit"))
+                )
+                panel = panel.join(df6_ready, on=["symbol", "trade_date"], how="left").with_columns(
+                    pl.col("regsho_restricted_pit").fill_null(0).cast(pl.Int8)
+                )
+            else:
+                panel = panel.with_columns(pl.lit(0).cast(pl.Int8).alias("regsho_restricted_pit"))
+        else:
+            panel = panel.with_columns(pl.lit(0).cast(pl.Int8).alias("regsho_restricted_pit"))
+
+        # 7. alfred_macro_vintages (strictly observation_date < trade_date & vintage_date <= wall)
+        alf_pq = root / "public-tables" / "alfred_macro_vintages.parquet"
+        if alf_pq.is_file():
+            sql_alf = (
+                "SELECT CAST(series_id AS VARCHAR) AS series_id, "
+                "CAST(observation_date AS VARCHAR) AS obs_date, "
+                "CAST(vintage_date AS VARCHAR) AS vintage_date, "
+                "CAST(value AS DOUBLE) AS value "
+                "FROM read_parquet(?) "
+                "WHERE CAST(observation_date AS VARCHAR) <= ? "
+                "AND CAST(vintage_date AS VARCHAR) <= ? AND value IS NOT NULL"
+            )
+            alf_df, sqlglot_audits["alfred_macro_vintages"] = _exec_validated_duckdb_polars(
+                con, sql_alf, [str(alf_pq), end_iso, DISCOVERY_WALL_ISO]
+            )
+            tables_joined.append("alfred_macro_vintages")
+            if not alf_df.is_empty():
+                alf_clean = (
+                    alf_df.sort(["series_id", "obs_date", "vintage_date"])
+                    .unique(subset=["series_id", "obs_date"], keep="last")
+                    .with_columns(pl.col("obs_date").str.to_date("%Y-%m-%d").alias("obs_dt"))
+                )
+                for s_id, col_out, default_v in (
+                    ("VIXCLS", "prev_vix", 18.0),
+                    ("BAMLH0A0HYM2", "prev_hy_oas", 3.5),
+                    ("T10Y2Y", "prev_t10y2y", 0.2),
+                ):
+                    sub_m = (
+                        alf_clean.filter(pl.col("series_id") == s_id)
+                        .select(["obs_dt", pl.col("value").alias(col_out)])
+                        .sort("obs_dt")
+                    )
+                    if s_id == "VIXCLS" and not sub_m.is_empty():
+                        sub_m = sub_m.with_columns(
+                            (
+                                (pl.col(col_out) / pl.col(col_out).shift(5).clip(lower_bound=1.0))
+                                - 1.0
+                            )
+                            .fill_null(0.0)
+                            .alias("prev_vix_5d_chg")
+                        )
+                    if not sub_m.is_empty():
+                        panel = (
+                            panel.sort("trade_date_dt")
+                            .join_asof(
+                                sub_m,
+                                left_on="trade_date_dt",
+                                right_on="obs_dt",
+                                strategy="backward",
+                                allow_exact_matches=False,
+                            )
+                            .drop("obs_dt")
+                            .with_columns(pl.col(col_out).fill_null(default_v))
+                        )
+                        if s_id == "VIXCLS":
+                            panel = panel.with_columns(pl.col("prev_vix_5d_chg").fill_null(0.0))
+                    else:
+                        panel = panel.with_columns(pl.lit(default_v).alias(col_out))
+                        if s_id == "VIXCLS":
+                            panel = panel.with_columns(pl.lit(0.0).alias("prev_vix_5d_chg"))
+            else:
+                panel = panel.with_columns(
+                    [
+                        pl.lit(18.0).alias("prev_vix"),
+                        pl.lit(0.0).alias("prev_vix_5d_chg"),
+                        pl.lit(3.5).alias("prev_hy_oas"),
+                        pl.lit(0.2).alias("prev_t10y2y"),
+                    ]
+                )
+        else:
+            panel = panel.with_columns(
+                [
+                    pl.lit(18.0).alias("prev_vix"),
+                    pl.lit(0.0).alias("prev_vix_5d_chg"),
+                    pl.lit(3.5).alias("prev_hy_oas"),
+                    pl.lit(0.2).alias("prev_t10y2y"),
+                ]
+            )
+    finally:
+        con.close()
+
+    # Fill any missing baseline numeric features cleanly and attach asymmetric eligibility flags
+    panel = (
+        panel.with_columns(
+            [
+                pl.col("coil_5d_20d_range_ratio").fill_null(1.0),
+                pl.col("vdu_5d_20d_ratio").fill_null(1.0),
+                pl.col("prev_close_to_20d_high").fill_null(-0.10),
+                pl.col("prior_ret_5d").fill_null(0.0),
+                pl.col("prior_ret_20d").fill_null(0.0),
+                pl.col("mean_20d_range_pct").fill_null(0.03),
+                pl.col("mean_5d_range_pct_prior").fill_null(0.03),
+            ]
+        )
+        .with_columns(
+            [
+                (
+                    (pl.col("has_dilution_30d_pit") == 0)
+                    & (pl.col("prev_hy_oas") <= 5.5)
+                    & (
+                        (pl.col("has_8k_202_ep_pit") == 1)
+                        | (pl.col("has_8k_101_catalyst_pit") == 1)
+                        | (
+                            (pl.col("coil_5d_20d_range_ratio") <= 0.72)
+                            & (pl.col("vdu_5d_20d_ratio") <= 0.85)
+                            & (pl.col("prev_close_to_20d_high") >= -0.04)
+                        )
+                        | (
+                            (pl.col("open_gap_pct") >= 0.025)
+                            & (
+                                (pl.col("pit_days_to_cover") >= 3.0)
+                                | (pl.col("regsho_restricted_pit") == 1)
+                            )
+                        )
+                    )
+                ).alias("long_setup_eligible"),
+                (
+                    (pl.col("regsho_restricted_pit") == 0)
+                    & (
+                        (
+                            (pl.col("prior_ret_5d") >= 0.18)
+                            & ((pl.col("prev_ret_1d") >= 0.04) | (pl.col("open_gap_pct") >= 0.03))
+                        )
+                        | ((pl.col("has_dilution_30d_pit") == 1) & (pl.col("prior_ret_5d") >= 0.10))
+                        | ((pl.col("prev_vix") >= 22.0) & (pl.col("open_gap_pct") <= -0.015))
+                    )
+                ).alias("short_setup_eligible"),
+            ]
+        )
+        .drop("trade_date_dt")
+        .sort(["trade_date", "symbol"])
+    )
+
+    meta = {
+        "schema_version": "tier0.h111-pit-event-panel.v1",
+        "start_date": start_iso,
+        "end_date": end_iso,
+        "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        "tables_joined": tables_joined,
+        "tables_joined_count": len(tables_joined),
+        "sqlglot_audits": sqlglot_audits,
+        "rows": int(panel.height),
+        "unique_symbols": int(panel["symbol"].n_unique()),
+        "long_eligible_rows": int(panel.filter(pl.col("long_setup_eligible")).height),
+        "short_eligible_rows": int(panel.filter(pl.col("short_setup_eligible")).height),
+        "feature_cols": list(H111_FEATURE_COLS),
+    }
+    return panel, meta
+
+
 __all__ = [
     "BAR_DURATION_NS",
     "CATEGORY_TO_ENGINE_ARCHETYPE",
@@ -3197,6 +3955,7 @@ __all__ = [
     "EXTREME_MOVER_BASKET_SYMBOLS",
     "EXTREME_MOVER_CATEGORIES",
     "FEATURE_COLS",
+    "H111_FEATURE_COLS",
     "INVERSE_HEDGE_SYMBOLS",
     "MAX_PREWALL_DATE",
     "MarketRegimeActor",
@@ -3214,6 +3973,7 @@ __all__ = [
     "WARMUP_BARS",
     "assert_pre_wall_date",
     "assert_pre_wall_ns",
+    "build_h111_pit_event_panel",
     "build_prewall_early_mover_session_panel",
     "classify_extreme_mover_category",
     "classify_potential_category",
