@@ -2712,6 +2712,21 @@ def compute_first_hint_unusual_volume_movers(
                 sync_state=sync_state,
             )
         )
+        row_sess = str(row.get("session") or "RTH")
+        early_bp = _build_volume_breakpoint_payload(
+            row, active_session=row_sess, chg=chg, thresholds=None
+        )
+        is_rocket = _is_early_momentum_rocket(
+            row,
+            px=px,
+            dollar_vol=dollar_vol,
+            spread_bps=spread_bps,
+            chg=chg,
+            tod_rvol=float(early_bp["tod_rvol"]),
+            bar_vol_ratio=float(early_bp["bar_vol_ratio"]),
+            vol_buildup=float(early_bp["vol_buildup_ratio"]),
+        )
+        record["early_momentum_rocket"] = is_rocket
         anomalies.append(record)
         if pre_parabolic:
             first_hint.append(record)
@@ -4280,6 +4295,21 @@ class ExtremeMoverScanner:
 
             daily_rvol = (dvol / base_vol) if base_vol > 0.0 else 0.0
             tod_rvol = (daily_rvol / elapsed_frac) if daily_rvol > 0.0 else 0.0
+            landscape_rocket_ok = (
+                px >= 2.0
+                and dollar_vol >= 2_000_000.0
+                and (spread_bps is None or float(spread_bps) <= 35.0)
+                and abs(daily_pct) >= 3.0
+                and tod_rvol >= 2.5
+            )
+            early_rocket_flag = bool(
+                landscape_rocket_ok
+                and (
+                    px < 10.0
+                    or abs(daily_pct) >= 12.0
+                    or (adv20_val is not None and 0.0 < adv20_val < 1_000_000.0)
+                )
+            )
 
             snap_meta[sym] = {
                 "prev_close": prev_close,
@@ -4295,6 +4325,7 @@ class ExtremeMoverScanner:
                 "spread_bps": spread_bps,
                 "split_adjusted": split_adjusted,
                 "split_factor": split_factor,
+                "early_momentum_rocket": early_rocket_flag,
                 "exchange": tv_ex,
                 "side": "BUY" if daily_pct >= 0.0 else "SELL",
                 "session": sess,
@@ -4372,6 +4403,7 @@ class ExtremeMoverScanner:
                 "split_adjusted": split_adjusted,
                 "split_factor": split_factor,
                 "low_rvol_demoted": low_rvol_demoted,
+                "early_momentum_rocket": early_rocket_flag,
                 "score": round(whole_score, 2),
             }
             if spread_bps is not None and float(spread_bps) > 500.0:
@@ -4395,8 +4427,8 @@ class ExtremeMoverScanner:
                 and dollar_vol >= self.early_mover_min_dollar_vol
             )
             if (
-                (early_move_ok or large_cap_early_ok or flagship_early_ok)
-                and vwap_aligned
+                (early_move_ok or large_cap_early_ok or flagship_early_ok or landscape_rocket_ok)
+                and (vwap_aligned or early_rocket_flag)
                 and spread_ok_early
             ):
                 open_expand = (
@@ -4672,7 +4704,8 @@ class ExtremeMoverScanner:
             *lc_sweep[:6],
             *full_market_top,
         ):
-            if _f(row.get("last_price"), 0.0) < self.min_price:
+            r_px = _f(row.get("last_price"), 0.0)
+            if r_px < self.min_price and not bool(row.get("early_momentum_rocket")):
                 continue
             s_sym = str(row["symbol"])
             if s_sym not in seen_sweep_syms:
@@ -4705,8 +4738,16 @@ class ExtremeMoverScanner:
             if abs(_f((sweep_snap_meta.get(f_sym) or {}).get("daily_change_pct"), 0.0)) >= 3.0
             and _f((sweep_snap_meta.get(f_sym) or {}).get("dollar_vol"), 0.0) >= self.min_dollar_vol
         }
+        landscape_rockets = {
+            str(r["symbol"]).strip().upper()
+            for r in early_stage_top
+            if bool(r.get("early_momentum_rocket")) and r.get("symbol")
+        }
         priority_enrichment = sorted(
-            pins | flagship_movers | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
+            pins
+            | flagship_movers
+            | landscape_rockets
+            | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
         bars_map, trf_stats = self._enrich_sip(
@@ -4901,7 +4942,12 @@ class ExtremeMoverScanner:
             observed = _ga(sb[-1], "timestamp") if sb else None
             bar_close = observed + timedelta(minutes=1) if observed is not None else None
             px = float(sb[-1].close) if sb else float(meta["price"])
-            if px < self.min_price and sym not in pins:
+            sm = sweep_snap_meta.get(sym) or {}
+            if (
+                px < self.min_price
+                and sym not in pins
+                and not (px >= 2.0 and bool(sm.get("early_momentum_rocket")))
+            ):
                 continue
             bmv = (
                 ((float(sb[-1].close) / float(sb[0].open)) - 1.0) * 100.0
@@ -4914,7 +4960,6 @@ class ExtremeMoverScanner:
                 if snap_prev_close is not None and snap_prev_close > 0.0 and px > 0.0
                 else None
             )
-            sm = sweep_snap_meta.get(sym) or {}
             is_split_adj = bool(sm.get("split_adjusted", False))
             if is_split_adj and daily_mv is not None:
                 mv = daily_mv
@@ -6267,6 +6312,130 @@ def _build_lossless_protection_payload(
     }
 
 
+def _resolve_mtf_mega_trend(
+    sym: str,
+    row: Mapping[str, Any],
+    mtf_sum: Mapping[str, Any],
+    bars_seq: Sequence[Any] | None,
+    *,
+    side: str,
+) -> dict[str, Any]:
+    """Resolve 5-interval (1m/5m/15m/1h/1D) MTF mega-trend agreement cleanly."""
+    explicit = row.get("mtf_mega_trend")
+    if isinstance(explicit, Mapping) and "aligned_intervals_count" in explicit:
+        aligned_cnt = max(0, min(5, int(explicit.get("aligned_intervals_count") or 0)))
+        direction = str(explicit.get("direction") or "NEUTRAL").strip().upper()
+        if direction not in {"LONG", "SHORT", "NEUTRAL"}:
+            direction = "NEUTRAL"
+        return disc.classify_mtf_mega_trend(
+            intervals_aligned_long=aligned_cnt if direction == "LONG" else 0,
+            intervals_aligned_short=aligned_cnt if direction == "SHORT" else 0,
+            side=side,
+        )
+
+    votes = mtf_sum.get("per_interval_votes")
+    if isinstance(votes, Mapping) and votes:
+        return disc.classify_mtf_mega_trend(per_interval_votes=votes, side=side)
+
+    if bars_seq:
+        conv_res = _bars_seq_to_polars_1m(sym, bars_seq)
+        if conv_res is not None:
+            df_1m, is_prewall = conv_res
+            try:
+                return disc.evaluate_causal_mtf_mega_trend(
+                    df_1m,
+                    symbol=sym,
+                    fail_closed_postwall=is_prewall,
+                    observational_only=not is_prewall,
+                )
+            except (ValueError, TypeError, RuntimeError):
+                pass
+
+    long_n = _first_int(mtf_sum, "intervals_aligned_long")
+    short_n = _first_int(mtf_sum, "intervals_aligned_short")
+    if long_n is None and short_n is None:
+        raw_cnt = _first_int(row, "mtf_aligned_count")
+        if raw_cnt is not None:
+            if side == "SELL":
+                short_n = raw_cnt
+            else:
+                long_n = raw_cnt
+    return disc.classify_mtf_mega_trend(
+        intervals_aligned_long=long_n,
+        intervals_aligned_short=short_n,
+        mtf_alignment_score=_safe_finite(
+            mtf_sum.get("mtf_alignment_score")
+            if mtf_sum.get("mtf_alignment_score") is not None
+            else row.get("mtf_alignment_score")
+        ),
+        side=side,
+    )
+
+
+def _is_early_momentum_rocket(
+    row: Mapping[str, Any],
+    *,
+    px: float | None,
+    dollar_vol: float | None,
+    spread_bps: float | None,
+    chg: float,
+    tod_rvol: float,
+    bar_vol_ratio: float,
+    vol_buildup: float,
+) -> bool:
+    """Identify RETO-archetype early-stage landscape velocity rockets down to $2.00."""
+    if px is None or px < 2.0 or dollar_vol is None or dollar_vol < 2_000_000.0:
+        return False
+    if spread_bps is not None and spread_bps > 35.0:
+        return False
+    if bool(row.get("early_momentum_rocket")):
+        return True
+    vel_ok = abs(chg) >= 3.0 and (tod_rvol >= 2.5 or bar_vol_ratio >= 2.5 or vol_buildup >= 1.8)
+    if not vel_ok:
+        return False
+    adv20 = _safe_finite(row.get("adv_20"))
+    thin_prior_adv20 = bool(
+        row.get("thin_prior_adv20")
+        or (adv20 is not None and 0.0 < adv20 < 1_000_000.0 and tod_rvol >= 5.0)
+    )
+    return bool(px < 10.0 or abs(chg) >= 12.0 or thin_prior_adv20)
+
+
+def _build_lossless_1000rpm_plan(
+    *,
+    early_momentum_rocket: bool,
+    rev_stage: str,
+    qual_tier: str,
+) -> dict[str, Any]:
+    """Build 1000 RPM Wave-12E dynamic lossless gain-protect policy metadata."""
+    is_rocket_or_t3 = early_momentum_rocket or qual_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    cadence_secs = 0.60 if early_momentum_rocket else 0.75
+    if early_momentum_rocket:
+        fast_profile = "FAST_SELL_5S_8S_LANDSCAPE_ROCKET"
+    elif rev_stage == "AT_DECISIVE_REVERSAL":
+        fast_profile = "FAST_SELL_5S_8S_RECONCILE"
+    else:
+        fast_profile = "FAST_SELL_5S_8S_INSTITUTIONAL"
+
+    if is_rocket_or_t3:
+        size_policy = "TIER_3_ROCKET_QTY1_OR_CAPPED"
+    elif qual_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID":
+        size_policy = "TIER_1_SCALED_INSTITUTIONAL"
+    else:
+        size_policy = "TIER_2_MID_CAP_SCALED"
+
+    return {
+        "venue_profile": "ALPACA_PAPER_1000",
+        "max_rpm": 1000,
+        "exit_reserve_rpm": 100,
+        "ratchet_cadence_secs": cadence_secs,
+        "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+        "fast_sell_reentry_profile": fast_profile,
+        "size_cap_policy": size_policy,
+        "unprotected_shares_count": 0,
+    }
+
+
 def build_grand_market_ranking(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -6368,34 +6537,55 @@ def build_grand_market_ranking(
         vol_bp = _build_volume_breakpoint_payload(
             row, active_session=sess_u, chg=chg, thresholds=cal_thr
         )
+        mtf_mega = _resolve_mtf_mega_trend(
+            sym,
+            row,
+            mtf_sum,
+            (bars_map or {}).get(sym),
+            side=eff_side,
+        )
+        is_rocket = _is_early_momentum_rocket(
+            row,
+            px=px,
+            dollar_vol=dollar_vol,
+            spread_bps=spread_bps,
+            chg=chg,
+            tod_rvol=float(vol_bp["tod_rvol"]),
+            bar_vol_ratio=float(vol_bp["bar_vol_ratio"]),
+            vol_buildup=float(vol_bp["vol_buildup_ratio"]),
+        )
+        rocket_mtf_ok = bool(
+            is_rocket
+            and mtf_mega["aligned"]
+            and px is not None
+            and px >= 2.0
+            and dollar_vol is not None
+            and dollar_vol >= 2_000_000.0
+            and (spread_bps is None or spread_bps <= 35.0)
+        )
 
         disarm_reasons: list[str] = []
-        if px is None or px < 5.0:
+        if px is None or px < 2.0:
             disarm_reasons.append(f"PENNY_OR_INVALID_PRICE(${px or 0.0:.2f})")
-        elif px < 10.0 and (dollar_vol is None or dollar_vol < 10_000_000.0):
+        elif px < 5.0 and not rocket_mtf_ok:
+            disarm_reasons.append(f"PENNY_OR_SUB5_UNVERIFIED(${px:.2f})")
+        elif px < 10.0 and not is_rocket and (dollar_vol is None or dollar_vol < 10_000_000.0):
             disarm_reasons.append(f"SUB10_LOW_LIQUIDITY(${px:.2f})")
         if spread_bps is not None and spread_bps > 35.0:
             disarm_reasons.append(f"WIDE_SPREAD_NOISE({spread_bps:.1f}bps)")
-        if dollar_vol is None or dollar_vol < 5_000_000.0:
+        min_dvol = 2_000_000.0 if is_rocket else 5_000_000.0
+        if dollar_vol is None or dollar_vol < min_dvol:
             disarm_reasons.append(f"ILLIQUID_DOLLAR_VOL(${(dollar_vol or 0.0) / 1e6:.2f}M)")
         if hist_tier == "NEGATIVE_PREWALL_EDGE":
             disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
         for dr in dec.get("disarm_reasons") or ():
             dr_s = str(dr)
-            if dr_s.startswith("LOW_DECISIVE_SCORE") and rev_stage != "NONE":
+            if dr_s.startswith("LOW_DECISIVE_SCORE") and (rev_stage != "NONE" or rocket_mtf_ok):
                 continue
             if dr_s.startswith("COUNTER_REGIME_NO_EDGE") and rev_stage == "AT_DECISIVE_REVERSAL":
                 continue
             if dr_s not in disarm_reasons:
                 disarm_reasons.append(dr_s)
-        if (
-            rev_stage == "NONE"
-            and float(dec["decisive_confidence_score"]) < 65.0
-            and not any(r.startswith("LOW_DECISIVE_SCORE") for r in disarm_reasons)
-        ):
-            disarm_reasons.append(
-                f"LOW_DECISIVE_SCORE({float(dec['decisive_confidence_score']):.1f}<65)"
-            )
 
         qual_tier = str(dec["symbol_quality_tier"])
         per_sym_qual = (
@@ -6404,6 +6594,11 @@ def build_grand_market_ranking(
             else (0.78 if qual_tier == "TIER_2_MID_INSTITUTIONAL_LIQUID" else 0.35)
         )
         dec_conf = float(dec["decisive_confidence_score"])
+        mtf_boost = (
+            12.0
+            if mtf_mega["mega_trend_tier"] == "UNANIMOUS_5_OF_5_MEGA_TREND"
+            else (7.0 if mtf_mega["mega_trend_tier"] == "STRONG_4_OF_5_MEGA_TREND" else 0.0)
+        )
         pb_conf_pct = float(pb_stats["playback_confidence"]) * 100.0
         prox_score = float(rev_conv["reversal_proximity_score"])
         if rev_stage == "AT_DECISIVE_REVERSAL":
@@ -6419,8 +6614,17 @@ def build_grand_market_ranking(
             )
             opp_track = "APPROACHING_REVERSAL_POINT"
         else:
-            conf_score = round(min(100.0, 0.72 * dec_conf + 0.28 * pb_conf_pct), 2)
+            conf_score = round(min(100.0, 0.72 * dec_conf + 0.28 * pb_conf_pct + mtf_boost), 2)
             opp_track = "EARLY_MOMENTUM_IGNITION"
+
+        if (
+            rev_stage == "NONE"
+            and conf_score < 65.0
+            and dec_conf < 65.0
+            and not rocket_mtf_ok
+            and not any(r.startswith("LOW_DECISIVE_SCORE") for r in disarm_reasons)
+        ):
+            disarm_reasons.append(f"LOW_DECISIVE_SCORE({dec_conf:.1f}<65)")
 
         edge_pts = (
             12.0
@@ -6442,9 +6646,18 @@ def build_grand_market_ranking(
         )
 
         is_disarmed = bool(disarm_reasons)
+        mtf_priority_mult = (
+            1.12
+            if mtf_mega["mega_trend_tier"] == "UNANIMOUS_5_OF_5_MEGA_TREND"
+            else (1.05 if mtf_mega["mega_trend_tier"] == "STRONG_4_OF_5_MEGA_TREND" else 0.94)
+        )
         raw_prod = max(
             1e-6,
-            (conf_score / 100.0) * (opp_qual_score / 100.0) * per_sym_qual * credibility,
+            (conf_score / 100.0)
+            * (opp_qual_score / 100.0)
+            * per_sym_qual
+            * credibility
+            * mtf_priority_mult,
         )
         if is_disarmed:
             conf_tier = "DISARMED_FALSE_ALARM"
@@ -6490,6 +6703,47 @@ def build_grand_market_ranking(
             ),
         )
 
+        lossless_1000rpm = _build_lossless_1000rpm_plan(
+            early_momentum_rocket=is_rocket,
+            rev_stage=rev_stage,
+            qual_tier=qual_tier,
+        )
+        in_landscape = (
+            not is_disarmed
+            and px is not None
+            and px >= 2.0
+            and dollar_vol is not None
+            and dollar_vol >= 2_000_000.0
+            and (spread_bps is None or spread_bps <= 35.0)
+            and (
+                is_rocket
+                or bool(vol_bp["extreme_early_vol_breakpoint"])
+                or float(vol_bp["tod_rvol"]) >= 2.5
+                or abs(chg) >= 5.0
+            )
+        )
+        in_high_liq_mid_large = (
+            not is_disarmed
+            and not is_rocket
+            and px is not None
+            and px >= 10.0
+            and dollar_vol is not None
+            and dollar_vol >= 25_000_000.0
+            and (spread_bps is None or spread_bps <= 18.0)
+            and qual_tier in {"TIER_1_MEGA_FLAGSHIP_LIQUID", "TIER_2_MID_INSTITUTIONAL_LIQUID"}
+        )
+        memberships: list[str] = []
+        if not is_disarmed:
+            if mtf_mega["aligned"]:
+                memberships.append("mega_trend_mtf_unanimous")
+            if in_landscape:
+                memberships.append("landscape_extreme_movers")
+            if in_high_liq_mid_large:
+                memberships.append("lossless_high_liq_mid_large_caps")
+            track_key = opp_track.lower()
+            if track_key not in memberships:
+                memberships.append(track_key)
+
         entry_obj: dict[str, Any] = {
             "grand_rank": None,
             "symbol": sym,
@@ -6502,6 +6756,10 @@ def build_grand_market_ranking(
             "confidence_tier": conf_tier,
             "opportunity_quality_score": opp_qual_score,
             "symbol_quality_tier": qual_tier,
+            "mtf_mega_trend": mtf_mega,
+            "list_memberships": memberships,
+            "early_momentum_rocket": is_rocket,
+            "lossless_1000rpm_plan": lossless_1000rpm,
             "playback_scarcity": pb_stats,
             "volume_breakpoint": vol_bp,
             "reversal_convergence": rev_conv,
@@ -6510,6 +6768,8 @@ def build_grand_market_ranking(
             "disarm_reasons": disarm_reasons,
             "_sort_spread": spread_bps if spread_bps is not None else 999.0,
             "_sort_dvol": dollar_vol or 0.0,
+            "_in_landscape": in_landscape,
+            "_in_high_liq_mid_large": in_high_liq_mid_large,
         }
         if is_disarmed:
             disarmed_pool.append(entry_obj)
@@ -6538,7 +6798,41 @@ def build_grand_market_ranking(
     all_ranked = [_clean(r, idx) for idx, r in enumerate(ranked_pool, 1)]
     disarmed_candidates = [_clean(r, None) for r in disarmed_pool]
 
+    mega_trend_unanimous = sorted(
+        [r for r in all_ranked if bool(r["mtf_mega_trend"].get("aligned"))],
+        key=lambda r: (
+            -int(r["mtf_mega_trend"].get("aligned_intervals_count") or 0),
+            -float(r["grand_rank_score"]),
+            str(r["symbol"]),
+        ),
+    )
+    landscape_extreme_movers = [
+        _clean(r, r_idx)
+        for r_idx, r in enumerate(
+            [item for item in ranked_pool if bool(item.get("_in_landscape"))], 1
+        )
+    ]
+    for item in landscape_extreme_movers:
+        orig_rank = next(
+            (a["grand_rank"] for a in all_ranked if a["symbol"] == item["symbol"]),
+            item["grand_rank"],
+        )
+        item["grand_rank"] = orig_rank
+    lossless_high_liq_mid_large_caps = [
+        _clean(r, r_idx)
+        for r_idx, r in enumerate(
+            [item for item in ranked_pool if bool(item.get("_in_high_liq_mid_large"))], 1
+        )
+    ]
+    for item in lossless_high_liq_mid_large_caps:
+        orig_rank = next(
+            (a["grand_rank"] for a in all_ranked if a["symbol"] == item["symbol"]),
+            item["grand_rank"],
+        )
+        item["grand_rank"] = orig_rank
+
     tracks = {
+        "mega_trend_mtf_unanimous": mega_trend_unanimous,
         "early_momentum_ignition": [
             r for r in all_ranked if r["opportunity_track"] == "EARLY_MOMENTUM_IGNITION"
         ],
@@ -6562,6 +6856,9 @@ def build_grand_market_ranking(
         "summary": {
             "total_candidates": len(merged),
             "top_ranked_count": len(top_candidates),
+            "mega_trend_unanimous_count": len(mega_trend_unanimous),
+            "landscape_extreme_movers_count": len(landscape_extreme_movers),
+            "lossless_high_liq_mid_large_caps_count": len(lossless_high_liq_mid_large_caps),
             "early_momentum_count": len(tracks["early_momentum_ignition"]),
             "at_reversal_count": len(tracks["at_decisive_reversal"]),
             "approaching_reversal_count": len(tracks["approaching_reversal_point"]),
@@ -6572,6 +6869,8 @@ def build_grand_market_ranking(
             "primary_focus_symbol": top_candidates[0]["symbol"] if top_candidates else None,
         },
         "top_candidates": top_candidates,
+        "landscape_extreme_movers": landscape_extreme_movers,
+        "lossless_high_liq_mid_large_caps": lossless_high_liq_mid_large_caps,
         "tracks": tracks,
         "disarmed_candidates": disarmed_candidates,
     }

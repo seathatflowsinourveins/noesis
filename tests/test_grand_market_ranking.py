@@ -823,3 +823,383 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
     assert snap["approaching_reversals"][0]["symbol"] == "AMD"
     assert snap["tv_sync_status"]["grand_rank_alerts_count"] == alerts_doc["alerts_count"]
     assert snap["tv_sync_status"]["zero_cdp"] is True
+
+
+def test_causal_mtf_mega_trend_unanimous_5_of_5_and_pit() -> None:
+    """Causal 1m/5m/15m/1h/1D mega-trend detects 5/5 unanimous trend & enforces PIT."""
+    rows: list[dict[str, Any]] = []
+    # Day 1 prior baseline close around 5.00
+    d1_start = datetime.fromisoformat("2026-10-14T09:30:00-04:00")
+    for m in range(390):
+        ts = d1_start + timedelta(minutes=m)
+        px = 4.90 + m * 0.00025
+        rows.append(
+            {
+                "symbol": "RETO",
+                "t_ns": int(ts.astimezone(UTC).timestamp()) * 1_000_000_000,
+                "o": px,
+                "h": px + 0.02,
+                "l": px - 0.02,
+                "c": px,
+                "v": 1500.0,
+            }
+        )
+    # Day 2 steady 120m bull climb above prior close, VWAP & EMAs across 1m/5m/15m/1h/1D
+    d2_start = datetime.fromisoformat("2026-10-15T09:30:00-04:00")
+    for m in range(120):
+        ts = d2_start + timedelta(minutes=m)
+        px = 5.48 + m * 0.012
+        rows.append(
+            {
+                "symbol": "RETO",
+                "t_ns": int(ts.astimezone(UTC).timestamp()) * 1_000_000_000,
+                "o": px - 0.005,
+                "h": px + 0.015,
+                "l": px - 0.01,
+                "c": px + 0.005,
+                "v": 15_000.0 + m * 120.0,
+            }
+        )
+    df = pl.DataFrame(rows)
+    res = disc.evaluate_causal_mtf_mega_trend(df, symbol="RETO")
+    assert res["aligned"] is True
+    assert res["aligned_intervals_count"] == 5
+    assert res["total_intervals"] == 5
+    assert res["agreement_ratio"] == 1.0
+    assert res["mega_trend_tier"] == "UNANIMOUS_5_OF_5_MEGA_TREND"
+    assert res["direction"] == "LONG"
+
+    post_df = df.with_columns((pl.col("t_ns") + 10 * 86_400 * 1_000_000_000).alias("t_ns"))
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_causal_mtf_mega_trend(post_df, symbol="RETO")
+
+
+def test_reto_early_momentum_rocket_and_dual_list_separation() -> None:
+    """RETO rocket ($5.48->$14.54, 5/5 MTF, 6.9bps) enters landscape; mid-large caps separate."""
+    candidates = [
+        {
+            "symbol": "RETO",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 6.30,
+            "prior_close": 5.48,
+            "daily_change_pct": 14.96,
+            "dollar_vol": 372_000_000.0,
+            "spread_bps": 6.9,
+            "tod_rvol": 28.5,
+            "bar_vol_ratio": 5.8,
+            "vol_zscore": 4.9,
+            "vol_buildup_ratio": 3.4,
+            "adv_20": 350_000.0,
+            "thin_prior_adv20": True,
+            "natr_pct": 0.045,
+            "mtf_summary": {
+                "mtf_alignment_score": 96.0,
+                "intervals_aligned_long": 5,
+                "intervals_aligned_short": 0,
+                "intervals_available_count": 5,
+                "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+            },
+            "historical_context": {
+                "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+                "n_ignition_events": 12,
+                "n_reconcile_events": 4,
+            },
+        },
+        {
+            "symbol": "RETO_EXP",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 14.54,
+            "prior_close": 5.48,
+            "daily_change_pct": 165.33,
+            "dollar_vol": 372_000_000.0,
+            "spread_bps": 6.9,
+            "tod_rvol": 42.0,
+            "bar_vol_ratio": 6.4,
+            "vol_zscore": 5.2,
+            "vol_buildup_ratio": 4.1,
+            "adv_20": 350_000.0,
+            "thin_prior_adv20": True,
+            "natr_pct": 0.060,
+            "mtf_summary": {
+                "mtf_alignment_score": 98.0,
+                "intervals_aligned_long": 5,
+                "intervals_aligned_short": 0,
+                "intervals_available_count": 5,
+                "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+            },
+            "historical_context": {
+                "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+                "n_ignition_events": 12,
+                "n_reconcile_events": 4,
+            },
+        },
+        {
+            "symbol": "NVDA",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 142.0,
+            "daily_change_pct": 4.8,
+            "dollar_vol": 480_000_000.0,
+            "spread_bps": 3.0,
+            "tod_rvol": 3.9,
+            "bar_vol_ratio": 4.4,
+            "vol_zscore": 3.5,
+            "vol_buildup_ratio": 2.5,
+            "natr_pct": 0.016,
+            "is_flagship_liquid": True,
+            "mtf_summary": {
+                "mtf_alignment_score": 94.0,
+                "intervals_aligned_long": 5,
+                "intervals_aligned_short": 0,
+                "intervals_available_count": 5,
+                "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+            },
+            "historical_context": {
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "n_ignition_events": 35,
+                "n_reconcile_events": 12,
+                "ignition_1r_hit_rate": 0.62,
+                "ignition_stop_survival_rate": 0.86,
+            },
+        },
+        {
+            "symbol": "ANT",
+            "exchange": "NYSE",
+            "side": "BUY",
+            "last_price": 42.50,
+            "daily_change_pct": 5.1,
+            "dollar_vol": 65_000_000.0,
+            "spread_bps": 9.5,
+            "tod_rvol": 3.1,
+            "bar_vol_ratio": 3.3,
+            "vol_zscore": 2.7,
+            "vol_buildup_ratio": 2.1,
+            "natr_pct": 0.019,
+            "mtf_summary": {
+                "mtf_alignment_score": 84.0,
+                "intervals_aligned_long": 4,
+                "intervals_aligned_short": 0,
+                "intervals_available_count": 5,
+                "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 0},
+            },
+            "historical_context": {
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "n_ignition_events": 20,
+                "n_reconcile_events": 6,
+            },
+        },
+        {
+            "symbol": "SLGL",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 8.40,
+            "daily_change_pct": 45.0,
+            "dollar_vol": 18_000_000.0,
+            "spread_bps": 218.0,
+            "tod_rvol": 12.0,
+            "mtf_summary": {
+                "mtf_alignment_score": 90.0,
+                "intervals_aligned_long": 5,
+                "intervals_aligned_short": 0,
+                "intervals_available_count": 5,
+            },
+        },
+        {
+            "symbol": "MU",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 98.0,
+            "daily_change_pct": 3.0,
+            "dollar_vol": 120_000_000.0,
+            "spread_bps": 5.0,
+            "tod_rvol": 2.6,
+            "historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+        },
+    ]
+
+    doc = scanner.build_grand_market_ranking(
+        candidates,
+        market_indicator_mtf_sync={"mtf_sync_state": "STRONG_LONG"},
+        macro_regime=1,
+        active_session="RTH",
+        universe_scanned=12500,
+    )
+
+    summary = doc["summary"]
+    assert summary["mega_trend_unanimous_count"] == 4
+    assert summary["landscape_extreme_movers_count"] == 4
+    assert summary["lossless_high_liq_mid_large_caps_count"] == 2
+    assert summary["disarmed_count"] == 2
+
+    landscape_syms = [r["symbol"] for r in doc["landscape_extreme_movers"]]
+    mid_large_syms = [r["symbol"] for r in doc["lossless_high_liq_mid_large_caps"]]
+    mega_syms = [r["symbol"] for r in doc["tracks"]["mega_trend_mtf_unanimous"]]
+    disarmed_syms = {r["symbol"] for r in doc["disarmed_candidates"]}
+
+    assert "RETO" in landscape_syms
+    assert "RETO_EXP" in landscape_syms
+    assert "RETO" in mega_syms
+    assert "RETO_EXP" in mega_syms
+    assert "RETO" not in mid_large_syms
+    assert "RETO_EXP" not in mid_large_syms
+    assert set(mid_large_syms) == {"NVDA", "ANT"}
+    assert disarmed_syms == {"SLGL", "MU"}
+
+    by_sym = {r["symbol"]: r for r in doc["top_candidates"]}
+    reto = by_sym["RETO"]
+    assert reto["early_momentum_rocket"] is True
+    assert reto["mtf_mega_trend"]["mega_trend_tier"] == "UNANIMOUS_5_OF_5_MEGA_TREND"
+    assert reto["lossless_1000rpm_plan"]["ratchet_cadence_secs"] == 0.60
+    assert reto["lossless_1000rpm_plan"]["exit_reserve_rpm"] == 100
+    assert reto["lossless_1000rpm_plan"]["size_cap_policy"] == "TIER_3_ROCKET_QTY1_OR_CAPPED"
+    assert reto["lossless_1000rpm_plan"]["unprotected_shares_count"] == 0
+    assert "landscape_extreme_movers" in reto["list_memberships"]
+    assert "mega_trend_mtf_unanimous" in reto["list_memberships"]
+    assert "lossless_high_liq_mid_large_caps" not in reto["list_memberships"]
+
+    nvda = by_sym["NVDA"]
+    assert nvda["early_momentum_rocket"] is False
+    assert nvda["lossless_1000rpm_plan"]["ratchet_cadence_secs"] == 0.75
+    assert "lossless_high_liq_mid_large_caps" in nvda["list_memberships"]
+    assert doc["top_candidates"][0]["symbol"] == "NVDA"
+
+
+def test_scanner_sweep_preserves_reto_rocket_and_quarantines_wide_spread(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full-market sweep admits $6.30 RETO rocket into landscape & quarantines SLGL."""
+    now_utc = datetime(2026, 10, 15, 14, 40, tzinfo=UTC)
+    bars_start = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=25)
+
+    def _make_bars(base_px: float, drift: float, vol: float) -> list[SimpleNamespace]:
+        return [
+            SimpleNamespace(
+                timestamp=bars_start + timedelta(minutes=idx),
+                open=(px := base_px + idx * drift) - 0.03,
+                high=px + 0.08,
+                low=px - 0.05,
+                close=px,
+                volume=vol * (4.0 if idx == 24 else 1.0),
+            )
+            for idx in range(25)
+        ]
+
+    bars_by_sym = {
+        "SPY": _make_bars(580.0, 0.05, 50_000.0),
+        "QQQ": _make_bars(500.0, 0.06, 45_000.0),
+        "SOXX": _make_bars(230.0, 0.04, 25_000.0),
+        "RSP": _make_bars(175.0, 0.02, 15_000.0),
+        "NVDA": _make_bars(138.0, 0.22, 120_000.0),
+        "RETO": _make_bars(5.48, 0.034, 800_000.0),
+        "SLGL": _make_bars(7.00, 0.05, 100_000.0),
+    }
+
+    def _snap(
+        px: float, prev: float, dvol: float, bid: float, ask: float, pvol: float
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            latest_trade=SimpleNamespace(price=px),
+            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask),
+            daily_bar=SimpleNamespace(
+                open=prev * 1.01, high=px + 0.1, low=prev, close=px, volume=dvol, vwap=px * 0.96
+            ),
+            previous_daily_bar=SimpleNamespace(
+                close=prev, volume=pvol, timestamp=now_utc - timedelta(days=1)
+            ),
+        )
+
+    snaps = {
+        "SPY": _snap(581.2, 578.0, 15_000_000.0, 581.18, 581.22, 12_000_000.0),
+        "QQQ": _snap(501.5, 498.0, 12_000_000.0, 501.48, 501.52, 10_000_000.0),
+        "SOXX": _snap(231.0, 229.0, 2_000_000.0, 230.97, 231.03, 1_500_000.0),
+        "RSP": _snap(175.5, 174.8, 1_500_000.0, 175.48, 175.52, 1_200_000.0),
+        "NVDA": _snap(143.5, 137.0, 18_000_000.0, 143.48, 143.52, 8_000_000.0),
+        "RETO": _snap(6.30, 5.48, 59_000_000.0, 6.298, 6.302, 400_000.0),
+        "SLGL": _snap(8.20, 6.80, 2_500_000.0, 8.11, 8.29, 300_000.0),
+    }
+
+    class _FakeScreener:
+        def get_market_movers(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                gainers=[SimpleNamespace(symbol="NVDA", price=143.5, percent_change=4.74)],
+                losers=[],
+            )
+
+        def get_most_actives(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                most_actives=[
+                    SimpleNamespace(symbol="NVDA", volume=18_000_000.0, trade_count=50_000)
+                ]
+            )
+
+    class _FakeData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, Any]:
+            return {s: snaps[s] for s in req.symbol_or_symbols if s in snaps}
+
+        def get_stock_bars(self, req: Any) -> SimpleNamespace:
+            data = {s: bars_by_sym[s] for s in req.symbol_or_symbols if s in bars_by_sym}
+            return SimpleNamespace(data=data)
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    class _FakeTrading:
+        def _asset(self, s: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                symbol=s,
+                status="active",
+                tradable=True,
+                asset_class="us_equity",
+                exchange=SimpleNamespace(value="NASDAQ"),
+                shortable=True,
+                easy_to_borrow=True,
+            )
+
+        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
+            return [self._asset(s) for s in snaps]
+
+        def get_asset(self, sym: str) -> SimpleNamespace:
+            return self._asset(str(sym).upper())
+
+    monkeypatch.setattr(
+        scanner,
+        "load_historical_edge_bridge",
+        lambda **_kw: (
+            {
+                "NVDA": {
+                    "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                    "n_ignition_events": 30,
+                    "n_reconcile_events": 10,
+                    "ignition_1r_hit_rate": 0.60,
+                    "ignition_stop_survival_rate": 0.85,
+                },
+                "RETO": {
+                    "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+                    "n_ignition_events": 10,
+                    "n_reconcile_events": 3,
+                },
+            },
+            {"pit_safe": True},
+        ),
+    )
+
+    out_movers = tmp_path / "live_whole_market_movers_manifest.json"
+    sc = scanner.ExtremeMoverScanner(
+        screener_client=_FakeScreener(),
+        data_client=_FakeData(),
+        trading_client=_FakeTrading(),
+        pin_symbols=("NVDA",),
+        enable_sec_pit_catalysts=False,
+        universe_cache_path=tmp_path / "universe_cache.json",
+        split_cache_path=tmp_path / "split_cache.json",
+        adv20_cache_path=tmp_path / "adv20_cache.json",
+        multi_interval_manifest_path=tmp_path / "multi_interval.json",
+    )
+    doc = sc.scan(top_k=10, output_path=out_movers, now_utc=now_utc)
+    gmr = doc["grand_market_ranking"]
+    assert any(r["symbol"] == "RETO" for r in gmr["landscape_extreme_movers"])
+    assert not any(r["symbol"] == "RETO" for r in gmr["lossless_high_liq_mid_large_caps"])
+    assert any(r["symbol"] == "SLGL" for r in gmr["disarmed_candidates"])
+    assert not any(r["symbol"] == "SLGL" for r in gmr["top_candidates"])

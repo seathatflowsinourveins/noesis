@@ -5040,6 +5040,134 @@ def evaluate_causal_decisive_reversal_state(
     }
 
 
+def classify_mtf_mega_trend(
+    *,
+    per_interval_votes: Mapping[str, int] | None = None,
+    intervals_aligned_long: int | None = None,
+    intervals_aligned_short: int | None = None,
+    mtf_alignment_score: float | None = None,
+    side: str | None = None,
+    total_intervals: int = 5,
+) -> dict[str, Any]:
+    """Classify 5-interval (1m/5m/15m/1h/1D) unanimous/strong MTF mega-trend agreement."""
+    tot = max(1, int(total_intervals))
+    long_n = 0
+    short_n = 0
+    if isinstance(per_interval_votes, Mapping) and per_interval_votes:
+        for raw_v in per_interval_votes.values():
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                if int(raw_v) > 0:
+                    long_n += 1
+                elif int(raw_v) < 0:
+                    short_n += 1
+    else:
+        if intervals_aligned_long is not None:
+            long_n = max(0, int(intervals_aligned_long))
+        if intervals_aligned_short is not None:
+            short_n = max(0, int(intervals_aligned_short))
+        if long_n == 0 and short_n == 0 and mtf_alignment_score is not None:
+            sc = float(mtf_alignment_score)
+            if sc >= 85.0:
+                long_n = 5
+            elif sc >= 72.0:
+                long_n = 4
+            elif sc <= 15.0:
+                short_n = 5
+            elif sc <= 28.0:
+                short_n = 4
+
+    long_n = min(tot, long_n)
+    short_n = min(tot, short_n)
+    raw_side = str(side or "").strip().upper()
+    if long_n > short_n:
+        direction = "LONG"
+        aligned_count = long_n
+    elif short_n > long_n:
+        direction = "SHORT"
+        aligned_count = short_n
+    elif raw_side in {"BUY", "LONG"} and long_n > 0:
+        direction = "LONG"
+        aligned_count = long_n
+    elif raw_side in {"SELL", "SHORT"} and short_n > 0:
+        direction = "SHORT"
+        aligned_count = short_n
+    else:
+        direction = "NEUTRAL"
+        aligned_count = max(long_n, short_n)
+
+    if aligned_count >= 5 and direction != "NEUTRAL":
+        tier = "UNANIMOUS_5_OF_5_MEGA_TREND"
+        aligned = True
+    elif aligned_count == 4 and direction != "NEUTRAL":
+        tier = "STRONG_4_OF_5_MEGA_TREND"
+        aligned = True
+    else:
+        tier = "MIXED_MTF"
+        aligned = False
+
+    return {
+        "aligned": aligned,
+        "agreement_ratio": round(aligned_count / float(tot), 4),
+        "aligned_intervals_count": aligned_count,
+        "total_intervals": tot,
+        "mega_trend_tier": tier,
+        "direction": direction,
+    }
+
+
+def evaluate_causal_mtf_mega_trend(
+    bars_1m: pl.DataFrame,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str = "2026-10-15",
+    fail_closed_postwall: bool = True,
+    observational_only: bool = False,
+) -> dict[str, Any]:
+    """Evaluate causal 1m/5m/15m/1h/1D MTF mega-trend alignment on the latest closed bar."""
+    norm, _ = _normalize_mtf_playback_bars(
+        bars_1m,
+        symbol=symbol,
+        prewall_cutoff_date=prewall_cutoff_date,
+        fail_closed_postwall=fail_closed_postwall,
+        observational_only=observational_only,
+    )
+    mtf_df, _, _ = _attach_causal_mtf_intervals(norm)
+    feat = _add_causal_playback_features(mtf_df)
+    last = feat.tail(1).to_dicts()[0]
+    ci = float(last["c"])
+    vw = float(last["vwap"])
+
+    def _dir_vote(val: float | None, e5: float | None, e13: float | None, op: float | None) -> int:
+        if val is None:
+            return 0
+        ema_bull = e5 is not None and e13 is not None and e5 >= e13
+        ema_bear = e5 is not None and e13 is not None and e5 <= e13
+        bull = val > vw and (ema_bull or (op is not None and val > op))
+        bear = val < vw and (ema_bear or (op is not None and val < op))
+        return 1 if bull else (-1 if bear else 0)
+
+    votes: dict[str, int] = {
+        "1m": _dir_vote(ci, last.get("ema5_1m"), last.get("ema13_1m"), float(last["o"])),
+        "5m": _dir_vote(
+            last.get("c_5m"), last.get("ema5_5m"), last.get("ema13_5m"), last.get("o_5m")
+        ),
+        "15m": _dir_vote(
+            last.get("c_15m"), last.get("ema5_15m"), last.get("ema13_15m"), last.get("o_15m")
+        ),
+        "1h": _dir_vote(
+            last.get("c_1h"), last.get("ema5_1h"), last.get("ema13_1h"), last.get("o_1h")
+        ),
+    }
+    c_1d = last.get("c_1D")
+    if c_1d is not None:
+        votes["1D"] = 1 if ci > float(c_1d) else (-1 if ci < float(c_1d) else 0)
+    else:
+        day_open = float(last["day_open"])
+        votes["1D"] = 1 if ci > day_open else (-1 if ci < day_open else 0)
+
+    return classify_mtf_mega_trend(per_interval_votes=votes, total_intervals=5)
+
+
 __all__ = [
     "BAR_DURATION_NS",
     "CATEGORY_TO_ENGINE_ARCHETYPE",
@@ -5079,6 +5207,7 @@ __all__ = [
     "build_h111_pit_event_panel",
     "build_prewall_early_mover_session_panel",
     "classify_extreme_mover_category",
+    "classify_mtf_mega_trend",
     "classify_potential_category",
     "compute_causal_market_regime",
     "compute_causal_session_rvol_frame",
@@ -5087,6 +5216,7 @@ __all__ = [
     "detect_skchange_regime_anomalies",
     "df_to_equity_and_bars",
     "evaluate_causal_decisive_reversal_state",
+    "evaluate_causal_mtf_mega_trend",
     "evaluate_early_mover_detection",
     "evaluate_early_mover_weights",
     "evaluate_symbol_mtf_volume_playback",
