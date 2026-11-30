@@ -470,6 +470,7 @@ def test_scanner_proxy_submission_and_execution_report(farm, tmp_path, monkeypat
     monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
     monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
     monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
     monkeypatch.setattr(engine, "classify_us_equity_session_et", lambda _: "RTH")
     quotes = _FakeDataClient({"NVDL": (24.99, 25.01)})
     monkeypatch.setattr(
@@ -678,3 +679,209 @@ def test_route_situations_unmasks_potential_category_from_generic_setup(farm):
     plan = farm.route_situations(item, rows, macro_regime=1, session="RTH")
     assert plan is not None and plan.account == "ALPACA_PA2"
     assert plan.archetype == "VCP_STAGE2_BREAKOUT"
+
+
+def test_cooldown_dict_and_guard_reverse_trigger_px_telemetry(farm):
+    now = datetime.now(UTC)
+    cd = execution.RapidReentryCooldown(
+        symbol="SOXL",
+        closed_side="LONG",
+        closed_at_utc=now.isoformat(),
+        reentry_eligible_after_utc=(now + timedelta(seconds=60)).isoformat(),
+        source_client_id="cid-1",
+        account="ALPACA_PA3",
+    )
+    mid = cd.to_dict(now_utc=now + timedelta(seconds=45))
+    assert mid["reentry_eligible"] is False
+    assert mid["cooldown_remaining_secs"] == 15.0
+    ready = cd.to_dict(now_utc=now + timedelta(seconds=60))
+    assert ready["reentry_eligible"] is True
+    assert ready["cooldown_remaining_secs"] == 0.0
+
+    guard = _make_closed_or_open_guard(farm, symbol="SOXL", now_utc=now)
+    snap_armed = guard.to_position_snapshot("OVERNIGHT")
+    assert snap_armed["reverse_trigger_px"] is not None
+    guard.reverse_candidate = None
+    snap_projected = guard.to_position_snapshot("OVERNIGHT")
+    assert snap_projected["reverse_trigger_px"] is not None
+    assert snap_projected["reverse_trigger_px"] > snap_projected["entry_price"]
+
+
+def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp_path, monkeypatch):
+    now = datetime.now(UTC)
+    now_iso = now.isoformat()
+    farm.ibkr.write_status(gateway_ready=True, equity=250000.0)
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_iso,
+                "macro_regime": {"regime": 0, "vix_available": True, "vix_proxy_daily_pct": -1.0},
+                "entries": [
+                    {
+                        "symbol": "MUU",
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        "bar_close_utc": now_iso,
+                        "extreme_mover_eligible": True,
+                        "last_price": 11.6,
+                        "natr_pct": 0.0024,
+                        "rvol_normalized": 3.44,
+                        "peak_confirmed": False,
+                    },
+                    {
+                        "symbol": "TSLA",
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        "bar_close_utc": now_iso,
+                        "extreme_mover_eligible": True,
+                        "last_price": 405.2,
+                        "natr_pct": 0.0006,
+                        "rvol_normalized": 2.71,
+                        "peak_confirmed": True,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "setup_archetype": "PEAK_REVERSAL",
+                        "potential_category": "PARABOLIC_PEAK_REVERSAL",
+                    },
+                    {
+                        "symbol": "SOXS",
+                        "side": "SELL",
+                        "session": "OVERNIGHT",
+                        "bar_close_utc": now_iso,
+                        "extreme_mover_eligible": False,
+                        "last_price": 50.6,
+                        "natr_pct": 0.003,
+                        "rvol_normalized": 1.14,
+                    },
+                ],
+            }
+        )
+    )
+    stop, published = threading.Event(), threading.Event()
+
+    class _ImmediateStream:
+        def __init__(self, *_args, feed):
+            self.feed = feed
+
+        def subscribe_trades(self, *_args):
+            return None
+
+        def run(self):
+            assert stop.wait(15)
+
+        def stop(self):
+            stop.set()
+
+    publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+
+    def _on_publish(payload):
+        if payload.get("next_mover_rotation_queue"):
+            published.set()
+            stop.set()
+
+    publisher.publish.side_effect = _on_publish
+
+    monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 0.0)
+    monkeypatch.setattr(execution, "StockDataStream", _ImmediateStream)
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(farm, "trade_update_streams", lambda: {})
+    monkeypatch.setattr(engine, "classify_us_equity_session_et", lambda _: "OVERNIGHT")
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner,
+        "from_env",
+        lambda: SimpleNamespace(data_client=_FakeDataClient({})),
+    )
+    execution.run_execution(tmp_path, stop=stop, valkey_publisher=publisher)
+    assert published.is_set()
+    status = json.loads((tmp_path / "paper_farm_execution_status.json").read_text())
+    assert "entry_holds" not in status
+    queue = {row["symbol"]: row for row in status["next_mover_rotation_queue"]}
+    assert queue["MUU"]["hold_reason"] == "MACRO_REGIME_NEUTRAL"
+    assert queue["MUU"]["actionable_now"] is False
+    assert queue["TSLA"]["hold_reason"] == "IBKR_PAPER_PLAN_ONLY"
+    assert queue["TSLA"]["target_account"] == IBKR_PAPER_ACCOUNT
+    assert queue["SOXS"]["hold_reason"] == "NOT_ELIGIBLE"
+    assert status["hold_reason_detail"]["MUU"]["reason"] == "MACRO_REGIME_NEUTRAL"
+    assert status["hold_reason_detail"]["TSLA"]["reason"] == "IBKR_PAPER_PLAN_ONLY"
+
+
+def test_live_tier1_owner_lineage_reentry_passes_candidate_build_while_soxs_held(tmp_path):
+    import time
+
+    from tier0_sota.live.paper_farm import _ensure_entry_decisions_table, open_bounded_duckdb
+
+    live = _live_lane(tmp_path / "live")
+    live.equity_verified_at = time.time()
+    live.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    with open_bounded_duckdb(live.duckdb_path) as db:
+        _ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
+            "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, "
+            "entry_authority, closed_at) "
+            "VALUES ('adopted-live-soxl', 'SOXL', 'LONG', 38.23, 38.23, 'OVERNIGHT', "
+            "'OWNER_ADOPTED_POSITION', 0, 38.00, 0.003, 'OWNER_ADOPTED', "
+            "now() - INTERVAL '2 minutes')"
+        )
+    assert execution._symbol_has_owner_lineage(live, "SOXL") is True
+    assert execution._symbol_has_owner_lineage(live, "SOXS") is False
+    assert live.entry_hold_reason("OWNER_LINEAGE_ENTRY") is None
+    assert live.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=False) == "HOLD_TIER_NOT_GRANTED"
+
+
+def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_lanes(tmp_path):
+    from tests.test_live_tiers import FaultInjectingAlpacaSim, _crossed_native_stop_error
+
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+
+    sims = {acct: FaultInjectingAlpacaSim(session="OVERNIGHT") for acct in ALPACA_LANE_PROFILES}
+    sim = sims["ALPACA_PA1"]
+    sim.set_asset("SNDK", attributes=["overnight_tradable"])
+    sim.open_position("SNDK", 2898, "89.84")
+    sim.set_price("SNDK", "90.20")
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    guard.stop = D("89.94")
+    now = datetime.now(UTC)
+    assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
+
+    err = _crossed_native_stop_error()
+    # Refusal 1 + Refusal 2: sets native_stop_waiting_for_price & native_stop_crossed_price_backoff
+    for _ in range(2):
+        guard.native_stop_waiting_for_price = False
+        sim.fail_next("submit_order", err)
+        assert execution.ensure_native_protective_stops(
+            farm, guards, session="OVERNIGHT", now_utc=now
+        ) == ["ALPACA_PA1:SNDK:STOP_AT_OR_THROUGH_BROKER_PRICE"]
+    assert guard.native_stop_waiting_for_price and guard.native_stop_crossed_price_backoff
+
+    def _audit(sess: str, at_utc: datetime = now):
+        pos = {a: {p.symbol: p for p in s.get_all_positions()} for a, s in sims.items()}
+        return execution.build_lossless_coverage_record(
+            farm, guards, pos, session=sess, now_utc=at_utc, last_feed_trade={}
+        )
+
+    rec_wait = _audit("OVERNIGHT")
+    assert rec_wait["all_shares_protected"] is True
+    assert rec_wait["unprotected_shares_count"] == 0
+    assert rec_wait["entry_hold_positions"] == []
+
+    # Live print clears native_stop_waiting_for_price while backoff holds off retry -> still no gap
+    t1 = now + timedelta(seconds=1)
+    assert execution.drive_guard_price(guard, D("90.25"), "OVERNIGHT", trade_ts=t1, now_utc=t1)
+    assert not guard.native_stop_waiting_for_price
+    assert _audit("OVERNIGHT", t1)["entry_hold_positions"] == []
+
+    # Negative fail-closed boundaries: RTH, fault code, stale price, or unexcused missing stop hold
+    assert _audit("RTH", t1)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
+    guard.protection_fault_code = "EXIT_LADDER_EXHAUSTED"
+    assert _audit("OVERNIGHT", t1)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
+    guard.protection_fault_code = None
+    guard.next_stop_attach_mono = 0.0
+    assert _audit("OVERNIGHT", t1)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
+    guard._reset_stop_attach_backoff()
+    assert not guard.native_stop_crossed_price_backoff

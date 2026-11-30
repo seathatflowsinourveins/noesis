@@ -845,6 +845,7 @@ class Guard:
     stop_attach_fault_count: int = 0
     next_stop_attach_mono: float = 0.0
     native_stop_waiting_for_price: bool = False
+    native_stop_crossed_price_backoff: bool = False
     last_stop_replace_mono: float = 0.0
     side_flip_detected: bool = False
     lifecycle_closed: bool = False
@@ -931,6 +932,7 @@ class Guard:
     def _reset_stop_attach_backoff(self) -> None:
         self.stop_attach_fault_count = 0
         self.next_stop_attach_mono = 0.0
+        self.native_stop_crossed_price_backoff = False
 
     def _note_protection_fault(self, code: str, detail: object = "") -> None:
         """Record a protective failure on this guard; it never touches the entry fault."""
@@ -1126,6 +1128,22 @@ class Guard:
         effective_broker_order_id: str | None = (
             broker_stop_order_id if is_synthetic_id else (raw_parent_id or None)
         )
+        reverse_trigger_px: float | None = None
+        if self.reverse_candidate and self.reverse_candidate.get("trigger_px") is not None:
+            reverse_trigger_px = float(Decimal(str(self.reverse_candidate["trigger_px"])))
+        elif entry_px is not None:
+            climax_pct = Decimal(str(trail_spec["peak_climax_reverse_trigger_pct"]))
+            entry_d = Decimal(str(entry_px))
+            raw_rev = (
+                entry_d * (Decimal("1") + climax_pct)
+                if self.side == "LONG"
+                else entry_d * (Decimal("1") - climax_pct)
+            )
+            reverse_trigger_px = float(
+                risk.quantize_rule_612(
+                    max(risk.TICK_SUB_DOLLAR, raw_rev), side=self.side, is_stop=False
+                )
+            )
         return {
             "symbol": self.symbol,
             "account": self.lane.account,
@@ -1184,6 +1202,7 @@ class Guard:
             ),
             "fast_sell_armed": bool(self.fast_sell_armed),
             "peak_reverse_armed": bool(self.peak_reverse_armed),
+            "reverse_trigger_px": reverse_trigger_px,
             "reverse_candidate": dict(self.reverse_candidate) if self.reverse_candidate else None,
             "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
             "rapid_reentry_cooldown_until": self.reentry_eligible_after_utc,
@@ -2264,6 +2283,7 @@ def _note_stop_fault(
         # The broker's native stop validation price can differ from Position.current_price.
         # A new session-eligible print must supersede this refusal before another attach.
         guard.native_stop_waiting_for_price = True
+        guard.native_stop_crossed_price_backoff = True
         delay = 0.0
         if guard.stop_attach_fault_count >= 2:
             delay = min(
@@ -2929,12 +2949,25 @@ def _coverage_rows(
                 }
             )
             key = f"{acct}:{sym}"
+            offhours_crossed_price_supervised = (
+                session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
+                and guard is not None
+                and not guard.protection_fault_code
+                and unprotected_shares == 0
+                and (
+                    guard.native_stop_waiting_for_price
+                    or (
+                        guard.native_stop_crossed_price_backoff
+                        and guard.next_stop_attach_mono > now_mono
+                    )
+                )
+            )
             if (
                 whole >= 1
                 and key not in skipped
                 and (
                     guard is None
-                    or resting_shares + exit_qty < whole
+                    or (resting_shares + exit_qty < whole and not offhours_crossed_price_supervised)
                     or (session != "CLOSED" and unprotected_shares > 0)
                 )
             ):
@@ -3662,6 +3695,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.stop_attach_fault_count = int(prev.stop_attach_fault_count)
     guard.next_stop_attach_mono = prev.next_stop_attach_mono
     guard.native_stop_waiting_for_price = prev.native_stop_waiting_for_price
+    guard.native_stop_crossed_price_backoff = prev.native_stop_crossed_price_backoff
     guard.last_stop_replace_mono = prev.last_stop_replace_mono
     # Data-plane and regime-flip state belongs to the lifecycle, not to one guard object.
     guard.last_trade_ts = prev.last_trade_ts
@@ -4013,21 +4047,34 @@ class RapidReentryCooldown:
     source_client_id: str
     account: str
 
-    def is_ready(self, now_utc: datetime | None = None) -> bool:
-        now = now_utc or datetime.now(UTC)
+    def _eligible_at_dt(self) -> datetime | None:
         try:
             eligible_at = datetime.fromisoformat(self.reentry_eligible_after_utc)
         except ValueError:
-            return False
+            return None
         if eligible_at.tzinfo is None:
             eligible_at = eligible_at.replace(tzinfo=UTC)
-        return now >= eligible_at
+        return eligible_at
 
-    def to_dict(self) -> dict[str, Any]:
+    def is_ready(self, now_utc: datetime | None = None) -> bool:
+        now = now_utc or datetime.now(UTC)
+        eligible_at = self._eligible_at_dt()
+        return eligible_at is not None and now >= eligible_at
+
+    def cooldown_remaining_secs(self, now_utc: datetime | None = None) -> float:
+        now = now_utc or datetime.now(UTC)
+        eligible_at = self._eligible_at_dt()
+        if eligible_at is None:
+            return float(RAPID_REENTRY_COOLDOWN_SECS)
+        return max(0.0, round((eligible_at - now).total_seconds(), 2))
+
+    def to_dict(self, now_utc: datetime | None = None) -> dict[str, Any]:
         return {
             "symbol": self.symbol,
             "closed_side": self.closed_side,
             "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
+            "reentry_eligible": self.is_ready(now_utc),
+            "cooldown_remaining_secs": self.cooldown_remaining_secs(now_utc),
             "closed_at_utc": self.closed_at_utc,
             "source_client_id": self.source_client_id,
             "account": self.account,
@@ -4806,6 +4853,8 @@ def run_execution(
     cached_ledger_sig: tuple[object, ...] | None = None
     # Live only: symbol -> why its scanner candidate is held (a quiet HOLD, never a fault).
     entry_holds: dict[str, str] = {}
+    hold_reason_detail: dict[str, dict[str, Any]] = {}
+    next_mover_rotation_queue: list[dict[str, Any]] = []
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
     adoption_skips: dict[str, dict[str, Any]] = {}
     rebuild_hold_until: dict[str, float] = {}
@@ -5216,6 +5265,7 @@ def run_execution(
             return
         previous_status = status
         previous_transition_sig, last_report = transition_sig, now_mono
+        now_report = datetime.now(UTC)
         curr_sess = current_session()
         active_positions = [guards[s].to_position_snapshot(curr_sess) for s in sorted(guards)]
         adopted_external_n = sum(1 for p in active_positions if p.get("adopted_external") is True)
@@ -5310,7 +5360,11 @@ def run_execution(
             "reverse_candidates": reverse_candidates,
             "pending_reverse_queue": [p.to_dict() for _, p in sorted(pending_reverses.items())],
             "pending_reverse_count": len(pending_reverses),
-            "reentry_cooldowns": {s: c.to_dict() for s, c in sorted(reentry_cooldowns.items())},
+            "reentry_cooldowns": {
+                s: c.to_dict(now_utc=now_report) for s, c in sorted(reentry_cooldowns.items())
+            },
+            "hold_reason_detail": dict(sorted(hold_reason_detail.items())),
+            "next_mover_rotation_queue": list(next_mover_rotation_queue),
             "auto_reverses_dispatched_total": sum(
                 int(ln.counters.get("auto_reverses_dispatched", 0)) for ln in farm.lanes.values()
             ),
@@ -5405,6 +5459,8 @@ def run_execution(
             candidates.clear()
             paper_candidates.clear()
             entry_holds.clear()
+            hold_reason_detail.clear()
+            next_mover_rotation_queue.clear()
             report("STALE_SCAN")
             return
         tca_file_sig = _file_stat_sig(tca_path)
@@ -5431,6 +5487,8 @@ def run_execution(
         candidates.clear()
         paper_candidates.clear()
         entry_holds.clear()
+        hold_reason_detail.clear()
+        next_mover_rotation_queue.clear()
         # Serialize ledger reconciliation with the scheduled observation.
         rows = {r["symbol"]: r for r in doc["entries"]}
         _reconcile_live_guards(now, session, rows)
@@ -5476,12 +5534,109 @@ def run_execution(
                 rank_path=evidence_dir / "conviction_potential_universe.json",
             )
         sources = (
-            rows.values()
+            sorted(
+                rows.values(),
+                key=lambda r: (
+                    r.get("extreme_mover_eligible") is not True,
+                    -float(_row_rvol(r) or 0.0),
+                ),
+            )
             if is_live
-            else sorted(rows.values(), key=lambda row: row.get("conviction_signal") is None)
+            else sorted(
+                rows.values(),
+                key=lambda r: (
+                    r.get("conviction_signal") is None,
+                    r.get("extreme_mover_eligible") is not True,
+                    -float(_row_rvol(r) or 0.0),
+                ),
+            )
         )
+
+        def _append_rotation(
+            src_row: dict[str, Any],
+            *,
+            tgt_sym: str | None,
+            tgt_side: str | None,
+            tgt_acct: str | None,
+            tgt_lane: str | None,
+            reason: str,
+            actionable: bool,
+            has_lineage: bool = False,
+        ) -> None:
+            raw_sym = str(src_row.get("symbol") or "").strip().upper()
+            cd_obj = reentry_cooldowns.get(tgt_sym or raw_sym) or reentry_cooldowns.get(raw_sym)
+            cd_ready = cd_obj.is_ready(now) if cd_obj is not None else True
+            cd_rem = cd_obj.cooldown_remaining_secs(now) if cd_obj is not None else 0.0
+            eff_reason = reason
+            eff_actionable = actionable
+            if reason == "NONE" and cd_obj is not None and not cd_ready:
+                eff_reason = "REENTRY_COOLDOWN_ACTIVE"
+                eff_actionable = False
+            elif reason == "NONE" and (tgt_sym or raw_sym) in guards:
+                eff_reason = "ALREADY_OPEN_GUARD"
+                eff_actionable = False
+            raw_rvol = _row_rvol(src_row)
+            next_mover_rotation_queue.append(
+                {
+                    "symbol": raw_sym,
+                    "side": src_row.get("side"),
+                    "session": src_row.get("session"),
+                    "rvol_normalized": float(raw_rvol) if raw_rvol is not None else None,
+                    "natr_pct": src_row.get("natr_pct"),
+                    "peak_confirmed": src_row.get("peak_confirmed") is True,
+                    "setup_archetype": src_row.get("setup_archetype"),
+                    "potential_category": src_row.get("potential_category"),
+                    "target_symbol": tgt_sym or raw_sym,
+                    "target_side": tgt_side,
+                    "target_account": tgt_acct,
+                    "target_lane_id": tgt_lane,
+                    "actionable_now": eff_actionable,
+                    "hold_reason": eff_reason,
+                    "reentry_eligible": cd_ready,
+                    "cooldown_remaining_secs": cd_rem,
+                }
+            )
+            if eff_reason != "NONE":
+                hold_key = tgt_sym or raw_sym
+                hold_reason_detail.setdefault(
+                    hold_key,
+                    {
+                        "symbol": hold_key,
+                        "source_symbol": raw_sym,
+                        "reason": eff_reason,
+                        "tier": ("TIER1_OWNER_LINEAGE" if has_lineage else "TIER3_AUTONOMOUS")
+                        if is_live
+                        else "PAPER",
+                        "session": src_row.get("session"),
+                        "macro_regime": macro_regime,
+                        "target_account": tgt_acct,
+                        "reentry_eligible": cd_ready,
+                        "cooldown_remaining_secs": cd_rem,
+                    },
+                )
+
         for row in sources:
-            if not row.get("extreme_mover_eligible") or row["session"] != session:
+            if not row.get("extreme_mover_eligible"):
+                _append_rotation(
+                    row,
+                    tgt_sym=None,
+                    tgt_side=None,
+                    tgt_acct=None,
+                    tgt_lane=None,
+                    reason="NOT_ELIGIBLE",
+                    actionable=False,
+                )
+                continue
+            if row["session"] != session:
+                _append_rotation(
+                    row,
+                    tgt_sym=None,
+                    tgt_side=None,
+                    tgt_acct=None,
+                    tgt_lane=None,
+                    reason="SESSION_MISMATCH",
+                    actionable=False,
+                )
                 continue
             plan = None
             if is_live:
@@ -5492,6 +5647,16 @@ def run_execution(
                     session=session,
                 )
                 if route is None:
+                    neutral_blk = macro_regime == 0 and row.get("peak_confirmed") is not True
+                    _append_rotation(
+                        row,
+                        tgt_sym=None,
+                        tgt_side=None,
+                        tgt_acct=None,
+                        tgt_lane=None,
+                        reason="MACRO_REGIME_NEUTRAL" if neutral_blk else "NO_AVAILABLE_LANE",
+                        actionable=False,
+                    )
                     continue
                 sym, side, origin = route
             else:
@@ -5504,22 +5669,58 @@ def run_execution(
                     now_s=now.timestamp(),
                 )
                 if plan is None:
+                    neutral_blk = macro_regime == 0 and row.get("peak_confirmed") is not True
+                    _append_rotation(
+                        row,
+                        tgt_sym=None,
+                        tgt_side=None,
+                        tgt_acct=None,
+                        tgt_lane=None,
+                        reason="MACRO_REGIME_NEUTRAL" if neutral_blk else "NO_AVAILABLE_LANE",
+                        actionable=False,
+                    )
                     continue
                 sym, side, origin = plan.symbol, plan.side, plan.origin
             target = rows.get(sym)
             requested_side = (
                 plan.auto_leverage.requested_side if plan and plan.auto_leverage else side
             )
-            if (
-                target is None
-                or not target.get("natr_pct")
-                or find_opposing_inverse_pair_conflict(sym, side, open_sides_refresh) is not None
-                or (
-                    (sym == row["symbol"] or (plan and plan.auto_leverage))
-                    and (requested_side == "LONG") != (row["side"] == "BUY")
-                    and row.get("peak_confirmed") is not True
+            if target is None or not target.get("natr_pct"):
+                _append_rotation(
+                    row,
+                    tgt_sym=sym,
+                    tgt_side=side,
+                    tgt_acct=plan.account if plan else None,
+                    tgt_lane=plan.lane_id if plan else None,
+                    reason="TARGET_QUOTE_OR_NATR_MISSING",
+                    actionable=False,
                 )
+                continue
+            if find_opposing_inverse_pair_conflict(sym, side, open_sides_refresh) is not None:
+                _append_rotation(
+                    row,
+                    tgt_sym=sym,
+                    tgt_side=side,
+                    tgt_acct=plan.account if plan else None,
+                    tgt_lane=plan.lane_id if plan else None,
+                    reason="OPPOSING_INVERSE_PAIR_CONFLICT",
+                    actionable=False,
+                )
+                continue
+            if (
+                (sym == row["symbol"] or (plan and plan.auto_leverage))
+                and (requested_side == "LONG") != (row["side"] == "BUY")
+                and row.get("peak_confirmed") is not True
             ):
+                _append_rotation(
+                    row,
+                    tgt_sym=sym,
+                    tgt_side=side,
+                    tgt_acct=plan.account if plan else None,
+                    tgt_lane=plan.lane_id if plan else None,
+                    reason="DIRECTION_REGIME_MISMATCH",
+                    actionable=False,
+                )
                 continue
             if plan is not None:
                 if sym in paper_candidates:
@@ -5528,9 +5729,27 @@ def run_execution(
                 # :4002 is a plan adapter, not a submit/ack stream. Never submit its
                 # order on an Alpaca lane or manufacture an active broker guard for it.
                 if plan.account == IBKR_PAPER_ACCOUNT:
+                    _append_rotation(
+                        row,
+                        tgt_sym=sym,
+                        tgt_side=side,
+                        tgt_acct=plan.account,
+                        tgt_lane=plan.lane_id,
+                        reason="IBKR_PAPER_PLAN_ONLY",
+                        actionable=False,
+                    )
                     continue
                 lane = farm.lanes[plan.account]
                 target = target | {"_source_row": row, "_macro_regime": macro_regime}
+                _append_rotation(
+                    row,
+                    tgt_sym=sym,
+                    tgt_side=side,
+                    tgt_acct=lane.account,
+                    tgt_lane=lane.profile["lane_id"],
+                    reason="NONE",
+                    actionable=True,
+                )
             else:
                 lane = select_situation_lane(
                     farm.lanes,
@@ -5539,12 +5758,47 @@ def run_execution(
                     rvol_normalized=_row_rvol(target),
                 )
                 if lane is None:
+                    _append_rotation(
+                        row,
+                        tgt_sym=sym,
+                        tgt_side=side,
+                        tgt_acct=None,
+                        tgt_lane=None,
+                        reason="NO_AVAILABLE_LANE",
+                        actionable=False,
+                    )
                     continue
+                has_lineage = is_live and _symbol_has_owner_lineage(lane, sym)
                 held, _, _ = _live_entry_hold(
-                    lane, sym, "AUTONOMOUS_ENTRY", side=side, origin=origin, now_utc=now
+                    lane,
+                    sym,
+                    None if has_lineage else "AUTONOMOUS_ENTRY",
+                    side=side,
+                    origin=origin,
+                    now_utc=now,
                 )
                 if held:
+                    _append_rotation(
+                        row,
+                        tgt_sym=sym,
+                        tgt_side=side,
+                        tgt_acct=lane.account,
+                        tgt_lane=lane.profile["lane_id"],
+                        reason=entry_holds.get(sym, "HOLD_TIER_NOT_GRANTED"),
+                        actionable=False,
+                        has_lineage=has_lineage,
+                    )
                     continue
+                _append_rotation(
+                    row,
+                    tgt_sym=sym,
+                    tgt_side=side,
+                    tgt_acct=lane.account,
+                    tgt_lane=lane.profile["lane_id"],
+                    reason="NONE",
+                    actionable=True,
+                    has_lineage=has_lineage,
+                )
             candidates.setdefault(sym, (lane, target, side, origin))
         active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
         last = last_feed_trade.get(active_feed)
