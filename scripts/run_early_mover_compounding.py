@@ -15,7 +15,9 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
+import statistics
 import sys
 import urllib.parse
 from collections.abc import Mapping, Sequence
@@ -346,6 +348,119 @@ def _build_offline_prewall_panel() -> dict[str, Any]:
         "targets_by_day": targets_by_day,
         "snapshots_by_day": snaps_by_day,
         "post_ext_by_day_cp": post_ext,
+    }
+
+
+def evaluate_first_hint_unusual_volume_panel(
+    panel: Mapping[str, Any],
+    *,
+    top_k: int = 15,
+    min_price: float = 10.0,
+    min_move_pct: float = 0.8,
+    max_move_pct: float = 8.0,
+    min_rvol: float = 2.5,
+    min_vol_buildup: float = 1.8,
+    min_move_for_buildup: float = 1.5,
+) -> dict[str, Any]:
+    """Evaluate causal pre-parabolic First-Hint Unusual Volume criteria across pre-wall days."""
+    all_days: list[str] = list(panel.get("days") or ())
+    cps: list[int] = [int(x) for x in (panel.get("checkpoints_et") or ())]
+    targets_by_day: Mapping[str, Mapping[str, dict[str, Any]]] = panel.get("targets_by_day") or {}
+    snaps_by_day: Mapping[str, Mapping[int, list[dict[str, Any]]]] = (
+        panel.get("snapshots_by_day") or {}
+    )
+    post_ext: Mapping[tuple[str, int, str], tuple[float, float]] = (
+        panel.get("post_ext_by_day_cp") or {}
+    )
+
+    total_targets = 0
+    detected_top_k = 0
+    early_1030 = 0
+    ttd_mins: list[float] = []
+    mfe_list: list[float] = []
+    cand_counts: list[int] = []
+
+    for d_iso in all_days:
+        day_tgts = targets_by_day.get(d_iso) or {}
+        if not day_tgts:
+            continue
+        total_targets += len(day_tgts)
+        day_snaps = snaps_by_day.get(d_iso) or {}
+        first_hit: dict[str, tuple[int, dict[str, Any]]] = {}
+        for cp in cps:
+            rows = day_snaps.get(cp) or ()
+            eligible: list[tuple[float, str, dict[str, Any]]] = []
+            for rec in rows:
+                px = float(rec.get("px") or 0.0)
+                mv = abs(float(rec.get("move_pct") or 0.0))
+                rvol = float(rec.get("rvol") or 0.0)
+                vbr = float(rec.get("vol_buildup_ratio") or 0.0)
+                trf = float(rec.get("t1_trf_proxy") or 0.0)
+                if px < min_price or not (min_move_pct <= mv <= max_move_pct):
+                    continue
+                if not (
+                    rvol >= min_rvol or (vbr >= min_vol_buildup and mv >= min_move_for_buildup)
+                ):
+                    continue
+                fh_score = (
+                    14.0 * math.log1p(min(max(rvol, 0.0), 15.0))
+                    + 3.0 * min(max(vbr, 0.0), 10.0)
+                    + 5.0 * mv
+                    + 10.0 * max(trf, 0.0)
+                )
+                eligible.append((fh_score, str(rec["symbol"]), rec))
+            cand_counts.append(len(eligible))
+            eligible.sort(key=lambda item: (-item[0], item[1]))
+            for _sc, sym, rec in eligible[: max(1, int(top_k))]:
+                if sym in day_tgts and sym not in first_hit:
+                    first_hit[sym] = (cp, rec)
+
+        detected_top_k += len(first_hit)
+        for sym, (cp, rec) in first_hit.items():
+            tgt = day_tgts[sym]
+            if cp <= 630:
+                early_1030 += 1
+            sess_open_m = 240 if cp <= 570 else 570
+            ttd_mins.append(float(max(0, cp - sess_open_m)))
+            detect_px = float(rec["px"])
+            post_h, post_l = post_ext.get(
+                (d_iso, cp, sym),
+                (float(tgt["session_high_px"]), float(tgt["session_low_px"])),
+            )
+            if tgt["side"] == "LONG":
+                post_mfe = max(0.0, (max(detect_px, post_h) / max(1e-6, detect_px) - 1.0) * 100.0)
+            else:
+                post_mfe = max(0.0, (1.0 - min(detect_px, post_l) / max(1e-6, detect_px)) * 100.0)
+            mfe_list.append(post_mfe)
+
+    recall = (detected_top_k / total_targets) if total_targets > 0 else 0.0
+    early_recall = (early_1030 / total_targets) if total_targets > 0 else 0.0
+    return {
+        "days_count": len(all_days),
+        "actual_extreme_movers_total": int(total_targets),
+        "detected_in_top_k_count": int(detected_top_k),
+        "recall_at_top15": round(recall, 4),
+        "early_recall_before_1030_et": round(early_recall, 4),
+        "median_time_to_first_detect_mins": (
+            round(float(statistics.median(ttd_mins)), 2) if ttd_mins else 390.0
+        ),
+        "mean_post_detect_mfe_capture_pct": (
+            round(float(sum(mfe_list) / len(mfe_list)), 2) if mfe_list else 0.0
+        ),
+        "median_post_detect_mfe_capture_pct": (
+            round(float(statistics.median(mfe_list)), 2) if mfe_list else 0.0
+        ),
+        "avg_candidates_per_checkpoint": (
+            round(float(sum(cand_counts) / len(cand_counts)), 2) if cand_counts else 0.0
+        ),
+        "thresholds": {
+            "min_price": float(min_price),
+            "min_move_pct": float(min_move_pct),
+            "max_move_pct": float(max_move_pct),
+            "min_rvol": float(min_rvol),
+            "min_vol_buildup": float(min_vol_buildup),
+            "min_move_for_buildup": float(min_move_for_buildup),
+        },
     }
 
 
@@ -1442,6 +1557,31 @@ def run_early_mover_compounding(
         },
     }
 
+    first_hint_full = evaluate_first_hint_unusual_volume_panel(panel, top_k=top_k)
+    starred_status: dict[str, Any] = {"refreshed": False, "skipped": "offline"}
+    if not offline:
+        from tier0_sota import research as res
+
+        try:
+            starred_doc = res.run_starred_frontier_landscape_benchmark(
+                lake_root=resolved_lake,
+                manifest_dir=target_manifest_dir,
+                write_manifest=True,
+            )
+            starred_status = {
+                "refreshed": True,
+                "generated_at_utc": starred_doc.get("generated_at_utc"),
+                "all_engines_pass": bool(
+                    (starred_doc.get("summary") or {}).get("all_engines_pass")
+                ),
+                "engines_verified_pass": int(
+                    (starred_doc.get("summary") or {}).get("engines_verified_pass") or 0
+                ),
+                "engines_total": int((starred_doc.get("summary") or {}).get("engines_total") or 0),
+            }
+        except (OSError, ValueError, RuntimeError, TypeError) as exc:
+            starred_status = {"refreshed": False, "error": type(exc).__name__}
+
     audit_manifest: dict[str, Any] = {
         "schema_version": AUDIT_SCHEMA_VERSION,
         "compounding_run_id": compounding_run_id,
@@ -1460,6 +1600,8 @@ def run_early_mover_compounding(
         "recall_at_top15": float(active_full["recall_at_top15"]),
         "median_time_to_first_detect_mins": float(active_full["median_time_to_first_detect_mins"]),
         "mean_post_detect_mfe_capture_pct": float(active_full["mean_post_detect_mfe_capture_pct"]),
+        "first_hint_benchmark": first_hint_full,
+        "starred_frontier_landscape": starred_status,
         "prewall_benchmark": {
             "dataset_tag": "prewall_causal_pit",
             "cutoff": disc.DISCOVERY_WALL_ISO,
@@ -1524,11 +1666,40 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--xerj-url", type=str, default=None)
     parser.add_argument("--nvda-replay-date", type=str, default=None)
     parser.add_argument("--offline", action="store_true", help="Run offline deterministic fixture.")
+    parser.add_argument(
+        "--refresh-starred-frontier",
+        action="store_true",
+        help="Refresh starred_frontier_landscape_manifest.json directly and exit.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.refresh_starred_frontier:
+        from tier0_sota import research as res
+
+        data_root = _default_data_root()
+        target_manifest_dir = args.manifest_dir or (data_root / "manifests")
+        resolved_lake = args.lake_root or (data_root / "prewall-lake")
+        doc = res.run_starred_frontier_landscape_benchmark(
+            lake_root=resolved_lake,
+            manifest_dir=target_manifest_dir,
+            write_manifest=True,
+        )
+        print(
+            json.dumps(
+                {
+                    "manifest": str(
+                        target_manifest_dir / "starred_frontier_landscape_manifest.json"
+                    ),
+                    "generated_at_utc": doc.get("generated_at_utc"),
+                    "summary": doc.get("summary"),
+                },
+                indent=2,
+            )
+        )
+        return 0
     mon_date = date.fromisoformat(args.nvda_replay_date) if args.nvda_replay_date else None
     tuning, audit = run_early_mover_compounding(
         trials=args.trials,
