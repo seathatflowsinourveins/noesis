@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -25,6 +25,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import duckdb
+import polars as pl
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.live import StockDataStream
@@ -40,7 +41,7 @@ from alpaca.trading.requests import (
     StopOrderRequest,
 )
 
-from tier0_sota import conviction, engine, risk
+from tier0_sota import conviction, discovery, engine, risk
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner
 from tier0_sota.live.paper_farm import (
@@ -93,10 +94,14 @@ from tier0_sota.live.paper_farm import (
 from tier0_sota.live.runner import refresh_accounts, verify_paper_environment
 from tier0_sota.live.scanner import (
     INVERSE_ETF_ANNUAL_EXPENSE_RATES,
+    MTF_SYNC_INTERVAL_NS,
+    MTF_SYNC_INTERVALS,
+    MTF_SYNC_SCHEMA,
     ExtremeMoverScanner,
     load_extreme_mover_calibration,
     lookup_alpaca_paper_borrow,
     resolve_alpaca_env_creds,
+    resolve_session_market_feed,
 )
 
 LOG = logging.getLogger(__name__)
@@ -1406,12 +1411,28 @@ class Guard:
     entry_authority: EntryAuthority = "AUTONOMOUS"
     early_stage_opportunity: bool = False
     mtf_sync_state: str | None = None
+    lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
+    early_second_stage: str | None = None
+    mtf_sync_score: Decimal | None = None
+    auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
             if self.lane.environment != "PAPER":
                 raise PermissionError("Refused paper assignment on a live guard")
             self.archetype = self.strategy_assignment.archetype or self.archetype
+            if (
+                self.auto_leverage_decision is None
+                and self.strategy_assignment.opportunity_leverage is not None
+            ):
+                self.auto_leverage_decision = self.strategy_assignment.opportunity_leverage
+        self.lossless_trailing_profile = (
+            self.lossless_trailing_profile or "4_TIER_LOSSLESS_PROGRESSIVE"
+        )
+        if self.auto_leverage_decision is not None and self.conviction_score is None:
+            self.conviction_score = (
+                self.auto_leverage_decision.confidence_score * Decimal("100")
+            ).quantize(Decimal("0.01"))
         self.calibrated_min_trailing_pct = _parse_calibrated_min_trailing_pct(
             self.calibrated_min_trailing_pct
         )
@@ -2004,6 +2025,19 @@ class Guard:
                     max(risk.TICK_SUB_DOLLAR, raw_rev), side=self.side, is_stop=False
                 )
             )
+        eff_opp_lev = self.auto_leverage_decision or (
+            self.strategy_assignment.opportunity_leverage
+            if self.strategy_assignment is not None
+            else None
+        )
+        opp_lev_fields: dict[str, Any] = {}
+        if eff_opp_lev is not None:
+            opp_lev_fields = {
+                "auto_leverage_tier": eff_opp_lev.tier,
+                "max_permitted_leverage": float(eff_opp_lev.max_permitted_leverage),
+                "symbol_quality_score": float(eff_opp_lev.symbol_quality_score),
+                "confidence_score": float(eff_opp_lev.confidence_score),
+            }
         return {
             "symbol": self.symbol,
             "account": self.lane.account,
@@ -2013,19 +2047,30 @@ class Guard:
                     "strategy_assignment": self.strategy_assignment.model_dump(mode="json")
                     if self.strategy_assignment
                     else {"account": self.lane.account, "lane_id": self.lane.profile["lane_id"]},
-                    "auto_leverage": self.strategy_assignment.auto_leverage.model_dump(mode="json")
-                    if self.strategy_assignment and self.strategy_assignment.auto_leverage
-                    else None,
+                    "auto_leverage": (
+                        eff_opp_lev.model_dump(mode="json")
+                        if eff_opp_lev is not None
+                        else (
+                            self.strategy_assignment.auto_leverage.model_dump(mode="json")
+                            if self.strategy_assignment and self.strategy_assignment.auto_leverage
+                            else None
+                        )
+                    ),
                     "opportunity_leverage": (
-                        self.strategy_assignment.opportunity_leverage.model_dump(mode="json")
-                        if self.strategy_assignment
-                        and self.strategy_assignment.opportunity_leverage is not None
-                        else None
+                        eff_opp_lev.model_dump(mode="json") if eff_opp_lev is not None else None
                     ),
                 }
                 if self.lane.environment == "PAPER"
                 else {}
             ),
+            "lossless_trailing_profile": (
+                self.lossless_trailing_profile or "4_TIER_LOSSLESS_PROGRESSIVE"
+            ),
+            "early_second_stage": self.early_second_stage,
+            "mtf_sync_score": (
+                float(self.mtf_sync_score) if self.mtf_sync_score is not None else None
+            ),
+            **opp_lev_fields,
             "venue_profile": self.lane.venue_profile,
             "side": self.side,
             "qty": float(Decimal(str(filled_qty_raw))),
@@ -4503,6 +4548,33 @@ def _sync_guard_pyramid_metadata(
         guard.realized_vol_annual = min(
             Decimal("1.50"), max(Decimal("0.10"), guard.natr * Decimal("15.8745"))
         )
+    if (
+        guard.auto_leverage_decision is None
+        and guard.strategy_assignment is not None
+        and guard.strategy_assignment.opportunity_leverage is not None
+    ):
+        guard.auto_leverage_decision = guard.strategy_assignment.opportunity_leverage
+    if isinstance(row_meta, Mapping):
+        raw_opp_lev = row_meta.get("auto_leverage_decision") or row_meta.get("opportunity_leverage")
+        if (
+            isinstance(raw_opp_lev, conviction.MaxAutoLeverageDecision)
+            and raw_opp_lev.symbol == guard.symbol
+            and raw_opp_lev.side == guard.side
+        ):
+            guard.auto_leverage_decision = raw_opp_lev
+        if guard.early_second_stage is None and row_meta.get("early_second_stage"):
+            guard.early_second_stage = str(row_meta["early_second_stage"]).strip() or None
+        if guard.mtf_sync_score is None and row_meta.get("mtf_sync_score") not in (None, ""):
+            try:
+                mtf_d = Decimal(str(row_meta["mtf_sync_score"]))
+                if mtf_d.is_finite():
+                    guard.mtf_sync_score = mtf_d
+            except (InvalidOperation, ValueError):
+                pass
+    if guard.auto_leverage_decision is not None and guard.conviction_score is None:
+        guard.conviction_score = (
+            guard.auto_leverage_decision.confidence_score * Decimal("100")
+        ).quantize(Decimal("0.01"))
     if not isinstance(row_meta, Mapping):
         return
     if "_macro_regime" in row_meta and row_meta["_macro_regime"] is not None:
@@ -5982,6 +6054,17 @@ def _pyramid_in_memory_preflight_reason(
     short_aligned = macro_literal == -1 or (
         macro_literal == 0 and sync_up in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
     )
+    auto_dec = guard.auto_leverage_decision or (
+        guard.strategy_assignment.opportunity_leverage
+        if guard.strategy_assignment is not None
+        else None
+    )
+    if auto_dec is not None and (
+        auto_dec.tier in ("SCARCE_OR_LOW_CONFIDENCE", "DISARMED")
+        or auto_dec.is_leveraged_or_inverse
+        or (not auto_dec.arm_house_money_pyramid and not auto_dec.arm_rth_pyramid_on_open)
+    ):
+        return "AUTO_LEVERAGE_PYRAMID_DISARMED", {}
     if (
         eff_crash
         or (guard.side == "LONG" and not long_aligned)
@@ -6243,6 +6326,27 @@ def execute_house_money_pyramid_tranche(
         return _blocked(plan.blocked_reason or "PYRAMID_NOT_ALLOWED", plan=plan)
 
     add_qty = plan.add_qty
+    auto_dec = guard.auto_leverage_decision or (
+        guard.strategy_assignment.opportunity_leverage
+        if guard.strategy_assignment is not None
+        else None
+    )
+    if auto_dec is not None and quote_price > Decimal("0"):
+        cap_mult = (
+            auto_dec.rth_pyramid_target_mult
+            if auto_dec.arm_rth_pyramid_on_open
+            else auto_dec.max_permitted_leverage
+        )
+        if cap_mult <= Decimal("0"):
+            return _blocked("AUTO_LEVERAGE_PYRAMID_DISARMED", plan=plan)
+        max_total_by_auto = int(
+            ((margin_snapshot.equity_usd * cap_mult) / quote_price).to_integral_value(
+                rounding=ROUND_FLOOR
+            )
+        )
+        add_qty = min(add_qty, max(0, max_total_by_auto - existing_qty))
+        if add_qty < 1:
+            return _blocked("AUTO_LEVERAGE_PYRAMID_CAPPED", plan=plan)
     if capital_step is not None:
         if capital_step["risk_qty_fraction"] is not None:
             add_qty = int(
@@ -7396,6 +7500,10 @@ class PendingReverseCandidate:
     conviction_stage: str | None = None
     strategy_assignment: PaperLaneEntryPlan | None = None
     reconcile_reverse_decision: dict[str, Any] | None = None
+    early_second_stage: str | None = None
+    mtf_sync_score: Decimal | None = None
+    lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
+    auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -7406,9 +7514,19 @@ class PendingReverseCandidate:
                     "strategy_assignment": self.strategy_assignment.model_dump(mode="json")
                     if self.strategy_assignment
                     else None,
+                    "auto_leverage_decision": self.auto_leverage_decision.model_dump(mode="json")
+                    if self.auto_leverage_decision is not None
+                    else None,
                 }
                 if _pending_reverse_is_paper(self)
                 else {}
+            ),
+            "lossless_trailing_profile": (
+                self.lossless_trailing_profile or "4_TIER_LOSSLESS_PROGRESSIVE"
+            ),
+            "early_second_stage": self.early_second_stage,
+            "mtf_sync_score": (
+                float(self.mtf_sync_score) if self.mtf_sync_score is not None else None
             ),
             "reconcile_reverse_decision": (
                 dict(self.reconcile_reverse_decision)
@@ -7759,6 +7877,21 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 else ("OWNER_LINEAGE" if is_live_lane else "AUTONOMOUS")
             ),
             reconcile_reverse_decision=reconcile_rev_meta,
+            early_second_stage=prev_guard.early_second_stage,
+            mtf_sync_score=prev_guard.mtf_sync_score,
+            lossless_trailing_profile=(
+                prev_guard.lossless_trailing_profile or "4_TIER_LOSSLESS_PROGRESSIVE"
+            ),
+            auto_leverage_decision=(
+                prev_guard.auto_leverage_decision
+                if (
+                    prev_guard.auto_leverage_decision is not None
+                    and rev_sym == sym
+                    and prev_guard.auto_leverage_decision.symbol == rev_sym
+                    and prev_guard.auto_leverage_decision.side == rev_side
+                )
+                else None
+            ),
         )
         enqueued_reverses.append(rev_sym)
 
@@ -7863,7 +7996,8 @@ def admit_pending_reverse_on_tick(
         return False, "HOLD_LIVE_LINEAGE_UNRESOLVED"
 
     now = now_utc or datetime.now(UTC)
-    if session == "CLOSED" or (session == "OVERNIGHT") != (feed == DataFeed.BOATS):
+    expected_feed = resolve_session_market_feed(session, int(now.timestamp() * 1_000_000_000))
+    if session == "CLOSED" or feed != expected_feed:
         return False, "SESSION_OR_FEED_MISMATCH"
     if not 0 <= (now - trade.timestamp).total_seconds() <= 5 or trade.price <= 0:
         return False, "STALE_OR_INVALID_TRADE"
@@ -7958,6 +8092,7 @@ def admit_pending_reverse_on_tick(
             session=session,
             calibrated_min_trailing_pct=None,
             strategy_assignment=None,
+            auto_leverage_decision=None,
         )
         return False, f"REROUTED_TO_{eff_sym}"
 
@@ -8044,6 +8179,7 @@ def admit_pending_reverse_on_tick(
                     preferred_account=lane.account,
                     calibrated_min_trailing_pct=None,
                     strategy_assignment=None,
+                    auto_leverage_decision=None,
                 )
                 return False, f"HTB_REROUTED_TO_{fb_sym}"
             return False, "SHORT_NOT_ETB"
@@ -8322,6 +8458,31 @@ def admit_pending_reverse_on_tick(
         reconcile_reverse_decision=reconcile_rev_meta,
         entry_authority=pending_rev.entry_authority,
         macro_regime=rev_macro_regime,
+        lossless_trailing_profile=(
+            pending_rev.lossless_trailing_profile or "4_TIER_LOSSLESS_PROGRESSIVE"
+        ),
+        early_second_stage=pending_rev.early_second_stage,
+        mtf_sync_score=pending_rev.mtf_sync_score,
+        auto_leverage_decision=(
+            plan.opportunity_leverage
+            if (
+                plan is not None
+                and plan.opportunity_leverage is not None
+                and plan.opportunity_leverage.symbol == eff_sym
+                and plan.opportunity_leverage.side == eff_side
+            )
+            else (
+                pending_rev.auto_leverage_decision
+                if (
+                    pending_rev.auto_leverage_decision is not None
+                    and pending_rev.auto_leverage_decision.symbol == pending_rev.reverse_symbol
+                    and pending_rev.auto_leverage_decision.side == pending_rev.reverse_side
+                    and pending_rev.auto_leverage_decision.symbol == eff_sym
+                    and pending_rev.auto_leverage_decision.side == eff_side
+                )
+                else None
+            )
+        ),
     )
     if rev_dec is not None or rev_mtf_sync is not None or rev_macro_regime is not None:
         _sync_guard_pyramid_metadata(
@@ -8403,6 +8564,521 @@ def _live_evidence_dir(manifest_dir: Path, shared_dir: Path | None) -> Path:
     return shared_dir
 
 
+def _coerce_ws_ts_ns(raw_ts: Any) -> int | None:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    if isinstance(raw_ts, int):
+        return raw_ts
+    if isinstance(raw_ts, float):
+        return int(raw_ts) if math.isfinite(raw_ts) else None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
+        return int(dt.timestamp() * 1_000_000_000)
+    if isinstance(raw_ts, str):
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return int(dt_utc.timestamp() * 1_000_000_000)
+    return None
+
+
+class LiveMTFSyncBuffer:
+    """Thread-safe causal multi-interval (`1s..1D`) WS bar/trade/quote sync buffer."""
+
+    def __init__(self, *, max_bars_per_interval: int = 240) -> None:
+        self._lock = threading.Lock()
+        self._max_bars = max(16, int(max_bars_per_interval))
+        self._bars: dict[tuple[str, str], dict[int, dict[str, Any]]] = {}
+        self._quotes: dict[str, dict[str, Any]] = {}
+        self._last_feed_event: dict[DataFeed, datetime] = {}
+
+    def _trim_buckets(self, buckets: dict[int, dict[str, Any]]) -> None:
+        while len(buckets) > self._max_bars:
+            oldest = min(buckets)
+            buckets.pop(oldest, None)
+
+    def on_trade(self, trade: Any, *, feed: DataFeed | None = None) -> None:
+        raw_sym = (
+            trade.get("symbol") or trade.get("S")
+            if isinstance(trade, Mapping)
+            else getattr(trade, "symbol", None)
+        )
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            return
+        raw_px = trade.get("price") if isinstance(trade, Mapping) else getattr(trade, "price", None)
+        if raw_px is None and isinstance(trade, Mapping):
+            raw_px = trade.get("p")
+        try:
+            px = float(raw_px) if raw_px is not None else 0.0
+        except (ValueError, TypeError):
+            px = 0.0
+        if not math.isfinite(px) or px <= 0.0:
+            return
+        raw_sz = trade.get("size") if isinstance(trade, Mapping) else getattr(trade, "size", None)
+        if raw_sz is None and isinstance(trade, Mapping):
+            raw_sz = trade.get("s")
+        try:
+            sz = max(0.0, float(raw_sz)) if raw_sz is not None else 0.0
+        except (ValueError, TypeError):
+            sz = 0.0
+        raw_ts = (
+            trade.get("timestamp")
+            or trade.get("t")
+            or trade.get("timestamp_ns")
+            or trade.get("t_ns")
+            if isinstance(trade, Mapping)
+            else (
+                getattr(trade, "timestamp", None)
+                or getattr(trade, "t", None)
+                or getattr(trade, "timestamp_ns", None)
+                or getattr(trade, "t_ns", None)
+            )
+        )
+        ts_ns = _coerce_ws_ts_ns(raw_ts)
+        if ts_ns is None:
+            ts_ns = time.time_ns()
+        sess = engine.classify_us_equity_session_et(ts_ns)
+        ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+
+        with self._lock:
+            for iv in MTF_SYNC_INTERVALS:
+                iv_ns = MTF_SYNC_INTERVAL_NS[iv]
+                bucket_ns = (ts_ns // iv_ns) * iv_ns
+                buckets = self._bars.setdefault((sym, iv), {})
+                rec = buckets.get(bucket_ns)
+                if rec is None:
+                    buckets[bucket_ns] = {
+                        "symbol": sym,
+                        "timestamp_ns": bucket_ns,
+                        "max_ts_ns": ts_ns,
+                        "open": px,
+                        "high": px,
+                        "low": px,
+                        "close": px,
+                        "volume": sz,
+                        "_pv": px * sz,
+                        "trade_count": 1,
+                        "session": sess,
+                    }
+                    self._trim_buckets(buckets)
+                else:
+                    rec["max_ts_ns"] = max(int(rec.get("max_ts_ns", ts_ns)), ts_ns)
+                    rec["high"] = max(rec["high"], px)
+                    rec["low"] = min(rec["low"], px)
+                    rec["close"] = px
+                    rec["volume"] += sz
+                    rec["_pv"] += px * sz
+                    rec["trade_count"] += 1
+            if feed is not None:
+                prev = self._last_feed_event.get(feed)
+                self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
+
+    def on_bar(self, bar: Any, *, interval: str = "1m", feed: DataFeed | None = None) -> None:
+        if interval not in MTF_SYNC_INTERVAL_NS:
+            return
+        raw_sym = (
+            bar.get("symbol") or bar.get("S")
+            if isinstance(bar, Mapping)
+            else getattr(bar, "symbol", None)
+        )
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            return
+        raw_cl = bar.get("close") if isinstance(bar, Mapping) else getattr(bar, "close", None)
+        if raw_cl is None and isinstance(bar, Mapping):
+            raw_cl = bar.get("c")
+        try:
+            cl = float(raw_cl) if raw_cl is not None else 0.0
+        except (ValueError, TypeError):
+            cl = 0.0
+        if not math.isfinite(cl) or cl <= 0.0:
+            return
+        raw_ts = (
+            bar.get("timestamp") or bar.get("t") or bar.get("timestamp_ns") or bar.get("t_ns")
+            if isinstance(bar, Mapping)
+            else (
+                getattr(bar, "timestamp", None)
+                or getattr(bar, "t", None)
+                or getattr(bar, "timestamp_ns", None)
+                or getattr(bar, "t_ns", None)
+            )
+        )
+        ts_ns = _coerce_ws_ts_ns(raw_ts)
+        if ts_ns is None:
+            ts_ns = time.time_ns()
+
+        def _fval(attr: str, short: str, default: float) -> float:
+            v = bar.get(attr) if isinstance(bar, Mapping) else getattr(bar, attr, None)
+            if v is None and isinstance(bar, Mapping):
+                v = bar.get(short)
+            try:
+                fv = float(v) if v is not None else default
+                return fv if math.isfinite(fv) else default
+            except (ValueError, TypeError):
+                return default
+
+        op = _fval("open", "o", cl)
+        hi = max(_fval("high", "h", cl), op, cl)
+        lo = min(_fval("low", "l", cl), op, cl)
+        vol = max(0.0, _fval("volume", "v", 0.0))
+        vw = _fval("vwap", "vw", cl)
+        tc = max(1, int(_fval("trade_count", "n", 1.0)))
+        iv_ns = MTF_SYNC_INTERVAL_NS[interval]
+        bucket_ns = (ts_ns // iv_ns) * iv_ns
+        sess = engine.classify_us_equity_session_et(bucket_ns)
+        ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+
+        with self._lock:
+            buckets = self._bars.setdefault((sym, interval), {})
+            buckets[bucket_ns] = {
+                "symbol": sym,
+                "timestamp_ns": bucket_ns,
+                "max_ts_ns": ts_ns,
+                "open": op,
+                "high": hi,
+                "low": lo,
+                "close": cl,
+                "volume": vol,
+                "_pv": (vw if vw > 0.0 else cl) * vol,
+                "trade_count": tc,
+                "session": sess,
+            }
+            self._trim_buckets(buckets)
+            if feed is not None:
+                prev = self._last_feed_event.get(feed)
+                self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
+
+    def on_quote(self, quote: Any, *, feed: DataFeed | None = None) -> None:
+        raw_sym = (
+            quote.get("symbol") or quote.get("S")
+            if isinstance(quote, Mapping)
+            else getattr(quote, "symbol", None)
+        )
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            return
+        raw_bid = (
+            quote.get("bid_price")
+            if isinstance(quote, Mapping)
+            else getattr(quote, "bid_price", None)
+        )
+        if raw_bid is None and isinstance(quote, Mapping):
+            raw_bid = quote.get("bp")
+        raw_ask = (
+            quote.get("ask_price")
+            if isinstance(quote, Mapping)
+            else getattr(quote, "ask_price", None)
+        )
+        if raw_ask is None and isinstance(quote, Mapping):
+            raw_ask = quote.get("ap")
+        try:
+            bid = float(raw_bid) if raw_bid is not None else 0.0
+            ask = float(raw_ask) if raw_ask is not None else 0.0
+        except (ValueError, TypeError):
+            return
+        if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid):
+            return
+        raw_ts = (
+            quote.get("timestamp") or quote.get("t")
+            if isinstance(quote, Mapping)
+            else (getattr(quote, "timestamp", None) or getattr(quote, "t", None))
+        )
+        ts_ns = _coerce_ws_ts_ns(raw_ts) or time.time_ns()
+        mid = 0.5 * (bid + ask)
+        spread_bps = round(((ask - bid) / mid) * 10_000.0, 2) if mid > 0.0 else None
+        ev_dt = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
+        with self._lock:
+            self._quotes[sym] = {
+                "symbol": sym,
+                "bid_price": bid,
+                "ask_price": ask,
+                "spread_bps": spread_bps,
+                "timestamp_ns": ts_ns,
+                "feed": feed.value if feed is not None else None,
+            }
+            if feed is not None:
+                prev = self._last_feed_event.get(feed)
+                self._last_feed_event[feed] = ev_dt if prev is None else max(prev, ev_dt)
+
+    def latest_quote(self, symbol: str) -> dict[str, Any] | None:
+        sym = symbol.strip().upper()
+        with self._lock:
+            rec = self._quotes.get(sym)
+            return dict(rec) if rec is not None else None
+
+    def get_mtf_frame(
+        self,
+        symbols: Sequence[str] | None = None,
+        *,
+        intervals: Sequence[str] = MTF_SYNC_INTERVALS,
+        enforce_prewall: bool = False,
+        pit_split_adjusted: bool = False,
+    ) -> pl.DataFrame:
+        sym_filter = (
+            {str(s).strip().upper() for s in symbols if str(s or "").strip()}
+            if symbols is not None
+            else None
+        )
+        iv_filter = [str(iv) for iv in intervals if str(iv) in MTF_SYNC_INTERVAL_NS]
+        if not iv_filter:
+            return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
+        rows: list[dict[str, Any]] = []
+        with self._lock:
+            for (sym, iv), buckets in self._bars.items():
+                if sym_filter is not None and sym not in sym_filter:
+                    continue
+                if iv not in iv_filter:
+                    continue
+                iv_ns = MTF_SYNC_INTERVAL_NS[iv]
+                for bucket_ns in sorted(buckets):
+                    rec = buckets[bucket_ns]
+                    vol_f = float(rec["volume"])
+                    vwap = float(rec["_pv"] / vol_f) if vol_f > 0.0 else float(rec["close"])
+                    raw_close_ns = int(bucket_ns) + iv_ns
+                    if enforce_prewall:
+                        discovery.assert_pre_wall_ns(int(rec.get("max_ts_ns", bucket_ns)))
+                        discovery.assert_pre_wall_ns(int(bucket_ns))
+                        t_close_ns = min(raw_close_ns, discovery.DISCOVERY_WALL_UTC_NS)
+                    else:
+                        t_close_ns = raw_close_ns
+                    rows.append(
+                        {
+                            "symbol": sym,
+                            "timestamp_ns": int(bucket_ns),
+                            "t_close_ns": t_close_ns,
+                            "interval": iv,
+                            "open": float(rec["open"]),
+                            "high": float(rec["high"]),
+                            "low": float(rec["low"]),
+                            "close": float(rec["close"]),
+                            "volume": int(round(vol_f)),
+                            "vwap": vwap,
+                            "trade_count": int(rec["trade_count"]),
+                            "session": str(rec["session"]),
+                            "pit_split_adjusted": bool(pit_split_adjusted),
+                        }
+                    )
+        if not rows:
+            return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
+        return pl.DataFrame(rows, schema=MTF_SYNC_SCHEMA).sort(
+            ["symbol", "interval", "timestamp_ns"]
+        )
+
+    def snapshot_summary(self) -> dict[str, Any]:
+        with self._lock:
+            symbols = sorted({sym for sym, _ in self._bars} | set(self._quotes))
+            intervals_present = sorted({iv for (_, iv), b in self._bars.items() if b})
+            return {
+                "symbols_count": len(symbols),
+                "quotes_count": len(self._quotes),
+                "intervals_present": intervals_present,
+                "last_feed_event_utc": {
+                    feed.value: dt.isoformat() for feed, dt in self._last_feed_event.items()
+                },
+            }
+
+
+def sync_market_data_streams(
+    streams: Mapping[DataFeed, Any],
+    *,
+    desired: set[str],
+    watching: set[str],
+    trade_callbacks: Mapping[DataFeed, Any],
+    bar_callbacks: Mapping[DataFeed, Any] | None = None,
+    updated_bar_callbacks: Mapping[DataFeed, Any] | None = None,
+    quote_callbacks: Mapping[DataFeed, Any] | None = None,
+    wildcard: bool = False,
+    chunk_size: int = 1000,
+) -> tuple[set[str], set[str]]:
+    """Synchronize off-loop batched/wildcard `StockDataStream` subscriptions safely."""
+    if wildcard or "*" in desired:
+        if "*" not in watching:
+            for feed, stream in streams.items():
+                stream.subscribe_trades(trade_callbacks[feed], "*")
+                if bar_callbacks and callable(getattr(stream, "subscribe_bars", None)):
+                    stream.subscribe_bars(bar_callbacks[feed], "*")
+                if updated_bar_callbacks and callable(
+                    getattr(stream, "subscribe_updated_bars", None)
+                ):
+                    stream.subscribe_updated_bars(updated_bar_callbacks[feed], "*")
+                if quote_callbacks and callable(getattr(stream, "subscribe_quotes", None)):
+                    stream.subscribe_quotes(quote_callbacks[feed], "*")
+            watching.add("*")
+            return {"*"}, set()
+        return set(), set()
+
+    step = max(1, int(chunk_size))
+    added = desired - watching
+    removed = watching - desired
+    if added:
+        added_sorted = sorted(added)
+        for idx in range(0, len(added_sorted), step):
+            batch = added_sorted[idx : idx + step]
+            for feed, stream in streams.items():
+                stream.subscribe_trades(trade_callbacks[feed], *batch)
+                if bar_callbacks and callable(getattr(stream, "subscribe_bars", None)):
+                    stream.subscribe_bars(bar_callbacks[feed], *batch)
+                if updated_bar_callbacks and callable(
+                    getattr(stream, "subscribe_updated_bars", None)
+                ):
+                    stream.subscribe_updated_bars(updated_bar_callbacks[feed], *batch)
+                if quote_callbacks and callable(getattr(stream, "subscribe_quotes", None)):
+                    stream.subscribe_quotes(quote_callbacks[feed], *batch)
+        watching.update(added)
+    if removed:
+        removed_sorted = sorted(removed)
+        for idx in range(0, len(removed_sorted), step):
+            batch = removed_sorted[idx : idx + step]
+            for stream in streams.values():
+                for method_name in (
+                    "unsubscribe_trades",
+                    "unsubscribe_bars",
+                    "unsubscribe_updated_bars",
+                    "unsubscribe_quotes",
+                ):
+                    unsub = getattr(stream, method_name, None)
+                    if callable(unsub):
+                        unsub(*batch)
+        watching.difference_update(removed)
+    return added, removed
+
+
+def evaluate_live_mtf_early_second_signals(
+    mtf_sync_buffer: LiveMTFSyncBuffer,
+    *,
+    symbols: Sequence[str] | None = None,
+    as_of_ns: int | None = None,
+    enforce_prewall: bool = True,
+    macro_regime: Literal[-1, 0, 1] = 1,
+    crash_detected: bool = False,
+    stress_vix_level: Decimal | float | None = None,
+    fundamental_quality_by_symbol: Mapping[str, Any] | None = None,
+    liquidity_quality_by_symbol: Mapping[str, Any] | None = None,
+    session_count_by_symbol: Mapping[str, int] | None = None,
+    margin_snapshot: conviction.BrokerMarginSnapshot | None = None,
+    asset_policy_by_symbol: Mapping[str, conviction.AssetMarginPolicy] | None = None,
+    drawdown_breaker: risk.DailyDrawdownBreaker | None = None,
+    rate_budget: risk.ProtectiveExitRateBudget | None = None,
+    equity_usd: Decimal = Decimal("100000"),
+    ref_price_by_symbol: Mapping[str, Decimal | float] | None = None,
+    etb_by_symbol: Mapping[str, bool] | None = None,
+    archetype_by_symbol: Mapping[str, str] | None = None,
+    prefer_etf_proxy: bool = True,
+    now_s: float = 0.0,
+) -> dict[str, dict[str, Any]]:
+    """Bridge M1 LiveMTFSyncBuffer -> M2 early-second breaking points -> M3 AutoLeverageDecision."""
+    mtf_df = mtf_sync_buffer.get_mtf_frame(symbols=symbols, enforce_prewall=enforce_prewall)
+    if mtf_df.height == 0:
+        return {}
+    stress_f = float(stress_vix_level) if stress_vix_level is not None else None
+    signals = discovery.detect_early_second_breaking_points(
+        mtf_df,
+        as_of_ns=as_of_ns,
+        enforce_prewall=enforce_prewall,
+        macro_regime=macro_regime,
+        crash_detected=crash_detected,
+        stress_vix_level=stress_f,
+        fundamental_quality_by_symbol=fundamental_quality_by_symbol,
+        liquidity_quality_by_symbol=liquidity_quality_by_symbol,
+        session_count_by_symbol=session_count_by_symbol,
+    )
+    if not signals:
+        return {}
+    latest_by_sym: dict[str, conviction.EarlySecondBreakingPointSignal] = {}
+    for sig in signals:
+        prev = latest_by_sym.get(sig.symbol)
+        if prev is None or (sig.as_of_ns or 0, sig.n_ignition_events) >= (
+            prev.as_of_ns or 0,
+            prev.n_ignition_events,
+        ):
+            latest_by_sym[sig.symbol] = sig
+
+    latest_close_by_sym: dict[str, Decimal] = {}
+    for row in (
+        mtf_df.sort(["symbol", "timestamp_ns"])
+        .group_by("symbol")
+        .agg(pl.col("close").last().alias("close"))
+        .to_dicts()
+    ):
+        c_val = row.get("close")
+        if c_val is not None and float(c_val) > 0.0:
+            latest_close_by_sym[str(row["symbol"]).strip().upper()] = Decimal(str(c_val))
+
+    out: dict[str, dict[str, Any]] = {}
+    for sym, sig in sorted(latest_by_sym.items()):
+        pb_input = conviction.early_second_signal_to_playback_input(sig)
+        opp = conviction.evaluate_symbol_opportunity_confidence(pb_input)
+        ref_raw = ref_price_by_symbol.get(sym) if ref_price_by_symbol else None
+        if ref_raw is None:
+            q_rec = mtf_sync_buffer.latest_quote(sym)
+            if q_rec is not None:
+                ref_raw = q_rec.get("ask_price") if sig.side == "LONG" else q_rec.get("bid_price")
+        ref_px = (
+            Decimal(str(ref_raw))
+            if ref_raw is not None and float(ref_raw) > 0.0
+            else latest_close_by_sym.get(sym, Decimal("100.00"))
+        )
+        eff_as_of_ns = (
+            sig.as_of_ns
+            or pb_input.as_of_ns
+            or as_of_ns
+            or (
+                discovery.DISCOVERY_WALL_UTC_NS
+                if enforce_prewall
+                else max(1, int(time.time() * 1_000_000_000))
+            )
+        )
+        sec_ns = (
+            sig.fundamental_quality.sec_accepted_ns if sig.fundamental_quality is not None else None
+        )
+        conv_sig = conviction.ConvictionSignalInput(
+            symbol=sym,
+            as_of_ns=eff_as_of_ns,
+            sec_accepted_ns=sec_ns,
+            enforce_prewall=sig.enforce_prewall,
+            research_conviction_score=sig.research_conviction_score,
+            side=sig.side,
+            macro_regime=sig.macro_regime,
+            crash_detected=sig.crash_detected,
+            stress_vix_level=sig.stress_vix_level,
+            etb_available=bool(etb_by_symbol.get(sym, False)) if etb_by_symbol else False,
+            session=sig.session,
+            natr_pct=sig.natr_pct,
+            entry_price=ref_px,
+            equity_usd=equity_usd,
+            archetype=(
+                archetype_by_symbol.get(sym, "EARLY_EP_MOMENTUM_BURST")
+                if archetype_by_symbol
+                else "EARLY_EP_MOMENTUM_BURST"
+            ),
+        )
+        asset_pol = asset_policy_by_symbol.get(sym) if asset_policy_by_symbol else None
+        dec = conviction.resolve_quality_confidence_auto_leverage(
+            conv_sig,
+            opp,
+            margin_snapshot=margin_snapshot,
+            asset_policy=asset_pol,
+            drawdown_breaker=drawdown_breaker,
+            rate_budget=rate_budget,
+            now_s=now_s,
+            prefer_etf_proxy=prefer_etf_proxy,
+        )
+        mtf_sync_score = (
+            (Decimal(sig.mtf_alignment_count) / Decimal("5")) * Decimal("100")
+        ).quantize(Decimal("0.01"))
+        out[sym] = {
+            "symbol": sym,
+            "signal": sig,
+            "opportunity": opp,
+            "decision": dec,
+            "conviction_signal": conv_sig,
+            "early_second_stage": sig.breaking_point_stage,
+            "mtf_sync_score": mtf_sync_score,
+            "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
+        }
+    return out
+
+
 def run_execution(
     manifest_dir: Path,
     *,
@@ -8477,7 +9153,11 @@ def run_execution(
         valkey_publisher if valkey_publisher is not None else ValkeyExecutionPublisher.from_env()
     )
     lock = threading.Lock()
-    watching = {"SPY", "QQQ"}
+    watching: set[str] = set()
+    base_watch = {"SPY", "QQQ"}
+    mtf_sync_buffer = LiveMTFSyncBuffer()
+    mtf_watch_symbols: set[str] = set()
+    mtf_watch_wildcard = {"enabled": False}
     guards: dict[str, Guard] = {}
     candidates: dict[str, tuple[AlpacaPaperLane, dict[str, Any], risk.Side, str]] = {}
     paper_candidates: dict[str, PaperLaneEntryPlan] = {}
@@ -9134,6 +9814,8 @@ def run_execution(
                 int(ln.counters.get("adverse_below_entry_cuts", 0)) for ln in farm.lanes.values()
             ),
             "managed_symbols": sorted(guards),
+            "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
+            "mtf_sync_buffer_summary": mtf_sync_buffer.snapshot_summary(),
             **(
                 {
                     "paper_lane_assignments": {
@@ -9308,6 +9990,27 @@ def run_execution(
         entry_holds.clear()
         hold_reason_detail.clear()
         next_mover_rotation_queue.clear()
+        mtf_watch_symbols.clear()
+        raw_watch = doc.get("mtf_watch_symbols")
+        if isinstance(raw_watch, Sequence) and not isinstance(raw_watch, (str, bytes)):
+            for w_sym in raw_watch:
+                s_u = str(w_sym or "").strip().upper()
+                if s_u == "*":
+                    mtf_watch_wildcard["enabled"] = True
+                elif s_u:
+                    mtf_watch_symbols.add(s_u)
+        if doc.get("market_wide_ws_wildcard") is True:
+            mtf_watch_wildcard["enabled"] = True
+        for bucket_key in (
+            "first_hint_unusual_volume_movers",
+            "early_stage_ignition_movers",
+            "full_market_top_movers",
+        ):
+            for b_row in doc.get(bucket_key) or ():
+                if isinstance(b_row, Mapping):
+                    b_sym = str(b_row.get("symbol") or "").strip().upper()
+                    if b_sym:
+                        mtf_watch_symbols.add(b_sym)
         # Serialize ledger reconciliation with the scheduled observation.
         rows = _merge_scanner_candidate_rows(doc, default_session=session)
         _reconcile_live_guards(now, session, rows)
@@ -9356,6 +10059,69 @@ def run_execution(
                 _get_calibration_trails(),
                 rank_path=evidence_dir / "conviction_potential_universe.json",
             )
+        raw_macro_refresh = doc.get("macro_regime")
+        macro_doc_refresh: Mapping[str, Any] = (
+            raw_macro_refresh if isinstance(raw_macro_refresh, Mapping) else {}
+        )
+        if mtf_sync_buffer.snapshot_summary().get("symbols_count", 0) > 0 and rows:
+            try:
+                mtf_signals = evaluate_live_mtf_early_second_signals(
+                    mtf_sync_buffer,
+                    symbols=list(rows.keys()),
+                    as_of_ns=int(now.timestamp() * 1_000_000_000),
+                    enforce_prewall=False,
+                    macro_regime=(1 if macro_regime == 1 else (-1 if macro_regime == -1 else 0)),
+                    crash_detected=bool(macro_doc_refresh.get("crash_detected", False)),
+                    stress_vix_level=_macro_stress_vix(macro_doc_refresh),
+                    equity_usd=(
+                        next(iter(farm.lanes.values())).start_equity
+                        if farm.lanes
+                        else Decimal("100000")
+                    ),
+                    now_s=now.timestamp(),
+                )
+            except Exception:  # noqa: BLE001
+                LOG.debug("MTF live early-second evaluation skipped in refresh", exc_info=True)
+                mtf_signals = {}
+            for m_sym, m_bundle in mtf_signals.items():
+                if m_sym not in rows:
+                    continue
+                cur_r = dict(rows[m_sym])
+                raw_side_u = str(cur_r.get("side") or "").strip().upper()
+                row_side: risk.Side | None = (
+                    "SHORT"
+                    if raw_side_u in {"SELL", "SHORT"}
+                    else ("LONG" if raw_side_u in {"BUY", "LONG"} else None)
+                )
+                m_sig = m_bundle["signal"]
+                if row_side is None or m_sig.symbol != m_sym or m_sig.side != row_side:
+                    continue
+                m_opp = m_bundle["opportunity"]
+                m_dec = m_bundle["decision"]
+                if cur_r.get("early_second_signal") is None:
+                    cur_r["early_second_signal"] = m_sig
+                if (
+                    cur_r.get("opportunity") is None
+                    and m_opp.symbol == m_sym
+                    and m_opp.side == row_side
+                ):
+                    cur_r["opportunity"] = m_opp
+                if (
+                    cur_r.get("auto_leverage_decision") is None
+                    and isinstance(m_dec, conviction.MaxAutoLeverageDecision)
+                    and m_dec.symbol == m_sym
+                    and m_dec.side == row_side
+                ):
+                    cur_r["auto_leverage_decision"] = m_dec
+                if cur_r.get("early_second_stage") is None:
+                    cur_r["early_second_stage"] = m_bundle["early_second_stage"]
+                if cur_r.get("mtf_sync_score") is None:
+                    cur_r["mtf_sync_score"] = float(m_bundle["mtf_sync_score"])
+                if cur_r.get("lossless_trailing_profile") is None:
+                    cur_r["lossless_trailing_profile"] = m_bundle["lossless_trailing_profile"]
+                if not is_live and cur_r.get("conviction_signal") is None:
+                    cur_r["conviction_signal"] = m_bundle["conviction_signal"]
+                rows[m_sym] = cur_r
         adverse_watch_map = _get_adverse_watch_map()
         adverse_watch_symbols.clear()
         adverse_watch_symbols.update(
@@ -9747,7 +10513,7 @@ def run_execution(
                         session=session,
                         now_utc=now,
                     )
-        active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
+        active_feed = resolve_session_market_feed(session, time.time_ns() + clock_offset_ns)
         last = last_feed_trade.get(active_feed)
         report(
             "CLOSED"
@@ -9760,7 +10526,8 @@ def run_execution(
     def handle(trade: Any, feed: DataFeed) -> None:
         nonlocal disarmed_false_alarms_total
         session = current_session()
-        if session == "CLOSED" or (session == "OVERNIGHT") != (feed == DataFeed.BOATS):
+        expected_feed = resolve_session_market_feed(session, time.time_ns() + clock_offset_ns)
+        if session == "CLOSED" or feed != expected_feed:
             return
         sym = trade.symbol
         if trade.price <= 0:
@@ -10190,6 +10957,59 @@ def run_execution(
                 max_collar_pct=max_collar,
             )
         entry_plan = None
+        if (
+            row.get("early_second_signal") is None
+            and mtf_sync_buffer.snapshot_summary().get("symbols_count", 0) > 0
+        ):
+            try:
+                live_mtf_map = evaluate_live_mtf_early_second_signals(
+                    mtf_sync_buffer,
+                    symbols=[sym],
+                    as_of_ns=int(now.timestamp() * 1_000_000_000),
+                    enforce_prewall=False,
+                    macro_regime=(
+                        1
+                        if row.get("_macro_regime") == 1
+                        else (-1 if row.get("_macro_regime") == -1 else 0)
+                    ),
+                    equity_usd=lane.start_equity,
+                    ref_price_by_symbol={sym: ask if side == "LONG" else bid},
+                    now_s=now.timestamp(),
+                )
+            except Exception:  # noqa: BLE001
+                LOG.debug("MTF live early-second evaluation skipped in handle for %s", sym)
+                live_mtf_map = {}
+            if sym in live_mtf_map:
+                m_bundle = live_mtf_map[sym]
+                m_sig = m_bundle["signal"]
+                m_opp = m_bundle["opportunity"]
+                m_dec = m_bundle["decision"]
+                if m_sig.symbol == sym and m_sig.side == side:
+                    row_upd: dict[str, Any] = dict(row)
+                    row_upd["early_second_signal"] = m_sig
+                    if m_opp.symbol == sym and m_opp.side == side:
+                        row_upd["opportunity"] = m_opp
+                    if (
+                        isinstance(m_dec, conviction.MaxAutoLeverageDecision)
+                        and m_dec.symbol == sym
+                        and m_dec.side == side
+                    ):
+                        row_upd["auto_leverage_decision"] = m_dec
+                    row_upd["early_second_stage"] = m_bundle["early_second_stage"]
+                    row_upd["mtf_sync_score"] = float(m_bundle["mtf_sync_score"])
+                    row_upd["lossless_trailing_profile"] = m_bundle["lossless_trailing_profile"]
+                    if not is_live and row_upd.get("conviction_signal") is None:
+                        row_upd["conviction_signal"] = m_bundle["conviction_signal"]
+                    raw_src_row = row_upd.get("_source_row")
+                    if isinstance(raw_src_row, Mapping):
+                        src_upd: dict[str, Any] = dict(raw_src_row)
+                        src_upd.setdefault("early_second_signal", m_sig)
+                        if m_opp.symbol == sym and m_opp.side == side:
+                            src_upd.setdefault("opportunity", m_opp)
+                        if not is_live and src_upd.get("conviction_signal") is None:
+                            src_upd["conviction_signal"] = m_bundle["conviction_signal"]
+                        row_upd["_source_row"] = src_upd
+                    row = row_upd
         if not is_live:
             source_bar = row["_source_row"].get("bar_close_utc")
             if (
@@ -10349,6 +11169,25 @@ def run_execution(
                 .strip()
                 .upper()
             )
+            raw_auto_dec = row.get("auto_leverage_decision")
+            resolved_auto_dec: conviction.MaxAutoLeverageDecision | None = (
+                entry_plan.opportunity_leverage
+                if (
+                    entry_plan is not None
+                    and entry_plan.opportunity_leverage is not None
+                    and entry_plan.opportunity_leverage.symbol == sym
+                    and entry_plan.opportunity_leverage.side == side
+                )
+                else (
+                    raw_auto_dec
+                    if (
+                        isinstance(raw_auto_dec, conviction.MaxAutoLeverageDecision)
+                        and raw_auto_dec.symbol == sym
+                        and raw_auto_dec.side == side
+                    )
+                    else None
+                )
+            )
             guards[sym] = Guard(
                 lane,
                 cid,
@@ -10366,6 +11205,20 @@ def run_execution(
                 calibrated_min_trailing_pct=entry_cal_trail,
                 entry_origin=submit_origin,
                 entry_authority=resolved_authority,
+                lossless_trailing_profile=str(
+                    row.get("lossless_trailing_profile") or "4_TIER_LOSSLESS_PROGRESSIVE"
+                ),
+                early_second_stage=(
+                    str(row["early_second_stage"]).strip()
+                    if row.get("early_second_stage")
+                    else None
+                ),
+                mtf_sync_score=(
+                    Decimal(str(row["mtf_sync_score"]))
+                    if row.get("mtf_sync_score") not in (None, "")
+                    else None
+                ),
+                auto_leverage_decision=resolved_auto_dec,
             )
             macro_doc_entry = (
                 cached_scan_doc.get("macro_regime")
@@ -10399,6 +11252,14 @@ def run_execution(
         nonlocal last_fault_log
         with lock:
             try:
+                sess_now = current_session()
+                if (
+                    sess_now != "CLOSED"
+                    and feed
+                    == resolve_session_market_feed(sess_now, time.time_ns() + clock_offset_ns)
+                    and getattr(trade, "price", 0) > 0
+                ):
+                    mtf_sync_buffer.on_trade(trade, feed=feed)
                 handle(trade, feed)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
@@ -10408,18 +11269,53 @@ def run_execution(
                     last_fault_log = time.monotonic()
                     LOG.exception("Paper broker or protection error")
 
+    def process_bar(bar: Any, feed: DataFeed) -> None:
+        sess_now = current_session()
+        if sess_now != "CLOSED" and feed == resolve_session_market_feed(
+            sess_now, time.time_ns() + clock_offset_ns
+        ):
+            mtf_sync_buffer.on_bar(bar, interval="1m", feed=feed)
+
+    def process_quote(quote: Any, feed: DataFeed) -> None:
+        sess_now = current_session()
+        if sess_now != "CLOSED" and feed == resolve_session_market_feed(
+            sess_now, time.time_ns() + clock_offset_ns
+        ):
+            mtf_sync_buffer.on_quote(quote, feed=feed)
+
     def callback(feed: DataFeed):
         async def on_trade(trade):
             await asyncio.to_thread(process, trade, feed)
 
         return on_trade
 
+    def bar_callback(feed: DataFeed):
+        async def on_bar(bar):
+            await asyncio.to_thread(process_bar, bar, feed)
+
+        return on_bar
+
+    def quote_callback(feed: DataFeed):
+        async def on_quote(quote):
+            await asyncio.to_thread(process_quote, quote, feed)
+
+        return on_quote
+
     callbacks = {feed: callback(feed) for feed in streams}
+    bar_callbacks = {feed: bar_callback(feed) for feed in streams}
+    quote_callbacks = {feed: quote_callback(feed) for feed in streams}
 
     def subscribe(symbols: set[str]) -> None:
-        for feed, stream in streams.items():
-            stream.subscribe_trades(callbacks[feed], *sorted(symbols))
-        watching.update(symbols)
+        sync_market_data_streams(
+            streams,
+            desired=watching | symbols,
+            watching=watching,
+            trade_callbacks=callbacks,
+            bar_callbacks=bar_callbacks,
+            updated_bar_callbacks=bar_callbacks,
+            quote_callbacks=quote_callbacks,
+            wildcard=mtf_watch_wildcard["enabled"],
+        )
 
     async def on_trade_update(update: Any) -> None:
         """A fill on the account asks the loop to reconcile at once (adoption, stop cover)."""
@@ -10479,7 +11375,7 @@ def run_execution(
         )
         if not stale:
             return
-        feed = DataFeed.BOATS if sess == "OVERNIGHT" else DataFeed.SIP
+        feed = resolve_session_market_feed(sess, time.time_ns() + clock_offset_ns)
         rest_polls += 1
         first_lane = next(iter(farm.lanes.values()), None)
         if first_lane is not None:
@@ -10594,7 +11490,7 @@ def run_execution(
             cached_ledger_sig = _ledger_sig()
             last_stop_coverage = time.monotonic()
             last_live_tca_sync = time.monotonic()
-        subscribe(watching | set(guards))
+        subscribe(base_watch | set(guards))
         # Trade-update streams, when the coordinator has them: a fill event asks for a
         # reconcile at once. They are not part of what ends the loop, and without them the
         # timer reconcile below does the same work within STOP_COVERAGE_RECONCILE_SECS.
@@ -10726,8 +11622,8 @@ def run_execution(
                                         "Live TCA fill sync failed for %s", live_lane.account
                                     )
                         if pending_entry_repegs and tick_sess != "CLOSED":
-                            repeg_feed = (
-                                DataFeed.BOATS if tick_sess == "OVERNIGHT" else DataFeed.SIP
+                            repeg_feed = resolve_session_market_feed(
+                                tick_sess, time.time_ns() + clock_offset_ns
                             )
                             for rp_sym, repeg_item in list(pending_entry_repegs.items()):
                                 try:
@@ -10757,14 +11653,23 @@ def run_execution(
                                         guard_obj.fetch()
                         refresh_data_stale(tick_sess)
                         desired = (
-                            {"SPY", "QQQ"} | set(guards) | set(candidates) | set(pending_reverses)
+                            base_watch
+                            | set(guards)
+                            | set(candidates)
+                            | set(pending_reverses)
+                            | mtf_watch_symbols
                         )
-                    if added := desired - watching:
-                        subscribe(added)
-                    if removed := watching - desired:
-                        for stream in streams.values():
-                            stream.unsubscribe_trades(*sorted(removed))
-                        watching.difference_update(removed)
+                        use_wildcard = mtf_watch_wildcard["enabled"]
+                    sync_market_data_streams(
+                        streams,
+                        desired=desired,
+                        watching=watching,
+                        trade_callbacks=callbacks,
+                        bar_callbacks=bar_callbacks,
+                        updated_bar_callbacks=bar_callbacks,
+                        quote_callbacks=quote_callbacks,
+                        wildcard=use_wildcard,
+                    )
                 if not pending:
                     for future in market_futures:
                         future.result()
@@ -11040,7 +11945,8 @@ def submit_confirmed_tv_preset_paper(
         data = ExtremeMoverScanner.from_env().data_client
         if data is None:
             raise RuntimeError("Missing market data client")
-        feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
+        pre_quote_now = now_utc or datetime.now(UTC)
+        feed = resolve_session_market_feed(session, int(pre_quote_now.timestamp() * 1_000_000_000))
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
         )[sym]
@@ -11132,7 +12038,16 @@ def submit_confirmed_tv_preset_paper(
             "dry_run": True,
             "would_submit": True,
             "strategy_assignment": plan.model_dump(mode="json"),
-            "auto_leverage": None,
+            "auto_leverage": (
+                plan.opportunity_leverage.model_dump(mode="json")
+                if plan.opportunity_leverage is not None
+                else (
+                    plan.auto_leverage.model_dump(mode="json")
+                    if plan.auto_leverage is not None
+                    else None
+                )
+            ),
+            "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
             "paper_only": farm.environment == "PAPER",
             "live_execution_enabled": farm.autonomous_opt_in is True,
             "semi_auto_confirmed_in_stage": False,
@@ -11445,7 +12360,8 @@ def submit_confirmed_tv_preset_live(
         data = data_client if data_client is not None else getattr(active_farm, "data_client", None)
         if data is None:
             raise RuntimeError("Missing live market data client")
-        feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
+        pre_quote_now = now_utc or datetime.now(UTC)
+        feed = resolve_session_market_feed(session, int(pre_quote_now.timestamp() * 1_000_000_000))
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
         )[sym]
@@ -11573,6 +12489,7 @@ def submit_confirmed_tv_preset_live(
             "entry_authority": "OPERATOR_CONFIRMED",
             "dry_run": True,
             "would_submit": True,
+            "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
             "environment": active_farm.environment,
             "paper_only": active_farm.environment == "PAPER",
             "live_execution_enabled": active_farm.autonomous_opt_in is True,

@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 39,
+    "total_adrs": 40,
     "counts_by_status": {
-      "accepted": 35,
+      "accepted": 36,
       "superseded": 4
     },
     "supersession_edges": [
@@ -233,7 +233,8 @@
         "ADR-0026",
         "ADR-0027",
         "ADR-0028",
-        "ADR-0035"
+        "ADR-0035",
+        "ADR-0042"
       ],
       "L10": [
         "ADR-0001",
@@ -247,7 +248,8 @@
         "ADR-0034",
         "ADR-0035",
         "ADR-0038",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0042"
       ],
       "L11": [
         "ADR-0001",
@@ -297,7 +299,8 @@
         "ADR-0026",
         "ADR-0028",
         "ADR-0040",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0042"
       ],
       "L3": [
         "ADR-0001",
@@ -313,7 +316,8 @@
         "ADR-0035",
         "ADR-0036",
         "ADR-0039",
-        "ADR-0040"
+        "ADR-0040",
+        "ADR-0042"
       ],
       "L4": [
         "ADR-0001",
@@ -333,7 +337,8 @@
         "ADR-0038",
         "ADR-0039",
         "ADR-0040",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0042"
       ],
       "L5": [
         "ADR-0001",
@@ -352,7 +357,8 @@
         "ADR-0038",
         "ADR-0039",
         "ADR-0040",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0042"
       ],
       "L6": [
         "ADR-0001",
@@ -369,7 +375,8 @@
         "ADR-0027",
         "ADR-0028",
         "ADR-0034",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0042"
       ],
       "L7": [
         "ADR-0001",
@@ -413,9 +420,9 @@
         "ADR-0041"
       ]
     },
-    "fitness_bound_accepted_ratio": "35/35",
+    "fitness_bound_accepted_ratio": "36/36",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "1cb58d4c300f5ee08ed3b2f5e993f9e02e69a68a94dd2703dd55bb5e3e69a716"
+    "corpus_sha256": "03d52d75cb0954ef7a0525b266d144e6ba1d7eac9e7ea5025c626bfd7b5d0600"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -710,7 +717,8 @@
         "docs/adr/ADR-0038.md",
         "docs/adr/ADR-0039.md",
         "docs/adr/ADR-0040.md",
-        "docs/adr/ADR-0041.md"
+        "docs/adr/ADR-0041.md",
+        "docs/adr/ADR-0042.md"
       ]
     },
     "L7": {
@@ -1076,6 +1084,7 @@
     "docs/ARCHITECTURE_LAYER_MANIFEST.md",
     "docs/CLEAN_ECOSYSTEM_MANIFEST.md",
     "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
+    "docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md",
     "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
     "docs/POST_RESTART_RESUME_PLAYBOOK.md",
     "docs/TV_AUTOMATION_PLAYBOOK.md",
@@ -1118,6 +1127,7 @@
     "docs/adr/ADR-0039.md",
     "docs/adr/ADR-0040.md",
     "docs/adr/ADR-0041.md",
+    "docs/adr/ADR-0042.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1143,6 +1153,7 @@
     "pyproject.toml",
     "rules/zero_self_invention.yml",
     "scripts/archive_worktree_env.sh",
+    "scripts/backfill_extreme_mover_lake.py",
     "scripts/bootstrap_env.ps1",
     "scripts/bootstrap_env.sh",
     "scripts/build_persymbol_e2e_manifest.py",
@@ -1224,9 +1235,16 @@
     "src/tier0_sota/tv/tickets.py",
     "tests/alpaca_sim.py",
     "tests/conftest.py",
+    "tests/e2e_extreme_mover/_helpers.py",
+    "tests/e2e_extreme_mover/conftest.py",
+    "tests/e2e_extreme_mover/test_tier1_feature_coverage.py",
+    "tests/e2e_extreme_mover/test_tier2_boundary_corner_cases.py",
+    "tests/e2e_extreme_mover/test_tier3_cross_feature_combinations.py",
+    "tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
+    "tests/test_algo_trader_plus_sync.py",
     "tests/test_alpaca_sim.py",
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
@@ -1239,6 +1257,8 @@
     "tests/test_dual_machine_remote.py",
     "tests/test_e2e_1000rpm_ecosystem_resolution.py",
     "tests/test_early_mover_compounding.py",
+    "tests/test_early_second_mtf_playback.py",
+    "tests/test_early_second_trailing_and_watchlist.py",
     "tests/test_engine_sota_fidelity.py",
     "tests/test_execution_auto_reverse_reentry.py",
     "tests/test_extreme_mover_calibration.py",
@@ -1276,6 +1296,7 @@
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_prewall_h109.py",
     "tests/test_provenance_and_ducklake.py",
+    "tests/test_quality_confidence_auto_leverage.py",
     "tests/test_scanner_regime_feeds.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",

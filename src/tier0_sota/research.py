@@ -1801,6 +1801,169 @@ def evaluate_six_gate_falsification(
     return rep
 
 
+def evaluate_early_second_six_gate_falsification(
+    *,
+    long_returns_1x: Sequence[float] | np.ndarray,
+    short_returns_1x: Sequence[float] | np.ndarray,
+    long_returns_2x: Sequence[float] | np.ndarray | None = None,
+    short_returns_2x: Sequence[float] | np.ndarray | None = None,
+    combined_returns_1x: Sequence[float] | np.ndarray | None = None,
+    combined_returns_2x: Sequence[float] | np.ndarray | None = None,
+    n_trials_total: int,
+    trial_returns: Sequence[np.ndarray] | None = None,
+    trial_returns_by_leg: Mapping[str, Sequence[np.ndarray]] | None = None,
+    pbo: float | None = None,
+    l1_quotes_df: pl.DataFrame | None = None,
+    l1_trades_df: pl.DataFrame | None = None,
+    l1_slices: Sequence[
+        tuple[str, pl.DataFrame, pl.DataFrame] | tuple[str, pl.DataFrame, pl.DataFrame, int | None]
+    ]
+    | None = None,
+    l1_symbol: str = "MRNA",
+    l1_side: str = "BUY",
+    min_l1_fills: int = MIN_CPCV_SAMPLES,
+    cost_delta_2x_bps: float = 4.0,
+    precomputed_l1_markout: dict[str, Any] | None = None,
+    mlflow_tracking_uri: str | None = None,
+    experiment_name: str = "tier0-sota-early-second-falsification",
+    run_name: str | None = None,
+) -> dict[str, Any]:
+    """Run independent 6-gate falsification across LONG, SHORT & COMBINED legs (1x/2x + L1).
+
+    Enforces:
+    - Gate 1: Rust `hftbacktest` (`RiskAdverseQueueModel`, `PartialFillExchange`,
+      `IntpOrderLatency`, `passive_fills >= min_l1_fills` defaulting to `16`, fail-closed on
+      missing/partial L1 evidence).
+    - Gates 2-6: `falsify_trade_returns` independently on `LONG`, `SHORT`, and `COMBINED` legs at
+      both `1x` and `2x` costs (`>= 48` trades/leg, `skfolio` `8/3` CPCV `>= 16` OOS paths,
+      `trial_returns` / PBO < 0.50, DSR >= 0.95, Hansen SPA p < 0.05, Newey-West HAC >= HLZ).
+    """
+    if precomputed_l1_markout is not None:
+        l1 = dict(precomputed_l1_markout)
+    elif l1_slices:
+        l1 = evaluate_hftbacktest_multi_order_markout(l1_slices, side=l1_side)
+    elif l1_quotes_df is not None and l1_trades_df is not None:
+        l1 = evaluate_hftbacktest_multi_order_markout(
+            quotes_df=l1_quotes_df,
+            trades_df=l1_trades_df,
+            symbol=l1_symbol,
+            side=l1_side,
+        )
+    elif l1_quotes_df is not None or l1_trades_df is not None:
+        l1 = {
+            "passive_order_submitted": False,
+            "passive_fills": 0,
+            "markout_bps": float("nan"),
+            "error": "partial_l1_evidence_missing_quotes_or_trades",
+        }
+    else:
+        l1 = {
+            "passive_order_submitted": False,
+            "passive_fills": 0,
+            "markout_bps": float("nan"),
+            "error": "missing_l1_evidence",
+        }
+    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills)
+
+    delta_r = float(cost_delta_2x_bps) / 10_000.0
+    l1_arr = np.asarray(long_returns_1x, dtype=float)
+    s1_arr = np.asarray(short_returns_1x, dtype=float)
+    c1_arr = (
+        np.asarray(combined_returns_1x, dtype=float)
+        if combined_returns_1x is not None
+        else np.concatenate([l1_arr, s1_arr])
+    )
+    l2_arr = (
+        np.asarray(long_returns_2x, dtype=float)
+        if long_returns_2x is not None
+        else (l1_arr - delta_r)
+    )
+    s2_arr = (
+        np.asarray(short_returns_2x, dtype=float)
+        if short_returns_2x is not None
+        else (s1_arr - delta_r)
+    )
+    c2_arr = (
+        np.asarray(combined_returns_2x, dtype=float)
+        if combined_returns_2x is not None
+        else np.concatenate([l2_arr, s2_arr])
+    )
+
+    hlz_t = hlz_t_hurdle(n_trials_total)
+    legs_out: dict[str, dict[str, Any]] = {}
+    for leg_name, r1, r2 in (
+        ("LONG", l1_arr, l2_arr),
+        ("SHORT", s1_arr, s2_arr),
+        ("COMBINED", c1_arr, c2_arr),
+    ):
+        leg_trials = (
+            trial_returns_by_leg.get(leg_name)
+            if trial_returns_by_leg is not None and leg_name in trial_returns_by_leg
+            else trial_returns
+        )
+        kw: dict[str, Any] = {
+            "n_trials_total": n_trials_total,
+            "pbo": pbo,
+            "trial_returns": leg_trials,
+        }
+        f1 = falsify_trade_returns(r1, **kw)
+        f2 = falsify_trade_returns(r2, **kw)
+        c1, c2 = f1["gate_checks"], f2["gate_checks"]
+        leg_gates = {
+            "1_hftbacktest_l1_markout": bool(g1),
+            "2_cost_1x_2x_survival": bool(c1["2_return_positive"] and c2["2_return_positive"]),
+            "3_cpcv_oos_positive": bool(c1["3_cpcv_oos_positive"] and c2["3_cpcv_oos_positive"]),
+            "4_dsr_pbo_credible": bool(c1["4_dsr_pbo_credible"] and c2["4_dsr_pbo_credible"]),
+            "5_hansen_spa_significant": bool(
+                c1["5_hansen_spa_significant"] and c2["5_hansen_spa_significant"]
+            ),
+            "6_hac_t_stat_significant": bool(
+                c1["6_hac_t_stat_significant"] and c2["6_hac_t_stat_significant"]
+            ),
+        }
+        leg_prom = all(leg_gates.values())
+        legs_out[leg_name] = {
+            "n_trades_1x": int(f1["n_trades"]),
+            "n_trades_2x": int(f2["n_trades"]),
+            "gates": leg_gates,
+            "promoted": leg_prom,
+            "verdict": "PROMOTE" if leg_prom else str(f2["verdict"]),
+            "falsification_1x": f1,
+            "falsification_2x": f2,
+        }
+
+    promoted = bool(g1 and all(legs_out[k]["promoted"] for k in ("LONG", "SHORT", "COMBINED")))
+    rep: dict[str, Any] = {
+        "n_trials_total": n_trials_total,
+        "hlz_t_hurdle": round(hlz_t, 4),
+        "gate1_l1_markout_passed": bool(g1),
+        "gate1_passive_fills": l1_fills,
+        "gate1_min_l1_fills": max(1, int(min_l1_fills)),
+        "l1_markout": l1,
+        "legs": legs_out,
+        "promoted": promoted,
+        "verdict": "PROMOTE" if promoted else "DISCARD",
+    }
+    if mlflow_tracking_uri:
+        rep["mlflow_run_id"] = log_falsification_to_mlflow(
+            {
+                "n_trials_total": n_trials_total,
+                "hlz_t_hurdle": rep["hlz_t_hurdle"],
+                "gate1_passive_fills": l1_fills,
+                "gate6_hac_t_1x": float(legs_out["COMBINED"]["falsification_1x"]["hac_t_raw"]),
+                "gate6_hac_t_2x": float(legs_out["COMBINED"]["falsification_2x"]["hac_t_raw"]),
+                "gate6_hurdle": hlz_t,
+                "gates": legs_out["COMBINED"]["gates"],
+                "promoted": promoted,
+                "verdict": rep["verdict"],
+            },
+            tracking_uri=mlflow_tracking_uri,
+            experiment_name=experiment_name,
+            run_name=run_name,
+        )
+    return rep
+
+
 def evaluate_levered_conviction_falsification(
     *,
     unlevered_trade_returns: Sequence[float],
@@ -2099,7 +2262,7 @@ def compute_per_symbol_min_trailing_table(
             or row.get("prior_close")
             or 50.0
         )
-        entry_px = max(1.0, entry_px)
+        entry_px = max(0.0001, entry_px)
         natr_val = float(row.get("natr_pct_at_detect") or 0.015)
         natr_val = max(0.002, min(0.15, natr_val))
         raw_spread = row.get("spread_bps")
@@ -2302,12 +2465,15 @@ def build_causal_mover_signals(
 
 def _map_observational_bars_to_prewall_clock(
     bars_df: pl.DataFrame,
+    *,
+    bar_duration_ns: int = disc.BAR_DURATION_NS,
 ) -> tuple[pl.DataFrame, dict[int, int], str]:
     """Preserve exact America/New_York HH:MM session clock on a pre-wall same-weekday date.
 
     Strictly for isolated post-wall observational replays so NautilusTrader v2 BacktestEngine
     executes unmodified without ever weakening `assert_pre_wall_ns` (<= 2026-10-15).
     """
+    dur_ns = int(bar_duration_ns)
     orig_ts = bars_df["t_ns"].to_list()
     first_et = datetime.fromtimestamp(int(orig_ts[0]) / 1e9, tz=UTC).astimezone(_NY_TZ)
     replay_day = _OBSERVATIONAL_WEEKDAY_REPLAY_DATES.get(first_et.weekday(), date(2026, 10, 12))
@@ -2330,7 +2496,7 @@ def _map_observational_bars_to_prewall_clock(
         ).astimezone(UTC)
         m_ns = int(mapped_dt.timestamp()) * 1_000_000_000
         mapped_ns.append(m_ns)
-        orig_close_to_mapped_close[int(t_raw) + disc.BAR_DURATION_NS] = m_ns + disc.BAR_DURATION_NS
+        orig_close_to_mapped_close[int(t_raw) + dur_ns] = m_ns + dur_ns
     mapped_df = bars_df.with_columns(pl.Series("t_ns", mapped_ns, dtype=pl.Int64))
     return mapped_df, orig_close_to_mapped_close, replay_day.isoformat()
 
@@ -2354,29 +2520,118 @@ def replay_mover_with_nautilus_v2(
     min_trailing_pct_override: Decimal | None = None,
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     enable_non_noise_fast_sell: bool = False,
+    bar_duration_ns: int = disc.BAR_DURATION_NS,
+    bar_spec: str = "1-MINUTE-LAST-EXTERNAL",
+    modules: Sequence[Any] | None = None,
+    enable_default_sim_modules: bool = False,
+    corporate_actions: Sequence[Any] | None = None,
+    mtf_df: pl.DataFrame | None = None,
+    use_early_second_signals: bool = False,
+    prior_20d_high: float | None = None,
+    early_second_min_impulse_ratio: float = 3.0,
+    already_pit_adjusted: bool = False,
 ) -> dict[str, Any]:
     """Replay a single mover end-to-end inside unmodified NautilusTrader v2 BacktestEngine."""
     sym = symbol.strip().upper()
     sdf = bars_df.filter(pl.col("symbol").cast(pl.String).str.to_uppercase() == sym).sort("t_ns")
     if sdf.height == 0:
         raise ValueError(f"No bars available for symbol {sym!r}")
-    feat = disc.extract_causal_intraday_mover_features(
-        sdf,
-        prior_close_by_sym={sym: prior_close} if prior_close else None,
-        baseline_vol_by_sym={sym: baseline_vol} if baseline_vol else None,
-        short_vol_ratio_by_sym={sym: short_vol_ratio} if short_vol_ratio is not None else None,
-        enforce_prewall=not postwall_observational_only,
-    )
-    signals_orig, milestones = build_causal_mover_signals(
-        feat, weights=weights, score_threshold=score_threshold, include_peak_reversal=True
-    )
+    dur_ns = int(bar_duration_ns)
+    if dur_ns <= 0:
+        raise ValueError(f"bar_duration_ns must be > 0, got {bar_duration_ns}")
+
+    pit_split_adjusted = bool(already_pit_adjusted)
+    if corporate_actions and not already_pit_adjusted:
+        from tier0_sota.sim_modules import adjust_bars_df_pit
+
+        sdf = adjust_bars_df_pit(
+            sdf,
+            corporate_actions,
+            enforce_prewall=not postwall_observational_only,
+        ).sort("t_ns")
+        pit_split_adjusted = True
+
+    is_sub_minute = dur_ns != disc.BAR_DURATION_NS
+    feat: pl.DataFrame | None = None
+    early_second_signals: list[Any] = []
+    if is_sub_minute or use_early_second_signals or mtf_df is not None:
+        if mtf_df is not None:
+            es_mtf = mtf_df
+            if (
+                corporate_actions
+                and not already_pit_adjusted
+                and (
+                    "pit_split_adjusted" not in es_mtf.columns
+                    or not bool(es_mtf["pit_split_adjusted"].all())
+                )
+            ):
+                es_mtf = _adjust_mtf_df_pit(
+                    es_mtf,
+                    corporate_actions,
+                    enforce_prewall=not postwall_observational_only,
+                )
+        else:
+            from tier0_sota.live.scanner import build_mtf_sync_frame
+
+            es_mtf = build_mtf_sync_frame(
+                sdf,
+                symbol=sym,
+                intervals=("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D"),
+                enforce_prewall=not postwall_observational_only,
+                pit_split_adjusted=pit_split_adjusted,
+                source_kind="bars",
+            )
+        early_second_signals = disc.detect_early_second_breaking_points(
+            es_mtf,
+            symbol=sym,
+            prior_20d_high=prior_20d_high,
+            enforce_prewall=not postwall_observational_only,
+            min_impulse_ratio=early_second_min_impulse_ratio,
+        )
+        signals_orig = {}
+        milestones = []
+        for es in early_second_signals:
+            if es.as_of_ns is None:
+                continue
+            ts_sig = int(es.as_of_ns)
+            signals_orig[ts_sig] = 1 if es.side == "LONG" else -1
+            et_s, utc_s = disc._fmt_ns_et_utc(ts_sig)
+            milestones.append(
+                {
+                    "event": f"EARLY_SECOND_{es.breaking_point_stage}",
+                    "breaking_point_stage": es.breaking_point_stage,
+                    "trigger_interval": es.trigger_interval,
+                    "side": es.side,
+                    "timestamp_et": et_s,
+                    "timestamp_utc": utc_s,
+                    "session": es.session,
+                    "volume_impulse_ratio": float(es.volume_impulse_ratio),
+                    "mtf_alignment_count": es.mtf_alignment_count,
+                    "rule612_boundary_crossed": es.rule612_boundary_crossed,
+                }
+            )
+    else:
+        feat = disc.extract_causal_intraday_mover_features(
+            sdf,
+            prior_close_by_sym={sym: prior_close} if prior_close else None,
+            baseline_vol_by_sym={sym: baseline_vol} if baseline_vol else None,
+            short_vol_ratio_by_sym={sym: short_vol_ratio} if short_vol_ratio is not None else None,
+            enforce_prewall=not postwall_observational_only,
+        )
+        signals_orig, milestones = build_causal_mover_signals(
+            feat, weights=weights, score_threshold=score_threshold, include_peak_reversal=True
+        )
 
     mapped_replay_day: str | None = None
     if postwall_observational_only:
-        bt_bars, ts_map, mapped_replay_day = _map_observational_bars_to_prewall_clock(sdf)
+        bt_bars, ts_map, mapped_replay_day = _map_observational_bars_to_prewall_clock(
+            sdf, bar_duration_ns=dur_ns
+        )
         bt_signals = {ts_map[k]: v for k, v in signals_orig.items() if k in ts_map}
     else:
-        bt_bars = disc.validate_causal_bars(sdf, validate=True).drop("t_close_ns")
+        bt_bars = disc.validate_causal_bars(sdf, validate=True, bar_duration_ns=dur_ns).drop(
+            "t_close_ns"
+        )
         bt_signals = signals_orig
 
     bt_kw: dict[str, Any] = {
@@ -2396,17 +2651,27 @@ def replay_mover_with_nautilus_v2(
         "min_trailing_pct_override": min_trailing_pct_override,
         "archetype": archetype,
         "enable_non_noise_fast_sell": enable_non_noise_fast_sell,
+        "bar_duration_ns": dur_ns,
+        "bar_spec": bar_spec,
+        "enable_default_sim_modules": enable_default_sim_modules,
     }
+    if modules is not None:
+        bt_kw["modules"] = modules
     bt_1x = run_nautilus_signal_backtest(
         bt_bars, bt_signals, cost_bps_per_side=Decimal("4.0"), **bt_kw
     )
+    if modules is not None:
+        for mod in modules:
+            reset_fn = getattr(mod, "reset", None)
+            if callable(reset_fn):
+                reset_fn()
     bt_2x = run_nautilus_signal_backtest(
         bt_bars, bt_signals, cost_bps_per_side=Decimal("8.0"), **bt_kw
     )
 
     # Trace deterministic 4-tier progressive lossless trailing milestones via engine.py
     trail_milestones: list[dict[str, Any]] = []
-    if milestones:
+    if feat is not None and milestones:
         first_ev = milestones[0]
         entry_d = Decimal(f"{float(first_ev['price']):.4f}")
         side_d: Literal["LONG", "SHORT"] = "SHORT" if first_ev["side"] == "SHORT" else "LONG"
@@ -2452,20 +2717,37 @@ def replay_mover_with_nautilus_v2(
                 max_tier_seen = tier
             cur_stop = new_stop
 
-    ev_eval = disc.evaluate_early_mover_detection(
-        feat, weights=weights, score_threshold=score_threshold, top_k=5
-    )
-    lat_row = ev_eval["latency_table"][0] if ev_eval["latency_table"] else {}
+    if feat is not None:
+        ev_eval = disc.evaluate_early_mover_detection(
+            feat, weights=weights, score_threshold=score_threshold, top_k=5
+        )
+        lat_row = ev_eval["latency_table"][0] if ev_eval["latency_table"] else {}
+    else:
+        lat_row = {
+            "symbol": sym,
+            "trigger_interval": early_second_signals[0].trigger_interval
+            if early_second_signals
+            else None,
+            "stages": [s.breaking_point_stage for s in early_second_signals],
+            "rule612_boundary_crossed": any(
+                s.rule612_boundary_crossed for s in early_second_signals
+            ),
+            "pit_split_adjusted": pit_split_adjusted,
+        }
     return {
         "symbol": sym,
         "engine": "NautilusTrader v2 BacktestEngine",
         "venue_profile": venue_profile,
+        "bar_spec": bar_spec,
+        "bar_duration_ns": dur_ns,
+        "pit_split_adjusted": pit_split_adjusted,
         "paper_only": True,
         "live_execution_enabled": False,
         "postwall_observational_only": bool(postwall_observational_only),
         "excluded_from_calibration": bool(postwall_observational_only),
         "nautilus_v2_replay_date_mapped_for_pit_guard": mapped_replay_day,
         "signals_generated": len(signals_orig),
+        "early_second_signals_count": len(early_second_signals),
         "detection_summary": lat_row,
         "milestones": sorted(
             [*milestones, *trail_milestones],
@@ -2514,6 +2796,224 @@ def replay_mover_with_nautilus_v2(
             "trade_returns": [round(float(x), 6) for x in bt_2x.trade_returns],
         },
     }
+
+
+def _adjust_mtf_df_pit(
+    mtf_df: pl.DataFrame,
+    corporate_actions: Sequence[Any],
+    *,
+    enforce_prewall: bool = True,
+) -> pl.DataFrame:
+    """Apply PIT split adjustment across all intervals in a synced MTF Polars frame."""
+    if mtf_df.is_empty() or not corporate_actions:
+        return mtf_df
+    from tier0_sota.sim_modules import adjust_bars_df_pit
+
+    proxy = mtf_df.select(
+        pl.col("symbol"),
+        pl.col("timestamp_ns").cast(pl.Int64).alias("t_ns"),
+        pl.col("open").cast(pl.Float64).alias("o"),
+        pl.col("high").cast(pl.Float64).alias("h"),
+        pl.col("low").cast(pl.Float64).alias("l"),
+        pl.col("close").cast(pl.Float64).alias("c"),
+        pl.col("volume").cast(pl.Float64).alias("v"),
+    )
+    adj = adjust_bars_df_pit(proxy, corporate_actions, enforce_prewall=enforce_prewall)
+    updates: list[pl.Series | pl.Expr] = [
+        adj["o"].alias("open"),
+        adj["h"].alias("high"),
+        adj["l"].alias("low"),
+        adj["c"].alias("close"),
+        adj["v"].cast(mtf_df.schema["volume"]).alias("volume"),
+        pl.lit(True).alias("pit_split_adjusted"),
+    ]
+    if "vwap" in mtf_df.columns:
+        ratio = pl.when(pl.col("close") > 0.0).then(adj["c"] / pl.col("close")).otherwise(1.0)
+        updates.append((pl.col("vwap").cast(pl.Float64) * ratio).alias("vwap"))
+    return mtf_df.with_columns(updates)
+
+
+def _adjust_bars_or_trades_pit(
+    bars_or_trades: pl.DataFrame,
+    corporate_actions: Sequence[Any],
+    *,
+    symbol: str,
+    source_kind: Literal["auto", "bars", "trades"] = "auto",
+    enforce_prewall: bool = True,
+) -> tuple[pl.DataFrame, bool]:
+    """Apply PIT split adjustment to raw bars or trades before MTF resampling."""
+    if bars_or_trades.is_empty() or not corporate_actions:
+        return bars_or_trades, False
+    from tier0_sota.sim_modules import adjust_bars_df_pit
+
+    cols = set(bars_or_trades.columns)
+    ts_col = (
+        "timestamp_ns" if "timestamp_ns" in cols else ("t_ns" if "t_ns" in cols else "timestamp")
+    )
+    if ts_col not in cols:
+        raise ValueError("Input DataFrame missing timestamp_ns / t_ns / timestamp column")
+    if bars_or_trades.schema[ts_col] == pl.Int64:
+        t_ns_expr = pl.col(ts_col).cast(pl.Int64)
+    elif bars_or_trades.schema[ts_col] == pl.Utf8:
+        t_ns_expr = (
+            pl.col(ts_col)
+            .str.to_datetime(time_unit="ns", time_zone="UTC")
+            .dt.epoch("ns")
+            .cast(pl.Int64)
+        )
+    else:
+        t_ns_expr = (
+            pl.col(ts_col)
+            .cast(pl.Datetime(time_unit="ns", time_zone="UTC"))
+            .dt.epoch("ns")
+            .cast(pl.Int64)
+        )
+    sym_expr = (
+        pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase()
+        if "symbol" in cols
+        else pl.lit(symbol.strip().upper(), dtype=pl.Utf8)
+    )
+    is_trades = source_kind == "trades" or (
+        source_kind == "auto"
+        and bool({"price", "p"} & cols)
+        and "close" not in cols
+        and ("c" not in cols or isinstance(bars_or_trades.schema.get("c"), pl.List))
+    )
+    if is_trades and ({"price", "p"} & cols):
+        p_col = "price" if "price" in cols else "p"
+        s_col = "size" if "size" in cols else ("s" if "s" in cols else None)
+        px_expr = pl.col(p_col).cast(pl.Float64)
+        sz_expr = (
+            pl.col(s_col).cast(pl.Float64).fill_null(0.0)
+            if s_col is not None
+            else pl.lit(0.0, dtype=pl.Float64)
+        )
+        proxy = bars_or_trades.select(
+            sym_expr.alias("symbol"),
+            t_ns_expr.alias("t_ns"),
+            px_expr.alias("o"),
+            px_expr.alias("h"),
+            px_expr.alias("l"),
+            px_expr.alias("c"),
+            sz_expr.alias("v"),
+        )
+        adj = adjust_bars_df_pit(proxy, corporate_actions, enforce_prewall=enforce_prewall)
+        updates: list[pl.Series | pl.Expr] = [
+            adj["c"].cast(bars_or_trades.schema[p_col]).alias(p_col)
+        ]
+        if s_col is not None:
+            updates.append(adj["v"].cast(bars_or_trades.schema[s_col]).alias(s_col))
+        return bars_or_trades.with_columns(updates), True
+
+    o_col = "open" if "open" in cols else "o"
+    h_col = "high" if "high" in cols else "h"
+    l_col = "low" if "low" in cols else "l"
+    c_col = "close" if "close" in cols else "c"
+    v_col = "volume" if "volume" in cols else ("v" if "v" in cols else None)
+    proxy = bars_or_trades.select(
+        sym_expr.alias("symbol"),
+        t_ns_expr.alias("t_ns"),
+        pl.col(o_col).cast(pl.Float64).alias("o"),
+        pl.col(h_col).cast(pl.Float64).alias("h"),
+        pl.col(l_col).cast(pl.Float64).alias("l"),
+        pl.col(c_col).cast(pl.Float64).alias("c"),
+        (
+            pl.col(v_col).cast(pl.Float64).fill_null(0.0)
+            if v_col is not None
+            else pl.lit(0.0, dtype=pl.Float64)
+        ).alias("v"),
+    )
+    adj = adjust_bars_df_pit(proxy, corporate_actions, enforce_prewall=enforce_prewall)
+    updates = [
+        adj["o"].cast(bars_or_trades.schema[o_col]).alias(o_col),
+        adj["h"].cast(bars_or_trades.schema[h_col]).alias(h_col),
+        adj["l"].cast(bars_or_trades.schema[l_col]).alias(l_col),
+        adj["c"].cast(bars_or_trades.schema[c_col]).alias(c_col),
+    ]
+    if v_col is not None:
+        updates.append(adj["v"].cast(bars_or_trades.schema[v_col]).alias(v_col))
+    for vw_col in ("vwap", "vw"):
+        if vw_col in cols:
+            raw_c = pl.col(c_col).cast(pl.Float64)
+            ratio = pl.when(raw_c > 0.0).then(adj["c"] / raw_c).otherwise(1.0)
+            updates.append(
+                (pl.col(vw_col).cast(pl.Float64) * ratio)
+                .cast(bars_or_trades.schema[vw_col])
+                .alias(vw_col)
+            )
+    return bars_or_trades.with_columns(updates), True
+
+
+def replay_early_second_mover_with_nautilus_v2(
+    bars_or_trades: pl.DataFrame,
+    *,
+    symbol: str,
+    trigger_interval: Literal["1s", "5s", "15s", "1m"] = "1s",
+    source_kind: Literal["auto", "bars", "trades"] = "auto",
+    prior_20d_high: float | None = None,
+    venue_profile: str = "ALPACA_PAPER_1000",
+    starting_cash: Decimal = Decimal("100000"),
+    postwall_observational_only: bool = False,
+    modules: Sequence[Any] | None = None,
+    enable_default_sim_modules: bool = True,
+    corporate_actions: Sequence[Any] | None = None,
+    min_impulse_ratio: float = 3.0,
+) -> dict[str, Any]:
+    """Build synced sub-minute MTF frame, detect breaking points, and replay in Nautilus v2."""
+    from tier0_sota.live.scanner import build_mtf_sync_frame
+
+    sym = symbol.strip().upper()
+    dur_ns, bar_spec = disc.interval_to_bar_spec_and_ns(trigger_interval)
+    adj_input = bars_or_trades
+    pit_adjusted = False
+    if corporate_actions:
+        adj_input, pit_adjusted = _adjust_bars_or_trades_pit(
+            bars_or_trades,
+            corporate_actions,
+            symbol=sym,
+            source_kind=source_kind,
+            enforce_prewall=not postwall_observational_only,
+        )
+    mtf = build_mtf_sync_frame(
+        adj_input,
+        symbol=sym,
+        intervals=("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D"),
+        enforce_prewall=not postwall_observational_only,
+        pit_split_adjusted=pit_adjusted,
+        source_kind=source_kind,
+    )
+    trig_rows = (
+        mtf.filter((pl.col("symbol") == sym) & (pl.col("interval") == trigger_interval))
+        .sort("timestamp_ns")
+        .select(
+            pl.col("symbol"),
+            pl.col("timestamp_ns").alias("t_ns"),
+            pl.col("open").alias("o"),
+            pl.col("high").alias("h"),
+            pl.col("low").alias("l"),
+            pl.col("close").alias("c"),
+            pl.col("volume").cast(pl.Float64).alias("v"),
+        )
+    )
+    if trig_rows.height == 0:
+        raise ValueError(f"No resampled rows for {sym!r} at interval {trigger_interval!r}")
+    return replay_mover_with_nautilus_v2(
+        trig_rows,
+        symbol=sym,
+        venue_profile=venue_profile,
+        starting_cash=starting_cash,
+        postwall_observational_only=postwall_observational_only,
+        bar_duration_ns=dur_ns,
+        bar_spec=bar_spec,
+        modules=modules,
+        enable_default_sim_modules=enable_default_sim_modules,
+        corporate_actions=None if pit_adjusted else corporate_actions,
+        mtf_df=mtf,
+        use_early_second_signals=True,
+        prior_20d_high=prior_20d_high,
+        early_second_min_impulse_ratio=min_impulse_ratio,
+        already_pit_adjusted=pit_adjusted,
+    )
 
 
 OPTUNA_STORAGE_ENV = "TIER0_OPTUNA_STORAGE"
@@ -2639,6 +3139,8 @@ def load_prewall_mover_feature_panel(
     lake_root: Path = disc.DEFAULT_MARKET_DATA_ROOT,
     max_sessions: int = 20,
     universe_per_day: int = 60,
+    min_price: float = 10.0,
+    min_dvol: float = 25_000_000.0,
 ) -> tuple[pl.DataFrame, pl.DataFrame, list[str], list[str], dict[str, pl.DataFrame]]:
     """Load strictly causal pre-wall (<= 2026-10-15) 1-min bars + T-1 baselines & short vol."""
     b20_path = lake_root / "derived" / "df10_daily_20d_baselines.parquet"
@@ -2649,8 +3151,8 @@ def load_prewall_mover_feature_panel(
 
     b20 = pl.read_parquet(b20_path).filter(
         (pl.col("trade_date") <= disc.DISCOVERY_WALL_ISO)
-        & (pl.col("prev_raw_close") >= 10.0)
-        & (pl.col("mean_20d_dvol") >= 25_000_000.0)
+        & (pl.col("prev_raw_close") >= float(min_price))
+        & (pl.col("mean_20d_dvol") >= float(min_dvol))
     )
     avail_days = sorted(
         d.name for d in bars_root.iterdir() if d.is_dir() and d.name <= disc.DISCOVERY_WALL_ISO
@@ -3411,7 +3913,9 @@ def run_historical_extreme_mover_calibration(
     ho_1x_returns: list[float] = []
     ho_2x_returns: list[float] = []
     ho_long_1x: list[float] = []
+    ho_long_2x: list[float] = []
     ho_short_1x: list[float] = []
+    ho_short_2x: list[float] = []
     ho_lat = [
         r
         for r in cal["holdout_calibrated"]["latency_table"]
@@ -3451,21 +3955,21 @@ def run_historical_extreme_mover_calibration(
         ho_2x_returns.extend(rep["nautilus_2x_8bps"]["trade_returns"])
         if rec["preferred_side"] == "SHORT":
             ho_short_1x.extend(rep["nautilus_1x_4bps"]["trade_returns"])
+            ho_short_2x.extend(rep["nautilus_2x_8bps"]["trade_returns"])
         else:
             ho_long_1x.extend(rep["nautilus_1x_4bps"]["trade_returns"])
+            ho_long_2x.extend(rep["nautilus_2x_8bps"]["trade_returns"])
 
-    falsif_1x = falsify_trade_returns(
-        np.asarray(ho_1x_returns, dtype=float), n_trials_total=max(1, n_trials)
-    )
-    falsif_2x = falsify_trade_returns(
-        np.asarray(ho_2x_returns, dtype=float), n_trials_total=max(1, n_trials)
-    )
-    falsif_long = falsify_trade_returns(
-        np.asarray(ho_long_1x, dtype=float), n_trials_total=max(1, n_trials)
-    )
-    falsif_short = falsify_trade_returns(
-        np.asarray(ho_short_1x, dtype=float), n_trials_total=max(1, n_trials)
-    )
+    pbo_rank = cal["optuna"].get("ranking_cpcv_pbo")
+    falsif_kw: dict[str, Any] = {"n_trials_total": max(1, n_trials)}
+    if pbo_rank is not None:
+        falsif_kw["pbo"] = float(pbo_rank)
+    falsif_1x = falsify_trade_returns(np.asarray(ho_1x_returns, dtype=float), **falsif_kw)
+    falsif_2x = falsify_trade_returns(np.asarray(ho_2x_returns, dtype=float), **falsif_kw)
+    falsif_long_1x = falsify_trade_returns(np.asarray(ho_long_1x, dtype=float), **falsif_kw)
+    falsif_long_2x = falsify_trade_returns(np.asarray(ho_long_2x, dtype=float), **falsif_kw)
+    falsif_short_1x = falsify_trade_returns(np.asarray(ho_short_1x, dtype=float), **falsif_kw)
+    falsif_short_2x = falsify_trade_returns(np.asarray(ho_short_2x, dtype=float), **falsif_kw)
     holdout_nautilus_summary = {
         "engine": "NautilusTrader v2 BacktestEngine",
         "replayed_holdout_movers": len(ho_replays),
@@ -3489,8 +3993,10 @@ def run_historical_extreme_mover_calibration(
         "six_gate_falsification": {
             "combined_1x": falsif_1x,
             "combined_2x": falsif_2x,
-            "long_1x": falsif_long,
-            "short_1x": falsif_short,
+            "long_1x": falsif_long_1x,
+            "long_2x": falsif_long_2x,
+            "short_1x": falsif_short_1x,
+            "short_2x": falsif_short_2x,
         },
         "per_mover_replays": ho_replays,
     }
@@ -3779,6 +4285,7 @@ __all__ = [
     "compute_skfolio_portfolio_weights",
     "cpcv_min_samples",
     "estimate_doubleml_plr_causal_effect",
+    "evaluate_early_second_six_gate_falsification",
     "evaluate_hftbacktest_multi_order_markout",
     "evaluate_hftbacktest_queue_markout",
     "evaluate_levered_conviction_falsification",
@@ -3792,6 +4299,7 @@ __all__ = [
     "log_falsification_to_mlflow",
     "optuna_storage_url",
     "persist_calibration_to_duckdb",
+    "replay_early_second_mover_with_nautilus_v2",
     "replay_mover_with_nautilus_v2",
     "run_historical_extreme_mover_calibration",
     "run_starred_frontier_landscape_benchmark",

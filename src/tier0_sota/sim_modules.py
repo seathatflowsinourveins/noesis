@@ -57,6 +57,7 @@ _NY_TZ = ZoneInfo("America/New_York")
 _USD = nm.Currency.from_str("USD")
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
+_RULE612_PENNY_TICK = Decimal("0.01")
 _BPS_DIV = Decimal("10000")
 _BORROW_DAY_COUNT = Decimal("360")
 _RTH_OPEN_ET = time(9, 30)
@@ -105,6 +106,14 @@ def _extract_symbol(obj: Any) -> str | None:
 def _extract_event_ts_ns(data: Any) -> int | None:
     ts = getattr(data, "ts_event", None)
     return int(ts) if ts is not None else None
+
+
+def _effective_rule612_tick(ref_price: Decimal, base_tick: Decimal) -> Decimal:
+    """Enforce Reg-NMS Rule 612 minimum $0.01 tick at/above $1.00 even on prec=4 instruments."""
+    tick = base_tick if base_tick > _ZERO else Decimal("0.01")
+    if ref_price >= _ONE:
+        return max(tick, Decimal("0.01"))
+    return tick
 
 
 def _quantize_price(px: Decimal, tick: Decimal, *, round_up: bool) -> Decimal:
@@ -302,7 +311,7 @@ class RegShoRule201SsrModule(SimulationModule):
         if is_long_close or not self.is_ssr_active(symbol, ts_ns):
             return SsrOrderEvaluation(allowed=True, repriced_price=None, reason="OK")
 
-        tick = tick_size if tick_size > _ZERO else Decimal("0.01")
+        tick = _effective_rule612_tick(best_bid, tick_size)
         uptick_px = _quantize_price(best_bid + tick, tick, round_up=True)
 
         # Passive short limit strictly above NBB complies with Rule 201.
@@ -369,6 +378,7 @@ class LuldHaltReopenConfig(BaseModel):
     halt_duration_ns: int = Field(default=5 * 60 * 1_000_000_000, gt=0)
     reopen_collar_slippage_bps: Decimal = Field(default=Decimal("25.0"), ge=_ZERO)
     reference_window_bars: int = Field(default=5, ge=1)
+    reference_window_ns: int | None = Field(default=None, gt=0)
     rth_only: bool = True
 
     @field_validator("explicit_halt_windows", mode="before")
@@ -408,6 +418,7 @@ class LuldHaltReopenModule(SimulationModule):
         super().__init__()
         self.config = config or LuldHaltReopenConfig()
         self._ref_prices: dict[str, deque[Decimal]] = {}
+        self._ref_ts_prices: dict[str, deque[tuple[int, Decimal]]] = {}
         self._active_halts: dict[str, list[tuple[int, int]]] = {
             sym: list(wins) for sym, wins in self.config.explicit_halt_windows.items()
         }
@@ -420,6 +431,7 @@ class LuldHaltReopenModule(SimulationModule):
 
     def reset(self) -> None:
         self._ref_prices.clear()
+        self._ref_ts_prices.clear()
         self._active_halts = {
             sym: list(wins) for sym, wins in self.config.explicit_halt_windows.items()
         }
@@ -458,11 +470,16 @@ class LuldHaltReopenModule(SimulationModule):
     ) -> Decimal:
         """Apply adverse LULD reopening-cross auction collar/gap slippage."""
         collar = self.config.reopen_collar_slippage_bps / _BPS_DIV
-        tick = tick_size if tick_size > _ZERO else Decimal("0.01")
         if order_side == nm.OrderSide.SELL:
             raw = reference_price * (_ONE - collar)
+            tick = _effective_rule612_tick(
+                max(reference_price, raw) if raw >= _ONE else reference_price, tick_size
+            )
             return _quantize_price(max(tick, raw), tick, round_up=False)
         raw = reference_price * (_ONE + collar)
+        tick = _effective_rule612_tick(
+            max(reference_price, raw) if raw >= _ONE else reference_price, tick_size
+        )
         return _quantize_price(raw, tick, round_up=True)
 
     def pre_process(self, _data: Any) -> None:
@@ -485,36 +502,57 @@ class LuldHaltReopenModule(SimulationModule):
         hi_px = _data.high.as_decimal()
         lo_px = _data.low.as_decimal()
         cl_px = _data.close.as_decimal()
-        buf = self._ref_prices.setdefault(sym, deque(maxlen=self.config.reference_window_bars))
+        is_sub_minute = _data.bar_type.spec.aggregation == nm.BarAggregation.SECOND
+        use_time_win = self.config.reference_window_ns is not None or is_sub_minute
+
+        if use_time_win:
+            win_ns = (
+                int(self.config.reference_window_ns)
+                if self.config.reference_window_ns is not None
+                else int(self.config.reference_window_bars) * 60 * 1_000_000_000
+            )
+            ts_buf = self._ref_ts_prices.setdefault(sym, deque())
+            while ts_buf and ts_buf[0][0] < ts_ns - win_ns:
+                ts_buf.popleft()
+            has_ref = len(ts_buf) >= self.config.reference_window_bars
+            ref_px = sum((p for _, p in ts_buf), _ZERO) / Decimal(len(ts_buf)) if has_ref else _ZERO
+        else:
+            buf = self._ref_prices.setdefault(sym, deque(maxlen=self.config.reference_window_bars))
+            has_ref = len(buf) >= self.config.reference_window_bars
+            ref_px = sum(buf, _ZERO) / Decimal(len(buf)) if has_ref else _ZERO
 
         # Strictly causal check against prior rolling reference window BEFORE appending current bar.
         if (
             self.config.auto_detect_band_breach
-            and len(buf) >= self.config.reference_window_bars
+            and has_ref
             and not self.is_halted(sym, ts_ns)
             and (not self.config.rth_only or _is_rth_et(_ns_to_et_datetime(ts_ns)))
+            and ref_px > _ZERO
         ):
-            ref_px = sum(buf, _ZERO) / Decimal(len(buf))
             band = self._band_for(sym)
-            if ref_px > _ZERO:
-                up_band = ref_px * (_ONE + band)
-                lo_band = ref_px * (_ONE - band)
-                if hi_px >= up_band or lo_px <= lo_band:
-                    end_ns = ts_ns + self.config.halt_duration_ns
-                    self._active_halts.setdefault(sym, []).append((ts_ns, end_ns))
-                    self.halt_events.append(
-                        {
-                            "symbol": sym,
-                            "halt_start_ns": ts_ns,
-                            "halt_end_ns": end_ns,
-                            "reference_price": float(ref_px),
-                            "band_pct": float(band),
-                            "direction": "LIMIT_UP" if hi_px >= up_band else "LIMIT_DOWN",
-                            "trigger_price": float(hi_px if hi_px >= up_band else lo_px),
-                        }
-                    )
+            up_band = ref_px * (_ONE + band)
+            lo_band = ref_px * (_ONE - band)
+            if hi_px >= up_band or lo_px <= lo_band:
+                end_ns = ts_ns + self.config.halt_duration_ns
+                self._active_halts.setdefault(sym, []).append((ts_ns, end_ns))
+                self.halt_events.append(
+                    {
+                        "symbol": sym,
+                        "halt_start_ns": ts_ns,
+                        "halt_end_ns": end_ns,
+                        "reference_price": float(ref_px),
+                        "band_pct": float(band),
+                        "direction": "LIMIT_UP" if hi_px >= up_band else "LIMIT_DOWN",
+                        "trigger_price": float(hi_px if hi_px >= up_band else lo_px),
+                    }
+                )
         if cl_px > _ZERO:
-            buf.append(cl_px)
+            if use_time_win:
+                self._ref_ts_prices.setdefault(sym, deque()).append((ts_ns, cl_px))
+            else:
+                self._ref_prices.setdefault(
+                    sym, deque(maxlen=self.config.reference_window_bars)
+                ).append(cl_px)
 
     def process(self, _ts_now: int, _context: SimulationModuleContext) -> list[nm.Money]:
         self._current_ts_ns = max(self._current_ts_ns, int(_ts_now))
@@ -1107,6 +1145,7 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         self.luld_module = luld_module
         self.borrow_module = borrow_module
         self.corp_actions_module = corp_actions_module
+        self._suppress_next_nautilus_tick_slip = False
 
     def is_limit_filled(self) -> bool:
         if self.prob_fill_on_limit >= 1.0:
@@ -1116,6 +1155,9 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         return self._rng.random() < self.prob_fill_on_limit
 
     def is_slipped(self) -> bool:
+        if self._suppress_next_nautilus_tick_slip:
+            self._suppress_next_nautilus_tick_slip = False
+            return False
         if self.prob_slippage <= 0.0:
             return False
         if self.prob_slippage >= 1.0:
@@ -1144,12 +1186,19 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         _best_ask: nm.Price | None = None,
     ) -> nm.OrderBook | None:
         instrument, order, best_bid, best_ask = _instrument, _order, _best_bid, _best_ask
+        self._suppress_next_nautilus_tick_slip = False
         sym = str(instrument.id.symbol).upper()
+        prec = int(instrument.price_precision)
         tick = instrument.price_increment.as_decimal()
         bid_dec = best_bid.as_decimal() if best_bid is not None else None
         ask_dec = best_ask.as_decimal() if best_ask is not None else bid_dec
         if bid_dec is None and ask_dec is not None:
             bid_dec = ask_dec
+        above_dollar_on_subpenny = prec >= 4 and (
+            (bid_dec is not None and bid_dec >= _ONE) or (ask_dec is not None and ask_dec >= _ONE)
+        )
+        if above_dollar_on_subpenny:
+            self._suppress_next_nautilus_tick_slip = True
 
         # 1. LULD halt freeze & reopening-cross auction collar slippage.
         if self.luld_module is not None:
@@ -1165,14 +1214,24 @@ class UsEquitiesMicrostructureFillModel(FillModel):
                 cross_px = self.luld_module.compute_reopen_cross_price(
                     reference_price=ref_px,
                     order_side=order.side,
-                    tick_size=tick,
+                    tick_size=_effective_rule612_tick(ref_px, tick),
                 )
+                if prec >= 4 and cross_px >= _ONE:
+                    self._suppress_next_nautilus_tick_slip = True
                 self.luld_module.reopen_cross_fills += 1
                 if order.side == nm.OrderSide.SELL:
-                    return self._make_single_level_book(
-                        instrument, cross_px, max(cross_px, ask_dec)
+                    q_ask = (
+                        _quantize_price(ask_dec, _RULE612_PENNY_TICK, round_up=True)
+                        if (prec >= 4 and ask_dec >= _ONE)
+                        else ask_dec
                     )
-                return self._make_single_level_book(instrument, min(cross_px, bid_dec), cross_px)
+                    return self._make_single_level_book(instrument, cross_px, max(cross_px, q_ask))
+                q_bid = (
+                    _quantize_price(bid_dec, _RULE612_PENNY_TICK, round_up=False)
+                    if (prec >= 4 and bid_dec >= _ONE)
+                    else bid_dec
+                )
+                return self._make_single_level_book(instrument, min(cross_px, q_bid), cross_px)
 
         order_qty = Decimal(str(order.quantity.as_double()))
         is_sell = order.side == nm.OrderSide.SELL
@@ -1199,7 +1258,7 @@ class UsEquitiesMicrostructureFillModel(FillModel):
                 ts_ns=None,
                 best_bid=bid_dec,
                 order_price=ord_px,
-                tick_size=tick,
+                tick_size=_effective_rule612_tick(bid_dec, tick),
                 is_market=is_mkt,
                 is_long_close=is_long_close,
             )
@@ -1207,15 +1266,31 @@ class UsEquitiesMicrostructureFillModel(FillModel):
                 return nm.OrderBook(instrument.id, nm.BookType.L2_MBP)
             if decision.repriced_price is not None:
                 up_px = decision.repriced_price
-                eff_ask = max(up_px, ask_dec if ask_dec is not None else up_px)
+                if prec >= 4 and up_px >= _ONE:
+                    self._suppress_next_nautilus_tick_slip = True
+                raw_ask = ask_dec if ask_dec is not None else up_px
+                q_ask = (
+                    _quantize_price(raw_ask, _RULE612_PENNY_TICK, round_up=True)
+                    if (prec >= 4 and raw_ask >= _ONE)
+                    else raw_ask
+                )
+                eff_ask = max(up_px, q_ask)
                 return self._make_single_level_book(instrument, up_px, eff_ask)
 
         # 4. PIT corporate-action split continuity for open pre-split positions on raw bars.
         if self.corp_actions_module is not None and bid_dec is not None and ask_dec is not None:
             split_mult = self.corp_actions_module.position_price_multiplier(sym)
             if split_mult != _ONE:
-                adj_bid = _quantize_price(bid_dec * split_mult, tick, round_up=False)
-                adj_ask = _quantize_price(ask_dec * split_mult, tick, round_up=True)
+                raw_bid = bid_dec * split_mult
+                raw_ask = ask_dec * split_mult
+                adj_bid = _quantize_price(
+                    raw_bid, _effective_rule612_tick(raw_bid, tick), round_up=False
+                )
+                adj_ask = _quantize_price(
+                    raw_ask, _effective_rule612_tick(raw_ask, tick), round_up=True
+                )
+                if prec >= 4 and (adj_bid >= _ONE or adj_ask >= _ONE):
+                    self._suppress_next_nautilus_tick_slip = True
                 return self._make_single_level_book(instrument, adj_bid, max(adj_bid, adj_ask))
 
         # 5. Optional explicit bps adverse slippage on aggressive market/stop orders.
@@ -1227,14 +1302,56 @@ class UsEquitiesMicrostructureFillModel(FillModel):
         ):
             slip_frac = self.slippage_bps / _BPS_DIV
             if is_sell:
-                slipped_bid = _quantize_price(
-                    max(tick, bid_dec * (_ONE - slip_frac)), tick, round_up=False
+                raw_bid = bid_dec * (_ONE - slip_frac)
+                eff_tk = _effective_rule612_tick(max(bid_dec, raw_bid), tick)
+                slipped_bid = _quantize_price(max(eff_tk, raw_bid), eff_tk, round_up=False)
+                q_ask = (
+                    _quantize_price(ask_dec, _RULE612_PENNY_TICK, round_up=True)
+                    if (prec >= 4 and ask_dec >= _ONE)
+                    else ask_dec
                 )
+                if prec >= 4 and (slipped_bid >= _ONE or q_ask >= _ONE):
+                    self._suppress_next_nautilus_tick_slip = True
                 return self._make_single_level_book(
-                    instrument, slipped_bid, max(slipped_bid, ask_dec)
+                    instrument, slipped_bid, max(slipped_bid, q_ask)
                 )
-            slipped_ask = _quantize_price(ask_dec * (_ONE + slip_frac), tick, round_up=True)
-            return self._make_single_level_book(instrument, min(bid_dec, slipped_ask), slipped_ask)
+            raw_ask = ask_dec * (_ONE + slip_frac)
+            eff_tk = _effective_rule612_tick(max(ask_dec, raw_ask), tick)
+            slipped_ask = _quantize_price(raw_ask, eff_tk, round_up=True)
+            q_bid = (
+                _quantize_price(bid_dec, _RULE612_PENNY_TICK, round_up=False)
+                if (prec >= 4 and bid_dec >= _ONE)
+                else bid_dec
+            )
+            if prec >= 4 and (q_bid >= _ONE or slipped_ask >= _ONE):
+                self._suppress_next_nautilus_tick_slip = True
+            return self._make_single_level_book(instrument, min(q_bid, slipped_ask), slipped_ask)
+
+        # 6. Reg-NMS Rule 612: on prec>=4 instruments at/above $1.00, always return a
+        #    $0.01-quantized single-level OrderBook and suppress Nautilus's 0.0001 tick slip.
+        if above_dollar_on_subpenny and bid_dec is not None and ask_dec is not None:
+            q_bid = (
+                _quantize_price(bid_dec, _RULE612_PENNY_TICK, round_up=False)
+                if bid_dec >= _ONE
+                else bid_dec
+            )
+            q_ask = (
+                _quantize_price(ask_dec, _RULE612_PENNY_TICK, round_up=True)
+                if ask_dec >= _ONE
+                else ask_dec
+            )
+            if (
+                self.prob_slippage > 0.0
+                and order.order_type in (nm.OrderType.MARKET, nm.OrderType.STOP_MARKET)
+                and (self.prob_slippage >= 1.0 or self._rng.random() < self.prob_slippage)
+            ):
+                if is_sell and q_bid >= _ONE:
+                    slipped_bid = q_bid - _RULE612_PENNY_TICK
+                    if slipped_bid >= _ONE:
+                        q_bid = slipped_bid
+                elif not is_sell and q_ask >= _ONE:
+                    q_ask = q_ask + _RULE612_PENNY_TICK
+            return self._make_single_level_book(instrument, q_bid, max(q_bid, q_ask))
 
         return None
 

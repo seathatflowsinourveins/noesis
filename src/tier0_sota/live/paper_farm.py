@@ -1531,7 +1531,7 @@ def _opt_dec(val: Any) -> Decimal | None:
 
 
 def _extract_dollar_vol_decimal(meta: Mapping[str, Any]) -> Decimal | None:
-    for key in ("dollar_volume", "dollar_vol", "cum_dollar_vol"):
+    for key in ("dollar_volume", "dollar_vol", "cum_dollar_vol", "dollar_vol_20d_usd"):
         d = _opt_dec(meta.get(key))
         if d is not None and d >= _DEC_ZERO:
             return d
@@ -1691,15 +1691,59 @@ def is_early_stage_explosive_runner(meta: Mapping[str, Any] | None) -> bool:
 
 
 def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Classify symbol liquidity quality into TIER_1/TIER_2/TIER_3 using exact Decimal bounds."""
+    """Classify liquidity & fundamental quality into TIER_1/2/3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
     last_px = _opt_dec(row.get("last_price") or row.get("price") or row.get("close"))
     dollar_vol = _effective_liquidity_dollar_vol(row)
     spread_bps = _opt_dec(row.get("spread_bps"))
+
+    fund_raw = row.get("fundamental_quality")
+    fund_score: Decimal | None = _opt_dec(row.get("fundamental_quality_score"))
+    fund_dilution: bool = row.get("dilution_risk_flag") is True
+    market_cap_usd: Decimal | None = _opt_dec(row.get("market_cap_usd"))
+    if isinstance(fund_raw, conviction.FundamentalQualityProfile):
+        if fund_score is None:
+            fund_score = fund_raw.fundamental_quality_score
+        fund_dilution = fund_dilution or fund_raw.dilution_risk_flag
+        if market_cap_usd is None:
+            market_cap_usd = fund_raw.market_cap_usd
+    elif isinstance(fund_raw, Mapping):
+        if fund_score is None:
+            fund_score = _opt_dec(fund_raw.get("fundamental_quality_score"))
+        fund_dilution = fund_dilution or (fund_raw.get("dilution_risk_flag") is True)
+        if market_cap_usd is None:
+            market_cap_usd = _opt_dec(fund_raw.get("market_cap_usd"))
+
+    liq_raw = row.get("liquidity_quality")
+    liq_score: Decimal | None = _opt_dec(row.get("liquidity_quality_score"))
+    l1_depth_usd: Decimal | None = _opt_dec(row.get("l1_depth_usd"))
+    if isinstance(liq_raw, conviction.LiquidityQualityProfile):
+        if dollar_vol is None:
+            dollar_vol = liq_raw.dollar_vol_20d_usd
+        if spread_bps is None:
+            spread_bps = liq_raw.spread_bps
+        if l1_depth_usd is None:
+            l1_depth_usd = liq_raw.l1_depth_usd
+        if liq_score is None:
+            liq_score = liq_raw.liquidity_quality_score
+    elif isinstance(liq_raw, Mapping):
+        if dollar_vol is None:
+            dollar_vol = _opt_dec(liq_raw.get("dollar_vol_20d_usd"))
+        if spread_bps is None:
+            spread_bps = _opt_dec(liq_raw.get("spread_bps"))
+        if l1_depth_usd is None:
+            l1_depth_usd = _opt_dec(liq_raw.get("l1_depth_usd"))
+        if liq_score is None:
+            liq_score = _opt_dec(liq_raw.get("liquidity_quality_score"))
+
     adverse = row.get("adverse_selection_watch") is True
     edge_label = _resolve_historical_edge_label(row)
     neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
     opening_spike = is_large_cap_opening_spike(row)
+    r612_crossed = row.get("rule612_boundary_crossed") is True
+    thin_l1 = l1_depth_usd is not None and l1_depth_usd < Decimal("25000")
+    low_fund = fund_score is not None and fund_score < Decimal("35")
+    micro_cap = market_cap_usd is not None and market_cap_usd < Decimal("250000000")
     reasons: list[str] = []
     if adverse:
         reasons.append("ADVERSE_SELECTION_WATCH")
@@ -1709,10 +1753,23 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         reasons.append("WIDE_SPREAD")
     if last_px is None or last_px < Decimal("10"):
         reasons.append("LOW_PRICE_BELOW_10")
+    if fund_dilution:
+        reasons.append("DILUTION_RISK")
+    if r612_crossed:
+        reasons.append("RULE612_BOUNDARY_CROSSED")
+    if thin_l1:
+        reasons.append("THIN_L1_DEPTH")
+    if low_fund:
+        reasons.append("LOW_FUNDAMENTAL_QUALITY")
+    if micro_cap:
+        reasons.append("MICRO_CAP_BELOW_250M")
+
+    demoted_by_quality = fund_dilution or r612_crossed or thin_l1 or low_fund or micro_cap
 
     if (
         not adverse
         and not neg_edge
+        and not demoted_by_quality
         and last_px is not None
         and last_px >= Decimal("20")
         and dollar_vol is not None
@@ -1726,6 +1783,7 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
     elif (
         not adverse
         and (not neg_edge or opening_spike)
+        and not demoted_by_quality
         and last_px is not None
         and last_px >= Decimal("10")
         and dollar_vol is not None
@@ -1749,6 +1807,15 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         if "UPSTREAM_QUALITY_TIER_3" not in reasons:
             reasons.append("UPSTREAM_QUALITY_TIER_3")
 
+    if tier == _QUALITY_TIER_1:
+        max_leverage_cap = Decimal("4.00")
+    elif tier == _QUALITY_TIER_2:
+        max_leverage_cap = Decimal("2.00")
+    elif fund_dilution or r612_crossed or low_fund:
+        max_leverage_cap = Decimal("0.25")
+    else:
+        max_leverage_cap = Decimal("0.50")
+
     return {
         "symbol_quality_tier": tier,
         "quality_scale": scale,
@@ -1756,6 +1823,12 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         "last_price": last_px,
         "dollar_vol": dollar_vol,
         "spread_bps": spread_bps,
+        "l1_depth_usd": l1_depth_usd,
+        "fundamental_quality_score": fund_score,
+        "liquidity_quality_score": liq_score,
+        "dilution_risk_flag": fund_dilution,
+        "rule612_boundary_crossed": r612_crossed,
+        "max_leverage_cap": max_leverage_cap,
         "reasons": reasons,
     }
 
@@ -1932,6 +2005,13 @@ def evaluate_mtf_decisive_entry(
         or row.get("vwap_reclaim") is True
     ):
         vol_pts += Decimal("4")
+    bp_stage = str(row.get("breaking_point_stage") or "").strip().upper()
+    if (
+        bp_stage in {"EARLY_IGNITION", "CRITICAL_BREAKOUT"}
+        and not qual["dilution_risk_flag"]
+        and not qual["rule612_boundary_crossed"]
+    ):
+        vol_pts += Decimal("3")
     vol_pts = min(Decimal("25"), vol_pts)
     if (
         (rvol is None or rvol < Decimal("1.5"))
@@ -1971,6 +2051,15 @@ def evaluate_mtf_decisive_entry(
     if row.get("adverse_selection_watch") is True and not has_causal_structural_trigger(row):
         tech_pts = max(_DEC_ZERO, tech_pts - Decimal("15"))
         disarm_reasons.append("ADVERSE_SELECTION_NO_TRIGGER")
+    if (
+        qual["dilution_risk_flag"]
+        or qual["rule612_boundary_crossed"]
+        or (
+            qual["fundamental_quality_score"] is not None
+            and qual["fundamental_quality_score"] < Decimal("35")
+        )
+    ):
+        tech_pts = max(_DEC_ZERO, tech_pts - Decimal("10"))
     tech_pts = min(Decimal("25"), tech_pts)
 
     # 4. market_indicator_mtf_sync + <=2026-10-15 pre-wall edge (0..15)
@@ -2062,6 +2151,10 @@ def evaluate_mtf_decisive_entry(
         "historical_edge_tier": edge_label or "UNMAPPED",
         "is_flagship_liquid": bool(row.get("is_flagship_liquid")),
         "early_stage_opportunity": bool(explosive_runner or opening_spike),
+        "fundamental_quality_score": qual["fundamental_quality_score"],
+        "liquidity_quality_score": qual["liquidity_quality_score"],
+        "dilution_risk_flag": qual["dilution_risk_flag"],
+        "max_leverage_cap": qual["max_leverage_cap"],
         "disarm_reasons": disarm_reasons,
         "side": eff_side,
         "breakdown": {
@@ -3337,6 +3430,7 @@ def _synthesize_opportunity_signal(
     direct_etb: bool,
     archetype: str,
     opportunity: conviction.SymbolOpportunityConfidence,
+    as_of_ns: int | None = None,
 ) -> conviction.ConvictionSignalInput:
     """Build a PIT-safe ConvictionSignalInput when only SymbolOpportunityConfidence is passed."""
     price_src = _parse_optional_decimal(row_src.get("last_price"))
@@ -3356,8 +3450,43 @@ def _synthesize_opportunity_signal(
         elif opportunity.leverage_tier == "STANDARD_CONVICTION":
             res_conv = Decimal("70.00")
         else:
-            res_conv = Decimal("50.00")
+            res_conv = min(Decimal("50.00"), max(Decimal("20.00"), opportunity.fundamental_score))
     res_conv = min(Decimal("100"), max(Decimal("0"), res_conv))
+
+    fund_obj = row_src.get("fundamental_quality")
+    eff_as_of_date = row_src.get("as_of_date")
+    if eff_as_of_date is None and isinstance(fund_obj, conviction.FundamentalQualityProfile):
+        eff_as_of_date = fund_obj.as_of_date
+    eff_as_of_ns = as_of_ns
+    if eff_as_of_ns is None:
+        raw_ns = row_src.get("as_of_ns")
+        if isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0:
+            eff_as_of_ns = raw_ns
+        elif isinstance(fund_obj, conviction.FundamentalQualityProfile) and fund_obj.as_of_ns:
+            eff_as_of_ns = fund_obj.as_of_ns
+        else:
+            eff_as_of_ns = conviction.resolve_pit_as_of_ns(None, eff_as_of_date)
+
+    raw_sec_ns = row_src.get("sec_accepted_ns")
+    eff_sec_ns: int | None = (
+        raw_sec_ns
+        if isinstance(raw_sec_ns, int) and not isinstance(raw_sec_ns, bool) and raw_sec_ns > 0
+        else (
+            fund_obj.sec_accepted_ns
+            if isinstance(fund_obj, conviction.FundamentalQualityProfile)
+            else None
+        )
+    )
+    known_from_val = row_src.get("known_from_date")
+    if known_from_val is None and isinstance(fund_obj, conviction.FundamentalQualityProfile):
+        known_from_val = fund_obj.known_from_date
+    conviction.validate_pit_timestamps(
+        as_of_ns=eff_as_of_ns,
+        sec_accepted_ns=eff_sec_ns,
+        as_of_date=eff_as_of_date,
+        known_from_date=known_from_val,
+    )
+
     sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
     if session == "PRE_MARKET":
         sess_lit = "PRE_MARKET"
@@ -3371,7 +3500,8 @@ def _synthesize_opportunity_signal(
         sess_lit = "RTH"
     return conviction.ConvictionSignalInput(
         symbol=source,
-        as_of_ns=conviction.PREWALL_CUTOFF_UTC_NS,
+        as_of_ns=eff_as_of_ns,
+        sec_accepted_ns=eff_sec_ns,
         side=side,
         session=sess_lit,
         entry_price=entry_px,
@@ -3401,6 +3531,7 @@ def resolve_lane_entry_plan(
     conviction_stage: str | None = None,
     signal: conviction.ConvictionSignalInput | None = None,
     opportunity: conviction.SymbolOpportunityConfidence | None = None,
+    early_second_signal: conviction.EarlySecondBreakingPointSignal | None = None,
     leverage_ceiling: Decimal | None = None,
     ibkr: IbkrPaperAdapter | None = None,
     ibkr_ready: bool = False,
@@ -3471,6 +3602,19 @@ def resolve_lane_entry_plan(
             raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
         if (signal.symbol, signal.side, signal.session) != (source, side, session):
             raise ValueError("Conviction signal does not match requested symbol, side and session")
+    if early_second_signal is not None:
+        if (
+            early_second_signal.symbol,
+            early_second_signal.side,
+            early_second_signal.session,
+        ) != (source, side, session):
+            raise ValueError(
+                "Early-second breaking-point signal does not match symbol, side and session"
+            )
+        if opportunity is None:
+            opportunity = conviction.evaluate_symbol_opportunity_confidence(
+                conviction.early_second_signal_to_playback_input(early_second_signal)
+            )
     if opportunity is not None and (
         opportunity.symbol,
         opportunity.side,
@@ -3480,11 +3624,24 @@ def resolve_lane_entry_plan(
 
     eff_signal: conviction.ConvictionSignalInput | None = signal
     if eff_signal is None and opportunity is not None:
+        synth_row = dict(market_rows.get(source, {}))
+        if early_second_signal is not None:
+            if (
+                early_second_signal.fundamental_quality is not None
+                and "fundamental_quality" not in synth_row
+            ):
+                synth_row["fundamental_quality"] = early_second_signal.fundamental_quality
+            if early_second_signal.as_of_ns is not None and "as_of_ns" not in synth_row:
+                synth_row["as_of_ns"] = early_second_signal.as_of_ns
+            if early_second_signal.as_of_date is not None and "as_of_date" not in synth_row:
+                synth_row["as_of_date"] = early_second_signal.as_of_date
+            if "natr_pct" not in synth_row:
+                synth_row["natr_pct"] = early_second_signal.natr_pct
         eff_signal = _synthesize_opportunity_signal(
             source=source,
             side=side,
             session=session,
-            row_src=market_rows.get(source, {}),
+            row_src=synth_row,
             direct_etb=direct_etb,
             archetype=archetype,
             opportunity=opportunity,
@@ -3674,6 +3831,12 @@ def resolve_lane_entry_plan(
                 max_notional_pct=min(_DEC_ONE, opp_leverage.single_tranche_notional_pct),
             ),
         )
+        if dec_conf_tier is None:
+            dec_conf_tier = opp_leverage.tier
+        if dec_risk_pct is None:
+            dec_risk_pct = opp_leverage.risk_per_trade_pct
+        if dec_notional_pct is None:
+            dec_notional_pct = opp_leverage.single_tranche_notional_pct
     else:
         stop = rk.compute_capped_stop_price(
             limit,
@@ -3692,6 +3855,65 @@ def resolve_lane_entry_plan(
                 max_notional_pct=notional,
             )
         )
+
+    qual_row = dict(row)
+    if early_second_signal is not None:
+        if (
+            early_second_signal.fundamental_quality is not None
+            and "fundamental_quality" not in qual_row
+        ):
+            qual_row["fundamental_quality"] = early_second_signal.fundamental_quality
+        if (
+            early_second_signal.liquidity_quality is not None
+            and "liquidity_quality" not in qual_row
+        ):
+            qual_row["liquidity_quality"] = early_second_signal.liquidity_quality
+        if early_second_signal.rule612_boundary_crossed:
+            qual_row["rule612_boundary_crossed"] = True
+    explicit_quality_present = any(
+        qual_row.get(k) is not None
+        for k in (
+            "fundamental_quality",
+            "liquidity_quality",
+            "dilution_risk_flag",
+            "rule612_boundary_crossed",
+            "l1_depth_usd",
+            "market_cap_usd",
+            "fundamental_quality_score",
+            "dollar_vol",
+            "dollar_volume",
+            "cum_dollar_vol",
+            "dollar_vol_20d_usd",
+            "cum_dollar_volume_m",
+            "dollar_volume_m",
+        )
+    )
+    if explicit_quality_present:
+        row_qual = classify_symbol_liquidity_quality(qual_row)
+        if dec_qual_tier is None:
+            dec_qual_tier = str(row_qual["symbol_quality_tier"])
+        if row_qual["live_qty_cap_one"] and (
+            (opportunity is not None and opportunity.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE")
+            or row_qual["dilution_risk_flag"]
+            or row_qual["rule612_boundary_crossed"]
+            or (
+                row_qual["l1_depth_usd"] is not None and row_qual["l1_depth_usd"] < Decimal("25000")
+            )
+            or (
+                row_qual["fundamental_quality_score"] is not None
+                and row_qual["fundamental_quality_score"] < Decimal("35")
+            )
+        ):
+            qty = min(qty, 1)
+    if opportunity is not None and (
+        opportunity.dilution_risk_flag
+        or opportunity.fundamental_score < Decimal("35")
+        or (early_second_signal is not None and early_second_signal.rule612_boundary_crossed)
+    ):
+        qty = min(qty, 1)
+        if dec_qual_tier is None:
+            dec_qual_tier = _QUALITY_TIER_3
+
     if qty < 1:
         return None
     return PaperLaneEntryPlan(
@@ -5984,6 +6206,28 @@ class PaperFarmCoordinator:
         )
         if not decisive["admitted"]:
             return None
+        raw_early_sig = item.get("early_second_signal") or (market_rows.get(target) or {}).get(
+            "early_second_signal"
+        )
+        early_sig: conviction.EarlySecondBreakingPointSignal | None = None
+        if isinstance(raw_early_sig, conviction.EarlySecondBreakingPointSignal):
+            if (raw_early_sig.symbol, raw_early_sig.side, raw_early_sig.session) == (
+                target,
+                side,
+                session,
+            ):
+                early_sig = raw_early_sig
+        elif isinstance(raw_early_sig, Mapping):
+            parsed_es = conviction.EarlySecondBreakingPointSignal.model_validate(raw_early_sig)
+            if (parsed_es.symbol, parsed_es.side, parsed_es.session) == (target, side, session):
+                early_sig = parsed_es
+        raw_opp = item.get("opportunity") or (market_rows.get(target) or {}).get("opportunity")
+        opp_conf: conviction.SymbolOpportunityConfidence | None = (
+            raw_opp
+            if isinstance(raw_opp, conviction.SymbolOpportunityConfidence)
+            and (raw_opp.symbol, raw_opp.side, raw_opp.session) == (target, side, session)
+            else None
+        )
         plan = resolve_lane_entry_plan(
             self.lanes,
             symbol=target,
@@ -5993,7 +6237,8 @@ class PaperFarmCoordinator:
             archetype=resolved_archetype,
             conviction_stage=eff_conviction_stage,
             signal=signal,
-            opportunity=opportunity,
+            opportunity=opp_conf if opp_conf is not None else opportunity,
+            early_second_signal=early_sig,
             leverage_ceiling=_to_finite_decimal(
                 item["conviction_leverage_ceiling"], "conviction_leverage_ceiling"
             )
