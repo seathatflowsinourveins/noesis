@@ -86,12 +86,40 @@ def test_load_conviction_universe_file_roundtrip_and_fail_closed(
         {"enforce_prewall": False},
         {"generated_at_ns": POSTWALL_NS},
         {"risk_kernel_sha256": "0" * 64},
+        {"risk_kernel_sha256": ""},
+        {"rule_612_max_stop_loss_pct": "0.0201"},
+        {"rule_612_max_stop_loss_pct": "0"},
+        {"daily_drawdown_fuse_pct": "-0.99"},
+        {"daily_drawdown_fuse_pct": "0.0200"},
+        {"exit_rate_reserve_fraction": "0.09"},
+        {"exit_rate_reserve_fraction": "1.01"},
     ):
         bad = {**raw, **mut}
         bad_path = tmp_path / "bad.json"
         bad_path.write_text(json.dumps(bad), encoding="utf-8")
         with pytest.raises(ValueError):
             conv.load_conviction_universe_file(bad_path)
+
+    omitted_sha = dict(raw)
+    omitted_sha.pop("risk_kernel_sha256")
+    omitted_sha_path = tmp_path / "omitted_sha.json"
+    omitted_sha_path.write_text(json.dumps(omitted_sha), encoding="utf-8")
+    with pytest.raises(ValueError):
+        conv.load_conviction_universe_file(omitted_sha_path)
+
+    bad_rank = json.loads(out_file.read_text(encoding="utf-8"))
+    bad_rank["entries"][0]["rank"] = 2
+    bad_rank_path = tmp_path / "bad_rank.json"
+    bad_rank_path.write_text(json.dumps(bad_rank), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-sequential rank"):
+        conv.load_conviction_universe_file(bad_rank_path)
+
+    bad_entry_ts = json.loads(out_file.read_text(encoding="utf-8"))
+    bad_entry_ts["generated_at_ns"] = PREWALL_NS - 1
+    bad_entry_ts_path = tmp_path / "bad_entry_ts.json"
+    bad_entry_ts_path.write_text(json.dumps(bad_entry_ts), encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds generated_at_ns"):
+        conv.load_conviction_universe_file(bad_entry_ts_path)
 
     bad_pit = json.loads(out_file.read_text(encoding="utf-8"))
     bad_pit["entries"][0]["sec_accepted_ns"] = PREWALL_NS + 1

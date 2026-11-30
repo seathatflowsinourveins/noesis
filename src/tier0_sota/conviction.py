@@ -368,7 +368,7 @@ class ConvictionUniverseRankV1(BaseModel):
     enforce_prewall: bool = True
     paper_only: bool = True
     live_execution_enabled: bool = False
-    risk_kernel_sha256: str = RISK_KERNEL_SHA256
+    risk_kernel_sha256: str = Field(min_length=64, max_length=64)
     rule_612_max_stop_loss_pct: Decimal = _risk.MAX_STOP_LOSS_PCT
     daily_drawdown_fuse_pct: Decimal = _risk.DAILY_DRAWDOWN_BREAKER_PCT
     exit_rate_reserve_fraction: Decimal = _risk.MIN_EXIT_RATE_RESERVE_FRACTION
@@ -392,6 +392,33 @@ def load_conviction_universe_file(path: Path) -> ConvictionUniverseRankV1:
             "Conviction universe risk_kernel_sha256 mismatch: "
             f"expected {RISK_KERNEL_SHA256}, got {rank.risk_kernel_sha256}"
         )
+    if (
+        not rank.rule_612_max_stop_loss_pct.is_finite()
+        or rank.rule_612_max_stop_loss_pct <= _ZERO
+        or rank.rule_612_max_stop_loss_pct > _risk.MAX_STOP_LOSS_PCT
+    ):
+        raise ValueError(
+            "Conviction universe rule_612_max_stop_loss_pct out of bounds: "
+            f"expected (0, {_risk.MAX_STOP_LOSS_PCT}], got {rank.rule_612_max_stop_loss_pct}"
+        )
+    if (
+        not rank.daily_drawdown_fuse_pct.is_finite()
+        or rank.daily_drawdown_fuse_pct != _risk.DAILY_DRAWDOWN_BREAKER_PCT
+    ):
+        raise ValueError(
+            "Conviction universe daily_drawdown_fuse_pct mismatch: "
+            f"expected {_risk.DAILY_DRAWDOWN_BREAKER_PCT}, got {rank.daily_drawdown_fuse_pct}"
+        )
+    if (
+        not rank.exit_rate_reserve_fraction.is_finite()
+        or rank.exit_rate_reserve_fraction < _risk.MIN_EXIT_RATE_RESERVE_FRACTION
+        or rank.exit_rate_reserve_fraction > _ONE
+    ):
+        raise ValueError(
+            "Conviction universe exit_rate_reserve_fraction out of bounds: "
+            f"expected [{_risk.MIN_EXIT_RATE_RESERVE_FRACTION}, 1], "
+            f"got {rank.exit_rate_reserve_fraction}"
+        )
     if not rank.paper_only:
         raise ValueError("Conviction universe must enforce paper_only=True")
     if rank.live_execution_enabled:
@@ -408,7 +435,19 @@ def load_conviction_universe_file(path: Path) -> ConvictionUniverseRankV1:
         prewall_cutoff_date=rank.prewall_cutoff_date,
         enforce_prewall=True,
     )
-    for entry in rank.entries:
+    if rank.ranked_count != len(rank.entries):
+        raise ValueError(f"ranked_count={rank.ranked_count} != len(entries)={len(rank.entries)}")
+    for expected_rank, entry in enumerate(rank.entries, start=1):
+        if entry.rank != expected_rank:
+            raise ValueError(
+                f"Conviction universe entry {entry.symbol} has non-sequential rank "
+                f"{entry.rank}, expected {expected_rank}"
+            )
+        if entry.as_of_ns > rank.generated_at_ns:
+            raise ValueError(
+                f"Entry {entry.symbol} as_of_ns={entry.as_of_ns} exceeds "
+                f"generated_at_ns={rank.generated_at_ns}"
+            )
         validate_pit_timestamps(
             as_of_ns=entry.as_of_ns,
             sec_accepted_ns=entry.sec_accepted_ns,
@@ -417,8 +456,24 @@ def load_conviction_universe_file(path: Path) -> ConvictionUniverseRankV1:
         )
         if entry.leverage_resolution.unprotected_shares_count != 0:
             raise ValueError(f"Entry {entry.symbol} violates unprotected_shares_count == 0")
-    if rank.ranked_count != len(rank.entries):
-        raise ValueError(f"ranked_count={rank.ranked_count} != len(entries)={len(rank.entries)}")
+        if (
+            not entry.leverage_resolution.daily_drawdown_fuse_pct.is_finite()
+            or entry.leverage_resolution.daily_drawdown_fuse_pct != _risk.DAILY_DRAWDOWN_BREAKER_PCT
+        ):
+            raise ValueError(
+                f"Entry {entry.symbol} daily_drawdown_fuse_pct mismatch: "
+                f"{entry.leverage_resolution.daily_drawdown_fuse_pct}"
+            )
+        if (
+            not entry.leverage_resolution.exit_rate_reserve_fraction.is_finite()
+            or entry.leverage_resolution.exit_rate_reserve_fraction
+            < _risk.MIN_EXIT_RATE_RESERVE_FRACTION
+            or entry.leverage_resolution.exit_rate_reserve_fraction > _ONE
+        ):
+            raise ValueError(
+                f"Entry {entry.symbol} exit_rate_reserve_fraction out of bounds: "
+                f"{entry.leverage_resolution.exit_rate_reserve_fraction}"
+            )
     return rank
 
 
