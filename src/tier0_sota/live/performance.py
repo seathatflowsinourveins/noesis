@@ -2540,12 +2540,20 @@ def collect_workstation_resource_telemetry(*, probe_gpu: bool = True) -> dict[st
     except OSError:
         pass
 
-    wt_root = Path("/mnt/z/workspaces/noesis")
-    try:
-        if wt_root.is_dir():
-            stats["peer_worktrees_count"] = float(sum(1 for p in wt_root.iterdir() if p.is_dir()))
-    except OSError:
-        pass
+    wt_dirs: set[Path] = set()
+    for base, pattern in (
+        (Path("/mnt/z/workspaces/noesis"), "*"),
+        (Path("/mnt/z/workspaces"), "noesis-*"),
+        (Path("/mnt/z"), "noesis-wt-*"),
+    ):
+        try:
+            if base.is_dir():
+                for candidate in base.glob(pattern):
+                    if candidate.is_dir():
+                        wt_dirs.add(candidate.resolve())
+        except OSError:
+            pass
+    stats["peer_worktrees_count"] = float(len(wt_dirs))
 
     if probe_gpu:
         nvidia_smi = shutil.which("nvidia-smi")

@@ -1,5 +1,14 @@
 ruleDirs:
   - rules
+ignores:
+  - .venv/**
+  - site/**
+  - .cache/**
+  - .pytest_cache/**
+  - .ruff_cache/**
+  - .hypothesis/**
+  - logs/**
+  - artifacts/**
 # The dashboard client rule covers JavaScript, JSX and TypeScript with the TSX grammar.
 languageGlobs:
   Tsx: ['*.js', '*.jsx', '*.ts', '*.mjs', '*.cjs', '*.mts', '*.cts']

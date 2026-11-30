@@ -40,7 +40,7 @@ pytest_cache_flag := if os_family() == "windows" {
 }
 # Scope these limits to pytest, not research or other recipes.
 pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
-ast_threads := env("RAYON_NUM_THREADS", "8")
+ast_threads := env("TIER0_AST_THREADS", env("RAYON_NUM_THREADS", "6"))
 uv_run := cache_prefix + uv_prefix + "uv run --no-sync"
 
 # Show available upstream tasks
@@ -129,6 +129,8 @@ workflow-manifest *args:
 [unix]
 test *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    renice -n 5 $$ >/dev/null 2>&1 || true
+    if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     {{uv_run}} pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q {{pytest_cache_flag}} "$@"
 
 # Run the full suite, or forward a pytest selection verbatim.
@@ -149,6 +151,8 @@ test *args:
 [unix]
 test-report *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    renice -n 5 $$ >/dev/null 2>&1 || true
+    if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
     report_root="${data_root}/manifests/test-reports"
     allure_out="${report_root}/allure"
