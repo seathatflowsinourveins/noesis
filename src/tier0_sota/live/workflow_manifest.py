@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
@@ -56,6 +56,7 @@ _OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
     "staged_tv_presets",
     "whole_market_movers",
     "h119_prewall_dossier",
+    "nonstop_compounding_loop",
 )
 
 
@@ -85,6 +86,9 @@ class AccountRateUtilizationV1(BaseModel):
     used_rpm_60s: int | None = None
     utilization_pct: float | None = None
     telemetry_available: bool
+    broker_ratelimit_limit: int | None = None
+    broker_ratelimit_remaining: int | None = None
+    utilization_vs_broker_limit_pct: float | None = None
 
 
 class VenuesBudgetSummaryV1(BaseModel):
@@ -95,6 +99,9 @@ class VenuesBudgetSummaryV1(BaseModel):
     live_exit_reserve_rpm: int
     live_used_rpm_60s: int | None = None
     live_utilization_pct: float | None = None
+    live_broker_ratelimit_limit: int | None = None
+    live_broker_ratelimit_remaining: int | None = None
+    live_utilization_vs_broker_limit_pct: float | None = None
     paper_alpaca_profile: str
     paper_ibkr_profile: str
     paper_combined_max_rpm: int
@@ -139,6 +146,9 @@ class ProtectedPositionSummaryV1(BaseModel):
     reverse_trigger_px: float | None = None
     rapid_reentry_ready: bool = False
     reentry_eligible_after_utc: str | None = None
+    adverse_below_entry_cut_armed: bool = False
+    adverse_below_entry_trigger_px: float | None = None
+    effective_non_noise_min_trail_pct: float | None = None
     protection_fault_code: str | None = None
     protection_fault_count: int = 0
 
@@ -157,6 +167,8 @@ class LosslessTrailingSummaryV1(BaseModel):
     auto_reverses_dispatched_total: int
     rapid_reentries_admitted_total: int
     reentry_cooldown_blocks_total: int
+    adverse_below_entry_cuts_total: int = 0
+    adverse_below_entry_armed_count: int = 0
 
 
 class LaneCoverageSnapshotV1(BaseModel):
@@ -237,12 +249,16 @@ class WorkflowManifestV1(BaseModel):
     degraded_reasons: list[str]
     paper_only_enforced: bool
     live_execution_enabled: bool
+    micro_live_1share_enabled: bool = False
+    micro_live_max_qty: int = 1
     session: SessionInfoV1
     venues: VenuesBudgetSummaryV1
     lossless_trailing: LosslessTrailingSummaryV1
     coverage: CoverageSectionV1
     feeds: FeedsTelemetryV1
     tiers: TiersStateV1
+    movers_summary: dict[str, Any] = Field(default_factory=dict)
+    compounding_status: dict[str, Any] = Field(default_factory=dict)
     manifests: dict[str, SourceManifestRefV1]
     risk_kernel_sha256: str
 
@@ -392,6 +408,7 @@ def _read_json_with_meta(
         raw.get("generated_at_utc")
         or raw.get("updated_at_utc")
         or raw.get("updated_at")
+        or raw.get("completed_at_utc")
         or raw.get("generated_at_et")
     )
     ts_dt = _parse_iso_dt(ts_raw)
@@ -567,22 +584,29 @@ def _extract_account_utilization(
     cov_doc: Mapping[str, Any] | None,
     exec_doc: Mapping[str, Any] | None,
     perf_lane: Mapping[str, Any] | None = None,
+    live_t1_doc: Mapping[str, Any] | None = None,
+    degraded_reasons: list[str] | None = None,
 ) -> AccountRateUtilizationV1:
-    cov_rb = (
-        cov_doc.get("rate_budget", {}).get(account)
-        if isinstance(cov_doc, Mapping) and isinstance(cov_doc.get("rate_budget"), Mapping)
+    """Extract and validate per-account RPM utilization and broker X-Ratelimit-Limit headroom."""
+    cov_rb_raw = cov_doc.get("rate_budget") if isinstance(cov_doc, Mapping) else None
+    cov_rb = cov_rb_raw.get(account) if isinstance(cov_rb_raw, Mapping) else None
+    raw_exec_rb_root = (
+        exec_doc.get("rate_budget_live_rpm") if isinstance(exec_doc, Mapping) else None
+    )
+    exec_rb_root: Mapping[str, Any] = (
+        raw_exec_rb_root if isinstance(raw_exec_rb_root, Mapping) else {}
+    )
+    raw_exec_per_acct = exec_rb_root.get("per_account")
+    exec_rb = raw_exec_per_acct.get(account) if isinstance(raw_exec_per_acct, Mapping) else None
+    raw_t1_rb = (
+        live_t1_doc.get("rate_budget_utilization")
+        if environment == "LIVE" and isinstance(live_t1_doc, Mapping)
         else None
     )
-    exec_rb = (
-        exec_doc.get("rate_budget_live_rpm", {}).get("per_account", {}).get(account)
-        if isinstance(exec_doc, Mapping)
-        and isinstance(exec_doc.get("rate_budget_live_rpm"), Mapping)
-        and isinstance(exec_doc["rate_budget_live_rpm"].get("per_account"), Mapping)
-        else None
-    )
-    cov_m = cov_rb if isinstance(cov_rb, Mapping) else {}
-    exec_m = exec_rb if isinstance(exec_rb, Mapping) else {}
-    perf_m = perf_lane if isinstance(perf_lane, Mapping) else {}
+    t1_rb: Mapping[str, Any] = raw_t1_rb if isinstance(raw_t1_rb, Mapping) else {}
+    cov_m: Mapping[str, Any] = cov_rb if isinstance(cov_rb, Mapping) else {}
+    exec_m: Mapping[str, Any] = exec_rb if isinstance(exec_rb, Mapping) else {}
+    perf_m: Mapping[str, Any] = perf_lane if isinstance(perf_lane, Mapping) else {}
 
     resolved_vp = (
         _opt_str(exec_m.get("venue_profile"))
@@ -590,35 +614,98 @@ def _extract_account_utilization(
         or venue_profile
     )
     resolved_lane = _opt_str(exec_m.get("lane_id")) or _opt_str(perf_m.get("lane_id")) or lane_id
-    max_rpm = _coalesce_int(
+    corrupt_reason = f"corrupt_rate_budget:{account}"
+
+    raw_max_rpm = _coalesce_int(
         _opt_int(cov_m.get("max_rpm")),
         _opt_int(exec_m.get("max_rpm")),
         _opt_int(perf_m.get("rate_budget_max_rpm")),
         default=default_max_rpm,
     )
-    exit_res = _coalesce_int(
+    if raw_max_rpm < 0 and degraded_reasons is not None:
+        degraded_reasons.append(corrupt_reason)
+    max_rpm = max(0, raw_max_rpm)
+
+    raw_exit_res = _coalesce_int(
         _opt_int(cov_m.get("exit_reserve_rpm")),
         _opt_int(exec_m.get("exit_reserve_rpm")),
         _opt_int(perf_m.get("exit_reserve_rpm")),
-        default=max(1, (max_rpm + 9) // 10),
+        default=max(0, (max_rpm + 9) // 10) if max_rpm > 0 else 0,
     )
-    entry_budget = _coalesce_int(
+    if raw_exit_res < 0 and degraded_reasons is not None:
+        degraded_reasons.append(corrupt_reason)
+    exit_res = max(0, raw_exit_res)
+
+    raw_entry_budget = _coalesce_int(
         _opt_int(cov_m.get("entry_modify_rpm_budget")),
         _opt_int(exec_m.get("entry_modify_budget_rpm")),
         default=max(0, max_rpm - exit_res),
     )
+    if raw_entry_budget < 0 and degraded_reasons is not None:
+        degraded_reasons.append(corrupt_reason)
+    entry_budget = max(0, raw_entry_budget)
 
     used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
     if used_rpm is None:
         used_rpm = _opt_int(cov_m.get("used_rpm_60s"))
     if used_rpm is None:
         used_rpm = _opt_int(perf_m.get("live_used_rpm_60s"))
+    if used_rpm is None and environment == "LIVE":
+        used_rpm = _opt_int(t1_rb.get("used_rpm_60s"))
+    if used_rpm is not None and used_rpm < 0:
+        if degraded_reasons is not None:
+            degraded_reasons.append(corrupt_reason)
+        used_rpm = 0
 
     util_pct = _opt_float(exec_m.get("utilization_pct"))
     if util_pct is None:
         util_pct = _opt_float(perf_m.get("live_rpm_utilization_pct"))
+    if util_pct is None and environment == "LIVE":
+        util_pct = _opt_float(t1_rb.get("utilization_pct"))
+    if util_pct is not None and util_pct < 0.0:
+        if degraded_reasons is not None:
+            degraded_reasons.append(corrupt_reason)
+        util_pct = 0.0
     if util_pct is None and used_rpm is not None and max_rpm > 0:
         util_pct = round((used_rpm / float(max_rpm)) * 100.0, 2)
+
+    raw_broker_limit = _coalesce_int(
+        _opt_int(exec_m.get("broker_ratelimit_limit")),
+        _opt_int(exec_m.get("x_ratelimit_limit")),
+        _opt_int(cov_m.get("broker_ratelimit_limit")),
+        _opt_int(t1_rb.get("broker_ratelimit_limit")),
+        default=-999_999,
+    )
+    broker_limit: int | None
+    if raw_broker_limit == -999_999:
+        broker_limit = None
+    elif raw_broker_limit < 0:
+        if degraded_reasons is not None:
+            degraded_reasons.append(corrupt_reason)
+        broker_limit = None
+    else:
+        broker_limit = raw_broker_limit
+
+    raw_broker_rem = _coalesce_int(
+        _opt_int(exec_m.get("broker_ratelimit_remaining")),
+        _opt_int(exec_m.get("x_ratelimit_remaining")),
+        _opt_int(cov_m.get("broker_ratelimit_remaining")),
+        _opt_int(t1_rb.get("broker_ratelimit_remaining")),
+        default=-999_999,
+    )
+    broker_remaining: int | None
+    if raw_broker_rem == -999_999:
+        broker_remaining = None
+    elif raw_broker_rem < 0:
+        if degraded_reasons is not None:
+            degraded_reasons.append(corrupt_reason)
+        broker_remaining = 0
+    else:
+        broker_remaining = raw_broker_rem
+
+    util_vs_broker: float | None = None
+    if used_rpm is not None and broker_limit is not None and broker_limit > 0:
+        util_vs_broker = round((used_rpm / float(broker_limit)) * 100.0, 2)
 
     return AccountRateUtilizationV1(
         account=account,
@@ -632,6 +719,9 @@ def _extract_account_utilization(
         used_rpm_60s=used_rpm,
         utilization_pct=util_pct,
         telemetry_available=used_rpm is not None,
+        broker_ratelimit_limit=broker_limit,
+        broker_ratelimit_remaining=broker_remaining,
+        utilization_vs_broker_limit_pct=util_vs_broker,
     )
 
 
@@ -715,6 +805,25 @@ def _collect_trailing_and_positions(
                     reverse_trigger_px=_opt_float(pos.get("reverse_trigger_px")),
                     rapid_reentry_ready=bool(pos.get("rapid_reentry_ready")),
                     reentry_eligible_after_utc=_opt_str(pos.get("reentry_eligible_after_utc")),
+                    adverse_below_entry_cut_armed=bool(
+                        pos.get("adverse_below_entry_cut_armed")
+                        or pos.get("adverse_below_entry_armed")
+                    ),
+                    adverse_below_entry_trigger_px=_opt_float(
+                        pos.get("adverse_below_entry_trigger_px")
+                    ),
+                    effective_non_noise_min_trail_pct=_coalesce_float(
+                        _opt_float(pos.get("effective_non_noise_min_trail_pct")),
+                        _opt_float(pos.get("non_noise_min_trail_pct")),
+                        _opt_float(pos.get("min_trailing_pct")),
+                        default=-1.0,
+                    )
+                    if (
+                        _opt_float(pos.get("effective_non_noise_min_trail_pct")) is not None
+                        or _opt_float(pos.get("non_noise_min_trail_pct")) is not None
+                        or _opt_float(pos.get("min_trailing_pct")) is not None
+                    )
+                    else None,
                     protection_fault_code=_opt_str(
                         cov_r.get("protection_fault_code") or pos.get("protection_fault_code")
                     ),
@@ -761,6 +870,7 @@ def _collect_trailing_and_positions(
     rev_dispatched = 0
     reentries_admitted = 0
     cooldown_blocks = 0
+    adverse_cuts_total = 0
     for prefix, doc in (("LIVE", live_exec), ("PAPER", paper_exec)):
         if not isinstance(doc, Mapping):
             continue
@@ -775,7 +885,25 @@ def _collect_trailing_and_positions(
         rev_dispatched += _opt_int(doc.get("auto_reverses_dispatched_total")) or 0
         reentries_admitted += _opt_int(doc.get("rapid_reentries_admitted_total")) or 0
         cooldown_blocks += _opt_int(doc.get("reentry_cooldown_blocks_total")) or 0
+        doc_adv = _opt_int(doc.get("adverse_below_entry_cuts_total"))
+        if doc_adv is not None:
+            adverse_cuts_total += max(0, doc_adv)
+        else:
+            per_acct_rb = (
+                doc.get("rate_budget_live_rpm", {}).get("per_account")
+                if isinstance(doc.get("rate_budget_live_rpm"), Mapping)
+                else None
+            )
+            if isinstance(per_acct_rb, Mapping):
+                for acct_info in per_acct_rb.values():
+                    if isinstance(acct_info, Mapping) and isinstance(
+                        acct_info.get("counters"), Mapping
+                    ):
+                        adverse_cuts_total += max(
+                            0, _opt_int(acct_info["counters"].get("adverse_below_entry_cuts")) or 0
+                        )
 
+    adverse_armed_cnt = sum(1 for p in positions if p.adverse_below_entry_cut_armed)
     unprot_total = live_cov_snap.unprotected_shares_count + paper_cov_snap.unprotected_shares_count
     all_prot = (
         live_cov_snap.available
@@ -805,6 +933,8 @@ def _collect_trailing_and_positions(
         auto_reverses_dispatched_total=rev_dispatched,
         rapid_reentries_admitted_total=reentries_admitted,
         reentry_cooldown_blocks_total=cooldown_blocks,
+        adverse_below_entry_cuts_total=adverse_cuts_total,
+        adverse_below_entry_armed_count=adverse_armed_cnt,
     )
 
 
@@ -950,6 +1080,120 @@ def _build_feeds_telemetry(
     )
 
 
+def _summarize_movers_by_side(movers_doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Summarize early Long/Short and extreme-mover counts from live_whole_market_movers."""
+    if not isinstance(movers_doc, Mapping):
+        return {
+            "present": False,
+            "ranked_count": 0,
+            "early_stage_ignition_count": 0,
+            "early_long_count": 0,
+            "early_short_count": 0,
+            "eligible_long_count": 0,
+            "eligible_short_count": 0,
+            "extreme_mover_eligible_count": 0,
+            "macro_regime": None,
+            "macro_regime_label": None,
+        }
+    entries = [r for r in (movers_doc.get("entries") or ()) if isinstance(r, Mapping)]
+    early_rows = [
+        r for r in (movers_doc.get("early_stage_ignition_movers") or ()) if isinstance(r, Mapping)
+    ]
+    full_rows = [
+        r for r in (movers_doc.get("full_market_top_movers") or ()) if isinstance(r, Mapping)
+    ]
+    by_sym: dict[str, dict[str, Any]] = {}
+    for row in (*full_rows, *early_rows, *entries):
+        sym = _opt_str(row.get("symbol"))
+        if not sym:
+            continue
+        cur = by_sym.setdefault(sym.upper(), {})
+        cur.update(dict(row))
+
+    early_long = 0
+    early_short = 0
+    eligible_long = 0
+    eligible_short = 0
+    for row in by_sym.values():
+        side_up = (_opt_str(row.get("side")) or "BUY").upper()
+        is_short = side_up in {"SELL", "SHORT"}
+        stage_up = (
+            (_opt_str(row.get("stage")) or "")
+            + " "
+            + (_opt_str(row.get("setup_archetype")) or "")
+            + " "
+            + (_opt_str(row.get("potential_category")) or "")
+        ).upper()
+        is_early = bool(
+            row.get("early_ignition_detected")
+            or row.get("premarket_ignition")
+            or "EARLY" in stage_up
+            or "IGNITION" in stage_up
+            or "REVERSAL" in stage_up
+            or "AVWAP" in stage_up
+        )
+        if is_early:
+            if is_short:
+                early_short += 1
+            else:
+                early_long += 1
+        if row.get("extreme_mover_eligible") is True:
+            if is_short:
+                eligible_short += 1
+            else:
+                eligible_long += 1
+
+    macro = movers_doc.get("macro_regime")
+    macro_m = macro if isinstance(macro, Mapping) else {}
+    return {
+        "present": True,
+        "generated_at_utc": _opt_str(movers_doc.get("generated_at_utc")),
+        "ranked_count": _coalesce_int(
+            _opt_int(movers_doc.get("ranked_count")), default=len(entries)
+        ),
+        "early_stage_ignition_count": len(early_rows),
+        "early_long_count": early_long,
+        "early_short_count": early_short,
+        "eligible_long_count": eligible_long,
+        "eligible_short_count": eligible_short,
+        "extreme_mover_eligible_count": eligible_long + eligible_short,
+        "macro_regime": _opt_int(macro_m.get("regime")),
+        "macro_regime_label": _opt_str(macro_m.get("regime_label")),
+    }
+
+
+def _summarize_compounding_loop(
+    comp_doc: Mapping[str, Any] | None,
+    comp_ref: SourceManifestRefV1,
+    expected_risk_sha: str,
+) -> dict[str, Any]:
+    """Summarize multi-hour nonstop compounding status without leaking workstation paths."""
+    if not isinstance(comp_doc, Mapping):
+        return {"present": False, "fresh": False, "overall_verdict": None, "cycles_completed": 0}
+    totals = comp_doc.get("compounding_totals")
+    tot = totals if isinstance(totals, Mapping) else {}
+    risk_sha_ok = comp_doc.get("risk_kernel_sha256_ok")
+    if risk_sha_ok is None and _opt_str(comp_doc.get("risk_kernel_sha256")) is not None:
+        risk_sha_ok = comp_doc.get("risk_kernel_sha256") == expected_risk_sha
+    return {
+        "present": True,
+        "fresh": bool(comp_ref.fresh),
+        "schema_version": _opt_str(comp_doc.get("schema_version")),
+        "completed_at_utc": _opt_str(comp_doc.get("completed_at_utc")),
+        "next_scheduled_utc": _opt_str(comp_doc.get("next_scheduled_utc")),
+        "interval_secs": _opt_int(comp_doc.get("interval_secs")),
+        "iteration": _opt_int(comp_doc.get("iteration")) or 0,
+        "overall_verdict": _opt_str(comp_doc.get("overall_verdict")),
+        "cycles_completed": _opt_int(tot.get("cycles_completed")) or 0,
+        "early_mover_calibration_runs": _opt_int(tot.get("early_mover_calibration_runs")) or 0,
+        "optuna_trials_total": _opt_int(tot.get("optuna_trials_total")) or 0,
+        "mlflow_runs_logged": _opt_int(tot.get("mlflow_runs_logged")) or 0,
+        "tca_rows_calibrated": _opt_int(tot.get("tca_rows_calibrated")) or 0,
+        "xerj_lessons_pushed": _opt_int(tot.get("xerj_lessons_pushed")) or 0,
+        "risk_kernel_sha256_ok": bool(risk_sha_ok) if isinstance(risk_sha_ok, bool) else None,
+    }
+
+
 def build_1000rpm_lossless_workflow_manifest(
     *,
     data_root: Path | None = None,
@@ -982,6 +1226,7 @@ def build_1000rpm_lossless_workflow_manifest(
         "staged_tv_presets": m_dir / "tv_sota_pack" / "staged_tv_presets.json",
         "whole_market_movers": m_dir / "live_whole_market_movers_manifest.json",
         "h119_prewall_dossier": m_dir / "h119_prewall_dossier.json",
+        "nonstop_compounding_loop": m_dir / "nonstop_compounding_loop_status.json",
     }
 
     docs: dict[str, dict[str, Any] | None] = {}
@@ -994,7 +1239,8 @@ def build_1000rpm_lossless_workflow_manifest(
         docs[key] = doc
         refs[key] = ref
         if err_kind in ("missing", "corrupt"):
-            degraded_reasons.append(f"{err_kind}:{key}")
+            if not (key == "nonstop_compounding_loop" and err_kind == "missing"):
+                degraded_reasons.append(f"{err_kind}:{key}")
             if key in _CORE_RUNTIME_KEYS:
                 missing_or_corrupt_core = True
         elif err_kind == "future_clock_skew":
@@ -1066,6 +1312,8 @@ def build_1000rpm_lossless_workflow_manifest(
         default_max_rpm=eng.EXECUTION_VENUE_PROFILES[eng.LIVE_TIERED_VENUE_ID].max_rpm,
         cov_doc=live_cov,
         exec_doc=live_exec,
+        live_t1_doc=live_t1,
+        degraded_reasons=degraded_reasons,
     )
 
     paper_alpaca_vp = (
@@ -1093,6 +1341,7 @@ def build_1000rpm_lossless_workflow_manifest(
             cov_doc=paper_cov,
             exec_doc=paper_exec,
             perf_lane=raw_lane if isinstance(raw_lane, Mapping) else None,
+            degraded_reasons=degraded_reasons,
         )
 
     ibkr_ready = bool(
@@ -1169,6 +1418,9 @@ def build_1000rpm_lossless_workflow_manifest(
         live_exit_reserve_rpm=live_acct_util.exit_reserve_rpm,
         live_used_rpm_60s=live_acct_util.used_rpm_60s,
         live_utilization_pct=live_acct_util.utilization_pct,
+        live_broker_ratelimit_limit=live_acct_util.broker_ratelimit_limit,
+        live_broker_ratelimit_remaining=live_acct_util.broker_ratelimit_remaining,
+        live_utilization_vs_broker_limit_pct=live_acct_util.utilization_vs_broker_limit_pct,
         paper_alpaca_profile=paper_alpaca_vp,
         paper_ibkr_profile="IBKR_PAPER_4002",
         paper_combined_max_rpm=paper_combined_max,
@@ -1257,6 +1509,87 @@ def build_1000rpm_lossless_workflow_manifest(
     else:
         owner_lineage_enabled = code_lineage_enabled
 
+    raw_exec_micro = (live_exec or {}).get("micro_live_1share_enabled")
+    raw_cov_micro = (live_cov or {}).get("micro_live_1share_enabled")
+    raw_t1_micro = (
+        ((live_t1 or {}).get("micro_live_1share") or {}).get("enabled")
+        if isinstance((live_t1 or {}).get("micro_live_1share"), Mapping)
+        else None
+    )
+    if isinstance(raw_exec_micro, bool):
+        micro_live_1share_enabled = raw_exec_micro
+    elif isinstance(raw_cov_micro, bool):
+        micro_live_1share_enabled = raw_cov_micro
+    elif isinstance(raw_t1_micro, bool):
+        micro_live_1share_enabled = raw_t1_micro
+    else:
+        micro_live_1share_enabled = False
+    micro_live_max_qty = max(
+        1,
+        _coalesce_int(
+            _opt_int((live_exec or {}).get("micro_live_max_qty")),
+            _opt_int((live_cov or {}).get("micro_live_max_qty")),
+            default=1,
+        ),
+    )
+    raw_live_rb = live_exec.get("rate_budget_live_rpm") if isinstance(live_exec, Mapping) else None
+    raw_live_pa = raw_live_rb.get("per_account") if isinstance(raw_live_rb, Mapping) else None
+    live_rb_acct = raw_live_pa.get("ALPACA_LIVE1") if isinstance(raw_live_pa, Mapping) else None
+    raw_live_cnt = live_rb_acct.get("counters") if isinstance(live_rb_acct, Mapping) else None
+    live_acct_cnt: Mapping[str, Any] = raw_live_cnt if isinstance(raw_live_cnt, Mapping) else {}
+    live_1share_counters = {
+        "entries_submitted": max(
+            0,
+            _coalesce_int(
+                _opt_int((live_exec or {}).get("orders_submitted_total")),
+                _opt_int(live_acct_cnt.get("orders_submitted")),
+                default=0,
+            ),
+        ),
+        "fills_confirmed": max(
+            0,
+            _coalesce_int(
+                _opt_int((live_exec or {}).get("fills_confirmed_total")),
+                _opt_int(live_acct_cnt.get("fills")),
+                default=0,
+            ),
+        ),
+        "auto_reverses_dispatched": max(
+            0,
+            _coalesce_int(
+                _opt_int((live_exec or {}).get("auto_reverses_dispatched_total")),
+                _opt_int(live_acct_cnt.get("reverses")),
+                default=0,
+            ),
+        ),
+        "rapid_reentries_admitted": max(
+            0,
+            _coalesce_int(
+                _opt_int((live_exec or {}).get("rapid_reentries_admitted_total")),
+                _opt_int(live_acct_cnt.get("reentries")),
+                default=0,
+            ),
+        ),
+        "reentry_cooldown_blocks": max(
+            0, _opt_int((live_exec or {}).get("reentry_cooldown_blocks_total")) or 0
+        ),
+        "adverse_below_entry_cuts": max(
+            0,
+            _coalesce_int(
+                _opt_int((live_exec or {}).get("adverse_below_entry_cuts_total")),
+                _opt_int(live_acct_cnt.get("adverse_below_entry_cuts")),
+                default=0,
+            ),
+        ),
+    }
+
+    movers_summary = _summarize_movers_by_side(docs.get("whole_market_movers"))
+    compounding_status = _summarize_compounding_loop(
+        docs.get("nonstop_compounding_loop"),
+        refs["nonstop_compounding_loop"],
+        risk_sha,
+    )
+
     live_orders_raw = (live_t1 or {}).get("open_orders")
     live_orders_count = len(live_orders_raw) if isinstance(live_orders_raw, list) else 0
     live_open_positions_count = _coalesce_int(
@@ -1267,9 +1600,12 @@ def build_1000rpm_lossless_workflow_manifest(
         "enabled": True,
         "venue_profile": eng.LIVE_TIERED_VENUE_ID,
         "owner_lineage_enabled": owner_lineage_enabled,
+        "micro_live_1share_enabled": micro_live_1share_enabled,
+        "micro_live_max_qty": micro_live_max_qty,
         "execution_status": live_cov_snap.execution_status,
         "live_open_positions_count": live_open_positions_count,
         "dormant_or_pending_orders_count": live_orders_count,
+        "live_1share_counters": live_1share_counters,
     }
 
     raw_cloud = tv_comp.get("tv_cloud_mcp_sync_summary") if isinstance(tv_comp, Mapping) else None
@@ -1284,12 +1620,15 @@ def build_1000rpm_lossless_workflow_manifest(
     tier2_state = {
         "venue_profile": _opt_str((tv_comp or {}).get("venue_profile")) or paper_alpaca_vp,
         "semi_auto_confirmed": bool((tv_comp or {}).get("semi_auto_confirmed") is True),
+        "micro_live_1share_enabled": micro_live_1share_enabled,
+        "micro_live_max_qty": micro_live_max_qty,
         "tickets_count": _opt_int((tv_comp or {}).get("tickets_count")) or 0,
         "ready_tickets_count": _opt_int((tv_comp or {}).get("ready_tickets_count")) or 0,
         "staged_presets_total": staged_presets_total,
         "coordination_ready_count": _opt_int(tv_lanes.get("ready_for_operator_confirm_count")) or 0,
         "cloud_watchlist_symbol_count": _opt_int(tv_cloud.get("cloud_watchlist_symbol_count")) or 0,
         "tv_compounding_generated_at_et": _opt_str((tv_comp or {}).get("generated_at_et")),
+        "early_movers_summary": movers_summary,
     }
 
     raw_legs = live_promo.get("legs") if isinstance(live_promo, Mapping) else None
@@ -1343,6 +1682,8 @@ def build_1000rpm_lossless_workflow_manifest(
         degraded_reasons=sorted(set(degraded_reasons)),
         paper_only_enforced=paper_only_enforced,
         live_execution_enabled=live_exec_enabled,
+        micro_live_1share_enabled=micro_live_1share_enabled,
+        micro_live_max_qty=micro_live_max_qty,
         session=session_info,
         venues=venues_summary,
         lossless_trailing=lossless_trailing,
@@ -1353,6 +1694,8 @@ def build_1000rpm_lossless_workflow_manifest(
             tier2_tv_half_auto=tier2_state,
             tier3_merit_gate=tier3_state,
         ),
+        movers_summary=movers_summary,
+        compounding_status=compounding_status,
         manifests=refs,
         risk_kernel_sha256=risk_sha,
     )

@@ -9180,3 +9180,345 @@ def test_overnight_scanner_core3_regime_tolerates_sparse_boats_spy_gap_up_to_10m
     assert doc_stale["macro_regime"]["regime"] == 0
     assert doc_stale["macro_regime"]["regime_label"] == "NEUTRAL"
     assert doc_stale["macro_regime"]["regime_basis"] == "insufficient_benchmarks"
+
+
+def test_overnight_unanimous_green_tape_reconciles_to_bull_not_neutral(tmp_path: Path) -> None:
+    """Unanimous green benchmarks + non-fading intraday + falling VIXY must resolve BULL (+1)."""
+    from datetime import timedelta
+
+    from tier0_sota.discovery import compute_causal_market_regime
+
+    # Exact 03:13 ET OVERNIGHT scenario (08:13Z) where 1m bars consolidate near highs after gap-up.
+    now_utc = datetime(2026, 11, 30, 8, 13, 36, tzinfo=UTC)
+    last_open = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
+
+    def _flat_grind_bars(start_px: float, end_px: float, *, n: int = 50) -> list[SimpleNamespace]:
+        out: list[SimpleNamespace] = []
+        for i in range(n):
+            frac = i / max(1, n - 1)
+            px = start_px + (end_px - start_px) * frac
+            # Oscillate slightly on last 30m so raw 30-bar return stays below 20bp bull_thr.
+            wiggle = 0.01 if i % 2 == 0 else -0.01
+            ts = last_open - timedelta(minutes=(n - 1 - i))
+            out.append(
+                SimpleNamespace(
+                    timestamp=ts,
+                    open=px + wiggle,
+                    high=px + 0.04,
+                    low=px - 0.04,
+                    close=px,
+                    volume=50_000.0,
+                )
+            )
+        return out
+
+    # Add causal future bars AFTER now_utc to prove strict causal PIT invariance.
+    future_ts = now_utc + timedelta(minutes=2)
+    bars_map = {
+        "SPY": _flat_grind_bars(600.00, 601.29)
+        + [_make_ts_bar(future_ts, 580.0, 580.0, 500_000.0)],
+        "QQQ": _flat_grind_bars(500.00, 501.97)
+        + [_make_ts_bar(future_ts, 480.0, 480.0, 500_000.0)],
+        "SOXX": _flat_grind_bars(220.00, 222.73)
+        + [_make_ts_bar(future_ts, 200.0, 200.0, 500_000.0)],
+        "RSP": _flat_grind_bars(180.00, 180.47),
+        "SKUU": _flat_grind_bars(20.00, 23.20),
+        "SNDK": _flat_grind_bars(42.00, 45.10),
+    }
+    prev_closes = {
+        "SPY": 599.24,  # +0.342% daily GREEN, +0.215% intraday
+        "QQQ": 497.84,  # +0.829% daily GREEN, +0.394% intraday
+        "SOXX": 218.19,  # +2.082% daily GREEN, +1.239% intraday
+        "RSP": 178.96,  # +0.846% daily GREEN, +0.260% intraday
+        "VIXY": 35.00,  # -4.46% daily (risk-on)
+        "SKUU": 20.00,
+        "SNDK": 40.00,
+    }
+
+    class _OvernightGreenData:
+        def get_stock_bars(self, req: Any) -> SimpleNamespace:
+            syms = (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else list(req.symbol_or_symbols)
+            )
+            return SimpleNamespace(data={s: bars_map[s] for s in syms if s in bars_map})
+
+        def get_stock_snapshot(self, req: Any) -> dict[str, SimpleNamespace]:
+            syms = (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else list(req.symbol_or_symbols)
+            )
+            out: dict[str, SimpleNamespace] = {}
+            for s in syms:
+                if s not in prev_closes:
+                    continue
+                px = 33.44 if s == "VIXY" else float(bars_map[s][49].close)
+                out[s] = SimpleNamespace(
+                    latest_trade=SimpleNamespace(price=px),
+                    daily_bar=SimpleNamespace(open=px, close=px, volume=400_000.0, vwap=px),
+                    previous_daily_bar=SimpleNamespace(close=prev_closes[s], volume=200_000.0),
+                )
+            return out
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    doc = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=_OvernightGreenData(),
+        trading_client=_FakeTradingClient(shortable=True, etb=True),
+        pin_symbols=("SKUU", "SNDK"),
+        universe_cache_path=tmp_path / "nms_cache.json",
+    ).scan(top_k=10, now_utc=now_utc)
+    mr = doc["macro_regime"]
+    assert mr["regime"] == 1
+    assert mr["regime_label"] == "BULL"
+    assert mr["regime_substate"] == "RISK_ON_EXPANSION"
+    assert mr["vix_proxy_daily_pct"] == pytest.approx(-4.457, abs=0.05)
+    assert mr["spy_daily_pct"] > 0.3 and mr["qqq_daily_pct"] > 0.8 and mr["soxx_daily_pct"] > 2.0
+
+    bundle = build_live_lane_preset_bundle(doc)
+    b_by_sym = {r["symbol"]: r for r in bundle["top_potential_symbols"]}
+    assert b_by_sym["SKUU"]["entry_hold_reason"] != "MACRO_REGIME_NEUTRAL"
+    assert b_by_sym["SNDK"]["entry_hold_reason"] != "MACRO_REGIME_NEUTRAL"
+
+    # Also verify compute_causal_market_regime honors majority bull [1, 1, 0] -> +1 without bear.
+    t0 = datetime(2026, 10, 15, 13, 30, tzinfo=UTC)
+    df_maj = pl.concat(
+        [
+            pl.DataFrame(
+                {
+                    "symbol": ["SPY"] * 50,
+                    "t_ns": [int((t0 + timedelta(minutes=i)).timestamp() * 1e9) for i in range(50)],
+                    "h": [500.0 + i * 0.25 + 0.1 for i in range(50)],
+                    "l": [500.0 + i * 0.25 - 0.1 for i in range(50)],
+                    "c": [500.0 + i * 0.25 for i in range(50)],
+                    "v": [100_000.0] * 50,
+                }
+            ),
+            pl.DataFrame(
+                {
+                    "symbol": ["QQQ"] * 50,
+                    "t_ns": [int((t0 + timedelta(minutes=i)).timestamp() * 1e9) for i in range(50)],
+                    "h": [420.0 + i * 0.25 + 0.1 for i in range(50)],
+                    "l": [420.0 + i * 0.25 - 0.1 for i in range(50)],
+                    "c": [420.0 + i * 0.25 for i in range(50)],
+                    "v": [100_000.0] * 50,
+                }
+            ),
+            pl.DataFrame(
+                {
+                    "symbol": ["SOXX"] * 50,
+                    "t_ns": [int((t0 + timedelta(minutes=i)).timestamp() * 1e9) for i in range(50)],
+                    "h": [220.1] * 50,
+                    "l": [219.9] * 50,
+                    "c": [220.0] * 50,
+                    "v": [50_000.0] * 50,
+                }
+            ),
+        ]
+    )
+    reg_maj = compute_causal_market_regime(df_maj)
+    assert list(reg_maj.values())[-1] == 1
+
+
+def test_scanner_early_long_short_avwap_oversold_and_parabolic_reversals_with_triggers(
+    tmp_path: Path,
+) -> None:
+    """Whole-market scan ranks early LONG/SHORT, AVWAP pullback, oversold & parabolic reversals."""
+    from datetime import timedelta
+
+    now_utc = datetime(2026, 10, 15, 14, 30, tzinfo=UTC)  # 10:30 ET RTH
+    start_ts = now_utc - timedelta(minutes=20)
+
+    def _bench(base: float, step: float) -> list[SimpleNamespace]:
+        return [
+            _make_ts_bar(
+                start_ts + timedelta(minutes=i), base + i * step, base + (i + 1) * step, 80_000.0
+            )
+            for i in range(20)
+        ]
+
+    # 1. OVERBOUGHT PARABOLIC SHORT REVERSAL ("PEAK"):
+    #    surges +8%, >=2*NATR > VWAP, red break < prior_low.
+    peak_bars = [
+        _make_ts_bar(start_ts + timedelta(minutes=i), 50.0, 50.10, 40_000.0) for i in range(18)
+    ] + [
+        SimpleNamespace(
+            timestamp=start_ts + timedelta(minutes=18),
+            open=52.00,
+            high=54.60,
+            low=53.90,
+            close=54.40,
+            volume=350_000.0,
+        ),
+        SimpleNamespace(
+            timestamp=start_ts + timedelta(minutes=19),
+            open=54.20,
+            high=54.25,
+            low=53.50,
+            close=53.65,
+            volume=420_000.0,
+        ),
+    ]
+
+    # 2. OVERSOLD CLIMAX LONG REVERSAL ("OVSD"):
+    #    drops -8%, >=2*NATR < VWAP, green reclaim > prior_high.
+    ovsd_bars = [
+        _make_ts_bar(start_ts + timedelta(minutes=i), 80.0, 79.90, 40_000.0) for i in range(18)
+    ] + [
+        SimpleNamespace(
+            timestamp=start_ts + timedelta(minutes=18),
+            open=75.00,
+            high=73.40,
+            low=72.60,
+            close=72.80,
+            volume=380_000.0,
+        ),
+        SimpleNamespace(
+            timestamp=start_ts + timedelta(minutes=19),
+            open=72.90,
+            high=74.10,
+            low=72.85,
+            close=73.95,
+            volume=410_000.0,
+        ),
+    ]
+
+    # 3. AVWAP RECLAIM PULLBACK ("AVWP"): rallies, dips to touch AVWAP, reclaims above AVWAP/VWAP.
+    avwp_bars: list[SimpleNamespace] = []
+    for i in range(15):
+        px = 100.0 + i * 0.25
+        avwp_bars.append(
+            SimpleNamespace(
+                timestamp=start_ts + timedelta(minutes=i),
+                open=px - 0.1,
+                high=px + 0.15,
+                low=px - 0.15,
+                close=px,
+                volume=120_000.0,
+            )
+        )
+    # 3-bar pullback touching ~102.0 AVWAP then causal reclaim back to 103.8.
+    for j, (op, hi, lo, cl) in enumerate(
+        [
+            (103.4, 103.5, 102.5, 102.6),
+            (102.6, 102.7, 101.8, 102.0),
+            (102.0, 102.4, 101.7, 102.2),
+            (102.2, 103.2, 102.1, 103.1),
+            (103.1, 103.9, 103.0, 103.8),
+        ]
+    ):
+        avwp_bars.append(
+            SimpleNamespace(
+                timestamp=start_ts + timedelta(minutes=15 + j),
+                open=op,
+                high=hi,
+                low=lo,
+                close=cl,
+                volume=220_000.0 if j >= 3 else 90_000.0,
+            )
+        )
+
+    # 4. High-liquidity large cap early mover ("MULA", +2.2%, $30M dollar vol).
+    mula_bars = _bench(120.0, 0.13)
+
+    bars_data = {
+        "SPY": _bench(500.0, 0.15),
+        "QQQ": _bench(420.0, 0.15),
+        "SOXX": _bench(220.0, 0.12),
+        "PEAK": peak_bars,
+        "OVSD": ovsd_bars,
+        "AVWP": avwp_bars,
+        "MULA": mula_bars,
+    }
+    prev_closes = {
+        "SPY": 499.0,
+        "QQQ": 419.0,
+        "SOXX": 219.0,
+        "PEAK": 50.0,
+        "OVSD": 80.0,
+        "AVWP": 100.5,
+        "MULA": 120.0,
+    }
+    snaps_map = {
+        sym: SimpleNamespace(
+            latest_trade=SimpleNamespace(price=float(b_list[-1].close)),
+            latest_quote=SimpleNamespace(
+                bid_price=float(b_list[-1].close) * 0.9995,
+                ask_price=float(b_list[-1].close) * 1.0005,
+            ),
+            daily_bar=SimpleNamespace(
+                open=float(b_list[0].open),
+                close=float(b_list[-1].close),
+                volume=sum(float(x.volume) for x in b_list),
+                vwap=float(b_list[-1].close) * 0.995,
+            ),
+            previous_daily_bar=SimpleNamespace(close=prev_closes[sym], volume=1_500_000.0),
+        )
+        for sym, b_list in bars_data.items()
+    }
+
+    class _MixTrading(_FakeTradingClient):
+        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
+            return [
+                SimpleNamespace(symbol=s, tradable=True, exchange="NASDAQ")
+                for s in ("PEAK", "OVSD", "AVWP", "MULA")
+            ]
+
+    class _MixData:
+        def get_stock_snapshot(self, req: Any) -> dict[str, Any]:
+            syms = (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else list(req.symbol_or_symbols)
+            )
+            return {s: snaps_map[s] for s in syms if s in snaps_map}
+
+        def get_stock_bars(self, req: Any) -> SimpleNamespace:
+            syms = (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else list(req.symbol_or_symbols)
+            )
+            tf = str(getattr(req, "timeframe", ""))
+            if "Day" in tf or "1Day" in tf:
+                return SimpleNamespace(data={})
+            return SimpleNamespace(data={s: bars_data[s] for s in syms if s in bars_data})
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    doc = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=_MixData(),
+        trading_client=_MixTrading(shortable=True, etb=True),
+        pin_symbols=("PEAK", "OVSD", "AVWP", "MULA"),
+        universe_cache_path=tmp_path / "nms_mix.json",
+    ).scan(top_k=10, now_utc=now_utc)
+
+    by_sym = {e["symbol"]: e for e in doc["entries"]}
+    assert by_sym["PEAK"]["peak_confirmed"] is True
+    assert by_sym["PEAK"]["side"] == "SELL"
+    assert by_sym["PEAK"]["potential_category"] == "PARABOLIC_PEAK_REVERSAL"
+    assert by_sym["PEAK"]["setup_archetype"] == "PEAK_REVERSAL"
+    assert by_sym["PEAK"]["reversal_trigger_price"] == pytest.approx(53.90, abs=0.05)
+
+    assert by_sym["OVSD"]["oversold_climax_confirmed"] is True
+    assert by_sym["OVSD"]["side"] == "BUY"
+    assert by_sym["OVSD"]["potential_category"] == "OVERSOLD_CLIMAX_REVERSAL"
+    assert by_sym["OVSD"]["setup_archetype"] == "EXHAUSTION_HAMMER"
+    assert by_sym["OVSD"]["reversal_trigger_price"] == pytest.approx(73.40, abs=0.05)
+
+    assert by_sym["AVWP"]["avwap_reclaim"] is True
+    assert by_sym["AVWP"]["setup_signal"] == "AVWAP_RECLAIM_PULLBACK"
+    assert by_sym["AVWP"]["avwap_price"] is not None
+    assert by_sym["AVWP"]["entry_trigger_price"] is not None
+    assert by_sym["AVWP"]["avwap_trigger_price"] is not None
+    assert 0.0 < by_sym["AVWP"]["min_trailing_pct"] <= 0.02
+
+    early_syms = {r["symbol"]: r for r in doc["early_stage_ignition_movers"]}
+    assert "MULA" in early_syms
+    assert early_syms["MULA"]["liquidity_tier"] == "LARGE_CAP_LIQUID"

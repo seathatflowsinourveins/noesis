@@ -8,7 +8,7 @@ import os
 import re
 import statistics
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -395,15 +395,10 @@ def _compute_hidden_volume_ratio(rvol: float, bars: Sequence[Any], atr_val: floa
     return round(rvol / max(0.25, last_range / max(atr_val, 1e-6)), 3)
 
 
-def _detect_causal_peak_confirmed(
-    bars: Sequence[Any], sess: str, natr: Decimal | None, rvol: float
-) -> bool:
-    """Causal reversal peak: red breakdown < prior_low after >= 2*NATR extension above VWAP."""
-    if sess == "CLOSED" or natr is None or float(natr) <= 0.0 or rvol < 2.0:
-        return False
-    sess_bars = [b for b in bars if _bar_session(b) == sess]
+def _causal_prior_vwap(sess_bars: Sequence[Any]) -> float | None:
+    """Compute causal session VWAP strictly over `sess_bars[:-1]` (zero look-ahead)."""
     if len(sess_bars) < 2:
-        return False
+        return None
     pv = 0.0
     v_sum = 0.0
     for bar in sess_bars[:-1]:
@@ -414,9 +409,20 @@ def _detect_causal_peak_confirmed(
         pv += tp * bv
         v_sum += bv
     if v_sum <= 0.0:
-        return False
+        return None
     vwap = pv / v_sum
-    if vwap <= 0.0:
+    return vwap if vwap > 0.0 else None
+
+
+def _detect_causal_peak_confirmed(
+    bars: Sequence[Any], sess: str, natr: Decimal | None, rvol: float
+) -> bool:
+    """Causal reversal peak: red breakdown < prior_low after >= 2*NATR extension above VWAP."""
+    if sess == "CLOSED" or natr is None or float(natr) <= 0.0 or rvol < 2.0:
+        return False
+    sess_bars = [b for b in bars if _bar_session(b) == sess]
+    vwap = _causal_prior_vwap(sess_bars)
+    if vwap is None:
         return False
     prior, last = sess_bars[-2], sess_bars[-1]
     prior_ext_px = max(_f(_ga(prior, "high")), _f(_ga(prior, "close")))
@@ -424,6 +430,44 @@ def _detect_causal_peak_confirmed(
     last_open, last_close = _f(_ga(last, "open")), _f(_ga(last, "close"))
     prior_low = _f(_ga(prior, "low"))
     return bool(extended and last_close < last_open and last_close < prior_low)
+
+
+def _detect_causal_oversold_climax_confirmed(
+    bars: Sequence[Any], sess: str, natr: Decimal | None, rvol: float
+) -> tuple[bool, float]:
+    """Causal oversold climax long reversal: >= 2*NATR below VWAP + green/hammer reclaim."""
+    if sess == "CLOSED" or natr is None or float(natr) <= 0.0 or rvol < 1.5:
+        return False, 0.0
+    sess_bars = [b for b in bars if _bar_session(b) == sess]
+    vwap = _causal_prior_vwap(sess_bars)
+    if vwap is None:
+        return False, 0.0
+    prior, last = sess_bars[-2], sess_bars[-1]
+    prior_ext_low = (
+        min(v for v in (_f(_ga(prior, "low"), 0.0), _f(_ga(prior, "close"), 0.0)) if v > 0.0)
+        if (_f(_ga(prior, "low"), 0.0) > 0.0 or _f(_ga(prior, "close"), 0.0) > 0.0)
+        else 0.0
+    )
+    if prior_ext_low <= 0.0:
+        return False, 0.0
+    extended_down = (vwap - prior_ext_low) / vwap >= 2.0 * float(natr)
+    last_open = _f(_ga(last, "open"))
+    last_high = _f(_ga(last, "high"))
+    last_low = _f(_ga(last, "low"))
+    last_close = _f(_ga(last, "close"))
+    bar_range = max(0.0, last_high - last_low)
+    lower_wick = max(0.0, min(last_open, last_close) - last_low) if bar_range > 0.0 else 0.0
+    lower_wick_ratio = round(lower_wick / bar_range, 3) if bar_range > 0.0 else 0.0
+    prior_high = _f(_ga(prior, "high"))
+    prior_low = _f(_ga(prior, "low"))
+    green_reclaim = last_close > last_open and prior_high > 0.0 and last_close > prior_high
+    hammer_reclaim = (
+        lower_wick_ratio >= 0.55
+        and last_close >= last_open
+        and prior_low > 0.0
+        and last_close > prior_low
+    )
+    return bool(extended_down and (green_reclaim or hammer_reclaim)), lower_wick_ratio
 
 
 def resolve_alpaca_env_creds(account: str = "ALPACA_PA1") -> tuple[str, str]:
@@ -459,13 +503,20 @@ def _infer_setup_archetype(
     unusual_volume_buildup: bool,
     hidden_volume_ratio: float,
     peak_confirmed: bool,
+    oversold_climax_confirmed: bool = False,
+    avwap_reclaim: bool = False,
+    breakout_20d: bool = False,
 ) -> str:
     if peak_confirmed:
         return "PEAK_REVERSAL"
+    if oversold_climax_confirmed:
+        return "EXHAUSTION_HAMMER"
     if macro_regime == -1:
         return "CRASH_ALIGNMENT"
     if abs(mv) >= 3.5 and rvol >= 3.0:
         return "EARLY_EP_MOMENTUM_BURST"
+    if breakout_20d or (avwap_reclaim and mv > 0.0 and rvol >= 1.4):
+        return "VCP_BREAKOUT"
     if (
         (trf_val is not None and trf_val >= 0.35)
         or unusual_volume_buildup
@@ -673,9 +724,17 @@ def _classify_calibrated_category(
 
 
 def _compute_symbol_technicals(
-    bars: Sequence[Any], sess: str, px: float, atr_val: float | None, natr: Decimal | None
+    bars: Sequence[Any],
+    sess: str,
+    px: float,
+    atr_val: float | None,
+    natr: Decimal | None,
+    *,
+    avwap: float | None = None,
+    avwap_dist_pct: float | None = None,
+    lower_wick_ratio: float = 0.0,
 ) -> dict[str, Any]:
-    """Compute causal same-session VWAP, high/low, ATR/NATR, and range-expansion technicals."""
+    """Compute causal session VWAP/AVWAP, high/low, ATR/NATR, and range-expansion technicals."""
     sess_bars = [b for b in bars if _bar_session(b) == sess] if sess != "CLOSED" else []
     target = sess_bars or list(bars)
     pv = 0.0
@@ -701,22 +760,259 @@ def _compute_symbol_technicals(
         if vwap is not None and vwap > 0.0 and px > 0.0
         else None
     )
+    eff_avwap = round(avwap, 4) if avwap is not None and avwap > 0.0 else vwap
+    eff_avwap_dist = (
+        round(avwap_dist_pct, 3)
+        if avwap_dist_pct is not None
+        else (
+            round(((px / eff_avwap) - 1.0) * 100.0, 3)
+            if eff_avwap is not None and eff_avwap > 0.0 and px > 0.0
+            else None
+        )
+    )
     last_range = (
         max(0.0, _f(_ga(target[-1], "high"), 0.0) - _f(_ga(target[-1], "low"), 0.0))
         if target
         else 0.0
     )
     range_exp = round(last_range / atr_val, 3) if atr_val is not None and atr_val > 0.0 else None
+    prior_bar = target[-2] if len(target) >= 2 else None
     return {
         "vwap": vwap,
         "vwap_dist_pct": vwap_dist_pct,
         "above_vwap": bool(vwap is not None and px > vwap),
+        "avwap": eff_avwap,
+        "avwap_dist_pct": eff_avwap_dist,
+        "above_avwap": bool(eff_avwap is not None and px > eff_avwap),
         "atr_14": round(atr_val, 6) if atr_val is not None else None,
         "natr_pct": float(natr) if natr is not None else None,
         "session_high": round(max(highs), 4) if highs else None,
         "session_low": round(min(lows), 4) if lows else None,
+        "prior_bar_high": round(_f(_ga(prior_bar, "high"), 0.0), 4) if prior_bar else None,
+        "prior_bar_low": round(_f(_ga(prior_bar, "low"), 0.0), 4) if prior_bar else None,
+        "lower_wick_ratio": lower_wick_ratio,
         "range_expansion_ratio": range_exp,
     }
+
+
+def _reconcile_causal_macro_regime(
+    *,
+    raw_intraday_regime: int,
+    sess: str,
+    regime_ready: Sequence[str],
+    regime_basis: str,
+    spy_mv: float,
+    qqq_mv: float,
+    soxx_mv: float,
+    spy_daily_mv: float | None,
+    qqq_daily_mv: float | None,
+    soxx_daily_mv: float | None,
+    rsp_daily_mv: float | None,
+    spy_intraday_mv: float,
+    qqq_intraday_mv: float,
+    soxx_intraday_mv: float,
+    vix_proxy_daily_pct: float | None,
+) -> tuple[int, str, str]:
+    """Reconcile causal intraday 1m benchmark regime with daily-vs-prev_close & VIXY context."""
+    daily_core_vals = (spy_daily_mv, qqq_daily_mv, soxx_daily_mv)
+    has_all_daily_core = all(v is not None for v in daily_core_vals)
+    all_daily_green = (
+        has_all_daily_core
+        and spy_daily_mv is not None
+        and qqq_daily_mv is not None
+        and soxx_daily_mv is not None
+        and spy_daily_mv > 0.0
+        and qqq_daily_mv > 0.0
+        and soxx_daily_mv > 0.0
+        and ((spy_daily_mv + qqq_daily_mv + soxx_daily_mv) / 3.0) >= 0.25
+    )
+    core_intraday_vals = (spy_intraday_mv, qqq_intraday_mv, soxx_intraday_mv)
+    intraday_nonfading = min(core_intraday_vals) >= -0.05 and (sum(core_intraday_vals) / 3.0) > 0.0
+    rsp_agrees_green = rsp_daily_mv is None or rsp_daily_mv > 0.0
+    vix_calm_or_falling = vix_proxy_daily_pct is None or vix_proxy_daily_pct <= 1.0
+
+    if raw_intraday_regime == -1 and all_daily_green:
+        return (
+            0,
+            "INTRADAY_GAP_FADE_IN_GREEN_TAPE",
+            (
+                f"INTRADAY_GAP_FADE_IN_GREEN_TAPE: Daily vs prev_close GREEN "
+                f"(SPY {spy_daily_mv:+.2f}%, QQQ {qqq_daily_mv:+.2f}%, SOXX {soxx_daily_mv:+.2f}%) "
+                f"while 1m VWAP/MA30/ADWIN pulled back (SPY {spy_intraday_mv:+.2f}%, "
+                f"QQQ {qqq_intraday_mv:+.2f}%, SOXX {soxx_intraday_mv:+.2f}%); "
+                "downgraded CRASH(-1) -> NEUTRAL(0) to avoid shorting a green gap-up tape."
+            ),
+        )
+    if raw_intraday_regime == -1:
+        return (
+            -1,
+            "SYNCHRONIZED_BEAR_CRASH",
+            (
+                f"SYNCHRONIZED_BEAR_CRASH: Core benchmarks below 1m VWAP & MA30 (ml4t/ADWIN) "
+                f"(SPY {spy_mv:+.2f}%, QQQ {qqq_mv:+.2f}%, SOXX {soxx_mv:+.2f}%; "
+                f"intraday SPY {spy_intraday_mv:+.2f}%, QQQ {qqq_intraday_mv:+.2f}%, "
+                f"SOXX {soxx_intraday_mv:+.2f}%)."
+            ),
+        )
+    if raw_intraday_regime == 1:
+        return (
+            1,
+            "RISK_ON_EXPANSION",
+            (
+                f"RISK_ON_EXPANSION: Core benchmarks above 1m VWAP & MA30 (ml4t/ADWIN) "
+                f"(SPY {spy_mv:+.2f}%, QQQ {qqq_mv:+.2f}%, SOXX {soxx_mv:+.2f}%)."
+            ),
+        )
+    if (
+        raw_intraday_regime == 0
+        and sess != "CLOSED"
+        and all(bm in regime_ready for bm in CORE_REGIME_BENCHMARKS)
+        and all_daily_green
+        and intraday_nonfading
+        and rsp_agrees_green
+        and vix_calm_or_falling
+    ):
+        rsp_note = f", RSP {rsp_daily_mv:+.2f}%" if rsp_daily_mv is not None else ""
+        vix_note = f", VIXY {vix_proxy_daily_pct:+.2f}%" if vix_proxy_daily_pct is not None else ""
+        return (
+            1,
+            "RISK_ON_EXPANSION",
+            (
+                f"RISK_ON_EXPANSION: Unanimous green benchmarks vs prev_close "
+                f"with intraday follow-through "
+                f"(SPY {spy_daily_mv:+.2f}%/{spy_intraday_mv:+.2f}%, "
+                f"QQQ {qqq_daily_mv:+.2f}%/{qqq_intraday_mv:+.2f}%, "
+                f"SOXX {soxx_daily_mv:+.2f}%/{soxx_intraday_mv:+.2f}%{rsp_note}{vix_note}; "
+                f"basis={regime_basis})."
+            ),
+        )
+    if raw_intraday_regime == 0 and all_daily_green and (sum(core_intraday_vals) / 3.0) < -0.10:
+        return (
+            0,
+            "INTRADAY_GAP_FADE_IN_GREEN_TAPE",
+            (
+                f"INTRADAY_GAP_FADE_IN_GREEN_TAPE: Daily vs prev_close GREEN "
+                f"(SPY {spy_daily_mv:+.2f}%, QQQ {qqq_daily_mv:+.2f}%, SOXX {soxx_daily_mv:+.2f}%) "
+                f"while intraday momentum faded (SPY {spy_intraday_mv:+.2f}%, "
+                f"QQQ {qqq_intraday_mv:+.2f}%, SOXX {soxx_intraday_mv:+.2f}%); "
+                "held NEUTRAL(0) pending intraday reclaim."
+            ),
+        )
+    return (
+        0,
+        "MIXED_OR_TRANSITIONAL",
+        (
+            f"MIXED_OR_TRANSITIONAL: Cross-benchmark 1m VWAP/MA30 signals mixed "
+            f"(SPY {spy_mv:+.2f}%, QQQ {qqq_mv:+.2f}%, SOXX {soxx_mv:+.2f}%; "
+            f"basis={regime_basis})."
+        ),
+    )
+
+
+def _compute_causal_trigger_points(
+    *,
+    px: float,
+    side: rk.Side,
+    technicals: Mapping[str, Any],
+    potential_category: str,
+    min_trail_pct: float,
+) -> dict[str, float | None]:
+    """Compute causal entry, AVWAP, and reversal trigger prices quantized under Rule 612."""
+    if px <= 0.0:
+        return {
+            "avwap_price": None,
+            "entry_trigger_price": None,
+            "avwap_trigger_price": None,
+            "reversal_trigger_price": None,
+        }
+    raw_avwap = technicals.get("avwap") or technicals.get("vwap")
+    avwap_f = float(raw_avwap) if raw_avwap is not None and float(raw_avwap) > 0.0 else None
+    prior_hi = technicals.get("prior_bar_high")
+    prior_lo = technicals.get("prior_bar_low")
+    sess_hi = technicals.get("session_high")
+    sess_lo = technicals.get("session_low")
+
+    avwap_trig: float | None = None
+    if avwap_f is not None:
+        avwap_trig = float(
+            rk.quantize_rule_612(Decimal(f"{avwap_f:.4f}"), side=side, is_stop=False)
+        )
+
+    if potential_category == "PARABOLIC_PEAK_REVERSAL":
+        rev_raw = float(prior_lo) if prior_lo and float(prior_lo) > 0.0 else px
+        entry_raw = min(px, rev_raw) if rev_raw > 0.0 else px
+    elif potential_category == "OVERSOLD_CLIMAX_REVERSAL":
+        rev_raw = float(prior_hi) if prior_hi and float(prior_hi) > 0.0 else px
+        entry_raw = max(px, rev_raw) if rev_raw > 0.0 else px
+    elif potential_category == "AVWAP_RECLAIM_PULLBACK" and avwap_f is not None:
+        entry_raw = max(px, avwap_f) if side == "LONG" else min(px, avwap_f)
+        rev_raw = avwap_f * (1.0 - min_trail_pct if side == "LONG" else 1.0 + min_trail_pct)
+    elif potential_category == "VCP_STAGE2_BREAKOUT" and sess_hi and float(sess_hi) > 0.0:
+        entry_raw = max(px, float(prior_hi or sess_hi)) if side == "LONG" else px
+        rev_raw = avwap_f if avwap_f is not None else px * (1.0 - min_trail_pct)
+    else:
+        entry_raw = px
+        if side == "LONG":
+            rev_raw = float(prior_lo or sess_lo or px * (1.0 - min_trail_pct))
+        else:
+            rev_raw = float(prior_hi or sess_hi or px * (1.0 + min_trail_pct))
+
+    entry_trig = float(
+        rk.quantize_rule_612(Decimal(f"{max(0.01, entry_raw):.4f}"), side=side, is_stop=False)
+    )
+    rev_trig = float(
+        rk.quantize_rule_612(Decimal(f"{max(0.01, rev_raw):.4f}"), side=side, is_stop=True)
+    )
+    return {
+        "avwap_price": round(avwap_f, 4) if avwap_f is not None else None,
+        "entry_trigger_price": entry_trig,
+        "avwap_trigger_price": avwap_trig,
+        "reversal_trigger_price": rev_trig,
+    }
+
+
+def _select_balanced_top_k(scored: Sequence[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+    """Rank deterministically by score while reserving tail slots for unrepresented SOTA setups."""
+    ordered = sorted(scored, key=lambda r: (-float(r["score"]), str(r["symbol"])))
+    cap = max(1, int(top_k))
+    selected = list(ordered[:cap])
+    if len(ordered) <= cap or cap < 6:
+        return selected
+
+    selected_syms = {str(r["symbol"]) for r in selected}
+    max_reserve = min(3, cap // 4)
+    reserves: list[dict[str, Any]] = []
+
+    def _add_if_missing(predicate: Callable[[Mapping[str, Any]], bool], limit: int = 1) -> None:
+        if any(predicate(r) for r in selected):
+            return
+        added = 0
+        for cand in ordered:
+            if len(reserves) >= max_reserve or added >= limit:
+                break
+            sym = str(cand["symbol"])
+            if sym in selected_syms or sym in {str(x["symbol"]) for x in reserves}:
+                continue
+            if predicate(cand):
+                reserves.append(cand)
+                added += 1
+
+    _add_if_missing(lambda r: str(r.get("side") or "") == "SELL", limit=1)
+    _add_if_missing(
+        lambda r: (
+            str(r.get("potential_category") or "")
+            in {"OVERSOLD_CLIMAX_REVERSAL", "AVWAP_RECLAIM_PULLBACK"}
+        ),
+        limit=1,
+    )
+    _add_if_missing(lambda r: str(r.get("liquidity_tier") or "") == "LARGE_CAP_LIQUID", limit=1)
+
+    if not reserves:
+        return selected
+    keep_head = selected[: cap - len(reserves)]
+    merged = [*keep_head, *reserves]
+    merged.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
+    return merged
 
 
 def _extract_symbol_min_trails(doc: Mapping[str, Any]) -> dict[str, float]:
@@ -2137,11 +2433,16 @@ class ExtremeMoverScanner:
                 intra_open_pct = (((px / dopen) - 1.0) * 100.0) if dopen > 0.0 else None
                 vwap_dist_pct = (((px / dvwap) - 1.0) * 100.0) if dvwap > 0.0 else None
                 dollar_vol = px * dvol
+                is_large_cap_liquid = (
+                    px >= 10.0
+                    and dollar_vol >= 10_000_000.0
+                    and (spread_bps is None or float(spread_bps) <= 35.0)
+                )
                 is_qual = (
                     px >= self.early_mover_min_price
                     and dvol >= 100_000.0
                     and dollar_vol >= self.early_mover_min_dollar_vol
-                    and abs(daily_pct) >= 3.0
+                    and (abs(daily_pct) >= 3.0 or (is_large_cap_liquid and abs(daily_pct) >= 1.5))
                 )
                 if is_qual:
                     adv_targets.add(sym)
@@ -2153,12 +2454,14 @@ class ExtremeMoverScanner:
                     "daily_pct": daily_pct,
                     "intra_open_pct": intra_open_pct,
                     "vwap_dist_pct": vwap_dist_pct,
+                    "dvwap": dvwap if dvwap > 0.0 else None,
                     "dollar_vol": dollar_vol,
                     "spread_bps": spread_bps,
                     "split_adjusted": split_adjusted,
                     "split_factor": split_factor,
                     "tv_ex": universe[sym],
                     "is_qual": is_qual,
+                    "is_large_cap_liquid": is_large_cap_liquid,
                 }
 
         adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
@@ -2220,8 +2523,14 @@ class ExtremeMoverScanner:
                 adv20_covered_count += 1
 
             stage = _classify_mover_stage(daily_pct, tod_rvol)
-            price_tier = "INSTITUTIONAL_GE10" if px >= self.min_price else "SMALLCAP_EARLY_1_TO_10"
+            is_large_cap_liquid = bool(rec.get("is_large_cap_liquid"))
+            price_tier = (
+                "LARGE_CAP_LIQUID"
+                if is_large_cap_liquid
+                else ("INSTITUTIONAL_GE10" if px >= self.min_price else "SMALLCAP_EARLY_1_TO_10")
+            )
             side = "BUY" if daily_pct > 0.0 else "SELL"
+            dvwap_px = rec.get("dvwap")
             capped_rvol = min(tod_rvol, 500.0)
             spread_penalty = (
                 min(25.0, max(0.0, (float(spread_bps) - 100.0) * 0.05))
@@ -2243,6 +2552,7 @@ class ExtremeMoverScanner:
                 "tv_symbol": f"{tv_ex}:{sym}",
                 "stage": stage,
                 "price_tier": price_tier,
+                "liquidity_tier": price_tier,
                 "side": side,
                 "session": sess,
                 "last_price": round(px, 4),
@@ -2252,6 +2562,8 @@ class ExtremeMoverScanner:
                 "intraday_from_open_pct": round(intra_open_pct, 2)
                 if intra_open_pct is not None
                 else None,
+                "vwap": round(float(dvwap_px), 4) if dvwap_px is not None else None,
+                "avwap_trigger_price": round(float(dvwap_px), 4) if dvwap_px is not None else None,
                 "vwap_dist_pct": round(vwap_dist_pct, 2) if vwap_dist_pct is not None else None,
                 "daily_volume": round(dvol, 0),
                 "prev_daily_volume": round(pvol, 0),
@@ -2270,7 +2582,8 @@ class ExtremeMoverScanner:
             }
             if spread_bps is not None and float(spread_bps) > 500.0:
                 spread_filtered_count += 1
-            qualifying.append(row)
+            if abs(daily_pct) >= 3.0 or is_large_cap_liquid:
+                qualifying.append(row)
 
             spread_ok_early = spread_bps is None or float(spread_bps) <= max_early_spread_bps
             vwap_aligned = (
@@ -2278,12 +2591,11 @@ class ExtremeMoverScanner:
                 or (daily_pct > 0.0 and -2.5 <= vwap_dist_pct <= 12.0)
                 or (daily_pct < 0.0 and -12.0 <= vwap_dist_pct <= 2.5)
             )
-            if (
-                3.0 <= abs(daily_pct) < 25.0
-                and tod_rvol >= 2.0
-                and vwap_aligned
-                and spread_ok_early
-            ):
+            early_move_ok = 3.0 <= abs(daily_pct) < 25.0 and tod_rvol >= 2.0
+            large_cap_early_ok = (
+                is_large_cap_liquid and 1.5 <= abs(daily_pct) < 25.0 and tod_rvol >= 1.5
+            )
+            if (early_move_ok or large_cap_early_ok) and vwap_aligned and spread_ok_early:
                 open_expand = (
                     3.0
                     if intra_open_pct is not None
@@ -2293,11 +2605,13 @@ class ExtremeMoverScanner:
                     )
                     else 0.0
                 )
+                liq_bonus = 4.0 if is_large_cap_liquid else 0.0
                 early_score = (
                     abs(daily_pct) * 1.4
                     + math.log1p(min(tod_rvol, 200.0)) * 9.0
                     + math.log1p(max(0.0, dollar_vol / 1_000_000.0)) * 2.5
                     + open_expand
+                    + liq_bonus
                 )
                 early_candidates.append(
                     row
@@ -2321,8 +2635,36 @@ class ExtremeMoverScanner:
         early_candidates.sort(
             key=lambda r: (-float(r["early_stage_score"]), -float(r["tod_rvol"]), r["symbol"])
         )
+        top_early_pool: list[dict[str, Any]] = list(early_candidates[:15])
+        seen_early = {r["symbol"] for r in top_early_pool}
+        if len(early_candidates) > 15:
+            sell_early = [
+                r for r in early_candidates if r["side"] == "SELL" and r["symbol"] not in seen_early
+            ]
+            lc_early = [
+                r
+                for r in early_candidates
+                if r.get("liquidity_tier") == "LARGE_CAP_LIQUID" and r["symbol"] not in seen_early
+            ]
+            inject_early = [*sell_early[:2], *lc_early[:2]]
+            if inject_early:
+                keep_n = max(1, 15 - len(inject_early))
+                merged_early: list[dict[str, Any]] = []
+                used_e: set[str] = set()
+                for cand in (*top_early_pool[:keep_n], *inject_early):
+                    if cand["symbol"] not in used_e and len(merged_early) < 15:
+                        used_e.add(cand["symbol"])
+                        merged_early.append(cand)
+                merged_early.sort(
+                    key=lambda r: (
+                        -float(r["early_stage_score"]),
+                        -float(r["tod_rvol"]),
+                        r["symbol"],
+                    )
+                )
+                top_early_pool = merged_early
         top_full = [row | {"rank": idx} for idx, row in enumerate(top_full_pool[:25], 1)]
-        top_early = [row | {"rank": idx} for idx, row in enumerate(early_candidates[:15], 1)]
+        top_early = [row | {"rank": idx} for idx, row in enumerate(top_early_pool, 1)]
         summary = {
             "enabled": True,
             "universe_scanned": len(universe),
@@ -2368,6 +2710,40 @@ class ExtremeMoverScanner:
                 if pc > 0.0:
                     out[str(sym).strip().upper()] = pc
         return out
+
+    def _resolve_vix_proxy_daily_pct(
+        self,
+        sweep_snap_meta: Mapping[str, Mapping[str, Any]],
+        feed: DataFeed,
+        sess: str,
+    ) -> float | None:
+        """Resolve causal daily % change for VIXY proxy from sweep metadata or snapshot."""
+        vix_meta = sweep_snap_meta.get(VIX_PROXY_SYMBOL) or {}
+        if vix_meta.get("daily_change_pct") is not None:
+            return round(_f(vix_meta["daily_change_pct"], 0.0), 3)
+        if (
+            self.data_client is not None
+            and hasattr(self.data_client, "get_stock_snapshot")
+            and sess != "CLOSED"
+        ):
+            try:
+                v_snaps = self.data_client.get_stock_snapshot(
+                    StockSnapshotRequest(symbol_or_symbols=[VIX_PROXY_SYMBOL], feed=feed)
+                )
+                v_sn = v_snaps.get(VIX_PROXY_SYMBOL) if isinstance(v_snaps, Mapping) else None
+                if v_sn is not None:
+                    v_lt = _ga(v_sn, "latest_trade")
+                    v_db = _ga(v_sn, "daily_bar")
+                    v_pdb = _ga(v_sn, "previous_daily_bar")
+                    v_px = _f(_ga(v_lt, "price"), 0.0) if v_lt is not None else 0.0
+                    if v_px <= 0.0 and v_db is not None:
+                        v_px = _f(_ga(v_db, "close"), 0.0)
+                    v_pc = _f(_ga(v_pdb, "close"), 0.0) if v_pdb is not None else 0.0
+                    if v_px > 0.0 and v_pc > 0.0:
+                        return round(((v_px / v_pc) - 1.0) * 100.0, 3)
+            except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+                return None
+        return None
 
     def _enrich_sip(
         self,
@@ -2457,14 +2833,28 @@ class ExtremeMoverScanner:
         full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = (
             self._sweep_full_market_movers(now, sess, feed)
         )
-        # Inject top liquid (>= min_price) whole-market movers into raw_cands so warrant-clogged
-        # top-50 screener responses never hide liquid institutional movers (e.g. BRZL/BRZD/XP/SNDQ).
-        liquid_sweep_hits = [
+        # Inject top liquid (>= min_price) whole-market movers (including SHORT & large-cap) into
+        # raw_cands so warrant-clogged or single-side screener responses never hide balanced setups.
+        sell_sweep = [
             r
             for r in (*early_stage_top, *full_market_top)
-            if _f(r.get("last_price"), 0.0) >= self.min_price
+            if _f(r.get("last_price"), 0.0) >= self.min_price and r.get("side") == "SELL"
         ]
-        for row in liquid_sweep_hits[:24]:
+        lc_sweep = [
+            r
+            for r in (*early_stage_top, *full_market_top)
+            if r.get("liquidity_tier") == "LARGE_CAP_LIQUID"
+        ]
+        liquid_sweep_hits: list[dict[str, Any]] = []
+        seen_sweep_syms: set[str] = set()
+        for row in (*early_stage_top, *sell_sweep[:6], *lc_sweep[:6], *full_market_top):
+            if _f(row.get("last_price"), 0.0) < self.min_price:
+                continue
+            s_sym = str(row["symbol"])
+            if s_sym not in seen_sweep_syms:
+                seen_sweep_syms.add(s_sym)
+                liquid_sweep_hits.append(row)
+        for row in liquid_sweep_hits[:32]:
             s_sym = str(row["symbol"])
             rec = raw_cands.setdefault(
                 s_sym,
@@ -2504,8 +2894,14 @@ class ExtremeMoverScanner:
         if missing_prev:
             prev_closes.update(self._fetch_prev_closes(missing_prev, feed))
 
+        last_open = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+
+        def _causal_bm_bars(bm_sym: str) -> list[Any]:
+            raw = bars_map.get(bm_sym) or ()
+            return [b for b in raw if _ga(b, "timestamp") is None or b.timestamp <= last_open]
+
         def _bench_intraday_mv(bm_sym: str) -> float:
-            b_list = bars_map.get(bm_sym) or []
+            b_list = _causal_bm_bars(bm_sym)
             if len(b_list) >= 2 and _f(_ga(b_list[0], "open"), 0.0) > 0.0:
                 return round(
                     ((_f(_ga(b_list[-1], "close")) / _f(_ga(b_list[0], "open"))) - 1.0) * 100.0,
@@ -2515,7 +2911,7 @@ class ExtremeMoverScanner:
 
         def _bench_daily_mv(bm_sym: str) -> float | None:
             pc = prev_closes.get(bm_sym)
-            b_list = bars_map.get(bm_sym) or []
+            b_list = _causal_bm_bars(bm_sym)
             if pc is not None and pc > 0.0 and b_list:
                 last_c = _f(_ga(b_list[-1], "close"), 0.0)
                 if last_c > 0.0:
@@ -2629,50 +3025,25 @@ class ExtremeMoverScanner:
                 else "core_3_spy_qqq_soxx"
             )
 
+        vix_proxy_daily_pct = self._resolve_vix_proxy_daily_pct(sweep_snap_meta, feed, sess)
         raw_intraday_regime = macro_regime
-        daily_core_vals = (spy_daily_mv, qqq_daily_mv, soxx_daily_mv)
-        has_all_daily_core = all(v is not None for v in daily_core_vals)
-        if (
-            raw_intraday_regime == -1
-            and has_all_daily_core
-            and spy_daily_mv is not None
-            and qqq_daily_mv is not None
-            and soxx_daily_mv is not None
-            and spy_daily_mv > 0.0
-            and qqq_daily_mv > 0.0
-            and soxx_daily_mv > 0.0
-            and ((spy_daily_mv + qqq_daily_mv + soxx_daily_mv) / 3.0) >= 0.25
-        ):
-            macro_regime = 0
-            regime_substate = "INTRADAY_GAP_FADE_IN_GREEN_TAPE"
-            regime_reason = (
-                f"INTRADAY_GAP_FADE_IN_GREEN_TAPE: Daily vs prev_close GREEN "
-                f"(SPY {spy_daily_mv:+.2f}%, QQQ {qqq_daily_mv:+.2f}%, SOXX {soxx_daily_mv:+.2f}%) "
-                f"while 1m VWAP/MA30/ADWIN pulled back (SPY {spy_intraday_mv:+.2f}%, "
-                f"QQQ {qqq_intraday_mv:+.2f}%, SOXX {soxx_intraday_mv:+.2f}%); "
-                "downgraded CRASH(-1) -> NEUTRAL(0) to avoid shorting a green gap-up tape."
-            )
-        elif raw_intraday_regime == -1:
-            regime_substate = "SYNCHRONIZED_BEAR_CRASH"
-            regime_reason = (
-                f"SYNCHRONIZED_BEAR_CRASH: Core benchmarks below 1m VWAP & MA30 (ml4t/ADWIN) "
-                f"(SPY {spy_mv:+.2f}%, QQQ {qqq_mv:+.2f}%, SOXX {soxx_mv:+.2f}%; "
-                f"intraday SPY {spy_intraday_mv:+.2f}%, QQQ {qqq_intraday_mv:+.2f}%, "
-                f"SOXX {soxx_intraday_mv:+.2f}%)."
-            )
-        elif raw_intraday_regime == 1:
-            regime_substate = "RISK_ON_EXPANSION"
-            regime_reason = (
-                f"RISK_ON_EXPANSION: Core benchmarks above 1m VWAP & MA30 (ml4t/ADWIN) "
-                f"(SPY {spy_mv:+.2f}%, QQQ {qqq_mv:+.2f}%, SOXX {soxx_mv:+.2f}%)."
-            )
-        else:
-            regime_substate = "MIXED_OR_TRANSITIONAL"
-            regime_reason = (
-                f"MIXED_OR_TRANSITIONAL: Cross-benchmark 1m VWAP/MA30 signals mixed "
-                f"(SPY {spy_mv:+.2f}%, QQQ {qqq_mv:+.2f}%, SOXX {soxx_mv:+.2f}%; "
-                f"basis={regime_basis})."
-            )
+        macro_regime, regime_substate, regime_reason = _reconcile_causal_macro_regime(
+            raw_intraday_regime=raw_intraday_regime,
+            sess=sess,
+            regime_ready=regime_ready,
+            regime_basis=regime_basis,
+            spy_mv=spy_mv,
+            qqq_mv=qqq_mv,
+            soxx_mv=soxx_mv,
+            spy_daily_mv=spy_daily_mv,
+            qqq_daily_mv=qqq_daily_mv,
+            soxx_daily_mv=soxx_daily_mv,
+            rsp_daily_mv=rsp_daily_mv,
+            spy_intraday_mv=spy_intraday_mv,
+            qqq_intraday_mv=qqq_intraday_mv,
+            soxx_intraday_mv=soxx_intraday_mv,
+            vix_proxy_daily_pct=vix_proxy_daily_pct,
+        )
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -2789,6 +3160,11 @@ class ExtremeMoverScanner:
             )
             hidden_volume_ratio = _compute_hidden_volume_ratio(rvol, sb, atr_val)
             peak_confirmed = _detect_causal_peak_confirmed(sb, sess, natr, rvol)
+            oversold_climax_confirmed, lower_wick_ratio = (
+                _detect_causal_oversold_climax_confirmed(sb, sess, natr, rvol)
+                if not peak_confirmed
+                else (False, 0.0)
+            )
             sess_sb = [b for b in sb if _bar_session(b) == sess] or list(sb)
             tech = disc.compute_causal_technical_alignment(
                 [_f(_ga(b, "close"), px) for b in sess_sb],
@@ -2883,6 +3259,18 @@ class ExtremeMoverScanner:
             ):
                 continue  # reject flat/sleepy mega-caps (e.g. flat AAPL, flat META)
 
+            avwap_reclaim = bool(tech.get("avwap_reclaim_pullback") or tech.get("vwap_reclaim"))
+            breakout_20d = bool(tech["breakout_20d"])
+            is_large_cap_liquid = (
+                px >= 10.0
+                and dollar_vol >= 10_000_000.0
+                and (sm.get("spread_bps") is None or float(sm["spread_bps"]) <= 35.0)
+            )
+            liquidity_tier = (
+                "LARGE_CAP_LIQUID"
+                if is_large_cap_liquid
+                else ("INSTITUTIONAL_GE10" if px >= self.min_price else "SMALLCAP_EARLY_1_TO_10")
+            )
             watch_tier = (
                 "EXTREME_READY"
                 if is_ext
@@ -2898,8 +3286,13 @@ class ExtremeMoverScanner:
             )
             if peak_confirmed:
                 potential_category = "PARABOLIC_PEAK_REVERSAL"
+                side: rk.Side = "SHORT"
+            elif oversold_climax_confirmed:
+                potential_category = "OVERSOLD_CLIMAX_REVERSAL"
+                side = "LONG"
             elif premarket_ignition:
                 potential_category = "PREMARKET_EARLY_IGNITION"
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
             elif is_ext:
                 potential_category = (
                     "CRASH_INVERSE_HEDGE"
@@ -2909,33 +3302,54 @@ class ExtremeMoverScanner:
                     )
                     else "EP_MOMENTUM_BURST"
                 )
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
             elif sym in INVERSE_ETF_ANNUAL_EXPENSE_RATES:
                 potential_category = (
                     "CRASH_INVERSE_HEDGE"
                     if (macro_regime == -1 or mv >= 1.5)
                     else "CRASH_HEDGE_INVERSE"
                 )
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
+            elif is_tech_breakout_leader:
+                potential_category = "TECHNICAL_BREAKOUT_LEADER"
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
             elif (
                 vol_buildup_ratio >= 2.0
                 or rvol >= 2.5
                 or (lit_iso_sweep_ratio is not None and lit_iso_sweep_ratio >= 0.25)
             ):
                 potential_category = "SUDDEN_VOLUME_SURGE"
-            elif is_tech_breakout_leader:
-                potential_category = "TECHNICAL_BREAKOUT_LEADER"
-            elif bool(tech["breakout_20d"]):
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
+            elif bool(tech.get("avwap_reclaim_pullback")) or (
+                avwap_reclaim and abs(mv) >= 1.5 and rvol >= 1.5
+            ):
+                potential_category = "AVWAP_RECLAIM_PULLBACK"
+                side = "SHORT" if mv <= -1.5 else "LONG"
+            elif breakout_20d:
                 potential_category = "VCP_STAGE2_BREAKOUT"
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
             elif (
                 (trf_val is not None and trf_val >= 0.35)
                 or (trf_block_ratio is not None and trf_block_ratio >= 0.15)
                 or hidden_volume_ratio >= 1.5
             ):
                 potential_category = "DARKPOOL_ACCUMULATION"
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
             elif sym in pins and abs(mv) < 1.5:
                 potential_category = "PINNED_STANDBY"
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
             else:
                 potential_category = "EXTREME_MOVER_WATCH"
-            side: rk.Side = "SHORT" if mv <= -self.min_move_pct else "LONG"
+                side = "SHORT" if mv <= -self.min_move_pct else "LONG"
+
+            if (
+                not peak_confirmed
+                and not oversold_climax_confirmed
+                and mv <= -1.5
+                and (is_sudden_vol_surge or is_overnight_active or is_tech_breakout_leader)
+                and sym not in INVERSE_ETF_ANNUAL_EXPENSE_RATES
+            ):
+                side = "SHORT"
             sched, sp_map = eng.select_pooled_trailing_schedule(natr or Decimal(0))
             prof = eng.get_session_protection_profile(sess, sp_map)
             stop_px = (
@@ -2948,6 +3362,19 @@ class ExtremeMoverScanner:
                 )
             )
             ref_preset_px = px if px > 0.0 else _f(prior_close, 0.0)
+            setup_signal = (
+                "PARABOLIC_PEAK_REVERSAL"
+                if peak_confirmed
+                else "OVERSOLD_CLIMAX_REVERSAL"
+                if oversold_climax_confirmed
+                else "AVWAP_RECLAIM_PULLBACK"
+                if bool(tech.get("avwap_reclaim_pullback"))
+                else "VCP_STAGE2_BREAKOUT"
+                if breakout_20d
+                else "EARLY_EP_MOMENTUM_BURST"
+                if potential_category == "EP_MOMENTUM_BURST"
+                else potential_category
+            )
             row_spread_bps = sm.get("spread_bps")
             min_trail_pct = (
                 float(
@@ -2980,7 +3407,23 @@ class ExtremeMoverScanner:
                 peak_confirmed=peak_confirmed,
                 macro_regime=macro_regime,
             )
-            technicals = _compute_symbol_technicals(sb, sess, px, atr_val, natr)
+            technicals = _compute_symbol_technicals(
+                sb,
+                sess,
+                px,
+                atr_val,
+                natr,
+                avwap=_f(tech.get("avwap"), 0.0) or None,
+                avwap_dist_pct=tech.get("avwap_dist_pct"),
+                lower_wick_ratio=lower_wick_ratio,
+            )
+            trigger_points = _compute_causal_trigger_points(
+                px=px,
+                side=side,
+                technicals=technicals,
+                potential_category=potential_category,
+                min_trail_pct=min_trail_pct,
+            )
             early_detection = {
                 "first_detected_utc": now.isoformat(),
                 "bar_close_utc": bar_close.isoformat() if bar_close else None,
@@ -2990,6 +3433,13 @@ class ExtremeMoverScanner:
                 "vol_ramp_bars": vol_ramp_bars,
                 "hidden_volume_ratio": hidden_volume_ratio,
                 "peak_confirmed": peak_confirmed,
+                "oversold_climax_confirmed": oversold_climax_confirmed,
+                "avwap_reclaim": avwap_reclaim,
+                "reversal_confirmed": bool(peak_confirmed or oversold_climax_confirmed),
+                "avwap_price": trigger_points["avwap_price"],
+                "entry_trigger_price": trigger_points["entry_trigger_price"],
+                "avwap_trigger_price": trigger_points["avwap_trigger_price"],
+                "reversal_trigger_price": trigger_points["reversal_trigger_price"],
                 "calibration_source": weight_meta["source"],
                 "calibration_wall_date": weight_meta["wall_date"],
             }
@@ -3014,7 +3464,15 @@ class ExtremeMoverScanner:
                 unusual_volume_buildup=unusual_volume_buildup,
                 hidden_volume_ratio=hidden_volume_ratio,
                 peak_confirmed=peak_confirmed,
+                oversold_climax_confirmed=oversold_climax_confirmed,
+                avwap_reclaim=avwap_reclaim,
+                breakout_20d=breakout_20d,
             )
+            setup_bonus = (
+                8.0
+                if (peak_confirmed or oversold_climax_confirmed)
+                else (5.0 if avwap_reclaim else 0.0)
+            ) + (4.0 if is_large_cap_liquid else 0.0)
             if tuning_cfg["loaded"]:
                 sc = (
                     disc.score_early_mover_candidate(
@@ -3032,6 +3490,7 @@ class ExtremeMoverScanner:
                     )
                     + (lit_iso_sweep_ratio or 0.0) * weights["lit_iso_weight"]
                     + (weights["breakout_leader_bonus"] if is_tech_breakout_leader else 0.0)
+                    + setup_bonus
                 )
             else:
                 vol_bonus = min(
@@ -3048,6 +3507,7 @@ class ExtremeMoverScanner:
                     + technical_alignment_score * tuned_weights["w_tech_breakout"]
                     + (tuned_weights["w_premarket_ignition"] if premarket_ignition else 0.0)
                     + (weights["breakout_leader_bonus"] if is_tech_breakout_leader else 0.0)
+                    + setup_bonus
                     + (25.0 if is_ext else 0.0)
                     + (15.0 if sym in pins else 0.0)
                 )
@@ -3077,8 +3537,14 @@ class ExtremeMoverScanner:
                     "unusual_volume_buildup": unusual_volume_buildup,
                     "hidden_volume_ratio": hidden_volume_ratio,
                     "peak_confirmed": peak_confirmed,
+                    "oversold_climax_confirmed": oversold_climax_confirmed,
+                    "avwap_reclaim": avwap_reclaim,
+                    "reversal_confirmed": bool(peak_confirmed or oversold_climax_confirmed),
+                    "lower_wick_ratio": lower_wick_ratio,
                     "technical_breakout_leader": is_tech_breakout_leader,
+                    "liquidity_tier": liquidity_tier,
                     "setup_archetype": archetype,
+                    "setup_signal": setup_signal,
                     "watch_tier": watch_tier,
                     "potential_category": potential_category,
                     "technical_alignment_score": technical_alignment_score,
@@ -3088,6 +3554,11 @@ class ExtremeMoverScanner:
                     "tuning_run_id": tuning_run_id,
                     "calibrated_category": calibrated_category,
                     "min_trailing_pct": min_trail_pct,
+                    "avwap_price": trigger_points["avwap_price"],
+                    "avwap_dist_pct": technicals.get("avwap_dist_pct"),
+                    "entry_trigger_price": trigger_points["entry_trigger_price"],
+                    "avwap_trigger_price": trigger_points["avwap_trigger_price"],
+                    "reversal_trigger_price": trigger_points["reversal_trigger_price"],
                     "technicals": technicals,
                     "early_detection": early_detection,
                     "session_order_presets": session_order_presets,
@@ -3116,8 +3587,7 @@ class ExtremeMoverScanner:
                 }
             )
 
-        scored.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
-        selected = scored[: max(1, int(top_k))]
+        selected = _select_balanced_top_k(scored, top_k)
         selected_syms = [r["symbol"] for r in selected]
         b_map = lookup_alpaca_paper_borrow(selected_syms, self.trading_client, as_of=now)
         selected_with_borrow = [row | b_map.get(row["symbol"], _UNVERIFIED) for row in selected]
@@ -3216,8 +3686,10 @@ class ExtremeMoverScanner:
                 f"RVOL {_f(enriched['rvol'], 0.0):.2f}x",
                 f"VolBuildup {_f(enriched['vol_buildup_ratio'], 0.0):.2f}x",
                 f"TA {_f(enriched['technical_alignment_score'], 0.0):.0f}",
-                str(enriched.get("calibrated_category") or enriched["potential_category"]),
+                str(enriched.get("potential_category") or enriched.get("calibrated_category")),
             ]
+            if enriched.get("avwap_dist_pct") is not None:
+                reason_parts.append(f"AVWAP {_f(enriched['avwap_dist_pct'], 0.0):+.2f}%")
             if enriched.get("darkpool_trf_ratio") is not None:
                 reason_parts.append(f"TRF {_f(enriched['darkpool_trf_ratio'], 0.0) * 100.0:.0f}%")
             if bool(opra.get("uoa_active")):
@@ -3262,33 +3734,6 @@ class ExtremeMoverScanner:
 
         full_market_top = _attach_sweep_reasons(full_market_top)
         early_stage_top = _attach_sweep_reasons(early_stage_top)
-
-        vix_proxy_daily_pct: float | None = None
-        vix_meta = sweep_snap_meta.get(VIX_PROXY_SYMBOL) or {}
-        if vix_meta.get("daily_change_pct") is not None:
-            vix_proxy_daily_pct = round(_f(vix_meta["daily_change_pct"], 0.0), 3)
-        elif (
-            self.data_client is not None
-            and hasattr(self.data_client, "get_stock_snapshot")
-            and sess != "CLOSED"
-        ):
-            try:
-                v_snaps = self.data_client.get_stock_snapshot(
-                    StockSnapshotRequest(symbol_or_symbols=[VIX_PROXY_SYMBOL], feed=feed)
-                )
-                v_sn = v_snaps.get(VIX_PROXY_SYMBOL) if isinstance(v_snaps, Mapping) else None
-                if v_sn is not None:
-                    v_lt = _ga(v_sn, "latest_trade")
-                    v_db = _ga(v_sn, "daily_bar")
-                    v_pdb = _ga(v_sn, "previous_daily_bar")
-                    v_px = _f(_ga(v_lt, "price"), 0.0) if v_lt is not None else 0.0
-                    if v_px <= 0.0 and v_db is not None:
-                        v_px = _f(_ga(v_db, "close"), 0.0)
-                    v_pc = _f(_ga(v_pdb, "close"), 0.0) if v_pdb is not None else 0.0
-                    if v_px > 0.0 and v_pc > 0.0:
-                        vix_proxy_daily_pct = round(((v_px / v_pc) - 1.0) * 100.0, 3)
-            except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
-                vix_proxy_daily_pct = None
 
         feed_sources = (
             (["alpaca_boats", "finra_trf_exchange_d"] if trf_stats else ["alpaca_boats"])
@@ -3548,6 +3993,20 @@ def build_live_lane_preset_bundle(
                 "unusual_volume_buildup": bool(row.get("unusual_volume_buildup")),
                 "hidden_volume_ratio": row.get("hidden_volume_ratio"),
                 "peak_confirmed": bool(row.get("peak_confirmed")),
+                "oversold_climax_confirmed": bool(row.get("oversold_climax_confirmed")),
+                "avwap_reclaim": bool(row.get("avwap_reclaim")),
+                "reversal_confirmed": bool(
+                    row.get("reversal_confirmed")
+                    or row.get("peak_confirmed")
+                    or row.get("oversold_climax_confirmed")
+                ),
+                "setup_signal": row.get("setup_signal") or row.get("potential_category"),
+                "liquidity_tier": row.get("liquidity_tier"),
+                "avwap_price": row.get("avwap_price"),
+                "avwap_dist_pct": row.get("avwap_dist_pct"),
+                "entry_trigger_price": row.get("entry_trigger_price"),
+                "avwap_trigger_price": row.get("avwap_trigger_price"),
+                "reversal_trigger_price": row.get("reversal_trigger_price"),
                 "technicals": row.get("technicals"),
                 "early_detection": row.get("early_detection"),
                 "uoa_vol_oi_ratio": row.get("uoa_vol_oi_ratio"),
