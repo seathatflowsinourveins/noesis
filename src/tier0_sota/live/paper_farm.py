@@ -1459,6 +1459,7 @@ _MTF_EXPLICIT_KEYS = frozenset(
         "mtf_1h",
         "mtf_1d",
         "mtf_aligned_count",
+        "mtf_mega_trend",
         "decisive_confidence_score",
     }
 )
@@ -1546,11 +1547,24 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
     adverse = row.get("adverse_selection_watch") is True
     edge_label = _resolve_historical_edge_label(row)
     neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
+    prior_adv20_shares = _opt_dec(row.get("prior_adv20_shares"))
+    prior_adv20_dollar_vol = _opt_dec(row.get("prior_adv20_dollar_vol"))
+    raw_rpm_plan = row.get("lossless_1000rpm_plan")
+    rpm_plan = raw_rpm_plan if isinstance(raw_rpm_plan, Mapping) else {}
+    size_cap_pol = str(rpm_plan.get("size_cap_policy") or "").strip().upper()
+    thin_prior_adv20 = bool(
+        row.get("thin_prior_adv20") is True
+        or (prior_adv20_shares is not None and prior_adv20_shares < Decimal("100000"))
+        or (prior_adv20_dollar_vol is not None and prior_adv20_dollar_vol < Decimal("15000000"))
+        or "TIER_3" in size_cap_pol
+    )
     reasons: list[str] = []
     if adverse:
         reasons.append("ADVERSE_SELECTION_WATCH")
     if neg_edge:
         reasons.append("NEGATIVE_PREWALL_EDGE")
+    if thin_prior_adv20:
+        reasons.append("THIN_PRIOR_ADV20")
     if spread_bps is not None and spread_bps > Decimal("18"):
         reasons.append("WIDE_SPREAD")
     if last_px is None or last_px < Decimal("10"):
@@ -1559,6 +1573,7 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
     if (
         not adverse
         and not neg_edge
+        and not thin_prior_adv20
         and last_px is not None
         and last_px >= Decimal("20")
         and dollar_vol is not None
@@ -1572,6 +1587,7 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
     elif (
         not adverse
         and not neg_edge
+        and not thin_prior_adv20
         and last_px is not None
         and last_px >= Decimal("10")
         and dollar_vol is not None
@@ -1591,10 +1607,76 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         "symbol_quality_tier": tier,
         "quality_scale": scale,
         "live_qty_cap_one": cap_one,
+        "thin_prior_adv20": thin_prior_adv20,
         "last_price": last_px,
         "dollar_vol": dollar_vol,
         "spread_bps": spread_bps,
         "reasons": reasons,
+    }
+
+
+def _resolve_wave3_mega_trend_context(
+    meta: Mapping[str, Any] | None,
+    *,
+    decisive_decision: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve Wave-3 5/5 MTF mega-trend, early-momentum-rocket, and cadence policy."""
+    row: Mapping[str, Any] = meta or {}
+    raw_memberships = row.get("list_memberships")
+    memberships = (
+        {str(m).strip().upper() for m in raw_memberships if m}
+        if isinstance(raw_memberships, (list, tuple, set, frozenset))
+        else set()
+    )
+    raw_mega = row.get("mtf_mega_trend")
+    mega_map = raw_mega if isinstance(raw_mega, Mapping) else {}
+    aligned_cnt = _opt_dec(mega_map.get("aligned_intervals_count"))
+    mega_tier_u = str(mega_map.get("mega_trend_tier") or "").strip().upper()
+    mtf_5_of_5 = bool(
+        (
+            mega_map.get("aligned") is True
+            and (
+                (aligned_cnt is not None and aligned_cnt >= Decimal("5"))
+                or mega_tier_u == "UNANIMOUS_5_OF_5_MEGA_TREND"
+            )
+        )
+        or "MEGA_TREND_MTF_UNANIMOUS" in memberships
+    )
+    arch_u = str(row.get("archetype") or row.get("setup_archetype") or "").strip().upper()
+    early_rocket = bool(
+        row.get("early_momentum_rocket") is True
+        or "LANDSCAPE_EXTREME_MOVERS" in memberships
+        or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
+    )
+    qual = classify_symbol_liquidity_quality(row)
+    dec_qual = (
+        str(decisive_decision.get("symbol_quality_tier") or "").strip().upper()
+        if isinstance(decisive_decision, Mapping)
+        else ""
+    )
+    eff_qual_tier = dec_qual or str(qual["symbol_quality_tier"])
+    if qual.get("thin_prior_adv20") is True:
+        eff_qual_tier = _QUALITY_TIER_3
+
+    raw_rpm_plan = row.get("lossless_1000rpm_plan")
+    rpm_plan = raw_rpm_plan if isinstance(raw_rpm_plan, Mapping) else {}
+    plan_cadence = _opt_dec(rpm_plan.get("ratchet_cadence_secs"))
+    if plan_cadence is not None and plan_cadence > _DEC_ZERO:
+        ratchet_cadence = plan_cadence
+    elif early_rocket:
+        ratchet_cadence = Decimal("0.60")
+    elif mtf_5_of_5 and eff_qual_tier in (_QUALITY_TIER_1, _QUALITY_TIER_2):
+        ratchet_cadence = Decimal("0.75")
+    else:
+        ratchet_cadence = None
+
+    return {
+        "mtf_mega_trend_5_of_5": mtf_5_of_5,
+        "early_momentum_rocket": early_rocket,
+        "symbol_quality_tier": eff_qual_tier,
+        "thin_prior_adv20": bool(qual.get("thin_prior_adv20")),
+        "ratchet_cadence_secs": ratchet_cadence,
+        "list_memberships": sorted(memberships),
     }
 
 
@@ -1670,10 +1752,18 @@ def evaluate_mtf_decisive_entry(
                 aligned_count += 1
     if not explicit_iv_seen:
         aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+        mega_raw = row.get("mtf_mega_trend")
+        mega_m = mega_raw if isinstance(mega_raw, Mapping) else {}
+        mega_dir_ok = _interval_direction_matches(mega_m.get("direction", eff_side), eff_side)
         cnt_dec = _opt_dec(
             mtf_summary.get(aligned_key)
             or row.get("mtf_aligned_count")
             or mtf_summary.get("mtf_aligned_count")
+            or (
+                mega_m.get("aligned_intervals_count")
+                if mega_m.get("aligned") is True and mega_dir_ok
+                else None
+            )
         )
         if cnt_dec is not None:
             aligned_count = max(0, min(5, int(cnt_dec)))
@@ -1756,8 +1846,15 @@ def evaluate_mtf_decisive_entry(
     if (
         has_causal_structural_trigger(row)
         or row.get("first_hint_uv_ignition") is True
+        or row.get("early_momentum_rocket") is True
         or setup_upper
-        in {"VCP_BREAKOUT", "EARLY_EP_MOMENTUM_BURST", "PEAD_DRIFT", "EXHAUSTION_HAMMER"}
+        in {
+            "VCP_BREAKOUT",
+            "EARLY_EP_MOMENTUM_BURST",
+            "EARLY_MOMENTUM_ROCKET",
+            "PEAD_DRIFT",
+            "EXHAUSTION_HAMMER",
+        }
     ):
         tech_pts += Decimal("10")
     if row.get("adverse_selection_watch") is True and not has_causal_structural_trigger(row):
@@ -2401,10 +2498,14 @@ def preferred_situation_lane_order(
     session: str = "",
     side: str = "",
     ibkr_ready: bool = False,
+    early_momentum_rocket: bool = False,
+    mtf_mega_trend_5_of_5: bool = False,
+    symbol_quality_tier: str | None = None,
 ) -> tuple[str, ...]:
     """Rank venues by session constraints, explicit setup, then NATR and RVOL."""
     stage = (conviction_stage or "").strip().upper()
     arch = archetype.strip().upper() or stage
+    qual_u = (symbol_quality_tier or "").strip().upper()
     inverse = any(
         tag.startswith(("INVERSE_HEDGE_", "CONVICTION_INVERSE_HEDGE"))
         or tag in ("CRASH_INVERSE_HEDGE", "CRASH_HEDGE_INVERSE")
@@ -2417,6 +2518,11 @@ def preferred_situation_lane_order(
     rvol = _parse_optional_decimal(rvol_normalized)
     if inverse or arch.startswith("EXHAUSTION"):
         preferred = "ALPACA_PA3"
+    elif early_rocket := bool(
+        early_momentum_rocket or arch in ("EARLY_MOMENTUM_ROCKET", "RETO_ROCKET")
+    ):
+        _ = early_rocket
+        preferred = "ALPACA_PA1"
     elif stage in ("STAGE1_ETF_PROXY", "STAGE2_VOL_MARGIN"):
         preferred = "ALPACA_PA1" if stage == "STAGE1_ETF_PROXY" else "ALPACA_PA2"
     elif (
@@ -2425,10 +2531,15 @@ def preferred_situation_lane_order(
         or arch.startswith(("EP_", "EARLY_EP_"))
     ):
         preferred = "ALPACA_PA1"
-    elif arch.startswith(("VCP", "PEAD")) or arch in (
-        "STAGE2_VOL_MARGIN",
-        "LONG_TERM_CONVICTION_LEADER",
-        "SWING_CONVICTION",
+    elif (
+        (mtf_mega_trend_5_of_5 and qual_u in (_QUALITY_TIER_1, _QUALITY_TIER_2))
+        or arch.startswith(("VCP", "PEAD"))
+        or arch
+        in (
+            "STAGE2_VOL_MARGIN",
+            "LONG_TERM_CONVICTION_LEADER",
+            "SWING_CONVICTION",
+        )
     ):
         preferred = "ALPACA_PA2"
     elif natr is not None and natr <= TIGHT_NATR_MAX:
@@ -2454,6 +2565,9 @@ def select_situation_lane(
     session: str = "",
     side: str = "",
     ibkr_ready: bool = False,
+    early_momentum_rocket: bool = False,
+    mtf_mega_trend_5_of_5: bool = False,
+    symbol_quality_tier: str | None = None,
 ) -> AlpacaPaperLane | None:
     """Select an available Alpaca lane; the IBKR adapter is handled by the paper planner."""
     if not lanes:
@@ -2467,11 +2581,16 @@ def select_situation_lane(
         session=session,
         side=side,
         ibkr_ready=ibkr_ready,
+        early_momentum_rocket=early_momentum_rocket,
+        mtf_mega_trend_5_of_5=mtf_mega_trend_5_of_5,
+        symbol_quality_tier=symbol_quality_tier,
     )
     if (
         fallback_index is not None
         and not archetype
         and not conviction_stage
+        and not early_momentum_rocket
+        and not mtf_mega_trend_5_of_5
         and not origin.strip().upper().startswith(("INVERSE_HEDGE_", "CONVICTION_INVERSE_HEDGE"))
         and not (session.upper() == "OVERNIGHT" and side.upper() in ("SHORT", "SELL"))
         and _parse_optional_decimal(natr_pct) is None
@@ -2528,17 +2647,25 @@ class PaperLaneEntryPlan(BaseModel):
 
     def capped_notional_pct(self, base: Decimal) -> Decimal:
         """Only Stage 2 can scale margin; never multiply ETF share count by its beta."""
+        eff_base = (
+            min(base, Decimal("0.10"))
+            if str(self.symbol_quality_tier or "").strip().upper() == _QUALITY_TIER_3
+            else base
+        )
         opp = self.opportunity_leverage
         if opp is not None:
             if opp.is_leveraged_or_inverse or opp.leverage_stage == "STAGE1_ETF_PROXY":
-                return min(_DEC_ONE, base, opp.single_tranche_notional_pct)
-            return min(_DEC_ONE, opp.single_tranche_notional_pct)
+                return min(_DEC_ONE, eff_base, opp.single_tranche_notional_pct)
+            return min(
+                _DEC_ONE, eff_base if eff_base < base else _DEC_ONE, opp.single_tranche_notional_pct
+            )
         lev = self.auto_leverage
         if lev and lev.leverage_stage == "STAGE2_VOL_MARGIN":
             return min(
-                _DEC_ONE, base * min(lev.leverage_factor, conviction.DEFAULT_MAX_MARGIN_LEVERAGE)
+                _DEC_ONE,
+                eff_base * min(lev.leverage_factor, conviction.DEFAULT_MAX_MARGIN_LEVERAGE),
             )
-        return base
+        return eff_base
 
 
 def _lane_exit_reserve_intact(
@@ -2691,29 +2818,45 @@ def _paper_scanner_rows(
                 d_sym = str(dis_item.get("symbol") or "").strip().upper()
                 if d_sym in rows:
                     rows[d_sym]["extreme_mover_eligible"] = False
-        for top_item in grand_rank_raw.get("top_candidates") or ():
-            if not isinstance(top_item, Mapping):
-                continue
-            t_sym = str(top_item.get("symbol") or "").strip().upper()
-            row = rows.get(t_sym)
-            if row is None:
-                continue
-            for field_name in (
-                "grand_rank",
-                "grand_rank_score",
-                "opportunity_track",
-                "confidence_score",
-                "confidence_tier",
-                "opportunity_quality_score",
-                "symbol_quality_tier",
-                "playback_scarcity",
-                "volume_breakpoint",
-                "reversal_convergence",
-                "auto_leverage_plan",
-                "lossless_protection",
-            ):
-                if field_name in top_item and top_item[field_name] is not None:
-                    row.setdefault(field_name, top_item[field_name])
+        tracks_raw = grand_rank_raw.get("tracks")
+        tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
+        rank_collections = (
+            grand_rank_raw.get("top_candidates") or (),
+            tracks_m.get("mega_trend_mtf_unanimous") or (),
+            grand_rank_raw.get("landscape_extreme_movers") or (),
+            grand_rank_raw.get("lossless_high_liq_mid_large_caps") or (),
+        )
+        for coll in rank_collections:
+            for top_item in coll:
+                if not isinstance(top_item, Mapping):
+                    continue
+                t_sym = str(top_item.get("symbol") or "").strip().upper()
+                row = rows.get(t_sym)
+                if row is None:
+                    continue
+                for field_name in (
+                    "grand_rank",
+                    "grand_rank_score",
+                    "opportunity_track",
+                    "confidence_score",
+                    "confidence_tier",
+                    "opportunity_quality_score",
+                    "symbol_quality_tier",
+                    "playback_scarcity",
+                    "volume_breakpoint",
+                    "reversal_convergence",
+                    "auto_leverage_plan",
+                    "lossless_protection",
+                    "mtf_mega_trend",
+                    "list_memberships",
+                    "early_momentum_rocket",
+                    "lossless_1000rpm_plan",
+                    "prior_adv20_shares",
+                    "prior_adv20_dollar_vol",
+                    "thin_prior_adv20",
+                ):
+                    if field_name in top_item and top_item[field_name] is not None:
+                        row.setdefault(field_name, top_item[field_name])
     return rows
 
 
@@ -2729,9 +2872,21 @@ def build_grand_ranking_auto_leverage_fields(
     resolved_symbol: str,
     leverage_stage: str | None = None,
     leverage_factor: Decimal = _DEC_ONE,
+    ratchet_cadence_secs: Decimal | float | None = None,
+    symbol_quality_tier: str | None = None,
+    early_momentum_rocket: bool = False,
+    mtf_mega_trend_5_of_5: bool = False,
+    lane_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build ``tier0.grand-market-ranking.v1`` ``auto_leverage_plan`` & ``lossless_protection``."""
     sess_u = str(session).strip().upper()
+    qual_u = str(symbol_quality_tier or "").strip().upper() or None
+    if qual_u == _QUALITY_TIER_3:
+        size_cap_policy = "TIER_3_CAP_AND_LIVE_QTY_1"
+    elif mtf_mega_trend_5_of_5 and qual_u in (_QUALITY_TIER_1, _QUALITY_TIER_2):
+        size_cap_policy = "SCALED_CASH_AND_SCARCITY_AUTO_LEVERAGE"
+    else:
+        size_cap_policy = "STANDARD"
     if opp_leverage is not None:
         auto_plan: dict[str, Any] = {
             "max_leverage_eligible": bool(
@@ -2742,6 +2897,12 @@ def build_grand_ranking_auto_leverage_fields(
             "resolved_symbol": opp_leverage.resolved_symbol,
             "target_leverage_factor": float(opp_leverage.target_cumulative_notional_mult),
             "blocked_reason": opp_leverage.blocked_reason,
+            "lane_id": lane_id,
+            "symbol_quality_tier": qual_u,
+            "early_momentum_rocket": bool(early_momentum_rocket),
+            "mtf_mega_trend_5_of_5": bool(mtf_mega_trend_5_of_5),
+            "size_cap_policy": size_cap_policy,
+            "live_qty_cap": MICRO_LIVE_MAX_QTY if qual_u == _QUALITY_TIER_3 else None,
         }
     else:
         auto_plan = {
@@ -2750,6 +2911,12 @@ def build_grand_ranking_auto_leverage_fields(
             "resolved_symbol": resolved_symbol,
             "target_leverage_factor": float(leverage_factor),
             "blocked_reason": None,
+            "lane_id": lane_id,
+            "symbol_quality_tier": qual_u,
+            "early_momentum_rocket": bool(early_momentum_rocket),
+            "mtf_mega_trend_5_of_5": bool(mtf_mega_trend_5_of_5),
+            "size_cap_policy": size_cap_policy,
+            "live_qty_cap": MICRO_LIVE_MAX_QTY if qual_u == _QUALITY_TIER_3 else None,
         }
 
     is_long = side == "LONG"
@@ -2784,6 +2951,19 @@ def build_grand_ranking_auto_leverage_fields(
         )
         lock_levels.append(locked_px)
 
+    eff_cadence = (
+        float(ratchet_cadence_secs)
+        if ratchet_cadence_secs is not None
+        else (
+            0.60
+            if early_momentum_rocket
+            else (
+                0.75
+                if (mtf_mega_trend_5_of_5 and qual_u in (_QUALITY_TIER_1, _QUALITY_TIER_2))
+                else 0.75
+            )
+        )
+    )
     lossless_prot: dict[str, Any] = {
         "entry_px": float(entry_px),
         "initial_stop_px": float(stop_px),
@@ -2796,6 +2976,11 @@ def build_grand_ranking_auto_leverage_fields(
         "session_order_mode": (
             "NATIVE_OTO_STOP" if sess_u == "RTH" else "COLLARED_STOP_LIMIT_SUPERVISED"
         ),
+        "venue_profile": "ALPACA_PAPER_1000",
+        "max_rpm": 1000,
+        "exit_reserve_rpm": 100,
+        "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+        "ratchet_cadence_secs": eff_cadence,
         "unprotected_shares_count": 0,
     }
     return auto_plan, lossless_prot
@@ -3080,7 +3265,18 @@ def resolve_lane_entry_plan(
         opportunity.session,
     ) != (source, side, session):
         raise ValueError("Opportunity confidence does not match requested symbol, side and session")
-    if opportunity is not None and opportunity.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE":
+    wave3_ctx = _resolve_wave3_mega_trend_context(
+        market_rows.get(source, {}), decisive_decision=decisive_decision
+    )
+    eff_qual_tier = str(wave3_ctx["symbol_quality_tier"])
+    is_tier3_capped = eff_qual_tier == _QUALITY_TIER_3 and (
+        decisive_decision is not None
+        or bool(wave3_ctx["thin_prior_adv20"])
+        or bool(wave3_ctx["early_momentum_rocket"])
+    )
+    if (
+        opportunity is not None and opportunity.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
+    ) or is_tier3_capped:
         prefer_proxy = False
         max_margin = min(max_margin, _DEC_ONE)
 
@@ -3167,6 +3363,9 @@ def resolve_lane_entry_plan(
             natr_pct=raw_natr,
             rvol_normalized=row.get("rvol_normalized", row.get("rvol")),
             fallback_index=fallback_index,
+            early_momentum_rocket=bool(wave3_ctx["early_momentum_rocket"]),
+            mtf_mega_trend_5_of_5=bool(wave3_ctx["mtf_mega_trend_5_of_5"]),
+            symbol_quality_tier=eff_qual_tier,
         )
         if selected_lane is None:
             return None
@@ -3231,6 +3430,15 @@ def resolve_lane_entry_plan(
             dec_alloc_pct = dyn["recommended_cash_alloc_pct"]
             dec_risk_pct = risk_pct
             dec_notional_pct = notional
+    if not dec_qual_tier and (
+        wave3_ctx["early_momentum_rocket"]
+        or wave3_ctx["mtf_mega_trend_5_of_5"]
+        or wave3_ctx["thin_prior_adv20"]
+    ):
+        dec_qual_tier = eff_qual_tier
+    if is_tier3_capped:
+        risk_pct = min(risk_pct, Decimal("0.0040"))
+        notional = min(notional, Decimal("0.10"))
     notional = min(_DEC_ONE, notional * prof.max_notional_scale)
     if eff_signal is not None:
         leverage = conviction.resolve_two_stage_auto_leverage(
@@ -3250,6 +3458,12 @@ def resolve_lane_entry_plan(
     if opportunity is not None and eff_signal is not None:
         raw_policy = row.get("asset_margin_policy")
         asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
+        max_opp_risk = Decimal("0.0040") if is_tier3_capped else max(risk_pct, Decimal("0.0090"))
+        max_opp_notional = (
+            Decimal("0.10")
+            if is_tier3_capped
+            else min(_DEC_ONE, max(notional, prof.max_notional_scale))
+        )
         opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
@@ -3266,9 +3480,9 @@ def resolve_lane_entry_plan(
             now_s=now,
             prefer_etf_proxy=prefer_proxy,
             base_risk_per_trade_pct=risk_pct,
-            max_risk_per_trade_pct=max(risk_pct, Decimal("0.0090")),
+            max_risk_per_trade_pct=max_opp_risk,
             base_max_notional_pct=min(_DEC_ONE, notional),
-            max_single_tranche_notional_pct=min(_DEC_ONE, max(notional, prof.max_notional_scale)),
+            max_single_tranche_notional_pct=max_opp_notional,
         )
         if not opp_leverage.entry_allowed or opp_leverage.sized_shares < 1:
             return None
@@ -3327,6 +3541,11 @@ def resolve_lane_entry_plan(
         resolved_symbol=target,
         leverage_stage=conviction_stage,
         leverage_factor=leverage.leverage_factor if leverage is not None else _DEC_ONE,
+        ratchet_cadence_secs=wave3_ctx["ratchet_cadence_secs"],
+        symbol_quality_tier=dec_qual_tier or eff_qual_tier,
+        early_momentum_rocket=bool(wave3_ctx["early_momentum_rocket"]),
+        mtf_mega_trend_5_of_5=bool(wave3_ctx["mtf_mega_trend_5_of_5"]),
+        lane_id=lane_id,
     )
     return PaperLaneEntryPlan(
         account=account,
@@ -4153,8 +4372,12 @@ class AlpacaPaperLane:
                 return None
         if max_qty is not None:
             qty = min(qty, max_qty)
-        if is_confidence_scaled_live_request and (
-            str(eff_quality_tier or _QUALITY_TIER_3).strip().upper() == _QUALITY_TIER_3
+        if self.environment == "LIVE" and (
+            str(eff_quality_tier or "").strip().upper() == _QUALITY_TIER_3
+            or (
+                is_confidence_scaled_live_request
+                and str(eff_quality_tier or _QUALITY_TIER_3).strip().upper() == _QUALITY_TIER_3
+            )
         ):
             qty = min(qty, MICRO_LIVE_MAX_QTY)
         if is_micro_live_request:

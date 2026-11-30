@@ -1977,3 +1977,271 @@ def test_nvda_premarket_to_rth_pyramid_and_climax_reconcile_reverse_e2e_alpaca_s
         last_feed_trade={DataFeed.SIP: sim.now},
     )
     assert cov_rev["unprotected_shares_count"] == 0
+
+
+def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scales_l2(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Wave-3A routing: RETO-archetype 5/5 rocket -> L1_ORB_BURST (0.60s, TIER_3 cap & qty=1 live);
+    TIER_1 high-liq mid-large 5/5 mega-trend -> L2_STRUCTURAL_TREND (0.75s, scaled cash & auto-lev).
+    """
+    sim_time = datetime(2026, 11, 30, 15, 0, tzinfo=UTC)  # 10:00 ET (RTH)
+    sims = {
+        acct: FaultInjectingAlpacaSim(start=sim_time, session="RTH")
+        for acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3")
+    }
+    for s in sims.values():
+        s.set_account(equity="100000", last_equity="100000", multiplier="4")
+        for sym, px in (("RETO", "14.50"), ("META", "540.00")):
+            s.set_asset(
+                sym,
+                marginable=True,
+                shortable=True,
+                easy_to_borrow=True,
+                fractionable=False,
+                margin_requirement_long="50",
+                margin_requirement_short="50",
+            )
+            s.set_price(sym, px)
+
+    manifest_dir = tmp_path / "manifests"
+    _write_clean_tca_manifest(manifest_dir)
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(paper_dir, alpaca_clients=sims)
+    runner.refresh_accounts(farm, sim_time, "RTH", publish=False)
+
+    scanner_doc = {
+        "generated_at_utc": sim_time.isoformat(),
+        "macro_regime": {
+            "regime": 1,
+            "stress_vix_level": "15.5",
+            "vix_available": True,
+            "crash_detected": False,
+        },
+        "entries": [
+            {
+                "symbol": "RETO",
+                "side": "BUY",
+                "last_price": Decimal("14.50"),
+                "natr_pct": Decimal("0.018"),
+                "spread_bps": Decimal("6.0"),
+                "dollar_volume": Decimal("45000000"),  # huge intraday explosion
+                "prior_adv20_shares": Decimal("42000"),  # thin prior ADV20 -> TIER_3 cap
+                "thin_prior_adv20": True,
+                "rvol_normalized": Decimal("4.8"),
+                "vol_buildup_ratio": Decimal("3.2"),
+                "first_hint_uv_ignition": True,
+                "extreme_mover_eligible": True,
+                "positive_prewall_edge": True,
+                "macro_regime": 1,
+                "intervals": {iv: "UP" for iv in ("1m", "5m", "15m", "1h", "1D")},
+                "playback_scarcity": {
+                    "playback_events_n": 18,
+                    "reconcile_events_n": 12,
+                    "mtf_intervals_available": 5,
+                    "shrunk_hit_1r_rate": "0.60",
+                    "shrunk_rule612_survival_rate": "0.84",
+                    "shrunk_reconcile_hit_rate": "0.62",
+                },
+                "volume_breakpoint": {
+                    "tod_rvol": "4.8",
+                    "bar_vol_ratio": "4.1",
+                    "vol_buildup_ratio": "3.2",
+                    "vol_zscore": "3.6",
+                },
+            },
+            {
+                "symbol": "META",
+                "side": "BUY",
+                "last_price": Decimal("540.00"),
+                "natr_pct": Decimal("0.014"),
+                "spread_bps": Decimal("3.5"),
+                "dollar_volume": Decimal("280000000"),
+                "prior_adv20_shares": Decimal("14000000"),
+                "thin_prior_adv20": False,
+                "rvol_normalized": Decimal("4.2"),
+                "vol_buildup_ratio": Decimal("2.8"),
+                "realized_vol_annual": Decimal("0.14"),
+                "target_vol_annual": Decimal("0.25"),
+                "research_conviction_score": Decimal("92.0"),
+                "first_hint_uv_ignition": True,
+                "extreme_mover_eligible": True,
+                "positive_prewall_edge": True,
+                "macro_regime": 1,
+                "intervals": {iv: "UP" for iv in ("1m", "5m", "15m", "1h", "1D")},
+                "playback_scarcity": {
+                    "playback_events_n": 120,
+                    "reconcile_events_n": 36,
+                    "mtf_intervals_available": 5,
+                    "shrunk_hit_1r_rate": "0.70",
+                    "shrunk_rule612_survival_rate": "0.90",
+                    "shrunk_reconcile_hit_rate": "0.70",
+                },
+                "volume_breakpoint": {
+                    "tod_rvol": "4.2",
+                    "bar_vol_ratio": "4.5",
+                    "vol_buildup_ratio": "2.8",
+                    "vol_zscore": "3.8",
+                },
+            },
+        ],
+        "grand_market_ranking": {
+            "schema_version": "tier0.grand-market-ranking.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "top_candidates": [
+                {
+                    "symbol": "RETO",
+                    "early_momentum_rocket": True,
+                    "list_memberships": ["mega_trend_mtf_unanimous", "landscape_extreme_movers"],
+                    "mtf_mega_trend": {
+                        "aligned": True,
+                        "aligned_intervals_count": 5,
+                        "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+                        "direction": "LONG",
+                    },
+                    "lossless_1000rpm_plan": {
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "max_rpm": 1000,
+                        "exit_reserve_rpm": 100,
+                        "ratchet_cadence_secs": 0.60,
+                        "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+                        "size_cap_policy": "TIER_3_CAP_AND_LIVE_QTY_1",
+                        "unprotected_shares_count": 0,
+                    },
+                },
+                {
+                    "symbol": "META",
+                    "early_momentum_rocket": False,
+                    "list_memberships": [
+                        "mega_trend_mtf_unanimous",
+                        "lossless_high_liq_mid_large_caps",
+                    ],
+                    "mtf_mega_trend": {
+                        "aligned": True,
+                        "aligned_intervals_count": 5,
+                        "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+                        "direction": "LONG",
+                    },
+                    "lossless_1000rpm_plan": {
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "max_rpm": 1000,
+                        "exit_reserve_rpm": 100,
+                        "ratchet_cadence_secs": 0.75,
+                        "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+                        "size_cap_policy": "SCALED_CASH_AND_SCARCITY_AUTO_LEVERAGE",
+                        "unprotected_shares_count": 0,
+                    },
+                },
+            ],
+        },
+    }
+
+    rows = pf._paper_scanner_rows(scanner_doc, calibration={})
+    qual_reto = pf.classify_symbol_liquidity_quality(rows["RETO"])
+    assert qual_reto["symbol_quality_tier"] == pf._QUALITY_TIER_3
+    assert qual_reto["live_qty_cap_one"] is True
+    assert "THIN_PRIOR_ADV20" in qual_reto["reasons"]
+
+    # 1. RETO-archetype landscape rocket -> L1_ORB_BURST (0.60s, TIER_3 cap, zero unprotected)
+    reto_plan = farm.route_situations(
+        rows["RETO"],
+        rows,
+        macro_regime=1,
+        session="RTH",
+        now_s=sim_time.timestamp(),
+    )
+    assert reto_plan is not None
+    assert reto_plan.account == "ALPACA_PA1"
+    assert reto_plan.lane_id == "L1_ORB_BURST"
+    assert reto_plan.symbol_quality_tier == pf._QUALITY_TIER_3
+    assert reto_plan.paper_only is True
+    assert reto_plan.live_execution_enabled is False
+    assert reto_plan.auto_leverage_plan is not None
+    assert reto_plan.auto_leverage_plan["size_cap_policy"] == "TIER_3_CAP_AND_LIVE_QTY_1"
+    assert reto_plan.auto_leverage_plan["live_qty_cap"] == 1
+    assert reto_plan.lossless_protection is not None
+    assert reto_plan.lossless_protection["max_rpm"] == 1000
+    assert reto_plan.lossless_protection["exit_reserve_rpm"] >= 100
+    assert reto_plan.lossless_protection["ratchet_cadence_secs"] == 0.60
+    assert reto_plan.lossless_protection["unprotected_shares_count"] == 0
+    assert Decimal(reto_plan.qty) * reto_plan.limit_price <= Decimal("100000") * Decimal(
+        "0.10"
+    ) + Decimal("1")
+
+    reto_res = farm.lanes["ALPACA_PA1"].submit_guarded_entry(
+        symbol="RETO",
+        side="LONG",
+        ref_price=reto_plan.ref_price,
+        natr_pct=reto_plan.natr_pct,
+        session="RTH",
+        origin=reto_plan.origin,
+        entry_plan=reto_plan,
+        now_s=sim_time.timestamp(),
+    )
+    assert reto_res is not None
+    assert int(reto_res["qty"]) == reto_plan.qty
+
+    # 2. TIER_1 high-liq mid-large 5/5 mega-trend -> L2_STRUCTURAL_TREND (0.75s, scaled cash/lev)
+    meta_plan = farm.route_situations(
+        rows["META"],
+        rows,
+        macro_regime=1,
+        session="RTH",
+        now_s=sim_time.timestamp(),
+    )
+    assert meta_plan is not None
+    assert meta_plan.account == "ALPACA_PA2"
+    assert meta_plan.lane_id == "L2_STRUCTURAL_TREND"
+    assert meta_plan.symbol_quality_tier == pf._QUALITY_TIER_1
+    assert meta_plan.recommended_cash_alloc_pct is not None
+    assert meta_plan.recommended_cash_alloc_pct >= Decimal("0.65")
+    assert meta_plan.opportunity_leverage is not None
+    assert meta_plan.opportunity_leverage.leverage_factor >= Decimal("1.0")
+    assert meta_plan.auto_leverage_plan is not None
+    assert (
+        meta_plan.auto_leverage_plan["size_cap_policy"] == "SCALED_CASH_AND_SCARCITY_AUTO_LEVERAGE"
+    )
+    assert meta_plan.lossless_protection is not None
+    assert meta_plan.lossless_protection["max_rpm"] == 1000
+    assert meta_plan.lossless_protection["exit_reserve_rpm"] >= 100
+    assert meta_plan.lossless_protection["ratchet_cadence_secs"] == 0.75
+    assert meta_plan.lossless_protection["unprotected_shares_count"] == 0
+
+    meta_res = farm.lanes["ALPACA_PA2"].submit_guarded_entry(
+        symbol="META",
+        side="LONG",
+        ref_price=meta_plan.ref_price,
+        natr_pct=meta_plan.natr_pct,
+        session="RTH",
+        origin=meta_plan.origin,
+        entry_plan=meta_plan,
+        now_s=sim_time.timestamp(),
+    )
+    assert meta_res is not None
+    assert Decimal(meta_res["qty"]) * meta_plan.limit_price > Decimal("100000") * Decimal("0.10")
+
+    guards = execution.restore_guards(
+        farm,
+        positions={
+            "ALPACA_PA1": {"RETO": sims["ALPACA_PA1"].get_open_position("RETO")},
+            "ALPACA_PA2": {"META": sims["ALPACA_PA2"].get_open_position("META")},
+            "ALPACA_PA3": {},
+        },
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim_time)
+    cov = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {
+            "ALPACA_PA1": {"RETO": sims["ALPACA_PA1"].get_open_position("RETO")},
+            "ALPACA_PA2": {"META": sims["ALPACA_PA2"].get_open_position("META")},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=sim_time,
+        last_feed_trade={DataFeed.SIP: sim_time},
+    )
+    assert cov["unprotected_shares_count"] == 0
