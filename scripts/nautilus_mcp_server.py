@@ -669,6 +669,50 @@ def _is_fresh_complete_coverage(
     return (-5.0 <= age_secs <= max_age_secs), round(age_secs, 3)
 
 
+def _coerce_cadence_float(raw: Any, *, account: str = "ALPACA_LIVE1") -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, Mapping):
+        acct_u = account.strip().upper()
+        for key, val in raw.items():
+            if str(key).strip().upper() == acct_u and not isinstance(val, bool):
+                try:
+                    return round(float(val), 3)
+                except (TypeError, ValueError):
+                    return None
+        nums: list[float] = []
+        for val in raw.values():
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    nums.append(fval)
+            except (TypeError, ValueError):
+                continue
+        return round(min(nums), 3) if nums else None
+    try:
+        fval = float(raw)
+        return round(fval, 3) if math.isfinite(fval) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_dynamic_ratchet_cadence(
+    live_exec: Mapping[str, Any] | None,
+    exec_rb: Mapping[str, Any] | None,
+    *,
+    account: str = "ALPACA_LIVE1",
+) -> float | None:
+    if isinstance(exec_rb, Mapping):
+        val = _coerce_cadence_float(exec_rb.get("dynamic_ratchet_cadence_secs"), account=account)
+        if val is not None:
+            return val
+    if isinstance(live_exec, Mapping):
+        return _coerce_cadence_float(live_exec.get("dynamic_ratchet_cadence_secs"), account=account)
+    return None
+
+
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
 def get_live_tier_status_manifest() -> dict[str, Any]:
     """Read local ADR-0029 Tier-1 observer, coverage & Tier-3 merit manifests."""
@@ -875,6 +919,28 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
                 or exec_cnt.get("adverse_below_entry_cuts")
                 or 0
             ),
+            "gain_protect_exits_total": int(
+                (
+                    live_exec.get("gain_protect_exits_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or exec_cnt.get("gain_protect_exits")
+                or exec_cnt.get("fast_sells")
+                or 0
+            ),
+            "fast_sell_reentries_total": int(
+                (
+                    live_exec.get("fast_sell_reentries_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or exec_cnt.get("fast_sell_reentries")
+                or 0
+            ),
+            "dynamic_ratchet_cadence_secs": _resolve_dynamic_ratchet_cadence(
+                live_exec, exec_rb, account="ALPACA_LIVE1"
+            ),
         }
     )
 
@@ -1038,16 +1104,86 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     raw_sync = mtf_doc.get("market_indicator_mtf_sync")
     mtf_sync = dict(raw_sync) if isinstance(raw_sync, Mapping) else {}
     raw_decs = mtf_doc.get("symbol_mtf_decisions")
-    top_mtf: list[dict[str, Any]] = []
+    all_mtf_decs: list[dict[str, Any]] = []
     if isinstance(raw_decs, Mapping):
-        top_mtf = [dict(v) for v in raw_decs.values() if isinstance(v, Mapping)][:bounded_limit]
+        all_mtf_decs = [dict(v) for v in raw_decs.values() if isinstance(v, Mapping)]
     elif isinstance(raw_decs, list):
-        top_mtf = [dict(v) for v in raw_decs if isinstance(v, Mapping)][:bounded_limit]
+        all_mtf_decs = [dict(v) for v in raw_decs if isinstance(v, Mapping)]
+    top_mtf = all_mtf_decs[:bounded_limit]
 
     conv_doc = loaded["tv_convergence"]
     bp_doc = loaded["tv_blueprints"] or {}
     staged_doc = loaded["staged_presets"] or {}
     staged_list = [r for r in (staged_doc.get("presets") or ()) if isinstance(r, Mapping)]
+
+    all_fh_rows = [
+        dict(r)
+        for r in (movers_doc.get("first_hint_unusual_volume_movers") or ())
+        if isinstance(r, Mapping)
+    ]
+    all_candidates = [*all_fh_rows, *all_mtf_decs]
+    disarmed_items = [
+        r
+        for r in all_candidates
+        if str(r.get("decisive_setup_mode") or "").strip() == "DISARMED_FALSE_ALARM"
+        or str(r.get("confidence_tier") or "").strip() == "DISARMED_FALSE_ALARM"
+    ]
+    disarmed_count_candidates = (
+        bp_doc.get("disarmed_false_alarms_count"),
+        first_hint_summary.get("disarmed_false_alarms_count"),
+        mtf_doc.get("disarmed_false_alarms_count"),
+        movers_doc.get("disarmed_false_alarms_count"),
+        mtf_sync.get("disarmed_false_alarms_count"),
+    )
+    disarmed_false_alarms_count = next(
+        (int(v) for v in disarmed_count_candidates if v is not None and not isinstance(v, bool)),
+        len(disarmed_items),
+    )
+
+    quality_tier_counts: dict[str, int] = {}
+    decisive_by_sym: dict[str, dict[str, Any]] = {}
+    disarm_reasons_seen: list[str] = []
+    for cand in all_candidates:
+        q_tier = str(cand.get("symbol_quality_tier") or "").strip()
+        if q_tier:
+            quality_tier_counts[q_tier] = quality_tier_counts.get(q_tier, 0) + 1
+        reasons = cand.get("disarm_reasons")
+        if isinstance(reasons, list):
+            for reason in reasons:
+                r_txt = str(reason).strip()
+                if r_txt and r_txt not in disarm_reasons_seen:
+                    disarm_reasons_seen.append(r_txt)
+        sym = str(cand.get("symbol") or "").strip().upper()
+        score_raw = cand.get("decisive_confidence_score")
+        if not sym or score_raw is None or isinstance(score_raw, bool):
+            continue
+        score_val = float(score_raw)
+        prev = decisive_by_sym.get(sym)
+        if prev is None or score_val > float(prev["decisive_confidence_score"]):
+            decisive_by_sym[sym] = {
+                "symbol": sym,
+                "decisive_confidence_score": round(score_val, 2),
+                "confidence_tier": str(cand.get("confidence_tier") or ""),
+                "decisive_setup_mode": str(cand.get("decisive_setup_mode") or ""),
+                "symbol_quality_tier": q_tier,
+                "recommended_cash_alloc_pct": (
+                    round(float(cand["recommended_cash_alloc_pct"]), 4)
+                    if cand.get("recommended_cash_alloc_pct") is not None
+                    and not isinstance(cand.get("recommended_cash_alloc_pct"), bool)
+                    else None
+                ),
+                "disarm_reasons": [str(r) for r in reasons] if isinstance(reasons, list) else [],
+            }
+    top_decisive = sorted(
+        decisive_by_sym.values(),
+        key=lambda item: (-float(item["decisive_confidence_score"]), item["symbol"]),
+    )[:bounded_limit]
+    decisive_candidates_count = sum(
+        1
+        for item in decisive_by_sym.values()
+        if item["decisive_setup_mode"] != "DISARMED_FALSE_ALARM"
+        and float(item["decisive_confidence_score"]) >= 70.0
+    )
 
     return {
         "ok": (not refused) and any(loaded[k] is not None for k in loaded),
@@ -1062,6 +1198,13 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         "first_hint_summary": first_hint_summary,
         "market_indicator_mtf_sync": mtf_sync,
         "top_mtf_decisions": top_mtf,
+        "decisive_summary": {
+            "decisive_candidates_count": decisive_candidates_count,
+            "disarmed_false_alarms_count": disarmed_false_alarms_count,
+            "quality_tier_counts": quality_tier_counts,
+            "top_disarm_reasons": disarm_reasons_seen[:bounded_limit],
+            "top_decisive_candidates": top_decisive,
+        },
         "tv_convergence": dict(conv_doc) if isinstance(conv_doc, Mapping) else None,
         "tv_blueprints_summary": {
             "present": loaded["tv_blueprints"] is not None,
@@ -1077,6 +1220,7 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
             "order_presets_count": len(
                 bp_doc.get("native_tv_order_panel_presets") or bp_doc.get("order_presets") or ()
             ),
+            "disarmed_false_alarms_count": disarmed_false_alarms_count,
         },
         "staged_presets_count": len(staged_list),
         "missing": missing,

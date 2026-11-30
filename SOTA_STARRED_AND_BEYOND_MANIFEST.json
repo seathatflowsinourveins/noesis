@@ -2149,8 +2149,8 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "32/32 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "36/36 (100%: 32 accepted + 4 superseded)",
+      "accepted_adrs_verified_2026_11_28": "33/33 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "37/37 (100%: 33 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
@@ -2248,5 +2248,73 @@
     "live_execution_enabled": false,
     "semi_auto_confirmed": false,
     "qty": 1
+  },
+  "decisive_mtf_quality_engine_wave12": {
+    "verified_date": "2026-11-30",
+    "authoritative_adr": "ADR-0039",
+    "mtf_intervals": [
+      "1m",
+      "5m",
+      "15m",
+      "1h",
+      "1D"
+    ],
+    "canonical_schema_keys": [
+      "decisive_confidence_score",
+      "decisive_setup_mode",
+      "confidence_tier",
+      "symbol_quality_tier",
+      "recommended_cash_alloc_pct",
+      "disarmed_false_alarms_count",
+      "disarm_reasons"
+    ],
+    "confidence_tiers": {
+      "DECISIVE_TIER_S": ">=85",
+      "CONFIDENT_TIER_A": "70..84",
+      "MICRO_WATCH": "65..69",
+      "DISARMED_FALSE_ALARM": "<65"
+    },
+    "symbol_quality_tiers": [
+      "TIER_1_MEGA_FLAGSHIP_LIQUID",
+      "TIER_2_MID_INSTITUTIONAL_LIQUID",
+      "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    ],
+    "live_fail_closed_defaults": {
+      "live_execution_enabled_default": false,
+      "live_dynamic_confidence_sizing_code_default": false,
+      "tier3_live_hard_qty_cap": 1,
+      "live_max_notional_pct_bound": "0.20",
+      "live_risk_per_trade_pct_bound": "0.0050",
+      "live_max_portfolio_notional_pct_bound": "0.60"
+    },
+    "nautilus_engine_mcp_tools_count": 12,
+    "pinescript_mcp_pypi_pin": "pinescript-mcp==0.7.7",
+    "openbb_backend_widgets_count": 24,
+    "openbb_wave12_enriched_widgets": [
+      "tier0_multi_interval_sota_decisions",
+      "tier0_first_hint_unusual_volume",
+      "tier0_tv_ecosystem_convergence",
+      "tier0_rpm_and_multifeed_conviction"
+    ],
+    "dynamic_lossless_gain_protect_wave12e": {
+      "profit_lock_mid_gain_pct": "0.0050",
+      "profit_lock_high_gain_pct": "0.0150",
+      "profit_lock_climax_gain_pct": "0.0300",
+      "profit_lock_climax_ratio": "0.82",
+      "fast_sell_reentry_cooldown_secs": [
+        5.0,
+        8.0
+      ],
+      "loser_cooldown_secs_preserved": true,
+      "adaptive_ratchet_cadence_secs": {
+        "paper": 0.35,
+        "live": 0.4,
+        "throttle_floor_rpm": 400
+      }
+    },
+    "zero_cdp_9223": true,
+    "zero_tou_scrapers": true,
+    "zero_custom_html_js": true,
+    "semi_auto_confirmed": false
   }
 }
