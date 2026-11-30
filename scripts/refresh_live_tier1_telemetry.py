@@ -19,11 +19,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import time
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -45,6 +47,7 @@ ET_TZ = ZoneInfo("America/New_York")
 AFTER_HOURS_MAX_LOSS_PCT = Decimal("0.015")
 AFTER_HOURS_COLLAR_BPS = Decimal("35")
 PROTECTIVE_STOP_TYPES = frozenset({"stop", "stop_limit", "trailing_stop"})
+DEFAULT_SUPERVISOR_MAX_AGE_SECS = 60.0
 RISK_KERNEL_PATH = Path(__file__).resolve().parent.parent / "src" / "tier0_sota" / "risk.py"
 
 _UUID_RE = re.compile(
@@ -58,10 +61,14 @@ _FORBIDDEN_FIELDS = (
     '"account_number"',
     '"account_id"',
     '"broker_order_id"',
+    '"broker_stop_order_id"',
     '"order_uuid"',
     '"api_key"',
     '"secret_key"',
     '"client_order_id"',
+    '"guard_client_order_id"',
+    '"native_stop_order_ids"',
+    '"lifecycle_id"',
 )
 
 
@@ -134,24 +141,253 @@ def _assert_sanitized(payload_text: str) -> None:
             raise ValueError(f"Sanitization failure: forbidden field {field} in manifest payload")
 
 
-def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
-    """Read live account, positions, and open orders read-only and build sanitized telemetry."""
-    runner.verify_live_environment()
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _parse_utc_age_secs(raw_ts: Any, now_utc: datetime) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw_ts)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return (now_utc - dt.astimezone(UTC)).total_seconds()
+
+
+def _safe_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        return Decimal(str(val))
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _is_fresh_live_coverage(
+    doc: dict[str, Any] | None,
+    *,
+    now_utc: datetime,
+    active_session: str,
+    max_age_secs: float,
+) -> tuple[bool, float | None]:
+    if doc is None:
+        return False, None
+    age = _parse_utc_age_secs(doc.get("generated_at_utc"), now_utc)
+    rounded_age = round(age, 3) if age is not None else None
+    if doc.get("schema_version") != "tier0.lossless-coverage.v1":
+        return False, rounded_age
+    if doc.get("environment") != "LIVE":
+        return False, rounded_age
+    if doc.get("paper_only") is not False:
+        return False, rounded_age
+    if doc.get("complete") is not True:
+        return False, rounded_age
+    if doc.get("orders_unreadable_accounts"):
+        return False, rounded_age
+    if active_session == "CLOSED" or doc.get("session") != active_session:
+        return False, rounded_age
+    if age is None or not (-5.0 <= age <= max_age_secs):
+        return False, rounded_age
+    return True, rounded_age
+
+
+def _is_fresh_live_exec_status(
+    doc: dict[str, Any] | None,
+    *,
+    now_utc: datetime,
+    max_age_secs: float,
+) -> tuple[bool, float | None]:
+    if doc is None:
+        return False, None
+    age = _parse_utc_age_secs(doc.get("generated_at_utc"), now_utc)
+    rounded_age = round(age, 3) if age is not None else None
+    if doc.get("paper_only") is not False:
+        return False, rounded_age
+    if str(doc.get("status") or "").upper() == "STOPPED":
+        return False, rounded_age
+    if age is None or not (-5.0 <= age <= max_age_secs):
+        return False, rounded_age
+    return True, rounded_age
+
+
+def _sanitize_entry_hold(raw_hold: Any) -> dict[str, Any]:
+    if not isinstance(raw_hold, Mapping):
+        return {"held": False, "cause": None, "positions": []}
+    positions = [str(p) for p in (raw_hold.get("positions") or ()) if isinstance(p, str)]
+    holds_total_raw = raw_hold.get("holds_total")
+    holds_total = (
+        holds_total_raw
+        if isinstance(holds_total_raw, int) and not isinstance(holds_total_raw, bool)
+        else None
+    )
+    return {
+        "held": bool(raw_hold.get("held", False)),
+        "cause": str(raw_hold["cause"]) if raw_hold.get("cause") is not None else None,
+        "since_utc": str(raw_hold["since_utc"])
+        if isinstance(raw_hold.get("since_utc"), str)
+        else None,
+        "positions": positions,
+        "holds_total": holds_total,
+        "last_cleared_utc": str(raw_hold["last_cleared_utc"])
+        if isinstance(raw_hold.get("last_cleared_utc"), str)
+        else None,
+    }
+
+
+def _build_live_supervisor_lookups(
+    *,
+    live_dir: Path,
+    now_utc: datetime,
+    active_session: str,
+    max_supervisor_age_secs: float,
+) -> dict[str, Any]:
+    cov_doc = _read_json_dict(live_dir / "lossless_coverage_manifest.json")
+    exec_doc = _read_json_dict(live_dir / "paper_farm_execution_status.json")
+    cov_fresh, cov_age_secs = _is_fresh_live_coverage(
+        cov_doc,
+        now_utc=now_utc,
+        active_session=active_session,
+        max_age_secs=max_supervisor_age_secs,
+    )
+    exec_fresh, exec_age_secs = _is_fresh_live_exec_status(
+        exec_doc,
+        now_utc=now_utc,
+        max_age_secs=max_supervisor_age_secs,
+    )
+
+    cov_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    if cov_fresh and cov_doc is not None:
+        raw_table = cov_doc.get("share_protection_table")
+        if isinstance(raw_table, list):
+            for row in raw_table:
+                if not isinstance(row, Mapping):
+                    continue
+                acct = str(row.get("account") or "").strip().upper()
+                if acct and acct != "ALPACA_LIVE1":
+                    continue
+                sym = str(row.get("symbol") or "").strip().upper()
+                side = str(row.get("side") or "LONG").strip().upper()
+                if sym and ((sym, side) not in cov_by_key or acct == "ALPACA_LIVE1"):
+                    cov_by_key[(sym, side)] = row
+
+    exec_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    if exec_fresh and exec_doc is not None:
+        raw_active = exec_doc.get("active_positions")
+        if isinstance(raw_active, list):
+            for row in raw_active:
+                if not isinstance(row, Mapping):
+                    continue
+                acct = str(row.get("account") or "").strip().upper()
+                if acct and acct != "ALPACA_LIVE1":
+                    continue
+                sym = str(row.get("symbol") or "").strip().upper()
+                side = str(row.get("side") or "LONG").strip().upper()
+                if sym and ((sym, side) not in exec_by_key or acct == "ALPACA_LIVE1"):
+                    exec_by_key[(sym, side)] = row
+
+    raw_hold = None
+    if cov_fresh and cov_doc is not None and isinstance(cov_doc.get("entry_hold"), Mapping):
+        raw_hold = cov_doc.get("entry_hold")
+    elif exec_fresh and exec_doc is not None and isinstance(exec_doc.get("entry_hold"), Mapping):
+        raw_hold = exec_doc.get("entry_hold")
+
+    return {
+        "cov_doc": cov_doc,
+        "exec_doc": exec_doc,
+        "cov_fresh": cov_fresh,
+        "cov_age_secs": cov_age_secs,
+        "exec_fresh": exec_fresh,
+        "exec_age_secs": exec_age_secs,
+        "cov_by_key": cov_by_key,
+        "exec_by_key": exec_by_key,
+        "entry_hold": _sanitize_entry_hold(raw_hold),
+    }
+
+
+def _check_resting_stops_rule_612(
+    protective_orders: Sequence[Mapping[str, Any]],
+    *,
+    avg_entry_d: Decimal,
+    side: Literal["LONG", "SHORT"],
+) -> bool:
+    if not protective_orders:
+        return False
+    if avg_entry_d <= Decimal("0"):
+        return True
+    for o in protective_orders:
+        sp = o.get("stop_price")
+        if sp is None:
+            return False
+        sp_d = Decimal(str(sp))
+        loss_pct = (
+            (avg_entry_d - sp_d) / avg_entry_d
+            if side == "LONG"
+            else (sp_d - avg_entry_d) / avg_entry_d
+        )
+        if loss_pct > MAX_STOP_LOSS_PCT:
+            return False
+    return True
+
+
+def build_tier1_telemetry_manifest_from_snapshot(
+    *,
+    account: Any,
+    raw_positions: Sequence[Any],
+    raw_orders: Sequence[Any],
+    manifest_dir: Path,
+    now_utc: datetime | None = None,
+    active_session: str | None = None,
+    risk_sha: str | None = None,
+    max_supervisor_age_secs: float = DEFAULT_SUPERVISOR_MAX_AGE_SECS,
+) -> dict[str, Any]:
+    """Reconcile broker snapshot with fresh live supervisor coverage & stop telemetry."""
+    ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    now_et = ref_now.astimezone(ET_TZ)
+    sess = (
+        active_session
+        if active_session is not None
+        else engine.classify_us_equity_session_et(
+            int(ref_now.timestamp() * 1_000_000_000) if now_utc is not None else time.time_ns()
+        )
+    )
+    resolved_risk_sha = (
+        risk_sha
+        if risk_sha is not None
+        else hashlib.sha256(RISK_KERNEL_PATH.read_bytes()).hexdigest()
+    )
     live_dir = runner.live_manifest_dir_for(manifest_dir)
-    farm = paper_farm.build_live_venue_coordinator(live_dir, autonomous_opt_in=False)
-    farm.assert_single_environment()
-    (lane,) = farm.lanes.values()
-    lane.assert_integrity()
-    client = lane.trading_client
-
-    account = client.get_account()
-    raw_positions = list(client.get_all_positions() or ())
-    raw_orders = list(client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)))
-
-    now_utc = datetime.now(UTC)
-    now_et = now_utc.astimezone(ET_TZ)
-    active_session = engine.classify_us_equity_session_et(time.time_ns())
-    risk_sha = hashlib.sha256(RISK_KERNEL_PATH.read_bytes()).hexdigest()
+    sup = _build_live_supervisor_lookups(
+        live_dir=live_dir,
+        now_utc=ref_now,
+        active_session=sess,
+        max_supervisor_age_secs=max_supervisor_age_secs,
+    )
+    cov_doc: dict[str, Any] | None = sup["cov_doc"]
+    exec_doc: dict[str, Any] | None = sup["exec_doc"]
+    cov_fresh: bool = sup["cov_fresh"]
+    exec_fresh: bool = sup["exec_fresh"]
+    cov_by_key: dict[tuple[str, str], Mapping[str, Any]] = sup["cov_by_key"]
+    exec_by_key: dict[tuple[str, str], Mapping[str, Any]] = sup["exec_by_key"]
 
     sanitized_orders: list[dict[str, Any]] = []
     for order in raw_orders:
@@ -181,10 +417,13 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
     sanitized_positions: list[dict[str, Any]] = []
     total_open_shares = Decimal("0")
     total_protected_shares = Decimal("0")
+    total_native_resting_protected_shares = Decimal("0")
+    total_natively_protected_shares = Decimal("0")
+    total_synthetically_supervised_shares = Decimal("0")
     total_protective_orders = 0
 
     for pos in sorted(raw_positions, key=lambda x: str(getattr(x, "symbol", ""))):
-        sym = str(getattr(pos, "symbol", ""))
+        sym = str(getattr(pos, "symbol", "")).strip().upper()
         broker_side = _enum_str(getattr(pos, "side", ""))
         side: Literal["LONG", "SHORT"] = "SHORT" if broker_side == "short" else "LONG"
         qty_signed_d = Decimal(str(getattr(pos, "qty", "0")))
@@ -194,7 +433,7 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
 
         exit_side = "sell" if side == "LONG" else "buy"
         sym_exit_orders = [
-            o for o in sanitized_orders if o["symbol"] == sym and o["side"] == exit_side
+            o for o in sanitized_orders if o["symbol"].upper() == sym and o["side"] == exit_side
         ]
         protective_orders = [o for o in sym_exit_orders if o["type"] in PROTECTIVE_STOP_TYPES]
         other_exit_orders = [o for o in sym_exit_orders if o["type"] not in PROTECTIVE_STOP_TYPES]
@@ -207,36 +446,130 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
             (Decimal(str(o["remaining_qty"])) for o in protective_orders if o["extended_hours"]),
             Decimal("0"),
         )
-        protected_d = min(qty_abs_d, prot_qty_sum)
-        unprotected_d = max(Decimal("0"), qty_abs_d - protected_d)
-        ext_protected_d = min(qty_abs_d, ext_prot_qty_sum)
+        native_resting_protected_d = min(qty_abs_d, prot_qty_sum)
+        native_resting_unprotected_d = max(Decimal("0"), qty_abs_d - native_resting_protected_d)
+        native_ext_protected_d = min(qty_abs_d, ext_prot_qty_sum)
+
+        whole_shares_d = qty_abs_d.to_integral_value(rounding=ROUND_FLOOR)
+        cov_row = cov_by_key.get((sym, side)) if cov_fresh else None
+        cov_whole_raw = cov_row.get("whole_shares") if cov_row is not None else None
+        cov_matched = (
+            cov_row is not None
+            and cov_whole_raw is not None
+            and _safe_decimal(cov_whole_raw, Decimal("-1")) == whole_shares_d
+        )
+
+        if cov_matched and cov_row is not None:
+            cov_native_d = max(
+                Decimal("0"), _safe_decimal(cov_row.get("natively_protected_shares"), Decimal("0"))
+            )
+            cov_synth_d = max(
+                Decimal("0"),
+                _safe_decimal(cov_row.get("synthetically_supervised_shares"), Decimal("0")),
+            )
+            if sess == "RTH":
+                eff_native_d = min(whole_shares_d, max(native_resting_protected_d, cov_native_d))
+            else:
+                eff_native_d = min(whole_shares_d, cov_native_d)
+            eff_synth_d = min(max(Decimal("0"), whole_shares_d - eff_native_d), cov_synth_d)
+            protected_d = min(qty_abs_d, eff_native_d + eff_synth_d)
+            unprotected_d = max(Decimal("0"), qty_abs_d - protected_d)
+            ext_protected_d = (
+                min(qty_abs_d, native_ext_protected_d + eff_synth_d)
+                if eff_synth_d > Decimal("0")
+                else native_ext_protected_d
+            )
+        else:
+            cov_row = None
+            eff_native_d = native_resting_protected_d
+            eff_synth_d = Decimal("0")
+            protected_d = native_resting_protected_d
+            unprotected_d = native_resting_unprotected_d
+            ext_protected_d = native_ext_protected_d
 
         total_open_shares += qty_abs_d
         total_protected_shares += protected_d
+        total_native_resting_protected_shares += native_resting_protected_d
+        total_natively_protected_shares += eff_native_d
+        total_synthetically_supervised_shares += eff_synth_d
         total_protective_orders += len(protective_orders)
 
-        r612_compliant = bool(protective_orders) and unprotected_d == Decimal("0")
-        if r612_compliant and avg_entry_d > Decimal("0"):
-            for o in protective_orders:
-                sp = o.get("stop_price")
-                if sp is None:
-                    r612_compliant = False
-                    break
-                sp_d = Decimal(str(sp))
+        exec_pos = exec_by_key.get((sym, side)) if exec_fresh else None
+        active_stop_d = (
+            _safe_decimal(exec_pos.get("active_stop"), Decimal("-1"))
+            if exec_pos is not None
+            else Decimal("-1")
+        )
+
+        if protective_orders and native_resting_unprotected_d == Decimal("0"):
+            r612_compliant = _check_resting_stops_rule_612(
+                protective_orders, avg_entry_d=avg_entry_d, side=side
+            )
+        elif (
+            unprotected_d == Decimal("0")
+            and eff_synth_d > Decimal("0")
+            and exec_pos is not None
+            and active_stop_d > Decimal("0")
+        ):
+            resting_ok = (
+                _check_resting_stops_rule_612(protective_orders, avg_entry_d=avg_entry_d, side=side)
+                if protective_orders
+                else True
+            )
+            if resting_ok and avg_entry_d > Decimal("0"):
                 loss_pct = (
-                    (avg_entry_d - sp_d) / avg_entry_d
+                    (avg_entry_d - active_stop_d) / avg_entry_d
                     if side == "LONG"
-                    else (sp_d - avg_entry_d) / avg_entry_d
+                    else (active_stop_d - avg_entry_d) / avg_entry_d
                 )
-                if loss_pct > MAX_STOP_LOSS_PCT:
-                    r612_compliant = False
-                    break
+                r612_compliant = loss_pct <= MAX_STOP_LOSS_PCT
+            else:
+                r612_compliant = resting_ok
+        else:
+            r612_compliant = False
 
         rec_stops: dict[str, Any] = {}
         if avg_entry_d > Decimal("0"):
             rec_stops["from_avg_entry"] = _compute_rule_612_stops(avg_entry_d, side)
         if current_px_d > Decimal("0"):
             rec_stops["from_current_price"] = _compute_rule_612_stops(current_px_d, side)
+
+        if cov_matched and cov_row is not None and cov_row.get("mode"):
+            raw_cov_mode = str(cov_row["mode"])
+            if eff_native_d == Decimal("0") and eff_synth_d == Decimal("0"):
+                supervision_mode = (
+                    raw_cov_mode
+                    if raw_cov_mode.startswith("UNPROTECTED")
+                    else "UNPROTECTED:NO_COVERAGE_SHARES"
+                )
+            else:
+                supervision_mode = raw_cov_mode
+        elif native_resting_unprotected_d == Decimal("0") and protective_orders:
+            supervision_mode = "NATIVE_BROKER_STOP"
+        elif native_resting_protected_d > Decimal("0"):
+            supervision_mode = "NATIVE_RESTING_PARTIAL"
+        else:
+            supervision_mode = "UNPROTECTED:NO_SUPERVISOR_COVERAGE"
+
+        if cov_matched and cov_row is not None and cov_row.get("unprotected_reason") is not None:
+            unprotected_reason = cov_row.get("unprotected_reason")
+        elif unprotected_d > Decimal("0"):
+            unprotected_reason = "NO_SUPERVISOR_COVERAGE"
+        else:
+            unprotected_reason = None
+
+        fault_code = (
+            cov_row.get("protection_fault_code") if cov_matched and cov_row is not None else None
+        ) or (exec_pos.get("protection_fault_code") if exec_pos is not None else None)
+        cov_fault_cnt = (
+            cov_row.get("protection_fault_count") if cov_matched and cov_row is not None else None
+        )
+        raw_fault_cnt = (
+            cov_fault_cnt
+            if cov_fault_cnt is not None
+            else (exec_pos.get("protection_fault_count") if exec_pos is not None else 0)
+        )
+        fault_count = _safe_int(raw_fault_cnt, 0)
 
         sanitized_positions.append(
             {
@@ -253,23 +586,65 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
                 "unrealized_plpc": _to_float(getattr(pos, "unrealized_plpc", None)),
                 "protected_shares": _to_qty(protected_d),
                 "unprotected_shares": _to_qty(unprotected_d),
+                "native_resting_protected_shares": _to_qty(native_resting_protected_d),
+                "native_resting_unprotected_shares": _to_qty(native_resting_unprotected_d),
+                "natively_protected_shares": _to_qty(eff_native_d),
+                "synthetically_supervised_shares": _to_qty(eff_synth_d),
                 "resting_protective_stop_orders_count": len(protective_orders),
                 "extended_hours_protective_stop_shares": _to_qty(ext_protected_d),
+                "native_extended_hours_protective_stop_shares": _to_qty(native_ext_protected_d),
                 "other_open_exit_orders_count": len(other_exit_orders),
                 "existing_stops_rule_612_compliant": r612_compliant,
+                "supervision_mode": supervision_mode,
+                "unprotected_reason": unprotected_reason,
+                "protection_fault_code": str(fault_code) if fault_code is not None else None,
+                "protection_fault_count": fault_count,
+                "active_stop": _to_float(exec_pos.get("active_stop"))
+                if exec_pos is not None
+                else None,
+                "initial_stop": _to_float(exec_pos.get("initial_stop"))
+                if exec_pos is not None
+                else None,
+                "lock_tier": _safe_int(exec_pos.get("lock_tier"), 0) if exec_pos is not None else 0,
+                "peak_favorable_px": _to_float(exec_pos.get("peak_favorable_px"))
+                if exec_pos is not None
+                else None,
+                "fast_sell_armed": bool(exec_pos.get("fast_sell_armed", False))
+                if exec_pos is not None
+                else False,
+                "exit_triggered": bool(exec_pos.get("exit_triggered", False))
+                if exec_pos is not None
+                else (
+                    bool(cov_row.get("exit_in_flight", False))
+                    if cov_matched and cov_row is not None
+                    else False
+                ),
+                "execution_mechanism": (
+                    str(exec_pos.get("execution_mechanism") or "") or None
+                    if exec_pos is not None
+                    else None
+                ),
+                "trailing_schedule": (
+                    str(exec_pos.get("trailing_schedule") or "") or None
+                    if exec_pos is not None
+                    else None
+                ),
                 "rule_612_recommended_stops": rec_stops,
             }
         )
 
     total_unprotected_shares = max(Decimal("0"), total_open_shares - total_protected_shares)
+    total_native_resting_unprotected_shares = max(
+        Decimal("0"), total_open_shares - total_native_resting_protected_shares
+    )
     all_protected = total_unprotected_shares == Decimal("0")
     acct_dict = vars(account) if hasattr(account, "__dict__") else {}
 
     return {
         "schema_version": "tier0.live-account-tier1-telemetry.v1",
-        "generated_at_utc": now_utc.isoformat(),
+        "generated_at_utc": ref_now.isoformat(),
         "generated_at_et": now_et.isoformat(),
-        "active_session": active_session,
+        "active_session": sess,
         "tier": "TIER_1_READ_ONLY_TELEMETRY",
         "adr_reference": "ADR-0029",
         "venue_profile": engine.LIVE_TIERED_VENUE_ID,
@@ -280,7 +655,7 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
         "orders_replaced": 0,
         "live_execution_enabled": False,
         "tier3_autonomous_entry_enabled": False,
-        "risk_kernel_sha256": risk_sha,
+        "risk_kernel_sha256": resolved_risk_sha,
         "risk_bounds": {
             "max_stop_loss_pct": float(MAX_STOP_LOSS_PCT),
             "after_hours_initial_max_loss_pct": float(AFTER_HOURS_MAX_LOSS_PCT),
@@ -314,6 +689,10 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
             "live_protected_shares_count": _to_qty(total_protected_shares),
             "live_unprotected_shares_count": _to_qty(total_unprotected_shares),
             "all_live_shares_protected": all_protected,
+            "native_resting_protected_shares": _to_qty(total_native_resting_protected_shares),
+            "native_resting_unprotected_shares": _to_qty(total_native_resting_unprotected_shares),
+            "natively_protected_shares": _to_qty(total_natively_protected_shares),
+            "synthetically_supervised_shares": _to_qty(total_synthetically_supervised_shares),
             "open_orders_count": len(sanitized_orders),
             "open_protective_stop_orders_count": total_protective_orders,
         },
@@ -322,6 +701,35 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
         "live_protected_shares_count": _to_qty(total_protected_shares),
         "live_unprotected_shares_count": _to_qty(total_unprotected_shares),
         "all_live_shares_protected": all_protected,
+        "native_resting_protected_shares": _to_qty(total_native_resting_protected_shares),
+        "native_resting_unprotected_shares": _to_qty(total_native_resting_unprotected_shares),
+        "natively_protected_shares": _to_qty(total_natively_protected_shares),
+        "synthetically_supervised_shares": _to_qty(total_synthetically_supervised_shares),
+        "supervisor_reconciliation": {
+            "lossless_coverage_present": cov_doc is not None,
+            "lossless_coverage_fresh": cov_fresh,
+            "lossless_coverage_complete": bool(
+                cov_doc is not None and cov_doc.get("complete") is True
+            ),
+            "lossless_coverage_age_secs": sup["cov_age_secs"],
+            "lossless_coverage_generated_at_utc": (
+                cov_doc.get("generated_at_utc") if isinstance(cov_doc, dict) else None
+            ),
+            "lossless_coverage_session": (
+                cov_doc.get("session") if isinstance(cov_doc, dict) else None
+            ),
+            "execution_status_present": exec_doc is not None,
+            "execution_status_fresh": exec_fresh,
+            "execution_status_age_secs": sup["exec_age_secs"],
+            "execution_status_generated_at_utc": (
+                exec_doc.get("generated_at_utc") if isinstance(exec_doc, dict) else None
+            ),
+            "execution_status": (exec_doc.get("status") if isinstance(exec_doc, dict) else None),
+            "reconciled_with_synthetic_coverage": bool(
+                cov_fresh and total_synthetically_supervised_shares > Decimal("0")
+            ),
+        },
+        "entry_hold": sup["entry_hold"],
         "open_positions": sanitized_positions,
         "open_orders": sanitized_orders,
         "sanitization": {
@@ -330,6 +738,28 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
             "api_keys_or_secrets_included": False,
         },
     }
+
+
+def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
+    """Read live account, positions, and open orders read-only and build sanitized telemetry."""
+    runner.verify_live_environment()
+    live_dir = runner.live_manifest_dir_for(manifest_dir)
+    farm = paper_farm.build_live_venue_coordinator(live_dir, autonomous_opt_in=False)
+    farm.assert_single_environment()
+    (lane,) = farm.lanes.values()
+    lane.assert_integrity()
+    client = lane.trading_client
+
+    account = client.get_account()
+    raw_positions = list(client.get_all_positions() or ())
+    raw_orders = list(client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)))
+
+    return build_tier1_telemetry_manifest_from_snapshot(
+        account=account,
+        raw_positions=raw_positions,
+        raw_orders=raw_orders,
+        manifest_dir=manifest_dir,
+    )
 
 
 def main() -> int:

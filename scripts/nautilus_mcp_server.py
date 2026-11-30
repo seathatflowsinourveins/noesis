@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -507,6 +508,53 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     return res
 
 
+def _parse_utc_age_secs(
+    raw_ts: Any,
+    *,
+    now_utc: datetime | None = None,
+) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        ts = datetime.fromisoformat(raw_ts)
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        return None
+    ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    return (ref_now - ts.astimezone(UTC)).total_seconds()
+
+
+def _is_fresh_complete_coverage(
+    coverage: Mapping[str, Any] | None,
+    *,
+    now_utc: datetime | None = None,
+    max_age_secs: float = 60.0,
+) -> tuple[bool, float | None]:
+    if coverage is None:
+        return False, None
+    if coverage.get("complete") is not True:
+        return False, None
+    if coverage.get("orders_unreadable_accounts"):
+        return False, None
+    raw_unprot = coverage.get("unprotected_shares_count")
+    if (
+        isinstance(raw_unprot, bool)
+        or not isinstance(raw_unprot, int | float)
+        or not math.isfinite(float(raw_unprot))
+        or float(raw_unprot) < 0.0
+    ):
+        return False, None
+    if coverage.get("environment") != "LIVE":
+        return False, None
+    if coverage.get("paper_only") is not False:
+        return False, None
+    age_secs = _parse_utc_age_secs(coverage.get("generated_at_utc"), now_utc=now_utc)
+    if age_secs is None:
+        return False, None
+    return (-5.0 <= age_secs <= max_age_secs), round(age_secs, 3)
+
+
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
 def get_live_tier_status_manifest() -> dict[str, Any]:
     """Read local ADR-0029 Tier-1 observer, coverage & Tier-3 merit manifests."""
@@ -559,11 +607,47 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
                     "hold_reasons": list(leg_info.get("hold_reasons") or ()),
                 }
 
-    unprotected_shares = (
-        observer.get("live_unprotected_shares_count")
+    ref_now = datetime.now(UTC)
+    coverage_fresh, coverage_age_secs = _is_fresh_complete_coverage(coverage, now_utc=ref_now)
+    raw_observer_age = (
+        _parse_utc_age_secs(observer.get("generated_at_utc"), now_utc=ref_now)
         if observer is not None
-        else (coverage.get("unprotected_shares_count") if coverage is not None else None)
+        else None
     )
+    observer_age_secs = round(raw_observer_age, 3) if raw_observer_age is not None else None
+
+    native_resting_unprotected: Any = None
+    if observer is not None:
+        if "native_resting_unprotected_shares" in observer:
+            native_resting_unprotected = observer.get("native_resting_unprotected_shares")
+        else:
+            audit = observer.get("lossless_coverage_audit")
+            if isinstance(audit, Mapping) and "native_resting_unprotected_shares" in audit:
+                native_resting_unprotected = audit.get("native_resting_unprotected_shares")
+            else:
+                native_resting_unprotected = observer.get("live_unprotected_shares_count")
+
+    observer_is_fresher = (
+        observer is not None
+        and raw_observer_age is not None
+        and -5.0 <= raw_observer_age <= 60.0
+        and coverage_age_secs is not None
+        and raw_observer_age < coverage_age_secs
+    )
+
+    if coverage_fresh and coverage is not None and not observer_is_fresher:
+        unprotected_shares = coverage.get("unprotected_shares_count")
+        unprotected_shares_source: str | None = "lossless_coverage"
+    elif observer is not None:
+        unprotected_shares = observer.get("live_unprotected_shares_count")
+        unprotected_shares_source = "observer_fresher" if observer_is_fresher else "observer"
+    elif coverage is not None:
+        unprotected_shares = coverage.get("unprotected_shares_count")
+        unprotected_shares_source = "lossless_coverage_fallback"
+    else:
+        unprotected_shares = None
+        unprotected_shares_source = None
+
     live_exec_enabled = bool(
         observer is not None
         and observer.get("live_execution_enabled") is True
@@ -577,6 +661,14 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
         "broker_calls": 0,
         "live_execution_enabled": live_exec_enabled,
         "unprotected_shares_count": unprotected_shares,
+        "native_resting_unprotected_shares": native_resting_unprotected,
+        "unprotected_shares_source": unprotected_shares_source,
+        "lossless_coverage_fresh": coverage_fresh,
+        "lossless_coverage_complete": bool(
+            coverage is not None and coverage.get("complete") is True
+        ),
+        "lossless_coverage_age_secs": coverage_age_secs,
+        "observer_age_secs": observer_age_secs,
         "tier1_observer_present": observer is not None,
         "tier1_coverage_present": coverage is not None,
         "tier3_promotion_present": promotion is not None,
