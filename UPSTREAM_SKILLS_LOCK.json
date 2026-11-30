@@ -691,8 +691,8 @@
         "risk",
         "pit"
       ],
-      "skill_sha256": "d989003e26f102ad597ca622984e907c9e78d87b7d96abc6665c95a6b363c472",
-      "dir_sha256": "5db514d9e367804da0156861e6ac504e9dd4897531339e5f275bf952b6989ddc"
+      "skill_sha256": "ad94cabf7ccf38f224a669a62b45f03d443619ab4ce9219ac66da28c23ff1e33",
+      "dir_sha256": "6842c14ea70257781bcb607562cf49a83422520a1713a91935f50af4db8a6595"
     },
     {
       "skill": "tier0-upstream-convergence",
@@ -714,8 +714,8 @@
         "upstream",
         "zensical"
       ],
-      "skill_sha256": "1d3b919a0eecabbe799c1adc5073a68e4eb781dda08b8dafb3751d49548a506c",
-      "dir_sha256": "aea08cd8ffcbd8230d8b9b8807fb49b6d343e9168e8b17680e0161884e388727"
+      "skill_sha256": "9d7ec21d08ba3a2c8df2303151c2f4d8bd19f68347f46f72e7dddc755f0f5ca6",
+      "dir_sha256": "a83390b2d2b448783ef2836d5b55ebdc2c85e10fd028a7851fbd0754c4c5b777"
     },
     {
       "skill": "tier0-upstream-dashboards-and-observability",
@@ -823,5 +823,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "501c8702203f99d49438aa3a002432c2164a49fd339ac23a1d57b739e6a9757f"
+  "lock_sha256": "4346b3ae7026cda7c829831fd22dcf4317ecfaf6e3cf61729d140bb6741890f1"
 }
