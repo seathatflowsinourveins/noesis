@@ -284,7 +284,7 @@ def _build_live_supervisor_lookups(
                     continue
                 sym = str(row.get("symbol") or "").strip().upper()
                 side = str(row.get("side") or "LONG").strip().upper()
-                if sym:
+                if sym and ((sym, side) not in cov_by_key or acct == "ALPACA_LIVE1"):
                     cov_by_key[(sym, side)] = row
 
     exec_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -299,7 +299,7 @@ def _build_live_supervisor_lookups(
                     continue
                 sym = str(row.get("symbol") or "").strip().upper()
                 side = str(row.get("side") or "LONG").strip().upper()
-                if sym:
+                if sym and ((sym, side) not in exec_by_key or acct == "ALPACA_LIVE1"):
                     exec_by_key[(sym, side)] = row
 
     raw_hold = None

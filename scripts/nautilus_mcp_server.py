@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from collections.abc import Mapping
@@ -536,8 +537,13 @@ def _is_fresh_complete_coverage(
         return False, None
     if coverage.get("orders_unreadable_accounts"):
         return False, None
-    unprotected_raw = coverage.get("unprotected_shares_count")
-    if unprotected_raw is None or isinstance(unprotected_raw, bool):
+    raw_unprot = coverage.get("unprotected_shares_count")
+    if (
+        isinstance(raw_unprot, bool)
+        or not isinstance(raw_unprot, int | float)
+        or not math.isfinite(float(raw_unprot))
+        or float(raw_unprot) < 0.0
+    ):
         return False, None
     if coverage.get("environment") != "LIVE":
         return False, None

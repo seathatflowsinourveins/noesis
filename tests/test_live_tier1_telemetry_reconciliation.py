@@ -963,3 +963,91 @@ def test_mcp_strictness_missing_env_bool_count_and_fresher_observer(
     assert res["unprotected_shares_count"] == 10
     assert res["unprotected_shares_source"] == "observer_fresher"
     assert res["observer_age_secs"] is not None
+
+
+@pytest.mark.parametrize("bad_unprot", ["bad", -1, -0.5, float("nan"), float("inf"), True])
+def test_mcp_coverage_rejects_non_finite_negative_string_or_bool_unprotected_count(
+    bad_unprot: object,
+) -> None:
+    now = datetime.now(UTC)
+    assert mcp_srv._is_fresh_complete_coverage(
+        {
+            "environment": "LIVE",
+            "paper_only": False,
+            "complete": True,
+            "unprotected_shares_count": bad_unprot,
+            "generated_at_utc": (now - timedelta(seconds=2)).isoformat(),
+        },
+        now_utc=now,
+    ) == (False, None)
+
+
+def test_explicit_alpaca_live1_row_not_overwritten_by_later_blank_account_row(
+    tmp_path: Path,
+) -> None:
+    manifest_dir, _ = _write_live_manifests(
+        tmp_path,
+        coverage=_base_coverage(
+            session="OVERNIGHT",
+            rows=[
+                {
+                    "account": "ALPACA_LIVE1",
+                    "symbol": "SOXL",
+                    "side": "LONG",
+                    "whole_shares": 2,
+                    "natively_protected_shares": 0,
+                    "synthetically_supervised_shares": 2,
+                    "unprotected_shares_count": 0,
+                    "mode": "SYNTHETIC_TICK_SUPERVISED",
+                },
+                {
+                    "account": "",
+                    "symbol": "SOXL",
+                    "side": "LONG",
+                    "whole_shares": 2,
+                    "natively_protected_shares": 0,
+                    "synthetically_supervised_shares": 0,
+                    "unprotected_shares_count": 2,
+                    "mode": "UNPROTECTED:NO_SUPERVISOR_COVERAGE",
+                },
+            ],
+        ),
+        exec_status=_base_exec_status(
+            active_session="OVERNIGHT",
+            active_positions=[
+                {
+                    "symbol": "SOXL",
+                    "account": "ALPACA_LIVE1",
+                    "side": "LONG",
+                    "active_stop": 38.75,
+                    "lock_tier": 2,
+                },
+                {
+                    "symbol": "SOXL",
+                    "account": "",
+                    "side": "LONG",
+                    "active_stop": 30.00,
+                    "lock_tier": 0,
+                },
+            ],
+        ),
+    )
+
+    manifest = telemetry_refresher.build_tier1_telemetry_manifest_from_snapshot(
+        account=_fake_account(),
+        raw_positions=[
+            _fake_position("SOXL", qty="2", avg_entry_price="38.45", current_price="38.90")
+        ],
+        raw_orders=[],
+        manifest_dir=manifest_dir,
+        now_utc=_NOW,
+        active_session="OVERNIGHT",
+        risk_sha="0" * 64,
+    )
+    assert manifest["all_live_shares_protected"] is True
+    assert manifest["live_unprotected_shares_count"] == 0
+    pos = manifest["open_positions"][0]
+    assert pos["supervision_mode"] == "SYNTHETIC_TICK_SUPERVISED"
+    assert pos["synthetically_supervised_shares"] == 2
+    assert pos["lock_tier"] == 2
+    assert pos["active_stop"] == 38.75
