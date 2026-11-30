@@ -2741,9 +2741,11 @@ def test_tier3_f2_f3_overnight_synthetic_supervision_vs_rth_strict_resting_stops
     sim.set_price("SNDK", "90.20")
     farm = paper_farm.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
     guards: dict[str, execution.Guard] = {}
-    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    now = datetime(2026, 11, 10, 6, 0, tzinfo=UTC)
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="OVERNIGHT", now_utc=now
+    )
     guard.stop = Decimal("89.94")
-    now = datetime.now(UTC)
     assert execution.drive_guard_price(
         guard, Decimal("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now
     )
