@@ -540,7 +540,7 @@ class OpeningStrategy(eng.SignalExecutionStrategy):
                 self.current_natr = natr
         return super()._apply_signal(iid, desired, cl, ts, sess, pos)
 
-    def _submit_entry(self, iid, side, ref, ts_ns):
+    def _submit_entry(self, iid, side, ref, ts_ns, *, re: bool = False):
         dt = eng._et_dt(ts_ns)
         day = dt.date().isoformat()
         if self._cutoff_day == day or dt.hour * 60 + dt.minute >= 594:
@@ -551,7 +551,7 @@ class OpeningStrategy(eng.SignalExecutionStrategy):
         was_reversing = self._reversing
         was_same = self._last_closed_side == side
         before_ids = {str(o.client_order_id) for o in self._active_orders(iid)}
-        submitted = super()._submit_entry(iid, side, ref, ts_ns)
+        submitted = super()._submit_entry(iid, side, ref, ts_ns, re=re)
         if submitted:
             self.entries.append((self.sym, ts_ns, 1 if side == "LONG" else -1))
             kind = (
