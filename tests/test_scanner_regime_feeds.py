@@ -16,9 +16,11 @@ from tier0_sota.live.scanner import (
     _compute_multifeed_conviction_fusion,
     _reconcile_causal_macro_regime,
     build_live_lane_preset_bundle,
+    classify_symbol_liquidity_quality,
     compute_causal_multi_interval_indicators,
     compute_first_hint_unusual_volume_movers,
     compute_market_indicator_mtf_sync,
+    evaluate_decisive_moment_and_quality,
     load_historical_edge_bridge,
 )
 
@@ -686,5 +688,146 @@ def test_first_hint_unusual_volume_movers_filters_parabolic_and_microcaps() -> N
     assert summary["first_hint_count"] == 2
     assert summary["prewall_calibration_option"] == "Option_A_prewall_20261015"
     assert summary["top_symbol"] == "NVDA"
+    # Counter-regime AMD (SELL vs STRONG_LONG without reversal climax) is explicitly disarmed.
+    assert summary["disarmed_false_alarms_count"] == 1
+    assert fh[0]["symbol_quality_tier"] == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    assert fh[0]["decisive_confidence_score"] >= 70.0
+    assert fh[0]["confidence_tier"] in {"DECISIVE_TIER_S", "CONFIDENT_TIER_A"}
+    assert fh[0]["recommended_cash_alloc_pct"] > 0.0
+    assert fh[1]["disarm_reasons"]
     assert any(a["symbol"] == "AEHL" and a["pre_parabolic"] is False for a in anoms)
     assert all(r["symbol"] not in {"AEHL", "WIDE", "FLAT", "THIN", "TRFNOISE"} for r in fh)
+
+
+def test_decisive_moment_quality_tiers_and_disarm_matrix() -> None:
+    """Quality-tier sizing stays decoupled from catalyst RVOL ranking while disarming noise."""
+    assert classify_symbol_liquidity_quality(
+        {"symbol": "NVDA", "last_price": 135.0, "dollar_vol": 200_000_000.0, "spread_bps": 4.0}
+    ) == ("TIER_1_MEGA_FLAGSHIP_LIQUID", 1.0, False)
+    assert classify_symbol_liquidity_quality(
+        {"symbol": "CRWD", "last_price": 300.0, "dollar_vol": 35_000_000.0, "spread_bps": 12.0}
+    ) == ("TIER_2_MID_INSTITUTIONAL_LIQUID", 0.65, False)
+    assert classify_symbol_liquidity_quality(
+        {"symbol": "SMCP", "last_price": 14.0, "dollar_vol": 8_000_000.0, "spread_bps": 28.0}
+    ) == ("TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True)
+
+    nvda_dec = evaluate_decisive_moment_and_quality(
+        {
+            "symbol": "NVDA",
+            "side": "BUY",
+            "last_price": 135.0,
+            "daily_change_pct": 4.2,
+            "tod_rvol": 4.8,
+            "dollar_vol": 450_000_000.0,
+            "spread_bps": 4.0,
+            "darkpool_trf_ratio": 0.50,
+            "vwap_dist_pct": 1.2,
+            "technical_alignment_score": 85.0,
+            "mtf_summary": {
+                "intervals_aligned_long": 5,
+                "mtf_alignment_score": 92.0,
+            },
+        }
+    )
+    assert nvda_dec["confidence_tier"] == "DECISIVE_TIER_S"
+    assert nvda_dec["decisive_confidence_score"] >= 85.0
+    assert nvda_dec["recommended_cash_alloc_pct"] == 20.0
+    assert nvda_dec["decisive_setup_mode"] == "MTF_CONFIDENT_MOVER_LONG"
+    assert nvda_dec["disarm_reasons"] == []
+
+    # Low-RVOL drift on Tier-1 must still disarm so Recall@Top15 isn't displaced by mega-cap drift.
+    nvda_drift = evaluate_decisive_moment_and_quality(
+        {
+            "symbol": "NVDA",
+            "side": "BUY",
+            "last_price": 135.0,
+            "daily_change_pct": 0.9,
+            "tod_rvol": 1.1,
+            "dollar_vol": 300_000_000.0,
+            "spread_bps": 4.0,
+            "mtf_summary": {"intervals_aligned_long": 2, "mtf_alignment_score": 45.0},
+        }
+    )
+    assert nvda_drift["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert nvda_drift["decisive_confidence_score"] < 65.0
+    assert nvda_drift["recommended_cash_alloc_pct"] == 0.0
+    assert nvda_drift["disarm_reasons"]
+
+    # Wide spread (>35 bps) or negative pre-wall edge disarms cleanly.
+    wide_disarm = evaluate_decisive_moment_and_quality(
+        {
+            "symbol": "MU",
+            "side": "BUY",
+            "last_price": 100.0,
+            "daily_change_pct": 4.0,
+            "tod_rvol": 4.0,
+            "dollar_vol": 60_000_000.0,
+            "spread_bps": 45.0,
+            "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+        }
+    )
+    assert wide_disarm["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert any("WIDE_SPREAD_NOISE" in r for r in wide_disarm["disarm_reasons"])
+    assert "NEGATIVE_PREWALL_EDGE" in wide_disarm["disarm_reasons"]
+
+    # Peak climax reverse inflection classifies as MTF_DECISIVE_REVERSE_SHORT.
+    rev_short = evaluate_decisive_moment_and_quality(
+        {
+            "symbol": "AMD",
+            "side": "SELL",
+            "last_price": 150.0,
+            "daily_change_pct": -4.0,
+            "tod_rvol": 4.2,
+            "dollar_vol": 180_000_000.0,
+            "spread_bps": 6.0,
+            "potential_category": "PARABOLIC_PEAK_REVERSAL",
+            "mtf_summary": {"intervals_aligned_short": 4, "mtf_alignment_score": 15.0},
+        }
+    )
+    assert rev_short["decisive_setup_mode"] == "MTF_DECISIVE_REVERSE_SHORT"
+    assert rev_short["decisive_confidence_score"] >= 70.0
+    assert rev_short["recommended_cash_alloc_pct"] in {10.0, 12.0, 20.0}
+
+    # Exact 0.0 mtf_alignment_score is 5/5 bearish (must NOT be treated as falsy -> 50.0).
+    bear_zero = evaluate_decisive_moment_and_quality(
+        {
+            "symbol": "NVDA",
+            "side": "SELL",
+            "last_price": 130.0,
+            "daily_change_pct": -4.5,
+            "tod_rvol": 4.8,
+            "dollar_vol": 400_000_000.0,
+            "spread_bps": 4.0,
+            "darkpool_trf_ratio": 0.48,
+            "vwap_dist_pct": -1.2,
+            "mtf_summary": {
+                "intervals_aligned_short": 5,
+                "mtf_alignment_score": 0.0,
+                "mtf_sync_state": "STRONG_SHORT",
+            },
+        }
+    )
+    assert bear_zero["confidence_tier"] == "DECISIVE_TIER_S"
+    assert bear_zero["decisive_confidence_score"] >= 85.0
+
+    # compute_first_hint_unusual_volume_movers forwards reversal & adverse flags cleanly.
+    fh_rev, _, _ = compute_first_hint_unusual_volume_movers(
+        [
+            {
+                "symbol": "AMD",
+                "exchange": "NASDAQ",
+                "last_price": 150.0,
+                "daily_change_pct": -4.0,
+                "dollar_vol": 180_000_000.0,
+                "spread_bps": 6.0,
+                "tod_rvol": 4.2,
+                "peak_confirmed": True,
+                "potential_category": "PARABOLIC_PEAK_REVERSAL",
+                "mtf_summary": {"intervals_aligned_short": 4, "mtf_alignment_score": 0.0},
+            }
+        ],
+        market_indicator_mtf_sync={"mtf_sync_state": "STRONG_LONG"},
+    )
+    assert len(fh_rev) == 1
+    assert fh_rev[0]["decisive_setup_mode"] == "MTF_DECISIVE_REVERSE_SHORT"
+    assert fh_rev[0]["disarm_reasons"] == []

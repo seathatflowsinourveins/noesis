@@ -19,6 +19,9 @@ i_vix     = input.string("TVC:VIX",    "Volatility Index (VIX)")
 i_tlt     = input.string("NASDAQ:TLT", "20Y Treasury Flight-to-Safety (TLT)")
 i_vix_def = input.float(25.0, "VIX Crash-Defensive Threshold", minval=15.0, maxval=60.0, step=0.5)
 i_show_disc = input.bool(true, "Plot Discrete Causal Regime Step (-1 / 0 / +1)")
+i_disarm_low_quality_alerts = input.bool(true, "Disarm Low-Quality False-Alarm Alerts")
+i_decisive_min_score = input.int(70, "Decisive-Moment Min Quality Score", minval=40, maxval=95, step=5)
+i_alert_cooldown_bars = input.int(5, "Decisive Alert Cooldown (Bars)", minval=1, maxval=60, step=1)
 
 int htf_idx = barstate.isrealtime ? 1 : 0
 
@@ -119,11 +122,22 @@ if barstate.islast
     table.cell(mkt, 0, 9, "MTF 1m/5m/15m/1h/1D", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(mkt, 1, 9, mtf_sync_txt,       bgcolor=mtf_bull_n >= 4 ? color.new(color.green, 65) : mtf_bull_n <= 1 ? color.new(color.red, 60) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
 
-// Non-Repainting Regime Shift Alert Conditions
-shift_crash = barstate.isconfirmed and macro_regime == -1 and nz(macro_regime[1], 0) != -1
-shift_bull  = barstate.isconfirmed and macro_regime == 1 and nz(macro_regime[1], 0) != 1
-vix_spike   = barstate.isconfirmed and bar_index > 0 and vix_high and not vix_high[1]
-sox_hedge   = barstate.isconfirmed and bar_index > 0 and sox_ok and sox_c < sox_vwap and sox_c < sox_sma50 and not (nz(sox_c[1], sox_c) < nz(sox_vwap[1], sox_vwap))
+// Non-Repainting Regime Shift Alert Conditions (with Decisive-Moment False-Alarm Disarm)
+int  mtf_dir_aligned = macro_regime == -1 ? (5 - mtf_bull_n) : mtf_bull_n
+float decisive_score = math.min(100.0, (macro_regime == -1 ? (100.0 - health_score) : health_score) * 0.55 + mtf_dir_aligned * 9.0)
+int  decisive_signal = macro_regime == 1 and decisive_score >= i_decisive_min_score ? 2 : macro_regime == -1 and decisive_score >= i_decisive_min_score ? -2 : 0
+bool raw_shift       = barstate.isconfirmed and (macro_regime != nz(macro_regime[1], 0))
+int  bars_since_reg  = ta.barssince(raw_shift[1])
+bool reg_cooldown_ok = na(bars_since_reg) or bars_since_reg >= i_alert_cooldown_bars
+bool reg_disarm_pass = not i_disarm_low_quality_alerts or (decisive_score >= i_decisive_min_score and reg_cooldown_ok)
+
+plot(decisive_score,         title="T0_PINE_SCREENER_DECISIVE_SCORE",  color=color.yellow, display=display.data_window)
+plot(float(decisive_signal), title="T0_PINE_SCREENER_DECISIVE_SIGNAL", color=color.lime,   display=display.data_window)
+
+shift_crash = barstate.isconfirmed and macro_regime == -1 and nz(macro_regime[1], 0) != -1 and reg_disarm_pass
+shift_bull  = barstate.isconfirmed and macro_regime == 1 and nz(macro_regime[1], 0) != 1 and reg_disarm_pass
+vix_spike   = barstate.isconfirmed and bar_index > 0 and vix_high and not vix_high[1] and (not i_disarm_low_quality_alerts or reg_cooldown_ok)
+sox_hedge   = barstate.isconfirmed and bar_index > 0 and sox_ok and sox_c < sox_vwap and sox_c < sox_sma50 and not (nz(sox_c[1], sox_c) < nz(sox_vwap[1], sox_vwap)) and (not i_disarm_low_quality_alerts or reg_cooldown_ok)
 
 alertcondition(shift_crash, title="Tier-0 Macro Regime -> CRASH DEFENSIVE (-1)", message="T0_MKT_STATUS shifted to CRASH DEFENSIVE (-1): DIRECT_SHORT_ETB / BUY SOXS or SQQQ")
 alertcondition(shift_bull,  title="Tier-0 Macro Regime -> RISK-ON (+1)",         message="T0_MKT_STATUS shifted to RISK-ON (+1): Long Extreme Movers / VCP / EP Active")
