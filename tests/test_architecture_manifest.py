@@ -1515,6 +1515,8 @@ def test_wave13_adr0041_and_sota_grand_ranking_metadata() -> None:
     )
     assert w13["nautilus_engine_mcp_tools_count"] == 12
     assert w13["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
+    assert w13["wave3_mega_trend_and_dual_lists"]["reto_early_rocket_thin_adv20_tier3_cap"] is True
+    assert w13["wave3_mega_trend_and_dual_lists"]["exit_reserve_rpm_min"] == 100
     assert w13["paper_only"] is True
     assert w13["live_execution_enabled"] is False
     assert w13["semi_auto_confirmed"] is False

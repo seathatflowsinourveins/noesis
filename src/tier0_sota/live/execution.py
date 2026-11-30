@@ -9860,7 +9860,23 @@ def run_execution(
         micro_live_active = is_live and not dyn_live_active and is_live_micro_1share_enabled()
         submit_conf_risk_pct: Decimal | None = None
         submit_conf_notional_pct: Decimal | None = None
-        submit_quality_tier: str | None = str(decisive.get("symbol_quality_tier") or "") or None
+        has_explicit_qual = bool(
+            row.get("symbol_quality_tier")
+            or row.get("thin_prior_adv20") is True
+            or row.get("early_momentum_rocket") is True
+            or row.get("dollar_volume") is not None
+            or row.get("dollar_vol") is not None
+            or row.get("spread_bps") is not None
+        )
+        submit_quality_tier: str | None = (
+            str(decisive.get("symbol_quality_tier") or "") or None
+            if (
+                not bool(decisive.get("legacy_fallback", False))
+                or has_explicit_qual
+                or dyn_live_active
+            )
+            else None
+        )
         if dyn_live_active:
             if int(coverage_summary.get("unprotected_shares_count", 0)) != 0:
                 return
@@ -10465,7 +10481,9 @@ def run_execution(
                         subscribe(added)
                     if removed := watching - desired:
                         for stream in streams.values():
-                            stream.unsubscribe_trades(*sorted(removed))
+                            unsub = getattr(stream, "unsubscribe_trades", None)
+                            if callable(unsub):
+                                unsub(*sorted(removed))
                         watching.difference_update(removed)
                 if not pending:
                     for future in market_futures:

@@ -4427,8 +4427,13 @@ class ExtremeMoverScanner:
                 and dollar_vol >= self.early_mover_min_dollar_vol
             )
             if (
-                (early_move_ok or large_cap_early_ok or flagship_early_ok or landscape_rocket_ok)
-                and (vwap_aligned or early_rocket_flag)
+                (
+                    early_move_ok
+                    or large_cap_early_ok
+                    or flagship_early_ok
+                    or (landscape_rocket_ok and abs(daily_pct) < 25.0)
+                )
+                and vwap_aligned
                 and spread_ok_early
             ):
                 open_expand = (

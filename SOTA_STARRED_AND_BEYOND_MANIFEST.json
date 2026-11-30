@@ -2350,6 +2350,22 @@
     },
     "nautilus_engine_mcp_tools_count": 12,
     "pinescript_mcp_pypi_pin": "pinescript-mcp==0.7.7",
+    "wave3_mega_trend_and_dual_lists": {
+      "mega_trend_tiers": [
+        "UNANIMOUS_5_OF_5_MEGA_TREND",
+        "STRONG_4_OF_5_MEGA_TREND",
+        "MIXED_MTF"
+      ],
+      "dual_tv_watchlists": [
+        "tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "tier0_sota_tv_high_liq_mid_large_caps_live.txt"
+      ],
+      "reto_early_rocket_thin_adv20_tier3_cap": true,
+      "landscape_rocket_cadence_secs": 0.6,
+      "mid_large_cap_cadence_secs": 0.75,
+      "workflow_manifest_gain_protect_model": "GrandRankingGainProtectV1",
+      "exit_reserve_rpm_min": 100
+    },
     "paper_only": true,
     "live_execution_enabled": false,
     "semi_auto_confirmed": false,

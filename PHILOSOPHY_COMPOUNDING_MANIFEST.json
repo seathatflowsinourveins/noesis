@@ -250,6 +250,7 @@
         "just test tests/test_nonstop_compounding_loop.py",
         "just test tests/test_grand_market_ranking.py",
         "just test tests/test_mtf_volume_auto_leverage.py",
+        "just test tests/test_1000rpm_lossless_workflow_manifest.py",
         "just z3",
         "just crosshair",
         "just mcp-smoke"
@@ -375,6 +376,8 @@
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_layout_blueprints.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\TV_LAYOUT_AND_PRESET_QUICKSTART.md",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_watchlists_live.txt",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_high_liq_mid_large_caps_live.txt",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_watchlist_sync_payload.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_grand_rank_alerts.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_mcp_sync_receipt.json",

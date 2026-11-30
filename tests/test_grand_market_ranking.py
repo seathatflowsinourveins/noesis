@@ -798,10 +798,14 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
         now_utc=now_utc,
     )
     wl_txt = (tv_pack / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
-    assert "###00_GRAND_RANK_TOP_DECISIVE" in wl_txt
-    assert "###02_DECISIVE_REVERSAL_WATCH" in wl_txt
+    assert "###00_GRAND_RANK_MEGA_TREND_TOP" in wl_txt
+    assert "###01_LANDSCAPE_EXTREME_MOVERS" in wl_txt
+    assert "###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS" in wl_txt
+    assert "###03_DECISIVE_REVERSAL_WATCH" in wl_txt
     assert "NASDAQ:NVDA" in wl_txt
     assert "NASDAQ:MU" not in wl_txt
+    assert (tv_pack / "tier0_sota_tv_landscape_extreme_movers_live.txt").is_file()
+    assert (tv_pack / "tier0_sota_tv_high_liq_mid_large_caps_live.txt").is_file()
 
     bp = json.loads((tv_pack / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
     assert bp["primary_focus_symbol"] == "NASDAQ:NVDA"
@@ -810,7 +814,18 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
     assert alerts_doc["live_execution_enabled"] is False
     assert alerts_doc["unprotected_shares_count"] == 0
 
-    # 3) FastMCP snapshot reads confined manifests & surfaces unified Grand Ranking + sync status.
+    # 3) 1000 RPM workflow manifest consumes grand_market_ranking_manifest.json cleanly.
+    from tier0_sota.live import workflow_manifest
+
+    wf_path = manifests / "1000rpm_lossless_workflow_manifest.json"
+    _wf_out, wf_doc = workflow_manifest.write_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path, manifest_dir=manifests, output_path=wf_path, now_utc=now_utc
+    )
+    assert wf_doc["grand_ranking_gain_protect"]["available"] is True
+    assert wf_doc["grand_ranking_gain_protect"]["exit_reserve_rpm"] >= 100
+    assert wf_doc["grand_ranking_gain_protect"]["unprotected_shares_count"] == 0
+
+    # 4) FastMCP snapshot reads confined manifests & surfaces unified Grand Ranking + sync status.
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     snap = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
     assert snap["ok"] is True
@@ -819,6 +834,10 @@ def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
     assert snap["live_execution_enabled"] is False
     assert snap["grand_market_ranking"]["present"] is True
     assert snap["grand_market_ranking"]["summary"]["primary_focus_symbol"] == "NVDA"
+    assert snap["mega_trend_mtf_unanimous"]
+    assert snap["landscape_extreme_movers"]
+    assert snap["lossless_high_liq_mid_large_caps"]
+    assert snap["lossless_1000rpm_gain_protect"]["available"] is True
     assert snap["decisive_summary"]["primary_focus_symbol"] == "NVDA"
     assert snap["approaching_reversals"][0]["symbol"] == "AMD"
     assert snap["tv_sync_status"]["grand_rank_alerts_count"] == alerts_doc["alerts_count"]

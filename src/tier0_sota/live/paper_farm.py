@@ -3320,12 +3320,21 @@ def resolve_lane_entry_plan(
         opportunity.session,
     ) != (source, side, session):
         raise ValueError("Opportunity confidence does not match requested symbol, side and session")
-    wave3_ctx = _resolve_wave3_mega_trend_context(
-        market_rows.get(source, {}), decisive_decision=decisive_decision
-    )
+    src_row = market_rows.get(source, {})
+    wave3_ctx = _resolve_wave3_mega_trend_context(src_row, decisive_decision=decisive_decision)
     eff_qual_tier = str(wave3_ctx["symbol_quality_tier"])
+    is_legacy_fallback = isinstance(decisive_decision, Mapping) and bool(
+        decisive_decision.get("legacy_fallback", False)
+    )
+    has_explicit_qual_evidence = bool(
+        wave3_ctx["thin_prior_adv20"]
+        or wave3_ctx["early_momentum_rocket"]
+        or src_row.get("symbol_quality_tier")
+        or _extract_dollar_vol_decimal(src_row) is not None
+        or _opt_dec(src_row.get("spread_bps")) is not None
+    )
     is_tier3_capped = eff_qual_tier == _QUALITY_TIER_3 and (
-        decisive_decision is not None
+        (decisive_decision is not None and (not is_legacy_fallback or has_explicit_qual_evidence))
         or bool(wave3_ctx["thin_prior_adv20"])
         or bool(wave3_ctx["early_momentum_rocket"])
     )
@@ -3470,7 +3479,8 @@ def resolve_lane_entry_plan(
         dec_score = _opt_dec(decisive_decision.get("decisive_confidence_score"))
         dec_mode = str(decisive_decision.get("decisive_setup_mode") or "") or None
         dec_conf_tier = str(decisive_decision.get("confidence_tier") or "") or None
-        dec_qual_tier = str(decisive_decision.get("symbol_quality_tier") or "") or None
+        if not bool(decisive_decision.get("legacy_fallback", False)) or has_explicit_qual_evidence:
+            dec_qual_tier = str(decisive_decision.get("symbol_quality_tier") or "") or None
         if not bool(decisive_decision.get("legacy_fallback", False)):
             dyn = resolve_dynamic_confidence_sizing(
                 decisive_decision,
