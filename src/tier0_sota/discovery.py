@@ -275,7 +275,9 @@ def _combine_sym_regimes(vals: Sequence[int]) -> int:
         return 0
     if max(vals) <= -1 or (min(vals) < 0 and max(vals) <= 0):
         return -1
-    return int(min(vals) >= 1)
+    if min(vals) >= 0 and sum(1 for v in vals if v >= 1) > len(vals) / 2:
+        return 1
+    return 0
 
 
 class MarketRegimeActorConfig(DataActorConfig):
@@ -421,7 +423,8 @@ def compute_causal_market_regime(market_bars_df: pl.DataFrame, **o: Any) -> dict
         s_hi = ((cl > mas) & (cl > vws) & (wrs >= bull_thr)).astype(int)
         s_reg = np.where((cl < mas) & (cl < vws) & (wrs <= crash_thr), -1, s_hi)
         dn_c = (wrs <= -cal_thr) | ((cl < mas) & (mrcs == 1)) | dr_dn
-        up_c = (cl > mas) & ((wrs >= 0.5 * cal_thr) | (mrcs == 1))
+        eff_bull_thr = min(bull_thr, max(1e-4, 0.5 * cal_thr))
+        up_c = (cl > mas) & ((wrs >= eff_bull_thr) | (mrcs == 1))
         p_reg = np.where((cl < vws) & dn_c, -1, ((cl > vws) & up_c).astype(int))
         regs = np.where(np.arange(sdf.height) < WARMUP_BARS, s_reg, p_reg)
         if vix_ts.size:
@@ -1646,14 +1649,29 @@ def compute_causal_technical_alignment(
     )
     is_bull = eff_move >= 0.0
 
-    # Causal session VWAP strictly over bars[0..n-1]
+    # Causal session VWAP & swing-extreme Anchored VWAP (AVWAP) strictly over bars[0..n-1]
     pv_sum = 0.0
     v_sum = 0.0
+    tps: list[float] = []
+    anchor_idx = 0
+    best_lo = math.inf
+    best_hi = -math.inf
     for i in range(n):
         tp = (hi[i] + lo[i] + cl[i]) / 3.0
+        tps.append(tp)
         pv_sum += tp * vo[i]
         v_sum += vo[i]
+        if is_bull and lo[i] < best_lo:
+            best_lo = lo[i]
+            anchor_idx = i
+        elif (not is_bull) and hi[i] > best_hi:
+            best_hi = hi[i]
+            anchor_idx = i
     vwap = pv_sum / v_sum if v_sum > 0.0 else last_c
+    avwap_pv = sum(tps[j] * vo[j] for j in range(anchor_idx, n))
+    avwap_v = sum(vo[j] for j in range(anchor_idx, n))
+    avwap = avwap_pv / avwap_v if avwap_v > 0.0 else vwap
+    avwap_dist_pct = ((last_c / avwap) - 1.0) * 100.0 if avwap > 0.0 else 0.0
     cum_dvol = v_sum * last_c
 
     ema_fast = _causal_ema_last(cl, 5)
@@ -1668,6 +1686,21 @@ def compute_causal_technical_alignment(
             n == 1
             or (is_bull and (lo[-1] <= vwap * 1.002 or cl[-2] <= vwap))
             or ((not is_bull) and (hi[-1] >= vwap * 0.998 or cl[-2] >= vwap))
+        )
+    )
+    look_lo = min(lo[max(0, n - 5) :])
+    look_hi = max(hi[max(0, n - 5) :])
+    anchor_ref = max(vwap, avwap) if is_bull else min(vwap, avwap)
+    avwap_reclaim_pullback = bool(
+        n >= 3
+        and (
+            (is_bull and last_c >= avwap and last_c >= vwap and look_lo <= anchor_ref * 1.003)
+            or (
+                (not is_bull)
+                and last_c <= avwap
+                and last_c <= vwap
+                and look_hi >= anchor_ref * 0.997
+            )
         )
     )
     ema_aligned = (last_c >= ema_fast >= ema_slow) if is_bull else (last_c <= ema_fast <= ema_slow)
@@ -1741,6 +1774,10 @@ def compute_causal_technical_alignment(
     return {
         "technical_alignment_score": tech_score,
         "vwap": round(vwap, 4),
+        "avwap": round(avwap, 4),
+        "avwap_dist_pct": round(avwap_dist_pct, 3),
+        "avwap_reclaim": avwap_reclaim_pullback or vwap_reclaim,
+        "avwap_reclaim_pullback": avwap_reclaim_pullback,
         "ema_fast": round(ema_fast, 4),
         "ema_slow": round(ema_slow, 4),
         "vwap_reclaim": vwap_reclaim,
