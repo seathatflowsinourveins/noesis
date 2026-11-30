@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -880,11 +880,802 @@ def to_tv_watchlist_conviction_overlay(
     }
 
 
+# ---------------------------------------------------------------------------
+# ADR-0036: Broker-Aware FINRA 4210 Margin Affordability, RTH House-Money
+# Tranche Pyramiding & 15:50 ET Reg-T EOD Trim Kernel (exact Decimal)
+# ---------------------------------------------------------------------------
+
+FINRA_LONG_MMR_PER_LEVERAGE: Decimal = Decimal("0.25")
+FINRA_SHORT_MMR_PER_LEVERAGE: Decimal = Decimal("0.30")
+DEFAULT_STANDARD_LONG_MMR: Decimal = Decimal("0.30")
+DEFAULT_STANDARD_SHORT_MMR: Decimal = Decimal("0.50")
+DEFAULT_REGT_OVERNIGHT_MULT: Decimal = Decimal("2.00")
+DEFAULT_RTH_INTRADAY_MAX_MULT: Decimal = Decimal("4.00")
+DEFAULT_EOD_REGT_TRIM_MINUTE_ET: int = 15 * 60 + 50
+DEFAULT_PYRAMID_MAX_SPREAD_BPS: Decimal = Decimal("6.0")
+DEFAULT_PYRAMID_SLIP_BUFFER_PCT: Decimal = Decimal("0.0010")
+DEFAULT_PYRAMID_FEE_BUFFER_PCT: Decimal = Decimal("0.0010")
+
+
+def _parse_decimal_opt(value: Any) -> Decimal | None:
+    """Parse an arbitrary broker/mock value into a finite Decimal, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        dec = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _normalize_symbol_str(value: Any) -> str:
+    """Normalize and validate an uppercase US equity/ETF ticker symbol."""
+    sym = str(value).strip().upper()
+    if not _SYMBOL_RE.match(sym):
+        raise ValueError(f"Invalid US equity symbol: {value!r}")
+    return sym
+
+
+def _lookup_proxy_leverage(
+    sym: str,
+    proxy_registry: Mapping[str, LeveragedProxySpec] | None = None,
+) -> tuple[bool, bool, Decimal]:
+    """Return (is_leveraged_or_inverse, is_inverse_proxy, etf_leverage_factor) for a symbol."""
+    registry = VERIFIED_LEVERAGED_PROXY_MAP if proxy_registry is None else proxy_registry
+    for spec in registry.values():
+        if spec.long_proxy and spec.long_proxy.strip().upper() == sym:
+            return True, False, spec.long_leverage
+        if spec.short_proxy and spec.short_proxy.strip().upper() == sym:
+            return True, True, spec.short_leverage
+    return False, False, _ONE
+
+
+class BrokerMarginSnapshot(BaseModel):
+    """Exact-Decimal snapshot of broker account margin & buying-power headroom."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    equity_usd: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    last_equity_usd: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    buying_power_usd: Decimal = Field(allow_inf_nan=False)
+    effective_buying_power_usd: Decimal = Field(allow_inf_nan=False)
+    regt_buying_power_usd: Decimal = Field(allow_inf_nan=False)
+    non_marginable_buying_power_usd: Decimal | None = Field(default=None, allow_inf_nan=False)
+    multiplier: Decimal = Field(default=Decimal("1"), ge=_ZERO, allow_inf_nan=False)
+    initial_margin_usd: Decimal = Field(default=Decimal("0"), ge=_ZERO, allow_inf_nan=False)
+    maintenance_margin_usd: Decimal = Field(default=Decimal("0"), ge=_ZERO, allow_inf_nan=False)
+    sma_usd: Decimal = Field(default=Decimal("0"), allow_inf_nan=False)
+    intraday_margin_active: bool = False
+
+
+class AssetMarginPolicy(BaseModel):
+    """FINRA Rule 4210 / Reg Notice 09-53 & broker per-asset maintenance margin policy."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    marginable: bool
+    is_leveraged_or_inverse: bool
+    etf_leverage_factor: Decimal = Field(ge=_ONE, allow_inf_nan=False)
+    broker_mmr: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    finra_floor_mmr: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    effective_mmr: Decimal = Field(gt=_ZERO, le=_ONE, allow_inf_nan=False)
+    max_asset_notional_mult: Decimal = Field(ge=_ONE, allow_inf_nan=False)
+    cash_only: bool
+
+
+class MarginAffordabilityDecision(BaseModel):
+    """Result of fail-closed session + asset + account buying-power affordability check."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    session: str
+    entry_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    requested_qty: int = Field(ge=0)
+    max_affordable_qty: int = Field(ge=0)
+    capped_qty: int = Field(ge=0)
+    allowed: bool
+    reason: str
+    effective_mmr: Decimal = Field(gt=_ZERO, le=_ONE, allow_inf_nan=False)
+    max_asset_notional_mult: Decimal = Field(ge=_ONE, allow_inf_nan=False)
+    effective_notional_mult_cap: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    session_buying_power_usd: Decimal = Field(allow_inf_nan=False)
+    max_affordable_notional_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    existing_symbol_notional_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    is_leveraged_or_inverse: bool
+
+
+class HouseMoneyPyramidInput(BaseModel):
+    """Strict input contract for RTH house-money tranche pyramiding."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    session: str
+    equity_usd: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    start_equity_usd: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    existing_qty: int = Field(ge=1)
+    avg_entry_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    current_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    current_stop_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    current_lock_tier: int = Field(ge=0)
+    unprotected_shares_count: int = Field(default=0, ge=0)
+    already_realized_pnl_usd: Decimal = Field(default=Decimal("0"), allow_inf_nan=False)
+    macro_regime: Literal[-1, 0, 1]
+    crash_detected: bool = False
+    stress_vix_level: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    research_conviction_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    target_vol_annual: Decimal = Field(default=Decimal("0.20"), gt=_ZERO, allow_inf_nan=False)
+    realized_vol_annual: Decimal = Field(default=Decimal("0.15"), gt=_ZERO, allow_inf_nan=False)
+    natr_pct: Decimal = Field(
+        default=Decimal("0.0120"), ge=_ZERO, le=Decimal("0.50"), allow_inf_nan=False
+    )
+    spread_bps: Decimal = Field(default=Decimal("3.0"), ge=_ZERO, allow_inf_nan=False)
+    minute_of_day_et: int = Field(default=11 * 60, ge=0, le=24 * 60)
+    is_leveraged_or_inverse: bool = False
+    tranche_risk_per_trade_pct: Decimal = Field(
+        default=Decimal("0.0050"), gt=_ZERO, le=_ONE, allow_inf_nan=False
+    )
+    tranche_max_notional_pct: Decimal = Field(
+        default=Decimal("1.00"), gt=_ZERO, le=Decimal("1.00"), allow_inf_nan=False
+    )
+    max_cumulative_notional_mult: Decimal = Field(
+        default=DEFAULT_RTH_INTRADAY_MAX_MULT,
+        gt=_ZERO,
+        le=Decimal("4.00"),
+        allow_inf_nan=False,
+    )
+    max_spread_bps: Decimal = Field(
+        default=DEFAULT_PYRAMID_MAX_SPREAD_BPS, ge=_ZERO, allow_inf_nan=False
+    )
+    slip_buffer_pct: Decimal = Field(
+        default=DEFAULT_PYRAMID_SLIP_BUFFER_PCT, ge=_ZERO, lt=_ONE, allow_inf_nan=False
+    )
+    fee_buffer_pct: Decimal = Field(
+        default=DEFAULT_PYRAMID_FEE_BUFFER_PCT, ge=_ZERO, lt=_ONE, allow_inf_nan=False
+    )
+    paper_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return _normalize_symbol_str(value)
+
+
+class HouseMoneyPyramidPlan(BaseModel):
+    """Exact pooled-risk & margin-bounded output of RTH house-money tranche evaluation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    allowed: bool
+    blocked_reason: str | None = None
+    add_qty: int = Field(ge=0)
+    total_qty_after: int = Field(ge=1)
+    tranche_stop_price: Decimal | None = Field(default=None, gt=_ZERO, allow_inf_nan=False)
+    pooled_stop_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    pooled_avg_entry_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    worst_case_pooled_loss_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    worst_case_account_drawdown_pct: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    cumulative_notional_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    cumulative_notional_mult: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    requires_eod_regt_trim: bool
+    unprotected_shares_count: Literal[0] = 0
+
+
+class RegTCloseTrimPlan(BaseModel):
+    """15:50 ET Reg-T overnight cap trim plan preserving exact share-ceiling compliance."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    current_qty: int = Field(ge=0)
+    mark_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    current_notional_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    regt_overnight_notional_cap_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    trim_required: bool
+    trim_qty: int = Field(ge=0)
+    remaining_qty: int = Field(ge=0)
+    remaining_notional_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    reason: str
+    unprotected_shares_count: Literal[0] = 0
+
+
+def extract_broker_margin_snapshot(account: Any) -> BrokerMarginSnapshot | None:
+    """Extract an exact-Decimal BrokerMarginSnapshot from an Alpaca TradeAccount or stub.
+
+    Resilient to ``daytrading_buying_power=None`` (Alpaca 2026-07-06 API migration).
+    Returns ``None`` when finite positive equity is absent or none of the four buying-power
+    fields are present and non-None (preserving backward compatibility with minimal stubs).
+    """
+    if account is None:
+        return None
+    equity_usd = _parse_decimal_opt(getattr(account, "equity", None))
+    if equity_usd is None or equity_usd <= _ZERO:
+        return None
+
+    buying_power = _parse_decimal_opt(getattr(account, "buying_power", None))
+    effective_buying_power = _parse_decimal_opt(getattr(account, "effective_buying_power", None))
+    regt_buying_power = _parse_decimal_opt(getattr(account, "regt_buying_power", None))
+    non_marginable_bp = _parse_decimal_opt(getattr(account, "non_marginable_buying_power", None))
+
+    if (
+        buying_power is None
+        and effective_buying_power is None
+        and regt_buying_power is None
+        and non_marginable_bp is None
+    ):
+        return None
+
+    bp = next(
+        val
+        for val in (buying_power, effective_buying_power, regt_buying_power, non_marginable_bp)
+        if val is not None
+    )
+    eff_bp = effective_buying_power if effective_buying_power is not None else bp
+    if regt_buying_power is not None:
+        regt_bp = regt_buying_power
+    elif non_marginable_bp is not None:
+        regt_bp = non_marginable_bp
+    else:
+        regt_bp = min(bp, equity_usd * DEFAULT_REGT_OVERNIGHT_MULT)
+
+    last_equity_raw = _parse_decimal_opt(getattr(account, "last_equity", None))
+    last_equity_usd = (
+        last_equity_raw if last_equity_raw is not None and last_equity_raw >= _ZERO else None
+    )
+    multiplier_raw = _parse_decimal_opt(getattr(account, "multiplier", None))
+    multiplier = multiplier_raw if multiplier_raw is not None and multiplier_raw >= _ZERO else _ONE
+    initial_margin_raw = _parse_decimal_opt(getattr(account, "initial_margin", None))
+    initial_margin_usd = (
+        initial_margin_raw
+        if initial_margin_raw is not None and initial_margin_raw >= _ZERO
+        else _ZERO
+    )
+    maint_margin_raw = _parse_decimal_opt(getattr(account, "maintenance_margin", None))
+    maintenance_margin_usd = (
+        maint_margin_raw if maint_margin_raw is not None and maint_margin_raw >= _ZERO else _ZERO
+    )
+    sma_raw = _parse_decimal_opt(getattr(account, "sma", None))
+    sma_usd = sma_raw if sma_raw is not None else _ZERO
+
+    intraday_margin_active = multiplier > Decimal("2") and equity_usd >= Decimal("2000")
+
+    return BrokerMarginSnapshot(
+        equity_usd=equity_usd,
+        last_equity_usd=last_equity_usd,
+        buying_power_usd=bp,
+        effective_buying_power_usd=eff_bp,
+        regt_buying_power_usd=regt_bp,
+        non_marginable_buying_power_usd=non_marginable_bp,
+        multiplier=multiplier,
+        initial_margin_usd=initial_margin_usd,
+        maintenance_margin_usd=maintenance_margin_usd,
+        sma_usd=sma_usd,
+        intraday_margin_active=intraday_margin_active,
+    )
+
+
+def extract_asset_margin_policy(
+    asset: Any,
+    *,
+    side: _risk.Side = "LONG",
+    symbol: str | None = None,
+    proxy_registry: Mapping[str, LeveragedProxySpec] | None = None,
+) -> AssetMarginPolicy:
+    """Compute effective maintenance margin and notional multiplier cap under FINRA 4210."""
+    if side not in ("LONG", "SHORT"):
+        raise ValueError(f"Unsupported side: {side!r}")
+    raw_sym = symbol if symbol is not None else getattr(asset, "symbol", "")
+    sym = _normalize_symbol_str(raw_sym)
+
+    is_leveraged_or_inverse, is_inverse_proxy, etf_leverage_factor = _lookup_proxy_leverage(
+        sym, proxy_registry
+    )
+
+    raw_marginable = getattr(asset, "marginable", None) if asset is not None else None
+    marginable = raw_marginable is not False
+
+    if not marginable:
+        broker_mmr = Decimal("1.00")
+    else:
+        primary_attr = "margin_requirement_long" if side == "LONG" else "margin_requirement_short"
+        parsed_mmr = (
+            _parse_decimal_opt(getattr(asset, primary_attr, None)) if asset is not None else None
+        )
+        if parsed_mmr is None and asset is not None:
+            parsed_mmr = _parse_decimal_opt(getattr(asset, "maintenance_margin_requirement", None))
+        if parsed_mmr is None:
+            broker_mmr = DEFAULT_STANDARD_LONG_MMR if side == "LONG" else DEFAULT_STANDARD_SHORT_MMR
+        else:
+            normalized = parsed_mmr / Decimal("100") if parsed_mmr > _ONE else parsed_mmr
+            broker_mmr = min(_ONE, max(_ZERO, normalized))
+
+    if is_leveraged_or_inverse:
+        per_lev_mmr = (
+            FINRA_SHORT_MMR_PER_LEVERAGE
+            if (side == "SHORT" or is_inverse_proxy)
+            else FINRA_LONG_MMR_PER_LEVERAGE
+        )
+        finra_floor_mmr = min(_ONE, per_lev_mmr * etf_leverage_factor)
+    else:
+        finra_floor_mmr = (
+            FINRA_LONG_MMR_PER_LEVERAGE if side == "LONG" else FINRA_SHORT_MMR_PER_LEVERAGE
+        )
+
+    effective_mmr = min(_ONE, max(broker_mmr, finra_floor_mmr))
+    cash_only = (not marginable) or (effective_mmr >= _ONE)
+    max_asset_notional_mult = (_ONE / effective_mmr).quantize(_Q4, rounding=ROUND_FLOOR)
+
+    return AssetMarginPolicy(
+        symbol=sym,
+        side=side,
+        marginable=marginable,
+        is_leveraged_or_inverse=is_leveraged_or_inverse,
+        etf_leverage_factor=etf_leverage_factor,
+        broker_mmr=broker_mmr,
+        finra_floor_mmr=finra_floor_mmr,
+        effective_mmr=effective_mmr,
+        max_asset_notional_mult=max_asset_notional_mult,
+        cash_only=cash_only,
+    )
+
+
+def evaluate_broker_margin_affordability(
+    *,
+    snapshot: BrokerMarginSnapshot,
+    asset_policy: AssetMarginPolicy,
+    session: str,
+    entry_price: Decimal,
+    requested_qty: int,
+    existing_symbol_notional_usd: Decimal = Decimal("0"),
+    disallow_leveraged_etf_margin: bool = True,
+) -> MarginAffordabilityDecision:
+    """Evaluate fail-closed broker margin affordability across session & FINRA 4210 bounds."""
+    entry = _risk._validate_positive_decimal(entry_price, "entry_price")
+    if isinstance(requested_qty, bool) or requested_qty < 0:
+        raise ValueError(f"requested_qty must be >= 0, got {requested_qty!r}")
+    existing_notional = _risk._validate_finite_decimal(
+        existing_symbol_notional_usd, "existing_symbol_notional_usd"
+    )
+    if existing_notional < _ZERO:
+        raise ValueError(f"existing_symbol_notional_usd must be >= 0, got {existing_notional!r}")
+
+    session_norm = str(session).strip().upper()
+    if session_norm == "CLOSED":
+        return MarginAffordabilityDecision(
+            symbol=asset_policy.symbol,
+            side=asset_policy.side,
+            session=session_norm,
+            entry_price=entry,
+            requested_qty=requested_qty,
+            max_affordable_qty=0,
+            capped_qty=0,
+            allowed=False,
+            reason="SESSION_CLOSED",
+            effective_mmr=asset_policy.effective_mmr,
+            max_asset_notional_mult=asset_policy.max_asset_notional_mult,
+            effective_notional_mult_cap=_ZERO,
+            session_buying_power_usd=_ZERO,
+            max_affordable_notional_usd=_ZERO,
+            existing_symbol_notional_usd=existing_notional,
+            is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
+        )
+
+    if asset_policy.cash_only:
+        session_bp = (
+            snapshot.non_marginable_buying_power_usd
+            if snapshot.non_marginable_buying_power_usd is not None
+            else min(snapshot.equity_usd, snapshot.effective_buying_power_usd)
+        )
+        eff_mult = Decimal("1.00")
+        max_notional = max(_ZERO, min(session_bp, snapshot.equity_usd))
+    else:
+        eff_mult = asset_policy.max_asset_notional_mult
+        if asset_policy.is_leveraged_or_inverse and disallow_leveraged_etf_margin:
+            eff_mult = min(eff_mult, Decimal("1.00"))
+        if session_norm != "RTH":
+            session_bp = min(snapshot.regt_buying_power_usd, snapshot.effective_buying_power_usd)
+            eff_mult = min(eff_mult, DEFAULT_REGT_OVERNIGHT_MULT)
+        else:
+            session_bp = snapshot.effective_buying_power_usd
+            if snapshot.multiplier > _ZERO:
+                eff_mult = min(eff_mult, snapshot.multiplier)
+        max_notional = max(_ZERO, min(session_bp, snapshot.equity_usd * eff_mult))
+
+    remaining_notional = max(_ZERO, max_notional - existing_notional)
+    max_affordable_qty = int((remaining_notional / entry).to_integral_value(rounding=ROUND_FLOOR))
+    capped_qty = min(requested_qty, max_affordable_qty)
+    allowed = requested_qty > 0 and requested_qty <= max_affordable_qty
+
+    if allowed:
+        reason = "OK"
+    else:
+        total_requested_notional = existing_notional + Decimal(requested_qty) * entry
+        equity_mult_cap = snapshot.equity_usd * eff_mult
+        if asset_policy.cash_only and total_requested_notional > snapshot.equity_usd:
+            reason = "NON_MARGINABLE_CASH_ONLY_CAP"
+        elif (
+            asset_policy.is_leveraged_or_inverse
+            and total_requested_notional > equity_mult_cap
+            and (disallow_leveraged_etf_margin or session_bp >= total_requested_notional)
+        ):
+            reason = "LEVERAGED_ETF_MARGIN_CAPPED"
+        elif session_norm != "RTH" and (
+            total_requested_notional > equity_mult_cap
+            or snapshot.regt_buying_power_usd < total_requested_notional
+        ):
+            reason = "EXTENDED_HOURS_REGT_CAP"
+        else:
+            reason = "INSUFFICIENT_BUYING_POWER"
+
+    return MarginAffordabilityDecision(
+        symbol=asset_policy.symbol,
+        side=asset_policy.side,
+        session=session_norm,
+        entry_price=entry,
+        requested_qty=requested_qty,
+        max_affordable_qty=max_affordable_qty,
+        capped_qty=capped_qty,
+        allowed=allowed,
+        reason=reason,
+        effective_mmr=asset_policy.effective_mmr,
+        max_asset_notional_mult=asset_policy.max_asset_notional_mult,
+        effective_notional_mult_cap=eff_mult.quantize(_Q4, rounding=ROUND_FLOOR),
+        session_buying_power_usd=session_bp,
+        max_affordable_notional_usd=max_notional,
+        existing_symbol_notional_usd=existing_notional,
+        is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
+    )
+
+
+def _compute_pooled_loss_and_dd(
+    *,
+    req: HouseMoneyPyramidInput,
+    pooled_stop: Decimal,
+    add_qty: int,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Compute (worst_exit, pooled_loss_usd, total_dd_pct) for an existing + add tranche."""
+    worst_exit = (
+        pooled_stop * (_ONE - req.slip_buffer_pct)
+        if req.side == "LONG"
+        else pooled_stop * (_ONE + req.slip_buffer_pct)
+    )
+    existing_pnl = Decimal(req.existing_qty) * (
+        (worst_exit - req.avg_entry_price)
+        if req.side == "LONG"
+        else (req.avg_entry_price - worst_exit)
+    )
+    tranche_pnl = Decimal(add_qty) * (
+        (worst_exit - req.current_price) if req.side == "LONG" else (req.current_price - worst_exit)
+    )
+    pooled_loss_usd = max(_ZERO, -(existing_pnl + tranche_pnl))
+    prior_loss_usd = max(_ZERO, -req.already_realized_pnl_usd)
+    total_dd_pct = (prior_loss_usd + pooled_loss_usd) / req.start_equity_usd
+    return worst_exit, pooled_loss_usd, total_dd_pct
+
+
+def _blocked_pyramid_plan(
+    req: HouseMoneyPyramidInput,
+    reason: str,
+    *,
+    tranche_stop_price: Decimal | None = None,
+    pooled_stop_price: Decimal | None = None,
+) -> HouseMoneyPyramidPlan:
+    eff_pooled_stop = pooled_stop_price if pooled_stop_price is not None else req.current_stop_price
+    _, pooled_loss_usd, total_dd_pct = _compute_pooled_loss_and_dd(
+        req=req, pooled_stop=eff_pooled_stop, add_qty=0
+    )
+    cum_notional = (Decimal(req.existing_qty) * req.current_price).quantize(
+        _Q4, rounding=ROUND_HALF_UP
+    )
+    cum_mult = (cum_notional / req.equity_usd).quantize(_Q4, rounding=ROUND_HALF_UP)
+    return HouseMoneyPyramidPlan(
+        symbol=req.symbol,
+        side=req.side,
+        allowed=False,
+        blocked_reason=reason,
+        add_qty=0,
+        total_qty_after=req.existing_qty,
+        tranche_stop_price=tranche_stop_price,
+        pooled_stop_price=eff_pooled_stop,
+        pooled_avg_entry_price=req.avg_entry_price.quantize(_Q4, rounding=ROUND_HALF_UP),
+        worst_case_pooled_loss_usd=pooled_loss_usd.quantize(_Q4, rounding=ROUND_HALF_UP),
+        worst_case_account_drawdown_pct=total_dd_pct.quantize(_Q6, rounding=ROUND_HALF_UP),
+        cumulative_notional_usd=cum_notional,
+        cumulative_notional_mult=cum_mult,
+        requires_eod_regt_trim=cum_mult > DEFAULT_REGT_OVERNIGHT_MULT,
+        unprotected_shares_count=0,
+    )
+
+
+def evaluate_house_money_pyramid_tranche(
+    req: HouseMoneyPyramidInput,
+    *,
+    margin_snapshot: BrokerMarginSnapshot | None = None,
+    asset_policy: AssetMarginPolicy | None = None,
+    drawdown_breaker: _risk.DailyDrawdownBreaker | None = None,
+    rate_budget: _risk.ProtectiveExitRateBudget | None = None,
+    now_s: float = 0.0,
+    proxy_registry: Mapping[str, LeveragedProxySpec] | None = None,
+) -> HouseMoneyPyramidPlan:
+    """Evaluate RTH house-money pyramiding with exact pooled-netting drawdown fuse proof."""
+    # 1. Zero unprotected shares invariant
+    if req.unprotected_shares_count != 0:
+        return _blocked_pyramid_plan(req, "UNPROTECTED_SHARES_PRESENT")
+
+    # 2. RTH-only pyramiding
+    if req.session != "RTH":
+        return _blocked_pyramid_plan(req, "RTH_ONLY_FOR_PYRAMID")
+
+    # 3. EOD Reg-T trim window freeze (>= 15:50 ET)
+    if req.minute_of_day_et >= DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+        return _blocked_pyramid_plan(req, "EOD_REGT_TRIM_WINDOW_NO_NEW_PYRAMID")
+
+    # 4. Never stack margin / pyramid on leveraged or inverse ETFs
+    is_proxy_sym, _, _ = _lookup_proxy_leverage(req.symbol, proxy_registry)
+    if (
+        req.is_leveraged_or_inverse
+        or is_proxy_sym
+        or (asset_policy is not None and asset_policy.is_leveraged_or_inverse)
+    ):
+        return _blocked_pyramid_plan(req, "LEVERAGED_ETF_PYRAMID_FORBIDDEN")
+
+    # 5. Profit lock tier must be earned (>= 1)
+    if req.current_lock_tier < 1:
+        return _blocked_pyramid_plan(req, "PROFIT_LOCK_TIER_NOT_EARNED")
+
+    # 6. Existing stop MUST strictly protect BE + fee buffer
+    if req.side == "LONG":
+        if req.current_stop_price < req.avg_entry_price * (_ONE + req.fee_buffer_pct):
+            return _blocked_pyramid_plan(req, "EXISTING_STOP_BELOW_BREAKEVEN_PLUS_FEE")
+    elif req.current_stop_price > req.avg_entry_price * (_ONE - req.fee_buffer_pct):
+        return _blocked_pyramid_plan(req, "EXISTING_STOP_BELOW_BREAKEVEN_PLUS_FEE")
+
+    # 7. Timing gates
+    if (
+        req.crash_detected
+        or (req.side == "LONG" and req.macro_regime != 1)
+        or (req.side == "SHORT" and req.macro_regime != -1)
+        or (req.stress_vix_level is not None and req.stress_vix_level >= Decimal("25"))
+    ):
+        return _blocked_pyramid_plan(req, "REGIME_OR_STRESS_VETO")
+    if req.research_conviction_score < MIN_PROXY_CONVICTION_SCORE:
+        return _blocked_pyramid_plan(req, "CONVICTION_BELOW_THRESHOLD")
+    if req.target_vol_annual / req.realized_vol_annual <= _ONE:
+        return _blocked_pyramid_plan(req, "REALIZED_VOL_EXCEEDS_TARGET")
+    if req.spread_bps > req.max_spread_bps:
+        return _blocked_pyramid_plan(req, "SPREAD_ABOVE_ULTRA_LIQUID_LIMIT")
+
+    # 8. Risk gates (latched drawdown fuse & exit rate reserve)
+    if drawdown_breaker is not None and not drawdown_breaker.allow_entry():
+        return _blocked_pyramid_plan(req, "DAILY_DRAWDOWN_FUSE_TRIPPED")
+    if rate_budget is not None and not rate_budget.try_consume(now_s, is_exit=False):
+        return _blocked_pyramid_plan(req, "PROTECTIVE_EXIT_RATE_RESERVE_ONLY")
+
+    # 9. Sizing & Pooled Netting Fuse Proof (delegating stops & sizing to immutable risk.py)
+    trail_pct = _compute_base_trailing_pct(req.natr_pct)
+    desired_tranche_stop = (
+        req.current_price * (_ONE - trail_pct)
+        if req.side == "LONG"
+        else req.current_price * (_ONE + trail_pct)
+    )
+    tranche_stop = _risk.compute_capped_stop_price(
+        entry_price=req.current_price,
+        side=req.side,
+        desired_stop=desired_tranche_stop,
+        max_loss_pct=_risk.MAX_STOP_LOSS_PCT,
+    )
+    pooled_stop = (
+        max(req.current_stop_price, tranche_stop)
+        if req.side == "LONG"
+        else min(req.current_stop_price, tranche_stop)
+    )
+
+    base_add_qty = _risk.size_position_by_risk(
+        equity=req.equity_usd,
+        entry_price=req.current_price,
+        stop_price=tranche_stop,
+        risk_per_trade_pct=req.tranche_risk_per_trade_pct,
+        max_notional_pct=req.tranche_max_notional_pct,
+    )
+
+    existing_notional = Decimal(req.existing_qty) * req.current_price
+    max_cum_notional = req.equity_usd * req.max_cumulative_notional_mult
+    remaining_cum_notional = max(_ZERO, max_cum_notional - existing_notional)
+    max_qty_by_cum = int(
+        (remaining_cum_notional / req.current_price).to_integral_value(rounding=ROUND_FLOOR)
+    )
+    candidate_qty = min(base_add_qty, max_qty_by_cum)
+
+    if margin_snapshot is not None and asset_policy is not None:
+        aff = evaluate_broker_margin_affordability(
+            snapshot=margin_snapshot,
+            asset_policy=asset_policy,
+            session=req.session,
+            entry_price=req.current_price,
+            requested_qty=candidate_qty,
+            existing_symbol_notional_usd=existing_notional,
+            disallow_leveraged_etf_margin=True,
+        )
+        candidate_qty = min(candidate_qty, aff.max_affordable_qty)
+
+    # Exact closed-form pooled worst-case fuse cap: total_dd_pct <= DAILY_DRAWDOWN_BREAKER_PCT
+    worst_exit, _, _ = _compute_pooled_loss_and_dd(req=req, pooled_stop=pooled_stop, add_qty=0)
+    existing_pnl = Decimal(req.existing_qty) * (
+        (worst_exit - req.avg_entry_price)
+        if req.side == "LONG"
+        else (req.avg_entry_price - worst_exit)
+    )
+    per_share_tranche_pnl = (
+        (worst_exit - req.current_price) if req.side == "LONG" else (req.current_price - worst_exit)
+    )
+    prior_loss_usd = max(_ZERO, -req.already_realized_pnl_usd)
+    max_allowed_total_loss_usd = req.start_equity_usd * _risk.DAILY_DRAWDOWN_BREAKER_PCT
+    max_allowed_pooled_loss_usd = max_allowed_total_loss_usd - prior_loss_usd
+
+    if max_allowed_pooled_loss_usd < _ZERO:
+        max_qty_by_fuse = 0
+    elif per_share_tranche_pnl >= _ZERO:
+        max_qty_by_fuse = 0 if -existing_pnl > max_allowed_pooled_loss_usd else candidate_qty
+    else:
+        per_share_loss = -per_share_tranche_pnl
+        headroom = max_allowed_pooled_loss_usd + existing_pnl
+        if headroom < per_share_loss:
+            max_qty_by_fuse = 0
+        else:
+            max_qty_by_fuse = int(
+                (headroom / per_share_loss).to_integral_value(rounding=ROUND_FLOOR)
+            )
+
+    add_qty = max(0, min(candidate_qty, max_qty_by_fuse))
+    while add_qty > 0:
+        _, _, check_dd = _compute_pooled_loss_and_dd(
+            req=req, pooled_stop=pooled_stop, add_qty=add_qty
+        )
+        if check_dd <= _risk.DAILY_DRAWDOWN_BREAKER_PCT:
+            break
+        add_qty -= 1
+
+    if add_qty < 1:
+        return _blocked_pyramid_plan(
+            req,
+            "POOLED_FUSE_OR_MARGIN_BUDGET_EXHAUSTED",
+            tranche_stop_price=tranche_stop,
+            pooled_stop_price=pooled_stop,
+        )
+
+    total_qty_after = req.existing_qty + add_qty
+    pooled_avg_entry = (
+        (Decimal(req.existing_qty) * req.avg_entry_price + Decimal(add_qty) * req.current_price)
+        / Decimal(total_qty_after)
+    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+    _, pooled_loss_usd, total_dd_pct = _compute_pooled_loss_and_dd(
+        req=req, pooled_stop=pooled_stop, add_qty=add_qty
+    )
+    cum_notional = (Decimal(total_qty_after) * req.current_price).quantize(
+        _Q4, rounding=ROUND_HALF_UP
+    )
+    cum_mult = (cum_notional / req.equity_usd).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    return HouseMoneyPyramidPlan(
+        symbol=req.symbol,
+        side=req.side,
+        allowed=True,
+        blocked_reason=None,
+        add_qty=add_qty,
+        total_qty_after=total_qty_after,
+        tranche_stop_price=tranche_stop,
+        pooled_stop_price=pooled_stop,
+        pooled_avg_entry_price=pooled_avg_entry,
+        worst_case_pooled_loss_usd=pooled_loss_usd.quantize(_Q4, rounding=ROUND_HALF_UP),
+        worst_case_account_drawdown_pct=total_dd_pct.quantize(_Q6, rounding=ROUND_HALF_UP),
+        cumulative_notional_usd=cum_notional,
+        cumulative_notional_mult=cum_mult,
+        requires_eod_regt_trim=cum_mult > DEFAULT_REGT_OVERNIGHT_MULT,
+        unprotected_shares_count=0,
+    )
+
+
+def plan_eod_regt_trim(
+    *,
+    symbol: str,
+    side: _risk.Side,
+    current_qty: int,
+    mark_price: Decimal,
+    snapshot: BrokerMarginSnapshot,
+    asset_policy: AssetMarginPolicy,
+    minute_of_day_et: int,
+    trim_start_minute_et: int = DEFAULT_EOD_REGT_TRIM_MINUTE_ET,
+    regt_overnight_mult: Decimal = DEFAULT_REGT_OVERNIGHT_MULT,
+) -> RegTCloseTrimPlan:
+    """Plan the 15:50 ET Reg-T overnight trim using ROUND_CEILING share precision."""
+    sym = _normalize_symbol_str(symbol)
+    if side not in ("LONG", "SHORT"):
+        raise ValueError(f"Unsupported side: {side!r}")
+    if isinstance(current_qty, bool) or current_qty < 0:
+        raise ValueError(f"current_qty must be >= 0, got {current_qty!r}")
+    mark = _risk._validate_positive_decimal(mark_price, "mark_price")
+    if isinstance(minute_of_day_et, bool) or minute_of_day_et < 0:
+        raise ValueError(f"minute_of_day_et must be >= 0, got {minute_of_day_et!r}")
+    if isinstance(trim_start_minute_et, bool) or trim_start_minute_et < 0:
+        raise ValueError(f"trim_start_minute_et must be >= 0, got {trim_start_minute_et!r}")
+    overnight_mult = _risk._validate_positive_decimal(regt_overnight_mult, "regt_overnight_mult")
+
+    current_notional = (Decimal(current_qty) * mark).quantize(_Q4, rounding=ROUND_HALF_UP)
+    if asset_policy.cash_only:
+        eff_overnight_mult = min(_ONE, asset_policy.max_asset_notional_mult)
+    else:
+        eff_overnight_mult = min(overnight_mult, asset_policy.max_asset_notional_mult)
+        if asset_policy.is_leveraged_or_inverse:
+            eff_overnight_mult = min(eff_overnight_mult, _ONE)
+    cap = (snapshot.equity_usd * eff_overnight_mult).quantize(_Q4, rounding=ROUND_FLOOR)
+
+    if minute_of_day_et < trim_start_minute_et:
+        trim_required = False
+        trim_qty = 0
+        remaining_qty = current_qty
+        reason = "BEFORE_EOD_REGT_TRIM_WINDOW"
+    elif current_qty <= 0 or current_notional <= cap:
+        trim_required = False
+        trim_qty = 0
+        remaining_qty = current_qty
+        reason = "WITHIN_REGT_OVERNIGHT_CAP"
+    else:
+        excess = current_notional - cap
+        trim_qty = min(
+            current_qty,
+            int((excess / mark).to_integral_value(rounding=ROUND_CEILING)),
+        )
+        remaining_qty = current_qty - trim_qty
+        trim_required = trim_qty > 0
+        reason = "EOD_REGT_OVERNIGHT_CAP_TRIM"
+
+    remaining_notional = (Decimal(remaining_qty) * mark).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    return RegTCloseTrimPlan(
+        symbol=sym,
+        side=side,
+        current_qty=current_qty,
+        mark_price=mark,
+        current_notional_usd=current_notional,
+        regt_overnight_notional_cap_usd=cap,
+        trim_required=trim_required,
+        trim_qty=trim_qty,
+        remaining_qty=remaining_qty,
+        remaining_notional_usd=remaining_notional,
+        reason=reason,
+        unprotected_shares_count=0,
+    )
+
+
 __all__ = [
     "CONVICTION_POTENTIAL_CATEGORIES",
     "DEFAULT_ANNUAL_MARGIN_RATE",
     "DEFAULT_ANNUAL_SHORT_BORROW_RATE",
+    "DEFAULT_EOD_REGT_TRIM_MINUTE_ET",
     "DEFAULT_MAX_MARGIN_LEVERAGE",
+    "DEFAULT_PYRAMID_FEE_BUFFER_PCT",
+    "DEFAULT_PYRAMID_MAX_SPREAD_BPS",
+    "DEFAULT_PYRAMID_SLIP_BUFFER_PCT",
+    "DEFAULT_REGT_OVERNIGHT_MULT",
+    "DEFAULT_RTH_INTRADAY_MAX_MULT",
+    "DEFAULT_STANDARD_LONG_MMR",
+    "DEFAULT_STANDARD_SHORT_MMR",
+    "FINRA_LONG_MMR_PER_LEVERAGE",
+    "FINRA_SHORT_MMR_PER_LEVERAGE",
     "MIN_PROXY_CONVICTION_SCORE",
     "PREWALL_CUTOFF_DATE",
     "PREWALL_CUTOFF_ISO",
@@ -892,17 +1683,28 @@ __all__ = [
     "RISK_KERNEL_SHA256",
     "SCHEMA_VERSION",
     "VERIFIED_LEVERAGED_PROXY_MAP",
+    "AssetMarginPolicy",
     "AutoLeverageResolution",
+    "BrokerMarginSnapshot",
     "CarryAndDecayCostModel",
     "ConvictionRankEntry",
     "ConvictionSignalInput",
     "ConvictionUniverseRank",
     "ConvictionUniverseRankV1",
+    "HouseMoneyPyramidInput",
+    "HouseMoneyPyramidPlan",
     "LeveragedProxySpec",
+    "MarginAffordabilityDecision",
+    "RegTCloseTrimPlan",
     "apply_leverage_costs_to_trade_returns",
     "blend_conviction_and_scanner_score",
     "compute_carry_and_decay_costs",
+    "evaluate_broker_margin_affordability",
+    "evaluate_house_money_pyramid_tranche",
+    "extract_asset_margin_policy",
+    "extract_broker_margin_snapshot",
     "load_conviction_universe_file",
+    "plan_eod_regt_trim",
     "rank_conviction_universe",
     "resolve_two_stage_auto_leverage",
     "to_tv_watchlist_conviction_overlay",

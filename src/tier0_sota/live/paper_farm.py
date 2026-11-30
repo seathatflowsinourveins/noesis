@@ -1868,12 +1868,14 @@ class AlpacaPaperLane:
             "extended_hours_orders": 0,
             "extended_hours_protected": 0,
             "adopted_external": 0,
+            "margin_affordability_caps": 0,
         }
     )
     venue_profile: str = ""
     # Epoch seconds at which ``start_equity`` was last read from the broker account. A live lane
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
+    margin_snapshot: conviction.BrokerMarginSnapshot | None = None
 
     def __post_init__(self) -> None:
         if not self.paper_only:
@@ -2214,6 +2216,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         entry_plan: PaperLaneEntryPlan | None = None,
+        asset_margin_policy: conviction.AssetMarginPolicy | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -2301,6 +2304,22 @@ class AlpacaPaperLane:
             qty = min(qty, max_qty)
         if qty < 1:
             return None
+        if self.margin_snapshot is not None and asset_margin_policy is not None:
+            aff = conviction.evaluate_broker_margin_affordability(
+                snapshot=self.margin_snapshot,
+                asset_policy=asset_margin_policy,
+                session=session,
+                entry_price=lim_d,
+                requested_qty=qty,
+                disallow_leveraged_etf_margin=True,
+            )
+            if aff.capped_qty < qty:
+                self.counters["margin_affordability_caps"] = (
+                    self.counters.get("margin_affordability_caps", 0) + 1
+                )
+                qty = aff.capped_qty
+            if qty < 1:
+                return None
 
         if not self.symbol_lock.try_claim(sym, self.account):
             return None

@@ -4693,6 +4693,9 @@ def admit_pending_reverse_on_tick(
         now_s=now.timestamp(),
         entry_authority=pending_rev.entry_authority,
         entry_plan=plan,
+        asset_margin_policy=conviction.extract_asset_margin_policy(
+            asset, side=eff_side, symbol=eff_sym
+        ),
     )
     if not res:
         return False, "SUBMIT_REJECTED"
@@ -6129,6 +6132,9 @@ def run_execution(
                 entry_authority=resolved_authority,
                 leg_merit=resolved_merit,
                 entry_plan=entry_plan,
+                asset_margin_policy=conviction.extract_asset_margin_policy(
+                    asset, side=side, symbol=sym
+                ),
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -7089,6 +7095,34 @@ def submit_confirmed_tv_preset_live(
         arrival_price = (bid + ask) / Decimal("2")
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
+        asset_margin_policy = conviction.extract_asset_margin_policy(
+            asset, side=route_side, symbol=sym
+        )
+        margin_decision: conviction.MarginAffordabilityDecision | None = None
+        if lane.margin_snapshot is not None:
+            existing_pos = positions.get(lane.account, {}).get(sym)
+            existing_sym_notional = (
+                abs(Decimal(str(existing_pos.qty))) * entry_limit
+                if existing_pos is not None and getattr(existing_pos, "qty", None) is not None
+                else Decimal("0")
+            )
+            margin_decision = conviction.evaluate_broker_margin_affordability(
+                snapshot=lane.margin_snapshot,
+                asset_policy=asset_margin_policy,
+                session=session,
+                entry_price=entry_limit,
+                requested_qty=qty,
+                existing_symbol_notional_usd=existing_sym_notional,
+                disallow_leveraged_etf_margin=True,
+            )
+            if not margin_decision.allowed:
+                raise ValueError(
+                    f"Broker margin affordability refused {sym} {route_side} "
+                    f"(reason={margin_decision.reason}, "
+                    f"effective_mmr={margin_decision.effective_mmr}, "
+                    f"requested_qty={qty}, "
+                    f"max_affordable_qty={margin_decision.max_affordable_qty})"
+                )
         stop_price = risk.compute_capped_stop_price(
             entry_limit, route_side, max_loss_pct=prof.initial_max_loss_pct
         )
@@ -7146,6 +7180,23 @@ def submit_confirmed_tv_preset_live(
             if cal_trail is not None
             else trail_spec["non_noise_min_trail_pct"]
         )
+        margin_affordability_preview: dict[str, Any] = {
+            "effective_mmr": float(asset_margin_policy.effective_mmr),
+            "max_asset_notional_mult": float(asset_margin_policy.max_asset_notional_mult),
+            "is_leveraged_or_inverse": asset_margin_policy.is_leveraged_or_inverse,
+            "cash_only": asset_margin_policy.cash_only,
+        }
+        if margin_decision is not None:
+            margin_affordability_preview.update(
+                {
+                    "max_affordable_qty": margin_decision.max_affordable_qty,
+                    "effective_notional_mult_cap": float(
+                        margin_decision.effective_notional_mult_cap
+                    ),
+                    "session_buying_power_usd": float(margin_decision.session_buying_power_usd),
+                    "reason": margin_decision.reason,
+                }
+            )
         preview: dict[str, Any] = {
             "ok": True,
             "tier": "TIER_2_OPERATOR_CONFIRMED",
@@ -7202,6 +7253,7 @@ def submit_confirmed_tv_preset_live(
             "collar_bps": float(prof.limit_collar_bps),
             "trailing_schedule": sched_name,
             "r_lock_levels": r_lock_levels,
+            "margin_affordability": margin_affordability_preview,
         }
         if dry_run:
             return preview

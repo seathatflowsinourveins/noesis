@@ -711,6 +711,8 @@ class _SimAsset:
     exchange: str = "NASDAQ"
     status: str = "active"
     attributes: tuple[str, ...] = ()
+    margin_requirement_long: str | None = None
+    margin_requirement_short: str | None = None
 
     @property
     def overnight_tradable(self) -> bool:
@@ -1162,6 +1164,8 @@ class FaultInjectingAlpacaSim(TradingClient):
         exchange: str | None = None,
         status: str | None = None,
         attributes: Iterable[str] | None = None,
+        margin_requirement_long: str | None = None,
+        margin_requirement_short: str | None = None,
     ) -> None:
         """Create or amend an asset; unspecified flags keep their value (default: all True)."""
         with self._lock:
@@ -1179,6 +1183,10 @@ class FaultInjectingAlpacaSim(TradingClient):
                     setattr(asset, name, value)
             if attributes is not None:
                 asset.attributes = tuple(str(item) for item in attributes)
+            if margin_requirement_long is not None:
+                asset.margin_requirement_long = str(margin_requirement_long)
+            if margin_requirement_short is not None:
+                asset.margin_requirement_short = str(margin_requirement_short)
 
     def set_account(self, **fields: Any) -> None:
         """Override account fields.
@@ -2502,7 +2510,7 @@ class FaultInjectingAlpacaSim(TradingClient):
         }
 
     def _asset_json(self, asset: _SimAsset) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": str(asset.id),
             "class": "us_equity",
             "exchange": asset.exchange,
@@ -2517,6 +2525,11 @@ class FaultInjectingAlpacaSim(TradingClient):
             "attributes": list(asset.attributes),
             "borrow_status": "easy_to_borrow" if asset.easy_to_borrow else "hard_to_borrow",
         }
+        if asset.margin_requirement_long is not None:
+            payload["margin_requirement_long"] = asset.margin_requirement_long
+        if asset.margin_requirement_short is not None:
+            payload["margin_requirement_short"] = asset.margin_requirement_short
+        return payload
 
     @staticmethod
     def _status_matches(order: _SimOrder, status: str) -> bool:
