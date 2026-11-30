@@ -13,9 +13,11 @@ Environment=TIER0_ALPACA_RPM=1000
 Environment=OMP_NUM_THREADS=2
 Environment=OPENBLAS_NUM_THREADS=2
 CPUQuota=200%
+CPUWeight=300
 MemoryHigh=512M
 MemoryMax=768M
-Nice=5
+Nice=0
 IOSchedulingClass=best-effort
-TimeoutStartSec=55
+TimeoutStartSec=85
+SuccessExitStatus=143
 ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/age.txt" && test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796)\\b" || true)" && ibkr_tcp=0 && if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/4002" 2>/dev/null; then ibkr_tcp=1; fi && IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner --observe --manifest-dir /mnt/z/sota-data/manifests'

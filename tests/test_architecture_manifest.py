@@ -1460,3 +1460,28 @@ def test_wave11_adr0038_and_sota_tv_ecosystem_convergence_metadata() -> None:
     assert w11["zero_cdp_9223"] is True
     assert w11["zero_tou_scrapers"] is True
     assert w11["live_execution_enabled"] is False
+
+
+def test_wave12_adr0039_and_sota_decisive_engine_metadata() -> None:
+    """Verify ADR-0039 and SOTA_STARRED_AND_BEYOND_MANIFEST Wave 12 decisive metadata."""
+    from scripts.sync_manifest import validate_adr_frontmatter_and_sections
+
+    adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    assert "ADR-0039" in adrs
+    fm, _body = adrs["ADR-0039"]
+    assert fm.status == "accepted"
+
+    sota = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    w12 = sota["decisive_mtf_quality_engine_wave12"]
+    assert w12["authoritative_adr"] == "ADR-0039"
+    assert w12["nautilus_engine_mcp_tools_count"] == 12
+    assert w12["openbb_backend_widgets_count"] == 24
+    assert w12["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
+    assert w12["live_fail_closed_defaults"]["live_execution_enabled_default"] is False
+    assert w12["live_fail_closed_defaults"]["live_dynamic_confidence_sizing_code_default"] is False
+    assert w12["live_fail_closed_defaults"]["tier3_live_hard_qty_cap"] == 1
+    assert w12["zero_cdp_9223"] is True
+    assert w12["zero_tou_scrapers"] is True
+    assert w12["semi_auto_confirmed"] is False

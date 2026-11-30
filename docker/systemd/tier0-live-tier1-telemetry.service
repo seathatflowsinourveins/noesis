@@ -12,6 +12,9 @@ Environment=PYTHONPATH=/mnt/z/noesis/src
 Environment=TIER0_DATA_ROOT=/mnt/z/sota-data
 Environment=TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000
 Environment=LIVE_EXECUTION_ENABLED=false
-TimeoutStartSec=45
+CPUWeight=300
+Nice=0
+TimeoutStartSec=60
+SuccessExitStatus=143
 ExecStartPre=/usr/bin/env bash -lc 'test -z "$(ss -lntH | grep -E ":(4001|7496|8798|8796|9223)\\b" || true)" && test "$(sha256sum /mnt/z/noesis/src/tier0_sota/risk.py | cut -d" " -f1)" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"'
 ExecStart=/usr/bin/env bash -lc 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" && exec fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "$HOME/noesis/.venv/bin/python" -P -B /mnt/z/noesis/scripts/refresh_live_tier1_telemetry.py'
