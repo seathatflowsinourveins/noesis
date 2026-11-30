@@ -1402,12 +1402,12 @@ def test_tier1_f5_bridge_fetch_live_quote_stage_inputs_selects_boats_overnight_v
     assert rth_res["payload"]["data_source"] == "alpaca_sip"
 
 
-def test_tier1_f6_mcp_smoke_cli_returns_11_tools_and_fail_closed() -> None:
+def test_tier1_f6_mcp_smoke_cli_returns_12_tools_and_fail_closed() -> None:
     proc = _run_python(["scripts/nautilus_mcp_server.py", "--smoke"])
     assert proc.returncode == 0, proc.stderr
     smoke = json.loads(proc.stdout)
     assert smoke["ok"] is True
-    assert smoke["tools_count"] == 11
+    assert smoke["tools_count"] == 12
     assert smoke["live_execution_enabled"] is False
     assert smoke["environment"] == "SANDBOX"
     assert mcp_mod.get_engine_backbone_status()["broker_ports_open"] == 0
@@ -2939,7 +2939,7 @@ def test_tier3_f4_f7_persymbol_segregates_postwall_observational_and_verifies_ri
 
 def test_tier3_f6_f8_mcp_smoke_plus_6x6_mcp_config_parity() -> None:
     smoke = mcp_mod.run_smoke_check()
-    assert smoke["ok"] is True and smoke["tools_count"] == 11
+    assert smoke["ok"] is True and smoke["tools_count"] == 12
     report = convergence_mod.run_convergence_audit(
         repo_root=REPO_ROOT, offline=True, output_path=None
     )

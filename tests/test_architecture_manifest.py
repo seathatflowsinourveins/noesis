@@ -1438,3 +1438,25 @@ def test_sync_manifest_collect_files_excludes_ephemeral_omx_and_omc_state(
     collected = _collect_repository_files(tmp_path)
     assert "AGENTS.md" in collected
     assert not any(p.startswith((".omx/", ".omc/")) for p in collected)
+
+
+def test_wave11_adr0038_and_sota_tv_ecosystem_convergence_metadata() -> None:
+    """Verify ADR-0038 and SOTA_STARRED_AND_BEYOND_MANIFEST Wave 11 TV convergence fields."""
+    from scripts.sync_manifest import validate_adr_frontmatter_and_sections
+
+    adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    assert "ADR-0038" in adrs
+    fm, _body = adrs["ADR-0038"]
+    assert fm.status == "accepted"
+
+    sota = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    w11 = sota["tv_ecosystem_convergence_wave11"]
+    assert w11["authoritative_adr"] == "ADR-0038"
+    assert w11["nautilus_engine_mcp_tools_count"] == 12
+    assert w11["openbb_backend_widgets_count"] == 24
+    assert w11["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
+    assert w11["zero_cdp_9223"] is True
+    assert w11["zero_tou_scrapers"] is True
+    assert w11["live_execution_enabled"] is False
