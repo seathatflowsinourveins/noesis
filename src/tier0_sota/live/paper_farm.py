@@ -865,6 +865,34 @@ def _is_transient_duckdb_lock_error(exc: BaseException) -> bool:
     return any(token in msg for token in _DUCKDB_TRANSIENT_LOCK_SUBSTRINGS)
 
 
+def _resolve_duckdb_lock_attempts(lock_attempts: int | None) -> int:
+    if lock_attempts is not None:
+        return max(1, int(lock_attempts))
+    raw = os.environ.get("TIER0_DUCKDB_LOCK_ATTEMPTS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed >= 1:
+            return min(120, parsed)
+    return 6
+
+
+def _resolve_duckdb_lock_retry_base_sec(lock_retry_base_sec: float | None) -> float:
+    if lock_retry_base_sec is not None:
+        return max(0.0, float(lock_retry_base_sec))
+    raw = os.environ.get("TIER0_DUCKDB_LOCK_RETRY_BASE_SEC", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = -1.0
+        if math.isfinite(parsed) and parsed >= 0.0:
+            return min(2.0, parsed)
+    return 0.05
+
+
 def open_bounded_duckdb(
     path: str | Path,
     *,
@@ -872,8 +900,8 @@ def open_bounded_duckdb(
     default_threads: int = 4,
     max_threads: int | None = 4,
     default_memory_limit: str = "2GB",
-    lock_attempts: int = 6,
-    lock_retry_base_sec: float = 0.05,
+    lock_attempts: int | None = None,
+    lock_retry_base_sec: float | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection with bounded threads, memory limit, temp dir, and lock retry."""
     cfg: dict[str, str | bool | int | float | list[str]] = dict(
@@ -883,8 +911,8 @@ def open_bounded_duckdb(
             default_memory_limit=default_memory_limit,
         )
     )
-    attempts = max(1, int(lock_attempts))
-    base_delay = max(0.0, float(lock_retry_base_sec))
+    attempts = _resolve_duckdb_lock_attempts(lock_attempts)
+    base_delay = _resolve_duckdb_lock_retry_base_sec(lock_retry_base_sec)
     for attempt in range(attempts):
         try:
             try:

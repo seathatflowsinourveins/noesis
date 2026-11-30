@@ -7263,6 +7263,69 @@ def test_open_bounded_duckdb_retries_transient_locks_and_fails_fast_non_lock(
     assert non_lock_calls == 1
 
 
+def test_open_bounded_duckdb_env_defaults_and_kwarg_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.live.paper_farm import (
+        _resolve_duckdb_lock_attempts,
+        _resolve_duckdb_lock_retry_base_sec,
+        open_bounded_duckdb,
+    )
+
+    db_path = tmp_path / "env_retry.duckdb"
+    real_connect = duckdb.connect
+
+    # 1. Env vars apply when defaults are omitted (with clamping & invalid fallbacks).
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_ATTEMPTS", "3")
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_RETRY_BASE_SEC", "0.0")
+    assert _resolve_duckdb_lock_attempts(None) == 3
+    assert _resolve_duckdb_lock_retry_base_sec(None) == 0.0
+
+    calls = 0
+
+    def _fail_twice(path: str | Path = ":memory:", *, read_only: bool = False, **kwargs: Any):
+        nonlocal calls
+        if Path(path) == db_path:
+            calls += 1
+            if calls <= 2:
+                raise duckdb.IOException('IO Error: Could not set lock on file "env_retry.duckdb"')
+        return real_connect(str(path), read_only=read_only, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", _fail_twice)
+    with open_bounded_duckdb(db_path) as conn:
+        assert conn.execute("SELECT 7").fetchone() == (7,)
+    assert calls == 3
+
+    # 2. Explicit kwargs override env vars so callers/tests remain deterministic.
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_ATTEMPTS", "10")
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_RETRY_BASE_SEC", "1.5")
+    assert _resolve_duckdb_lock_attempts(2) == 2
+    assert _resolve_duckdb_lock_retry_base_sec(0.0) == 0.0
+
+    override_calls = 0
+
+    def _always_locked(path: str | Path = ":memory:", *, read_only: bool = False, **kwargs: Any):
+        nonlocal override_calls
+        override_calls += 1
+        raise duckdb.IOException('IO Error: Could not set lock on file "env_retry.duckdb"')
+
+    monkeypatch.setattr(duckdb, "connect", _always_locked)
+    with pytest.raises(duckdb.IOException, match="Could not set lock"):
+        open_bounded_duckdb(db_path, lock_attempts=2, lock_retry_base_sec=0.0)
+    assert override_calls == 2
+
+    # 3. Clamping & invalid env fallbacks stay bounded.
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_ATTEMPTS", "999")
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_RETRY_BASE_SEC", "9.5")
+    assert _resolve_duckdb_lock_attempts(None) == 120
+    assert _resolve_duckdb_lock_retry_base_sec(None) == 2.0
+
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_ATTEMPTS", "0")
+    monkeypatch.setenv("TIER0_DUCKDB_LOCK_RETRY_BASE_SEC", "nan")
+    assert _resolve_duckdb_lock_attempts(None) == 6
+    assert _resolve_duckdb_lock_retry_base_sec(None) == 0.05
+
+
 def test_ibkr_health_reuses_fresh_ready_ttl_and_backs_off_balance_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
