@@ -7,7 +7,9 @@
 http://127.0.0.1:8793, http://localhost:8793, http://{$TIER0_TAILSCALE_HOST:localhost}:8793 {
 	bind 127.0.0.1
 	root * /mnt/z/sota-data/manifests
-	file_server browse
+	file_server browse {
+		hide *.duckdb *.duckdb.wal *.duckdb.tmp *.tmp
+	}
 }
 
 # Official upstream Caddy loopback gateway for DuckDB SQL UI (:4213 -> internal DuckDB UI :4214).
