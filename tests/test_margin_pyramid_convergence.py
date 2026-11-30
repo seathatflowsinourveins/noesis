@@ -1331,3 +1331,650 @@ def test_run_execution_wires_rth_pyramid_and_1550_regt_trim_e2e(tmp_path: pathli
     assert Decimal(final_qty) * Decimal("105.00") <= final_equity * Decimal("2.00")
     assert run_pyr.status["supervision_faults"]["process"] == 0
     assert run_pyr.coverage["unprotected_shares_count"] == 0
+
+
+def test_oto_pyramid_restore_guards_reconcile_and_restart_preservation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """OTO entry -> pyramid -> restore_guards (live + restart) preserves pooled stop & state."""
+    rth_11am = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=rth_11am,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "100.00")
+
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=rth_11am),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=rth_11am),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+
+    entry_res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="RTH",
+        client_order_id="noesis-oto-pyr-test",
+    )
+    assert entry_res is not None
+    initial_qty = int(entry_res["qty"])
+    assert initial_qty >= 1
+
+    positions = runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards = execution.restore_guards(farm, positions)
+    guard = guards["NVDA"]
+    assert guard._synthetic_parent is False
+
+    # Move price into profit so lock_tier >= 1 and BE+fee is locked.
+    sim.set_price("NVDA", "105.00")
+    guard.last_stop_replace_mono = 0.0
+    execution.drive_guard_price(guard, Decimal("105.00"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+    sim.advance(1)
+    guard.fetch()
+    assert guard.lock_tier >= 1
+
+    guard.macro_regime = 1
+    guard.conviction_score = Decimal("88")
+    guard.realized_vol_annual = Decimal("0.15")
+    guard.target_vol_annual = Decimal("0.20")
+    guard.stress_vix_level = Decimal("16")
+    guard.last_pyramid_mono = 0.0
+    guard.last_stop_replace_mono = 0.0
+
+    pyr = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=Decimal("105.00"),
+        spread_bps=Decimal("2.0"),
+    )
+    assert pyr["ok"] is True
+    assert guard._synthetic_parent is True
+    pooled_qty = int(pyr["total_qty_after"])
+    assert pooled_qty > initial_qty
+    pooled_child_id = str(guard.child.id)
+    assert guard.child.status.value in {"new", "accepted"}
+
+    # Simulate EOD Reg-T trim target + DuckDB ledger_changed reconcile via restore_guards.
+    guard.regt_trim_target_qty = 1200
+    positions_after = runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    reconciled = execution.restore_guards(farm, positions_after, existing_guards=guards)
+    rec_g = reconciled["NVDA"]
+    assert rec_g._synthetic_parent is True
+    assert str(rec_g.child.id) == pooled_child_id
+    assert rec_g.child.status.value in {"new", "accepted"}
+    assert int(Decimal(str(rec_g.parent.filled_qty))) == pooled_qty
+    assert rec_g.regt_trim_target_qty == 1200
+    assert rec_g.last_pyramid_mono > 0.0
+    assert rec_g.macro_regime == 1
+    assert rec_g.conviction_score == Decimal("88")
+    assert rec_g.realized_vol_annual == Decimal("0.15")
+    assert rec_g.stress_vix_level == Decimal("16")
+
+    # Native ratcheting must still replace the pooled stop upward after restore_guards!
+    stop_before_ratchet = rec_g.stop
+    sim.set_price("NVDA", "108.00")
+    rec_g.last_stop_replace_mono = 0.0
+    execution.drive_guard_price(rec_g, Decimal("108.00"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+    sim.advance(1)
+    rec_g.fetch()
+    assert rec_g.stop > stop_before_ratchet
+    assert rec_g.child.status.value in {"new", "accepted"}
+    ratcheted_child_id = str(rec_g.child.id)
+
+    # Full process restart (existing_guards=None) must also promote pyramided OTO to synthetic.
+    restarted = execution.restore_guards(farm, positions_after, existing_guards=None)
+    rst_g = restarted["NVDA"]
+    assert rst_g._synthetic_parent is True
+    assert int(Decimal(str(rst_g.parent.filled_qty))) == pooled_qty
+    assert rst_g.child is not None and str(rst_g.child.id) == ratcheted_child_id
+    assert rst_g.child.status.value in {"new", "accepted"}
+
+
+def test_blocked_pyramid_throttling_and_zero_rate_budget_leak(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Blocked pyramid evaluations throttle via last_pyramid_mono & burn 0 rate_budget tokens."""
+    rth_11am = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(start=rth_11am, session="RTH", wash_trade_model="documented")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "100.00")
+    # Already at 4.0x notional (4000 shares @ $100 = $400k) -> fused / budget exhausted.
+    sim.open_position("NVDA", 4000, "100.00")
+
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=rth_11am),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=rth_11am),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    guard.lock_tier = 2
+    guard.stop = Decimal("100.50")
+    guard.macro_regime = 1
+    guard.conviction_score = Decimal("88")
+    guard.realized_vol_annual = Decimal("0.15")
+    guard.stress_vix_level = Decimal("16")
+
+    # 1. Pure conviction gate: add_qty == 0 must consume 0 tokens from rate_budget.
+    pure_budget = rk.ProtectiveExitRateBudget(max_rpm=10)
+    pure_plan = conv.evaluate_house_money_pyramid_tranche(
+        _make_pyramid_input(existing_qty=4000, current_price=Decimal("100.00")),
+        rate_budget=pure_budget,
+        now_s=1.0,
+    )
+    assert pure_plan.allowed is False
+    assert pure_plan.blocked_reason == "POOLED_FUSE_OR_MARGIN_BUDGET_EXHAUSTED"
+    assert len(pure_budget._timestamps) == 0
+
+    # 2. Execution blocked evaluation updates last_pyramid_mono and consumes 0 rate_budget tokens.
+    sim.reset_call_log()
+    budget_before = len(lane.rate_budget._timestamps)
+    guard.last_pyramid_mono = 0.0
+    guard.last_stop_replace_mono = 0.0
+    res1 = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=Decimal("101.00"),
+        spread_bps=Decimal("2.0"),
+    )
+    assert res1["ok"] is False and res1["reason"] == "POOLED_FUSE_OR_MARGIN_BUDGET_EXHAUSTED"
+    assert guard.last_pyramid_mono > 0.0
+    assert len(lane.rate_budget._timestamps) == budget_before
+
+    # Immediate subsequent tick hits PYRAMID_COOLDOWN_ACTIVE with 0 broker calls & 0 budget burn.
+    calls_after_first = len(sim.call_log)
+    res2 = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=Decimal("101.00"),
+        spread_bps=Decimal("2.0"),
+    )
+    assert res2["ok"] is False and res2["reason"] == "PYRAMID_COOLDOWN_ACTIVE"
+    assert len(sim.call_log) == calls_after_first
+    assert len(lane.rate_budget._timestamps) == budget_before
+
+    # Even if cooldown is bypassed across 5 ticks, 0 budget tokens leak and veto skips REST.
+    for _ in range(5):
+        guard.last_pyramid_mono = 0.0
+        res_blk = execution.execute_house_money_pyramid_tranche(
+            lane,
+            guard,
+            session="RTH",
+            now_utc=sim.now,
+            quote_price=Decimal("101.00"),
+            spread_bps=Decimal("2.0"),
+            stress_vix_level=Decimal("28.0"),
+        )
+        assert res_blk["ok"] is False and res_blk["reason"] == "REGIME_OR_STRESS_VETO"
+        assert guard.last_pyramid_mono > 0.0
+    assert len(sim.call_log) == calls_after_first
+    assert len(lane.rate_budget._timestamps) == budget_before
+
+
+def test_eod_regt_trim_price_dip_submit_failure_and_quiet_tape_flatten(
+    tmp_path: pathlib.Path,
+) -> None:
+    """EOD Reg-T trim handles price-dip recovery, 403/rejected restore, and 0-cap quiet flatten."""
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)  # 15:50 ET
+
+    # (a) Bug 1: E2E price dip below $200k after stop shrink clears target & restores 1501.
+    dip_sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    dip_sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    dip_sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    dip_sim.set_price("NVDA", "133.34")
+    dip_sim.open_position("NVDA", 1501, "133.34")
+    dip_sims = {
+        "ALPACA_PA1": dip_sim,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+    }
+
+    def dip_tick_2(ctx: SimpleNamespace) -> None:
+        dip_sim.advance(1)
+        dip_sim.set_price("NVDA", "133.00")
+
+    def dip_tick_3(ctx: SimpleNamespace) -> None:
+        dip_sim.advance(1)
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: 950):
+        run_dip = _run_p3_supervisor(
+            tmp_path / "e2e_dip",
+            dip_sims,
+            session="RTH",
+            cadence=0.0,
+            ticks=5,
+            script={2: dip_tick_2, 3: dip_tick_3, 4: dip_tick_3},
+        )
+    open_stops = [
+        o for o in dip_sim.inspect_orders("open", "NVDA") if o.client_order_id.startswith("stop-")
+    ]
+    assert len(open_stops) == 1 and int(Decimal(str(open_stops[0].qty))) == 1501
+    assert run_dip.coverage["unprotected_shares_count"] == 0
+    assert run_dip.coverage["natively_protected_shares"] == 1501
+    assert run_dip.status["entry_hold"]["held"] is False
+
+    # (b) Bug 2: 403 & synchronous rejected on trim submit restore stop on quiet tape.
+    err_sim = FaultInjectingAlpacaSim(
+        start=trim_utc, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    err_sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    err_sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    err_sim.set_price("NVDA", "133.33")
+    err_sim.open_position("NVDA", 3000, "133.33")
+    err_dir = tmp_path / "err_paper"
+    err_dir.mkdir(parents=True, exist_ok=True)
+    err_farm = pf.PaperFarmCoordinator(
+        err_dir,
+        alpaca_clients={
+            "ALPACA_PA1": err_sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    err_lane = err_farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(err_farm, err_sim.now, "RTH", publish=False)
+    err_guards: dict[str, execution.Guard] = {}
+    (err_guard,) = execution.adopt_unmanaged_broker_positions(
+        err_farm, err_guards, session="RTH", now_utc=err_sim.now
+    )
+    assert err_guard.last_trade_ts is None  # quiet tape
+
+    err_sim.fail_next("submit_order", 403)
+    err_guard.last_stop_replace_mono = 0.0
+    res_403 = execution.reconcile_eod_regt_trims(
+        err_farm, err_guards, session="RTH", now_utc=err_sim.now
+    )
+    assert res_403 == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMIT_HTTP_403"]
+    assert err_guard.regt_trim_target_qty is None
+    execution.ensure_native_protective_stops(
+        err_farm, err_guards, session="RTH", now_utc=err_sim.now
+    )
+    cov_403 = execution.build_lossless_coverage_record(
+        err_farm,
+        err_guards,
+        {
+            "ALPACA_PA1": {"NVDA": err_sim.get_open_position("NVDA")},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=err_sim.now,
+        last_feed_trade={},
+    )
+    assert cov_403["unprotected_shares_count"] == 0
+    assert cov_403["natively_protected_shares"] == 3000
+
+    # Synchronous status == "rejected" on trim submit -> REGT_TRIM_REJECTED, restored stop.
+    err_sim.reject_next_order(1)
+    # Note: reject_next_order(1) applies to next created order; since broker_replace runs first when
+    # stop is 3000, shrink stop to 1500 first, then reject_next_order(1).
+    err_sim._reject_next_orders = 0
+    (cur_stop,) = [
+        o for o in err_sim.inspect_orders("open", "NVDA") if o.client_order_id.startswith("stop-")
+    ]
+    from alpaca.trading.requests import ReplaceOrderRequest
+
+    err_lane.broker_replace(
+        cur_stop.id,
+        ReplaceOrderRequest(qty=1500, client_order_id=err_guard._next_stop_client_id()),
+    )
+    err_sim.reject_next_order(1)
+    res_rej = execution.reconcile_eod_regt_trims(
+        err_farm, err_guards, session="RTH", now_utc=err_sim.now
+    )
+    assert res_rej == ["ALPACA_PA1:NVDA:REGT_TRIM_REJECTED"]
+    assert err_guard.regt_trim_target_qty is None
+    assert err_lane.counters.get("regt_eod_trims", 0) == 0
+    execution.ensure_native_protective_stops(
+        err_farm, err_guards, session="RTH", now_utc=err_sim.now
+    )
+    cov_rej = execution.build_lossless_coverage_record(
+        err_farm,
+        err_guards,
+        {
+            "ALPACA_PA1": {"NVDA": err_sim.get_open_position("NVDA")},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=err_sim.now,
+        last_feed_trade={},
+    )
+    assert cov_rej["unprotected_shares_count"] == 0
+    assert cov_rej["natively_protected_shares"] == 3000
+
+    # (c) Bug 3: remaining_qty == 0 quiet-tape full flatten (auto_fill=True and False).
+    for auto_fill in (True, False):
+        flat_sim = FaultInjectingAlpacaSim(
+            start=trim_utc, session="RTH", wash_trade_model="documented", auto_fill=auto_fill
+        )
+        flat_sim.set_account(equity="100", last_equity="100", multiplier="1")
+        flat_sim.set_asset("NVDA", marginable=False)
+        flat_sim.set_price("NVDA", "150.00")
+        flat_sim.open_position("NVDA", 1, "150.00")
+        flat_dir = tmp_path / f"flat_qt_{auto_fill}"
+        flat_dir.mkdir(parents=True, exist_ok=True)
+        flat_farm = pf.PaperFarmCoordinator(
+            flat_dir,
+            alpaca_clients={
+                "ALPACA_PA1": flat_sim,
+                "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+                "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+            },
+        )
+        runner.refresh_accounts(flat_farm, flat_sim.now, "RTH", publish=False)
+        fguards: dict[str, execution.Guard] = {}
+        (fg,) = execution.adopt_unmanaged_broker_positions(
+            flat_farm, fguards, session="RTH", now_utc=flat_sim.now
+        )
+        assert fg.last_trade_ts is None
+        res_flat = execution.reconcile_eod_regt_trims(
+            flat_farm, fguards, session="RTH", now_utc=flat_sim.now
+        )
+        assert res_flat == ["ALPACA_PA1:NVDA:REGT_TRIM_FULL_FLATTEN"]
+        execution.ensure_native_protective_stops(
+            flat_farm, fguards, session="RTH", now_utc=flat_sim.now
+        )
+        pos_map = {p.symbol: p for p in flat_sim.get_all_positions()}
+        cov_flat = execution.build_lossless_coverage_record(
+            flat_farm,
+            fguards,
+            {"ALPACA_PA1": pos_map, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+            session="RTH",
+            now_utc=flat_sim.now,
+            last_feed_trade={},
+        )
+        assert cov_flat["unprotected_shares_count"] == 0
+        assert cov_flat["entry_hold_positions"] == []
+
+    # (d) Reviewer Minor 3: desired_stop_qty == 0 cancels target_stop instead of qty=0 replace.
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import StopOrderRequest
+
+    min3_sim = FaultInjectingAlpacaSim(
+        start=trim_utc, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    min3_sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    min3_sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    min3_sim.set_price("NVDA", "133.33")
+    min3_sim.open_position("NVDA", 3000, "133.33")
+    # External non-harness stop already covers remaining_qty=1500; harness stop covers 1500.
+    min3_sim.submit_order(
+        StopOrderRequest(
+            symbol="NVDA",
+            qty=1500,
+            side=OrderSide.SELL,
+            stop_price=130.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="owner-cover-1500",
+        )
+    )
+    min3_dir = tmp_path / "min3_paper"
+    min3_dir.mkdir(parents=True, exist_ok=True)
+    min3_farm = pf.PaperFarmCoordinator(
+        min3_dir,
+        alpaca_clients={
+            "ALPACA_PA1": min3_sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    runner.refresh_accounts(min3_farm, min3_sim.now, "RTH", publish=False)
+    m3_guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(
+        min3_farm, m3_guards, session="RTH", now_utc=min3_sim.now
+    )
+    m3_guards["NVDA"].last_stop_replace_mono = 0.0
+    min3_sim.reset_call_log()
+    res_min3 = execution.reconcile_eod_regt_trims(
+        min3_farm, m3_guards, session="RTH", now_utc=min3_sim.now
+    )
+    assert res_min3 == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    assert min3_sim.calls("replace_order_by_id") == []
+    assert len(min3_sim.calls("cancel_order_by_id")) == 1
+    assert int(Decimal(str(min3_sim.get_open_position("NVDA").qty))) == 1500
+
+
+def test_pyramid_defer_cancels_pending_cancel_coverage_and_stop_attach_reject(
+    tmp_path: pathlib.Path,
+) -> None:
+    """pending_cancel stops protect shares under defer_cancels; rejected pooled stop sets fault."""
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    rth_11am = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=rth_11am, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "105.00")
+    sim.open_position("NVDA", 1000, "100.00")
+    sims = {
+        "ALPACA_PA1": sim,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=rth_11am, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=rth_11am, session="RTH"),
+    }
+
+    scan_doc = {
+        "schema_version": "tier0.movers.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "macro_regime": {
+            "regime": 1,
+            "crash_detected": False,
+            "vix_available": True,
+            "stress_vix_level": 16.0,
+        },
+        "entries": [
+            {
+                "symbol": "NVDA",
+                "side": "BUY",
+                "session": "RTH",
+                "extreme_mover_eligible": False,
+                "last_price": 105.0,
+                "natr_pct": 0.012,
+                "spread_bps": 2.0,
+                "research_conviction_score": 88.0,
+                "realized_vol_annual": 0.15,
+                "target_vol_annual": 0.20,
+            }
+        ],
+    }
+
+    class _DynQuotes:
+        def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+            raw = request.symbol_or_symbols
+            syms = [raw] if isinstance(raw, str) else list(raw)
+            return {
+                str(s): SimpleNamespace(
+                    bid_price=104.99, ask_price=105.01, timestamp=datetime.now(UTC)
+                )
+                for s in syms
+            }
+
+    def tick_1_ratchet_and_defer(ctx: SimpleNamespace) -> None:
+        g = ctx.guards["NVDA"]
+        runner.refresh_accounts(ctx.farm, sim.now, "RTH", publish=False)
+        g.last_stop_replace_mono = 0.0
+        ctx.sip.deliver("NVDA", "105.00", datetime.now(UTC))
+        sim.defer_cancels(show_pending_cancel=True)
+        g.last_pyramid_mono = 0.0
+        g.last_stop_replace_mono = 0.0
+        ctx.sip.deliver("NVDA", "105.00", datetime.now(UTC))
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: 11 * 60):
+        run_def = _run_p3_supervisor(
+            tmp_path / "e2e_defer",
+            sims,
+            session="RTH",
+            data_client=_DynQuotes(),
+            scan_doc=scan_doc,
+            cadence=0.0,
+            ticks=3,
+            script={1: tick_1_ratchet_and_defer},
+        )
+    assert run_def.coverage["unprotected_shares_count"] == 0
+    assert run_def.coverage["natively_protected_shares"] == 1000
+    assert run_def.status["entry_hold"]["held"] is False
+    assert all(
+        "UNCOVERED_NO_QTY_AVAILABLE" not in act
+        for act in run_def.status["stop_coverage"]["last_actions"]
+    )
+
+    # Also test quiet-tape direct coverage & synchronous pooled stop rejection.
+    rej_dir = tmp_path / "rej_paper"
+    rej_dir.mkdir(parents=True, exist_ok=True)
+    farm2 = pf.PaperFarmCoordinator(
+        rej_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=rth_11am),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=rth_11am),
+        },
+    )
+    lane2 = farm2.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm2, sim.now, "RTH", publish=False)
+    guards2: dict[str, execution.Guard] = {}
+    (g2,) = execution.adopt_unmanaged_broker_positions(
+        farm2, guards2, session="RTH", now_utc=sim.now
+    )
+    assert g2.last_trade_ts is None
+    # Pending-cancel stop covers 1000 shares even with last_trade_ts is None.
+    assert (
+        execution.ensure_native_protective_stops(farm2, guards2, session="RTH", now_utc=sim.now)
+        == []
+    )
+    cov_pc = execution.build_lossless_coverage_record(
+        farm2,
+        guards2,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov_pc["unprotected_shares_count"] == 0
+    assert cov_pc["natively_protected_shares"] == 1000
+    assert cov_pc["entry_hold_positions"] == []
+
+    # Complete pending cancel, restore stop, then reject ONLY the pooled stop attach after IOC fill.
+    sim.clear_faults()
+    sim.complete_cancel()
+    execution.ensure_native_protective_stops(farm2, guards2, session="RTH", now_utc=sim.now)
+    g2.lock_tier = 2
+    g2.stop = Decimal("103.50")
+    g2.last_pyramid_mono = 0.0
+    g2.last_stop_replace_mono = 0.0
+
+    orig_submit = lane2.broker_submit
+
+    def reject_pooled_stop(req: Any, **kwargs: Any) -> Any:
+        res = orig_submit(req, **kwargs)
+        if getattr(req, "stop_price", None) is not None and kwargs.get("intent") == "PROTECTIVE":
+            sim.reject_order(res.id)
+            return sim.inspect_order(res.id)
+        return res
+
+    with mock.patch.object(lane2, "broker_submit", reject_pooled_stop):
+        rej_res = execution.execute_house_money_pyramid_tranche(
+            lane2,
+            g2,
+            session="RTH",
+            now_utc=sim.now,
+            quote_price=Decimal("105.00"),
+            spread_bps=Decimal("2.0"),
+            macro_regime=1,
+            conviction_score=Decimal("88"),
+            realized_vol_annual=Decimal("0.15"),
+            stress_vix_level=Decimal("16"),
+        )
+    assert rej_res["ok"] is False
+    assert rej_res["reason"] == "PYRAMID_STOP_ATTACH_REJECTED"
+    assert g2.child is None
+    assert g2.protection_fault_code == "PYRAMID_STOP_ATTACH_REJECTED"
+
+
+def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
+    tmp_path: pathlib.Path,
+) -> None:
+    """already_realized_pnl_usd <= -1.50% fails closed even without external breaker."""
+    plan = conv.evaluate_house_money_pyramid_tranche(
+        _make_pyramid_input(already_realized_pnl_usd=Decimal("-1500.00")),
+        drawdown_breaker=None,
+    )
+    assert plan.allowed is False
+    assert plan.blocked_reason == "DAILY_DRAWDOWN_FUSE_TRIPPED"
+
+    rth_11am = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(start=rth_11am, session="RTH", wash_trade_model="documented")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "105.00")
+    sim.open_position("NVDA", 1000, "100.00")
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=rth_11am),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=rth_11am),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    assert lane.breaker.allow_entry() is True
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    guard.lock_tier = 2
+    guard.stop = Decimal("103.50")
+    res = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=Decimal("105.00"),
+        spread_bps=Decimal("2.0"),
+        macro_regime=1,
+        conviction_score=Decimal("88"),
+        realized_vol_annual=Decimal("0.15"),
+        stress_vix_level=Decimal("16"),
+        already_realized_pnl_usd=Decimal("-1500.00"),
+    )
+    assert res["ok"] is False
+    assert res["reason"] == "DAILY_DRAWDOWN_FUSE_TRIPPED"

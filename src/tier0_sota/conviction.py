@@ -1474,11 +1474,12 @@ def evaluate_house_money_pyramid_tranche(
     if req.spread_bps > req.max_spread_bps:
         return _blocked_pyramid_plan(req, "SPREAD_ABOVE_ULTRA_LIQUID_LIMIT")
 
-    # 8. Risk gates (latched drawdown fuse & exit rate reserve)
-    if drawdown_breaker is not None and not drawdown_breaker.allow_entry():
+    # 8. Risk gate (latched drawdown fuse: breaker OR already-realized loss >= 1.50%)
+    prior_loss_usd = max(_ZERO, -req.already_realized_pnl_usd)
+    if (drawdown_breaker is not None and not drawdown_breaker.allow_entry()) or (
+        prior_loss_usd / req.start_equity_usd >= _risk.DAILY_DRAWDOWN_BREAKER_PCT
+    ):
         return _blocked_pyramid_plan(req, "DAILY_DRAWDOWN_FUSE_TRIPPED")
-    if rate_budget is not None and not rate_budget.try_consume(now_s, is_exit=False):
-        return _blocked_pyramid_plan(req, "PROTECTIVE_EXIT_RATE_RESERVE_ONLY")
 
     # 9. Sizing & Pooled Netting Fuse Proof (delegating stops & sizing to immutable risk.py)
     trail_pct = _compute_base_trailing_pct(req.natr_pct)
@@ -1537,7 +1538,6 @@ def evaluate_house_money_pyramid_tranche(
     per_share_tranche_pnl = (
         (worst_exit - req.current_price) if req.side == "LONG" else (req.current_price - worst_exit)
     )
-    prior_loss_usd = max(_ZERO, -req.already_realized_pnl_usd)
     max_allowed_total_loss_usd = req.start_equity_usd * _risk.DAILY_DRAWDOWN_BREAKER_PCT
     max_allowed_pooled_loss_usd = max_allowed_total_loss_usd - prior_loss_usd
 
@@ -1568,6 +1568,14 @@ def evaluate_house_money_pyramid_tranche(
         return _blocked_pyramid_plan(
             req,
             "POOLED_FUSE_OR_MARGIN_BUDGET_EXHAUSTED",
+            tranche_stop_price=tranche_stop,
+            pooled_stop_price=pooled_stop,
+        )
+
+    if rate_budget is not None and not rate_budget.try_consume(now_s, is_exit=False):
+        return _blocked_pyramid_plan(
+            req,
+            "PROTECTIVE_EXIT_RATE_RESERVE_ONLY",
             tranche_stop_price=tranche_stop,
             pooled_stop_price=pooled_stop,
         )
