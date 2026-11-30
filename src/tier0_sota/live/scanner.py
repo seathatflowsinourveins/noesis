@@ -176,6 +176,20 @@ _NMS_ALLOWED_EXCHANGES: frozenset[str] = frozenset(
 _NMS_PURE_TICKER_RE = re.compile(r"^[A-Z]{1,5}$")
 _WARRANT_SUFFIXES: tuple[str, ...] = (".WS", ".RT", ".U", ".PR")
 
+# Pre-parabolic First-Hint Unusual Volume Ignition thresholds (calibrated via Option A pre-wall).
+FIRST_HINT_MIN_ABS_MOVE_PCT: float = 0.8
+FIRST_HINT_MAX_ABS_MOVE_PCT: float = 8.0
+FIRST_HINT_MIN_PRICE: float = 10.0
+FIRST_HINT_MIN_DOLLAR_VOL: float = 5_000_000.0
+FIRST_HINT_MAX_SPREAD_BPS: float = 35.0
+FIRST_HINT_MIN_TOD_RVOL: float = 2.5
+FIRST_HINT_MIN_VOL_BUILDUP_RATIO: float = 1.8
+FIRST_HINT_MIN_VOL_BUILDUP_MOVE_PCT: float = 1.5
+FIRST_HINT_MIN_HIDDEN_VOL_RATIO: float = 2.0
+FIRST_HINT_MIN_HIDDEN_VOL_TOD_RVOL: float = 1.8
+FIRST_HINT_MIN_DARKPOOL_TRF_RATIO: float = 0.45
+FIRST_HINT_MIN_TRF_TOD_RVOL: float = 1.5
+
 
 def _is_warrant_or_right_symbol(sym: str) -> bool:
     """Reject penny warrants/rights/units (e.g. GGROW, SVAQW, NMZ.RT, SLND.WS)."""
@@ -1655,6 +1669,294 @@ def load_historical_edge_bridge(
     return by_sym, provenance
 
 
+def _merge_first_hint_rows(
+    candidates: Sequence[Mapping[str, Any]],
+    snap_meta: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Merge ranked/sweep candidates with raw snap_meta preserving highest-fidelity fields."""
+    merged: dict[str, dict[str, Any]] = {}
+    if snap_meta:
+        for raw_s, s_row in snap_meta.items():
+            sym = str(raw_s or "").strip().upper()
+            if sym and isinstance(s_row, Mapping):
+                merged[sym] = dict(s_row) | {"symbol": sym}
+    for row in candidates:
+        if not isinstance(row, Mapping):
+            continue
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        base = merged.get(sym, {})
+        combined = dict(base)
+        for k, v in row.items():
+            if v is not None or k not in combined:
+                combined[k] = v
+        combined["symbol"] = sym
+        merged[sym] = combined
+    return merged
+
+
+def compute_first_hint_unusual_volume_movers(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    snap_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    historical_edge_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    market_indicator_mtf_sync: Mapping[str, Any] | None = None,
+    min_abs_move_pct: float = FIRST_HINT_MIN_ABS_MOVE_PCT,
+    max_abs_move_pct: float = FIRST_HINT_MAX_ABS_MOVE_PCT,
+    min_price: float = FIRST_HINT_MIN_PRICE,
+    min_dollar_vol: float = FIRST_HINT_MIN_DOLLAR_VOL,
+    max_spread_bps: float = FIRST_HINT_MAX_SPREAD_BPS,
+    min_tod_rvol: float = FIRST_HINT_MIN_TOD_RVOL,
+    min_vol_buildup_ratio: float = FIRST_HINT_MIN_VOL_BUILDUP_RATIO,
+    min_hidden_vol_ratio: float = FIRST_HINT_MIN_HIDDEN_VOL_RATIO,
+    min_darkpool_trf_ratio: float = FIRST_HINT_MIN_DARKPOOL_TRF_RATIO,
+    top_n: int = 15,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension."""
+    merged = _merge_first_hint_rows(candidates, snap_meta)
+    first_hint: list[dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
+    trigger_counts: dict[str, int] = {
+        "tod_rvol": 0,
+        "vol_buildup_ratio": 0,
+        "hidden_vol_ratio": 0,
+        "darkpool_trf_ratio": 0,
+    }
+    sync_state = str((market_indicator_mtf_sync or {}).get("mtf_sync_state") or "UNKNOWN")
+
+    for sym, row in merged.items():
+        px = _safe_finite(
+            row.get("last_price") if row.get("last_price") is not None else row.get("price")
+        )
+        chg = _safe_finite(
+            row.get("daily_change_pct")
+            if row.get("daily_change_pct") is not None
+            else row.get("session_move_pct")
+        )
+        dollar_vol = _safe_finite(row.get("dollar_vol"))
+        spread_bps = _safe_finite(row.get("spread_bps"))
+        if px is None or px <= 0.0 or chg is None or dollar_vol is None:
+            continue
+
+        tod_rvol = _safe_finite(
+            row.get("tod_rvol")
+            if row.get("tod_rvol") is not None
+            else (
+                row.get("rvol_normalized")
+                if row.get("rvol_normalized") is not None
+                else row.get("rvol")
+            )
+        )
+        vol_buildup = _safe_finite(row.get("vol_buildup_ratio"))
+        hidden_vol = _safe_finite(
+            row.get("hidden_volume_ratio")
+            if row.get("hidden_volume_ratio") is not None
+            else row.get("hidden_vol_ratio")
+        )
+        trf_ratio = _safe_finite(row.get("darkpool_trf_ratio"))
+
+        abs_chg = abs(chg)
+        eff_rvol = tod_rvol or 0.0
+        triggers: list[str] = []
+        if tod_rvol is not None and tod_rvol >= min_tod_rvol:
+            triggers.append(f"tod_rvol>={min_tod_rvol:g}")
+        if (
+            vol_buildup is not None
+            and vol_buildup >= min_vol_buildup_ratio
+            and abs_chg >= FIRST_HINT_MIN_VOL_BUILDUP_MOVE_PCT
+        ):
+            triggers.append(f"vol_buildup>={min_vol_buildup_ratio:g}")
+        if (
+            hidden_vol is not None
+            and hidden_vol >= min_hidden_vol_ratio
+            and eff_rvol >= FIRST_HINT_MIN_HIDDEN_VOL_TOD_RVOL
+        ):
+            triggers.append(f"hidden_vol>={min_hidden_vol_ratio:g}")
+        if (
+            trf_ratio is not None
+            and trf_ratio >= min_darkpool_trf_ratio
+            and (
+                eff_rvol >= FIRST_HINT_MIN_TRF_TOD_RVOL
+                or abs_chg >= FIRST_HINT_MIN_VOL_BUILDUP_MOVE_PCT
+            )
+        ):
+            triggers.append(f"darkpool_trf>={min_darkpool_trf_ratio:g}")
+        if not triggers or dollar_vol < min_dollar_vol:
+            continue
+
+        pre_parabolic = (
+            min_abs_move_pct <= abs_chg <= max_abs_move_pct
+            and px >= min_price
+            and (spread_bps is None or spread_bps <= max_spread_bps)
+        )
+
+        hist_ctx = (
+            dict(raw_hc)
+            if isinstance((raw_hc := row.get("historical_context")), Mapping)
+            else dict((historical_edge_by_symbol or {}).get(sym) or {})
+        )
+        mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
+        sec_score = _safe_finite(row.get("sec_catalyst_score")) or 0.0
+        mtf_score = _safe_finite(mtf_sum.get("mtf_alignment_score"))
+        hist_tier = str(
+            mtf_sum.get("historical_edge_tier")
+            or hist_ctx.get("historical_edge_tier")
+            or "UNMAPPED"
+        )
+        vwap_dist = _safe_finite(row.get("vwap_dist_pct"))
+        avwap_dist = _safe_finite(row.get("avwap_dist_pct"))
+        avwap_px = _safe_finite(
+            row.get("avwap_price") or row.get("avwap_trigger_price") or row.get("vwap")
+        )
+
+        ex_raw = str(row.get("exchange") or row.get("tv_exchange") or "NASDAQ").strip().upper()
+        tv_ex = _TV_EXCHANGE_MAP.get(ex_raw, "NASDAQ")
+        raw_tv = str(row.get("tv_symbol") or "").strip().upper()
+        tv_sym = raw_tv if ":" in raw_tv else f"{tv_ex}:{sym}"
+        raw_side = str(row.get("side") or "").strip().upper()
+        side = raw_side if raw_side in {"BUY", "SELL"} else ("BUY" if chg >= 0.0 else "SELL")
+
+        # Option A pre-wall calibrated ranking formula + MTF/SEC/historical edge tie-breakers.
+        uv_strength = (
+            14.0 * math.log1p(min(max(eff_rvol, 0.0), 100.0))
+            + 3.0 * max(0.0, vol_buildup or 0.0)
+            + 5.0 * min(abs_chg, 12.0)
+            + 4.0 * math.log1p(max(0.0, dollar_vol / 10_000_000.0))
+            + (10.0 * trf_ratio if trf_ratio is not None else 0.0)
+            + (2.5 * max(0.0, (hidden_vol or 1.0) - 1.0) if hidden_vol is not None else 0.0)
+        )
+        liq_score = -(min(8.0, (spread_bps or 0.0) * 0.2) if spread_bps is not None else 0.0)
+        sweet_spot_bonus = 2.0 if 1.2 <= abs_chg <= 6.0 else 0.0
+        vwap_bonus = (
+            2.5
+            if (vwap_dist is not None and -1.5 <= vwap_dist <= 4.5)
+            or (avwap_dist is not None and -1.5 <= avwap_dist <= 4.5)
+            else 0.0
+        )
+        edge_bonus = (
+            4.0
+            if hist_tier == "PROVEN_POSITIVE_EDGE"
+            else (1.5 if hist_tier == "MIXED_POSITIVE_WINRATE" else 0.0)
+        )
+        mtf_bonus = (
+            (mtf_score - 50.0) * 0.12
+            if mtf_score is not None and side == "BUY"
+            else ((50.0 - mtf_score) * 0.12 if mtf_score is not None else 0.0)
+        )
+        cat_bonus = min(6.0, sec_score * 0.6)
+        hint_score = round(
+            max(
+                0.0,
+                uv_strength
+                + liq_score
+                + sweet_spot_bonus
+                + vwap_bonus
+                + edge_bonus
+                + mtf_bonus
+                + cat_bonus,
+            ),
+            2,
+        )
+
+        record: dict[str, Any] = {
+            "symbol": sym,
+            "tv_symbol": tv_sym,
+            "exchange": tv_ex,
+            "side": side,
+            "stage": "FIRST_HINT_UNUSUAL_VOLUME" if pre_parabolic else "EXTENDED_UNUSUAL_VOLUME",
+            "anomaly_stage": "FIRST_HINT_PRE_PARABOLIC"
+            if pre_parabolic
+            else "EXTENDED_UNUSUAL_VOLUME",
+            "pre_parabolic": pre_parabolic,
+            "session": row.get("session"),
+            "last_price": round(px, 4),
+            "prior_close": row.get("prior_close"),
+            "daily_change_pct": round(chg, 2),
+            "session_move_pct": round(chg, 2),
+            "dollar_vol": round(dollar_vol, 2),
+            "spread_bps": spread_bps,
+            "tod_rvol": round(tod_rvol, 2) if tod_rvol is not None else None,
+            "rvol": round(tod_rvol, 2) if tod_rvol is not None else None,
+            "vol_buildup_ratio": round(vol_buildup, 2) if vol_buildup is not None else None,
+            "hidden_volume_ratio": round(hidden_vol, 2) if hidden_vol is not None else None,
+            "darkpool_trf_ratio": round(trf_ratio, 4) if trf_ratio is not None else None,
+            "vwap_dist_pct": round(vwap_dist, 2) if vwap_dist is not None else None,
+            "avwap_price": round(avwap_px, 4) if avwap_px is not None else None,
+            "avwap_dist_pct": round(avwap_dist, 2) if avwap_dist is not None else None,
+            "ignition_triggers": triggers,
+            "ignition_triggers_count": len(triggers),
+            "mtf_alignment_score": mtf_score,
+            "mtf_sync_state": str(mtf_sum.get("mtf_sync_state") or sync_state),
+            "recommended_side": mtf_sum.get("recommended_side"),
+            "mtf_summary": mtf_sum,
+            "sec_catalyst_score": round(sec_score, 2),
+            "sec_catalyst_summary": row.get("sec_catalyst_summary") or {},
+            "historical_edge_tier": hist_tier,
+            "historical_sharpe": hist_ctx.get("historical_sharpe"),
+            "historical_win_rate": hist_ctx.get("historical_win_rate"),
+            "historical_profit_factor": hist_ctx.get("historical_profit_factor"),
+            "historical_context": hist_ctx,
+            "first_hint_score": hint_score,
+            "score": hint_score,
+            "ranking_reason": row.get("ranking_reason"),
+            "market_feed_reason": row.get("market_feed_reason"),
+        }
+        anomalies.append(record)
+        if pre_parabolic:
+            first_hint.append(record)
+            if tod_rvol is not None and tod_rvol >= min_tod_rvol:
+                trigger_counts["tod_rvol"] += 1
+            if vol_buildup is not None and vol_buildup >= min_vol_buildup_ratio:
+                trigger_counts["vol_buildup_ratio"] += 1
+            if hidden_vol is not None and hidden_vol >= min_hidden_vol_ratio:
+                trigger_counts["hidden_vol_ratio"] += 1
+            if trf_ratio is not None and trf_ratio >= min_darkpool_trf_ratio:
+                trigger_counts["darkpool_trf_ratio"] += 1
+
+    first_hint.sort(
+        key=lambda r: (
+            -float(r["first_hint_score"]),
+            float(r["spread_bps"]) if r["spread_bps"] is not None else 999.0,
+            -float(r["dollar_vol"]),
+            r["symbol"],
+        )
+    )
+    anomalies.sort(
+        key=lambda r: (
+            0 if r["pre_parabolic"] else 1,
+            -float(r["first_hint_score"]),
+            -float(r["dollar_vol"]),
+            r["symbol"],
+        )
+    )
+    top_fh = [r | {"rank": idx} for idx, r in enumerate(first_hint[: max(1, int(top_n))], 1)]
+    top_anoms = [r | {"rank": idx} for idx, r in enumerate(anomalies[: max(1, int(top_n)) * 2], 1)]
+    summary = {
+        "schema_version": "tier0.first-hint-summary.v1",
+        "prewall_calibration_option": "Option_A_prewall_20261015",
+        "first_hint_count": len(first_hint),
+        "emitted_first_hint_count": len(top_fh),
+        "anomalies_count": len(anomalies),
+        "mtf_sync_state": sync_state,
+        "top_symbol": top_fh[0]["symbol"] if top_fh else None,
+        "top_tv_symbol": top_fh[0]["tv_symbol"] if top_fh else None,
+        "triggers_breakdown": trigger_counts,
+        "thresholds": {
+            "min_abs_move_pct": float(min_abs_move_pct),
+            "max_abs_move_pct": float(max_abs_move_pct),
+            "min_price": float(min_price),
+            "min_dollar_vol": float(min_dollar_vol),
+            "max_spread_bps": float(max_spread_bps),
+            "min_tod_rvol": float(min_tod_rvol),
+            "min_vol_buildup_ratio": float(min_vol_buildup_ratio),
+            "min_hidden_vol_ratio": float(min_hidden_vol_ratio),
+            "min_darkpool_trf_ratio": float(min_darkpool_trf_ratio),
+        },
+    }
+    return top_fh, top_anoms, summary
+
+
 def _extract_symbol_min_trails(doc: Mapping[str, Any]) -> dict[str, float]:
     """Extract PIT-calibrated per-symbol min_trailing_pct clamped strictly <= risk.py 2.00%."""
     max_trail = float(rk.MAX_STOP_LOSS_PCT)
@@ -3100,7 +3402,14 @@ class ExtremeMoverScanner:
                         or (is_flagship and px >= 10.0 and abs(daily_pct) >= 1.5)
                     )
                 )
-                if is_qual:
+                is_first_hint_probe = (
+                    px >= FIRST_HINT_MIN_PRICE
+                    and dollar_vol >= FIRST_HINT_MIN_DOLLAR_VOL
+                    and FIRST_HINT_MIN_ABS_MOVE_PCT <= abs(daily_pct) <= FIRST_HINT_MAX_ABS_MOVE_PCT
+                    and (spread_bps is None or float(spread_bps) <= FIRST_HINT_MAX_SPREAD_BPS)
+                    and dvol >= 50_000.0
+                )
+                if is_qual or is_first_hint_probe:
                     adv_targets.add(sym)
                 parsed_all[sym] = {
                     "px": px,
@@ -3170,6 +3479,18 @@ class ExtremeMoverScanner:
                 "split_adjusted": split_adjusted,
                 "split_factor": split_factor,
                 "exchange": tv_ex,
+                "side": "BUY" if daily_pct >= 0.0 else "SELL",
+                "session": sess,
+                "vwap": round(float(rec["dvwap"]), 4) if rec.get("dvwap") is not None else None,
+                "avwap_trigger_price": (
+                    round(float(rec["dvwap"]), 4) if rec.get("dvwap") is not None else None
+                ),
+                "vwap_dist_pct": (
+                    round(float(vwap_dist_pct), 2) if vwap_dist_pct is not None else None
+                ),
+                "intra_open_pct": (
+                    round(float(intra_open_pct), 2) if intra_open_pct is not None else None
+                ),
             }
             if split_adjusted:
                 split_adjusted_count += 1
@@ -4499,6 +4820,28 @@ class ExtremeMoverScanner:
         full_market_top = _attach_sweep_reasons(full_market_top)
         early_stage_top = _attach_sweep_reasons(early_stage_top)
 
+        first_hint_movers, unusual_vol_anomalies, first_hint_summary = (
+            compute_first_hint_unusual_volume_movers(
+                [*entries, *early_stage_top, *full_market_top],
+                snap_meta=sweep_snap_meta,
+                historical_edge_by_symbol=hist_edge_by_sym,
+                market_indicator_mtf_sync=market_indicator_mtf_sync,
+                top_n=max(10, int(top_k)),
+            )
+        )
+        for fh_row in (*first_hint_movers, *unusual_vol_anomalies):
+            if not fh_row.get("market_feed_reason"):
+                fh_row["market_feed_reason"] = regime_reason
+            if not fh_row.get("ranking_reason"):
+                fh_parts = [
+                    f"{_f(fh_row.get('daily_change_pct'), 0.0):+.2f}% daily",
+                    f"ToD-RVOL {_f(fh_row.get('tod_rvol'), 0.0):.2f}x",
+                    f"Triggers:{','.join(fh_row.get('ignition_triggers') or [])}",
+                    str(fh_row.get("stage") or "FIRST_HINT_UNUSUAL_VOLUME"),
+                    f"Macro:{regime_substate}",
+                ]
+                fh_row["ranking_reason"] = " | ".join(fh_parts)
+
         feed_sources = (
             (["alpaca_boats", "finra_trf_exchange_d"] if trf_stats else ["alpaca_boats"])
             if feed == DataFeed.BOATS
@@ -4522,6 +4865,7 @@ class ExtremeMoverScanner:
             "intervals": [lbl for lbl, _, _ in MTF_INTERVALS],
             "market_indicator_mtf_sync": market_indicator_mtf_sync,
             "historical_manifest_provenance": hist_provenance,
+            "first_hint_summary": first_hint_summary,
             "symbol_mtf_decisions": symbol_mtf_decisions,
         }
         if mtf_decision_out_path is not None:
@@ -4546,6 +4890,9 @@ class ExtremeMoverScanner:
                 "max_enrichment_candidates": int(self.max_enrichment_candidates),
             },
             "full_market_sweep_summary": sweep_summary,
+            "first_hint_summary": first_hint_summary,
+            "first_hint_unusual_volume_movers": first_hint_movers,
+            "unusual_volume_anomalies": unusual_vol_anomalies,
             "early_stage_ignition_movers": early_stage_top,
             "full_market_top_movers": full_market_top,
             "macro_regime": {
