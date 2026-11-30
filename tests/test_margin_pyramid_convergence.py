@@ -2467,3 +2467,375 @@ def test_eod_regt_trim_partial_keep_tight_rate_budget_preserves_stop_protection(
         last_feed_trade={},
     )
     assert cov_after["unprotected_shares_count"] == 0
+
+
+def test_eod_regt_trim_multi_fixed_stops_preserves_zero_unprotected_in_supervisor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Split fixed stops (ext 2000 + own 1000) shrink ext first so unprotected stays 0."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import StopOrderRequest
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)  # 15:50 ET
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "133.33")
+    sim.open_position("NVDA", 3000, "133.33")
+    sim.submit_order(
+        StopOrderRequest(
+            symbol="NVDA",
+            qty=2000,
+            side=OrderSide.SELL,
+            stop_price=130.00,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="ext-stop-nvda-1",
+        )
+    )
+
+    sims = {
+        "ALPACA_PA1": sim,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+    }
+
+    def tick_settle(_ctx: SimpleNamespace) -> None:
+        sim.advance(1)
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: 950):
+        run = _run_p3_supervisor(
+            tmp_path / "split_fixed_sup",
+            sims,
+            session="RTH",
+            cadence=0.0,
+            ticks=3,
+            script={1: tick_settle, 2: tick_settle, 3: tick_settle},
+        )
+    assert run.coverage["unprotected_shares_count"] == 0
+    assert run.status["entry_hold"]["held"] is False
+    assert run.status["entry_hold"]["holds_total"] == 0
+    assert int(Decimal(str(sim.get_open_position("NVDA").qty))) == 1500
+    open_stops = sim.inspect_orders("open", "NVDA")
+    assert sum(int(Decimal(str(o.qty))) for o in open_stops) == 1500
+
+
+def test_eod_regt_trim_trailing_plus_fixed_stop_replaces_or_cancels_cleanly(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Trailing stop + harness stop never drops own stop to wedge in REGT_TRIM_NO_FIXED_STOP."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import TrailingStopOrderRequest
+
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "133.33")
+    sim.open_position("NVDA", 3000, "133.33")
+    sim.submit_order(
+        TrailingStopOrderRequest(
+            symbol="NVDA",
+            qty=2000,
+            side=OrderSide.SELL,
+            trail_percent=2.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="ext-trail-nvda-1",
+        )
+    )
+
+    paper_dir = tmp_path / "trail_plus_fixed"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    guard.last_stop_replace_mono = 0.0
+
+    r1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert "ALPACA_PA1:NVDA:REGT_TRIM_NO_FIXED_STOP" not in r1
+    assert r1 == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    assert (
+        execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now) == []
+    )
+
+    cov1 = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov1["unprotected_shares_count"] == 0
+    assert cov1["entry_hold_positions"] == []
+
+    sim.advance(1)
+    assert int(Decimal(str(sim.get_open_position("NVDA").qty))) == 1500
+    cov2 = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov2["unprotected_shares_count"] == 0
+    assert cov2["natively_protected_shares"] == 1500
+
+    # Also verify direct trailing-stop qty replace succeeds in one mutation when broker supports it.
+    sim_sup = FaultInjectingAlpacaSim(
+        start=trim_utc, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    sim_sup.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim_sup.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim_sup.set_price("NVDA", "133.33")
+    sim_sup.open_position("NVDA", 3000, "133.33")
+    trail_ord = sim_sup.submit_order(
+        TrailingStopOrderRequest(
+            symbol="NVDA",
+            qty=2000,
+            side=OrderSide.SELL,
+            trail_percent=2.0,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="ext-trail-sup-1",
+        )
+    )
+    sup_dir = tmp_path / "trail_replace_supported"
+    sup_dir.mkdir(parents=True, exist_ok=True)
+    sup_farm = pf.PaperFarmCoordinator(
+        sup_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim_sup,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    sup_lane = sup_farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(sup_farm, sim_sup.now, "RTH", publish=False)
+    sup_guards: dict[str, execution.Guard] = {}
+    (sup_guard,) = execution.adopt_unmanaged_broker_positions(
+        sup_farm, sup_guards, session="RTH", now_utc=sim_sup.now
+    )
+    execution.ensure_native_protective_stops(
+        sup_farm, sup_guards, session="RTH", now_utc=sim_sup.now
+    )
+    sup_guard.last_stop_replace_mono = 0.0
+
+    orig_broker_replace = sup_lane.broker_replace
+
+    def _replace_with_trail_support(order_id: Any, req: Any) -> Any:
+        if str(order_id) == str(trail_ord.id):
+            sim_sup.external_cancel(trail_ord.id)
+            return sim_sup.submit_order(
+                TrailingStopOrderRequest(
+                    symbol="NVDA",
+                    qty=int(req.qty),
+                    side=OrderSide.SELL,
+                    trail_percent=2.0,
+                    time_in_force=TimeInForce.GTC,
+                    client_order_id=str(req.client_order_id or f"ext-trail-rep-{uuid4().hex[:8]}"),
+                )
+            )
+        return orig_broker_replace(order_id, req)
+
+    with mock.patch.object(sup_lane, "broker_replace", side_effect=_replace_with_trail_support):
+        r_sup = execution.reconcile_eod_regt_trims(
+            sup_farm, sup_guards, session="RTH", now_utc=sim_sup.now
+        )
+    assert r_sup == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    assert sup_lane.counters.get("stop_resizes", 0) == 1
+    assert sup_lane.counters.get("stop_releases", 0) == 0
+    sim_sup.advance(1)
+    assert int(Decimal(str(sim_sup.get_open_position("NVDA").qty))) == 1500
+    cov_sup = execution.build_lossless_coverage_record(
+        sup_farm,
+        sup_guards,
+        {
+            "ALPACA_PA1": {"NVDA": sim_sup.get_open_position("NVDA")},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=sim_sup.now,
+        last_feed_trade={},
+    )
+    assert cov_sup["unprotected_shares_count"] == 0
+    assert cov_sup["natively_protected_shares"] == 1500
+
+
+def test_eod_regt_trim_multi_symbol_pending_replace_reserves_followup_exit_budget(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two symbols with 3 exit tokens under pending_replace reserve NVDA trim & defer SOXX."""
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_asset("SOXX", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "100.00")
+    sim.set_price("SOXX", "200.00")
+    sim.open_position("NVDA", 1800, "100.00")
+    sim.open_position("SOXX", 900, "200.00")
+
+    paper_dir = tmp_path / "pending_2sym_3tok"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH", now_utc=sim.now)
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    for g in guards.values():
+        g.last_stop_replace_mono = 0.0
+
+    # Leave exactly 3 exit tokens in rate_budget (2 needed per symbol: stop resize + trim).
+    now_ts = sim.now.timestamp()
+    lane.rate_budget._timestamps.clear()
+    for _ in range(lane.rate_budget.max_rpm - 3):
+        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+
+    r1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert set(r1) == {
+        "ALPACA_PA1:NVDA:REGT_TRIM_STOP_RESIZE_PENDING",
+        "ALPACA_PA1:SOXX:REGT_TRIM_DEFERRED_RATE_BUDGET",
+    }
+    assert guards["NVDA"].regt_trim_reserved_exit_ts is not None
+    assert guards["SOXX"].regt_trim_target_qty is None
+    assert len(lane.rate_budget._timestamps) == lane.rate_budget.max_rpm - 1
+
+    cov1 = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {
+            "ALPACA_PA1": {p.symbol: p for p in sim.get_all_positions()},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov1["unprotected_shares_count"] == 0
+    assert cov1["entry_hold_positions"] == []
+
+    # Complete pending_replace; Tick 2 submits NVDA trim using reserved slot while SOXX stays safe.
+    sim.complete_replace()
+    r2 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert set(r2) == {
+        "ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED",
+        "ALPACA_PA1:SOXX:REGT_TRIM_DEFERRED_RATE_BUDGET",
+    }
+    assert guards["NVDA"].regt_trim_reserved_exit_ts is None
+    assert len(lane.rate_budget._timestamps) == lane.rate_budget.max_rpm - 1
+    assert (
+        execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now) == []
+    )
+
+    cov2 = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {
+            "ALPACA_PA1": {p.symbol: p for p in sim.get_all_positions()},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov2["unprotected_shares_count"] == 0
+    assert cov2["entry_hold_positions"] == []
+
+
+def test_eod_regt_trim_single_symbol_pending_replace_two_token_race_protected(
+    tmp_path: pathlib.Path,
+) -> None:
+    """With 2 tokens under pending_replace, Tick 1 reserves Tick 2's trim token against steals."""
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "133.33")
+    sim.open_position("NVDA", 3000, "133.33")
+
+    paper_dir = tmp_path / "pending_1sym_2tok"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    guard.last_stop_replace_mono = 0.0
+
+    now_ts = sim.now.timestamp()
+    lane.rate_budget._timestamps.clear()
+    for _ in range(lane.rate_budget.max_rpm - 2):
+        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+
+    r1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert r1 == ["ALPACA_PA1:NVDA:REGT_TRIM_STOP_RESIZE_PENDING"]
+    assert guard.regt_trim_reserved_exit_ts is not None
+    assert len(lane.rate_budget._timestamps) == lane.rate_budget.max_rpm
+    # External caller cannot steal NVDA's committed Tick-2 trim slot.
+    assert lane.rate_budget.try_consume(now_ts, is_exit=True) is False
+
+    sim.complete_replace()
+    r2 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert r2 == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    assert guard.regt_trim_reserved_exit_ts is None
+    cov = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov["unprotected_shares_count"] == 0
+    sim.advance(1)
+    assert int(Decimal(str(sim.get_open_position("NVDA").qty))) == 1500

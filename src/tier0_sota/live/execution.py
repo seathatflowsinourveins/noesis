@@ -911,6 +911,7 @@ class Guard:
     adverse_below_entry_cut: bool = False
     adverse_cut_trigger_px: Decimal | None = None
     regt_trim_target_qty: int | None = None
+    regt_trim_reserved_exit_ts: float | None = None
     last_pyramid_mono: float = 0.0
     macro_regime: int | None = None
     stress_vix_level: Decimal | None = None
@@ -2612,6 +2613,7 @@ def _ensure_guard_stop_coverage(
     if guard.regt_trim_target_qty is not None:
         if whole <= Decimal(guard.regt_trim_target_qty):
             guard.regt_trim_target_qty = None
+            guard.regt_trim_reserved_exit_ts = None
         elif guard.regt_trim_target_qty >= 1:
             target_whole = Decimal(guard.regt_trim_target_qty)
     cover = [order for order in working if _is_resting_cover_stop(order)]
@@ -3653,6 +3655,508 @@ def _macro_stress_vix(macro_doc: Mapping[str, Any] | None) -> Decimal | None:
     return None
 
 
+def _clear_regt_trim_target(guard: Guard) -> None:
+    guard.regt_trim_target_qty = None
+    guard.regt_trim_reserved_exit_ts = None
+
+
+def _has_active_regt_reserved_exit(guard: Guard, now_s: float) -> bool:
+    reserved_ts = guard.regt_trim_reserved_exit_ts
+    return reserved_ts is not None and (now_s - reserved_ts) < 60.0
+
+
+def _reserve_regt_followup_exit(lane: AlpacaPaperLane, guard: Guard, now_s: float) -> None:
+    if _has_active_regt_reserved_exit(guard, now_s):
+        return
+    with lane._budget_lock:
+        if lane.rate_budget.try_consume(now_s, is_exit=True):
+            guard.regt_trim_reserved_exit_ts = now_s
+        else:
+            guard.regt_trim_reserved_exit_ts = None
+
+
+def _consume_regt_stop_budget(
+    lane: AlpacaPaperLane, guard: Guard, now_utc: datetime, *, needed_slots: int
+) -> str | None:
+    if time.monotonic() < guard.next_stop_attach_mono:
+        return "BACKOFF"
+    now_s = now_utc.timestamp()
+    reserved_followup = 1 if _has_active_regt_reserved_exit(guard, now_s) else 0
+    effective_slots = max(1, needed_slots - reserved_followup)
+    with lane._budget_lock:
+        has_budget = _rate_budget_has_capacity(
+            lane.rate_budget, now_s, is_exit=True, slots=effective_slots
+        )
+        if has_budget:
+            has_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
+    if not has_budget:
+        lane.counters["stop_attach_deferred_total"] = (
+            lane.counters.get("stop_attach_deferred_total", 0) + 1
+        )
+        return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+    return None
+
+
+def _consume_regt_additional_exit_slot(lane: AlpacaPaperLane, now_s: float) -> bool:
+    with lane._budget_lock:
+        return lane.rate_budget.try_consume(now_s, is_exit=True)
+
+
+def _replace_fixed_stop_for_regt(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    target_stop: Any,
+    *,
+    desired_stop_qty: int,
+    side: risk.Side,
+    sym: str,
+    exit_side: str,
+    assign_harness_id: bool,
+) -> tuple[str | None, bool]:
+    """Cancel or replace one fixed stop for EOD Reg-T trim.
+
+    Returns ``(action_tag, pending_replace)`` where ``action_tag is None`` on sync/settled
+    completion and ``pending_replace=True`` when the replacement awaits broker settlement.
+    """
+    better = max if side == "LONG" else min
+    raw_stop_px = getattr(target_stop, "stop_price", None)
+    stop_px = Decimal(str(raw_stop_px)) if raw_stop_px not in (None, "", "0", 0) else guard.stop
+    replace_price = better(guard.stop, stop_px)
+    filled = Decimal(str(getattr(target_stop, "filled_qty", None) or "0"))
+    if desired_stop_qty == 0 and filled == 0:
+        try:
+            lane.broker_cancel(target_stop.id)
+        except APIError as exc:
+            if exc.status_code == 422:
+                return "REGT_TRIM_REPLACE_DEFERRED_422", False
+            _clear_regt_trim_target(guard)
+            return (
+                _note_stop_fault(
+                    lane,
+                    guard,
+                    exc,
+                    fault_counter="stop_attach_faults",
+                    action="regt_trim_release",
+                ),
+                False,
+            )
+        guard.last_stop_replace_mono = time.monotonic()
+        lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+        if guard._synthetic_parent and str(getattr(guard.child, "id", "")) == str(target_stop.id):
+            guard.child = None
+        return None, False
+
+    replace_kwargs: dict[str, Any] = {
+        "qty": int(Decimal(desired_stop_qty) + filled),
+        "stop_price": float(replace_price),
+    }
+    if assign_harness_id:
+        replace_kwargs["client_order_id"] = guard._next_stop_client_id()
+    try:
+        replaced = lane.broker_replace(target_stop.id, ReplaceOrderRequest(**replace_kwargs))
+    except APIError as exc:
+        if exc.status_code == 422:
+            return "REGT_TRIM_REPLACE_DEFERRED_422", False
+        _clear_regt_trim_target(guard)
+        return (
+            _note_stop_fault(
+                lane,
+                guard,
+                exc,
+                fault_counter="stop_attach_faults",
+                action="regt_trim_resize",
+            ),
+            False,
+        )
+    rep_status = _enum_text(getattr(replaced, "status", ""))
+    if rep_status == "rejected":
+        lane.counters["stop_attach_faults"] = lane.counters.get("stop_attach_faults", 0) + 1
+        guard.stop_attach_fault_count += 1
+        delay = min(
+            STOP_ATTACH_BACKOFF_MAX_SECS,
+            STOP_ATTACH_BACKOFF_BASE_SECS * float(2 ** min(guard.stop_attach_fault_count - 1, 6)),
+        )
+        guard.next_stop_attach_mono = time.monotonic() + delay
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_STOP_RESIZE_REJECTED", False
+    guard._reset_stop_attach_backoff()
+    guard.last_stop_replace_mono = time.monotonic()
+    lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
+    if guard._synthetic_parent and assign_harness_id:
+        guard.child = _normalize_broker_stop_child(
+            replaced, symbol=sym, exit_side=exit_side, stop_price=replace_price
+        )
+    if rep_status in ("pending_new", "pending_replace"):
+        return "REGT_TRIM_STOP_RESIZE_PENDING", True
+    return None, False
+
+
+def _attach_fixed_stop_for_regt(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    qty: int,
+    side: risk.Side,
+    sym: str,
+    exit_side: str,
+) -> str | None:
+    """Attach a fixed GTC protective stop for ``qty`` shares during EOD Reg-T reconciliation."""
+    stop_req = StopOrderRequest(
+        symbol=sym,
+        qty=int(qty),
+        side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+        stop_price=float(guard.stop),
+        time_in_force=TimeInForce.GTC,
+        client_order_id=guard._next_stop_client_id(),
+    )
+    try:
+        submitted = lane.broker_submit(stop_req, intent="PROTECTIVE")
+    except APIError as exc:
+        return _note_stop_fault(
+            lane,
+            guard,
+            exc,
+            fault_counter="stop_attach_faults",
+            action="regt_trim_attach",
+        )
+    if _enum_text(getattr(submitted, "status", "")) == "rejected":
+        lane.counters["stop_attach_faults"] = lane.counters.get("stop_attach_faults", 0) + 1
+        guard.stop_attach_fault_count += 1
+        guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
+        return "STOP_REJECTED"
+    guard._reset_stop_attach_backoff()
+    guard.last_stop_replace_mono = time.monotonic()
+    lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
+    if guard._synthetic_parent:
+        guard.child = _normalize_broker_stop_child(
+            submitted, symbol=sym, exit_side=exit_side, stop_price=guard.stop
+        )
+    return None
+
+
+def _pick_single_fixed_target(
+    own: list[Any],
+    other_fixed: list[Any],
+    *,
+    cover_qty: Decimal,
+    remaining_qty: int,
+) -> tuple[Any | None, int, bool]:
+    """Choose one fixed stop that brings total cover to ``remaining_qty`` in a single mutation.
+
+    Prefers keeping ``own[0]`` active when ``desired >= 1``, else shrinking/canceling an external
+    fixed stop first so ``own[0]`` is never canceled while ``other_qty > remaining_qty``.
+    """
+    for stop_ord in own:
+        q = _order_remaining_qty(stop_ord) or Decimal("0")
+        other_qty = int(cover_qty - q)
+        if other_qty < remaining_qty:
+            return stop_ord, remaining_qty - other_qty, True
+    for stop_ord in other_fixed:
+        q = _order_remaining_qty(stop_ord) or Decimal("0")
+        other_qty = int(cover_qty - q)
+        if other_qty <= remaining_qty:
+            return stop_ord, remaining_qty - other_qty, len(own) == 0
+    for stop_ord in own:
+        q = _order_remaining_qty(stop_ord) or Decimal("0")
+        other_qty = int(cover_qty - q)
+        if other_qty <= remaining_qty:
+            return stop_ord, remaining_qty - other_qty, True
+    return None, 0, False
+
+
+def _reconcile_regt_split_cover(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    sym: str,
+    side: risk.Side,
+    whole: int,
+    exit_side: str,
+    cover: list[Any],
+    cover_qty: Decimal,
+    trim_plan: conviction.RegTCloseTrimPlan,
+    now_utc: datetime,
+) -> str | None:
+    """Bring split/trailing resting stops to ``trim_plan.remaining_qty`` without coverage drops."""
+    if cover_qty <= Decimal(trim_plan.remaining_qty):
+        return "REGT_TRIM_AWAITING_QTY_AVAILABLE"
+    if time.monotonic() - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
+        return "REGT_TRIM_REPLACE_THROTTLED"
+
+    own = sorted(
+        (order for order in cover if _is_harness_stop(order)),
+        key=lambda order: _order_remaining_qty(order) or Decimal("0"),
+        reverse=True,
+    )
+    other_fixed = sorted(
+        (
+            order
+            for order in cover
+            if not _is_harness_stop(order) and _order_type_text(order) != _TRAILING_STOP_ORDER_TYPE
+        ),
+        key=lambda order: _order_remaining_qty(order) or Decimal("0"),
+        reverse=True,
+    )
+    other_trailing = sorted(
+        (order for order in cover if _order_type_text(order) == _TRAILING_STOP_ORDER_TYPE),
+        key=lambda order: _order_remaining_qty(order) or Decimal("0"),
+        reverse=True,
+    )
+
+    single_target, single_desired, assign_id = _pick_single_fixed_target(
+        own, other_fixed, cover_qty=cover_qty, remaining_qty=trim_plan.remaining_qty
+    )
+    if single_target is not None:
+        if (gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=2)) is not None:
+            _clear_regt_trim_target(guard)
+            return gate
+        tag, is_pending = _replace_fixed_stop_for_regt(
+            lane,
+            guard,
+            single_target,
+            desired_stop_qty=single_desired,
+            side=side,
+            sym=sym,
+            exit_side=exit_side,
+            assign_harness_id=assign_id,
+        )
+        if is_pending:
+            _reserve_regt_followup_exit(lane, guard, now_utc.timestamp())
+        return tag
+
+    broker = lane.trading_client
+    now_s = now_utc.timestamp()
+
+    if other_trailing:
+        trail_stop = other_trailing[0]
+        trail_qty = int(_order_remaining_qty(trail_stop) or Decimal("0"))
+        other_excl_trail = int(cover_qty) - trail_qty
+        desired_trail_qty = max(0, trim_plan.remaining_qty - other_excl_trail)
+        trail_filled = Decimal(str(getattr(trail_stop, "filled_qty", None) or "0"))
+        need_fixed_topup = other_excl_trail < trim_plan.remaining_qty
+        need_fixed_shrink = other_excl_trail > trim_plan.remaining_qty
+        try_replace_trail = desired_trail_qty >= 1 and trail_filled == 0
+        fixed_op_slots = 0
+        if need_fixed_topup and own:
+            own_qty_0 = int(_order_remaining_qty(own[0]) or Decimal("0"))
+            new_own_qty = own_qty_0 + (trim_plan.remaining_qty - other_excl_trail)
+            avail_after_cancel_est = max(0, whole - other_excl_trail)
+            fixed_op_slots = 2 if new_own_qty <= avail_after_cancel_est else 1
+        elif need_fixed_topup or need_fixed_shrink:
+            fixed_op_slots = 1
+        needed_slots = (1 if try_replace_trail else 0) + 1 + fixed_op_slots + 1
+        if (
+            gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
+        ) is not None:
+            _clear_regt_trim_target(guard)
+            return gate
+
+        trail_gone = False
+        if try_replace_trail:
+            try:
+                replaced_trail = lane.broker_replace(
+                    trail_stop.id,
+                    ReplaceOrderRequest(
+                        qty=int(Decimal(desired_trail_qty) + trail_filled),
+                        client_order_id=f"regt-trail-{guard._order_id_stem()}-{uuid4().hex[:8]}",
+                    ),
+                )
+            except NotImplementedError:
+                pass
+            except APIError as exc:
+                if exc.status_code == 404:
+                    trail_gone = True
+            else:
+                rep_st = _enum_text(getattr(replaced_trail, "status", ""))
+                if rep_st != "rejected":
+                    guard._reset_stop_attach_backoff()
+                    guard.last_stop_replace_mono = time.monotonic()
+                    lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
+                    if rep_st in ("pending_new", "pending_replace"):
+                        _reserve_regt_followup_exit(lane, guard, now_s)
+                        return "REGT_TRIM_STOP_RESIZE_PENDING"
+                    return None
+            if not trail_gone and not _consume_regt_additional_exit_slot(lane, now_s):
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+
+        if not trail_gone:
+            try:
+                lane.broker_cancel(trail_stop.id)
+            except APIError as exc:
+                if exc.status_code == 422:
+                    return "REGT_TRIM_REPLACE_DEFERRED_422"
+                if exc.status_code != 404:
+                    _clear_regt_trim_target(guard)
+                    return _note_stop_fault(
+                        lane,
+                        guard,
+                        exc,
+                        fault_counter="stop_attach_faults",
+                        action="regt_trim_release_trailing",
+                    )
+            lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+
+        open_after = _read_open_orders(broker)
+        if open_after is not None and any(
+            str(getattr(o, "id", "") or "") == str(trail_stop.id)
+            and _enum_text(getattr(o, "status", ""))
+            in (_WORKING_ORDER_STATUSES | {"pending_cancel"})
+            for o in open_after
+        ):
+            _reserve_regt_followup_exit(lane, guard, now_s)
+            return "REGT_TRIM_PENDING_CANCEL"
+
+        try:
+            pos_after = broker.get_open_position(sym)
+        except APIError as exc:
+            if exc.status_code == 404:
+                _clear_regt_trim_target(guard)
+                return None
+            return f"REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}"
+        avail_after_raw = _available_qty(pos_after, long=side == "LONG")
+        avail_after = (
+            avail_after_raw.to_integral_value(rounding=ROUND_FLOOR)
+            if avail_after_raw is not None
+            else max(Decimal("0"), Decimal(whole - other_excl_trail))
+        )
+
+        if need_fixed_topup:
+            shortfall = trim_plan.remaining_qty - other_excl_trail
+            if own:
+                own_0 = own[0]
+                own_qty_0 = int(_order_remaining_qty(own_0) or Decimal("0"))
+                new_own_qty = own_qty_0 + shortfall
+                if Decimal(new_own_qty) <= avail_after:
+                    if not _consume_regt_additional_exit_slot(lane, now_s):
+                        _clear_regt_trim_target(guard)
+                        return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+                    attach_tag = _attach_fixed_stop_for_regt(
+                        lane, guard, qty=new_own_qty, side=side, sym=sym, exit_side=exit_side
+                    )
+                    if attach_tag is not None:
+                        return attach_tag
+                    if _consume_regt_additional_exit_slot(lane, now_s):
+                        try:
+                            lane.broker_cancel(own_0.id)
+                        except APIError as exc:
+                            if exc.status_code not in (404, 422):
+                                return _note_stop_fault(
+                                    lane,
+                                    guard,
+                                    exc,
+                                    fault_counter="stop_attach_faults",
+                                    action="regt_trim_release_old_own",
+                                )
+                        else:
+                            lane.counters["stop_releases"] = (
+                                lane.counters.get("stop_releases", 0) + 1
+                            )
+                    return None
+                if not _consume_regt_additional_exit_slot(lane, now_s):
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+                tag, is_pending = _replace_fixed_stop_for_regt(
+                    lane,
+                    guard,
+                    own_0,
+                    desired_stop_qty=new_own_qty,
+                    side=side,
+                    sym=sym,
+                    exit_side=exit_side,
+                    assign_harness_id=True,
+                )
+                if is_pending:
+                    _reserve_regt_followup_exit(lane, guard, now_s)
+                return tag
+            if not _consume_regt_additional_exit_slot(lane, now_s):
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+            return _attach_fixed_stop_for_regt(
+                lane, guard, qty=shortfall, side=side, sym=sym, exit_side=exit_side
+            )
+
+        if need_fixed_shrink:
+            rem_fixed_qty = Decimal(other_excl_trail)
+            rem_target, rem_desired, rem_assign = _pick_single_fixed_target(
+                own, other_fixed, cover_qty=rem_fixed_qty, remaining_qty=trim_plan.remaining_qty
+            )
+            if rem_target is not None:
+                if not _consume_regt_additional_exit_slot(lane, now_s):
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+                tag, is_pending = _replace_fixed_stop_for_regt(
+                    lane,
+                    guard,
+                    rem_target,
+                    desired_stop_qty=rem_desired,
+                    side=side,
+                    sym=sym,
+                    exit_side=exit_side,
+                    assign_harness_id=rem_assign,
+                )
+                if is_pending:
+                    _reserve_regt_followup_exit(lane, guard, now_s)
+                return tag
+        return None
+
+    # Multiple fixed stops where no single stop can absorb the full reduction alone.
+    anchor = own[0] if own else (other_fixed[-1] if other_fixed else None)
+    if anchor is None:
+        return "REGT_TRIM_NO_FIXED_STOP"
+    anchor_qty = int(_order_remaining_qty(anchor) or Decimal("0"))
+    candidates = [s for s in (*other_fixed, *own) if s is not anchor]
+    cancels: list[Any] = []
+    rem_cover = int(cover_qty)
+    for cand in candidates:
+        if rem_cover - anchor_qty <= trim_plan.remaining_qty:
+            break
+        cancels.append(cand)
+        rem_cover -= int(_order_remaining_qty(cand) or Decimal("0"))
+    anchor_desired = max(0, trim_plan.remaining_qty - (rem_cover - anchor_qty))
+    needed_slots = max(1, len(cancels)) + 1 + 1
+    if (
+        gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
+    ) is not None:
+        _clear_regt_trim_target(guard)
+        return gate
+    for idx, cand in enumerate(cancels):
+        if idx > 0 and not _consume_regt_additional_exit_slot(lane, now_s):
+            _clear_regt_trim_target(guard)
+            return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+        try:
+            lane.broker_cancel(cand.id)
+        except APIError as exc:
+            if exc.status_code == 422:
+                return "REGT_TRIM_REPLACE_DEFERRED_422"
+            if exc.status_code != 404:
+                _clear_regt_trim_target(guard)
+                return _note_stop_fault(
+                    lane,
+                    guard,
+                    exc,
+                    fault_counter="stop_attach_faults",
+                    action="regt_trim_release_split",
+                )
+        lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+    if cancels and not _consume_regt_additional_exit_slot(lane, now_s):
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+    tag, is_pending = _replace_fixed_stop_for_regt(
+        lane,
+        guard,
+        anchor,
+        desired_stop_qty=anchor_desired,
+        side=side,
+        sym=sym,
+        exit_side=exit_side,
+        assign_harness_id=(anchor in own) or (len(own) == 0),
+    )
+    if is_pending:
+        _reserve_regt_followup_exit(lane, guard, now_s)
+    return tag
+
+
 def reconcile_eod_regt_trims(
     farm: PaperFarmCoordinator,
     guards: Mapping[str, Guard],
@@ -3919,8 +4423,11 @@ def reconcile_eod_regt_trims(
 
             trim_plan = trim_plans[sym]
             if not trim_plan.trim_required:
-                if guard.regt_trim_target_qty is not None:
-                    guard.regt_trim_target_qty = None
+                if (
+                    guard.regt_trim_target_qty is not None
+                    or guard.regt_trim_reserved_exit_ts is not None
+                ):
+                    _clear_regt_trim_target(guard)
                     guard.last_stop_replace_mono = 0.0
                 continue
 
@@ -3942,6 +4449,7 @@ def reconcile_eod_regt_trims(
                     continue
 
                 guard.regt_trim_target_qty = 0
+                guard.regt_trim_reserved_exit_ts = None
                 guard.reverse_flatten = True
                 guard.triggered = True
                 guard.trigger_cause = "REVERSE_FLATTEN"
@@ -3968,7 +4476,7 @@ def reconcile_eod_regt_trims(
                             guard.reverse_flatten = False
                             guard.triggered = False
                             guard.trigger_cause = ""
-                            guard.regt_trim_target_qty = None
+                            _clear_regt_trim_target(guard)
                             guard.last_stop_replace_mono = 0.0
                             guard.save()
                         continue
@@ -3976,7 +4484,7 @@ def reconcile_eod_regt_trims(
                         pos_after = broker.get_open_position(sym)
                     except APIError as exc:
                         if exc.status_code == 404:
-                            guard.regt_trim_target_qty = None
+                            _clear_regt_trim_target(guard)
                             actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
                             continue
                         avail_whole = Decimal("0")
@@ -3994,7 +4502,7 @@ def reconcile_eod_regt_trims(
                     guard.reverse_flatten = False
                     guard.triggered = False
                     guard.trigger_cause = ""
-                    guard.regt_trim_target_qty = None
+                    _clear_regt_trim_target(guard)
                     guard.last_stop_replace_mono = 0.0
                     guard.save()
                     actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
@@ -4013,7 +4521,7 @@ def reconcile_eod_regt_trims(
                     guard.reverse_flatten = False
                     guard.triggered = False
                     guard.trigger_cause = ""
-                    guard.regt_trim_target_qty = None
+                    _clear_regt_trim_target(guard)
                     guard.last_stop_replace_mono = 0.0
                     guard.save()
                     guard._note_protection_fault(f"REGT_FLATTEN_SUBMIT_HTTP_{exc.status_code}", exc)
@@ -4023,7 +4531,7 @@ def reconcile_eod_regt_trims(
                     guard.reverse_flatten = False
                     guard.triggered = False
                     guard.trigger_cause = ""
-                    guard.regt_trim_target_qty = None
+                    _clear_regt_trim_target(guard)
                     guard.last_stop_replace_mono = 0.0
                     guard.save()
                     guard._note_protection_fault("REGT_FLATTEN_REJECTED", flat_cid)
@@ -4067,6 +4575,7 @@ def reconcile_eod_regt_trims(
                 if stated_avail is not None
                 else max(Decimal("0"), Decimal(whole) - cover_qty)
             )
+            trim_qty_now = int(trim_plan.trim_qty)
             if avail_whole < Decimal(trim_plan.trim_qty):
                 if _pending_cancel_cover_stops(open_orders, sym, exit_side):
                     actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_CANCEL")
@@ -4078,152 +4587,64 @@ def reconcile_eod_regt_trims(
                 ):
                     actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_REPLACE")
                     continue
-                own = [order for order in cover if _is_harness_stop(order)]
-                fixed_stops = [
-                    order for order in cover if _order_type_text(order) != _TRAILING_STOP_ORDER_TYPE
-                ]
-                target_stop = own[0] if own else (fixed_stops[0] if fixed_stops else None)
-                if target_stop is None:
-                    actions.append(f"{acct}:{sym}:REGT_TRIM_NO_FIXED_STOP")
-                    continue
-                other_qty = sum(
-                    (
-                        _order_remaining_qty(order) or Decimal("0")
-                        for order in cover
-                        if order is not target_stop
-                    ),
-                    Decimal("0"),
-                )
-                desired_stop_qty = max(0, trim_plan.remaining_qty - int(other_qty))
-                if time.monotonic() - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
-                    actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_THROTTLED")
-                    continue
-                needed_slots = (
-                    3 if (desired_stop_qty == 0 and int(other_qty) > trim_plan.remaining_qty) else 2
-                )
-                with lane._budget_lock:
-                    has_budget = _rate_budget_has_capacity(
-                        lane.rate_budget, now_utc.timestamp(), is_exit=True, slots=needed_slots
-                    )
-                if not has_budget:
-                    guard.regt_trim_target_qty = None
-                    actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
-                    continue
-                if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
-                    guard.regt_trim_target_qty = None
-                    actions.append(f"{acct}:{sym}:{gate}")
-                    continue
-                better = max if side == "LONG" else min
-                raw_stop_px = getattr(target_stop, "stop_price", None)
-                stop_px = (
-                    Decimal(str(raw_stop_px))
-                    if raw_stop_px not in (None, "", "0", 0)
-                    else guard.stop
-                )
-                replace_price = better(guard.stop, stop_px)
-                filled = Decimal(str(getattr(target_stop, "filled_qty", None) or "0"))
-                if desired_stop_qty == 0 and filled == 0:
-                    try:
-                        lane.broker_cancel(target_stop.id)
-                    except APIError as exc:
-                        if exc.status_code == 422:
-                            actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_DEFERRED_422")
-                        else:
-                            guard.regt_trim_target_qty = None
-                            actions.append(
-                                f"{acct}:{sym}:"
-                                + _note_stop_fault(
-                                    lane,
-                                    guard,
-                                    exc,
-                                    fault_counter="stop_attach_faults",
-                                    action="regt_trim_release",
-                                )
-                            )
-                        continue
-                    guard.last_stop_replace_mono = time.monotonic()
-                    lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
-                    if guard._synthetic_parent and str(getattr(guard.child, "id", "")) == str(
-                        target_stop.id
-                    ):
-                        guard.child = None
+                if avail_whole >= Decimal("1") and _has_active_regt_reserved_exit(
+                    guard, now_utc.timestamp()
+                ):
+                    trim_qty_now = min(trim_qty_now, int(avail_whole))
+                    guard.regt_trim_target_qty = max(0, whole - trim_qty_now)
                 else:
+                    split_tag = _reconcile_regt_split_cover(
+                        lane,
+                        guard,
+                        sym=sym,
+                        side=side,
+                        whole=whole,
+                        exit_side=exit_side,
+                        cover=cover,
+                        cover_qty=cover_qty,
+                        trim_plan=trim_plan,
+                        now_utc=now_utc,
+                    )
+                    if split_tag is not None:
+                        if split_tag == "REGT_TRIM_REPLACE_THROTTLED" and avail_whole == 0:
+                            _clear_regt_trim_target(guard)
+                        actions.append(f"{acct}:{sym}:{split_tag}")
+                        continue
                     try:
-                        replaced = lane.broker_replace(
-                            target_stop.id,
-                            ReplaceOrderRequest(
-                                qty=int(Decimal(desired_stop_qty) + filled),
-                                stop_price=float(replace_price),
-                                client_order_id=guard._next_stop_client_id(),
-                            ),
-                        )
+                        pos_after = broker.get_open_position(sym)
                     except APIError as exc:
-                        if exc.status_code == 422:
-                            actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_DEFERRED_422")
-                        else:
-                            guard.regt_trim_target_qty = None
-                            actions.append(
-                                f"{acct}:{sym}:"
-                                + _note_stop_fault(
-                                    lane,
-                                    guard,
-                                    exc,
-                                    fault_counter="stop_attach_faults",
-                                    action="regt_trim_resize",
-                                )
-                            )
+                        if exc.status_code == 404:
+                            _clear_regt_trim_target(guard)
+                            continue
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}")
                         continue
-                    rep_status = _enum_text(getattr(replaced, "status", ""))
-                    if rep_status == "rejected":
-                        lane.counters["stop_attach_faults"] = (
-                            lane.counters.get("stop_attach_faults", 0) + 1
-                        )
-                        guard.stop_attach_fault_count += 1
-                        delay = min(
-                            STOP_ATTACH_BACKOFF_MAX_SECS,
-                            STOP_ATTACH_BACKOFF_BASE_SECS
-                            * float(2 ** min(guard.stop_attach_fault_count - 1, 6)),
-                        )
-                        guard.next_stop_attach_mono = time.monotonic() + delay
-                        guard.regt_trim_target_qty = None
-                        actions.append(f"{acct}:{sym}:REGT_TRIM_STOP_RESIZE_REJECTED")
+                    avail_after = _available_qty(pos_after, long=side == "LONG")
+                    avail_whole = (
+                        avail_after.to_integral_value(rounding=ROUND_FLOOR)
+                        if avail_after is not None
+                        else Decimal(trim_plan.trim_qty)
+                    )
+                    if avail_whole < Decimal(trim_plan.trim_qty):
+                        _reserve_regt_followup_exit(lane, guard, now_utc.timestamp())
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_AWAITING_QTY_AVAILABLE")
                         continue
-                    guard._reset_stop_attach_backoff()
-                    guard.last_stop_replace_mono = time.monotonic()
-                    lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
-                    if guard._synthetic_parent:
-                        guard.child = _normalize_broker_stop_child(
-                            replaced, symbol=sym, exit_side=exit_side, stop_price=replace_price
-                        )
-                    if rep_status in ("pending_new", "pending_replace"):
-                        actions.append(f"{acct}:{sym}:REGT_TRIM_STOP_RESIZE_PENDING")
-                        continue
-                try:
-                    pos_after = broker.get_open_position(sym)
-                except APIError as exc:
-                    if exc.status_code == 404:
-                        guard.regt_trim_target_qty = None
-                        continue
-                    actions.append(f"{acct}:{sym}:REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}")
-                    continue
-                avail_after = _available_qty(pos_after, long=side == "LONG")
-                avail_whole = (
-                    avail_after.to_integral_value(rounding=ROUND_FLOOR)
-                    if avail_after is not None
-                    else Decimal(trim_plan.trim_qty)
-                )
-                if avail_whole < Decimal(trim_plan.trim_qty):
-                    actions.append(f"{acct}:{sym}:REGT_TRIM_AWAITING_QTY_AVAILABLE")
-                    continue
 
-            if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
-                guard.regt_trim_target_qty = None
+            now_s = now_utc.timestamp()
+            with lane._budget_lock:
+                if _has_active_regt_reserved_exit(guard, now_s):
+                    guard.regt_trim_reserved_exit_ts = None
+                    can_submit_trim = True
+                else:
+                    guard.regt_trim_reserved_exit_ts = None
+                    can_submit_trim = lane.rate_budget.try_consume(now_s, is_exit=True)
+            if not can_submit_trim:
+                _clear_regt_trim_target(guard)
                 actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
                 continue
             trim_cid = f"{_REGT_TRIM_EXIT_PREFIX}{guard._order_id_stem()}-{uuid4().hex[:8]}"
             trim_req = MarketOrderRequest(
                 symbol=sym,
-                qty=int(trim_plan.trim_qty),
+                qty=trim_qty_now,
                 side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
                 time_in_force=TimeInForce.DAY,
                 client_order_id=trim_cid,
@@ -4231,12 +4652,12 @@ def reconcile_eod_regt_trims(
             try:
                 submitted_trim = lane.broker_submit(trim_req, intent="PROTECTIVE")
             except APIError as exc:
-                guard.regt_trim_target_qty = None
+                _clear_regt_trim_target(guard)
                 guard.last_stop_replace_mono = 0.0
                 actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMIT_HTTP_{exc.status_code}")
                 continue
             if _enum_text(getattr(submitted_trim, "status", "")) == "rejected":
-                guard.regt_trim_target_qty = None
+                _clear_regt_trim_target(guard)
                 guard.last_stop_replace_mono = 0.0
                 actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
                 continue
@@ -4254,7 +4675,7 @@ def reconcile_eod_regt_trims(
                         trim_oid,
                         sym,
                         "SHORT" if side == "LONG" else "LONG",
-                        float(trim_plan.trim_qty),
+                        float(trim_qty_now),
                         "REGT_EOD_TRIM_MARKET",
                         float(curr_px),
                         float(guard.stop),
@@ -5321,6 +5742,12 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.child = prev.child
     if guard.regt_trim_target_qty is None and prev.regt_trim_target_qty is not None:
         guard.regt_trim_target_qty = prev.regt_trim_target_qty
+    if (
+        guard.regt_trim_reserved_exit_ts is None
+        and prev.regt_trim_reserved_exit_ts is not None
+        and guard.regt_trim_target_qty is not None
+    ):
+        guard.regt_trim_reserved_exit_ts = prev.regt_trim_reserved_exit_ts
     guard.last_pyramid_mono = max(guard.last_pyramid_mono, prev.last_pyramid_mono)
     if guard.macro_regime is None and prev.macro_regime is not None:
         guard.macro_regime = prev.macro_regime
