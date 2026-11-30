@@ -592,3 +592,145 @@ def test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity(tmp_path: Path
         " vs SIP ",
     ):
         assert tok in omni_src
+
+
+def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_min_trail(
+    tmp_path: Path,
+) -> None:
+    """Tickets + TvAlertV1 + tv_sota_pack expose AVWAP/reversal triggers & tight min_trailing."""
+    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+
+    now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
+    bar_iso = "2026-10-15T14:30:00+00:00"
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now_utc.isoformat(),
+                "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+                "macro_regime": {"regime": 1, "regime_label": "BULL"},
+                "pin_symbols": ["SOXL", "SOXS"],
+                "entries": [
+                    {
+                        "symbol": "OVSD",
+                        "rank": 1,
+                        "side": "BUY",
+                        "last_price": 73.95,
+                        "prior_close": 80.00,
+                        "session_move_pct": -7.56,
+                        "rvol_normalized": 3.4,
+                        "dollar_vol": 28_000_000.0,
+                        "natr_pct": 0.014,
+                        "min_trailing_pct": 0.0035,
+                        "potential_category": "OVERSOLD_CLIMAX_REVERSAL",
+                        "setup_signal": "OVERSOLD_CLIMAX_REVERSAL",
+                        "liquidity_tier": "LARGE_CAP_LIQUID",
+                        "oversold_climax_confirmed": True,
+                        "avwap_price": 75.10,
+                        "avwap_dist_pct": -1.531,
+                        "entry_trigger_price": 73.95,
+                        "avwap_trigger_price": 75.10,
+                        "reversal_trigger_price": 73.40,
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": bar_iso,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "technicals": {"vwap": 75.10, "avwap": 75.10, "avwap_dist_pct": -1.531},
+                    },
+                    {
+                        "symbol": "AVWP",
+                        "rank": 2,
+                        "side": "BUY",
+                        "last_price": 103.80,
+                        "prior_close": 100.50,
+                        "session_move_pct": 3.28,
+                        "rvol_normalized": 2.4,
+                        "dollar_vol": 45_000_000.0,
+                        "natr_pct": 0.011,
+                        "min_trailing_pct": 0.0028,
+                        "potential_category": "AVWAP_RECLAIM_PULLBACK",
+                        "setup_signal": "AVWAP_RECLAIM_PULLBACK",
+                        "liquidity_tier": "LARGE_CAP_LIQUID",
+                        "avwap_reclaim": True,
+                        "avwap_price": 102.45,
+                        "avwap_dist_pct": 1.318,
+                        "entry_trigger_price": 103.80,
+                        "avwap_trigger_price": 102.45,
+                        "reversal_trigger_price": 102.16,
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": bar_iso,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "technicals": {"vwap": 102.45, "avwap": 102.45, "avwap_dist_pct": 1.318},
+                    },
+                    {
+                        "symbol": "PEAK",
+                        "rank": 3,
+                        "side": "SELL",
+                        "last_price": 53.65,
+                        "prior_close": 50.00,
+                        "session_move_pct": 7.30,
+                        "rvol_normalized": 4.2,
+                        "dollar_vol": 32_000_000.0,
+                        "natr_pct": 0.016,
+                        "min_trailing_pct": 0.0040,
+                        "potential_category": "PARABOLIC_PEAK_REVERSAL",
+                        "setup_signal": "PARABOLIC_PEAK_REVERSAL",
+                        "liquidity_tier": "LARGE_CAP_LIQUID",
+                        "peak_confirmed": True,
+                        "avwap_price": 52.10,
+                        "avwap_dist_pct": 2.975,
+                        "entry_trigger_price": 53.65,
+                        "avwap_trigger_price": 52.10,
+                        "reversal_trigger_price": 53.90,
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": bar_iso,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "technicals": {"vwap": 52.10, "avwap": 52.10, "avwap_dist_pct": 2.975},
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "tv_sota_pack"
+    doc = refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=now_utc,
+    )
+    by_sym = {t["symbol"]: t for t in doc["tickets"]}
+
+    assert by_sym["OVSD"]["side"] == "BUY"
+    assert by_sym["OVSD"]["archetype"] == "EXHAUSTION_HAMMER"
+    assert by_sym["OVSD"]["oversold_climax_confirmed"] is True
+    assert by_sym["OVSD"]["avwap_price"] == pytest.approx(75.10)
+    assert by_sym["OVSD"]["reversal_trigger_price"] == pytest.approx(73.40)
+    assert by_sym["OVSD"]["min_trailing_pct"] == pytest.approx(0.0035)
+    assert by_sym["OVSD"]["tv_alert_preset"]["qty"] == 1
+    assert by_sym["OVSD"]["tv_alert_preset"]["semi_auto_confirmed"] is False
+
+    assert by_sym["AVWP"]["side"] == "BUY"
+    assert by_sym["AVWP"]["archetype"] == "VCP_BREAKOUT"
+    assert by_sym["AVWP"]["avwap_reclaim"] is True
+    assert by_sym["AVWP"]["avwap_trigger_price"] == pytest.approx(102.45)
+    assert by_sym["AVWP"]["min_trailing_pct"] == pytest.approx(0.0028)
+
+    assert by_sym["PEAK"]["side"] == "SELL"
+    assert by_sym["PEAK"]["archetype"] == "PEAK_REVERSAL"
+    assert by_sym["PEAK"]["peak_confirmed"] is True
+    assert by_sym["PEAK"]["reversal_trigger_price"] == pytest.approx(53.90)
+    assert by_sym["PEAK"]["min_trailing_pct"] == pytest.approx(0.0040)
+
+    pack = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
+    cats = {r["symbol"]: r for r in pack["categorized_symbols"]}
+    assert cats["OVSD"]["setup_signal"] == "OVERSOLD_CLIMAX_REVERSAL"
+    assert cats["AVWP"]["setup_signal"] == "AVWAP_RECLAIM_PULLBACK"
+    assert cats["PEAK"]["setup_signal"] == "PARABOLIC_PEAK_REVERSAL"
+    assert cats["AVWP"]["avwap_trigger_price"] == pytest.approx(102.45)
+    assert cats["PEAK"]["min_trailing_pct"] == pytest.approx(0.0040)

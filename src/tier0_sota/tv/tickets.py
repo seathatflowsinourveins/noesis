@@ -1300,9 +1300,16 @@ def classify_multi_situation_setup(
     explicit_arch = (
         str(entry.get("setup_archetype") or entry.get("archetype") or "").strip().upper()
     )
+    explicit_cat = (
+        str(entry.get("potential_category") or entry.get("setup_signal") or "").strip().upper()
+    )
 
-    if peak_confirmed is True and (raw_side == "SELL" or sess_chg < 2.0 or rvol < 3.0):
+    if (peak_confirmed is True or explicit_cat == "PARABOLIC_PEAK_REVERSAL") and (
+        raw_side == "SELL" or sess_chg < 2.0 or rvol < 3.0
+    ):
         return "SELL", "SHORT", "PEAK_REVERSAL"
+    if entry.get("oversold_climax_confirmed") is True or explicit_cat == "OVERSOLD_CLIMAX_REVERSAL":
+        return "BUY", "LONG", "EXHAUSTION_HAMMER"
     if raw_side == "SELL":
         if explicit_arch == "PARABOLIC_TOP" or entry.get("parabolic_top") is True:
             return "SELL", "SHORT", "PARABOLIC_TOP"
@@ -1311,6 +1318,8 @@ def classify_multi_situation_setup(
         return "SELL", "SHORT", "EXTREME_REVERSAL"
     if explicit_arch == "PEAD_DRIFT" or entry.get("earnings_catalyst") is True:
         return "BUY", "LONG", "PEAD_DRIFT"
+    if explicit_cat == "AVWAP_RECLAIM_PULLBACK":
+        return "BUY", "LONG", "VCP_BREAKOUT"
     if sess_chg >= 2.0 and rvol >= 3.0:
         return "BUY", "LONG", "EARLY_EP_MOMENTUM_BURST"
     if entry.get("premarket_ignition") is True and sess_chg >= 2.0:
@@ -1794,24 +1803,78 @@ def _build_order_level_row(
         "engine_adoption_status": str(
             adopt_info.get("engine_adoption_status") or "AUTO_ADOPT_ON_FILL"
         ),
+    }
+    oversold_climax_confirmed = bool(
+        e.get("oversold_climax_confirmed") is True
+        or b_row.get("oversold_climax_confirmed") is True
+        or potential_category == "OVERSOLD_CLIMAX_REVERSAL"
+    )
+    avwap_reclaim = bool(
+        e.get("avwap_reclaim") is True
+        or b_row.get("avwap_reclaim") is True
+        or potential_category == "AVWAP_RECLAIM_PULLBACK"
+    )
+    avwap_price = _opt_float(
+        e.get("avwap_price")
+        or b_row.get("avwap_price")
+        or technicals_dict.get("avwap")
+        or technicals_dict.get("vwap"),
+        min_val=0.0001,
+    )
+    avwap_dist_pct = _opt_float(
+        e.get("avwap_dist_pct")
+        if e.get("avwap_dist_pct") is not None
+        else (
+            b_row.get("avwap_dist_pct")
+            if b_row.get("avwap_dist_pct") is not None
+            else technicals_dict.get("avwap_dist_pct")
+        )
+    )
+    entry_trigger_price = _opt_float(
+        e.get("entry_trigger_price") or b_row.get("entry_trigger_price"), min_val=0.0001
+    ) or float(entry_limit_now)
+    avwap_trigger_price = (
+        _opt_float(e.get("avwap_trigger_price") or b_row.get("avwap_trigger_price"), min_val=0.0001)
+        or avwap_price
+    )
+    reversal_trigger_price = _opt_float(
+        e.get("reversal_trigger_price") or b_row.get("reversal_trigger_price"), min_val=0.0001
+    ) or float(fast_sell_rev)
+    setup_signal = str(
+        e.get("setup_signal") or b_row.get("setup_signal") or potential_category
+    ).strip()
+    liquidity_tier = str(
+        e.get("liquidity_tier")
+        or b_row.get("liquidity_tier")
+        or (
+            "LARGE_CAP_LIQUID"
+            if dollar_vol is not None and dollar_vol >= 10_000_000.0 and float(px) >= 10.0
+            else "INSTITUTIONAL_GE10"
+        )
+    ).strip()
+    cal_cat = (
+        str(e.get("calibrated_category") or b_row.get("calibrated_category") or "").strip()
+        or potential_category
+    )
+    eff_min_trail = _opt_float(
+        e.get("min_trailing_pct")
+        if e.get("min_trailing_pct") is not None
+        else b_row.get("min_trailing_pct"),
+        min_val=0.0,
+    ) or float(trail_spec["non_noise_min_trail_pct"])
+    row |= {
         "potential_category": potential_category,
-        "calibrated_category": (
-            cal_cat := (
-                str(e.get("calibrated_category") or b_row.get("calibrated_category") or "").strip()
-                or potential_category
-            )
-        ),
-        "min_trailing_pct": (
-            eff_min_trail := (
-                _opt_float(
-                    e.get("min_trailing_pct")
-                    if e.get("min_trailing_pct") is not None
-                    else b_row.get("min_trailing_pct"),
-                    min_val=0.0,
-                )
-                or float(trail_spec["non_noise_min_trail_pct"])
-            )
-        ),
+        "calibrated_category": cal_cat,
+        "setup_signal": setup_signal,
+        "liquidity_tier": liquidity_tier,
+        "oversold_climax_confirmed": oversold_climax_confirmed,
+        "avwap_reclaim": avwap_reclaim,
+        "avwap_price": avwap_price,
+        "avwap_dist_pct": avwap_dist_pct,
+        "entry_trigger_price": entry_trigger_price,
+        "avwap_trigger_price": avwap_trigger_price,
+        "reversal_trigger_price": reversal_trigger_price,
+        "min_trailing_pct": eff_min_trail,
         "technicals": technicals_dict,
         "early_detection": (
             dict(raw_ed)
@@ -1834,6 +1897,8 @@ def _build_order_level_row(
         ),
         "momentum_trigger_reason": {
             "calibrated_category": cal_cat,
+            "setup_signal": setup_signal,
+            "liquidity_tier": liquidity_tier,
             "rvol": round(rvol, 2),
             "darkpool_trf_ratio": darkpool_trf_ratio,
             "technical_alignment_score": tech_align_score,
@@ -1841,6 +1906,13 @@ def _build_order_level_row(
             "watch_tier": watch_tier,
             "premarket_ignition": premarket_ignition,
             "sudden_volume_surge": sudden_volume_surge,
+            "oversold_climax_confirmed": oversold_climax_confirmed,
+            "avwap_reclaim": avwap_reclaim,
+            "avwap_price": avwap_price,
+            "avwap_dist_pct": avwap_dist_pct,
+            "entry_trigger_price": entry_trigger_price,
+            "avwap_trigger_price": avwap_trigger_price,
+            "reversal_trigger_price": reversal_trigger_price,
         },
         "technical_alignment_score": tech_align_score,
         "early_ignition_detected": early_ignition_detected,
@@ -1939,6 +2011,16 @@ def _build_validated_alert_preset(
         alert_in["unusual_volume_buildup"] = True
     if ctx["peak_confirmed"] is not None:
         alert_in["peak_confirmed"] = ctx["peak_confirmed"]
+    if row.get("calibrated_category"):
+        alert_in["calibrated_category"] = str(row["calibrated_category"])[:64]
+    if row.get("min_trailing_pct") is not None and 0.0 < float(row["min_trailing_pct"]) <= 0.20:
+        alert_in["min_trailing_pct"] = round(float(row["min_trailing_pct"]), 6)
+    if row.get("technical_alignment_score") is not None:
+        ta_v = float(row["technical_alignment_score"])
+        if 0.0 <= ta_v <= 100.0:
+            alert_in["technical_alignment_score"] = round(ta_v, 2)
+    if isinstance(row.get("momentum_trigger_reason"), Mapping):
+        alert_in["momentum_trigger_reason"] = dict(row["momentum_trigger_reason"])
     if row["side"] == "SELL":
         alert_in |= {"shortable": row["shortable"], "easy_to_borrow": row["easy_to_borrow"]}
     refuse_live_endpoints(alert_in)
@@ -2014,6 +2096,10 @@ def _is_session_early_ignition_candidate(
         sym in adoption_by_sym
         or e.get("premarket_ignition") is True
         or e.get("early_ignition_detected") is True
+        or e.get("oversold_climax_confirmed") is True
+        or e.get("avwap_reclaim") is True
+        or str(e.get("potential_category") or "").strip().upper()
+        in {"AVWAP_RECLAIM_PULLBACK", "OVERSOLD_CLIMAX_REVERSAL", "VCP_STAGE2_BREAKOUT"}
         or watch_tier in {"PREMARKET_IGNITION", "TECHNICAL_BREAKOUT_LEADER"}
         or (e.get("sudden_volume_surge") is True and ta_100 >= 35.0)
         or (
@@ -3265,6 +3351,56 @@ def _build_symbol_order_card(
                 or float(trail_spec["non_noise_min_trail_pct"])
             )
         ),
+        "setup_signal": str(
+            row.get("setup_signal") or sym_ctx.get("setup_signal") or potential_cat
+        ),
+        "liquidity_tier": row.get("liquidity_tier") or sym_ctx.get("liquidity_tier"),
+        "oversold_climax_confirmed": bool(
+            row.get("oversold_climax_confirmed") is True
+            or sym_ctx.get("oversold_climax_confirmed") is True
+        ),
+        "avwap_reclaim": bool(
+            row.get("avwap_reclaim") is True or sym_ctx.get("avwap_reclaim") is True
+        ),
+        "avwap_price": (
+            card_avwap_px := _opt_float(
+                row.get("avwap_price")
+                or sym_ctx.get("avwap_price")
+                or card_technicals.get("avwap")
+                or card_technicals.get("vwap"),
+                min_val=0.0001,
+            )
+        ),
+        "avwap_dist_pct": _opt_float(
+            row.get("avwap_dist_pct")
+            if row.get("avwap_dist_pct") is not None
+            else (
+                sym_ctx.get("avwap_dist_pct")
+                if sym_ctx.get("avwap_dist_pct") is not None
+                else card_technicals.get("avwap_dist_pct")
+            )
+        ),
+        "entry_trigger_price": (
+            card_entry_trig := _opt_float(
+                row.get("entry_trigger_price") or sym_ctx.get("entry_trigger_price"),
+                min_val=0.0001,
+            )
+            or float(levels["entry_limit"])
+        ),
+        "avwap_trigger_price": (
+            card_avwap_trig := _opt_float(
+                row.get("avwap_trigger_price") or sym_ctx.get("avwap_trigger_price"),
+                min_val=0.0001,
+            )
+            or card_avwap_px
+        ),
+        "reversal_trigger_price": (
+            card_rev_trig := _opt_float(
+                row.get("reversal_trigger_price") or sym_ctx.get("reversal_trigger_price"),
+                min_val=0.0001,
+            )
+            or float(levels["fast_sell_rev"])
+        ),
         "technicals": card_technicals,
         "early_detection": card_early_det,
         "session_order_presets": _ensure_symbol_session_order_presets(
@@ -3289,6 +3425,9 @@ def _build_symbol_order_card(
         ),
         "momentum_trigger_reason": {
             "calibrated_category": card_cal_cat,
+            "setup_signal": str(
+                row.get("setup_signal") or sym_ctx.get("setup_signal") or potential_cat
+            ),
             "rvol": rvol_val,
             "darkpool_trf_ratio": dp_trf,
             "technical_alignment_score": ta_score,
@@ -3296,6 +3435,10 @@ def _build_symbol_order_card(
             "watch_tier": row.get("watch_tier") or sym_ctx.get("watch_tier"),
             "premarket_ignition": premarket_ign,
             "sudden_volume_surge": sudden_vol,
+            "avwap_price": card_avwap_px,
+            "entry_trigger_price": card_entry_trig,
+            "avwap_trigger_price": card_avwap_trig,
+            "reversal_trigger_price": card_rev_trig,
         },
         "technical_alignment_score": ta_score,
         "early_ignition_detected": early_ign,
@@ -5612,6 +5755,8 @@ def build_tv_watchlist_sync_payload(
                 "tv_symbol": _tv_sym(r),
                 "potential_category": cat,
                 "calibrated_category": cal_cat,
+                "setup_signal": r.get("setup_signal") or cat,
+                "liquidity_tier": r.get("liquidity_tier"),
                 "archetype": r.get("archetype"),
                 "side": r.get("side"),
                 "action_gate": r.get("action_gate"),
@@ -5621,6 +5766,13 @@ def build_tv_watchlist_sync_payload(
                 "session_move_pct": r.get("session_move_pct"),
                 "darkpool_trf_ratio": r.get("darkpool_trf_ratio"),
                 "unusual_volume_buildup": bool(r.get("unusual_volume_buildup") is True),
+                "oversold_climax_confirmed": bool(r.get("oversold_climax_confirmed") is True),
+                "avwap_reclaim": bool(r.get("avwap_reclaim") is True),
+                "avwap_price": r.get("avwap_price"),
+                "avwap_dist_pct": r.get("avwap_dist_pct"),
+                "entry_trigger_price": r.get("entry_trigger_price"),
+                "avwap_trigger_price": r.get("avwap_trigger_price"),
+                "reversal_trigger_price": r.get("reversal_trigger_price"),
                 "technical_alignment_score": r.get("technical_alignment_score"),
                 "tv_technicals_rating": r.get("tv_technicals_rating"),
                 "tv_technicals_score": r.get("tv_technicals_score"),
@@ -6902,6 +7054,21 @@ def run_preset_setup_automation(
             min_tr_f = _opt_float(e.get("min_trailing_pct"), min_val=0.0001)
             if min_tr_f is not None and min_tr_f <= 0.20:
                 payload["min_trailing_pct"] = round(min_tr_f, 6)
+            trig_reason = {
+                "calibrated_category": cal_c or arch,
+                "setup_signal": str(e.get("setup_signal") or cal_c or arch),
+                "liquidity_tier": e.get("liquidity_tier"),
+                "avwap_price": _opt_float(e.get("avwap_price"), min_val=0.0001),
+                "entry_trigger_price": _opt_float(e.get("entry_trigger_price"), min_val=0.0001)
+                or float(px_dec),
+                "avwap_trigger_price": _opt_float(e.get("avwap_trigger_price"), min_val=0.0001),
+                "reversal_trigger_price": _opt_float(
+                    e.get("reversal_trigger_price"), min_val=0.0001
+                ),
+                "oversold_climax_confirmed": bool(e.get("oversold_climax_confirmed") is True),
+                "avwap_reclaim": bool(e.get("avwap_reclaim") is True),
+            }
+            payload["momentum_trigger_reason"] = trig_reason
             if side == "SELL":
                 payload["shortable"] = True
                 payload["easy_to_borrow"] = True
