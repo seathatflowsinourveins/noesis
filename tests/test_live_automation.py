@@ -8757,3 +8757,155 @@ def test_execution_transition_flushes_and_nonblocking_valkey_pubsub() -> None:
         assert closed_pub.failed_count >= 1
     finally:
         closed_pub.close()
+
+
+def test_overnight_scanner_backfills_96h_regime_warmup_without_polluting_session_bars() -> None:
+    from datetime import timedelta
+
+    from alpaca.data.enums import DataFeed
+
+    from tier0_sota.discovery import WARMUP_BARS
+
+    # Sunday 2026-11-29 20:15 ET == 2026-11-30 01:15 UTC (OVERNIGHT BOATS session).
+    now_utc = datetime(2026, 11, 30, 1, 15, tzinfo=UTC)
+    last_open = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
+    on_start = last_open - timedelta(minutes=14)
+    assert WARMUP_BARS > 15
+
+    def _make_bars(
+        start: datetime, count: int, base_px: float, step: float, vol: float
+    ) -> list[SimpleNamespace]:
+        return [
+            _make_ts_bar(
+                start + timedelta(minutes=i),
+                base_px + i * step,
+                base_px + (i + 1) * step,
+                vol,
+            )
+            for i in range(count)
+        ]
+
+    # 15-bar current OVERNIGHT session slice (< WARMUP_BARS)
+    session_bars = {
+        "SPY": _make_bars(on_start, 15, 600.0, 0.05, 10_000.0),
+        "QQQ": _make_bars(on_start, 15, 500.0, 0.05, 10_000.0),
+        "SOXX": _make_bars(on_start, 15, 220.0, 0.02, 8_000.0),
+        "NVDA": _make_bars(on_start, 15, 130.0, 0.52, 10_000.0),  # +6.0% over 15 bars
+    }
+    expected_spy_session_pct = round(((600.75 / 600.0) - 1.0) * 100.0, 3)
+    expected_nvda_bmv = round(((137.8 / 130.0) - 1.0) * 100.0, 2)
+    expected_nvda_dollar_vol = round(137.8 * (15 * 10_000.0), 2)
+
+    # 96h causal warmup history (120 prior BOATS overnight bars + 15 Sunday OVERNIGHT bars)
+    prior_boats_start = datetime(2026, 11, 27, 1, 0, tzinfo=UTC)  # Thu 20:00 ET BOATS
+    warmup_bars = {
+        "SPY": _make_bars(prior_boats_start, 120, 592.0, 0.06, 15_000.0) + session_bars["SPY"],
+        "QQQ": _make_bars(prior_boats_start, 120, 492.0, 0.06, 15_000.0) + session_bars["QQQ"],
+        "SOXX": _make_bars(prior_boats_start, 120, 215.0, 0.04, 12_000.0) + session_bars["SOXX"],
+    }
+
+    class _OvernightWarmupData:
+        def __init__(self) -> None:
+            self.bar_requests: list[Any] = []
+
+        def get_stock_bars(self, req: Any) -> SimpleNamespace:
+            self.bar_requests.append(req)
+            if (req.end - req.start) >= timedelta(hours=96):
+                return SimpleNamespace(
+                    data={
+                        sym: warmup_bars[sym] for sym in req.symbol_or_symbols if sym in warmup_bars
+                    }
+                )
+            return SimpleNamespace(data=dict(session_bars))
+
+    data_client = _OvernightWarmupData()
+    scanner = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=data_client,
+        trading_client=_FakeTradingClient(shortable=True, etb=True),
+    )
+    doc = scanner.scan(top_k=15, now_utc=now_utc)
+
+    warmup_reqs = [r for r in data_client.bar_requests if (r.end - r.start) == timedelta(hours=96)]
+    assert len(warmup_reqs) == 1
+    w_req = warmup_reqs[0]
+    assert w_req.feed == DataFeed.BOATS
+    w_end = w_req.end.replace(tzinfo=UTC) if w_req.end.tzinfo is None else w_req.end
+    assert w_end <= last_open
+    assert set(w_req.symbol_or_symbols) == {"SPY", "QQQ", "SOXX"}
+
+    assert doc["macro_regime"]["regime"] == 1
+    assert doc["macro_regime"]["regime_label"] == "BULL"
+    assert doc["macro_regime"]["spy_session_pct"] == pytest.approx(expected_spy_session_pct)
+
+    by_sym = {e["symbol"]: e for e in doc["entries"]}
+    assert by_sym["NVDA"]["dollar_vol"] == pytest.approx(expected_nvda_dollar_vol)
+    assert by_sym["NVDA"]["intraday_window_pct"] == pytest.approx(expected_nvda_bmv)
+
+
+def test_early_session_causal_mean_true_range_initializes_natr_under_14_bars() -> None:
+    from datetime import timedelta
+
+    # Sunday 2026-11-29 20:15 ET == 2026-11-30 01:15 UTC (OVERNIGHT BOATS session).
+    now_utc = datetime(2026, 11, 30, 1, 15, tzinfo=UTC)
+    last_open = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
+    bench_start = last_open - timedelta(minutes=44)
+    nvda_start = last_open - timedelta(minutes=5)
+
+    def _bar(
+        ts: datetime, o: float, h: float, low_px: float, c: float, v: float
+    ) -> SimpleNamespace:
+        return SimpleNamespace(timestamp=ts, open=o, high=h, low=low_px, close=c, volume=v)
+
+    nvda_6bars = [
+        _bar(nvda_start + timedelta(minutes=0), 20.0, 21.0, 19.5, 20.5, 50_000.0),
+        _bar(nvda_start + timedelta(minutes=1), 21.5, 22.5, 21.0, 22.0, 50_000.0),
+        _bar(nvda_start + timedelta(minutes=2), 22.0, 22.4, 20.2, 20.5, 50_000.0),
+        _bar(nvda_start + timedelta(minutes=3), 20.5, 21.5, 20.0, 21.0, 50_000.0),
+        _bar(nvda_start + timedelta(minutes=4), 21.0, 22.8, 20.6, 22.4, 50_000.0),
+        _bar(nvda_start + timedelta(minutes=5), 22.4, 24.2, 22.3, 24.0, 200_000.0),
+    ]
+    # True Ranges: [1.5, 2.0, 2.2, 1.5, 2.2, 1.9], mean = 11.3 / 6, close = 24.0
+    expected_natr = (11.3 / 6.0) / 24.0
+
+    amd_1bar = [_bar(last_open, 50.0, 52.0, 49.0, 51.0, 10_000.0)]
+    pltr_2bar_with_flat = [
+        _bar(last_open - timedelta(minutes=1), 50.0, 51.5, 49.5, 50.0, 10_000.0),  # TR = 2.0
+        _bar(last_open, 50.0, 50.0, 50.0, 50.0, 10_000.0),  # flat bar, TR = 0.0
+    ]
+    bench_bars = {
+        sym: [
+            _make_ts_bar(
+                bench_start + timedelta(minutes=i), 500.0 + i * 0.1, 500.1 + i * 0.1, 10_000.0
+            )
+            for i in range(45)
+        ]
+        for sym in ("SPY", "QQQ", "SOXX")
+    }
+
+    class _EarlyBarsData:
+        def get_stock_bars(self, _req: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                data={
+                    **bench_bars,
+                    "NVDA": nvda_6bars,
+                    "AMD": amd_1bar,
+                    "PLTR": pltr_2bar_with_flat,
+                }
+            )
+
+    scanner = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=_EarlyBarsData(),
+        trading_client=_FakeTradingClient(shortable=True, etb=True),
+        pin_symbols=("AMD", "PLTR"),
+    )
+    doc = scanner.scan(top_k=15, now_utc=now_utc)
+    by_sym = {e["symbol"]: e for e in doc["entries"]}
+
+    assert by_sym["NVDA"]["extreme_mover_eligible"] is True
+    assert by_sym["NVDA"]["natr_pct"] is not None
+    assert by_sym["NVDA"]["natr_pct"] > 0.0
+    assert by_sym["NVDA"]["natr_pct"] == pytest.approx(expected_natr, rel=1e-9)
+    assert by_sym["PLTR"]["natr_pct"] == pytest.approx(1.0 / 50.0, rel=1e-9)
+    assert by_sym["AMD"]["natr_pct"] is None
