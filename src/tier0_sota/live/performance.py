@@ -6,6 +6,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 from collections import deque
@@ -2462,11 +2463,96 @@ def _emit_persymbol_prometheus_gauges(
         g_cal.labels(sym, sess).set(float(row.get("min_trailing_pct") or 0.0))
 
 
+def _read_cgroup_cpu_weight(path: Path) -> float:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0.0 else 0.0
+    except (OSError, ValueError):
+        return 0.0
+
+
+def collect_workstation_resource_telemetry(*, probe_gpu: bool = True) -> dict[str, float]:
+    """Collect host swap, /tmp usage, cgroup v2 weights, peer worktree count, and optional GPU."""
+    stats: dict[str, float] = {
+        "gpu_probe_ok": 0.0,
+        "swap_total_bytes": 0.0,
+        "swap_used_bytes": 0.0,
+        "tmp_used_pct": 0.0,
+        "cgroup_user_cpu_weight": _read_cgroup_cpu_weight(
+            Path("/sys/fs/cgroup/user.slice/cpu.weight")
+        ),
+        "cgroup_system_cpu_weight": _read_cgroup_cpu_weight(
+            Path("/sys/fs/cgroup/system.slice/cpu.weight")
+        ),
+        "peer_worktrees_count": 0.0,
+    }
+
+    try:
+        swap_lines = Path("/proc/swaps").read_text(encoding="utf-8").splitlines()[1:]
+        total_kib = 0.0
+        used_kib = 0.0
+        for line in swap_lines:
+            parts = line.split()
+            if len(parts) >= 4:
+                total_kib += float(parts[2])
+                used_kib += float(parts[3])
+        stats["swap_total_bytes"] = total_kib * 1024.0
+        stats["swap_used_bytes"] = used_kib * 1024.0
+    except (OSError, ValueError):
+        pass
+
+    try:
+        usage = shutil.disk_usage("/tmp")  # noqa: S108
+        if usage.total > 0:
+            stats["tmp_used_pct"] = round((usage.used / usage.total) * 100.0, 2)
+    except OSError:
+        pass
+
+    wt_root = Path("/mnt/z/workspaces/noesis")
+    try:
+        if wt_root.is_dir():
+            stats["peer_worktrees_count"] = float(sum(1 for p in wt_root.iterdir() if p.is_dir()))
+    except OSError:
+        pass
+
+    if probe_gpu:
+        nvidia_smi = shutil.which("nvidia-smi")
+        if nvidia_smi:
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    [
+                        nvidia_smi,
+                        "--query-gpu=utilization.gpu,memory.used,memory.total",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    first = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+                    cols = [c.strip() for c in first.split(",")]
+                    if len(cols) == 3:
+                        util, mem_used, mem_total = (float(cols[0]), float(cols[1]), float(cols[2]))
+                        if all(math.isfinite(v) for v in (util, mem_used, mem_total)):
+                            stats["gpu_probe_ok"] = 1.0
+                            stats["gpu_utilization_pct"] = util
+                            stats["gpu_memory_used_mib"] = mem_used
+                            stats["gpu_memory_total_mib"] = mem_total
+            except (OSError, subprocess.SubprocessError, ValueError):
+                stats["gpu_probe_ok"] = 0.0
+
+    return stats
+
+
 def record_otel_metrics(
     manifest: dict[str, Any],
     *,
     otlp_endpoint: str | None = None,
     meter_provider: MeterProvider | None = None,
+    host_telemetry: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Record Paper Farm & TCA metrics using official opentelemetry-sdk (offline-safe)."""
     in_memory_reader = InMemoryMetricReader()
@@ -2738,6 +2824,31 @@ def record_otel_metrics(
             meter.create_gauge(f"tier0.live.{key}", unit="").set(value, t1_attrs)
 
         _emit_persymbol_otel_gauges(manifest, meter)
+
+        host_stats = (
+            dict(host_telemetry)
+            if host_telemetry is not None
+            else collect_workstation_resource_telemetry(probe_gpu=bool(otlp_endpoint))
+        )
+        ws_attrs = {"scope": "workstation"}
+        for metric_name, key, required in (
+            ("tier0.host.gpu.probe_ok", "gpu_probe_ok", True),
+            ("tier0.host.gpu.utilization_pct", "gpu_utilization_pct", False),
+            ("tier0.host.gpu.memory_used_mib", "gpu_memory_used_mib", False),
+            ("tier0.host.gpu.memory_total_mib", "gpu_memory_total_mib", False),
+            ("tier0.host.swap.total_bytes", "swap_total_bytes", True),
+            ("tier0.host.swap.used_bytes", "swap_used_bytes", True),
+            ("tier0.host.tmp.used_pct", "tmp_used_pct", True),
+            ("tier0.host.cgroup.user_cpu_weight", "cgroup_user_cpu_weight", True),
+            ("tier0.host.cgroup.system_cpu_weight", "cgroup_system_cpu_weight", True),
+            ("tier0.host.peer_worktrees_count", "peer_worktrees_count", True),
+        ):
+            raw_val = host_stats.get(key)
+            if raw_val is None:
+                if not required:
+                    continue
+                raw_val = 0.0
+            meter.create_gauge(metric_name, unit="").set(float(raw_val), ws_attrs)
 
         recorded_names: list[str] = []
         point_count = 0

@@ -236,6 +236,40 @@ if [[ "$RECONCILE" == "true" ]]; then
       fi
     fi
   fi
+
+  if [[ -b /dev/sdc && -r /proc/swaps ]]; then
+    if ! awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+      log_line "RECONCILE" "Re-enabling WSL /dev/sdc swap..."
+      if sudo -n swapon /dev/sdc >/dev/null 2>&1; then
+        record_action "wsl_swap_reconcile" "true" "device=/dev/sdc enabled=true"
+      else
+        record_action "wsl_swap_reconcile" "false" "device=/dev/sdc swapon_failed=true"
+      fi
+    fi
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if [[ -r /sys/fs/cgroup/user.slice/cpu.weight ]]; then
+      CUR_USER_WEIGHT="$(tr -d '[:space:]' </sys/fs/cgroup/user.slice/cpu.weight 2>/dev/null || true)"
+      if [[ -n "$CUR_USER_WEIGHT" && "$CUR_USER_WEIGHT" != "200" ]]; then
+        if sudo -n systemctl set-property user.slice CPUWeight=200 >/dev/null 2>&1; then
+          record_action "cgroup_user_slice_weight" "true" "prev=${CUR_USER_WEIGHT} target=200"
+        else
+          record_action "cgroup_user_slice_weight" "false" "prev=${CUR_USER_WEIGHT} target=200"
+        fi
+      fi
+    fi
+    if [[ -r /sys/fs/cgroup/system.slice/cpu.weight ]]; then
+      CUR_SYS_WEIGHT="$(tr -d '[:space:]' </sys/fs/cgroup/system.slice/cpu.weight 2>/dev/null || true)"
+      if [[ -n "$CUR_SYS_WEIGHT" && "$CUR_SYS_WEIGHT" != "400" ]]; then
+        if sudo -n systemctl set-property system.slice CPUWeight=400 >/dev/null 2>&1; then
+          record_action "cgroup_system_slice_weight" "true" "prev=${CUR_SYS_WEIGHT} target=400"
+        else
+          record_action "cgroup_system_slice_weight" "false" "prev=${CUR_SYS_WEIGHT} target=400"
+        fi
+      fi
+    fi
+  fi
 fi
 
 # 3. Verify WSL2 systemd services
@@ -762,6 +796,109 @@ else
   PASSED_BOOL="false"
 fi
 
+read_cgroup_int_or_null() {
+  local p="$1"
+  if [[ -r "$p" ]]; then
+    local v
+    v="$(tr -d '[:space:]' <"$p" 2>/dev/null || true)"
+    if [[ "$v" =~ ^[0-9]+$ ]]; then
+      printf '%s' "$v"
+      return 0
+    fi
+  fi
+  printf 'null'
+}
+
+CG_SYS_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/cpu.weight)"
+CG_USR_W="$(read_cgroup_int_or_null /sys/fs/cgroup/user.slice/cpu.weight)"
+CG_LIVE_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-live-supervisor.service/cpu.weight)"
+CG_PAPER_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-paper-farm-execution.service/cpu.weight)"
+
+SWAP_SDC_ACTIVE="false"
+if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+  SWAP_SDC_ACTIVE="true"
+fi
+
+TMP_USED_PCT="null"
+if command -v df >/dev/null 2>&1 && [[ -d /tmp ]]; then
+  TMP_PCT_RAW="$(df -P /tmp 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}' || true)"
+  if [[ "$TMP_PCT_RAW" =~ ^[0-9]+$ ]]; then
+    TMP_USED_PCT="$TMP_PCT_RAW"
+  fi
+fi
+
+OLLAMA_ACTIVE="false"
+OLLAMA_FA_JSON="null"
+OLLAMA_KV_JSON="null"
+if command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet ollama.service 2>/dev/null; then
+    OLLAMA_ACTIVE="true"
+  fi
+  OLLAMA_ENV="$(systemctl show -p Environment --value ollama.service 2>/dev/null || true)"
+  for tok in $OLLAMA_ENV; do
+    case "$tok" in
+      OLLAMA_FLASH_ATTENTION=*)
+        OLLAMA_FA_JSON="$(jq -Rn --arg v "${tok#OLLAMA_FLASH_ATTENTION=}" '$v')"
+        ;;
+      OLLAMA_KV_CACHE_TYPE=*)
+        OLLAMA_KV_JSON="$(jq -Rn --arg v "${tok#OLLAMA_KV_CACHE_TYPE=}" '$v')"
+        ;;
+    esac
+  done
+fi
+
+GPU_PROBE_OK="false"
+GPU_UTIL_JSON="null"
+GPU_MEM_USED_JSON="null"
+GPU_MEM_TOTAL_JSON="null"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  GPU_CSV="$(timeout 2 nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  if [[ "$GPU_CSV" =~ ^[0-9]+(\.[0-9]+)?,[0-9]+(\.[0-9]+)?,[0-9]+(\.[0-9]+)?$ ]]; then
+    IFS=',' read -r GPU_UTIL_JSON GPU_MEM_USED_JSON GPU_MEM_TOTAL_JSON <<<"$GPU_CSV"
+    GPU_PROBE_OK="true"
+  fi
+fi
+
+PEER_WORKTREES_COUNT=0
+if [[ -d /mnt/z/workspaces/noesis ]]; then
+  PEER_WORKTREES_COUNT="$(find /mnt/z/workspaces/noesis -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d '[:space:]')"
+  [[ "$PEER_WORKTREES_COUNT" =~ ^[0-9]+$ ]] || PEER_WORKTREES_COUNT=0
+fi
+
+WORKSTATION_RESOURCE_PROFILE="$(jq -n \
+  --argjson system_slice "$CG_SYS_W" \
+  --argjson user_slice "$CG_USR_W" \
+  --argjson live_supervisor "$CG_LIVE_W" \
+  --argjson paper_farm_execution "$CG_PAPER_W" \
+  --argjson swap_sdc_active "$SWAP_SDC_ACTIVE" \
+  --argjson tmp_used_pct "$TMP_USED_PCT" \
+  --argjson ollama_active "$OLLAMA_ACTIVE" \
+  --argjson ollama_flash_attention "$OLLAMA_FA_JSON" \
+  --argjson ollama_kv_cache_type "$OLLAMA_KV_JSON" \
+  --argjson gpu_probe_ok "$GPU_PROBE_OK" \
+  --argjson gpu_utilization_pct "$GPU_UTIL_JSON" \
+  --argjson gpu_memory_used_mib "$GPU_MEM_USED_JSON" \
+  --argjson gpu_memory_total_mib "$GPU_MEM_TOTAL_JSON" \
+  --argjson peer_worktrees_count "$PEER_WORKTREES_COUNT" \
+  '{
+    cgroup_cpu_weight: {
+      system_slice: $system_slice,
+      user_slice: $user_slice,
+      live_supervisor: $live_supervisor,
+      paper_farm_execution: $paper_farm_execution
+    },
+    swap_sdc_active: $swap_sdc_active,
+    tmp_used_pct: $tmp_used_pct,
+    ollama_active: $ollama_active,
+    ollama_flash_attention: $ollama_flash_attention,
+    ollama_kv_cache_type: $ollama_kv_cache_type,
+    gpu_probe_ok: $gpu_probe_ok,
+    gpu_utilization_pct: $gpu_utilization_pct,
+    gpu_memory_used_mib: $gpu_memory_used_mib,
+    gpu_memory_total_mib: $gpu_memory_total_mib,
+    peer_worktrees_count: $peer_worktrees_count
+  }')"
+
 GENERATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")"
 MANIFEST_CONTENT="$(jq -n \
   --arg schema_version "tier0.workstation-preflight-resume.v1" \
@@ -785,6 +922,7 @@ MANIFEST_CONTENT="$(jq -n \
   --argjson reconcile_actions "$ACTIONS_JSON" \
   --argjson failures "$FAILURES_JSON" \
   --argjson gates "$GATES_JSON" \
+  --argjson workstation_resource_profile "$WORKSTATION_RESOURCE_PROFILE" \
   '{
     schema_version: $schema_version,
     generated_at_utc: $generated_at_utc,
@@ -807,6 +945,7 @@ MANIFEST_CONTENT="$(jq -n \
     extended_portals_healthy: $extended_portals_healthy,
     extended_portals_total: $extended_portals_total,
     extended_portals: $extended_portals,
+    workstation_resource_profile: $workstation_resource_profile,
     reconcile_actions: $reconcile_actions,
     failures: $failures,
     gates: $gates
