@@ -951,7 +951,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     assert find_headless_chrome() is not None
     repo_ws = tmp_path / "repo_zensical_ws"
     repo_ws.mkdir(parents=True, exist_ok=True)
-    (repo_ws / "docs").symlink_to(REPO_ROOT / "docs")
+    shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
     repo_site = repo_ws / "site"
     repo_cfg = repo_ws / "zensical.toml"
     repo_cfg.write_text((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"), encoding="utf-8")
@@ -967,7 +967,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     adr_html = repo_site / "adr" / "ADR-0040" / "index.html"
     assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0040/index.html"
     chrome_res = probe_headless_chrome(
-        adr_html.as_uri(),
+        adr_html.resolve().as_uri(),
         user_data_dir=tmp_path / "chrome_w6",
     )
     assert chrome_res.returncode == 0
