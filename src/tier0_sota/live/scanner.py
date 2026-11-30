@@ -121,6 +121,17 @@ DEFAULT_HISTORICAL_CALIBRATION_MANIFEST = Path(
 DEFAULT_PREWALL_CALIBRATION_MANIFEST = Path(
     "/mnt/z/sota-data/manifests/prewall_early_mover_calibration_manifest.json"
 )
+DEFAULT_PERSYMBOL_SUMMARY_PARQUET = Path(
+    "/mnt/z/sota-data/manifests/persymbol_unified_summary.parquet"
+)
+DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME = "multi_interval_sota_decision_manifest.json"
+MTF_INTERVALS: tuple[tuple[str, str, int], ...] = (
+    ("1m", "1m", 10),
+    ("5m", "5m", 15),
+    ("15m", "15m", 20),
+    ("1h", "1h", 25),
+    ("1D", "1d", 30),
+)
 DEFAULT_EARLY_MOVER_WEIGHTS: dict[str, float] = {
     "move_weight": 2.0,
     "rvol_weight": 10.0,
@@ -1151,6 +1162,499 @@ def _compute_multifeed_conviction_fusion(
     return boost, summary
 
 
+def _safe_finite(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _compute_interval_vote(
+    *,
+    label: str,
+    last_c: float,
+    vwap_ref: float,
+    ema_fast: float,
+    ema_slow: float,
+    bar_ret_pct: float,
+    window_ret_pct: float,
+    daily_change_pct: float | None,
+) -> int:
+    if label == "1D" and daily_change_pct is not None:
+        if (daily_change_pct >= 0.20 and last_c >= vwap_ref * 0.997) or daily_change_pct >= 0.50:
+            return 1
+        if (daily_change_pct <= -0.20 and last_c <= vwap_ref * 1.003) or daily_change_pct <= -0.50:
+            return -1
+        return 0
+    if (
+        (last_c >= vwap_ref or last_c >= ema_fast)
+        and (bar_ret_pct >= 0.03 or window_ret_pct >= 0.05 or last_c > ema_fast >= ema_slow)
+        and not (last_c < vwap_ref and bar_ret_pct < -0.05)
+    ):
+        return 1
+    if (
+        (last_c <= vwap_ref or last_c <= ema_fast)
+        and (bar_ret_pct <= -0.03 or window_ret_pct <= -0.05 or last_c < ema_fast <= ema_slow)
+        and not (last_c > vwap_ref and bar_ret_pct > 0.05)
+    ):
+        return -1
+    return 0
+
+
+def compute_causal_multi_interval_indicators(
+    bars: Sequence[Any],
+    *,
+    cutoff_utc: datetime | None = None,
+    daily_change_pct: float | None = None,
+    prev_close: float | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Resample 1m bars causally (`1m/5m/15m/1h/1D`) via Polars + ml4t-engineer."""
+    from ml4t.engineer import compute_features
+
+    rows: list[dict[str, Any]] = []
+    for b in bars:
+        ts = _ga(b, "timestamp")
+        if ts is None:
+            continue
+        if isinstance(ts, datetime) and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        if cutoff_utc is not None and isinstance(ts, datetime) and ts > cutoff_utc:
+            continue
+        cl = _f(_ga(b, "close"), 0.0)
+        if cl <= 0.0:
+            continue
+        op = _f(_ga(b, "open"), cl) or cl
+        hi = _f(_ga(b, "high"), cl) or cl
+        lo = _f(_ga(b, "low"), cl) or cl
+        vo = max(0.0, _f(_ga(b, "volume"), 0.0))
+        rows.append(
+            {
+                "timestamp": ts.astimezone(UTC) if isinstance(ts, datetime) else ts,
+                "open": op,
+                "high": max(hi, op, cl),
+                "low": min(lo, op, cl),
+                "close": cl,
+                "volume": vo,
+            }
+        )
+
+    eff_daily_chg = _safe_finite(daily_change_pct)
+    if not rows:
+        fallback_vote = (
+            1
+            if (eff_daily_chg is not None and eff_daily_chg >= 0.25)
+            else (-1 if (eff_daily_chg is not None and eff_daily_chg <= -0.25) else 0)
+        )
+        per_iv = {
+            lbl: {
+                "bars": 0,
+                "close": None,
+                "vwap": None,
+                "avwap": None,
+                "ema_fast": None,
+                "ema_slow": None,
+                "return_pct": round(eff_daily_chg, 3)
+                if (lbl == "1D" and eff_daily_chg is not None)
+                else 0.0,
+                "trend_vs_vwap_pct": 0.0,
+                "trend_vs_avwap_pct": 0.0,
+                "volatility_pct": 0.0,
+                "rsi": None,
+                "roc": None,
+                "vote": fallback_vote if lbl == "1D" else 0,
+            }
+            for lbl, _, _ in MTF_INTERVALS
+        }
+        return per_iv, {
+            "mtf_alignment_score": 50.0,
+            "intervals_aligned_long": 1 if fallback_vote == 1 else 0,
+            "intervals_aligned_short": 1 if fallback_vote == -1 else 0,
+            "per_interval_votes": {lbl: per_iv[lbl]["vote"] for lbl, _, _ in MTF_INTERVALS},
+            "recommended_side": (
+                "LONG" if fallback_vote == 1 else ("SHORT" if fallback_vote == -1 else "NEUTRAL")
+            ),
+        }
+
+    df = pl.DataFrame(rows).sort("timestamp")
+    last_close = float(df["close"][-1])
+    first_open = float(df["open"][0])
+    if eff_daily_chg is None and prev_close is not None and prev_close > 0.0:
+        eff_daily_chg = ((last_close / prev_close) - 1.0) * 100.0
+
+    # Causal session VWAP & swing-extreme AVWAP strictly over bars <= cutoff_utc.
+    cls_list = df["close"].to_list()
+    his_list = df["high"].to_list()
+    los_list = df["low"].to_list()
+    vos_list = df["volume"].to_list()
+    tps = [(h + lo + c) / 3.0 for h, lo, c in zip(his_list, los_list, cls_list, strict=True)]
+    tot_v = sum(vos_list)
+    sess_vwap = (
+        sum(tp * v for tp, v in zip(tps, vos_list, strict=True)) / tot_v
+        if tot_v > 0.0
+        else last_close
+    )
+    bull_bias = (
+        eff_daily_chg
+        if eff_daily_chg is not None
+        else ((last_close / max(first_open, 1e-6)) - 1.0) * 100.0
+    ) >= 0.0
+    anchor_idx = (
+        min(range(len(los_list)), key=lambda idx: los_list[idx])
+        if bull_bias
+        else max(range(len(his_list)), key=lambda idx: his_list[idx])
+    )
+    av_v = sum(vos_list[anchor_idx:])
+    avwap = (
+        sum(tps[j] * vos_list[j] for j in range(anchor_idx, len(tps))) / av_v
+        if av_v > 0.0
+        else sess_vwap
+    )
+
+    per_iv: dict[str, dict[str, Any]] = {}
+    long_wt = 0.0
+    short_wt = 0.0
+    total_wt = 0.0
+    for lbl, every, weight in MTF_INTERVALS:
+        agg = (
+            df
+            if lbl == "1m"
+            else df.group_by_dynamic("timestamp", every=every, closed="left", label="left").agg(
+                [
+                    pl.col("open").first(),
+                    pl.col("high").max(),
+                    pl.col("low").min(),
+                    pl.col("close").last(),
+                    pl.col("volume").sum(),
+                ]
+            )
+        )
+        agg = agg.with_columns(
+            [
+                pl.col("close").ewm_mean(span=5, adjust=False).alias("ema_fast"),
+                pl.col("close").ewm_mean(span=13, adjust=False).alias("ema_slow"),
+            ]
+        )
+        roc_v: float | None = None
+        rsi_v: float | None = None
+        natr_v: float | None = None
+        if agg.height >= 2:
+            try:
+                feat = compute_features(
+                    agg.select(["timestamp", "open", "high", "low", "close", "volume"]),
+                    ["roc", "rsi", "natr"],
+                    timestamp_col="timestamp",
+                    assume_sorted=True,
+                    calendar=None,
+                )
+                feat_df = feat.collect() if isinstance(feat, pl.LazyFrame) else feat
+                last_f = feat_df.tail(1).to_dicts()[0]
+                roc_v = _safe_finite(last_f.get("roc"))
+                rsi_v = _safe_finite(last_f.get("rsi"))
+                natr_v = _safe_finite(last_f.get("natr"))
+            except (ValueError, TypeError, RuntimeError):
+                roc_v, rsi_v, natr_v = None, None, None
+
+        n_iv = agg.height
+        c_last = float(agg["close"][-1])
+        o_last = float(agg["open"][-1])
+        h_last = float(agg["high"][-1])
+        l_last = float(agg["low"][-1])
+        ema_f = float(agg["ema_fast"][-1])
+        ema_s = float(agg["ema_slow"][-1])
+        prev_c_iv = float(agg["close"][-2]) if n_iv >= 2 else o_last
+        bar_ret = ((c_last / max(prev_c_iv, 1e-6)) - 1.0) * 100.0
+        win_base = float(agg["open"][max(0, n_iv - 6)])
+        win_ret = ((c_last / max(win_base, 1e-6)) - 1.0) * 100.0
+        vol_pct = (
+            natr_v
+            if (natr_v is not None and natr_v > 0.0)
+            else ((h_last - l_last) / max(c_last, 1e-6)) * 100.0
+        )
+        eff_ret = (
+            eff_daily_chg
+            if (lbl == "1D" and eff_daily_chg is not None)
+            else (win_ret if lbl in {"1m", "5m"} and n_iv >= 2 else bar_ret)
+        )
+        vote = _compute_interval_vote(
+            label=lbl,
+            last_c=c_last,
+            vwap_ref=sess_vwap,
+            ema_fast=ema_f,
+            ema_slow=ema_s,
+            bar_ret_pct=bar_ret,
+            window_ret_pct=win_ret,
+            daily_change_pct=eff_daily_chg,
+        )
+        if vote == 1:
+            long_wt += weight
+        elif vote == -1:
+            short_wt += weight
+        total_wt += weight
+        per_iv[lbl] = {
+            "bars": int(n_iv),
+            "close": round(c_last, 4),
+            "vwap": round(sess_vwap, 4),
+            "avwap": round(avwap, 4),
+            "ema_fast": round(ema_f, 4),
+            "ema_slow": round(ema_s, 4),
+            "return_pct": round(eff_ret, 3),
+            "trend_vs_vwap_pct": round(((c_last / max(sess_vwap, 1e-6)) - 1.0) * 100.0, 3),
+            "trend_vs_avwap_pct": round(((c_last / max(avwap, 1e-6)) - 1.0) * 100.0, 3),
+            "volatility_pct": round(vol_pct, 3),
+            "rsi": round(rsi_v, 2) if rsi_v is not None else None,
+            "roc": round(roc_v, 3) if roc_v is not None else None,
+            "vote": vote,
+        }
+
+    aligned_long = sum(1 for v in per_iv.values() if v["vote"] == 1)
+    aligned_short = sum(1 for v in per_iv.values() if v["vote"] == -1)
+    net_score = round(50.0 + ((long_wt - short_wt) / max(total_wt, 1.0)) * 50.0, 2)
+    rec_side = (
+        "LONG"
+        if long_wt > short_wt + 10.0
+        else ("SHORT" if short_wt > long_wt + 10.0 else "NEUTRAL")
+    )
+    return per_iv, {
+        "mtf_alignment_score": net_score,
+        "intervals_aligned_long": aligned_long,
+        "intervals_aligned_short": aligned_short,
+        "per_interval_votes": {lbl: per_iv[lbl]["vote"] for lbl, _, _ in MTF_INTERVALS},
+        "recommended_side": rec_side,
+    }
+
+
+def compute_market_indicator_mtf_sync(
+    bars_map: Mapping[str, Sequence[Any]],
+    *,
+    cutoff_utc: datetime | None,
+    daily_pcts: Mapping[str, float | None],
+    prev_closes: Mapping[str, float] | None = None,
+    vix_proxy_daily_pct: float | None = None,
+) -> dict[str, Any]:
+    """Compute synchronized `1m/5m/15m/1h/1D` matrix across SPY/QQQ/SOXX/RSP + VIXY."""
+    per_benchmark: dict[str, dict[str, dict[str, Any]]] = {}
+    active_bms: list[str] = []
+    for bm in EQUITY_BENCHMARKS:
+        bm_bars = bars_map.get(bm) or ()
+        d_pct = daily_pcts.get(bm)
+        if not bm_bars and d_pct is None:
+            continue
+        active_bms.append(bm)
+        pc = (prev_closes or {}).get(bm)
+        per_iv, _ = compute_causal_multi_interval_indicators(
+            bm_bars, cutoff_utc=cutoff_utc, daily_change_pct=d_pct, prev_close=pc
+        )
+        per_benchmark[bm] = per_iv
+
+    per_interval: dict[str, dict[str, Any]] = {}
+    long_bias = 0.0
+    short_bias = 0.0
+    total_wt = 0.0
+    for lbl, _, weight in MTF_INTERVALS:
+        votes: list[int] = []
+        rets: list[float] = []
+        for bm in active_bms:
+            iv_rec = per_benchmark[bm][lbl]
+            votes.append(int(iv_rec["vote"]))
+            if iv_rec.get("return_pct") is not None:
+                rets.append(float(iv_rec["return_pct"]))
+        avg_ret = round(sum(rets) / len(rets), 3) if rets else 0.0
+        if votes:
+            bull_n = sum(1 for v in votes if v == 1)
+            bear_n = sum(1 for v in votes if v == -1)
+            if min(votes) >= 0 and (bull_n > len(votes) / 2 or avg_ret >= 0.15):
+                cons = 1
+            elif max(votes) <= 0 and (bear_n > len(votes) / 2 or avg_ret <= -0.15):
+                cons = -1
+            else:
+                cons = 0
+        else:
+            cons = 0
+        total_wt += weight
+        if cons == 1:
+            long_bias += weight
+        elif cons == -1:
+            short_bias += weight
+        per_interval[lbl] = {
+            "consensus_vote": cons,
+            "avg_return_pct": avg_ret,
+            "benchmark_votes": {bm: per_benchmark[bm][lbl]["vote"] for bm in active_bms},
+        }
+
+    vix_adj_long = 8.0 if (vix_proxy_daily_pct is not None and vix_proxy_daily_pct <= -1.0) else 0.0
+    vix_adj_short = 8.0 if (vix_proxy_daily_pct is not None and vix_proxy_daily_pct >= 2.0) else 0.0
+    long_bias_score = round(min(100.0, (long_bias / max(total_wt, 1.0)) * 92.0 + vix_adj_long), 2)
+    short_bias_score = round(
+        min(100.0, (short_bias / max(total_wt, 1.0)) * 92.0 + vix_adj_short), 2
+    )
+
+    v_1d = per_interval["1D"]["consensus_vote"]
+    v_1h = per_interval["1h"]["consensus_vote"]
+    v_15m = per_interval["15m"]["consensus_vote"]
+    v_5m = per_interval["5m"]["consensus_vote"]
+    v_1m = per_interval["1m"]["consensus_vote"]
+    core_daily = [daily_pcts.get(bm) for bm in CORE_REGIME_BENCHMARKS]
+    all_core_daily_green = all(v is not None and v > 0.0 for v in core_daily)
+    all_core_daily_red = all(v is not None and v < 0.0 for v in core_daily)
+
+    if (v_1d == 1 or all_core_daily_green) and (v_1h >= 0 or v_15m >= 0):
+        if v_1m < 0 or v_5m < 0:
+            sync_state = "PULLBACK_LONG_DIP"
+        elif v_1h == 1 or v_15m == 1 or long_bias_score >= 65.0:
+            sync_state = "STRONG_LONG"
+        else:
+            sync_state = (
+                "PULLBACK_LONG_DIP" if long_bias_score > short_bias_score else "BALANCED_ROTATION"
+            )
+    elif (v_1d == -1 or all_core_daily_red) and (v_1h <= 0 or v_15m <= 0):
+        if v_1m > 0 or v_5m > 0:
+            sync_state = "BOUNCE_SHORT_FADE"
+        elif v_1h == -1 or v_15m == -1 or short_bias_score >= 65.0:
+            sync_state = "STRONG_SHORT"
+        else:
+            sync_state = (
+                "BOUNCE_SHORT_FADE" if short_bias_score > long_bias_score else "BALANCED_ROTATION"
+            )
+    elif long_bias_score >= 65.0 and short_bias_score < 25.0:
+        sync_state = "STRONG_LONG"
+    elif short_bias_score >= 65.0 and long_bias_score < 25.0:
+        sync_state = "STRONG_SHORT"
+    else:
+        sync_state = "BALANCED_ROTATION"
+
+    return {
+        "schema_version": "tier0.market-indicator-mtf-sync.v1",
+        "benchmarks_evaluated": active_bms,
+        "vix_proxy_symbol": VIX_PROXY_SYMBOL,
+        "vix_proxy_daily_pct": vix_proxy_daily_pct,
+        "benchmark_daily_pct": {bm: daily_pcts.get(bm) for bm in EQUITY_BENCHMARKS},
+        "per_interval": per_interval,
+        "per_benchmark": per_benchmark,
+        "long_bias_score": long_bias_score,
+        "short_bias_score": short_bias_score,
+        "mtf_sync_state": sync_state,
+    }
+
+
+def load_historical_edge_bridge(
+    parquet_path: Path | None = None,
+    calibration_manifest_path: Path | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Read-only PIT-safe (`<= 2026-10-15`) join of persymbol summary & calibration."""
+    eff_pq = parquet_path if parquet_path is not None else DEFAULT_PERSYMBOL_SUMMARY_PARQUET
+    eff_cal = (
+        calibration_manifest_path
+        if calibration_manifest_path is not None
+        else (
+            DEFAULT_HISTORICAL_CALIBRATION_MANIFEST
+            if DEFAULT_HISTORICAL_CALIBRATION_MANIFEST.is_file()
+            else DEFAULT_PREWALL_CALIBRATION_MANIFEST
+        )
+    )
+    cal_trails: dict[str, float] = {}
+    cal_profiles: dict[str, dict[str, Any]] = {}
+    cal_loaded = False
+    if eff_cal.is_file():
+        try:
+            cal_doc = json.loads(eff_cal.read_text(encoding="utf-8"))
+            if isinstance(cal_doc, Mapping):
+                wall_raw = str(
+                    cal_doc.get("prewall_cutoff_iso") or cal_doc.get("prewall_wall_date") or ""
+                ).strip()
+                if _ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE:
+                    cal_trails = _extract_symbol_min_trails(cal_doc)
+                    raw_profs = cal_doc.get("per_symbol_indicator_interval_profiles")
+                    if isinstance(raw_profs, Mapping):
+                        cal_profiles = {
+                            str(k).strip().upper(): dict(v)
+                            for k, v in raw_profs.items()
+                            if isinstance(v, Mapping)
+                        }
+                    cal_loaded = True
+        except (OSError, ValueError, TypeError):
+            cal_loaded = False
+
+    by_sym: dict[str, dict[str, Any]] = {}
+    pq_exists = eff_pq.is_file()
+    if pq_exists:
+        try:
+            df = pl.read_parquet(eff_pq)
+            if "sim_prewall_only" in df.columns:
+                df = df.filter(pl.col("sim_prewall_only").fill_null(False))
+            for row in df.to_dicts():
+                sym = str(row.get("symbol") or "").strip().upper()
+                if not sym:
+                    continue
+                win_rate = _safe_finite(row.get("sim_nautilus_60d_win_rate"))
+                if win_rate is None:
+                    win_rate = _safe_finite(row.get("sim_win_rate"))
+                pf = _safe_finite(row.get("sim_nautilus_60d_profit_factor"))
+                if pf is None:
+                    pf = _safe_finite(row.get("sim_profit_factor"))
+                sharpe = _safe_finite(row.get("historical_sharpe")) or _safe_finite(
+                    row.get("sharpe")
+                )
+                if sharpe is None and pf is not None:
+                    wr_v = win_rate if win_rate is not None else 0.5
+                    sharpe = round(
+                        min(4.0, max(-4.0, math.log(max(0.05, pf)) * 1.5 + (wr_v - 0.5) * 2.0)),
+                        3,
+                    )
+                min_trail = cal_trails.get(sym) or _safe_finite(row.get("rth_min_trailing_pct"))
+                if min_trail is not None and min_trail > float(rk.MAX_STOP_LOSS_PCT):
+                    min_trail = float(rk.MAX_STOP_LOSS_PCT)
+                prof_cal = cal_profiles.get(sym) or {}
+                cal_cat = str(prof_cal.get("category") or row.get("category") or "").strip() or None
+                if pf is not None and pf >= 1.2 and (win_rate is None or win_rate >= 0.5):
+                    edge_tier = "PROVEN_POSITIVE_EDGE"
+                elif win_rate is not None and win_rate >= 0.45:
+                    edge_tier = "MIXED_POSITIVE_WINRATE"
+                elif pf is not None and pf < 0.8:
+                    edge_tier = "NEGATIVE_PREWALL_EDGE"
+                else:
+                    edge_tier = "NEUTRAL_PREWALL_EDGE"
+                by_sym[sym] = {
+                    "prewall_cutoff_iso": PREWALL_PIT_WALL_DATE,
+                    "historical_sharpe": round(sharpe, 3) if sharpe is not None else None,
+                    "historical_win_rate": round(win_rate, 4) if win_rate is not None else None,
+                    "historical_profit_factor": round(pf, 4) if pf is not None else None,
+                    "calibrated_category": cal_cat,
+                    "calibrated_min_trailing_pct": round(min_trail, 6)
+                    if min_trail is not None
+                    else None,
+                    "historical_edge_tier": edge_tier,
+                }
+        except (OSError, ValueError, TypeError, RuntimeError):
+            pq_exists = False
+
+    for sym, min_tr in cal_trails.items():
+        if sym not in by_sym:
+            prof_cal = cal_profiles.get(sym) or {}
+            by_sym[sym] = {
+                "prewall_cutoff_iso": PREWALL_PIT_WALL_DATE,
+                "historical_sharpe": None,
+                "historical_win_rate": None,
+                "historical_profit_factor": None,
+                "calibrated_category": str(prof_cal.get("category") or "").strip() or None,
+                "calibrated_min_trailing_pct": round(min_tr, 6),
+                "historical_edge_tier": "CALIBRATED_ONLY",
+            }
+
+    provenance = {
+        "prewall_cutoff_iso": PREWALL_PIT_WALL_DATE,
+        "pit_safe": True,
+        "source_parquet": str(eff_pq),
+        "parquet_exists": pq_exists,
+        "source_calibration_manifest": str(eff_cal),
+        "calibration_loaded": cal_loaded,
+        "symbols_enriched_count": len(by_sym),
+    }
+    return by_sym, provenance
+
+
 def _extract_symbol_min_trails(doc: Mapping[str, Any]) -> dict[str, float]:
     """Extract PIT-calibrated per-symbol min_trailing_pct clamped strictly <= risk.py 2.00%."""
     max_trail = float(rk.MAX_STOP_LOSS_PCT)
@@ -1927,6 +2431,8 @@ class ExtremeMoverScanner:
     universe_cache_path: Path | None = None
     split_cache_path: Path | None = None
     adv20_cache_path: Path | None = None
+    persymbol_summary_parquet_path: Path | None = None
+    multi_interval_manifest_path: Path | None = None
 
     @classmethod
     def from_env(cls, account: str = "ALPACA_PA1", **kw: Any) -> ExtremeMoverScanner:
@@ -3232,6 +3738,22 @@ class ExtremeMoverScanner:
             soxx_intraday_mv=soxx_intraday_mv,
             vix_proxy_daily_pct=vix_proxy_daily_pct,
         )
+        market_indicator_mtf_sync = compute_market_indicator_mtf_sync(
+            bars_map,
+            cutoff_utc=last_open,
+            daily_pcts={
+                "SPY": spy_daily_mv,
+                "QQQ": qqq_daily_mv,
+                "SOXX": soxx_daily_mv,
+                "RSP": rsp_daily_mv,
+            },
+            prev_closes=prev_closes,
+            vix_proxy_daily_pct=vix_proxy_daily_pct,
+        )
+        hist_edge_by_sym, hist_provenance = load_historical_edge_bridge(
+            parquet_path=self.persymbol_summary_parquet_path,
+            calibration_manifest_path=self.calibration_manifest_path,
+        )
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -3839,6 +4361,7 @@ class ExtremeMoverScanner:
             )
 
         entries: list[dict[str, Any]] = []
+        symbol_mtf_decisions: dict[str, dict[str, Any]] = {}
         for i, row in enumerate(selected_with_borrow, 1):
             sym = str(row["symbol"])
             opra = opra_map.get(sym, _EMPTY_OPRA)
@@ -3909,6 +4432,28 @@ class ExtremeMoverScanner:
             reason_parts.append(f"Macro:{regime_substate}")
             enriched["market_feed_reason"] = regime_reason
             enriched["ranking_reason"] = " | ".join(reason_parts)
+            sym_per_iv, mtf_sum = compute_causal_multi_interval_indicators(
+                bars_map.get(sym) or (),
+                cutoff_utc=last_open,
+                daily_change_pct=_safe_finite(enriched.get("daily_change_pct")),
+                prev_close=prev_closes.get(sym),
+            )
+            hist_ctx = dict(hist_edge_by_sym.get(sym) or {})
+            mtf_summary_entry = dict(mtf_sum)
+            mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
+            mtf_summary_entry["historical_edge_tier"] = str(
+                hist_ctx.get("historical_edge_tier") or "UNMAPPED"
+            )
+            enriched["mtf_summary"] = mtf_summary_entry
+            enriched["historical_context"] = hist_ctx
+            symbol_mtf_decisions[sym] = {
+                "symbol": sym,
+                "side": enriched.get("side"),
+                "score": enriched.get("score"),
+                "mtf_summary": mtf_summary_entry,
+                "intervals": sym_per_iv,
+                "historical_context": hist_ctx or None,
+            }
             entries.append(enriched)
 
         entries.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
@@ -3958,6 +4503,30 @@ class ExtremeMoverScanner:
             feed_sources.append("alpaca_news_fiscal_ai")
         if self.corp_actions_client is not None and cat_map:
             feed_sources.append("alpaca_corporate_actions")
+        mtf_decision_out_path = self.multi_interval_manifest_path
+        if mtf_decision_out_path is None and output_path is not None:
+            mtf_decision_out_path = output_path.parent / DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME
+        multi_interval_decision_doc = {
+            "schema_version": "tier0.multi-interval-sota-decision.v1",
+            "generated_at_utc": now.isoformat(),
+            "session": sess,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "intervals": [lbl for lbl, _, _ in MTF_INTERVALS],
+            "market_indicator_mtf_sync": market_indicator_mtf_sync,
+            "historical_manifest_provenance": hist_provenance,
+            "symbol_mtf_decisions": symbol_mtf_decisions,
+        }
+        if mtf_decision_out_path is not None:
+            mtf_decision_out_path.parent.mkdir(parents=True, exist_ok=True)
+            mtf_tmp = mtf_decision_out_path.with_name(
+                f".{mtf_decision_out_path.name}.{os.getpid()}.tmp"
+            )
+            mtf_tmp.write_text(
+                json.dumps(multi_interval_decision_doc, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            mtf_tmp.replace(mtf_decision_out_path)
         manifest = {
             "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": now.isoformat(),
@@ -3996,6 +4565,16 @@ class ExtremeMoverScanner:
                 "vix_proxy_symbol": VIX_PROXY_SYMBOL,
                 "vix_proxy_daily_pct": vix_proxy_daily_pct,
                 "vix_available": vix_proxy_daily_pct is not None,
+            },
+            "market_indicator_mtf_sync": market_indicator_mtf_sync,
+            "historical_manifest_provenance": hist_provenance,
+            "multi_interval_sota_decision": {
+                "schema_version": "tier0.multi-interval-sota-decision.v1",
+                "manifest_path": (
+                    str(mtf_decision_out_path) if mtf_decision_out_path is not None else None
+                ),
+                "symbols_count": len(symbol_mtf_decisions),
+                "mtf_sync_state": market_indicator_mtf_sync["mtf_sync_state"],
             },
             "pin_symbols": list(self.pin_symbols),
             "early_mover_tuning": {
@@ -4237,6 +4816,14 @@ def build_live_lane_preset_bundle(
                     if isinstance(row.get("multifeed_signals_summary"), Mapping)
                     else {}
                 ),
+                "mtf_summary": (
+                    dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
+                ),
+                "historical_context": (
+                    dict(row["historical_context"])
+                    if isinstance(row.get("historical_context"), Mapping)
+                    else {}
+                ),
                 "shortable": bool(row.get("shortable")),
                 "easy_to_borrow": bool(row.get("easy_to_borrow")),
                 "lossless_trailing": {
@@ -4265,6 +4852,16 @@ def build_live_lane_preset_bundle(
         "alpaca_per_lane_max_rpm": alpaca_max_rpm,
         "session": active_session,
         "macro_regime": macro,
+        "market_indicator_mtf_sync": (
+            dict(scan_doc["market_indicator_mtf_sync"])
+            if isinstance(scan_doc.get("market_indicator_mtf_sync"), Mapping)
+            else {}
+        ),
+        "historical_manifest_provenance": (
+            dict(scan_doc["historical_manifest_provenance"])
+            if isinstance(scan_doc.get("historical_manifest_provenance"), Mapping)
+            else {}
+        ),
         "tca_calibration_ok": bool(tca_allows_entry),
         "top_potential_symbols": top_symbols,
     }
