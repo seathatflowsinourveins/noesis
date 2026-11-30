@@ -10444,3 +10444,435 @@ def test_wave12_mtf_decisive_entry_liquidity_tiers_and_paper_cash_scaling(
     assert nvda_plan.symbol_quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID"
     assert nvda_plan.recommended_cash_alloc_pct is not None
     assert nvda_plan.recommended_cash_alloc_pct >= Decimal("0.65")
+
+
+def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner gain protection locks >=82% at climax, triggers FAST_SELL_GAIN_PROTECT & 5s CD."""
+    import time as _time
+    from datetime import timedelta
+
+    from alpaca.trading.enums import OrderSide as _OrderSide
+
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
+    now = datetime(2026, 10, 15, 14, 45, tzinfo=UTC)
+
+    class _RunnerBroker(_FakeTradingClient):
+        def __init__(self, *, active: bool = True) -> None:
+            super().__init__(shortable=True, etb=True)
+            self.active = active
+            self.canceled_ids: list[str] = []
+            self.replaced: list[tuple[str, float]] = []
+            self.exits: list[Any] = []
+            self.child = SimpleNamespace(
+                id="child-mu-1",
+                symbol="MU",
+                side=_OrderSide.SELL,
+                status=SimpleNamespace(value="new"),
+                stop_price="98.50",
+                filled_qty="0",
+                replaced_by=None,
+            )
+            self.parent = SimpleNamespace(
+                id="parent-mu-1",
+                client_order_id="cid-mu-w12e",
+                symbol="MU",
+                status=SimpleNamespace(value="filled"),
+                filled_qty="10",
+                filled_avg_price="100.00",
+                legs=[self.child],
+                submitted_at=now,
+            )
+            self.confirmed["child-mu-1"] = self.child
+
+        def get_all_positions(self) -> list[Any]:
+            return (
+                [
+                    SimpleNamespace(
+                        symbol="MU",
+                        qty="10",
+                        qty_available="10",
+                        side="long",
+                        avg_entry_price="100.00",
+                        current_price="106.80",
+                    )
+                ]
+                if self.active
+                else []
+            )
+
+        def get_open_position(self, symbol: str) -> Any:
+            if self.active and symbol == "MU":
+                return self.get_all_positions()[0]
+            raise APIError(
+                json.dumps({"message": "position does not exist"}),
+                http_error=SimpleNamespace(response=SimpleNamespace(status_code=404)),
+            )
+
+        def get_order_by_client_id(self, client_order_id: str) -> Any:
+            for rec in self.confirmed.values():
+                if getattr(rec, "client_order_id", None) == client_order_id:
+                    return rec
+            raise APIError(
+                json.dumps({"message": "order not found"}),
+                http_error=SimpleNamespace(response=SimpleNamespace(status_code=404)),
+            )
+
+        def get_orders(self, _req: Any = None) -> list[Any]:
+            return [self.child] if self.child.status.value in {"new", "accepted"} else []
+
+        def replace_order_by_id(self, order_id: str, req: object) -> Any:
+            new_stop = str(getattr(req, "stop_price", ""))
+            self.replaced.append((order_id, float(new_stop)))
+            self.child.stop_price = new_stop
+            return self.child
+
+        def cancel_order_by_id(self, order_id: str) -> None:
+            self.canceled_ids.append(order_id)
+            if order_id in self.confirmed:
+                self.confirmed[order_id].status = SimpleNamespace(value="canceled")
+
+        def submit_order(self, req: object) -> Any:
+            self.exits.append(req)
+            self.active = False
+            rec = SimpleNamespace(
+                id=f"exit-{len(self.exits)}",
+                client_order_id=getattr(req, "client_order_id", "exit-1"),
+                symbol="MU",
+                side=_OrderSide.SELL,
+                status=SimpleNamespace(value="filled"),
+                filled_qty="10",
+                filled_avg_price="106.45",
+            )
+            self.confirmed[rec.id] = rec
+            return rec
+
+        def get_order_by_id(self, order_id: str, *_args: Any, **_kwargs: Any) -> Any:
+            return self.confirmed[order_id]
+
+    pa1_broker = _RunnerBroker(active=True)
+    clients = {
+        "ALPACA_PA1": pa1_broker,
+        "ALPACA_PA2": _RunnerBroker(active=False),
+        "ALPACA_PA3": _RunnerBroker(active=False),
+    }
+    farm = PaperFarmCoordinator(tmp_path / "w12e_runner", alpaca_clients=clients)
+    pa1 = farm.lanes["ALPACA_PA1"]
+
+    guard = execution.Guard(
+        lane=pa1,
+        client_id="cid-mu-w12e",
+        symbol="MU",
+        side="LONG",
+        initial=Decimal("98.50"),
+        stop=Decimal("98.50"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=pa1_broker.parent,
+        child=pa1_broker.child,
+        calibrated_min_trailing_pct=Decimal("0.0060"),
+        _synthetic_parent=True,
+    )
+    monkeypatch.setattr(guard, "save", lambda: None)
+    guard.checked = _time.monotonic()
+
+    # Step 1: Runner reaches +6.80% (106.80): dynamic profit lock secures >=82% (105.58).
+    guard.on_price(Decimal("106.80"), "RTH")
+    assert guard.fast_sell_armed is True
+    assert guard.stop >= Decimal("105.58")
+    assert len(pa1_broker.replaced) >= 1
+    assert execution._lane_remaining_total_rpm(pa1) >= 400
+    assert (
+        execution._lane_trailing_modify_cadence_secs(
+            pa1,
+            fast_sell_armed=True,
+            remaining_rpm=execution._lane_remaining_total_rpm(pa1),
+        )
+        == 0.35
+    )
+
+    # Under RPM load (< 400 remaining RPM), adaptive ratchet steps back to 1.0s to protect exits.
+    now_epoch = _time.time()
+    for _ in range(605):
+        pa1.rate_budget._timestamps.append(now_epoch)
+    assert (
+        execution._lane_trailing_modify_cadence_secs(
+            pa1,
+            fast_sell_armed=True,
+            remaining_rpm=execution._lane_remaining_total_rpm(pa1),
+        )
+        == 1.0
+    )
+
+    # Step 2: Tightened peak giveback on +6.8% runner (25 bps from 106.80 -> 106.50 = 28 bps)
+    # fires FAST_SELL_GAIN_PROTECT via the protected 100 RPM exit reserve!
+    guard.last_exit_check = 0.0
+    guard.on_price(Decimal("106.50"), "RTH")
+    assert guard.triggered is True
+    assert guard.trigger_cause == "FAST_SELL_GAIN_PROTECT"
+    assert "child-mu-1" in pa1_broker.canceled_ids
+    # Tick 2 submits the released exit order via the 100 RPM exit reserve.
+    guard.last_exit_check = 0.0
+    guard.checked = _time.monotonic()
+    guard.on_price(Decimal("106.50"), "RTH")
+    assert len(pa1_broker.exits) == 1
+    assert pa1.counters["fast_sells"] >= 1
+    assert pa1.counters["gain_protect_exits"] == 1
+
+    # Step 3: Flat close records 5.0s fast_sell_exit cooldown on ALPACA_PA1.
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"MU": guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses={},
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=now,
+    )
+    mu_cd = cooldowns["MU"]
+    assert mu_cd.exit_in_profit is True
+    assert mu_cd.fast_sell_exit is True
+    assert mu_cd.is_ready(now + timedelta(seconds=4)) is False
+    assert mu_cd.is_ready(now + timedelta(seconds=5)) is True
+
+    # Step 4: Verify execution_worker status JSON exposes gain_protect_exits_total,
+    #         fast_sell_reentries_total, and dynamic_ratchet_cadence_secs on clean 6s re-entry.
+    import asyncio
+    import threading
+
+    from alpaca.data.enums import DataFeed
+
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    class _ExecStatusBroker(_FakeTradingClient):
+        def __init__(self, acct_name: str, **kw: Any) -> None:
+            super().__init__(**kw)
+            import uuid as _uuid
+
+            self.acct_name = acct_name
+            self.acct_uuid = _uuid.uuid5(_uuid.NAMESPACE_DNS, acct_name)
+
+        def get_account(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=self.acct_uuid,
+                status=SimpleNamespace(value="ACTIVE"),
+                equity="100000",
+                last_equity="100000",
+                buying_power="200000",
+                cash="100000",
+                non_marginable_buying_power="100000",
+                initial_margin="0",
+                maintenance_margin="0",
+                multiplier="2",
+                shorting_enabled=True,
+                trading_blocked=False,
+                transfers_blocked=False,
+                account_blocked=False,
+                trade_suspended_by_user=False,
+                pattern_day_trader=False,
+            )
+
+        def get_clock(self) -> SimpleNamespace:
+            return SimpleNamespace(is_open=True)
+
+        def get_all_positions(self) -> list[Any]:
+            return []
+
+        def get_orders(self, _req: Any = None) -> list[Any]:
+            return []
+
+        def submit_order(self, req: object) -> Any:
+            rec = SimpleNamespace(
+                id=f"ord-{len(self.confirmed) + 1}",
+                client_order_id=getattr(req, "client_order_id", "cid-re-mu"),
+                symbol=getattr(req, "symbol", "MU"),
+                side=getattr(req, "side", _OrderSide.BUY),
+                status=SimpleNamespace(value="filled"),
+                filled_qty=str(getattr(req, "qty", "5")),
+                filled_avg_price="106.50",
+                limit_price=str(getattr(req, "limit_price", "106.52")),
+                stop_price=None,
+                legs=[],
+                submitted_at=datetime.now(UTC),
+            )
+            self.confirmed[rec.id] = rec
+            return rec
+
+        def get_order_by_id(self, order_id: str, *_args: Any, **_kwargs: Any) -> Any:
+            return self.confirmed[order_id]
+
+        def get_order_by_client_id(self, client_order_id: str) -> Any:
+            for rec in self.confirmed.values():
+                if getattr(rec, "client_order_id", None) == client_order_id:
+                    return rec
+            raise APIError(
+                json.dumps({"message": "order not found"}),
+                http_error=SimpleNamespace(response=SimpleNamespace(status_code=404)),
+            )
+
+        def get_asset(self, symbol: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                symbol=symbol,
+                tradable=True,
+                shortable=True,
+                easy_to_borrow=True,
+                attributes=[],
+            )
+
+    re_dir = tmp_path / "w12e_exec_status"
+    re_dir.mkdir(parents=True, exist_ok=True)
+    (re_dir / "tca_calibration_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.tca-calibration-manifest.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "duckdb_errors": [],
+                "parity_within_2x_envelope": True,
+                "liquid_ge10_within_2x_envelope": True,
+                "liquid_ge10_tca_rows": 25,
+                "min_liquid_entry_price_usd": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    re_clients = {
+        acct: _ExecStatusBroker(acct, shortable=True, etb=True) for acct in ALPACA_LANE_PROFILES
+    }
+    re_farm = PaperFarmCoordinator(
+        re_dir,
+        alpaca_clients=re_clients,
+        alpaca_rate_budget_max_rpm=1000,
+    )
+    re_pa1 = re_farm.lanes["ALPACA_PA1"]
+    re_pa1.counters["gain_protect_exits"] = 1
+    now_r = datetime.now(UTC)
+    with open_bounded_duckdb(re_pa1.duckdb_path) as db_r:
+        execution._ensure_entry_decisions_table(db_r)
+        db_r.execute(
+            "INSERT INTO paper_entry_decisions ("
+            "client_order_id, symbol, side, decision_price, arrival_price, session, origin, "
+            "initial_stop, natr_pct, closed_at, active_stop, exit_triggered, decided_at, "
+            "close_cause, entry_qty"
+            ") VALUES ("
+            "'cid-prev-mu', 'MU', 'LONG', 100.00, 100.00, 'RTH', 'SCANNER_MOMENTUM', "
+            "98.50, 0.035, current_timestamp - INTERVAL '3 seconds', 105.58, TRUE, "
+            "current_timestamp - INTERVAL '15 seconds', 'FAST_SELL_GAIN_PROTECT', 5)"
+        )
+    (re_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_r.isoformat(),
+                "macro_regime": {"regime": 1},
+                "entries": [
+                    {
+                        "symbol": "MU",
+                        "side": "BUY",
+                        "session": "RTH",
+                        "bar_close_utc": now_r.isoformat(),
+                        "last_price": 106.50,
+                        "prior_close": 100.00,
+                        "natr_pct": 0.035,
+                        "dollar_vol": 450_000_000,
+                        "spread_bps": 4.0,
+                        "rvol_normalized": 4.0,
+                        "tod_rvol": 4.0,
+                        "vol_buildup_ratio": 2.2,
+                        "hidden_volume_ratio": 2.0,
+                        "darkpool_trf_ratio": 0.40,
+                        "avwap_reclaim": True,
+                        "historical_context": {"historical_edge_tier": "PROVEN_POSITIVE_EDGE"},
+                        "mtf_summary": {
+                            "mtf_sync_state": "TREND_ALIGNED_LONG",
+                            "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+                            "intervals_aligned_long": 5,
+                            "intervals_aligned_short": 0,
+                            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                        },
+                        "extreme_mover_eligible": True,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    stop_ev = threading.Event()
+    sub_ev = threading.Event()
+
+    class _W12EStream:
+        def __init__(self, *_a: Any, feed: Any) -> None:
+            self.feed = feed
+            self.cb: Any = None
+
+        def subscribe_trades(self, callback: Any, *symbols: str) -> None:
+            self.cb = callback
+            if "MU" in symbols and self.feed == DataFeed.SIP:
+                sub_ev.set()
+
+        def unsubscribe_trades(self, *_symbols: str) -> None:
+            return None
+
+        def run(self) -> None:
+            if self.feed == DataFeed.SIP:
+                try:
+                    assert sub_ev.wait(5), "MU was never subscribed on SIP"
+                    # At 3s (< 5.0s PA1 fast-sell cooldown): blocked.
+                    asyncio.run(
+                        self.cb(
+                            SimpleNamespace(symbol="MU", price=106.50, timestamp=datetime.now(UTC))
+                        )
+                    )
+                    assert re_pa1.counters.get("reentry_cooldown_blocks", 0) == 1
+                    # Advance past 5.0s -> re-entry succeeds and increments fast_sell_reentries!
+                    with open_bounded_duckdb(re_pa1.duckdb_path) as db_u:
+                        db_u.execute(
+                            "UPDATE paper_entry_decisions "
+                            "SET closed_at = current_timestamp - INTERVAL '6 seconds' "
+                            "WHERE client_order_id = 'cid-prev-mu'"
+                        )
+                    asyncio.run(
+                        self.cb(
+                            SimpleNamespace(symbol="MU", price=106.50, timestamp=datetime.now(UTC))
+                        )
+                    )
+                finally:
+                    stop_ev.set()
+            else:
+                stop_ev.wait(5)
+
+        def stop(self) -> None:
+            stop_ev.set()
+
+    class _QuoteDataClient:
+        def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+            return {
+                "MU": SimpleNamespace(
+                    bid_price=106.48,
+                    ask_price=106.52,
+                    timestamp=datetime.now(UTC),
+                )
+            }
+
+    data_r = _QuoteDataClient()
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _d: re_farm)
+    monkeypatch.setattr(execution, "StockDataStream", _W12EStream)
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner,
+        "from_env",
+        lambda *_a, **_kw: SimpleNamespace(data_client=data_r),
+    )
+    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "RTH")
+    execution.run_execution(re_dir, stop=stop_ev)
+
+    status_doc = json.loads((re_dir / "paper_farm_execution_status.json").read_text("utf-8"))
+    assert status_doc["gain_protect_exits_total"] == 1
+    assert status_doc["fast_sell_reentries_total"] == 1
+    assert status_doc["dynamic_ratchet_cadence_secs"]["ALPACA_PA1"] in (0.35, 0.5)
