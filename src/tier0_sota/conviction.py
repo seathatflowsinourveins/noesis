@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -226,8 +226,8 @@ class ConvictionSignalInput(BaseModel):
 
     symbol: str
     exchange: Literal["NASDAQ", "NYSE", "AMEX", "BATS", "IEX"] = "NASDAQ"
-    as_of_ns: int = Field(gt=0)
-    sec_accepted_ns: int | None = Field(default=None, gt=0)
+    as_of_ns: Annotated[int, Field(strict=True, gt=0)]
+    sec_accepted_ns: Annotated[int, Field(strict=True, gt=0)] | None = None
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
     enforce_prewall: bool = True
     research_conviction_score: Decimal = Field(ge=_ZERO, le=Decimal("100"))
@@ -250,10 +250,10 @@ class ConvictionSignalInput(BaseModel):
     entry_price: Decimal = Field(gt=_ZERO)
     desired_stop_price: Decimal | None = Field(default=None, gt=_ZERO)
     equity_usd: Decimal = Field(default=Decimal("100000"), gt=_ZERO)
-    hold_days_estimate: int = Field(default=5, ge=1, le=365)
+    hold_days_estimate: Annotated[int, Field(strict=True, ge=1, le=365)] = 5
     daily_scanner_score: Decimal | None = Field(default=None, ge=_ZERO)
     archetype: str = "LONG_TERM_CONVICTION_LEADER"
-    unprotected_shares_count: int = Field(default=0, ge=0)
+    unprotected_shares_count: Annotated[int, Field(strict=True, ge=0)] = 0
     live_execution_enabled: bool = False
     paper_only: bool = True
 
@@ -299,7 +299,7 @@ class CarryAndDecayCostModel(BaseModel):
     annual_margin_rate: Decimal = Field(ge=_ZERO)
     annual_short_borrow_rate: Decimal = Field(ge=_ZERO)
     realized_vol_annual: Decimal = Field(gt=_ZERO)
-    hold_days_estimate: int = Field(ge=1)
+    hold_days_estimate: Annotated[int, Field(strict=True, ge=1)]
     daily_expense_bps: Decimal = Field(ge=_ZERO)
     daily_vol_decay_bps: Decimal = Field(ge=_ZERO)
     daily_financing_bps: Decimal = Field(ge=_ZERO)
@@ -332,8 +332,8 @@ class AutoLeverageResolution(BaseModel):
     exit_rate_reserve_fraction: Decimal = Field(default=_risk.MIN_EXIT_RATE_RESERVE_FRACTION)
     entry_allowed: bool
     blocked_reason: str | None = None
-    sized_shares: int = Field(ge=0)
-    unprotected_shares_count: int = Field(default=0, ge=0, le=0)
+    sized_shares: Annotated[int, Field(strict=True, ge=0)]
+    unprotected_shares_count: Annotated[int, Field(strict=True, ge=0, le=0)] = 0
     cost_model: CarryAndDecayCostModel
 
 
@@ -342,7 +342,7 @@ class ConvictionRankEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    rank: int = Field(ge=1)
+    rank: Annotated[int, Field(strict=True, ge=1)]
     symbol: str
     resolved_symbol: str
     tv_symbol: str
@@ -352,8 +352,8 @@ class ConvictionRankEntry(BaseModel):
     research_conviction_score: Decimal
     scanner_score: Decimal
     blended_score: Decimal
-    as_of_ns: int = Field(gt=0)
-    sec_accepted_ns: int | None = None
+    as_of_ns: Annotated[int, Field(strict=True, gt=0)]
+    sec_accepted_ns: Annotated[int, Field(strict=True, gt=0)] | None = None
     leverage_resolution: AutoLeverageResolution
 
 
@@ -363,7 +363,7 @@ class ConvictionUniverseRankV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal["tier0.conviction-universe-rank.v1"] = SCHEMA_VERSION
-    generated_at_ns: int = Field(gt=0)
+    generated_at_ns: Annotated[int, Field(strict=True, gt=0)]
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
     enforce_prewall: bool = True
     paper_only: bool = True
@@ -372,8 +372,8 @@ class ConvictionUniverseRankV1(BaseModel):
     rule_612_max_stop_loss_pct: Decimal = _risk.MAX_STOP_LOSS_PCT
     daily_drawdown_fuse_pct: Decimal = _risk.DAILY_DRAWDOWN_BREAKER_PCT
     exit_rate_reserve_fraction: Decimal = _risk.MIN_EXIT_RATE_RESERVE_FRACTION
-    unprotected_shares_count: int = Field(default=0, ge=0, le=0)
-    ranked_count: int = Field(ge=0)
+    unprotected_shares_count: Annotated[int, Field(strict=True, ge=0, le=0)] = 0
+    ranked_count: Annotated[int, Field(strict=True, ge=0)]
     entries: list[ConvictionRankEntry] = Field(default_factory=list)
 
 
