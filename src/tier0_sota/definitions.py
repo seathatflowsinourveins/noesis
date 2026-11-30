@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -1294,14 +1295,19 @@ def prewall_backtest_suite_run(config: PrewallBacktestSetupConfig) -> dict[str, 
 
 
 def _dossier_verdict(dossier: dict[str, Any]) -> str | None:
+    is_dry_run = dossier.get("dry_run") is True
     verdict = dossier.get("verdict")
     if isinstance(verdict, dict):
         verdict = verdict.get("overall_verdict")
     if isinstance(verdict, str):
+        if is_dry_run and verdict == "PROMOTE":
+            return "DRY_RUN"
         return verdict
     # The ADR-0035 writer records a two-cost decision rather than a top-level verdict.
     promoted = dossier.get("promoted_1x_and_2x")
     if isinstance(promoted, bool):
+        if is_dry_run:
+            return "DRY_RUN"
         return "PROMOTE" if promoted else "DISCARD"
     return None
 
@@ -1323,21 +1329,26 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     sota_native = _read_json_optional(manifests_dir / "sota_upstream_native_manifest.json")
     tv_v4 = _read_json_optional(manifests_dir / "tv_official_backtest_v4_manifest.json")
 
-    dossiers = (
-        (int(match[1]), path)
-        for path in manifests_dir.glob("h*_prewall_dossier.json")
-        if (match := re.fullmatch(r"h([1-9][0-9]*)_prewall_dossier\.json", path.name))
-    )
+    dossiers_by_num: dict[int, Path] = {}
+    for path in manifests_dir.glob("prewall_h*_falsification_dossier.json"):
+        if match := re.fullmatch(r"prewall_h([1-9][0-9]*)_falsification_dossier\.json", path.name):
+            dossiers_by_num[int(match[1])] = path
+    for path in manifests_dir.glob("h*_prewall_dossier.json"):
+        if match := re.fullmatch(r"h([1-9][0-9]*)_prewall_dossier\.json", path.name):
+            # Prefer canonical h{n}_prewall_dossier.json when both legacy and canonical exist.
+            dossiers_by_num[int(match[1])] = path
+
     hypotheses: dict[str, Any] = {}
-    for number, path in sorted(dossiers):
+    for number, path in sorted(dossiers_by_num.items()):
         if number < 111 or not path.is_file():
             continue
         dossier = _read_json_optional(path)
         if not dossier:
             raise ValueError(f"Unreadable or empty pre-wall dossier: {path.name}")
         verdict = _dossier_verdict(dossier)
+        tuning_blk = dossier.get("tuning")
         selected_arm = (
-            (dossier.get("tuning") or {}).get("selected_arm_id")
+            (tuning_blk.get("selected_arm_id") if isinstance(tuning_blk, Mapping) else None)
             or dossier.get("selected_arm_id")
             or dossier.get("selected_arm")
         )
@@ -1374,6 +1385,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
             "conviction_leverage_dossier": {
                 "present": bool(conviction),
                 "verdict": _dossier_verdict(conviction),
+                "dry_run": bool(conviction.get("dry_run", False)) if conviction else None,
                 "risk_kernel_sha256": conviction.get("risk_kernel_sha256"),
                 "generated_at_utc": conviction.get("generated_at_utc")
                 or conviction.get("created_utc"),

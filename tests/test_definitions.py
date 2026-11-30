@@ -749,6 +749,7 @@ def test_unified_manifest_discovers_prewall_dossiers_in_hypothesis_order(
     assert result["conviction_leverage_dossier"] == {
         "present": False,
         "verdict": None,
+        "dry_run": None,
         "risk_kernel_sha256": None,
         "generated_at_utc": None,
     }
@@ -767,6 +768,36 @@ def test_unified_manifest_discovers_prewall_dossiers_in_hypothesis_order(
     assert json.loads(output.read_bytes())["conviction_leverage_dossier"] == {
         "present": True,
         "verdict": "DISCARD",
+        "dry_run": False,
         "risk_kernel_sha256": EXPECTED_RISK_SHA256,
         "generated_at_utc": stamp,
     }
+
+    # A dry-run dossier must never appear as a measured promotion.
+    (manifests / "dossiers" / "conviction_leverage_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "dry_run": True,
+                "promoted_1x_and_2x": True,
+                "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                "generated_at_utc": stamp,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Legacy prewall_h118_falsification_dossier fallback and non-dict tuning list must not crash.
+    (manifests / "prewall_h118_falsification_dossier.json").write_text(
+        json.dumps(
+            {
+                "status": "COMPLETE",
+                "tuning": [{"arm": "A"}],
+                "selected_arm": "H118_A",
+            }
+        ),
+        encoding="utf-8",
+    )
+    unified_sota_backtest_manifest()
+    res_dry = json.loads(output.read_bytes())
+    assert res_dry["conviction_leverage_dossier"]["verdict"] == "DRY_RUN"
+    assert res_dry["conviction_leverage_dossier"]["dry_run"] is True
+    assert res_dry["nautilus_v2"]["hypotheses_dossiers"]["h118"]["selected_arm_id"] == "H118_A"

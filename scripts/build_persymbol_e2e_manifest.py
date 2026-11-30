@@ -42,7 +42,6 @@ from tier0_sota.engine import EXECUTION_VENUE_PROFILES  # noqa: E402
 from tier0_sota.live.paper_farm import (  # noqa: E402
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
-    INVERSE_HEDGE_SYMBOLS,
     preferred_situation_lane_order,
 )
 from tier0_sota.live.performance import _summarize_tca_fill_details  # noqa: E402
@@ -56,6 +55,17 @@ EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19e
 SCHEMA_VERSION = "tier0.persymbol-e2e-2020-2026-manifest.v1"
 PREWALL_CUTOFF_ISO = disc.DISCOVERY_WALL_ISO
 H117_STRATEGY_ID = "H117_EXTREME_MOVER_ASYMMETRIC_VOL_TRAIL_CLIMAX_AUTOREVERSE_V1"
+H117_REQUIRED_BOOKS: tuple[str, ...] = ("LONG", "SHORT", "COMBINED", "COMBINED_AUTOREVERSE")
+H117_CANONICAL_GATES: frozenset[str] = frozenset(
+    {
+        "1_l1",
+        "2_return_positive",
+        "3_cpcv_oos_positive",
+        "4_dsr_pbo_credible",
+        "5_hansen_spa_significant",
+        "6_hac_t_stat_significant",
+    }
+)
 COVERAGE_YEARS: tuple[int, ...] = (2020, 2021, 2022, 2023, 2024, 2025, 2026)
 YEAR_REGIME_LABELS: dict[int, str] = {
     2020: "2020_COVID_CRASH_REBOUND",
@@ -149,6 +159,7 @@ PAPER_PROFILE_SCHEMA: dict[str, pl.DataType] = {
     "long_leverage": pl.Float64(),
     "short_leverage": pl.Float64(),
     "leverage": pl.Float64(),
+    "max_proxy_leverage": pl.Float64(),
     "assigned_paper_lane": pl.String(),
     "assigned_paper_account": pl.String(),
 }
@@ -972,6 +983,7 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
                 rec["category"] = str(row[1]) if row[1] is not None else None
                 rec["archetype"] = str(row[2]) if row[2] is not None else None
                 rec["preferred_side"] = str(row[3]) if row[3] is not None else None
+                rec["raw_natr_pct"] = _clean_float(row[4], 12)
                 rec["natr_pct"] = _clean_float(row[4], 6)
                 rec["rth_min_trailing_pct"] = _clean_float(row[5], 6)
                 rec["premarket_min_trailing_pct"] = _clean_float(row[6], 6)
@@ -1022,6 +1034,7 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
             rec["preferred_side"] = (
                 str(item["preferred_side"]) if item.get("preferred_side") else None
             )
+            rec["raw_natr_pct"] = _clean_float(item.get("natr_pct"), 12)
             rec["natr_pct"] = _clean_float(item.get("natr_pct"), 6)
             rec["rth_min_trailing_pct"] = _clean_float(item.get("rth_min_trailing_pct"), 6)
             rec["premarket_min_trailing_pct"] = _clean_float(
@@ -1619,6 +1632,7 @@ def load_per_symbol_tv_staged(data_root: Path) -> dict[str, dict[str, Any]]:
         sl["natr_pct"] = mover.get("natr_pct")
         sl["session"] = mover.get("session")
         sl["side"] = mover.get("side")
+        sl["origin"] = mover.get("origin")
         sl["darkpool_trf_ratio"] = _clean_float(mover.get("darkpool_trf_ratio"), 4)
         sl["calibrated_category"] = (
             str(mover.get("calibrated_category")) if mover.get("calibrated_category") else None
@@ -1763,10 +1777,10 @@ def _h117_holdout_leg(costs: Mapping[str, Any]) -> dict[str, Any]:
     passed = None
     if one.get("executed") is False or two.get("executed") is False:
         verdict = "NOT_EVALUATED_HOLDOUT"
-    elif len(g1) == 6 and g1.keys() == g2.keys():
-        # The study requires each gate to pass at BOTH costs.
-        passed = sum(g1[key] is True and g2[key] is True for key in g1)
-        verdict = "PROMOTE" if passed == 6 else "DISCARD"
+    elif g1.keys() == H117_CANONICAL_GATES and g2.keys() == H117_CANONICAL_GATES:
+        # The study requires every canonical gate to pass at BOTH costs.
+        passed = sum(g1[key] is True and g2[key] is True for key in H117_CANONICAL_GATES)
+        verdict = "PROMOTE" if passed == len(H117_CANONICAL_GATES) else "DISCARD"
     else:
         verdict = "UNVERIFIED"
     return {
@@ -1780,6 +1794,45 @@ def _h117_holdout_leg(costs: Mapping[str, Any]) -> dict[str, Any]:
             "2x": _clean_int(two.get("gates_passed_count")),
         },
     }
+
+
+def _h117_allows_promotion(
+    doc: Mapping[str, Any], legs_out: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """Fail closed unless H117 identity, 4 holdout legs, canonical 6 gates, and constraints pass."""
+    if str(doc.get("hypothesis_id") or "") != H117_STRATEGY_ID:
+        return False
+    if doc.get("verdict") != "PROMOTE":
+        return False
+    if not all(
+        legs_out.get(leg, {}).get("verdict") == "PROMOTE"
+        and legs_out.get(leg, {}).get("gates_passed_count") == len(H117_CANONICAL_GATES)
+        for leg in H117_REQUIRED_BOOKS
+    ):
+        return False
+    constraints = _as_dict(doc.get("constraints"))
+    if not constraints or not all(v is True for v in constraints.values()):
+        return False
+    return (
+        constraints.get("six_gates_every_holdout_book_cost") is True
+        and constraints.get("no_uncovered_shares") is True
+    )
+
+
+def _h117_within_cutoff(doc: Mapping[str, Any], cutoff_iso: str) -> bool:
+    """Reject an H117 dossier whose cutoff or holdout window extends beyond cutoff_iso."""
+    if not doc:
+        return False
+    doc_cutoff = str(doc.get("prewall_cutoff_iso") or "").strip()
+    if doc_cutoff and doc_cutoff[:10] > cutoff_iso:
+        return False
+    hc = _as_dict(doc.get("holdout_coverage"))
+    win = hc.get("window")
+    if isinstance(win, Sequence) and not isinstance(win, (str, bytes)) and len(win) >= 2:
+        end_iso = str(win[1] or "").strip()
+        if end_iso and end_iso[:10] > cutoff_iso:
+            return False
+    return True
 
 
 def _extract_six_gate_summary(
@@ -1845,16 +1898,28 @@ def _extract_six_gate_summary(
             if "gates_passed_by_cost" in lo:
                 legs_out[leg]["gates_passed_by_cost"] = lo["gates_passed_by_cost"]
         overall = doc.get("verdict")
+        if strat_id == H117_STRATEGY_ID:
+            promoted = _h117_allows_promotion(doc, legs_out)
+            overall_verdict = (
+                "PROMOTE"
+                if promoted
+                else (
+                    overall if isinstance(overall, str) and overall != "PROMOTE" else "UNVERIFIED"
+                )
+            )
+        else:
+            promoted = bool(verdict.get("cross_leg_promoted", False))
+            overall_verdict = (
+                overall
+                if isinstance(overall, str)
+                else (verdict.get("overall_verdict") or "UNVERIFIED")
+            )
         entry: dict[str, Any] = {
             "strategy_id": strat_id,
             "hypothesis_id": str(doc.get("hypothesis_id") or strat_id),
             "prewall_cutoff_iso": str(doc.get("prewall_cutoff_iso") or PREWALL_CUTOFF_ISO),
-            "overall_verdict": overall
-            if isinstance(overall, str)
-            else (verdict.get("overall_verdict") or "UNVERIFIED"),
-            "cross_leg_promoted": overall == "PROMOTE"
-            if strat_id == H117_STRATEGY_ID
-            else bool(verdict.get("cross_leg_promoted", False)),
+            "overall_verdict": overall_verdict,
+            "cross_leg_promoted": promoted,
             "cumulative_trials_total": _clean_int(
                 trial_acc.get("cumulative_trials_total", trial_acc.get("cumulative_K_after"))
             ),
@@ -2245,7 +2310,7 @@ def _symbol_paper_profile(
     mover: Mapping[str, Any],
     active_paper: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Keep a known active paper owner; otherwise display the preferred lane, not a fill."""
+    """Keep unique active paper owner, leave conflicts unset, else use situation lane order."""
     spec = VERIFIED_LEVERAGED_PROXY_MAP.get(symbol)
     if spec is not None and not spec.proxy_verified:
         spec = None
@@ -2254,31 +2319,41 @@ def _symbol_paper_profile(
     side = str(mover.get("side") or calibration.get("preferred_side") or "").strip().upper()
     short = side in ("SELL", "SHORT")
     overnight_short = short and str(mover.get("session") or "").strip().upper() == "OVERNIGHT"
-    accounts = active_paper.get("accounts") or []
-    owner = accounts[0] if len(accounts) == 1 else None
-    if owner in ALPACA_LANE_PROFILES or owner == IBKR_PAPER_ACCOUNT:
-        account = owner
+    accounts = sorted({str(a) for a in (active_paper.get("accounts") or []) if a})
+    if len(accounts) > 1:
+        account: str | None = None
+    elif len(accounts) == 1 and (
+        accounts[0] in ALPACA_LANE_PROFILES or accounts[0] == IBKR_PAPER_ACCOUNT
+    ):
+        account = accounts[0]
     elif overnight_short:
         # For a new overnight short, remaining on Alpaca would require a different symbol.
         account = IBKR_PAPER_ACCOUNT
     else:
         natr = mover.get("natr_pct")
+        if natr is None:
+            natr = calibration.get("raw_natr_pct")
+        if natr is None:
+            natr = calibration.get("natr_pct")
         account = preferred_situation_lane_order(
-            origin=f"INVERSE_HEDGE_{symbol}"
-            if symbol in INVERSE_HEDGE_SYMBOLS and not short
-            else "",
-            natr_pct=natr if natr is not None else calibration.get("natr_pct"),
+            origin=str(mover.get("origin") or ""),
+            natr_pct=natr,
             rvol_normalized=mover.get("rvol_normalized"),
         )[0]
+    if account is None:
+        assigned_lane: str | None = None
+    elif account == IBKR_PAPER_ACCOUNT:
+        assigned_lane = EXECUTION_VENUE_PROFILES["IBKR_PAPER_4002"].routing_tier
+    else:
+        assigned_lane = ALPACA_LANE_PROFILES[account]["lane_id"]
     return {
         "long_proxy": spec.long_proxy if spec else None,
         "short_proxy": spec.short_proxy if spec else None,
         "long_leverage": long_leverage,
         "short_leverage": short_leverage,
-        "leverage": max(long_leverage, short_leverage),
-        "assigned_paper_lane": EXECUTION_VENUE_PROFILES["IBKR_PAPER_4002"].routing_tier
-        if account == IBKR_PAPER_ACCOUNT
-        else ALPACA_LANE_PROFILES[account]["lane_id"],
+        "leverage": short_leverage if short else long_leverage,
+        "max_proxy_leverage": max(long_leverage, short_leverage),
+        "assigned_paper_lane": assigned_lane,
         "assigned_paper_account": account,
     }
 
@@ -2590,6 +2665,8 @@ def build_persymbol_e2e_manifest(
     h117 = _load_json_safe(h117_path)
     if h117_path.is_file() and not h117:
         raise ValueError(f"Unreadable or empty pre-wall dossier: {h117_path.name}")
+    if h117 and not _h117_within_cutoff(h117, cutoff_iso):
+        h117 = {}
     ml4t_man = _load_json_safe(manifests_dir / "ml4t_shap_tearsheet_manifest.json")
     bear_cat = _load_json_safe(manifests_dir / "nautilus_bear_2022_2023_catalog_manifest.json")
     postwall_regime_raw = _load_json_safe(manifests_dir / "postwall_recent_regime_manifest.json")

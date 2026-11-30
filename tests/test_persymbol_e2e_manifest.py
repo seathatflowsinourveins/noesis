@@ -1473,9 +1473,9 @@ def test_verified_proxy_and_situation_lane_match_in_catalog_and_parquet(tmp_path
     manifests = tmp_path / "manifests"
     manifests.mkdir()
     calibration = [
-        {"symbol": "NVDA", "natr_pct": 0.015},  # tight beats high RVOL
+        {"symbol": "NVDA", "preferred_side": "SHORT", "natr_pct": 0.015},  # tight beats high RVOL
         {"symbol": "SPY", "natr_pct": 0.030},  # wide requires strictly greater
-        {"symbol": "SOXX", "natr_pct": 0.031},
+        {"symbol": "SOXX", "natr_pct": 0.0300004},  # unrounded > 0.030 routes to L1_ORB_BURST
         {"symbol": "TSLA", "preferred_side": "SHORT", "natr_pct": 0.01},
         {"symbol": "SQQQ", "preferred_side": "LONG", "natr_pct": 0.05},
     ]
@@ -1486,10 +1486,22 @@ def test_verified_proxy_and_situation_lane_match_in_catalog_and_parquet(tmp_path
         {"symbol": "NVDA", "rvol_normalized": 4},
         {"symbol": "QQQ", "rvol_normalized": 3, "rvol": 1},
         {"symbol": "TSLA", "session": "OVERNIGHT"},  # overnight short overrides tight NATR
+        {"symbol": "SOXS", "origin": "INVERSE_HEDGE_SOXX", "natr_pct": 0.05},
         {"symbol": "UNMAPPED"},
     ]
     (manifests / "live_whole_market_movers_manifest.json").write_text(
         json.dumps({"entries": movers}), encoding="utf-8"
+    )
+    (manifests / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "active_trailed_positions": [
+                    {"symbol": "CONFLICT", "account": "ALPACA_PA1", "qty": 1},
+                    {"symbol": "CONFLICT", "account": "ALPACA_PA3", "qty": 1},
+                ]
+            }
+        ),
+        encoding="utf-8",
     )
     mod.build_persymbol_e2e_manifest(data_root=tmp_path)
     doc = json.loads((manifests / "persymbol_e2e_2020_2026_manifest.json").read_bytes())
@@ -1502,32 +1514,35 @@ def test_verified_proxy_and_situation_lane_match_in_catalog_and_parquet(tmp_path
         "long_leverage",
         "short_leverage",
         "leverage",
+        "max_proxy_leverage",
         "assigned_paper_lane",
         "assigned_paper_account",
     )
     assert {r["symbol"] for r in rows} == set(catalog)
     for row in rows:
         assert tuple(row[k] for k in fields) == tuple(catalog[row["symbol"]][k] for k in fields)
-    assert tuple(catalog["NVDA"][k] for k in fields[:5]) == ("NVDL", "NVDS", 2.0, 1.5, 2.0)
-    assert tuple(catalog["QQQ"][k] for k in fields[:5]) == ("TQQQ", "SQQQ", 3.0, 3.0, 3.0)
-    assert tuple(catalog["UNMAPPED"][k] for k in fields[:5]) == (None, None, 1.0, 1.0, 1.0)
+    assert tuple(catalog["NVDA"][k] for k in fields[:6]) == ("NVDL", "NVDS", 2.0, 1.5, 1.5, 2.0)
+    assert tuple(catalog["QQQ"][k] for k in fields[:6]) == ("TQQQ", "SQQQ", 3.0, 3.0, 3.0, 3.0)
+    assert tuple(catalog["UNMAPPED"][k] for k in fields[:6]) == (None, None, 1.0, 1.0, 1.0, 1.0)
     assert {
         sym: (r["assigned_paper_lane"], r["assigned_paper_account"]) for sym, r in catalog.items()
     } == {
         "NVDA": ("L3_AVWAP_TIGHT_LOCK", "ALPACA_PA3"),
-        "SQQQ": ("L3_AVWAP_TIGHT_LOCK", "ALPACA_PA3"),
+        "SQQQ": ("L1_ORB_BURST", "ALPACA_PA1"),
+        "SOXS": ("L3_AVWAP_TIGHT_LOCK", "ALPACA_PA3"),
         "SOXX": ("L1_ORB_BURST", "ALPACA_PA1"),
         "QQQ": ("L1_ORB_BURST", "ALPACA_PA1"),
         "SPY": ("L2_STRUCTURAL_TREND", "ALPACA_PA2"),
         "UNMAPPED": ("L2_STRUCTURAL_TREND", "ALPACA_PA2"),
         "TSLA": ("IBKR_SMART_24X5", "IBKR_DU_4002"),
+        "CONFLICT": (None, None),
     }
 
 
 def test_h117_evaluated_books_keep_costs_and_tracking_separate(tmp_path: Path) -> None:
     manifests = tmp_path / "manifests"
     manifests.mkdir()
-    gates = dict.fromkeys(("l1", "return", "cpcv", "dsr", "spa", "hac"), True)
+    gates = dict.fromkeys(mod.H117_CANONICAL_GATES, True)
     one = {
         "six_gates": gates,
         "gates_passed_count": 6,
@@ -1536,7 +1551,7 @@ def test_h117_evaluated_books_keep_costs_and_tracking_separate(tmp_path: Path) -
         "l1_markout": {"passive_fills": 7, "mean_markout_bps": 1.1},
     }
     two = {
-        "six_gates": {**gates, "return": False},
+        "six_gates": {**gates, "2_return_positive": False},
         "gates_passed_count": 5,
         "falsification": {"n_trades": 52, "mean_bps": -1.5},
     }
@@ -1550,9 +1565,11 @@ def test_h117_evaluated_books_keep_costs_and_tracking_separate(tmp_path: Path) -
     (manifests / "h117_prewall_dossier.json").write_text(
         json.dumps(
             {
+                "hypothesis_id": mod.H117_STRATEGY_ID,
+                "prewall_cutoff_iso": "2026-10-15",
                 "verdict": "DISCARD",
                 "holdout_six_gate": books,
-                "holdout_coverage": {"sessions": 8},
+                "holdout_coverage": {"sessions": 8, "window": ["2025-11-11", "2026-10-15"]},
                 "bear_stress": {"coverage": {"sessions": 5}, "books": books},
                 "mlflow": {"experiment_id": "17", "run_id": "recorded-run"},
             }
@@ -1572,3 +1589,45 @@ def test_h117_evaluated_books_keep_costs_and_tracking_separate(tmp_path: Path) -
     assert doc["upstream_deep_links"]["mlflow_experiments"][summary["strategy_id"]][
         "run_url"
     ].endswith("/experiments/17/runs/recorded-run")
+
+    # Earlier PIT cutoff must exclude H117 from both summary and strategies_present.
+    doc_early = mod.build_persymbol_e2e_manifest(data_root=tmp_path, cutoff_iso="2025-10-31")
+    assert doc_early["strategy_six_gate_summary"] == []
+    assert doc_early["strategies_present"] == []
+
+
+def test_h117_fails_closed_against_forged_verdict_or_non_canonical_gates(tmp_path: Path) -> None:
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    # 1. Verdict-only dossier cannot self-promote.
+    (manifests / "h117_prewall_dossier.json").write_text(
+        json.dumps({"verdict": "PROMOTE"}), encoding="utf-8"
+    )
+    doc1 = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    (sum1,) = doc1["strategy_six_gate_summary"]
+    assert sum1["cross_leg_promoted"] is False
+    assert sum1["overall_verdict"] == "UNVERIFIED"
+    assert all(leg["verdict"] == "UNVERIFIED" for leg in sum1["legs"].values())
+
+    # 2. Six non-canonical keys cannot pass a leg as PROMOTE.
+    bogus_gates = dict.fromkeys(("a", "b", "c", "d", "e", "f"), True)
+    bogus_book = {"1x": {"six_gates": bogus_gates}, "2x": {"six_gates": bogus_gates}}
+    (manifests / "h117_prewall_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": mod.H117_STRATEGY_ID,
+                "verdict": "PROMOTE",
+                "constraints": {
+                    "six_gates_every_holdout_book_cost": True,
+                    "no_uncovered_shares": True,
+                },
+                "holdout_six_gate": dict.fromkeys(mod.H117_REQUIRED_BOOKS, bogus_book),
+            }
+        ),
+        encoding="utf-8",
+    )
+    doc2 = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    (sum2,) = doc2["strategy_six_gate_summary"]
+    assert sum2["cross_leg_promoted"] is False
+    assert sum2["overall_verdict"] == "UNVERIFIED"
+    assert all(leg["verdict"] == "UNVERIFIED" for leg in sum2["legs"].values())
