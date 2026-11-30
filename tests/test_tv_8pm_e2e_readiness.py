@@ -921,3 +921,90 @@ def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
     nvda_cat = next(r for r in pack["categorized_symbols"] if r["symbol"] == "NVDA")
     assert nvda_cat["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
     assert nvda_cat["historical_context"]["calibrated_min_trailing_pct"] == pytest.approx(0.0055)
+
+
+def test_overnight_alert_blueprints_and_convergence_preserve_safety_guards(tmp_path: Path) -> None:
+    """Overnight 24/5 alert blueprints safely route SHORT via IBKR with 50bp collar."""
+    from tier0_sota.tv.bridge import validate_tv_alert_payload
+    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+
+    # 2026-11-30T01:30:00Z = Sunday 20:30 ET (OVERNIGHT session).
+    now_utc = datetime(2026, 11, 30, 1, 30, 0, tzinfo=UTC)
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now_utc.isoformat(),
+                "feed_sources": ["alpaca_boats", "finra_trf_exchange_d"],
+                "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
+                "pin_symbols": ["NVDA"],
+                "first_hint_unusual_volume_movers": [
+                    {
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 136.0,
+                        "daily_change_pct": 2.4,
+                        "dollar_vol": 180_000_000.0,
+                        "spread_bps": 11.0,
+                        "tod_rvol": 2.9,
+                    }
+                ],
+                "entries": [
+                    {
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "exchange": "NASDAQ",
+                        "rank": 1,
+                        "side": "BUY",
+                        "last_price": 136.0,
+                        "prior_close": 132.8,
+                        "session_move_pct": 2.4,
+                        "rvol_normalized": 2.9,
+                        "dollar_vol": 180_000_000.0,
+                        "spread_bps": 11.0,
+                        "natr_pct": 0.015,
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": "2026-11-30T01:29:00+00:00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "tv_sota_pack"
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=now_utc,
+    )
+    abp = json.loads(
+        (out_dir / "tv_alert_and_screener_blueprints.json").read_text(encoding="utf-8")
+    )
+    assert abp["active_session"] == "OVERNIGHT"
+    peak_tpl = next(
+        t for t in abp["tv_alert_v1_templates"] if t["template_id"] == "PEAK_HIT_AUTO_REVERSE"
+    )
+    p = peak_tpl["payload"]
+    assert p["side"] == "SELL"
+    assert p["session"] == "OVERNIGHT"
+    assert p["venue"] == "IBKR"
+    assert p["venue_profile"] == "IBKR_PAPER_4002"
+    assert p["order_type"] == "STOP_LIMIT"
+    assert p["limit_collar_bps"] == 50.0
+    assert p["semi_auto_confirmed"] is False
+    assert p["qty"] == 1
+    validated = validate_tv_alert_payload(p, venue=p["venue"], live_intake=False)
+    assert validated["semi_auto_confirmed"] is False
+
+    conv = json.loads(
+        (out_dir / "tv_upstream_sota_convergence_manifest.json").read_text(encoding="utf-8")
+    )
+    assert conv["guardrails"]["live_execution_enabled"] is False
+    assert conv["guardrails"]["semi_auto_confirmed"] is False
+    assert conv["guardrails"]["qty"] == 1
+    assert conv["guardrails"]["zero_cdp_policy"] is True

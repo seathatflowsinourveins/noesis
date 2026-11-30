@@ -98,6 +98,11 @@ def test_offline_optuna_compounding_manifests_and_incremental_trials(tmp_path: P
     pb = audit1["prewall_benchmark"]
     assert pb["dataset_tag"] == "prewall_causal_pit"
     assert 0.0 <= pb["recall_at_top15"] <= 1.0
+    fh = audit1["first_hint_benchmark"]
+    assert 0.0 <= fh["recall_at_top15"] <= 1.0
+    assert fh["actual_extreme_movers_total"] == pb["actual_extreme_movers_total"]
+    assert fh["thresholds"]["min_move_pct"] == 0.8
+    assert fh["thresholds"]["max_move_pct"] == 8.0
     assert pb["recall_at_top15"] >= 0.8
     assert pb["median_time_to_first_detect_mins"] >= 0.0
     assert pb["mean_post_detect_mfe_capture_pct"] > 0.0
@@ -807,3 +812,97 @@ def test_scanner_split_adjustment_spread_gate_adv20_tod_rvol_vwap_cap_and_vixy(
     assert doc["macro_regime"]["vix_proxy_symbol"] == "VIXY"
     assert doc["macro_regime"]["vix_proxy_daily_pct"] == pytest.approx(-4.688, abs=0.01)
     assert doc["macro_regime"]["vix_available"] is True
+
+
+def test_first_hint_unusual_volume_benchmark_and_refresh_starred_frontier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify First-Hint pre-parabolic gating and --refresh-starred-frontier CLI."""
+    from scripts import run_early_mover_compounding as emc
+
+    panel = {
+        "days": ["2026-10-15"],
+        "checkpoints_et": [575],
+        "targets_by_day": {
+            "2026-10-15": {
+                "NVDA": {
+                    "side": "LONG",
+                    "session_high_px": 115.0,
+                    "session_low_px": 100.0,
+                },
+                "PENNY": {
+                    "side": "LONG",
+                    "session_high_px": 8.0,
+                    "session_low_px": 4.0,
+                },
+                "PARAB": {
+                    "side": "LONG",
+                    "session_high_px": 50.0,
+                    "session_low_px": 30.0,
+                },
+            }
+        },
+        "snapshots_by_day": {
+            "2026-10-15": {
+                575: [
+                    {
+                        "symbol": "NVDA",
+                        "px": 104.0,
+                        "move_pct": 4.0,
+                        "rvol": 2.8,
+                        "vol_buildup_ratio": 2.1,
+                        "t1_trf_proxy": 0.4,
+                    },
+                    {
+                        "symbol": "PENNY",
+                        "px": 5.0,
+                        "move_pct": 4.0,
+                        "rvol": 4.0,
+                        "vol_buildup_ratio": 3.0,
+                        "t1_trf_proxy": 0.5,
+                    },
+                    {
+                        "symbol": "PARAB",
+                        "px": 42.0,
+                        "move_pct": 14.0,
+                        "rvol": 5.0,
+                        "vol_buildup_ratio": 3.5,
+                        "t1_trf_proxy": 0.6,
+                    },
+                ]
+            }
+        },
+        "post_ext_by_day_cp": {("2026-10-15", 575, "NVDA"): (115.0, 103.5)},
+    }
+    res = emc.evaluate_first_hint_unusual_volume_panel(panel, top_k=15)
+    assert res["actual_extreme_movers_total"] == 3
+    assert res["detected_in_top_k_count"] == 1
+    assert res["recall_at_top15"] == pytest.approx(0.3333, abs=0.001)
+    assert res["mean_post_detect_mfe_capture_pct"] == pytest.approx(10.58, abs=0.05)
+
+    from tier0_sota import research as tier0_res
+
+    called: dict[str, Any] = {}
+
+    def _fake_starred(**kw: Any) -> dict[str, Any]:
+        called.update(kw)
+        out_file = kw["manifest_dir"] / "starred_frontier_landscape_manifest.json"
+        out_file.write_text(json.dumps({"ok": True}), encoding="utf-8")
+        return {
+            "generated_at_utc": "2026-11-30T14:00:00+00:00",
+            "summary": {"engines_verified_pass": 5, "engines_total": 5, "all_engines_pass": True},
+        }
+
+    monkeypatch.setattr(tier0_res, "run_starred_frontier_landscape_benchmark", _fake_starred)
+    rc = emc.main(
+        [
+            "--refresh-starred-frontier",
+            "--manifest-dir",
+            str(tmp_path),
+            "--lake-root",
+            str(tmp_path / "lake"),
+        ]
+    )
+    assert rc == 0
+    assert called["write_manifest"] is True
+    assert (tmp_path / "starred_frontier_landscape_manifest.json").is_file()

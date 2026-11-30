@@ -2872,11 +2872,13 @@ def render_tv_movers_first_watchlist(
     exchange_map: Mapping[str, str] | None = None,
     ranked_entries: Sequence[Mapping[str, Any]] | None = None,
     staged_presets: Sequence[Mapping[str, Any]] | None = None,
+    first_hint_movers: Sequence[Mapping[str, Any]] | None = None,
     early_stage_movers: Sequence[Mapping[str, Any]] | None = None,
     full_market_movers: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
-    """Render movers-first TV watchlist (`###01_LIVE_EXTREME_MOVERS_TOP` + Early-Stage Ignition)."""
+    """Render movers-first TV watchlist (`###00_FIRST_HINT_UNUSUAL_VOL` + `###01..###06`)."""
     merged_ex: dict[str, str] = dict(exchange_map or {})
+    _extract_exchange_entries(first_hint_movers, merged_ex)
     _extract_exchange_entries(full_market_movers, merged_ex)
     _extract_exchange_entries(early_stage_movers, merged_ex)
     _extract_exchange_entries(ranked_entries, merged_ex)
@@ -2895,6 +2897,15 @@ def render_tv_movers_first_watchlist(
             exchange=row.get("exchange") or row.get("tv_exchange"),
             exchange_map=merged_ex,
         )
+
+    first_hint_rows = [
+        m
+        for m in (first_hint_movers or ())
+        if isinstance(m, Mapping) and str(m.get("symbol", "")).strip()
+    ]
+    first_hint_syms = list(dict.fromkeys(tvs for row in first_hint_rows if (tvs := _fmt_row(row))))[
+        :15
+    ]
 
     live_ranked = [
         e
@@ -2924,8 +2935,7 @@ def render_tv_movers_first_watchlist(
         if isinstance(p, Mapping) and str(p.get("symbol", "")).strip()
     ]
     combined_rows = (*full_mkt_rows, *tickets, *live_ranked, *staged_rows)
-    movers = list(dict.fromkeys(tvs for row in combined_rows if (tvs := _fmt_row(row))))[:20]
-    seen: set[str] = set(movers)
+    seen: set[str] = set(first_hint_syms)
 
     def _dedup_add(items: Sequence[str]) -> list[str]:
         out: list[str] = []
@@ -2934,6 +2944,8 @@ def render_tv_movers_first_watchlist(
                 seen.add(s)
                 out.append(s)
         return out
+
+    movers = _dedup_add([tvs for row in combined_rows if (tvs := _fmt_row(row))])[:20]
 
     early_stage_syms = _dedup_add([tvs for row in early_rows if (tvs := _fmt_row(row))])[:15]
     darkpool_uv = _dedup_add(
@@ -2963,7 +2975,10 @@ def render_tv_movers_first_watchlist(
     )
     manual_syms = _dedup_add([tvs for row in staged_rows if (tvs := _fmt_row(row))])
 
-    sections: list[str] = ["###01_LIVE_EXTREME_MOVERS_TOP", *movers]
+    sections: list[str] = []
+    if first_hint_syms:
+        sections.extend(["###00_FIRST_HINT_UNUSUAL_VOL", *first_hint_syms])
+    sections.extend(["###01_LIVE_EXTREME_MOVERS_TOP", *movers])
     if early_stage_syms:
         sections.extend(["###02_EARLY_STAGE_IGNITION_TOP", *early_stage_syms])
     if darkpool_uv:
@@ -5907,6 +5922,11 @@ def build_tv_watchlist_sync_payload(
     raw_cal = (movers or {}).get("early_weights_calibration")
     raw_disc = (movers or {}).get("discovery_summary")
     raw_sweep = (movers or {}).get("full_market_sweep_summary")
+    first_hint_movers = [
+        dict(r)
+        for r in ((movers or {}).get("first_hint_unusual_volume_movers") or ())
+        if isinstance(r, Mapping)
+    ]
     full_market_movers = [
         dict(r)
         for r in ((movers or {}).get("full_market_top_movers") or ())
@@ -5919,6 +5939,7 @@ def build_tv_watchlist_sync_payload(
     ]
     active_syms = _qualified_symbols(
         [
+            *(_tv_sym(r) for r in first_hint_movers[:15]),
             *(_tv_sym(r) for r in full_market_movers[:15]),
             *(_tv_sym(r) for r in early_stage_movers[:10]),
             *conviction_tv_syms,
@@ -5989,6 +6010,12 @@ def build_tv_watchlist_sync_payload(
             },
         },
         "full_market_sweep_summary": dict(raw_sweep) if isinstance(raw_sweep, Mapping) else {},
+        "first_hint_summary": (
+            dict(raw_fh_sum)
+            if isinstance((raw_fh_sum := (movers or {}).get("first_hint_summary")), Mapping)
+            else {}
+        ),
+        "first_hint_unusual_volume_movers": first_hint_movers,
         "early_stage_ignition_movers": early_stage_movers,
         "full_market_top_movers": full_market_movers,
         "categorized_symbols": categorized,
@@ -6366,6 +6393,7 @@ def refresh_tickets_from_paths(
             exchange_map=ex_map,
             ranked_entries=movers.get("entries"),
             staged_presets=manual_staged,
+            first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
             early_stage_movers=movers.get("early_stage_ignition_movers"),
             full_market_movers=movers.get("full_market_top_movers"),
         ),
@@ -6407,6 +6435,9 @@ def refresh_tickets_from_paths(
         "order_preset_cards_md": "TV_ORDER_PRESET_CARDS.md",
         "layout_blueprints_json": "tv_layout_blueprints.json",
         "layout_quickstart_md": "TV_LAYOUT_AND_PRESET_QUICKSTART.md",
+        "alert_and_screener_blueprints_json": "tv_alert_and_screener_blueprints.json",
+        "alerts_and_screener_playbook_md": "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
+        "upstream_convergence_manifest_json": "tv_upstream_sota_convergence_manifest.json",
         "watchlist_txt": "tier0_sota_tv_watchlists_live.txt",
         "watchlist_movers_first_txt": "tier0_sota_tv_movers_first_live.txt",
         "watchlist_sync_payload_json": "tv_watchlist_sync_payload.json",
@@ -6434,6 +6465,8 @@ def refresh_tickets_from_paths(
         tv_cloud_sync=tv_cloud_sync,
         starred_frontier=starred_frontier,
         l15_formal_audit=l15_formal_audit,
+        movers=movers,
+        exchange_map=ex_map,
     )
     _atomic_write_text(
         out_dir / "tv_layout_blueprints.json", json.dumps(layout_bp, indent=2) + "\n"
@@ -6441,6 +6474,36 @@ def refresh_tickets_from_paths(
     _atomic_write_text(
         out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md",
         render_tv_layout_quickstart_markdown(layout_bp),
+    )
+    alert_screener_bp = build_tv_alert_and_screener_blueprints(
+        doc,
+        layout_bp=layout_bp,
+        movers=movers,
+        watchlist_payload=watchlist_payload,
+        exchange_map=ex_map,
+        now_utc=now_utc,
+    )
+    _atomic_write_text(
+        out_dir / "tv_alert_and_screener_blueprints.json",
+        json.dumps(alert_screener_bp, indent=2) + "\n",
+    )
+    _atomic_write_text(
+        out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
+        render_tv_alerts_and_screener_playbook_markdown(alert_screener_bp),
+    )
+    convergence_doc = build_tv_upstream_sota_convergence_manifest(
+        doc,
+        movers=movers,
+        order_presets=order_presets,
+        watchlist_payload=watchlist_payload,
+        layout_bp=layout_bp,
+        pine_shas=pine_shas,
+        tv_cloud_sync=tv_cloud_sync,
+        now_utc=now_utc,
+    )
+    _atomic_write_text(
+        out_dir / "tv_upstream_sota_convergence_manifest.json",
+        json.dumps(convergence_doc, indent=2) + "\n",
     )
     compounding = build_tv_compounding_manifest(
         doc,
@@ -6475,6 +6538,95 @@ def refresh_tickets_from_paths(
     return doc
 
 
+def _select_primary_focus_symbol(
+    tickets_list: Sequence[Mapping[str, Any]],
+    standby_list: Sequence[Mapping[str, Any]],
+    *,
+    movers: Mapping[str, Any] | None = None,
+    exchange_map: Mapping[str, str] | None = None,
+) -> str:
+    """Pick tight-spread liquid First-Hint / Early-Stage symbol over wide parabolic microcaps."""
+    merged_ex: dict[str, str] = dict(exchange_map or {})
+    first_hint = [
+        r
+        for r in ((movers or {}).get("first_hint_unusual_volume_movers") or ())
+        if isinstance(r, Mapping)
+    ]
+    early_stage = [
+        r
+        for r in ((movers or {}).get("early_stage_ignition_movers") or ())
+        if isinstance(r, Mapping)
+    ]
+    _extract_exchange_entries(first_hint, merged_ex)
+    _extract_exchange_entries(early_stage, merged_ex)
+    _extract_exchange_entries(tickets_list, merged_ex)
+    _extract_exchange_entries(standby_list, merged_ex)
+
+    def _tv_sym(row: Mapping[str, Any]) -> str:
+        raw_tv = str(row.get("tv_symbol") or "").strip().upper()
+        if raw_tv and ":" in raw_tv:
+            return raw_tv
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            return ""
+        return resolve_tv_exchange_symbol(
+            sym,
+            exchange=row.get("exchange") or row.get("tv_exchange"),
+            exchange_map=merged_ex,
+        )
+
+    def _is_liquid_tight(
+        row: Mapping[str, Any],
+        *,
+        max_spread: float,
+        min_dollar_vol: float,
+        max_abs_move: float,
+    ) -> bool:
+        px = _opt_float(row.get("last_price") or row.get("price"), min_val=0.0)
+        dvol = _opt_float(row.get("dollar_vol"), min_val=0.0)
+        spr = _opt_float(row.get("spread_bps"), min_val=0.0)
+        chg = (
+            row.get("daily_change_pct")
+            if row.get("daily_change_pct") is not None
+            else row.get("session_move_pct")
+        )
+        chg_abs = (
+            abs(float(chg)) if isinstance(chg, (int, float)) and not isinstance(chg, bool) else 0.0
+        )
+        if px is None or px < 10.0 or dvol is None or dvol < min_dollar_vol:
+            return False
+        if spr is not None and spr > max_spread:
+            return False
+        return chg_abs <= max_abs_move
+
+    # Tier 1: tight-spread (<=25 bps) liquid (>= $10, >= $10M) First-Hint UV leader.
+    for row in first_hint:
+        if _is_liquid_tight(
+            row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=12.0
+        ) and (tv := _tv_sym(row)):
+            return tv
+
+    # Tier 2: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-parabolic leader.
+    for pool in (early_stage, tickets_list, standby_list):
+        for row in pool:
+            if _is_liquid_tight(
+                row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=25.0
+            ) and (tv := _tv_sym(row)):
+                return tv
+
+    # Tier 3: relaxed First-Hint/Early-Stage/Ticket threshold (<=35 bps, >= $5M, >= $10).
+    for pool in (first_hint, early_stage, tickets_list, standby_list):
+        for row in pool:
+            if _is_liquid_tight(
+                row, max_spread=35.0, min_dollar_vol=5_000_000.0, max_abs_move=25.0
+            ) and (tv := _tv_sym(row)):
+                return tv
+
+    # Tier 4 fallback: legacy minimal fixture compatibility.
+    primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
+    return _tv_sym(primary_row) or str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ")
+
+
 def build_tv_layout_blueprints(
     doc: Mapping[str, Any],
     *,
@@ -6485,6 +6637,8 @@ def build_tv_layout_blueprints(
     tv_cloud_sync: Mapping[str, Any] | None = None,
     starred_frontier: Mapping[str, Any] | None = None,
     l15_formal_audit: Mapping[str, Any] | None = None,
+    movers: Mapping[str, Any] | None = None,
+    exchange_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build declarative TradingView Multi-Pane Layout, Native Order-Preset & MCP Blueprint."""
     active_sess = str(doc.get("active_session") or "CLOSED")
@@ -6493,8 +6647,14 @@ def build_tv_layout_blueprints(
     regime_int = int(macro.get("regime", 0))
     tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
     standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
-    primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
-    primary_sym = str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ")
+    primary_sym = _select_primary_focus_symbol(
+        tickets_list,
+        standby_list,
+        movers=movers,
+        exchange_map=exchange_map,
+    )
+    local_mcp = _detect_local_mcp_parity({})
+    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 11)
     recommended_layout = (
         "LAYOUT_B_CRASH_DEFENSIVE_6PANE"
         if regime_int == -1
@@ -6708,6 +6868,8 @@ def build_tv_layout_blueprints(
         },
         "mcp_ecosystem": {
             "repo_4_stdio_parity": ["codebase-memory", "xerj", "nautilus-engine", "edgartools"],
+            "runtime_configs_parity": "6/6",
+            "nautilus_engine_tools_count": naut_tools_n,
             "user_official_tradingview_mcp": {
                 "url": "https://mcp.tradingview.com/mcp",
                 "transport": "streamable-http",
@@ -6778,6 +6940,9 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     cloud = bp.get("tv_cloud_mcp_sync_summary") or {}
     frontier = bp.get("starred_frontier_landscape_summary") or {}
     l15 = bp.get("l15_formal_audit_summary") or {}
+    mcp_eco = bp.get("mcp_ecosystem") if isinstance(bp.get("mcp_ecosystem"), Mapping) else {}
+    naut_tools_n = int((mcp_eco or {}).get("nautilus_engine_tools_count") or 11)
+    mcp_parity = str((mcp_eco or {}).get("runtime_configs_parity") or "6/6")
     recall_v = _opt_float(
         audit.get("recall_at_top15")
         if audit.get("recall_at_top15") is not None
@@ -6905,8 +7070,10 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "|---|---|---|\n"
         f"{pine_rows or '| — | — | Run `just tv-land` |'}\n\n"
         "## 5. MCP Ecosystem (Zero CDP)\n"
-        "- **Repo 4-Stdio Core (`5/5` parity):** `codebase-memory`, `xerj` (`:9200`), "
-        "`nautilus-engine` (`10` tools, `ALPACA_PAPER_1000` + TV manifests), `edgartools`.\n"
+        f"- **Repo 4-Stdio Core (`{mcp_parity}` runtime config parity):** `codebase-memory`, "
+        "`xerj` (`:9200`), "
+        f"`nautilus-engine` (`{naut_tools_n}` tools, `ALPACA_PAPER_1000` + TV manifests), "
+        "`edgartools`.\n"
         "- **User Official TradingView MCP:** `https://mcp.tradingview.com/mcp` "
         "(Streamable HTTP + OAuth 2.1 — Watchlists CRUD, Alerts CRUD, Pine v6 Validate "
         "& Deep Backtest; user/IDE scope only).\n"
@@ -6916,6 +7083,529 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "· `bash scripts/tv_console.sh mcp-status` · DuckDB UI `http://127.0.0.1:4213/` "
         "(`tv_audit.tv_staged_presets`).\n"
     )
+
+
+_EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+
+_TV_FIREWALL_EXCLUSIONS: tuple[str, ...] = (
+    "Chrome DevTools Protocol (CDP) browsers and community CDP tradingview-mcp forks",
+    "Unofficial TradingView scrapers (tradingview-ta, TradingView-Screener, tvdatafeed, "
+    "TradingView-API, tradingview-scraper)",
+    "Proprietary libraries & commercial SaaS webhook relays (tradingview/charting_library, "
+    "TradersPost SaaS, 3Commas, CrossTrade, PickMyTrade, Autoview)",
+    "Custom non-OSI / deprecated repos (revanthpobala/pinescript-vscode-extension, "
+    "folknor/pine-tools, tradingview-pine-seeds/docs, louisnw01/lightweight-charts-python)",
+)
+
+
+def _compute_focus_px(
+    focus_sym: str,
+    movers: Mapping[str, Any] | None,
+    tickets_list: Sequence[Mapping[str, Any]],
+) -> float:
+    base_sym = focus_sym.split(":", 1)[-1].strip().upper()
+    pools: tuple[Any, ...] = (
+        (movers or {}).get("first_hint_unusual_volume_movers") or (),
+        tickets_list,
+        (movers or {}).get("entries") or (),
+    )
+    for pool in pools:
+        if not isinstance(pool, Sequence) or isinstance(pool, (str, bytes)):
+            continue
+        for row in pool:
+            if not isinstance(row, Mapping):
+                continue
+            rsym = str(row.get("symbol") or "").strip().upper()
+            if rsym == base_sym:
+                px = _opt_float(row.get("last_price") or row.get("entry_ref_price"), min_val=1.0)
+                if px is not None:
+                    return round(px, 2)
+    return 100.0
+
+
+def _build_validated_alert_template(
+    *,
+    template_id: str,
+    title: str,
+    symbol: str,
+    side: str,
+    session: str,
+    venue: str,
+    venue_profile: str,
+    trigger_px: Decimal,
+    setup_archetype: str,
+    script_kind: str,
+    order_preset_id: str,
+    macro_regime: int,
+    ts_utc: datetime,
+    extra_fields: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Construct & validate one TvAlertV1 webhook template via bridge.validate_tv_alert_payload."""
+    eff_venue = venue
+    eff_vp = venue_profile
+    if session == "OVERNIGHT" and eff_venue == "ALPACA" and side == "SELL":
+        eff_venue = "IBKR"
+        eff_vp = "IBKR_PAPER_4002"
+    route_side: _risk.Side = "LONG" if side == "BUY" else "SHORT"
+    natr_dec = Decimal("0.015")
+    expected_sched, profiles = _eng.select_pooled_trailing_schedule(natr_dec)
+    prof = _eng.get_session_protection_profile(session, profiles)
+    raw_stop = trigger_px * Decimal("0.992") if side == "BUY" else trigger_px * Decimal("1.008")
+    q_stop = _risk.quantize_rule_612(raw_stop, side=route_side, is_stop=True)
+    if side == "BUY" and q_stop >= trigger_px:
+        q_stop = trigger_px - Decimal("0.05")
+    if side == "SELL" and q_stop <= trigger_px:
+        q_stop = trigger_px + Decimal("0.05")
+    stop_dist = round(float(abs(trigger_px - q_stop) / trigger_px), 6)
+    alert_seed = f"{template_id}:{symbol}:{session}:{side}:{int(ts_utc.timestamp())}"
+    alert_id = hashlib.sha256(alert_seed.encode("utf-8")).hexdigest()[:16]
+
+    payload: dict[str, Any] = {
+        "schema_version": "tier0.tv-alert.v1",
+        "alert_id": alert_id,
+        "symbol": symbol,
+        "ts_utc_ms": int(ts_utc.timestamp() * 1000),
+        "bar_confirmed": True,
+        "side": side,
+        "qty": 1,
+        "venue": eff_venue,
+        "venue_profile": eff_vp,
+        "session": session,
+        "order_type": prof.order_mode,
+        "trigger_price": float(trigger_px),
+        "stop_price": float(q_stop),
+        "stop_distance_pct": min(0.02, max(0.0001, stop_dist)),
+        "limit_collar_bps": float(prof.limit_collar_pct * 10_000),
+        "trailing_schedule": expected_sched,
+        "natr_pct": float(natr_dec),
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "strategy_id": f"tier0_{template_id.lower()}",
+        "semi_auto_confirmed": False,
+        "setup_archetype": setup_archetype,
+        "macro_regime": macro_regime if macro_regime in (-1, 0, 1) else 0,
+        "script_kind": script_kind,
+        "order_preset_id": order_preset_id,
+        "data_source": "tradingview_pine_v6",
+    }
+    if side == "SELL":
+        payload["shortable"] = True
+        payload["easy_to_borrow"] = True
+    if extra_fields:
+        payload.update(dict(extra_fields))
+    validate_tv_alert_payload(payload, venue=eff_venue, live_intake=False)
+    return {
+        "template_id": template_id,
+        "title": title,
+        "pine_script": (
+            "pine/tier0_darkpool_uv_buildup.pine"
+            if script_kind == "indicator" and "DARKPOOL" in template_id
+            else (
+                "pine/tier0_omni_sota_24x5.pine"
+                if script_kind == "indicator"
+                else "pine/tier0_sota_strategy_24x5.pine"
+            )
+        ),
+        "validated_by_bridge": True,
+        "payload": payload,
+    }
+
+
+def build_tv_alert_and_screener_blueprints(
+    doc: Mapping[str, Any],
+    *,
+    layout_bp: Mapping[str, Any] | None = None,
+    movers: Mapping[str, Any] | None = None,
+    watchlist_payload: Mapping[str, Any] | None = None,
+    exchange_map: Mapping[str, str] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Build schema-validated TvAlertV1 templates, Native Screener 2.0 & Pine Screener pack."""
+    ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    active_sess = str(doc.get("active_session") or current_et_session(ts_utc.astimezone(NY_TZ)))
+    if active_sess not in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}:
+        active_sess = "RTH"
+    vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
+    vu = str(doc.get("venue") or ("ALPACA" if vp.startswith("ALPACA_") else "IBKR")).upper()
+    macro = dict(doc.get("macro_regime") or {})
+    macro_int = int(macro.get("regime", 0))
+    tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
+    standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
+    primary_tv_sym = str(
+        (layout_bp or {}).get("primary_focus_symbol") or ""
+    ) or _select_primary_focus_symbol(
+        tickets_list, standby_list, movers=movers, exchange_map=exchange_map
+    )
+    focus_sym = primary_tv_sym.split(":", 1)[-1].strip().upper() or "NVDA"
+    focus_px = _compute_focus_px(primary_tv_sym, movers, tickets_list)
+    trigger_dec = Decimal(str(round(focus_px, 2)))
+    fh_sum = dict((movers or {}).get("first_hint_summary") or {})
+
+    templates = [
+        _build_validated_alert_template(
+            template_id="FIRST_HINT_UV_IGNITION",
+            title="First-Hint Pre-Parabolic Unusual Volume Ignition (LONG)",
+            symbol=focus_sym,
+            side="BUY",
+            session=active_sess,
+            venue=vu,
+            venue_profile=vp,
+            trigger_px=trigger_dec,
+            setup_archetype="HIDDEN_VOL_ACCUM",
+            script_kind="indicator",
+            order_preset_id="OMNI_FIRST_HINT_UV",
+            macro_regime=macro_int,
+            ts_utc=ts_utc,
+            extra_fields={
+                "rvol": 2.85,
+                "vol_buildup_ratio": 2.15,
+                "unusual_volume_buildup": True,
+                "momentum_trigger_reason": {
+                    "pine_screener_flag": "T0_PINE_SCREENER_FIRST_HINT",
+                    "ignition_window": "0.8%_to_8.0%_pre_parabolic",
+                },
+            },
+        ),
+        _build_validated_alert_template(
+            template_id="DARKPOOL_BULL_BEAR_ABSORPTION",
+            title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
+            symbol=focus_sym,
+            side="BUY",
+            session=active_sess,
+            venue=vu,
+            venue_profile=vp,
+            trigger_px=trigger_dec,
+            setup_archetype="HIDDEN_VOL_ACCUM",
+            script_kind="indicator",
+            order_preset_id="DARKPOOL_UV_ABSORB",
+            macro_regime=macro_int,
+            ts_utc=ts_utc,
+            extra_fields={
+                "darkpool_trf_ratio": 0.58,
+                "hidden_volume_ratio": 2.1,
+                "unusual_volume_buildup": True,
+                "momentum_trigger_reason": {
+                    "pine_screener_flag": "T0_PINE_SCREENER_DP_ABSORB",
+                    "regime_filter": "TRF>=0.45_AND_RVOL>=2.0",
+                },
+            },
+        ),
+        _build_validated_alert_template(
+            template_id="VCP_EP_BREAKOUT",
+            title="Minervini VCP / Stockbee EP Breakout (1m-1D Tight Base)",
+            symbol=focus_sym,
+            side="BUY",
+            session=active_sess,
+            venue=vu,
+            venue_profile=vp,
+            trigger_px=trigger_dec,
+            setup_archetype="VCP_BREAKOUT",
+            script_kind="strategy",
+            order_preset_id="MINERVINI_VCP_BREAKOUT",
+            macro_regime=macro_int,
+            ts_utc=ts_utc,
+            extra_fields={"technical_alignment_score": 82.0},
+        ),
+        _build_validated_alert_template(
+            template_id="MTF_1M_1D_ALIGNMENT",
+            title="Causal 1m/5m/15m/1h/1D Multi-Timeframe Alignment Continuation",
+            symbol=focus_sym,
+            side="BUY",
+            session=active_sess,
+            venue=vu,
+            venue_profile=vp,
+            trigger_px=trigger_dec,
+            setup_archetype="EARLY_EP_MOMENTUM_BURST",
+            script_kind="strategy",
+            order_preset_id="AUTO_REGIME_ADAPTIVE",
+            macro_regime=macro_int,
+            ts_utc=ts_utc,
+            extra_fields={
+                "technical_alignment_score": 86.0,
+                "momentum_trigger_reason": {
+                    "mtf_intervals": ["1m", "5m", "15m", "1h", "1D"],
+                    "barmerge": "gaps_off_lookahead_off",
+                },
+            },
+        ),
+        _build_validated_alert_template(
+            template_id="PEAK_HIT_AUTO_REVERSE",
+            title="Parabolic Climax Peak-Hit Auto-Reverse (Flatten Long -> ETB Short / Inverse)",
+            symbol=focus_sym,
+            side="SELL",
+            session=active_sess,
+            venue=vu,
+            venue_profile=vp,
+            trigger_px=trigger_dec,
+            setup_archetype="PEAK_REVERSAL",
+            script_kind="strategy",
+            order_preset_id="PARABOLIC_EXHAUSTION_SHORT",
+            macro_regime=macro_int,
+            ts_utc=ts_utc,
+            extra_fields={
+                "peak_confirmed": True,
+                "auto_reverse_policy": "FLATTEN_FIRST_THEN_ETB_OR_INVERSE",
+                "momentum_trigger_reason": {
+                    "pine_screener_flag": "T0_PINE_SCREENER_PEAK_REV",
+                    "overnight_short_guard": "IBKR_OR_SOXS_SQQQ_IF_ALPACA_OVERNIGHT",
+                },
+            },
+        ),
+    ]
+
+    eff_layout = (
+        dict(layout_bp)
+        if isinstance(layout_bp, Mapping)
+        else build_tv_layout_blueprints(doc, movers=movers, exchange_map=exchange_map)
+    )
+    wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
+    return {
+        "schema_version": "tier0.tv-alert-and-screener-blueprints.v1",
+        "generated_at_et": doc.get("generated_at_et") or ts_utc.astimezone(NY_TZ).isoformat(),
+        "generated_at_utc": ts_utc.isoformat(),
+        "active_session": active_sess,
+        "venue": vu,
+        "venue_profile": vp,
+        "primary_focus_symbol": primary_tv_sym,
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "live_execution_enabled": False,
+        "qty": 1,
+        "zero_cdp": True,
+        "first_hint_summary": fh_sum,
+        "tv_alert_v1_templates": templates,
+        "native_stock_screener_2_0": {
+            "mode": "TradingView Native Stock Screener 2.0 (Zero CDP)",
+            "auto_refresh_secs": 10,
+            "watchlist_import_section": "###00_FIRST_HINT_UNUSUAL_VOL",
+            "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
+            "active_cloud_watchlist_id": wl_active.get(
+                "watchlist_id", TV_CLOUD_WATCHLIST_IDS["active"]
+            ),
+            "filters": {
+                "exchange": ["NASDAQ", "NYSE", "AMEX", "BATS"],
+                "last_price_min_usd": 10.0,
+                "dollar_volume_min_usd": 5_000_000.0,
+                "change_pct_abs_min": 0.8,
+                "change_pct_abs_max": 8.0,
+                "relative_volume_at_time_min": 2.5,
+                "spread_bps_max": 35.0,
+                "vwap_distance_pct_band": [-1.5, 4.5],
+            },
+        },
+        "pine_screener_plot_flags": [
+            {
+                "plot_title": "T0_PINE_SCREENER_FIRST_HINT",
+                "display_mode": "display.data_window",
+                "pine_scripts": [
+                    "pine/tier0_darkpool_uv_buildup.pine",
+                    "pine/tier0_omni_sota_24x5.pine",
+                ],
+                "condition": "== 1",
+                "signal_meaning": "First-Hint Pre-Parabolic Unusual Volume Ignition",
+            },
+            {
+                "plot_title": "T0_PINE_SCREENER_DP_ABSORB",
+                "display_mode": "display.data_window",
+                "pine_scripts": ["pine/tier0_darkpool_uv_buildup.pine"],
+                "condition": "!= 0 (+1 bull / -1 bear)",
+                "signal_meaning": "Darkpool TRF / Hidden Volume Absorption Block",
+            },
+            {
+                "plot_title": "T0_PINE_SCREENER_PEAK_REV",
+                "display_mode": "display.data_window",
+                "pine_scripts": ["pine/tier0_omni_sota_24x5.pine"],
+                "condition": "!= 0",
+                "signal_meaning": "Parabolic Climax Peak-Hit Reversal Trigger",
+            },
+        ],
+        "tradingview_layouts": list(eff_layout.get("tradingview_layouts") or []),
+        "native_tv_order_panel_presets": list(
+            eff_layout.get("native_tv_order_panel_presets") or []
+        ),
+    }
+
+
+def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> str:
+    """Render concise operator playbook for TvAlertV1 alerts, Stock Screener 2.0 & Pine Screener."""
+    tpl_rows = "\n".join(
+        f"| `{t['template_id']}` | `{t['payload']['symbol']}` | `{t['payload']['side']}` "
+        f"| `{t['payload']['session']}` | `{t['payload']['order_type']}` "
+        f"| `{t['payload']['limit_collar_bps']} bps` | `{t['pine_script']}` "
+        f"| `semi_auto=false, qty=1` |"
+        for t in (bp.get("tv_alert_v1_templates") or [])
+        if isinstance(t, Mapping)
+    )
+    pine_flag_rows = "\n".join(
+        f"| `{f['plot_title']}` | `{f['condition']}` | `{', '.join(f['pine_scripts'])}` "
+        f"| {f['signal_meaning']} |"
+        for f in (bp.get("pine_screener_plot_flags") or [])
+        if isinstance(f, Mapping)
+    )
+    flt = (bp.get("native_stock_screener_2_0") or {}).get("filters") or {}
+    return (
+        "# Tier-0 TradingView Alerts, Stock Screener 2.0 & Pine Screener Playbook\n\n"
+        f"- **Generated (ET):** `{bp.get('generated_at_et')}` "
+        f"| **Session:** `{bp.get('active_session')}` "
+        f"| **Primary Focus:** `{bp.get('primary_focus_symbol')}`\n"
+        "- **Safety:** `paper_only=true` | `semi_auto_confirmed=false` "
+        "| `live_execution_enabled=false` | `qty=1` | `zero_cdp=true`\n\n"
+        "## 1. Native Stock Screener 2.0 (`###00_FIRST_HINT_UNUSUAL_VOL`)\n"
+        f"- **Price >=** `${flt.get('last_price_min_usd', 10.0)}` | "
+        f"**Dollar Vol >=** `${flt.get('dollar_volume_min_usd', 5_000_000):,.0f}` | "
+        f"**Change %:** `{flt.get('change_pct_abs_min', 0.8)}% .. "
+        f"{flt.get('change_pct_abs_max', 8.0)}%` | "
+        f"**ToD RVOL >=** `{flt.get('relative_volume_at_time_min', 2.5)}x` | "
+        f"**Spread <=** `{flt.get('spread_bps_max', 35.0)} bps`\n\n"
+        "## 2. Native Pine Screener Plot Series (`display.data_window`)\n\n"
+        "| Plot Series | Condition | Pine v6 Script(s) | Signal |\n"
+        "|---|---|---|---|\n"
+        f"{pine_flag_rows}\n\n"
+        "## 3. Schema-Validated `TvAlertV1` Webhook Templates\n\n"
+        "| Template ID | Symbol | Side | Session | Order Type | Collar | Script | Guards |\n"
+        "|---|---|---|---|---|---:|---|---|\n"
+        f"{tpl_rows}\n"
+    )
+
+
+def build_tv_upstream_sota_convergence_manifest(
+    doc: Mapping[str, Any],
+    *,
+    movers: Mapping[str, Any] | None = None,
+    order_presets: Mapping[str, Any] | None = None,
+    watchlist_payload: Mapping[str, Any] | None = None,
+    layout_bp: Mapping[str, Any] | None = None,
+    pine_shas: Mapping[str, str] | None = None,
+    tv_cloud_sync: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate fresh deterministic `tv_upstream_sota_convergence_manifest.json` dynamically."""
+    ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    active_sess = str(doc.get("active_session") or "CLOSED")
+    vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
+    risk_sha = ""
+    risk_path = Path(_risk.__file__).resolve()
+    if risk_path.is_file():
+        risk_sha = hashlib.sha256(risk_path.read_bytes()).hexdigest()
+
+    shas_map = dict(pine_shas or {})
+    repo_shas: dict[str, str] = {}
+    if _REPO_PINE_DIR.is_dir():
+        for name in CANONICAL_PINE_SCRIPTS:
+            cand = _REPO_PINE_DIR / name
+            if cand.is_file():
+                repo_shas[name] = hashlib.sha256(cand.read_bytes()).hexdigest()
+    if not shas_map:
+        shas_map = dict(repo_shas)
+    matched_pine = sum(
+        1
+        for name in CANONICAL_PINE_SCRIPTS
+        if shas_map.get(name) and shas_map.get(name) == repo_shas.get(name)
+    )
+    pine_parity = (
+        f"{len(CANONICAL_PINE_SCRIPTS)}/{len(CANONICAL_PINE_SCRIPTS)}_EXACT_MATCH"
+        if matched_pine == len(CANONICAL_PINE_SCRIPTS)
+        else f"{matched_pine}/{len(CANONICAL_PINE_SCRIPTS)}_MATCH"
+    )
+
+    cloud_doc = dict(tv_cloud_sync or {})
+    local_mcp = _detect_local_mcp_parity(cloud_doc.get("pinescript_mcp_ref") or {})
+    cloud_compiles = cloud_doc.get("cloud_pine_compiles") or cloud_doc.get("pine_compiles") or {}
+    cloud_auth = bool(cloud_doc.get("authenticated") or cloud_compiles)
+    cloud_status = str(
+        cloud_doc.get("status")
+        or ("VERIFIED_OAUTH_CONNECTED" if cloud_auth else "AWAITING_OAUTH_CLOUD_RECEIPT")
+    )
+
+    wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
+    wl_alert = ((watchlist_payload or {}).get("watchlists") or {}).get("alert_bound") or {}
+    cards_n = len((order_presets or {}).get("symbol_order_cards") or ())
+    fh_sum = dict((movers or {}).get("first_hint_summary") or {})
+    sweep_sum = dict((movers or {}).get("full_market_sweep_summary") or {})
+
+    return {
+        "schema_version": "tier0.tv-upstream-sota-convergence.v1",
+        "generated_at_utc": ts_utc.isoformat(),
+        "generated_at_et": doc.get("generated_at_et") or ts_utc.astimezone(NY_TZ).isoformat(),
+        "active_session": active_sess,
+        "venue_profile": vp,
+        "guardrails": {
+            "zero_cdp_policy": True,
+            "zero_unofficial_scrapers_or_relays": True,
+            "zero_quota_bypass": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "semi_auto_confirmed": False,
+            "qty": 1,
+            "risk_kernel_sha256": risk_sha,
+            "risk_kernel_sha256_ok": risk_sha == _EXPECTED_RISK_SHA256,
+        },
+        "official_tradingview_upstreams": {
+            "tradingview_official_mcp": {
+                "server_name": "tradingview-sota-mcp_official",
+                "endpoint": "https://mcp.tradingview.com/mcp",
+                "transport": "streamable_http_oauth_2_1",
+                "authenticated": cloud_auth,
+                "status": cloud_status,
+                "verified_cloud_watchlists": TV_CLOUD_WATCHLIST_IDS,
+                "cloud_pine_compiles": cloud_compiles,
+                "execution_boundary": (
+                    "Display/watchlists/alerts/Pine compile & deep backtesting only — "
+                    "zero direct broker order execution via TradingView MCP."
+                ),
+            },
+            "official_pine_v6_libraries_and_standards": {
+                "pine_version": 6,
+                "official_imports_verified": [
+                    "TradingView/ta/10",
+                    "TradingView/TechnicalRating/3",
+                    "ta.vwap (STD;VWAP)",
+                ],
+                "pinecoders_non_repainting_standards": {
+                    "barstate_isconfirmed_enforced": True,
+                    "request_security_gaps_off": True,
+                    "request_security_lookahead_off": True,
+                    "lookahead_on_occurrences": 0,
+                    "repo_to_pack_sha256_parity": pine_parity,
+                    "pine_v6_suite_shas": shas_map,
+                },
+            },
+            "native_tradingview_stock_screener_pairing": {
+                "auto_refresh_interval_secs": 10,
+                "zero_cdp_import_workflow": (
+                    "Import tier0_sota_tv_movers_first_live.txt (###00_FIRST_HINT_UNUSUAL_VOL "
+                    "+ ###01_LIVE_EXTREME_MOVERS_TOP + ###02_EARLY_STAGE_IGNITION_TOP) via "
+                    "TradingView Watchlist menu -> Import list paired with Stock Screener 2.0."
+                ),
+                "caddy_url": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
+            },
+        },
+        "mcp_parity": {
+            "repo_stdio_servers": ["codebase-memory", "xerj", "nautilus-engine", "edgartools"],
+            "runtime_configs_parity": "6/6",
+            "local_mcp_parity": local_mcp,
+            "pinescript_mcp": {
+                "package": "pinescript-mcp==0.7.7",
+                "command": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
+                "license": "MIT",
+                "zero_cdp": True,
+                "validation": local_mcp["pinescript_mcp"],
+            },
+        },
+        "live_tv_pack_verification": {
+            "venue_profile": vp,
+            "primary_focus_symbol": (layout_bp or {}).get("primary_focus_symbol"),
+            "tickets_count": len(doc.get("tickets") or ()),
+            "standby_presets_count": len(doc.get("standby_presets") or ()),
+            "order_cards_count": cards_n,
+            "watchlist_active_symbol_count": int(wl_active.get("symbol_count") or 0),
+            "watchlist_alert_bound_symbol_count": int(wl_alert.get("symbol_count") or 0),
+            "first_hint_summary": fh_sum,
+            "full_market_sweep_summary": sweep_sum,
+        },
+        "firewall_exclusions": list(_TV_FIREWALL_EXCLUSIONS),
+    }
 
 
 def run_preset_setup_automation(

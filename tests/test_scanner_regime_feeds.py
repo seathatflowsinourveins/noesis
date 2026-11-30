@@ -17,6 +17,7 @@ from tier0_sota.live.scanner import (
     _reconcile_causal_macro_regime,
     build_live_lane_preset_bundle,
     compute_causal_multi_interval_indicators,
+    compute_first_hint_unusual_volume_movers,
     compute_market_indicator_mtf_sync,
     load_historical_edge_bridge,
 )
@@ -583,9 +584,107 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
     assert by_sym["NVDA"]["historical_context"]["calibrated_min_trailing_pct"] == pytest.approx(
         0.02
     )
+    assert "first_hint_unusual_volume_movers" in doc
+    assert "unusual_volume_anomalies" in doc
+    assert doc["first_hint_summary"]["mtf_sync_state"] == "STRONG_LONG"
 
     bundle = build_live_lane_preset_bundle(doc)
     assert bundle["market_indicator_mtf_sync"]["mtf_sync_state"] == "STRONG_LONG"
     b_nvda = next(r for r in bundle["top_potential_symbols"] if r["symbol"] == "NVDA")
     assert b_nvda["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
     assert b_nvda["historical_context"]["historical_profit_factor"] == pytest.approx(2.15)
+
+
+def test_first_hint_unusual_volume_movers_filters_parabolic_and_microcaps() -> None:
+    """First-Hint isolates pre-parabolic 0.8..8.0% liquid tight-spread UV ignition."""
+    candidates = [
+        {
+            "symbol": "NVDA",
+            "exchange": "NASDAQ",
+            "last_price": 135.0,
+            "daily_change_pct": 3.4,
+            "dollar_vol": 220_000_000.0,
+            "spread_bps": 6.5,
+            "tod_rvol": 3.1,
+            "darkpool_trf_ratio": 0.52,
+            "vwap_dist_pct": 1.2,
+            "sec_catalyst_score": 6.0,
+            "mtf_summary": {"mtf_alignment_score": 82.0, "mtf_sync_state": "STRONG_LONG"},
+            "historical_context": {
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "historical_sharpe": 1.9,
+            },
+        },
+        {
+            "symbol": "AMD",
+            "exchange": "NASDAQ",
+            "last_price": 148.0,
+            "daily_change_pct": -2.2,
+            "dollar_vol": 95_000_000.0,
+            "spread_bps": 8.0,
+            "tod_rvol": 1.4,
+            "vol_buildup_ratio": 2.1,
+            "hidden_volume_ratio": 1.9,
+        },
+        # Parabolic microcap -> must NOT enter first_hint_unusual_volume_movers!
+        {
+            "symbol": "AEHL",
+            "exchange": "NASDAQ",
+            "last_price": 4.2,
+            "daily_change_pct": 180.0,
+            "dollar_vol": 30_000_000.0,
+            "spread_bps": 119.0,
+            "tod_rvol": 18.0,
+        },
+        # Too wide (>35 bps), too flat (<0.8%), or illiquid (<$5M) -> rejected.
+        {
+            "symbol": "WIDE",
+            "last_price": 22.0,
+            "daily_change_pct": 3.0,
+            "dollar_vol": 12_000_000.0,
+            "spread_bps": 42.0,
+            "tod_rvol": 3.5,
+        },
+        {
+            "symbol": "FLAT",
+            "last_price": 25.0,
+            "daily_change_pct": 0.3,
+            "dollar_vol": 15_000_000.0,
+            "spread_bps": 5.0,
+            "tod_rvol": 4.0,
+        },
+        {
+            "symbol": "THIN",
+            "last_price": 18.0,
+            "daily_change_pct": 2.5,
+            "dollar_vol": 2_000_000.0,
+            "spread_bps": 10.0,
+            "tod_rvol": 4.5,
+        },
+        # Unconfirmed TRF noise (low move <1.5% and low ToD-RVOL <1.5) -> Option A drops it.
+        {
+            "symbol": "TRFNOISE",
+            "last_price": 45.0,
+            "daily_change_pct": 0.9,
+            "dollar_vol": 15_000_000.0,
+            "spread_bps": 8.0,
+            "tod_rvol": 1.1,
+            "darkpool_trf_ratio": 0.55,
+        },
+    ]
+    fh, anoms, summary = compute_first_hint_unusual_volume_movers(
+        candidates,
+        market_indicator_mtf_sync={"mtf_sync_state": "STRONG_LONG"},
+    )
+    fh_syms = [r["symbol"] for r in fh]
+    assert fh_syms == ["NVDA", "AMD"]
+    assert fh[0]["tv_symbol"] == "NASDAQ:NVDA"
+    assert fh[0]["stage"] == "FIRST_HINT_UNUSUAL_VOLUME"
+    assert "tod_rvol>=2.5" in fh[0]["ignition_triggers"]
+    assert "darkpool_trf>=0.45" in fh[0]["ignition_triggers"]
+    assert fh[1]["side"] == "SELL"
+    assert summary["first_hint_count"] == 2
+    assert summary["prewall_calibration_option"] == "Option_A_prewall_20261015"
+    assert summary["top_symbol"] == "NVDA"
+    assert any(a["symbol"] == "AEHL" and a["pre_parabolic"] is False for a in anoms)
+    assert all(r["symbol"] not in {"AEHL", "WIDE", "FLAT", "THIN", "TRFNOISE"} for r in fh)

@@ -4823,3 +4823,152 @@ def test_tickets_cli_pack_follows_input_manifest_dir(
     tickets.main()
     assert (manifests / "tv_sota_pack" / "tv_watchlist_sync_payload.json").is_file()
     assert not (tmp_path / "not-selected").exists()
+
+
+def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Path) -> None:
+    """Wave 11 pack emits ###00_FIRST_HINT_UNUSUAL_VOL, liquid focus, blueprints & convergence."""
+    from tier0_sota.tv.bridge import validate_tv_alert_payload
+    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+
+    now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now_utc.isoformat(),
+                "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+                "macro_regime": {"regime": 1, "regime_label": "BULL"},
+                "pin_symbols": ["NVDA"],
+                "first_hint_summary": {
+                    "schema_version": "tier0.first-hint-summary.v1",
+                    "first_hint_count": 1,
+                    "top_symbol": "NVDA",
+                    "top_tv_symbol": "NASDAQ:NVDA",
+                },
+                "first_hint_unusual_volume_movers": [
+                    {
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 135.0,
+                        "daily_change_pct": 3.2,
+                        "dollar_vol": 240_000_000.0,
+                        "spread_bps": 6.5,
+                        "tod_rvol": 3.4,
+                    }
+                ],
+                "entries": [
+                    {
+                        "symbol": "AEHL",
+                        "tv_symbol": "NASDAQ:AEHL",
+                        "exchange": "NASDAQ",
+                        "rank": 1,
+                        "side": "BUY",
+                        "last_price": 4.5,
+                        "prior_close": 1.6,
+                        "session_move_pct": 180.0,
+                        "daily_change_pct": 180.0,
+                        "rvol_normalized": 12.0,
+                        "dollar_vol": 2_500_000.0,
+                        "spread_bps": 119.0,
+                        "natr_pct": 0.04,
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": "2026-10-15T14:30:00+00:00",
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "exchange": "NASDAQ",
+                        "rank": 2,
+                        "side": "BUY",
+                        "last_price": 135.0,
+                        "prior_close": 130.8,
+                        "session_move_pct": 3.2,
+                        "daily_change_pct": 3.2,
+                        "rvol_normalized": 3.4,
+                        "dollar_vol": 240_000_000.0,
+                        "spread_bps": 6.5,
+                        "natr_pct": 0.015,
+                        "extreme_mover_eligible": False,
+                        "bar_close_utc": "2026-10-15T14:30:00+00:00",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "tv_sota_pack"
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=now_utc,
+    )
+
+    wl_txt = (out_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
+    wl_lines = [ln.strip() for ln in wl_txt.splitlines() if ln.strip()]
+    assert wl_lines[0] == "###00_FIRST_HINT_UNUSUAL_VOL"
+    assert "###01_LIVE_EXTREME_MOVERS_TOP" in wl_lines
+    assert "###05_MACRO_REGIME_BREADTH" in wl_lines
+    sym_lines = [ln for ln in wl_lines if not ln.startswith("###")]
+    assert "NASDAQ:NVDA" in sym_lines
+    assert all(":" in ln for ln in sym_lines)
+    assert len(sym_lines) == len(set(sym_lines))
+
+    bp = json.loads((out_dir / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
+    assert bp["primary_focus_symbol"] == "NASDAQ:NVDA"
+    quickstart = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
+    assert "5/5" not in quickstart
+    assert "(`10` tools" not in quickstart
+    assert "`6/6` runtime config parity" in quickstart
+
+    abp = json.loads(
+        (out_dir / "tv_alert_and_screener_blueprints.json").read_text(encoding="utf-8")
+    )
+    assert abp["schema_version"] == "tier0.tv-alert-and-screener-blueprints.v1"
+    assert abp["paper_only"] is True
+    assert abp["semi_auto_confirmed"] is False
+    assert abp["live_execution_enabled"] is False
+    assert abp["qty"] == 1
+    assert len(abp["tv_alert_v1_templates"]) == 5
+    for tpl in abp["tv_alert_v1_templates"]:
+        assert tpl["validated_by_bridge"] is True
+        res = validate_tv_alert_payload(
+            tpl["payload"], venue=tpl["payload"]["venue"], live_intake=False
+        )
+        assert res["semi_auto_confirmed"] is False
+        assert res["qty"] == 1
+    plot_titles = {p["plot_title"] for p in abp["pine_screener_plot_flags"]}
+    assert plot_titles == {
+        "T0_PINE_SCREENER_FIRST_HINT",
+        "T0_PINE_SCREENER_DP_ABSORB",
+        "T0_PINE_SCREENER_PEAK_REV",
+    }
+    assert (out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md").is_file()
+
+    conv = json.loads(
+        (out_dir / "tv_upstream_sota_convergence_manifest.json").read_text(encoding="utf-8")
+    )
+    assert conv["schema_version"] == "tier0.tv-upstream-sota-convergence.v1"
+    assert conv["generated_at_utc"].startswith("2026-10-15T14:30:10")
+    assert conv["guardrails"]["risk_kernel_sha256_ok"] is True
+    assert conv["guardrails"]["semi_auto_confirmed"] is False
+    assert conv["guardrails"]["qty"] == 1
+    assert conv["mcp_parity"]["runtime_configs_parity"] == "6/6"
+    assert (
+        conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
+            "pinecoders_non_repainting_standards"
+        ]["repo_to_pack_sha256_parity"]
+        == "4/4_EXACT_MATCH"
+    )
+    for pack_file in (
+        "tv_layout_blueprints.json",
+        "TV_LAYOUT_AND_PRESET_QUICKSTART.md",
+        "tv_alert_and_screener_blueprints.json",
+        "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
+        "tv_upstream_sota_convergence_manifest.json",
+    ):
+        assert ("/home/" + "sota/") not in (out_dir / pack_file).read_text(encoding="utf-8")
