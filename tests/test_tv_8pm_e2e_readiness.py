@@ -417,3 +417,178 @@ def test_justfile_paper_recipes_default_to_1000rpm() -> None:
     )
     assert pf_unix is not None
     assert 'TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"' in pf_unix.group(1)
+
+
+def test_overnight_boats_zero_manual_price_stage_and_sip_delta(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from alpaca.data.enums import DataFeed
+
+    now_utc = (_FIRST_CLOSE + timedelta(hours=2)).astimezone(UTC)
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now_utc.isoformat(),
+                "entries": [
+                    {
+                        "symbol": "SOXL",
+                        "natr_pct": 0.014,
+                        "setup_archetype": "EARLY_EP_MOMENTUM_BURST",
+                        "pair_symbol": "SOXS",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeQuoteClient:
+        def get_stock_latest_quote(self, req: Any) -> dict[str, Any]:
+            syms = getattr(req, "symbol_or_symbols", None)
+            sym = syms[0] if isinstance(syms, list) else str(syms)
+            if req.feed == DataFeed.BOATS:
+                return {
+                    sym: SimpleNamespace(
+                        bid_price=38.30, ask_price=38.32, timestamp=now_utc - timedelta(seconds=2)
+                    )
+                }
+            return {
+                sym: SimpleNamespace(
+                    bid_price=35.85, ask_price=35.87, timestamp=now_utc - timedelta(hours=52)
+                )
+            }
+
+    client = _FakeQuoteClient()
+    staged_path = tmp_path / "tv_sota_pack" / "staged_tv_presets.json"
+    first = bridge.resolve_or_stage_symbol_alert(
+        "SOXL",
+        staged_path=staged_path,
+        watchlist_path=movers_path,
+        venue="ALPACA",
+        data_client=client,
+        now_utc=now_utc,
+    )
+    assert first["ok"] is True and first["reused"] is False
+    assert first["feed"] == "boats"
+    assert first["quote"]["entry_ref"] == 38.32
+    assert first["quote"]["sip_reference_price"] == 35.86
+    assert first["quote"]["boats_vs_sip_delta_usd"] == 2.46
+    assert first["quote"]["boats_vs_sip_delta_bps"] == 686.0
+    preset = first["preset"]
+    assert preset["trigger_price"] == 38.32
+    assert preset["order_type"] == "STOP_LIMIT" and preset["limit_collar_bps"] == 50.0
+    assert preset["qty"] == 1 and preset["semi_auto_confirmed"] is False
+    assert preset["data_source"] == "alpaca_boats"
+    assert preset["stop_distance_pct"] <= 0.02
+
+    reused = bridge.resolve_or_stage_symbol_alert(
+        "SOXL",
+        staged_path=staged_path,
+        watchlist_path=movers_path,
+        venue="ALPACA",
+        data_client=client,
+        now_utc=now_utc,
+    )
+    assert reused["reused"] is True and reused["alert_id"] == first["alert_id"]
+
+    # Bell minute (20:00:xx ET) and ALPACA overnight SHORT both fail closed.
+    with pytest.raises(ValueError, match="closed"):
+        bridge.fetch_live_quote_stage_inputs(
+            "SOXL",
+            venue="ALPACA",
+            watchlist_path=movers_path,
+            data_client=client,
+            now_utc=(_BELL + timedelta(seconds=10)).astimezone(UTC),
+        )
+    with pytest.raises(
+        ValueError, match="ALPACA_OVERNIGHT_SHORT_UNSUPPORTED_ROUTE_IBKR_OR_INVERSE"
+    ):
+        bridge.fetch_live_quote_stage_inputs(
+            "SOXL",
+            side="SELL",
+            venue="ALPACA",
+            watchlist_path=movers_path,
+            data_client=client,
+            now_utc=now_utc,
+        )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="WSL/Linux operator console")
+def test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    assert bash is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_key = tmp_path / "age.txt"
+    fake_key.write_text("dummy-test-placeholder\n", encoding="utf-8")
+    calls_log = tmp_path / "calls.log"
+    fake_id = "1234567890abcdef1234567890abcdef"
+
+    fnox_stub = bin_dir / "fnox"
+    fnox_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'echo "fnox:$*" >> {json.dumps(str(calls_log))}\n'
+        "while [[ $# -gt 0 ]]; do\n"
+        '  if [[ "$1" == "--" ]]; then shift; break; fi\n'
+        "  shift\n"
+        "done\n"
+        'if [[ "$*" == *"tier0_sota.tv.bridge"* ]]; then\n'
+        f"  echo {fake_id}\n"
+        "else\n"
+        '  echo \'{"ok":true,"stub":true}\'\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fnox_stub.chmod(0o755)
+
+    just_stub = bin_dir / "just"
+    just_stub.write_text(
+        f'#!/usr/bin/env bash\necho "just:$*" >> {json.dumps(str(calls_log))}\n',
+        encoding="utf-8",
+    )
+    just_stub.chmod(0o755)
+
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": f"{bin_dir}:{os.defpath}",
+        "FNOX_AGE_KEY_FILE": str(fake_key),
+        "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        "TIER0_DATA_ROOT": str(tmp_path / "data"),
+    }
+    subprocess.run(
+        [bash, str(_CONSOLE), "confirm-paper", "soxl", "--dry-run", "--qty", "1"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [bash, str(_CONSOLE), "confirm-live", "soxl", "--dry-run", "--qty", "1"],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    logged = calls_log.read_text(encoding="utf-8").splitlines()
+    assert any("--resolve-symbol SOXL" in line and "--print-alert-id" in line for line in logged)
+    assert any(f"--confirm-tv-alert {fake_id} --tv-qty 1 --dry-run" in line for line in logged)
+    assert any(f"just:tv-confirm-live {fake_id} --tv-qty 1 --dry-run" == line for line in logged)
+
+    omni_src = (
+        Path(__file__).resolve().parents[1] / "pine" / "tier0_omni_sota_24x5.pine"
+    ).read_text(encoding="utf-8")
+    for tok in (
+        "i_compact_hud",
+        "sess_slot_strip",
+        "feed_delta_txt",
+        "(1) PRE",
+        "(2) RTH",
+        "(3) AH",
+        "(4) ON",
+        "BOATS ",
+        " vs SIP ",
+    ):
+        assert tok in omni_src

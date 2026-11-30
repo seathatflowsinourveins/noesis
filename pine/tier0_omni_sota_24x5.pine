@@ -118,6 +118,7 @@ i_uv_vel_min    = input.float(1.8, "3-Bar Volume Velocity Min", minval=1.1, maxv
 i_pre_ign_en    = input.bool(true, "Enable Premarket Early Ignition (04:00-09:30 ET)", group=grp_sig)
 i_show_diag     = input.bool(true, "Show Institutional SOTA Status HUD (Top-Right)", group=grp_sig)
 i_show_ord_hud  = input.bool(true, "Show Copy-Ready Native TV Order Preset HUD (Bottom-Right)", group=grp_sig)
+i_compact_hud   = input.bool(true, "Compact HUD (BOATS/SIP Delta & Presets 1-4 Without Clutter)", group=grp_sig)
 i_show_mtf      = input.bool(true, "Show MTF (1m/5m/15m/D) Alignment Row", group=grp_sig)
 i_show_bg       = input.bool(true, "Show Subtle Regime / VCP Background Tint", group=grp_sig)
 
@@ -655,11 +656,24 @@ plotshape(peak_hit_exhaustion, title="Peak-Hit Climax Reverse",  style=shape.lab
 
 bgcolor(i_show_bg ? (eff_regime == -1 ? color.new(color.red, 92) : vcp_coil ? color.new(color.aqua, 94) : na) : na, title="Regime / VCP Tint")
 
+var float last_rth_close = na
+if is_rth and barstate.isconfirmed
+    last_rth_close := close
+float sip_ref_px       = nz(last_rth_close, prev_day_close)
+float boats_vs_sip_usd = not na(sip_ref_px) ? close - sip_ref_px : na
+float boats_vs_sip_pct = not na(sip_ref_px) and sip_ref_px > 0 ? ((close - sip_ref_px) / sip_ref_px) * 100.0 : na
+
 // ── 11. Institutional SOTA Status HUD (Top-Right) & Order Preset HUD (Bottom-Right) ─
-var table hud = table.new(position.top_right, 2, 15, border_width=1, border_color=color.new(color.gray, 55))
-var table ord_hud = table.new(position.bottom_right, 2, 13, border_width=1, border_color=color.new(color.gray, 55))
+var table hud = table.new(position.top_right, 2, 16, border_width=1, border_color=color.new(color.gray, 55))
+var table ord_hud = table.new(position.bottom_right, 2, 14, border_width=1, border_color=color.new(color.gray, 55))
+
+string sess_slot_tag   = not is_24x5_open ? "(0) CLOSED" : is_pre ? "(1) PRE 35bp" : is_rth ? "(2) RTH 0bp" : is_after ? "(3) AH 35bp" : "(4) ON 50bp"
+string sess_slot_strip = (is_pre ? "[(1) PRE]" : "(1) PRE") + " · " + (is_rth ? "[(2) RTH]" : "(2) RTH") + " · " + (is_after ? "[(3) AH]" : "(3) AH") + " · " + (is_24x5_open and not is_rth and not is_ext ? "[(4) ON]" : "(4) ON")
+string delta_sign      = not na(boats_vs_sip_usd) and boats_vs_sip_usd >= 0 ? "+" : ""
+string feed_delta_txt  = not is_24x5_open ? ("CLOSED " + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " | SIP " + str.tostring(sip_ref_px, "0.00") : "")) : is_rth ? ("LIVE SIP " + str.tostring(close, "0.00")) : ((is_ext ? "EXT " : "BOATS ") + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " vs SIP " + str.tostring(sip_ref_px, "0.00") + " (" + delta_sign + str.tostring(boats_vs_sip_usd, "0.00") + " / " + delta_sign + str.tostring(boats_vs_sip_pct, "0.00") + "%)" : ""))
 
 if barstate.islast and i_show_diag
+    table.clear(hud, 0, 0, 1, 15)
     pair_mode  = is_inverse_etf ? "INVERSE_HEDGE" : is_soxl ? "SOXL_BULL_3X" : is_semi_sym ? "SEMI_LEADER" : "EQUITY_BROAD"
     pair_badge = pair_sym != "" ? " <-> " + pair_sym : ""
     reg_txt    = raw_regime == 1 ? "RISK-ON (+1)" : raw_regime == -1 ? "CRASH DEF (-1)" : "NEUTRAL (0)"
@@ -673,44 +687,57 @@ if barstate.islast and i_show_diag
     dvol_m     = dollar_vol / 1000000.0
     vol_txt    = (vol_buildup ? "UV RAMP · " : hidden_vol_bull ? "ABSORB+ · " : hidden_vol_bear ? "DISTRIB · " : "NORMAL · ") + "Z=" + str.tostring(vol_zscore, "0.#") + " · VBR " + str.tostring(vol_buildup_ratio, "0.#") + "x · HVR " + str.tostring(hidden_vol_ratio, "0.##")
     vol_bg     = vol_buildup ? color.new(color.teal, 55) : hidden_vol_bull ? color.new(color.green, 65) : hidden_vol_bear ? color.new(color.maroon, 60) : color.new(color.gray, 85)
+    reg_bg     = raw_regime == -1 ? color.new(color.red, 55) : raw_regime == 1 ? color.new(color.green, 65) : color.new(color.gray, 80)
 
     table.cell(hud, 0, 0,  "Omni Preset",   bgcolor=color.new(color.navy, 35), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 0,  resolved_mode,   bgcolor=color.new(color.navy, 55), text_color=color.aqua,  text_size=size.small)
-    table.cell(hud, 0, 1,  "Market Status", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 1,  reg_txt + " | VIX " + vix_txt, bgcolor=raw_regime == -1 ? color.new(color.red, 55) : raw_regime == 1 ? color.new(color.green, 65) : color.new(color.gray, 80), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 2,  "Breadth/Bench", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 2,  br_txt + " [" + bench_sym + " · " + bfresh_txt + "]", bgcolor=not benchmark_ready ? color.new(color.maroon, 55) : breadth_weak ? color.new(color.orange, 65) : color.new(color.green, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 3,  "24/5 Session",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 3,  sess_order_badge, bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
-    table.cell(hud, 0, 4,  "Lossless Sched",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 4,  active_schedule + " (NATR " + str.tostring(natr_out * 100.0, "0.00") + "%)" + sched_note, bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 5,  "Trail / NN-Min",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 5,  "BE " + str.tostring(be_trig * 100.0, "0.00") + "% · Trail " + str.tostring(trail_pct * 100.0, "0.00") + "% · NN-Min " + str.tostring(min_non_noise_trail_pct * 100.0, "0.00") + "%", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 6,  "Active Stop",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 6,  stop_txt,        bgcolor=be_armed ? color.new(color.green, 65) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 7,  "Pair / Short",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 7,  pair_mode + pair_badge + " | " + rev_short_mode, bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 8,  "Setup / Lane",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 8,  setup_archetype + " -> " + target_farm_lane + " (" + str.tostring(rvol, "0.00") + "x · $" + str.tostring(dvol_m, "0.00") + "M)", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 9,  "Vol / Absorb",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 9,  vol_txt,         bgcolor=vol_bg, text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 10, "Darkpool Proxy",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    dp_txt = (vwap_pin_absorb ? "VWAP-PIN ABSORB" : cvd_bull_div ? "CVD BULL DIV" : sess_cvd >= cvd_ema ? "CVD ACCUM (+)" : "CVD DISTRIB (-)") + " · Peak=" + str.tostring(peak_confirmed)
-    table.cell(hud, 1, 10, dp_txt,          bgcolor=vwap_pin_absorb ? color.new(color.teal, 50) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    if i_show_mtf
-        table.cell(hud, 0, 11, "MTF / TV Rating", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-        table.cell(hud, 1, 11, mtf_txt + " · TV " + tv_rating_lbl + " (" + str.tostring(tv_rating_all, "0.00") + ")", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 12, "Auto-Rev/Gate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    gate_txt = "Rev=" + str.tostring(i_auto_reverse) + (did_reverse ? " [FLIP]" : "") + " Re=" + str.tostring(i_auto_reentry) + " · qty=1 (display-only)"
-    table.cell(hud, 1, 12, gate_txt,        bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 13, "Early Ign / Cat", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    ign_txt = (premarket_ignition ? "PRE-IGNITION [LIVE] · " : is_pre ? "PRE-WATCH · " : "") + potential_category
-    table.cell(hud, 1, 13, ign_txt,         bgcolor=premarket_ignition ? color.new(color.teal, 45) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(hud, 0, 14, "1000rpm Rapid", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    rapid_txt = str.tostring(vh.max_rpm, "0") + "rpm (" + str.tostring(vh.cadence_secs, "0.##") + "s) · Re=" + str.tostring(i_cooldown_sec, "0") + "s · PeakRev=" + (peak_confirmed ? "ARMED" : "READY")
-    table.cell(hud, 1, 14, rapid_txt,       bgcolor=peak_confirmed ? color.new(color.fuchsia, 55) : color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
+    table.cell(hud, 1, 0,  resolved_mode + " · " + sess_slot_tag, bgcolor=color.new(color.navy, 55), text_color=color.aqua,  text_size=size.small)
+    table.cell(hud, 0, 1,  "Presets (1)-(4)", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(hud, 1, 1,  sess_slot_strip, bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
+    table.cell(hud, 0, 2,  "Feed / BOATS-SIP", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(hud, 1, 2,  feed_delta_txt, bgcolor=color.new(color.navy, 65), text_color=color.white, text_size=size.small)
+    if i_compact_hud
+        table.cell(hud, 0, 3, "Market / Bench", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 3, reg_txt + " | VIX " + vix_txt + " | " + br_txt + " [" + bench_sym + "]", bgcolor=reg_bg, text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 4, "Setup / Lane", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 4, setup_archetype + " -> " + target_farm_lane + " (" + str.tostring(rvol, "0.00") + "x)", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 5, "Lossless / Stop", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 5, active_schedule + " · " + stop_txt + " · NN " + str.tostring(min_non_noise_trail_pct * 100.0, "0.00") + "%", bgcolor=be_armed ? color.new(color.green, 65) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 6, "Gate / 1000rpm", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 6, str.tostring(vh.max_rpm, "0") + "rpm · Re=" + str.tostring(i_cooldown_sec, "0") + "s · " + rev_short_mode + " · qty=1", bgcolor=peak_confirmed ? color.new(color.fuchsia, 55) : color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
+    else
+        table.cell(hud, 0, 3,  "Market Status", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 3,  reg_txt + " | VIX " + vix_txt, bgcolor=reg_bg, text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 4,  "Breadth/Bench", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 4,  br_txt + " [" + bench_sym + " · " + bfresh_txt + "]", bgcolor=not benchmark_ready ? color.new(color.maroon, 55) : breadth_weak ? color.new(color.orange, 65) : color.new(color.green, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 5,  "24/5 Session",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 5,  sess_order_badge, bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
+        table.cell(hud, 0, 6,  "Lossless Sched",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 6,  active_schedule + " (NATR " + str.tostring(natr_out * 100.0, "0.00") + "%)" + sched_note, bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 7,  "Trail / NN-Min",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 7,  "BE " + str.tostring(be_trig * 100.0, "0.00") + "% · Trail " + str.tostring(trail_pct * 100.0, "0.00") + "% · NN-Min " + str.tostring(min_non_noise_trail_pct * 100.0, "0.00") + "%", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 8,  "Active Stop",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 8,  stop_txt,        bgcolor=be_armed ? color.new(color.green, 65) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 9,  "Pair / Short",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 9,  pair_mode + pair_badge + " | " + rev_short_mode, bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 10, "Setup / Lane",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 10, setup_archetype + " -> " + target_farm_lane + " (" + str.tostring(rvol, "0.00") + "x · $" + str.tostring(dvol_m, "0.00") + "M)", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 11, "Vol / Absorb",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 11, vol_txt,         bgcolor=vol_bg, text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 12, "Darkpool Proxy",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        dp_txt = (vwap_pin_absorb ? "VWAP-PIN ABSORB" : cvd_bull_div ? "CVD BULL DIV" : sess_cvd >= cvd_ema ? "CVD ACCUM (+)" : "CVD DISTRIB (-)") + " · Peak=" + str.tostring(peak_confirmed)
+        table.cell(hud, 1, 12, dp_txt,          bgcolor=vwap_pin_absorb ? color.new(color.teal, 50) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        if i_show_mtf
+            table.cell(hud, 0, 13, "MTF / TV Rating", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+            table.cell(hud, 1, 13, mtf_txt + " · TV " + tv_rating_lbl + " (" + str.tostring(tv_rating_all, "0.00") + ")", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 14, "Auto-Rev/Gate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        gate_txt = "Rev=" + str.tostring(i_auto_reverse) + (did_reverse ? " [FLIP]" : "") + " Re=" + str.tostring(i_auto_reentry) + " · qty=1 (display-only)"
+        table.cell(hud, 1, 14, gate_txt,        bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 15, "1000rpm Rapid", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        rapid_txt = str.tostring(vh.max_rpm, "0") + "rpm (" + str.tostring(vh.cadence_secs, "0.##") + "s) · Re=" + str.tostring(i_cooldown_sec, "0") + "s · PeakRev=" + (peak_confirmed ? "ARMED" : "READY")
+        table.cell(hud, 1, 15, rapid_txt,       bgcolor=peak_confirmed ? color.new(color.fuchsia, 55) : color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
 
 if barstate.islast and i_show_ord_hud
+    table.clear(ord_hud, 0, 0, 1, 13)
     OrderPresetCard card = build_order_card()
     string hdr_tag = card.is_live_leg ? "LIVE LEG" : "STANDBY REF"
     string col_hdr = card.side == "BUY" ? "BUY LONG" : "SELL SHORT"
@@ -721,32 +748,46 @@ if barstate.islast and i_show_ord_hud
     string lane_str = "Max " + str.tostring(vh.max_trailed_pos, "0") + " pos (" + str.tostring(vh.cadence_secs, "0.##") + "s) · " + target_farm_lane
     string s5_tag   = vh.is_stage5_parity ? " [STAGE-5]" : ""
 
-    table.cell(ord_hud, 0, 0,  "TV Order Preset [" + hdr_tag + "]", bgcolor=color.new(color.navy, 30), text_color=color.white, text_size=size.small)
+    table.cell(ord_hud, 0, 0,  "TV Preset [" + hdr_tag + "] " + sess_slot_tag, bgcolor=color.new(color.navy, 30), text_color=color.white, text_size=size.small)
     table.cell(ord_hud, 1, 0,  col_hdr + " · " + vh.profile_id + " · qty=1", bgcolor=side_bg, text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 1,  "Order Handle RPM", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 1,  rpm_str,            bgcolor=color.new(color.navy, 55), text_color=color.aqua,  text_size=size.small)
-    table.cell(ord_hud, 0, 2,  "Trail Cap / Lane", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 2,  lane_str,           bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 3,  "Route / Setup",    bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 3,  card.route_mode + (pair_sym != "" ? " [" + pair_sym + "]" : "") + " · " + setup_archetype, bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
-    table.cell(ord_hud, 0, 4,  "Order / 24x5",     bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 4,  card.order_type + " (" + str.tostring(card.collar_bps, "0") + "bp) · " + (is_rth ? "NATIVE_RATCHET" : is_ext ? "SYNTHETIC_COLLARED_LIMIT" : "BOATS_COLLARED_LIMIT"), bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 5,  "Entry / Collar",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 5,  ent_str,            bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 6,  "Initial SL (R612)",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 6,  stp_str,            bgcolor=color.new(color.red, 70),  text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 7,  "T1 BE+10bp Floor", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 7,  str.tostring(card.be_floor, "0.####") + " (Arm +" + str.tostring(be_trig * 100.0, "0.00") + "%)", bgcolor=color.new(color.olive, 65), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 8,  is_breathing ? "T2 +1.5R -> +0.60R" : "T2 +1R -> +0.45R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 8,  "Tgt " + str.tostring(card.t1r, "0.####") + " -> Lock " + str.tostring(card.l1r, "0.####"), bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
-    table.cell(ord_hud, 0, 9,  is_breathing ? "T3 +3R -> +1.85R" : "T3 +2R -> +1.35R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 9,  "Tgt " + str.tostring(card.t2r, "0.####") + " -> Lock " + str.tostring(card.l2r, "0.####"), bgcolor=color.new(color.gray, 85), text_color=color.lime, text_size=size.small)
-    table.cell(ord_hud, 0, 10, is_breathing ? "T4 +5R / Fast-Rev" : "T4 +3R / Fast-Rev", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 10, "Tgt " + str.tostring(card.t3r, "0.####") + " -> Lock " + str.tostring(card.l3r, "0.####") + " | Rev " + str.tostring(card.fast_rev, "0.####"), bgcolor=color.new(color.green, 70), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 11, "Size ($25k/$100k)",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 11, str.tostring(card.sh_25k, "0") + " / " + str.tostring(card.sh_100k, "0") + " sh · semi_auto=false" + s5_tag, bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 0, 12, "NN-Min / Adopt",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(ord_hud, 1, 12, "NN-Min " + str.tostring(min_non_noise_trail_pct * 100.0, "0.00") + "% (x" + str.tostring(sit_trail_mult, "0.##") + ") · 24/5 Auto-Adopt", bgcolor=color.new(color.teal, 55), text_color=color.white, text_size=size.small)
+    table.cell(ord_hud, 0, 1,  "Feed / BOATS-SIP", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(ord_hud, 1, 1,  feed_delta_txt, bgcolor=color.new(color.navy, 65), text_color=color.aqua, text_size=size.small)
+    if i_compact_hud
+        table.cell(ord_hud, 0, 2, "Order / Route", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 2, card.order_type + " (" + str.tostring(card.collar_bps, "0") + "bp) · " + card.route_mode + (pair_sym != "" ? " [" + pair_sym + "]" : ""), bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
+        table.cell(ord_hud, 0, 3, "Entry / Collar", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 3, ent_str, bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 4, "Initial SL (R612)", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 4, stp_str + " | BE " + str.tostring(card.be_floor, "0.####"), bgcolor=color.new(color.red, 70), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 5, "R-Locks (T2-T4)", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 5, str.tostring(card.l1r, "0.##") + " / " + str.tostring(card.l2r, "0.##") + " / " + str.tostring(card.l3r, "0.##") + " | Rev " + str.tostring(card.fast_rev, "0.####"), bgcolor=color.new(color.green, 70), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 6, "Size / Confirm", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 6, str.tostring(card.sh_25k, "0") + " / " + str.tostring(card.sh_100k, "0") + " sh · semi_auto=false" + s5_tag, bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
+    else
+        table.cell(ord_hud, 0, 2,  "Order Handle RPM", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 2,  rpm_str,            bgcolor=color.new(color.navy, 55), text_color=color.aqua,  text_size=size.small)
+        table.cell(ord_hud, 0, 3,  "Trail Cap / Lane", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 3,  lane_str,           bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 4,  "Route / Setup",    bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 4,  card.route_mode + (pair_sym != "" ? " [" + pair_sym + "]" : "") + " · " + setup_archetype, bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
+        table.cell(ord_hud, 0, 5,  "Order / 24x5",     bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 5,  card.order_type + " (" + str.tostring(card.collar_bps, "0") + "bp) · " + (is_rth ? "NATIVE_RATCHET" : is_ext ? "SYNTHETIC_COLLARED_LIMIT" : "BOATS_COLLARED_LIMIT"), bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 6,  "Entry / Collar",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 6,  ent_str,            bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 7,  "Initial SL (R612)",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 7,  stp_str,            bgcolor=color.new(color.red, 70),  text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 8,  "T1 BE+10bp Floor", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 8,  str.tostring(card.be_floor, "0.####") + " (Arm +" + str.tostring(be_trig * 100.0, "0.00") + "%)", bgcolor=color.new(color.olive, 65), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 9,  is_breathing ? "T2 +1.5R -> +0.60R" : "T2 +1R -> +0.45R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 9,  "Tgt " + str.tostring(card.t1r, "0.####") + " -> Lock " + str.tostring(card.l1r, "0.####"), bgcolor=color.new(color.gray, 85), text_color=color.aqua, text_size=size.small)
+        table.cell(ord_hud, 0, 10, is_breathing ? "T3 +3R -> +1.85R" : "T3 +2R -> +1.35R", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 10, "Tgt " + str.tostring(card.t2r, "0.####") + " -> Lock " + str.tostring(card.l2r, "0.####"), bgcolor=color.new(color.gray, 85), text_color=color.lime, text_size=size.small)
+        table.cell(ord_hud, 0, 11, is_breathing ? "T4 +5R / Fast-Rev" : "T4 +3R / Fast-Rev", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 11, "Tgt " + str.tostring(card.t3r, "0.####") + " -> Lock " + str.tostring(card.l3r, "0.####") + " | Rev " + str.tostring(card.fast_rev, "0.####"), bgcolor=color.new(color.green, 70), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 12, "Size ($25k/$100k)",bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 12, str.tostring(card.sh_25k, "0") + " / " + str.tostring(card.sh_100k, "0") + " sh · semi_auto=false" + s5_tag, bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 0, 13, "NN-Min / Adopt",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(ord_hud, 1, 13, "NN-Min " + str.tostring(min_non_noise_trail_pct * 100.0, "0.00") + "% (x" + str.tostring(sit_trail_mult, "0.##") + ") · 24/5 Auto-Adopt", bgcolor=color.new(color.teal, 55), text_color=color.white, text_size=size.small)
 
 // ── 12. Strict Schema-Compatible tier0.tv-alert.v1 Payload Emitter ──────────
 emit_alert_json(string sig_side, float trig_px, float stp_px) =>

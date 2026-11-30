@@ -256,21 +256,121 @@ tv_ingest_clip() {
   printf '[OK] Ingested & audited TV alert preset(s) from clipboard (qty=1, semi_auto_confirmed=false).\n'
 }
 
-tv_stage() {
-  if [[ $# -lt 4 ]]; then
-    printf 'Usage: tv_stage <SYMBOL> <BUY|SELL> <PRICE> <STOP_PRICE> [NATR_PCT=0.012] [IBKR|ALPACA] [--live-intake]\n' >&2
+_tier0_fnox_paper_run() {
+  local key_file="${FNOX_AGE_KEY_FILE:-${HOME}/.config/fnox/age.txt}"
+  if ! command -v fnox >/dev/null 2>&1; then
+    printf '[ERR] fnox is required (--profile paper)\n' >&2
+    return 1
+  fi
+  if [[ ! -f "$key_file" ]]; then
+    printf '[ERR] Missing fnox paper age key: %s\n' "$key_file" >&2
+    return 1
+  fi
+  local uv_env=""
+  if [[ ! -x "${TIER0_REPO_ROOT}/.venv/bin/python" && -x "${HOME}/noesis/.venv/bin/python" ]]; then
+    uv_env="${HOME}/noesis/.venv"
+  fi
+  local run_env=(
+    FNOX_AGE_KEY_FILE="$key_file"
+    PYTHONDONTWRITEBYTECODE=1
+    PYTHONPATH="${TIER0_REPO_ROOT}/src"
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT}"
+    TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"
+  )
+  if [[ -n "$uv_env" ]]; then
+    run_env+=(UV_PROJECT_ENVIRONMENT="$uv_env")
+  fi
+  (
+    cd "${TIER0_REPO_ROOT}"
+    env "${run_env[@]}" fnox exec --profile paper -- uv run --no-sync "$@"
+  )
+}
+
+_tier0_is_alert_id() {
+  [[ "${1:-}" =~ ^([0-9A-Fa-f]{16,64}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$ ]]
+}
+
+tv_quote() {
+  if [[ $# -lt 1 ]]; then
+    printf 'Usage: tv_quote <SYMBOL> [BUY|SELL] [ALPACA|IBKR] [--venue-profile <PROFILE>]\n' >&2
     return 2
   fi
   local symbol="${1^^}"
-  local side="${2^^}"
-  local price="$3"
-  local stop_price="$4"
-  shift 4
+  shift
+  local side="BUY"
+  local venue="ALPACA"
+  local venue_profile=""
+  while [[ $# -gt 0 ]]; do
+    case "${1^^}" in
+      BUY|SELL)
+        side="${1^^}"
+        shift
+        ;;
+      IBKR|ALPACA)
+        venue="${1^^}"
+        shift
+        ;;
+      --VENUE-PROFILE)
+        if [[ $# -lt 2 ]]; then
+          printf '[ERR] --venue-profile requires a profile name\n' >&2
+          return 2
+        fi
+        venue_profile="$2"
+        shift 2
+        ;;
+      --VENUE-PROFILE=*)
+        venue_profile="${1#*=}"
+        shift
+        ;;
+      *)
+        printf '[ERR] Unknown option for tv_quote: %s\n' "$1" >&2
+        return 2
+        ;;
+    esac
+  done
+  local bridge_args=(
+    python -B -m tier0_sota.tv.bridge
+    --quote-symbol "$symbol"
+    --side "$side"
+    --venue "$venue"
+    --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json"
+  )
+  if [[ -n "$venue_profile" ]]; then
+    bridge_args+=(--venue-profile "$venue_profile")
+  fi
+  _tier0_fnox_paper_run "${bridge_args[@]}"
+}
+
+tv_stage() {
+  if [[ $# -lt 1 ]]; then
+    printf 'Usage: tv_stage <SYMBOL> [BUY|SELL] [<PRICE> <STOP_PRICE>] [NATR_PCT=0.012] [IBKR|ALPACA] [--venue-profile <PROFILE>] [--live-intake|--live-quote]\n' >&2
+    return 2
+  fi
+  local symbol="${1^^}"
+  shift
+  local side="BUY"
+  if [[ $# -gt 0 && ( "${1^^}" == "BUY" || "${1^^}" == "SELL" ) ]]; then
+    side="${1^^}"
+    shift
+  fi
+  local price=""
+  local stop_price=""
+  local auto_quote="0"
+  if [[ $# -ge 2 && "$1" =~ ^[0-9]+([.][0-9]+)?$ && "$2" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    price="$1"
+    stop_price="$2"
+    shift 2
+  else
+    auto_quote="1"
+  fi
   local natr_pct="0.012"
-  local venue="IBKR"
+  local venue="ALPACA"
+  if [[ "$auto_quote" == "0" ]]; then
+    venue="IBKR"
+  fi
   local venue_profile=""
   local live_flag=""
-  if [[ $# -gt 0 && "$1" != "--live-intake" && "$1" != --venue-profile* && "${1^^}" != "IBKR" && "${1^^}" != "ALPACA" ]]; then
+  if [[ "$auto_quote" == "0" && $# -gt 0 && "$1" != "--live-intake" && "$1" != "--live-quote" && "$1" != --venue-profile* && "${1^^}" != "IBKR" && "${1^^}" != "ALPACA" ]]; then
     natr_pct="$1"
     shift
   fi
@@ -278,6 +378,10 @@ tv_stage() {
     case "$1" in
       --live-intake)
         live_flag="--live-intake"
+        shift
+        ;;
+      --live-quote)
+        auto_quote="1"
         shift
         ;;
       --venue-profile)
@@ -305,6 +409,25 @@ tv_stage() {
   if [[ "$side" != "BUY" && "$side" != "SELL" ]]; then
     printf '[ERR] Side must be BUY or SELL, got: %s\n' "$side" >&2
     return 2
+  fi
+  if [[ "$auto_quote" == "1" ]]; then
+    local q_args=(
+      python -B -m tier0_sota.tv.bridge
+      --stage-symbol "$symbol"
+      --side "$side"
+      --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json"
+      --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json"
+      --venue "$venue"
+    )
+    if [[ -n "$venue_profile" ]]; then
+      q_args+=(--venue-profile "$venue_profile")
+    fi
+    local q_res
+    q_res="$(_tier0_fnox_paper_run "${q_args[@]}")"
+    printf '%s\n' "$q_res" | _tier0_copy_clipboard
+    printf '%s\n' "$q_res"
+    printf '[OK] Live-quoted, staged & copied to clipboard (qty=1, semi_auto_confirmed=false).\n'
+    return 0
   fi
   local py
   py="$(_tier0_python)"
@@ -458,19 +581,39 @@ print(json.dumps(load_tv_audit_summary(Path(sys.argv[1])), indent=2))
 " "${TIER0_PACK_DIR}/tv_half_auto_audit.duckdb"
 }
 
-tv_confirm_paper() {
-  local alert_id="${1:-}"
-  if [[ -z "$alert_id" ]]; then
-    printf 'Usage: tv_confirm_paper <alert_id> [--dry-run] [--qty 1]\n' >&2
+_tier0_confirm_parse_and_resolve() {
+  local caller_name="$1"
+  local target="${2:-}"
+  if [[ -z "$target" ]]; then
+    printf 'Usage: %s <alert_id|SYMBOL> [--side BUY|SELL] [--refresh-quote] [--dry-run] [--qty 1]\n' "$caller_name" >&2
     return 2
   fi
-  shift
-  local qty="1"
-  local dry_run="0"
+  shift 2
+  _CONF_QTY="1"
+  _CONF_DRY_RUN="0"
+  local side="BUY"
+  local refresh_flag=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run)
-        dry_run="1"
+        _CONF_DRY_RUN="1"
+        shift
+        ;;
+      --refresh-quote)
+        refresh_flag="--refresh-quote"
+        shift
+        ;;
+      --side)
+        if [[ $# -lt 2 ]]; then
+          printf '[ERR] --side requires BUY or SELL\n' >&2
+          return 2
+        fi
+        side="${2^^}"
+        shift 2
+        ;;
+      --side=*)
+        side="${1#*=}"
+        side="${side^^}"
         shift
         ;;
       --qty|--tv-qty)
@@ -478,19 +621,39 @@ tv_confirm_paper() {
           printf '[ERR] %s requires an integer quantity\n' "$1" >&2
           return 2
         fi
-        qty="$2"
+        _CONF_QTY="$2"
         shift 2
         ;;
       --qty=*|--tv-qty=*)
-        qty="${1#*=}"
+        _CONF_QTY="${1#*=}"
         shift
         ;;
       *)
-        printf '[ERR] Unknown option for tv-confirm-paper: %s\n' "$1" >&2
+        printf '[ERR] Unknown option for %s: %s\n' "$caller_name" "$1" >&2
         return 2
         ;;
     esac
   done
+  _CONF_ALERT_ID="$target"
+  if ! _tier0_is_alert_id "$_CONF_ALERT_ID"; then
+    local resolve_args=(
+      python -B -m tier0_sota.tv.bridge
+      --resolve-symbol "${target^^}"
+      --side "$side"
+      --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json"
+      --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json"
+      --venue ALPACA
+      --print-alert-id
+    )
+    if [[ -n "$refresh_flag" ]]; then
+      resolve_args+=("$refresh_flag")
+    fi
+    _CONF_ALERT_ID="$(_tier0_fnox_paper_run "${resolve_args[@]}")"
+  fi
+}
+
+tv_confirm_paper() {
+  _tier0_confirm_parse_and_resolve "tv-confirm-paper" "$@" || return $?
   local key_file="${FNOX_AGE_KEY_FILE:-${HOME}/.config/fnox/age.txt}"
   if ! command -v fnox >/dev/null 2>&1; then
     printf '[ERR] fnox is required for tv-confirm-paper (--profile paper)\n' >&2
@@ -506,10 +669,10 @@ tv_confirm_paper() {
   fi
   local runner_args=(
     --manifest-dir "${TIER0_MANIFEST_DIR}"
-    --confirm-tv-alert "$alert_id"
-    --tv-qty "$qty"
+    --confirm-tv-alert "$_CONF_ALERT_ID"
+    --tv-qty "$_CONF_QTY"
   )
-  if [[ "$dry_run" == "1" ]]; then
+  if [[ "$_CONF_DRY_RUN" == "1" ]]; then
     runner_args+=(--dry-run)
   fi
   local run_env=(
@@ -526,6 +689,18 @@ tv_confirm_paper() {
     cd "${TIER0_REPO_ROOT}"
     env "${run_env[@]}" \
       fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner "${runner_args[@]}"
+  )
+}
+
+tv_confirm_live() {
+  _tier0_confirm_parse_and_resolve "tv-confirm-live" "$@" || return $?
+  local confirm_args=(--tv-qty "$_CONF_QTY")
+  if [[ "$_CONF_DRY_RUN" == "1" ]]; then
+    confirm_args+=(--dry-run)
+  fi
+  (
+    cd "${TIER0_REPO_ROOT}"
+    TIER0_DATA_ROOT="${TIER0_DATA_ROOT}" just tv-confirm-live "$_CONF_ALERT_ID" "${confirm_args[@]}"
   )
 }
 
@@ -650,15 +825,17 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     watchlist|copy-watchlist) tv_copy_watchlist "$@" ;;
     ingest) tv_ingest "$@" ;;
     ingest-clip|tv-ingest-clip) tv_ingest_clip "$@" ;;
+    quote|tv-quote) tv_quote "$@" ;;
     stage|tv-stage) tv_stage "$@" ;;
     preset-setup|tv-preset-setup) tv_preset_setup "$@" ;;
     prune-stale|tv-prune-stale) tv_prune_stale "$@" ;;
     confirm-paper|tv-confirm-paper) tv_confirm_paper "$@" ;;
+    confirm-live|tv-confirm-live) tv_confirm_live "$@" ;;
     audit) tv_audit ;;
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac
