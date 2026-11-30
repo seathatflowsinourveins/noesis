@@ -50,6 +50,7 @@ _CORE_RUNTIME_KEYS: tuple[str, ...] = (
 _OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
     "live_promotion_state",
     "live_account_tier1_telemetry",
+    "live_lane_performance",
     "paper_performance",
     "ibkr_status",
     "tv_compounding_manifest",
@@ -102,6 +103,8 @@ class VenuesBudgetSummaryV1(BaseModel):
     live_broker_ratelimit_limit: int | None = None
     live_broker_ratelimit_remaining: int | None = None
     live_utilization_vs_broker_limit_pct: float | None = None
+    live_rpm_governor_mode: str | None = None
+    live_rate_limit_tier_mismatch: bool = False
     paper_alpaca_profile: str
     paper_ibkr_profile: str
     paper_combined_max_rpm: int
@@ -259,6 +262,8 @@ class WorkflowManifestV1(BaseModel):
     tiers: TiersStateV1
     movers_summary: dict[str, Any] = Field(default_factory=dict)
     compounding_status: dict[str, Any] = Field(default_factory=dict)
+    live_lane_performance: dict[str, Any] = Field(default_factory=dict)
+    unified_performance_scoreboard: dict[str, Any] = Field(default_factory=dict)
     manifests: dict[str, SourceManifestRefV1]
     risk_kernel_sha256: str
 
@@ -1218,6 +1223,7 @@ def build_1000rpm_lossless_workflow_manifest(
         "live_execution_status": l_dir / "paper_farm_execution_status.json",
         "live_promotion_state": l_dir / "live_promotion_state.json",
         "live_account_tier1_telemetry": m_dir / "live_account_tier1_telemetry_manifest.json",
+        "live_lane_performance": m_dir / "live_lane_performance_manifest.json",
         "paper_lossless_coverage": m_dir / "lossless_coverage_manifest.json",
         "paper_execution_status": m_dir / "paper_farm_execution_status.json",
         "paper_performance": m_dir / "paper_farm_live_performance_manifest.json",
@@ -1239,7 +1245,10 @@ def build_1000rpm_lossless_workflow_manifest(
         docs[key] = doc
         refs[key] = ref
         if err_kind in ("missing", "corrupt"):
-            if not (key == "nonstop_compounding_loop" and err_kind == "missing"):
+            if not (
+                key in ("nonstop_compounding_loop", "live_lane_performance")
+                and err_kind == "missing"
+            ):
                 degraded_reasons.append(f"{err_kind}:{key}")
             if key in _CORE_RUNTIME_KEYS:
                 missing_or_corrupt_core = True
@@ -1412,6 +1421,12 @@ def build_1000rpm_lossless_workflow_manifest(
         v.exit_reserve_rpm for v in per_account.values() if v.environment == "PAPER"
     )
 
+    raw_live_rb_v = (
+        live_exec.get("rate_budget_live_rpm") if isinstance(live_exec, Mapping) else None
+    )
+    raw_live_pa_v = raw_live_rb_v.get("per_account") if isinstance(raw_live_rb_v, Mapping) else None
+    live_rb_v = raw_live_pa_v.get("ALPACA_LIVE1") if isinstance(raw_live_pa_v, Mapping) else None
+    live_rb_map_v: Mapping[str, Any] = live_rb_v if isinstance(live_rb_v, Mapping) else {}
     venues_summary = VenuesBudgetSummaryV1(
         live_profile=eng.LIVE_TIERED_VENUE_ID,
         live_max_rpm=live_acct_util.max_rpm,
@@ -1421,6 +1436,8 @@ def build_1000rpm_lossless_workflow_manifest(
         live_broker_ratelimit_limit=live_acct_util.broker_ratelimit_limit,
         live_broker_ratelimit_remaining=live_acct_util.broker_ratelimit_remaining,
         live_utilization_vs_broker_limit_pct=live_acct_util.utilization_vs_broker_limit_pct,
+        live_rpm_governor_mode=_opt_str(live_rb_map_v.get("rpm_governor_mode")),
+        live_rate_limit_tier_mismatch=bool(live_rb_map_v.get("rate_limit_tier_mismatch")),
         paper_alpaca_profile=paper_alpaca_vp,
         paper_ibkr_profile="IBKR_PAPER_4002",
         paper_combined_max_rpm=paper_combined_max,
@@ -1675,6 +1692,17 @@ def build_1000rpm_lossless_workflow_manifest(
     else:
         manifest_health = "OK"
 
+    live_lane_perf_doc = docs.get("live_lane_performance")
+    live_perf_summary_out: dict[str, Any] = {}
+    unified_scoreboard_out: dict[str, Any] = {}
+    if isinstance(live_lane_perf_doc, Mapping):
+        if isinstance(live_lane_perf_doc.get("live_summary"), Mapping):
+            live_perf_summary_out = _sanitize_json_mapping(live_lane_perf_doc["live_summary"])
+        if isinstance(live_lane_perf_doc.get("unified_performance_scoreboard"), Mapping):
+            unified_scoreboard_out = _sanitize_json_mapping(
+                live_lane_perf_doc["unified_performance_scoreboard"]
+            )
+
     model = WorkflowManifestV1(
         schema_version=WORKFLOW_MANIFEST_SCHEMA,
         generated_at_utc=now.isoformat(),
@@ -1696,6 +1724,8 @@ def build_1000rpm_lossless_workflow_manifest(
         ),
         movers_summary=movers_summary,
         compounding_status=compounding_status,
+        live_lane_performance=live_perf_summary_out,
+        unified_performance_scoreboard=unified_scoreboard_out,
         manifests=refs,
         risk_kernel_sha256=risk_sha,
     )

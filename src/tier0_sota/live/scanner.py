@@ -1065,7 +1065,7 @@ def _select_balanced_top_k(scored: Sequence[dict[str, Any]], top_k: int) -> list
             reserve_syms.add(sym)
 
     if cap >= 6:
-        max_total_reserve = min(len(reserves) + 3, max(len(reserves), cap // 2))
+        max_total_reserve = min(len(reserves) + 5, max(len(reserves), (cap * 2) // 3))
 
         def _add_if_missing(predicate: Callable[[Mapping[str, Any]], bool], limit: int = 1) -> None:
             if any(predicate(r) for r in selected) or any(predicate(r) for r in reserves):
@@ -1092,6 +1092,22 @@ def _select_balanced_top_k(scored: Sequence[dict[str, Any]], top_k: int) -> list
         )
         _add_if_missing(
             lambda r: str(r.get("liquidity_tier") or "") in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"},
+            limit=1,
+        )
+        _add_if_missing(
+            lambda r: (
+                str(r.get("liquidity_tier") or "") in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"}
+                and str(r.get("side") or "") == "SELL"
+                and abs(_f(r.get("daily_change_pct", r.get("session_move_pct")), 0.0)) >= 0.8
+            ),
+            limit=1,
+        )
+        _add_if_missing(
+            lambda r: bool(
+                r.get("early_ignition_detected")
+                or str(r.get("stage") or "").upper()
+                in {"EARLY_RUNNER_SCOUT", "EARLY_STAGE_IGNITION"}
+            ),
             limit=1,
         )
 
@@ -1670,8 +1686,24 @@ def load_historical_edge_bridge(
     return by_sym, provenance
 
 
+def _paper_farm_early_helpers() -> tuple[Any, Any, Any]:
+    """Lazily import early-opportunity helpers from paper_farm to avoid import cycles."""
+    from tier0_sota.live.paper_farm import (
+        _effective_liquidity_dollar_vol,
+        is_early_stage_explosive_runner,
+        is_large_cap_opening_spike,
+    )
+
+    return (
+        _effective_liquidity_dollar_vol,
+        is_large_cap_opening_spike,
+        is_early_stage_explosive_runner,
+    )
+
+
 def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
+    eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
     sym = str(meta.get("symbol") or "").strip().upper()
     px = _safe_finite(
         next(
@@ -1683,7 +1715,10 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
             None,
         )
     )
-    dollar_vol = _safe_finite(meta.get("dollar_vol"))
+    eff_dvol_dec = eff_dvol_fn(meta)
+    dollar_vol = (
+        float(eff_dvol_dec) if eff_dvol_dec is not None else _safe_finite(meta.get("dollar_vol"))
+    )
     if dollar_vol is None:
         dvol_m = _safe_finite(meta.get("cum_dollar_volume_m") or meta.get("dollar_volume_m"))
         if dvol_m is not None:
@@ -1695,11 +1730,11 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
         or (raw_hc.get("historical_edge_tier") if isinstance(raw_hc, Mapping) else "")
         or ""
     ).strip()
-    adverse = bool(
-        meta.get("adverse_selection_watch")
-        or meta.get("adverse_selection_blocked")
-        or hist_tier == "NEGATIVE_PREWALL_EDGE"
+    adverse_watch = bool(
+        meta.get("adverse_selection_watch") or meta.get("adverse_selection_blocked")
     )
+    neg_edge = hist_tier == "NEGATIVE_PREWALL_EDGE" or bool(meta.get("negative_prewall_edge"))
+    opening_spike = bool(opening_spike_fn(meta))
     liq_label = str(meta.get("liquidity_tier") or "").strip().upper()
     is_flagship_or_lc = bool(
         meta.get("is_flagship_liquid")
@@ -1707,7 +1742,8 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
         or liq_label in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"}
     )
     if (
-        adverse
+        adverse_watch
+        or (neg_edge and not opening_spike)
         or px is None
         or px < 10.0
         or dollar_vol is None
@@ -1716,7 +1752,8 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
     ):
         return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
     if (
-        px >= 20.0
+        not neg_edge
+        and px >= 20.0
         and dollar_vol >= 100_000_000.0
         and (spread_bps is None or spread_bps <= 8.0)
         and (is_flagship_or_lc or dollar_vol >= 100_000_000.0)
@@ -1925,46 +1962,66 @@ def evaluate_decisive_moment_and_quality(
 
     raw_score = round(max(0.0, min(100.0, mtf_pts + uv_pts + qual_tech_pts + macro_edge_pts)), 2)
 
+    _, opening_spike_fn, explosive_runner_fn = _paper_farm_early_helpers()
+    opening_spike = bool(opening_spike_fn(meta, mtf_sync=mtf_sync, side=eff_side))
+    explosive_runner = bool(explosive_runner_fn(meta))
+
     disarm_reasons: list[str] = []
-    if spread_bps is not None and spread_bps > 35.0:
+    if spread_bps is not None and spread_bps > 35.0 and not explosive_runner:
         disarm_reasons.append(f"WIDE_SPREAD_NOISE({spread_bps:.1f}bps)")
-    if dollar_vol is not None and dollar_vol < 5_000_000.0:
+    if dollar_vol is not None and dollar_vol < 5_000_000.0 and not explosive_runner:
         disarm_reasons.append(f"ILLIQUID_DOLLAR_VOL(${dollar_vol / 1_000_000.0:.2f}M)")
     if has_mtf_votes and aligned_n is not None and aligned_n < 2 and not is_climax_reverse:
         disarm_reasons.append(f"MTF_CONFLUENCE_WEAK({aligned_n}/5)")
-    if (
+    counter_regime_blocked = (
         sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
         and eff_side == "BUY"
         and not is_inv
         and not is_climax_reverse
-    ) or (sync_state == "STRONG_LONG" and eff_side == "SELL" and not is_climax_reverse):
+    ) or (sync_state == "STRONG_LONG" and eff_side == "SELL" and not is_climax_reverse)
+    if counter_regime_blocked:
         disarm_reasons.append(f"COUNTER_REGIME_NO_EDGE({eff_side}_VS_{sync_state})")
-    if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse:
+    if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse and not opening_spike:
         disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
 
     hard_disarm = bool(disarm_reasons)
-    if hard_disarm and raw_score >= 65.0:
-        raw_score = 62.0
-    if raw_score < 65.0:
-        disarm_reasons.append(f"LOW_DECISIVE_SCORE({raw_score:.1f}<65)")
-
-    if raw_score < 65.0 or hard_disarm:
-        conf_tier = "DISARMED_FALSE_ALARM"
-        setup_mode = "DISARMED_FALSE_ALARM"
+    if (
+        explosive_runner
+        and (quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD" or raw_score < 70.0)
+        and not counter_regime_blocked
+        and not hard_disarm
+    ):
+        raw_score = round(max(raw_score, 66.0), 2)
+        conf_tier = "MICRO_WATCH"
+        setup_mode = "EARLY_RUNNER_SCOUT_SHORT" if eff_side == "SELL" else "EARLY_RUNNER_SCOUT_LONG"
+        quality_tier = "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
     else:
-        conf_tier = (
-            "DECISIVE_TIER_S"
-            if raw_score >= 85.0
-            else ("CONFIDENT_TIER_A" if raw_score >= 70.0 else "MICRO_WATCH")
-        )
-        if is_climax_reverse:
-            setup_mode = (
-                "MTF_DECISIVE_REVERSE_SHORT" if eff_side == "SELL" else "MTF_DECISIVE_REVERSE_LONG"
-            )
+        if hard_disarm and raw_score >= 65.0:
+            raw_score = 62.0
+        if raw_score < 65.0:
+            disarm_reasons.append(f"LOW_DECISIVE_SCORE({raw_score:.1f}<65)")
+
+        if raw_score < 65.0 or hard_disarm:
+            conf_tier = "DISARMED_FALSE_ALARM"
+            setup_mode = "DISARMED_FALSE_ALARM"
         else:
-            setup_mode = (
-                "MTF_CONFIDENT_MOVER_SHORT" if eff_side == "SELL" else "MTF_CONFIDENT_MOVER_LONG"
+            conf_tier = (
+                "DECISIVE_TIER_S"
+                if raw_score >= 85.0
+                else ("CONFIDENT_TIER_A" if raw_score >= 70.0 else "MICRO_WATCH")
             )
+            if is_climax_reverse:
+                setup_mode = (
+                    "MTF_DECISIVE_REVERSE_SHORT"
+                    if eff_side == "SELL"
+                    else "MTF_DECISIVE_REVERSE_LONG"
+                )
+            else:
+                setup_mode = (
+                    "MTF_CONFIDENT_MOVER_SHORT"
+                    if eff_side == "SELL"
+                    else "MTF_CONFIDENT_MOVER_LONG"
+                )
 
     alloc_pct = _decisive_cash_alloc_pct(conf_tier, quality_tier)
     return {
@@ -1973,6 +2030,7 @@ def evaluate_decisive_moment_and_quality(
         "decisive_setup_mode": setup_mode,
         "symbol_quality_tier": quality_tier,
         "recommended_cash_alloc_pct": alloc_pct,
+        "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "disarm_reasons": disarm_reasons,
     }
 
@@ -2290,13 +2348,30 @@ def compute_first_hint_unusual_volume_movers(
             )
         ):
             triggers.append(f"darkpool_trf>={min_darkpool_trf_ratio:g}")
-        if not triggers or dollar_vol < min_dollar_vol:
+        _, _, explosive_runner_fn = _paper_farm_early_helpers()
+        explosive_scout = bool(explosive_runner_fn(row))
+        if not triggers and explosive_scout:
+            triggers.append("early_runner_surge")
+        if not triggers or (
+            dollar_vol < min_dollar_vol and not (explosive_scout and dollar_vol >= 1_500_000.0)
+        ):
             continue
 
         pre_parabolic = (
             min_abs_move_pct <= abs_chg <= max_abs_move_pct
             and px >= min_price
             and (spread_bps is None or spread_bps <= max_spread_bps)
+        )
+        scout_admitted = (not pre_parabolic) and explosive_scout
+        fh_stage = (
+            "FIRST_HINT_UNUSUAL_VOLUME"
+            if pre_parabolic
+            else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
+        )
+        fh_anom_stage = (
+            "FIRST_HINT_PRE_PARABOLIC"
+            if pre_parabolic
+            else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
         )
 
         hist_edge_entry = dict((historical_edge_by_symbol or {}).get(sym) or {})
@@ -2373,11 +2448,10 @@ def compute_first_hint_unusual_volume_movers(
             "tv_symbol": tv_sym,
             "exchange": tv_ex,
             "side": side,
-            "stage": "FIRST_HINT_UNUSUAL_VOLUME" if pre_parabolic else "EXTENDED_UNUSUAL_VOLUME",
-            "anomaly_stage": "FIRST_HINT_PRE_PARABOLIC"
-            if pre_parabolic
-            else "EXTENDED_UNUSUAL_VOLUME",
+            "stage": fh_stage,
+            "anomaly_stage": fh_anom_stage,
             "pre_parabolic": pre_parabolic,
+            "early_stage_opportunity": bool(pre_parabolic or scout_admitted),
             "session": row.get("session"),
             "last_price": round(px, 4),
             "prior_close": row.get("prior_close"),
@@ -2456,11 +2530,15 @@ def compute_first_hint_unusual_volume_movers(
             )
         )
         anomalies.append(record)
-        if pre_parabolic:
+        if pre_parabolic or scout_admitted:
             first_hint.append(record)
             if tod_rvol is not None and tod_rvol >= min_tod_rvol:
                 trigger_counts["tod_rvol"] += 1
-            if vol_buildup is not None and vol_buildup >= min_vol_buildup_ratio:
+            if (
+                vol_buildup is not None
+                and vol_buildup >= min_vol_buildup_ratio
+                and abs_chg >= FIRST_HINT_MIN_VOL_BUILDUP_MOVE_PCT
+            ):
                 trigger_counts["vol_buildup_ratio"] += 1
             if hidden_vol is not None and hidden_vol >= min_hidden_vol_ratio:
                 trigger_counts["hidden_vol_ratio"] += 1
@@ -3942,10 +4020,24 @@ class ExtremeMoverScanner:
                 vwap_dist_pct = (((px / dvwap) - 1.0) * 100.0) if dvwap > 0.0 else None
                 dollar_vol = px * dvol
                 is_flagship = sym in FLAGSHIP_LIQUID_SYMBOLS
+                eff_sweep_dvol = max(dollar_vol, prev_close * pvol * 0.25 if pvol > 0.0 else 0.0)
                 is_large_cap_liquid = (
                     px >= 10.0
                     and dollar_vol >= 10_000_000.0
                     and (spread_bps is None or float(spread_bps) <= 35.0)
+                ) or (
+                    px >= 20.0
+                    and eff_sweep_dvol >= 25_000_000.0
+                    and dvol >= 25_000.0
+                    and abs(daily_pct) >= 0.8
+                    and (spread_bps is None or float(spread_bps) <= 12.0)
+                )
+                is_early_runner_probe = (
+                    px >= 3.0
+                    and dollar_vol >= 1_500_000.0
+                    and dvol >= 100_000.0
+                    and 3.0 <= abs(daily_pct) <= 35.0
+                    and (spread_bps is None or float(spread_bps) <= 120.0)
                 )
                 is_qual = (
                     px >= self.early_mover_min_price
@@ -3955,12 +4047,12 @@ class ExtremeMoverScanner:
                             dvol >= 100_000.0
                             and (
                                 abs(daily_pct) >= 3.0
-                                or (is_large_cap_liquid and abs(daily_pct) >= 1.5)
+                                or (is_large_cap_liquid and abs(daily_pct) >= 0.8)
                             )
                         )
-                        or (is_flagship and px >= 10.0 and abs(daily_pct) >= 1.5)
+                        or (is_flagship and px >= 10.0 and abs(daily_pct) >= 0.8)
                     )
-                )
+                ) or is_early_runner_probe
                 is_first_hint_probe = (
                     px >= FIRST_HINT_MIN_PRICE
                     and dollar_vol >= FIRST_HINT_MIN_DOLLAR_VOL
@@ -4033,6 +4125,8 @@ class ExtremeMoverScanner:
                 "rvol_baseline_source": rvol_baseline_source,
                 "daily_rvol": round(daily_rvol, 2),
                 "tod_rvol": round(tod_rvol, 2),
+                "tod_rvol_expected_frac": round(elapsed_frac, 4),
+                "is_flagship_liquid": sym in FLAGSHIP_LIQUID_SYMBOLS,
                 "dollar_vol": round(dollar_vol, 2),
                 "spread_bps": spread_bps,
                 "split_adjusted": split_adjusted,
@@ -4107,6 +4201,9 @@ class ExtremeMoverScanner:
                 "rvol_baseline_source": rvol_baseline_source,
                 "daily_rvol": round(daily_rvol, 2),
                 "tod_rvol": round(tod_rvol, 2),
+                "tod_rvol_expected_frac": round(elapsed_frac, 4),
+                "is_flagship_liquid": sym in FLAGSHIP_LIQUID_SYMBOLS,
+                "early_ignition_detected": bool(tod_rvol >= 8.0 and abs(daily_pct) >= 2.5),
                 "rvol": round(tod_rvol, 2),
                 "rvol_normalized": round(tod_rvol, 2),
                 "dollar_vol": round(dollar_vol, 2),
@@ -4128,8 +4225,9 @@ class ExtremeMoverScanner:
                 or (daily_pct < 0.0 and -12.0 <= vwap_dist_pct <= 2.5)
             )
             early_move_ok = 3.0 <= abs(daily_pct) < 25.0 and tod_rvol >= 2.0
-            large_cap_early_ok = (
-                is_large_cap_liquid and 1.5 <= abs(daily_pct) < 25.0 and tod_rvol >= 1.5
+            large_cap_early_ok = is_large_cap_liquid and (
+                (1.5 <= abs(daily_pct) < 25.0 and tod_rvol >= 1.5)
+                or (0.8 <= abs(daily_pct) < 25.0 and tod_rvol >= 2.0)
             )
             flagship_early_ok = (
                 sym in FLAGSHIP_LIQUID_SYMBOLS

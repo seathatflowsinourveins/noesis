@@ -39,6 +39,8 @@ from tier0_sota.live.paper_farm import (
 )
 
 ALL_FARM_ACCOUNTS: tuple[str, ...] = (*ALPACA_LANE_PROFILES.keys(), IBKR_PAPER_ACCOUNT)
+LIVE_LANE_PERFORMANCE_MANIFEST_SCHEMA = "tier0.live-lane-performance-manifest.v1"
+LIVE_LANE_PERFORMANCE_MANIFEST_FILENAME = "live_lane_performance_manifest.json"
 _DEC_ZERO = Decimal("0")
 
 
@@ -1799,6 +1801,16 @@ class PaperPerformanceAggregator:
         _atomic_write_json(perf_target, manifest)
         _atomic_write_json(finos_target, finos_doc)
         if output_path is None:
+            _, live_perf_doc = write_live_lane_performance_manifest(
+                self.manifest_dir,
+                paper_perf=manifest,
+                now_utc=datetime.now(UTC),
+            )
+            manifest["live_lane_performance"] = live_perf_doc
+            manifest["unified_performance_scoreboard"] = live_perf_doc.get(
+                "unified_performance_scoreboard", {}
+            )
+            _atomic_write_json(perf_target, manifest)
             from tier0_sota.live.workflow_manifest import (
                 WORKFLOW_MANIFEST_FILENAME,
                 WorkflowManifestV1,
@@ -1822,6 +1834,15 @@ class PaperPerformanceAggregator:
             )
             WorkflowManifestV1.model_validate(wf_doc)
             _atomic_write_json(wf_path, wf_doc)
+        else:
+            live_perf_doc = build_live_lane_performance_manifest(
+                self.manifest_dir, paper_perf=manifest, now_utc=datetime.now(UTC)
+            )
+            manifest["live_lane_performance"] = live_perf_doc
+            manifest["unified_performance_scoreboard"] = live_perf_doc.get(
+                "unified_performance_scoreboard", {}
+            )
+            _atomic_write_json(perf_target, manifest)
         if prom_output_path is not None or otlp_endpoint is not None:
             record_paper_farm_telemetry(
                 manifest, prom_output_path=prom_output_path, otlp_endpoint=otlp_endpoint
@@ -1884,6 +1905,16 @@ def enrich_workflow_compounding_status(
     comp_map["multi_interval_sota_decisions"] = mtf_summary
     if fifo_summary:
         comp_map["fifo_roundtrip_attribution"] = fifo_summary
+    if isinstance(perf, Mapping) and isinstance(
+        perf.get("unified_performance_scoreboard"), Mapping
+    ):
+        comp_map["unified_performance_scoreboard"] = dict(perf["unified_performance_scoreboard"])
+    else:
+        live_perf_file = _read_json_safe(manifest_dir / LIVE_LANE_PERFORMANCE_MANIFEST_FILENAME)
+        if isinstance(live_perf_file.get("unified_performance_scoreboard"), Mapping):
+            comp_map["unified_performance_scoreboard"] = dict(
+                live_perf_file["unified_performance_scoreboard"]
+            )
     workflow_doc["compounding_status"] = comp_map
     return workflow_doc
 
@@ -3026,3 +3057,397 @@ def aggregate_paper_farm_performance(
         prom_output_path=prom_output_path,
         otlp_endpoint=otlp_endpoint,
     )
+
+
+def _resolve_live_manifest_file(
+    manifest_dir: Path, filename: str, live_manifest_dir: Path | None = None
+) -> Path:
+    if live_manifest_dir is not None:
+        return Path(live_manifest_dir) / filename
+    local_live = manifest_dir / "live" / "manifests" / filename
+    if local_live.is_file():
+        return local_live
+    return manifest_dir.parent / "live" / "manifests" / filename
+
+
+def _collect_live_entry_decision_stats(live_duck: Path) -> dict[str, Any]:
+    """Read entry decision lifecycle & close_cause breakdown from live DuckDB read-only."""
+    out: dict[str, Any] = {
+        "present": live_duck.is_file(),
+        "total_decisions": 0,
+        "open_decisions": 0,
+        "closed_decisions": 0,
+        "close_causes": {},
+        "entry_authorities": {},
+    }
+    if not live_duck.is_file():
+        return out
+    with open_bounded_duckdb(live_duck, read_only=True) as conn:
+        tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+        if "paper_entry_decisions" not in tables:
+            return out
+        cols = {
+            row[1] for row in conn.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
+        }
+        cnt_row = conn.execute(
+            "SELECT COUNT(*), "
+            "SUM(CASE WHEN closed_at IS NULL THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN closed_at IS NOT NULL THEN 1 ELSE 0 END) "
+            "FROM paper_entry_decisions"
+        ).fetchone()
+        if cnt_row:
+            out["total_decisions"] = int(cnt_row[0] or 0)
+            out["open_decisions"] = int(cnt_row[1] or 0)
+            out["closed_decisions"] = int(cnt_row[2] or 0)
+        if "close_cause" in cols:
+            causes: dict[str, int] = {}
+            for raw_c, n in conn.execute(
+                "SELECT coalesce(close_cause, 'NULL'), COUNT(*) "
+                "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
+                "GROUP BY 1 ORDER BY 2 DESC, 1 ASC"
+            ).fetchall():
+                causes[str(raw_c)] = int(n or 0)
+            out["close_causes"] = causes
+        if "entry_authority" in cols:
+            auths: dict[str, int] = {}
+            for raw_a, n in conn.execute(
+                "SELECT coalesce(entry_authority, 'UNKNOWN'), COUNT(*) "
+                "FROM paper_entry_decisions GROUP BY 1 ORDER BY 2 DESC, 1 ASC"
+            ).fetchall():
+                auths[str(raw_a)] = int(n or 0)
+            out["entry_authorities"] = auths
+    return out
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _opt_num_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def build_unified_performance_scoreboard(
+    manifest_dir: Path,
+    *,
+    live_perf: Mapping[str, Any] | None = None,
+    paper_perf: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Consolidate LIVE, PAPER, prewall SIM, and COMPOUNDING KPIs with fail-closed nulls."""
+    p_doc = (
+        dict(paper_perf)
+        if isinstance(paper_perf, Mapping)
+        else _read_json_safe(manifest_dir / "paper_farm_live_performance_manifest.json")
+    )
+    p_sum = _as_mapping(p_doc.get("summary"))
+    p_tca = _as_mapping(p_doc.get("tca_summary"))
+    live_t1 = _read_json_safe(manifest_dir / "live_account_tier1_telemetry_manifest.json")
+    ibkr_doc = _read_json_safe(manifest_dir / "ibkr_du_4002_live_automation_status.json")
+
+    lp = dict(live_perf) if isinstance(live_perf, Mapping) else {}
+    live_sec = {
+        "present": bool(lp.get("present") or live_t1),
+        "account": "ALPACA_LIVE1",
+        "equity_usd": lp.get("equity_usd"),
+        "cash_usd": lp.get("cash_usd"),
+        "cash_utilization_pct": lp.get("cash_utilization_pct"),
+        "buying_power_usd": lp.get("buying_power_usd"),
+        "open_positions_count": lp.get("open_positions_count"),
+        "unrealized_pl_usd": lp.get("unrealized_pl_usd"),
+        "realized_pnl_usd": lp.get("realized_pnl_usd"),
+        "roundtrips": lp.get("roundtrips"),
+        "win_rate": lp.get("win_rate"),
+        "profit_factor": lp.get("profit_factor"),
+        "tca_fills_count": lp.get("tca_fills_count"),
+        "mean_is_bps": lp.get("mean_is_bps"),
+        "unprotected_shares_count": lp.get("unprotected_shares_count"),
+        "all_shares_protected": lp.get("all_shares_protected"),
+        "broker_ratelimit_limit": lp.get("broker_ratelimit_limit"),
+        "broker_ratelimit_remaining": lp.get("broker_ratelimit_remaining"),
+        "rpm_governor_mode": lp.get("rpm_governor_mode"),
+        "dynamic_confidence_sizing_enabled": lp.get("dynamic_confidence_sizing_enabled"),
+        "auto_leverage_high_confidence_enabled": lp.get("auto_leverage_high_confidence_enabled"),
+        "pyramid_tranches_executed_total": lp.get("pyramid_tranches_executed_total"),
+    }
+
+    p_lanes = _as_mapping(p_doc.get("per_lane"))
+    p_cash_vals = [
+        _opt_num_float(v.get("cash"))
+        for v in p_lanes.values()
+        if isinstance(v, Mapping) and _opt_num_float(v.get("cash")) is not None
+    ]
+    p_eq_vals = [
+        _opt_num_float(v.get("equity"))
+        for v in p_lanes.values()
+        if isinstance(v, Mapping) and _opt_num_float(v.get("equity")) is not None
+    ]
+    paper_eq_sum = round(sum(v for v in p_eq_vals if v is not None), 2) if p_eq_vals else None
+    paper_cash_sum = round(sum(v for v in p_cash_vals if v is not None), 2) if p_cash_vals else None
+    paper_util_pct = (
+        round(max(0.0, (paper_eq_sum - paper_cash_sum) / paper_eq_sum * 100.0), 2)
+        if paper_eq_sum and paper_cash_sum is not None
+        else None
+    )
+    paper_sec = {
+        "present": bool(p_doc),
+        "generated_at_utc": p_doc.get("generated_at_utc"),
+        "execution_status": p_doc.get("execution_status"),
+        "combined_equity_usd": paper_eq_sum,
+        "cash_utilization_pct": paper_util_pct,
+        "unrealized_pl_usd": p_sum.get("unrealized_pnl_usd"),
+        "realized_pnl_usd": p_sum.get("realized_pnl_usd"),
+        "roundtrips": p_sum.get("roundtrips"),
+        "win_rate": p_sum.get("win_rate"),
+        "profit_factor": p_sum.get("profit_factor"),
+        "tca_fills_count": p_tca.get("tca_fills_count"),
+        "mean_is_bps": p_tca.get("mean_is_bps"),
+        "active_ready_rpm": p_doc.get("active_ready_rpm"),
+        "ibkr_gateway_ready": bool(ibkr_doc.get("ready") is True),
+    }
+
+    unified_bt = _read_json_safe(manifest_dir / "unified_sota_backtest_manifest.json")
+    sim_cov = _read_json_safe(manifest_dir / "sim_backtest_coverage_manifest.json")
+    mtf_play = _read_json_safe(manifest_dir / "prewall_mtf_volume_leverage_playback_study.json")
+    em_tune = _read_json_safe(manifest_dir / "early_mover_tuning_manifest.json")
+    latest_dossier: dict[str, Any] = {}
+    for hname in (
+        "h122_prewall_dossier.json",
+        "h121_prewall_dossier.json",
+        "h120_prewall_dossier.json",
+        "h119_prewall_dossier.json",
+    ):
+        cand = _read_json_safe(manifest_dir / hname)
+        if cand:
+            latest_dossier = cand
+            break
+    em_best_raw = em_tune.get("best_trial_number")
+    em_best = (
+        int(em_best_raw)
+        if isinstance(em_best_raw, int) and not isinstance(em_best_raw, bool)
+        else None
+    )
+    sim_sec = {
+        "present": bool(unified_bt or sim_cov or mtf_play or em_tune or latest_dossier),
+        "prewall_cutoff_iso": (
+            unified_bt.get("prewall_cutoff_iso")
+            or mtf_play.get("prewall_cutoff_iso")
+            or em_tune.get("prewall_cutoff_iso")
+            or latest_dossier.get("prewall_cutoff_iso")
+        ),
+        "unified_backtest_generated_at_utc": unified_bt.get("generated_at_utc"),
+        "risk_kernel_sha256_match": (
+            unified_bt.get("risk_kernel_sha256_match")
+            if unified_bt
+            else sim_cov.get("risk_kernel_sha256_match")
+        ),
+        "sim_coverage_present": bool(sim_cov),
+        "mtf_playback_present": bool(mtf_play),
+        "mtf_playback_generated_at_utc": mtf_play.get("generated_at_utc"),
+        "early_mover_tuning_present": bool(em_tune),
+        "early_mover_trials_total": em_tune.get("trials_total"),
+        "early_mover_best_trial": em_best,
+        "latest_dossier_id": latest_dossier.get("hypothesis_id"),
+        "latest_dossier_verdict": latest_dossier.get("verdict"),
+        "latest_dossier_per_leg_verdict": latest_dossier.get("per_leg_verdict"),
+    }
+
+    comp_doc = _read_json_safe(manifest_dir / "nonstop_compounding_loop_status.json")
+    comp_tot = _as_mapping(comp_doc.get("compounding_totals"))
+    tca_cal = _read_json_safe(manifest_dir / "tca_calibration_manifest.json")
+    comp_sec = {
+        "present": bool(comp_doc),
+        "completed_at_utc": comp_doc.get("completed_at_utc"),
+        "iteration": comp_doc.get("iteration"),
+        "overall_verdict": comp_doc.get("overall_verdict"),
+        "cycles_completed": comp_tot.get("cycles_completed"),
+        "optuna_trials_total": comp_tot.get("optuna_trials_total"),
+        "mlflow_runs_logged": comp_tot.get("mlflow_runs_logged"),
+        "tca_rows_calibrated": comp_tot.get("tca_rows_calibrated"),
+        "xerj_lessons_pushed": comp_tot.get("xerj_lessons_pushed"),
+        "risk_kernel_sha256_ok": comp_doc.get("risk_kernel_sha256_ok"),
+        "tca_calibration_generated_at_utc": tca_cal.get("generated_at_utc"),
+    }
+    return {
+        "live": live_sec,
+        "paper": paper_sec,
+        "sim": sim_sec,
+        "compounding": comp_sec,
+    }
+
+
+def build_live_lane_performance_manifest(
+    manifest_dir: Path,
+    *,
+    live_manifest_dir: Path | None = None,
+    paper_perf: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Build ``tier0.live-lane-performance-manifest.v1`` cleanly with zero fabrication."""
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    m_dir = Path(manifest_dir)
+    live_t1 = _read_json_safe(m_dir / "live_account_tier1_telemetry_manifest.json")
+    live_exec = _read_json_safe(
+        _resolve_live_manifest_file(m_dir, "paper_farm_execution_status.json", live_manifest_dir)
+    )
+    live_cov = _read_json_safe(
+        _resolve_live_manifest_file(m_dir, "lossless_coverage_manifest.json", live_manifest_dir)
+    )
+    live_promo = _read_json_safe(
+        _resolve_live_manifest_file(m_dir, "live_promotion_state.json", live_manifest_dir)
+    )
+    live_duck = (
+        Path(live_manifest_dir) / "paper_lane_live1.duckdb"
+        if live_manifest_dir is not None
+        else _resolve_live_lane_duckdb_path(m_dir)
+    )
+    live_fifo = _collect_live_1share_performance(
+        Path(live_manifest_dir)
+        if live_manifest_dir is not None
+        and (Path(live_manifest_dir) / "paper_lane_live1.duckdb").is_file()
+        else m_dir
+    )
+    if live_manifest_dir is not None and live_duck.is_file():
+        duck_counts = _read_duckdb_counts(live_duck)
+        live_fifo = {
+            "present": True,
+            "account": "ALPACA_LIVE1",
+            "tca_fills_count": int(duck_counts["tca_fills_count"]),
+            "mean_is_bps": round(float(_mean_decimal(duck_counts["tca_is_bps"])), 6),
+            **compute_fifo_roundtrip_attribution(duck_counts["tca_fill_details"]),
+        }
+    decision_stats = _collect_live_entry_decision_stats(live_duck)
+
+    acct_map = _as_mapping(live_t1.get("account"))
+    equity_usd = _opt_num_float(acct_map.get("equity", live_t1.get("equity")))
+    cash_usd = _opt_num_float(acct_map.get("cash", live_t1.get("cash")))
+    buying_power_usd = _opt_num_float(acct_map.get("buying_power", live_t1.get("buying_power")))
+    positions_raw = live_t1.get("open_positions")
+    open_positions = (
+        [p for p in positions_raw if isinstance(p, Mapping)]
+        if isinstance(positions_raw, list)
+        else []
+    )
+    gross_exposure_usd = round(
+        sum(abs(_opt_num_float(p.get("market_value")) or 0.0) for p in open_positions),
+        2,
+    )
+    unrealized_pl_usd = (
+        round(sum(_opt_num_float(p.get("unrealized_pl")) or 0.0 for p in open_positions), 2)
+        if open_positions
+        else 0.0
+    )
+    idle_cash_usd = round(max(0.0, cash_usd), 2) if cash_usd is not None else None
+    cash_util_pct = (
+        round(max(0.0, (equity_usd - cash_usd) / equity_usd * 100.0), 2)
+        if equity_usd and cash_usd is not None
+        else None
+    )
+    idle_cash_pct = round(max(0.0, 100.0 - cash_util_pct), 2) if cash_util_pct is not None else None
+
+    rb_root = _as_mapping(live_exec.get("rate_budget_live_rpm"))
+    rb_exec = _as_mapping(rb_root.get("per_account"))
+    rb_live_acct = _as_mapping(rb_exec.get("ALPACA_LIVE1"))
+    rb_t1 = _as_mapping(live_t1.get("rate_budget"))
+    broker_limit = rb_live_acct.get(
+        "observed_broker_ratelimit_limit", rb_t1.get("broker_ratelimit_limit")
+    )
+    broker_rem = rb_live_acct.get(
+        "observed_broker_ratelimit_remaining", rb_t1.get("broker_ratelimit_remaining")
+    )
+    counters = _as_mapping(rb_live_acct.get("counters"))
+
+    live_summary = {
+        "present": bool(live_t1 or live_exec or live_fifo.get("present")),
+        "account": "ALPACA_LIVE1",
+        "execution_status": live_exec.get("status"),
+        "active_session": live_exec.get("active_session") or live_t1.get("active_session"),
+        "equity_usd": equity_usd,
+        "cash_usd": cash_usd,
+        "idle_cash_usd": idle_cash_usd,
+        "idle_cash_pct": idle_cash_pct,
+        "cash_utilization_pct": cash_util_pct,
+        "gross_exposure_usd": gross_exposure_usd,
+        "buying_power_usd": buying_power_usd,
+        "open_positions_count": (
+            len(open_positions)
+            if isinstance(positions_raw, list)
+            else live_t1.get("live_open_positions_count")
+        ),
+        "unrealized_pl_usd": unrealized_pl_usd if isinstance(positions_raw, list) else None,
+        "realized_pnl_usd": live_fifo.get("realized_pnl_usd"),
+        "roundtrips": live_fifo.get("roundtrips"),
+        "win_rate": live_fifo.get("win_rate"),
+        "profit_factor": live_fifo.get("profit_factor"),
+        "tca_fills_count": live_fifo.get("tca_fills_count"),
+        "mean_is_bps": live_fifo.get("mean_is_bps"),
+        "unprotected_shares_count": live_cov.get("unprotected_shares_count"),
+        "all_shares_protected": live_cov.get("all_shares_protected"),
+        "broker_ratelimit_limit": broker_limit,
+        "broker_ratelimit_remaining": broker_rem,
+        "rpm_governor_mode": rb_live_acct.get("rpm_governor_mode"),
+        "rate_limit_tier_mismatch": bool(rb_live_acct.get("rate_limit_tier_mismatch")),
+        "dynamic_confidence_sizing_enabled": bool(
+            live_exec.get("dynamic_confidence_sizing_enabled")
+        ),
+        "auto_leverage_high_confidence_enabled": bool(
+            live_exec.get("auto_leverage_high_confidence_enabled")
+        ),
+        "pyramid_tranches_executed_total": int(
+            live_exec.get("pyramid_tranches_executed_total")
+            or counters.get("pyramid_tranches_executed")
+            or 0
+        ),
+    }
+
+    scoreboard = build_unified_performance_scoreboard(
+        m_dir, live_perf=live_summary, paper_perf=paper_perf
+    )
+    return {
+        "schema_version": LIVE_LANE_PERFORMANCE_MANIFEST_SCHEMA,
+        "generated_at_utc": now.isoformat(),
+        "account": "ALPACA_LIVE1",
+        "paper_only": False,
+        "live_execution_enabled": bool(live_exec.get("live_execution_enabled") is True),
+        "unprotected_shares_count": live_cov.get("unprotected_shares_count"),
+        "all_shares_protected": live_cov.get("all_shares_protected"),
+        "cash_utilization_pct": cash_util_pct,
+        "idle_cash_usd": idle_cash_usd,
+        "idle_cash_pct": idle_cash_pct,
+        "live_summary": live_summary,
+        "fifo_attribution": live_fifo,
+        "entry_decision_lifecycle": decision_stats,
+        "open_positions": open_positions,
+        "promotion_state": live_promo,
+        "unified_performance_scoreboard": scoreboard,
+    }
+
+
+def write_live_lane_performance_manifest(
+    manifest_dir: Path,
+    *,
+    live_manifest_dir: Path | None = None,
+    output_path: Path | None = None,
+    paper_perf: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Build and atomically write ``live_lane_performance_manifest.json``."""
+    m_dir = Path(manifest_dir)
+    payload = build_live_lane_performance_manifest(
+        m_dir,
+        live_manifest_dir=live_manifest_dir,
+        paper_perf=paper_perf,
+        now_utc=now_utc,
+    )
+    target = (
+        Path(output_path)
+        if output_path is not None
+        else m_dir / LIVE_LANE_PERFORMANCE_MANIFEST_FILENAME
+    )
+    _atomic_write_json(target, payload)
+    return target, payload

@@ -74,6 +74,7 @@ from tier0_sota.live.paper_farm import (
     has_causal_structural_trigger,
     is_causal_neutral_admission,
     is_confidence_scaled_live_origin,
+    is_live_auto_leverage_high_confidence_enabled,
     is_live_dynamic_confidence_sizing_enabled,
     is_live_micro_1share_enabled,
     is_micro_live_origin,
@@ -82,6 +83,7 @@ from tier0_sota.live.paper_farm import (
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
     resolve_dynamic_confidence_sizing,
+    resolve_effective_rpm_governor,
     resolve_lane_entry_plan,
     resolve_live_confidence_bounds,
     resolve_mtf_sync_context,
@@ -137,6 +139,125 @@ DEFAULT_VALKEY_PORT = 6379
 DEFAULT_VALKEY_EXECUTION_CHANNEL = "tier0:live:execution"
 _VALKEY_FORBIDDEN_PORTS = frozenset({4001, 7496, 8798, 8796})
 ADVERSE_BELOW_ENTRY_MIN_TICKS = 3
+LIVE_TCA_SYNC_INTERVAL_SECS = 30.0
+
+
+def _merge_scanner_candidate_rows(
+    doc: Mapping[str, Any],
+    *,
+    default_session: str = "RTH",
+) -> dict[str, dict[str, Any]]:
+    """Merge ``entries`` with ``first_hint_unusual_volume_movers`` & ``early_stage_ignition_movers``."""  # noqa: E501
+    rows: dict[str, dict[str, Any]] = {}
+    for raw in doc.get("entries") or ():
+        if not isinstance(raw, Mapping):
+            continue
+        sym = str(raw.get("symbol") or "").strip().upper()
+        if sym and sym not in rows:
+            rows[sym] = dict(raw) | {"symbol": sym}
+    fallback_gen = doc.get("generated_at_utc")
+    for pool_key, src_tag in (
+        ("first_hint_unusual_volume_movers", "first_hint"),
+        ("early_stage_ignition_movers", "early_stage_ignition"),
+    ):
+        for raw in doc.get(pool_key) or ():
+            if not isinstance(raw, Mapping):
+                continue
+            sym = str(raw.get("symbol") or "").strip().upper()
+            if not sym or sym in rows:
+                continue
+            item = dict(raw)
+            item["symbol"] = sym
+            raw_side = str(item.get("side") or "").strip().upper()
+            if raw_side not in {"BUY", "SELL"}:
+                raw_chg = item.get("daily_change_pct")
+                if raw_chg is None:
+                    raw_chg = item.get("session_move_pct")
+                try:
+                    chg_f = float(raw_chg) if raw_chg is not None else 0.0
+                except (TypeError, ValueError):
+                    chg_f = 0.0
+                item["side"] = "SELL" if chg_f < 0.0 else "BUY"
+            else:
+                item["side"] = raw_side
+            if not item.get("session"):
+                item["session"] = default_session
+            if not item.get("bar_close_utc") and fallback_gen is not None:
+                item["bar_close_utc"] = fallback_gen
+            item["extreme_mover_eligible"] = True
+            item["_early_pool_source"] = src_tag
+            raw_natr = item.get("natr_pct")
+            natr_ok = False
+            if raw_natr not in (None, "") and not isinstance(raw_natr, bool):
+                try:
+                    natr_f = float(raw_natr)
+                    natr_ok = math.isfinite(natr_f) and natr_f > 0.0
+                except (TypeError, ValueError):
+                    natr_ok = False
+            if not natr_ok:
+                item["natr_pct"] = 0.015
+            rows[sym] = item
+    return rows
+
+
+def _sync_lane_ratelimit_from_telemetry(
+    lane: AlpacaPaperLane,
+    evidence_dir: Path,
+    *,
+    max_age_secs: float = 120.0,
+) -> None:
+    """Fallback refresh of observed broker rate-limit headers from fresh Tier-1 telemetry."""
+    if lane.environment != "LIVE":
+        return
+    if (
+        lane.observed_broker_ratelimit_updated_mono > 0.0
+        and (time.monotonic() - lane.observed_broker_ratelimit_updated_mono) < 60.0
+    ):
+        return
+    t1_path = evidence_dir / "live_account_tier1_telemetry_manifest.json"
+    if not t1_path.is_file():
+        return
+    try:
+        doc = json.loads(t1_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(doc, Mapping):
+        return
+    gen_raw = doc.get("generated_at_utc")
+    if isinstance(gen_raw, str) and gen_raw.strip():
+        try:
+            gen_dt = datetime.fromisoformat(gen_raw)
+            if gen_dt.tzinfo is None:
+                gen_dt = gen_dt.replace(tzinfo=UTC)
+            age_s = (datetime.now(UTC) - gen_dt).total_seconds()
+            if age_s < -60.0 or age_s > max_age_secs:
+                return
+        except ValueError:
+            return
+    rb = doc.get("rate_budget")
+    rb_map: Mapping[str, Any] = rb if isinstance(rb, Mapping) else {}
+    raw_lim = rb_map.get("broker_ratelimit_limit", doc.get("broker_ratelimit_limit"))
+    raw_rem = rb_map.get("broker_ratelimit_remaining", doc.get("broker_ratelimit_remaining"))
+    if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) and raw_lim > 0:
+        lane.observed_broker_ratelimit_limit = raw_lim
+    if isinstance(raw_rem, int) and not isinstance(raw_rem, bool) and raw_rem >= 0:
+        lane.observed_broker_ratelimit_remaining = raw_rem
+
+
+def _normalize_guard_entry_authority(
+    raw: Any,
+    *,
+    default: EntryAuthority = "AUTONOMOUS",
+) -> EntryAuthority:
+    """Map persisted authority tokens (incl. legacy OWNER_ADOPTED) to canonical EntryAuthority."""
+    val = str(raw or "").strip().upper()
+    if val in {"OWNER_LINEAGE", _OWNER_ADOPTED_AUTHORITY}:
+        return "OWNER_LINEAGE"
+    if val == "OPERATOR_CONFIRMED":
+        return "OPERATOR_CONFIRMED"
+    if val == "AUTONOMOUS":
+        return "AUTONOMOUS"
+    return default
 
 
 def _format_micro_live_origin(origin: str) -> str:
@@ -663,9 +784,16 @@ def _lane_trailing_modify_cadence_secs(
     fast_sell_armed: bool = False,
     remaining_rpm: int | None = None,
 ) -> float:
-    """Adaptive sub-second trailing cadence; steps back to 1.0s when RPM drops < 400."""
+    """Adaptive sub-second trailing cadence; clamps cleanly to observed broker rate-limit."""
     if lane is None:
         return STOP_REPLACE_MIN_INTERVAL_SECS
+    obs_lim = getattr(lane, "observed_broker_ratelimit_limit", None)
+    obs_rem = getattr(lane, "observed_broker_ratelimit_remaining", None)
+    if (isinstance(obs_lim, int) and not isinstance(obs_lim, bool) and 0 < obs_lim <= 250) or (
+        isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem < 40
+    ):
+        gov = resolve_effective_rpm_governor(lane)
+        return float(gov["ratchet_cadence_secs"])
     if remaining_rpm is not None and remaining_rpm < DYNAMIC_RATCHET_MIN_REMAINING_RPM:
         return STOP_REPLACE_MIN_INTERVAL_SECS
     if lane.environment == "LIVE":
@@ -1270,8 +1398,14 @@ class Guard:
     crash_detected: bool = False
     conviction_score: Decimal | None = None
     realized_vol_annual: Decimal | None = None
-    target_vol_annual: Decimal = Decimal("0.20")
+    target_vol_annual: Decimal = Decimal("0.45")
     reconcile_reverse_decision: dict[str, Any] | None = None
+    confidence_tier: str | None = None
+    symbol_quality_tier: str | None = None
+    decisive_confidence_score: Decimal | None = None
+    entry_authority: EntryAuthority = "AUTONOMOUS"
+    early_stage_opportunity: bool = False
+    mtf_sync_state: str | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -1758,6 +1892,15 @@ class Guard:
             "regime_flip_generations": int(self.regime_flip_generations),
             "regime_flip_flatten": bool(self.regime_flip_flatten),
             "entry_origin": self.entry_origin,
+            "entry_authority": self.entry_authority,
+            "confidence_tier": self.confidence_tier,
+            "symbol_quality_tier": self.symbol_quality_tier,
+            "decisive_confidence_score": (
+                float(self.decisive_confidence_score)
+                if self.decisive_confidence_score is not None
+                else None
+            ),
+            "early_stage_opportunity": bool(self.early_stage_opportunity),
             "adverse_below_entry_cut": bool(self.adverse_below_entry_cut),
             "adverse_below_entry_ticks": int(self.adverse_below_entry_ticks),
             "adverse_cut_trigger_px": (
@@ -2235,13 +2378,14 @@ class Guard:
                 if 0 <= (datetime.now(UTC) - filled_utc).total_seconds() < _FRESH_FILL_SETTLE_SECS:
                     return
         self.lifecycle_closed = True
+        fallback_cause = self.trigger_cause or "NATIVE_STOP_OR_EXTERNAL_CLOSE"
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
             db.execute(
                 "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
                 "active_stop=?, close_cause=coalesce(close_cause, ?) "
                 "WHERE client_order_id=? AND closed_at IS NULL",
-                [float(self.stop), self.trigger_cause or None, self.client_id],
+                [float(self.stop), fallback_cause, self.client_id],
             )
 
     def _cancel_open_orders_on_side(
@@ -4134,12 +4278,43 @@ def _sync_guard_pyramid_metadata(
         guard.crash_detected = bool(crash_detected)
     if stress_vix_level is not None and stress_vix_level.is_finite() and stress_vix_level >= 0:
         guard.stress_vix_level = stress_vix_level
+    if guard.realized_vol_annual is None and guard.natr.is_finite() and guard.natr > Decimal("0"):
+        guard.realized_vol_annual = min(
+            Decimal("1.50"), max(Decimal("0.10"), guard.natr * Decimal("15.8745"))
+        )
     if not isinstance(row_meta, Mapping):
         return
     if "_macro_regime" in row_meta and row_meta["_macro_regime"] is not None:
         guard.macro_regime = int(row_meta["_macro_regime"])
     if "crash_detected" in row_meta and row_meta["crash_detected"] is not None:
         guard.crash_detected = bool(row_meta["crash_detected"])
+    dec_meta = row_meta.get("_decisive_decision")
+    dec_map: Mapping[str, Any] = dec_meta if isinstance(dec_meta, Mapping) else row_meta
+    raw_conf_tier = dec_map.get("confidence_tier") or row_meta.get("confidence_tier")
+    if raw_conf_tier:
+        guard.confidence_tier = str(raw_conf_tier).strip().upper()
+    raw_qual_tier = dec_map.get("symbol_quality_tier") or row_meta.get("symbol_quality_tier")
+    if raw_qual_tier:
+        guard.symbol_quality_tier = str(raw_qual_tier).strip().upper()
+    if bool(dec_map.get("early_stage_opportunity") or row_meta.get("early_stage_opportunity")):
+        guard.early_stage_opportunity = True
+    mtf_sync_doc = row_meta.get("_mtf_sync_doc")
+    if isinstance(mtf_sync_doc, Mapping) and mtf_sync_doc.get("mtf_sync_state"):
+        guard.mtf_sync_state = str(mtf_sync_doc["mtf_sync_state"]).strip().upper()
+    elif row_meta.get("mtf_sync_state"):
+        guard.mtf_sync_state = str(row_meta["mtf_sync_state"]).strip().upper()
+    raw_dec_score = dec_map.get("decisive_confidence_score") or row_meta.get(
+        "decisive_confidence_score"
+    )
+    if raw_dec_score not in (None, "") and not isinstance(raw_dec_score, bool):
+        try:
+            d_sc = Decimal(str(raw_dec_score))
+            if d_sc.is_finite() and d_sc >= Decimal("0"):
+                guard.decisive_confidence_score = d_sc
+                if guard.conviction_score is None:
+                    guard.conviction_score = d_sc
+        except (InvalidOperation, ValueError):
+            pass
     raw_vix = row_meta.get("stress_vix_level")
     if raw_vix not in (None, "") and not isinstance(raw_vix, bool):
         try:
@@ -5572,14 +5747,33 @@ def _pyramid_in_memory_preflight_reason(
     is_proxy_sym, _, _ = conviction._lookup_proxy_leverage(sym, None)
     if is_proxy_sym:
         return "LEVERAGED_ETF_PYRAMID_FORBIDDEN", {}
+    if guard.confidence_tier is not None and guard.confidence_tier != "DECISIVE_TIER_S":
+        return "LOW_CONFIDENCE_PYRAMID_FORBIDDEN", {}
+    if (
+        guard.symbol_quality_tier is not None
+        and guard.symbol_quality_tier != "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    ):
+        return "NON_TIER1_PYRAMID_FORBIDDEN", {}
+    sync_up = str(guard.mtf_sync_state or "").strip().upper()
+    long_aligned = macro_literal == 1 or (
+        macro_literal == 0 and sync_up in {"STRONG_LONG", "PULLBACK_LONG_DIP"}
+    )
+    short_aligned = macro_literal == -1 or (
+        macro_literal == 0 and sync_up in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
+    )
     if (
         eff_crash
-        or (guard.side == "LONG" and macro_literal != 1)
-        or (guard.side == "SHORT" and macro_literal != -1)
+        or (guard.side == "LONG" and not long_aligned)
+        or (guard.side == "SHORT" and not short_aligned)
         or (eff_vix is not None and eff_vix >= Decimal("25"))
     ):
         return "REGIME_OR_STRESS_VETO", {}
-    if eff_conv < conviction.MIN_PROXY_CONVICTION_SCORE:
+    min_conv = (
+        Decimal("85")
+        if guard.confidence_tier is not None
+        else conviction.MIN_PROXY_CONVICTION_SCORE
+    )
+    if eff_conv < min_conv:
         return "CONVICTION_BELOW_THRESHOLD", {}
     if eff_tvol / eff_rvol <= Decimal("1"):
         return "REALIZED_VOL_EXCEEDS_TARGET", {}
@@ -5711,7 +5905,9 @@ def execute_house_money_pyramid_tranche(
     eff_realized: Decimal = pre_ctx["eff_realized"]
 
     authority: EntryAuthority = (
-        "OWNER_LINEAGE" if entry_authority == "OWNER_LINEAGE" else "AUTONOMOUS"
+        entry_authority
+        if entry_authority in {"OWNER_LINEAGE", "OPERATOR_CONFIRMED"}
+        else "AUTONOMOUS"
     )
     leg_merit = False
     capital_step: dict[str, Any] | None = None
@@ -5729,6 +5925,12 @@ def execute_house_money_pyramid_tranche(
             capital_step = _extract_valid_capital_step(merit_detail, leg)
             if capital_step is None:
                 return _blocked("HOLD_LIVE_CAPITAL_STEP_INVALID")
+        elif authority == "OPERATOR_CONFIRMED":
+            if not is_live_auto_leverage_high_confidence_enabled():
+                return _blocked("HOLD_LIVE_AUTO_LEVERAGE_DISABLED")
+            hold_reason = lane.entry_hold_reason("OPERATOR_CONFIRMED_ENTRY")
+            if hold_reason is not None:
+                return _blocked(hold_reason)
         else:
             hold_reason = lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")
             if hold_reason is not None:
@@ -5963,6 +6165,9 @@ def execute_house_money_pyramid_tranche(
                 (new_whole_qty, guard.client_id),
             )
     lane.counters["house_money_pyramids"] = lane.counters.get("house_money_pyramids", 0) + 1
+    lane.counters["pyramid_tranches_executed"] = (
+        lane.counters.get("pyramid_tranches_executed", 0) + 1
+    )
     lane.counters["orders_submitted"] = lane.counters.get("orders_submitted", 0) + 1
 
     pooled_stop_req = StopOrderRequest(
@@ -6443,6 +6648,7 @@ def adopt_unmanaged_broker_positions(
                 lifecycle_id=lifecycle_id,
                 adoption_anchor_price=anchor_px,
                 fractional_remainder=abs_qty - whole_qty,
+                entry_authority="OWNER_LINEAGE",
             )
             guards[sym] = guard
             adopted.append(guard)
@@ -6508,6 +6714,19 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     # survive a rebuild, so a bounded ladder cannot start over on every reconcile.
     if guard.adoption_anchor_price is None:
         guard.adoption_anchor_price = prev.adoption_anchor_price
+    if guard.confidence_tier is None and prev.confidence_tier is not None:
+        guard.confidence_tier = prev.confidence_tier
+    if guard.symbol_quality_tier is None and prev.symbol_quality_tier is not None:
+        guard.symbol_quality_tier = prev.symbol_quality_tier
+    if guard.decisive_confidence_score is None and prev.decisive_confidence_score is not None:
+        guard.decisive_confidence_score = prev.decisive_confidence_score
+    if guard.mtf_sync_state is None and prev.mtf_sync_state is not None:
+        guard.mtf_sync_state = prev.mtf_sync_state
+    guard.early_stage_opportunity = bool(
+        guard.early_stage_opportunity or prev.early_stage_opportunity
+    )
+    if guard.entry_authority == "AUTONOMOUS" and prev.entry_authority != "AUTONOMOUS":
+        guard.entry_authority = prev.entry_authority
     if prev._synthetic_parent and not guard._synthetic_parent:
         guard._synthetic_parent = True
         guard.parent = prev.parent
@@ -6613,8 +6832,9 @@ def _close_flipped_lifecycle(
                 raise
     with open_bounded_duckdb(lane.duckdb_path) as db:
         db.execute(
-            "UPDATE paper_entry_decisions SET closed_at=current_timestamp WHERE client_order_id=?",
-            [cid],
+            "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
+            "close_cause=coalesce(close_cause, ?) WHERE client_order_id=?",
+            ["SIDE_FLIP_REBUILD", cid],
         )
     lane.counters["side_flip_rebuilds"] = lane.counters.get("side_flip_rebuilds", 0) + 1
     LOG.warning(
@@ -6637,7 +6857,9 @@ def _close_flat_entry_decision(
     prev_guard_row = prev_map.get(sym)
     same_cid_prev = prev_guard_row is not None and prev_guard_row.client_id == cid
     prev_cause = (
-        prev_guard_row.trigger_cause if same_cid_prev and prev_guard_row.trigger_cause else None
+        prev_guard_row.trigger_cause
+        if same_cid_prev and prev_guard_row.trigger_cause
+        else "NATIVE_STOP_OR_EXTERNAL_CLOSE"
     )
     prev_stop_f = float(prev_guard_row.stop) if same_cid_prev else None
     with open_bounded_duckdb(lane.duckdb_path) as db:
@@ -6668,7 +6890,8 @@ def restore_guards(
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
-                "natr_pct,session,exit_triggered,origin,adoption_anchor_price,strategy_assignment "
+                "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
+                "strategy_assignment,entry_authority,macro_regime "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             ).fetchall()
         lane_open_orders: list[Any] | None = None
@@ -6684,6 +6907,8 @@ def restore_guards(
             origin,
             anchor,
             assignment,
+            entry_auth,
+            row_macro_regime,
         ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
                 "adopted-"
@@ -6752,6 +6977,10 @@ def restore_guards(
                     lifecycle_id=str(cid).rsplit("-", 1)[-1],
                     adoption_anchor_price=anchor_px,
                     fractional_remainder=abs_qty - whole_qty,
+                    entry_authority=_normalize_guard_entry_authority(
+                        entry_auth, default="OWNER_LINEAGE"
+                    ),
+                    macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
                 )
                 if sym in guards:
                     raise PermissionError("Overlapping managed paper orders")
@@ -6793,6 +7022,11 @@ def restore_guards(
                 adopted_external=is_tv_adopted,
                 strategy_assignment=entry_plan,
                 entry_origin=str(origin or ""),
+                entry_authority=_normalize_guard_entry_authority(
+                    entry_auth,
+                    default=("OWNER_LINEAGE" if is_tv_adopted else "AUTONOMOUS"),
+                ),
+                macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
             )
             guard.fetch()
             held = positions.get(acct, {}).get(sym)
@@ -7705,26 +7939,68 @@ def admit_pending_reverse_on_tick(
     rev_conf_notional_pct: Decimal | None = None
     rev_quality_tier: str | None = None
     rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
+    rev_dec: dict[str, Any] | None = None
+    rev_mtf_sync: dict[str, Any] | None = None
+    rev_macro_regime: int | None = None
+    rev_meta: dict[str, Any] = {}
     if is_live_farm:
         rev_row, rev_mtf_sync, rev_market_rows = _lookup_mover_context(manifest_dir, eff_sym)
+        _, rev_macro_regime = _load_mtf_sync_from_dir(manifest_dir)
         has_mover_score = rev_row is not None
-        rev_meta = (
-            dict(rev_row)
-            if rev_row is not None
-            else {
+        reconcile_rev_meta_chk = pending_rev.reconcile_reverse_decision
+        explicit_climax_flag = (
+            reconcile_rev_meta_chk.get("climax_confirmed")
+            if isinstance(reconcile_rev_meta_chk, Mapping)
+            and "climax_confirmed" in reconcile_rev_meta_chk
+            else None
+        )
+        climax_confirmed = (explicit_climax_flag is True) or (
+            isinstance(rev_row, Mapping) and rev_row.get("peak_confirmed") is True
+        )
+        if rev_row is not None:
+            rev_meta = dict(rev_row)
+            rev_meta.setdefault("spread_bps", str(target_spread_bps))
+        else:
+            rev_meta = {
                 "symbol": eff_sym,
                 "last_price": str(ask if eff_side == "LONG" else bid),
                 "spread_bps": str(target_spread_bps),
                 "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
-                "peak_confirmed": True,
             }
-        )
+            if climax_confirmed or (
+                explicit_climax_flag is not False and eff_sym not in _INVERSE_HEDGE_SYMBOLS
+            ):
+                rev_meta["peak_confirmed"] = True
+        sync_state_up = str((rev_mtf_sync or {}).get("mtf_sync_state") or "").strip().upper()
+        dyn_live_on = is_live_dynamic_confidence_sizing_enabled()
+        if (
+            dyn_live_on
+            and eff_sym in _INVERSE_HEDGE_SYMBOLS
+            and eff_side == "LONG"
+            and sync_state_up in {"STRONG_LONG", "PULLBACK_LONG_DIP"}
+            and not climax_confirmed
+        ):
+            lane.counters["disarmed_false_alarms"] = (
+                lane.counters.get("disarmed_false_alarms", 0) + 1
+            )
+            return False, "MTF_GREEN_TAPE_COUNTERTREND_DISARMED"
         rev_dec = evaluate_mtf_decisive_entry(
             rev_meta,
             mtf_sync=rev_mtf_sync,
             market_rows=rev_market_rows,
             side=eff_side,
         )
+        if (
+            dyn_live_on
+            and eff_sym in _INVERSE_HEDGE_SYMBOLS
+            and eff_side == "LONG"
+            and sync_state_up in {"STRONG_LONG", "PULLBACK_LONG_DIP"}
+            and float(rev_dec["decisive_confidence_score"]) < 70.0
+        ):
+            lane.counters["disarmed_false_alarms"] = (
+                lane.counters.get("disarmed_false_alarms", 0) + 1
+            )
+            return False, "MTF_GREEN_TAPE_COUNTERTREND_DISARMED"
         if not rev_dec["admitted"]:
             lane.counters["disarmed_false_alarms"] = (
                 lane.counters.get("disarmed_false_alarms", 0) + 1
@@ -7823,7 +8099,19 @@ def admit_pending_reverse_on_tick(
         strategy_assignment=plan,
         entry_origin=effective_origin,
         reconcile_reverse_decision=reconcile_rev_meta,
+        entry_authority=pending_rev.entry_authority,
+        macro_regime=rev_macro_regime,
     )
+    if rev_dec is not None or rev_mtf_sync is not None or rev_macro_regime is not None:
+        _sync_guard_pyramid_metadata(
+            guards[eff_sym],
+            macro_regime=rev_macro_regime,
+            row_meta=(
+                rev_meta
+                | ({"_decisive_decision": rev_dec} if rev_dec is not None else {})
+                | ({"_mtf_sync_doc": rev_mtf_sync} if rev_mtf_sync is not None else {})
+            ),
+        )
     guards[eff_sym].fetch()
     if session == "RTH":
         guard = guards[eff_sym]
@@ -8031,6 +8319,8 @@ def run_execution(
     clock_offset_ns = 0
     last_clock_check = 0.0
     last_rest_poll = 0.0
+    last_live_tca_sync = 0.0
+    last_tca_sync_fills = 0
     rest_polls = 0
     data_stale_symbols: list[str] = []
     base_status = "AWAITING_MARKET_DATA"
@@ -8433,7 +8723,7 @@ def run_execution(
                     positions=positions,
                     session=sess,
                     movers_by_symbol=(
-                        {row["symbol"]: row for row in cached_scan_doc["entries"]}
+                        _merge_scanner_candidate_rows(cached_scan_doc, default_session=sess)
                         if cached_scan_doc is not None
                         else None
                     ),
@@ -8559,11 +8849,19 @@ def run_execution(
                 remaining_rpm=remaining_total_i,
             )
             dyn_cadence_by_acct[acct_name] = dyn_cadence
+            gov = resolve_effective_rpm_governor(acct_lane, now_s=now_epoch)
             live_rpm_per_account[acct_name] = {
                 "lane_id": acct_lane.profile["lane_id"],
                 "venue_profile": acct_lane.venue_profile,
                 "used_rpm_60s": used_60s,
                 "max_rpm": max_rpm_i,
+                "effective_max_rpm": gov["effective_max_rpm"],
+                "observed_broker_ratelimit_limit": gov["observed_broker_ratelimit_limit"],
+                "observed_broker_ratelimit_remaining": gov["observed_broker_ratelimit_remaining"],
+                "rate_limit_tier_mismatch": gov["rate_limit_tier_mismatch"],
+                "rpm_governor_mode": gov["rpm_governor_mode"],
+                "entry_repeg_interval_secs": gov["entry_repeg_interval_secs"],
+                "early_window_nbbo_poll_symbols": gov["early_window_nbbo_poll_symbols"],
                 "entry_modify_budget_rpm": entry_cap_i,
                 "exit_reserve_rpm": exit_res_i,
                 "remaining_total_rpm": remaining_total_i,
@@ -8597,6 +8895,12 @@ def run_execution(
             ),
             "dynamic_confidence_sizing_enabled": (
                 is_live and is_live_dynamic_confidence_sizing_enabled()
+            ),
+            "auto_leverage_high_confidence_enabled": (
+                is_live and is_live_auto_leverage_high_confidence_enabled()
+            ),
+            "pyramid_tranches_executed_total": sum(
+                int(ln.counters.get("pyramid_tranches_executed", 0)) for ln in farm.lanes.values()
             ),
             "confidence_scaled_entries_total": sum(
                 int(ln.counters.get("confidence_scaled_entries", 0))
@@ -8762,10 +9066,13 @@ def run_execution(
             cached_tca_ok = _calibration_allows_entry()
             cached_tca_sig = tca_sig
         calibration_ok = cached_tca_ok
+        if is_live:
+            for ln in farm.lanes.values():
+                _sync_lane_ratelimit_from_telemetry(ln, evidence_dir)
         if doc["generated_at_utc"] == scan_generation:
             if ledger_changed or has_closing_guard:
                 cur_sess = current_session()
-                rows_cached = {r["symbol"]: r for r in doc["entries"]}
+                rows_cached = _merge_scanner_candidate_rows(doc, default_session=cur_sess)
                 _reconcile_live_guards(now, cur_sess, rows_cached)
                 report("SUPERVISING")
             if not calibration_ok:
@@ -8781,7 +9088,7 @@ def run_execution(
         hold_reason_detail.clear()
         next_mover_rotation_queue.clear()
         # Serialize ledger reconciliation with the scheduled observation.
-        rows = {r["symbol"]: r for r in doc["entries"]}
+        rows = _merge_scanner_candidate_rows(doc, default_session=session)
         _reconcile_live_guards(now, session, rows)
         scan_generation = doc["generated_at_utc"]
         attempts.clear()
@@ -9302,6 +9609,10 @@ def run_execution(
                             coverage_summary.get("unprotected_shares_count", 0)
                         ),
                         entry_hold_held=bool(entry_hold["held"]),
+                        entry_authority=guard.entry_authority,
+                        macro_regime=guard.macro_regime,
+                        conviction_score=guard.conviction_score,
+                        realized_vol_annual=guard.realized_vol_annual,
                     )
             report("SUPERVISING")
             return
@@ -9756,6 +10067,7 @@ def run_execution(
                 elif p_status not in TERMINAL and (
                     submitted_lim < hard_limit_d if side == "LONG" else submitted_lim > hard_limit_d
                 ):
+                    repeg_gov = resolve_effective_rpm_governor(lane)
                     pending_entry_repegs[sym] = PendingEntryRepeg(
                         lane=lane,
                         symbol=sym,
@@ -9767,6 +10079,7 @@ def run_execution(
                         current_limit_price=submitted_lim,
                         hard_limit_price=hard_limit_d,
                         qty=int(res["qty"]),
+                        cadence_secs=float(repeg_gov["entry_repeg_interval_secs"]),
                         last_repeg_mono=time.monotonic(),
                         entry_origin=submit_origin,
                         symbol_quality_tier=submit_quality_tier,
@@ -9814,6 +10127,7 @@ def run_execution(
                 spread_bps=entry_spread_bps,
                 calibrated_min_trailing_pct=entry_cal_trail,
                 entry_origin=submit_origin,
+                entry_authority=resolved_authority,
             )
             macro_doc_entry = (
                 cached_scan_doc.get("macro_regime")
@@ -10041,6 +10355,7 @@ def run_execution(
                         )
             cached_ledger_sig = _ledger_sig()
             last_stop_coverage = time.monotonic()
+            last_live_tca_sync = time.monotonic()
         subscribe(watching | set(guards))
         # Trade-update streams, when the coordinator has them: a fill event asks for a
         # reconcile at once. They are not part of what ends the loop, and without them the
@@ -10140,6 +10455,38 @@ def run_execution(
                             except Exception:
                                 supervision_faults["rest_poll"] += 1
                                 LOG.exception("REST latest-trade fallback failed")
+                        if (
+                            is_live
+                            and not entry_hold["held"]
+                            and (
+                                trade_update_fills > last_tca_sync_fills
+                                or time.monotonic() - last_live_tca_sync
+                                >= LIVE_TCA_SYNC_INTERVAL_SECS
+                            )
+                        ):
+                            last_live_tca_sync = time.monotonic()
+                            last_tca_sync_fills = trade_update_fills
+                            now_s_tca = time.time()
+                            for live_lane in farm.lanes.values():
+                                obs_rem = live_lane.observed_broker_ratelimit_remaining
+                                if not _lane_exit_reserve_intact(live_lane, now_s_tca) or (
+                                    isinstance(obs_rem, int)
+                                    and not isinstance(obs_rem, bool)
+                                    and obs_rem < 40
+                                ):
+                                    continue
+                                try:
+                                    live_lane.sync_broker_fills_and_status(
+                                        data_client=data,
+                                        limit=100,
+                                        publish_status=False,
+                                        max_quote_lookups=8,
+                                    )
+                                except Exception:
+                                    supervision_faults["reconcile"] += 1
+                                    LOG.exception(
+                                        "Live TCA fill sync failed for %s", live_lane.account
+                                    )
                         if pending_entry_repegs and tick_sess != "CLOSED":
                             repeg_feed = (
                                 DataFeed.BOATS if tick_sess == "OVERNIGHT" else DataFeed.SIP
@@ -10234,6 +10581,28 @@ def _read_json_mapping(path: Path) -> Mapping[str, Any] | None:
     return loaded if isinstance(loaded, Mapping) else None
 
 
+def _load_mtf_sync_from_dir(manifest_dir: Path) -> tuple[dict[str, Any] | None, int | None]:
+    """Load cached MTF market sync summary and integer macro regime from manifest_dir."""
+    doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
+    if doc is not None:
+        raw_sync = doc.get("market_indicator_mtf_sync")
+        raw_macro = doc.get("macro_regime")
+        macro_val: int | None = None
+        if isinstance(raw_macro, Mapping) and raw_macro.get("regime") is not None:
+            try:
+                macro_val = int(raw_macro["regime"])
+            except (TypeError, ValueError):
+                macro_val = None
+        if isinstance(raw_sync, Mapping):
+            return dict(raw_sync), macro_val
+        if macro_val is not None:
+            return None, macro_val
+    mtf_doc = _read_json_mapping(manifest_dir / "multi_interval_sota_decision_manifest.json")
+    if mtf_doc is not None and isinstance(mtf_doc.get("market_indicator_mtf_sync"), Mapping):
+        return dict(mtf_doc["market_indicator_mtf_sync"]), None
+    return None, None
+
+
 def _lookup_mover_context(
     manifest_dir: Path, symbol: str
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, dict[str, Any]] | None]:
@@ -10247,20 +10616,10 @@ def _lookup_mover_context(
         raw_sync = doc.get("market_indicator_mtf_sync")
         if isinstance(raw_sync, Mapping):
             mtf_sync = dict(raw_sync)
-        entries = doc.get("entries") or ()
-        rows_map: dict[str, dict[str, Any]] = {}
-        for row in entries:
-            if not isinstance(row, Mapping):
-                continue
-            r_sym = str(row.get("symbol") or "").strip().upper()
-            if not r_sym:
-                continue
-            row_d = dict(row)
-            rows_map[r_sym] = row_d
-            if r_sym == sym_u and entry_row is None:
-                entry_row = row_d
-        if rows_map:
-            market_rows = rows_map
+        merged = _merge_scanner_candidate_rows(doc)
+        if merged:
+            market_rows = merged
+            entry_row = merged.get(sym_u)
     if mtf_sync is None:
         mtf_doc = _read_json_mapping(manifest_dir / "multi_interval_sota_decision_manifest.json")
         if mtf_doc is not None and isinstance(mtf_doc.get("market_indicator_mtf_sync"), Mapping):
