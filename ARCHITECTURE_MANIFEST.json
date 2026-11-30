@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 38,
+    "total_adrs": 39,
     "counts_by_status": {
-      "accepted": 34,
+      "accepted": 35,
       "superseded": 4
     },
     "supersession_edges": [
@@ -221,7 +221,8 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0034"
+        "ADR-0034",
+        "ADR-0041"
       ],
       "L1": [
         "ADR-0001",
@@ -295,7 +296,8 @@
         "ADR-0025",
         "ADR-0026",
         "ADR-0028",
-        "ADR-0040"
+        "ADR-0040",
+        "ADR-0041"
       ],
       "L3": [
         "ADR-0001",
@@ -330,7 +332,8 @@
         "ADR-0037",
         "ADR-0038",
         "ADR-0039",
-        "ADR-0040"
+        "ADR-0040",
+        "ADR-0041"
       ],
       "L5": [
         "ADR-0001",
@@ -348,7 +351,8 @@
         "ADR-0037",
         "ADR-0038",
         "ADR-0039",
-        "ADR-0040"
+        "ADR-0040",
+        "ADR-0041"
       ],
       "L6": [
         "ADR-0001",
@@ -388,7 +392,8 @@
         "ADR-0002",
         "ADR-0018",
         "ADR-0024",
-        "ADR-0025"
+        "ADR-0025",
+        "ADR-0041"
       ],
       "L9": [
         "ADR-0001",
@@ -404,12 +409,13 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0034"
+        "ADR-0034",
+        "ADR-0041"
       ]
     },
-    "fitness_bound_accepted_ratio": "34/34",
+    "fitness_bound_accepted_ratio": "35/35",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "ef5eccd6ada4c9d7e9d5055d59f5c2632bd35b81e7c8b37309d1be4f9e2becc3"
+    "corpus_sha256": "d3939594c9b555fdc5dd199bbac72ee4b3e6c98082690cd93bcfe711e93157df"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -702,7 +708,8 @@
         "docs/adr/ADR-0037.md",
         "docs/adr/ADR-0038.md",
         "docs/adr/ADR-0039.md",
-        "docs/adr/ADR-0040.md"
+        "docs/adr/ADR-0040.md",
+        "docs/adr/ADR-0041.md"
       ]
     },
     "L7": {
@@ -1105,6 +1112,7 @@
     "docs/adr/ADR-0038.md",
     "docs/adr/ADR-0039.md",
     "docs/adr/ADR-0040.md",
+    "docs/adr/ADR-0041.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1216,6 +1224,7 @@
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
+    "tests/test_decision_quality_foundation.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
     "tests/test_e2e_1000rpm_ecosystem_resolution.py",
