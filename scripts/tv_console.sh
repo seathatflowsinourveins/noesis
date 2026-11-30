@@ -517,6 +517,7 @@ tv_confirm_paper() {
     PYTHONDONTWRITEBYTECODE=1
     PYTHONPATH="${TIER0_REPO_ROOT}/src"
     TIER0_DATA_ROOT="${TIER0_DATA_ROOT}"
+    TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"
   )
   if [[ -n "$uv_env" ]]; then
     run_env+=(UV_PROJECT_ENVIRONMENT="$uv_env")
@@ -598,6 +599,7 @@ tv_e2e() {
       PYTHONDONTWRITEBYTECODE=1
       PYTHONPATH="${TIER0_REPO_ROOT}/src"
       TIER0_DATA_ROOT="${TIER0_DATA_ROOT}"
+      TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"
     )
     if [[ -n "$uv_env" ]]; then
       scan_env+=(UV_PROJECT_ENVIRONMENT="$uv_env")

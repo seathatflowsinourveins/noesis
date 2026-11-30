@@ -245,12 +245,12 @@ tv-e2e:
 [unix]
 tv-confirm-paper alert_id *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [windows]
 tv-confirm-paper alert_id *args:
-    $keyFile = if ($env:FNOX_AGE_KEY_FILE) { $env:FNOX_AGE_KEY_FILE } else { [Environment]::GetEnvironmentVariable('FNOX_AGE_KEY_FILE', 'User') }; if (-not $keyFile) { $keyFile = Join-Path $HOME '.config\fnox\age.txt' }; if (-not (Get-Command fnox -ErrorAction SilentlyContinue)) { throw 'fnox is required for tv-confirm-paper (--profile paper)' }; if (-not (Test-Path -LiteralPath $keyFile)) { throw "Missing fnox paper age key: $keyFile" }; $env:FNOX_AGE_KEY_FILE = $keyFile; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:PYTHONPATH = Join-Path $PWD 'src'; fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert '{{alert_id}}' {{args}}; exit $LASTEXITCODE
+    $keyFile = if ($env:FNOX_AGE_KEY_FILE) { $env:FNOX_AGE_KEY_FILE } else { [Environment]::GetEnvironmentVariable('FNOX_AGE_KEY_FILE', 'User') }; if (-not $keyFile) { $keyFile = Join-Path $HOME '.config\fnox\age.txt' }; if (-not (Get-Command fnox -ErrorAction SilentlyContinue)) { throw 'fnox is required for tv-confirm-paper (--profile paper)' }; if (-not (Test-Path -LiteralPath $keyFile)) { throw "Missing fnox paper age key: $keyFile" }; $env:FNOX_AGE_KEY_FILE = $keyFile; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:PYTHONPATH = Join-Path $PWD 'src'; $env:TIER0_ALPACA_RPM = if ($env:TIER0_ALPACA_RPM) { $env:TIER0_ALPACA_RPM } else { '1000' }; fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert '{{alert_id}}' {{args}}; exit $LASTEXITCODE
 
 # Confirm a staged TradingView alert into the Alpaca LIVE lane (ADR-0029 Tier 2, 4-session lossless preset) via frozen release + encrypted fnox live profile
 [positional-arguments]
@@ -1878,6 +1878,313 @@ _pr-reviewdog:
 convergence-audit *args:
     {{uv_run}} python scripts/run_multi_runtime_convergence.py {{args}}
 
+# Launch a non-interactive OpenAI Codex ultrafast priority worker (ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+codex-worker prompt effort="medium" *args:
+    prompt="$1"
+    effort="$2"
+    shift 2
+    case "$effort" in
+      low|medium|high|xhigh) ;;
+      *)
+        echo "codex-worker FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
+        exit 2
+        ;;
+    esac
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-bypass-approvals-and-sandbox|--yolo|*danger-full-access*)
+          echo "codex-worker FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if ! command -v codex >/dev/null 2>&1; then
+      echo "codex-worker FAIL: codex CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "codex-worker FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "codex-worker FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
+      echo "codex-worker FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    sandbox_args=()
+    has_sandbox=0
+    for arg in "$@"; do
+      case "$arg" in
+        --sandbox|-s|-s*|--sandbox=*) has_sandbox=1 ;;
+      esac
+    done
+    if [[ "$has_sandbox" -eq 0 ]]; then
+      sandbox_args=(--sandbox workspace-write)
+    fi
+    exec codex exec -c 'service_tier="priority"' -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
+
+# Launch a non-interactive OpenAI Codex ultrafast priority worker (ADR-0033)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+codex-worker prompt effort="medium" *args:
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    if ($args.Count -lt 1) {
+        [Console]::Error.WriteLine('codex-worker FAIL: prompt is required')
+        exit 2
+    }
+    $prompt = [string]$args[0]
+    $effort = if ($args.Count -gt 1) { [string]$args[1] } else { 'medium' }
+    if ($effort -notin @('low', 'medium', 'high', 'xhigh')) {
+        [Console]::Error.WriteLine("codex-worker FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)")
+        exit 2
+    }
+    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--yolo') -or $s -like '*danger-full-access*') {
+            [Console]::Error.WriteLine("codex-worker FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
+            exit 2
+        }
+    }
+    $cmdInfo = Get-Command codex.exe -ErrorAction SilentlyContinue
+    if (-not $cmdInfo) { $cmdInfo = Get-Command codex.ps1 -ErrorAction SilentlyContinue }
+    if (-not $cmdInfo) { $cmdInfo = Get-Command codex -ErrorAction SilentlyContinue }
+    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
+    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
+        [Console]::Error.WriteLine("codex-worker FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
+        exit 127
+    }
+    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
+    if ($badPorts.Count -gt 0) {
+        [Console]::Error.WriteLine('codex-worker FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
+        exit 1
+    }
+    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
+    $hasSandbox = $false
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
+    }
+    $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
+    & $cmdInfo.Source exec -c 'service_tier="priority"' -c 'features.fast_mode=true' -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
+    exit $LASTEXITCODE
+
+# Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+omx-team spec task *args:
+    spec="$1"
+    task="$2"
+    shift 2
+    if [[ ! "$spec" =~ ^[1-9][0-9]*(:[A-Za-z][A-Za-z0-9-]*)?$ ]]; then
+      echo "omx-team FAIL: invalid spec '$spec' (expected N or N:agent-type)" >&2
+      exit 2
+    fi
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
+          echo "omx-team FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if [[ "${OMX_TEAM_WORKER_LAUNCH_ARGS:-}" =~ --dangerously-bypass-approvals-and-sandbox|--madmax|--yolo|danger-full-access|(^|[[:space:]])[\"\']?--[\"\']?([[:space:]]|$) ]]; then
+      echo "omx-team FAIL: refusing forbidden bypass/full-access/delimiter flag in OMX_TEAM_WORKER_LAUNCH_ARGS (ADR-0033)" >&2
+      exit 2
+    fi
+    if ! command -v omx >/dev/null 2>&1; then
+      echo "omx-team FAIL: omx CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "omx-team FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "omx-team FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
+      echo "omx-team FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    launch_args="${OMX_TEAM_WORKER_LAUNCH_ARGS:-}"
+    if [[ ! "$launch_args" =~ (^|[[:space:]])[\"\']?(--sandbox|-s)[\"\']?([[:space:]]|=|$)|sandbox_mode[[:space:]]*= ]]; then
+      launch_args="${launch_args:+${launch_args} }--sandbox workspace-write"
+    fi
+    if [[ ! "$launch_args" =~ (^|[[:space:]])[\"\']?(--ask-for-approval|-a)[\"\']?([[:space:]]|=|$)|approval_policy[[:space:]]*= ]]; then
+      launch_args="${launch_args:+${launch_args} }--ask-for-approval on-request"
+    fi
+    export OMX_TEAM_WORKER_LAUNCH_ARGS="$launch_args"
+    exec omx team "$spec" "$task" "$@"
+
+# Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+omx-team spec task *args:
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    if ($args.Count -lt 2) {
+        [Console]::Error.WriteLine('omx-team FAIL: spec and task are required')
+        exit 2
+    }
+    $spec = [string]$args[0]
+    if ($spec -notmatch '^[1-9][0-9]*(:[A-Za-z][A-Za-z0-9-]*)?$') {
+        [Console]::Error.WriteLine("omx-team FAIL: invalid spec '$spec' (expected N or N:agent-type)")
+        exit 2
+    }
+    $task = [string]$args[1]
+    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
+            [Console]::Error.WriteLine("omx-team FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
+            exit 2
+        }
+    }
+    if ($env:OMX_TEAM_WORKER_LAUNCH_ARGS -and $env:OMX_TEAM_WORKER_LAUNCH_ARGS -match '--dangerously-bypass-approvals-and-sandbox|--madmax|--yolo|danger-full-access|(?:^|\s)["'']?--["'']?(?:\s|$)') {
+        [Console]::Error.WriteLine('omx-team FAIL: refusing forbidden bypass/full-access/delimiter flag in OMX_TEAM_WORKER_LAUNCH_ARGS (ADR-0033)')
+        exit 2
+    }
+    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
+    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
+    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
+        [Console]::Error.WriteLine("omx-team FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
+        exit 127
+    }
+    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
+    if ($badPorts.Count -gt 0) {
+        [Console]::Error.WriteLine('omx-team FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
+        exit 1
+    }
+    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
+    $launchArgs = [string]$env:OMX_TEAM_WORKER_LAUNCH_ARGS
+    if ($launchArgs -notmatch '(?:^|\s)["'']?(?:--sandbox|-s)["'']?(?:\s|=|$)|sandbox_mode\s*=') {
+        $launchArgs = if ($launchArgs) { "$launchArgs --sandbox workspace-write" } else { '--sandbox workspace-write' }
+    }
+    if ($launchArgs -notmatch '(?:^|\s)["'']?(?:--ask-for-approval|-a)["'']?(?:\s|=|$)|approval_policy\s*=') {
+        $launchArgs = if ($launchArgs) { "$launchArgs --ask-for-approval on-request" } else { '--ask-for-approval on-request' }
+    }
+    $env:OMX_TEAM_WORKER_LAUNCH_ARGS = $launchArgs
+    & $cmdInfo.Source team $spec $task @extraArgs
+    exit $LASTEXITCODE
+
+# Inspect oh-my-codex (OMX) active team status and team doctor diagnostics
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+omx-status *args:
+    if ! command -v omx >/dev/null 2>&1; then
+      echo "omx-status FAIL: omx CLI not found on PATH" >&2
+      exit 127
+    fi
+    if [[ "$#" -gt 0 ]]; then
+      exec omx team status "$@"
+    else
+      rc=0
+      omx team status || rc=$?
+      omx doctor --team || { doc_rc=$?; if [[ "$rc" -eq 0 ]]; then rc="$doc_rc"; fi; }
+      exit "$rc"
+    fi
+
+# Inspect oh-my-codex (OMX) active team status and team doctor diagnostics
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+omx-status *args:
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
+    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
+    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
+        [Console]::Error.WriteLine("omx-status FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
+        exit 127
+    }
+    if ($args.Count -gt 0) {
+        & $cmdInfo.Source team status @args
+        exit $LASTEXITCODE
+    } else {
+        $rc = 0
+        & $cmdInfo.Source team status
+        if ($LASTEXITCODE -ne 0) { $rc = $LASTEXITCODE }
+        & $cmdInfo.Source doctor --team
+        if ($LASTEXITCODE -ne 0 -and $rc -eq 0) { $rc = $LASTEXITCODE }
+        exit $rc
+    }
+
+# Launch oh-my-claudecode (OMC) split-pane tmux interop with Claude Code + Codex (ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+omc-interop *args:
+    for cli in omc claude codex; do
+      if ! command -v "$cli" >/dev/null 2>&1; then
+        echo "omc-interop FAIL: $cli CLI not found on PATH" >&2
+        exit 127
+      fi
+    done
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "omc-interop FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "omc-interop FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
+      echo "omc-interop FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    exec omc interop "$@"
+
+# Launch oh-my-claudecode (OMC) split-pane tmux interop with Claude Code + Codex (ADR-0033)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+omc-interop *args:
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    foreach ($cli in @('omc', 'claude', 'codex')) {
+        $probe = Get-Command "$cli.exe" -ErrorAction SilentlyContinue
+        if (-not $probe -and $cli -eq 'omc') { $probe = Get-Command "$cli.ps1" -ErrorAction SilentlyContinue }
+        if (-not $probe) { $probe = Get-Command $cli -ErrorAction SilentlyContinue }
+        $probeExt = if ($probe -and $probe.Source) { [IO.Path]::GetExtension($probe.Source).ToLowerInvariant() } else { '' }
+        if (-not $probe -or $probeExt -in @('.cmd', '.bat') -or $probe.CommandType -notin @('Application', 'ExternalScript') -or ($cli -ne 'omc' -and $probeExt -eq '.ps1')) {
+            [Console]::Error.WriteLine("omc-interop FAIL: Refusing missing or unsupported launcher for ${cli}: $($probe.Source)")
+            exit 127
+        }
+        if ($cli -eq 'omc') { $omcExe = $probe.Source }
+    }
+    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
+    if ($badPorts.Count -gt 0) {
+        [Console]::Error.WriteLine('omc-interop FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
+        exit 1
+    }
+    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
+    & $omcExe interop @args
+    exit $LASTEXITCODE
+
 # Run a read-only cross-family OpenAI Codex conformance review (`--sandbox read-only --strict-config`, disabling edgartools egress, ADR-0033)
 [unix]
 [positional-arguments]
@@ -2198,7 +2505,7 @@ paper-farm *args:
 [unix]
 paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
+    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
 # Store the Alpaca LIVE key pair as age_live ciphertext in the user-level fnox config (hidden fnox prompt; never an argument, a log or a repository file)
 [unix]

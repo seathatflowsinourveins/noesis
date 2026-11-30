@@ -6795,7 +6795,13 @@ def run_preset_setup_automation(
             )
             if bar_ms is None or source is None:
                 continue
-            px_f = _opt_float(e.get("last_price"), min_val=5.0)
+            if active_sess == "OVERNIGHT" and e.get("overnight_tradable") is False:
+                continue
+            max_spread_bps = 12.0 if active_sess == "RTH" else 35.0
+            sp_f = _opt_float(e.get("spread_bps"), min_val=0.0)
+            if sp_f is not None and sp_f > max_spread_bps:
+                continue
+            px_f = _opt_float(e.get("last_price"), min_val=10.0)
             if px_f is None:
                 continue
             px_dec = Decimal(str(round(px_f, 4)))

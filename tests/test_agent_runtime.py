@@ -1281,3 +1281,480 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             ],
             "stdin": prompt,
         }
+
+
+def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
+    """Verify codex-worker, omx-team, omx-status, and omc-interop Unix/Windows just contracts."""
+    import textwrap
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def _recipe_body(os_name: str, sig: str) -> str:
+        header = (
+            r"\[positional-arguments\]\n"
+            + (
+                r'\[script\("bash", "-euo", "pipefail"\)\]\n'
+                if os_name == "unix"
+                else r'\[script\("pwsh", "-NoProfile", "-File"\)\]\n\[extension\("\.ps1"\)\]\n'
+            )
+            + rf"\[{os_name}\]\n"
+            + re.escape(sig)
+            + r"\n((?:    .*\n?|\n(?=\s{4}))+)"
+        )
+        match = re.search(header, just_text)
+        assert match is not None, f"Missing [{os_name}] positional-arguments recipe for {sig}"
+        return textwrap.dedent(match.group(1))
+
+    specs = {
+        "codex-worker": 'codex-worker prompt effort="medium" *args:',
+        "omx-team": "omx-team spec task *args:",
+        "omx-status": "omx-status *args:",
+        "omc-interop": "omc-interop *args:",
+    }
+
+    bodies: dict[tuple[str, str], str] = {}
+    for name, sig in specs.items():
+        for os_name in ("unix", "windows"):
+            body = _recipe_body(os_name, sig)
+            bodies[(name, os_name)] = body
+            # Keep ADR-0033 worktree isolation intact: never override UV_PROJECT_ENVIRONMENT.
+            assert "UV_PROJECT_ENVIRONMENT" not in body, (
+                f"{name} [{os_name}] must not touch UV_PROJECT_ENVIRONMENT"
+            )
+            assert "noesis/.venv" not in body, (
+                f"{name} [{os_name}] must not reference shared noesis/.venv"
+            )
+            for interp in ("{{prompt}}", "{{effort}}", "{{spec}}", "{{task}}", "{{args}}"):
+                assert interp not in body, (
+                    f"{name} [{os_name}] must use positional args, not {interp}"
+                )
+
+    for name in ("codex-worker", "omx-team", "omc-interop"):
+        for os_name in ("unix", "windows"):
+            body = bodies[(name, os_name)]
+            for port in ("4001", "7496", "8798", "8796", "9223"):
+                assert port in body, f"{name} [{os_name}] missing forbidden port {port}"
+            assert "TIER0_PYTEST_MAXPROCESSES" in body and "4" in body, (
+                f"{name} [{os_name}] missing TIER0_PYTEST_MAXPROCESSES default 4"
+            )
+            if os_name == "windows":
+                assert ".cmd" in body and ".bat" in body, (
+                    f"{name} [windows] must refuse .cmd/.bat shims"
+                )
+                assert "Get-NetTCPConnection -ErrorAction Stop" in body, (
+                    f"{name} [windows] must fail closed if Get-NetTCPConnection fails"
+                )
+
+    for os_name in ("unix", "windows"):
+        cw = bodies[("codex-worker", os_name)]
+        for level in ("low", "medium", "high", "xhigh"):
+            assert level in cw, f"codex-worker [{os_name}] missing effort level {level}"
+        assert 'service_tier="priority"' in cw
+        assert "features.fast_mode=true" in cw
+        assert "model_reasoning_effort=" in cw
+        assert "--dangerously-bypass-approvals-and-sandbox" in cw
+
+        ot = bodies[("omx-team", os_name)]
+        assert "OMX_TEAM_WORKER_LAUNCH_ARGS" in ot
+        assert "--sandbox workspace-write" in ot
+        assert "--ask-for-approval on-request" in ot
+        assert "--dangerously-bypass-approvals-and-sandbox" in ot
+
+        os_body = bodies[("omx-status", os_name)]
+        assert "team status" in os_body
+        assert "doctor --team" in os_body
+        if os_name == "windows":
+            assert ".cmd" in os_body and ".bat" in os_body
+
+        oi = bodies[("omc-interop", os_name)]
+        for req_cli in ("omc", "claude", "codex"):
+            assert req_cli in oi, f"omc-interop [{os_name}] must require {req_cli}"
+
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    stub_dir = tmp_path / "worker-stubs"
+    stub_dir.mkdir()
+    calls_file = tmp_path / "worker_calls.jsonl"
+    stub_py = (
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "cmd = pathlib.Path(sys.argv[0]).name\n"
+        'rec = {"cmd": cmd, "argv": sys.argv[1:], '
+        '"maxprocs": os.environ.get("TIER0_PYTEST_MAXPROCESSES"), '
+        '"omx_launch": os.environ.get("OMX_TEAM_WORKER_LAUNCH_ARGS")}\n'
+        'with pathlib.Path(os.environ["TIER0_WORKER_LOG"]).open("a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(rec) + "\\n")\n'
+        'fail_sub = os.environ.get("TIER0_STUB_FAIL_SUBCMD", "")\n'
+        "if fail_sub and fail_sub.split() == sys.argv[1 : 1 + len(fail_sub.split())]:\n"
+        "    raise SystemExit(1)\n"
+    )
+    for cli_name in ("codex", "omx", "omc", "claude"):
+        p = stub_dir / cli_name
+        p.write_text(stub_py, encoding="utf-8")
+        p.chmod(0o755)
+
+    # Stub ss so forbidden-port enforcement & large-table/EPERM fail-closed paths test cleanly.
+    ss_stub = stub_dir / "ss"
+    ss_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ -n "${TIER0_FAKE_SS_FILE:-}" ]]; then cat "$TIER0_FAKE_SS_FILE"; fi\n',
+        encoding="utf-8",
+    )
+    ss_stub.chmod(0o755)
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TIER0_PYTEST_MAXPROCESSES", "OMX_TEAM_WORKER_LAUNCH_ARGS", "TMUX"}
+    }
+    base_env["PATH"] = f"{stub_dir.as_posix()}{os.pathsep}{base_env.get('PATH', '')}"
+    base_env["TIER0_WORKER_LOG"] = calls_file.as_posix()
+
+    def _pop_calls() -> list[dict[str, object]]:
+        if not calls_file.exists():
+            return []
+        lines = calls_file.read_text(encoding="utf-8").splitlines()
+        calls_file.unlink()
+        return [json.loads(line) for line in lines if line.strip()]
+
+    hostile = """Audit $HOME `id` $(uname -a) "double" 'apostrophe' ; echo pwned"""
+    subprocess.run(  # noqa: S603
+        [just_bin, "codex-worker", hostile],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "codex",
+            "argv": [
+                "exec",
+                "-c",
+                'service_tier="priority"',
+                "-c",
+                "features.fast_mode=true",
+                "-c",
+                'model_reasoning_effort="medium"',
+                "--sandbox",
+                "workspace-write",
+                "--",
+                hostile,
+            ],
+            "maxprocs": "4",
+            "omx_launch": None,
+        }
+    ]
+
+    override_env = dict(base_env, TIER0_PYTEST_MAXPROCESSES="2")
+    subprocess.run(  # noqa: S603
+        [just_bin, "codex-worker", "--help", "xhigh", "--sandbox", "read-only"],
+        cwd=REPO_ROOT,
+        env=override_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "codex",
+            "argv": [
+                "exec",
+                "-c",
+                'service_tier="priority"',
+                "-c",
+                "features.fast_mode=true",
+                "-c",
+                'model_reasoning_effort="xhigh"',
+                "--sandbox",
+                "read-only",
+                "--",
+                "--help",
+            ],
+            "maxprocs": "2",
+            "omx_launch": None,
+        }
+    ]
+
+    subprocess.run(  # noqa: S603
+        [just_bin, "codex-worker", "short sandbox", "low", "-sread-only"],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "codex",
+            "argv": [
+                "exec",
+                "-c",
+                'service_tier="priority"',
+                "-c",
+                "features.fast_mode=true",
+                "-c",
+                'model_reasoning_effort="low"',
+                "-sread-only",
+                "--",
+                "short sandbox",
+            ],
+            "maxprocs": "4",
+            "omx_launch": None,
+        }
+    ]
+
+    bad_effort = subprocess.run(  # noqa: S603
+        [just_bin, "codex-worker", "hello", "turbo"],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_effort.returncode == 2
+    assert "invalid effort 'turbo'" in bad_effort.stderr
+    assert _pop_calls() == []
+
+    for bad_cmd in (
+        [just_bin, "codex-worker", "hello", "medium", "--dangerously-bypass-approvals-and-sandbox"],
+        [just_bin, "codex-worker", "hello", "medium", "--yolo"],
+        [just_bin, "codex-worker", "hello", "medium", "--sandbox", "danger-full-access"],
+        [just_bin, "omx-team", "3:executor", "task", "--madmax"],
+    ):
+        bypass_blocked = subprocess.run(  # noqa: S603
+            bad_cmd,
+            cwd=REPO_ROOT,
+            env=base_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert bypass_blocked.returncode == 2
+        assert "refusing forbidden bypass/full-access" in bypass_blocked.stderr
+        assert _pop_calls() == []
+
+    for bad_launch in (
+        "--sandbox danger-full-access",
+        "--model o3 -- --sandbox read-only",
+        '--model o3 "--" --sandbox read-only',
+    ):
+        bad_launch_env = dict(base_env, OMX_TEAM_WORKER_LAUNCH_ARGS=bad_launch)
+        bad_env_res = subprocess.run(  # noqa: S603
+            [just_bin, "omx-team", "3:executor", "task"],
+            cwd=REPO_ROOT,
+            env=bad_launch_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_env_res.returncode == 2
+        assert "refusing forbidden bypass/full-access" in bad_env_res.stderr
+        assert _pop_calls() == []
+
+    for bad_spec_val in ("shutdown", "2:code_reviewer"):
+        bad_spec = subprocess.run(  # noqa: S603
+            [just_bin, "omx-team", bad_spec_val, "my-team"],
+            cwd=REPO_ROOT,
+            env=base_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_spec.returncode == 2
+        assert f"invalid spec '{bad_spec_val}'" in bad_spec.stderr
+        assert _pop_calls() == []
+
+    quoted_ro_env = dict(base_env, OMX_TEAM_WORKER_LAUNCH_ARGS='"--sandbox" "read-only"')
+    subprocess.run(  # noqa: S603
+        [just_bin, "omx-team", "2:code-reviewer", "audit diff"],
+        cwd=REPO_ROOT,
+        env=quoted_ro_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "omx",
+            "argv": ["team", "2:code-reviewer", "audit diff"],
+            "maxprocs": "4",
+            "omx_launch": '"--sandbox" "read-only" --ask-for-approval on-request',
+        }
+    ]
+
+    subprocess.run(  # noqa: S603
+        [just_bin, "omx-team", "3:executor", "fix $HOME; echo pwned"],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "omx",
+            "argv": ["team", "3:executor", "fix $HOME; echo pwned"],
+            "maxprocs": "4",
+            "omx_launch": "--sandbox workspace-write --ask-for-approval on-request",
+        }
+    ]
+
+    approval_only_env = dict(base_env, OMX_TEAM_WORKER_LAUNCH_ARGS="--ask-for-approval untrusted")
+    subprocess.run(  # noqa: S603
+        [just_bin, "omx-team", "2:code-reviewer", "audit diff"],
+        cwd=REPO_ROOT,
+        env=approval_only_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "omx",
+            "argv": ["team", "2:code-reviewer", "audit diff"],
+            "maxprocs": "4",
+            "omx_launch": "--ask-for-approval untrusted --sandbox workspace-write",
+        }
+    ]
+
+    subprocess.run(  # noqa: S603
+        [just_bin, "omx-status"],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {"cmd": "omx", "argv": ["team", "status"], "maxprocs": None, "omx_launch": None},
+        {"cmd": "omx", "argv": ["doctor", "--team"], "maxprocs": None, "omx_launch": None},
+    ]
+
+    # Bare omx-status must still run `omx doctor --team` when `omx team status` exits non-zero.
+    no_team_env = dict(base_env, TIER0_STUB_FAIL_SUBCMD="team status")
+    no_team = subprocess.run(  # noqa: S603
+        [just_bin, "omx-status"],
+        cwd=REPO_ROOT,
+        env=no_team_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert no_team.returncode == 1
+    assert _pop_calls() == [
+        {"cmd": "omx", "argv": ["team", "status"], "maxprocs": None, "omx_launch": None},
+        {"cmd": "omx", "argv": ["doctor", "--team"], "maxprocs": None, "omx_launch": None},
+    ]
+
+    subprocess.run(  # noqa: S603
+        [just_bin, "omx-status", "my-team", "--json"],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {
+            "cmd": "omx",
+            "argv": ["team", "status", "my-team", "--json"],
+            "maxprocs": None,
+            "omx_launch": None,
+        },
+    ]
+
+    subprocess.run(  # noqa: S603
+        [just_bin, "omc-interop", "--help"],
+        cwd=REPO_ROOT,
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_calls() == [
+        {"cmd": "omc", "argv": ["interop", "--help"], "maxprocs": "4", "omx_launch": None},
+    ]
+
+    # IPv6 address hex segments like :4001: on an allowed port must not false-positive.
+    ipv6_ss_file = tmp_path / "ss_ipv6.txt"
+    ipv6_ss_file.write_text("LISTEN 0 128 [2001:db8:4001::1]:8080 [::]:*\n", encoding="utf-8")
+    ipv6_env = dict(base_env, TIER0_FAKE_SS_FILE=ipv6_ss_file.as_posix())
+    subprocess.run(  # noqa: S603
+        [just_bin, "codex-worker", "ipv6 ok"],
+        cwd=REPO_ROOT,
+        env=ipv6_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert len(_pop_calls()) == 1
+
+    # Forbidden listening port (even in a large socket table) and broken ss probe must fail closed.
+    large_ss_file = tmp_path / "ss_large.txt"
+    filler = "\n".join(f"LISTEN 0 128 127.0.0.1:{20000 + i} 0.0.0.0:*" for i in range(600))
+    large_ss_file.write_text(f"{filler}\nLISTEN 0 128 127.0.0.1:4001 0.0.0.0:*\n", encoding="utf-8")
+    eperm_ss_file = tmp_path / "ss_eperm.txt"
+    eperm_ss_file.write_text("RTNETLINK answers: Operation not permitted\n", encoding="utf-8")
+
+    for ss_file, expected_msg in (
+        (large_ss_file, "forbidden live broker or CDP port listening"),
+        (eperm_ss_file, "unable to inspect listening TCP sockets"),
+    ):
+        port_env = dict(base_env, TIER0_FAKE_SS_FILE=ss_file.as_posix())
+        for cmd in (
+            [just_bin, "codex-worker", "hello"],
+            [just_bin, "omx-team", "2:executor", "task"],
+            [just_bin, "omc-interop"],
+        ):
+            blocked = subprocess.run(  # noqa: S603
+                cmd,
+                cwd=REPO_ROOT,
+                env=port_env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert blocked.returncode == 1
+            assert expected_msg in blocked.stderr
+            assert _pop_calls() == []
+
+    # Missing CLI on PATH must fail closed (including claude/codex for omc-interop).
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    no_cli_env = {k: v for k, v in base_env.items() if k != "BASH_ENV"}
+    no_cli_env["PATH"] = f"{empty_bin.as_posix()}:/usr/bin:/bin"
+    for cmd in (
+        [just_bin, "codex-worker", "hello"],
+        [just_bin, "omx-team", "2:executor", "task"],
+        [just_bin, "omx-status"],
+        [just_bin, "omc-interop"],
+    ):
+        missing = subprocess.run(  # noqa: S603
+            cmd,
+            cwd=REPO_ROOT,
+            env=no_cli_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert missing.returncode == 127
+        assert "not found on PATH" in missing.stderr
+
+    only_omc_bin = tmp_path / "only-omc-bin"
+    only_omc_bin.mkdir()
+    shutil.copy2(stub_dir / "omc", only_omc_bin / "omc")
+    only_omc_env = dict(no_cli_env, PATH=f"{only_omc_bin.as_posix()}:/usr/bin:/bin")
+    omc_missing_peer = subprocess.run(  # noqa: S603
+        [just_bin, "omc-interop"],
+        cwd=REPO_ROOT,
+        env=only_omc_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert omc_missing_peer.returncode == 127
+    assert "claude CLI not found on PATH" in omc_missing_peer.stderr
