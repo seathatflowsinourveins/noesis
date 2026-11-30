@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -174,9 +175,11 @@ def _safe_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool) or val == "":
         return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

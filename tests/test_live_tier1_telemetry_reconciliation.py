@@ -1051,3 +1051,61 @@ def test_explicit_alpaca_live1_row_not_overwritten_by_later_blank_account_row(
     assert pos["synthetically_supervised_shares"] == 2
     assert pos["lock_tier"] == 2
     assert pos["active_stop"] == 38.75
+
+
+def test_safe_int_rejects_non_finite_floats_and_overflow_in_telemetry(
+    tmp_path: Path,
+) -> None:
+    assert telemetry_refresher._safe_int(float("inf")) == 0
+    assert telemetry_refresher._safe_int(float("-inf")) == 0
+    assert telemetry_refresher._safe_int(float("nan")) == 0
+    assert telemetry_refresher._safe_int(True) == 0
+    assert telemetry_refresher._safe_int(float("inf"), 9) == 9
+
+    manifest_dir, _ = _write_live_manifests(
+        tmp_path,
+        coverage=_base_coverage(
+            session="OVERNIGHT",
+            rows=[
+                {
+                    "account": "ALPACA_LIVE1",
+                    "symbol": "SOXL",
+                    "side": "LONG",
+                    "whole_shares": 2,
+                    "natively_protected_shares": 0,
+                    "synthetically_supervised_shares": 2,
+                    "unprotected_shares_count": 0,
+                    "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    "protection_fault_count": float("inf"),
+                }
+            ],
+        ),
+        exec_status=_base_exec_status(
+            active_session="OVERNIGHT",
+            active_positions=[
+                {
+                    "symbol": "SOXL",
+                    "account": "ALPACA_LIVE1",
+                    "side": "LONG",
+                    "active_stop": 38.75,
+                    "lock_tier": float("nan"),
+                    "protection_fault_count": float("-inf"),
+                }
+            ],
+        ),
+    )
+
+    manifest = telemetry_refresher.build_tier1_telemetry_manifest_from_snapshot(
+        account=_fake_account(),
+        raw_positions=[
+            _fake_position("SOXL", qty="2", avg_entry_price="38.45", current_price="38.90")
+        ],
+        raw_orders=[],
+        manifest_dir=manifest_dir,
+        now_utc=_NOW,
+        active_session="OVERNIGHT",
+        risk_sha="0" * 64,
+    )
+    pos = manifest["open_positions"][0]
+    assert pos["lock_tier"] == 0
+    assert pos["protection_fault_count"] == 0
