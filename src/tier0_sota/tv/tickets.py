@@ -1451,6 +1451,97 @@ def _action_gate(
     return "MONITOR_CONFIRM_BAR"
 
 
+def _compute_scaled_recommended_qty(
+    *,
+    account_usd: Decimal,
+    alloc_pct: float,
+    entry_px: Decimal,
+    quality_tier: str,
+    confidence_tier: str,
+    disarmed: bool,
+) -> int:
+    """Compute exact Decimal quality/confidence-scaled qty preserving TIER_3/MICRO_WATCH qty==1."""
+    if disarmed or alloc_pct <= 0.0 or entry_px <= 0:
+        return 0
+    if quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD" or confidence_tier == "MICRO_WATCH":
+        return 1
+    notional = (account_usd * Decimal(str(alloc_pct))) / Decimal("100")
+    return max(1, int(notional // entry_px))
+
+
+def _resolve_row_decisive_metrics(
+    row: Mapping[str, Any],
+    *,
+    fallback: Mapping[str, Any] | None = None,
+    entry_px: Decimal,
+    side: str,
+    regime_int: int,
+) -> dict[str, Any]:
+    """Resolve or lazily compute Wave 12 decisive metrics & scaled qty preserving qty=1 baseline."""
+    from tier0_sota.live.scanner import evaluate_decisive_moment_and_quality
+
+    fb = fallback if isinstance(fallback, Mapping) else {}
+    merged: dict[str, Any] = dict(fb)
+    for k, v in row.items():
+        if v is not None or k not in merged:
+            merged[k] = v
+    if merged.get("last_price") is None and entry_px > 0:
+        merged["last_price"] = float(entry_px)
+    mtf_sync_arg: Mapping[str, Any] | None = None
+    raw_mtf = merged.get("mtf_summary")
+    if isinstance(raw_mtf, Mapping) and raw_mtf.get("mtf_sync_state"):
+        mtf_sync_arg = {"mtf_sync_state": raw_mtf["mtf_sync_state"]}
+    elif regime_int == 1:
+        mtf_sync_arg = {"mtf_sync_state": "STRONG_LONG"}
+    elif regime_int == -1:
+        mtf_sync_arg = {"mtf_sync_state": "STRONG_SHORT"}
+
+    computed = evaluate_decisive_moment_and_quality(merged, mtf_sync=mtf_sync_arg, side=side)
+    score = _opt_float(merged.get("decisive_confidence_score"), min_val=0.0)
+    if score is None:
+        score = float(computed["decisive_confidence_score"])
+    conf_tier = str(merged.get("confidence_tier") or computed["confidence_tier"])
+    setup_mode = str(merged.get("decisive_setup_mode") or computed["decisive_setup_mode"])
+    qual_tier = str(merged.get("symbol_quality_tier") or computed["symbol_quality_tier"])
+    alloc_pct = _opt_float(merged.get("recommended_cash_alloc_pct"), min_val=0.0)
+    if alloc_pct is None:
+        alloc_pct = float(computed["recommended_cash_alloc_pct"])
+    raw_reasons = merged.get("disarm_reasons")
+    reasons = (
+        [str(x) for x in raw_reasons]
+        if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes))
+        else list(computed["disarm_reasons"])
+    )
+    disarmed = setup_mode == "DISARMED_FALSE_ALARM" or score < 65.0
+    rec_25k = _compute_scaled_recommended_qty(
+        account_usd=Decimal("25000"),
+        alloc_pct=alloc_pct,
+        entry_px=entry_px,
+        quality_tier=qual_tier,
+        confidence_tier=conf_tier,
+        disarmed=disarmed,
+    )
+    rec_100k = _compute_scaled_recommended_qty(
+        account_usd=Decimal("100000"),
+        alloc_pct=alloc_pct,
+        entry_px=entry_px,
+        quality_tier=qual_tier,
+        confidence_tier=conf_tier,
+        disarmed=disarmed,
+    )
+    return {
+        "decisive_confidence_score": round(score, 2),
+        "confidence_tier": conf_tier,
+        "decisive_setup_mode": setup_mode,
+        "symbol_quality_tier": qual_tier,
+        "recommended_cash_alloc_pct": round(alloc_pct, 2),
+        "disarm_reasons": reasons,
+        "baseline_qty": 1,
+        "recommended_qty_25k": rec_25k,
+        "recommended_qty_100k": rec_100k,
+    }
+
+
 def _build_order_level_row(
     e: Mapping[str, Any],
     *,
@@ -1884,6 +1975,13 @@ def _build_order_level_row(
     historical_context: dict[str, Any] = (
         dict(raw_hist_ctx) if isinstance(raw_hist_ctx, Mapping) else {}
     )
+    dec_metrics = _resolve_row_decisive_metrics(
+        e,
+        fallback=b_row,
+        entry_px=px,
+        side=r_side,
+        regime_int=regime_int,
+    )
     row |= {
         "potential_category": potential_category,
         "calibrated_category": cal_cat,
@@ -1901,6 +1999,15 @@ def _build_order_level_row(
         "multifeed_signals_summary": multifeed_signals_summary,
         "mtf_summary": mtf_summary,
         "historical_context": historical_context,
+        "decisive_confidence_score": dec_metrics["decisive_confidence_score"],
+        "confidence_tier": dec_metrics["confidence_tier"],
+        "decisive_setup_mode": dec_metrics["decisive_setup_mode"],
+        "symbol_quality_tier": dec_metrics["symbol_quality_tier"],
+        "recommended_cash_alloc_pct": dec_metrics["recommended_cash_alloc_pct"],
+        "disarm_reasons": dec_metrics["disarm_reasons"],
+        "baseline_qty": 1,
+        "recommended_qty_25k": dec_metrics["recommended_qty_25k"],
+        "recommended_qty_100k": dec_metrics["recommended_qty_100k"],
         "technicals": technicals_dict,
         "early_detection": (
             dict(raw_ed)
@@ -1943,6 +2050,12 @@ def _build_order_level_row(
             "multifeed_signals_summary": multifeed_signals_summary,
             "mtf_summary": mtf_summary,
             "historical_context": historical_context,
+            "decisive_confidence_score": dec_metrics["decisive_confidence_score"],
+            "confidence_tier": dec_metrics["confidence_tier"],
+            "decisive_setup_mode": dec_metrics["decisive_setup_mode"],
+            "symbol_quality_tier": dec_metrics["symbol_quality_tier"],
+            "recommended_cash_alloc_pct": dec_metrics["recommended_cash_alloc_pct"],
+            "disarm_reasons": dec_metrics["disarm_reasons"],
         },
         "technical_alignment_score": tech_align_score,
         "early_ignition_detected": early_ignition_detected,
@@ -3341,6 +3454,13 @@ def _build_symbol_order_card(
             )
         )
     )
+    card_dec_metrics = _resolve_row_decisive_metrics(
+        row,
+        fallback=sym_ctx,
+        entry_px=entry_px_dec,
+        side=r_side,
+        regime_int=eff_regime,
+    )
     raw_row_tv = str(row.get("tv_symbol") or "").strip().upper()
     raw_ctx_tv = str(sym_ctx.get("tv_symbol") or "").strip().upper()
     resolved_tv_sym = (
@@ -3608,6 +3728,15 @@ def _build_symbol_order_card(
         or BIDIRECTIONAL_PAIRS.get(sym),
         "shares_25k_defensive": sh_25k,
         "shares_100k_defensive": sh_100k,
+        "baseline_qty": 1,
+        "decisive_confidence_score": card_dec_metrics["decisive_confidence_score"],
+        "confidence_tier": card_dec_metrics["confidence_tier"],
+        "decisive_setup_mode": card_dec_metrics["decisive_setup_mode"],
+        "symbol_quality_tier": card_dec_metrics["symbol_quality_tier"],
+        "recommended_cash_alloc_pct": card_dec_metrics["recommended_cash_alloc_pct"],
+        "disarm_reasons": card_dec_metrics["disarm_reasons"],
+        "recommended_qty_25k": card_dec_metrics["recommended_qty_25k"],
+        "recommended_qty_100k": card_dec_metrics["recommended_qty_100k"],
         "rvol": rvol_val,
         "darkpool_trf_ratio": dp_trf,
         "darkpool_trf_source": dp_src,
@@ -3944,6 +4073,21 @@ def build_tv_order_presets(
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
         "qty": 1,
+        "disarmed_false_alarms_count": sum(
+            1
+            for c in cards
+            if float(c.get("decisive_confidence_score") or 0.0) < 70.0
+            or c.get("decisive_setup_mode") == "DISARMED_FALSE_ALARM"
+        ),
+        "disarm_reasons": [
+            {
+                "symbol": c.get("symbol"),
+                "decisive_confidence_score": c.get("decisive_confidence_score"),
+                "reasons": list(c.get("disarm_reasons") or []),
+            }
+            for c in cards
+            if c.get("disarm_reasons")
+        ],
         "macro_regime": macro_regime,
         "full_market_sweep_summary": (
             dict(full_market_sweep_summary)
@@ -4153,9 +4297,15 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             f"in `{el_s:.2f}s` | Qualifying `{qual_n}` | Early-Stage Ignition `{early_n}` "
             f"| Extreme Expansion `{ext_n}` | Parabolic Climax `{para_n}`"
         )
+    disarmed_cnt = presets_doc.get("disarmed_false_alarms_count")
+    disarmed_hdr = (
+        f" | **Disarmed False Alarms:** `{int(disarmed_cnt or 0)}`"
+        if disarmed_cnt is not None
+        else ""
+    )
     lines.append(
         "- **Guards:** `qty=1` | `semi_auto_confirmed=false` "
-        "| `live_execution_enabled=false` | `paper_only=true`"
+        f"| `live_execution_enabled=false` | `paper_only=true`{disarmed_hdr}"
     )
     if carry_notice:
         lines.append(carry_notice)
@@ -4258,15 +4408,15 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             (
                 "| Kind | TV Symbol | Side | Gate | Entry / Limit | Stop / Stop-Limit "
                 "| BE+10bp | +1R / +2R / +3R Lock | Fast-Sell / Climax Rev "
-                "| Non-Noise Min-Trail | Category / TV Rating | TRF / Source "
-                "| 24/5 Order Mechanism | Engine Adopt / Lane |"
+                "| Non-Noise Min-Trail | Decisive / Quality / Scaled Size | Category / TV Rating "
+                "| TRF / Source | 24/5 Order Mechanism | Engine Adopt / Lane |"
             ),
-            "|---|---|---|---|---:|---:|---:|---:|---|---|---|---:|---|---|",
+            "|---|---|---|---|---:|---:|---:|---:|---|---|---|---|---:|---|---|",
         ]
     )
     if not cards:
         lines.append(
-            "| — | — | — | No active/standby symbols | — | — | — | — | — | — | — | — | — | — |"
+            "| — | — | — | No active/standby symbols | — | — | — | — | — | — | — | — | — | — | — |"
         )
     else:
         for c in cards:
@@ -4340,10 +4490,20 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
                 or "—"
             )
             lane_cell = f"`{adopt_lbl}` · `{lane_lbl}`"
+            dec_sc = _opt_float(c.get("decisive_confidence_score"), min_val=0.0) or 0.0
+            qt_parts = str(c.get("symbol_quality_tier") or "TIER_3").split("_")
+            q_tier_short = qt_parts[1] if len(qt_parts) > 1 else "3"
+            alloc_f = _opt_float(c.get("recommended_cash_alloc_pct"), min_val=0.0) or 0.0
+            rec_25 = int(c.get("recommended_qty_25k") or 0)
+            rec_100 = int(c.get("recommended_qty_100k") or 0)
+            dec_cell = (
+                f"`qty=1` -> `{rec_25}`/`{rec_100}` sh "
+                f"(`{alloc_f:.0f}%` · `T{q_tier_short}` · `{dec_sc:.0f}`)"
+            )
             lines.append(
                 f"| `{c['card_kind']}` | `{c['tv_symbol']}` | `{c['side']}` "
                 f"| **{c['action_gate']}** | {entry_cell} | {stop_cell} | {be_cell} "
-                f"| {lock_cell} | {fsr_cell} | {min_trail_cell} | {cat_cell} "
+                f"| {lock_cell} | {fsr_cell} | {min_trail_cell} | {dec_cell} | {cat_cell} "
                 f"| {trf_cell} | {ord_cell} | {lane_cell} |"
             )
 
@@ -7360,6 +7520,70 @@ def build_tv_alert_and_screener_blueprints(
         else build_tv_layout_blueprints(doc, movers=movers, exchange_map=exchange_map)
     )
     wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
+    raw_pool: list[Mapping[str, Any]] = [
+        r
+        for r in (
+            *((movers or {}).get("first_hint_unusual_volume_movers") or ()),
+            *tickets_list,
+            *((movers or {}).get("entries") or ()),
+        )
+        if isinstance(r, Mapping) and str(r.get("symbol") or "").strip()
+    ]
+    seen_bp_syms: set[str] = set()
+    decisive_cands: list[dict[str, Any]] = []
+    disarmed_bp_reasons: list[dict[str, Any]] = []
+    for cand in raw_pool:
+        csym = str(cand.get("symbol") or "").strip().upper()
+        if not csym or csym in seen_bp_syms:
+            continue
+        seen_bp_syms.add(csym)
+        cand_px_f = next(
+            (
+                px_v
+                for px_k in ("last_price", "entry_price", "trigger_price", "price")
+                if (px_v := _opt_float(cand.get(px_k), min_val=0.01)) is not None
+            ),
+            focus_px,
+        )
+        cpx = Decimal(str(round(cand_px_f, 4)))
+        cside = str(cand.get("side") or "BUY").strip().upper()
+        cdec = _resolve_row_decisive_metrics(
+            cand,
+            entry_px=cpx,
+            side="SELL" if cside == "SELL" else "BUY",
+            regime_int=macro_int,
+        )
+        cspr = _opt_float(cand.get("spread_bps"), min_val=0.0)
+        reasons = list(cdec["disarm_reasons"])
+        if cspr is not None and cspr > 35.0:
+            tok = f"WIDE_SPREAD_NOISE({cspr:.1f}bps)"
+            if tok not in reasons:
+                reasons.append(tok)
+        if (
+            float(cdec["decisive_confidence_score"]) < 70.0
+            or reasons
+            or cdec["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
+        ):
+            disarmed_bp_reasons.append(
+                {
+                    "symbol": csym,
+                    "decisive_confidence_score": cdec["decisive_confidence_score"],
+                    "reasons": reasons or ["DECISIVE_SCORE_BELOW_70"],
+                }
+            )
+            continue
+        decisive_cands.append(
+            {
+                "symbol": csym,
+                "tv_symbol": str(
+                    cand.get("tv_symbol")
+                    or resolve_tv_exchange_symbol(csym, exchange_map=exchange_map)
+                ),
+                "side": "SELL" if cside == "SELL" else "BUY",
+                **cdec,
+            }
+        )
+
     return {
         "schema_version": "tier0.tv-alert-and-screener-blueprints.v1",
         "generated_at_et": doc.get("generated_at_et") or ts_utc.astimezone(NY_TZ).isoformat(),
@@ -7373,6 +7597,10 @@ def build_tv_alert_and_screener_blueprints(
         "live_execution_enabled": False,
         "qty": 1,
         "zero_cdp": True,
+        "decisive_min_score": 70,
+        "decisive_candidates": decisive_cands,
+        "disarmed_false_alarms_count": len(disarmed_bp_reasons),
+        "disarm_reasons": disarmed_bp_reasons,
         "first_hint_summary": fh_sum,
         "tv_alert_v1_templates": templates,
         "native_stock_screener_2_0": {
@@ -7419,6 +7647,30 @@ def build_tv_alert_and_screener_blueprints(
                 "condition": "!= 0",
                 "signal_meaning": "Parabolic Climax Peak-Hit Reversal Trigger",
             },
+            {
+                "plot_title": "T0_PINE_SCREENER_DECISIVE_SCORE",
+                "display_mode": "display.data_window",
+                "pine_scripts": [
+                    "pine/tier0_omni_sota_24x5.pine",
+                    "pine/tier0_darkpool_uv_buildup.pine",
+                    "pine/tier0_sota_strategy_24x5.pine",
+                    "pine/tier0_market_regime.pine",
+                ],
+                "condition": ">= 70",
+                "signal_meaning": "Causal Multi-Interval Decisive-Moment Quality Score (0..100)",
+            },
+            {
+                "plot_title": "T0_PINE_SCREENER_DECISIVE_SIGNAL",
+                "display_mode": "display.data_window",
+                "pine_scripts": [
+                    "pine/tier0_omni_sota_24x5.pine",
+                    "pine/tier0_darkpool_uv_buildup.pine",
+                    "pine/tier0_sota_strategy_24x5.pine",
+                    "pine/tier0_market_regime.pine",
+                ],
+                "condition": "!= 0 (+2/-2 mover, +1/-1 reverse, 0 disarmed)",
+                "signal_meaning": "Decisive-Moment Direction Signal (False Alarms Disarmed at 0)",
+            },
         ],
         "tradingview_layouts": list(eff_layout.get("tradingview_layouts") or []),
         "native_tv_order_panel_presets": list(
@@ -7449,6 +7701,9 @@ def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> st
         f"- **Generated (ET):** `{bp.get('generated_at_et')}` "
         f"| **Session:** `{bp.get('active_session')}` "
         f"| **Primary Focus:** `{bp.get('primary_focus_symbol')}`\n"
+        f"- **Decisive Gate:** `min_score={int(bp.get('decisive_min_score') or 70)}` "
+        f"| **Decisive Candidates:** `{len(bp.get('decisive_candidates') or ())}` "
+        f"| **Disarmed False Alarms:** `{int(bp.get('disarmed_false_alarms_count') or 0)}`\n"
         "- **Safety:** `paper_only=true` | `semi_auto_confirmed=false` "
         "| `live_execution_enabled=false` | `qty=1` | `zero_cdp=true`\n\n"
         "## 1. Native Stock Screener 2.0 (`###00_FIRST_HINT_UNUSUAL_VOL`)\n"
