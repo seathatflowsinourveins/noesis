@@ -69,6 +69,7 @@ __all__ = [
     "SESSIONS_24X5",
     "SINGLE_STOCK_INVERSE_ETF_MAP",
     "STAGE4_DRILLS_SCHEMA_VERSION",
+    "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED",
     "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
     "TIER0_LIVE_MICRO_1SHARE_ENABLED",
     "TIGHT_NATR_MAX",
@@ -108,9 +109,13 @@ __all__ = [
     "is_adverse_selection_watch",
     "is_causal_neutral_admission",
     "is_confidence_scaled_live_origin",
+    "is_early_stage_explosive_runner",
+    "is_large_cap_opening_spike",
+    "is_live_auto_leverage_high_confidence_enabled",
     "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
     "resolve_dynamic_confidence_sizing",
+    "resolve_effective_rpm_governor",
     "resolve_live_confidence_bounds",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
@@ -154,11 +159,26 @@ MICRO_LIVE_ORIGIN_PREFIX = "OWNER_1SHARE_MICRO_LIVE_"
 MICRO_LIVE_MAX_QTY = 1
 # Fail-closed owner opt-in for Tier-2 confidence-scaled live sizing (Wave 12); default False.
 TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED = False
+# Fail-closed owner opt-in for high-confidence-only RTH house-money auto-leverage on LIVE.
+TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED = False
 CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX = "OWNER_CONFIDENCE_SCALED_LIVE_"
 _DEFAULT_LIVE_MAX_NOTIONAL_PCT = Decimal("0.20")
 _DEFAULT_LIVE_RISK_PER_TRADE_PCT = Decimal("0.0050")
 _DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT = Decimal("0.60")
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
+
+
+def is_live_auto_leverage_high_confidence_enabled(
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff high-confidence-only live RTH house-money auto-leverage is opted in."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED")
+    if raw is not None:
+        return str(raw).strip().lower() == "true"
+    if env is None:
+        return TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED is True
+    return False
 
 
 def is_live_micro_1share_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -1535,15 +1555,149 @@ def _resolve_historical_edge_label(meta: Mapping[str, Any]) -> str:
     return ""
 
 
+def _effective_liquidity_dollar_vol(meta: Mapping[str, Any]) -> Decimal | None:
+    """Compute effective dollar volume using raw, ADV20*price, and early-session TOD projection."""
+    raw_dvol = _extract_dollar_vol_decimal(meta)
+    px = _opt_dec(meta.get("last_price") or meta.get("price") or meta.get("close"))
+    adv20 = _opt_dec(meta.get("adv_20") or meta.get("adv20"))
+    adv20_dvol = (
+        adv20 * px
+        if adv20 is not None and adv20 > _DEC_ZERO and px is not None and px > _DEC_ZERO
+        else None
+    )
+    tod_proj_dvol: Decimal | None = None
+    frac = _opt_dec(meta.get("tod_rvol_expected_frac"))
+    if raw_dvol is not None and frac is not None and _DEC_ZERO < frac < Decimal("0.50"):
+        eff_frac = max(frac, Decimal("0.02"))
+        tod_proj_dvol = (raw_dvol / eff_frac).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    candidates = [d for d in (raw_dvol, adv20_dvol, tod_proj_dvol) if d is not None]
+    return max(candidates) if candidates else None
+
+
+def is_large_cap_opening_spike(
+    meta: Mapping[str, Any] | None,
+    *,
+    mtf_sync: Mapping[str, Any] | None = None,
+    side: str | None = None,
+) -> bool:
+    """True for aligned liquid mega-cap opening/pre-market spikes with MTF >= 3/5."""
+    row: Mapping[str, Any] = meta or {}
+    if row.get("adverse_selection_watch") is True or row.get("adverse_selection_blocked") is True:
+        return False
+    px = _opt_dec(
+        row.get("last_price") or row.get("price") or row.get("close") or row.get("trigger_price")
+    )
+    eff_dvol = _effective_liquidity_dollar_vol(row)
+    spread_bps = _opt_dec(row.get("spread_bps"))
+    if px is None or px < Decimal("20") or eff_dvol is None or eff_dvol < Decimal("100000000"):
+        return False
+    if spread_bps is not None and spread_bps > Decimal("10"):
+        return False
+    sess = str(row.get("session") or "").strip().upper()
+    if sess and sess not in {"PRE_MARKET", "RTH"} and row.get("opening_window") is not True:
+        return False
+    chg = _opt_dec(
+        row.get("daily_change_pct")
+        if row.get("daily_change_pct") is not None
+        else row.get("session_move_pct")
+    )
+    rvol = _opt_dec(
+        row.get("tod_rvol")
+        if row.get("tod_rvol") is not None
+        else (
+            row.get("rvol_normalized")
+            if row.get("rvol_normalized") is not None
+            else row.get("rvol")
+        )
+    )
+    if chg is None or abs(chg) < Decimal("0.8") or rvol is None or rvol < Decimal("2.0"):
+        return False
+    raw_side = str(side or row.get("side") or "").strip().upper()
+    eff_side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    raw_mtf = row.get("mtf_summary")
+    mtf_map: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+    aligned_n = _opt_dec(
+        mtf_map.get(aligned_key) or row.get("mtf_aligned_count") or mtf_map.get("mtf_aligned_count")
+    )
+    if aligned_n is None or aligned_n < Decimal("3"):
+        return False
+    sync_state = (
+        str(
+            (mtf_sync or {}).get("mtf_sync_state")
+            or mtf_map.get("mtf_sync_state")
+            or row.get("mtf_sync_state")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    if eff_side == "LONG" and sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}:
+        return row.get("peak_confirmed") is True
+    if eff_side == "SHORT" and sync_state in {"STRONG_LONG", "PULLBACK_LONG_DIP"}:
+        return row.get("peak_confirmed") is True
+    return True
+
+
+def is_early_stage_explosive_runner(meta: Mapping[str, Any] | None) -> bool:
+    """True for RETO-class early-stage explosive ignition movers (price >= $3, vol surge)."""
+    row: Mapping[str, Any] = meta or {}
+    stage = str(row.get("stage") or "").strip().upper()
+    has_ignition = bool(
+        row.get("early_ignition_detected") is True
+        or row.get("sudden_volume_surge") is True
+        or stage in {"EARLY_STAGE_IGNITION", "FIRST_HINT_UNUSUAL_VOLUME", "EARLY_RUNNER_SCOUT"}
+    )
+    if not has_ignition:
+        return False
+    px = _opt_dec(
+        row.get("last_price") or row.get("price") or row.get("close") or row.get("trigger_price")
+    )
+    dvol = _extract_dollar_vol_decimal(row)
+    spread_bps = _opt_dec(row.get("spread_bps"))
+    if px is None or px < Decimal("3.0") or dvol is None or dvol < Decimal("1500000"):
+        return False
+    if spread_bps is not None and spread_bps > Decimal("120"):
+        return False
+    chg = _opt_dec(
+        row.get("daily_change_pct")
+        if row.get("daily_change_pct") is not None
+        else row.get("session_move_pct")
+    )
+    if chg is None or abs(chg) < Decimal("2.5") or abs(chg) > Decimal("35.0"):
+        return False
+    rvol = _opt_dec(
+        row.get("tod_rvol")
+        if row.get("tod_rvol") is not None
+        else (
+            row.get("rvol_normalized")
+            if row.get("rvol_normalized") is not None
+            else row.get("rvol")
+        )
+    )
+    hvr = _opt_dec(
+        row.get("hidden_volume_ratio")
+        if row.get("hidden_volume_ratio") is not None
+        else row.get("hidden_vol_ratio")
+    )
+    vbr = _opt_dec(row.get("vol_buildup_ratio"))
+    return bool(
+        (rvol is not None and rvol >= Decimal("8.0"))
+        or (hvr is not None and hvr >= Decimal("5.0"))
+        or (vbr is not None and vbr >= Decimal("2.5"))
+    )
+
+
 def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[str, Any]:
     """Classify symbol liquidity quality into TIER_1/TIER_2/TIER_3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
     last_px = _opt_dec(row.get("last_price") or row.get("price") or row.get("close"))
-    dollar_vol = _extract_dollar_vol_decimal(row)
+    dollar_vol = _effective_liquidity_dollar_vol(row)
     spread_bps = _opt_dec(row.get("spread_bps"))
     adverse = row.get("adverse_selection_watch") is True
     edge_label = _resolve_historical_edge_label(row)
     neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
+    opening_spike = is_large_cap_opening_spike(row)
     reasons: list[str] = []
     if adverse:
         reasons.append("ADVERSE_SELECTION_WATCH")
@@ -1569,7 +1723,7 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         cap_one = False
     elif (
         not adverse
-        and not neg_edge
+        and (not neg_edge or opening_spike)
         and last_px is not None
         and last_px >= Decimal("10")
         and dollar_vol is not None
@@ -1794,16 +1948,20 @@ def evaluate_mtf_decisive_entry(
         else Decimal("2")
     )
     spread_bps = qual["spread_bps"]
+    explosive_runner = is_early_stage_explosive_runner(row)
+    opening_spike = is_large_cap_opening_spike(row, mtf_sync=mtf_sync, side=eff_side)
     if spread_bps is not None:
         if spread_bps <= Decimal("8"):
             tech_pts += Decimal("8")
         elif spread_bps <= Decimal("18"):
             tech_pts += Decimal("5")
-        elif spread_bps > Decimal("25"):
+        elif spread_bps > Decimal("25") and not explosive_runner:
             disarm_reasons.append("WIDE_SPREAD")
     if (
         has_causal_structural_trigger(row)
         or row.get("first_hint_uv_ignition") is True
+        or explosive_runner
+        or opening_spike
         or setup_upper
         in {"VCP_BREAKOUT", "EARLY_EP_MOMENTUM_BURST", "PEAD_DRIFT", "EXHAUSTION_HAMMER"}
     ):
@@ -1833,7 +1991,10 @@ def evaluate_mtf_decisive_entry(
 
     edge_label = _resolve_historical_edge_label(row)
     if edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True:
-        disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
+        if opening_spike:
+            macro_pts = max(_DEC_ZERO, macro_pts - Decimal("6"))
+        else:
+            disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
     elif edge_label in _POSITIVE_EDGE_TIERS or row.get("positive_prewall_edge") is True:
         macro_pts += Decimal("6")
     elif edge_label == "MIXED_POSITIVE_WINRATE":
@@ -1850,7 +2011,19 @@ def evaluate_mtf_decisive_entry(
     if upstream_score is not None and upstream_disarmed:
         total_score = min(total_score, max(_DEC_ZERO, upstream_score))
 
-    if upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
+    if (
+        explosive_runner
+        and not upstream_disarmed
+        and (quality_tier == _QUALITY_TIER_3 or total_score < Decimal("70"))
+        and not countertrend_blocked
+        and not disarm_reasons
+    ):
+        total_score = max(total_score, Decimal("66"))
+        conf_tier = "MICRO_WATCH"
+        setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side}"
+        admitted = True
+        quality_tier = _QUALITY_TIER_3
+    elif upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False
@@ -1884,6 +2057,9 @@ def evaluate_mtf_decisive_entry(
         "decisive_setup_mode": setup_mode,
         "confidence_tier": conf_tier,
         "symbol_quality_tier": quality_tier,
+        "historical_edge_tier": edge_label or "UNMAPPED",
+        "is_flagship_liquid": bool(row.get("is_flagship_liquid")),
+        "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "disarm_reasons": disarm_reasons,
         "side": eff_side,
         "breakdown": {
@@ -2027,8 +2203,8 @@ def resolve_dynamic_confidence_sizing(
         target_risk = min(Decimal("0.0025"), live_risk_bound)
     elif conf_tier == "CONFIDENT_TIER_A":
         if qual_tier == _QUALITY_TIER_1:
-            target_notional = Decimal("0.08")
-            target_risk = min(Decimal("0.0040"), live_risk_bound)
+            target_notional = Decimal("0.12")
+            target_risk = min(Decimal("0.0045"), live_risk_bound)
         else:
             target_notional = Decimal("0.05")
             target_risk = min(Decimal("0.0035"), live_risk_bound)
@@ -2039,6 +2215,16 @@ def resolve_dynamic_confidence_sizing(
         else:
             target_notional = Decimal("0.10")
             target_risk = min(Decimal("0.0045"), live_risk_bound)
+
+    edge_label = str(decision.get("historical_edge_tier") or "").strip().upper()
+    if (
+        not force_qty_one
+        and qual_tier != _QUALITY_TIER_1
+        and edge_label == "UNMAPPED"
+        and decision.get("is_flagship_liquid") is not True
+    ):
+        target_notional = min(target_notional, Decimal("0.06"))
+        target_risk = min(target_risk, Decimal("0.0030"))
 
     eff_notional = min(target_notional, live_max_notional_bound, remaining_port_pct)
     return {
@@ -3125,6 +3311,77 @@ def resolve_lane_entry_plan(
     )
 
 
+def resolve_effective_rpm_governor(
+    lane: AlpacaPaperLane, *, now_s: float | None = None
+) -> dict[str, Any]:
+    """Compute effective broker-aware RPM governor and cadences without extra API calls."""
+    now = time.time() if now_s is None else now_s
+    rb = lane.rate_budget
+    configured_max_rpm = int(rb.max_rpm)
+    obs_limit = getattr(lane, "observed_broker_ratelimit_limit", None)
+    obs_rem = getattr(lane, "observed_broker_ratelimit_remaining", None)
+    effective_max_rpm = (
+        min(configured_max_rpm, int(obs_limit))
+        if isinstance(obs_limit, int) and not isinstance(obs_limit, bool) and obs_limit > 0
+        else configured_max_rpm
+    )
+    exit_reserve_rpm = max(
+        int(math.ceil(effective_max_rpm * 0.10)),
+        20 if effective_max_rpm <= 200 else 100,
+    )
+    cutoff = now - 60.0
+    with lane._budget_lock:
+        used_rpm_60s = sum(1 for ts in rb._timestamps if ts > cutoff)
+    remaining_total_rpm = max(0, effective_max_rpm - used_rpm_60s)
+    if isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem >= 0:
+        remaining_total_rpm = min(remaining_total_rpm, int(obs_rem))
+    entry_modify_budget_rpm = max(0, effective_max_rpm - exit_reserve_rpm)
+    remaining_entry_rpm = max(0, entry_modify_budget_rpm - used_rpm_60s)
+    if isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem >= 0:
+        remaining_entry_rpm = min(remaining_entry_rpm, max(0, int(obs_rem) - exit_reserve_rpm))
+    mismatch = (
+        isinstance(obs_limit, int)
+        and not isinstance(obs_limit, bool)
+        and 0 < int(obs_limit) < configured_max_rpm
+    )
+    low_rem = isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and int(obs_rem) < 40
+    if effective_max_rpm <= 250 or low_rem:
+        mode = "CONSERVATIVE_200"
+        ratchet_cadence = 2.0 if low_rem else 1.5
+        repeg_interval = 3.0
+        nbbo_poll_symbols = 8
+        allow_subsec = False
+    elif effective_max_rpm >= 800 and remaining_total_rpm >= 400:
+        mode = "HIGH_RPM_1000"
+        ratchet_cadence = 0.40 if lane.environment == "LIVE" else 0.35
+        repeg_interval = 1.5
+        nbbo_poll_symbols = 25
+        allow_subsec = True
+    else:
+        mode = "STANDARD"
+        ratchet_cadence = 1.0
+        repeg_interval = 2.0
+        nbbo_poll_symbols = 12
+        allow_subsec = False
+    return {
+        "configured_max_rpm": configured_max_rpm,
+        "observed_broker_ratelimit_limit": obs_limit,
+        "observed_broker_ratelimit_remaining": obs_rem,
+        "effective_max_rpm": effective_max_rpm,
+        "exit_reserve_rpm": exit_reserve_rpm,
+        "entry_modify_budget_rpm": entry_modify_budget_rpm,
+        "used_rpm_60s": used_rpm_60s,
+        "remaining_total_rpm": remaining_total_rpm,
+        "remaining_entry_rpm": remaining_entry_rpm,
+        "rate_limit_tier_mismatch": mismatch,
+        "rpm_governor_mode": mode,
+        "ratchet_cadence_secs": ratchet_cadence,
+        "entry_repeg_interval_secs": repeg_interval,
+        "early_window_nbbo_poll_symbols": nbbo_poll_symbols,
+        "allow_subsec_ratchet": allow_subsec,
+    }
+
+
 @dataclass
 class AlpacaPaperLane:
     """Isolated Alpaca Paper lane with DuckDB ledger, TCA & Rule-612 stop protection."""
@@ -3177,6 +3434,49 @@ class AlpacaPaperLane:
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
+    observed_broker_ratelimit_limit: int | None = None
+    observed_broker_ratelimit_remaining: int | None = None
+    observed_broker_ratelimit_updated_mono: float = 0.0
+
+    def _attach_ratelimit_header_hook(self) -> None:
+        """Capture X-Ratelimit-Limit/Remaining from alpaca-py HTTP responses (no extra calls)."""
+        sess_obj = getattr(self.trading_client, "_session", None)
+        hooks = getattr(sess_obj, "hooks", None)
+        if not isinstance(hooks, dict):
+            return
+        resp_hooks = hooks.setdefault("response", [])
+        if not isinstance(resp_hooks, list):
+            return
+        if any(getattr(fn, "__name__", "") == "_tier0_capture_ratelimit_hook" for fn in resp_hooks):
+            return
+
+        def _tier0_capture_ratelimit_hook(resp: Any, *_args: Any, **_kwargs: Any) -> None:
+            hdrs = getattr(resp, "headers", None)
+            if not hdrs:
+                return
+            raw_lim = hdrs.get("X-Ratelimit-Limit") or hdrs.get("x-ratelimit-limit")
+            raw_rem = hdrs.get("X-Ratelimit-Remaining") or hdrs.get("x-ratelimit-remaining")
+            updated = False
+            if raw_lim is not None:
+                try:
+                    lim_i = int(str(raw_lim).strip())
+                    if lim_i > 0:
+                        self.observed_broker_ratelimit_limit = lim_i
+                        updated = True
+                except (TypeError, ValueError):
+                    pass
+            if raw_rem is not None:
+                try:
+                    rem_i = int(str(raw_rem).strip())
+                    if rem_i >= 0:
+                        self.observed_broker_ratelimit_remaining = rem_i
+                        updated = True
+                except (TypeError, ValueError):
+                    pass
+            if updated:
+                self.observed_broker_ratelimit_updated_mono = time.monotonic()
+
+        resp_hooks.append(_tier0_capture_ratelimit_hook)
 
     def __post_init__(self) -> None:
         if not self.paper_only:
@@ -3218,6 +3518,7 @@ class AlpacaPaperLane:
             eng.validate_venue_order_capability(inferred_vp, requested_rpm=self.rate_budget.max_rpm)
             self.venue_profile = inferred_vp
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
+        self._attach_ratelimit_header_hook()
 
     def _init_live_lane(self) -> None:
         """``paper_only=False`` path: live lane account, tiered venue and live client, or refuse.
@@ -3244,6 +3545,7 @@ class AlpacaPaperLane:
                 self.venue_profile, intent="PROTECTIVE", requested_rpm=self.rate_budget.max_rpm
             )
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
+        self._attach_ratelimit_header_hook()
 
     @property
     def environment(self) -> Literal["PAPER", "LIVE"]:
@@ -4345,8 +4647,10 @@ class AlpacaPaperLane:
         *,
         data_client: Any | None = None,
         limit: int = 100,
+        publish_status: bool = True,
+        max_quote_lookups: int | None = None,
     ) -> dict[str, Any]:
-        """Idempotently sync live Paper account equity, positions, and SIP-quoted fill TCA."""
+        """Idempotently sync account equity, positions, and SIP-quoted fill TCA."""
         self.assert_integrity()
 
         acct_obj = self.trading_client.get_account()
@@ -4391,6 +4695,7 @@ class AlpacaPaperLane:
         newly_recorded = 0
         sip_quoted = 0
         sip_quote_errors = 0
+        quote_lookups = 0
         for order in filled_orders:
             oid = str(getattr(order, "id", "")).strip()
             if not oid or oid in existing_ids:
@@ -4430,7 +4735,10 @@ class AlpacaPaperLane:
             arrival_px = fill_px
             markout_60s: Decimal | None = None
 
-            if data_client is not None:
+            if data_client is not None and (
+                max_quote_lookups is None or quote_lookups < max_quote_lookups
+            ):
+                quote_lookups += 1
                 try:
                     q_start = min(submitted_at, filled_at) - timedelta(seconds=15)
                     q_end = filled_at + timedelta(seconds=75)
@@ -4526,10 +4834,14 @@ class AlpacaPaperLane:
             self.counters["orders_submitted"], len(closed_orders)
         )
         self.counters["fills"] = max(self.counters["fills"], len(existing_ids))
-        status_doc = self.write_status(
-            equity=live_equity,
-            session=curr_sess,
-            open_positions_count=len(positions),
+        status_doc = (
+            self.write_status(
+                equity=live_equity,
+                session=curr_sess,
+                open_positions_count=len(positions),
+            )
+            if publish_status
+            else {"session_24x5": curr_sess}
         )
         return {
             "account": self.account,
@@ -4541,6 +4853,7 @@ class AlpacaPaperLane:
             "total_tca_fills_duckdb": len(existing_ids),
             "sip_quoted_fills": sip_quoted,
             "sip_quote_errors": sip_quote_errors,
+            "status_published": publish_status,
             "status_path": str(self.status_path),
             "session_24x5": status_doc["session_24x5"],
         }
