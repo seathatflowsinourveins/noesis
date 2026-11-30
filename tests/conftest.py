@@ -6,6 +6,10 @@ import ipaddress
 import os
 import re
 import socket
+
+# Disable MLflow 3.x client telemetry before any test imports mlflow.
+os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
+os.environ.setdefault("DO_NOT_TRACK", "true")
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path

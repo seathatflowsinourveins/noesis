@@ -109,6 +109,7 @@ cut_release() {
   gate ast uv run --no-sync ast-grep scan --config sgconfig.yml
   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1
   export POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 TIER0_DUCKDB_THREADS=1 TIER0_LGBM_THREADS=1 TIER0_CATBOOST_THREAD_COUNT=1
+  export MLFLOW_DISABLE_TELEMETRY="true" DO_NOT_TRACK="true"
   gate pytest uv run --no-sync pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q -p no:cacheprovider "$@"
   [[ "$(hash_source_files)" == "$before" ]] \
     || fail "src/ changed while the gates ran; no release was cut"

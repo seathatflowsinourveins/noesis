@@ -274,9 +274,9 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert loki_svc["restart"] == "unless-stopped"
 
     valkey_svc = services["valkey"]
-    assert re.fullmatch(
-        r"valkey/valkey:\d+\.\d+\.\d+-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]
-    ), valkey_svc["image"]
+    assert re.fullmatch(r"valkey/valkey:9\.2\.0-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]), (
+        valkey_svc["image"]
+    )
     assert valkey_svc["profiles"] == ["streaming"]
     assert valkey_svc["ports"] == ["127.0.0.1:6379:6379"]
     assert valkey_svc["cpus"] == "0.5"
@@ -2928,3 +2928,49 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     res_bad = _run_lane("invalid-lane")
     assert res_bad.returncode == 2
     assert "Unknown lane" in res_bad.stderr
+
+
+def test_wave9_telemetry_opt_out_just_fail_closed_and_compounding_audit_workflow() -> None:
+    """Wave 9: telemetry opt-out, mutate-risk/agent-scan fail-closed, and SOTA audit CI parity."""
+    conftest_txt = (REPO_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")' in conftest_txt
+    assert 'os.environ.setdefault("DO_NOT_TRACK", "true")' in conftest_txt
+
+    live_release_txt = (REPO_ROOT / "scripts" / "live_release.sh").read_text(encoding="utf-8")
+    assert 'MLFLOW_DISABLE_TELEMETRY="true"' in live_release_txt
+    assert 'DO_NOT_TRACK="true"' in live_release_txt
+    assert live_release_txt.index('MLFLOW_DISABLE_TELEMETRY="true"') < live_release_txt.index(
+        "gate pytest"
+    )
+
+    just_txt = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    mutate = _just_recipe_bodies(just_txt, "mutate-risk")["unix"]
+    assert "|| true" not in mutate
+
+    agent_scan = _just_recipe_bodies(just_txt, "agent-scan")
+    assert agent_scan["unix"].index("--from snyk-agent-scan==0.7.1") < agent_scan["unix"].index(
+        "elif command -v agent-scan"
+    )
+    assert agent_scan["windows"].index("--from snyk-agent-scan==0.7.1") < agent_scan[
+        "windows"
+    ].index("Get-Command agent-scan")
+
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "compounding-sota-audit.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert wf["permissions"] == {}
+    assert wf["env"]["MLFLOW_DISABLE_TELEMETRY"] == "true"
+    assert wf["env"]["DO_NOT_TRACK"] == "true"
+    job = wf["jobs"]["compounding-sota-audit"]
+    assert job["permissions"] == {"contents": "read"}
+    runs = "\n".join(str(s.get("run", "")) for s in job["steps"])
+    for needle in (
+        "scripts/sync_manifest.py --check",
+        "scripts/run_multi_runtime_convergence.py --offline",
+        "evals/formal_risk_z3.py",
+        "ast-grep scan --config sgconfig.yml",
+        "verify_inspect_safety_suite",
+    ):
+        assert needle in runs, needle

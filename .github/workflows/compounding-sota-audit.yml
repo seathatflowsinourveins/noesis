@@ -1,0 +1,71 @@
+# Upstream directives:
+#   - https://github.com/step-security/harden-runner | https://github.com/astral-sh/setup-uv
+#   - https://github.com/ast-grep/ast-grep | https://github.com/Z3Prover/z3 | https://github.com/UKGovernmentBEIS/inspect_ai
+
+name: noesis — Compounding & Multi-Runtime SOTA Audit
+
+on:
+  schedule:
+    - cron: "30 12 * * 1-5"
+  workflow_dispatch:
+
+concurrency:
+  group: noesis-compounding-sota-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  MLFLOW_DISABLE_TELEMETRY: "true"
+  DO_NOT_TRACK: "true"
+  TIER0_CATBOOST_TASK_TYPE: "CPU"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  compounding-sota-audit:
+    name: Compounding & Multi-Runtime SOTA Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Run compounding, convergence, formal, AST & Inspect AI gates
+        shell: bash
+        env:
+          AUDIT_OUTPUT_PATH: ${{ runner.temp }}/compounding-sota-audit.json
+        run: |
+          set -euo pipefail
+          uv run --no-sync python scripts/sync_manifest.py --check
+          uv run --no-sync python scripts/run_multi_runtime_convergence.py --offline --output "$AUDIT_OUTPUT_PATH"
+          uv run --no-sync python evals/formal_risk_z3.py
+          uv run --no-sync ast-grep scan --config sgconfig.yml
+          uv run --no-sync python -c "import json, sys; from evals.tier0_inspect_eval import verify_inspect_safety_suite; r = verify_inspect_safety_suite(); print(json.dumps(r, sort_keys=True)); sys.exit(0 if r['ok'] else 1)"
+
+      - name: Upload compounding SOTA audit artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compounding-sota-audit-report
+          path: ${{ runner.temp }}/compounding-sota-audit.json
+          retention-days: 14
+          if-no-files-found: error

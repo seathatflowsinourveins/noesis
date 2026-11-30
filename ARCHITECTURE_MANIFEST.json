@@ -395,7 +395,7 @@
     },
     "fitness_bound_accepted_ratio": "31/31",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6d67fad3deac0892a9256a06631df09192d81e6252b48b7519355606560bb85f"
+    "corpus_sha256": "e7481dc25aafde6cd8a1b10bdc45fd99e15bc9a76ef2c14c13bb4eae7aa6cce0"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -966,6 +966,7 @@
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
     ".github/workflows/ci.yml",
+    ".github/workflows/compounding-sota-audit.yml",
     ".github/workflows/dependabot-auto-merge.yml",
     ".github/workflows/dependency-review.yml",
     ".github/workflows/docs.yml",

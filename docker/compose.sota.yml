@@ -663,7 +663,7 @@ services:
       - -c
       - "import importlib.metadata as m, aide; print({'aideml': m.version('aideml'), 'network': 'none'})"
 
-  # Optional loopback-only Valkey 9.1.2 streaming broker (BSD-3-Clause, profile streaming).
+  # Optional loopback-only Valkey 9.2.0 streaming broker (BSD-3-Clause, profile streaming).
   # Mirrors live host workspace-local-valkey-1 for standalone Compose execution streaming
   # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
   valkey:
