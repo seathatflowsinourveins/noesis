@@ -4098,7 +4098,19 @@ def reconcile_eod_regt_trims(
                 if time.monotonic() - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
                     actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_THROTTLED")
                     continue
+                needed_slots = (
+                    3 if (desired_stop_qty == 0 and int(other_qty) > trim_plan.remaining_qty) else 2
+                )
+                with lane._budget_lock:
+                    has_budget = _rate_budget_has_capacity(
+                        lane.rate_budget, now_utc.timestamp(), is_exit=True, slots=needed_slots
+                    )
+                if not has_budget:
+                    guard.regt_trim_target_qty = None
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                    continue
                 if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+                    guard.regt_trim_target_qty = None
                     actions.append(f"{acct}:{sym}:{gate}")
                     continue
                 better = max if side == "LONG" else min

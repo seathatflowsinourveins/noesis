@@ -2373,3 +2373,97 @@ def test_eod_regt_trim_zero_cap_tight_rate_budget_preserves_stop_protection(
     assert res_flat == ["ALPACA_PA1:NVDA:REGT_TRIM_FULL_FLATTEN"]
     sim.advance(1)
     assert sim.inspect_position("NVDA") is None
+
+
+def test_eod_regt_trim_partial_keep_tight_rate_budget_preserves_stop_protection(
+    tmp_path: pathlib.Path,
+) -> None:
+    """remaining_qty >= 1 with 1 exit token left preserves full stop & 0 unprotected."""
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "133.33")
+    sim.open_position("NVDA", 3000, "133.33")
+
+    paper_dir = tmp_path / "tight_budget_partial"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    open_before = [
+        o for o in sim.inspect_orders("open", "NVDA") if o.client_order_id.startswith("stop-")
+    ]
+    assert len(open_before) == 1
+    assert int(Decimal(str(open_before[0].qty))) == 3000
+
+    # Leave exactly 1 exit token in rate_budget (2 needed: resize stop + submit trim).
+    guard.last_stop_replace_mono = 0.0
+    now_ts = sim.now.timestamp()
+    lane.rate_budget._timestamps.clear()
+    for _ in range(lane.rate_budget.max_rpm - 1):
+        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+
+    res_def = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert res_def == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
+    assert guard.regt_trim_target_qty is None
+    assert lane.counters.get("stop_resizes", 0) == 0
+    assert len(lane.rate_budget._timestamps) == lane.rate_budget.max_rpm - 1
+
+    # Resting 3000-share stop must remain untouched and quiet-tape coverage must stay 100%.
+    open_mid = [
+        o for o in sim.inspect_orders("open", "NVDA") if o.client_order_id.startswith("stop-")
+    ]
+    assert len(open_mid) == 1
+    assert int(Decimal(str(open_mid[0].qty))) == 3000
+
+    assert (
+        execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now) == []
+    )
+    cov = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov["unprotected_shares_count"] == 0
+    assert cov["entry_hold_positions"] == []
+
+    # Once budget refills (>= 2 exit slots), stop resizes and trim submits cleanly to 1500.
+    lane.rate_budget._timestamps.clear()
+    guard.last_stop_replace_mono = 0.0
+    res_trim = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert res_trim == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    sim.advance(1)
+    assert int(Decimal(str(sim.get_open_position("NVDA").qty))) == 1500
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    open_after = [
+        o for o in sim.inspect_orders("open", "NVDA") if o.client_order_id.startswith("stop-")
+    ]
+    assert len(open_after) == 1
+    assert int(Decimal(str(open_after[0].qty))) == 1500
+    cov_after = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov_after["unprotected_shares_count"] == 0
