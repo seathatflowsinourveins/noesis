@@ -27,7 +27,7 @@ NY_TZ = ZoneInfo("America/New_York")
 
 
 def test_fastmcp_registry_all_10_tools_and_dispatch() -> None:
-    """Verify all 10 baseline FastMCP tools plus get_live_tier_status_manifest (11 total)."""
+    """Verify all 12 FastMCP tools register cleanly."""
     assert mcp_srv.mcp.name == "tier0-nautilus-engine"
     tools = asyncio.run(mcp_srv.mcp.list_tools())
     expected = [
@@ -38,6 +38,7 @@ def test_fastmcp_registry_all_10_tools_and_dispatch() -> None:
         "get_live_performance_manifest",
         "get_live_tier_status_manifest",
         "get_live_watchlist_manifest",
+        "get_tv_ecosystem_and_first_hint_snapshot",
         "inspect_venue_profile",
         "rank_symbols_advisory",
         "run_prewall_native_backbone_parity",
@@ -62,9 +63,9 @@ def test_fastmcp_registry_all_10_tools_and_dispatch() -> None:
 
 
 def test_tool_annotations_match_side_effects() -> None:
-    """MCP ToolAnnotations: ten local read-only tools, one local staged-ticket writer."""
+    """MCP ToolAnnotations: eleven local read-only tools, one local staged-ticket writer."""
     tools = {t.name: t.annotations for t in asyncio.run(mcp_srv.mcp.list_tools())}
-    assert len(tools) == 11
+    assert len(tools) == 12
     writer = tools.pop("stage_semi_auto_order_preset")
     assert writer is not None
     assert (
@@ -222,7 +223,7 @@ def test_mcp_server_smoke_cli(
 ) -> None:
     assert mcp_srv.main(["--smoke"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True and out["tools_count"] == 11
+    assert out["ok"] is True and out["tools_count"] == 12
 
     calls: list[str] = []
     monkeypatch.setattr(mcp_srv.mcp, "run", lambda *, transport="stdio": calls.append(transport))
@@ -237,7 +238,7 @@ def test_mcp_server_smoke_cli(
         check=True,
     )
     sub = json.loads(proc.stdout)
-    assert sub["ok"] is True and sub["tools_count"] == 11
+    assert sub["ok"] is True and sub["tools_count"] == 12
 
 
 def test_get_live_tier_status_manifest_read_only(
@@ -456,3 +457,84 @@ def test_mcp_stage_preset_24x5_session_parity_and_watchlist_tv_sync(tmp_path: Pa
         mcp_srv.get_live_watchlist_manifest(str(staged_p.parent / "tv_order_presets.json"))["ok"]
         is True
     )
+
+
+def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 12th MCP tool reads TV ecosystem & First-Hint manifests read-only and symlink-safe."""
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    miss = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
+    assert miss["ok"] is False
+    assert miss["read_only"] is True
+    assert miss["broker_calls"] == 0
+    assert miss["live_execution_enabled"] is False
+    assert miss["semi_auto_confirmed"] is False
+
+    manifests = tmp_path / "manifests"
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir(parents=True)
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "first_hint_summary": {"eligible_count": 1},
+                "first_hint_unusual_volume_movers": [
+                    {"symbol": "SOXL", "tod_rvol": 3.4, "spread_bps": 12.0}
+                ],
+                "unusual_volume_anomalies": [{"symbol": "NVDA", "hidden_vol_ratio": 2.2}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "multi_interval_sota_decision_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.multi-interval-sota-decision.v1",
+                "market_indicator_mtf_sync": {"mtf_sync_state": "PULLBACK_LONG_DIP"},
+                "symbol_mtf_decisions": {"SOXL": {"symbol": "SOXL", "recommended_side": "LONG"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_upstream_sota_convergence_manifest.json").write_text(
+        json.dumps({"schema_version": "tier0.tv-upstream-convergence.v1", "mcp_tools_count": 12}),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_alert_and_screener_blueprints.json").write_text(
+        json.dumps(
+            {
+                "alert_templates": [{"id": "first_hint"}],
+                "screener_filters": [{"id": "T0_PINE_SCREENER_FIRST_HINT"}],
+                "mtf_layouts": [{"id": "LAYOUT_A"}],
+                "order_presets": [{"id": "T0_EXT_COLLARED_35BP"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [{"symbol": "SOXL", "semi_auto_confirmed": False}]}),
+        encoding="utf-8",
+    )
+
+    ok_res = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
+    assert ok_res["ok"] is True
+    assert ok_res["read_only"] is True
+    assert ok_res["broker_calls"] == 0
+    assert ok_res["live_execution_enabled"] is False
+    assert ok_res["semi_auto_confirmed"] is False
+    assert ok_res["first_hint_count"] == 1
+    assert ok_res["first_hint_unusual_volume_movers"][0]["symbol"] == "SOXL"
+    assert ok_res["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
+    assert ok_res["tv_blueprints_summary"]["alert_templates_count"] == 1
+    assert ok_res["staged_presets_count"] == 1
+    assert ok_res["refused"] == {}
+
+    # Symlink escape outside TIER0_DATA_ROOT/manifests must be refused.
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"secret": "no"}), encoding="utf-8")
+    (tv_pack / "tv_upstream_sota_convergence_manifest.json").unlink()
+    (tv_pack / "tv_upstream_sota_convergence_manifest.json").symlink_to(outside)
+    escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
+    assert escaped["ok"] is False
+    assert "tv_convergence" in escaped["refused"]

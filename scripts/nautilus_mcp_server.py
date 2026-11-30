@@ -104,7 +104,7 @@ _FALLBACK_PERF_PATH = DEFAULT_MANIFEST_DIR / "live_performance_manifest.json"
 _FALLBACK_MOVERS_PATH = DEFAULT_MANIFEST_DIR / "live_whole_market_movers_manifest.json"
 
 mcp = FastMCP("tier0-nautilus-engine")
-# MCP tool annotation hints: ten tools only read local state; the staging tool rewrites
+# MCP tool annotation hints: eleven tools only read local state; the staging tool rewrites
 # the staged-ticket JSON and upserts the local DuckDB audit (no broker or network calls).
 _READ_ONLY_LOCAL = ToolAnnotations(
     readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
@@ -318,6 +318,15 @@ _ALLOWED_LIVE_TIER_FILENAMES = frozenset(
         "1000rpm_lossless_workflow_manifest.json",
         "nonstop_compounding_loop_status.json",
         "live_whole_market_movers_manifest.json",
+    }
+)
+_ALLOWED_TV_ECOSYSTEM_FILENAMES = frozenset(
+    {
+        "live_whole_market_movers_manifest.json",
+        "multi_interval_sota_decision_manifest.json",
+        "tv_upstream_sota_convergence_manifest.json",
+        "tv_alert_and_screener_blueprints.json",
+        "staged_tv_presets.json",
     }
 )
 
@@ -979,6 +988,103 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
+def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
+    """Read-only snapshot of First-Hint UV movers, MTF sync, TV blueprints & convergence state."""
+    bounded_limit = max(1, min(int(limit), 50))
+    data_root = _resolve_data_root()
+    manifests_root = data_root / "manifests"
+    tv_pack_root = manifests_root / "tv_sota_pack"
+    allowed_roots = (
+        manifests_root.resolve(strict=False),
+        tv_pack_root.resolve(strict=False),
+    )
+    specs = (
+        ("movers", manifests_root / "live_whole_market_movers_manifest.json"),
+        ("mtf_decisions", manifests_root / "multi_interval_sota_decision_manifest.json"),
+        ("tv_convergence", tv_pack_root / "tv_upstream_sota_convergence_manifest.json"),
+        ("tv_blueprints", tv_pack_root / "tv_alert_and_screener_blueprints.json"),
+        ("staged_presets", tv_pack_root / "staged_tv_presets.json"),
+    )
+    loaded: dict[str, dict[str, Any] | None] = {}
+    refused: dict[str, str] = {}
+    for label, candidate in specs:
+        try:
+            confined = _resolve_confined_manifest_path(
+                candidate,
+                allowed_filenames=_ALLOWED_TV_ECOSYSTEM_FILENAMES,
+                allowed_roots=allowed_roots,
+            )
+            loaded[label] = _read_optional_json_dict(confined)
+        except PermissionError as exc:
+            loaded[label] = None
+            refused[label] = str(exc)
+
+    missing = [label for label, doc in loaded.items() if doc is None]
+    movers_doc = loaded["movers"] or {}
+    first_hint_rows = [
+        dict(r)
+        for r in (movers_doc.get("first_hint_unusual_volume_movers") or ())
+        if isinstance(r, Mapping)
+    ][:bounded_limit]
+    uv_anomalies = [
+        dict(r)
+        for r in (movers_doc.get("unusual_volume_anomalies") or ())
+        if isinstance(r, Mapping)
+    ][:bounded_limit]
+    raw_fh_summary = movers_doc.get("first_hint_summary")
+    first_hint_summary = dict(raw_fh_summary) if isinstance(raw_fh_summary, Mapping) else {}
+
+    mtf_doc = loaded["mtf_decisions"] or {}
+    raw_sync = mtf_doc.get("market_indicator_mtf_sync")
+    mtf_sync = dict(raw_sync) if isinstance(raw_sync, Mapping) else {}
+    raw_decs = mtf_doc.get("symbol_mtf_decisions")
+    top_mtf: list[dict[str, Any]] = []
+    if isinstance(raw_decs, Mapping):
+        top_mtf = [dict(v) for v in raw_decs.values() if isinstance(v, Mapping)][:bounded_limit]
+    elif isinstance(raw_decs, list):
+        top_mtf = [dict(v) for v in raw_decs if isinstance(v, Mapping)][:bounded_limit]
+
+    conv_doc = loaded["tv_convergence"]
+    bp_doc = loaded["tv_blueprints"] or {}
+    staged_doc = loaded["staged_presets"] or {}
+    staged_list = [r for r in (staged_doc.get("presets") or ()) if isinstance(r, Mapping)]
+
+    return {
+        "ok": (not refused) and any(loaded[k] is not None for k in loaded),
+        "read_only": True,
+        "broker_calls": 0,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+        "first_hint_count": len(first_hint_rows),
+        "first_hint_unusual_volume_movers": first_hint_rows,
+        "unusual_volume_anomalies": uv_anomalies,
+        "first_hint_summary": first_hint_summary,
+        "market_indicator_mtf_sync": mtf_sync,
+        "top_mtf_decisions": top_mtf,
+        "tv_convergence": dict(conv_doc) if isinstance(conv_doc, Mapping) else None,
+        "tv_blueprints_summary": {
+            "present": loaded["tv_blueprints"] is not None,
+            "alert_templates_count": len(
+                bp_doc.get("tv_alert_v1_templates") or bp_doc.get("alert_templates") or ()
+            ),
+            "screener_filters_count": len(
+                bp_doc.get("pine_screener_plot_flags") or bp_doc.get("screener_filters") or ()
+            ),
+            "mtf_layouts_count": len(
+                bp_doc.get("tradingview_layouts") or bp_doc.get("mtf_layouts") or ()
+            ),
+            "order_presets_count": len(
+                bp_doc.get("native_tv_order_panel_presets") or bp_doc.get("order_presets") or ()
+            ),
+        },
+        "staged_presets_count": len(staged_list),
+        "missing": missing,
+        "refused": refused,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY_LOCAL)
 def rank_symbols_advisory(
     day: str = "2026-10-15",
     top_k: int = 10,
@@ -1270,7 +1376,7 @@ def stage_semi_auto_order_preset(
 
 
 def run_smoke_check() -> dict[str, Any]:
-    """Verify all 11 FastMCP tools register cleanly and pass offline checks."""
+    """Verify all 12 FastMCP tools register cleanly and pass offline checks."""
     expected = [
         "check_prewall_pit_session",
         "compute_risk_sized_stop",
@@ -1279,6 +1385,7 @@ def run_smoke_check() -> dict[str, Any]:
         "get_live_performance_manifest",
         "get_live_tier_status_manifest",
         "get_live_watchlist_manifest",
+        "get_tv_ecosystem_and_first_hint_snapshot",
         "inspect_venue_profile",
         "rank_symbols_advisory",
         "run_prewall_native_backbone_parity",
@@ -1319,6 +1426,7 @@ def run_smoke_check() -> dict[str, Any]:
         os.environ["TIER0_DATA_ROOT"] = tmp
         try:
             lt_miss = get_live_tier_status_manifest()
+            tv_miss = get_tv_ecosystem_and_first_hint_snapshot()
         finally:
             if prev_data_root is None:
                 os.environ.pop("TIER0_DATA_ROOT", None)
@@ -1357,6 +1465,10 @@ def run_smoke_check() -> dict[str, Any]:
         and lt_miss["ok"] is False
         and lt_miss["read_only"] is True
         and lt_miss["broker_calls"] == 0
+        and tv_miss["ok"] is False
+        and tv_miss["read_only"] is True
+        and tv_miss["broker_calls"] == 0
+        and tv_miss["live_execution_enabled"] is False
         and l1_miss["ok"] is False
         and rk_miss["ok"] is False
     )
@@ -1373,7 +1485,7 @@ def run_smoke_check() -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint supporting --smoke/--self-check or stdio MCP transport."""
     ap = argparse.ArgumentParser(description="Tier-0 native NautilusTrader v2 FastMCP server")
-    ap.add_argument("--smoke", action="store_true", help="Verify all 10 tools offline and exit")
+    ap.add_argument("--smoke", action="store_true", help="Verify all 12 tools offline and exit")
     ap.add_argument("--self-check", action="store_true", help="Alias for --smoke")
     args = ap.parse_args(argv)
     if args.smoke or args.self_check:
