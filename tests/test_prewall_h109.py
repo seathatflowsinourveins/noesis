@@ -180,3 +180,50 @@ def test_h109_gates_delegate_to_unrounded_canonical_research() -> None:
     rng = np.random.default_rng(7)
     arms = [rng.normal(0.002 * (i + 1), 0.01, size=64) for i in range(3)]
     assert h109._compute_empirical_pbo_from_arms(arms) == res._compute_cpcv_pbo(arms)
+
+
+def test_h109_negative_tca_anchor_uses_conservative_1x_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Negative or zero live TCA anchor must floor conservatively at 1x (4.0 bps)."""
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    (manifests_dir / "tca_calibration_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-11-30T11:50:00Z",
+                "duckdb_tca_rows": 155,
+                "liquid_ge10_tca_rows": 91,
+                "liquid_ge10_mean_is_bps": -0.011,
+                "liquid_ge10_median_is_bps": 0.0,
+                "liquid_ge10_within_2x_envelope": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+
+    anchor = h109._read_tca_liquid_anchor()
+    assert anchor["manifest_loaded"] is True
+    assert anchor["liquid_ge10_mean_is_bps"] == pytest.approx(-0.011)
+    assert anchor["liquid_ge10_median_is_bps"] == 0.0
+
+    dossier = h109.run_h109_study(
+        prereg_path=PREREG_PATH,
+        output_path=tmp_path / "h109_neg_tca.json",
+        enable_mlflow=False,
+        enable_xerj=False,
+        dry_run=True,
+    )
+    from tier0_sota import provenance as prov
+
+    assert dossier["tca_cost_anchor"]["liquid_ge10_mean_is_bps"] == pytest.approx(-0.011)
+    expected_cost_sha = prov.compute_cost_table_sha256(
+        {
+            "cost_1x_bps": 4.0,
+            "cost_calibrated_bps": 4.0,
+            "cost_2x_bps": 8.0,
+            "enable_default_sim_modules": True,
+        }
+    )
+    assert dossier["provenance"]["cost_table_sha256"] == expected_cost_sha
