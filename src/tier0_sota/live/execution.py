@@ -2428,13 +2428,19 @@ def _pending_cancel_cover_stops(
 
 
 def _rate_budget_has_capacity(
-    budget: risk.ProtectiveExitRateBudget, now_s: float, *, is_exit: bool
+    budget: risk.ProtectiveExitRateBudget,
+    now_s: float,
+    *,
+    is_exit: bool,
+    slots: int = 1,
 ) -> bool:
-    """Read-only check whether ``budget`` has a slot without consuming a token."""
+    """Read-only check whether ``budget`` has ``slots`` capacity without consuming tokens."""
+    if slots < 1:
+        return True
     cutoff = now_s - 60.0
     used = sum(1 for ts in getattr(budget, "_timestamps", ()) if ts > cutoff)
     limit = budget.max_rpm if is_exit else max(0, budget.max_rpm - budget.exit_reserve_rpm)
-    return used < limit
+    return used + slots <= limit
 
 
 def _is_resting_cover_stop(order: Any) -> bool:
@@ -3710,36 +3716,108 @@ def reconcile_eod_regt_trims(
         if open_orders is None:
             continue
 
+        pos_contexts: list[dict[str, Any]] = []
+        account_inputs: list[conviction.AccountRegTPositionInput] = []
         for pos in positions:
             parsed = _parse_position_for_adoption(pos)
             if parsed is None:
                 continue
             sym, side, abs_qty, _entry_px, curr_px = parsed
             whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
-            if whole < 1:
-                continue
+            frac_qty = max(Decimal("0"), abs_qty - Decimal(whole))
             guard = guards.get(sym)
-            if (
-                guard is None
-                or guard.lane is not lane
-                or guard.lifecycle_closed
-                or (guard.triggered and guard.regt_trim_target_qty != 0)
-                or guard.side != side
-            ):
-                continue
-            guard.last_heartbeat_mono = heartbeat_mono
             exit_side = "sell" if side == "LONG" else "buy"
-            working_exits = _exit_side_orders(open_orders, sym, exit_side)
-            if any(
+            working_exits = _exit_side_orders(open_orders, sym, exit_side) if whole >= 1 else []
+            has_regt_in_flight = any(
                 str(getattr(order, "client_order_id", "") or "").startswith(_REGT_TRIM_EXIT_PREFIX)
                 for order in working_exits
-            ):
-                actions.append(f"{acct}:{sym}:REGT_TRIM_IN_FLIGHT")
-                continue
-            if any(
+            )
+            has_harness_exit = any(
                 str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
                 for order in working_exits
+            )
+            in_flight_exit_whole = int(
+                sum(
+                    (
+                        _order_remaining_qty(order) or Decimal("0")
+                        for order in working_exits
+                        if str(getattr(order, "client_order_id", "") or "").startswith(
+                            _HARNESS_EXIT_PREFIX
+                        )
+                    ),
+                    Decimal("0"),
+                ).to_integral_value(rounding=ROUND_FLOOR)
+            )
+
+            if (
+                whole < 1
+                or guard is None
+                or guard.lane is not lane
+                or guard.lifecycle_closed
+                or guard.side != side
             ):
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole)
+                        if has_harness_exit
+                        else whole,
+                    )
+                )
+                continue
+
+            if guard.triggered and guard.regt_trim_target_qty != 0:
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole)
+                        if has_harness_exit
+                        else whole,
+                    )
+                )
+                continue
+
+            guard.last_heartbeat_mono = heartbeat_mono
+            if has_regt_in_flight:
+                actions.append(f"{acct}:{sym}:REGT_TRIM_IN_FLIGHT")
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole),
+                    )
+                )
+                continue
+            if has_harness_exit:
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole),
+                    )
+                )
                 continue
 
             if guard.triggered or guard.reverse_flatten:
@@ -3752,6 +3830,20 @@ def reconcile_eod_regt_trims(
                             f"{_SUPERVISION_FAULT_PREFIX}{type(exc).__name__.upper()}", exc
                         )
                     actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=0
+                        if guard.regt_trim_target_qty == 0
+                        else max(0, whole - in_flight_exit_whole),
+                    )
+                )
                 continue
 
             try:
@@ -3761,17 +3853,71 @@ def reconcile_eod_regt_trims(
             except (APIError, OSError) as exc:
                 LOG.warning("EOD Reg-T trim: get_asset(%s) failed: %s", sym, exc)
                 actions.append(f"{acct}:{sym}:REGT_TRIM_ASSET_UNREADABLE")
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=whole,
+                    )
+                )
                 continue
 
-            trim_plan = conviction.plan_eod_regt_trim(
-                symbol=sym,
-                side=side,
-                current_qty=whole,
-                mark_price=curr_px,
-                snapshot=lane.margin_snapshot,
-                asset_policy=asset_policy,
-                minute_of_day_et=et_minute,
+            proj_override = (
+                guard.regt_trim_target_qty
+                if guard.regt_trim_target_qty is not None
+                and 0 <= guard.regt_trim_target_qty < whole
+                else None
             )
+            account_inputs.append(
+                conviction.AccountRegTPositionInput(
+                    symbol=sym,
+                    side=side,
+                    current_qty=whole,
+                    fractional_qty=frac_qty,
+                    mark_price=curr_px,
+                    asset_policy=asset_policy,
+                    trimmable=True,
+                    projected_qty_override=proj_override,
+                )
+            )
+            pos_contexts.append(
+                {
+                    "pos": pos,
+                    "sym": sym,
+                    "side": side,
+                    "whole": whole,
+                    "curr_px": curr_px,
+                    "guard": guard,
+                    "exit_side": exit_side,
+                    "working_exits": working_exits,
+                }
+            )
+
+        if not pos_contexts:
+            continue
+
+        trim_plans = conviction.plan_account_eod_regt_trims(
+            positions=account_inputs,
+            snapshot=lane.margin_snapshot,
+            minute_of_day_et=et_minute,
+        )
+
+        for ctx in pos_contexts:
+            pos = ctx["pos"]
+            sym = ctx["sym"]
+            side = ctx["side"]
+            whole = ctx["whole"]
+            curr_px = ctx["curr_px"]
+            guard = ctx["guard"]
+            exit_side = ctx["exit_side"]
+            working_exits = ctx["working_exits"]
+
+            trim_plan = trim_plans[sym]
             if not trim_plan.trim_required:
                 if guard.regt_trim_target_qty is not None:
                     guard.regt_trim_target_qty = None
@@ -3779,33 +3925,52 @@ def reconcile_eod_regt_trims(
                 continue
 
             if trim_plan.remaining_qty == 0:
-                guard.regt_trim_target_qty = 0
-                guard.reverse_flatten = True
-                guard.triggered = True
-                guard.trigger_cause = "REVERSE_FLATTEN"
-                guard.last_price_mono = time.monotonic()
-                guard.save()
                 stated_avail = _available_qty(pos, long=side == "LONG")
                 avail_whole = (
                     stated_avail.to_integral_value(rounding=ROUND_FLOOR)
                     if stated_avail is not None
                     else Decimal(whole)
                 )
-                if avail_whole < Decimal(whole):
+                stops_to_cancel = working_exits if avail_whole < Decimal(whole) else []
+                needed_tokens = len(stops_to_cancel) + 1
+                with lane._budget_lock:
+                    has_budget = _rate_budget_has_capacity(
+                        lane.rate_budget, now_utc.timestamp(), is_exit=True, slots=needed_tokens
+                    )
+                if not has_budget:
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                    continue
+
+                guard.regt_trim_target_qty = 0
+                guard.reverse_flatten = True
+                guard.triggered = True
+                guard.trigger_cause = "REVERSE_FLATTEN"
+                guard.last_price_mono = time.monotonic()
+                guard.save()
+                if stops_to_cancel:
                     cancel_failed = False
-                    for ord_ in working_exits:
+                    canceled_any = False
+                    for ord_ in stops_to_cancel:
                         if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
                             actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
                             cancel_failed = True
                             break
                         try:
                             lane.broker_cancel(ord_.id)
+                            canceled_any = True
                         except APIError as exc:
                             if exc.status_code not in (404, 422):
                                 guard._note_protection_fault(
                                     f"REGT_FLATTEN_CANCEL_HTTP_{exc.status_code}", exc
                                 )
                     if cancel_failed:
+                        if not canceled_any:
+                            guard.reverse_flatten = False
+                            guard.triggered = False
+                            guard.trigger_cause = ""
+                            guard.regt_trim_target_qty = None
+                            guard.last_stop_replace_mono = 0.0
+                            guard.save()
                         continue
                     try:
                         pos_after = broker.get_open_position(sym)
@@ -3826,6 +3991,12 @@ def reconcile_eod_regt_trims(
                     actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
                     continue
                 if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+                    guard.reverse_flatten = False
+                    guard.triggered = False
+                    guard.trigger_cause = ""
+                    guard.regt_trim_target_qty = None
+                    guard.last_stop_replace_mono = 0.0
+                    guard.save()
                     actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
                     continue
                 flat_cid = f"{_REGT_TRIM_EXIT_PREFIX}{guard._order_id_stem()}-{uuid4().hex[:8]}"
@@ -3946,6 +4117,7 @@ def reconcile_eod_regt_trims(
                         if exc.status_code == 422:
                             actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_DEFERRED_422")
                         else:
+                            guard.regt_trim_target_qty = None
                             actions.append(
                                 f"{acct}:{sym}:"
                                 + _note_stop_fault(
@@ -3977,6 +4149,7 @@ def reconcile_eod_regt_trims(
                         if exc.status_code == 422:
                             actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_DEFERRED_422")
                         else:
+                            guard.regt_trim_target_qty = None
                             actions.append(
                                 f"{acct}:{sym}:"
                                 + _note_stop_fault(
@@ -3988,14 +4161,29 @@ def reconcile_eod_regt_trims(
                                 )
                             )
                         continue
+                    rep_status = _enum_text(getattr(replaced, "status", ""))
+                    if rep_status == "rejected":
+                        lane.counters["stop_attach_faults"] = (
+                            lane.counters.get("stop_attach_faults", 0) + 1
+                        )
+                        guard.stop_attach_fault_count += 1
+                        delay = min(
+                            STOP_ATTACH_BACKOFF_MAX_SECS,
+                            STOP_ATTACH_BACKOFF_BASE_SECS
+                            * float(2 ** min(guard.stop_attach_fault_count - 1, 6)),
+                        )
+                        guard.next_stop_attach_mono = time.monotonic() + delay
+                        guard.regt_trim_target_qty = None
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_STOP_RESIZE_REJECTED")
+                        continue
+                    guard._reset_stop_attach_backoff()
                     guard.last_stop_replace_mono = time.monotonic()
                     lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
                     if guard._synthetic_parent:
                         guard.child = _normalize_broker_stop_child(
                             replaced, symbol=sym, exit_side=exit_side, stop_price=replace_price
                         )
-                    rep_status = _enum_text(getattr(replaced, "status", ""))
-                    if rep_status in ("pending_new", "pending_replace", "rejected"):
+                    if rep_status in ("pending_new", "pending_replace"):
                         actions.append(f"{acct}:{sym}:REGT_TRIM_STOP_RESIZE_PENDING")
                         continue
                 try:

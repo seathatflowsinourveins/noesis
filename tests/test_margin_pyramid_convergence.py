@@ -1978,3 +1978,398 @@ def test_pyramid_realized_drawdown_fuse_veto_without_external_breaker(
     )
     assert res["ok"] is False
     assert res["reason"] == "DAILY_DRAWDOWN_FUSE_TRIPPED"
+
+
+def test_multi_symbol_eod_1550_regt_trim_account_aggregate_and_concurrent_pyramid(
+    tmp_path: pathlib.Path,
+) -> None:
+    """15:50 ET Reg-T trim enforces <= 2.0x aggregate account notional across all symbols."""
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    snap = conv.extract_broker_margin_snapshot(_make_trade_account(equity="100000"))
+    assert snap is not None
+    nvda_pol = conv.extract_asset_margin_policy(
+        _make_asset("NVDA", margin_requirement_long="25"), side="LONG"
+    )
+    amd_short_pol = conv.extract_asset_margin_policy(
+        _make_asset("AMD", margin_requirement_short="30"), side="SHORT"
+    )
+
+    # Pure planner: LONG + SHORT + unmanaged fixed position strictly <= $200,000 cap.
+    pure_plans = conv.plan_account_eod_regt_trims(
+        positions=[
+            conv.AccountRegTPositionInput(
+                symbol="NVDA",
+                side="LONG",
+                current_qty=1200,
+                mark_price=Decimal("100.00"),
+                asset_policy=nvda_pol,
+                trimmable=True,
+            ),
+            conv.AccountRegTPositionInput(
+                symbol="AMD",
+                side="SHORT",
+                current_qty=1000,
+                mark_price=Decimal("100.00"),
+                asset_policy=amd_short_pol,
+                trimmable=True,
+            ),
+            conv.AccountRegTPositionInput(
+                symbol="MSFT",
+                side="LONG",
+                current_qty=400,
+                mark_price=Decimal("100.00"),
+                asset_policy=None,
+                trimmable=False,
+            ),
+        ],
+        snapshot=snap,
+        minute_of_day_et=950,
+    )
+    assert pure_plans["NVDA"].trim_required is True
+    assert pure_plans["AMD"].trim_required is True
+    assert pure_plans["MSFT"].trim_required is False
+    total_planned = (
+        pure_plans["NVDA"].remaining_notional_usd
+        + pure_plans["AMD"].remaining_notional_usd
+        + pure_plans["MSFT"].remaining_notional_usd
+    )
+    assert total_planned <= Decimal("200000.00")
+
+    # (a) Challenger Bug 1 (3.5b): $180k NVDA + $180k SOXX = $360k (3.60x) on $100k equity.
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)  # 15:50 ET
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_asset("SOXX", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "100.00")
+    sim.set_price("SOXX", "200.00")
+    sim.open_position("NVDA", 1800, "100.00")
+    sim.open_position("SOXX", 900, "200.00")
+
+    paper_dir = tmp_path / "multi_sym"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH", now_utc=sim.now)
+    for g in guards.values():
+        g.last_stop_replace_mono = 0.0
+        g.last_price_mono = 1e12
+
+    res_t1 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert set(res_t1) == {
+        "ALPACA_PA1:NVDA:REGT_TRIM_STOP_RESIZE_PENDING",
+        "ALPACA_PA1:SOXX:REGT_TRIM_STOP_RESIZE_PENDING",
+    }
+    assert guards["NVDA"].regt_trim_target_qty == 1000
+    assert guards["SOXX"].regt_trim_target_qty == 500
+    assert (
+        execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now) == []
+    )
+
+    # Settle stop resizes, then submit trims with auto_fill=False first to verify zero duplicates.
+    sim.advance(1)
+    sim.auto_fill = False
+    res_t2 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert set(res_t2) == {
+        "ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED",
+        "ALPACA_PA1:SOXX:REGT_TRIM_SUBMITTED",
+    }
+    res_t3 = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert set(res_t3) == {
+        "ALPACA_PA1:NVDA:REGT_TRIM_IN_FLIGHT",
+        "ALPACA_PA1:SOXX:REGT_TRIM_IN_FLIGHT",
+    }
+    cov_inflight = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {
+            "ALPACA_PA1": {p.symbol: p for p in sim.get_all_positions()},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={DataFeed.SIP: sim.now},
+    )
+    assert cov_inflight["unprotected_shares_count"] == 0
+
+    sim.auto_fill = True
+    sim.advance(1)
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    nvda_after = int(Decimal(str(sim.get_open_position("NVDA").qty)))
+    soxx_after = int(Decimal(str(sim.get_open_position("SOXX").qty)))
+    total_after = Decimal(nvda_after) * Decimal("100.00") + Decimal(soxx_after) * Decimal("200.00")
+    assert total_after <= Decimal("200000.00")
+    assert nvda_after == 1000 and soxx_after == 500
+
+    # (b) Challenger Bug 1 (3.5c): concurrent RTH pyramids on NVDA & SOXX -> 15:50 ET trim <= 2.0x.
+    rth_11am = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    sim_e2e = FaultInjectingAlpacaSim(
+        start=rth_11am,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim_e2e.set_account(equity="190000", last_equity="190000", multiplier="4")
+    sim_e2e.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim_e2e.set_asset("SOXX", marginable=True, margin_requirement_long="25")
+    sim_e2e.set_price("NVDA", "125.00")
+    sim_e2e.set_price("SOXX", "250.00")
+    sim_e2e.open_position("NVDA", 1500, "120.00")
+    sim_e2e.open_position("SOXX", 750, "240.00")
+    sims_e2e = {
+        "ALPACA_PA1": sim_e2e,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=rth_11am, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=rth_11am, session="RTH"),
+    }
+    scan_doc = {
+        "schema_version": "tier0.movers.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "macro_regime": {
+            "regime": 1,
+            "crash_detected": False,
+            "vix_available": True,
+            "stress_vix_level": 16.0,
+        },
+        "entries": [
+            {
+                "symbol": "NVDA",
+                "side": "BUY",
+                "session": "RTH",
+                "extreme_mover_eligible": False,
+                "last_price": 125.0,
+                "natr_pct": 0.012,
+                "spread_bps": 2.0,
+                "research_conviction_score": 88.0,
+                "realized_vol_annual": 0.15,
+                "target_vol_annual": 0.20,
+            },
+            {
+                "symbol": "SOXX",
+                "side": "BUY",
+                "session": "RTH",
+                "extreme_mover_eligible": False,
+                "last_price": 250.0,
+                "natr_pct": 0.012,
+                "spread_bps": 2.0,
+                "research_conviction_score": 88.0,
+                "realized_vol_annual": 0.15,
+                "target_vol_annual": 0.20,
+            },
+        ],
+    }
+
+    class _MultiQuotes:
+        def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+            raw = request.symbol_or_symbols
+            syms = [raw] if isinstance(raw, str) else list(raw)
+            out: dict[str, Any] = {}
+            for s in syms:
+                px = 125.0 if str(s) == "NVDA" else 250.0
+                out[str(s)] = SimpleNamespace(
+                    bid_price=px - 0.01, ask_price=px + 0.01, timestamp=datetime.now(UTC)
+                )
+            return out
+
+    et_min = {"val": 11 * 60}
+
+    def m_tick_1_ratchet(ctx: SimpleNamespace) -> None:
+        runner.refresh_accounts(ctx.farm, sim_e2e.now, "RTH", publish=False)
+        for sym_k, px_s in (("NVDA", "125.00"), ("SOXX", "250.00")):
+            g = ctx.guards[sym_k]
+            g.last_stop_replace_mono = 0.0
+            ctx.sip.deliver(sym_k, px_s, datetime.now(UTC))
+        sim_e2e.advance(1)
+        for sym_k in ("NVDA", "SOXX"):
+            ctx.guards[sym_k].fetch()
+
+    def m_tick_2_pyramid(ctx: SimpleNamespace) -> None:
+        for sym_k, px_s in (("NVDA", "125.00"), ("SOXX", "250.00")):
+            g = ctx.guards[sym_k]
+            g.last_stop_replace_mono = 0.0
+            g.last_pyramid_mono = 0.0
+            ctx.sip.deliver(sym_k, px_s, datetime.now(UTC))
+
+    def m_tick_3_trim(ctx: SimpleNamespace) -> None:
+        et_min["val"] = 950
+        sim_e2e.set_time(trim_utc)
+        for sym_k in ("NVDA", "SOXX"):
+            ctx.guards[sym_k].last_stop_replace_mono = 0.0
+
+    def m_tick_4_settle(ctx: SimpleNamespace) -> None:
+        sim_e2e.advance(1)
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: et_min["val"]):
+        run_multi = _run_p3_supervisor(
+            tmp_path / "multi_e2e",
+            sims_e2e,
+            session="RTH",
+            data_client=_MultiQuotes(),
+            scan_doc=scan_doc,
+            cadence=0.0,
+            ticks=6,
+            script={
+                1: m_tick_1_ratchet,
+                2: m_tick_2_pyramid,
+                3: m_tick_3_trim,
+                4: m_tick_4_settle,
+                5: m_tick_4_settle,
+            },
+        )
+    assert run_multi.farm.lanes["ALPACA_PA1"].counters.get("house_money_pyramids", 0) == 2
+    assert run_multi.farm.lanes["ALPACA_PA1"].counters.get("regt_eod_trims", 0) >= 1
+    nvda_e2e_qty = Decimal(str(sim_e2e.get_open_position("NVDA").qty))
+    soxx_e2e_qty = Decimal(str(sim_e2e.get_open_position("SOXX").qty))
+    final_e2e_equity = Decimal(str(sim_e2e.get_account().equity))
+    final_e2e_notional = nvda_e2e_qty * Decimal("125.00") + soxx_e2e_qty * Decimal("250.00")
+    assert final_e2e_notional <= final_e2e_equity * Decimal("2.00")
+    assert run_multi.status["supervision_faults"]["process"] == 0
+    assert run_multi.coverage["unprotected_shares_count"] == 0
+
+
+def test_eod_regt_trim_stop_replace_rejected_preserves_working_child_and_ratchet(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Synchronous rejected broker_replace in EOD Reg-T trim preserves child & ratcheting."""
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc, session="RTH", wash_trade_model="documented", replace_pending="never"
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "133.33")
+    sim.open_position("NVDA", 3000, "133.33")
+
+    paper_dir = tmp_path / "rej_replace"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    assert guard.child is not None
+    orig_child_id = str(guard.child.id)
+    orig_child_status = guard.child.status.value
+    assert orig_child_status in {"new", "accepted"}
+    orig_stop_px = Decimal(str(guard.child.stop_price))
+
+    guard.last_stop_replace_mono = 0.0
+    sim.reject_next_order(1)
+    res_rej = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert res_rej == ["ALPACA_PA1:NVDA:REGT_TRIM_STOP_RESIZE_REJECTED"]
+    assert lane.counters.get("stop_resizes", 0) == 0
+    assert lane.counters.get("stop_attach_faults", 0) == 1
+    assert guard.stop_attach_fault_count == 1
+    assert guard.next_stop_attach_mono > 0.0
+    assert guard.regt_trim_target_qty is None
+    assert guard.child is not None
+    assert str(guard.child.id) == orig_child_id
+    assert guard.child.status.value in {"new", "accepted"}
+
+    # Native ratcheting via Guard.on_price must keep working on the intact working stop.
+    sim.set_price("NVDA", "145.00")
+    execution.drive_guard_price(guard, Decimal("145.00"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+    sim.advance(1)
+    guard.fetch()
+    assert guard.stop > orig_stop_px
+    open_stops = [
+        o for o in sim.inspect_orders("open", "NVDA") if o.client_order_id.startswith("stop-")
+    ]
+    assert len(open_stops) == 1
+    assert Decimal(str(open_stops[0].stop_price)) > orig_stop_px
+    cov = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={DataFeed.SIP: sim.now},
+    )
+    assert cov["unprotected_shares_count"] == 0
+
+
+def test_eod_regt_trim_zero_cap_tight_rate_budget_preserves_stop_protection(
+    tmp_path: pathlib.Path,
+) -> None:
+    """remaining_qty == 0 with only 1 exit token left preserves resting stop & 0 unprotected."""
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(start=trim_utc, session="RTH", wash_trade_model="documented")
+    sim.set_account(equity="100", last_equity="100", multiplier="1")
+    sim.set_asset("NVDA", marginable=False)
+    sim.set_price("NVDA", "150.00")
+    sim.open_position("NVDA", 1, "150.00")
+
+    paper_dir = tmp_path / "tight_budget"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    assert len(sim.inspect_orders("open", "NVDA")) == 1
+
+    # Leave exactly 1 exit token in rate_budget (2 needed: cancel stop + submit market flatten).
+    now_ts = sim.now.timestamp()
+    lane.rate_budget._timestamps.clear()
+    for _ in range(lane.rate_budget.max_rpm - 1):
+        assert lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+
+    res_def = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert res_def == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
+    assert guard.triggered is False
+    assert guard.reverse_flatten is False
+    assert guard.regt_trim_target_qty is None
+    assert len(sim.inspect_orders("open", "NVDA")) == 1
+
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    cov = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={},
+    )
+    assert cov["unprotected_shares_count"] == 0
+    assert cov["entry_hold_positions"] == []
+
+    # Once budget refills (>= 2 exit slots), full flatten executes cleanly.
+    lane.rate_budget._timestamps.clear()
+    res_flat = execution.reconcile_eod_regt_trims(farm, guards, session="RTH", now_utc=sim.now)
+    assert res_flat == ["ALPACA_PA1:NVDA:REGT_TRIM_FULL_FLATTEN"]
+    sim.advance(1)
+    assert sim.inspect_position("NVDA") is None

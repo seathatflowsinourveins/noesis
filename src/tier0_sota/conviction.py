@@ -1098,6 +1098,26 @@ class RegTCloseTrimPlan(BaseModel):
     unprotected_shares_count: Literal[0] = 0
 
 
+class AccountRegTPositionInput(BaseModel):
+    """Position input for account-wide 15:50 ET Reg-T overnight trim allocation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    current_qty: int = Field(ge=0)
+    fractional_qty: Decimal = Field(default=_ZERO, ge=_ZERO, allow_inf_nan=False)
+    mark_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    asset_policy: AssetMarginPolicy | None = None
+    trimmable: bool = True
+    projected_qty_override: int | None = Field(default=None, ge=0)
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return _normalize_symbol_str(value)
+
+
 def extract_broker_margin_snapshot(account: Any) -> BrokerMarginSnapshot | None:
     """Extract an exact-Decimal BrokerMarginSnapshot from an Alpaca TradeAccount or stub.
 
@@ -1612,6 +1632,16 @@ def evaluate_house_money_pyramid_tranche(
     )
 
 
+def _effective_account_regt_overnight_mult(
+    snapshot: BrokerMarginSnapshot,
+    regt_overnight_mult: Decimal,
+) -> Decimal:
+    """Resolve effective account-level overnight Reg-T multiplier (1x <$2k or cash, else <=2x)."""
+    if snapshot.equity_usd < Decimal("2000") or snapshot.multiplier <= _ONE:
+        return min(_ONE, regt_overnight_mult)
+    return min(regt_overnight_mult, snapshot.multiplier)
+
+
 def plan_eod_regt_trim(
     *,
     symbol: str,
@@ -1635,7 +1665,9 @@ def plan_eod_regt_trim(
         raise ValueError(f"minute_of_day_et must be >= 0, got {minute_of_day_et!r}")
     if isinstance(trim_start_minute_et, bool) or trim_start_minute_et < 0:
         raise ValueError(f"trim_start_minute_et must be >= 0, got {trim_start_minute_et!r}")
-    overnight_mult = _risk._validate_positive_decimal(regt_overnight_mult, "regt_overnight_mult")
+    overnight_mult = _effective_account_regt_overnight_mult(
+        snapshot, _risk._validate_positive_decimal(regt_overnight_mult, "regt_overnight_mult")
+    )
 
     current_notional = (Decimal(current_qty) * mark).quantize(_Q4, rounding=ROUND_HALF_UP)
     if asset_policy.cash_only:
@@ -1684,6 +1716,170 @@ def plan_eod_regt_trim(
     )
 
 
+def plan_account_eod_regt_trims(
+    *,
+    positions: Sequence[AccountRegTPositionInput],
+    snapshot: BrokerMarginSnapshot,
+    minute_of_day_et: int,
+    trim_start_minute_et: int = DEFAULT_EOD_REGT_TRIM_MINUTE_ET,
+    regt_overnight_mult: Decimal = DEFAULT_REGT_OVERNIGHT_MULT,
+) -> dict[str, RegTCloseTrimPlan]:
+    """Plan account-level 15:50 ET Reg-T trims so aggregate overnight notional <= Reg-T cap."""
+    if isinstance(minute_of_day_et, bool) or minute_of_day_et < 0:
+        raise ValueError(f"minute_of_day_et must be >= 0, got {minute_of_day_et!r}")
+    if isinstance(trim_start_minute_et, bool) or trim_start_minute_et < 0:
+        raise ValueError(f"trim_start_minute_et must be >= 0, got {trim_start_minute_et!r}")
+    overnight_mult = _effective_account_regt_overnight_mult(
+        snapshot, _risk._validate_positive_decimal(regt_overnight_mult, "regt_overnight_mult")
+    )
+    account_cap = (snapshot.equity_usd * overnight_mult).quantize(_Q4, rounding=ROUND_FLOOR)
+
+    seen: set[str] = set()
+    sym_plans: dict[str, RegTCloseTrimPlan] = {}
+    for item in positions:
+        if item.symbol in seen:
+            raise ValueError(f"Duplicate symbol in account positions: {item.symbol}")
+        seen.add(item.symbol)
+        if item.trimmable:
+            if item.asset_policy is None:
+                raise ValueError(f"asset_policy is required for trimmable position {item.symbol}")
+            sym_plans[item.symbol] = plan_eod_regt_trim(
+                symbol=item.symbol,
+                side=item.side,
+                current_qty=item.current_qty,
+                mark_price=item.mark_price,
+                snapshot=snapshot,
+                asset_policy=item.asset_policy,
+                minute_of_day_et=minute_of_day_et,
+                trim_start_minute_et=trim_start_minute_et,
+                regt_overnight_mult=overnight_mult,
+            )
+        else:
+            cur_notional = (Decimal(item.current_qty) * item.mark_price).quantize(
+                _Q4, rounding=ROUND_HALF_UP
+            )
+            proj_qty = (
+                min(item.current_qty, item.projected_qty_override)
+                if item.projected_qty_override is not None
+                else item.current_qty
+            )
+            proj_notional = (Decimal(proj_qty) * item.mark_price).quantize(
+                _Q4, rounding=ROUND_HALF_UP
+            )
+            sym_plans[item.symbol] = RegTCloseTrimPlan(
+                symbol=item.symbol,
+                side=item.side,
+                current_qty=item.current_qty,
+                mark_price=item.mark_price,
+                current_notional_usd=cur_notional,
+                regt_overnight_notional_cap_usd=account_cap,
+                trim_required=False,
+                trim_qty=0,
+                remaining_qty=proj_qty,
+                remaining_notional_usd=proj_notional,
+                reason="BEFORE_EOD_REGT_TRIM_WINDOW"
+                if minute_of_day_et < trim_start_minute_et
+                else "NON_TRIMMABLE_POSITION",
+                unprotected_shares_count=0,
+            )
+
+    if minute_of_day_et < trim_start_minute_et or not positions:
+        return sym_plans
+
+    current_gross = sum(
+        ((Decimal(p.current_qty) + p.fractional_qty) * p.mark_price for p in positions),
+        _ZERO,
+    )
+    if current_gross <= account_cap and not any(
+        sym_plans[p.symbol].trim_required for p in positions if p.trimmable
+    ):
+        return sym_plans
+
+    working_qty: dict[str, int] = {}
+    for item in positions:
+        base_rem = sym_plans[item.symbol].remaining_qty
+        if item.projected_qty_override is not None:
+            working_qty[item.symbol] = min(base_rem, item.projected_qty_override)
+        else:
+            working_qty[item.symbol] = base_rem
+
+    def _gross_for(items: Sequence[AccountRegTPositionInput]) -> Decimal:
+        return sum(
+            ((Decimal(working_qty[p.symbol]) + p.fractional_qty) * p.mark_price for p in items),
+            _ZERO,
+        )
+
+    projected_gross = _gross_for(positions)
+    if projected_gross > account_cap:
+        fixed_notional = _gross_for([p for p in positions if not p.trimmable])
+        trimmable_items = [p for p in positions if p.trimmable and working_qty[p.symbol] > 0]
+        if trimmable_items:
+            available_budget = max(_ZERO, account_cap - fixed_notional)
+            trimmable_notional = _gross_for(trimmable_items)
+            if available_budget <= _ZERO:
+                for item in trimmable_items:
+                    working_qty[item.symbol] = 0
+            elif trimmable_notional > available_budget:
+                for item in trimmable_items:
+                    pos_notional = (
+                        Decimal(working_qty[item.symbol]) + item.fractional_qty
+                    ) * item.mark_price
+                    target_notional = (pos_notional * available_budget) / trimmable_notional
+                    max_total_shares = target_notional / item.mark_price
+                    keep_whole = int(
+                        (max_total_shares - item.fractional_qty).to_integral_value(
+                            rounding=ROUND_FLOOR
+                        )
+                    )
+                    working_qty[item.symbol] = max(0, min(working_qty[item.symbol], keep_whole))
+                after_gross = fixed_notional + _gross_for(trimmable_items)
+                while after_gross > account_cap:
+                    active = [p for p in trimmable_items if working_qty[p.symbol] > 0]
+                    if not active:
+                        break
+                    victim = max(
+                        active,
+                        key=lambda p: (
+                            (Decimal(working_qty[p.symbol]) + p.fractional_qty) * p.mark_price,
+                            p.symbol,
+                        ),
+                    )
+                    working_qty[victim.symbol] -= 1
+                    after_gross -= victim.mark_price
+
+    final_plans: dict[str, RegTCloseTrimPlan] = {}
+    for item in positions:
+        base_plan = sym_plans[item.symbol]
+        if not item.trimmable:
+            final_plans[item.symbol] = base_plan
+            continue
+        final_rem = working_qty[item.symbol]
+        final_trim = max(0, item.current_qty - final_rem)
+        final_req = final_trim > 0
+        if not final_req or (base_plan.trim_required and final_rem == base_plan.remaining_qty):
+            reason = base_plan.reason
+        else:
+            reason = "EOD_REGT_ACCOUNT_AGGREGATE_TRIM"
+        final_rem_notional = (Decimal(final_rem) * item.mark_price).quantize(
+            _Q4, rounding=ROUND_HALF_UP
+        )
+        final_plans[item.symbol] = RegTCloseTrimPlan(
+            symbol=item.symbol,
+            side=item.side,
+            current_qty=item.current_qty,
+            mark_price=item.mark_price,
+            current_notional_usd=base_plan.current_notional_usd,
+            regt_overnight_notional_cap_usd=base_plan.regt_overnight_notional_cap_usd,
+            trim_required=final_req,
+            trim_qty=final_trim,
+            remaining_qty=final_rem,
+            remaining_notional_usd=final_rem_notional,
+            reason=reason,
+            unprotected_shares_count=0,
+        )
+    return final_plans
+
+
 __all__ = [
     "CONVICTION_POTENTIAL_CATEGORIES",
     "DEFAULT_ANNUAL_MARGIN_RATE",
@@ -1706,6 +1902,7 @@ __all__ = [
     "RISK_KERNEL_SHA256",
     "SCHEMA_VERSION",
     "VERIFIED_LEVERAGED_PROXY_MAP",
+    "AccountRegTPositionInput",
     "AssetMarginPolicy",
     "AutoLeverageResolution",
     "BrokerMarginSnapshot",
@@ -1727,6 +1924,7 @@ __all__ = [
     "extract_asset_margin_policy",
     "extract_broker_margin_snapshot",
     "load_conviction_universe_file",
+    "plan_account_eod_regt_trims",
     "plan_eod_regt_trim",
     "rank_conviction_universe",
     "resolve_two_stage_auto_leverage",
