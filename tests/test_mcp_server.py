@@ -201,6 +201,12 @@ def test_manifests_ranking_and_semi_auto_staging(tmp_path: Path) -> None:
     ).write_parquet(bars_dir / "part.parquet")
     rk = mcp_srv.rank_symbols_advisory(day="2026-10-15", min_dollar_volume=1e6, root=str(tmp_path))
     assert rk["ok"] is True and rk["entries"][0]["symbol"] == "NVDA"
+    assert "reconcile_level_px" in rk["entries"][0]
+    assert "reversal_stage" in rk["entries"][0]
+    assert "grand_market_ranking" in rk and rk["grand_market_ranking"]["present"] is False
+    assert "decisive_summary" in rk
+    assert "approaching_reversals" in rk
+    assert "tv_sync_status" in rk
 
     staged_p = tmp_path / "staged.json"
     ok_s = mcp_srv.stage_semi_auto_order_preset(
@@ -540,14 +546,117 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
         ),
         encoding="utf-8",
     )
+    (manifests / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "summary": {
+                    "primary_focus_symbol": "NASDAQ:NVDA",
+                    "top_ranked_count": 2,
+                    "disarmed_count": 1,
+                },
+                "top_candidates": [
+                    {
+                        "grand_rank": 1,
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "side": "BUY",
+                        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+                        "grand_rank_score": 93.5,
+                        "confidence_score": 91.0,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                    },
+                    {
+                        "grand_rank": 2,
+                        "symbol": "TSLA",
+                        "tv_symbol": "NASDAQ:TSLA",
+                        "side": "SELL",
+                        "opportunity_track": "APPROACHING_REVERSAL_POINT",
+                        "grand_rank_score": 81.2,
+                        "confidence_score": 76.0,
+                        "confidence_tier": "APPROACHING_WATCH",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                        "reversal_convergence": {
+                            "reversal_stage": "APPROACHING_REVERSAL_POINT",
+                            "reversal_direction": "SHORT",
+                            "reversal_proximity_score": 78.5,
+                            "vwap_dist_natr": 1.85,
+                            "reconcile_level_px": 252.4,
+                            "reconcile_distance_pct": 2.1,
+                            "reconcile_confidence": 0.72,
+                            "auto_reverse_ready": False,
+                        },
+                    },
+                ],
+                "tracks": {
+                    "early_momentum_ignition": [],
+                    "at_decisive_reversal": [],
+                    "approaching_reversal_point": [
+                        {
+                            "symbol": "TSLA",
+                            "tv_symbol": "NASDAQ:TSLA",
+                            "side": "SELL",
+                            "opportunity_track": "APPROACHING_REVERSAL_POINT",
+                            "confidence_tier": "APPROACHING_WATCH",
+                            "grand_rank_score": 81.2,
+                            "reversal_convergence": {
+                                "reversal_stage": "APPROACHING_REVERSAL_POINT",
+                                "reversal_direction": "SHORT",
+                                "reversal_proximity_score": 78.5,
+                                "vwap_dist_natr": 1.85,
+                                "reconcile_level_px": 252.4,
+                                "reconcile_distance_pct": 2.1,
+                                "reconcile_confidence": 0.72,
+                                "auto_reverse_ready": False,
+                            },
+                        }
+                    ],
+                },
+                "disarmed_candidates": [{"symbol": "MU"}],
+            }
+        ),
+        encoding="utf-8",
+    )
     (tv_pack / "tv_upstream_sota_convergence_manifest.json").write_text(
-        json.dumps({"schema_version": "tier0.tv-upstream-convergence.v1", "mcp_tools_count": 12}),
+        json.dumps(
+            {
+                "schema_version": "tier0.tv-upstream-sota-convergence.v1",
+                "mcp_tools_count": 12,
+                "official_tradingview_upstreams": {
+                    "tradingview_official_mcp": {
+                        "authenticated": True,
+                        "status": "AUTHENTICATED_VERIFIED_LIVE",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps(
+            {
+                "official_tv_mcp": {
+                    "authenticated": True,
+                    "status": "AUTHENTICATED_VERIFIED_LIVE",
+                },
+                "pinescript_reference_mcp": {"status": "VERIFIED_PASS"},
+                "pine_cloud_validations": {
+                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": True}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_grand_rank_alerts.json").write_text(
+        json.dumps({"schema_version": "tier0.tv-grand-rank-alerts.v1", "alerts_count": 2}),
         encoding="utf-8",
     )
     (tv_pack / "tv_alert_and_screener_blueprints.json").write_text(
         json.dumps(
             {
                 "disarmed_false_alarms_count": 2,
+                "grand_rank_alerts_count": 2,
                 "alert_templates": [{"id": "first_hint"}],
                 "screener_filters": [{"id": "T0_PINE_SCREENER_FIRST_HINT"}],
                 "mtf_layouts": [{"id": "LAYOUT_A"}],
@@ -572,10 +681,23 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     assert ok_res["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
     assert ok_res["tv_blueprints_summary"]["alert_templates_count"] == 1
     assert ok_res["tv_blueprints_summary"]["disarmed_false_alarms_count"] == 2
-    assert ok_res["decisive_summary"]["decisive_candidates_count"] == 1
+    assert ok_res["tv_blueprints_summary"]["grand_rank_alerts_count"] == 2
+    assert ok_res["decisive_summary"]["decisive_candidates_count"] == 3
     assert ok_res["decisive_summary"]["disarmed_false_alarms_count"] == 2
-    assert ok_res["decisive_summary"]["top_decisive_candidates"][0]["symbol"] == "SOXL"
+    assert ok_res["decisive_summary"]["top_decisive_candidates"][0]["symbol"] == "NVDA"
+    assert any(
+        item["symbol"] == "SOXL" for item in ok_res["decisive_summary"]["top_decisive_candidates"]
+    )
     assert ok_res["decisive_summary"]["top_disarm_reasons"] == ["WIDE_SPREAD_THIN"]
+    assert ok_res["decisive_summary"]["primary_focus_symbol"] == "NASDAQ:NVDA"
+    assert ok_res["grand_market_ranking"]["present"] is True
+    assert ok_res["grand_market_ranking"]["summary"]["primary_focus_symbol"] == "NASDAQ:NVDA"
+    assert ok_res["approaching_reversals"][0]["symbol"] == "TSLA"
+    assert ok_res["approaching_reversals"][0]["reconcile_level_px"] == pytest.approx(252.4)
+    assert ok_res["tv_sync_status"]["official_tv_mcp_authenticated"] is True
+    assert ok_res["tv_sync_status"]["auth_status_consistent"] is True
+    assert ok_res["tv_sync_status"]["pine_cloud_sha256_matches_count"] == 1
+    assert ok_res["tv_sync_status"]["grand_rank_alerts_count"] == 2
     assert ok_res["staged_presets_count"] == 1
     assert ok_res["refused"] == {}
 

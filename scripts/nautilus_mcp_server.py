@@ -9,7 +9,7 @@ import json
 import math
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -324,8 +324,11 @@ _ALLOWED_TV_ECOSYSTEM_FILENAMES = frozenset(
     {
         "live_whole_market_movers_manifest.json",
         "multi_interval_sota_decision_manifest.json",
+        "grand_market_ranking_manifest.json",
         "tv_upstream_sota_convergence_manifest.json",
         "tv_alert_and_screener_blueprints.json",
+        "tv_mcp_sync_receipt.json",
+        "tv_grand_rank_alerts.json",
         "staged_tv_presets.json",
     }
 )
@@ -1053,10 +1056,8 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
     }
 
 
-@mcp.tool(annotations=_READ_ONLY_LOCAL)
-def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
-    """Read-only snapshot of First-Hint UV movers, MTF sync, TV blueprints & convergence state."""
-    bounded_limit = max(1, min(int(limit), 50))
+def _load_confined_tv_ecosystem_docs() -> tuple[dict[str, dict[str, Any] | None], dict[str, str]]:
+    """Read confined Disk-Z TV ecosystem & Grand Market Ranking manifests (zero network calls)."""
     data_root = _resolve_data_root()
     manifests_root = data_root / "manifests"
     tv_pack_root = manifests_root / "tv_sota_pack"
@@ -1067,8 +1068,11 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     specs = (
         ("movers", manifests_root / "live_whole_market_movers_manifest.json"),
         ("mtf_decisions", manifests_root / "multi_interval_sota_decision_manifest.json"),
+        ("grand_market_ranking", manifests_root / "grand_market_ranking_manifest.json"),
         ("tv_convergence", tv_pack_root / "tv_upstream_sota_convergence_manifest.json"),
         ("tv_blueprints", tv_pack_root / "tv_alert_and_screener_blueprints.json"),
+        ("tv_mcp_sync_receipt", tv_pack_root / "tv_mcp_sync_receipt.json"),
+        ("tv_grand_rank_alerts", tv_pack_root / "tv_grand_rank_alerts.json"),
         ("staged_presets", tv_pack_root / "staged_tv_presets.json"),
     )
     loaded: dict[str, dict[str, Any] | None] = {}
@@ -1084,6 +1088,310 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         except PermissionError as exc:
             loaded[label] = None
             refused[label] = str(exc)
+    return loaded, refused
+
+
+def _build_grand_ranking_and_reversals(
+    grand_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any],
+    *,
+    limit: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    raw_grand = (
+        grand_doc
+        if isinstance(grand_doc, Mapping) and grand_doc
+        else movers_doc.get("grand_market_ranking")
+    )
+    if not isinstance(raw_grand, Mapping) or not raw_grand:
+        return (
+            {
+                "present": False,
+                "schema_version": None,
+                "summary": {},
+                "top_candidates": [],
+                "tracks": {
+                    "early_momentum_ignition": [],
+                    "at_decisive_reversal": [],
+                    "approaching_reversal_point": [],
+                },
+                "disarmed_count": 0,
+                "disarmed_candidates": [],
+            },
+            [],
+        )
+
+    summary = (
+        dict(raw_grand.get("summary") or {})
+        if isinstance(raw_grand.get("summary"), Mapping)
+        else {}
+    )
+    top_candidates = [
+        dict(r) for r in (raw_grand.get("top_candidates") or ()) if isinstance(r, Mapping)
+    ]
+    raw_tracks = raw_grand.get("tracks")
+    tracks_map: Mapping[str, Any] = raw_tracks if isinstance(raw_tracks, Mapping) else {}
+    early_track = [
+        dict(r) for r in (tracks_map.get("early_momentum_ignition") or ()) if isinstance(r, Mapping)
+    ]
+    at_rev_track = [
+        dict(r) for r in (tracks_map.get("at_decisive_reversal") or ()) if isinstance(r, Mapping)
+    ]
+    app_rev_track = [
+        dict(r)
+        for r in (tracks_map.get("approaching_reversal_point") or ())
+        if isinstance(r, Mapping)
+    ]
+    disarmed_list = [
+        dict(r) for r in (raw_grand.get("disarmed_candidates") or ()) if isinstance(r, Mapping)
+    ]
+
+    approaching_revs: list[dict[str, Any]] = []
+    seen_rev_syms: set[str] = set()
+    rev_pool = [
+        *app_rev_track,
+        *at_rev_track,
+        *(
+            c
+            for c in top_candidates
+            if str(c.get("opportunity_track") or "").strip().upper()
+            in {"APPROACHING_REVERSAL_POINT", "AT_DECISIVE_REVERSAL"}
+            or (
+                isinstance(c.get("reversal_convergence"), Mapping)
+                and str(c["reversal_convergence"].get("reversal_stage") or "").strip().upper()
+                in {"APPROACHING_REVERSAL_POINT", "AT_DECISIVE_REVERSAL"}
+            )
+        ),
+    ]
+    for item in rev_pool:
+        sym = str(item.get("symbol") or "").strip().upper()
+        if not sym or sym in seen_rev_syms:
+            continue
+        seen_rev_syms.add(sym)
+        rev_conv = item.get("reversal_convergence")
+        rev_map: Mapping[str, Any] = rev_conv if isinstance(rev_conv, Mapping) else {}
+        approaching_revs.append(
+            {
+                "symbol": sym,
+                "tv_symbol": str(item.get("tv_symbol") or ""),
+                "side": str(item.get("side") or ""),
+                "opportunity_track": str(item.get("opportunity_track") or ""),
+                "confidence_tier": str(item.get("confidence_tier") or ""),
+                "grand_rank_score": item.get("grand_rank_score"),
+                "reversal_stage": str(
+                    rev_map.get("reversal_stage") or item.get("opportunity_track") or ""
+                ),
+                "reversal_direction": rev_map.get("reversal_direction"),
+                "reversal_proximity_score": rev_map.get("reversal_proximity_score"),
+                "vwap_dist_natr": rev_map.get("vwap_dist_natr"),
+                "reconcile_level_px": rev_map.get("reconcile_level_px"),
+                "reconcile_distance_pct": rev_map.get("reconcile_distance_pct"),
+                "reconcile_confidence": rev_map.get("reconcile_confidence"),
+                "auto_reverse_ready": bool(rev_map.get("auto_reverse_ready") is True),
+            }
+        )
+        if len(approaching_revs) >= limit:
+            break
+
+    return (
+        {
+            "present": True,
+            "schema_version": raw_grand.get("schema_version") or "tier0.grand-market-ranking.v1",
+            "summary": summary,
+            "top_candidates": top_candidates[:limit],
+            "tracks": {
+                "early_momentum_ignition": early_track[:limit],
+                "at_decisive_reversal": at_rev_track[:limit],
+                "approaching_reversal_point": app_rev_track[:limit],
+            },
+            "disarmed_count": int(summary.get("disarmed_count") or len(disarmed_list)),
+            "disarmed_candidates": disarmed_list[:limit],
+        },
+        approaching_revs,
+    )
+
+
+def _build_decisive_summary(
+    *,
+    movers_doc: Mapping[str, Any],
+    mtf_sync: Mapping[str, Any],
+    mtf_doc: Mapping[str, Any],
+    all_mtf_decs: Sequence[Mapping[str, Any]],
+    bp_doc: Mapping[str, Any],
+    first_hint_summary: Mapping[str, Any],
+    grand_ranking: Mapping[str, Any],
+    limit: int,
+) -> tuple[dict[str, Any], int]:
+    all_fh_rows = [
+        dict(r)
+        for r in (movers_doc.get("first_hint_unusual_volume_movers") or ())
+        if isinstance(r, Mapping)
+    ]
+    grand_top = [
+        dict(r) for r in (grand_ranking.get("top_candidates") or ()) if isinstance(r, Mapping)
+    ]
+    all_candidates = [*grand_top, *all_fh_rows, *all_mtf_decs]
+    disarmed_items = [
+        r
+        for r in all_candidates
+        if str(r.get("decisive_setup_mode") or "").strip() == "DISARMED_FALSE_ALARM"
+        or str(r.get("confidence_tier") or "").strip() == "DISARMED_FALSE_ALARM"
+    ]
+    disarmed_count_candidates = (
+        bp_doc.get("disarmed_false_alarms_count"),
+        (grand_ranking.get("summary") or {}).get("disarmed_count")
+        if isinstance(grand_ranking.get("summary"), Mapping)
+        else None,
+        first_hint_summary.get("disarmed_false_alarms_count"),
+        mtf_doc.get("disarmed_false_alarms_count"),
+        movers_doc.get("disarmed_false_alarms_count"),
+        mtf_sync.get("disarmed_false_alarms_count"),
+    )
+    disarmed_false_alarms_count = next(
+        (int(v) for v in disarmed_count_candidates if v is not None and not isinstance(v, bool)),
+        len(disarmed_items),
+    )
+
+    quality_tier_counts: dict[str, int] = {}
+    decisive_by_sym: dict[str, dict[str, Any]] = {}
+    disarm_reasons_seen: list[str] = []
+    for cand in all_candidates:
+        q_tier = str(cand.get("symbol_quality_tier") or "").strip()
+        if q_tier:
+            quality_tier_counts[q_tier] = quality_tier_counts.get(q_tier, 0) + 1
+        reasons = cand.get("disarm_reasons")
+        if isinstance(reasons, list):
+            for reason in reasons:
+                r_txt = str(reason).strip()
+                if r_txt and r_txt not in disarm_reasons_seen:
+                    disarm_reasons_seen.append(r_txt)
+        sym = str(cand.get("symbol") or "").strip().upper()
+        score_raw = (
+            cand.get("decisive_confidence_score")
+            if cand.get("decisive_confidence_score") is not None
+            else cand.get("confidence_score")
+        )
+        if not sym or score_raw is None or isinstance(score_raw, bool):
+            continue
+        score_val = float(score_raw)
+        prev = decisive_by_sym.get(sym)
+        if prev is None or score_val > float(prev["decisive_confidence_score"]):
+            decisive_by_sym[sym] = {
+                "symbol": sym,
+                "decisive_confidence_score": round(score_val, 2),
+                "confidence_tier": str(cand.get("confidence_tier") or ""),
+                "decisive_setup_mode": str(
+                    cand.get("decisive_setup_mode") or cand.get("opportunity_track") or ""
+                ),
+                "symbol_quality_tier": q_tier,
+                "recommended_cash_alloc_pct": (
+                    round(float(cand["recommended_cash_alloc_pct"]), 4)
+                    if cand.get("recommended_cash_alloc_pct") is not None
+                    and not isinstance(cand.get("recommended_cash_alloc_pct"), bool)
+                    else None
+                ),
+                "disarm_reasons": [str(r) for r in reasons] if isinstance(reasons, list) else [],
+            }
+    top_decisive = sorted(
+        decisive_by_sym.values(),
+        key=lambda item: (-float(item["decisive_confidence_score"]), item["symbol"]),
+    )[:limit]
+    decisive_candidates_count = sum(
+        1
+        for item in decisive_by_sym.values()
+        if item["decisive_setup_mode"] != "DISARMED_FALSE_ALARM"
+        and item["confidence_tier"] != "DISARMED_FALSE_ALARM"
+        and float(item["decisive_confidence_score"]) >= 70.0
+    )
+    grand_sum = grand_ranking.get("summary")
+    primary_focus = (
+        grand_sum.get("primary_focus_symbol")
+        if isinstance(grand_sum, Mapping) and grand_sum.get("primary_focus_symbol")
+        else (bp_doc.get("primary_focus_symbol") or first_hint_summary.get("top_tv_symbol"))
+    )
+    return (
+        {
+            "decisive_candidates_count": decisive_candidates_count,
+            "disarmed_false_alarms_count": disarmed_false_alarms_count,
+            "quality_tier_counts": quality_tier_counts,
+            "top_disarm_reasons": disarm_reasons_seen[:limit],
+            "top_decisive_candidates": top_decisive,
+            "primary_focus_symbol": primary_focus,
+        },
+        disarmed_false_alarms_count,
+    )
+
+
+def _build_tv_sync_status(
+    *,
+    receipt_doc: Mapping[str, Any] | None,
+    conv_doc: Mapping[str, Any] | None,
+    alerts_doc: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    receipt = dict(receipt_doc) if isinstance(receipt_doc, Mapping) else {}
+    conv = dict(conv_doc) if isinstance(conv_doc, Mapping) else {}
+    raw_rec_off = receipt.get("official_tv_mcp")
+    rec_off: Mapping[str, Any] = raw_rec_off if isinstance(raw_rec_off, Mapping) else {}
+    raw_conv_up = conv.get("official_tradingview_upstreams")
+    conv_up: Mapping[str, Any] = raw_conv_up if isinstance(raw_conv_up, Mapping) else {}
+    raw_conv_off = conv_up.get("tradingview_official_mcp")
+    conv_off: Mapping[str, Any] = raw_conv_off if isinstance(raw_conv_off, Mapping) else {}
+
+    rec_auth = rec_off.get("authenticated")
+    conv_auth = conv_off.get("authenticated")
+    eff_auth = (
+        bool(rec_auth)
+        if isinstance(rec_auth, bool)
+        else (bool(conv_auth) if isinstance(conv_auth, bool) else False)
+    )
+    eff_status = str(
+        rec_off.get("status")
+        or conv_off.get("status")
+        or ("VERIFIED_OAUTH_CONNECTED" if eff_auth else "AWAITING_OAUTH_CLOUD_RECEIPT")
+    )
+    raw_vals = receipt.get("pine_cloud_validations") or conv_off.get("cloud_pine_compiles") or {}
+    vals_map: Mapping[str, Any] = raw_vals if isinstance(raw_vals, Mapping) else {}
+    sha_matches = 0
+    sha_mismatches: list[str] = []
+    for k, v in vals_map.items():
+        if not isinstance(v, Mapping):
+            continue
+        if v.get("sha256_matches_cloud") is True:
+            sha_matches += 1
+        elif v.get("sha256_matches_cloud") is False:
+            sha_mismatches.append(Path(str(k)).name)
+
+    raw_pine_ref = receipt.get("pinescript_reference_mcp")
+    pine_ref: Mapping[str, Any] = raw_pine_ref if isinstance(raw_pine_ref, Mapping) else {}
+    auth_consistent = (
+        True
+        if not (isinstance(rec_auth, bool) and isinstance(conv_auth, bool))
+        else rec_auth == conv_auth
+    )
+    return {
+        "receipt_present": bool(receipt),
+        "convergence_present": bool(conv),
+        "official_tv_mcp_authenticated": eff_auth,
+        "official_tv_mcp_status": eff_status,
+        "convergence_reported_authenticated": conv_auth if isinstance(conv_auth, bool) else None,
+        "convergence_reported_status": conv_off.get("status"),
+        "auth_status_consistent": auth_consistent,
+        "pine_cloud_validations_count": len(vals_map),
+        "pine_cloud_sha256_matches_count": sha_matches,
+        "pine_cloud_sha256_mismatches": sha_mismatches,
+        "pinescript_mcp_status": pine_ref.get("status"),
+        "grand_rank_alerts_present": isinstance(alerts_doc, Mapping) and bool(alerts_doc),
+        "grand_rank_alerts_count": int((alerts_doc or {}).get("alerts_count") or 0),
+        "zero_cdp": True,
+        "paper_only": True,
+        "live_execution_enabled": False,
+    }
+
+
+@mcp.tool(annotations=_READ_ONLY_LOCAL)
+def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
+    """Read-only snapshot of Grand Ranking, First-Hint UV, MTF sync, TV blueprints & sync status."""
+    bounded_limit = max(1, min(int(limit), 50))
+    loaded, refused = _load_confined_tv_ecosystem_docs()
 
     missing = [label for label, doc in loaded.items() if doc is None]
     movers_doc = loaded["movers"] or {}
@@ -1116,73 +1424,23 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     staged_doc = loaded["staged_presets"] or {}
     staged_list = [r for r in (staged_doc.get("presets") or ()) if isinstance(r, Mapping)]
 
-    all_fh_rows = [
-        dict(r)
-        for r in (movers_doc.get("first_hint_unusual_volume_movers") or ())
-        if isinstance(r, Mapping)
-    ]
-    all_candidates = [*all_fh_rows, *all_mtf_decs]
-    disarmed_items = [
-        r
-        for r in all_candidates
-        if str(r.get("decisive_setup_mode") or "").strip() == "DISARMED_FALSE_ALARM"
-        or str(r.get("confidence_tier") or "").strip() == "DISARMED_FALSE_ALARM"
-    ]
-    disarmed_count_candidates = (
-        bp_doc.get("disarmed_false_alarms_count"),
-        first_hint_summary.get("disarmed_false_alarms_count"),
-        mtf_doc.get("disarmed_false_alarms_count"),
-        movers_doc.get("disarmed_false_alarms_count"),
-        mtf_sync.get("disarmed_false_alarms_count"),
+    grand_ranking, approaching_revs = _build_grand_ranking_and_reversals(
+        loaded["grand_market_ranking"], movers_doc, limit=bounded_limit
     )
-    disarmed_false_alarms_count = next(
-        (int(v) for v in disarmed_count_candidates if v is not None and not isinstance(v, bool)),
-        len(disarmed_items),
+    decisive_summary, disarmed_false_alarms_count = _build_decisive_summary(
+        movers_doc=movers_doc,
+        mtf_sync=mtf_sync,
+        mtf_doc=mtf_doc,
+        all_mtf_decs=all_mtf_decs,
+        bp_doc=bp_doc,
+        first_hint_summary=first_hint_summary,
+        grand_ranking=grand_ranking,
+        limit=bounded_limit,
     )
-
-    quality_tier_counts: dict[str, int] = {}
-    decisive_by_sym: dict[str, dict[str, Any]] = {}
-    disarm_reasons_seen: list[str] = []
-    for cand in all_candidates:
-        q_tier = str(cand.get("symbol_quality_tier") or "").strip()
-        if q_tier:
-            quality_tier_counts[q_tier] = quality_tier_counts.get(q_tier, 0) + 1
-        reasons = cand.get("disarm_reasons")
-        if isinstance(reasons, list):
-            for reason in reasons:
-                r_txt = str(reason).strip()
-                if r_txt and r_txt not in disarm_reasons_seen:
-                    disarm_reasons_seen.append(r_txt)
-        sym = str(cand.get("symbol") or "").strip().upper()
-        score_raw = cand.get("decisive_confidence_score")
-        if not sym or score_raw is None or isinstance(score_raw, bool):
-            continue
-        score_val = float(score_raw)
-        prev = decisive_by_sym.get(sym)
-        if prev is None or score_val > float(prev["decisive_confidence_score"]):
-            decisive_by_sym[sym] = {
-                "symbol": sym,
-                "decisive_confidence_score": round(score_val, 2),
-                "confidence_tier": str(cand.get("confidence_tier") or ""),
-                "decisive_setup_mode": str(cand.get("decisive_setup_mode") or ""),
-                "symbol_quality_tier": q_tier,
-                "recommended_cash_alloc_pct": (
-                    round(float(cand["recommended_cash_alloc_pct"]), 4)
-                    if cand.get("recommended_cash_alloc_pct") is not None
-                    and not isinstance(cand.get("recommended_cash_alloc_pct"), bool)
-                    else None
-                ),
-                "disarm_reasons": [str(r) for r in reasons] if isinstance(reasons, list) else [],
-            }
-    top_decisive = sorted(
-        decisive_by_sym.values(),
-        key=lambda item: (-float(item["decisive_confidence_score"]), item["symbol"]),
-    )[:bounded_limit]
-    decisive_candidates_count = sum(
-        1
-        for item in decisive_by_sym.values()
-        if item["decisive_setup_mode"] != "DISARMED_FALSE_ALARM"
-        and float(item["decisive_confidence_score"]) >= 70.0
+    tv_sync_status = _build_tv_sync_status(
+        receipt_doc=loaded["tv_mcp_sync_receipt"],
+        conv_doc=conv_doc,
+        alerts_doc=loaded["tv_grand_rank_alerts"],
     )
 
     return {
@@ -1198,18 +1456,20 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         "first_hint_summary": first_hint_summary,
         "market_indicator_mtf_sync": mtf_sync,
         "top_mtf_decisions": top_mtf,
-        "decisive_summary": {
-            "decisive_candidates_count": decisive_candidates_count,
-            "disarmed_false_alarms_count": disarmed_false_alarms_count,
-            "quality_tier_counts": quality_tier_counts,
-            "top_disarm_reasons": disarm_reasons_seen[:bounded_limit],
-            "top_decisive_candidates": top_decisive,
-        },
+        "grand_market_ranking": grand_ranking,
+        "decisive_summary": decisive_summary,
+        "approaching_reversals": approaching_revs,
+        "tv_sync_status": tv_sync_status,
         "tv_convergence": dict(conv_doc) if isinstance(conv_doc, Mapping) else None,
         "tv_blueprints_summary": {
             "present": loaded["tv_blueprints"] is not None,
             "alert_templates_count": len(
                 bp_doc.get("tv_alert_v1_templates") or bp_doc.get("alert_templates") or ()
+            ),
+            "grand_rank_alerts_count": int(
+                bp_doc.get("grand_rank_alerts_count")
+                or (loaded["tv_grand_rank_alerts"] or {}).get("alerts_count")
+                or 0
             ),
             "screener_filters_count": len(
                 bp_doc.get("pine_screener_plot_flags") or bp_doc.get("screener_filters") or ()
@@ -1235,7 +1495,7 @@ def rank_symbols_advisory(
     min_dollar_volume: float = 5_000_000.0,
     root: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only advisory ranking of pre-wall extreme movers from causal 1-min lake bars."""
+    """Read-only advisory ranking of pre-wall extreme movers, reconcile levels & Grand Ranking."""
     td = assert_pre_wall_date(day)
     lake_root = Path(root) if root else _DEFAULT_LAKE_ROOT
     try:
@@ -1243,6 +1503,7 @@ def rank_symbols_advisory(
     except FileNotFoundError as exc:
         return {"ok": False, "advisory_only": True, "error": str(exc)}
     c = pl.col
+    bounded_k = max(1, int(top_k))
     ranked = (
         bars.sort(["symbol", "t_ns"])
         .group_by("symbol")
@@ -1254,17 +1515,89 @@ def rank_symbols_advisory(
             ((c("h").max() - c("l").min()) / c("o").first().clip(lower_bound=1e-6)).alias(
                 "range_pct"
             ),
+            ((c("c") * c("v")).sum() / c("v").sum().clip(lower_bound=1e-6)).alias("vwap_px"),
+            c("c").last().alias("last_close"),
+            c("h").last().alias("last_high"),
+            c("l").last().alias("last_low"),
+            (
+                (2.0 * c("c").last() - c("h").last() - c("l").last())
+                / (c("h").last() - c("l").last()).clip(lower_bound=1e-6)
+            ).alias("clv_last"),
         )
         .filter(c("dollar_volume") >= float(min_dollar_volume))
-        .with_columns((c("signed_ret").abs() * c("range_pct") * 10_000.0).alias("score"))
+        .with_columns(
+            (c("signed_ret").abs() * c("range_pct") * 10_000.0).alias("score"),
+            ((c("last_close") - c("vwap_px")) / c("vwap_px").clip(lower_bound=1e-6)).alias(
+                "vwap_dist_pct"
+            ),
+            ((c("last_close") + c("vwap_px")) * 0.5).alias("reconcile_level_px"),
+        )
         .sort("score", descending=True)
-        .head(max(1, int(top_k)))
+        .head(bounded_k)
     )
+
+    loaded, refused = _load_confined_tv_ecosystem_docs()
+    movers_doc = loaded["movers"] or {}
+    mtf_doc = loaded["mtf_decisions"] or {}
+    raw_sync = mtf_doc.get("market_indicator_mtf_sync")
+    mtf_sync = dict(raw_sync) if isinstance(raw_sync, Mapping) else {}
+    raw_decs = mtf_doc.get("symbol_mtf_decisions")
+    all_mtf_decs: list[dict[str, Any]] = []
+    if isinstance(raw_decs, Mapping):
+        all_mtf_decs = [dict(v) for v in raw_decs.values() if isinstance(v, Mapping)]
+    elif isinstance(raw_decs, list):
+        all_mtf_decs = [dict(v) for v in raw_decs if isinstance(v, Mapping)]
+    raw_fh_summary = movers_doc.get("first_hint_summary")
+    fh_summary = dict(raw_fh_summary) if isinstance(raw_fh_summary, Mapping) else {}
+
+    grand_ranking, approaching_revs = _build_grand_ranking_and_reversals(
+        loaded["grand_market_ranking"], movers_doc, limit=bounded_k
+    )
+    decisive_summary, _ = _build_decisive_summary(
+        movers_doc=movers_doc,
+        mtf_sync=mtf_sync,
+        mtf_doc=mtf_doc,
+        all_mtf_decs=all_mtf_decs,
+        bp_doc=loaded["tv_blueprints"] or {},
+        first_hint_summary=fh_summary,
+        grand_ranking=grand_ranking,
+        limit=bounded_k,
+    )
+    tv_sync_status = _build_tv_sync_status(
+        receipt_doc=loaded["tv_mcp_sync_receipt"],
+        conv_doc=loaded["tv_convergence"],
+        alerts_doc=loaded["tv_grand_rank_alerts"],
+    )
+    grand_by_sym = {
+        str(item.get("symbol") or "").strip().upper(): item
+        for item in grand_ranking.get("top_candidates") or ()
+        if isinstance(item, Mapping) and item.get("symbol")
+    }
+    entries: list[dict[str, Any]] = []
+    for row in ranked.to_dicts():
+        sym = str(row.get("symbol") or "").strip().upper()
+        vwap_dist = abs(float(row.get("vwap_dist_pct") or 0.0))
+        clv = float(row.get("clv_last") or 0.0)
+        if vwap_dist >= 0.02 and abs(clv) >= 0.35:
+            rev_stage = "AT_DECISIVE_REVERSAL"
+        elif vwap_dist >= 0.012:
+            rev_stage = "APPROACHING_REVERSAL_POINT"
+        else:
+            rev_stage = "NONE"
+        row["reversal_stage"] = rev_stage
+        row["grand_rank_match"] = grand_by_sym.get(sym)
+        entries.append(row)
+
     return {
-        "ok": True,
+        "ok": not refused,
         "advisory_only": True,
         "day": td.isoformat(),
-        "entries": ranked.to_dicts(),
+        "entries": entries,
+        "grand_market_ranking": grand_ranking,
+        "decisive_summary": decisive_summary,
+        "approaching_reversals": approaching_revs,
+        "tv_sync_status": tv_sync_status,
+        "refused": refused,
     }
 
 

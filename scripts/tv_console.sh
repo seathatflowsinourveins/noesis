@@ -837,6 +837,11 @@ print(json.dumps({
         'T0_PINE_SCREENER_FIRST_HINT',
         'T0_PINE_SCREENER_DP_ABSORB',
         'T0_PINE_SCREENER_PEAK_REV',
+        'T0_PINE_SCREENER_DECISIVE_SCORE',
+        'T0_PINE_SCREENER_DECISIVE_SIGNAL',
+        'T0_PINE_SCREENER_APPROACHING_REV',
+        'T0_PINE_SCREENER_RECONCILE_REV',
+        'T0_PINE_SCREENER_EXTREME_VOL_IGN',
     ],
     'candidate_count': len(cands),
     'candidates': [
