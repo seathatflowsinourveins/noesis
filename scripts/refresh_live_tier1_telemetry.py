@@ -349,6 +349,246 @@ def _check_resting_stops_rule_612(
     return True
 
 
+def _safe_nonneg_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    try:
+        parsed = int(str(val).strip())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0, parsed)
+
+
+def _extract_live_rate_budget_utilization(
+    *,
+    cov_doc: Mapping[str, Any] | None,
+    exec_doc: Mapping[str, Any] | None,
+    broker_ratelimit_headers: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    cov_rb_raw = cov_doc.get("rate_budget") if isinstance(cov_doc, Mapping) else None
+    cov_rb = cov_rb_raw.get("ALPACA_LIVE1") if isinstance(cov_rb_raw, Mapping) else None
+    raw_exec_rb_root = (
+        exec_doc.get("rate_budget_live_rpm") if isinstance(exec_doc, Mapping) else None
+    )
+    exec_rb_root: Mapping[str, Any] = (
+        raw_exec_rb_root if isinstance(raw_exec_rb_root, Mapping) else {}
+    )
+    raw_exec_pa = exec_rb_root.get("per_account")
+    exec_rb = raw_exec_pa.get("ALPACA_LIVE1") if isinstance(raw_exec_pa, Mapping) else None
+    cov_m: Mapping[str, Any] = cov_rb if isinstance(cov_rb, Mapping) else {}
+    exec_m: Mapping[str, Any] = exec_rb if isinstance(exec_rb, Mapping) else {}
+
+    max_rpm = _safe_nonneg_int(cov_m.get("max_rpm"))
+    if max_rpm is None:
+        max_rpm = _safe_nonneg_int(exec_m.get("max_rpm"))
+    if max_rpm is None:
+        max_rpm = engine.EXECUTION_VENUE_PROFILES[engine.LIVE_TIERED_VENUE_ID].max_rpm
+
+    exit_reserve_rpm = _safe_nonneg_int(cov_m.get("exit_reserve_rpm"))
+    if exit_reserve_rpm is None:
+        exit_reserve_rpm = _safe_nonneg_int(exec_m.get("exit_reserve_rpm"))
+    if exit_reserve_rpm is None:
+        exit_reserve_rpm = max(0, (max_rpm + 9) // 10) if max_rpm > 0 else 0
+
+    entry_modify_rpm_budget = _safe_nonneg_int(cov_m.get("entry_modify_rpm_budget"))
+    if entry_modify_rpm_budget is None:
+        entry_modify_rpm_budget = _safe_nonneg_int(exec_m.get("entry_modify_budget_rpm"))
+    if entry_modify_rpm_budget is None:
+        entry_modify_rpm_budget = max(0, max_rpm - exit_reserve_rpm)
+
+    used_rpm_60s = _safe_nonneg_int(exec_m.get("used_rpm_60s"))
+    if used_rpm_60s is None:
+        used_rpm_60s = _safe_nonneg_int(cov_m.get("used_rpm_60s"))
+    if used_rpm_60s is None:
+        used_rpm_60s = _safe_nonneg_int(exec_rb_root.get("alpaca_used_rpm_60s"))
+
+    util_pct = _to_float(exec_m.get("utilization_pct"))
+    if util_pct is None and used_rpm_60s is not None and max_rpm > 0:
+        util_pct = round((used_rpm_60s / float(max_rpm)) * 100.0, 2)
+
+    hdrs = {str(k).lower(): v for k, v in (broker_ratelimit_headers or {}).items()}
+    broker_limit = _safe_nonneg_int(
+        hdrs.get("x-ratelimit-limit")
+        or exec_m.get("broker_ratelimit_limit")
+        or cov_m.get("broker_ratelimit_limit")
+    )
+    broker_remaining = _safe_nonneg_int(
+        hdrs.get("x-ratelimit-remaining")
+        or exec_m.get("broker_ratelimit_remaining")
+        or cov_m.get("broker_ratelimit_remaining")
+    )
+    broker_reset = _safe_nonneg_int(hdrs.get("x-ratelimit-reset"))
+    util_vs_broker = (
+        round((used_rpm_60s / float(broker_limit)) * 100.0, 2)
+        if used_rpm_60s is not None and broker_limit is not None and broker_limit > 0
+        else None
+    )
+    return {
+        "venue_profile": engine.LIVE_TIERED_VENUE_ID,
+        "max_rpm": max_rpm,
+        "exit_reserve_rpm": exit_reserve_rpm,
+        "entry_modify_rpm_budget": entry_modify_rpm_budget,
+        "used_rpm_60s": used_rpm_60s,
+        "utilization_pct": util_pct,
+        "broker_ratelimit_limit": broker_limit,
+        "broker_ratelimit_remaining": broker_remaining,
+        "broker_ratelimit_reset": broker_reset,
+        "utilization_vs_broker_limit_pct": util_vs_broker,
+    }
+
+
+def _extract_micro_live_summary(
+    *,
+    cov_doc: Mapping[str, Any] | None,
+    exec_doc: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    exec_m = exec_doc if isinstance(exec_doc, Mapping) else {}
+    cov_m = cov_doc if isinstance(cov_doc, Mapping) else {}
+    raw_enabled = exec_m.get("micro_live_1share_enabled")
+    if not isinstance(raw_enabled, bool):
+        raw_enabled = cov_m.get("micro_live_1share_enabled")
+    enabled = bool(raw_enabled) if isinstance(raw_enabled, bool) else False
+    max_qty = (
+        _safe_nonneg_int(exec_m.get("micro_live_max_qty"))
+        or _safe_nonneg_int(cov_m.get("micro_live_max_qty"))
+        or 1
+    )
+
+    raw_exec_rb_root = exec_m.get("rate_budget_live_rpm")
+    raw_exec_pa = (
+        raw_exec_rb_root.get("per_account") if isinstance(raw_exec_rb_root, Mapping) else None
+    )
+    exec_rb = raw_exec_pa.get("ALPACA_LIVE1") if isinstance(raw_exec_pa, Mapping) else None
+    raw_counters = exec_rb.get("counters") if isinstance(exec_rb, Mapping) else None
+    counters: Mapping[str, Any] = raw_counters if isinstance(raw_counters, Mapping) else {}
+    cooldowns = exec_m.get("reentry_cooldowns")
+    rev_cands = exec_m.get("reverse_candidates")
+    return {
+        "enabled": enabled,
+        "max_qty": max(1, max_qty),
+        "entries_submitted": _safe_int(
+            exec_m.get("orders_submitted_total")
+            if exec_m.get("orders_submitted_total") is not None
+            else counters.get("orders_submitted"),
+            0,
+        ),
+        "fills_confirmed": _safe_int(
+            exec_m.get("fills_confirmed_total")
+            if exec_m.get("fills_confirmed_total") is not None
+            else counters.get("fills"),
+            0,
+        ),
+        "auto_reverses_dispatched_total": _safe_int(
+            exec_m.get("auto_reverses_dispatched_total")
+            if exec_m.get("auto_reverses_dispatched_total") is not None
+            else counters.get("reverses"),
+            0,
+        ),
+        "rapid_reentries_admitted_total": _safe_int(
+            exec_m.get("rapid_reentries_admitted_total")
+            if exec_m.get("rapid_reentries_admitted_total") is not None
+            else counters.get("reentries"),
+            0,
+        ),
+        "reentry_cooldown_blocks_total": _safe_int(exec_m.get("reentry_cooldown_blocks_total"), 0),
+        "adverse_below_entry_cuts_total": _safe_int(
+            exec_m.get("adverse_below_entry_cuts_total")
+            if exec_m.get("adverse_below_entry_cuts_total") is not None
+            else counters.get("adverse_below_entry_cuts"),
+            0,
+        ),
+        "active_reentry_cooldowns_count": len(cooldowns) if isinstance(cooldowns, Mapping) else 0,
+        "reverse_candidates_count": len(rev_cands) if isinstance(rev_cands, (list, Mapping)) else 0,
+    }
+
+
+def _summarize_movers_for_tier1(manifest_dir: Path) -> dict[str, Any]:
+    doc = _read_json_dict(manifest_dir / "live_whole_market_movers_manifest.json")
+    if doc is None:
+        return {
+            "present": False,
+            "ranked_count": 0,
+            "early_long_count": 0,
+            "early_short_count": 0,
+            "extreme_mover_eligible_count": 0,
+            "macro_regime": None,
+            "macro_regime_label": None,
+        }
+    entries = [r for r in (doc.get("entries") or ()) if isinstance(r, Mapping)]
+    early_rows = [
+        r for r in (doc.get("early_stage_ignition_movers") or ()) if isinstance(r, Mapping)
+    ]
+    full_rows = [r for r in (doc.get("full_market_top_movers") or ()) if isinstance(r, Mapping)]
+    by_sym: dict[str, dict[str, Any]] = {}
+    for row in (*full_rows, *early_rows, *entries):
+        sym = str(row.get("symbol") or "").strip().upper()
+        if sym:
+            by_sym.setdefault(sym, {}).update(dict(row))
+    early_long = 0
+    early_short = 0
+    eligible = 0
+    for row in by_sym.values():
+        side_up = str(row.get("side") or "BUY").strip().upper()
+        is_short = side_up in {"SELL", "SHORT"}
+        stage_up = " ".join(
+            str(row.get(k) or "") for k in ("stage", "setup_archetype", "potential_category")
+        ).upper()
+        if (
+            row.get("early_ignition_detected")
+            or row.get("premarket_ignition")
+            or "EARLY" in stage_up
+            or "IGNITION" in stage_up
+            or "REVERSAL" in stage_up
+            or "AVWAP" in stage_up
+        ):
+            if is_short:
+                early_short += 1
+            else:
+                early_long += 1
+        if row.get("extreme_mover_eligible") is True:
+            eligible += 1
+    raw_macro = doc.get("macro_regime")
+    macro: Mapping[str, Any] = raw_macro if isinstance(raw_macro, Mapping) else {}
+    return {
+        "present": True,
+        "generated_at_utc": str(doc.get("generated_at_utc") or "") or None,
+        "ranked_count": _safe_int(doc.get("ranked_count"), len(entries)),
+        "early_long_count": early_long,
+        "early_short_count": early_short,
+        "extreme_mover_eligible_count": eligible,
+        "macro_regime": macro.get("regime") if isinstance(macro.get("regime"), int) else None,
+        "macro_regime_label": (
+            str(macro.get("regime_label")) if isinstance(macro.get("regime_label"), str) else None
+        ),
+    }
+
+
+def _summarize_compounding_for_tier1(manifest_dir: Path) -> dict[str, Any]:
+    doc = _read_json_dict(manifest_dir / "nonstop_compounding_loop_status.json")
+    if doc is None:
+        return {"present": False, "overall_verdict": None, "cycles_completed": 0}
+    raw_totals = doc.get("compounding_totals")
+    totals: Mapping[str, Any] = raw_totals if isinstance(raw_totals, Mapping) else {}
+    return {
+        "present": True,
+        "schema_version": str(doc.get("schema_version") or "") or None,
+        "completed_at_utc": str(doc.get("completed_at_utc") or "") or None,
+        "next_scheduled_utc": str(doc.get("next_scheduled_utc") or "") or None,
+        "interval_secs": _safe_nonneg_int(doc.get("interval_secs")),
+        "iteration": _safe_int(doc.get("iteration"), 0),
+        "overall_verdict": (
+            str(doc.get("overall_verdict")) if isinstance(doc.get("overall_verdict"), str) else None
+        ),
+        "cycles_completed": _safe_int(totals.get("cycles_completed"), 0),
+        "optuna_trials_total": _safe_int(totals.get("optuna_trials_total"), 0),
+        "mlflow_runs_logged": _safe_int(totals.get("mlflow_runs_logged"), 0),
+        "tca_rows_calibrated": _safe_int(totals.get("tca_rows_calibrated"), 0),
+        "xerj_lessons_pushed": _safe_int(totals.get("xerj_lessons_pushed"), 0),
+    }
+
+
 def build_tier1_telemetry_manifest_from_snapshot(
     *,
     account: Any,
@@ -359,6 +599,7 @@ def build_tier1_telemetry_manifest_from_snapshot(
     active_session: str | None = None,
     risk_sha: str | None = None,
     max_supervisor_age_secs: float = DEFAULT_SUPERVISOR_MAX_AGE_SECS,
+    broker_ratelimit_headers: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reconcile broker snapshot with fresh live supervisor coverage & stop telemetry."""
     ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
@@ -629,6 +870,37 @@ def build_tier1_telemetry_manifest_from_snapshot(
                     if exec_pos is not None
                     else None
                 ),
+                "adverse_below_entry_cut_armed": bool(
+                    exec_pos.get("adverse_below_entry_cut_armed")
+                    or exec_pos.get("adverse_below_entry_armed")
+                )
+                if exec_pos is not None
+                else False,
+                "adverse_below_entry_trigger_px": _to_float(
+                    exec_pos.get("adverse_below_entry_trigger_px")
+                )
+                if exec_pos is not None
+                else None,
+                "effective_non_noise_min_trail_pct": _to_float(
+                    exec_pos.get("effective_non_noise_min_trail_pct")
+                    if exec_pos.get("effective_non_noise_min_trail_pct") is not None
+                    else (
+                        exec_pos.get("non_noise_min_trail_pct")
+                        if exec_pos.get("non_noise_min_trail_pct") is not None
+                        else exec_pos.get("min_trailing_pct")
+                    )
+                )
+                if exec_pos is not None
+                else None,
+                "rapid_reentry_ready": bool(exec_pos.get("rapid_reentry_ready", False))
+                if exec_pos is not None
+                else False,
+                "reentry_eligible_after_utc": (
+                    str(exec_pos.get("reentry_eligible_after_utc"))
+                    if exec_pos is not None
+                    and isinstance(exec_pos.get("reentry_eligible_after_utc"), str)
+                    else None
+                ),
                 "rule_612_recommended_stops": rec_stops,
             }
         )
@@ -639,6 +911,17 @@ def build_tier1_telemetry_manifest_from_snapshot(
     )
     all_protected = total_unprotected_shares == Decimal("0")
     acct_dict = vars(account) if hasattr(account, "__dict__") else {}
+    rate_budget_utilization = _extract_live_rate_budget_utilization(
+        cov_doc=cov_doc if cov_fresh else cov_doc,
+        exec_doc=exec_doc if exec_fresh else exec_doc,
+        broker_ratelimit_headers=broker_ratelimit_headers,
+    )
+    micro_live_1share = _extract_micro_live_summary(
+        cov_doc=cov_doc,
+        exec_doc=exec_doc,
+    )
+    market_scanner_summary = _summarize_movers_for_tier1(manifest_dir)
+    compounding_loop_summary = _summarize_compounding_for_tier1(manifest_dir)
 
     return {
         "schema_version": "tier0.live-account-tier1-telemetry.v1",
@@ -730,6 +1013,10 @@ def build_tier1_telemetry_manifest_from_snapshot(
             ),
         },
         "entry_hold": sup["entry_hold"],
+        "rate_budget_utilization": rate_budget_utilization,
+        "micro_live_1share": micro_live_1share,
+        "market_scanner_summary": market_scanner_summary,
+        "compounding_loop_summary": compounding_loop_summary,
         "open_positions": sanitized_positions,
         "open_orders": sanitized_orders,
         "sanitization": {
@@ -750,6 +1037,21 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
     lane.assert_integrity()
     client = lane.trading_client
 
+    ratelimit_headers: dict[str, str] = {}
+    sess_obj = getattr(client, "_session", None)
+    hooks = getattr(sess_obj, "hooks", None)
+    if isinstance(hooks, dict):
+
+        def _capture_ratelimit(resp: Any, *_args: Any, **_kwargs: Any) -> None:
+            hdrs = getattr(resp, "headers", None)
+            if hdrs:
+                for key in ("X-Ratelimit-Limit", "X-Ratelimit-Remaining", "X-Ratelimit-Reset"):
+                    val = hdrs.get(key) or hdrs.get(key.lower())
+                    if val is not None:
+                        ratelimit_headers[key] = str(val)
+
+        hooks.setdefault("response", []).append(_capture_ratelimit)
+
     account = client.get_account()
     raw_positions = list(client.get_all_positions() or ())
     raw_orders = list(client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=500)))
@@ -759,6 +1061,7 @@ def build_tier1_telemetry_manifest(manifest_dir: Path) -> dict[str, Any]:
         raw_positions=raw_positions,
         raw_orders=raw_orders,
         manifest_dir=manifest_dir,
+        broker_ratelimit_headers=ratelimit_headers or None,
     )
 
 

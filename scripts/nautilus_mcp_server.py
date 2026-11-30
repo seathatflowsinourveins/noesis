@@ -314,6 +314,10 @@ _ALLOWED_LIVE_TIER_FILENAMES = frozenset(
         "live_account_tier1_telemetry_manifest.json",
         "lossless_coverage_manifest.json",
         "live_promotion_state.json",
+        "paper_farm_execution_status.json",
+        "1000rpm_lossless_workflow_manifest.json",
+        "nonstop_compounding_loop_status.json",
+        "live_whole_market_movers_manifest.json",
     }
 )
 
@@ -357,6 +361,91 @@ def _read_optional_json_dict(path: Path) -> dict[str, Any] | None:
         return raw if isinstance(raw, dict) else None
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _summarize_movers_by_side(movers_doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(movers_doc, Mapping):
+        return {
+            "ranked_count": 0,
+            "early_long_count": 0,
+            "early_short_count": 0,
+            "eligible_long_count": 0,
+            "eligible_short_count": 0,
+            "macro_regime": None,
+            "macro_regime_label": None,
+        }
+    entries = [r for r in (movers_doc.get("entries") or ()) if isinstance(r, Mapping)]
+    early_rows = [
+        r for r in (movers_doc.get("early_stage_ignition_movers") or ()) if isinstance(r, Mapping)
+    ]
+    full_rows = [
+        r for r in (movers_doc.get("full_market_top_movers") or ()) if isinstance(r, Mapping)
+    ]
+    by_sym: dict[str, dict[str, Any]] = {}
+    for row in (*full_rows, *early_rows, *entries):
+        sym = str(row.get("symbol") or "").strip().upper()
+        if sym:
+            by_sym.setdefault(sym, {}).update(dict(row))
+    early_long = 0
+    early_short = 0
+    eligible_long = 0
+    eligible_short = 0
+    for row in by_sym.values():
+        side_up = str(row.get("side") or "BUY").strip().upper()
+        is_short = side_up in {"SELL", "SHORT"}
+        stage_up = " ".join(
+            str(row.get(k) or "") for k in ("stage", "setup_archetype", "potential_category")
+        ).upper()
+        if (
+            row.get("early_ignition_detected")
+            or row.get("premarket_ignition")
+            or "EARLY" in stage_up
+            or "IGNITION" in stage_up
+            or "REVERSAL" in stage_up
+            or "AVWAP" in stage_up
+        ):
+            if is_short:
+                early_short += 1
+            else:
+                early_long += 1
+        if row.get("extreme_mover_eligible") is True:
+            if is_short:
+                eligible_short += 1
+            else:
+                eligible_long += 1
+    raw_macro = movers_doc.get("macro_regime")
+    macro: Mapping[str, Any] = raw_macro if isinstance(raw_macro, Mapping) else {}
+    return {
+        "ranked_count": int(movers_doc.get("ranked_count") or len(entries)),
+        "early_stage_ignition_count": len(early_rows),
+        "early_long_count": early_long,
+        "early_short_count": early_short,
+        "eligible_long_count": eligible_long,
+        "eligible_short_count": eligible_short,
+        "macro_regime": macro.get("regime"),
+        "macro_regime_label": macro.get("regime_label"),
+    }
+
+
+def _summarize_compounding_doc(comp_doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(comp_doc, Mapping):
+        return {"present": False, "overall_verdict": None, "cycles_completed": 0}
+    raw_totals = comp_doc.get("compounding_totals")
+    totals: Mapping[str, Any] = raw_totals if isinstance(raw_totals, Mapping) else {}
+    return {
+        "present": True,
+        "schema_version": comp_doc.get("schema_version"),
+        "completed_at_utc": comp_doc.get("completed_at_utc"),
+        "next_scheduled_utc": comp_doc.get("next_scheduled_utc"),
+        "interval_secs": comp_doc.get("interval_secs"),
+        "iteration": int(comp_doc.get("iteration") or 0),
+        "overall_verdict": comp_doc.get("overall_verdict"),
+        "cycles_completed": int(totals.get("cycles_completed") or 0),
+        "optuna_trials_total": int(totals.get("optuna_trials_total") or 0),
+        "mlflow_runs_logged": int(totals.get("mlflow_runs_logged") or 0),
+        "tca_rows_calibrated": int(totals.get("tca_rows_calibrated") or 0),
+        "xerj_lessons_pushed": int(totals.get("xerj_lessons_pushed") or 0),
+    }
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -459,6 +548,9 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
                 for k, v in wl_map.items()
                 if isinstance(v, Mapping)
             }
+        early_summary = _summarize_movers_by_side(data)
+        tv_sync["early_movers_by_side"] = early_summary
+        res["early_movers_by_side"] = early_summary
         if tv_sync:
             res["tv_sync"] = tv_sync
     return res
@@ -505,6 +597,19 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     exe = _read_optional_json_dict(target.parent / "paper_farm_execution_status.json")
     if exe is not None:
         res["execution_status_snapshot"] = exe
+    wf = _read_optional_json_dict(target.parent / "1000rpm_lossless_workflow_manifest.json")
+    if wf is not None:
+        res["workflow_1000rpm"] = {
+            "manifest_health": wf.get("manifest_health"),
+            "micro_live_1share_enabled": bool(wf.get("micro_live_1share_enabled", False)),
+            "micro_live_max_qty": int(wf.get("micro_live_max_qty") or 1),
+            "venues": wf.get("venues"),
+            "movers_summary": wf.get("movers_summary"),
+            "compounding_status": wf.get("compounding_status"),
+        }
+    comp_loop = _read_optional_json_dict(target.parent / "nonstop_compounding_loop_status.json")
+    if comp_loop is not None:
+        res["compounding_status"] = _summarize_compounding_doc(comp_loop)
     return res
 
 
@@ -589,6 +694,30 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
     coverage = loaded["lossless_coverage"]
     promotion = loaded["live_promotion_state"]
 
+    optional_specs = (
+        ("live_exec", live_root / "paper_farm_execution_status.json", (live_root,)),
+        ("workflow_1000rpm", obs_root / "1000rpm_lossless_workflow_manifest.json", (obs_root,)),
+        ("compounding_loop", obs_root / "nonstop_compounding_loop_status.json", (obs_root,)),
+        ("movers", obs_root / "live_whole_market_movers_manifest.json", (obs_root,)),
+    )
+    opt_loaded: dict[str, dict[str, Any] | None] = {}
+    for label, candidate, roots in optional_specs:
+        try:
+            confined = _resolve_confined_manifest_path(
+                candidate,
+                allowed_filenames=_ALLOWED_LIVE_TIER_FILENAMES,
+                allowed_roots=roots,
+            )
+            opt_loaded[label] = _read_optional_json_dict(confined)
+        except PermissionError as exc:
+            opt_loaded[label] = None
+            refused[label] = str(exc)
+
+    live_exec = opt_loaded["live_exec"]
+    wf_doc = opt_loaded["workflow_1000rpm"]
+    comp_doc = opt_loaded["compounding_loop"]
+    movers_doc = opt_loaded["movers"]
+
     missing = [
         label
         for label in ("observer", "lossless_coverage", "live_promotion_state")
@@ -654,6 +783,167 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
         and any(info["live_entry_eligible"] for info in tier3_legs.values())
     )
 
+    obs_micro = observer.get("micro_live_1share") if isinstance(observer, Mapping) else None
+    wf_t1 = (
+        wf_doc.get("tiers", {}).get("tier1_protective")
+        if isinstance(wf_doc, Mapping) and isinstance(wf_doc.get("tiers"), Mapping)
+        else None
+    )
+    raw_exec_rb_root = (
+        live_exec.get("rate_budget_live_rpm") if isinstance(live_exec, Mapping) else None
+    )
+    raw_exec_pa = (
+        raw_exec_rb_root.get("per_account") if isinstance(raw_exec_rb_root, Mapping) else None
+    )
+    exec_rb = raw_exec_pa.get("ALPACA_LIVE1") if isinstance(raw_exec_pa, Mapping) else None
+    raw_exec_cnt = exec_rb.get("counters") if isinstance(exec_rb, Mapping) else None
+    exec_cnt: Mapping[str, Any] = raw_exec_cnt if isinstance(raw_exec_cnt, Mapping) else {}
+    micro_live_summary = (
+        dict(obs_micro)
+        if isinstance(obs_micro, Mapping)
+        else {
+            "enabled": bool(
+                live_exec.get("micro_live_1share_enabled")
+                if isinstance(live_exec, Mapping)
+                and isinstance(live_exec.get("micro_live_1share_enabled"), bool)
+                else (
+                    wf_doc.get("micro_live_1share_enabled", False)
+                    if isinstance(wf_doc, Mapping)
+                    else False
+                )
+            ),
+            "max_qty": int(
+                (live_exec.get("micro_live_max_qty") if isinstance(live_exec, Mapping) else None)
+                or (wf_doc.get("micro_live_max_qty") if isinstance(wf_doc, Mapping) else None)
+                or 1
+            ),
+            "entries_submitted": int(
+                (
+                    live_exec.get("orders_submitted_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or exec_cnt.get("orders_submitted")
+                or 0
+            ),
+            "fills_confirmed": int(
+                (live_exec.get("fills_confirmed_total") if isinstance(live_exec, Mapping) else None)
+                or exec_cnt.get("fills")
+                or 0
+            ),
+            "auto_reverses_dispatched_total": int(
+                (
+                    live_exec.get("auto_reverses_dispatched_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or exec_cnt.get("reverses")
+                or 0
+            ),
+            "rapid_reentries_admitted_total": int(
+                (
+                    live_exec.get("rapid_reentries_admitted_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or exec_cnt.get("reentries")
+                or 0
+            ),
+            "reentry_cooldown_blocks_total": int(
+                (
+                    live_exec.get("reentry_cooldown_blocks_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or 0
+            ),
+            "adverse_below_entry_cuts_total": int(
+                (
+                    live_exec.get("adverse_below_entry_cuts_total")
+                    if isinstance(live_exec, Mapping)
+                    else None
+                )
+                or exec_cnt.get("adverse_below_entry_cuts")
+                or 0
+            ),
+        }
+    )
+
+    obs_rb = observer.get("rate_budget_utilization") if isinstance(observer, Mapping) else None
+    cov_rb_acct = (
+        coverage.get("rate_budget", {}).get("ALPACA_LIVE1")
+        if isinstance(coverage, Mapping) and isinstance(coverage.get("rate_budget"), Mapping)
+        else None
+    )
+    rate_budget_summary = (
+        dict(obs_rb)
+        if isinstance(obs_rb, Mapping)
+        else (
+            dict(exec_rb)
+            if isinstance(exec_rb, Mapping) and exec_rb
+            else (dict(cov_rb_acct) if isinstance(cov_rb_acct, Mapping) else {})
+        )
+    )
+
+    obs_positions = observer.get("open_positions") if isinstance(observer, Mapping) else None
+    exec_positions = live_exec.get("active_positions") if isinstance(live_exec, Mapping) else None
+    adverse_armed_count = 0
+    for plist in (obs_positions, exec_positions):
+        if isinstance(plist, list):
+            cnt_p = sum(
+                1
+                for p in plist
+                if isinstance(p, Mapping)
+                and (p.get("adverse_below_entry_cut_armed") or p.get("adverse_below_entry_armed"))
+            )
+            adverse_armed_count = max(adverse_armed_count, cnt_p)
+    adverse_summary = {
+        "adverse_below_entry_cuts_total": int(
+            micro_live_summary.get("adverse_below_entry_cuts_total") or 0
+        ),
+        "adverse_below_entry_armed_count": adverse_armed_count,
+    }
+
+    early_movers_summary = (
+        dict(observer["market_scanner_summary"])
+        if isinstance(observer, Mapping)
+        and isinstance(observer.get("market_scanner_summary"), Mapping)
+        else (
+            _summarize_movers_by_side(movers_doc)
+            if movers_doc is not None
+            else (
+                dict(wf_doc["movers_summary"])
+                if isinstance(wf_doc, Mapping) and isinstance(wf_doc.get("movers_summary"), Mapping)
+                else _summarize_movers_by_side(None)
+            )
+        )
+    )
+    compounding_summary = (
+        dict(observer["compounding_loop_summary"])
+        if isinstance(observer, Mapping)
+        and isinstance(observer.get("compounding_loop_summary"), Mapping)
+        else (
+            _summarize_compounding_doc(comp_doc)
+            if comp_doc is not None
+            else (
+                dict(wf_doc["compounding_status"])
+                if isinstance(wf_doc, Mapping)
+                and isinstance(wf_doc.get("compounding_status"), Mapping)
+                else _summarize_compounding_doc(None)
+            )
+        )
+    )
+    wf_summary = (
+        {
+            "manifest_health": wf_doc.get("manifest_health"),
+            "generated_at_utc": wf_doc.get("generated_at_utc"),
+            "micro_live_1share_enabled": bool(wf_doc.get("micro_live_1share_enabled", False)),
+            "tier1_protective": wf_t1,
+        }
+        if isinstance(wf_doc, Mapping)
+        else None
+    )
+
     return {
         "ok": (not refused)
         and (observer is not None or coverage is not None or promotion is not None),
@@ -673,6 +963,12 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
         "tier1_coverage_present": coverage is not None,
         "tier3_promotion_present": promotion is not None,
         "tier3_legs": tier3_legs,
+        "micro_live_1share": micro_live_summary,
+        "rate_budget_utilization": rate_budget_summary,
+        "adverse_below_entry_cut": adverse_summary,
+        "early_movers_summary": early_movers_summary,
+        "compounding_status": compounding_summary,
+        "workflow_manifest_summary": wf_summary,
         "missing": missing,
         "refused": refused,
         "paths": resolved_paths,

@@ -1109,3 +1109,191 @@ def test_safe_int_rejects_non_finite_floats_and_overflow_in_telemetry(
     pos = manifest["open_positions"][0]
     assert pos["lock_tier"] == 0
     assert pos["protection_fault_count"] == 0
+
+
+def test_wave8_tier1_telemetry_ratelimit_micro_live_adverse_cut_and_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_dir, live_dir = _write_live_manifests(
+        tmp_path,
+        coverage={
+            **_base_coverage(
+                session="OVERNIGHT",
+                rows=[
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "SOXL",
+                        "side": "LONG",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 1,
+                        "unprotected_shares_count": 0,
+                        "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    }
+                ],
+            ),
+            "micro_live_1share_enabled": True,
+            "rate_budget": {
+                "ALPACA_LIVE1": {
+                    "used_rpm_60s": 72,
+                    "max_rpm": 1000,
+                    "entry_modify_rpm_budget": 900,
+                    "exit_reserve_rpm": 100,
+                }
+            },
+        },
+        exec_status={
+            **_base_exec_status(
+                active_session="OVERNIGHT",
+                active_positions=[
+                    {
+                        "symbol": "SOXL",
+                        "account": "ALPACA_LIVE1",
+                        "side": "LONG",
+                        "active_stop": 38.40,
+                        "lock_tier": 0,
+                        "adverse_below_entry_cut_armed": True,
+                        "adverse_below_entry_trigger_px": 38.28,
+                        "effective_non_noise_min_trail_pct": 0.0044,
+                        "rapid_reentry_ready": True,
+                    }
+                ],
+            ),
+            "micro_live_1share_enabled": True,
+            "micro_live_max_qty": 1,
+            "orders_submitted_total": 3,
+            "fills_confirmed_total": 2,
+            "auto_reverses_dispatched_total": 1,
+            "rapid_reentries_admitted_total": 1,
+            "reentry_cooldown_blocks_total": 0,
+            "adverse_below_entry_cuts_total": 1,
+            "rate_budget_live_rpm": {
+                "per_account": {
+                    "ALPACA_LIVE1": {
+                        "used_rpm_60s": 72,
+                        "max_rpm": 1000,
+                        "entry_modify_budget_rpm": 900,
+                        "exit_reserve_rpm": 100,
+                        "utilization_pct": 7.2,
+                    }
+                }
+            },
+        },
+    )
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": _NOW.isoformat(),
+                "ranked_count": 2,
+                "macro_regime": {"regime": 1, "regime_label": "BULL"},
+                "entries": [
+                    {
+                        "symbol": "MU",
+                        "side": "BUY",
+                        "stage": "EARLY_STAGE_IGNITION",
+                        "early_ignition_detected": True,
+                        "extreme_mover_eligible": True,
+                    },
+                    {
+                        "symbol": "SNDQ",
+                        "side": "SELL",
+                        "setup_archetype": "PARABOLIC_PEAK_REVERSAL",
+                        "extreme_mover_eligible": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    home_probe = "/" + "home" + "/sota/leaked/path"
+    (manifest_dir / "nonstop_compounding_loop_status.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.nonstop-compounding-loop.v1",
+                "completed_at_utc": _NOW.isoformat(),
+                "next_scheduled_utc": (_NOW + timedelta(hours=2)).isoformat(),
+                "interval_secs": 7200,
+                "iteration": 44,
+                "overall_verdict": "PASS",
+                "stages": {"hidden": {"command": [home_probe]}},
+                "compounding_totals": {"cycles_completed": 44, "optuna_trials_total": 153},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = telemetry_refresher.build_tier1_telemetry_manifest_from_snapshot(
+        account=_fake_account(),
+        raw_positions=[
+            _fake_position("SOXL", qty="1", avg_entry_price="38.45", current_price="38.42")
+        ],
+        raw_orders=[],
+        manifest_dir=manifest_dir,
+        now_utc=_NOW,
+        active_session="OVERNIGHT",
+        risk_sha="0" * 64,
+        broker_ratelimit_headers={
+            "X-Ratelimit-Limit": "1000",
+            "X-Ratelimit-Remaining": "928",
+            "X-Ratelimit-Reset": "1764473125",
+        },
+    )
+    telemetry_refresher._assert_sanitized(json.dumps(manifest))
+    assert home_probe not in json.dumps(manifest)
+    assert manifest["rate_budget_utilization"]["used_rpm_60s"] == 72
+    assert manifest["rate_budget_utilization"]["broker_ratelimit_limit"] == 1000
+    assert manifest["rate_budget_utilization"]["broker_ratelimit_remaining"] == 928
+    assert manifest["rate_budget_utilization"]["utilization_vs_broker_limit_pct"] == 7.2
+    assert manifest["micro_live_1share"]["enabled"] is True
+    assert manifest["micro_live_1share"]["max_qty"] == 1
+    assert manifest["micro_live_1share"]["entries_submitted"] == 3
+    assert manifest["micro_live_1share"]["adverse_below_entry_cuts_total"] == 1
+    assert manifest["market_scanner_summary"]["early_long_count"] == 1
+    assert manifest["market_scanner_summary"]["early_short_count"] == 1
+    assert manifest["compounding_loop_summary"]["cycles_completed"] == 44
+    pos = manifest["open_positions"][0]
+    assert pos["adverse_below_entry_cut_armed"] is True
+    assert pos["adverse_below_entry_trigger_px"] == 38.28
+    assert pos["effective_non_noise_min_trail_pct"] == 0.0044
+
+    # Persist observer & promotion state and verify MCP server surfaces Wave 8 fields cleanly.
+    (manifest_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    (live_dir / "live_promotion_state.json").write_text(
+        json.dumps(
+            {
+                "schema": "tier0.live-promotion-state.v1",
+                "legs": {"LONG": {"status": "PAPER", "live_entry_eligible": False}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps({"schema_version": "tier0.paper-farm-live-performance.v1", "per_lane": {}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    mcp_tier = mcp_srv.get_live_tier_status_manifest()
+    assert mcp_tier["ok"] is True
+    assert mcp_tier["micro_live_1share"]["enabled"] is True
+    assert mcp_tier["rate_budget_utilization"]["broker_ratelimit_limit"] == 1000
+    assert mcp_tier["adverse_below_entry_cut"]["adverse_below_entry_cuts_total"] == 1
+    assert mcp_tier["adverse_below_entry_cut"]["adverse_below_entry_armed_count"] == 1
+    assert mcp_tier["early_movers_summary"]["early_long_count"] == 1
+    assert mcp_tier["early_movers_summary"]["early_short_count"] == 1
+    assert mcp_tier["compounding_status"]["cycles_completed"] == 44
+
+    wl_res = mcp_srv.get_live_watchlist_manifest(
+        str(manifest_dir / "live_whole_market_movers_manifest.json")
+    )
+    assert wl_res["ok"] is True
+    assert wl_res["early_movers_by_side"]["early_long_count"] == 1
+    assert wl_res["early_movers_by_side"]["early_short_count"] == 1
+
+    pf_res = mcp_srv.get_live_performance_manifest(
+        str(manifest_dir / "paper_farm_live_performance_manifest.json")
+    )
+    assert pf_res["ok"] is True
+    assert pf_res["compounding_status"]["cycles_completed"] == 44
