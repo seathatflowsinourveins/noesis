@@ -325,6 +325,7 @@ _ALLOWED_TV_ECOSYSTEM_FILENAMES = frozenset(
         "live_whole_market_movers_manifest.json",
         "multi_interval_sota_decision_manifest.json",
         "grand_market_ranking_manifest.json",
+        "1000rpm_lossless_workflow_manifest.json",
         "tv_upstream_sota_convergence_manifest.json",
         "tv_alert_and_screener_blueprints.json",
         "tv_mcp_sync_receipt.json",
@@ -1069,6 +1070,7 @@ def _load_confined_tv_ecosystem_docs() -> tuple[dict[str, dict[str, Any] | None]
         ("movers", manifests_root / "live_whole_market_movers_manifest.json"),
         ("mtf_decisions", manifests_root / "multi_interval_sota_decision_manifest.json"),
         ("grand_market_ranking", manifests_root / "grand_market_ranking_manifest.json"),
+        ("workflow_manifest", manifests_root / "1000rpm_lossless_workflow_manifest.json"),
         ("tv_convergence", tv_pack_root / "tv_upstream_sota_convergence_manifest.json"),
         ("tv_blueprints", tv_pack_root / "tv_alert_and_screener_blueprints.json"),
         ("tv_mcp_sync_receipt", tv_pack_root / "tv_mcp_sync_receipt.json"),
@@ -1091,10 +1093,90 @@ def _load_confined_tv_ecosystem_docs() -> tuple[dict[str, dict[str, Any] | None]
     return loaded, refused
 
 
+def _build_lossless_1000rpm_gain_protect(
+    workflow_doc: Mapping[str, Any] | None,
+    raw_grand: Mapping[str, Any] | None,
+    *,
+    mega_trend: Sequence[Mapping[str, Any]],
+    landscape: Sequence[Mapping[str, Any]],
+    mid_large: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Summarize 1000-RPM dynamic lossless gain-protect contract for dual Wave-3 lists."""
+    wf_map = workflow_doc if isinstance(workflow_doc, Mapping) else {}
+    wf_gp_raw = wf_map.get("grand_ranking_gain_protect")
+    wf_gp: Mapping[str, Any] = wf_gp_raw if isinstance(wf_gp_raw, Mapping) else {}
+    raw_rb = wf_map.get("rate_budgets")
+    rate_budgets: Mapping[str, Any] = raw_rb if isinstance(raw_rb, Mapping) else {}
+    raw_cad = wf_map.get("cadence")
+    cadence: Mapping[str, Any] = raw_cad if isinstance(raw_cad, Mapping) else {}
+    grand_map = raw_grand if isinstance(raw_grand, Mapping) else {}
+    raw_gs = grand_map.get("summary")
+    grand_sum: Mapping[str, Any] = raw_gs if isinstance(raw_gs, Mapping) else {}
+    return {
+        "available": bool(wf_gp.get("available") or wf_map or grand_map),
+        "venue_profile": str(wf_map.get("venue_profile") or "ALPACA_PAPER_1000"),
+        "max_rpm": int(rate_budgets.get("total_rpm_budget") or 1000),
+        "exit_reserve_rpm": max(
+            100, int(wf_gp.get("exit_reserve_rpm") or rate_budgets.get("exit_reserve_rpm") or 100)
+        ),
+        "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+        "landscape_rocket_cadence_secs": float(
+            wf_gp.get("landscape_rocket_cadence_secs")
+            or cadence.get("fast_gain_lock_cadence_secs")
+            or 0.60
+        ),
+        "mid_large_cap_cadence_secs": float(
+            wf_gp.get("mid_large_cap_cadence_secs")
+            or cadence.get("trailing_ratchet_cadence_secs")
+            or 0.75
+        ),
+        "mega_trend_unanimous_count": int(
+            wf_gp.get("mega_trend_unanimous_count")
+            or grand_sum.get("mega_trend_unanimous_count")
+            or len(mega_trend)
+        ),
+        "landscape_extreme_movers_count": int(
+            wf_gp.get("landscape_extreme_movers_count")
+            or grand_sum.get("landscape_extreme_movers_count")
+            or len(landscape)
+        ),
+        "lossless_high_liq_mid_large_caps_count": int(
+            wf_gp.get("lossless_high_liq_mid_large_caps_count")
+            or grand_sum.get("lossless_high_liq_mid_large_caps_count")
+            or len(mid_large)
+        ),
+        "top_mega_trend_symbols": [
+            str(s)
+            for s in (
+                wf_gp.get("top_mega_trend_symbols")
+                or [r.get("symbol") for r in mega_trend if r.get("symbol")]
+            )
+        ][:10],
+        "top_landscape_extreme_symbols": [
+            str(s)
+            for s in (
+                wf_gp.get("top_landscape_extreme_symbols")
+                or [r.get("symbol") for r in landscape if r.get("symbol")]
+            )
+        ][:10],
+        "top_high_liq_mid_large_symbols": [
+            str(s)
+            for s in (
+                wf_gp.get("top_high_liq_mid_large_symbols")
+                or [r.get("symbol") for r in mid_large if r.get("symbol")]
+            )
+        ][:10],
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "unprotected_shares_count": 0,
+    }
+
+
 def _build_grand_ranking_and_reversals(
     grand_doc: Mapping[str, Any] | None,
     movers_doc: Mapping[str, Any],
     *,
+    workflow_doc: Mapping[str, Any] | None = None,
     limit: int,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     raw_grand = (
@@ -1113,7 +1195,14 @@ def _build_grand_ranking_and_reversals(
                     "early_momentum_ignition": [],
                     "at_decisive_reversal": [],
                     "approaching_reversal_point": [],
+                    "mega_trend_mtf_unanimous": [],
                 },
+                "mega_trend_mtf_unanimous": [],
+                "landscape_extreme_movers": [],
+                "lossless_high_liq_mid_large_caps": [],
+                "lossless_1000rpm_gain_protect": _build_lossless_1000rpm_gain_protect(
+                    workflow_doc, None, mega_trend=(), landscape=(), mid_large=()
+                ),
                 "disarmed_count": 0,
                 "disarmed_candidates": [],
             },
@@ -1141,9 +1230,57 @@ def _build_grand_ranking_and_reversals(
         for r in (tracks_map.get("approaching_reversal_point") or ())
         if isinstance(r, Mapping)
     ]
+    mega_trend_track = [
+        dict(r)
+        for r in (tracks_map.get("mega_trend_mtf_unanimous") or ())
+        if isinstance(r, Mapping)
+    ]
+    if not mega_trend_track:
+        mega_trend_track = [
+            dict(r)
+            for r in top_candidates
+            if (
+                isinstance(r.get("mtf_mega_trend"), Mapping)
+                and r["mtf_mega_trend"].get("aligned") is True
+            )
+            or "MEGA_TREND_MTF_UNANIMOUS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+        ]
+    landscape_movers = [
+        dict(r) for r in (raw_grand.get("landscape_extreme_movers") or ()) if isinstance(r, Mapping)
+    ]
+    if not landscape_movers:
+        landscape_movers = [
+            dict(r)
+            for r in top_candidates
+            if r.get("early_momentum_rocket") is True
+            or "LANDSCAPE_EXTREME_MOVERS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+        ]
+    mid_large_caps = [
+        dict(r)
+        for r in (raw_grand.get("lossless_high_liq_mid_large_caps") or ())
+        if isinstance(r, Mapping)
+    ]
+    if not mid_large_caps:
+        mid_large_caps = [
+            dict(r)
+            for r in top_candidates
+            if "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+            or str(r.get("symbol_quality_tier") or "").strip().upper()
+            in {"MID_LARGE_LIQUID", "LARGE_CAP_LIQUID"}
+        ]
     disarmed_list = [
         dict(r) for r in (raw_grand.get("disarmed_candidates") or ()) if isinstance(r, Mapping)
     ]
+    gain_protect = _build_lossless_1000rpm_gain_protect(
+        workflow_doc,
+        raw_grand,
+        mega_trend=mega_trend_track,
+        landscape=landscape_movers,
+        mid_large=mid_large_caps,
+    )
 
     approaching_revs: list[dict[str, Any]] = []
     seen_rev_syms: set[str] = set()
@@ -1202,7 +1339,12 @@ def _build_grand_ranking_and_reversals(
                 "early_momentum_ignition": early_track[:limit],
                 "at_decisive_reversal": at_rev_track[:limit],
                 "approaching_reversal_point": app_rev_track[:limit],
+                "mega_trend_mtf_unanimous": mega_trend_track[:limit],
             },
+            "mega_trend_mtf_unanimous": mega_trend_track[:limit],
+            "landscape_extreme_movers": landscape_movers[:limit],
+            "lossless_high_liq_mid_large_caps": mid_large_caps[:limit],
+            "lossless_1000rpm_gain_protect": gain_protect,
             "disarmed_count": int(summary.get("disarmed_count") or len(disarmed_list)),
             "disarmed_candidates": disarmed_list[:limit],
         },
@@ -1425,7 +1567,10 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     staged_list = [r for r in (staged_doc.get("presets") or ()) if isinstance(r, Mapping)]
 
     grand_ranking, approaching_revs = _build_grand_ranking_and_reversals(
-        loaded["grand_market_ranking"], movers_doc, limit=bounded_limit
+        loaded["grand_market_ranking"],
+        movers_doc,
+        workflow_doc=loaded["workflow_manifest"],
+        limit=bounded_limit,
     )
     decisive_summary, disarmed_false_alarms_count = _build_decisive_summary(
         movers_doc=movers_doc,
@@ -1457,6 +1602,10 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         "market_indicator_mtf_sync": mtf_sync,
         "top_mtf_decisions": top_mtf,
         "grand_market_ranking": grand_ranking,
+        "mega_trend_mtf_unanimous": grand_ranking["mega_trend_mtf_unanimous"],
+        "landscape_extreme_movers": grand_ranking["landscape_extreme_movers"],
+        "lossless_high_liq_mid_large_caps": grand_ranking["lossless_high_liq_mid_large_caps"],
+        "lossless_1000rpm_gain_protect": grand_ranking["lossless_1000rpm_gain_protect"],
         "decisive_summary": decisive_summary,
         "approaching_reversals": approaching_revs,
         "tv_sync_status": tv_sync_status,
@@ -1551,7 +1700,10 @@ def rank_symbols_advisory(
     fh_summary = dict(raw_fh_summary) if isinstance(raw_fh_summary, Mapping) else {}
 
     grand_ranking, approaching_revs = _build_grand_ranking_and_reversals(
-        loaded["grand_market_ranking"], movers_doc, limit=bounded_k
+        loaded["grand_market_ranking"],
+        movers_doc,
+        workflow_doc=loaded["workflow_manifest"],
+        limit=bounded_k,
     )
     decisive_summary, _ = _build_decisive_summary(
         movers_doc=movers_doc,
@@ -1594,6 +1746,10 @@ def rank_symbols_advisory(
         "day": td.isoformat(),
         "entries": entries,
         "grand_market_ranking": grand_ranking,
+        "mega_trend_mtf_unanimous": grand_ranking["mega_trend_mtf_unanimous"],
+        "landscape_extreme_movers": grand_ranking["landscape_extreme_movers"],
+        "lossless_high_liq_mid_large_caps": grand_ranking["lossless_high_liq_mid_large_caps"],
+        "lossless_1000rpm_gain_protect": grand_ranking["lossless_1000rpm_gain_protect"],
         "decisive_summary": decisive_summary,
         "approaching_reversals": approaching_revs,
         "tv_sync_status": tv_sync_status,

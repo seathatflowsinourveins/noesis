@@ -725,12 +725,16 @@ bool  approaching_short_ok  = barstate.isconfirmed and omni_liq_ok and reconcile
 bool  approaching_long_ok   = barstate.isconfirmed and omni_liq_ok and reconcile_rev_sig == 0 and omni_vwap_dist_natr <= -1.5 and (vol_buildup_ratio >= 2.5 or vol_zscore >= 2.0 or rvol >= 1.8) and (omni_lower_wk_ratio >= 0.25 or clv >= 0.15)
 int   approaching_rev_sig   = approaching_short_ok and not approaching_long_ok ? -1 : approaching_long_ok and not approaching_short_ok ? 1 : 0
 bool  extreme_vol_ign       = extreme_vol_ign_raw and (not i_disarm_low_quality_alerts or dec_gate_ok or premarket_ignition)
+bool  mega_trend_5of5_bull  = barstate.isconfirmed and omni_liq_ok and omni_mtf_bull_n == 5 and (dec_gate_ok or first_hint_uv_ignition or premarket_ignition)
+bool  mega_trend_5of5_bear  = barstate.isconfirmed and omni_liq_ok and omni_mtf_bear_n == 5 and (dec_gate_ok or short_crash_align)
+int   mega_trend_sig        = mega_trend_5of5_bull and not mega_trend_5of5_bear ? 1 : mega_trend_5of5_bear and not mega_trend_5of5_bull ? -1 : 0
 
 plot(half_vwap_px,       "Half-VWAP Reconcile Line",       color=color.new(color.yellow, 45),  style=plot.style_linebr, linewidth=1)
 plot(avwap_reconcile_px, "Extreme-Anchor AVWAP Reconcile", color=color.new(color.fuchsia, 35), style=plot.style_linebr, linewidth=1)
 plot(float(approaching_rev_sig), title="T0_PINE_SCREENER_APPROACHING_REV", color=color.orange,  display=display.data_window)
 plot(float(reconcile_rev_sig),   title="T0_PINE_SCREENER_RECONCILE_REV",   color=color.fuchsia, display=display.data_window)
 plot(extreme_vol_ign ? 1.0 : 0.0, title="T0_PINE_SCREENER_EXTREME_VOL_IGN", color=color.aqua,  display=display.data_window)
+plot(float(mega_trend_sig),      title="T0_PINE_SCREENER_MEGA_TREND",      color=color.aqua,  display=display.data_window)
 plotshape(approaching_rev_sig != 0, title="Approaching Reversal Reconcile", style=shape.circle, location=location.abovebar, color=color.orange, size=size.tiny)
 plotshape(reconcile_rev_sig != 0,   title="Decisive Reversal Reconcile",    style=shape.diamond, location=location.abovebar, color=color.fuchsia, size=size.small)
 
@@ -983,6 +987,8 @@ if approaching_rev_sig != 0 and standard_minute and alert_disarm_ok
     alert(emit_grand_rank_alert_json(approaching_rev_sig == 1 ? "BUY" : "SELL", close, approaching_rev_sig == 1 ? "EXTREME_REVERSAL" : "PEAK_REVERSAL", "APPROACHING_REVERSAL_EARLY_WARN", "APPROACHING_REVERSAL_POINT"), alert.freq_once_per_bar_close)
 if reconcile_rev_sig != 0 and standard_minute and alert_disarm_ok
     alert(emit_grand_rank_alert_json(reconcile_rev_sig == 1 ? "BUY" : "SELL", close, reconcile_rev_sig == 1 ? "EXHAUSTION_HAMMER" : "PEAK_REVERSAL", "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE", "AT_DECISIVE_REVERSAL"), alert.freq_once_per_bar_close)
+if mega_trend_sig != 0 and standard_minute and alert_disarm_ok
+    alert(emit_grand_rank_alert_json(mega_trend_sig == 1 ? "BUY" : "SELL", close, "EARLY_EP_MOMENTUM_BURST", "MEGA_TREND_MTF_UNANIMOUS", "NONE"), alert.freq_once_per_bar_close)
 
 // ── 13. Non-Repainting Alert Conditions (Watchlist & Chart Visual Alerts) ───
 alertcondition(entered_long,           title="Tier-0 Long Entry / Re-Entry",      message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"VCP_BREAKOUT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
@@ -1009,3 +1015,5 @@ alertcondition(approaching_rev_sig == 1,  title="Tier-0 Approaching Reversal Ear
 alertcondition(approaching_rev_sig == -1, title="Tier-0 Approaching Reversal Early Warn SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"APPROACHING_REVERSAL_EARLY_WARN\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(reconcile_rev_sig == 1,    title="Tier-0 Decisive Reversal Reconcile Auto-Reverse LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EXHAUSTION_HAMMER\",\"calibrated_category\":\"DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(reconcile_rev_sig == -1,   title="Tier-0 Decisive Reversal Reconcile Auto-Reverse SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(mega_trend_5of5_bull,      title="Tier-0 Unanimous 5/5 MTF Mega-Trend LONG",             message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"MEGA_TREND_MTF_UNANIMOUS\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(mega_trend_5of5_bear,      title="Tier-0 Unanimous 5/5 MTF Mega-Trend SHORT",            message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"CRASH_ALIGNMENT\",\"calibrated_category\":\"MEGA_TREND_MTF_UNANIMOUS\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")

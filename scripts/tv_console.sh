@@ -173,19 +173,34 @@ tv_copy_strategy() { _tv_copy_pine_file "tier0_sota_strategy_24x5.pine" "Strateg
 tv_copy_regime() { _tv_copy_pine_file "tier0_market_regime.pine" "Pane 1 Macro"; }
 tv_copy_darkpool() { _tv_copy_pine_file "tier0_darkpool_uv_buildup.pine" "Pane 2 Darkpool/UV"; }
 
-tv_copy_watchlist() {
+_tv_copy_named_watchlist() {
+  local wl_name="$1"
+  local label="$2"
+  shift 2
   tv_tickets "$@" >/dev/null
-  local wl="${TIER0_PACK_DIR}/tier0_sota_tv_watchlists_live.txt"
+  local wl="${TIER0_PACK_DIR}/${wl_name}"
   local clip_path="$wl"
   if command -v clip.exe >/dev/null 2>&1 && command -v wslpath >/dev/null 2>&1; then
     clip_path="$(wslpath -w "$wl")"
   fi
   printf '%s' "$clip_path" | _tier0_copy_clipboard
-  printf '[OK] Refreshed watchlist (POSIX): %s\n' "$wl"
+  printf '[OK] Refreshed %s (POSIX): %s\n' "$label" "$wl"
   if [[ "$clip_path" != "$wl" ]]; then
     printf '[OK] Copied Windows clipboard path: %s\n' "$clip_path"
   fi
   printf '[TV] TradingView -> Watchlist menu (...) -> Import list... -> Ctrl+V -> Open\n'
+}
+
+tv_copy_watchlist() {
+  _tv_copy_named_watchlist "tier0_sota_tv_watchlists_live.txt" "watchlist" "$@"
+}
+
+tv_copy_landscape_watchlist() {
+  _tv_copy_named_watchlist "tier0_sota_tv_landscape_extreme_movers_live.txt" "landscape extreme movers watchlist" "$@"
+}
+
+tv_copy_high_liq_watchlist() {
+  _tv_copy_named_watchlist "tier0_sota_tv_high_liq_mid_large_caps_live.txt" "1000-RPM high-liq mid/large-caps watchlist" "$@"
 }
 
 tv_ingest() {
@@ -842,6 +857,7 @@ print(json.dumps({
         'T0_PINE_SCREENER_APPROACHING_REV',
         'T0_PINE_SCREENER_RECONCILE_REV',
         'T0_PINE_SCREENER_EXTREME_VOL_IGN',
+        'T0_PINE_SCREENER_MEGA_TREND',
     ],
     'candidate_count': len(cands),
     'candidates': [
@@ -1016,6 +1032,8 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     copy-regime) tv_copy_regime ;;
     copy-darkpool) tv_copy_darkpool ;;
     watchlist|copy-watchlist) tv_copy_watchlist "$@" ;;
+    landscape-watchlist|copy-landscape-watchlist) tv_copy_landscape_watchlist "$@" ;;
+    high-liq-watchlist|copy-high-liq-watchlist) tv_copy_high_liq_watchlist "$@" ;;
     ingest) tv_ingest "$@" ;;
     ingest-clip|tv-ingest-clip) tv_ingest_clip "$@" ;;
     quote|tv-quote) tv_quote "$@" ;;
@@ -1031,7 +1049,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac

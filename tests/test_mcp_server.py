@@ -709,3 +709,136 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
     assert escaped["ok"] is False
     assert "tv_convergence" in escaped["refused"]
+
+
+def test_mcp_wave3_dual_lists_mega_trend_and_1000rpm_gain_protect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 12/12 MCP tools expose Wave-3A dual lists, 5/5 mega-trend & 1000-RPM gain protect."""
+    lake = tmp_path / "lake"
+    td = "2026-10-15"
+    bar_dir = lake / "alpaca-sip" / "raw" / "bars-1min" / td
+    bar_dir.mkdir(parents=True)
+    t0 = int(datetime(2026, 10, 15, 9, 30, tzinfo=NY_TZ).astimezone(UTC).timestamp()) * 10**9
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "NVDA"],
+            "t_ns": [t0, t0 + BAR_DURATION_NS],
+            "o": [138.0, 139.0],
+            "h": [140.0, 141.5],
+            "l": [137.8, 138.9],
+            "c": [139.5, 141.2],
+            "v": [500_000.0, 650_000.0],
+        }
+    ).write_parquet(bar_dir / "part.parquet")
+
+    manifests = tmp_path / "manifests"
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir(parents=True)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+
+    mega_nvda = {
+        "grand_rank": 1,
+        "symbol": "NVDA",
+        "tv_symbol": "NASDAQ:NVDA",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "grand_rank_score": 96.4,
+        "confidence_score": 92.8,
+        "confidence_tier": "DECISIVE_TIER_S",
+        "mtf_mega_trend": {"aligned": True, "aligned_intervals_count": 5, "total_intervals": 5},
+        "list_memberships": ["MEGA_TREND_MTF_UNANIMOUS", "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"],
+    }
+    rocket_reto = {
+        "grand_rank": 2,
+        "symbol": "RETO",
+        "tv_symbol": "NASDAQ:RETO",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "grand_rank_score": 88.2,
+        "confidence_score": 83.0,
+        "confidence_tier": "CONFIDENT_TIER_A",
+        "early_momentum_rocket": True,
+        "list_memberships": ["LANDSCAPE_EXTREME_MOVERS"],
+    }
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps({"schema_version": "tier0.whole-market-movers.v2", "entries": [mega_nvda]}),
+        encoding="utf-8",
+    )
+    (manifests / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "summary": {
+                    "primary_focus_symbol": "NASDAQ:NVDA",
+                    "mega_trend_unanimous_count": 1,
+                    "landscape_extreme_movers_count": 1,
+                    "lossless_high_liq_mid_large_caps_count": 1,
+                },
+                "top_candidates": [mega_nvda, rocket_reto],
+                "tracks": {
+                    "early_momentum_ignition": [mega_nvda, rocket_reto],
+                    "at_decisive_reversal": [],
+                    "approaching_reversal_point": [],
+                    "mega_trend_mtf_unanimous": [mega_nvda],
+                },
+                "landscape_extreme_movers": [rocket_reto],
+                "lossless_high_liq_mid_large_caps": [mega_nvda],
+                "disarmed_candidates": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "1000rpm_lossless_workflow_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+                "venue_profile": "ALPACA_PAPER_1000",
+                "rate_budgets": {"total_rpm_budget": 1000, "exit_reserve_rpm": 125},
+                "grand_ranking_gain_protect": {
+                    "available": True,
+                    "mega_trend_unanimous_count": 1,
+                    "landscape_extreme_movers_count": 1,
+                    "lossless_high_liq_mid_large_caps_count": 1,
+                    "landscape_rocket_cadence_secs": 0.60,
+                    "mid_large_cap_cadence_secs": 0.75,
+                    "exit_reserve_rpm": 125,
+                    "unprotected_shares_count": 0,
+                    "top_mega_trend_symbols": ["NVDA"],
+                    "top_landscape_extreme_symbols": ["RETO"],
+                    "top_high_liq_mid_large_symbols": ["NVDA"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tools = asyncio.run(mcp_srv.mcp.list_tools())
+    assert len(tools) == 12
+
+    snap = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
+    assert snap["ok"] is True
+    assert snap["mega_trend_mtf_unanimous"][0]["symbol"] == "NVDA"
+    assert snap["landscape_extreme_movers"][0]["symbol"] == "RETO"
+    assert snap["lossless_high_liq_mid_large_caps"][0]["symbol"] == "NVDA"
+    assert snap["lossless_1000rpm_gain_protect"]["exit_reserve_rpm"] == 125
+    assert snap["lossless_1000rpm_gain_protect"]["unprotected_shares_count"] == 0
+
+    adv = mcp_srv.rank_symbols_advisory(
+        day=td, top_k=5, min_dollar_volume=100_000.0, root=str(lake)
+    )
+    assert adv["ok"] is True
+    assert adv["advisory_only"] is True
+    assert adv["mega_trend_mtf_unanimous"][0]["symbol"] == "NVDA"
+    assert adv["landscape_extreme_movers"][0]["symbol"] == "RETO"
+    assert adv["lossless_high_liq_mid_large_caps"][0]["symbol"] == "NVDA"
+    assert adv["lossless_1000rpm_gain_protect"]["exit_reserve_rpm"] == 125
+
+    # Symlink escape on 1000rpm_lossless_workflow_manifest.json must be refused.
+    outside = tmp_path / "outside_wf.json"
+    outside.write_text(json.dumps({"bad": True}), encoding="utf-8")
+    (manifests / "1000rpm_lossless_workflow_manifest.json").unlink()
+    (manifests / "1000rpm_lossless_workflow_manifest.json").symlink_to(outside)
+    escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
+    assert escaped["ok"] is False
+    assert "workflow_manifest" in escaped["refused"]
