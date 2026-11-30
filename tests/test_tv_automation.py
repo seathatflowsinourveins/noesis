@@ -4946,7 +4946,12 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         "T0_PINE_SCREENER_FIRST_HINT",
         "T0_PINE_SCREENER_DP_ABSORB",
         "T0_PINE_SCREENER_PEAK_REV",
+        "T0_PINE_SCREENER_DECISIVE_SCORE",
+        "T0_PINE_SCREENER_DECISIVE_SIGNAL",
     }
+    assert abp["decisive_min_score"] == 70.0
+    assert isinstance(abp["decisive_candidates"], list)
+    assert "disarmed_false_alarms_count" in abp
     assert (out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md").is_file()
 
     conv = json.loads(
@@ -4972,3 +4977,115 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         "tv_upstream_sota_convergence_manifest.json",
     ):
         assert ("/home/" + "sota/") not in (out_dir / pack_file).read_text(encoding="utf-8")
+
+
+def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
+    """Preset cards keep qty=1 baseline & semi_auto_confirmed=False while exposing scaled qty."""
+    from tier0_sota.tv.tickets import (
+        build_tv_order_presets,
+        render_order_preset_cards_markdown,
+    )
+
+    now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
+    tickets_doc = {
+        "schema_version": "tier0.tv-half-auto-tickets.v1",
+        "generated_at_utc": now_utc.isoformat(),
+        "venue": "ALPACA",
+        "tickets": [
+            {
+                "symbol": "NVDA",
+                "tv_symbol": "NASDAQ:NVDA",
+                "side": "BUY",
+                "status": "READY",
+                "order_type": "STOP_LIMIT",
+                "entry_price": 135.0,
+                "limit_price": 135.2,
+                "stop_price": 132.5,
+                "target_price": 141.0,
+                "qty": 1,
+                "semi_auto_confirmed": False,
+                "rvol": 4.2,
+                "dollar_vol": 320_000_000.0,
+                "spread_bps": 4.0,
+                "daily_change_pct": 4.1,
+                "darkpool_trf_ratio": 0.48,
+                "mtf_summary": {
+                    "intervals_aligned_long": 5,
+                    "mtf_alignment_score": 92.0,
+                },
+                "technical_alignment_score": 84.0,
+            },
+            {
+                "symbol": "SMCP",
+                "tv_symbol": "NASDAQ:SMCP",
+                "side": "BUY",
+                "status": "READY",
+                "order_type": "STOP_LIMIT",
+                "entry_price": 14.0,
+                "limit_price": 14.08,
+                "stop_price": 13.5,
+                "target_price": 15.2,
+                "qty": 1,
+                "semi_auto_confirmed": False,
+                "rvol": 4.2,
+                "dollar_vol": 9_000_000.0,
+                "spread_bps": 28.0,
+                "daily_change_pct": 5.5,
+                "darkpool_trf_ratio": 0.48,
+                "vol_buildup_ratio": 2.1,
+                "vwap_dist_pct": 1.0,
+                "technical_alignment_score": 82.0,
+                "mtf_summary": {
+                    "intervals_aligned_long": 5,
+                    "mtf_alignment_score": 90.0,
+                },
+            },
+            {
+                "symbol": "DRIFT",
+                "tv_symbol": "NASDAQ:DRIFT",
+                "side": "BUY",
+                "status": "READY",
+                "order_type": "STOP_LIMIT",
+                "entry_price": 50.0,
+                "limit_price": 50.1,
+                "stop_price": 49.0,
+                "target_price": 52.0,
+                "qty": 1,
+                "semi_auto_confirmed": False,
+                "rvol": 1.05,
+                "dollar_vol": 20_000_000.0,
+                "spread_bps": 8.0,
+                "daily_change_pct": 0.9,
+                "mtf_summary": {
+                    "intervals_aligned_long": 1,
+                    "mtf_alignment_score": 30.0,
+                },
+            },
+        ],
+    }
+    presets = build_tv_order_presets(tickets_doc)
+    cards = {c["symbol"]: c for c in presets["symbol_order_cards"]}
+
+    nvda = cards["NVDA"]
+    assert nvda["qty"] == 1
+    assert nvda["baseline_qty"] == 1
+    assert nvda["semi_auto_confirmed"] is False
+    assert nvda["symbol_quality_tier"] == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    assert nvda["decisive_confidence_score"] >= 70.0
+    assert nvda["recommended_qty_25k"] > 1
+    assert nvda["recommended_qty_100k"] > nvda["recommended_qty_25k"]
+
+    smcp = cards["SMCP"]
+    assert smcp["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    assert smcp["recommended_qty_25k"] == 1
+    assert smcp["recommended_qty_100k"] == 1
+
+    drift = cards["DRIFT"]
+    assert drift["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert drift["recommended_qty_25k"] == 0
+    assert presets["disarmed_false_alarms_count"] >= 1
+
+    cards_md = render_order_preset_cards_markdown(presets)
+    assert "`qty=1`" in cards_md
+    assert "Decisive / Quality / Scaled Size" in cards_md
+    assert f"`{nvda['recommended_qty_25k']}`/`{nvda['recommended_qty_100k']}` sh" in cards_md

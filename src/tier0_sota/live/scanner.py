@@ -1669,6 +1669,310 @@ def load_historical_edge_bridge(
     return by_sym, provenance
 
 
+def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, float, bool]:
+    """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
+    sym = str(meta.get("symbol") or "").strip().upper()
+    px = _safe_finite(
+        next(
+            (
+                meta.get(k)
+                for k in ("last_price", "price", "trigger_price", "entry_price", "entry_ref_price")
+                if meta.get(k) is not None
+            ),
+            None,
+        )
+    )
+    dollar_vol = _safe_finite(meta.get("dollar_vol"))
+    if dollar_vol is None:
+        dvol_m = _safe_finite(meta.get("cum_dollar_volume_m") or meta.get("dollar_volume_m"))
+        if dvol_m is not None:
+            dollar_vol = dvol_m * 1_000_000.0
+    spread_bps = _safe_finite(meta.get("spread_bps"))
+    raw_hc = meta.get("historical_context")
+    hist_tier = str(
+        meta.get("historical_edge_tier")
+        or (raw_hc.get("historical_edge_tier") if isinstance(raw_hc, Mapping) else "")
+        or ""
+    ).strip()
+    adverse = bool(
+        meta.get("adverse_selection_watch")
+        or meta.get("adverse_selection_blocked")
+        or hist_tier == "NEGATIVE_PREWALL_EDGE"
+    )
+    liq_label = str(meta.get("liquidity_tier") or "").strip().upper()
+    is_flagship_or_lc = bool(
+        meta.get("is_flagship_liquid")
+        or sym in FLAGSHIP_LIQUID_SYMBOLS
+        or liq_label in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"}
+    )
+    if (
+        adverse
+        or px is None
+        or px < 10.0
+        or dollar_vol is None
+        or dollar_vol < 15_000_000.0
+        or (spread_bps is not None and spread_bps > 18.0)
+    ):
+        return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
+    if (
+        px >= 20.0
+        and dollar_vol >= 100_000_000.0
+        and (spread_bps is None or spread_bps <= 8.0)
+        and (is_flagship_or_lc or dollar_vol >= 100_000_000.0)
+    ):
+        return "TIER_1_MEGA_FLAGSHIP_LIQUID", 1.00, False
+    return "TIER_2_MID_INSTITUTIONAL_LIQUID", 0.65, False
+
+
+def _decisive_cash_alloc_pct(confidence_tier: str, quality_tier: str) -> float:
+    """Map (confidence_tier x symbol_quality_tier) to canonical recommended cash alloc %."""
+    if confidence_tier == "DISARMED_FALSE_ALARM":
+        return 0.0
+    if quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD" or confidence_tier == "MICRO_WATCH":
+        return 2.0
+    if confidence_tier == "DECISIVE_TIER_S":
+        return 20.0 if quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID" else 12.0
+    return 10.0 if quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID" else 6.0
+
+
+def evaluate_decisive_moment_and_quality(
+    meta: Mapping[str, Any],
+    *,
+    mtf_sync: Mapping[str, Any] | None = None,
+    side: str | None = None,
+) -> dict[str, Any]:
+    """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons."""
+    sym = str(meta.get("symbol") or "").strip().upper()
+    chg = _safe_finite(
+        meta.get("daily_change_pct")
+        if meta.get("daily_change_pct") is not None
+        else meta.get("session_move_pct")
+    )
+    raw_side = str(side or meta.get("side") or "").strip().upper()
+    if raw_side not in {"BUY", "SELL", "LONG", "SHORT"}:
+        eff_side = "SELL" if (chg is not None and chg < 0.0) else "BUY"
+    elif raw_side == "LONG":
+        eff_side = "BUY"
+    elif raw_side == "SHORT":
+        eff_side = "SELL"
+    else:
+        eff_side = raw_side
+
+    quality_tier, _, _ = classify_symbol_liquidity_quality(meta)
+    dollar_vol = _safe_finite(meta.get("dollar_vol"))
+    if dollar_vol is None:
+        dvol_m = _safe_finite(meta.get("cum_dollar_volume_m") or meta.get("dollar_volume_m"))
+        if dvol_m is not None:
+            dollar_vol = dvol_m * 1_000_000.0
+    spread_bps = _safe_finite(meta.get("spread_bps"))
+    tod_rvol = _safe_finite(
+        meta.get("tod_rvol")
+        if meta.get("tod_rvol") is not None
+        else (
+            meta.get("rvol_normalized")
+            if meta.get("rvol_normalized") is not None
+            else meta.get("rvol")
+        )
+    )
+    vbr = _safe_finite(meta.get("vol_buildup_ratio"))
+    hvr = _safe_finite(
+        meta.get("hidden_volume_ratio")
+        if meta.get("hidden_volume_ratio") is not None
+        else meta.get("hidden_vol_ratio")
+    )
+    trf = _safe_finite(meta.get("darkpool_trf_ratio"))
+    raw_hc = meta.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    hist_tier = str(
+        meta.get("historical_edge_tier") or hist_ctx.get("historical_edge_tier") or "UNMAPPED"
+    ).strip()
+
+    raw_mtf = meta.get("mtf_summary")
+    mtf_map: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    mtf_score_raw = _safe_finite(
+        mtf_map.get("mtf_alignment_score") or meta.get("mtf_alignment_score")
+    )
+    aligned_n_raw = (
+        mtf_map.get("intervals_aligned_long")
+        if eff_side == "BUY"
+        else mtf_map.get("intervals_aligned_short")
+    )
+    aligned_n = (
+        int(aligned_n_raw)
+        if isinstance(aligned_n_raw, (int, float)) and not isinstance(aligned_n_raw, bool)
+        else None
+    )
+    has_mtf_votes = mtf_score_raw is not None or aligned_n is not None
+
+    # 1. Multi-Interval (1m/5m/15m/1h/1D) Confluence (0..35)
+    if has_mtf_votes:
+        dir_mtf_score = (
+            (mtf_score_raw if eff_side == "BUY" else (100.0 - mtf_score_raw))
+            if mtf_score_raw is not None
+            else 50.0
+        )
+        mtf_pts = min(
+            35.0,
+            max(0.0, (dir_mtf_score / 100.0) * 20.0 + ((aligned_n or 0) * 3.0)),
+        )
+    else:
+        ta_sc = _safe_finite(meta.get("technical_alignment_score"))
+        mtf_pts = min(35.0, max(16.0, (ta_sc or 65.0) * 0.34))
+
+    # 2. Unusual Volume / Velocity / TRF / Climax Inflection (0..25)
+    uv_pts = 0.0
+    if (tod_rvol or 0.0) >= 2.5:
+        uv_pts += 12.0
+    elif (tod_rvol or 0.0) >= 1.8:
+        uv_pts += 8.0
+    elif (tod_rvol or 0.0) >= 1.4:
+        uv_pts += 4.0
+    if (vbr or 0.0) >= 1.8:
+        uv_pts += 6.0
+    if (hvr or 0.0) >= 1.8:
+        uv_pts += 4.0
+    if (trf or 0.0) >= 0.45:
+        uv_pts += 5.0
+    elif (trf or 0.0) >= 0.35:
+        uv_pts += 3.0
+    is_climax_reverse = bool(
+        meta.get("peak_confirmed")
+        or meta.get("oversold_climax_confirmed")
+        or str(meta.get("potential_category") or meta.get("setup_signal") or "").upper()
+        in {
+            "PARABOLIC_PEAK_REVERSAL",
+            "OVERSOLD_CLIMAX_REVERSAL",
+            "EXHAUSTION_HAMMER",
+        }
+        or str(meta.get("setup_archetype") or "").upper()
+        in {"PEAK_REVERSAL", "EXHAUSTION_HAMMER", "EXTREME_REVERSAL"}
+    )
+    if is_climax_reverse or (chg is not None and 0.8 <= abs(chg) <= 8.0):
+        uv_pts += 3.0
+    uv_pts = min(25.0, uv_pts)
+
+    # 3. Symbol Liquidity Quality + Technical Structure (0..25)
+    tier_pts = (
+        15.0
+        if quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+        else (10.0 if quality_tier == "TIER_2_MID_INSTITUTIONAL_LIQUID" else 3.0)
+    )
+    vwap_dist = _safe_finite(meta.get("vwap_dist_pct"))
+    avwap_dist = _safe_finite(meta.get("avwap_dist_pct"))
+    ta_score = _safe_finite(meta.get("technical_alignment_score"))
+    struct_pts = 0.0
+    if (
+        (vwap_dist is not None and -1.5 <= vwap_dist <= 5.0)
+        or (avwap_dist is not None and -1.5 <= avwap_dist <= 5.0)
+        or (ta_score is not None and ta_score >= 65.0)
+    ):
+        struct_pts += 5.0
+    elif vwap_dist is None and avwap_dist is None:
+        struct_pts += 3.0
+    if bool(
+        meta.get("avwap_reclaim")
+        or meta.get("unusual_volume_buildup")
+        or meta.get("first_hint_uv_ignition")
+    ):
+        struct_pts += 5.0
+    elif chg is not None and abs(chg) >= 1.5:
+        struct_pts += 3.0
+    qual_tech_pts = min(25.0, tier_pts + struct_pts)
+
+    # 4. Macro Sync + Pre-Wall Edge (0..15)
+    sync_state = (
+        str(
+            (mtf_sync or {}).get("mtf_sync_state")
+            or mtf_map.get("mtf_sync_state")
+            or meta.get("mtf_sync_state")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    is_inv = sym in INVERSE_ETF_ANNUAL_EXPENSE_RATES
+    sync_pts = 8.0
+    if eff_side == "BUY":
+        if sync_state in {"STRONG_LONG", "PULLBACK_LONG_DIP"} or (
+            is_inv and sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
+        ):
+            sync_pts = 11.0
+        elif (
+            sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
+            and not is_inv
+            and not is_climax_reverse
+        ):
+            sync_pts = 2.0
+    else:
+        if sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"} or is_climax_reverse:
+            sync_pts = 11.0
+        elif sync_state == "STRONG_LONG" and not is_climax_reverse:
+            sync_pts = 2.0
+    edge_pts = (
+        4.0
+        if hist_tier == "PROVEN_POSITIVE_EDGE"
+        else (
+            2.0
+            if hist_tier == "MIXED_POSITIVE_WINRATE"
+            else (-6.0 if hist_tier == "NEGATIVE_PREWALL_EDGE" else 1.0)
+        )
+    )
+    macro_edge_pts = max(0.0, min(15.0, sync_pts + edge_pts))
+
+    raw_score = round(max(0.0, min(100.0, mtf_pts + uv_pts + qual_tech_pts + macro_edge_pts)), 2)
+
+    disarm_reasons: list[str] = []
+    if spread_bps is not None and spread_bps > 35.0:
+        disarm_reasons.append(f"WIDE_SPREAD_NOISE({spread_bps:.1f}bps)")
+    if dollar_vol is not None and dollar_vol < 5_000_000.0:
+        disarm_reasons.append(f"ILLIQUID_DOLLAR_VOL(${dollar_vol / 1_000_000.0:.2f}M)")
+    if has_mtf_votes and aligned_n is not None and aligned_n < 2 and not is_climax_reverse:
+        disarm_reasons.append(f"MTF_CONFLUENCE_WEAK({aligned_n}/5)")
+    if (
+        sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
+        and eff_side == "BUY"
+        and not is_inv
+        and not is_climax_reverse
+    ) or (sync_state == "STRONG_LONG" and eff_side == "SELL" and not is_climax_reverse):
+        disarm_reasons.append(f"COUNTER_REGIME_NO_EDGE({eff_side}_VS_{sync_state})")
+    if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse:
+        disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
+
+    hard_disarm = bool(disarm_reasons)
+    if hard_disarm and raw_score >= 65.0:
+        raw_score = 62.0
+    if raw_score < 65.0:
+        disarm_reasons.append(f"LOW_DECISIVE_SCORE({raw_score:.1f}<65)")
+
+    if raw_score < 65.0 or hard_disarm:
+        conf_tier = "DISARMED_FALSE_ALARM"
+        setup_mode = "DISARMED_FALSE_ALARM"
+    else:
+        conf_tier = (
+            "DECISIVE_TIER_S"
+            if raw_score >= 85.0
+            else ("CONFIDENT_TIER_A" if raw_score >= 70.0 else "MICRO_WATCH")
+        )
+        if is_climax_reverse:
+            setup_mode = (
+                "MTF_DECISIVE_REVERSE_SHORT" if eff_side == "SELL" else "MTF_DECISIVE_REVERSE_LONG"
+            )
+        else:
+            setup_mode = (
+                "MTF_CONFIDENT_MOVER_SHORT" if eff_side == "SELL" else "MTF_CONFIDENT_MOVER_LONG"
+            )
+
+    alloc_pct = _decisive_cash_alloc_pct(conf_tier, quality_tier)
+    return {
+        "decisive_confidence_score": raw_score,
+        "confidence_tier": conf_tier,
+        "decisive_setup_mode": setup_mode,
+        "symbol_quality_tier": quality_tier,
+        "recommended_cash_alloc_pct": alloc_pct,
+        "disarm_reasons": disarm_reasons,
+    }
+
+
 def _merge_first_hint_rows(
     candidates: Sequence[Mapping[str, Any]],
     snap_meta: Mapping[str, Mapping[str, Any]] | None,
@@ -1902,6 +2206,16 @@ def compute_first_hint_unusual_volume_movers(
             "ranking_reason": row.get("ranking_reason"),
             "market_feed_reason": row.get("market_feed_reason"),
         }
+        dec = evaluate_decisive_moment_and_quality(
+            record
+            | {
+                "liquidity_tier": row.get("liquidity_tier"),
+                "technical_alignment_score": row.get("technical_alignment_score"),
+            },
+            mtf_sync=market_indicator_mtf_sync,
+            side=side,
+        )
+        record.update(dec)
         anomalies.append(record)
         if pre_parabolic:
             first_hint.append(record)
@@ -1932,11 +2246,17 @@ def compute_first_hint_unusual_volume_movers(
     )
     top_fh = [r | {"rank": idx} for idx, r in enumerate(first_hint[: max(1, int(top_n))], 1)]
     top_anoms = [r | {"rank": idx} for idx, r in enumerate(anomalies[: max(1, int(top_n)) * 2], 1)]
+    disarmed_fh_n = sum(
+        1 for r in first_hint if float(r.get("decisive_confidence_score") or 0.0) < 70.0
+    )
+    decisive_fh_n = len(first_hint) - disarmed_fh_n
     summary = {
         "schema_version": "tier0.first-hint-summary.v1",
         "prewall_calibration_option": "Option_A_prewall_20261015",
         "first_hint_count": len(first_hint),
         "emitted_first_hint_count": len(top_fh),
+        "decisive_candidates_count": decisive_fh_n,
+        "disarmed_false_alarms_count": disarmed_fh_n,
         "anomalies_count": len(anomalies),
         "mtf_sync_state": sync_state,
         "top_symbol": top_fh[0]["symbol"] if top_fh else None,
@@ -4767,6 +5087,10 @@ class ExtremeMoverScanner:
             )
             enriched["mtf_summary"] = mtf_summary_entry
             enriched["historical_context"] = hist_ctx
+            dec = evaluate_decisive_moment_and_quality(
+                enriched, mtf_sync=market_indicator_mtf_sync, side=str(enriched.get("side") or "")
+            )
+            enriched.update(dec)
             symbol_mtf_decisions[sym] = {
                 "symbol": sym,
                 "side": enriched.get("side"),
@@ -4778,6 +5102,12 @@ class ExtremeMoverScanner:
                 "intervals_aligned_long": mtf_summary_entry["intervals_aligned_long"],
                 "intervals_aligned_short": mtf_summary_entry["intervals_aligned_short"],
                 "historical_edge_tier": mtf_summary_entry["historical_edge_tier"],
+                "decisive_confidence_score": dec["decisive_confidence_score"],
+                "confidence_tier": dec["confidence_tier"],
+                "decisive_setup_mode": dec["decisive_setup_mode"],
+                "symbol_quality_tier": dec["symbol_quality_tier"],
+                "recommended_cash_alloc_pct": dec["recommended_cash_alloc_pct"],
+                "disarm_reasons": dec["disarm_reasons"],
                 "mtf_summary": mtf_summary_entry,
                 "intervals": sym_per_iv,
                 "historical_context": hist_ctx or None,
@@ -4856,6 +5186,12 @@ class ExtremeMoverScanner:
         mtf_decision_out_path = self.multi_interval_manifest_path
         if mtf_decision_out_path is None and output_path is not None:
             mtf_decision_out_path = output_path.parent / DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME
+        mtf_disarmed_n = sum(
+            1
+            for d in symbol_mtf_decisions.values()
+            if float(d.get("decisive_confidence_score") or 0.0) < 70.0
+            or d.get("decisive_setup_mode") == "DISARMED_FALSE_ALARM"
+        )
         multi_interval_decision_doc = {
             "schema_version": "tier0.multi-interval-sota-decision.v1",
             "generated_at_utc": now.isoformat(),
@@ -4866,6 +5202,8 @@ class ExtremeMoverScanner:
             "market_indicator_mtf_sync": market_indicator_mtf_sync,
             "historical_manifest_provenance": hist_provenance,
             "first_hint_summary": first_hint_summary,
+            "decisive_candidates_count": len(symbol_mtf_decisions) - mtf_disarmed_n,
+            "disarmed_false_alarms_count": mtf_disarmed_n,
             "symbol_mtf_decisions": symbol_mtf_decisions,
         }
         if mtf_decision_out_path is not None:
