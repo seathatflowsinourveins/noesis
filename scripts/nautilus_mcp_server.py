@@ -855,97 +855,118 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
     exec_rb = raw_exec_pa.get("ALPACA_LIVE1") if isinstance(raw_exec_pa, Mapping) else None
     raw_exec_cnt = exec_rb.get("counters") if isinstance(exec_rb, Mapping) else None
     exec_cnt: Mapping[str, Any] = raw_exec_cnt if isinstance(raw_exec_cnt, Mapping) else {}
-    micro_live_summary = (
-        dict(obs_micro)
+    obs_cadence = (
+        _coerce_cadence_float(obs_micro.get("dynamic_ratchet_cadence_secs"), account="ALPACA_LIVE1")
         if isinstance(obs_micro, Mapping)
-        else {
-            "enabled": bool(
-                live_exec.get("micro_live_1share_enabled")
-                if isinstance(live_exec, Mapping)
-                and isinstance(live_exec.get("micro_live_1share_enabled"), bool)
-                else (
-                    wf_doc.get("micro_live_1share_enabled", False)
-                    if isinstance(wf_doc, Mapping)
-                    else False
-                )
-            ),
-            "max_qty": int(
-                (live_exec.get("micro_live_max_qty") if isinstance(live_exec, Mapping) else None)
-                or (wf_doc.get("micro_live_max_qty") if isinstance(wf_doc, Mapping) else None)
-                or 1
-            ),
-            "entries_submitted": int(
-                (
-                    live_exec.get("orders_submitted_total")
+        else None
+    )
+    resolved_cadence = _resolve_dynamic_ratchet_cadence(live_exec, exec_rb, account="ALPACA_LIVE1")
+    track12e_micro_fields = {
+        "gain_protect_exits_total": int(
+            (live_exec.get("gain_protect_exits_total") if isinstance(live_exec, Mapping) else None)
+            or (
+                obs_micro.get("gain_protect_exits_total")
+                if isinstance(obs_micro, Mapping)
+                else None
+            )
+            or exec_cnt.get("gain_protect_exits")
+            or exec_cnt.get("fast_sells")
+            or 0
+        ),
+        "fast_sell_reentries_total": int(
+            (live_exec.get("fast_sell_reentries_total") if isinstance(live_exec, Mapping) else None)
+            or (
+                obs_micro.get("fast_sell_reentries_total")
+                if isinstance(obs_micro, Mapping)
+                else None
+            )
+            or exec_cnt.get("fast_sell_reentries")
+            or 0
+        ),
+        "dynamic_ratchet_cadence_secs": (
+            resolved_cadence if resolved_cadence is not None else obs_cadence
+        ),
+    }
+    micro_live_summary = (
+        (dict(obs_micro) | track12e_micro_fields)
+        if isinstance(obs_micro, Mapping)
+        else (
+            {
+                "enabled": bool(
+                    live_exec.get("micro_live_1share_enabled")
                     if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("orders_submitted")
-                or 0
-            ),
-            "fills_confirmed": int(
-                (live_exec.get("fills_confirmed_total") if isinstance(live_exec, Mapping) else None)
-                or exec_cnt.get("fills")
-                or 0
-            ),
-            "auto_reverses_dispatched_total": int(
-                (
-                    live_exec.get("auto_reverses_dispatched_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("reverses")
-                or 0
-            ),
-            "rapid_reentries_admitted_total": int(
-                (
-                    live_exec.get("rapid_reentries_admitted_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("reentries")
-                or 0
-            ),
-            "reentry_cooldown_blocks_total": int(
-                (
-                    live_exec.get("reentry_cooldown_blocks_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or 0
-            ),
-            "adverse_below_entry_cuts_total": int(
-                (
-                    live_exec.get("adverse_below_entry_cuts_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("adverse_below_entry_cuts")
-                or 0
-            ),
-            "gain_protect_exits_total": int(
-                (
-                    live_exec.get("gain_protect_exits_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("gain_protect_exits")
-                or exec_cnt.get("fast_sells")
-                or 0
-            ),
-            "fast_sell_reentries_total": int(
-                (
-                    live_exec.get("fast_sell_reentries_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("fast_sell_reentries")
-                or 0
-            ),
-            "dynamic_ratchet_cadence_secs": _resolve_dynamic_ratchet_cadence(
-                live_exec, exec_rb, account="ALPACA_LIVE1"
-            ),
-        }
+                    and isinstance(live_exec.get("micro_live_1share_enabled"), bool)
+                    else (
+                        wf_doc.get("micro_live_1share_enabled", False)
+                        if isinstance(wf_doc, Mapping)
+                        else False
+                    )
+                ),
+                "max_qty": int(
+                    (
+                        live_exec.get("micro_live_max_qty")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or (wf_doc.get("micro_live_max_qty") if isinstance(wf_doc, Mapping) else None)
+                    or 1
+                ),
+                "entries_submitted": int(
+                    (
+                        live_exec.get("orders_submitted_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("orders_submitted")
+                    or 0
+                ),
+                "fills_confirmed": int(
+                    (
+                        live_exec.get("fills_confirmed_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("fills")
+                    or 0
+                ),
+                "auto_reverses_dispatched_total": int(
+                    (
+                        live_exec.get("auto_reverses_dispatched_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("reverses")
+                    or 0
+                ),
+                "rapid_reentries_admitted_total": int(
+                    (
+                        live_exec.get("rapid_reentries_admitted_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("reentries")
+                    or 0
+                ),
+                "reentry_cooldown_blocks_total": int(
+                    (
+                        live_exec.get("reentry_cooldown_blocks_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or 0
+                ),
+                "adverse_below_entry_cuts_total": int(
+                    (
+                        live_exec.get("adverse_below_entry_cuts_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("adverse_below_entry_cuts")
+                    or 0
+                ),
+            }
+            | track12e_micro_fields
+        )
     )
 
     obs_rb = observer.get("rate_budget_utilization") if isinstance(observer, Mapping) else None

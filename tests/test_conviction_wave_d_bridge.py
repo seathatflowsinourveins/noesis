@@ -11,6 +11,7 @@ import dspy
 import pytest
 from dagster import AssetsDefinition
 from evals import dspy_self_reflect
+from pydantic import ValidationError
 
 from tier0_sota import conviction as conv
 from tier0_sota import definitions as defs_mod
@@ -127,6 +128,24 @@ def test_load_conviction_universe_file_roundtrip_and_fail_closed(
     bad_pit_path.write_text(json.dumps(bad_pit), encoding="utf-8")
     with pytest.raises(ValueError, match="PIT lookahead violation"):
         conv.load_conviction_universe_file(bad_pit_path)
+
+    # Strict int rejection for JSON booleans (true/false)
+    all_bools = json.loads(out_file.read_text(encoding="utf-8"))
+    all_bools["generated_at_ns"] = True
+    all_bools["ranked_count"] = True
+    all_bools["unprotected_shares_count"] = False
+    all_bools["entries"][0]["rank"] = True
+    all_bools["entries"][0]["as_of_ns"] = True
+    all_bools["entries"][0]["sec_accepted_ns"] = True
+    all_bools["entries"][0]["leverage_resolution"]["sized_shares"] = True
+    all_bools["entries"][0]["leverage_resolution"]["unprotected_shares_count"] = False
+    all_bools["entries"][0]["leverage_resolution"]["cost_model"]["hold_days_estimate"] = True
+    all_bools_path = tmp_path / "all_bools.json"
+    all_bools_path.write_text(json.dumps(all_bools), encoding="utf-8")
+    with pytest.raises(ValidationError) as exc_info:
+        conv.load_conviction_universe_file(all_bools_path)
+    err_types = {err["type"] for err in exc_info.value.errors()}
+    assert "int_type" in err_types
 
 
 def test_write_conviction_leverage_prewall_dossier_atomic(

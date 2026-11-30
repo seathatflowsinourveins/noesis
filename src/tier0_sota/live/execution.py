@@ -157,6 +157,26 @@ def _format_confidence_scaled_live_origin(origin: str) -> str:
     return f"{CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}{raw}"
 
 
+def _format_live_reverse_origin(
+    origin: str,
+    *,
+    is_micro_live_rev: bool,
+    is_conf_scaled_live_rev: bool,
+    source_origin: str = "",
+) -> str:
+    """Preserve live confidence, micro-live, or owner/operator lineage prefixes on reverse."""
+    raw = str(origin or "").strip().upper() or "AUTO_ENTRY"
+    if is_conf_scaled_live_rev:
+        return _format_confidence_scaled_live_origin(raw)
+    if is_micro_live_rev:
+        return _format_micro_live_origin(raw)
+    src = str(source_origin or "").strip().upper()
+    for prefix in ("OWNER_LINEAGE_", "OPERATOR_"):
+        if src.startswith(prefix) and not raw.startswith(prefix):
+            return f"{prefix}{raw}"
+    return raw
+
+
 def _open_live_notional_usd(guards: Mapping[str, Any]) -> Decimal:
     """Return total open LIVE guard notional in exact Decimal USD."""
     total = Decimal("0")
@@ -7313,7 +7333,7 @@ def resolve_reverse_candidate_for_session(
         return fallback_inv, "LONG", f"INVERSE_HEDGE_{fallback_inv}"
     if borrow_etb is False:
         return fallback_inv, "LONG", f"INVERSE_HEDGE_{fallback_inv}"
-    if staged_origin.startswith("INVERSE_HEDGE_"):
+    if "INVERSE_HEDGE_" in staged_origin:
         return staged_sym, "LONG", staged_origin
     return source_sym, "SHORT", "DIRECT_SHORT_ETB"
 
@@ -7598,6 +7618,7 @@ def admit_pending_reverse_on_tick(
     pending_reverses: dict[str, PendingReverseCandidate],
     reentry_cooldowns: Mapping[str, RapidReentryCooldown],
     now_utc: datetime | None = None,
+    unprotected_shares_count: int | None = None,
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -7720,8 +7741,11 @@ def admit_pending_reverse_on_tick(
             pending_rev,
             reverse_symbol=eff_sym,
             reverse_side=eff_side,
-            reverse_origin=(
-                _format_micro_live_origin(eff_origin) if is_micro_live_rev else eff_origin
+            reverse_origin=_format_live_reverse_origin(
+                eff_origin,
+                source_origin=pending_rev.reverse_origin,
+                is_micro_live_rev=is_micro_live_rev,
+                is_conf_scaled_live_rev=is_conf_scaled_live_rev,
             ),
             session=session,
             calibrated_min_trailing_pct=None,
@@ -7754,7 +7778,9 @@ def admit_pending_reverse_on_tick(
         if lane is None:
             return False, lane_reason
         rev_hold_intent: engine.VenueOrderIntent = (
-            "OPERATOR_CONFIRMED_ENTRY" if is_micro_live_rev else "OWNER_LINEAGE_ENTRY"
+            "OPERATOR_CONFIRMED_ENTRY"
+            if (is_micro_live_rev or is_conf_scaled_live_rev)
+            else "OWNER_LINEAGE_ENTRY"
         )
         if is_live_farm and (hold_reason := lane.entry_hold_reason(rev_hold_intent)) is not None:
             return False, hold_reason
@@ -7800,8 +7826,11 @@ def admit_pending_reverse_on_tick(
                     pending_rev,
                     reverse_symbol=fb_sym,
                     reverse_side=fb_side,
-                    reverse_origin=(
-                        _format_micro_live_origin(fb_origin) if is_micro_live_rev else fb_origin
+                    reverse_origin=_format_live_reverse_origin(
+                        fb_origin,
+                        source_origin=pending_rev.reverse_origin,
+                        is_micro_live_rev=is_micro_live_rev,
+                        is_conf_scaled_live_rev=is_conf_scaled_live_rev,
                     ),
                     session=session,
                     preferred_account=lane.account,
@@ -7855,14 +7884,16 @@ def admit_pending_reverse_on_tick(
     effective_origin = eff_origin
     if "REVERSE" not in effective_origin:
         effective_origin = f"{effective_origin}_AUTO_REVERSE"
-    if is_conf_scaled_live_rev:
-        effective_origin = _format_confidence_scaled_live_origin(effective_origin)
-    elif is_micro_live_rev:
-        effective_origin = _format_micro_live_origin(effective_origin)
+    effective_origin = _format_live_reverse_origin(
+        effective_origin,
+        source_origin=pending_rev.reverse_origin,
+        is_micro_live_rev=is_micro_live_rev,
+        is_conf_scaled_live_rev=is_conf_scaled_live_rev,
+    )
 
     annual_borrow_rate: Decimal | None = None
     prior_close: Decimal | None = None
-    if effective_origin.startswith("INVERSE_HEDGE_"):
+    if "INVERSE_HEDGE_" in effective_origin:
         annual_borrow_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(eff_sym, 0.0)))
         prior_close = _lookup_mover_prior_close(manifest_dir, eff_sym) or Decimal(str(trade.price))
 
@@ -7921,36 +7952,67 @@ def admit_pending_reverse_on_tick(
     rev_conf_notional_pct: Decimal | None = None
     rev_quality_tier: str | None = None
     rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
-    if is_conf_scaled_live_rev:
-        rev_row = _lookup_mover_entry(manifest_dir, eff_sym) or {}
-        rev_meta = dict(rev_row)
-        if not rev_meta:
-            rev_meta = {
+    if is_live_farm:
+        rev_row, rev_mtf_sync, rev_market_rows = _lookup_mover_context(manifest_dir, eff_sym)
+        has_mover_score = rev_row is not None
+        rev_meta = (
+            dict(rev_row)
+            if rev_row is not None
+            else {
                 "symbol": eff_sym,
                 "last_price": str(ask if eff_side == "LONG" else bid),
                 "spread_bps": str(target_spread_bps),
+                "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
                 "peak_confirmed": True,
             }
-        rev_dec = evaluate_mtf_decisive_entry(rev_meta, side=eff_side)
+        )
+        rev_dec = evaluate_mtf_decisive_entry(
+            rev_meta,
+            mtf_sync=rev_mtf_sync,
+            market_rows=rev_market_rows,
+            side=eff_side,
+        )
         if not rev_dec["admitted"]:
             lane.counters["disarmed_false_alarms"] = (
                 lane.counters.get("disarmed_false_alarms", 0) + 1
             )
             return False, "MTF_LOW_CONFIDENCE_DISARMED"
-        open_live_notional = _open_live_notional_usd(guards)
-        rev_dyn = resolve_dynamic_confidence_sizing(
-            rev_dec,
-            environment="LIVE",
-            lane_profile=lane.profile,
-            equity=lane.start_equity,
-            current_open_notional_usd=open_live_notional,
+        rev_quality_tier = str(rev_dec["symbol_quality_tier"])
+        eff_unprotected = (
+            int(unprotected_shares_count)
+            if unprotected_shares_count is not None
+            else _read_unprotected_shares_count(manifest_dir)
         )
-        if not rev_dyn["admitted"]:
-            return False, "MTF_LOW_CONFIDENCE_DISARMED"
-        rev_conf_risk_pct = rev_dyn["risk_per_trade_pct"]
-        rev_conf_notional_pct = rev_dyn["max_notional_pct"]
-        rev_quality_tier = rev_dec["symbol_quality_tier"]
-        rev_max_qty = MICRO_LIVE_MAX_QTY if rev_dyn["force_qty_one"] else None
+        if is_conf_scaled_live_rev:
+            open_live_notional = _open_live_notional_usd(guards)
+            rev_dyn = resolve_dynamic_confidence_sizing(
+                rev_dec,
+                environment="LIVE",
+                lane_profile=lane.profile,
+                equity=lane.start_equity,
+                current_open_notional_usd=open_live_notional,
+            )
+            if not rev_dyn["admitted"]:
+                lane.counters["disarmed_false_alarms"] = (
+                    lane.counters.get("disarmed_false_alarms", 0) + 1
+                )
+                return False, "MTF_LOW_CONFIDENCE_DISARMED"
+            rev_conf_risk_pct = rev_dyn["risk_per_trade_pct"]
+            rev_conf_notional_pct = rev_dyn["max_notional_pct"]
+            clamp_to_one = (
+                bool(rev_dyn["force_qty_one"])
+                or not has_mover_score
+                or rev_quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+            )
+            rev_max_qty = MICRO_LIVE_MAX_QTY if clamp_to_one else None
+        elif (
+            is_micro_live_rev
+            or not has_mover_score
+            or rev_quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+        ):
+            rev_max_qty = MICRO_LIVE_MAX_QTY
+        if (rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY) and eff_unprotected != 0:
+            return False, "UNPROTECTED_SHARES_PRESENT"
 
     res = lane.submit_guarded_entry(
         symbol=eff_sym,
@@ -9551,6 +9613,7 @@ def run_execution(
                 guards=guards,
                 pending_reverses=pending_reverses,
                 reentry_cooldowns=reentry_cooldowns,
+                unprotected_shares_count=int(coverage_summary.get("unprotected_shares_count", 0)),
             )
             if dispatched:
                 report("ORDER_ACKNOWLEDGED")
@@ -10448,18 +10511,64 @@ def _load_staged_tv_preset(manifest_dir: Path, alert_id: str) -> tuple[dict[str,
     raise ValueError(f"Staged TV alert_id not found: {alert_id!r}")
 
 
-def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | None:
-    movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-    if not movers_path.is_file():
+def _read_json_mapping(path: Path) -> Mapping[str, Any] | None:
+    if not path.is_file():
         return None
     try:
-        doc = json.loads(movers_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
         return None
-    for row in doc.get("entries") or ():
-        if isinstance(row, dict) and str(row.get("symbol") or "").strip().upper() == symbol:
-            return row
-    return None
+    return loaded if isinstance(loaded, Mapping) else None
+
+
+def _lookup_mover_context(
+    manifest_dir: Path, symbol: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, dict[str, Any]] | None]:
+    """Read mover entry, market_indicator_mtf_sync, and market rows from manifest_dir."""
+    doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
+    sym_u = symbol.strip().upper()
+    market_rows: dict[str, dict[str, Any]] | None = None
+    entry_row: dict[str, Any] | None = None
+    mtf_sync: dict[str, Any] | None = None
+    if doc is not None:
+        raw_sync = doc.get("market_indicator_mtf_sync")
+        if isinstance(raw_sync, Mapping):
+            mtf_sync = dict(raw_sync)
+        entries = doc.get("entries") or ()
+        rows_map: dict[str, dict[str, Any]] = {}
+        for row in entries:
+            if not isinstance(row, Mapping):
+                continue
+            r_sym = str(row.get("symbol") or "").strip().upper()
+            if not r_sym:
+                continue
+            row_d = dict(row)
+            rows_map[r_sym] = row_d
+            if r_sym == sym_u and entry_row is None:
+                entry_row = row_d
+        if rows_map:
+            market_rows = rows_map
+    if mtf_sync is None:
+        mtf_doc = _read_json_mapping(manifest_dir / "multi_interval_sota_decision_manifest.json")
+        if mtf_doc is not None and isinstance(mtf_doc.get("market_indicator_mtf_sync"), Mapping):
+            mtf_sync = dict(mtf_doc["market_indicator_mtf_sync"])
+    return entry_row, mtf_sync, market_rows
+
+
+def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | None:
+    row, _, _ = _lookup_mover_context(manifest_dir, symbol)
+    return row
+
+
+def _read_unprotected_shares_count(manifest_dir: Path) -> int:
+    doc = _read_json_mapping(manifest_dir / "lossless_coverage_manifest.json")
+    if doc is None:
+        return 0
+    raw = doc.get("unprotected_shares_count", 0)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None:
