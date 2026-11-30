@@ -3193,3 +3193,362 @@ def test_eod_regt_trim_three_fixed_stops_pending_replace_and_defer_cancels_zero_
     )
     assert cov3["unprotected_shares_count"] == 0
     assert cov3["entry_hold_positions"] == []
+
+
+def test_eod_regt_trim_pending_new_not_double_counted_when_cancel_settles_before_replace(
+    tmp_path: pathlib.Path,
+) -> None:
+    """BUG1: pending_new successor excluded from cover_qty when pending_cancel settles first."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import StopOrderRequest
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)  # 15:50 ET
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "400.00")
+    sim.open_position("NVDA", 3000, "400.00")
+    for idx in (1, 2):
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="NVDA",
+                qty=1000,
+                side=OrderSide.SELL,
+                stop_price=390.00,
+                time_in_force=TimeInForce.GTC,
+                client_order_id=f"ext-{idx}",
+            )
+        )
+    sim.defer_cancels(show_pending_cancel=True)
+    sims = {
+        "ALPACA_PA1": sim,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+    }
+
+    def tick_2_cancel_settles_first(_ctx: SimpleNamespace) -> None:
+        sim.clear_faults()
+        sim.complete_cancel()
+
+    def tick_3_replace_settles(_ctx: SimpleNamespace) -> None:
+        sim.complete_replace()
+
+    def tick_4_advance(_ctx: SimpleNamespace) -> None:
+        sim.advance(1)
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: 950):
+        run = _run_p3_supervisor(
+            tmp_path / "bug1_cancel_before_replace",
+            sims,
+            session="RTH",
+            cadence=0.0,
+            ticks=5,
+            script={
+                2: tick_2_cancel_settles_first,
+                3: tick_3_replace_settles,
+                4: tick_4_advance,
+            },
+        )
+    cov_docs = run.drive.docs[execution.LOSSLESS_COVERAGE_MANIFEST]
+    assert cov_docs and all(doc["unprotected_shares_count"] == 0 for doc in cov_docs)
+    assert run.status["entry_hold"]["held"] is False
+    assert run.status["entry_hold"]["holds_total"] == 0
+    assert int(Decimal(str(sim.get_open_position("NVDA").qty))) == 500
+    assert sum(int(Decimal(str(o.qty))) for o in sim.inspect_orders("open", "NVDA")) == 500
+
+
+def test_eod_regt_trim_price_dip_after_partial_cancel_never_leaves_uncovered_shares(
+    tmp_path: pathlib.Path,
+) -> None:
+    """BUG2: remaining_qty > effective_cover_qty never trims leaving uncovered shares."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import StopOrderRequest
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)  # 15:50 ET
+
+    # (a) Price dip below guard.stop (at-or-through): caps/trims down to protected_qty (1000).
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "200.00")
+    sim.open_position("NVDA", 3000, "200.00")
+    for idx in (1, 2):
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="NVDA",
+                qty=1000,
+                side=OrderSide.SELL,
+                stop_price=150.00,
+                time_in_force=TimeInForce.GTC,
+                client_order_id=f"ext-{idx}",
+            )
+        )
+    sim.defer_cancels(show_pending_cancel=True)
+    sims = {
+        "ALPACA_PA1": sim,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+    }
+
+    def tick_1_complete_replace(_ctx: SimpleNamespace) -> None:
+        sim.complete_replace()
+
+    def tick_2_cancel_and_dip(_ctx: SimpleNamespace) -> None:
+        sim.clear_faults()
+        sim.complete_cancel()
+        sim.set_price("NVDA", "190.00")
+
+    def tick_advance(_ctx: SimpleNamespace) -> None:
+        sim.advance(1)
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: 950):
+        run = _run_p3_supervisor(
+            tmp_path / "bug2_price_dip",
+            sims,
+            session="RTH",
+            cadence=0.0,
+            ticks=5,
+            script={
+                1: tick_1_complete_replace,
+                2: tick_2_cancel_and_dip,
+                3: tick_advance,
+                4: tick_advance,
+            },
+        )
+    cov_docs = run.drive.docs[execution.LOSSLESS_COVERAGE_MANIFEST]
+    assert cov_docs and all(doc["unprotected_shares_count"] == 0 for doc in cov_docs)
+    assert run.coverage["unprotected_shares_count"] == 0
+    assert run.status["entry_hold"]["held"] is False
+    assert run.status["entry_hold"]["holds_total"] == 0
+    final_qty = int(Decimal(str(sim.get_open_position("NVDA").qty)))
+    assert final_qty <= 1052
+    assert Decimal(final_qty) * Decimal("190.00") <= Decimal("200000.00")
+    assert sum(int(Decimal(str(o.qty))) for o in sim.inspect_orders("open", "NVDA")) == final_qty
+
+    # (b) Valid guard.stop (< curr_px) with remaining_qty > effective_cover_qty attaches shortfall
+    #     first and trims exact trim_qty on the same tick with 0 unprotected shares.
+    sim_att = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim_att.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim_att.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim_att.set_price("NVDA", "190.00")
+    sim_att.open_position("NVDA", 3000, "190.00")
+    sim_att.submit_order(
+        StopOrderRequest(
+            symbol="NVDA",
+            qty=1000,
+            side=OrderSide.SELL,
+            stop_price=150.00,
+            time_in_force=TimeInForce.GTC,
+            client_order_id="ext-1",
+        )
+    )
+    att_dir = tmp_path / "bug2_attach_shortfall"
+    att_dir.mkdir(parents=True, exist_ok=True)
+    att_farm = pf.PaperFarmCoordinator(
+        att_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim_att,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    runner.refresh_accounts(att_farm, sim_att.now, "RTH", publish=False)
+    att_guards: dict[str, execution.Guard] = {}
+    (att_guard,) = execution.adopt_unmanaged_broker_positions(
+        att_farm, att_guards, session="RTH", now_utc=sim_att.now
+    )
+    assert att_guard.stop < Decimal("190.00")
+    # Release the 2000-share harness stop so only ext-1(1000) covers the 3000 shares
+    # (avail_whole=2000 >= trim_qty=1948, while remaining_qty=1052 > effective_cover_qty=1000).
+    for o in sim_att.inspect_orders("open", "NVDA"):
+        if o.client_order_id.startswith("stop-"):
+            sim_att.external_cancel(o.id)
+    res_att = execution.reconcile_eod_regt_trims(
+        att_farm, att_guards, session="RTH", now_utc=sim_att.now
+    )
+    assert res_att == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    assert (
+        execution.ensure_native_protective_stops(
+            att_farm, att_guards, session="RTH", now_utc=sim_att.now
+        )
+        == []
+    )
+    assert int(Decimal(str(sim_att.get_open_position("NVDA").qty))) == 1052
+    assert sum(int(Decimal(str(o.qty))) for o in sim_att.inspect_orders("open", "NVDA")) == 1052
+    cov_att = execution.build_lossless_coverage_record(
+        att_farm,
+        att_guards,
+        {
+            "ALPACA_PA1": {"NVDA": sim_att.get_open_position("NVDA")},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+        session="RTH",
+        now_utc=sim_att.now,
+        last_feed_trade={},
+    )
+    assert cov_att["unprotected_shares_count"] == 0
+    assert cov_att["entry_hold_positions"] == []
+
+    # (c) effective_cover_qty == 0 with remaining_qty >= 1: with 1 exit token defers without
+    #     flattening or leaving unprotected shares; with >= 2 tokens attaches remaining_qty first.
+    sim_zero = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim_zero.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim_zero.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim_zero.set_price("NVDA", "190.00")
+    sim_zero.open_position("NVDA", 3000, "190.00")
+    zero_dir = tmp_path / "bug2_zero_cover"
+    zero_dir.mkdir(parents=True, exist_ok=True)
+    zero_farm = pf.PaperFarmCoordinator(
+        zero_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim_zero,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc),
+        },
+    )
+    zero_lane = zero_farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(zero_farm, sim_zero.now, "RTH", publish=False)
+    zero_guards: dict[str, execution.Guard] = {}
+    execution.adopt_unmanaged_broker_positions(
+        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
+    )
+    for o in sim_zero.inspect_orders("open", "NVDA"):
+        sim_zero.external_cancel(o.id)
+    now_ts = sim_zero.now.timestamp()
+    zero_lane.rate_budget._timestamps.clear()
+    for _ in range(zero_lane.rate_budget.max_rpm - 1):
+        assert zero_lane.rate_budget.try_consume(now_ts, is_exit=True) is True
+    res_z1 = execution.reconcile_eod_regt_trims(
+        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
+    )
+    assert res_z1 == ["ALPACA_PA1:NVDA:REGT_TRIM_DEFERRED_RATE_BUDGET"]
+    assert int(Decimal(str(sim_zero.get_open_position("NVDA").qty))) == 3000
+    # Remaining 1 slot lets ensure_native_protective_stops protect all 3000 shares.
+    execution.ensure_native_protective_stops(
+        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
+    )
+    assert sum(int(Decimal(str(o.qty))) for o in sim_zero.inspect_orders("open", "NVDA")) == 3000
+
+    # Now clear stops & refill budget (>= 2 slots): attaches 1052 first and trims 1948 cleanly.
+    for o in sim_zero.inspect_orders("open", "NVDA"):
+        sim_zero.external_cancel(o.id)
+    zero_lane.rate_budget._timestamps.clear()
+    res_z2 = execution.reconcile_eod_regt_trims(
+        zero_farm, zero_guards, session="RTH", now_utc=sim_zero.now
+    )
+    assert res_z2 == ["ALPACA_PA1:NVDA:REGT_TRIM_SUBMITTED"]
+    assert int(Decimal(str(sim_zero.get_open_position("NVDA").qty))) == 1052
+    assert sum(int(Decimal(str(o.qty))) for o in sim_zero.inspect_orders("open", "NVDA")) == 1052
+
+
+def test_eod_regt_trim_multi_symbol_pending_replace_and_defer_cancels_zero_unprotected(
+    tmp_path: pathlib.Path,
+) -> None:
+    """B3: Multi-symbol T2F (NVDA+SOXX) preserves 0 unprotected, 0 holds, and <= $200k gross."""
+    from alpaca.trading.enums import OrderSide, TimeInForce
+    from alpaca.trading.requests import StopOrderRequest
+    from tests.test_live_tiers import _run_p3_supervisor
+
+    trim_utc = datetime(2026, 11, 30, 20, 50, tzinfo=UTC)  # 15:50 ET
+    sim = FaultInjectingAlpacaSim(
+        start=trim_utc,
+        session="RTH",
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    sim.set_asset("SOXX", marginable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "200.00")
+    sim.set_price("SOXX", "200.00")
+    sim.open_position("NVDA", 1500, "200.00")
+    sim.open_position("SOXX", 900, "200.00")
+    for idx in (1, 2):
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="NVDA",
+                qty=500,
+                side=OrderSide.SELL,
+                stop_price=190.00,
+                time_in_force=TimeInForce.GTC,
+                client_order_id=f"ext-nvda-{idx}",
+            )
+        )
+        sim.submit_order(
+            StopOrderRequest(
+                symbol="SOXX",
+                qty=300,
+                side=OrderSide.SELL,
+                stop_price=190.00,
+                time_in_force=TimeInForce.GTC,
+                client_order_id=f"ext-soxx-{idx}",
+            )
+        )
+    sim.defer_cancels(show_pending_cancel=True)
+    sims = {
+        "ALPACA_PA1": sim,
+        "ALPACA_PA2": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+        "ALPACA_PA3": FaultInjectingAlpacaSim(start=trim_utc, session="RTH"),
+    }
+
+    def tick_1_complete_replace(_ctx: SimpleNamespace) -> None:
+        sim.complete_replace()
+
+    def tick_2_complete_cancel(_ctx: SimpleNamespace) -> None:
+        sim.clear_faults()
+        sim.complete_cancel()
+
+    def tick_advance(_ctx: SimpleNamespace) -> None:
+        sim.advance(1)
+
+    with mock.patch.object(execution, "_minute_of_day_et", lambda _dt: 950):
+        run = _run_p3_supervisor(
+            tmp_path / "b3_multi_sym_t2f",
+            sims,
+            session="RTH",
+            cadence=0.0,
+            constants={"STOP_REPLACE_MIN_INTERVAL_SECS": 0.0},
+            ticks=7,
+            script={
+                1: tick_1_complete_replace,
+                2: tick_2_complete_cancel,
+                3: tick_advance,
+                4: tick_advance,
+                5: tick_advance,
+                6: tick_advance,
+            },
+        )
+    cov_docs = run.drive.docs[execution.LOSSLESS_COVERAGE_MANIFEST]
+    assert cov_docs and all(doc["unprotected_shares_count"] == 0 for doc in cov_docs)
+    assert run.coverage["unprotected_shares_count"] == 0
+    assert run.status["entry_hold"]["held"] is False
+    assert run.status["entry_hold"]["holds_total"] == 0
+    nvda_qty = int(Decimal(str(sim.get_open_position("NVDA").qty)))
+    soxx_qty = int(Decimal(str(sim.get_open_position("SOXX").qty)))
+    gross = (Decimal(nvda_qty) + Decimal(soxx_qty)) * Decimal("200.00")
+    assert gross <= Decimal("200000.00")
+    assert sum(int(Decimal(str(o.qty))) for o in sim.inspect_orders("open", "NVDA")) == nvda_qty
+    assert sum(int(Decimal(str(o.qty))) for o in sim.inspect_orders("open", "SOXX")) == soxx_qty

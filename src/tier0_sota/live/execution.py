@@ -3804,6 +3804,7 @@ def _attach_fixed_stop_for_regt(
     side: risk.Side,
     sym: str,
     exit_side: str,
+    client_order_id: str | None = None,
 ) -> str | None:
     """Attach a fixed GTC protective stop for ``qty`` shares during EOD Reg-T reconciliation."""
     stop_req = StopOrderRequest(
@@ -3812,7 +3813,7 @@ def _attach_fixed_stop_for_regt(
         side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
         stop_price=float(guard.stop),
         time_in_force=TimeInForce.GTC,
-        client_order_id=guard._next_stop_client_id(),
+        client_order_id=client_order_id or guard._next_stop_client_id(),
     )
     try:
         submitted = lane.broker_submit(stop_req, intent="PROTECTIVE")
@@ -3825,7 +3826,8 @@ def _attach_fixed_stop_for_regt(
             fault_counter="stop_attach_faults",
             action="regt_trim_attach",
         )
-    if _enum_text(getattr(submitted, "status", "")) == "rejected":
+    sub_status = _enum_text(getattr(submitted, "status", ""))
+    if sub_status == "rejected":
         lane.counters["stop_attach_faults"] = lane.counters.get("stop_attach_faults", 0) + 1
         guard.stop_attach_fault_count += 1
         guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
@@ -3834,10 +3836,12 @@ def _attach_fixed_stop_for_regt(
     guard._reset_stop_attach_backoff()
     guard.last_stop_replace_mono = time.monotonic()
     lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
-    if guard._synthetic_parent:
+    if guard._synthetic_parent and client_order_id is None:
         guard.child = _normalize_broker_stop_child(
             submitted, symbol=sym, exit_side=exit_side, stop_price=guard.stop
         )
+    if sub_status == "pending_new":
+        return "REGT_TRIM_STOP_RESIZE_PENDING"
     return None
 
 
@@ -3890,6 +3894,14 @@ def _reconcile_regt_split_cover(
     stop was canceled/released during reconciliation (so the caller can recheck ``qty_available``
     and immediately submit a partial trim for any freed shares).
     """
+    effective_cover = [
+        order for order in cover if _enum_text(getattr(order, "status", "")) != "pending_new"
+    ]
+    if len(effective_cover) != len(cover):
+        cover = effective_cover
+        cover_qty = sum(
+            (_order_remaining_qty(order) or Decimal("0") for order in cover), Decimal("0")
+        )
     if cover_qty <= Decimal(trim_plan.remaining_qty):
         return "REGT_TRIM_AWAITING_QTY_AVAILABLE", False
     if time.monotonic() - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
@@ -4635,8 +4647,14 @@ def reconcile_eod_regt_trims(
                 continue
 
             cover = [order for order in working_exits if _is_resting_cover_stop(order)]
-            cover_qty = sum(
-                (_order_remaining_qty(order) or Decimal("0") for order in cover), Decimal("0")
+            effective_cover = [
+                order
+                for order in cover
+                if _enum_text(getattr(order, "status", "")) != "pending_new"
+            ]
+            effective_cover_qty = sum(
+                (_order_remaining_qty(order) or Decimal("0") for order in effective_cover),
+                Decimal("0"),
             )
             pending_cancel_cover = _pending_cancel_cover_stops(open_orders, sym, exit_side)
             pending_cancel_qty = sum(
@@ -4647,7 +4665,7 @@ def reconcile_eod_regt_trims(
             avail_whole = (
                 stated_avail.to_integral_value(rounding=ROUND_FLOOR)
                 if stated_avail is not None
-                else max(Decimal("0"), Decimal(whole) - cover_qty - pending_cancel_qty)
+                else max(Decimal("0"), Decimal(whole) - effective_cover_qty - pending_cancel_qty)
             )
             has_pending_replace = any(
                 _enum_text(getattr(order, "status", ""))
@@ -4656,7 +4674,9 @@ def reconcile_eod_regt_trims(
             )
             trim_qty_now = int(trim_plan.trim_qty)
             if avail_whole < Decimal(trim_plan.trim_qty):
-                uncovered_by_all_stops = max(0, whole - int(cover_qty + pending_cancel_qty))
+                uncovered_by_all_stops = max(
+                    0, whole - int(effective_cover_qty + pending_cancel_qty)
+                )
                 if pending_cancel_cover:
                     if avail_whole >= Decimal("1") and uncovered_by_all_stops >= 1:
                         trim_qty_now = min(trim_qty_now, int(avail_whole), uncovered_by_all_stops)
@@ -4670,7 +4690,7 @@ def reconcile_eod_regt_trims(
                         actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_CANCEL")
                         continue
                 elif has_pending_replace:
-                    uncovered_by_cover = max(0, whole - int(cover_qty))
+                    uncovered_by_cover = max(0, whole - int(effective_cover_qty))
                     if avail_whole >= Decimal("1") and uncovered_by_cover >= 1:
                         trim_qty_now = min(trim_qty_now, int(avail_whole), uncovered_by_cover)
                         guard.regt_trim_target_qty = max(
@@ -4681,7 +4701,7 @@ def reconcile_eod_regt_trims(
                         actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_REPLACE")
                         continue
                 elif avail_whole >= Decimal("1") and (
-                    cover_qty < Decimal(whole)
+                    effective_cover_qty < Decimal(whole)
                     or _has_active_regt_reserved_exit(guard, now_utc.timestamp())
                 ):
                     trim_qty_now = min(trim_qty_now, int(avail_whole))
@@ -4695,8 +4715,8 @@ def reconcile_eod_regt_trims(
                         side=side,
                         whole=whole,
                         exit_side=exit_side,
-                        cover=cover,
-                        cover_qty=cover_qty,
+                        cover=effective_cover,
+                        cover_qty=effective_cover_qty,
                         trim_plan=trim_plan,
                         now_utc=now_utc,
                     )
@@ -4724,6 +4744,28 @@ def reconcile_eod_regt_trims(
                         else (Decimal(trim_plan.trim_qty) if split_tag is None else Decimal("0"))
                     )
                     if avail_whole >= Decimal("1"):
+                        if (open_orders_after := _read_open_orders(broker)) is not None:
+                            working_after = _exit_side_orders(open_orders_after, sym, exit_side)
+                            cover = [o for o in working_after if _is_resting_cover_stop(o)]
+                            effective_cover = [
+                                o
+                                for o in cover
+                                if _enum_text(getattr(o, "status", "")) != "pending_new"
+                            ]
+                            effective_cover_qty = sum(
+                                (_order_remaining_qty(o) or Decimal("0") for o in effective_cover),
+                                Decimal("0"),
+                            )
+                            pending_cancel_cover = _pending_cancel_cover_stops(
+                                open_orders_after, sym, exit_side
+                            )
+                            pending_cancel_qty = sum(
+                                (
+                                    _order_remaining_qty(o) or Decimal("0")
+                                    for o in pending_cancel_cover
+                                ),
+                                Decimal("0"),
+                            )
                         trim_qty_now = min(trim_plan.trim_qty, int(avail_whole))
                         guard.regt_trim_target_qty = max(
                             trim_plan.remaining_qty, whole - trim_qty_now
@@ -4745,6 +4787,82 @@ def reconcile_eod_regt_trims(
                 guard.regt_trim_target_qty = trim_plan.remaining_qty
 
             now_s = now_utc.timestamp()
+            protected_qty = int(
+                effective_cover_qty + pending_cancel_qty
+                if pending_cancel_cover
+                else effective_cover_qty
+            )
+            if whole - trim_qty_now > protected_qty and trim_plan.remaining_qty >= 1:
+                shortfall = (whole - trim_qty_now) - protected_qty
+                saved_reserved_ts = (
+                    guard.regt_trim_reserved_exit_ts
+                    if _has_active_regt_reserved_exit(guard, now_s)
+                    else None
+                )
+                attach_budget_slots = 1 if saved_reserved_ts is not None else 2
+                stop_invalid = guard.native_stop_waiting_for_price or runner._at_or_through(
+                    curr_px, guard.stop, long=side == "LONG"
+                )
+                attached_ok = False
+                attach_err_tag: str | None = (
+                    "STOP_AT_OR_THROUGH_BROKER_PRICE" if stop_invalid else None
+                )
+                if (
+                    not stop_invalid
+                    and int(avail_whole) >= trim_qty_now + shortfall
+                    and time.monotonic() >= guard.next_stop_attach_mono
+                ):
+                    with lane._budget_lock:
+                        has_attach_budget = _rate_budget_has_capacity(
+                            lane.rate_budget, now_s, is_exit=True, slots=attach_budget_slots
+                        )
+                        if has_attach_budget:
+                            has_attach_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
+                    if not has_attach_budget:
+                        attach_err_tag = "REGT_TRIM_DEFERRED_RATE_BUDGET"
+                    else:
+                        has_own_stop = any(_is_harness_stop(order) for order in cover)
+                        sup_cid = (
+                            f"regt-stop-{guard._order_id_stem()}-{uuid4().hex[:8]}"
+                            if has_own_stop
+                            else None
+                        )
+                        attach_err_tag = _attach_fixed_stop_for_regt(
+                            lane,
+                            guard,
+                            qty=shortfall,
+                            side=side,
+                            sym=sym,
+                            exit_side=exit_side,
+                            client_order_id=sup_cid,
+                        )
+                        if attach_err_tag is None:
+                            attached_ok = True
+                            effective_cover_qty += Decimal(shortfall)
+                            protected_qty += shortfall
+                            avail_whole = max(Decimal("0"), avail_whole - Decimal(shortfall))
+                if not attached_ok and whole - trim_qty_now > protected_qty:
+                    if protected_qty > 0:
+                        needed_to_cover = max(0, whole - protected_qty)
+                        if int(avail_whole) >= needed_to_cover and needed_to_cover >= 1:
+                            if saved_reserved_ts is not None:
+                                guard.regt_trim_reserved_exit_ts = saved_reserved_ts
+                            trim_qty_now = min(int(avail_whole), needed_to_cover)
+                            guard.regt_trim_target_qty = max(
+                                trim_plan.remaining_qty, whole - trim_qty_now
+                            )
+                        else:
+                            _clear_regt_trim_target(guard)
+                            err_act = attach_err_tag or "REGT_TRIM_AWAITING_QTY_AVAILABLE"
+                            actions.append(f"{acct}:{sym}:{err_act}")
+                            continue
+                    else:
+                        _clear_regt_trim_target(guard)
+                        actions.append(
+                            f"{acct}:{sym}:{attach_err_tag or 'REGT_TRIM_DEFERRED_RATE_BUDGET'}"
+                        )
+                        continue
+
             with lane._budget_lock:
                 if _has_active_regt_reserved_exit(guard, now_s):
                     guard.regt_trim_reserved_exit_ts = None
