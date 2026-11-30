@@ -1744,6 +1744,30 @@ class ExtremeMoverScanner:
                 merged.update(part)
         return merged
 
+    def _fetch_regime_warmup_bars(
+        self,
+        syms: Sequence[str],
+        end_utc: datetime,
+        feed: DataFeed,
+        *,
+        lookback_hours: int = 96,
+    ) -> dict[str, list[Any]]:
+        """Fetch causal 96h benchmark warmup bars up to `end_utc` for regime computation."""
+        dc = self.data_client
+        if dc is None or not syms:
+            return {}
+        try:
+            req = StockBarsRequest(
+                symbol_or_symbols=sorted(syms),
+                timeframe=TimeFrame.Minute,
+                start=end_utc - timedelta(hours=lookback_hours),
+                end=end_utc,
+                feed=feed,
+            )
+            return dict(_ga(dc.get_stock_bars(req), "data") or {})
+        except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
+            return {}
+
     def _load_nms_universe(self, now_utc: datetime) -> dict[str, str]:
         """Load active tradable US NMS equities (NASDAQ/NYSE/AMEX/BATS/IEX), cached per ET day."""
         tc = self.trading_client
@@ -2534,7 +2558,43 @@ class ExtremeMoverScanner:
         macro_regime = 0
         regime_basis = "insufficient_benchmarks"
         if sess != "CLOSED" and all(bm in regime_ready for bm in CORE_REGIME_BENCHMARKS):
-            from tier0_sota.discovery import compute_causal_market_regime
+            from tier0_sota.discovery import WARMUP_BARS, compute_causal_market_regime
+
+            regime_bars_map: dict[str, list[Any]] = {
+                sym: list(bars_map.get(sym) or ()) for sym in regime_ready
+            }
+            if (
+                min(
+                    (
+                        len(
+                            [
+                                b
+                                for b in regime_bars_map[bm]
+                                if _ga(b, "timestamp") is not None and b.timestamp <= last_open
+                            ]
+                        )
+                        for bm in CORE_REGIME_BENCHMARKS
+                    ),
+                    default=0,
+                )
+                <= WARMUP_BARS
+            ):
+                warmup = self._fetch_regime_warmup_bars(regime_ready, last_open, feed)
+                for sym in regime_ready:
+                    merged_by_ts: dict[datetime, Any] = {
+                        b.timestamp: b
+                        for b in (warmup.get(sym) or ())
+                        if _ga(b, "timestamp") is not None and b.timestamp <= last_open
+                    }
+                    orig_causal = [
+                        b
+                        for b in regime_bars_map[sym]
+                        if _ga(b, "timestamp") is not None and b.timestamp <= last_open
+                    ]
+                    for b in orig_causal:
+                        merged_by_ts[b.timestamp] = b
+                    if len(merged_by_ts) > len(orig_causal):
+                        regime_bars_map[sym] = [merged_by_ts[ts] for ts in sorted(merged_by_ts)]
 
             history = pl.DataFrame(
                 [
@@ -2547,8 +2607,8 @@ class ExtremeMoverScanner:
                         "v": b.volume,
                     }
                     for sym in regime_ready
-                    for b in bars_map[sym]
-                    if b.timestamp <= last_open
+                    for b in regime_bars_map[sym]
+                    if _ga(b, "timestamp") is not None and b.timestamp <= last_open
                 ]
             )
             target_ns = int((last_open + timedelta(minutes=1)).timestamp() * 1e9)
@@ -2676,6 +2736,27 @@ class ExtremeMoverScanner:
             for bar in sb:
                 atr.update_raw(float(bar.high), float(bar.low), float(bar.close))
             atr_val = float(atr.value) if atr.initialized and atr.value > 0.0 else None
+            if atr_val is None and len(sb) >= 2:
+                trs: list[float] = []
+                prev_c: float | None = None
+                for bar in sb:
+                    hi = _f(_ga(bar, "high"), 0.0)
+                    lo = _f(_ga(bar, "low"), 0.0)
+                    cl = _f(_ga(bar, "close"), 0.0)
+                    if hi > 0.0 and lo > 0.0 and hi >= lo:
+                        tr = (
+                            hi - lo
+                            if prev_c is None
+                            else max(hi - lo, abs(hi - prev_c), abs(lo - prev_c))
+                        )
+                        if tr >= 0.0:
+                            trs.append(tr)
+                        if cl > 0.0:
+                            prev_c = cl
+                if len(trs) >= 2:
+                    mean_tr = sum(trs) / len(trs)
+                    if mean_tr > 0.0:
+                        atr_val = mean_tr
             natr = Decimal(str(atr_val / px)) if atr_val is not None and px > 0 else None
             trf_rec = trf_stats.get(sym)
             trf_val = float(trf_rec["darkpool_trf_ratio"]) if trf_rec is not None else None
