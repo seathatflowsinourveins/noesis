@@ -4951,6 +4951,7 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         "T0_PINE_SCREENER_APPROACHING_REV",
         "T0_PINE_SCREENER_RECONCILE_REV",
         "T0_PINE_SCREENER_EXTREME_VOL_IGN",
+        "T0_PINE_SCREENER_MEGA_TREND",
     }
     assert abp["decisive_min_score"] == 70.0
     assert isinstance(abp["decisive_candidates"], list)
@@ -5631,3 +5632,324 @@ def test_pine_v6_grand_ranking_reconcile_plots_and_alerts() -> None:
     assert staged["semi_auto_confirmed"] is False
     assert staged["qty"] == 1
     assert staged["momentum_trigger_reason"]["reconcile_target_price"] == pytest.approx(136.5)
+
+
+def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
+    tmp_path: Path,
+) -> None:
+    """Wave-3A consumes dual lists + MTF 5/5 mega-trend + 1000-RPM gain-protect contract."""
+    from tier0_sota.tv.bridge import TvAlertV1, validate_tv_alert_payload
+    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    out_dir = tmp_path / "tv_sota_pack"
+    now = datetime(2026, 10, 15, 14, 30, 0, tzinfo=UTC)
+
+    mega_nvda = {
+        "grand_rank": 1,
+        "symbol": "NVDA",
+        "tv_symbol": "NASDAQ:NVDA",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "grand_rank_score": 96.4,
+        "confidence_score": 92.8,
+        "confidence_tier": "DECISIVE_TIER_S",
+        "opportunity_quality_score": 94.0,
+        "symbol_quality_tier": "MID_LARGE_LIQUID",
+        "last_price": 141.5,
+        "dollar_vol": 980_000_000.0,
+        "spread_bps": 2.5,
+        "natr_pct": 0.018,
+        "early_momentum_rocket": False,
+        "list_memberships": ["MEGA_TREND_MTF_UNANIMOUS", "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"],
+        "mtf_mega_trend": {
+            "aligned": True,
+            "agreement_ratio": 1.0,
+            "aligned_intervals_count": 5,
+            "total_intervals": 5,
+            "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+            "direction": "LONG",
+        },
+        "lossless_1000rpm_plan": {
+            "venue_profile": "ALPACA_PAPER_1000",
+            "max_rpm": 1000,
+            "exit_reserve_rpm": 100,
+            "ratchet_cadence_secs": 0.75,
+            "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+            "fast_sell_reentry_profile": "LIQUID_MID_LARGE_TRAIL_ONLY",
+            "size_cap_policy": "STANDARD_STAGE",
+            "unprotected_shares_count": 0,
+        },
+        "lossless_protection": {
+            "entry_px": 141.5,
+            "initial_stop_px": 139.0,
+            "stop_pct": 0.0177,
+            "non_noise_min_trail_pct": 0.0055,
+            "be_plus_fee_px": 141.65,
+            "lock_1r_px": 142.8,
+            "lock_2r_px": 145.1,
+            "lock_3r_px": 148.0,
+            "session_order_mode": "STOP_MARKET",
+        },
+    }
+    rocket_reto = {
+        "grand_rank": 2,
+        "symbol": "RETO",
+        "tv_symbol": "NASDAQ:RETO",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "grand_rank_score": 89.0,
+        "confidence_score": 84.5,
+        "confidence_tier": "CONFIDENT_TIER_A",
+        "opportunity_quality_score": 86.0,
+        "symbol_quality_tier": "SMALL_CAP_ROCKET",
+        "last_price": 5.48,
+        "dollar_vol": 28_500_000.0,
+        "spread_bps": 12.0,
+        "natr_pct": 0.045,
+        "early_momentum_rocket": True,
+        "list_memberships": ["LANDSCAPE_EXTREME_MOVERS", "MEGA_TREND_MTF_UNANIMOUS"],
+        "mtf_mega_trend": {
+            "aligned": True,
+            "agreement_ratio": 1.0,
+            "aligned_intervals_count": 5,
+            "total_intervals": 5,
+            "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+            "direction": "LONG",
+        },
+        "lossless_1000rpm_plan": {
+            "venue_profile": "ALPACA_PAPER_1000",
+            "max_rpm": 1000,
+            "exit_reserve_rpm": 100,
+            "ratchet_cadence_secs": 0.60,
+            "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+            "fast_sell_reentry_profile": "FAST_SELL_PEAK_LOCK_REENTRY",
+            "size_cap_policy": "LIQUIDITY_TIER_CAP",
+            "unprotected_shares_count": 0,
+        },
+        "lossless_protection": {
+            "entry_px": 5.48,
+            "initial_stop_px": 5.38,
+            "stop_pct": 0.0182,
+            "non_noise_min_trail_pct": 0.009,
+        },
+    }
+    rev_tsla = {
+        "grand_rank": 3,
+        "symbol": "TSLA",
+        "tv_symbol": "NASDAQ:TSLA",
+        "side": "SELL",
+        "opportunity_track": "AT_DECISIVE_REVERSAL",
+        "grand_rank_score": 85.2,
+        "confidence_score": 82.0,
+        "confidence_tier": "DECISIVE_TIER_S",
+        "symbol_quality_tier": "MID_LARGE_LIQUID",
+        "last_price": 261.2,
+        "dollar_vol": 720_000_000.0,
+        "spread_bps": 3.0,
+        "list_memberships": ["LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"],
+        "reversal_convergence": {
+            "reversal_stage": "AT_DECISIVE_REVERSAL",
+            "reversal_direction": "SHORT",
+            "reconcile_level_px": 256.8,
+            "reconcile_distance_pct": 1.68,
+            "reconcile_confidence": 0.88,
+            "vwap_dist_natr": 2.4,
+            "auto_reverse_ready": True,
+        },
+    }
+    wide_junk = {
+        "grand_rank": 4,
+        "symbol": "JUNK",
+        "tv_symbol": "NASDAQ:JUNK",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "last_price": 12.0,
+        "spread_bps": 62.0,
+        "list_memberships": ["LANDSCAPE_EXTREME_MOVERS"],
+    }
+    neg_mu = {
+        "symbol": "MU",
+        "tv_symbol": "NASDAQ:MU",
+        "side": "BUY",
+        "opportunity_track": "DISARMED",
+        "disarmed": True,
+        "confidence_tier": "DISARMED_FALSE_ALARM",
+        "disarm_reasons": ["NEGATIVE_EDGE_DISARMED"],
+        "last_price": 98.0,
+    }
+    grand_ranking = {
+        "schema_version": "tier0.grand-market-ranking.v1",
+        "summary": {
+            "primary_focus_symbol": "NASDAQ:NVDA",
+            "mega_trend_unanimous_count": 2,
+            "landscape_extreme_movers_count": 1,
+            "lossless_high_liq_mid_large_caps_count": 2,
+            "disarmed_count": 2,
+        },
+        "top_candidates": [mega_nvda, rocket_reto, rev_tsla, wide_junk],
+        "tracks": {
+            "early_momentum_ignition": [mega_nvda, rocket_reto],
+            "at_decisive_reversal": [rev_tsla],
+            "approaching_reversal_point": [],
+            "mega_trend_mtf_unanimous": [mega_nvda, rocket_reto],
+        },
+        "landscape_extreme_movers": [rocket_reto, wide_junk],
+        "lossless_high_liq_mid_large_caps": [mega_nvda, rev_tsla],
+        "disarmed_candidates": [neg_mu, wide_junk],
+    }
+    (tmp_path / "1000rpm_lossless_workflow_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+                "venue_profile": "ALPACA_PAPER_1000",
+                "rate_budgets": {"total_rpm_budget": 1000, "exit_reserve_rpm": 120},
+                "cadence": {
+                    "fast_gain_lock_cadence_secs": 0.60,
+                    "trailing_ratchet_cadence_secs": 0.75,
+                },
+                "grand_ranking_gain_protect": {
+                    "available": True,
+                    "mega_trend_unanimous_count": 2,
+                    "landscape_extreme_movers_count": 1,
+                    "lossless_high_liq_mid_large_caps_count": 2,
+                    "landscape_rocket_cadence_secs": 0.60,
+                    "mid_large_cap_cadence_secs": 0.75,
+                    "exit_reserve_rpm": 120,
+                    "unprotected_shares_count": 0,
+                    "top_mega_trend_symbols": ["NVDA", "RETO"],
+                    "top_landscape_extreme_symbols": ["RETO"],
+                    "top_high_liq_mid_large_symbols": ["NVDA", "TSLA"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    movers_doc = {
+        "schema_version": "tier0.whole-market-movers.v2",
+        "generated_at_utc": now.isoformat(),
+        "macro_regime": {"regime": 1, "label": "RISK_ON"},
+        "entries": [
+            {
+                "symbol": "NVDA",
+                "exchange": "NASDAQ",
+                "last_price": 141.5,
+                "dollar_vol": 980_000_000.0,
+                "score": 96.4,
+            },
+            {
+                "symbol": "RETO",
+                "exchange": "NASDAQ",
+                "last_price": 5.48,
+                "dollar_vol": 28_500_000.0,
+                "score": 89.0,
+            },
+            {
+                "symbol": "JUNK",
+                "exchange": "NASDAQ",
+                "last_price": 12.0,
+                "spread_bps": 62.0,
+                "score": 99.0,
+            },
+            {
+                "symbol": "MU",
+                "exchange": "NASDAQ",
+                "last_price": 98.0,
+                "edge_bps": -15.0,
+                "score": 70.0,
+            },
+        ],
+        "grand_market_ranking": grand_ranking,
+    }
+    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=now,
+    )
+
+    for fname in (
+        "tier0_sota_tv_movers_first_live.txt",
+        "tier0_sota_tv_watchlists_live.txt",
+    ):
+        txt = (out_dir / fname).read_text(encoding="utf-8")
+        idx_mega = txt.index("###00_GRAND_RANK_MEGA_TREND_TOP")
+        idx_land = txt.index("###01_LANDSCAPE_EXTREME_MOVERS")
+        idx_mid = txt.index("###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS")
+        idx_rev = txt.index("###03_DECISIVE_REVERSAL_WATCH")
+        assert idx_mega < idx_land < idx_mid < idx_rev
+        assert "JUNK" not in txt
+        assert "NASDAQ:MU" not in txt
+
+    land_txt = (out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "###00_LANDSCAPE_EXTREME_MOVERS_24X5" in land_txt
+    assert "NASDAQ:RETO" in land_txt
+    assert "JUNK" not in land_txt
+
+    mid_txt = (out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "###00_HIGH_LIQ_MID_LARGE_CAPS" in mid_txt
+    assert "NASDAQ:NVDA" in mid_txt
+    assert "NASDAQ:TSLA" in mid_txt
+    assert "NASDAQ:RETO" not in mid_txt
+
+    wl_payload = json.loads(
+        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
+    )
+    assert "landscape_extreme_movers" in wl_payload["watchlists"]
+    assert "lossless_high_liq_mid_large_caps" in wl_payload["watchlists"]
+    assert wl_payload["watchlists"]["landscape_extreme_movers"]["symbols"] == ["NASDAQ:RETO"]
+    assert wl_payload["watchlists"]["lossless_high_liq_mid_large_caps"]["symbols"] == [
+        "NASDAQ:NVDA",
+        "NASDAQ:TSLA",
+    ]
+    assert wl_payload["1000rpm_gain_protect"]["exit_reserve_rpm"] == 120
+    assert wl_payload["1000rpm_gain_protect"]["unprotected_shares_count"] == 0
+    assert (
+        "tier0_sota_tv_landscape_extreme_movers_live.txt"
+        in wl_payload["sync_file_urls"]["landscape_extreme_movers"]
+    )
+    assert len(wl_payload["mega_trend_mtf_unanimous"]) == 2
+
+    alerts_doc = json.loads((out_dir / "tv_grand_rank_alerts.json").read_text(encoding="utf-8"))
+    assert alerts_doc["paper_only"] is True
+    assert alerts_doc["semi_auto_confirmed"] is False
+    assert alerts_doc["live_execution_enabled"] is False
+    assert alerts_doc["qty"] == 1
+    assert alerts_doc["unprotected_shares_count"] == 0
+    assert alerts_doc["counts_by_alert_type"]["MEGA_TREND_MTF_UNANIMOUS"] == 2
+    mega_alerts = [a for a in alerts_doc["alerts"] if a["alert_type"] == "MEGA_TREND_MTF_UNANIMOUS"]
+    assert {a["symbol"] for a in mega_alerts} == {"NVDA", "RETO"}
+    for ma in mega_alerts:
+        TvAlertV1.model_validate(ma["payload"])
+        validated = validate_tv_alert_payload(ma["payload"], venue="ALPACA")
+        assert validated["semi_auto_confirmed"] is False
+        assert validated["qty"] == 1
+        assert (
+            validated["momentum_trigger_reason"]["mtf_mega_trend"]["aligned_intervals_count"] == 5
+        )
+
+    comp_doc = json.loads((out_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8"))
+    assert (
+        comp_doc["artifacts"]["landscape_extreme_movers_watchlist_txt"]
+        == "tier0_sota_tv_landscape_extreme_movers_live.txt"
+    )
+    assert (
+        comp_doc["artifacts"]["high_liq_mid_large_caps_watchlist_txt"]
+        == "tier0_sota_tv_high_liq_mid_large_caps_live.txt"
+    )
+
+    omni_src = (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    assert 'title="T0_PINE_SCREENER_MEGA_TREND"' in omni_src
+    assert "Tier-0 Unanimous 5/5 MTF Mega-Trend LONG" in omni_src
+    assert "Tier-0 Unanimous 5/5 MTF Mega-Trend SHORT" in omni_src
+
+    sh_src = (REPO_ROOT / "scripts" / "tv_console.sh").read_text(encoding="utf-8")
+    assert "tv_copy_landscape_watchlist()" in sh_src
+    assert "tv_copy_high_liq_watchlist()" in sh_src
