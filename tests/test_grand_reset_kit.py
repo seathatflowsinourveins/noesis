@@ -477,6 +477,13 @@ def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
         assert forbidden not in wsl_sh
     assert all(port in wsl_sh for port in LIVE_PORTS)
 
+    verify_gr_txt = (gr_dir / "verify_grand_reset.ps1").read_text(encoding="utf-8")
+    assert "tools_count -eq 12" in verify_gr_txt
+    assert "tools=$McpToolsCount/12" in verify_gr_txt
+    check_ps1_txt = (REPO_ROOT / "scripts" / "check.ps1").read_text(encoding="utf-8")
+    assert "tools_count -ne 12" in check_ps1_txt
+    assert "(12/12 tools OK)" in check_ps1_txt
+
 
 def test_preflight_resume_kit_scripts_and_playbook() -> None:
     ps1_path = REPO_ROOT / "scripts" / "preflight_resume.ps1"

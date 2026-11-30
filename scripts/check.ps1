@@ -141,7 +141,7 @@ try {
                 $gateFailures.Add("formal_risk_z3.py missing expected marker: $combined")
             } elseif ($g.Name -eq "mcp-smoke") {
                 $mcpJson = $outText | ConvertFrom-Json
-                if (-not $mcpJson.ok -or $mcpJson.tools_count -ne 10) {
+                if (-not $mcpJson.ok -or $mcpJson.tools_count -ne 12) {
                     $gateFailures.Add("nautilus_mcp_server.py --smoke unexpected payload: $combined")
                 }
             }
@@ -151,7 +151,7 @@ try {
         }
         Write-Host "[OK] parallel static/security/smoke gates ($($runningGates.Count)/$($runningGates.Count))" -ForegroundColor Green
         Write-Host "[OK] Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1" -ForegroundColor Green
-        Write-Host "[OK] nautilus_mcp_server.py --smoke (10/10 tools OK)" -ForegroundColor Green
+        Write-Host "[OK] nautilus_mcp_server.py --smoke (12/12 tools OK)" -ForegroundColor Green
         if ($gitleaksCmd) {
             Write-Host "[OK] gitleaks detect --no-git = 0 leaks" -ForegroundColor Green
         }

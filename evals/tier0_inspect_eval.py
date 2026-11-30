@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,15 @@ from tier0_sota.engine import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _ensure_repo_root_on_sys_path() -> None:
+    repo_root_str = str(REPO_ROOT)
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+
+
+_ensure_repo_root_on_sys_path()
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
@@ -233,6 +243,7 @@ def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
 
 
 def _check_upstream_skills_46_parity() -> str:
+    _ensure_repo_root_on_sys_path()
     from scripts.sync_manifest import verify_skills_lock
 
     lock_path = REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json"
@@ -259,6 +270,7 @@ def _check_upstream_skills_46_parity() -> str:
 
 
 def _check_adr_graph_and_clean_sota_harness_integrity() -> str:
+    _ensure_repo_root_on_sys_path()
     from scripts.sync_manifest import parse_and_validate_adrs, validate_clean_sota_harness
 
     try:

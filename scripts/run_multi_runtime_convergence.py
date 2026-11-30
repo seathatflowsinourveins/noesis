@@ -312,6 +312,67 @@ def probe_pi_project_trust(
     }
 
 
+def _contains_hardcoded_prod_path(raw: str) -> bool:
+    norm = raw.replace("\\", "/")
+    return (
+        "/mnt/z/noesis" in norm
+        or "Z:/noesis" in norm
+        or norm.endswith("/noesis/.venv")
+        or "/noesis/.venv/" in norm
+    )
+
+
+def probe_omp_mcp_portability(
+    omp_agent_mcp_path: Path | None = None,
+) -> dict[str, Any]:
+    """Check whether `~/.omp/agent/mcp.json` avoids hardcoded prod repo/venv paths."""
+    global_mcp = omp_agent_mcp_path or (Path.home() / ".omp" / "agent" / "mcp.json")
+    if not global_mcp.is_file():
+        return {
+            "config_present": False,
+            "global_worktree_safe": True,
+            "hardcoded_prod_fields": [],
+            "parity_ok": True,
+            "drift": None,
+        }
+
+    hardcoded_prod_fields: list[str] = []
+    try:
+        gdoc = json.loads(global_mcp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        gdoc = {}
+
+    for spec in (gdoc.get("mcpServers") or {}).values():
+        if not isinstance(spec, Mapping):
+            continue
+        if _contains_hardcoded_prod_path(str(spec.get("command") or "")):
+            hardcoded_prod_fields.append("command")
+        raw_args = spec.get("args")
+        if (
+            isinstance(raw_args, Sequence)
+            and not isinstance(raw_args, str)
+            and any(_contains_hardcoded_prod_path(str(arg)) for arg in raw_args)
+        ):
+            hardcoded_prod_fields.append("args")
+        if _contains_hardcoded_prod_path(str(spec.get("cwd") or "")):
+            hardcoded_prod_fields.append("cwd")
+        env_map = spec.get("env") if isinstance(spec.get("env"), Mapping) else {}
+        for env_key in ("PYTHONPATH", "UV_PROJECT_ENVIRONMENT"):
+            if _contains_hardcoded_prod_path(str(env_map.get(env_key) or "")):
+                hardcoded_prod_fields.append(env_key)
+
+    unique_fields = sorted(set(hardcoded_prod_fields))
+    global_worktree_safe = len(unique_fields) == 0
+    return {
+        "config_present": True,
+        "path": str(global_mcp),
+        "global_worktree_safe": global_worktree_safe,
+        "hardcoded_prod_fields": unique_fields,
+        "parity_ok": global_worktree_safe,
+        "drift": "omp_global_mcp_hardcodes_prod" if unique_fields else None,
+    }
+
+
 def run_repo_parity_audit(
     repo_root: Path = REPO_ROOT,
     *,
@@ -509,23 +570,28 @@ def run_convergence_audit(
             "omniroute": {"skipped": True},
             "xerj_parity": {"skipped": True},
             "pi_project_trust": {"skipped": True},
+            "omp_mcp_portability": {"skipped": True},
             "runtimes": {},
             "drift_items": [],
         }
     else:
         xerj_parity = probe_xerj_version_parity(repo_root)
         pi_trust = probe_pi_project_trust(repo_root)
+        omp_mcp = probe_omp_mcp_portability()
         drift_items: list[str] = []
         if xerj_parity.get("drift"):
             drift_items.append(str(xerj_parity["drift"]))
         if pi_trust.get("drift"):
             drift_items.append(str(pi_trust["drift"]))
+        if omp_mcp.get("drift"):
+            drift_items.append(str(omp_mcp["drift"]))
         host_probes = {
             "mode": "live",
             "orca": _probe_orca_runtime(),
             "omniroute": probe_omniroute_health(omniroute_base_url),
             "xerj_parity": xerj_parity,
             "pi_project_trust": pi_trust,
+            "omp_mcp_portability": omp_mcp,
             "runtimes": {
                 name: _probe_cli_version(name)
                 for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy", "xerj")
@@ -587,6 +653,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
     omni = _as_mapping(raw_hosts.get("omniroute"))
     xerj = _as_mapping(raw_hosts.get("xerj_parity"))
     pi_trust = _as_mapping(raw_hosts.get("pi_project_trust"))
+    omp_mcp = _as_mapping(raw_hosts.get("omp_mcp_portability"))
     drift_items = raw_hosts.get("drift_items")
     drift_count = (
         len(drift_items)
@@ -613,6 +680,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
             "omniroute_combo_count": int(omni.get("combo_count") or 0) if not offline else 0,
             "xerj_parity_ok": bool(xerj.get("parity_ok")) if not offline else None,
             "pi_parity_ok": bool(pi_trust.get("parity_ok")) if not offline else None,
+            "omp_parity_ok": bool(omp_mcp.get("parity_ok")) if not offline else None,
         },
     }
 

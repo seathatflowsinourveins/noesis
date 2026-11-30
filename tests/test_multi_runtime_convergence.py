@@ -62,6 +62,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert out_file.is_file()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["ok"] is True
+    assert written["host_probes"]["omp_mcp_portability"] == {"skipped": True}
 
 
 def test_convergence_runner_detects_live_port_and_agent_drift(tmp_path: pathlib.Path) -> None:
@@ -377,3 +378,67 @@ def test_probe_xerj_version_parity_and_pi_project_trust(
     assert ok_pi["global_worktree_safe"] is True
     assert ok_pi["parity_ok"] is True
     assert ok_pi["drift"] is None
+
+    # Stub ~/.omp/agent/mcp.json portability checks (missing, hardcoded prod, portable uv).
+    missing_omp = conv_mod.probe_omp_mcp_portability(tmp_path / "missing_omp_mcp.json")
+    assert missing_omp["config_present"] is False
+    assert missing_omp["parity_ok"] is True
+    assert missing_omp["drift"] is None
+
+    bad_omp_mcp = tmp_path / "omp_mcp_bad.json"
+    home_posix = pathlib.Path.home().as_posix()
+    bad_omp_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "command": f"{home_posix}/noesis/.venv/bin/python",
+                        "args": ["/mnt/z/noesis/scripts/nautilus_mcp_server.py"],
+                        "cwd": "/mnt/z/noesis",
+                        "env": {
+                            "PYTHONPATH": "/mnt/z/noesis/src:/mnt/z/noesis",
+                            "UV_PROJECT_ENVIRONMENT": f"{home_posix}/noesis/.venv",
+                            "CUSTOM_ENV_DO_NOT_LEAK": "sentinel-value",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_omp = conv_mod.probe_omp_mcp_portability(bad_omp_mcp)
+    assert bad_omp["config_present"] is True
+    assert bad_omp["global_worktree_safe"] is False
+    assert bad_omp["parity_ok"] is False
+    assert bad_omp["drift"] == "omp_global_mcp_hardcodes_prod"
+    assert bad_omp["hardcoded_prod_fields"] == [
+        "PYTHONPATH",
+        "UV_PROJECT_ENVIRONMENT",
+        "args",
+        "command",
+        "cwd",
+    ]
+    assert "sentinel-value" not in json.dumps(bad_omp)
+    assert "CUSTOM_ENV_DO_NOT_LEAK" not in json.dumps(bad_omp)
+
+    clean_omp_mcp = tmp_path / "omp_mcp_ok.json"
+    clean_omp_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "command": "uv",
+                        "args": ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py"],
+                        "env": {},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_omp = conv_mod.probe_omp_mcp_portability(clean_omp_mcp)
+    assert ok_omp["config_present"] is True
+    assert ok_omp["global_worktree_safe"] is True
+    assert ok_omp["hardcoded_prod_fields"] == []
+    assert ok_omp["parity_ok"] is True
+    assert ok_omp["drift"] is None
