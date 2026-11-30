@@ -1244,6 +1244,7 @@
     "tests/test_tca_parity.py",
     "tests/test_tv_8pm_e2e_readiness.py",
     "tests/test_tv_automation.py",
+    "tests/test_tv_pine_v6_and_bridge.py",
     "tests/test_xerj_ollama_config.py",
     "upstream-map.toml",
     "uv.lock",
