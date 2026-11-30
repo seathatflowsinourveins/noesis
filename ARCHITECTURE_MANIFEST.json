@@ -417,7 +417,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "23/23",
+    "src_files_mapped_ratio": "24/24",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -776,6 +776,7 @@
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_catalyst_contracts.py",
         "tests/test_catalyst_schedule.py",
+        "tests/test_catalyst_multi_model_rag.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -796,6 +797,8 @@
         "evals/__init__.py",
         "evals/dspy_self_reflect.py",
         "evals/tier0_inspect_eval.py",
+        "evals/catalyst_research_eval.py",
+        "src/tier0_sota/catalyst_research.py",
         "pyproject.toml",
         "upstream-map.toml",
         "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
@@ -820,6 +823,7 @@
         "revanthpobala/pinescript-vscode-extension"
       ],
       "repo_artifacts": [
+        "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
         "LLM_HARNESS_MANIFEST.json",
@@ -938,7 +942,8 @@
     "post_restart_resume_playbook": "docs/POST_RESTART_RESUME_PLAYBOOK.md",
     "compounding_reflection": "scripts/run_compounding_reflection.py",
     "compounding_reflection_doc": "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
-    "dspy_self_reflect": "evals/dspy_self_reflect.py"
+    "dspy_self_reflect": "evals/dspy_self_reflect.py",
+    "catalyst_research_eval": "evals/catalyst_research_eval.py"
   },
   "repository_files": [
     ".agents/skills.json",
@@ -1107,6 +1112,7 @@
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
+    "evals/catalyst_research_eval.py",
     "evals/dspy_self_reflect.py",
     "evals/formal_risk_z3.py",
     "evals/prewall_h109_multifeed_prereg.json",
@@ -1184,6 +1190,7 @@
     "sgconfig.yml",
     "src/tier0_sota/__init__.py",
     "src/tier0_sota/catalyst_feeds.py",
+    "src/tier0_sota/catalyst_research.py",
     "src/tier0_sota/catalysts.py",
     "src/tier0_sota/conviction.py",
     "src/tier0_sota/definitions.py",
@@ -1215,6 +1222,7 @@
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
     "tests/test_catalyst_contracts.py",
+    "tests/test_catalyst_multi_model_rag.py",
     "tests/test_catalyst_schedule.py",
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
