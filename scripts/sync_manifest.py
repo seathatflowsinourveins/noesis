@@ -91,6 +91,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
     ],
     "L1": [
         "src/tier0_sota/catalysts.py",
+        "src/tier0_sota/catalyst_feeds.py",
         "src/tier0_sota/discovery.py",
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py",
@@ -178,6 +179,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_catalyst_contracts.py",
+        "tests/test_catalyst_schedule.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
     ],

@@ -36,6 +36,8 @@ BACKTEST_RUN_MANIFEST_SCHEMA: Final[str] = "tier0.backtest_run_manifest.v1"
 PROVENANCE_BUNDLE_SCHEMA: Final[str] = "tier0.provenance_bundle.v1"
 CATALOG_SNAPSHOT_SCHEMA: Final[str] = "tier0.nautilus_catalog_snapshot.v1"
 DUCKLAKE_SNAPSHOT_SCHEMA: Final[str] = "tier0.ducklake_snapshot_ledger.v1"
+CATALYST_PROVENANCE_SCHEMA: Final[str] = "tier0.catalyst_schedule_provenance.v1"
+FINOS_CATALYST_SCHEDULE_SCHEMA: Final[str] = "tier0.finos-catalyst-schedule.v1"
 CANONICAL_DOSSIERS_DIRNAME: Final[str] = "dossiers"
 DEFAULT_TRIAL_LEDGER_FILENAME: Final[str] = "prewall_trial_ledger.jsonl"
 
@@ -943,3 +945,101 @@ class DuckLakeSnapshotLedger:
             ]
         finally:
             con.close()
+
+
+def record_catalyst_schedule_provenance(
+    schedule: Any,
+    *,
+    manifests_dir: Path,
+    ledger_dir: Path | None = None,
+    study_id: str = "adr0040_catalyst_schedule",
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Record deterministic provenance manifest and optional DuckLake snapshot for a schedule."""
+    from tier0_sota.catalysts import CatalystScheduleV1
+
+    sched = (
+        schedule
+        if isinstance(schedule, CatalystScheduleV1)
+        else CatalystScheduleV1.model_validate(schedule)
+    )
+    sched_dump = sched.model_dump(mode="json")
+    schedule_sha256 = compute_canonical_sha256(sched_dump)
+    git_commit, git_dirty = detect_git_provenance(repo_root)
+    uv_lock_sha = compute_uv_lock_sha256(repo_root)
+    risk_sha = compute_risk_kernel_sha256(repo_root)
+    dataset_digest = compute_dataset_digest(
+        metadata={
+            "as_of_ns": sched.as_of_ns,
+            "prewall_enforced": sched.prewall_enforced,
+            "category_counts": dict(sched.category_counts),
+            "schedule_sha256": schedule_sha256,
+        },
+        extra_parts=(study_id,),
+    )
+    record: dict[str, Any] = {
+        "schema_version": CATALYST_PROVENANCE_SCHEMA,
+        "study_id": study_id,
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "as_of_ns": int(sched.as_of_ns),
+        "prewall_enforced": bool(sched.prewall_enforced),
+        "events_count": len(sched.events),
+        "citations_count": len(sched.citations),
+        "category_counts": dict(sched.category_counts),
+        "citation_ids": [cit.citation_id for cit in sched.citations],
+        "schedule_sha256": schedule_sha256,
+        "dataset_digest": dataset_digest,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "uv_lock_sha256": uv_lock_sha,
+        "risk_kernel_sha256": risk_sha,
+        "risk_kernel_sha256_match": risk_sha == EXPECTED_RISK_SHA256,
+        "paper_only": True,
+        "live_execution_enabled": False,
+    }
+
+    manifest_path = Path(manifests_dir) / "catalyst_schedule_provenance.json"
+    if ledger_dir is not None:
+        ledger = DuckLakeSnapshotLedger(Path(ledger_dir), allow_install=False)
+        bundle = build_provenance_bundle(
+            study_id=study_id,
+            fill_model="nautilus_tca_default",
+            latency_model="nautilus_default",
+            cost_table={"schema": "catalyst_schedule", "events": len(sched.events)},
+            dataset_digest=dataset_digest,
+            repo_root=repo_root,
+        )
+        snap_receipt = ledger.record_snapshot(
+            bundle.manifest,
+            table_name="catalyst_schedule_ledger",
+            extra_payload={"schedule_sha256": schedule_sha256, "as_of_ns": sched.as_of_ns},
+        )
+        record["ducklake_snapshot"] = snap_receipt
+
+    _write_json_atomic(manifest_path, record)
+    record["manifest_path"] = str(manifest_path)
+    return record
+
+
+def export_finos_catalyst_schedule(
+    schedule: Any,
+    *,
+    output_path: Path,
+    factors: Sequence[Any] = (),
+    research_insights: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Export `tier0.finos-catalyst-schedule.v1` JSON atomically via provenance layer."""
+    from tier0_sota.catalysts import CatalystScheduleV1, build_finos_catalyst_schedule_payload
+
+    sched = (
+        schedule
+        if isinstance(schedule, CatalystScheduleV1) or schedule is None
+        else CatalystScheduleV1.model_validate(schedule)
+    )
+    payload = build_finos_catalyst_schedule_payload(
+        sched,
+        factors=factors,
+        research_insights=research_insights,
+    )
+    _write_json_atomic(Path(output_path), payload)
+    return payload

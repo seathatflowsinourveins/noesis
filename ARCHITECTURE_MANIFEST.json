@@ -407,7 +407,7 @@
     },
     "fitness_bound_accepted_ratio": "33/33",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "9dce64a3d786910f54d10c76d8ef2f11755baf00c72d0b031085f4feaa9a5409"
+    "corpus_sha256": "6a4db6c76863f2b8321e3e56279b60fc49d76173d58e817e025673de072f5869"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -417,7 +417,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "22/22",
+    "src_files_mapped_ratio": "23/23",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -501,6 +501,7 @@
       ],
       "repo_artifacts": [
         "src/tier0_sota/catalysts.py",
+        "src/tier0_sota/catalyst_feeds.py",
         "src/tier0_sota/discovery.py",
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py"
@@ -774,6 +775,7 @@
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_catalyst_contracts.py",
+        "tests/test_catalyst_schedule.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1181,6 +1183,7 @@
     "scripts/tv_console.sh",
     "sgconfig.yml",
     "src/tier0_sota/__init__.py",
+    "src/tier0_sota/catalyst_feeds.py",
     "src/tier0_sota/catalysts.py",
     "src/tier0_sota/conviction.py",
     "src/tier0_sota/definitions.py",
@@ -1212,6 +1215,7 @@
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
     "tests/test_catalyst_contracts.py",
+    "tests/test_catalyst_schedule.py",
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",

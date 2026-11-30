@@ -140,6 +140,7 @@ def test_dspy_reflection_module_and_dagster_definitions() -> None:
     )
     assert asset_names == [
         "adr_governance_and_graph_sync",
+        "catalyst_schedule_asset",
         "compounding_self_reflection_snapshot",
         "conviction_universe_bridge_snapshot",
         "frontier_trigger_telemetry",
@@ -828,7 +829,7 @@ def test_scanner_sec_pit_catalysts_and_frontier_telemetry_wiring(
     asset_names = [
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     ]
-    assert len(asset_names) == 13
+    assert len(asset_names) == 14
 
     ft_rep = frontier_trigger_telemetry()
     assert isinstance(ft_rep, dict)

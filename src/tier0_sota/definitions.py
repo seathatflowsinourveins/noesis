@@ -1706,6 +1706,87 @@ def conviction_universe_bridge_snapshot() -> dict[str, object]:
     )
 
 
+@asset(group_name="catalyst_intelligence", deps=[prewall_pit_audit])
+def catalyst_schedule_asset() -> dict[str, object]:
+    """Materialize unified PIT catalyst schedule, DuckDB store, provenance & FINOS JSON."""
+    from tier0_sota.catalyst_feeds import load_unified_catalyst_schedule
+    from tier0_sota.catalysts import (
+        EFFECTIVE_PREWALL_NS,
+        build_catalyst_schedule,
+        persist_catalyst_schedule_duckdb,
+    )
+    from tier0_sota.provenance import (
+        export_finos_catalyst_schedule,
+        record_catalyst_schedule_provenance,
+    )
+
+    data_root = _resolve_data_root()
+    manifests_dir = data_root / "manifests"
+    pub_dir = data_root / "prewall-lake" / "public-tables"
+    has_lake = pub_dir.is_dir() and any(
+        (pub_dir / fname).is_file()
+        for fname in (
+            "sec_filings.parquet",
+            "ipo_events.parquet",
+            "fda_catalysts.parquet",
+            "incentive_calendar.parquet",
+            "alfred_macro_vintages.parquet",
+        )
+    )
+    if has_lake:
+        schedule = load_unified_catalyst_schedule(
+            as_of_ns=EFFECTIVE_PREWALL_NS,
+            ipo_events_path=pub_dir / "ipo_events.parquet",
+            sec_filings_path=pub_dir / "sec_filings.parquet",
+            sec_symbols_path=pub_dir / "sec_symbols.parquet",
+            fda_catalysts_path=pub_dir / "fda_catalysts.parquet",
+            incentive_calendar_path=pub_dir / "incentive_calendar.parquet",
+            alfred_vintages_path=pub_dir / "alfred_macro_vintages.parquet",
+            sec_lookback_days=30,
+            allow_network=False,
+            prewall_enforced=True,
+        )
+        status = "loaded"
+    else:
+        schedule = build_catalyst_schedule(
+            events=(),
+            as_of_ns=EFFECTIVE_PREWALL_NS,
+            prewall_enforced=True,
+        )
+        status = "offline_empty"
+
+    db_path = manifests_dir / "catalyst_schedule.duckdb"
+    db_receipt = persist_catalyst_schedule_duckdb(schedule, db_path)
+    prov_receipt = record_catalyst_schedule_provenance(
+        schedule,
+        manifests_dir=manifests_dir,
+    )
+    finos_path = manifests_dir / "finos_catalyst_schedule.json"
+    export_finos_catalyst_schedule(schedule, output_path=finos_path)
+
+    return cast(
+        dict[str, object],
+        _sanitize_no_home_leaks(
+            {
+                "schema_version": "tier0.catalyst-schedule-asset.v1",
+                "status": status,
+                "as_of_ns": schedule.as_of_ns,
+                "prewall_enforced": schedule.prewall_enforced,
+                "events_count": len(schedule.events),
+                "citations_count": len(schedule.citations),
+                "category_counts": dict(schedule.category_counts),
+                "duckdb_path": db_receipt["db_path"],
+                "finos_schedule_path": str(finos_path),
+                "provenance_manifest_path": prov_receipt["manifest_path"],
+                "schedule_sha256": prov_receipt["schedule_sha256"],
+                "risk_kernel_sha256_match": prov_receipt["risk_kernel_sha256_match"],
+                "paper_only": True,
+                "live_execution_enabled": False,
+            }
+        ),
+    )
+
+
 defs = Definitions(
     assets=[
         *_COMPOUNDING_ASSET_SELECTION,
@@ -1713,6 +1794,7 @@ defs = Definitions(
         unified_sota_backtest_manifest,
         persymbol_performance_manifest,
         conviction_universe_bridge_snapshot,
+        catalyst_schedule_asset,
     ],
     jobs=[
         compounding_reflection_job,
