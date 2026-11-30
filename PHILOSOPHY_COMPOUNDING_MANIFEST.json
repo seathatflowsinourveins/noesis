@@ -614,6 +614,16 @@
       "anti_pattern": "speculative_frontier_bloat_and_mypy_transitive_leakage",
       "purged": true,
       "mechanical_upstream_gate": "isolated uvx CrossHair (just crosshair) + uv.lock zero-banned firewall + audit_zero_paper_winners"
+    },
+    {
+      "anti_pattern": "cosmetic_upstream_pine_imports_and_ad_hoc_scalp_triggers",
+      "purged": true,
+      "mechanical_upstream_gate": "tests/test_zero_self_invention_strategies.py + pinescript-mcp==0.7.7 + H123 Nautilus/TV parity dossier"
+    },
+    {
+      "anti_pattern": "custom_html_js_css_dashboards_outside_upstream_portals",
+      "purged": true,
+      "mechanical_upstream_gate": "tests/test_zero_self_invention_strategies.py + rules/zero_self_invention.yml + Caddy/Grafana/FINOS"
     }
   ]
 }
