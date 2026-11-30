@@ -20,7 +20,7 @@ from collections.abc import Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -2243,6 +2243,21 @@ class AlpacaPaperLane:
             closed = list(self.trading_client.close_all_positions(cancel_orders=True) or ())
         return canceled, closed
 
+    def submit_house_money_pyramid_entry(
+        self,
+        request: LimitOrderRequest,
+        *,
+        entry_authority: EntryAuthority = "AUTONOMOUS",
+        leg_merit: bool = False,
+    ) -> Any:
+        """Submit an RTH house-money IOC pyramid tranche via the lane entry intent gate."""
+        self.assert_integrity()
+        authority: EntryAuthority = (
+            "OWNER_LINEAGE" if entry_authority == "OWNER_LINEAGE" else "AUTONOMOUS"
+        )
+        intent = _ENTRY_AUTHORITY_INTENTS[authority]
+        return self.broker_submit(request, intent=intent, leg_merit=leg_merit)
+
     def order_handle_spec(
         self, session: str = "RTH", trailing_schedule: str = "baseline"
     ) -> dict[str, Any]:
@@ -2343,6 +2358,7 @@ class AlpacaPaperLane:
         entry_authority: EntryAuthority = "AUTONOMOUS",
         leg_merit: bool = False,
         max_qty: int | None = None,
+        risk_qty_fraction: Decimal | None = None,
         lineage_root_id: str | None = None,
         lineage_parent_id: str | None = None,
         lineage_depth: int = 0,
@@ -2389,6 +2405,11 @@ class AlpacaPaperLane:
         if self.entry_hold_reason(intent, leg_merit=leg_merit) is not None:
             self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
             return None
+        fraction_d: Decimal | None = None
+        if risk_qty_fraction is not None:
+            fraction_d = _to_finite_decimal(risk_qty_fraction, "risk_qty_fraction")
+            if not (_DEC_ZERO < fraction_d <= _DEC_ONE):
+                raise ValueError(f"risk_qty_fraction must be in (0, 1], got {fraction_d!r}")
         if max_qty is not None:
             if isinstance(max_qty, bool) or not isinstance(max_qty, int):
                 raise ValueError(f"max_qty must be an integer share count, got {max_qty!r}")
@@ -2448,6 +2469,10 @@ class AlpacaPaperLane:
         )
         if entry_plan is not None:
             qty = min(qty, entry_plan.qty)
+        if fraction_d is not None:
+            qty = int((Decimal(qty) * fraction_d).to_integral_value(rounding=ROUND_FLOOR))
+            if qty < 1:
+                return None
         if max_qty is not None:
             qty = min(qty, max_qty)
         if is_micro_live_request:

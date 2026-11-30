@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import duckdb
 from alpaca.common.exceptions import APIError
@@ -909,6 +910,14 @@ class Guard:
     adverse_macro_regime: int | None = None
     adverse_below_entry_cut: bool = False
     adverse_cut_trigger_px: Decimal | None = None
+    regt_trim_target_qty: int | None = None
+    last_pyramid_mono: float = 0.0
+    macro_regime: int | None = None
+    stress_vix_level: Decimal | None = None
+    crash_detected: bool = False
+    conviction_score: Decimal | None = None
+    realized_vol_annual: Decimal | None = None
+    target_vol_annual: Decimal = Decimal("0.20")
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -1617,7 +1626,11 @@ class Guard:
             return
 
         now_utc = datetime.now(UTC)
-        if (self.peak_reverse_armed or force_exit) and self.reverse_candidate is None:
+        if (
+            (self.peak_reverse_armed or force_exit)
+            and self.reverse_candidate is None
+            and self.regt_trim_target_qty != 0
+        ):
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
             self.reentry_eligible_after_utc = (
@@ -2562,6 +2575,12 @@ def _ensure_guard_stop_coverage(
         return []  # An exit of this guard is in flight.
     if whole < 1:
         return [tag + "FRACTIONAL_ONLY"]
+    target_whole = whole
+    if guard.regt_trim_target_qty is not None:
+        if whole <= Decimal(guard.regt_trim_target_qty):
+            guard.regt_trim_target_qty = None
+        elif guard.regt_trim_target_qty >= 1:
+            target_whole = Decimal(guard.regt_trim_target_qty)
     cover = [order for order in working if _is_resting_cover_stop(order)]
     own: list[Any] = []
     other_qty = Decimal("0")
@@ -2608,7 +2627,7 @@ def _ensure_guard_stop_coverage(
                 own_qty += child_qty
             else:
                 other_qty += child_qty
-    target_own = max(Decimal("0"), whole - other_qty)
+    target_own = max(Decimal("0"), target_whole - other_qty)
     available = (
         qty_available.to_integral_value(rounding=ROUND_FLOOR)
         if qty_available is not None
@@ -3414,6 +3433,866 @@ def close_fractional_remainder_rth(
         "broker_order_id": str(getattr(order, "id", "")),
         "client_order_id": cid,
         "status": _enum_text(getattr(order, "status", "")),
+    }
+
+
+_NY_TZ = ZoneInfo("America/New_York")
+_REGT_TRIM_EXIT_PREFIX = f"{_HARNESS_EXIT_PREFIX}regt-trim-"
+
+
+def _minute_of_day_et(now_utc: datetime) -> int:
+    utc_dt = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
+    et_dt = utc_dt.astimezone(_NY_TZ)
+    return et_dt.hour * 60 + et_dt.minute
+
+
+def _extract_valid_capital_step(detail: Any, leg: str | None) -> dict[str, Any] | None:
+    """Validate and extract the active CAPITAL_LADDER step from live merit detail."""
+    if leg is None or not isinstance(detail, Mapping):
+        return None
+    state = detail.get("state")
+    legs = state.get("legs") if isinstance(state, Mapping) else None
+    leg_entry = legs.get(leg) if isinstance(legs, Mapping) else None
+    step = leg_entry.get("capital_step") if isinstance(leg_entry, Mapping) else None
+    if not isinstance(step, Mapping):
+        return None
+    idx = step.get("index")
+    if (
+        isinstance(idx, bool)
+        or not isinstance(idx, int)
+        or not (0 <= idx < len(live_merit.CAPITAL_LADDER))
+    ):
+        return None
+    max_qty_val = step.get("max_qty")
+    if max_qty_val is not None and (
+        isinstance(max_qty_val, bool) or not isinstance(max_qty_val, int) or max_qty_val < 1
+    ):
+        return None
+    frac_raw = step.get("risk_qty_fraction")
+    frac_dec: Decimal | None = None
+    if frac_raw is not None:
+        if isinstance(frac_raw, bool):
+            return None
+        try:
+            frac_dec = Decimal(str(frac_raw))
+        except (InvalidOperation, ValueError):
+            return None
+        if not frac_dec.is_finite() or not (Decimal("0") < frac_dec <= Decimal("1")):
+            return None
+    if max_qty_val is None and frac_dec is None:
+        return None
+    return {
+        "index": idx,
+        "name": str(step.get("name") or ""),
+        "max_qty": max_qty_val,
+        "risk_qty_fraction": frac_dec,
+    }
+
+
+def _get_or_fetch_asset_margin_policy(
+    broker: Any,
+    sym: str,
+    side: risk.Side,
+    asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
+) -> conviction.AssetMarginPolicy:
+    cache_key = (sym, side)
+    if asset_cache is not None:
+        cached = asset_cache.get(cache_key)
+        if cached is not None and cached.side == side:
+            return cached
+        legacy_cached = asset_cache.get(sym)
+        if legacy_cached is not None and legacy_cached.side == side:
+            return legacy_cached
+    asset = broker.get_asset(sym)
+    policy = conviction.extract_asset_margin_policy(asset, side=side, symbol=sym)
+    if asset_cache is not None:
+        asset_cache[cache_key] = policy
+    return policy
+
+
+def _sync_guard_pyramid_metadata(
+    guard: Guard,
+    *,
+    macro_regime: int | None = None,
+    stress_vix_level: Decimal | None = None,
+    crash_detected: bool | None = None,
+    row_meta: Mapping[str, Any] | None = None,
+) -> None:
+    if macro_regime is not None:
+        guard.macro_regime = int(macro_regime)
+    if crash_detected is not None:
+        guard.crash_detected = bool(crash_detected)
+    if stress_vix_level is not None and stress_vix_level.is_finite() and stress_vix_level >= 0:
+        guard.stress_vix_level = stress_vix_level
+    if not isinstance(row_meta, Mapping):
+        return
+    if "_macro_regime" in row_meta and row_meta["_macro_regime"] is not None:
+        guard.macro_regime = int(row_meta["_macro_regime"])
+    if "crash_detected" in row_meta and row_meta["crash_detected"] is not None:
+        guard.crash_detected = bool(row_meta["crash_detected"])
+    raw_vix = row_meta.get("stress_vix_level")
+    if raw_vix not in (None, "") and not isinstance(raw_vix, bool):
+        try:
+            vix_d = Decimal(str(raw_vix))
+            if vix_d.is_finite() and vix_d >= Decimal("0"):
+                guard.stress_vix_level = vix_d
+        except (InvalidOperation, ValueError):
+            pass
+    sig = row_meta.get("conviction_signal")
+    if sig is not None:
+        raw_score = getattr(sig, "research_conviction_score", None)
+        raw_rvol = getattr(sig, "realized_vol_annual", None)
+        raw_tvol = getattr(sig, "target_vol_annual", None)
+    else:
+        raw_score = row_meta.get("research_conviction_score")
+        raw_rvol = row_meta.get("realized_vol_annual")
+        raw_tvol = row_meta.get("target_vol_annual")
+    for attr_name, raw_val, positive_only in (
+        ("conviction_score", raw_score, False),
+        ("realized_vol_annual", raw_rvol, True),
+        ("target_vol_annual", raw_tvol, True),
+    ):
+        if raw_val in (None, "") or isinstance(raw_val, bool):
+            continue
+        try:
+            dec = Decimal(str(raw_val))
+        except (InvalidOperation, ValueError):
+            continue
+        if dec.is_finite() and (dec > Decimal("0") if positive_only else dec >= Decimal("0")):
+            setattr(guard, attr_name, dec)
+
+
+def _macro_stress_vix(macro_doc: Mapping[str, Any] | None) -> Decimal | None:
+    if not isinstance(macro_doc, Mapping):
+        return None
+    raw_vix = macro_doc.get("stress_vix_level")
+    if raw_vix not in (None, "") and not isinstance(raw_vix, bool):
+        try:
+            vix_d = Decimal(str(raw_vix))
+            if vix_d.is_finite() and vix_d >= Decimal("0"):
+                return vix_d
+        except (InvalidOperation, ValueError):
+            pass
+    raw_vixy = macro_doc.get("vix_proxy_daily_pct")
+    if raw_vixy not in (None, "") and not isinstance(raw_vixy, bool):
+        try:
+            vixy_d = Decimal(str(raw_vixy))
+            if vixy_d.is_finite():
+                if vixy_d >= Decimal("15"):
+                    return Decimal("30")
+                if vixy_d >= Decimal("7.5"):
+                    return Decimal("25")
+        except (InvalidOperation, ValueError):
+            pass
+    if macro_doc.get("vix_available") is not True:
+        return Decimal("25")
+    return None
+
+
+def reconcile_eod_regt_trims(
+    farm: PaperFarmCoordinator,
+    guards: Mapping[str, Guard],
+    *,
+    session: str,
+    now_utc: datetime,
+    snapshots: Mapping[str, tuple[list[Any], list[Any]]] | None = None,
+    asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
+    minute_of_day_et: int | None = None,
+) -> list[str]:
+    """Enforce 15:50 ET RTH Reg-T trim while keeping ``unprotected_shares_count == 0``.
+
+    For positions exceeding Reg-T overnight notional limits when ``minute_of_day_et >= 950``:
+    - If ``remaining_qty >= 1``: resizes the resting protective stop down to ``remaining_qty``
+      first (respecting ``STOP_REPLACE_MIN_INTERVAL_SECS`` and ``pending_replace``/``422``
+      deferrals), prevents ``_ensure_guard_stop_coverage`` from resizing it back up via
+      ``guard.regt_trim_target_qty``, and once ``qty_available >= trim_qty`` submits an idempotent
+      ``PROTECTIVE`` RTH ``MarketOrderRequest`` (``client_order_id`` prefixed ``exit-regt-trim-``).
+    - If ``remaining_qty == 0``: triggers a safe full flatten via ``guard.reverse_flatten = True``
+      and ``guard.on_price`` without queuing an overnight reverse entry.
+    """
+    if session != "RTH":
+        return []
+    et_minute = minute_of_day_et if minute_of_day_et is not None else _minute_of_day_et(now_utc)
+    if et_minute < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+        return []
+
+    actions: list[str] = []
+    heartbeat_mono = time.monotonic()
+    for acct, lane in farm.lanes.items():
+        lane.assert_integrity()
+        if lane.margin_snapshot is None:
+            continue
+        lane_guards = [
+            g
+            for g in guards.values()
+            if g.lane is lane
+            and not g.lifecycle_closed
+            and (not g.triggered or g.regt_trim_target_qty == 0)
+        ]
+        if not lane_guards and snapshots is None:
+            continue
+        broker = lane.trading_client
+        open_orders: list[Any] | None
+        if snapshots is not None:
+            if acct not in snapshots:
+                continue
+            positions, open_orders = snapshots[acct]
+        else:
+            try:
+                positions = list(broker.get_all_positions() or ())
+            except (APIError, OSError) as exc:
+                LOG.warning("EOD Reg-T trim: positions of %s unreadable: %s", acct, exc)
+                actions.append(f"{acct}:*:READ_FAULT")
+                continue
+            open_orders = _read_open_orders(broker)
+            if open_orders is None:
+                LOG.warning("EOD Reg-T trim: open orders of %s unreadable", acct)
+                actions.append(f"{acct}:*:READ_FAULT")
+                continue
+        if open_orders is None:
+            continue
+
+        for pos in positions:
+            parsed = _parse_position_for_adoption(pos)
+            if parsed is None:
+                continue
+            sym, side, abs_qty, _entry_px, curr_px = parsed
+            whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
+            if whole < 1:
+                continue
+            guard = guards.get(sym)
+            if (
+                guard is None
+                or guard.lane is not lane
+                or guard.lifecycle_closed
+                or (guard.triggered and guard.regt_trim_target_qty != 0)
+                or guard.side != side
+            ):
+                continue
+            guard.last_heartbeat_mono = heartbeat_mono
+            exit_side = "sell" if side == "LONG" else "buy"
+            working_exits = _exit_side_orders(open_orders, sym, exit_side)
+            if any(
+                str(getattr(order, "client_order_id", "") or "").startswith(_REGT_TRIM_EXIT_PREFIX)
+                for order in working_exits
+            ):
+                actions.append(f"{acct}:{sym}:REGT_TRIM_IN_FLIGHT")
+                continue
+            if any(
+                str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
+                for order in working_exits
+            ):
+                continue
+
+            if guard.triggered or guard.reverse_flatten:
+                if guard.regt_trim_target_qty == 0:
+                    guard.last_price_mono = time.monotonic()
+                    try:
+                        guard.on_price(curr_px, session)
+                    except Exception as exc:  # noqa: BLE001
+                        guard._note_protection_fault(
+                            f"{_SUPERVISION_FAULT_PREFIX}{type(exc).__name__.upper()}", exc
+                        )
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                continue
+
+            try:
+                asset_policy = _get_or_fetch_asset_margin_policy(
+                    broker, sym, side, asset_cache=asset_cache
+                )
+            except (APIError, OSError) as exc:
+                LOG.warning("EOD Reg-T trim: get_asset(%s) failed: %s", sym, exc)
+                actions.append(f"{acct}:{sym}:REGT_TRIM_ASSET_UNREADABLE")
+                continue
+
+            trim_plan = conviction.plan_eod_regt_trim(
+                symbol=sym,
+                side=side,
+                current_qty=whole,
+                mark_price=curr_px,
+                snapshot=lane.margin_snapshot,
+                asset_policy=asset_policy,
+                minute_of_day_et=et_minute,
+            )
+            if not trim_plan.trim_required:
+                if guard.regt_trim_target_qty is not None and whole <= guard.regt_trim_target_qty:
+                    guard.regt_trim_target_qty = None
+                continue
+
+            if trim_plan.remaining_qty == 0:
+                guard.regt_trim_target_qty = 0
+                guard.reverse_flatten = True
+                guard.last_price_mono = time.monotonic()
+                try:
+                    guard.on_price(curr_px, session)
+                except Exception as exc:  # noqa: BLE001
+                    guard._note_protection_fault(
+                        f"{_SUPERVISION_FAULT_PREFIX}{type(exc).__name__.upper()}", exc
+                    )
+                actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                continue
+
+            guard.regt_trim_target_qty = trim_plan.remaining_qty
+            cover = [order for order in working_exits if _is_resting_cover_stop(order)]
+            cover_qty = sum(
+                (_order_remaining_qty(order) or Decimal("0") for order in cover), Decimal("0")
+            )
+            stated_avail = _available_qty(pos, long=side == "LONG")
+            avail_whole = (
+                stated_avail.to_integral_value(rounding=ROUND_FLOOR)
+                if stated_avail is not None
+                else max(Decimal("0"), Decimal(whole) - cover_qty)
+            )
+            if avail_whole < Decimal(trim_plan.trim_qty):
+                if any(
+                    _enum_text(getattr(order, "status", ""))
+                    in ("pending_replace", "pending_new", "partially_filled")
+                    for order in cover
+                ):
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_REPLACE")
+                    continue
+                own = [order for order in cover if _is_harness_stop(order)]
+                fixed_stops = [
+                    order for order in cover if _order_type_text(order) != _TRAILING_STOP_ORDER_TYPE
+                ]
+                target_stop = own[0] if own else (fixed_stops[0] if fixed_stops else None)
+                if target_stop is None:
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_NO_FIXED_STOP")
+                    continue
+                other_qty = sum(
+                    (
+                        _order_remaining_qty(order) or Decimal("0")
+                        for order in cover
+                        if order is not target_stop
+                    ),
+                    Decimal("0"),
+                )
+                desired_stop_qty = max(0, trim_plan.remaining_qty - int(other_qty))
+                if time.monotonic() - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_THROTTLED")
+                    continue
+                if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+                    actions.append(f"{acct}:{sym}:{gate}")
+                    continue
+                better = max if side == "LONG" else min
+                raw_stop_px = getattr(target_stop, "stop_price", None)
+                stop_px = (
+                    Decimal(str(raw_stop_px))
+                    if raw_stop_px not in (None, "", "0", 0)
+                    else guard.stop
+                )
+                replace_price = better(guard.stop, stop_px)
+                filled = Decimal(str(getattr(target_stop, "filled_qty", None) or "0"))
+                try:
+                    replaced = lane.broker_replace(
+                        target_stop.id,
+                        ReplaceOrderRequest(
+                            qty=int(Decimal(desired_stop_qty) + filled),
+                            stop_price=float(replace_price),
+                            client_order_id=guard._next_stop_client_id(),
+                        ),
+                    )
+                except APIError as exc:
+                    if exc.status_code == 422:
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_REPLACE_DEFERRED_422")
+                    else:
+                        actions.append(
+                            f"{acct}:{sym}:"
+                            + _note_stop_fault(
+                                lane,
+                                guard,
+                                exc,
+                                fault_counter="stop_attach_faults",
+                                action="regt_trim_resize",
+                            )
+                        )
+                    continue
+                guard.last_stop_replace_mono = time.monotonic()
+                lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
+                if guard._synthetic_parent:
+                    guard.child = _normalize_broker_stop_child(
+                        replaced, symbol=sym, exit_side=exit_side, stop_price=replace_price
+                    )
+                rep_status = _enum_text(getattr(replaced, "status", ""))
+                if rep_status in ("pending_new", "pending_replace", "rejected"):
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_STOP_RESIZE_PENDING")
+                    continue
+                try:
+                    pos_after = broker.get_open_position(sym)
+                except APIError as exc:
+                    if exc.status_code == 404:
+                        guard.regt_trim_target_qty = None
+                        continue
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}")
+                    continue
+                avail_after = _available_qty(pos_after, long=side == "LONG")
+                avail_whole = (
+                    avail_after.to_integral_value(rounding=ROUND_FLOOR)
+                    if avail_after is not None
+                    else Decimal(trim_plan.trim_qty)
+                )
+                if avail_whole < Decimal(trim_plan.trim_qty):
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_AWAITING_QTY_AVAILABLE")
+                    continue
+
+            if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+                actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                continue
+            trim_cid = f"{_REGT_TRIM_EXIT_PREFIX}{guard._order_id_stem()}-{uuid4().hex[:8]}"
+            trim_req = MarketOrderRequest(
+                symbol=sym,
+                qty=int(trim_plan.trim_qty),
+                side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=trim_cid,
+            )
+            try:
+                submitted_trim = lane.broker_submit(trim_req, intent="PROTECTIVE")
+            except APIError as exc:
+                actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMIT_HTTP_{exc.status_code}")
+                continue
+            lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
+            guard.last_heartbeat_mono = time.monotonic()
+            trim_oid = str(getattr(submitted_trim, "id", "") or "")
+            if trim_oid:
+                trim_raw_st = getattr(submitted_trim, "status", "submitted")
+                trim_st = str(getattr(trim_raw_st, "value", trim_raw_st) or "submitted")
+                lane._record_order(
+                    (
+                        now_utc.isoformat(),
+                        lane.account,
+                        lane.profile["lane_id"],
+                        trim_oid,
+                        sym,
+                        "SHORT" if side == "LONG" else "LONG",
+                        float(trim_plan.trim_qty),
+                        "REGT_EOD_TRIM_MARKET",
+                        float(curr_px),
+                        float(guard.stop),
+                        session,
+                        trim_st,
+                        0.0,
+                    )
+                )
+            actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMITTED")
+    return actions
+
+
+def _restore_protective_stop_after_pyramid_abort(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    sym: str,
+    qty: int,
+    stop_side: OrderSide,
+    exit_side: str,
+) -> bool:
+    """Immediately re-attach a resting GTC stop for ``qty`` at ``guard.stop`` after an abort."""
+    restore_req = StopOrderRequest(
+        symbol=sym,
+        qty=qty,
+        side=stop_side,
+        stop_price=float(guard.stop),
+        time_in_force=TimeInForce.GTC,
+        client_order_id=guard._next_stop_client_id(),
+    )
+    try:
+        restored = lane.broker_submit(restore_req, intent="PROTECTIVE")
+    except APIError as exc:
+        guard._note_protection_fault(f"PYRAMID_STOP_RESTORE_HTTP_{exc.status_code}", exc)
+        return False
+    guard._synthetic_parent = True
+    guard.child = _normalize_broker_stop_child(
+        restored, symbol=sym, exit_side=exit_side, stop_price=guard.stop
+    )
+    guard.last_stop_replace_mono = time.monotonic()
+    guard._reset_stop_attach_backoff()
+    return True
+
+
+def execute_house_money_pyramid_tranche(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    session: str,
+    now_utc: datetime,
+    quote_price: Decimal,
+    spread_bps: Decimal | None = None,
+    macro_regime: int | None = None,
+    conviction_score: Decimal | None = None,
+    realized_vol_annual: Decimal | None = None,
+    target_vol_annual: Decimal | None = None,
+    stress_vix_level: Decimal | None = None,
+    crash_detected: bool | None = None,
+    already_realized_pnl_usd: Decimal | None = None,
+    asset_policy: conviction.AssetMarginPolicy | None = None,
+    asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
+    evidence_dir: Path | None = None,
+    manifest_dir: Path | None = None,
+    entry_authority: EntryAuthority = "AUTONOMOUS",
+    unprotected_shares_count: int = 0,
+    entry_hold_held: bool = False,
+) -> dict[str, Any]:
+    """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
+
+    Enforces ``session == "RTH"``, ``minute_of_day_et < 950``, ``lock_tier >= 1``,
+    ``unprotected_shares_count == 0``, ``STOP_REPLACE_MIN_INTERVAL_SECS`` cooldown,
+    ``LIVE`` Tier-3 merit + opt-in + ``CAPITAL_LADDER`` caps (or ``OWNER_LINEAGE``),
+    and ``conviction.evaluate_house_money_pyramid_tranche`` before executing:
+    1. Cancel existing resting protective stop (abort cleanly if ``defer_cancels`` leaves it open).
+    2. Submit IOC ``LimitOrderRequest`` via ``lane.broker_submit``.
+    3. Read updated position, monotonically tighten ``guard.stop``, and immediately attach
+       the pooled GTC ``StopOrderRequest`` (or restore the prior stop on any refusal/0-fill).
+    """
+    lane.assert_integrity()
+    sym = guard.symbol.strip().upper()
+
+    def _blocked(
+        reason: str, *, plan: conviction.HouseMoneyPyramidPlan | None = None
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "allowed": False,
+            "reason": reason,
+            "symbol": sym,
+            "plan": plan,
+        }
+
+    if entry_hold_held:
+        return _blocked("ENTRY_HOLD_ACTIVE")
+    if unprotected_shares_count != 0:
+        return _blocked("UNPROTECTED_SHARES_PRESENT")
+    if session != "RTH":
+        return _blocked("RTH_ONLY_FOR_PYRAMID")
+    minute_et = _minute_of_day_et(now_utc)
+    if minute_et >= conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+        return _blocked("EOD_REGT_TRIM_WINDOW_NO_NEW_PYRAMID")
+    if lane.margin_snapshot is None:
+        return _blocked("MARGIN_SNAPSHOT_MISSING")
+    if (
+        guard.lock_tier < 1
+        or guard.triggered
+        or guard.reverse_flatten
+        or guard.lifecycle_closed
+        or guard.protection_fault_code
+        or guard.regt_trim_target_qty is not None
+    ):
+        return _blocked("GUARD_NOT_ELIGIBLE_FOR_PYRAMID")
+    now_mono = time.monotonic()
+    if (
+        now_mono - guard.last_pyramid_mono < STOP_REPLACE_MIN_INTERVAL_SECS
+        or now_mono - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS
+    ):
+        return _blocked("PYRAMID_COOLDOWN_ACTIVE")
+    if not quote_price.is_finite() or quote_price <= Decimal("0"):
+        return _blocked("INVALID_QUOTE_PRICE")
+
+    eff_macro = macro_regime if macro_regime is not None else guard.macro_regime
+    eff_conv = conviction_score if conviction_score is not None else guard.conviction_score
+    eff_rvol = realized_vol_annual if realized_vol_annual is not None else guard.realized_vol_annual
+    eff_tvol = target_vol_annual if target_vol_annual is not None else guard.target_vol_annual
+    eff_vix = stress_vix_level if stress_vix_level is not None else guard.stress_vix_level
+    eff_crash = guard.crash_detected if crash_detected is None else bool(crash_detected)
+    eff_spread = spread_bps if spread_bps is not None else guard.spread_bps
+    if eff_macro is None or eff_conv is None or eff_rvol is None:
+        return _blocked("PYRAMID_METADATA_UNAVAILABLE")
+    if eff_macro == -1:
+        macro_literal: Literal[-1, 0, 1] = -1
+    elif eff_macro == 0:
+        macro_literal = 0
+    elif eff_macro == 1:
+        macro_literal = 1
+    else:
+        return _blocked("INVALID_MACRO_REGIME")
+
+    authority: EntryAuthority = (
+        "OWNER_LINEAGE" if entry_authority == "OWNER_LINEAGE" else "AUTONOMOUS"
+    )
+    leg_merit = False
+    capital_step: dict[str, Any] | None = None
+    if lane.environment == "LIVE":
+        if authority == "AUTONOMOUS":
+            ev_dir = evidence_dir or lane.manifest_dir
+            mf_dir = manifest_dir or lane.manifest_dir
+            leg = guard.side
+            leg_merit, merit_detail = evaluate_live_tier3_leg_merit(
+                ev_dir, mf_dir, leg, now_utc=now_utc
+            )
+            hold_reason = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=leg_merit)
+            if hold_reason is not None:
+                return _blocked(hold_reason)
+            capital_step = _extract_valid_capital_step(merit_detail, leg)
+            if capital_step is None:
+                return _blocked("HOLD_LIVE_CAPITAL_STEP_INVALID")
+        else:
+            hold_reason = lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")
+            if hold_reason is not None:
+                return _blocked(hold_reason)
+
+    broker = lane.trading_client
+    try:
+        pos = broker.get_open_position(sym)
+    except APIError as exc:
+        return _blocked(f"POSITION_UNREADABLE_HTTP_{exc.status_code}")
+    parsed = _parse_position_for_adoption(pos)
+    if parsed is None:
+        return _blocked("POSITION_INVALID")
+    _psym, pos_side, abs_qty, avg_entry_price, _curr_px = parsed
+    if pos_side != guard.side:
+        return _blocked("POSITION_SIDE_MISMATCH")
+    existing_qty = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
+    if existing_qty < 1:
+        return _blocked("NO_WHOLE_SHARES")
+
+    open_orders = _read_open_orders(broker)
+    if open_orders is None:
+        return _blocked("OPEN_ORDERS_UNREADABLE")
+    exit_side = "sell" if guard.side == "LONG" else "buy"
+    working_exits = _exit_side_orders(open_orders, sym, exit_side)
+    if any(
+        str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
+        for order in working_exits
+    ):
+        return _blocked("EXIT_IN_FLIGHT")
+    cover = [order for order in working_exits if _is_resting_cover_stop(order)]
+    if any(
+        _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
+        for order in cover
+    ):
+        return _blocked("STOP_REPLACE_IN_TRANSIT")
+    cover_qty = sum((_order_remaining_qty(order) or Decimal("0") for order in cover), Decimal("0"))
+    if cover_qty < Decimal(existing_qty):
+        return _blocked("UNPROTECTED_SHARES_PRESENT")
+    fixed_stops = [order for order in cover if _order_type_text(order) != _TRAILING_STOP_ORDER_TYPE]
+    if len(cover) != 1 or len(fixed_stops) != 1:
+        return _blocked("NO_SINGLE_FIXED_PROTECTIVE_STOP")
+    stop_order = fixed_stops[0]
+
+    if asset_policy is None:
+        try:
+            asset_policy = _get_or_fetch_asset_margin_policy(
+                broker, sym, guard.side, asset_cache=asset_cache
+            )
+        except (APIError, OSError) as exc:
+            return _blocked(f"ASSET_UNREADABLE_HTTP_{getattr(exc, 'status_code', 'IO')}")
+
+    if already_realized_pnl_usd is not None:
+        eff_realized = already_realized_pnl_usd
+    else:
+        snap = lane.margin_snapshot
+        realized_from_equity = min(Decimal("0"), snap.equity_usd - lane.start_equity)
+        realized_from_breaker = min(
+            Decimal("0"), getattr(lane.breaker, "realized_pnl", Decimal("0"))
+        )
+        eff_realized = min(realized_from_equity, realized_from_breaker)
+
+    pyramid_req = conviction.HouseMoneyPyramidInput(
+        symbol=sym,
+        side=guard.side,
+        session="RTH",
+        equity_usd=lane.margin_snapshot.equity_usd,
+        start_equity_usd=lane.start_equity,
+        existing_qty=existing_qty,
+        avg_entry_price=avg_entry_price,
+        current_price=quote_price,
+        current_stop_price=guard.stop,
+        current_lock_tier=guard.lock_tier,
+        unprotected_shares_count=unprotected_shares_count,
+        already_realized_pnl_usd=eff_realized,
+        macro_regime=macro_literal,
+        crash_detected=eff_crash,
+        stress_vix_level=eff_vix,
+        research_conviction_score=eff_conv,
+        target_vol_annual=eff_tvol,
+        realized_vol_annual=eff_rvol,
+        natr_pct=guard.natr,
+        spread_bps=eff_spread,
+        minute_of_day_et=minute_et,
+        is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
+    )
+    plan = conviction.evaluate_house_money_pyramid_tranche(
+        pyramid_req,
+        margin_snapshot=lane.margin_snapshot,
+        asset_policy=asset_policy,
+        drawdown_breaker=lane.breaker,
+        rate_budget=lane.rate_budget,
+        now_s=now_utc.timestamp(),
+    )
+    if not plan.allowed or plan.add_qty < 1:
+        return _blocked(plan.blocked_reason or "PYRAMID_NOT_ALLOWED", plan=plan)
+
+    add_qty = plan.add_qty
+    if capital_step is not None:
+        if capital_step["risk_qty_fraction"] is not None:
+            add_qty = int(
+                (Decimal(add_qty) * capital_step["risk_qty_fraction"]).to_integral_value(
+                    rounding=ROUND_FLOOR
+                )
+            )
+        if capital_step["max_qty"] is not None:
+            add_qty = min(add_qty, max(0, capital_step["max_qty"] - existing_qty))
+        if add_qty < 1:
+            return _blocked("CAPITAL_LADDER_CAPPED", plan=plan)
+
+    with lane._budget_lock:
+        can_cancel_and_reattach = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True)
+    if not can_cancel_and_reattach:
+        return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_EXHAUSTED", plan=plan)
+
+    stop_side = OrderSide.SELL if guard.side == "LONG" else OrderSide.BUY
+    try:
+        lane.broker_cancel(stop_order.id)
+    except APIError as exc:
+        if exc.status_code == 422:
+            return _blocked("STOP_CANCEL_DEFERRED_422", plan=plan)
+        return _blocked(f"STOP_CANCEL_HTTP_{exc.status_code}", plan=plan)
+
+    post_cancel_orders = _read_open_orders(broker)
+    if post_cancel_orders is None or any(
+        str(getattr(o, "symbol", "") or "").strip().upper() == sym
+        and _enum_text(getattr(o, "side", "")) == exit_side
+        and _enum_text(getattr(o, "status", "")) not in TERMINAL
+        and (str(getattr(o, "id", "") or "") == str(stop_order.id) or _is_resting_cover_stop(o))
+        for o in post_cancel_orders
+    ):
+        return _blocked("STOP_CANCEL_DEFERRED", plan=plan)
+
+    limit_px = engine.compute_collared_entry_limit_price(
+        quote_price, guard.side, RTH_ENTRY_COLLAR_PCT
+    )
+    add_cid = f"noesis-pyr-{guard._order_id_stem()}-{uuid4().hex[:8]}"
+    add_req = LimitOrderRequest(
+        symbol=sym,
+        qty=add_qty,
+        side=OrderSide.BUY if guard.side == "LONG" else OrderSide.SELL,
+        limit_price=float(limit_px),
+        time_in_force=TimeInForce.IOC,
+        client_order_id=add_cid,
+    )
+    try:
+        add_order = lane.submit_house_money_pyramid_entry(
+            add_req, entry_authority=authority, leg_merit=leg_merit
+        )
+    except (APIError, PermissionError, ValueError) as exc:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        code = getattr(exc, "status_code", None)
+        reason = (
+            f"PYRAMID_ENTRY_REFUSED_HTTP_{code}" if code is not None else "PYRAMID_ENTRY_REFUSED"
+        )
+        return _blocked(reason, plan=plan)
+    except Exception:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        raise
+
+    try:
+        updated_pos = broker.get_open_position(sym)
+    except APIError:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        return _blocked("PYRAMID_POSITION_UNREADABLE", plan=plan)
+
+    updated_parsed = _parse_position_for_adoption(updated_pos)
+    new_whole_qty = (
+        int(updated_parsed[2].to_integral_value(rounding=ROUND_FLOOR))
+        if updated_parsed is not None
+        else existing_qty
+    )
+    new_avg_px = updated_parsed[3] if updated_parsed is not None else avg_entry_price
+
+    if new_whole_qty <= existing_qty:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        return _blocked("PYRAMID_IOC_UNFILLED", plan=plan)
+
+    better = max if guard.side == "LONG" else min
+    guard.stop = better(guard.stop, plan.pooled_stop_price)
+    guard._synthetic_parent = True
+    guard.parent = SimpleNamespace(
+        id=str(getattr(guard.parent, "id", "") or guard.client_id),
+        status=SimpleNamespace(value="filled"),
+        filled_qty=str(new_whole_qty),
+        filled_avg_price=str(new_avg_px),
+    )
+    guard.last_pyramid_mono = time.monotonic()
+    guard.last_heartbeat_mono = guard.last_pyramid_mono
+    guard.save()
+    if lane.duckdb_path.is_file():
+        with open_bounded_duckdb(lane.duckdb_path) as db:
+            _ensure_entry_decisions_table(db)
+            db.execute(
+                "UPDATE paper_entry_decisions SET entry_qty=? "
+                "WHERE client_order_id=? AND closed_at IS NULL",
+                (new_whole_qty, guard.client_id),
+            )
+    lane.counters["house_money_pyramids"] = lane.counters.get("house_money_pyramids", 0) + 1
+    lane.counters["orders_submitted"] = lane.counters.get("orders_submitted", 0) + 1
+
+    pooled_stop_req = StopOrderRequest(
+        symbol=sym,
+        qty=new_whole_qty,
+        side=stop_side,
+        stop_price=float(guard.stop),
+        time_in_force=TimeInForce.GTC,
+        client_order_id=guard._next_stop_client_id(),
+    )
+    try:
+        attached_stop = lane.broker_submit(pooled_stop_req, intent="PROTECTIVE")
+    except APIError as exc:
+        guard._note_protection_fault(f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}", exc)
+        return {
+            "ok": False,
+            "allowed": True,
+            "reason": f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}",
+            "symbol": sym,
+            "add_qty": new_whole_qty - existing_qty,
+            "total_qty_after": new_whole_qty,
+            "pooled_stop_price": str(guard.stop),
+            "plan": plan,
+        }
+
+    guard.child = _normalize_broker_stop_child(
+        attached_stop, symbol=sym, exit_side=exit_side, stop_price=guard.stop
+    )
+    guard.last_stop_replace_mono = time.monotonic()
+    guard._reset_stop_attach_backoff()
+    add_oid = str(getattr(add_order, "id", "") or "")
+    if add_oid:
+        add_raw_st = getattr(add_order, "status", "submitted")
+        add_st = str(getattr(add_raw_st, "value", add_raw_st) or "submitted")
+        lane._record_order(
+            (
+                now_utc.isoformat(),
+                lane.account,
+                lane.profile["lane_id"],
+                add_oid,
+                sym,
+                guard.side,
+                float(new_whole_qty - existing_qty),
+                "PYRAMID_IOC_LIMIT",
+                float(limit_px),
+                float(guard.stop),
+                session,
+                add_st,
+                0.0,
+            )
+        )
+    return {
+        "ok": True,
+        "allowed": True,
+        "reason": "PYRAMID_EXECUTED",
+        "symbol": sym,
+        "add_qty": new_whole_qty - existing_qty,
+        "total_qty_after": new_whole_qty,
+        "pooled_stop_price": str(guard.stop),
+        "requires_eod_regt_trim": Decimal(new_whole_qty) * quote_price
+        > lane.margin_snapshot.equity_usd * conviction.DEFAULT_REGT_OVERNIGHT_MULT,
+        "plan": plan,
     }
 
 
@@ -5090,6 +5969,8 @@ def run_execution(
     cached_ledger_sig: tuple[object, ...] | None = None
     # Live only: symbol -> why its scanner candidate is held (a quiet HOLD, never a fault).
     entry_holds: dict[str, str] = {}
+    entry_capital_steps: dict[str, dict[str, Any]] = {}
+    asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
     hold_reason_detail: dict[str, dict[str, Any]] = {}
     next_mover_rotation_queue: list[dict[str, Any]] = []
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
@@ -5223,10 +6104,14 @@ def run_execution(
         A paper lane is never held here.
         """
         if lane.environment != "LIVE":
+            entry_capital_steps.pop(sym, None)
             return False, "AUTONOMOUS", False
         resolved_authority: EntryAuthority = "AUTONOMOUS"
         resolved_merit = False
+        merit_detail: dict[str, Any] | None = None
+        merit_leg: str | None = None
         if intent is None:
+            entry_capital_steps.pop(sym, None)
             if _symbol_has_owner_lineage(lane, sym):
                 resolved_authority = "OWNER_LINEAGE"
                 try:
@@ -5247,21 +6132,28 @@ def run_execution(
         else:
             try:
                 if intent == "AUTONOMOUS_ENTRY":
-                    leg = (
+                    merit_leg = (
                         live_merit.leg_of_entry(side, origin)
                         if side is not None and origin is not None
                         else (side if side in live_merit.LEGS else None)
                     )
-                    if leg is not None:
-                        resolved_merit, _ = evaluate_live_tier3_leg_merit(
-                            evidence_dir, manifest_dir, leg, now_utc=now_utc
+                    if merit_leg is not None:
+                        resolved_merit, merit_detail = evaluate_live_tier3_leg_merit(
+                            evidence_dir, manifest_dir, merit_leg, now_utc=now_utc
                         )
                 reason = lane.entry_hold_reason(intent, leg_merit=resolved_merit)
             except Exception:
                 reason = "HOLD_ENTRY_CHECK_FAILED"
+            if reason is None and intent == "AUTONOMOUS_ENTRY" and resolved_merit:
+                capital_step = _extract_valid_capital_step(merit_detail, merit_leg)
+                if capital_step is None:
+                    reason = "HOLD_LIVE_CAPITAL_STEP_INVALID"
+                else:
+                    entry_capital_steps[sym] = capital_step
         if reason is None:
             entry_holds.pop(sym, None)
             return False, resolved_authority, resolved_merit
+        entry_capital_steps.pop(sym, None)
         entry_holds[sym] = reason
         return True, resolved_authority, False
 
@@ -5307,6 +6199,16 @@ def run_execution(
                         cand_sp = Decimal(str(raw_sp))
                         if cand_sp.is_finite() and cand_sp >= Decimal("0"):
                             guard.spread_bps = cand_sp
+                _sync_guard_pyramid_metadata(
+                    guard,
+                    macro_regime=(
+                        cached_scan_doc.get("macro_regime", {}).get("regime")
+                        if isinstance(cached_scan_doc, Mapping)
+                        and isinstance(cached_scan_doc.get("macro_regime"), Mapping)
+                        else None
+                    ),
+                    row_meta=row_meta if isinstance(row_meta, Mapping) else None,
+                )
                 cal_raw = (
                     row_meta.get("min_trailing_pct")
                     if isinstance(row_meta, dict) and row_meta.get("min_trailing_pct") is not None
@@ -5757,7 +6659,11 @@ def run_execution(
             generation_utc=scan_ts,
         )
         for guard in guards.values():
-            if guard.reverse_flatten and guard.reverse_candidate is None:
+            if (
+                guard.reverse_flatten
+                and guard.reverse_candidate is None
+                and guard.regt_trim_target_qty != 0
+            ):
                 entry_ref = guard._reference_entry_price() or guard.initial
                 row_px = rows.get(guard.symbol, {}).get("last_price")
                 trig_px = (
@@ -6051,6 +6957,17 @@ def run_execution(
                     actionable=True,
                 )
             candidates.setdefault(sym, (lane, target, side, origin))
+        raw_macro_doc = doc.get("macro_regime")
+        macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
+        macro_vix = _macro_stress_vix(macro_doc)
+        for g_sym, guard in guards.items():
+            _sync_guard_pyramid_metadata(
+                guard,
+                macro_regime=macro_regime,
+                stress_vix_level=macro_vix,
+                crash_detected=bool(macro_doc.get("crash_detected", False)),
+                row_meta=rows.get(g_sym),
+            )
         active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
         last = last_feed_trade.get(active_feed)
         report(
@@ -6071,16 +6988,67 @@ def run_execution(
         if sym in guards:
             # R2: a guard acts on any print that is not older than the last one it saw. No
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
+            guard = guards[sym]
+            now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
             if drive_guard_price(
-                guards[sym],
+                guard,
                 Decimal(str(trade.price)),
                 session,
                 trade_ts=trade.timestamp,
-                now_utc=datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000),
+                now_utc=now_et_dt,
             ):
                 stamp = _as_utc(trade.timestamp)
                 if stamp is not None:
                     last_feed_trade[feed] = max(stamp, last_feed_trade.get(feed, stamp))
+            if (
+                session == "RTH"
+                and not entry_hold["held"]
+                and not clock_state["entries_blocked"]
+                and not guard.triggered
+                and not guard.reverse_flatten
+                and not guard.lifecycle_closed
+                and not guard.protection_fault_code
+                and guard.regt_trim_target_qty is None
+                and guard.lane.margin_snapshot is not None
+                and guard.lock_tier >= 1
+                and coverage_summary.get("unprotected_shares_count", 0) == 0
+                and _minute_of_day_et(now_et_dt) < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
+                and time.monotonic() - guard.last_pyramid_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
+                and time.monotonic() - guard.last_stop_replace_mono
+                >= STOP_REPLACE_MIN_INTERVAL_SECS
+            ):
+                pyr_price = Decimal(str(trade.price))
+                pyr_spread = guard.spread_bps
+                get_quote = getattr(data, "get_stock_latest_quote", None)
+                if callable(get_quote):
+                    try:
+                        q_resp = get_quote(
+                            StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
+                        )
+                        q_obj = q_resp.get(sym) if isinstance(q_resp, Mapping) else None
+                        if q_obj is not None:
+                            q_bid = Decimal(str(q_obj.bid_price))
+                            q_ask = Decimal(str(q_obj.ask_price))
+                            if Decimal("0") < q_bid <= q_ask:
+                                pyr_price = q_ask if guard.side == "LONG" else q_bid
+                                pyr_spread = (q_ask - q_bid) * Decimal("20000") / (q_bid + q_ask)
+                    except Exception:  # noqa: BLE001
+                        LOG.debug("Pyramid quote lookup fallback for %s", sym)
+                execute_house_money_pyramid_tranche(
+                    guard.lane,
+                    guard,
+                    session=session,
+                    now_utc=now_et_dt,
+                    quote_price=pyr_price,
+                    spread_bps=pyr_spread,
+                    asset_cache=asset_policy_cache,
+                    evidence_dir=evidence_dir,
+                    manifest_dir=manifest_dir,
+                    unprotected_shares_count=int(
+                        coverage_summary.get("unprotected_shares_count", 0)
+                    ),
+                    entry_hold_held=bool(entry_hold["held"]),
+                )
             report("SUPERVISING")
             return
         # Entries only: the wall-clock freshness gate stays.
@@ -6309,6 +7277,15 @@ def run_execution(
         )
         if held_submit:
             return
+        ladder_max_qty: int | None = None
+        ladder_risk_fraction: Decimal | None = None
+        if is_live and resolved_authority == "AUTONOMOUS":
+            step_cap = entry_capital_steps.get(sym)
+            if step_cap is None:
+                entry_holds[sym] = "HOLD_LIVE_CAPITAL_STEP_INVALID"
+                return
+            ladder_max_qty = step_cap["max_qty"]
+            ladder_risk_fraction = step_cap["risk_qty_fraction"]
         entry_plan = None
         if not is_live:
             source_bar = row["_source_row"].get("bar_close_utc")
@@ -6363,7 +7340,12 @@ def run_execution(
                 ),
                 entry_authority=resolved_authority,
                 leg_merit=resolved_merit,
-                max_qty=submit_max_qty,
+                max_qty=(
+                    min(submit_max_qty, ladder_max_qty)
+                    if submit_max_qty is not None and ladder_max_qty is not None
+                    else (submit_max_qty if submit_max_qty is not None else ladder_max_qty)
+                ),
+                risk_qty_fraction=ladder_risk_fraction,
                 entry_plan=entry_plan,
                 asset_margin_policy=conviction.extract_asset_margin_policy(
                     asset, side=side, symbol=sym
@@ -6428,6 +7410,21 @@ def run_execution(
                 spread_bps=entry_spread_bps,
                 calibrated_min_trailing_pct=entry_cal_trail,
                 entry_origin=submit_origin,
+            )
+            macro_doc_entry = (
+                cached_scan_doc.get("macro_regime")
+                if isinstance(cached_scan_doc, Mapping)
+                and isinstance(cached_scan_doc.get("macro_regime"), Mapping)
+                else {}
+            )
+            _sync_guard_pyramid_metadata(
+                guards[sym],
+                macro_regime=(macro_doc_entry.get("regime") if macro_doc_entry else None),
+                stress_vix_level=_macro_stress_vix(macro_doc_entry),
+                crash_detected=(
+                    bool(macro_doc_entry.get("crash_detected", False)) if macro_doc_entry else None
+                ),
+                row_meta=row,
             )
             guards[sym].fetch()
             if session == "RTH":
@@ -6700,9 +7697,30 @@ def run_execution(
                         ):
                             reconcile_requested.clear()
                             last_stop_coverage = time.monotonic()
+                            reconcile_now = datetime.now(UTC)
+                            reconcile_sess = current_session()
+                            try:
+                                trim_now_et = reconcile_now + timedelta(
+                                    microseconds=clock_offset_ns // 1000
+                                )
+                                if (
+                                    reconcile_sess == "RTH"
+                                    and _minute_of_day_et(trim_now_et)
+                                    >= conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
+                                ):
+                                    reconcile_eod_regt_trims(
+                                        farm,
+                                        guards,
+                                        session=reconcile_sess,
+                                        now_utc=trim_now_et,
+                                        asset_cache=asset_policy_cache,
+                                    )
+                            except Exception:
+                                supervision_faults["reconcile"] += 1
+                                LOG.exception("EOD Reg-T trim reconcile failed")
                             try:
                                 _reconcile_stop_coverage(
-                                    datetime.now(UTC), current_session(), forced=forced
+                                    reconcile_now, reconcile_sess, forced=forced
                                 )
                             except Exception:
                                 stop_coverage_faults += 1

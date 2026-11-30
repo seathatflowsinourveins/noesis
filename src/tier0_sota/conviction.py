@@ -1173,6 +1173,16 @@ def extract_broker_margin_snapshot(account: Any) -> BrokerMarginSnapshot | None:
     )
 
 
+def _extract_deprecated_asset_mmr(asset: Any) -> Decimal | None:
+    """Read legacy ``maintenance_margin_requirement`` without Pydantic DeprecationWarning."""
+    fields_set = getattr(asset, "model_fields_set", None)
+    if isinstance(fields_set, (set, frozenset)):
+        if "maintenance_margin_requirement" not in fields_set:
+            return None
+        return _parse_decimal_opt(vars(asset).get("maintenance_margin_requirement"))
+    return _parse_decimal_opt(getattr(asset, "maintenance_margin_requirement", None))
+
+
 def extract_asset_margin_policy(
     asset: Any,
     *,
@@ -1201,7 +1211,7 @@ def extract_asset_margin_policy(
             _parse_decimal_opt(getattr(asset, primary_attr, None)) if asset is not None else None
         )
         if parsed_mmr is None and asset is not None:
-            parsed_mmr = _parse_decimal_opt(getattr(asset, "maintenance_margin_requirement", None))
+            parsed_mmr = _extract_deprecated_asset_mmr(asset)
         if parsed_mmr is None:
             broker_mmr = DEFAULT_STANDARD_LONG_MMR if side == "LONG" else DEFAULT_STANDARD_SHORT_MMR
         else:
