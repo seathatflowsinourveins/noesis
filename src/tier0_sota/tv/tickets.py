@@ -4411,7 +4411,7 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
                 "| Non-Noise Min-Trail | Decisive / Quality / Scaled Size | Category / TV Rating "
                 "| TRF / Source | 24/5 Order Mechanism | Engine Adopt / Lane |"
             ),
-            "|---|---|---|---|---:|---:|---:|---:|---|---|---|---|---|---:|---|---|",
+            "|---|---|---|---|---:|---:|---:|---:|---|---|---|---|---:|---|---|",
         ]
     )
     if not cards:
@@ -7537,7 +7537,15 @@ def build_tv_alert_and_screener_blueprints(
         if not csym or csym in seen_bp_syms:
             continue
         seen_bp_syms.add(csym)
-        cpx = Decimal(str(round(_opt_float(cand.get("last_price"), min_val=0.01) or focus_px, 4)))
+        cand_px_f = next(
+            (
+                px_v
+                for px_k in ("last_price", "entry_price", "trigger_price", "price")
+                if (px_v := _opt_float(cand.get(px_k), min_val=0.01)) is not None
+            ),
+            focus_px,
+        )
+        cpx = Decimal(str(round(cand_px_f, 4)))
         cside = str(cand.get("side") or "BUY").strip().upper()
         cdec = _resolve_row_decisive_metrics(
             cand,

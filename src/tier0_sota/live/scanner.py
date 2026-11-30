@@ -1789,9 +1789,12 @@ def evaluate_decisive_moment_and_quality(
 
     raw_mtf = meta.get("mtf_summary")
     mtf_map: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
-    mtf_score_raw = _safe_finite(
-        mtf_map.get("mtf_alignment_score") or meta.get("mtf_alignment_score")
+    raw_mtf_sc = (
+        mtf_map.get("mtf_alignment_score")
+        if mtf_map.get("mtf_alignment_score") is not None
+        else meta.get("mtf_alignment_score")
     )
+    mtf_score_raw = _safe_finite(raw_mtf_sc)
     aligned_n_raw = (
         mtf_map.get("intervals_aligned_long")
         if eff_side == "BUY"
@@ -2206,12 +2209,27 @@ def compute_first_hint_unusual_volume_movers(
             "ranking_reason": row.get("ranking_reason"),
             "market_feed_reason": row.get("market_feed_reason"),
         }
+        dec_input = dict(record)
+        for fwd_key in (
+            "liquidity_tier",
+            "technical_alignment_score",
+            "peak_confirmed",
+            "oversold_climax_confirmed",
+            "potential_category",
+            "setup_signal",
+            "setup_archetype",
+            "avwap_reclaim",
+            "unusual_volume_buildup",
+            "first_hint_uv_ignition",
+            "adverse_selection_watch",
+            "adverse_selection_blocked",
+            "is_flagship_liquid",
+            "hidden_vol_ratio",
+        ):
+            if row.get(fwd_key) is not None:
+                dec_input[fwd_key] = row.get(fwd_key)
         dec = evaluate_decisive_moment_and_quality(
-            record
-            | {
-                "liquidity_tier": row.get("liquidity_tier"),
-                "technical_alignment_score": row.get("technical_alignment_score"),
-            },
+            dec_input,
             mtf_sync=market_indicator_mtf_sync,
             side=side,
         )

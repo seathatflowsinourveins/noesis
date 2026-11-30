@@ -514,6 +514,28 @@ emit_alert_json(string sig_side, float trig_px, float stp_px) =>
         ",\"data_source\":\"tradingview_pine_v6\"}"
     )
 
+// Decisive-Moment Scoring & False-Alarm Disarm Gate (declared before Section 10 execution)
+bool  strat_mtf_1m_up   = close > ema_slow
+int   strat_mtf_bull_n  = (strat_mtf_1m_up ? 1 : 0) + (mtf_5m_up ? 1 : 0) + (mtf_15m_up ? 1 : 0) + (mtf_1h_up ? 1 : 0) + (mtf_d_up ? 1 : 0)
+int   strat_mtf_bear_n  = 5 - strat_mtf_bull_n
+bool  strat_liq_ok      = day_dvol_m >= 5.0 or dollar_vol >= 500000.0
+bool  strat_bear_dir    = short_rev_raw or peak_confirmed or short_crash_align
+int   strat_mtf_aligned = strat_bear_dir ? strat_mtf_bear_n : strat_mtf_bull_n
+float strat_mtf_pts     = math.min(35.0, strat_mtf_aligned * 7.0)
+float strat_uv_pts      = math.min(25.0, (rvol >= 2.5 ? 12.0 : rvol >= 1.5 ? 7.0 : 0.0) + (vol_buildup_ratio >= i_uv_vel_min ? 7.0 : 0.0) + (hidden_vol_ratio >= 1.8 ? 6.0 : 0.0))
+float strat_struct_pts  = (first_hint_uv_ignition or vcp_breakout or ep_momentum_burst or exhaustion_hammer or long_extreme_rev or peak_confirmed or short_crash_align) ? 25.0 : first_hint_vwap_ok ? 12.0 : 0.0
+float strat_reg_pts     = strat_liq_ok ? (eff_regime != 0 ? 15.0 : 10.0) : 0.0
+float decisive_score    = math.min(100.0, strat_mtf_pts + strat_uv_pts + strat_struct_pts + strat_reg_pts)
+bool  strat_raw_cand    = barstate.isconfirmed and (long_rev_raw or short_rev_raw or first_hint_uv_ignition or peak_confirmed) and decisive_score >= i_decisive_min_score and strat_liq_ok
+int   bars_since_dec    = ta.barssince(strat_raw_cand[1])
+bool  dec_cooldown_ok   = na(bars_since_dec) or bars_since_dec >= i_alert_cooldown_bars
+bool  dec_gate_ok       = decisive_score >= i_decisive_min_score and strat_liq_ok and dec_cooldown_ok
+bool  dec_long_mv       = barstate.isconfirmed and (first_hint_uv_ignition or vcp_breakout or ep_momentum_burst or premarket_ignition) and dec_gate_ok
+bool  dec_short_mv      = barstate.isconfirmed and short_crash_align and not peak_confirmed and dec_gate_ok
+bool  dec_long_rev      = barstate.isconfirmed and (exhaustion_hammer or long_extreme_rev or hidden_vol_bull) and dec_gate_ok
+bool  dec_short_rev     = barstate.isconfirmed and (peak_confirmed or short_peak_rev) and dec_gate_ok
+int   decisive_signal   = dec_long_mv ? 2 : dec_short_mv ? -2 : dec_long_rev ? 1 : dec_short_rev ? -1 : 0
+
 // ── 10. Latched -1.50% Session Drawdown Fuse & Strategy Execution Engine ────
 var int   last_sess_day   = na
 var float day_start_eq    = na
@@ -729,27 +751,6 @@ plotshape(peak_hit_exhaustion,    title="Peak-Hit Climax Reverse",  style=shape.
 plot(first_hint_uv_ignition ? 1.0 : 0.0, title="T0_PINE_SCREENER_FIRST_HINT", color=color.aqua, display=display.data_window)
 plot(hidden_vol_bull ? 1.0 : 0.0,        title="T0_PINE_SCREENER_DP_ABSORB",  color=color.lime, display=display.data_window)
 plot(peak_confirmed ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   color=color.fuchsia, display=display.data_window)
-
-bool strat_mtf_1m_up   = close > ema_slow
-int  strat_mtf_bull_n  = (strat_mtf_1m_up ? 1 : 0) + (mtf_5m_up ? 1 : 0) + (mtf_15m_up ? 1 : 0) + (mtf_1h_up ? 1 : 0) + (mtf_d_up ? 1 : 0)
-int  strat_mtf_bear_n  = 5 - strat_mtf_bull_n
-bool strat_liq_ok      = day_dvol_m >= 5.0 or dollar_vol >= 500000.0
-bool strat_bear_dir    = short_rev_raw or peak_confirmed or short_crash_align
-int  strat_mtf_aligned = strat_bear_dir ? strat_mtf_bear_n : strat_mtf_bull_n
-float strat_mtf_pts    = math.min(35.0, strat_mtf_aligned * 7.0)
-float strat_uv_pts     = math.min(25.0, (rvol >= 2.5 ? 12.0 : rvol >= 1.5 ? 7.0 : 0.0) + (vol_buildup_ratio >= i_uv_vel_min ? 7.0 : 0.0) + (hidden_vol_ratio >= 1.8 ? 6.0 : 0.0))
-float strat_struct_pts = (first_hint_uv_ignition or vcp_breakout or ep_momentum_burst or exhaustion_hammer or long_extreme_rev or peak_confirmed or short_crash_align) ? 25.0 : first_hint_vwap_ok ? 12.0 : 0.0
-float strat_reg_pts    = strat_liq_ok ? (eff_regime != 0 ? 15.0 : 10.0) : 0.0
-float decisive_score   = math.min(100.0, strat_mtf_pts + strat_uv_pts + strat_struct_pts + strat_reg_pts)
-bool  strat_raw_cand   = barstate.isconfirmed and (long_rev_raw or short_rev_raw or first_hint_uv_ignition or peak_confirmed) and decisive_score >= i_decisive_min_score and strat_liq_ok
-int   bars_since_dec   = ta.barssince(strat_raw_cand[1])
-bool  dec_cooldown_ok  = na(bars_since_dec) or bars_since_dec >= i_alert_cooldown_bars
-bool  dec_gate_ok      = decisive_score >= i_decisive_min_score and strat_liq_ok and dec_cooldown_ok
-bool  dec_long_mv      = barstate.isconfirmed and (first_hint_uv_ignition or vcp_breakout or ep_momentum_burst or premarket_ignition) and dec_gate_ok
-bool  dec_short_mv     = barstate.isconfirmed and short_crash_align and not peak_confirmed and dec_gate_ok
-bool  dec_long_rev     = barstate.isconfirmed and (exhaustion_hammer or long_extreme_rev or hidden_vol_bull) and dec_gate_ok
-bool  dec_short_rev    = barstate.isconfirmed and (peak_confirmed or short_peak_rev) and dec_gate_ok
-int   decisive_signal  = dec_long_mv ? 2 : dec_short_mv ? -2 : dec_long_rev ? 1 : dec_short_rev ? -1 : 0
 
 plot(decisive_score,         title="T0_PINE_SCREENER_DECISIVE_SCORE",  color=color.yellow, display=display.data_window)
 plot(float(decisive_signal), title="T0_PINE_SCREENER_DECISIVE_SIGNAL", color=color.lime,   display=display.data_window)

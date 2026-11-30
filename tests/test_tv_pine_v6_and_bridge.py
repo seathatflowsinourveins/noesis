@@ -104,6 +104,13 @@ def test_pine_v6_first_hint_screener_plots_and_invariants() -> None:
 
     strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
     assert "alertcondition(" not in strat_src
+    decl_match = re.search(r"bool\s+dec_gate_ok\s*=", strat_src)
+    use_match = re.search(r"dec_gate_ok\)", strat_src)
+    assert decl_match is not None and use_match is not None
+    assert decl_match.start() < use_match.start()
+
+    reg_src = (PINE_DIR / "tier0_market_regime.pine").read_text(encoding="utf-8")
+    assert "(not i_disarm_low_quality_alerts or reg_cooldown_ok)" in reg_src
 
 
 def test_pine_v6_mtf_1m_to_1d_sync_hud() -> None:

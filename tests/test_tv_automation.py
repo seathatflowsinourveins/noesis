@@ -5089,3 +5089,46 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
     assert "`qty=1`" in cards_md
     assert "Decisive / Quality / Scaled Size" in cards_md
     assert f"`{nvda['recommended_qty_25k']}`/`{nvda['recommended_qty_100k']}` sh" in cards_md
+
+    # Verify exact 15-column GFM table alignment across header, separator, and rows (plus empty).
+    card_sec = cards_md.split("## Per-Symbol TradingView Order Panel Cards", 1)[1].split(
+        "## 1-Click Native TradingView", 1
+    )[0]
+    table_lines = [ln for ln in card_sec.splitlines() if ln.startswith("|")]
+    assert len(table_lines) >= 3
+    for ln in table_lines:
+        assert ln.count("|") - 1 == 15, f"Expected 15 GFM columns, got: {ln}"
+    empty_md = render_order_preset_cards_markdown({"symbol_order_cards": []})
+    empty_sec = empty_md.split("## Per-Symbol TradingView Order Panel Cards", 1)[1].split(
+        "## 1-Click Native TradingView", 1
+    )[0]
+    for ln in [row for row in empty_sec.splitlines() if row.startswith("|")]:
+        assert ln.count("|") - 1 == 15
+
+    # Small-cap ticket using entry_price=$6 must NOT inherit NVDA focus_px=$135.
+    from tier0_sota.tv.tickets import build_tv_alert_and_screener_blueprints
+
+    abp = build_tv_alert_and_screener_blueprints(
+        {
+            "venue": "ALPACA",
+            "tickets": [
+                {
+                    "symbol": "PENY",
+                    "side": "BUY",
+                    "entry_price": 6.0,
+                    "rvol": 4.5,
+                    "dollar_vol": 25_000_000.0,
+                    "spread_bps": 6.0,
+                    "daily_change_pct": 5.0,
+                    "darkpool_trf_ratio": 0.48,
+                    "vwap_dist_pct": 1.0,
+                    "technical_alignment_score": 82.0,
+                    "mtf_summary": {"intervals_aligned_long": 5, "mtf_alignment_score": 92.0},
+                }
+            ],
+        },
+        now_utc=now_utc,
+    )
+    peny_rows = [c for c in abp["decisive_candidates"] if c["symbol"] == "PENY"]
+    assert len(peny_rows) == 1
+    assert peny_rows[0]["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"

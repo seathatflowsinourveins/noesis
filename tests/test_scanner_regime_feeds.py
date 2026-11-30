@@ -787,3 +787,47 @@ def test_decisive_moment_quality_tiers_and_disarm_matrix() -> None:
     assert rev_short["decisive_setup_mode"] == "MTF_DECISIVE_REVERSE_SHORT"
     assert rev_short["decisive_confidence_score"] >= 70.0
     assert rev_short["recommended_cash_alloc_pct"] in {10.0, 12.0, 20.0}
+
+    # Exact 0.0 mtf_alignment_score is 5/5 bearish (must NOT be treated as falsy -> 50.0).
+    bear_zero = evaluate_decisive_moment_and_quality(
+        {
+            "symbol": "NVDA",
+            "side": "SELL",
+            "last_price": 130.0,
+            "daily_change_pct": -4.5,
+            "tod_rvol": 4.8,
+            "dollar_vol": 400_000_000.0,
+            "spread_bps": 4.0,
+            "darkpool_trf_ratio": 0.48,
+            "vwap_dist_pct": -1.2,
+            "mtf_summary": {
+                "intervals_aligned_short": 5,
+                "mtf_alignment_score": 0.0,
+                "mtf_sync_state": "STRONG_SHORT",
+            },
+        }
+    )
+    assert bear_zero["confidence_tier"] == "DECISIVE_TIER_S"
+    assert bear_zero["decisive_confidence_score"] >= 85.0
+
+    # compute_first_hint_unusual_volume_movers forwards reversal & adverse flags cleanly.
+    fh_rev, _, _ = compute_first_hint_unusual_volume_movers(
+        [
+            {
+                "symbol": "AMD",
+                "exchange": "NASDAQ",
+                "last_price": 150.0,
+                "daily_change_pct": -4.0,
+                "dollar_vol": 180_000_000.0,
+                "spread_bps": 6.0,
+                "tod_rvol": 4.2,
+                "peak_confirmed": True,
+                "potential_category": "PARABOLIC_PEAK_REVERSAL",
+                "mtf_summary": {"intervals_aligned_short": 4, "mtf_alignment_score": 0.0},
+            }
+        ],
+        market_indicator_mtf_sync={"mtf_sync_state": "STRONG_LONG"},
+    )
+    assert len(fh_rev) == 1
+    assert fh_rev[0]["decisive_setup_mode"] == "MTF_DECISIVE_REVERSE_SHORT"
+    assert fh_rev[0]["disarm_reasons"] == []
