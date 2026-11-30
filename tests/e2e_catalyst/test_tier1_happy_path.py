@@ -643,7 +643,7 @@ def test_t1_f4_05_dagster_asset_materialization_and_sqlglot_duckdb_store(
     feeds_mod = require_module("tier0_sota.catalyst_feeds", reason="M2 DuckDB store input")
     defs_mod = require_module("tier0_sota.definitions", reason="Dagster Definitions")
     defs_obj = require_attr(defs_mod, "defs")
-    asset_keys = {str(k) for k in defs_obj.resolve_asset_graph().all_asset_keys}
+    asset_keys = {k.to_user_string() for k in defs_obj.resolve_asset_graph().get_all_asset_keys()}
     assert any("catalyst" in k.lower() for k in asset_keys), (
         f"Expected catalyst asset in Dagster Definitions, got {sorted(asset_keys)[:10]}"
     )
