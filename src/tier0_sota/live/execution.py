@@ -1251,6 +1251,8 @@ class Guard:
     conviction_score: Decimal | None = None
     realized_vol_annual: Decimal | None = None
     target_vol_annual: Decimal = Decimal("0.20")
+    reconcile_reverse_decision: dict[str, Any] | None = None
+    reconcile_context: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -1525,6 +1527,211 @@ class Guard:
         self.on_price(price, session)
         return cand
 
+    def _reconcile_state_payload(self) -> str | None:
+        if (
+            self.reconcile_reverse_decision is None
+            and self.reverse_candidate is None
+            and self.reconcile_context is None
+            and not self.reverse_flatten
+            and not self.peak_reverse_armed
+        ):
+            return None
+        return json.dumps(
+            {
+                "reconcile_reverse_decision": self.reconcile_reverse_decision,
+                "reverse_candidate": self.reverse_candidate,
+                "reverse_flatten": bool(self.reverse_flatten),
+                "peak_reverse_armed": bool(self.peak_reverse_armed),
+                "reconcile_context": self.reconcile_context,
+            },
+            default=str,
+        )
+
+    def _apply_reconcile_state_payload(self, raw: Any) -> None:
+        if not raw or not isinstance(raw, str):
+            return
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(parsed, Mapping):
+            return
+        rev_dec = parsed.get("reconcile_reverse_decision")
+        if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
+            self.reconcile_reverse_decision = dict(rev_dec)
+        rev_cand = parsed.get("reverse_candidate")
+        if self.reverse_candidate is None and isinstance(rev_cand, Mapping):
+            self.reverse_candidate = dict(rev_cand)
+        rev_ctx = parsed.get("reconcile_context")
+        if self.reconcile_context is None and isinstance(rev_ctx, Mapping):
+            self.reconcile_context = dict(rev_ctx)
+        self.reverse_flatten = bool(self.reverse_flatten or parsed.get("reverse_flatten"))
+        self.peak_reverse_armed = bool(self.peak_reverse_armed or parsed.get("peak_reverse_armed"))
+
+    def _build_extreme_volume_reconcile_input(
+        self,
+        price: Decimal,
+        session: str,
+        *,
+        unprotected_shares_count: int = 0,
+    ) -> conviction.ExtremeVolumeReconcileInput | None:
+        ctx = self.reconcile_context
+        if not isinstance(ctx, Mapping):
+            return None
+        raw_reconcile = ctx.get("reconcile_level_px")
+        if raw_reconcile is None:
+            return None
+
+        def _dec_or(val: Any, default: Decimal) -> Decimal:
+            if val is None or isinstance(val, bool) or val == "":
+                return default
+            try:
+                parsed = Decimal(str(val).strip())
+            except (InvalidOperation, ValueError):
+                return default
+            return parsed if parsed.is_finite() else default
+
+        reconcile_px = _dec_or(raw_reconcile, Decimal("0"))
+        if reconcile_px <= Decimal("0"):
+            return None
+        entry_ref = self._reference_entry_price() or self.initial
+        vwap_px = _dec_or(ctx.get("vwap_price"), entry_ref if entry_ref > Decimal("0") else price)
+        if vwap_px <= Decimal("0"):
+            vwap_px = price
+        sess_norm = str(session).strip().upper()
+        sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
+        if sess_norm == "PRE_MARKET":
+            sess_lit = "PRE_MARKET"
+        elif sess_norm == "AFTER_HOURS":
+            sess_lit = "AFTER_HOURS"
+        elif sess_norm == "OVERNIGHT":
+            sess_lit = "OVERNIGHT"
+        elif sess_norm == "CLOSED":
+            sess_lit = "CLOSED"
+        else:
+            sess_lit = "RTH"
+
+        natr_clamped = min(Decimal("0.50"), max(Decimal("0.0001"), self.natr))
+        fav_r = _dec_or(ctx.get("favorable_r_multiple"), Decimal("0"))
+        if ctx.get("favorable_r_multiple") is None and entry_ref > Decimal("0"):
+            leg_risk = max(risk.tick_size_for(entry_ref), abs(entry_ref - self.initial))
+            fav_px = self.peak_favorable_px if self.peak_favorable_px > Decimal("0") else price
+            fav_gain = (fav_px - entry_ref) if self.side == "LONG" else (entry_ref - fav_px)
+            fav_r = fav_gain / leg_risk
+
+        vwap_ext = _dec_or(ctx.get("vwap_extension_natr"), Decimal("0"))
+        if ctx.get("vwap_extension_natr") is None and vwap_px > Decimal("0"):
+            vwap_ext = abs(price - vwap_px) / max(Decimal("0.0001"), vwap_px * natr_clamped)
+
+        etb_flag = bool(ctx.get("etb_available", False))
+        eff_unprot = max(
+            0, int(unprotected_shares_count), int(ctx.get("unprotected_shares_count") or 0)
+        )
+        raw_risk_pct = _dec_or(self.lane.profile.get("risk_per_trade_pct"), Decimal("0.0050"))
+        eff_risk_pct = min(Decimal("0.0150"), max(Decimal("0.0001"), raw_risk_pct))
+        raw_notional = _dec_or(self.lane.profile.get("max_notional_pct"), Decimal("0.50"))
+        eff_notional = min(Decimal("1.00"), max(Decimal("0.0001"), raw_notional))
+        eq_usd = (
+            self.lane.start_equity if self.lane.start_equity > Decimal("0") else Decimal("100000")
+        )
+        return conviction.ExtremeVolumeReconcileInput(
+            symbol=self.symbol.strip().upper(),
+            position_side=self.side,
+            session=sess_lit,
+            current_price=price,
+            vwap_price=vwap_px,
+            reconcile_level_px=reconcile_px,
+            natr_pct=natr_clamped,
+            favorable_r_multiple=fav_r,
+            vwap_extension_natr=vwap_ext,
+            climax_bar_vol_ratio=max(
+                Decimal("0"), _dec_or(ctx.get("climax_bar_vol_ratio"), Decimal("0"))
+            ),
+            tod_rvol=max(Decimal("0"), _dec_or(ctx.get("tod_rvol"), Decimal("0"))),
+            climax_vol_zscore=_dec_or(ctx.get("climax_vol_zscore"), Decimal("0")),
+            rejection_wick_ratio=min(
+                Decimal("1"),
+                max(Decimal("0"), _dec_or(ctx.get("rejection_wick_ratio"), Decimal("0"))),
+            ),
+            failed_continuation=bool(ctx.get("failed_continuation", False)),
+            at_session_extreme=bool(ctx.get("at_session_extreme", False)),
+            n_reconcile_events=max(0, int(ctx.get("n_reconcile_events") or 0)),
+            reconcile_reversal_hit_rate=min(
+                Decimal("1"),
+                max(Decimal("0"), _dec_or(ctx.get("reconcile_reversal_hit_rate"), Decimal("0.45"))),
+            ),
+            etb_available=etb_flag,
+            equity_usd=eq_usd,
+            risk_per_trade_pct=eff_risk_pct,
+            max_notional_pct=eff_notional,
+            unprotected_shares_count=eff_unprot,
+        )
+
+    def maybe_trigger_extreme_volume_reconcile_reverse(
+        self,
+        req: conviction.ExtremeVolumeReconcileInput,
+        *,
+        now_utc: datetime | None = None,
+        drawdown_breaker: risk.DailyDrawdownBreaker | None = None,
+        rate_budget: risk.ProtectiveExitRateBudget | None = None,
+        now_s: float = 0.0,
+    ) -> tuple[bool, conviction.ExtremeVolumeReconcileDecision, dict[str, Any] | None]:
+        """Evaluate climax reconcile reversal; arm flatten-first reverse only when confirmed."""
+        guard_sym = self.symbol.strip().upper()
+        if req.symbol != guard_sym or req.position_side != self.side:
+            raise ValueError(
+                f"ExtremeVolumeReconcileInput ({req.symbol}/{req.position_side}) does not match "
+                f"Guard ({guard_sym}/{self.side})"
+            )
+        decision = conviction.evaluate_extreme_volume_reconcile_reverse(
+            req,
+            drawdown_breaker=drawdown_breaker,
+            rate_budget=rate_budget,
+            now_s=now_s,
+        )
+        if not (decision.should_reverse and decision.flatten_first):
+            return False, decision, None
+
+        cand = self.flatten_first_climax_reverse(req.current_price, req.session, now_utc=now_utc)
+        if decision.route_type == "INVERSE_HEDGE_ETF":
+            rev_origin = f"INVERSE_HEDGE_{decision.resolved_symbol}"
+        elif decision.route_type == "DIRECT_SHORT_ETB":
+            rev_origin = "DIRECT_SHORT_ETB"
+        else:
+            rev_origin = "DIRECT_LONG_REVERSAL"
+
+        reconcile_meta: dict[str, Any] = {
+            "symbol": decision.symbol,
+            "position_side": decision.position_side,
+            "target_side": decision.target_side,
+            "execution_side": decision.execution_side,
+            "resolved_symbol": decision.resolved_symbol,
+            "reconcile_level_px": float(req.reconcile_level_px),
+            "reconcile_confidence": float(decision.reconcile_confidence),
+            "shrunk_reconcile_hit_rate": float(decision.shrunk_reconcile_hit_rate),
+            "high_conviction_climax": bool(decision.high_conviction_climax),
+            "reverse_route": decision.route_type,
+            "reverse_origin": rev_origin,
+            "reverse_stop_price": float(decision.rule_612_stop_price),
+            "reverse_stop_distance_pct": float(decision.rule_612_stop_distance_pct),
+            "reverse_trailing_policy": decision.reverse_trailing_policy,
+            "flatten_first": True,
+            "unprotected_shares_count": 0,
+            "paper_only": bool(cand.get("paper_only", self.lane.environment == "PAPER")),
+            "live_execution_enabled": bool(cand.get("live_execution_enabled", False)),
+            "reasons": list(decision.reasons),
+        }
+        enriched = dict(cand)
+        enriched["reverse_symbol"] = decision.resolved_symbol
+        enriched["reverse_side"] = decision.execution_side
+        enriched["reverse_origin"] = rev_origin
+        enriched["unprotected_shares_count"] = 0
+        enriched["reconcile_reverse_decision"] = reconcile_meta
+        self.reverse_candidate = enriched
+        self.reconcile_reverse_decision = dict(reconcile_meta)
+        self.save()
+        return True, decision, dict(enriched)
+
     def to_position_snapshot(self, session: str) -> dict[str, Any]:
         """Serialize active trailed Paper Farm guard for TV cockpit & FINOS/OpenBB sync."""
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
@@ -1640,6 +1847,11 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reverse_trigger_px": reverse_trigger_px,
             "reverse_candidate": dict(self.reverse_candidate) if self.reverse_candidate else None,
+            "reconcile_reverse_decision": (
+                dict(self.reconcile_reverse_decision)
+                if self.reconcile_reverse_decision is not None
+                else None
+            ),
             "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
             "rapid_reentry_cooldown_until": self.reentry_eligible_after_utc,
             "rapid_reentry_ready": self.is_rapid_reentry_ready(),
@@ -1678,12 +1890,13 @@ class Guard:
         }
 
     def save(self) -> None:
+        reconcile_json = self._reconcile_state_payload()
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
             db.execute(
-                "UPDATE paper_entry_decisions SET active_stop=?,exit_triggered=? "
-                "WHERE client_order_id=?",
-                (self.stop, self.triggered, self.client_id),
+                "UPDATE paper_entry_decisions SET active_stop=?,exit_triggered=?,"
+                "reconcile_reverse_state=? WHERE client_order_id=?",
+                (self.stop, self.triggered, reconcile_json, self.client_id),
             )
 
     def _sync_supervised_stop_floor(
@@ -1863,7 +2076,14 @@ class Guard:
         )
         return opposing_regime or self.adverse_below_entry_ticks >= ADVERSE_BELOW_ENTRY_MIN_TICKS
 
-    def on_price(self, price: Decimal, session: str) -> None:
+    def on_price(
+        self,
+        price: Decimal,
+        session: str,
+        *,
+        reconcile_input: conviction.ExtremeVolumeReconcileInput | None = None,
+        unprotected_shares_count: int = 0,
+    ) -> None:
         """Tighten a native stop or supervise a collared extended-session exit."""
         if self.lifecycle_closed:
             return  # Broker truth said flat: this lifecycle must not act on a later position.
@@ -1928,6 +2148,27 @@ class Guard:
             if pullback_pct >= eff_giveback:
                 breached = True
         filled = Decimal(self.parent.filled_qty or "0")
+        if (
+            filled > Decimal("0")
+            and not self.triggered
+            and not self.reverse_flatten
+            and self.reverse_candidate is None
+            and self.regt_trim_target_qty != 0
+        ):
+            eff_req = reconcile_input or self._build_extreme_volume_reconcile_input(
+                price,
+                session,
+                unprotected_shares_count=unprotected_shares_count,
+            )
+            if eff_req is not None:
+                rev_ok, _rev_dec, _rev_cand = self.maybe_trigger_extreme_volume_reconcile_reverse(
+                    eff_req,
+                    drawdown_breaker=self.lane.breaker,
+                    rate_budget=self.lane.rate_budget,
+                    now_s=time.time(),
+                )
+                if rev_ok:
+                    return
         eff_lock_tier = max(
             int(self.lock_tier),
             _infer_lock_tier(entry_px, self.initial, self.stop, self.side)
@@ -2654,6 +2895,7 @@ def drive_guard_price(
     trade_ts: Any,
     source: Literal["STREAM", "REST", "REST_QUOTE"] = "STREAM",
     now_utc: datetime | None = None,
+    unprotected_shares_count: int = 0,
 ) -> bool:
     """Feed one print to a guard (R2); True when the guard acted on it.
 
@@ -2687,7 +2929,7 @@ def drive_guard_price(
         guard.last_trade_ts = stamp
     guard.last_price_source = source
     try:
-        guard.on_price(price, session)
+        guard.on_price(price, session, unprotected_shares_count=unprotected_shares_count)
     except Exception as exc:  # noqa: BLE001
         guard.last_price_mono = now_mono
         guard._note_protection_fault(
@@ -4080,6 +4322,75 @@ def _sync_guard_pyramid_metadata(
             continue
         if dec.is_finite() and (dec > Decimal("0") if positive_only else dec >= Decimal("0")):
             setattr(guard, attr_name, dec)
+    rev_conv = row_meta.get("reversal_convergence")
+    rev_map: Mapping[str, Any] = rev_conv if isinstance(rev_conv, Mapping) else {}
+    vol_bp = row_meta.get("volume_breakpoint")
+    vb_map: Mapping[str, Any] = vol_bp if isinstance(vol_bp, Mapping) else {}
+    pb_scarcity = row_meta.get("playback_scarcity")
+    pb_map: Mapping[str, Any] = pb_scarcity if isinstance(pb_scarcity, Mapping) else {}
+    reconcile_px = rev_map.get("reconcile_level_px", row_meta.get("reconcile_level_px"))
+    if reconcile_px is not None:
+        prev_ctx = (
+            dict(guard.reconcile_context) if isinstance(guard.reconcile_context, Mapping) else {}
+        )
+        rev_stage = str(rev_map.get("reversal_stage") or "").strip().upper()
+        failed_cont = row_meta.get("failed_continuation")
+        if failed_cont is None:
+            failed_cont = bool(
+                rev_map.get("auto_reverse_ready") is True
+                or rev_stage == "AT_DECISIVE_REVERSAL"
+                or row_meta.get("peak_confirmed") is True
+            )
+        prev_ctx.update(
+            {
+                "reconcile_level_px": reconcile_px,
+                "vwap_price": row_meta.get("vwap_price", prev_ctx.get("vwap_price")),
+                "vwap_extension_natr": rev_map.get(
+                    "vwap_dist_natr",
+                    row_meta.get("vwap_extension_natr", prev_ctx.get("vwap_extension_natr")),
+                ),
+                "climax_bar_vol_ratio": vb_map.get(
+                    "bar_vol_ratio",
+                    row_meta.get("climax_bar_vol_ratio", prev_ctx.get("climax_bar_vol_ratio", "0")),
+                ),
+                "tod_rvol": vb_map.get(
+                    "tod_rvol", row_meta.get("tod_rvol", prev_ctx.get("tod_rvol", "0"))
+                ),
+                "climax_vol_zscore": vb_map.get(
+                    "vol_zscore",
+                    row_meta.get("climax_vol_zscore", prev_ctx.get("climax_vol_zscore", "0")),
+                ),
+                "rejection_wick_ratio": rev_map.get(
+                    "wick_rejection_ratio",
+                    row_meta.get("rejection_wick_ratio", prev_ctx.get("rejection_wick_ratio", "0")),
+                ),
+                "failed_continuation": bool(failed_cont),
+                "at_session_extreme": bool(
+                    row_meta["at_session_extreme"]
+                    if "at_session_extreme" in row_meta
+                    and row_meta["at_session_extreme"] is not None
+                    else (
+                        rev_stage == "AT_DECISIVE_REVERSAL"
+                        or prev_ctx.get("at_session_extreme", False)
+                    )
+                ),
+                "n_reconcile_events": pb_map.get(
+                    "reconcile_events_n",
+                    row_meta.get("n_reconcile_events", prev_ctx.get("n_reconcile_events", 0)),
+                ),
+                "reconcile_reversal_hit_rate": pb_map.get(
+                    "shrunk_reconcile_hit_rate",
+                    row_meta.get(
+                        "reconcile_reversal_hit_rate",
+                        prev_ctx.get("reconcile_reversal_hit_rate", "0.45"),
+                    ),
+                ),
+                "etb_available": bool(
+                    row_meta.get("etb_available", prev_ctx.get("etb_available", False))
+                ),
+            }
+        )
+        guard.reconcile_context = prev_ctx
 
 
 def _macro_stress_vix(macro_doc: Mapping[str, Any] | None) -> Decimal | None:
@@ -6398,6 +6709,10 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.reverse_flatten = bool(guard.reverse_flatten or prev.reverse_flatten)
     if guard.reverse_candidate is None and prev.reverse_candidate is not None:
         guard.reverse_candidate = dict(prev.reverse_candidate)
+    if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
+        guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
+    if guard.reconcile_context is None and prev.reconcile_context is not None:
+        guard.reconcile_context = dict(prev.reconcile_context)
     if guard.reentry_eligible_after_utc is None and prev.reentry_eligible_after_utc is not None:
         guard.reentry_eligible_after_utc = prev.reentry_eligible_after_utc
     guard.last_exit_check = max(guard.last_exit_check, prev.last_exit_check)
@@ -6576,7 +6891,8 @@ def restore_guards(
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
-                "natr_pct,session,exit_triggered,origin,adoption_anchor_price,strategy_assignment "
+                "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
+                "strategy_assignment,reconcile_reverse_state "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             ).fetchall()
         lane_open_orders: list[Any] | None = None
@@ -6592,6 +6908,7 @@ def restore_guards(
             origin,
             anchor,
             assignment,
+            reconcile_state,
         ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
                 "adopted-"
@@ -6661,6 +6978,7 @@ def restore_guards(
                     adoption_anchor_price=anchor_px,
                     fractional_remainder=abs_qty - whole_qty,
                 )
+                guard._apply_reconcile_state_payload(reconcile_state)
                 if sym in guards:
                     raise PermissionError("Overlapping managed paper orders")
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
@@ -6702,6 +7020,7 @@ def restore_guards(
                 strategy_assignment=entry_plan,
                 entry_origin=str(origin or ""),
             )
+            guard._apply_reconcile_state_payload(reconcile_state)
             guard.fetch()
             held = positions.get(acct, {}).get(sym)
             held_parsed = _parse_position_for_adoption(held) if held is not None else None
@@ -6848,6 +7167,7 @@ class PendingReverseCandidate:
     archetype: str = ""
     conviction_stage: str | None = None
     strategy_assignment: PaperLaneEntryPlan | None = None
+    reconcile_reverse_decision: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -6861,6 +7181,11 @@ class PendingReverseCandidate:
                 }
                 if _pending_reverse_is_paper(self)
                 else {}
+            ),
+            "reconcile_reverse_decision": (
+                dict(self.reconcile_reverse_decision)
+                if self.reconcile_reverse_decision is not None
+                else None
             ),
             "source_symbol": self.source_symbol,
             "source_side": self.source_side,
@@ -7170,6 +7495,12 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             if is_conf_scaled_guard
             else (_format_micro_live_origin(rev_origin) if is_micro_guard else rev_origin)
         )
+        raw_reconcile_meta = (
+            raw_cand.get("reconcile_reverse_decision") if isinstance(raw_cand, Mapping) else None
+        ) or prev_guard.reconcile_reverse_decision
+        reconcile_rev_meta = (
+            dict(raw_reconcile_meta) if isinstance(raw_reconcile_meta, Mapping) else None
+        )
         pending_reverses[rev_sym] = PendingReverseCandidate(
             source_symbol=sym,
             source_side=prev_guard.side,
@@ -7199,6 +7530,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 if (is_micro_guard or is_conf_scaled_guard)
                 else ("OWNER_LINEAGE" if is_live_lane else "AUTONOMOUS")
             ),
+            reconcile_reverse_decision=reconcile_rev_meta,
         )
         enqueued_reverses.append(rev_sym)
 
@@ -7655,6 +7987,11 @@ def admit_pending_reverse_on_tick(
         rev_cal_trail = _parse_calibrated_min_trailing_pct(
             _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
         )
+    reconcile_rev_meta = (
+        dict(pending_rev.reconcile_reverse_decision)
+        if isinstance(pending_rev.reconcile_reverse_decision, Mapping)
+        else None
+    )
     guards[eff_sym] = Guard(
         lane,
         cid,
@@ -7670,8 +8007,26 @@ def admit_pending_reverse_on_tick(
         calibrated_min_trailing_pct=rev_cal_trail,
         strategy_assignment=plan,
         entry_origin=effective_origin,
+        reconcile_reverse_decision=reconcile_rev_meta,
     )
     guards[eff_sym].fetch()
+    if reconcile_rev_meta is not None:
+        guards[eff_sym].save()
+    init_px = (
+        Decimal(str(trade.price))
+        if str(getattr(trade, "symbol", "")).strip().upper() == eff_sym
+        else (ask if eff_side == "LONG" else bid)
+    )
+    drive_guard_price(
+        guards[eff_sym],
+        init_px,
+        session,
+        trade_ts=getattr(trade, "timestamp", None) or now,
+        source="STREAM"
+        if str(getattr(trade, "symbol", "")).strip().upper() == eff_sym
+        else "REST_QUOTE",
+        now_utc=now,
+    )
     if session == "RTH":
         guard = guards[eff_sym]
         if not guard.child or (
@@ -9072,16 +9427,39 @@ def run_execution(
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
             guard = guards[sym]
             now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
+            unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
             if drive_guard_price(
                 guard,
                 Decimal(str(trade.price)),
                 session,
                 trade_ts=trade.timestamp,
                 now_utc=now_et_dt,
+                unprotected_shares_count=unprot_cnt,
             ):
                 stamp = _as_utc(trade.timestamp)
                 if stamp is not None:
                     last_feed_trade[feed] = max(stamp, last_feed_trade.get(feed, stamp))
+            if (
+                not guard.triggered
+                and not guard.reverse_flatten
+                and guard.reverse_candidate is None
+                and not guard.lifecycle_closed
+                and not guard.protection_fault_code
+                and guard.regt_trim_target_qty != 0
+            ):
+                reconcile_req = guard._build_extreme_volume_reconcile_input(
+                    Decimal(str(trade.price)),
+                    session,
+                    unprotected_shares_count=unprot_cnt,
+                )
+                if reconcile_req is not None:
+                    guard.maybe_trigger_extreme_volume_reconcile_reverse(
+                        reconcile_req,
+                        now_utc=now_et_dt,
+                        drawdown_breaker=guard.lane.breaker,
+                        rate_budget=guard.lane.rate_budget,
+                        now_s=now_et_dt.timestamp(),
+                    )
             if (
                 session == "RTH"
                 and not entry_hold["held"]
