@@ -734,3 +734,74 @@ def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_
     assert cats["PEAK"]["setup_signal"] == "PARABOLIC_PEAK_REVERSAL"
     assert cats["AVWP"]["avwap_trigger_price"] == pytest.approx(102.45)
     assert cats["PEAK"]["min_trailing_pct"] == pytest.approx(0.0040)
+
+
+def test_tickets_expose_multifeed_signals_summary_with_semi_auto_false(tmp_path: Path) -> None:
+    """tickets.py propagates multifeed_conviction_boost & summary while preserving qty=1 safety."""
+    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+
+    now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
+    mf_summary = {
+        "multifeed_conviction_boost": 14.25,
+        "feeds_confirming_count": 3,
+        "active_feeds": ["finra_trf", "opra_uoa_gex", "sec_edgar_pit"],
+        "pit_safe": True,
+    }
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now_utc.isoformat(),
+                "feed_sources": ["alpaca_sip", "finra_trf_exchange_d", "alpaca_opra_options"],
+                "macro_regime": {"regime": 1, "regime_label": "BULL"},
+                "pin_symbols": ["TQQQ"],
+                "entries": [
+                    {
+                        "symbol": "TQQQ",
+                        "rank": 1,
+                        "side": "BUY",
+                        "last_price": 75.50,
+                        "prior_close": 69.98,
+                        "session_move_pct": 7.89,
+                        "rvol_normalized": 3.2,
+                        "dollar_vol": 95_000_000.0,
+                        "natr_pct": 0.015,
+                        "min_trailing_pct": 0.0045,
+                        "liquidity_tier": "FLAGSHIP_LIQUID",
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": "2026-10-15T14:30:00+00:00",
+                        "multifeed_conviction_boost": 14.25,
+                        "multifeed_signals_summary": mf_summary,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "tv_sota_pack"
+    doc = refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=now_utc,
+    )
+    t = doc["tickets"][0]
+    assert t["symbol"] == "TQQQ"
+    assert doc["charter_guards"]["qty"] == 1
+    assert doc["charter_guards"]["semi_auto_confirmed"] is False
+    assert t["tv_alert_preset"]["qty"] == 1
+    assert t["tv_alert_preset"]["semi_auto_confirmed"] is False
+    assert t["multifeed_conviction_boost"] == pytest.approx(14.25)
+    assert t["multifeed_signals_summary"]["feeds_confirming_count"] == 3
+    assert t["tv_alert_preset"]["semi_auto_confirmed"] is False
+    assert t["tv_alert_preset"]["momentum_trigger_reason"]["multifeed_conviction_boost"] == 14.25
+    pack = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
+    tqqq_cat = next(r for r in pack["categorized_symbols"] if r["symbol"] == "TQQQ")
+    assert tqqq_cat["multifeed_conviction_boost"] == pytest.approx(14.25)
+    assert tqqq_cat["multifeed_signals_summary"]["active_feeds"] == [
+        "finra_trf",
+        "opra_uoa_gex",
+        "sec_edgar_pit",
+    ]
