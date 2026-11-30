@@ -25,7 +25,7 @@ ExecStart=:/usr/bin/env bash -lc 'set -euo pipefail; \
     export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" PYTHONPATH="$PWD/src" FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt"; \
     "$HOME/noesis/.venv/bin/python" -P -B -c "import importlib.util as u, os, sys; sys.exit(not os.path.realpath(u.find_spec(sys.argv[1]).origin).startswith(os.path.realpath(sys.argv[2]) + os.sep))" tier0_sota src; \
     exec fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY \
-        PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 LIVE_EXECUTION_ENABLED=false TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_LIVE_MICRO_1SHARE_ENABLED=true \
+        PYTHONPATH="$PWD/src" PYTHONDONTWRITEBYTECODE=1 LIVE_EXECUTION_ENABLED=false TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT=/mnt/z/sota-data TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true TIER0_LIVE_MAX_NOTIONAL_PCT=0.20 TIER0_LIVE_RISK_PER_TRADE_PCT=0.0050 TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 \
         "$HOME/noesis/.venv/bin/python" -P -B -m tier0_sota.live.runner --supervise-live'
 
 [Install]

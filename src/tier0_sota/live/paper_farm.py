@@ -69,6 +69,7 @@ __all__ = [
     "SESSIONS_24X5",
     "SINGLE_STOCK_INVERSE_ETF_MAP",
     "STAGE4_DRILLS_SCHEMA_VERSION",
+    "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
     "TIER0_LIVE_MICRO_1SHARE_ENABLED",
     "TIGHT_NATR_MAX",
     "WIDE_NATR_MIN",
@@ -76,6 +77,7 @@ __all__ = [
     "AlpacaLiveVenueCoordinator",
     "AlpacaPaperLane",
     "BorrowTier",
+    "CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX",
     "CrossLaneSymbolLock",
     "EntryAuthority",
     "ExtendedHoursStopSupervision",
@@ -90,6 +92,7 @@ __all__ = [
     "build_alpaca_rth_trailing_stop_request",
     "build_live_venue_coordinator",
     "build_symbol_24x5_session_presets",
+    "classify_symbol_liquidity_quality",
     "compute_fast_reverse_trigger",
     "compute_short_borrow_accrual",
     "compute_symbol_min_trailing_pct",
@@ -99,10 +102,15 @@ __all__ = [
     "duckdb_connect_config",
     "ensure_tca_table",
     "ensure_wire_table",
+    "evaluate_mtf_decisive_entry",
     "has_causal_structural_trigger",
     "is_adverse_selection_watch",
     "is_causal_neutral_admission",
+    "is_confidence_scaled_live_origin",
+    "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
+    "resolve_dynamic_confidence_sizing",
+    "resolve_live_confidence_bounds",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
     "load_adverse_selection_tca_map",
@@ -143,6 +151,12 @@ LIVE_LINEAGE_ENTRIES_ENABLED = True
 TIER0_LIVE_MICRO_1SHARE_ENABLED = False
 MICRO_LIVE_ORIGIN_PREFIX = "OWNER_1SHARE_MICRO_LIVE_"
 MICRO_LIVE_MAX_QTY = 1
+# Fail-closed owner opt-in for Tier-2 confidence-scaled live sizing (Wave 12); default False.
+TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED = False
+CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX = "OWNER_CONFIDENCE_SCALED_LIVE_"
+_DEFAULT_LIVE_MAX_NOTIONAL_PCT = Decimal("0.20")
+_DEFAULT_LIVE_RISK_PER_TRADE_PCT = Decimal("0.0050")
+_DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT = Decimal("0.60")
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
 
 
@@ -161,6 +175,50 @@ def is_live_micro_1share_enabled(env: Mapping[str, str] | None = None) -> bool:
 def is_micro_live_origin(origin: str | None) -> bool:
     """Return True iff ``origin`` identifies an owner-directed 1-share micro-live entry."""
     return str(origin or "").strip().upper().startswith(MICRO_LIVE_ORIGIN_PREFIX)
+
+
+def is_live_dynamic_confidence_sizing_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True iff owner-directed confidence-scaled live sizing is explicitly opted in."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED")
+    if raw is not None:
+        return str(raw).strip().lower() == "true"
+    if env is None:
+        return TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED is True
+    return False
+
+
+def is_confidence_scaled_live_origin(origin: str | None) -> bool:
+    """Return True iff ``origin`` identifies a confidence-scaled live Tier-2 entry."""
+    return str(origin or "").strip().upper().startswith(CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX)
+
+
+def resolve_live_confidence_bounds(
+    env: Mapping[str, str] | None = None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return clamped exact-Decimal (max_notional_pct, risk_per_trade_pct, max_portfolio_pct)."""
+    source: Mapping[str, str] = os.environ if env is None else env
+
+    def _bounded(key: str, default: Decimal, upper: Decimal) -> Decimal:
+        raw = source.get(key)
+        if raw is None or not str(raw).strip():
+            return default
+        parsed = _to_finite_decimal(str(raw).strip(), key)
+        if not (_DEC_ZERO < parsed <= upper):
+            raise ValueError(f"{key}={parsed} out of hard safety bounds (0, {upper}]")
+        return parsed
+
+    return (
+        _bounded("TIER0_LIVE_MAX_NOTIONAL_PCT", _DEFAULT_LIVE_MAX_NOTIONAL_PCT, Decimal("0.20")),
+        _bounded(
+            "TIER0_LIVE_RISK_PER_TRADE_PCT", _DEFAULT_LIVE_RISK_PER_TRADE_PCT, Decimal("0.0050")
+        ),
+        _bounded(
+            "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT",
+            _DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT,
+            Decimal("0.60"),
+        ),
+    )
 
 
 _LIVE_KEY_ID_PREFIX = "AK"
@@ -1333,6 +1391,561 @@ def is_causal_neutral_admission(meta: Mapping[str, Any] | None) -> bool:
     return False
 
 
+_QUALITY_TIER_1 = "TIER_1_MEGA_FLAGSHIP_LIQUID"
+_QUALITY_TIER_2 = "TIER_2_MID_INSTITUTIONAL_LIQUID"
+_QUALITY_TIER_3 = "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+_MTF_EXPLICIT_KEYS = frozenset(
+    {
+        "mtf_summary",
+        "intervals",
+        "mtf_1m",
+        "mtf_5m",
+        "mtf_15m",
+        "mtf_1h",
+        "mtf_1d",
+        "mtf_aligned_count",
+        "decisive_confidence_score",
+    }
+)
+_SCANNER_LIQ_KEYS = frozenset(
+    {"dollar_volume", "dollar_vol", "cum_dollar_vol", "cum_dollar_volume_m", "dollar_volume_m"}
+)
+_SCANNER_UV_KEYS = frozenset(
+    {
+        "vol_buildup_ratio",
+        "hidden_volume_ratio",
+        "darkpool_trf_ratio",
+        "rvol_normalized",
+        "tod_rvol",
+        "rvol",
+    }
+)
+_POSITIVE_EDGE_TIERS = frozenset({"POSITIVE_PREWALL_EDGE", "PROVEN_POSITIVE_EDGE"})
+_NEGATIVE_EDGE_TIERS = frozenset({"NEGATIVE_PREWALL_EDGE", "PROVEN_NEGATIVE_EDGE"})
+_REVERSE_SETUP_TOKENS = frozenset(
+    {
+        "PEAK_REVERSAL",
+        "EXTREME_REVERSAL",
+        "PARABOLIC_TOP",
+        "EXHAUSTION_HAMMER",
+        "PARABOLIC_PEAK_REVERSAL",
+        "AUTO_REVERSE",
+    }
+)
+_PAPER_CONFIDENCE_SCALE_TABLE: Mapping[tuple[str, str], tuple[Decimal, Decimal]] = {
+    ("DECISIVE_TIER_S", _QUALITY_TIER_1): (Decimal("0.0100"), Decimal("0.90")),
+    ("CONFIDENT_TIER_A", _QUALITY_TIER_1): (Decimal("0.0075"), Decimal("0.65")),
+    ("MICRO_WATCH", _QUALITY_TIER_1): (Decimal("0.0045"), Decimal("0.25")),
+    ("DECISIVE_TIER_S", _QUALITY_TIER_2): (Decimal("0.0080"), Decimal("0.60")),
+    ("CONFIDENT_TIER_A", _QUALITY_TIER_2): (Decimal("0.0060"), Decimal("0.45")),
+    ("MICRO_WATCH", _QUALITY_TIER_2): (Decimal("0.0040"), Decimal("0.18")),
+    ("DECISIVE_TIER_S", _QUALITY_TIER_3): (Decimal("0.0040"), Decimal("0.10")),
+    ("CONFIDENT_TIER_A", _QUALITY_TIER_3): (Decimal("0.0040"), Decimal("0.10")),
+    ("MICRO_WATCH", _QUALITY_TIER_3): (Decimal("0.0040"), Decimal("0.10")),
+}
+
+
+def _opt_dec(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        d = Decimal(str(val).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+def _extract_dollar_vol_decimal(meta: Mapping[str, Any]) -> Decimal | None:
+    for key in ("dollar_volume", "dollar_vol", "cum_dollar_vol"):
+        d = _opt_dec(meta.get(key))
+        if d is not None and d >= _DEC_ZERO:
+            return d
+    for m_key in ("cum_dollar_volume_m", "dollar_volume_m"):
+        d_m = _opt_dec(meta.get(m_key))
+        if d_m is not None and d_m >= _DEC_ZERO:
+            return d_m * Decimal("1000000")
+    return None
+
+
+def _resolve_historical_edge_label(meta: Mapping[str, Any]) -> str:
+    """Resolve pre-wall / historical edge tier label across Wave 10-12 scanner schemas."""
+    mtf_sum = meta.get("mtf_summary")
+    hist_ctx = meta.get("historical_context")
+    containers: tuple[Mapping[str, Any], ...] = tuple(
+        c for c in (meta, mtf_sum, hist_ctx) if isinstance(c, Mapping)
+    )
+    for src in containers:
+        for key in ("historical_edge_tier", "prewall_edge_tier", "edge_tier", "prewall_edge_label"):
+            txt = str(src.get(key) or "").strip().upper()
+            if txt:
+                return txt
+    return ""
+
+
+def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Classify symbol liquidity quality into TIER_1/TIER_2/TIER_3 using exact Decimal bounds."""
+    row: Mapping[str, Any] = meta or {}
+    last_px = _opt_dec(row.get("last_price") or row.get("price") or row.get("close"))
+    dollar_vol = _extract_dollar_vol_decimal(row)
+    spread_bps = _opt_dec(row.get("spread_bps"))
+    adverse = row.get("adverse_selection_watch") is True
+    edge_label = _resolve_historical_edge_label(row)
+    neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
+    reasons: list[str] = []
+    if adverse:
+        reasons.append("ADVERSE_SELECTION_WATCH")
+    if neg_edge:
+        reasons.append("NEGATIVE_PREWALL_EDGE")
+    if spread_bps is not None and spread_bps > Decimal("18"):
+        reasons.append("WIDE_SPREAD")
+    if last_px is None or last_px < Decimal("10"):
+        reasons.append("LOW_PRICE_BELOW_10")
+
+    if (
+        not adverse
+        and not neg_edge
+        and last_px is not None
+        and last_px >= Decimal("20")
+        and dollar_vol is not None
+        and dollar_vol >= Decimal("100000000")
+        and spread_bps is not None
+        and spread_bps <= Decimal("8")
+    ):
+        tier = _QUALITY_TIER_1
+        scale = Decimal("1.00")
+        cap_one = False
+    elif (
+        not adverse
+        and not neg_edge
+        and last_px is not None
+        and last_px >= Decimal("10")
+        and dollar_vol is not None
+        and dollar_vol >= Decimal("15000000")
+        and spread_bps is not None
+        and spread_bps <= Decimal("18")
+    ):
+        tier = _QUALITY_TIER_2
+        scale = Decimal("0.65")
+        cap_one = False
+    else:
+        tier = _QUALITY_TIER_3
+        scale = Decimal("0.15")
+        cap_one = True
+
+    return {
+        "symbol_quality_tier": tier,
+        "quality_scale": scale,
+        "live_qty_cap_one": cap_one,
+        "last_price": last_px,
+        "dollar_vol": dollar_vol,
+        "spread_bps": spread_bps,
+        "reasons": reasons,
+    }
+
+
+def _interval_direction_matches(val: Any, side: rk.Side) -> bool:
+    if isinstance(val, Mapping):
+        if "aligned" in val:
+            return val["aligned"] is True
+        val = val.get("direction", val.get("bias", val.get("trend", val.get("signal"))))
+    if isinstance(val, bool):
+        return val is True if side == "LONG" else val is False
+    if isinstance(val, (int, float)):
+        d_val = _opt_dec(val)
+        return d_val is not None and (d_val > _DEC_ZERO if side == "LONG" else d_val < _DEC_ZERO)
+    txt = str(val or "").strip().upper()
+    if side == "LONG":
+        return txt in {"UP", "BULL", "BULLISH", "LONG", "BUY", "+1", "1"}
+    return txt in {"DOWN", "BEAR", "BEARISH", "SHORT", "SELL", "-1"}
+
+
+def evaluate_mtf_decisive_entry(
+    meta: Mapping[str, Any] | None,
+    *,
+    mtf_sync: Mapping[str, Any] | None = None,
+    market_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    side: rk.Side | None = None,
+) -> dict[str, Any]:
+    """Score 1m/5m/15m/1h/1D decisive-moment quality (0..100) and disarm weak false alarms."""
+    row: Mapping[str, Any] = meta or {}
+    raw_side = str(side or row.get("side") or "BUY").strip().upper()
+    eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    qual = classify_symbol_liquidity_quality(row)
+    quality_tier = str(qual["symbol_quality_tier"])
+
+    rich_keys_present = any(k in row and row[k] is not None for k in _MTF_EXPLICIT_KEYS) or (
+        any(k in row and row[k] is not None for k in _SCANNER_LIQ_KEYS)
+        and any(k in row and row[k] is not None for k in _SCANNER_UV_KEYS)
+    )
+    if not rich_keys_present:
+        fallback_mode = (
+            "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
+        )
+        return {
+            "admitted": True,
+            "legacy_fallback": True,
+            "mtf_data_available": False,
+            "decisive_confidence_score": Decimal("75"),
+            "decisive_setup_mode": fallback_mode,
+            "confidence_tier": "CONFIDENT_TIER_A",
+            "symbol_quality_tier": quality_tier,
+            "disarm_reasons": [],
+            "side": eff_side,
+        }
+
+    disarm_reasons: list[str] = []
+    # 1. 5-interval 1m/5m/15m/1h/1D confluence (0..35)
+    raw_mtf = row.get("mtf_summary")
+    mtf_summary: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    raw_iv = row.get("intervals")
+    intervals: Mapping[str, Any] = raw_iv if isinstance(raw_iv, Mapping) else {}
+    raw_votes = mtf_summary.get("per_interval_votes")
+    per_votes: Mapping[str, Any] = raw_votes if isinstance(raw_votes, Mapping) else {}
+    iv_map: Mapping[str, Any] = intervals or per_votes or mtf_summary
+    aligned_count = 0
+    explicit_iv_seen = False
+    for iv in ("1m", "5m", "15m", "1h", "1D"):
+        key_alt = f"mtf_{iv.lower()}"
+        candidate = iv_map.get(iv)
+        if candidate is None:
+            candidate = row.get(key_alt)
+        if candidate is not None:
+            explicit_iv_seen = True
+            if _interval_direction_matches(candidate, eff_side):
+                aligned_count += 1
+    if not explicit_iv_seen:
+        aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+        cnt_dec = _opt_dec(
+            mtf_summary.get(aligned_key)
+            or row.get("mtf_aligned_count")
+            or mtf_summary.get("mtf_aligned_count")
+        )
+        if cnt_dec is not None:
+            aligned_count = max(0, min(5, int(cnt_dec)))
+            explicit_iv_seen = True
+    mtf_pts = Decimal(min(5, aligned_count) * 7) if explicit_iv_seen else Decimal("14")
+
+    setup_upper = str(row.get("setup_archetype") or "").strip().upper()
+    cat_upper = str(row.get("potential_category") or "").strip().upper()
+    is_reverse = bool(
+        row.get("peak_confirmed") is True
+        or row.get("exhaustion_hammer") is True
+        or row.get("climax_reverse") is True
+        or row.get("parabolic_top") is True
+        or setup_upper in _REVERSE_SETUP_TOKENS
+        or cat_upper in _REVERSE_SETUP_TOKENS
+    )
+    if explicit_iv_seen and aligned_count < 2 and not is_reverse:
+        disarm_reasons.append("MTF_CONFLUENCE_WEAK")
+
+    # 2. Sudden unusual volume / RVOL / velocity / darkpool TRF + early-stage bonus (0..25)
+    rvol = _opt_dec(
+        row.get("rvol_normalized")
+        if row.get("rvol_normalized") is not None
+        else (row.get("tod_rvol") if row.get("tod_rvol") is not None else row.get("rvol"))
+    )
+    vbr = _opt_dec(row.get("vol_buildup_ratio"))
+    hvr = _opt_dec(row.get("hidden_volume_ratio"))
+    trf = _opt_dec(row.get("darkpool_trf_ratio"))
+    vol_pts = _DEC_ZERO
+    if rvol is not None:
+        if rvol >= Decimal("2.5"):
+            vol_pts += Decimal("10")
+        elif rvol >= Decimal("1.8"):
+            vol_pts += Decimal("6")
+        elif rvol >= Decimal("1.3"):
+            vol_pts += Decimal("3")
+    if vbr is not None:
+        if vbr >= Decimal("1.8"):
+            vol_pts += Decimal("6")
+        elif vbr >= Decimal("1.4"):
+            vol_pts += Decimal("3")
+    if (hvr is not None and hvr >= Decimal("2.0")) or (trf is not None and trf >= Decimal("0.40")):
+        vol_pts += Decimal("5")
+    elif (hvr is not None and hvr >= Decimal("1.5")) or (
+        trf is not None and trf >= Decimal("0.25")
+    ):
+        vol_pts += Decimal("3")
+    if (
+        row.get("first_hint_uv_ignition") is True
+        or row.get("early_ignition_detected") is True
+        or row.get("avwap_reclaim") is True
+        or row.get("vwap_reclaim") is True
+    ):
+        vol_pts += Decimal("4")
+    vol_pts = min(Decimal("25"), vol_pts)
+    if (
+        (rvol is None or rvol < Decimal("1.5"))
+        and (vbr is None or vbr < Decimal("1.5"))
+        and (trf is None or trf < Decimal("0.35"))
+        and (hvr is None or hvr < Decimal("1.8"))
+    ):
+        disarm_reasons.append("LOW_VOLUME_CONVICTION")
+
+    # 3. Symbol technical & liquidity quality (0..25; separate sizing weight from catalyst trigger)
+    tech_pts = (
+        Decimal("7")
+        if quality_tier == _QUALITY_TIER_1
+        else Decimal("5")
+        if quality_tier == _QUALITY_TIER_2
+        else Decimal("2")
+    )
+    spread_bps = qual["spread_bps"]
+    if spread_bps is not None:
+        if spread_bps <= Decimal("8"):
+            tech_pts += Decimal("8")
+        elif spread_bps <= Decimal("18"):
+            tech_pts += Decimal("5")
+        elif spread_bps > Decimal("25"):
+            disarm_reasons.append("WIDE_SPREAD")
+    if (
+        has_causal_structural_trigger(row)
+        or row.get("first_hint_uv_ignition") is True
+        or setup_upper
+        in {"VCP_BREAKOUT", "EARLY_EP_MOMENTUM_BURST", "PEAD_DRIFT", "EXHAUSTION_HAMMER"}
+    ):
+        tech_pts += Decimal("10")
+    if row.get("adverse_selection_watch") is True and not has_causal_structural_trigger(row):
+        tech_pts = max(_DEC_ZERO, tech_pts - Decimal("15"))
+        disarm_reasons.append("ADVERSE_SELECTION_NO_TRIGGER")
+    tech_pts = min(Decimal("25"), tech_pts)
+
+    # 4. market_indicator_mtf_sync + <=2026-10-15 pre-wall edge (0..15)
+    sync_ctx = resolve_mtf_sync_context(row, mtf_sync=mtf_sync, market_rows=market_rows)
+    sym_u = str(row.get("symbol") or "").strip().upper()
+    countertrend_blocked = bool(
+        sync_ctx["block_countertrend_inverse"]
+        and (eff_side == "SHORT" or sym_u in INVERSE_HEDGE_SYMBOLS)
+        and row.get("peak_confirmed") is not True
+    )
+    if countertrend_blocked:
+        macro_pts = _DEC_ZERO
+        disarm_reasons.append("MTF_GREEN_TAPE_COUNTERTREND")
+    elif (eff_side == "LONG" and sync_ctx["prioritize_longs"]) or (
+        eff_side == "SHORT" and sync_ctx["prioritize_shorts"]
+    ):
+        macro_pts = Decimal("9")
+    else:
+        macro_pts = Decimal("5")
+
+    edge_label = _resolve_historical_edge_label(row)
+    if edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True:
+        disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
+    elif edge_label in _POSITIVE_EDGE_TIERS or row.get("positive_prewall_edge") is True:
+        macro_pts += Decimal("6")
+    elif edge_label == "MIXED_POSITIVE_WINRATE":
+        macro_pts += Decimal("4")
+    else:
+        macro_pts += Decimal("3")
+    macro_pts = min(Decimal("15"), macro_pts)
+
+    total_score = min(Decimal("100"), max(_DEC_ZERO, mtf_pts + vol_pts + tech_pts + macro_pts))
+    explicit_score = _opt_dec(row.get("decisive_confidence_score"))
+    # Allow explicit test score when minimal rich field set omits MTF intervals.
+    if not explicit_iv_seen and explicit_score is not None:
+        total_score = min(Decimal("100"), max(_DEC_ZERO, explicit_score))
+
+    if countertrend_blocked or total_score < Decimal("65"):
+        conf_tier = "DISARMED_FALSE_ALARM"
+        setup_mode = "DISARMED_FALSE_ALARM"
+        admitted = False
+        if total_score < Decimal("65") and "SCORE_BELOW_65" not in disarm_reasons:
+            disarm_reasons.append("SCORE_BELOW_65")
+    else:
+        admitted = True
+        if total_score >= Decimal("85"):
+            conf_tier = "DECISIVE_TIER_S"
+        elif total_score >= Decimal("70"):
+            conf_tier = "CONFIDENT_TIER_A"
+        else:
+            conf_tier = "MICRO_WATCH"
+        if is_reverse:
+            setup_mode = (
+                "MTF_DECISIVE_REVERSE_LONG" if eff_side == "LONG" else "MTF_DECISIVE_REVERSE_SHORT"
+            )
+        else:
+            setup_mode = (
+                "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
+            )
+
+    return {
+        "admitted": admitted,
+        "legacy_fallback": False,
+        "mtf_data_available": True,
+        "decisive_confidence_score": total_score,
+        "decisive_setup_mode": setup_mode,
+        "confidence_tier": conf_tier,
+        "symbol_quality_tier": quality_tier,
+        "disarm_reasons": disarm_reasons,
+        "side": eff_side,
+        "breakdown": {
+            "mtf_confluence_pts": mtf_pts,
+            "volume_dp_pts": vol_pts,
+            "tech_liquidity_pts": tech_pts,
+            "macro_edge_pts": macro_pts,
+        },
+    }
+
+
+def resolve_dynamic_confidence_sizing(
+    decision: Mapping[str, Any],
+    *,
+    environment: str,
+    lane_profile: Mapping[str, Any],
+    equity: Decimal,
+    current_open_notional_usd: Decimal = Decimal("0"),
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compute exact-Decimal dynamic cash utilization and risk bounds per tier x quality."""
+    env_u = str(environment).strip().upper()
+    if env_u not in {"PAPER", "LIVE"}:
+        raise ValueError(f"Unsupported environment {environment!r}")
+    eq_d = _to_finite_decimal(equity, "equity")
+    if eq_d <= _DEC_ZERO:
+        raise ValueError(f"equity must be positive Decimal, got {equity!r}")
+    open_d = max(
+        _DEC_ZERO, _to_finite_decimal(current_open_notional_usd, "current_open_notional_usd")
+    )
+
+    conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
+    qual_tier = str(decision.get("symbol_quality_tier") or _QUALITY_TIER_3).strip().upper()
+    score_d = _to_finite_decimal(
+        decision.get("decisive_confidence_score", "0"), "decisive_confidence_score"
+    )
+    admitted = (
+        bool(decision.get("admitted", False))
+        and conf_tier != "DISARMED_FALSE_ALARM"
+        and score_d >= Decimal("65")
+    )
+
+    if not admitted:
+        return {
+            "admitted": False,
+            "qty_cap": 0,
+            "force_qty_one": False,
+            "risk_per_trade_pct": _DEC_ZERO,
+            "max_notional_pct": _DEC_ZERO,
+            "recommended_cash_alloc_pct": _DEC_ZERO,
+            "origin_prefix": None,
+            "disarm_reasons": list(decision.get("disarm_reasons") or ["SCORE_BELOW_65"]),
+        }
+
+    if env_u == "PAPER":
+        risk_pct, notional_pct = _PAPER_CONFIDENCE_SCALE_TABLE.get(
+            (conf_tier, qual_tier),
+            (Decimal("0.0040"), Decimal("0.10")),
+        )
+        lane_id = str(lane_profile.get("lane_id") or "").strip()
+        if lane_id == "L3_AVWAP_TIGHT_LOCK" and qual_tier != _QUALITY_TIER_3:
+            if qual_tier == _QUALITY_TIER_1 and conf_tier == "DECISIVE_TIER_S":
+                notional_pct = Decimal("0.95")
+            elif qual_tier == _QUALITY_TIER_1 and conf_tier == "CONFIDENT_TIER_A":
+                notional_pct = Decimal("0.75")
+            elif qual_tier == _QUALITY_TIER_2 and conf_tier == "DECISIVE_TIER_S":
+                notional_pct = Decimal("0.70")
+            elif qual_tier == _QUALITY_TIER_2 and conf_tier == "CONFIDENT_TIER_A":
+                notional_pct = Decimal("0.50")
+        if qual_tier == _QUALITY_TIER_3:
+            notional_pct = min(notional_pct, Decimal("0.10"))
+        risk_pct = max(Decimal("0.0040"), min(Decimal("0.0100"), risk_pct))
+        notional_pct = max(Decimal("0.10"), min(Decimal("0.95"), notional_pct))
+        return {
+            "admitted": True,
+            "qty_cap": None,
+            "force_qty_one": False,
+            "risk_per_trade_pct": risk_pct,
+            "max_notional_pct": notional_pct,
+            "recommended_cash_alloc_pct": notional_pct,
+            "origin_prefix": None,
+            "disarm_reasons": [],
+        }
+
+    # LIVE environment: strictly fail-closed opt-in + hard equity & portfolio bounds
+    live_max_notional_bound, live_risk_bound, live_port_bound = resolve_live_confidence_bounds(env)
+    remaining_port_usd = max(_DEC_ZERO, eq_d * live_port_bound - open_d)
+    if remaining_port_usd <= _DEC_ZERO:
+        return {
+            "admitted": False,
+            "qty_cap": 0,
+            "force_qty_one": False,
+            "risk_per_trade_pct": _DEC_ZERO,
+            "max_notional_pct": _DEC_ZERO,
+            "recommended_cash_alloc_pct": _DEC_ZERO,
+            "origin_prefix": None,
+            "disarm_reasons": ["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"],
+        }
+    remaining_port_pct = (remaining_port_usd / eq_d).quantize(
+        Decimal("0.0001"), rounding=ROUND_FLOOR
+    )
+    if remaining_port_pct <= _DEC_ZERO:
+        return {
+            "admitted": False,
+            "qty_cap": 0,
+            "force_qty_one": False,
+            "risk_per_trade_pct": _DEC_ZERO,
+            "max_notional_pct": _DEC_ZERO,
+            "recommended_cash_alloc_pct": _DEC_ZERO,
+            "origin_prefix": None,
+            "disarm_reasons": ["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"],
+        }
+
+    if not is_live_dynamic_confidence_sizing_enabled(env=env):
+        # Default fail-closed: preserve 1-share micro-live cap when micro-live is opted in.
+        micro_on = is_live_micro_1share_enabled(env=env)
+        return {
+            "admitted": micro_on,
+            "qty_cap": MICRO_LIVE_MAX_QTY if micro_on else 0,
+            "force_qty_one": micro_on,
+            "risk_per_trade_pct": min(
+                _to_finite_decimal(lane_profile.get("risk_per_trade_pct", live_risk_bound), "risk"),
+                live_risk_bound,
+            ),
+            "max_notional_pct": min(
+                _to_finite_decimal(
+                    lane_profile.get("max_notional_pct", live_max_notional_bound), "notional"
+                ),
+                live_max_notional_bound,
+                remaining_port_pct,
+            ),
+            "recommended_cash_alloc_pct": min(live_max_notional_bound, remaining_port_pct),
+            "origin_prefix": MICRO_LIVE_ORIGIN_PREFIX if micro_on else None,
+            "disarm_reasons": [] if micro_on else ["LIVE_CONFIDENCE_SIZING_DISABLED"],
+        }
+
+    force_qty_one = False
+    if conf_tier == "MICRO_WATCH" or qual_tier == _QUALITY_TIER_3:
+        force_qty_one = True
+        target_notional = Decimal("0.05")
+        target_risk = min(Decimal("0.0025"), live_risk_bound)
+    elif conf_tier == "CONFIDENT_TIER_A":
+        if qual_tier == _QUALITY_TIER_1:
+            target_notional = Decimal("0.08")
+            target_risk = min(Decimal("0.0040"), live_risk_bound)
+        else:
+            target_notional = Decimal("0.05")
+            target_risk = min(Decimal("0.0035"), live_risk_bound)
+    else:  # DECISIVE_TIER_S
+        if qual_tier == _QUALITY_TIER_1:
+            target_notional = Decimal("0.18")
+            target_risk = live_risk_bound
+        else:
+            target_notional = Decimal("0.10")
+            target_risk = min(Decimal("0.0045"), live_risk_bound)
+
+    eff_notional = min(target_notional, live_max_notional_bound, remaining_port_pct)
+    return {
+        "admitted": True,
+        "qty_cap": MICRO_LIVE_MAX_QTY if force_qty_one else None,
+        "force_qty_one": force_qty_one,
+        "risk_per_trade_pct": target_risk,
+        "max_notional_pct": eff_notional,
+        "recommended_cash_alloc_pct": eff_notional,
+        "max_portfolio_notional_pct": live_port_bound,
+        "origin_prefix": CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
+        "disarm_reasons": [],
+    }
+
+
 def select_short_or_inverse_fallback(
     symbol: str,
     *,
@@ -1774,6 +2387,13 @@ class PaperLaneEntryPlan(BaseModel):
     min_trailing_pct: Decimal = Field(gt=0, le=rk.MAX_STOP_LOSS_PCT)
     qty: int = Field(gt=0)
     auto_leverage: conviction.AutoLeverageResolution | None
+    decisive_confidence_score: Decimal | None = None
+    decisive_setup_mode: str | None = None
+    confidence_tier: str | None = None
+    symbol_quality_tier: str | None = None
+    recommended_cash_alloc_pct: Decimal | None = None
+    confidence_risk_pct: Decimal | None = None
+    confidence_notional_pct: Decimal | None = None
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
 
@@ -1944,6 +2564,7 @@ def resolve_lane_entry_plan(
     fallback_index: int | None = None,
     now_s: float | None = None,
     entry_collar_override: Decimal | None = None,
+    decisive_decision: Mapping[str, Any] | None = None,
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> PaperLaneEntryPlan | None:
@@ -2090,7 +2711,35 @@ def resolve_lane_entry_plan(
     )
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     leverage = None
-    notional *= prof.max_notional_scale
+    dec_score: Decimal | None = None
+    dec_mode: str | None = None
+    dec_conf_tier: str | None = None
+    dec_qual_tier: str | None = None
+    dec_alloc_pct: Decimal | None = None
+    dec_risk_pct: Decimal | None = None
+    dec_notional_pct: Decimal | None = None
+    if decisive_decision is not None and not use_ibkr:
+        if not bool(decisive_decision.get("admitted", True)):
+            return None
+        dec_score = _opt_dec(decisive_decision.get("decisive_confidence_score"))
+        dec_mode = str(decisive_decision.get("decisive_setup_mode") or "") or None
+        dec_conf_tier = str(decisive_decision.get("confidence_tier") or "") or None
+        dec_qual_tier = str(decisive_decision.get("symbol_quality_tier") or "") or None
+        if not bool(decisive_decision.get("legacy_fallback", False)):
+            dyn = resolve_dynamic_confidence_sizing(
+                decisive_decision,
+                environment="PAPER",
+                lane_profile=lane.profile,
+                equity=equity,
+            )
+            if not dyn["admitted"]:
+                return None
+            risk_pct = dyn["risk_per_trade_pct"]
+            notional = dyn["max_notional_pct"]
+            dec_alloc_pct = dyn["recommended_cash_alloc_pct"]
+            dec_risk_pct = risk_pct
+            dec_notional_pct = notional
+    notional = min(_DEC_ONE, notional * prof.max_notional_scale)
     if signal is not None:
         leverage = conviction.resolve_two_stage_auto_leverage(
             signal.model_copy(
@@ -2141,6 +2790,13 @@ def resolve_lane_entry_plan(
         natr_pct=natr,
         qty=qty,
         auto_leverage=leverage,
+        decisive_confidence_score=dec_score,
+        decisive_setup_mode=dec_mode,
+        confidence_tier=dec_conf_tier,
+        symbol_quality_tier=dec_qual_tier,
+        recommended_cash_alloc_pct=dec_alloc_pct,
+        confidence_risk_pct=dec_risk_pct,
+        confidence_notional_pct=dec_notional_pct,
     )
 
 
@@ -2406,6 +3062,92 @@ class AlpacaPaperLane:
                 f"Refused micro-live entry on {self.account}: qty must equal 1, got {raw_qty!r}"
             )
 
+    def _enforce_confidence_scaled_live_entry(
+        self,
+        request: Any,
+        *,
+        intent: Any,
+        entry_origin: str | None,
+        entry_price: Decimal | None = None,
+        stop_price: Decimal | None = None,
+        live_max_notional_pct: Decimal | None = None,
+        symbol_quality_tier: str | None = None,
+    ) -> None:
+        """Fail closed unless confidence-scaled live Tier-2 entry obeys env & risk bounds."""
+        if not is_confidence_scaled_live_origin(entry_origin):
+            return
+        if self.environment != "LIVE" or intent != "OPERATOR_CONFIRMED_ENTRY":
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                "requires LIVE OPERATOR_CONFIRMED_ENTRY"
+            )
+        if not is_live_dynamic_confidence_sizing_enabled():
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false"
+            )
+        raw_qty = getattr(request, "qty", None)
+        try:
+            req_qty = Decimal(str(raw_qty))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: invalid qty={raw_qty!r}"
+            ) from exc
+        if (
+            raw_qty is None
+            or isinstance(raw_qty, bool)
+            or not req_qty.is_finite()
+            or req_qty != req_qty.to_integral_value()
+            or req_qty < Decimal(MICRO_LIVE_MAX_QTY)
+        ):
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                f"invalid integer qty={raw_qty!r}"
+            )
+        qual = str(symbol_quality_tier or _QUALITY_TIER_3).strip().upper()
+        if qual == _QUALITY_TIER_3 and req_qty != Decimal(MICRO_LIVE_MAX_QTY):
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                f"{_QUALITY_TIER_3} requires qty == 1, got {raw_qty!r}"
+            )
+        max_notional_bound, risk_bound, _ = resolve_live_confidence_bounds()
+        eff_notional_bound = (
+            min(max_notional_bound, live_max_notional_pct)
+            if live_max_notional_pct is not None
+            else max_notional_bound
+        )
+        px_d = entry_price or _opt_dec(getattr(request, "limit_price", None))
+        if px_d is None or px_d <= _DEC_ZERO or self.start_equity <= _DEC_ZERO:
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                "positive entry_price and equity required"
+            )
+        req_notional = req_qty * px_d
+        max_allowed_notional = eff_notional_bound * self.start_equity
+        if req_notional > max_allowed_notional:
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                f"notional {req_notional} exceeds {eff_notional_bound} * {self.start_equity}"
+            )
+        if req_qty > Decimal(MICRO_LIVE_MAX_QTY):
+            if stop_price is None or stop_price <= _DEC_ZERO or stop_price == px_d:
+                raise PermissionError(
+                    f"Refused confidence-scaled live entry on {self.account}: "
+                    "stop_price required for risk.size_position_by_risk bound"
+                )
+            max_risk_qty = rk.size_position_by_risk(
+                equity=self.start_equity,
+                entry_price=px_d,
+                stop_price=stop_price,
+                risk_per_trade_pct=risk_bound,
+                max_notional_pct=eff_notional_bound,
+            )
+            if req_qty > Decimal(max_risk_qty):
+                raise PermissionError(
+                    f"Refused confidence-scaled live entry on {self.account}: "
+                    f"qty {req_qty} exceeds risk.size_position_by_risk bound {max_risk_qty}"
+                )
+
     def broker_submit(
         self,
         request: Any,
@@ -2415,6 +3157,10 @@ class AlpacaPaperLane:
         journaled_entry: bool = False,
         micro_live_1share: bool = False,
         entry_origin: str | None = None,
+        entry_price: Decimal | None = None,
+        stop_price: Decimal | None = None,
+        live_max_notional_pct: Decimal | None = None,
+        symbol_quality_tier: str | None = None,
     ) -> Any:
         """Send through the tier gate; settle a journaled entry only on a definitive refusal."""
         self._authorize_broker_mutation(intent, leg_merit=leg_merit)
@@ -2423,6 +3169,15 @@ class AlpacaPaperLane:
             intent=intent,
             micro_live_1share=micro_live_1share,
             entry_origin=entry_origin,
+        )
+        self._enforce_confidence_scaled_live_entry(
+            request,
+            intent=intent,
+            entry_origin=entry_origin,
+            entry_price=entry_price,
+            stop_price=stop_price,
+            live_max_notional_pct=live_max_notional_pct,
+            symbol_quality_tier=symbol_quality_tier,
         )
         try:
             return self.trading_client.submit_order(request)
@@ -2637,6 +3392,9 @@ class AlpacaPaperLane:
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
+        confidence_risk_pct: Decimal | None = None,
+        confidence_notional_pct: Decimal | None = None,
+        symbol_quality_tier: str | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -2664,12 +3422,20 @@ class AlpacaPaperLane:
             and entry_authority == "OPERATOR_CONFIRMED"
             and is_micro_live_origin(raw_origin)
         )
+        is_confidence_scaled_live_request = (
+            self.environment == "LIVE"
+            and entry_authority == "OPERATOR_CONFIRMED"
+            and is_confidence_scaled_live_origin(raw_origin)
+        )
         if is_micro_live_request and not is_live_micro_1share_enabled():
+            self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
+            return None
+        if is_confidence_scaled_live_request and not is_live_dynamic_confidence_sizing_enabled():
             self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
             return None
         if entry_authority == "OWNER_LINEAGE":
             authority: EntryAuthority = "OWNER_LINEAGE"
-        elif is_micro_live_request:
+        elif is_micro_live_request or is_confidence_scaled_live_request:
             authority = "OPERATOR_CONFIRMED"
         else:
             authority = "AUTONOMOUS"
@@ -2757,13 +3523,42 @@ class AlpacaPaperLane:
             else min(stop_d, ref_stop_d, hard_stop_d)
         )
         notional = self.profile["max_notional_pct"]
+        risk_per_trade_pct = self.profile["risk_per_trade_pct"]
+        eff_quality_tier = symbol_quality_tier
         if entry_plan:
+            if entry_plan.confidence_notional_pct is not None:
+                notional = min(_DEC_ONE, entry_plan.confidence_notional_pct)
+            if entry_plan.confidence_risk_pct is not None:
+                risk_per_trade_pct = entry_plan.confidence_risk_pct
+            if eff_quality_tier is None:
+                eff_quality_tier = entry_plan.symbol_quality_tier
             notional = entry_plan.capped_notional_pct(notional)
+        if self.environment == "PAPER":
+            if confidence_notional_pct is not None:
+                notional = min(
+                    _DEC_ONE, _to_finite_decimal(confidence_notional_pct, "confidence_notional_pct")
+                )
+            if confidence_risk_pct is not None:
+                risk_per_trade_pct = _to_finite_decimal(confidence_risk_pct, "confidence_risk_pct")
+        elif is_confidence_scaled_live_request:
+            live_max_notional_bound, live_risk_bound, _ = resolve_live_confidence_bounds()
+            notional = min(
+                live_max_notional_bound,
+                _to_finite_decimal(confidence_notional_pct, "confidence_notional_pct")
+                if confidence_notional_pct is not None
+                else live_max_notional_bound,
+            )
+            risk_per_trade_pct = min(
+                live_risk_bound,
+                _to_finite_decimal(confidence_risk_pct, "confidence_risk_pct")
+                if confidence_risk_pct is not None
+                else live_risk_bound,
+            )
         qty = rk.size_position_by_risk(
             equity=self.start_equity,
             entry_price=lim_d,
             stop_price=stop_d,
-            risk_per_trade_pct=self.profile["risk_per_trade_pct"],
+            risk_per_trade_pct=risk_per_trade_pct,
             max_notional_pct=notional,
         )
         if entry_plan is not None:
@@ -2774,6 +3569,10 @@ class AlpacaPaperLane:
                 return None
         if max_qty is not None:
             qty = min(qty, max_qty)
+        if is_confidence_scaled_live_request and (
+            str(eff_quality_tier or _QUALITY_TIER_3).strip().upper() == _QUALITY_TIER_3
+        ):
+            qty = min(qty, MICRO_LIVE_MAX_QTY)
         if is_micro_live_request:
             qty = min(qty, MICRO_LIVE_MAX_QTY)
         if qty < 1:
@@ -2870,6 +3669,10 @@ class AlpacaPaperLane:
             journaled_entry=True,
             micro_live_1share=is_micro_live_request,
             entry_origin=raw_origin,
+            entry_price=lim_d,
+            stop_price=stop_d,
+            live_max_notional_pct=notional if is_confidence_scaled_live_request else None,
+            symbol_quality_tier=eff_quality_tier if is_confidence_scaled_live_request else None,
         )
         now_iso = datetime.now(UTC).isoformat()
         broker_order_id = str(getattr(order, "id", ""))
@@ -2883,6 +3686,10 @@ class AlpacaPaperLane:
         if is_micro_live_request:
             self.counters["micro_live_1share_entries"] = (
                 self.counters.get("micro_live_1share_entries", 0) + 1
+            )
+        if is_confidence_scaled_live_request:
+            self.counters["confidence_scaled_live_entries"] = (
+                self.counters.get("confidence_scaled_live_entries", 0) + 1
             )
 
         supervision: ExtendedHoursStopSupervision | None = None
@@ -4051,6 +4858,14 @@ class PaperFarmCoordinator:
             resolved_archetype = setup_arch
         else:
             resolved_archetype = potential_cat or setup_arch
+        decisive = evaluate_mtf_decisive_entry(
+            dict(item) | dict(market_rows.get(target) or {}),
+            mtf_sync=market_indicator_mtf_sync,
+            market_rows=market_rows,
+            side=side,
+        )
+        if not decisive["admitted"]:
+            return None
         plan = resolve_lane_entry_plan(
             self.lanes,
             symbol=target,
@@ -4072,6 +4887,7 @@ class PaperFarmCoordinator:
             market_rows=market_rows,
             now_s=now_s,
             entry_collar_override=eff_collar_override,
+            decisive_decision=decisive,
         )
 
         return (
