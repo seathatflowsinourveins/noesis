@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 33,
+    "total_adrs": 34,
     "counts_by_status": {
-      "accepted": 29,
+      "accepted": 30,
       "superseded": 4
     },
     "supersession_edges": [
@@ -303,7 +303,8 @@
         "ADR-0020",
         "ADR-0027",
         "ADR-0029",
-        "ADR-0035"
+        "ADR-0035",
+        "ADR-0036"
       ],
       "L4": [
         "ADR-0001",
@@ -317,7 +318,8 @@
         "ADR-0020",
         "ADR-0027",
         "ADR-0029",
-        "ADR-0035"
+        "ADR-0035",
+        "ADR-0036"
       ],
       "L5": [
         "ADR-0001",
@@ -330,7 +332,8 @@
         "ADR-0025",
         "ADR-0026",
         "ADR-0028",
-        "ADR-0035"
+        "ADR-0035",
+        "ADR-0036"
       ],
       "L6": [
         "ADR-0001",
@@ -388,9 +391,9 @@
         "ADR-0034"
       ]
     },
-    "fitness_bound_accepted_ratio": "29/29",
+    "fitness_bound_accepted_ratio": "30/30",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "2069ae1835efad375062901c76255f203abd58e644e7d21cd4f173c799491121"
+    "corpus_sha256": "5f3494560b7499c3b1480edba1bc99ce55e90a425878eb05535bd9d9aa7c53c8"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -678,7 +681,8 @@
         "docs/adr/ADR-0032.md",
         "docs/adr/ADR-0033.md",
         "docs/adr/ADR-0034.md",
-        "docs/adr/ADR-0035.md"
+        "docs/adr/ADR-0035.md",
+        "docs/adr/ADR-0036.md"
       ]
     },
     "L7": {
@@ -750,6 +754,7 @@
         "tests/test_stage4_drills.py",
         "tests/test_conviction_leverage.py",
         "tests/test_conviction_wave_d_bridge.py",
+        "tests/test_margin_pyramid_convergence.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1073,6 +1078,7 @@
     "docs/adr/ADR-0033.md",
     "docs/adr/ADR-0034.md",
     "docs/adr/ADR-0035.md",
+    "docs/adr/ADR-0036.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1204,6 +1210,7 @@
     "tests/test_live_runner_modes.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
+    "tests/test_margin_pyramid_convergence.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
     "tests/test_multi_runtime_convergence.py",

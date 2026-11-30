@@ -34,7 +34,7 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockQuotesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
-from tier0_sota import engine, risk
+from tier0_sota import conviction, engine, risk
 from tier0_sota.live.paper_farm import (
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
@@ -1019,6 +1019,7 @@ def refresh_accounts(
     shared_data = data_client
     for lane, (account, positions, _orders) in zip(lanes_list, snapshots, strict=True):
         inventory[lane.account] = {p.symbol: p for p in positions}
+        lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
         equity = _positive_decimal(account.equity)
         yesterday = _positive_decimal(account.last_equity)
         if equity is not None:
