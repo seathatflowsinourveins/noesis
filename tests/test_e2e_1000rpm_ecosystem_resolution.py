@@ -13,34 +13,45 @@ Modes:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.client
 import importlib
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+import threading
+import time
+from collections.abc import Callable, Mapping
+from concurrent.futures import wait as futures_wait
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
 import pytest
+from alpaca.common.exceptions import APIError
+from alpaca.data.enums import DataFeed
+from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
+from alpaca.trading.requests import StopOrderRequest
 from pydantic import ValidationError
 from scripts import build_persymbol_e2e_manifest as persymbol_mod
 from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
+from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota import engine, risk
-from tier0_sota.live import merit, paper_farm, performance
+from tier0_sota.live import execution, merit, paper_farm, performance
 from tier0_sota.tv import bridge, tickets
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
@@ -537,6 +548,303 @@ def _build_merit_evidence(
     return ev_dir
 
 
+_PERSYMBOL_COUNT_PAIRS: tuple[tuple[str, str], ...] = (
+    ("postwall_paper_tca_symbols", "postwall_paper_tca_by_symbol"),
+    ("tca_parity_symbols", "per_symbol_tca_parity"),
+    ("live_tier1_symbols", "per_symbol_live_tier1"),
+    ("tv_staged_symbols", "per_symbol_tv_staged"),
+)
+_STALE_NOV27_MANIFESTS: tuple[str, ...] = (
+    "live_session_lossless_trailing_manifest.json",
+    "e2e_four_lane_readiness_manifest.json",
+    "live_lane_readiness_dossier.json",
+)
+_UUID_SANITIZE_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE
+)
+_ALPACA_KEY_SANITIZE_RE = re.compile(r"\b(?:PK|AK)[A-Z0-9]{12,}\b")
+_IBKR_DU_SANITIZE_RE = re.compile(r"\bDU[0-9]{5,}\b")
+_NINE_DIGIT_SANITIZE_RE = re.compile(r"(?<![0-9a-fA-F])\b[0-9]{9}\b(?![0-9a-fA-F])")
+_FORBIDDEN_TELEMETRY_KEYS: tuple[str, ...] = (
+    '"account_number"',
+    '"account_id"',
+    '"broker_order_id"',
+    '"order_uuid"',
+    '"api_key"',
+    '"secret_key"',
+    '"client_order_id"',
+)
+
+
+def _assert_telemetry_payload_sanitized(
+    raw_text: str, doc: Mapping[str, Any] | None = None
+) -> None:
+    assert not _UUID_SANITIZE_RE.search(raw_text), "UUID detected in telemetry payload"
+    assert not _ALPACA_KEY_SANITIZE_RE.search(raw_text), "Alpaca key pattern detected"
+    assert not _IBKR_DU_SANITIZE_RE.search(raw_text), "IBKR DU* pattern detected"
+    assert not _NINE_DIGIT_SANITIZE_RE.search(raw_text), "9-digit raw account ID detected"
+    for field in _FORBIDDEN_TELEMETRY_KEYS:
+        assert field not in raw_text, f"Forbidden field {field} present in telemetry payload"
+    if doc is not None:
+        san = doc.get("sanitization")
+        assert isinstance(san, Mapping)
+        assert san.get("raw_account_numbers_included") is False
+        assert san.get("broker_uuids_included") is False
+        assert san.get("api_keys_or_secrets_included") is False
+
+
+def _listening_ports_from_procfs() -> set[int]:
+    ports: set[int] = set()
+    proc_files = [p for p in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")) if p.is_file()]
+    assert proc_files, "Neither ss nor /proc/net/tcp* available to verify forbidden ports"
+    for proc_file in proc_files:
+        for line in proc_file.read_text("utf-8", errors="replace").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != "0A" or ":" not in parts[1]:
+                continue
+            _, hex_port = parts[1].rsplit(":", 1)
+            try:
+                ports.add(int(hex_port, 16))
+            except ValueError:
+                continue
+    return ports
+
+
+def _parse_fresh_non_nov27_iso(raw_ts: Any, *, label: str) -> datetime:
+    assert isinstance(raw_ts, str) and raw_ts.strip() != "", f"{label} missing generated_at_utc"
+    assert not raw_ts.startswith("2026-11-27"), f"{label} has stale Nov 27 timestamp: {raw_ts}"
+    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    assert dt.tzinfo is not None and dt.utcoffset() is not None, f"{label} timestamp must be aware"
+    assert dt >= datetime(2026, 11, 28, tzinfo=UTC), f"{label} timestamp too old: {raw_ts}"
+    return dt
+
+
+def _assert_persymbol_scalar_counts(persym: Mapping[str, Any]) -> None:
+    for count_key, dict_key in _PERSYMBOL_COUNT_PAIRS:
+        assert count_key in persym, f"Missing persymbol count key {count_key}"
+        assert dict_key in persym, f"Missing persymbol dict key {dict_key}"
+        val = persym[count_key]
+        assert type(val) is int, f"{count_key} must be strict int, got {type(val).__name__}"
+        assert val >= 0, f"{count_key} must be >= 0, got {val}"
+        assert val == len(persym[dict_key]), f"{count_key}={val} != len({dict_key})"
+
+
+def _validate_workflow_manifest_doc(
+    wf: Mapping[str, Any], *, require_zero_unprotected: bool = True
+) -> None:
+    assert wf.get("schema_version") == "tier0.1000rpm-lossless-workflow.v1"
+    _parse_fresh_non_nov27_iso(wf.get("generated_at_utc"), label="workflow_manifest")
+    assert wf.get("live_execution_enabled") is False
+    assert wf.get("risk_kernel_sha256") == EXPECTED_RISK_SHA256
+
+    for sec in ("venues", "lossless_trailing", "coverage", "feeds", "tiers", "manifests"):
+        val = wf.get(sec)
+        assert isinstance(val, Mapping) and len(val) > 0, f"workflow_manifest.{sec} missing/empty"
+
+    venues = wf["venues"]
+    per_account = venues.get("per_account")
+    venue_map: Mapping[str, Any] = per_account if isinstance(per_account, Mapping) else venues
+
+    live_entry = venue_map.get("ALPACA_LIVE_PRO_LINE_1000") or venue_map.get("ALPACA_LIVE1")
+    assert isinstance(live_entry, Mapping), "Missing ALPACA_LIVE_PRO_LINE_1000 / ALPACA_LIVE1"
+    if "ALPACA_LIVE_PRO_LINE_1000" not in venue_map:
+        assert live_entry.get("venue_profile") == "ALPACA_LIVE_PRO_LINE_1000"
+    assert live_entry.get("max_rpm") == 1000
+    assert (live_entry.get("exit_reserve_rpm") or 0) >= 100
+
+    for pa_acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"):
+        pa_entry = venue_map.get(pa_acct)
+        assert isinstance(pa_entry, Mapping), f"Missing {pa_acct} in workflow venues"
+        assert pa_entry.get("max_rpm") == 1000
+        assert (pa_entry.get("exit_reserve_rpm") or 0) >= 100
+
+    ibkr_entry = venue_map.get("IBKR_DU_4002")
+    assert isinstance(ibkr_entry, Mapping), "Missing IBKR_DU_4002 in workflow venues"
+    assert ibkr_entry.get("max_rpm") == 3000
+    assert (ibkr_entry.get("exit_reserve_rpm") or 0) >= 300
+
+    trailing = wf["lossless_trailing"]
+    unprot = trailing.get("unprotected_shares_count")
+    all_prot = trailing.get("all_shares_protected")
+    assert type(unprot) is int and unprot >= 0
+    assert type(all_prot) is bool
+    if require_zero_unprotected:
+        assert unprot == 0
+        assert all_prot is True
+
+
+def _assert_strict_post_resolution_acceptance(
+    data_root: Path,
+    openbb_t1: Mapping[str, Any],
+    mcp_tier: Mapping[str, Any],
+) -> None:
+    manifests = data_root / "manifests"
+    live_manifests = data_root / "live" / "manifests"
+
+    wf = json.loads((manifests / "1000rpm_lossless_workflow_manifest.json").read_text("utf-8"))
+    _validate_workflow_manifest_doc(wf, require_zero_unprotected=True)
+
+    live_cov = json.loads((live_manifests / "lossless_coverage_manifest.json").read_text("utf-8"))
+    assert live_cov.get("all_shares_protected") is True
+    assert live_cov.get("unprotected_shares_count") == 0
+    assert live_cov.get("live_execution_enabled") is False
+    live_hold = live_cov.get("entry_hold")
+    assert isinstance(live_hold, Mapping) and live_hold.get("held") is False
+    assert live_cov.get("entry_hold_positions", []) == []
+
+    paper_cov = json.loads((manifests / "lossless_coverage_manifest.json").read_text("utf-8"))
+    assert paper_cov.get("all_shares_protected") is True
+    assert paper_cov.get("unprotected_shares_count") == 0
+    assert paper_cov.get("live_execution_enabled") is False
+    paper_hold = paper_cov.get("entry_hold")
+    assert isinstance(paper_hold, Mapping) and paper_hold.get("held") is False
+    rate_budget = paper_cov.get("rate_budget")
+    assert isinstance(rate_budget, Mapping)
+    for lane_id in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"):
+        lane_rb = rate_budget.get(lane_id)
+        assert isinstance(lane_rb, Mapping), f"Missing rate_budget[{lane_id}]"
+        assert lane_rb.get("max_rpm") == 1000
+        assert (lane_rb.get("exit_reserve_rpm") or 0) >= 100
+
+    persym = json.loads((manifests / "persymbol_e2e_2020_2026_manifest.json").read_text("utf-8"))
+    _assert_persymbol_scalar_counts(persym)
+
+    assert isinstance(openbb_t1, Mapping)
+    row_data = openbb_t1.get("rowData")
+    assert isinstance(row_data, list)
+    for row in row_data:
+        assert isinstance(row, Mapping)
+        assert row.get("advisory_status") != "ALERT_UNPROTECTED_SHARES"
+        assert (row.get("unprotected_shares") or 0) == 0
+
+    assert mcp_tier.get("ok") is True
+    assert mcp_tier.get("read_only") is True
+    assert mcp_tier.get("live_execution_enabled") is False
+    assert mcp_tier.get("unprotected_shares_count") == 0
+
+    for stale_name in _STALE_NOV27_MANIFESTS:
+        stale_path = manifests / stale_name
+        if stale_path.exists():
+            stale_doc = json.loads(stale_path.read_text("utf-8"))
+            _parse_fresh_non_nov27_iso(
+                stale_doc.get("generated_at_utc"), label=f"legacy_manifest:{stale_name}"
+            )
+
+
+def _build_strict_post_resolution_fixture(
+    root: Path, *, now_utc: datetime | None = None
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    ts = now_utc or datetime(2026, 11, 30, 4, 15, 0, tzinfo=UTC)
+    _build_synthetic_ecosystem_root(root, now_utc=ts)
+    manifests = root / "manifests"
+    live_manifests = root / "live" / "manifests"
+
+    _write_json(
+        manifests / "1000rpm_lossless_workflow_manifest.json",
+        {
+            "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+            "generated_at_utc": ts.isoformat(),
+            "live_execution_enabled": False,
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "venues": {
+                "per_account": {
+                    "ALPACA_LIVE1": {
+                        "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
+                        "max_rpm": 1000,
+                        "exit_reserve_rpm": 100,
+                    },
+                    "ALPACA_PA1": {
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "max_rpm": 1000,
+                        "exit_reserve_rpm": 100,
+                    },
+                    "ALPACA_PA2": {
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "max_rpm": 1000,
+                        "exit_reserve_rpm": 100,
+                    },
+                    "ALPACA_PA3": {
+                        "venue_profile": "ALPACA_PAPER_1000",
+                        "max_rpm": 1000,
+                        "exit_reserve_rpm": 100,
+                    },
+                    "IBKR_DU_4002": {
+                        "venue_profile": "IBKR_PAPER_4002",
+                        "max_rpm": 3000,
+                        "exit_reserve_rpm": 300,
+                    },
+                }
+            },
+            "lossless_trailing": {
+                "be_fee_protected_count": 1,
+                "unprotected_shares_count": 0,
+                "all_shares_protected": True,
+            },
+            "coverage": {"live": {"unprotected_shares_count": 0}},
+            "feeds": {"boats": {"active_in_session": True}},
+            "tiers": {"tier1_protective": {"enabled": True}},
+            "manifests": {"live_lossless_coverage": {"present": True}},
+        },
+    )
+    _write_json(
+        manifests / "lossless_coverage_manifest.json",
+        {
+            "schema_version": "tier0.lossless-coverage.v1",
+            "generated_at_utc": ts.isoformat(),
+            "environment": "PAPER",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "session": "OVERNIGHT",
+            "all_shares_protected": True,
+            "unprotected_shares_count": 0,
+            "entry_hold": {"held": False, "cause": None, "positions": []},
+            "rate_budget": {
+                "ALPACA_PA1": {"max_rpm": 1000, "exit_reserve_rpm": 100, "used_rpm_60s": 50},
+                "ALPACA_PA2": {"max_rpm": 1000, "exit_reserve_rpm": 100, "used_rpm_60s": 50},
+                "ALPACA_PA3": {"max_rpm": 1000, "exit_reserve_rpm": 100, "used_rpm_60s": 50},
+            },
+        },
+    )
+    _write_json(
+        manifests / "persymbol_e2e_2020_2026_manifest.json",
+        {
+            "schema_version": "tier0.persymbol-e2e-2020-2026-manifest.v1",
+            "postwall_paper_tca_by_symbol": {"SOXL": {}},
+            "per_symbol_tca_parity": {},
+            "per_symbol_live_tier1": {"SOXL": {}},
+            "per_symbol_tv_staged": {"SOXL": {}},
+            "postwall_paper_tca_symbols": 1,
+            "tca_parity_symbols": 0,
+            "live_tier1_symbols": 1,
+            "tv_staged_symbols": 1,
+        },
+    )
+    live_cov_doc = json.loads(
+        (live_manifests / "lossless_coverage_manifest.json").read_text("utf-8")
+    )
+    assert live_cov_doc["unprotected_shares_count"] == 0
+    openbb_t1 = {
+        "rowData": [
+            {
+                "symbol": "SOXL",
+                "side": "LONG",
+                "qty": 1,
+                "unprotected_shares": 0,
+                "advisory_status": "SYNTHETIC_TICK_SUPERVISED",
+                "read_only": True,
+                "orders_placed": 0,
+            }
+        ]
+    }
+    mcp_tier = {
+        "ok": True,
+        "read_only": True,
+        "live_execution_enabled": False,
+        "unprotected_shares_count": 0,
+    }
+    return root, openbb_t1, mcp_tier
+
+
 # ================================================================================================
 # TIER 1 — Category-Partition Normal & BVA Valid Cases (42 cases, >= 5 per F1..F8)
 # ================================================================================================
@@ -848,16 +1156,10 @@ def test_tier1_f4_persymbol_manifest_populates_synthetic_lane_dicts_and_counts(
     assert "SOXL" in doc["postwall_paper_tca_by_symbol"]
     assert "SOXL" in doc["per_symbol_live_tier1"]
     assert "SOXL" in doc["per_symbol_tv_staged"]
-    # Capability-gated check for M1 top-level scalar counts once merged
-    for count_key, dict_key in (
-        ("postwall_paper_tca_symbols", "postwall_paper_tca_by_symbol"),
-        ("tca_parity_symbols", "per_symbol_tca_parity"),
-        ("live_tier1_symbols", "per_symbol_live_tier1"),
-        ("tv_staged_symbols", "per_symbol_tv_staged"),
-    ):
-        if count_key in doc:
-            assert isinstance(doc[count_key], int)
-            assert doc[count_key] == len(doc[dict_key])
+    missing = [k for k, _ in _PERSYMBOL_COUNT_PAIRS if k not in doc]
+    if missing:
+        pytest.skip(f"Awaiting M1 PR merge: persymbol missing scalar count keys {missing}")
+    _assert_persymbol_scalar_counts(doc)
 
 
 def test_tier1_f4_philosophy_compounding_manifest_contract_keys() -> None:
@@ -872,16 +1174,18 @@ def test_tier1_f4_philosophy_compounding_manifest_contract_keys() -> None:
     assert "venue_order_handle_profiles" in tv_contracts
 
 
-def test_tier1_f4_workflow_manifest_schema_contract_if_present_or_spec() -> None:
-    # Verifies M1 workflow_manifest module contract when present, or ARCHITECTURE_MANIFEST SSOT
+def test_tier1_f4_workflow_manifest_schema_contract(tmp_path: Path) -> None:
     wf_path = REPO_ROOT / "src" / "tier0_sota" / "live" / "workflow_manifest.py"
-    if wf_path.is_file():
-        workflow_manifest = importlib.import_module("tier0_sota.live.workflow_manifest")
-        assert workflow_manifest.SCHEMA_VERSION == "tier0.1000rpm-lossless-workflow.v1"
-    else:
-        arch = json.loads((REPO_ROOT / "ARCHITECTURE_MANIFEST.json").read_text("utf-8"))
-        assert arch["risk_kernel"]["sha256"] == EXPECTED_RISK_SHA256
-        assert "tests/test_e2e_1000rpm_ecosystem_resolution.py" in arch["repository_files"]
+    if not wf_path.is_file():
+        pytest.skip("Awaiting M1 PR merge: src/tier0_sota/live/workflow_manifest.py")
+    workflow_manifest = importlib.import_module("tier0_sota.live.workflow_manifest")
+    assert workflow_manifest.WORKFLOW_MANIFEST_SCHEMA == "tier0.1000rpm-lossless-workflow.v1"
+    root, _, _ = _build_strict_post_resolution_fixture(tmp_path)
+    generated = workflow_manifest.build_1000rpm_lossless_workflow_manifest(
+        data_root=root,
+        now_utc=datetime(2026, 11, 30, 4, 15, 0, tzinfo=UTC),
+    )
+    _validate_workflow_manifest_doc(generated, require_zero_unprotected=True)
 
 
 def test_tier1_f5_tv_alert_v1_validates_rth_extended_and_overnight_boats() -> None:
@@ -1133,19 +1437,49 @@ def test_tier1_f6_mcp_get_live_watchlist_and_performance_manifests() -> None:
     assert perf_res["ok"] is True and perf_res["live_execution_enabled"] is False
 
 
-def test_tier1_f6_refresh_live_tier1_telemetry_assert_sanitized_clean_payload() -> None:
-    clean_payload = {
-        "schema_version": "tier0.live-account-tier1-telemetry.v1",
-        "read_only": True,
-        "orders_placed": 0,
-        "live_execution_enabled": False,
-        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
-        "live_unprotected_shares_count": 0,
-    }
-    telemetry_mod._assert_sanitized(json.dumps(clean_payload))
+def test_tier1_f6_refresh_live_tier1_telemetry_main_sanitizes_sim_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    sim = FaultInjectingAlpacaSim(paper=False, session="OVERNIGHT")
+    sim.open_position("SOXL", 1, "40.00")
+    sim.set_price("SOXL", "40.40")
+    sim.submit_order(
+        StopOrderRequest(
+            symbol="SOXL",
+            qty=1,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            stop_price=39.50,
+        )
+    )
+    monkeypatch.setattr(telemetry_mod.runner, "verify_live_environment", lambda: False)
+    monkeypatch.setattr(
+        telemetry_mod.paper_farm,
+        "build_live_venue_coordinator",
+        lambda live_dir, autonomous_opt_in=False: paper_farm.AlpacaLiveVenueCoordinator(
+            live_dir, trading_client=sim, autonomous_opt_in=autonomous_opt_in
+        ),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["refresh_live_tier1_telemetry.py", "--manifest-dir", str(manifests)]
+    )
+    rc = telemetry_mod.main()
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["ok"] is True and stdout_doc["read_only"] is True
+    out_path = manifests / "live_account_tier1_telemetry_manifest.json"
+    raw_text = out_path.read_text("utf-8")
+    out_doc = json.loads(raw_text)
+    _assert_telemetry_payload_sanitized(raw_text, out_doc)
+    assert out_doc["live_execution_enabled"] is False
+    assert out_doc["orders_placed"] == 0
 
 
-def test_tier1_f6_aggregate_paper_farm_performance_tracks_1000rpm_and_fallback_200(
+def test_tier1_f6_aggregate_paper_farm_performance_reports_1000rpm_and_explicit_200(
     tmp_path: Path,
 ) -> None:
     manifests = tmp_path / "manifests"
@@ -1167,6 +1501,9 @@ def test_tier1_f6_aggregate_paper_farm_performance_tracks_1000rpm_and_fallback_2
         manifests / "alpaca_pa2_live_automation_status.json",
         {
             "account": "ALPACA_PA2",
+            "venue_profile": "ALPACA_PAPER_200",
+            "rate_budget_max_rpm": 200,
+            "exit_reserve_rpm": 20,
             "equity": 100000.0,
         },
     )
@@ -1175,11 +1512,32 @@ def test_tier1_f6_aggregate_paper_farm_performance_tracks_1000rpm_and_fallback_2
     assert lanes["ALPACA_PA1"]["venue_profile"] == "ALPACA_PAPER_1000"
     assert lanes["ALPACA_PA1"]["rate_budget_max_rpm"] == 1000
     assert lanes["ALPACA_PA1"]["exit_reserve_rpm"] == 100
-    # PA2 without explicit venue_profile falls back to ALPACA_PAPER_200/200/20 on current main
-    # or ALPACA_PAPER_1000 if M1 changes default fallback — both are explicit valid profiles
-    assert lanes["ALPACA_PA2"]["venue_profile"] in {"ALPACA_PAPER_200", "ALPACA_PAPER_1000"}
+    assert lanes["ALPACA_PA2"]["venue_profile"] == "ALPACA_PAPER_200"
+    assert lanes["ALPACA_PA2"]["rate_budget_max_rpm"] == 200
+    assert lanes["ALPACA_PA2"]["exit_reserve_rpm"] == 20
+    assert lanes["ALPACA_PA1"]["paper_only"] is True
     assert lanes["ALPACA_PA2"]["paper_only"] is True
+    assert lanes["ALPACA_PA1"]["live_execution_enabled"] is False
     assert lanes["ALPACA_PA2"]["live_execution_enabled"] is False
+
+
+def test_tier1_f6_aggregate_paper_farm_performance_omitted_profile_default_1000rpm(
+    tmp_path: Path,
+) -> None:
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        manifests / "alpaca_pa3_live_automation_status.json",
+        {"account": "ALPACA_PA3", "equity": 100000.0},
+    )
+    doc = performance.aggregate_paper_farm_performance(manifest_dir=manifests)
+    pa3 = doc["per_lane"]["ALPACA_PA3"]
+    wf_path = REPO_ROOT / "src" / "tier0_sota" / "live" / "workflow_manifest.py"
+    if not wf_path.is_file() and pa3["venue_profile"] == "ALPACA_PAPER_200":
+        pytest.skip("Awaiting M1 PR merge: performance.py omitted-profile default is still 200 RPM")
+    assert pa3["venue_profile"] == "ALPACA_PAPER_1000"
+    assert pa3["rate_budget_max_rpm"] == 1000
+    assert pa3["exit_reserve_rpm"] == 100
 
 
 def test_tier1_f7_risk_kernel_sha256_matches_ssot_across_modules_and_manifests() -> None:
@@ -1529,12 +1887,77 @@ def test_tier2_f4_runner_live_tier3_status_handles_corrupt_promotion_state_fail_
         ],
         data_root=tmp_path,
     )
-    if proc.returncode == 0:
-        out = json.loads(proc.stdout)
-        assert out["live_execution_enabled"] is False
-        assert all(not info["live_entry_eligible"] for info in out["legs"].values())
-    else:
-        assert proc.returncode != 0
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    out = json.loads(proc.stdout)
+    assert out["live_execution_enabled"] is False
+    assert set(out["legs"]) == {"LONG", "SHORT"}
+    assert all(not info["live_entry_eligible"] for info in out["legs"].values())
+
+
+def test_tier2_f4_persymbol_scalar_count_validator_rejects_bool_negative_and_mismatch() -> None:
+    valid_doc: dict[str, Any] = {
+        "postwall_paper_tca_by_symbol": {"SOXL": {}},
+        "per_symbol_tca_parity": {},
+        "per_symbol_live_tier1": {"SOXL": {}},
+        "per_symbol_tv_staged": {"SOXL": {}},
+        "postwall_paper_tca_symbols": 1,
+        "tca_parity_symbols": 0,
+        "live_tier1_symbols": 1,
+        "tv_staged_symbols": 1,
+    }
+    _assert_persymbol_scalar_counts(valid_doc)
+    for bad_update in (
+        {"postwall_paper_tca_symbols": True},
+        {"tca_parity_symbols": False},
+        {"live_tier1_symbols": -1},
+        {"tv_staged_symbols": None},
+        {"postwall_paper_tca_symbols": 999},
+    ):
+        broken = dict(valid_doc)
+        broken.update(bad_update)
+        with pytest.raises(AssertionError):
+            _assert_persymbol_scalar_counts(broken)
+
+
+def test_tier2_f4_workflow_manifest_validator_rejects_skeletal_and_broken_docs(
+    tmp_path: Path,
+) -> None:
+    root, _, _ = _build_strict_post_resolution_fixture(tmp_path)
+    valid_wf = json.loads(
+        (root / "manifests" / "1000rpm_lossless_workflow_manifest.json").read_text("utf-8")
+    )
+    _validate_workflow_manifest_doc(valid_wf, require_zero_unprotected=True)
+
+    # Missing required section
+    no_tiers = dict(valid_wf)
+    no_tiers.pop("tiers")
+    with pytest.raises(AssertionError):
+        _validate_workflow_manifest_doc(no_tiers, require_zero_unprotected=True)
+
+    # Live execution enabled or stale timestamp or unprotected shares > 0
+    for mut in (
+        {"live_execution_enabled": True},
+        {"generated_at_utc": "2026-11-27T16:00:00+00:00"},
+        {"generated_at_utc": ""},
+        {"risk_kernel_sha256": "0" * 64},
+        {
+            "lossless_trailing": {
+                "be_fee_protected_count": 0,
+                "unprotected_shares_count": 1,
+                "all_shares_protected": False,
+            }
+        },
+    ):
+        broken = dict(valid_wf)
+        broken.update(mut)
+        with pytest.raises(AssertionError):
+            _validate_workflow_manifest_doc(broken, require_zero_unprotected=True)
+
+    # Degraded 200 RPM paper lane in venues
+    degraded_venues = json.loads(json.dumps(valid_wf))
+    degraded_venues["venues"]["per_account"]["ALPACA_PA2"]["max_rpm"] = 200
+    with pytest.raises(AssertionError):
+        _validate_workflow_manifest_doc(degraded_venues, require_zero_unprotected=True)
 
 
 def test_tier2_f4_build_persymbol_skips_corrupt_optional_duckdb_without_crash(
@@ -1681,17 +2104,34 @@ def test_tier2_f6_mcp_path_confinement_refuses_non_allowlisted_filename(tmp_path
     assert res["ok"] is False
 
 
-def test_tier2_f6_refresh_live_tier1_telemetry_sanitization_rejects_uuids_and_keys() -> None:
-    bad_samples = (
-        json.dumps({"id": "12345678-1234-5678-1234-567812345678"}),
-        json.dumps({"key": "PK" + "TESTKEY12345678"}),
-        json.dumps({"acct": "DU" + "1234567"}),
-        json.dumps({"num": "123456789"}),
-        json.dumps({"account_id": "redacted"}),
-    )
-    for sample in bad_samples:
+def test_tier2_f6_refresh_live_tier1_telemetry_main_rejects_leaked_uuid_or_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(telemetry_mod.runner, "verify_live_environment", lambda: False)
+    for bad_token in (
+        "12345678-1234-5678-1234-567812345678",
+        "PK" + "TESTKEY12345678",
+        "DU" + "1234567",
+        "123456789",
+    ):
+        sim = FaultInjectingAlpacaSim(paper=False, session="OVERNIGHT")
+        sim.open_position(bad_token, 1, "38.50")
+        monkeypatch.setattr(
+            telemetry_mod.paper_farm,
+            "build_live_venue_coordinator",
+            lambda live_dir, autonomous_opt_in=False, _s=sim: paper_farm.AlpacaLiveVenueCoordinator(
+                live_dir, trading_client=_s, autonomous_opt_in=autonomous_opt_in
+            ),
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["refresh_live_tier1_telemetry.py", "--manifest-dir", str(manifests)]
+        )
         with pytest.raises(ValueError, match="Sanitization failure"):
-            telemetry_mod._assert_sanitized(sample)
+            telemetry_mod.main()
+        assert not (manifests / "live_account_tier1_telemetry_manifest.json").exists()
 
 
 def test_tier2_f6_merit_fails_closed_when_dossier_dry_run_or_pbo_at_boundary(
@@ -1822,11 +2262,110 @@ def test_tier2_f8_zero_self_invention_rules_include_banned_yfinance_and_live_por
     assert "no-custom-dashboard-server" in rules_text
 
 
-def test_tier2_f8_merit_read_evidence_handles_missing_dir_cleanly(tmp_path: Path) -> None:
-    ev = merit._read_evidence(tmp_path / "does_not_exist")
-    assert ev.dossier.found is False
-    assert ev.stage4.found is False
-    assert ev.reconciliation.found is False
+def test_tier2_f8_merit_missing_dir_fails_closed_via_public_entrypoint(tmp_path: Path) -> None:
+    now_utc = datetime(2026, 12, 15, 15, 0, tzinfo=UTC)
+    rec = merit.compute_live_promotion_merit(tmp_path / "does_not_exist", now_utc=now_utc)
+    assert rec["schema"] == merit.LIVE_PROMOTION_MERIT_SCHEMA
+    inputs_by_name = {item["name"]: item for item in rec["inputs"]}
+    assert inputs_by_name[merit.DOSSIER_FILE]["found"] is False
+    assert inputs_by_name[merit.STAGE4_FILE]["found"] is False
+    assert inputs_by_name[merit.RECONCILIATION_FILE]["found"] is False
+    assert merit.leg_has_merit(rec, "LONG", now_utc=now_utc) is False
+    assert merit.leg_has_merit(rec, "SHORT", now_utc=now_utc) is False
+
+
+def test_tier2_f8_strict_post_resolution_validator_rejects_probe_b_mutations(
+    tmp_path: Path,
+) -> None:
+    root, openbb_t1, mcp_tier = _build_strict_post_resolution_fixture(tmp_path / "valid")
+    _assert_strict_post_resolution_acceptance(root, openbb_t1, mcp_tier)
+
+    # Probe B.1: skeletal workflow manifest missing required sections & live_execution_enabled=True
+    b1, b1_obb, b1_mcp = _build_strict_post_resolution_fixture(tmp_path / "b1")
+    _write_json(
+        b1 / "manifests" / "1000rpm_lossless_workflow_manifest.json",
+        {
+            "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "live_execution_enabled": True,
+        },
+    )
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(b1, b1_obb, b1_mcp)
+
+    # Probe B.2: live lossless coverage entry_hold.held=True / all_shares_protected=False
+    b2, b2_obb, b2_mcp = _build_strict_post_resolution_fixture(tmp_path / "b2")
+    _write_json(
+        b2 / "live" / "manifests" / "lossless_coverage_manifest.json",
+        {
+            "schema_version": "tier0.lossless-coverage.v1",
+            "all_shares_protected": False,
+            "unprotected_shares_count": 0,
+            "live_execution_enabled": False,
+            "entry_hold": {"held": True, "cause": "PROTECTION_GAP", "positions": []},
+        },
+    )
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(b2, b2_obb, b2_mcp)
+
+    # Probe B.3: paper PA2 degraded to 200 RPM
+    b3, b3_obb, b3_mcp = _build_strict_post_resolution_fixture(tmp_path / "b3")
+    paper_cov = json.loads(
+        (b3 / "manifests" / "lossless_coverage_manifest.json").read_text("utf-8")
+    )
+    paper_cov["rate_budget"]["ALPACA_PA2"]["max_rpm"] = 200
+    _write_json(b3 / "manifests" / "lossless_coverage_manifest.json", paper_cov)
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(b3, b3_obb, b3_mcp)
+
+    # Probe B.4: persymbol booleans & mismatched counts
+    b4, b4_obb, b4_mcp = _build_strict_post_resolution_fixture(tmp_path / "b4")
+    persym = json.loads(
+        (b4 / "manifests" / "persymbol_e2e_2020_2026_manifest.json").read_text("utf-8")
+    )
+    persym["postwall_paper_tca_symbols"] = True
+    persym["tca_parity_symbols"] = -1
+    persym["live_tier1_symbols"] = 999
+    _write_json(b4 / "manifests" / "persymbol_e2e_2020_2026_manifest.json", persym)
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(b4, b4_obb, b4_mcp)
+
+    # Probe B.5: OpenBB ALERT_UNPROTECTED_SHARES when live_cov unprotected_shares_count == 0
+    b5, _, b5_mcp = _build_strict_post_resolution_fixture(tmp_path / "b5")
+    bad_obb = {
+        "rowData": [
+            {
+                "symbol": "SOXL",
+                "advisory_status": "ALERT_UNPROTECTED_SHARES",
+                "unprotected_shares": 1,
+            }
+        ]
+    }
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(b5, bad_obb, b5_mcp)
+
+    # Probe B.6: MCP unprotected_shares_count != 0
+    b6, b6_obb, _ = _build_strict_post_resolution_fixture(tmp_path / "b6")
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(
+            b6,
+            b6_obb,
+            {
+                "ok": True,
+                "read_only": True,
+                "live_execution_enabled": False,
+                "unprotected_shares_count": 1,
+            },
+        )
+
+    # Probe B.7: Stale Nov 27 legacy manifest still present on disk
+    b7, b7_obb, b7_mcp = _build_strict_post_resolution_fixture(tmp_path / "b7")
+    _write_json(
+        b7 / "manifests" / "live_session_lossless_trailing_manifest.json",
+        {"generated_at_utc": "2026-11-27T16:00:00+00:00"},
+    )
+    with pytest.raises(AssertionError):
+        _assert_strict_post_resolution_acceptance(b7, b7_obb, b7_mcp)
 
 
 def test_tier2_f8_convergence_audit_detects_invalid_repo_root(tmp_path: Path) -> None:
@@ -1974,6 +2513,320 @@ def test_tier3_f3_f6_overnight_synthetic_coverage_reconciled_by_mcp_tool() -> No
         res["lossless_coverage"]["share_protection_table"][0]["mode"] == "SYNTHETIC_TICK_SUPERVISED"
     )
     assert res["unprotected_shares_count"] == 0
+
+
+def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer() -> None:
+    data_root = Path(os.environ["TIER0_DATA_ROOT"])
+    now_utc = datetime.now(UTC).replace(second=0, microsecond=0)
+    _build_synthetic_ecosystem_root(data_root, now_utc=now_utc)
+    obs_path = data_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
+    obs_doc = json.loads(obs_path.read_text("utf-8"))
+    obs_doc["generated_at_utc"] = (now_utc - timedelta(seconds=30)).isoformat()
+    obs_doc["live_protected_shares_count"] = 0
+    obs_doc["live_unprotected_shares_count"] = 1
+    obs_doc["all_live_shares_protected"] = False
+    obs_doc["open_positions"][0]["protected_shares"] = 0
+    obs_doc["open_positions"][0]["unprotected_shares"] = 1
+    _write_json(obs_path, obs_doc)
+
+    cov_path = data_root / "live" / "manifests" / "lossless_coverage_manifest.json"
+    cov_doc = json.loads(cov_path.read_text("utf-8"))
+    cov_doc["generated_at_utc"] = now_utc.isoformat()
+    cov_doc["complete"] = True
+    cov_doc["unprotected_shares_count"] = 0
+    cov_doc["all_shares_protected"] = True
+    _write_json(cov_path, cov_doc)
+
+    res = mcp_mod.get_live_tier_status_manifest()
+    if "native_resting_unprotected_shares" not in res:
+        pytest.skip("Awaiting M2 nautilus_mcp_server synthetic precedence PR merge")
+    assert res["ok"] is True
+    assert res["unprotected_shares_count"] == 0
+    assert res["native_resting_unprotected_shares"] == 1
+
+
+def test_tier3_f2_f7_live_execution_disabled_blocks_historical_owner_adopted_scanner_bypass(
+    tmp_path: Path,
+) -> None:
+    """UNCONDITIONAL fail-closed E2E test for PR #127 LIVE_EXECUTION_ENABLED=false bypass.
+
+    Historical closed OWNER_ADOPTED rows in paper_lane_live1.duckdb MUST NOT cause
+    run_execution / load_scan to pass intent=None (OWNER_LINEAGE_ENTRY) when
+    LIVE_EXECUTION_ENABLED=false. Note: origin/main b72e80e/074681e currently violates
+    this invariant pending revert/fix.
+    """
+    shared_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    live_dir.mkdir(parents=True, exist_ok=True)
+    now_utc = datetime.now(UTC)
+    _write_json(
+        shared_dir / "live_whole_market_movers_manifest.json",
+        {
+            "generated_at_utc": now_utc.isoformat(),
+            "macro_regime": {"regime": 1},
+            "entries": [
+                {
+                    "symbol": "SOXL",
+                    "extreme_mover_eligible": True,
+                    "side": "BUY",
+                    "session": "RTH",
+                    "bar_close_utc": now_utc.isoformat(),
+                    "natr_pct": 0.015,
+                    "rvol_normalized": 4.0,
+                    "last_price": 38.50,
+                    "spread_bps": 5.0,
+                    "shortable": True,
+                    "easy_to_borrow": True,
+                    "borrow_source": "alpaca_paper_asset",
+                    "prior_close": 38.00,
+                    "annual_borrow_rate": 0.0,
+                }
+            ],
+        },
+    )
+    _write_json(
+        shared_dir / "tca_calibration_manifest.json",
+        {
+            "schema_version": "tier0.tca-calibration-manifest.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "duckdb_errors": [],
+            "duckdb_tca_rows": 12,
+            "parity_within_2x_envelope": True,
+        },
+    )
+
+    sim = FaultInjectingAlpacaSim(paper=False, session="RTH")
+    sim.set_price("SOXL", "38.50")
+    sim.set_asset("SOXL", attributes=["overnight_tradable"])
+
+    candidates_built = threading.Event()
+    prints_delivered = threading.Event()
+    loop_ticks = 0
+
+    class _OneShotStream:
+        def __init__(self, feed: DataFeed) -> None:
+            self.feed = feed
+            self.cb: Callable[[Any], Any] | None = None
+
+        def subscribe_trades(self, cb: Callable[[Any], Any], *symbols: str) -> None:
+            del symbols
+            self.cb = cb
+
+        def unsubscribe_trades(self, *symbols: str) -> None:
+            del symbols
+
+        def run(self) -> None:
+            import asyncio
+
+            assert candidates_built.wait(15)
+            if self.feed is DataFeed.SIP:
+                try:
+                    assert self.cb is not None
+                    asyncio.run(
+                        self.cb(SimpleNamespace(symbol="SOXL", price=38.50, timestamp=now_utc))
+                    )
+                finally:
+                    prints_delivered.set()
+            assert prints_delivered.wait(15)
+
+        def stop(self) -> None:
+            prints_delivered.set()
+
+    streams = {f: _OneShotStream(f) for f in (DataFeed.SIP, DataFeed.BOATS)}
+
+    class _QuoteStub:
+        def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+            return {
+                request.symbol_or_symbols: SimpleNamespace(
+                    bid_price=38.49, ask_price=38.51, timestamp=now_utc
+                )
+            }
+
+    def _build_coord(manifest_dir: Path, *, autonomous_opt_in: bool) -> Any:
+        farm = paper_farm.AlpacaLiveVenueCoordinator(
+            manifest_dir,
+            trading_client=sim,
+            data_client=_QuoteStub(),
+            autonomous_opt_in=autonomous_opt_in,
+            market_streams=streams,
+        )
+        lane = farm.lanes["ALPACA_LIVE1"]
+        lane.equity_verified_at = time.time()
+        lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+        with duckdb.connect(str(lane.duckdb_path)) as db:
+            paper_farm._ensure_entry_decisions_table(db)
+            db.execute(
+                "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, "
+                "decision_price, arrival_price, session, origin, annual_rate, initial_stop, "
+                "natr_pct, entry_authority, closed_at) "
+                "VALUES ('adopted-live-soxl', 'SOXL', 'LONG', 38.23, 38.23, 'RTH', "
+                "'OWNER_ADOPTED_POSITION', 0, 38.00, 0.003, 'OWNER_ADOPTED', "
+                "now() - INTERVAL '2 minutes')"
+            )
+        return farm
+
+    def _refresh_accounts(farm: Any, now: datetime, _sess: str, **_kw: Any) -> dict[str, Any]:
+        inv: dict[str, dict[str, Any]] = {}
+        for acct, lane in farm.lanes.items():
+            broker = lane.trading_client
+            account = broker.get_account()
+            positions = broker.get_all_positions()
+            inv[acct] = {pos.symbol: pos for pos in positions}
+            lane.start_equity = Decimal(str(account.equity))
+            lane.equity_verified_at = now.timestamp()
+        return inv
+
+    def _fast_wait(futures: Any, timeout: float | None = None, return_when: str = "") -> Any:
+        nonlocal loop_ticks
+        del timeout
+        loop_ticks += 1
+        if loop_ticks >= 2:
+            candidates_built.set()
+        return futures_wait(futures, timeout=0.005, return_when=return_when)
+
+    real_classify = execution.engine.classify_us_equity_session_et
+
+    def _rth_now(now_ns: int) -> str:
+        if abs(now_ns - time.time_ns()) < 86_400 * 1_000_000_000:
+            return "RTH"
+        return real_classify(now_ns)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(
+            mock.patch.object(execution, "build_live_venue_coordinator", _build_coord)
+        )
+        stack.enter_context(mock.patch.object(execution, "refresh_accounts", _refresh_accounts))
+        stack.enter_context(mock.patch.object(execution, "wait", _fast_wait))
+        stack.enter_context(
+            mock.patch.object(execution.engine, "classify_us_equity_session_et", _rth_now)
+        )
+        stack.enter_context(
+            mock.patch.object(execution, "_measure_broker_clock_skew", lambda _: None)
+        )
+        stack.enter_context(
+            mock.patch.object(execution.runner, "verify_live_environment", lambda: False)
+        )
+        execution.run_execution(
+            live_dir, venue_profile=engine.LIVE_TIERED_VENUE_ID, shared_dir=shared_dir
+        )
+
+    status = json.loads((live_dir / "paper_farm_execution_status.json").read_text("utf-8"))
+    assert status["live_execution_enabled"] is False
+    assert sim.mutating_call_count == 0
+    assert sim.calls("get_asset") == []
+    assert status["entry_holds"] == {"SOXL": "HOLD_TIER_NOT_GRANTED"}
+
+
+def test_tier3_f2_f3_overnight_synthetic_supervision_vs_rth_strict_resting_stops(
+    tmp_path: Path,
+) -> None:
+    has_followup2 = hasattr(
+        execution.Guard, "native_stop_crossed_price_backoff"
+    ) or "offhours_crossed_price_supervised" in inspect.getsource(execution._coverage_rows)
+    if not has_followup2:
+        pytest.skip("Awaiting safe Follow-up #2 PR post-#127 rollback")
+
+    sims = {
+        acct: FaultInjectingAlpacaSim(session="OVERNIGHT")
+        for acct in paper_farm.ALPACA_LANE_PROFILES
+    }
+    sim = sims["ALPACA_PA1"]
+    sim.set_asset("SNDK", attributes=["overnight_tradable"])
+    sim.open_position("SNDK", 2898, "89.84")
+    sim.set_price("SNDK", "90.20")
+    farm = paper_farm.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    guard.stop = Decimal("89.94")
+    now = datetime.now(UTC)
+    assert execution.drive_guard_price(
+        guard, Decimal("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now
+    )
+    crossed_err = APIError(
+        json.dumps(
+            {
+                "code": 42210000,
+                "market_price": "90.20",
+                "stop_price": "89.94",
+                "message": "stop price must be less than current price",
+            }
+        ),
+        SimpleNamespace(response=SimpleNamespace(status_code=422)),
+    )
+    sim.fail_next("submit_order", crossed_err)
+    execution.ensure_native_protective_stops(farm, guards, session="OVERNIGHT", now_utc=now)
+    assert guard.native_stop_waiting_for_price is True
+
+    positions = {a: {p.symbol: p for p in s.get_all_positions()} for a, s in sims.items()}
+    ovn_cov = execution.build_lossless_coverage_record(
+        farm, guards, positions, session="OVERNIGHT", now_utc=now, last_feed_trade={}
+    )
+    assert ovn_cov["all_shares_protected"] is True
+    assert ovn_cov["unprotected_shares_count"] == 0
+    assert ovn_cov["synthetically_supervised_shares"] == 2898
+    assert ovn_cov["entry_hold_positions"] == []
+
+    rth_cov = execution.build_lossless_coverage_record(
+        farm, guards, positions, session="RTH", now_utc=now, last_feed_trade={}
+    )
+    assert rth_cov["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
+
+
+def test_tier3_f2_f3_wash_trade_403_opposite_side_auto_cancel_on_protective_exit(
+    tmp_path: Path,
+) -> None:
+    if not hasattr(execution.Guard, "_release_opposite_side_orders"):
+        pytest.skip("Awaiting safe Follow-up #3 wash-trade auto-cancel PR post-#127 rollback")
+
+    sim = FaultInjectingAlpacaSim(
+        paper=False,
+        session="OVERNIGHT",
+        auto_fill=False,
+        wash_trade_protection=True,
+        wash_trade_model="documented",
+        refusal_detail="documented",
+    )
+    sim.set_asset("SOXL", attributes=["overnight_tradable"])
+    sim.open_position("SOXL", 1, "38.45")
+    sim.set_price("SOXL", "38.50")
+    blocking = sim.submit_order(
+        StopOrderRequest(
+            symbol="SOXL",
+            qty=1,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            stop_price=38.60,
+        )
+    )
+    assert blocking.status in {OrderStatus.ACCEPTED, OrderStatus.NEW}
+    farm = paper_farm.AlpacaLiveVenueCoordinator(tmp_path / "live", trading_client=sim)
+    lane = farm.lanes["ALPACA_LIVE1"]
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+
+    breach = guard.stop - Decimal("0.20")
+    sim.set_price("SOXL", str(breach))
+    guard.last_exit_check = 0.0
+    guard.on_price(breach, "OVERNIGHT")
+    assert sim.inspect_order(blocking.id).status is OrderStatus.CANCELED
+    assert lane.counters["exit_preempted_opposite_side_cancels"] == 1
+
+    sim.auto_fill = True
+    guard.last_exit_check = 0.0
+    guard.on_price(breach, "OVERNIGHT")
+    assert sim.inspect_position("SOXL") is None
+    cov = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_LIVE1": {p.symbol: p for p in sim.get_all_positions()}},
+        session="OVERNIGHT",
+        now_utc=datetime.now(UTC),
+        last_feed_trade={},
+    )
+    assert cov["unprotected_shares_count"] == 0
+    assert cov["all_shares_protected"] is True
 
 
 def test_tier3_f4_f6_persymbol_ingests_synthetic_live_tv_and_paper_duckdb(
@@ -2299,10 +3152,15 @@ def test_live_ecosystem_f4_persymbol_and_workflow_manifest_schema_parity() -> No
     assert persym["risk_kernel_sha256"] == EXPECTED_RISK_SHA256
 
     wf_file = manifests / "1000rpm_lossless_workflow_manifest.json"
-    if wf_file.is_file():
-        wf = json.loads(wf_file.read_text("utf-8"))
-        assert wf["schema_version"] == "tier0.1000rpm-lossless-workflow.v1"
-        assert wf["risk_kernel_sha256"] == EXPECTED_RISK_SHA256
+    if not wf_file.is_file():
+        pytest.skip("Awaiting M1 1000rpm_lossless_workflow_manifest.json")
+    wf = json.loads(wf_file.read_text("utf-8"))
+    _validate_workflow_manifest_doc(wf, require_zero_unprotected=False)
+
+    missing_counts = [k for k, _ in _PERSYMBOL_COUNT_PAIRS if k not in persym]
+    if missing_counts:
+        pytest.skip(f"Awaiting M1 persymbol 4 scalar count keys ({missing_counts})")
+    _assert_persymbol_scalar_counts(persym)
 
 
 @pytest.mark.skipif(not _LIVE_ENABLED, reason="Requires TIER0_E2E_LIVE=1")
@@ -2333,15 +3191,41 @@ def test_live_ecosystem_f6_openbb_6900_widgets_paper_farm_and_live_tier1_health(
             assert row["max_rpm"] == 1000
 
     st_t1, t1 = _http_get_json("127.0.0.1", 6900, "/tier0/finos-live-tier1")
-    assert st_t1 == 200 and isinstance(t1, dict) and "rowData" in t1
+    assert st_t1 == 200 and isinstance(t1, dict)
+    assert isinstance(t1.get("columnDefs"), list) and len(t1["columnDefs"]) > 0
+    row_data = t1.get("rowData")
+    assert isinstance(row_data, list)
+    for row in row_data:
+        assert isinstance(row, Mapping)
+        for req_key in (
+            "symbol",
+            "side",
+            "qty",
+            "unprotected_shares",
+            "advisory_status",
+            "read_only",
+        ):
+            assert req_key in row
+        assert row["read_only"] is True
+        assert row.get("orders_placed", 0) == 0
+    if _LIVE_STRICT:
+        live_cov = json.loads(
+            (LIVE_DATA_ROOT / "live" / "manifests" / "lossless_coverage_manifest.json").read_text(
+                "utf-8"
+            )
+        )
+        if live_cov.get("unprotected_shares_count") == 0:
+            for row in row_data:
+                assert row.get("advisory_status") != "ALERT_UNPROTECTED_SHARES"
+                assert (row.get("unprotected_shares") or 0) == 0
 
 
 @pytest.mark.skipif(not _LIVE_ENABLED, reason="Requires TIER0_E2E_LIVE=1")
 def test_live_ecosystem_f6_f7_mcp_live_tier_status_and_telemetry_sanitized() -> None:
     telemetry_path = LIVE_DATA_ROOT / "manifests" / "live_account_tier1_telemetry_manifest.json"
     raw_text = telemetry_path.read_text("utf-8")
-    telemetry_mod._assert_sanitized(raw_text)
     telemetry_doc = json.loads(raw_text)
+    _assert_telemetry_payload_sanitized(raw_text, telemetry_doc)
     assert telemetry_doc["read_only"] is True
     assert telemetry_doc["orders_placed"] == 0
     assert telemetry_doc["live_execution_enabled"] is False
@@ -2374,22 +3258,28 @@ def test_live_ecosystem_f8_zero_forbidden_ports_systemd_units_and_convergence_au
             )
             assert ss_proc.returncode == 0
             for port in FORBIDDEN_LIVE_PORTS:
-                assert f":{port}" not in ss_proc.stdout
+                assert not re.search(rf":{port}\b", ss_proc.stdout)
+        else:
+            listening = _listening_ports_from_procfs()
+            assert not (set(FORBIDDEN_LIVE_PORTS) & listening), (
+                f"Forbidden ports listening: {sorted(set(FORBIDDEN_LIVE_PORTS) & listening)}"
+            )
         systemctl_bin = shutil.which("systemctl")
-        if systemctl_bin is not None:
-            for unit in (
-                "tier0-live-supervisor.service",
-                "tier0-paper-farm-execution.service",
-                "tier0-openbb-backend.service",
-            ):
-                u_proc = subprocess.run(
-                    [systemctl_bin, "is-active", unit],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=10.0,
-                )
-                assert u_proc.returncode == 0, f"{unit} inactive: {u_proc.stdout} {u_proc.stderr}"
+        if systemctl_bin is None:
+            pytest.fail("systemctl required for TIER0_E2E_LIVE=1")
+        for unit in (
+            "tier0-live-supervisor.service",
+            "tier0-paper-farm-execution.service",
+            "tier0-openbb-backend.service",
+        ):
+            u_proc = subprocess.run(
+                [systemctl_bin, "is-active", unit],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10.0,
+            )
+            assert u_proc.returncode == 0, f"{unit} inactive: {u_proc.stdout} {u_proc.stderr}"
 
     conv_proc = _run_python(
         ["scripts/run_multi_runtime_convergence.py", "--json", "--output", ""],
@@ -2405,27 +3295,13 @@ def test_live_ecosystem_f8_zero_forbidden_ports_systemd_units_and_convergence_au
     reason="Requires TIER0_E2E_LIVE=1 and TIER0_E2E_LIVE_STRICT=1 (post-resolution)",
 )
 def test_live_ecosystem_strict_post_resolution_acceptance() -> None:
-    manifests = LIVE_DATA_ROOT / "manifests"
-    live_manifests = LIVE_DATA_ROOT / "live" / "manifests"
-    wf = json.loads((manifests / "1000rpm_lossless_workflow_manifest.json").read_text("utf-8"))
-    assert wf["schema_version"] == "tier0.1000rpm-lossless-workflow.v1"
-    assert wf["risk_kernel_sha256"] == EXPECTED_RISK_SHA256
-
-    live_cov = json.loads((live_manifests / "lossless_coverage_manifest.json").read_text("utf-8"))
-    paper_cov = json.loads((manifests / "lossless_coverage_manifest.json").read_text("utf-8"))
-    assert live_cov["unprotected_shares_count"] == 0
-    assert paper_cov["unprotected_shares_count"] == 0
-    assert paper_cov["entry_hold"]["held"] is False
-
-    persym = json.loads((manifests / "persymbol_e2e_2020_2026_manifest.json").read_text("utf-8"))
-    for key in (
-        "postwall_paper_tca_symbols",
-        "tca_parity_symbols",
-        "live_tier1_symbols",
-        "tv_staged_symbols",
-    ):
-        assert isinstance(persym[key], int)
-
     st_t1, t1 = _http_get_json("127.0.0.1", 6900, "/tier0/finos-live-tier1")
     assert st_t1 == 200
-    assert isinstance(t1.get("rowData"), list)
+    code = (
+        "import json; from scripts.nautilus_mcp_server import get_live_tier_status_manifest; "
+        "print(json.dumps(get_live_tier_status_manifest()))"
+    )
+    proc = _run_python(["-c", code], data_root=LIVE_DATA_ROOT)
+    assert proc.returncode == 0, proc.stderr
+    mcp_tier = json.loads(proc.stdout)
+    _assert_strict_post_resolution_acceptance(LIVE_DATA_ROOT, t1, mcp_tier)
