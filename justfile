@@ -2512,6 +2512,25 @@ paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
     ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
+# Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
+e2e-sim *args:
+    {{uv_run}} python scripts/run_adr0040_real_order_e2e.py --mode sim --output-path {{quote(env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { "/mnt/z/sota-data" }) / "manifests/adr0040_sim_e2e_manifest.json")}} {{args}}
+
+# Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
+[unix]
+e2e-paper symbol="NVDA" max_qty="1" account="auto":
+    active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
+
+# Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
+[windows]
+e2e-paper symbol="NVDA" max_qty="1" account="auto":
+    $ErrorActionPreference = 'Stop'; $forbidden = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { ($_.LocalPort -in @(4001,7496,8796,8798) -or $_.RemotePort -in @(4001,7496,8796,8798)) -and $_.State -ne 'TimeWait' }; if ($forbidden) { throw 'Forbidden live/CDP port open (4001/7496/8796/8798)' }; $keyFile = if ($env:FNOX_AGE_KEY_FILE) { $env:FNOX_AGE_KEY_FILE } else { [Environment]::GetEnvironmentVariable('FNOX_AGE_KEY_FILE', 'User') }; if (-not $keyFile) { $keyFile = Join-Path $HOME '.config\fnox\age.txt' }; if (-not (Get-Command fnox -ErrorAction SilentlyContinue)) { throw 'fnox is required for e2e-paper (--profile paper)' }; if (-not (Test-Path -LiteralPath $keyFile)) { throw "Missing fnox paper age key: $keyFile" }; $env:FNOX_AGE_KEY_FILE = $keyFile; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:PYTHONPATH = Join-Path $PWD 'src'; $env:TIER0_ALPACA_RPM = if ($env:TIER0_ALPACA_RPM) { $env:TIER0_ALPACA_RPM } else { '1000' }; fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account '{{account}}' --symbol '{{symbol}}' --max-qty '{{max_qty}}' --refresh-workflow-manifest; exit $LASTEXITCODE
+
+# Build or refresh strictly causal pre-wall (<= 2026-10-15) per-symbol MTF playback quality manifest
+e2e-playback *args:
+    {{uv_run}} python scripts/build_persymbol_mtf_playback_manifest.py {{args}}
+
 # Store the Alpaca LIVE key pair as age_live ciphertext in the user-level fnox config (hidden fnox prompt; never an argument, a log or a repository file)
 [unix]
 live-key:

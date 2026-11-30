@@ -94,7 +94,10 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py",
     ],
-    "L2": ["src/tier0_sota/discovery.py"],
+    "L2": [
+        "src/tier0_sota/discovery.py",
+        "scripts/build_persymbol_mtf_playback_manifest.py",
+    ],
     "L3": [
         "src/tier0_sota/engine.py",
         "src/tier0_sota/risk.py",
@@ -177,8 +180,10 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_mtf_volume_auto_leverage.py",
+        "tests/test_adr0040_real_order_e2e.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
+        "scripts/run_adr0040_real_order_e2e.py",
     ],
     "L8": [
         "evals/__init__.py",
@@ -265,6 +270,8 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
+    "adr0040_real_order_e2e": "scripts/run_adr0040_real_order_e2e.py",
+    "build_persymbol_mtf_playback_manifest": "scripts/build_persymbol_mtf_playback_manifest.py",
     "inspect_safety_eval": "evals/tier0_inspect_eval.py",
     "grand_reset_00": "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "grand_reset_01": "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
@@ -2427,6 +2434,7 @@ def build_llm_harness_manifest(
                 "scripts/run_sim_backtest_tearsheet_suite.py",
                 "scripts/generate_ml4t_and_shap_tearsheets.py",
                 "scripts/build_persymbol_e2e_manifest.py",
+                "scripts/build_persymbol_mtf_playback_manifest.py",
                 "evals/formal_risk_z3.py",
             ],
             "manifest_artifacts": [

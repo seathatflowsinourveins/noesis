@@ -415,7 +415,7 @@
     },
     "fitness_bound_accepted_ratio": "35/35",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "d3939594c9b555fdc5dd199bbac72ee4b3e6c98082690cd93bcfe711e93157df"
+    "corpus_sha256": "0b964d19edbf387bd37c5750a7e78e9d93832e1d48dc447860557357ebeca82b"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -534,7 +534,8 @@
         "rd-agent"
       ],
       "repo_artifacts": [
-        "src/tier0_sota/discovery.py"
+        "src/tier0_sota/discovery.py",
+        "scripts/build_persymbol_mtf_playback_manifest.py"
       ]
     },
     "L3": {
@@ -783,8 +784,10 @@
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_mtf_volume_auto_leverage.py",
+        "tests/test_adr0040_real_order_e2e.py",
         "scripts/run_compounding_reflection.py",
-        "scripts/run_stage4_drills.py"
+        "scripts/run_stage4_drills.py",
+        "scripts/run_adr0040_real_order_e2e.py"
       ]
     },
     "L8": {
@@ -929,6 +932,8 @@
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
+    "adr0040_real_order_e2e": "scripts/run_adr0040_real_order_e2e.py",
+    "build_persymbol_mtf_playback_manifest": "scripts/build_persymbol_mtf_playback_manifest.py",
     "inspect_safety_eval": "evals/tier0_inspect_eval.py",
     "grand_reset_00": "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "grand_reset_01": "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
@@ -1141,6 +1146,7 @@
     "scripts/bootstrap_env.ps1",
     "scripts/bootstrap_env.sh",
     "scripts/build_persymbol_e2e_manifest.py",
+    "scripts/build_persymbol_mtf_playback_manifest.py",
     "scripts/check.ps1",
     "scripts/check.sh",
     "scripts/configure_paper_farm_ui.sh",
@@ -1166,6 +1172,7 @@
     "scripts/remote/noesis_remote_doctor.sh",
     "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
     "scripts/remote/setup_noesis_wsl_remote_host.sh",
+    "scripts/run_adr0040_real_order_e2e.py",
     "scripts/run_compounding_reflection.py",
     "scripts/run_early_mover_compounding.py",
     "scripts/run_h109_prewall_study.py",
@@ -1216,6 +1223,7 @@
     "tests/alpaca_sim.py",
     "tests/conftest.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
+    "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
     "tests/test_alpaca_sim.py",
     "tests/test_architecture_manifest.py",
