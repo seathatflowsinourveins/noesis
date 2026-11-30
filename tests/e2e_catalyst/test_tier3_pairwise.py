@@ -990,7 +990,7 @@ def test_t3_11_r3_r2_adr0040_citations_zensical_build_and_headless_chrome_dom(
 
     repo_ws = tmp_path / "repo_zensical_ws"
     repo_ws.mkdir(parents=True, exist_ok=True)
-    (repo_ws / "docs").symlink_to(REPO_ROOT / "docs")
+    shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
     repo_cfg = repo_ws / "zensical.toml"
     base_toml = (REPO_ROOT / "zensical.toml").read_text(encoding="utf-8")
     assert "ADR-0040" in base_toml, "zensical.toml must list ADR-0040 in nav"
@@ -1058,7 +1058,7 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
 
     repo_ws = tmp_path / "repo_zensical_judge"
     repo_ws.mkdir(parents=True, exist_ok=True)
-    (repo_ws / "docs").symlink_to(REPO_ROOT / "docs")
+    shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
     repo_cfg = repo_ws / "zensical.toml"
     repo_cfg.write_text((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"), encoding="utf-8")
     z_proc = subprocess.run(
