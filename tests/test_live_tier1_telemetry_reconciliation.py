@@ -765,3 +765,201 @@ def test_mcp_get_live_tier_status_manifest_precedence(
     assert res_no_obs["unprotected_shares_count"] == 0
     assert res_no_obs["native_resting_unprotected_shares"] is None
     assert res_no_obs["unprotected_shares_source"] == "lossless_coverage"
+
+
+@pytest.mark.parametrize(
+    ("active_stop", "expected_r612"),
+    [
+        (98.50, True),  # SHORT gain-locked below 100.00 entry
+        (101.50, True),  # SHORT within 2% loss cap
+        (102.50, False),  # SHORT exceeds 2% loss cap
+    ],
+)
+def test_short_position_synthetic_coverage_and_rule_612(
+    tmp_path: Path, active_stop: float, expected_r612: bool
+) -> None:
+    manifest_dir, _ = _write_live_manifests(
+        tmp_path,
+        coverage=_base_coverage(
+            session="OVERNIGHT",
+            rows=[
+                {
+                    "account": "ALPACA_LIVE1",
+                    "symbol": "TSLA",
+                    "side": "SHORT",
+                    "whole_shares": 3,
+                    "natively_protected_shares": 0,
+                    "synthetically_supervised_shares": 3,
+                    "unprotected_shares_count": 0,
+                    "mode": "SYNTHETIC_TICK_SUPERVISED",
+                }
+            ],
+        ),
+        exec_status=_base_exec_status(
+            active_session="OVERNIGHT",
+            active_positions=[
+                {
+                    "symbol": "TSLA",
+                    "account": "ALPACA_LIVE1",
+                    "side": "SHORT",
+                    "active_stop": active_stop,
+                    "lock_tier": 1 if active_stop < 100.0 else 0,
+                }
+            ],
+        ),
+    )
+
+    manifest = telemetry_refresher.build_tier1_telemetry_manifest_from_snapshot(
+        account=_fake_account(),
+        raw_positions=[
+            _fake_position(
+                "TSLA",
+                qty="-3",
+                side="short",
+                avg_entry_price="100.00",
+                current_price="99.00",
+            )
+        ],
+        raw_orders=[],
+        manifest_dir=manifest_dir,
+        now_utc=_NOW,
+        active_session="OVERNIGHT",
+        risk_sha="0" * 64,
+    )
+    pos = manifest["open_positions"][0]
+    assert pos["side"] == "SHORT"
+    assert pos["qty"] == 3
+    assert pos["protected_shares"] == 3
+    assert pos["unprotected_shares"] == 0
+    assert pos["synthetically_supervised_shares"] == 3
+    assert pos["existing_stops_rule_612_compliant"] is expected_r612
+
+
+def test_zero_effective_shares_rejects_protected_mode_and_handles_non_numeric_ints(
+    tmp_path: Path,
+) -> None:
+    manifest_dir, _ = _write_live_manifests(
+        tmp_path,
+        coverage=_base_coverage(
+            session="OVERNIGHT",
+            rows=[
+                {
+                    "account": "ALPACA_LIVE1",
+                    "symbol": "SOXL",
+                    "side": "LONG",
+                    "whole_shares": 2,
+                    "natively_protected_shares": 0,
+                    "synthetically_supervised_shares": 0,
+                    "unprotected_shares_count": 2,
+                    "mode": "SYNTHETIC_TICK_SUPERVISED",
+                    "unprotected_reason": None,
+                    "protection_fault_count": "invalid",
+                }
+            ],
+        ),
+        exec_status=_base_exec_status(
+            active_positions=[
+                {
+                    "symbol": "SOXL",
+                    "account": "ALPACA_LIVE1",
+                    "side": "LONG",
+                    "lock_tier": "not-an-int",
+                    "protection_fault_count": True,
+                }
+            ]
+        ),
+    )
+
+    manifest = telemetry_refresher.build_tier1_telemetry_manifest_from_snapshot(
+        account=_fake_account(),
+        raw_positions=[
+            _fake_position("SOXL", qty="2", avg_entry_price="38.45", current_price="38.20")
+        ],
+        raw_orders=[],
+        manifest_dir=manifest_dir,
+        now_utc=_NOW,
+        active_session="OVERNIGHT",
+        risk_sha="0" * 64,
+    )
+    pos = manifest["open_positions"][0]
+    assert manifest["all_live_shares_protected"] is False
+    assert manifest["live_unprotected_shares_count"] == 2
+    assert pos["supervision_mode"] == "UNPROTECTED:NO_COVERAGE_SHARES"
+    assert pos["unprotected_reason"] == "NO_SUPERVISOR_COVERAGE"
+    assert pos["lock_tier"] == 0
+    assert pos["protection_fault_count"] == 0
+
+    for forbidden in (
+        "broker_stop_order_id",
+        "guard_client_order_id",
+        "native_stop_order_ids",
+        "lifecycle_id",
+    ):
+        with pytest.raises(ValueError, match="Sanitization failure"):
+            telemetry_refresher._assert_sanitized(json.dumps({forbidden: "safe-str"}))
+
+
+def test_mcp_strictness_missing_env_bool_count_and_fresher_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    assert mcp_srv._is_fresh_complete_coverage(
+        {
+            "complete": True,
+            "unprotected_shares_count": 0,
+            "generated_at_utc": (now - timedelta(seconds=2)).isoformat(),
+        },
+        now_utc=now,
+    ) == (False, None)
+    assert mcp_srv._is_fresh_complete_coverage(
+        {
+            "environment": "LIVE",
+            "paper_only": False,
+            "complete": True,
+            "unprotected_shares_count": False,
+            "generated_at_utc": (now - timedelta(seconds=2)).isoformat(),
+        },
+        now_utc=now,
+    ) == (False, None)
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    obs_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    obs_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    (live_dir / "live_promotion_state.json").write_text(
+        json.dumps({"schema": "tier0.live-promotion-state.v1", "legs": {}}),
+        encoding="utf-8",
+    )
+    (obs_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "generated_at_utc": (now - timedelta(seconds=2)).isoformat(),
+                "live_execution_enabled": False,
+                "live_unprotected_shares_count": 10,
+                "native_resting_unprotected_shares": 10,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": (now - timedelta(seconds=55)).isoformat(),
+                "environment": "LIVE",
+                "paper_only": False,
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "unprotected_shares_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = mcp_srv.get_live_tier_status_manifest()
+    assert res["lossless_coverage_fresh"] is True
+    assert res["unprotected_shares_count"] == 10
+    assert res["unprotected_shares_source"] == "observer_fresher"
+    assert res["observer_age_secs"] is not None

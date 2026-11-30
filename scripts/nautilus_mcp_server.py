@@ -507,6 +507,23 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     return res
 
 
+def _parse_utc_age_secs(
+    raw_ts: Any,
+    *,
+    now_utc: datetime | None = None,
+) -> float | None:
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return None
+    try:
+        ts = datetime.fromisoformat(raw_ts)
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        return None
+    ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    return (ref_now - ts.astimezone(UTC)).total_seconds()
+
+
 def _is_fresh_complete_coverage(
     coverage: Mapping[str, Any] | None,
     *,
@@ -519,23 +536,16 @@ def _is_fresh_complete_coverage(
         return False, None
     if coverage.get("orders_unreadable_accounts"):
         return False, None
-    if coverage.get("unprotected_shares_count") is None:
+    unprotected_raw = coverage.get("unprotected_shares_count")
+    if unprotected_raw is None or isinstance(unprotected_raw, bool):
         return False, None
-    if "environment" in coverage and coverage.get("environment") != "LIVE":
+    if coverage.get("environment") != "LIVE":
         return False, None
-    if coverage.get("paper_only") is True:
+    if coverage.get("paper_only") is not False:
         return False, None
-    raw_ts = coverage.get("generated_at_utc")
-    if not isinstance(raw_ts, str) or not raw_ts.strip():
+    age_secs = _parse_utc_age_secs(coverage.get("generated_at_utc"), now_utc=now_utc)
+    if age_secs is None:
         return False, None
-    try:
-        ts = datetime.fromisoformat(raw_ts)
-    except ValueError:
-        return False, None
-    if ts.tzinfo is None:
-        return False, None
-    ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
-    age_secs = (ref_now - ts.astimezone(UTC)).total_seconds()
     return (-5.0 <= age_secs <= max_age_secs), round(age_secs, 3)
 
 
@@ -591,7 +601,14 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
                     "hold_reasons": list(leg_info.get("hold_reasons") or ()),
                 }
 
-    coverage_fresh, coverage_age_secs = _is_fresh_complete_coverage(coverage)
+    ref_now = datetime.now(UTC)
+    coverage_fresh, coverage_age_secs = _is_fresh_complete_coverage(coverage, now_utc=ref_now)
+    raw_observer_age = (
+        _parse_utc_age_secs(observer.get("generated_at_utc"), now_utc=ref_now)
+        if observer is not None
+        else None
+    )
+    observer_age_secs = round(raw_observer_age, 3) if raw_observer_age is not None else None
 
     native_resting_unprotected: Any = None
     if observer is not None:
@@ -604,12 +621,20 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
             else:
                 native_resting_unprotected = observer.get("live_unprotected_shares_count")
 
-    if coverage_fresh and coverage is not None:
+    observer_is_fresher = (
+        observer is not None
+        and raw_observer_age is not None
+        and -5.0 <= raw_observer_age <= 60.0
+        and coverage_age_secs is not None
+        and raw_observer_age < coverage_age_secs
+    )
+
+    if coverage_fresh and coverage is not None and not observer_is_fresher:
         unprotected_shares = coverage.get("unprotected_shares_count")
         unprotected_shares_source: str | None = "lossless_coverage"
     elif observer is not None:
         unprotected_shares = observer.get("live_unprotected_shares_count")
-        unprotected_shares_source = "observer"
+        unprotected_shares_source = "observer_fresher" if observer_is_fresher else "observer"
     elif coverage is not None:
         unprotected_shares = coverage.get("unprotected_shares_count")
         unprotected_shares_source = "lossless_coverage_fallback"
@@ -637,6 +662,7 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
             coverage is not None and coverage.get("complete") is True
         ),
         "lossless_coverage_age_secs": coverage_age_secs,
+        "observer_age_secs": observer_age_secs,
         "tier1_observer_present": observer is not None,
         "tier1_coverage_present": coverage is not None,
         "tier3_promotion_present": promotion is not None,

@@ -60,10 +60,14 @@ _FORBIDDEN_FIELDS = (
     '"account_number"',
     '"account_id"',
     '"broker_order_id"',
+    '"broker_stop_order_id"',
     '"order_uuid"',
     '"api_key"',
     '"secret_key"',
     '"client_order_id"',
+    '"guard_client_order_id"',
+    '"native_stop_order_ids"',
+    '"lifecycle_id"',
 )
 
 
@@ -164,6 +168,15 @@ def _safe_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
     try:
         return Decimal(str(val))
     except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
         return default
 
 
@@ -519,7 +532,15 @@ def build_tier1_telemetry_manifest_from_snapshot(
             rec_stops["from_current_price"] = _compute_rule_612_stops(current_px_d, side)
 
         if cov_matched and cov_row is not None and cov_row.get("mode"):
-            supervision_mode = str(cov_row["mode"])
+            raw_cov_mode = str(cov_row["mode"])
+            if eff_native_d == Decimal("0") and eff_synth_d == Decimal("0"):
+                supervision_mode = (
+                    raw_cov_mode
+                    if raw_cov_mode.startswith("UNPROTECTED")
+                    else "UNPROTECTED:NO_COVERAGE_SHARES"
+                )
+            else:
+                supervision_mode = raw_cov_mode
         elif native_resting_unprotected_d == Decimal("0") and protective_orders:
             supervision_mode = "NATIVE_BROKER_STOP"
         elif native_resting_protected_d > Decimal("0"):
@@ -527,7 +548,7 @@ def build_tier1_telemetry_manifest_from_snapshot(
         else:
             supervision_mode = "UNPROTECTED:NO_SUPERVISOR_COVERAGE"
 
-        if cov_matched and cov_row is not None:
+        if cov_matched and cov_row is not None and cov_row.get("unprotected_reason") is not None:
             unprotected_reason = cov_row.get("unprotected_reason")
         elif unprotected_d > Decimal("0"):
             unprotected_reason = "NO_SUPERVISOR_COVERAGE"
@@ -545,7 +566,7 @@ def build_tier1_telemetry_manifest_from_snapshot(
             if cov_fault_cnt is not None
             else (exec_pos.get("protection_fault_count") if exec_pos is not None else 0)
         )
-        fault_count = int(raw_fault_cnt or 0)
+        fault_count = _safe_int(raw_fault_cnt, 0)
 
         sanitized_positions.append(
             {
@@ -581,7 +602,7 @@ def build_tier1_telemetry_manifest_from_snapshot(
                 "initial_stop": _to_float(exec_pos.get("initial_stop"))
                 if exec_pos is not None
                 else None,
-                "lock_tier": int(exec_pos.get("lock_tier") or 0) if exec_pos is not None else 0,
+                "lock_tier": _safe_int(exec_pos.get("lock_tier"), 0) if exec_pos is not None else 0,
                 "peak_favorable_px": _to_float(exec_pos.get("peak_favorable_px"))
                 if exec_pos is not None
                 else None,
