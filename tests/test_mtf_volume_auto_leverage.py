@@ -1,4 +1,4 @@
-"""Tests for ADR-0039 MTF playback confidence, scarcity-gated auto-leverage & climax reverse."""
+"""Tests for ADR-0040 / ADR-0041 MTF playback confidence, auto-leverage & climax reverse."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import polars as pl
 import pytest
 from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import AccountStatus, AssetExchange
@@ -19,14 +20,16 @@ from pydantic import ValidationError
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota import conviction as conv
+from tier0_sota import discovery as disc
 from tier0_sota import risk as rk
-from tier0_sota.live import execution, runner
+from tier0_sota.live import execution, runner, scanner
 from tier0_sota.live import paper_farm as pf
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 
 PREWALL_NS = conv.PREWALL_CUTOFF_UTC_NS - 3_600_000_000_000
+POSTWALL_NS = int(datetime(2026, 10, 16, 0, 0, 1, tzinfo=UTC).timestamp()) * 1_000_000_000
 
 
 class _FakeDataClient:
@@ -1146,3 +1149,831 @@ def test_after_hours_non_etb_climax_reconcile_routes_inverse_etf_with_24x5_prote
     )
     assert cov_ah["unprotected_shares_count"] == 0
     assert cov_ah["synthetically_supervised_shares"] > 0
+
+
+def _build_synthetic_prewall_1m_bars(symbol: str = "NVDA") -> pl.DataFrame:
+    """Build deterministic causal 1m bars on 2026-10-14..2026-10-15 with PM ignition & climax."""
+    rows: list[dict[str, Any]] = []
+
+    def _add_bar(
+        ts_ny_iso: str, opn: float, high: float, low: float, close: float, vol: float
+    ) -> None:
+        dt_utc = datetime.fromisoformat(ts_ny_iso).astimezone(UTC)
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": int(dt_utc.timestamp()) * 1_000_000_000,
+                "o": opn,
+                "h": high,
+                "l": low,
+                "c": close,
+                "v": vol,
+            }
+        )
+
+    # Day 1 (2026-10-14): establish 1D prior bar & baseline PM/RTH volume.
+    pm_start_d1 = datetime.fromisoformat("2026-10-14T08:00:00-04:00")
+    for m in range(90):
+        ts = pm_start_d1 + timedelta(minutes=m)
+        px = 100.0 + m * 0.002
+        _add_bar(ts.isoformat(), px, px + 0.08, px - 0.08, px + 0.01, 1000.0)
+
+    rth_start_d1 = datetime.fromisoformat("2026-10-14T09:30:00-04:00")
+    for m in range(390):
+        ts = rth_start_d1 + timedelta(minutes=m)
+        px = 100.2 + m * 0.001
+        _add_bar(ts.isoformat(), px, px + 0.12, px - 0.10, px + 0.02, 2000.0)
+
+    # Day 2 (2026-10-15): PRE_MARKET warmup (08:00-08:44 ET), then extreme-volume PM ignition
+    # followed by sustained +3R rally, then RTH climax extension & reconcile breakdown.
+    pm_start_d2 = datetime.fromisoformat("2026-10-15T08:00:00-04:00")
+    for m in range(45):
+        ts = pm_start_d2 + timedelta(minutes=m)
+        px = 100.0 + m * 0.02
+        _add_bar(ts.isoformat(), px, px + 0.10, px - 0.08, px + 0.02, 1000.0)
+
+    # 08:45..09:29 ET: strong PM ignition at m=45..47, ramping +5.5% (+3.6R under 1.50% PM stop).
+    for m in range(45, 90):
+        ts = pm_start_d2 + timedelta(minutes=m)
+        if m == 45:
+            _add_bar(ts.isoformat(), 101.60, 102.30, 101.55, 102.25, 25000.0)
+        elif m < 65:
+            base = 102.25 + (m - 45) * 0.25
+            _add_bar(ts.isoformat(), base, base + 0.30, base - 0.05, base + 0.24, 6000.0)
+        else:
+            base = 107.25 + (m - 65) * 0.02
+            _add_bar(ts.isoformat(), base, base + 0.12, base - 0.08, base + 0.02, 2500.0)
+
+    # RTH (09:30..11:30 ET): steady climb to 112.0, climax exhaustion spike with upper wick,
+    # then reconcile break down to 108.0 (> +2R reversal).
+    rth_start_d2 = datetime.fromisoformat("2026-10-15T09:30:00-04:00")
+    for m in range(120):
+        ts = rth_start_d2 + timedelta(minutes=m)
+        if m < 45:
+            base = 107.80 + m * 0.09
+            _add_bar(ts.isoformat(), base, base + 0.15, base - 0.06, base + 0.09, 2500.0)
+        elif m == 45:
+            # Climax candle: huge volume spike, extended well above VWAP/NATR, 0.50 upper wick.
+            _add_bar(ts.isoformat(), 112.00, 114.40, 111.80, 113.10, 80000.0)
+        elif m == 46:
+            # Reconcile break below EMA5_1m and climax close.
+            _add_bar(ts.isoformat(), 113.05, 113.10, 111.10, 111.20, 15000.0)
+        else:
+            base = max(106.5, 111.20 - (m - 46) * 0.10)
+            _add_bar(ts.isoformat(), base + 0.05, base + 0.10, base - 0.12, base - 0.08, 3000.0)
+
+    return pl.DataFrame(rows)
+
+
+def _make_nvda_signal(**overrides: Any) -> conv.ConvictionSignalInput:
+    base: dict[str, Any] = {
+        "symbol": "NVDA",
+        "exchange": "NASDAQ",
+        "as_of_ns": PREWALL_NS,
+        "sec_accepted_ns": PREWALL_NS - 600_000_000_000,
+        "prewall_cutoff_date": "2026-10-15",
+        "enforce_prewall": True,
+        "research_conviction_score": Decimal("90.00"),
+        "thesis_horizon": "LONG_TERM_COMPOUNDER",
+        "side": "LONG",
+        "realized_vol_annual": Decimal("0.22"),
+        "target_vol_annual": Decimal("0.30"),
+        "macro_regime": 1,
+        "crash_detected": False,
+        "stress_vix_level": Decimal("16.0"),
+        "etb_available": True,
+        "session": "RTH",
+        "natr_pct": Decimal("0.015"),
+        "entry_price": Decimal("130.00"),
+        "equity_usd": Decimal("100000"),
+        "hold_days_estimate": 5,
+    }
+    base.update(overrides)
+    return conv.ConvictionSignalInput.model_validate(base)
+
+
+def test_risk_kernel_sha256_preserved_for_adr0040() -> None:
+    """ADR-0040 leaves src/tier0_sota/risk.py byte-identical and enforces strict Pydantic guards."""
+    risk_path = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
+    digest = hashlib.sha256(risk_path.read_bytes()).hexdigest()
+    assert digest == EXPECTED_RISK_SHA256
+    assert conv.RISK_KERNEL_SHA256 == EXPECTED_RISK_SHA256
+
+    assert Decimal("15") == conv.DEFAULT_SCARCITY_PRIOR_STRENGTH
+    assert Decimal("0.80") == conv.DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN
+    assert Decimal("82.00") == conv.DEFAULT_MAX_LEVERAGE_QUALITY_MIN
+    assert conv.DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE == 8
+    assert Decimal("3.50") == conv.DEFAULT_CLIMAX_VOL_RATIO_MIN
+    assert Decimal("5.00") == conv.DEFAULT_CLIMAX_HIGH_CONVICTION_VOL_RATIO
+    assert Decimal("0.35") == conv.DEFAULT_CLIMAX_WICK_REJECTION_MIN
+    assert Decimal("2.00") == conv.DEFAULT_CLIMAX_EXTENSION_R_MIN
+    assert Decimal("2.00") == conv.DEFAULT_CLIMAX_EXTENSION_NATR_MIN
+    assert Decimal("0.55") == conv.DEFAULT_RECONCILE_CONFIDENCE_MIN
+
+    with pytest.raises(ValidationError):
+        conv.SymbolPlaybackQualityInput.model_validate(
+            {"symbol": "NVDA", "unexpected_extra_field": 1}
+        )
+    with pytest.raises(ValueError, match="Post-wall"):
+        conv.SymbolPlaybackQualityInput(symbol="NVDA", prewall_cutoff_date="2026-10-16")
+    with pytest.raises(ValidationError):
+        conv.ExtremeVolumeReconcileInput.model_validate(
+            {
+                "symbol": "NVDA",
+                "position_side": "LONG",
+                "current_price": Decimal("140"),
+                "vwap_price": Decimal("135"),
+                "reconcile_level_px": Decimal("141"),
+                "live_execution_enabled": True,
+            }
+        )
+
+
+def test_causal_mtf_volume_playback_prewall_pit_and_scarcity() -> None:
+    """Causal Polars 1m..1D playback computes PM/RTH ignition, climax breaks & PIT walls."""
+    df = _build_synthetic_prewall_1m_bars("NVDA")
+    res = disc.evaluate_symbol_mtf_volume_playback(df, symbol="NVDA")
+
+    assert res["symbol"] == "NVDA"
+    assert res["prewall_cutoff_date"] == "2026-10-15"
+    assert res["intervals_available_count"] == 5
+    assert res["intervals_available_session_median"] >= 4.0
+    assert res["n_ignition_events"] >= 1
+    assert res["premarket_ignition_events"] >= 1
+    assert 0.5 <= res["ignition_1r_hit_rate"] <= 1.0
+    assert res["ignition_stop_survival_rate"] > 0.0
+    assert res["n_reconcile_events"] >= 1
+    assert res["reconcile_reversal_hit_rate"] == 1.0
+    assert res["scarcity_flag"] is (
+        res["n_ignition_events"] < 8 or res["intervals_available_count"] < 3
+    )
+
+    # Causal PM-only prefix sees PM ignition & 100% Rule-612 stop survival prior to RTH climax.
+    pm_end_ns = (
+        int(datetime.fromisoformat("2026-10-15T09:29:00-04:00").astimezone(UTC).timestamp())
+        * 1_000_000_000
+    )
+    pm_only_res = disc.evaluate_symbol_mtf_volume_playback(
+        df.filter(pl.col("t_ns") <= pm_end_ns), symbol="NVDA"
+    )
+    assert pm_only_res["premarket_ignition_events"] >= 1
+    assert pm_only_res["premarket_ignition_events"] <= res["premarket_ignition_events"]
+    assert pm_only_res["ignition_1r_hit_rate"] > 0.0
+    assert pm_only_res["ignition_stop_survival_rate"] == 1.0
+
+    # Scarce 3-bar microcap fixture (08:00..08:02 ET) has no completed 5m/15m/1h/1D bars -> 1 iv.
+    scarce_df = df.head(3).with_columns(pl.lit("KRSA").alias("symbol"))
+    scarce_res = disc.evaluate_symbol_mtf_volume_playback(scarce_df, symbol="KRSA")
+    assert scarce_res["symbol"] == "KRSA"
+    assert scarce_res["intervals_available_count"] == 1
+    assert scarce_res["scarcity_flag"] is True
+
+    # Post-wall bar close (> 2026-10-15T23:59:59.999999999Z) must fail closed.
+    postwall_bar = pl.DataFrame(
+        [
+            {
+                "symbol": "NVDA",
+                "t_ns": POSTWALL_NS,
+                "o": 110.0,
+                "h": 110.5,
+                "l": 109.8,
+                "c": 110.2,
+                "v": 5000.0,
+            }
+        ]
+    )
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_symbol_mtf_volume_playback(pl.concat([df, postwall_bar]), symbol="NVDA")
+
+
+def test_scarcity_empirical_bayes_penalizes_thin_history_and_unlocks_nvda_max_auto_leverage(
+    tmp_path: pathlib.Path,
+) -> None:
+    """EB shrinkage (k_prior=15) penalizes thin symbols and unlocks NVDA max auto-leverage."""
+    # 1. Scarce recent microcap with noisy 100% win rate on only n=2 events -> penalized.
+    scarce_inp = conv.SymbolPlaybackQualityInput(
+        symbol="KRSA",
+        side="LONG",
+        session="PRE_MARKET",
+        spread_bps=Decimal("18.0"),
+        dollar_vol_usd=Decimal("8000000"),
+        natr_pct=Decimal("0.025"),
+        mtf_alignment_score=Decimal("88.0"),
+        intervals_available_count=2,
+        tod_rvol=Decimal("3.2"),
+        bar_vol_ratio=Decimal("4.5"),
+        vol_zscore=Decimal("3.4"),
+        move_from_open_pct=Decimal("3.0"),
+        n_ignition_events=2,
+        n_reconcile_events=0,
+        ignition_1r_hit_rate=Decimal("1.00"),
+        ignition_stop_survival_rate=Decimal("1.00"),
+        macro_regime=1,
+        stress_vix_level=Decimal("16.0"),
+        research_conviction_score=Decimal("80.0"),
+    )
+    scarce_conf = conv.evaluate_symbol_opportunity_confidence(scarce_inp)
+    assert scarce_conf.scarcity_penalized is True
+    assert scarce_conf.scarcity_weight == (Decimal("2") / Decimal("17")).quantize(
+        Decimal("0.000001")
+    )
+    assert scarce_conf.interval_coverage == Decimal("0.400000")
+    assert scarce_conf.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
+
+    scarce_sig = _make_nvda_signal(symbol="KRSA", session="PRE_MARKET", natr_pct=Decimal("0.025"))
+    scarce_dec = conv.resolve_quality_confidence_auto_leverage(scarce_sig, scarce_conf)
+    assert scarce_dec.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
+    assert scarce_dec.risk_per_trade_pct == Decimal("0.002500")
+    assert scarce_dec.single_tranche_notional_pct == Decimal("0.1000")
+    assert scarce_dec.arm_house_money_pyramid is False
+    assert scarce_dec.arm_rth_pyramid_on_open is False
+
+    # 2. Liquid NVDA extreme-volume ignition -> unlocks MAX_AUTO_LEVERAGE_EXTREME_VOLUME.
+    nvda_pm_inp = conv.SymbolPlaybackQualityInput(
+        symbol="NVDA",
+        side="LONG",
+        session="PRE_MARKET",
+        spread_bps=Decimal("10.0"),
+        dollar_vol_usd=Decimal("45000000"),
+        natr_pct=Decimal("0.015"),
+        mtf_alignment_score=Decimal("92.0"),
+        intervals_available_count=5,
+        tod_rvol=Decimal("3.2"),
+        bar_vol_ratio=Decimal("4.2"),
+        vol_zscore=Decimal("3.5"),
+        move_from_open_pct=Decimal("2.8"),
+        n_ignition_events=145,
+        n_reconcile_events=12,
+        ignition_1r_hit_rate=Decimal("0.64"),
+        ignition_stop_survival_rate=Decimal("0.88"),
+        macro_regime=1,
+        stress_vix_level=Decimal("16.0"),
+        research_conviction_score=Decimal("90.0"),
+    )
+    nvda_pm_conf = conv.evaluate_symbol_opportunity_confidence(nvda_pm_inp)
+    assert nvda_pm_conf.scarcity_penalized is False
+    assert nvda_pm_conf.early_extreme_volume_confirmed is True
+    assert nvda_pm_conf.confidence_score >= conv.DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN
+    assert nvda_pm_conf.opportunity_quality_score >= conv.DEFAULT_MAX_LEVERAGE_QUALITY_MIN
+    assert nvda_pm_conf.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+
+    snap = conv.extract_broker_margin_snapshot(_make_trade_account(equity="100000", multiplier="4"))
+    nvda_policy = conv.extract_asset_margin_policy(_make_asset("NVDA"), side="LONG")
+
+    pm_dec = conv.resolve_quality_confidence_auto_leverage(
+        _make_nvda_signal(session="PRE_MARKET"),
+        nvda_pm_conf,
+        margin_snapshot=snap,
+        asset_policy=nvda_policy,
+        prefer_etf_proxy=False,
+    )
+    assert pm_dec.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+    assert pm_dec.arm_rth_pyramid_on_open is True
+    assert pm_dec.arm_house_money_pyramid is False
+    assert pm_dec.protection_order_type == "STOP_LIMIT"
+    assert pm_dec.stop_limit_collar_bps == Decimal("25.0")
+    assert pm_dec.rule_612_stop_distance_pct <= Decimal("0.0150")
+    assert pm_dec.single_tranche_notional_pct <= Decimal("1.00")
+    assert pm_dec.target_cumulative_notional_mult <= Decimal("2.00")
+    assert pm_dec.worst_case_tranche_loss_pct <= rk.DAILY_DRAWDOWN_BREAKER_PCT
+    assert pm_dec.unprotected_shares_count == 0
+    assert pm_dec.paper_only is True and pm_dec.live_execution_enabled is False
+
+    # RTH unlocks 4.00x target house-money pyramid on 1x marginable NVDA.
+    nvda_rth_conf = conv.evaluate_symbol_opportunity_confidence(
+        nvda_pm_inp.model_copy(update={"session": "RTH"})
+    )
+    rth_dec = conv.resolve_quality_confidence_auto_leverage(
+        _make_nvda_signal(session="RTH"),
+        nvda_rth_conf,
+        margin_snapshot=snap,
+        asset_policy=nvda_policy,
+        prefer_etf_proxy=False,
+    )
+    assert rth_dec.arm_house_money_pyramid is True
+    assert rth_dec.rth_pyramid_target_mult == Decimal("4.0000")
+    assert rth_dec.target_cumulative_notional_mult == Decimal("4.0000")
+    assert rth_dec.rule_612_stop_distance_pct <= Decimal("0.0200")
+
+    # Stage-1 leveraged ETF proxy (NVDL/SOXL) never stacks margin > 1.00x.
+    etf_dec = conv.resolve_quality_confidence_auto_leverage(
+        _make_nvda_signal(session="RTH"),
+        nvda_rth_conf,
+        margin_snapshot=snap,
+        prefer_etf_proxy=True,
+    )
+    assert etf_dec.is_leveraged_or_inverse is True
+    assert etf_dec.target_cumulative_notional_mult == Decimal("1.00")
+    assert etf_dec.rth_pyramid_target_mult == Decimal("1.00")
+    assert etf_dec.arm_house_money_pyramid is False
+
+    # 3. Scanner First-Hint additive enrichment + PaperFarm resolve_lane_entry_plan wiring.
+    top_fh, _top_anoms, _fh_summary = scanner.compute_first_hint_unusual_volume_movers(
+        [
+            {
+                "symbol": "NVDA",
+                "session": "PRE_MARKET",
+                "last_price": 130.0,
+                "daily_change_pct": 2.8,
+                "move_from_open_pct": 2.8,
+                "dollar_vol": 45_000_000.0,
+                "spread_bps": 10.0,
+                "tod_rvol": 3.2,
+                "bar_vol_ratio": 4.2,
+                "vol_buildup_ratio": 2.4,
+                "vol_zscore": 3.5,
+                "mtf_summary": {"mtf_alignment_score": 92.0, "intervals_available_count": 5},
+                "macro_regime": 1,
+                "stress_vix_level": 16.0,
+            },
+            {
+                "symbol": "KRSA",
+                "session": "PRE_MARKET",
+                "last_price": 14.0,
+                "daily_change_pct": 3.0,
+                "move_from_open_pct": 3.0,
+                "dollar_vol": 8_000_000.0,
+                "spread_bps": 18.0,
+                "tod_rvol": 3.2,
+                "bar_vol_ratio": 4.5,
+                "vol_buildup_ratio": 2.1,
+                "vol_zscore": 3.4,
+                "mtf_summary": {"mtf_alignment_score": 88.0, "intervals_available_count": 2},
+                "macro_regime": 1,
+                "stress_vix_level": 16.0,
+            },
+        ],
+        historical_edge_by_symbol={
+            "NVDA": {
+                "n_ignition_events": 145,
+                "n_reconcile_events": 12,
+                "ignition_1r_hit_rate": 0.64,
+                "ignition_stop_survival_rate": 0.88,
+                "research_conviction_score": 90.0,
+            },
+            "KRSA": {
+                "n_ignition_events": 2,
+                "n_reconcile_events": 0,
+                "ignition_1r_hit_rate": 1.0,
+                "ignition_stop_survival_rate": 1.0,
+                "research_conviction_score": 80.0,
+            },
+        },
+    )
+    by_sym = {row["symbol"]: row for row in top_fh}
+    assert by_sym["NVDA"]["scarcity_penalized"] is False
+    assert by_sym["NVDA"]["recommended_auto_leverage_tier"] == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+    assert by_sym["NVDA"]["early_extreme_volume_confirmed"] is True
+    assert by_sym["KRSA"]["scarcity_penalized"] is True
+    assert by_sym["KRSA"]["recommended_auto_leverage_tier"] == "SCARCE_OR_LOW_CONFIDENCE"
+
+    sim = FaultInjectingAlpacaSim(session="RTH")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(session="RTH"),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(session="RTH"),
+        },
+    )
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    plan = pf.resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="NVDA",
+        side="LONG",
+        session="RTH",
+        origin="FIRST_HINT",
+        conviction_stage="STAGE2_VOL_MARGIN",
+        market_rows={
+            "NVDA": {
+                "last_price": Decimal("130.00"),
+                "natr_pct": Decimal("0.015"),
+                "spread_bps": Decimal("4.0"),
+                "asset_margin_policy": nvda_policy,
+            }
+        },
+        signal=_make_nvda_signal(session="RTH"),
+        opportunity=nvda_rth_conf,
+        symbol_lock=farm.symbol_lock,
+    )
+    assert plan is not None
+    assert plan.opportunity_leverage is not None
+    assert plan.opportunity_leverage.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+    assert plan.opportunity_leverage.unprotected_shares_count == 0
+    assert plan.paper_only is True and plan.live_execution_enabled is False
+
+
+def test_extreme_volume_climax_reconcile_reverse_rejects_shallow_pullback_and_triggers_flatten_first(  # noqa: E501
+    tmp_path: pathlib.Path,
+) -> None:
+    """Reject shallow low-volume pullbacks; trigger flatten_first only on true climax breaks."""
+    sim = FaultInjectingAlpacaSim(session="RTH")
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset("NVDA", marginable=True, shortable=True, margin_requirement_long="25")
+    sim.set_price("NVDA", "140.00")
+    sim.open_position("NVDA", 10, "140.00")
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": FaultInjectingAlpacaSim(session="RTH"),
+            "ALPACA_PA3": FaultInjectingAlpacaSim(session="RTH"),
+        },
+    )
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="RTH", now_utc=sim.now
+    )
+    guard.triggered = True
+
+    # 1. Shallow low-volume pullback must NOT arm flatten-first reverse.
+    shallow_req = conv.ExtremeVolumeReconcileInput(
+        symbol="NVDA",
+        position_side="LONG",
+        session="RTH",
+        current_price=Decimal("142.20"),
+        vwap_price=Decimal("140.50"),
+        reconcile_level_px=Decimal("142.50"),
+        natr_pct=Decimal("0.015"),
+        favorable_r_multiple=Decimal("1.10"),
+        vwap_extension_natr=Decimal("0.80"),
+        climax_bar_vol_ratio=Decimal("1.20"),
+        tod_rvol=Decimal("1.10"),
+        climax_vol_zscore=Decimal("0.80"),
+        rejection_wick_ratio=Decimal("0.15"),
+        failed_continuation=False,
+        n_reconcile_events=20,
+        reconcile_reversal_hit_rate=Decimal("0.60"),
+        etb_available=True,
+    )
+    ok_shallow, dec_shallow, cand_shallow = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        shallow_req, now_utc=sim.now
+    )
+    assert ok_shallow is False
+    assert dec_shallow.should_reverse is False
+    assert dec_shallow.route_type == "BLOCKED"
+    assert dec_shallow.sized_shares == 0
+    assert cand_shallow is None
+    assert guard.peak_reverse_armed is False
+    assert guard.reverse_flatten is False
+    assert guard.reverse_candidate is None
+
+    # 2. Fail-closed safety checks (unprotected shares, drawdown breaker, rate budget).
+    unsafe_dec = conv.evaluate_extreme_volume_reconcile_reverse(
+        shallow_req.model_copy(update={"unprotected_shares_count": 1})
+    )
+    assert unsafe_dec.should_reverse is False
+    assert unsafe_dec.blocked_reason == "UNPROTECTED_SHARES_PRESENT"
+
+    # 3. True extreme-volume climax break (bvr >= 5.0, wick >= 0.35, >= 2R) triggers flatten_first.
+    climax_req = conv.ExtremeVolumeReconcileInput(
+        symbol="NVDA",
+        position_side="LONG",
+        session="RTH",
+        current_price=Decimal("144.00"),
+        vwap_price=Decimal("139.00"),
+        reconcile_level_px=Decimal("144.50"),
+        natr_pct=Decimal("0.015"),
+        favorable_r_multiple=Decimal("2.80"),
+        vwap_extension_natr=Decimal("2.40"),
+        climax_bar_vol_ratio=Decimal("5.50"),
+        tod_rvol=Decimal("4.20"),
+        climax_vol_zscore=Decimal("3.80"),
+        rejection_wick_ratio=Decimal("0.45"),
+        failed_continuation=True,
+        at_session_extreme=True,
+        n_reconcile_events=25,
+        reconcile_reversal_hit_rate=Decimal("0.68"),
+        etb_available=True,
+    )
+    ok_climax, dec_climax, cand_climax = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        climax_req, now_utc=sim.now
+    )
+    assert ok_climax is True
+    assert dec_climax.should_reverse is True
+    assert dec_climax.flatten_first is True
+    assert dec_climax.high_conviction_climax is True
+    assert dec_climax.route_type == "DIRECT_SHORT_ETB"
+    assert dec_climax.execution_side == "SHORT"
+    assert dec_climax.reverse_trailing_policy == "4_TIER_LOSSLESS_PROGRESSIVE"
+    assert dec_climax.rule_612_stop_distance_pct <= rk.MAX_STOP_LOSS_PCT
+    assert dec_climax.unprotected_shares_count == 0
+    assert guard.peak_reverse_armed is True
+    assert guard.reverse_flatten is True
+    assert cand_climax is not None
+    assert cand_climax["reconcile_reverse_decision"]["flatten_first"] is True
+    assert cand_climax["reconcile_reverse_decision"]["reverse_route"] == "DIRECT_SHORT_ETB"
+
+    # Non-ETB / OVERNIGHT routes cleanly to verified inverse hedge NVDS.
+    inv_dec = conv.evaluate_extreme_volume_reconcile_reverse(
+        climax_req.model_copy(update={"etb_available": False, "session": "OVERNIGHT"})
+    )
+    assert inv_dec.should_reverse is True
+    assert inv_dec.route_type == "INVERSE_HEDGE_ETF"
+    assert inv_dec.resolved_symbol == "NVDS"
+    assert inv_dec.execution_side == "LONG"
+    assert inv_dec.is_inverse_hedge is True
+
+
+def test_nvda_premarket_to_rth_pyramid_and_climax_reconcile_reverse_e2e_alpaca_sim(
+    tmp_path: pathlib.Path,
+) -> None:
+    """E2E AlpacaSim: NVDA PM extreme-volume entry -> RTH pyramid -> climax reconcile reverse."""
+    pm_utc = datetime(2026, 11, 30, 13, 30, tzinfo=UTC)  # 08:30 ET PRE_MARKET
+    sim = FaultInjectingAlpacaSim(
+        start=pm_utc,
+        session="PRE_MARKET",
+        wash_trade_protection=True,
+        wash_trade_model="documented",
+        replace_pending="until_time_passes",
+    )
+    sim.set_account(equity="100000", last_equity="100000", multiplier="4")
+    sim.set_asset(
+        "NVDA",
+        marginable=True,
+        shortable=True,
+        margin_requirement_long="25",
+        margin_requirement_short="30",
+    )
+    sim.set_price("NVDA", "130.00")
+
+    sim_pa2 = FaultInjectingAlpacaSim(start=pm_utc, session="PRE_MARKET")
+    sim_pa3 = FaultInjectingAlpacaSim(start=pm_utc, session="PRE_MARKET")
+    for s in (sim_pa2, sim_pa3):
+        s.set_account(equity="100000", last_equity="100000", multiplier="4")
+        s.set_asset(
+            "NVDA",
+            marginable=True,
+            shortable=True,
+            margin_requirement_long="25",
+            margin_requirement_short="30",
+        )
+        s.set_price("NVDA", "130.00")
+
+    manifest_dir = tmp_path / "manifests"
+    _write_clean_tca_manifest(manifest_dir)
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    farm = pf.PaperFarmCoordinator(
+        paper_dir,
+        alpaca_clients={
+            "ALPACA_PA1": sim,
+            "ALPACA_PA2": sim_pa2,
+            "ALPACA_PA3": sim_pa3,
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    runner.refresh_accounts(farm, sim.now, "PRE_MARKET", publish=False)
+
+    # 1. Causal MTF playback -> SymbolOpportunityConfidence -> PM collared entry plan.
+    pb = disc.evaluate_symbol_mtf_volume_playback(
+        _build_synthetic_prewall_1m_bars("NVDA"), symbol="NVDA"
+    )
+    nvda_policy = conv.extract_asset_margin_policy(sim.get_asset("NVDA"), side="LONG")
+    pm_opp = conv.evaluate_symbol_opportunity_confidence(
+        conv.SymbolPlaybackQualityInput(
+            symbol="NVDA",
+            side="LONG",
+            session="PRE_MARKET",
+            spread_bps=Decimal("8.0"),
+            dollar_vol_usd=Decimal("50000000"),
+            natr_pct=Decimal("0.015"),
+            mtf_alignment_score=Decimal("92.0"),
+            intervals_available_count=pb["intervals_available_count"],
+            tod_rvol=Decimal("3.2"),
+            bar_vol_ratio=Decimal("4.2"),
+            vol_zscore=Decimal("3.5"),
+            move_from_open_pct=Decimal("2.8"),
+            n_ignition_events=145,
+            n_reconcile_events=max(10, pb["n_reconcile_events"]),
+            ignition_1r_hit_rate=Decimal("0.64"),
+            ignition_stop_survival_rate=Decimal("0.88"),
+            reconcile_reversal_hit_rate=Decimal("0.68"),
+            macro_regime=1,
+            stress_vix_level=Decimal("16.0"),
+            research_conviction_score=Decimal("90.0"),
+        )
+    )
+    pm_plan = pf.resolve_lane_entry_plan(
+        {"ALPACA_PA1": lane},
+        symbol="NVDA",
+        side="LONG",
+        session="PRE_MARKET",
+        origin="FIRST_HINT",
+        conviction_stage="STAGE2_VOL_MARGIN",
+        market_rows={
+            "NVDA": {
+                "last_price": Decimal("130.00"),
+                "natr_pct": Decimal("0.015"),
+                "spread_bps": Decimal("8.0"),
+                "asset_margin_policy": nvda_policy,
+            }
+        },
+        signal=_make_nvda_signal(session="PRE_MARKET", entry_price=Decimal("130.00")),
+        opportunity=pm_opp,
+        symbol_lock=farm.symbol_lock,
+        now_s=sim.now.timestamp(),
+    )
+    assert pm_plan is not None
+    assert pm_plan.opportunity_leverage is not None
+    assert pm_plan.opportunity_leverage.arm_rth_pyramid_on_open is True
+    assert pm_plan.opportunity_leverage.protection_order_type == "STOP_LIMIT"
+    assert pm_plan.opportunity_leverage.unprotected_shares_count == 0
+
+    entry_res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("130.00"),
+        natr_pct=Decimal("0.015"),
+        session="PRE_MARKET",
+        origin="FIRST_HINT",
+        entry_plan=pm_plan,
+        asset_margin_policy=nvda_policy,
+        now_s=sim.now.timestamp(),
+    )
+    assert entry_res is not None
+    initial_qty = int(entry_res["qty"])
+    assert initial_qty >= 1
+    assert entry_res["protective_stop_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
+    assert int(Decimal(str(sim.get_open_position("NVDA").qty))) == initial_qty
+
+    # 2. Transition into RTH (11:00 ET), restore PM guard, attach native stop & pyramid.
+    rth_utc = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    for s in (sim, sim_pa2, sim_pa3):
+        s.set_time(rth_utc)
+    assert sim.market_session == "RTH"
+    runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
+    guards = execution.restore_guards(
+        farm,
+        positions={
+            "ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")},
+            "ALPACA_PA2": {},
+            "ALPACA_PA3": {},
+        },
+    )
+    guard = guards["NVDA"]
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+    guard.fetch()
+    assert guard.child is not None
+
+    sim.set_price("NVDA", "134.50")
+    guard.last_stop_replace_mono = 0.0
+    execution.drive_guard_price(guard, Decimal("134.50"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+    sim.complete_replace()
+    guard.fetch()
+    assert guard.lock_tier >= 1
+
+    guard.last_pyramid_mono = 0.0
+    guard.last_stop_replace_mono = 0.0
+    guard.target_vol_annual = Decimal("0.30")
+    pyr = execution.execute_house_money_pyramid_tranche(
+        lane,
+        guard,
+        session="RTH",
+        now_utc=sim.now,
+        quote_price=Decimal("134.50"),
+        spread_bps=Decimal("3.0"),
+        macro_regime=1,
+        conviction_score=Decimal("90"),
+        realized_vol_annual=Decimal("0.22"),
+        stress_vix_level=Decimal("16.0"),
+    )
+    assert pyr["ok"] is True, f"Expected pyramid ok, got {pyr}"
+    assert pyr["total_qty_after"] > initial_qty
+    cov_pyr = execution.build_lossless_coverage_record(
+        farm,
+        guards,
+        {"ALPACA_PA1": {"NVDA": sim.get_open_position("NVDA")}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={DataFeed.SIP: sim.now},
+    )
+    assert cov_pyr["unprotected_shares_count"] == 0
+    assert cov_pyr["natively_protected_shares"] == pyr["total_qty_after"]
+
+    # 3. Climax volume spike -> reconcile break triggers flatten_first & opposite-leg SHORT Guard.
+    sim.set_price("NVDA", "140.00")
+    guard.last_stop_replace_mono = 0.0
+    execution.drive_guard_price(guard, Decimal("140.00"), "RTH", trade_ts=sim.now, now_utc=sim.now)
+    sim.complete_replace()
+    guard.fetch()
+
+    climax_px = guard.stop + Decimal("0.05")
+    climax_req = conv.ExtremeVolumeReconcileInput(
+        symbol="NVDA",
+        position_side="LONG",
+        session="RTH",
+        current_price=climax_px,
+        vwap_price=Decimal("133.00"),
+        reconcile_level_px=climax_px + Decimal("0.05"),
+        natr_pct=Decimal("0.015"),
+        favorable_r_multiple=Decimal("3.10"),
+        vwap_extension_natr=Decimal("2.50"),
+        climax_bar_vol_ratio=Decimal("5.60"),
+        tod_rvol=Decimal("4.40"),
+        climax_vol_zscore=Decimal("3.90"),
+        rejection_wick_ratio=Decimal("0.46"),
+        failed_continuation=True,
+        at_session_extreme=True,
+        n_reconcile_events=25,
+        reconcile_reversal_hit_rate=Decimal("0.68"),
+        etb_available=True,
+    )
+    triggered, dec_rev, _cand = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        climax_req, now_utc=sim.now
+    )
+    assert triggered is True
+    assert dec_rev.should_reverse is True
+    assert guard.reverse_flatten is True
+    assert guard.reconcile_reverse_decision is not None
+    assert guard.child is not None
+
+    # Drive flatten-first exit tick so LONG is confirmed flat on broker before admitting SHORT.
+    child_id = guard.child.id
+    sim.set_price("NVDA", str(climax_px))
+    for _ in range(3):
+        if sim.inspect_position("NVDA") is None:
+            break
+        guard.last_exit_check = 0.0
+        guard.last_exit_submit_mono = 0.0
+        execution.drive_guard_price(guard, climax_px, "RTH", trade_ts=sim.now, now_utc=sim.now)
+    guard.fetch()
+    guard.child = sim.get_order_by_id(child_id)
+    assert guard.child.status.value in {"filled", "canceled"}
+    assert sim.inspect_position("NVDA") is None
+
+    # Sync ledger closed_at via restore_guards (as run_execution does when flat) & enqueue.
+    execution.restore_guards(
+        farm,
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        existing_guards={"NVDA": guard},
+    )
+    pending_reverses: dict[str, execution.PendingReverseCandidate] = {}
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    rec_flat = execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={"ALPACA_PA1": {}, "ALPACA_PA2": {}, "ALPACA_PA3": {}},
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        session="RTH",
+        now_utc=sim.now,
+    )
+    assert rec_flat["closed_symbols"] == ["NVDA"]
+    assert rec_flat["enqueued_reverses"] == ["NVDA"]
+    assert pending_reverses["NVDA"].reverse_side == "SHORT"
+    assert pending_reverses["NVDA"].reconcile_reverse_decision is not None
+    assert pending_reverses["NVDA"].reconcile_reverse_decision["flatten_first"] is True
+
+    # Advance past rapid-reentry cooldown and admit opposite SHORT Guard with native stop.
+    for s in (sim, sim_pa2, sim_pa3):
+        s.advance(61)
+        s.set_price("NVDA", "137.00")
+    rev_guards: dict[str, execution.Guard] = {}
+    ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=_FakeDataClient({"NVDA": (136.98, 137.02)}, sim.now),
+        trade=SimpleNamespace(symbol="NVDA", price=137.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=rev_guards,
+        pending_reverses=pending_reverses,
+        reentry_cooldowns=cooldowns,
+        now_utc=sim.now,
+    )
+    assert ok_rev is True, f"Expected AUTO_REVERSE_DISPATCHED, got {reason_rev}"
+    assert reason_rev == "AUTO_REVERSE_DISPATCHED"
+    assert "NVDA" in rev_guards
+    short_guard = rev_guards["NVDA"]
+    assert short_guard.side == "SHORT"
+    assert short_guard.reconcile_reverse_decision is not None
+    assert (
+        short_guard.reconcile_reverse_decision["reverse_trailing_policy"]
+        == "4_TIER_LOSSLESS_PROGRESSIVE"
+    )
+    rev_acct = short_guard.lane.account
+    rev_positions = {
+        acct: (
+            {"NVDA": farm.lanes[acct].trading_client.get_open_position("NVDA")}
+            if acct == rev_acct
+            else {}
+        )
+        for acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3")
+    }
+    cov_rev = execution.build_lossless_coverage_record(
+        farm,
+        rev_guards,
+        rev_positions,
+        session="RTH",
+        now_utc=sim.now,
+        last_feed_trade={DataFeed.SIP: sim.now},
+    )
+    assert cov_rev["unprotected_shares_count"] == 0

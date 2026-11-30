@@ -1936,7 +1936,7 @@ def plan_account_eod_regt_trims(
 
 
 # ---------------------------------------------------------------------------
-# ADR-0039: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
+# ADR-0040 / ADR-0041: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
 # and Extreme-Volume Climax Reconcile-Point Reversal Kernel (exact Decimal)
 # ---------------------------------------------------------------------------
 
@@ -1971,7 +1971,7 @@ def _session_stop_cap(session: str) -> Decimal:
 
 
 class SymbolPlaybackQualityInput(BaseModel):
-    """Strict exact-Decimal input for ADR-0039 symbol opportunity quality & confidence."""
+    """Exact-Decimal input for ADR-0040 / ADR-0041 opportunity quality & confidence."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

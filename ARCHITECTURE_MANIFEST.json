@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 38,
+    "total_adrs": 39,
     "counts_by_status": {
-      "accepted": 34,
+      "accepted": 35,
       "superseded": 4
     },
     "supersession_edges": [
@@ -297,6 +297,7 @@
         "ADR-0025",
         "ADR-0026",
         "ADR-0028",
+        "ADR-0040",
         "ADR-0041"
       ],
       "L3": [
@@ -312,7 +313,8 @@
         "ADR-0029",
         "ADR-0035",
         "ADR-0036",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0040"
       ],
       "L4": [
         "ADR-0001",
@@ -331,6 +333,7 @@
         "ADR-0037",
         "ADR-0038",
         "ADR-0039",
+        "ADR-0040",
         "ADR-0041"
       ],
       "L5": [
@@ -349,6 +352,7 @@
         "ADR-0037",
         "ADR-0038",
         "ADR-0039",
+        "ADR-0040",
         "ADR-0041"
       ],
       "L6": [
@@ -410,9 +414,9 @@
         "ADR-0041"
       ]
     },
-    "fitness_bound_accepted_ratio": "34/34",
+    "fitness_bound_accepted_ratio": "35/35",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "814228af28d65a39ccc0d1e06b4d42d52cb5ffd475a8bcb80ad61b9279b594ae"
+    "corpus_sha256": "585db271819da297da6d3db6a8d5f2088c027ef010238c6e68661ee2845a0896"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -705,6 +709,7 @@
         "docs/adr/ADR-0037.md",
         "docs/adr/ADR-0038.md",
         "docs/adr/ADR-0039.md",
+        "docs/adr/ADR-0040.md",
         "docs/adr/ADR-0041.md"
       ]
     },
@@ -778,6 +783,7 @@
         "tests/test_conviction_leverage.py",
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
+        "tests/test_mtf_volume_auto_leverage.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1106,6 +1112,7 @@
     "docs/adr/ADR-0037.md",
     "docs/adr/ADR-0038.md",
     "docs/adr/ADR-0039.md",
+    "docs/adr/ADR-0040.md",
     "docs/adr/ADR-0041.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",

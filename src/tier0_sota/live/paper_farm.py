@@ -3094,7 +3094,14 @@ def resolve_lane_entry_plan(
             raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
         if (eff_signal.symbol, eff_signal.side, eff_signal.session) != (source, side, session):
             raise ValueError("Conviction signal does not match requested symbol, side and session")
-    elif opportunity is not None:
+    if opportunity is not None and (
+        opportunity.symbol,
+        opportunity.side,
+        opportunity.session,
+    ) != (source, side, session):
+        raise ValueError("Opportunity confidence does not match requested symbol, side and session")
+
+    if eff_signal is None and opportunity is not None:
         eff_signal = _synthesize_opportunity_signal(
             source=source,
             side=side,
@@ -4105,6 +4112,11 @@ class AlpacaPaperLane:
             if eff_quality_tier is None:
                 eff_quality_tier = entry_plan.symbol_quality_tier
             notional = entry_plan.capped_notional_pct(notional)
+            if entry_plan.opportunity_leverage is not None:
+                risk_per_trade_pct = min(
+                    rk.DAILY_DRAWDOWN_BREAKER_PCT,
+                    entry_plan.opportunity_leverage.risk_per_trade_pct,
+                )
         if self.environment == "PAPER":
             if confidence_notional_pct is not None:
                 notional = min(
