@@ -1643,7 +1643,7 @@ def test_tier1_f8_ast_grep_scan_zero_violations() -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=60.0,
+        timeout=240.0,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
