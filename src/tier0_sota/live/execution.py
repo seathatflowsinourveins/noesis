@@ -672,6 +672,9 @@ def reconcile_pending_entry_repeg(
     if repeg.lane.environment == "LIVE":
         if os.environ.get("LIVE_EXECUTION_ENABLED", "false").lower() != "false":
             raise PermissionError("Refused entry re-peg when LIVE_EXECUTION_ENABLED is not false")
+        if not is_live_micro_1share_enabled():
+            repeg.completed = True
+            return "LIVE_MICRO_DISABLED"
         if int(repeg.qty) != MICRO_LIVE_MAX_QTY:
             repeg.completed = True
             return "LIVE_QTY_CAP_REFUSED"
@@ -1691,6 +1694,14 @@ class Guard:
                     self.child = _find_open_broker_stop(broker, self.symbol, exit_side_str)
             return
         self.parent = broker.get_order_by_id(self.parent.id, GetOrderByIdRequest(nested=True))
+        visited_parent: set[Any] = set()
+        while self.parent and getattr(self.parent, "replaced_by", None):
+            if self.parent.id in visited_parent:
+                raise RuntimeError("Cyclic broker replacement chain")
+            visited_parent.add(self.parent.id)
+            self.parent = broker.get_order_by_id(
+                self.parent.replaced_by, GetOrderByIdRequest(nested=True)
+            )
         self.child = next((leg for leg in self.parent.legs or [] if leg.stop_price), None)
         visited = set()
         while self.child and self.child.replaced_by:
@@ -9595,8 +9606,20 @@ def run_execution(
                                     rp_outcome = "ERROR"
                                 if repeg_item.completed:
                                     pending_entry_repegs.pop(rp_sym, None)
-                                elif rp_outcome == "REPEGGED" and rp_sym in guards:
-                                    guards[rp_sym].fetch()
+                                if rp_outcome in ("REPEGGED", "FILLED") and rp_sym in guards:
+                                    guard_obj = guards[rp_sym]
+                                    guard_obj.fetch()
+                                    if (
+                                        getattr(guard_obj.parent, "id", None)
+                                        != repeg_item.broker_order_id
+                                    ):
+                                        guard_obj.parent = (
+                                            repeg_item.lane.trading_client.get_order_by_id(
+                                                repeg_item.broker_order_id,
+                                                GetOrderByIdRequest(nested=True),
+                                            )
+                                        )
+                                        guard_obj.fetch()
                         refresh_data_stale(tick_sess)
                         desired = (
                             {"SPY", "QQQ"} | set(guards) | set(candidates) | set(pending_reverses)

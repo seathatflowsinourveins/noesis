@@ -10180,3 +10180,25 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
         session="RTH",
         mtf_sync=mtf_short,
     ) == ("NVDA", "SHORT", "DIRECT_SHORT_ETB")
+
+    # PR #151 real producer schema (`benchmark_daily_pct` flat + `per_benchmark` 1D return_pct)
+    # works even when `market_rows={}`.
+    pr151_sync = {
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+        "benchmark_daily_pct": {"SPY": 1.5, "QQQ": 3.25, "SOXX": 2.1},
+        "per_benchmark": {"QQQ": {"1D": {"return_pct": 3.25}}},
+    }
+    pr151_ctx = resolve_mtf_sync_context(mtf_sync=pr151_sync, market_rows={})
+    assert pr151_ctx["green_tape_ge_3pct"] is True
+    assert pr151_ctx["block_countertrend_inverse"] is True
+    assert (
+        select_short_or_inverse_fallback(
+            "AAPL",
+            market_regime=-1,
+            borrow_meta={"side": "SELL", "peak_confirmed": False},
+            session="OVERNIGHT",
+            sector_hint="QQQ",
+            mtf_sync=pr151_sync,
+        )
+        is None
+    )

@@ -1272,10 +1272,20 @@ def resolve_mtf_sync_context(
     idx_changes: list[float] = []
     for source_map in (sync_doc, row_mtf, row):
         for bench_key in ("SOXX", "QQQ"):
-            for container_key in ("benchmarks", "indices", "market_benchmarks"):
+            for container_key in (
+                "benchmarks",
+                "indices",
+                "market_benchmarks",
+                "per_benchmark",
+                "benchmark_daily_pct",
+            ):
                 cont = source_map.get(container_key)
-                if isinstance(cont, Mapping) and isinstance(cont.get(bench_key), Mapping):
-                    val = _extract_benchmark_daily_pct(cont[bench_key], key=bench_key)
+                if isinstance(cont, Mapping):
+                    bench_node = cont.get(bench_key)
+                    if isinstance(bench_node, Mapping):
+                        val = _extract_benchmark_daily_pct(bench_node, key=bench_key)
+                    else:
+                        val = _parse_finite_float(bench_node)
                     if val is not None:
                         idx_changes.append(val)
             direct_val = _extract_benchmark_daily_pct(source_map, key=bench_key)
@@ -2738,7 +2748,14 @@ class AlpacaPaperLane:
         ref_stop_d = rk.compute_capped_stop_price(
             ref_price, side, max_loss_pct=prof.initial_max_loss_pct
         )
-        stop_d = max(stop_d, ref_stop_d) if side == "LONG" else min(stop_d, ref_stop_d)
+        hard_stop_d = rk.compute_capped_stop_price(
+            hard_lim_d, side, max_loss_pct=prof.initial_max_loss_pct
+        )
+        stop_d = (
+            max(stop_d, ref_stop_d, hard_stop_d)
+            if side == "LONG"
+            else min(stop_d, ref_stop_d, hard_stop_d)
+        )
         notional = self.profile["max_notional_pct"]
         if entry_plan:
             notional = entry_plan.capped_notional_pct(notional)
@@ -3534,10 +3551,6 @@ class IbkrPaperAdapter:
             desired_stop=entry_plan.stop_price if entry_plan else None,
             max_loss_pct=prof.initial_max_loss_pct,
         )
-        ref_stop_d = rk.compute_capped_stop_price(
-            ref_price, side, max_loss_pct=prof.initial_max_loss_pct
-        )
-        stop_d = max(stop_d, ref_stop_d) if side == "LONG" else min(stop_d, ref_stop_d)
         stop_lim_d = (
             eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             if is_ext

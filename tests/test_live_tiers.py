@@ -6366,6 +6366,8 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
         entry_limit_override=passive_lim,
     )
     assert res is not None and Decimal(str(res["limit_price"])) == Decimal("100.25")
+    # OTO stop is anchored to hard_lim (100.45) so worst-case fill after re-peg stays <= 2.00%!
+    assert (hard_lim - Decimal(str(res["stop_price"]))) / hard_lim <= Decimal("0.02")
     assert lane.rpm_activity_counts()["entries"] == 1
 
     repeg = execution.PendingEntryRepeg(
@@ -6428,25 +6430,111 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
         )
         == "LOW_HEADROOM"
     )
-    # LIVE1 qty != 1 refused loudly by re-pegger even if headroom available.
+    # LIVE1 qty != 1 and TIER0_LIVE_MICRO_1SHARE_ENABLED=false both refused cleanly.
     live_sim = _live_sim(session="RTH")
     _, live_lane = _live_farm(tmp_path / "live_repeg_guard", live_sim)
-    repeg_bad_qty = execution.PendingEntryRepeg(
+    repeg_micro_off = execution.PendingEntryRepeg(
         lane=live_lane,
         symbol="NVDA",
         side="LONG",
-        client_order_id="cid-bad-qty",
-        broker_order_id="ord-bad",
+        client_order_id="cid-micro-off",
+        broker_order_id="ord-off",
         session="RTH",
         initial_limit_price=Decimal("100.00"),
         current_limit_price=Decimal("100.00"),
         hard_limit_price=Decimal("100.05"),
-        qty=2,
+        qty=1,
     )
-    assert (
-        execution.reconcile_pending_entry_repeg(repeg_bad_qty, data=data, feed=DataFeed.SIP)
-        == "LIVE_QTY_CAP_REFUSED"
+    with monkeypatch.context() as m_off:
+        m_off.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "false")
+        assert (
+            execution.reconcile_pending_entry_repeg(repeg_micro_off, data=data, feed=DataFeed.SIP)
+            == "LIVE_MICRO_DISABLED"
+        )
+    with monkeypatch.context() as m_on:
+        m_on.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+        repeg_bad_qty = execution.PendingEntryRepeg(
+            lane=live_lane,
+            symbol="NVDA",
+            side="LONG",
+            client_order_id="cid-bad-qty",
+            broker_order_id="ord-bad",
+            session="RTH",
+            initial_limit_price=Decimal("100.00"),
+            current_limit_price=Decimal("100.00"),
+            hard_limit_price=Decimal("100.05"),
+            qty=2,
+        )
+        assert (
+            execution.reconcile_pending_entry_repeg(repeg_bad_qty, data=data, feed=DataFeed.SIP)
+            == "LIVE_QTY_CAP_REFUSED"
+        )
+
+    # Guard.fetch() chases parent replaced_by (new order UUID after Alpaca entry re-peg) and
+    # raises RuntimeError on cyclic replacement chains.
+    old_child = SimpleNamespace(
+        id="chi-old",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        stop_price="98.45",
+        status=SimpleNamespace(value="held"),
+        replaced_by=None,
     )
+    new_child = SimpleNamespace(
+        id="chi-new",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        stop_price="98.45",
+        status=SimpleNamespace(value="new"),
+        replaced_by=None,
+    )
+    old_parent = SimpleNamespace(
+        id="par-old",
+        status=SimpleNamespace(value="replaced"),
+        replaced_by="par-new",
+        filled_qty="0",
+        filled_avg_price=None,
+        legs=[old_child],
+    )
+    new_parent = SimpleNamespace(
+        id="par-new",
+        status=SimpleNamespace(value="filled"),
+        replaced_by=None,
+        filled_qty="5",
+        filled_avg_price="100.35",
+        legs=[new_child],
+    )
+    fetch_orders = {"par-old": old_parent, "par-new": new_parent}
+    fetch_lane = pf.AlpacaPaperLane(
+        "ALPACA_PA1",
+        tmp_path / "fetch_rep",
+        SimpleNamespace(get_order_by_id=lambda oid, *_a: fetch_orders[oid]),
+        pf.CrossLaneSymbolLock(),
+    )
+    fetch_guard = execution.Guard(
+        lane=fetch_lane,
+        client_id="cid-rep",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.45"),
+        stop=Decimal("98.45"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=old_parent,
+        child=old_child,
+    )
+    fetch_guard.fetch()
+    assert fetch_guard.parent.id == "par-new"
+    assert fetch_guard.child.id == "chi-new"
+    assert fetch_guard._filled_entry_price() == Decimal("100.35")
+
+    cyc_a = SimpleNamespace(id="cyc-a", replaced_by="cyc-b", legs=[])
+    cyc_b = SimpleNamespace(id="cyc-b", replaced_by="cyc-a", legs=[])
+    fetch_orders.update({"cyc-a": cyc_a, "cyc-b": cyc_b})
+    fetch_guard.parent = cyc_a
+    with pytest.raises(RuntimeError, match="Cyclic broker replacement chain"):
+        fetch_guard.fetch()
 
     # Full run_execution emission check for rpm_activity_breakdown_60s & entry_repegs_total.
     exec_dir = tmp_path / "status_rpm"
