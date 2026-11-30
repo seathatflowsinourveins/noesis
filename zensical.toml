@@ -52,6 +52,7 @@ nav = [
   { "ADR-0038: Full TradingView SOTA Ecosystem Convergence" = "adr/ADR-0038.md" },
   { "ADR-0039: Native MTF Decisive Engine & Quality-Scaled Sizing" = "adr/ADR-0039.md" },
   { "ADR-0040: MTF Playback Confidence, Max Auto-Leverage & Climax Reverse" = "adr/ADR-0040.md" },
+  { "ADR-0041: Harness Foundation Consolidation & 1,000-RPM Decision Quality" = "adr/ADR-0041.md" },
 ]
 
 [project.theme]
