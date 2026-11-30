@@ -313,8 +313,8 @@ def test_flat_first_then_inverse_admission_and_cooldown(farm, tmp_path):
     assert not pending and not cooldowns
     execution.reconcile_closed_guards_for_reverse_and_reentry(farm, positions=positions, **args)
     cd = cooldowns["NVDA"]
-    assert not cd.is_ready(now + timedelta(seconds=59))
-    assert cd.is_ready(now + timedelta(seconds=60))
+    assert not cd.is_ready(now + timedelta(seconds=29))
+    assert cd.is_ready(now + timedelta(seconds=30))
     assert pending["NVDS"].flatten_first
     farm.lanes["ALPACA_PA3"].trading_client.overnight_symbols.add("NVDS")
     quotes = _FakeDataClient({"NVDS": (24.99, 25.01)})
