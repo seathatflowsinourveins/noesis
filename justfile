@@ -40,6 +40,7 @@ pytest_cache_flag := if os_family() == "windows" {
 }
 # Scope these limits to pytest, not research or other recipes.
 pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
+ast_threads := env("RAYON_NUM_THREADS", "8")
 uv_run := cache_prefix + uv_prefix + "uv run --no-sync"
 
 # Show available upstream tasks
@@ -76,13 +77,13 @@ deptry:
 
 # Scan Zero-Self-Invention & security AST rules with ast-grep
 ast:
-    {{uv_run}} ast-grep scan --config sgconfig.yml
+    {{uv_run}} ast-grep scan --config sgconfig.yml --threads {{ast_threads}}
 
 # Audit an owned source directory or single dashboard payload before serving it.
 dashboard-audit path:
     @{{assert(path_exists(path) == "true", "dashboard source path does not exist: " + path)}}
     @{{assert(path !~ '(?i)\.md$', "Markdown cannot be served as a dashboard payload: " + path)}}
-    {{uv_run}} ast-grep scan --config sgconfig.yml --filter '^no-(handbuilt-plotly-chart|custom-dashboard-(client|widget|markdown))$' --report-style short -- {{quote(path)}}
+    {{uv_run}} ast-grep scan --config sgconfig.yml --threads {{ast_threads}} --filter '^no-(handbuilt-plotly-chart|custom-dashboard-(client|widget|markdown))$' --report-style short -- {{quote(path)}}
 
 # Run Z3 SMT formal counterexample-refutation proofs on risk.py
 z3:
