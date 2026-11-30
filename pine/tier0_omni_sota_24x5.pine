@@ -706,7 +706,7 @@ float omni_upper_wk_ratio   = bar_range > 0 ? omni_upper_wk / bar_range : 0.0
 float omni_lower_wk_ratio   = bar_range > 0 ? lower_wk / bar_range : 0.0
 float omni_safe_atr         = math.max(nz(atr_val, close * 0.015), syminfo.mintick)
 float omni_vwap_dist_natr   = not na(vwap_val) ? (close - vwap_val) / omni_safe_atr : 0.0
-bool  extreme_vol_ign_raw   = barstate.isconfirmed and omni_liq_ok and (rvol >= 2.5 or vol_zscore >= 2.0 or vol_buildup_ratio >= 1.8) and (premarket_ignition or first_hint_uv_ignition or (is_pre and rvol >= 2.0) or (vol_zscore >= 2.5 and vol_buildup_ratio >= 1.8))
+bool  extreme_vol_ign_raw   = barstate.isconfirmed and omni_liq_ok and (is_pre ? ((vol_buildup_ratio >= 3.0 or rvol >= 2.0) and vol_zscore >= 2.5) : ((vol_buildup_ratio >= 2.5 or rvol >= 1.5) and vol_zscore >= 2.0)) and (premarket_ignition or first_hint_uv_ignition or omni_mtf_bull_n >= 3 or omni_mtf_bear_n >= 3)
 var float avwap_anchor_pv   = 0.0
 var float avwap_anchor_vol  = 0.0
 if timeframe.change("D") or extreme_vol_ign_raw
@@ -718,11 +718,11 @@ else
 float avwap_reconcile_px    = avwap_anchor_vol > 0 ? avwap_anchor_pv / avwap_anchor_vol : vwap_val
 float half_vwap_px          = not na(vwap_val) ? (close + vwap_val) * 0.5 : na
 float reconcile_target_px   = not na(vwap_val) ? (math.abs(omni_vwap_dist_natr) >= 2.0 ? half_vwap_px : vwap_val) : avwap_reconcile_px
-bool  reconcile_short_ok    = barstate.isconfirmed and omni_liq_ok and (peak_confirmed or parabolic_top or (omni_vwap_dist_natr >= 2.0 and (rvol >= 2.5 or vol_zscore >= 2.5) and (omni_upper_wk_ratio >= 0.40 or clv <= -0.35) and close < open))
-bool  reconcile_long_ok     = barstate.isconfirmed and omni_liq_ok and (exhaustion_hammer or long_extreme_rev or cvd_bull_div or (omni_vwap_dist_natr <= -2.0 and (rvol >= 2.5 or vol_zscore >= 2.5) and (omni_lower_wk_ratio >= 0.40 or clv >= 0.35) and close > open))
+bool  reconcile_short_ok    = barstate.isconfirmed and omni_liq_ok and (peak_confirmed or parabolic_top or (omni_vwap_dist_natr >= 2.0 and (vol_buildup_ratio >= 3.5 or vol_zscore >= 2.0) and (omni_upper_wk_ratio >= 0.35 or clv <= -0.35) and close < open))
+bool  reconcile_long_ok     = barstate.isconfirmed and omni_liq_ok and (exhaustion_hammer or long_extreme_rev or cvd_bull_div or (omni_vwap_dist_natr <= -2.0 and (vol_buildup_ratio >= 3.5 or vol_zscore >= 2.0) and (omni_lower_wk_ratio >= 0.35 or clv >= 0.35) and close > open))
 int   reconcile_rev_sig     = reconcile_short_ok and not reconcile_long_ok ? -1 : reconcile_long_ok and not reconcile_short_ok ? 1 : 0
-bool  approaching_short_ok  = barstate.isconfirmed and omni_liq_ok and reconcile_rev_sig == 0 and omni_vwap_dist_natr >= 1.5 and (rvol >= 1.8 or vol_zscore >= 1.5) and (omni_upper_wk_ratio >= 0.35 or clv <= -0.15)
-bool  approaching_long_ok   = barstate.isconfirmed and omni_liq_ok and reconcile_rev_sig == 0 and omni_vwap_dist_natr <= -1.5 and (rvol >= 1.8 or vol_zscore >= 1.5) and (omni_lower_wk_ratio >= 0.35 or clv >= 0.15)
+bool  approaching_short_ok  = barstate.isconfirmed and omni_liq_ok and reconcile_rev_sig == 0 and omni_vwap_dist_natr >= 1.5 and (vol_buildup_ratio >= 2.5 or vol_zscore >= 2.0 or rvol >= 1.8) and (omni_upper_wk_ratio >= 0.25 or clv <= -0.15)
+bool  approaching_long_ok   = barstate.isconfirmed and omni_liq_ok and reconcile_rev_sig == 0 and omni_vwap_dist_natr <= -1.5 and (vol_buildup_ratio >= 2.5 or vol_zscore >= 2.0 or rvol >= 1.8) and (omni_lower_wk_ratio >= 0.25 or clv >= 0.15)
 int   approaching_rev_sig   = approaching_short_ok and not approaching_long_ok ? -1 : approaching_long_ok and not approaching_short_ok ? 1 : 0
 bool  extreme_vol_ign       = extreme_vol_ign_raw and (not i_disarm_low_quality_alerts or dec_gate_ok or premarket_ignition)
 
