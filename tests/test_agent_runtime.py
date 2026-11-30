@@ -1407,7 +1407,7 @@ def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
     base_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in {"TIER0_PYTEST_MAXPROCESSES", "OMX_TEAM_WORKER_LAUNCH_ARGS", "TMUX"}
+        if k not in {"TIER0_PYTEST_MAXPROCESSES", "OMX_TEAM_WORKER_LAUNCH_ARGS", "TMUX", "BASH_ENV"}
     }
     base_env["PATH"] = f"{stub_dir.as_posix()}{os.pathsep}{base_env.get('PATH', '')}"
     base_env["TIER0_WORKER_LOG"] = calls_file.as_posix()

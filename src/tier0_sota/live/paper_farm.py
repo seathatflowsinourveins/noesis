@@ -880,6 +880,10 @@ def _is_transient_duckdb_lock_error(exc: BaseException) -> bool:
     return any(token in msg for token in _DUCKDB_TRANSIENT_LOCK_SUBSTRINGS)
 
 
+def _is_transient_duckdb_config_race(exc: BaseException) -> bool:
+    return "different configuration than existing connections" in str(exc).lower()
+
+
 def _resolve_duckdb_lock_attempts(lock_attempts: int | None) -> int:
     if lock_attempts is not None:
         return max(1, int(lock_attempts))
@@ -934,8 +938,14 @@ def open_bounded_duckdb(
                 return duckdb.connect(str(path), read_only=read_only, config=cfg)
             except TypeError:
                 return duckdb.connect(str(path), read_only=read_only)
-        except duckdb.IOException as exc:
-            if attempt + 1 >= attempts or not _is_transient_duckdb_lock_error(exc):
+        except (duckdb.IOException, duckdb.ConnectionException) as exc:
+            transient = (
+                isinstance(exc, duckdb.IOException) and _is_transient_duckdb_lock_error(exc)
+            ) or (
+                isinstance(exc, duckdb.ConnectionException)
+                and _is_transient_duckdb_config_race(exc)
+            )
+            if attempt + 1 >= attempts or not transient:
                 raise
             if base_delay > 0.0:
                 jitter = ((os.getpid() * 31 + time.monotonic_ns()) % 41) / 1000.0
