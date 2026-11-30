@@ -1585,6 +1585,14 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         scale = Decimal("0.15")
         cap_one = True
 
+    upstream_tier = str(row.get("symbol_quality_tier") or "").strip().upper()
+    if upstream_tier == _QUALITY_TIER_3:
+        tier = _QUALITY_TIER_3
+        scale = Decimal("0.15")
+        cap_one = True
+        if "UPSTREAM_QUALITY_TIER_3" not in reasons:
+            reasons.append("UPSTREAM_QUALITY_TIER_3")
+
     return {
         "symbol_quality_tier": tier,
         "quality_scale": scale,
@@ -1626,11 +1634,53 @@ def evaluate_mtf_decisive_entry(
     qual = classify_symbol_liquidity_quality(row)
     quality_tier = str(qual["symbol_quality_tier"])
 
+    raw_upstream_disarm = row.get("disarm_reasons")
+    upstream_disarm = [
+        str(r).strip().upper()
+        for r in (raw_upstream_disarm if isinstance(raw_upstream_disarm, (list, tuple)) else ())
+        if str(r).strip()
+    ]
+    upstream_mode = str(row.get("decisive_setup_mode") or "").strip().upper()
+    upstream_conf_tier = str(row.get("confidence_tier") or "").strip().upper()
+    upstream_score = _opt_dec(row.get("decisive_confidence_score"))
+    upstream_disarmed = (
+        upstream_mode == "DISARMED_FALSE_ALARM"
+        or upstream_conf_tier == "DISARMED_FALSE_ALARM"
+        or bool(upstream_disarm)
+        or (upstream_score is not None and upstream_score < Decimal("65"))
+    )
+
     rich_keys_present = any(k in row and row[k] is not None for k in _MTF_EXPLICIT_KEYS) or (
         any(k in row and row[k] is not None for k in _SCANNER_LIQ_KEYS)
         and any(k in row and row[k] is not None for k in _SCANNER_UV_KEYS)
     )
     if not rich_keys_present:
+        if upstream_disarmed:
+            fail_reasons = list(dict.fromkeys(upstream_disarm))
+            if (
+                upstream_score is not None
+                and upstream_score < Decimal("65")
+                and "SCORE_BELOW_65" not in fail_reasons
+            ):
+                fail_reasons.append("SCORE_BELOW_65")
+            if not fail_reasons:
+                fail_reasons.append("UPSTREAM_SCANNER_DISARMED")
+            fail_score = (
+                min(Decimal("100"), max(_DEC_ZERO, upstream_score))
+                if upstream_score is not None
+                else _DEC_ZERO
+            )
+            return {
+                "admitted": False,
+                "legacy_fallback": False,
+                "mtf_data_available": False,
+                "decisive_confidence_score": fail_score,
+                "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+                "confidence_tier": "DISARMED_FALSE_ALARM",
+                "symbol_quality_tier": quality_tier,
+                "disarm_reasons": fail_reasons,
+                "side": eff_side,
+            }
         fallback_mode = (
             "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
         )
@@ -1646,7 +1696,7 @@ def evaluate_mtf_decisive_entry(
             "side": eff_side,
         }
 
-    disarm_reasons: list[str] = []
+    disarm_reasons: list[str] = list(dict.fromkeys(upstream_disarm))
     # 1. 5-interval 1m/5m/15m/1h/1D confluence (0..35)
     raw_mtf = row.get("mtf_summary")
     mtf_summary: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
@@ -1797,13 +1847,18 @@ def evaluate_mtf_decisive_entry(
     # Allow explicit test score when minimal rich field set omits MTF intervals.
     if not explicit_iv_seen and explicit_score is not None:
         total_score = min(Decimal("100"), max(_DEC_ZERO, explicit_score))
+    if upstream_score is not None and upstream_disarmed:
+        total_score = min(total_score, max(_DEC_ZERO, upstream_score))
 
-    if countertrend_blocked or total_score < Decimal("65"):
+    if upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False
         if total_score < Decimal("65") and "SCORE_BELOW_65" not in disarm_reasons:
             disarm_reasons.append("SCORE_BELOW_65")
+        if upstream_disarmed and not disarm_reasons:
+            disarm_reasons.append("UPSTREAM_SCANNER_DISARMED")
+        disarm_reasons = list(dict.fromkeys(disarm_reasons))
     else:
         admitted = True
         if total_score >= Decimal("85"):

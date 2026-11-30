@@ -11393,3 +11393,61 @@ def test_open_bounded_duckdb_retries_transient_readonly_config_race(tmp_path: Pa
     holder.join(timeout=5.0)
     assert not holder.is_alive()
     assert ro_err == []
+
+
+def test_wave12_p0_scanner_disarmer_and_tier3_monotonic_clamp() -> None:
+    """Upstream DISARMED_FALSE_ALARM/disarm_reasons/score<65 and TIER_3 clamp never bypass."""
+    from tier0_sota.live.paper_farm import (
+        classify_symbol_liquidity_quality,
+        evaluate_mtf_decisive_entry,
+    )
+
+    # 1. Monotonic TIER_3 quality clamp ignores high dollar_vol / tight spread if upstream TIER_3.
+    q = classify_symbol_liquidity_quality(
+        {
+            "symbol": "ANDD",
+            "last_price": 10.40,
+            "dollar_vol": 400_000_000,
+            "spread_bps": 4.0,
+            "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+        }
+    )
+    assert q["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    assert q["live_qty_cap_one"] is True
+    assert "UPSTREAM_QUALITY_TIER_3" in q["reasons"]
+
+    # 2. Scanner-disarmed ANDD-style row with rich volume/liquidity keys stays DISARMED_FALSE_ALARM.
+    andd_row = {
+        "symbol": "ANDD",
+        "side": "SELL",
+        "last_price": 10.35,
+        "dollar_vol": 250_000_000,
+        "spread_bps": 5.0,
+        "tod_rvol": 3.0,
+        "vol_buildup_ratio": 2.0,
+        "hidden_volume_ratio": 2.0,
+        "darkpool_trf_ratio": 0.40,
+        "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+        "decisive_confidence_score": 62.0,
+        "disarm_reasons": ["SCORE_BELOW_65"],
+    }
+    res_andd = evaluate_mtf_decisive_entry(andd_row, side="SHORT")
+    assert res_andd["admitted"] is False
+    assert res_andd["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
+    assert res_andd["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert res_andd["decisive_confidence_score"] < Decimal("65")
+
+    # 3. Minimal-key row with upstream disarm_reasons or score < 65 also fails closed cleanly.
+    res_min = evaluate_mtf_decisive_entry(
+        {"symbol": "SQQQ", "disarm_reasons": ["COUNTER_REGIME_NO_EDGE"]}, side="LONG"
+    )
+    assert res_min["admitted"] is False
+    assert res_min["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
+    assert "COUNTER_REGIME_NO_EDGE" in res_min["disarm_reasons"]
+
+    res_low = evaluate_mtf_decisive_entry(
+        {"symbol": "SQQQ", "decisive_confidence_score": 61.5}, side="LONG"
+    )
+    assert res_low["admitted"] is False
+    assert res_low["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
+    assert "SCORE_BELOW_65" in res_low["disarm_reasons"]

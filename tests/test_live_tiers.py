@@ -6989,3 +6989,287 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
             )
             == 1.0
         )
+
+
+def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live HTB/session reroutes preserve origin prefix, gate DISARMED targets & clamp unscored."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+
+    # 1. Origin prefix preservation helper never strips confidence-scaled / micro / owner prefixes.
+    assert (
+        execution._format_live_reverse_origin(
+            "INVERSE_HEDGE_SQQQ",
+            is_micro_live_rev=False,
+            is_conf_scaled_live_rev=True,
+        )
+        == "OWNER_CONFIDENCE_SCALED_LIVE_INVERSE_HEDGE_SQQQ"
+    )
+    assert (
+        execution._format_live_reverse_origin(
+            "INVERSE_HEDGE_NVDS",
+            is_micro_live_rev=True,
+            is_conf_scaled_live_rev=False,
+        )
+        == "OWNER_1SHARE_MICRO_LIVE_INVERSE_HEDGE_NVDS"
+    )
+    assert (
+        execution._format_live_reverse_origin(
+            "INVERSE_HEDGE_SQQQ",
+            is_micro_live_rev=False,
+            is_conf_scaled_live_rev=False,
+            source_origin="OWNER_LINEAGE_DIRECT_SHORT_ETB",
+        )
+        == "OWNER_LINEAGE_INVERSE_HEDGE_SQQQ"
+    )
+
+    sim = _live_sim(session="RTH")
+    sim.set_asset("TQQQ", shortable=False, easy_to_borrow=False, attributes=["overnight_tradable"])
+    sim.set_asset("SQQQ", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    sim.set_asset("NVDS", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    sim.set_price("TQQQ", "50.00")
+    sim.set_price("SQQQ", "44.00")
+    sim.set_price("NVDA", "140.00")
+    sim.set_price("NVDS", "22.00")
+
+    manifest_dir = tmp_path / "live_rev_p0"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    (manifest_dir / _TCA_MANIFEST).write_text(
+        json.dumps(_MEASURED_TCA_RECEIPT),
+        encoding="utf-8",
+    )
+    farm, lane = _live_farm(manifest_dir, sim)
+    lane.start_equity = Decimal("238000")
+    lane.equity_verified_at = sim.now.timestamp()
+
+    quotes = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {
+            str(req.symbol_or_symbols): SimpleNamespace(
+                bid_price=43.99
+                if str(req.symbol_or_symbols) == "SQQQ"
+                else (139.98 if str(req.symbol_or_symbols) == "NVDA" else 21.99),
+                ask_price=44.01
+                if str(req.symbol_or_symbols) == "SQQQ"
+                else (140.02 if str(req.symbol_or_symbols) == "NVDA" else 22.01),
+                timestamp=sim.now,
+            )
+        }
+    )
+
+    # 2. HTB reroute (TQQQ SHORT -> SQQQ LONG) preserves OWNER_CONFIDENCE_SCALED_LIVE_ prefix.
+    pending_htb: dict[str, execution.PendingReverseCandidate] = {
+        "TQQQ": execution.PendingReverseCandidate(
+            source_symbol="TQQQ",
+            source_side="LONG",
+            source_client_id="cid-tqqq-1",
+            reverse_symbol="TQQQ",
+            reverse_side="SHORT",
+            reverse_origin="OWNER_CONFIDENCE_SCALED_LIVE_TREND_ALIGNED_LONG_AUTO_REVERSE",
+            fallback_inverse_symbol="SQQQ",
+            session="RTH",
+            natr_pct=Decimal("0.025"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("50.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+    }
+    ok_htb, reason_htb = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="TQQQ", price=50.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_htb,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_htb is False and reason_htb == "HTB_REROUTED_TO_SQQQ"
+    assert "SQQQ" in pending_htb
+    assert pf.is_confidence_scaled_live_origin(pending_htb["SQQQ"].reverse_origin)
+
+    # 3. Disarmed/TIER_3 SQQQ in movers manifest blocks both dynamic & OWNER_LINEAGE!
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "market_indicator_mtf_sync": {
+                    "block_countertrend_inverse": True,
+                    "benchmark_daily_pct": {"SPY": 1.4, "QQQ": 2.9, "SOXX": 3.1},
+                },
+                "entries": [
+                    {
+                        "symbol": "SQQQ",
+                        "side": "BUY",
+                        "last_price": 44.00,
+                        "dollar_vol": 200_000_000,
+                        "spread_bps": 4.0,
+                        "tod_rvol": 2.5,
+                        "vol_buildup_ratio": 2.0,
+                        "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+                        "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+                        "decisive_confidence_score": 62.0,
+                        "disarm_reasons": ["COUNTER_REGIME_NO_EDGE"],
+                        "historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "side": "SELL",
+                        "last_price": 140.00,
+                        "dollar_vol": 500_000_000,
+                        "spread_bps": 4.0,
+                        "tod_rvol": 3.2,
+                        "vol_buildup_ratio": 2.1,
+                        "hidden_volume_ratio": 2.0,
+                        "darkpool_trf_ratio": 0.42,
+                        "peak_confirmed": True,
+                        "historical_context": {"historical_edge_tier": "PROVEN_POSITIVE_EDGE"},
+                        "mtf_summary": {
+                            "intervals_aligned_short": 5,
+                            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_sqqq_dyn, reason_sqqq_dyn = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="SQQQ", price=44.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_htb,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_sqqq_dyn is False and reason_sqqq_dyn == "MTF_LOW_CONFIDENCE_DISARMED"
+
+    pending_lineage = {
+        "SQQQ": execution.PendingReverseCandidate(
+            source_symbol="TQQQ",
+            source_side="LONG",
+            source_client_id="cid-tqqq-lin",
+            reverse_symbol="SQQQ",
+            reverse_side="LONG",
+            reverse_origin="OWNER_LINEAGE_INVERSE_HEDGE_SQQQ",
+            fallback_inverse_symbol="SQQQ",
+            session="RTH",
+            natr_pct=Decimal("0.025"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("50.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OWNER_LINEAGE",
+        )
+    }
+    ok_sqqq_lin, reason_sqqq_lin = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="SQQQ", price=44.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_lineage,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_sqqq_lin is False and reason_sqqq_lin == "MTF_LOW_CONFIDENCE_DISARMED"
+
+    # 4. Unscored reverse target (NVDS absent from manifest) clamps strictly to TIER_3 qty == 1.
+    pending_unscored = {
+        "NVDS": execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="cid-nvda-unsc",
+            reverse_symbol="NVDS",
+            reverse_side="LONG",
+            reverse_origin="OWNER_CONFIDENCE_SCALED_LIVE_INVERSE_HEDGE_NVDS",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.020"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("140.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+    }
+    ok_unsc, reason_unsc = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="NVDS", price=22.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_unscored,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_unsc is True and reason_unsc == "AUTO_REVERSE_DISPATCHED"
+    assert _position_qty(sim, "NVDS") == Decimal("1")
+
+    # 5. Live qty > 1 reverse MUST be blocked when unprotected_shares_count != 0.
+    pending_tier1 = {
+        "NVDA": execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="cid-nvda-t1",
+            reverse_symbol="NVDA",
+            reverse_side="SHORT",
+            reverse_origin="OWNER_CONFIDENCE_SCALED_LIVE_DIRECT_SHORT_ETB",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.020"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("140.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+    }
+    ok_unprot, reason_unprot = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_tier1,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=1,
+    )
+    assert ok_unprot is False and reason_unprot == "UNPROTECTED_SHARES_PRESENT"
