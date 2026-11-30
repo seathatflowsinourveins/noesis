@@ -1090,7 +1090,7 @@
           "pypi": "pinescript-mcp==0.7.7",
           "invocation": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
           "role": "zero_cdp_local_pine_v6_companion_mcp",
-          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 5/5 repo 4-stdio-MCP parity configs)"
+          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 6/6 repo 4-stdio-MCP parity configs)"
         },
         {
           "slug": "TradersPost/pine-mcp",
@@ -2155,13 +2155,14 @@
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,
-      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (5/5 repo 4-stdio-MCP parity intact)",
+      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (6/6 repo 4-stdio-MCP parity intact)",
       "live_workstation_portals_http_200": "22/22 surfaces (19/19 Docker containers + 7-tab marimo :2718 + OmniRoute :20128 591-603 models)",
       "live_compounding_totals": "Cycle #19 PASS, Optuna 2 studies / 1,233 complete trials, MLflow 9 experiments / 178 runs, 390 paper_tca_fills rows, 29 XERJ lessons"
     },
     "autonomous_multi_runtime_convergence_loop": {
-      "script_path": "/mnt/z/sota-data/hosted-research-frameworks/multi-runtime-convergence/run_multi_runtime_saturation_loop.sh",
-      "status_manifest_path": "/mnt/z/sota-data/manifests/multi_runtime_convergence_loop_status.json",
+      "script_path": "scripts/run_multi_runtime_convergence.py",
+      "status_manifest_path": "/mnt/z/sota-data/manifests/multi_runtime_convergence_status.json",
+      "retired_off_repo_script_path": "/mnt/z/sota-data/hosted-research-frameworks/multi-runtime-convergence/run_multi_runtime_saturation_loop.sh",
       "systemd_user_timer": "~/.config/systemd/user/tier0-multi-runtime-convergence.timer (active/enabled, every 2h, Persistent=true, CPUQuota=400%, MemoryMax=6G)",
       "live_once_verified": "4/4 parallel workers exit_code=0 (codex normal-speed 34s + claude plan 45s + omp OmniRoute 11s + mechanical 11s; 16/16 portals HTTP 200; XERJ synced)"
     }

@@ -107,7 +107,7 @@ crosshair:
 l15-audit *args:
     {{uv_run}} python scripts/generate_l15_audit.py {{args}}
 
-# Smoke-test all 10 FastMCP stdio tools offline
+# Smoke-test all 12 FastMCP stdio tools offline
 mcp-smoke:
     {{uv_run}} python scripts/nautilus_mcp_server.py --smoke
 

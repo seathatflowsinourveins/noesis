@@ -15,7 +15,7 @@ Single-command recovery and fresh-session grounding guide for the standalone `Z:
 
 On Windows startup / logon:
 - **OmniRoute native autostart** (`OmniRoute.vbs` in Startup, registered via `omniroute autostart enable --no-tray`) launches the local `:20128` router silently (`--no-open --no-tray`) backed by your connected OAuth accounts.
-- **Scheduled Task `\Noesis Orca Mesh Keep-Up`** (logon & every 5m, zero-window `pythonw.exe` running `ensure-noesis-orca-6770.pyw`) warms `Noesis-SOTA`, brings up all 4 systemd units + Docker Compose (`11/11` + FINOS `5/5`, plus optional `--profile alerting` `Alertmanager :9093`), ensures OmniRoute (`:20128`), Orca Desktop, `:6770`, and `:8792`, refreshes `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` on fresh boot via `preflight_resume.ps1 -Reconcile`, and runs rate-limit-only WSL2-safe Orca account failover (`scripts/orca_account_failover.py --apply`, resolving `ORCA_CLI_COMMAND` / `orca-ide` on POSIX / `orca` on Windows and refusing GNOME `/usr/bin/orca`).
+- **Scheduled Task `\Noesis Orca Mesh Keep-Up`** (logon & every 5m, zero-window `pythonw.exe` running `ensure-noesis-orca-6770.pyw`) warms `Noesis-SOTA`, brings up all 7 preflight WSL2 systemd units + 7 timers + Docker Compose (`11/11` + FINOS `5/5`, plus optional `--profile alerting` `Alertmanager :9093`), ensures OmniRoute (`:20128`), Orca Desktop, `:6770`, and `:8792`, refreshes `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` on fresh boot via `preflight_resume.ps1 -Reconcile`, and runs rate-limit-only WSL2-safe Orca account failover (`scripts/orca_account_failover.py --apply`, resolving `ORCA_CLI_COMMAND` / `orca-ide` on POSIX / `orca` on Windows and refusing GNOME `/usr/bin/orca`).
 
 ### Step 1: Open `Z:\noesis` in Antigravity (AGY) or Orca
 
@@ -33,7 +33,7 @@ just resume
 What `just resume` executes (`scripts/preflight_resume.ps1 -Reconcile` on Windows, `scripts/preflight_resume.sh --reconcile` in WSL2):
 
 1. Verifies `0` forbidden live broker ports (`:4001`, `:7496`, `:8798`, `:8796`) and default WSL2 distro == `Noesis-SOTA`.
-2. Ensures all 4 WSL2 systemd units are active (`tier0-duckdb-ui`, `tier0-openbb-backend`, `tier0-ollama-docker-bridge`, `tier0-openbb-docker-bridge`), brings up `docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d`, and reconciles OmniRoute (`http://127.0.0.1:20128/api/health`).
+2. Ensures all 7 WSL2 systemd units + 7 timers are active (`tier0-duckdb-ui`, `tier0-openbb-backend`, `tier0-openbb-odp`, `tier0-openbb-odp-docker-bridge`, `tier0-ollama-docker-bridge`, `tier0-openbb-docker-bridge`, `tier0-paper-farm-execution`), brings up `docker compose -p docker -f /mnt/z/noesis/docker/compose.sota.yml up -d`, and reconciles OmniRoute (`http://127.0.0.1:20128/api/health`).
 3. Probes all `15/15` local portals on `127.0.0.1`, including real `otelcol_*` metrics on `:9464/metrics` and `Server: Caddy` on `:8793`.
 4. Verifies Disk-Z environment variables, AGY native MCP config, `8/8` Windows + WSL2 byte-identical Global Charter SHA-256 (`06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2`), `risk.py` SHA-256, git status & origin (`seathatflowsinourveins/noesis`), Paper Farm preflight readiness, OmniRoute OAuth readiness, unrestricted native Claude Code / Orca multi-account readiness (`0` global API-key overrides), and WSL2 Gate #14 `orca_wsl_runtime_readiness` (`orca-serve.service` `:6768`, `browser.headless.v1`, `degradations` clean, `/mnt/z/workspaces`).
 5. Atomically writes `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` (`schema_version: "tier0.workstation-preflight-resume.v1"`, `verdict: "PASS"`).
@@ -94,7 +94,7 @@ Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` 
 
 1. **Read Canonical SSOT Charter:** `AGENTS.md` (`CLAUDE.md` -> `@AGENTS.md`, `0` custom runtime hooks).
 2. **Load Machine-Readable Manifests:**
-   - `LLM_HARNESS_MANIFEST.json` — runtime parity (`5/5`), scoped MCP lanes, `46` SHA-locked skills, `15/15` portals.
+   - `LLM_HARNESS_MANIFEST.json` — runtime parity (`6/6` MCP, `9/9` workers), scoped MCP lanes, `46` SHA-locked skills, `15/15` portals.
    - `PHILOSOPHY_COMPOUNDING_MANIFEST.json` — extreme-mover philosophy, causal regime alignment, 24/5 trailing/auto-reverse/re-entry, and 4-lane compounding contract.
    - `Z:\sota-data\manifests\workstation_preflight_resume_manifest.json` — live workstation `verdict` (`PASS`), gate statuses, and `ready_lanes`.
 3. **Query Native Upstream Memory & Code Graph (Search-SOTA-First):**
@@ -139,4 +139,4 @@ Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` 
 - [Clean Ecosystem Manifest](CLEAN_ECOSYSTEM_MANIFEST.md)
 - [Architecture Layer Manifest (`L0..L10`)](ARCHITECTURE_LAYER_MANIFEST.md)
 - [TradingView Automation Playbook](TV_AUTOMATION_PLAYBOOK.md)
-- [Living MADR 4.0 ADR Catalog (`ADR-0001..ADR-0034+`)](adr/CATALOG.md)
+- [Living MADR 4.0 ADR Catalog (`ADR-0001..ADR-0041`)](adr/CATALOG.md)

@@ -33,7 +33,7 @@
 
 - **PEP 735 Dependency Groups (`pyproject.toml` + `uv.lock`):** Core runtime dependencies (including `pydantic>=2.10.0`, `skfolio`, `clarabel` `Clarabel.rs`) separated cleanly from `[dependency-groups]` (`dev`, `research`, `evals` incl. `dspy`/`gepa`/`inspect-ai`, `portals`, `observability` incl. `prometheus-client`/`opentelemetry-exporter-otlp`, plus optional `test-reports` for `allure-pytest` excluded from `default-groups`); `0` `yfinance`, `0` `quantstats`, `0` `pre-commit` in `uv.lock`; 7-repo SPDX OSI firewall; `deptry .` reports `0` issues (`0` `DEP003`, `0` `DEP002` ignores).
 - **Official Upstream Telemetry & Static Serving (Docker/WSL2):** Inline Python shims eliminated — `src/tier0_sota/live/performance.py` emits real `prometheus_client` and `opentelemetry-exporter-otlp` metrics to `otel/opentelemetry-collector-contrib:0.166.0` (`docker/otel-collector-config.yaml`, `:9464/metrics` & `:13133`), `prom/prometheus:v3.16.0`, `grafana/grafana:13.3.2`, and official upstream `caddy:2.11.9-alpine` serves tearsheets on `:8793` (zero `python -m http.server`).
-- **5/5 Stdio MCP Parity (`hooks_zero = True`, [ADR-0025](adr/ADR-0025.md), [ADR-0033](adr/ADR-0033.md)):** All 5 repo configs (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, V2 `opencode.json`) wire the exact 4 vetted stdio MCP servers (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) with scoped `.claude/mcp-lanes/{sim,paper,tv,gate}.mcp.json` (`--strict-mcp-config`) and `46/46` SHA-locked standalone skills in `.claude/skills/` (zero-copy AGY discovery via `.agents/skills.json` and `~/.gemini/config/skills.json` per [ADR-0022](adr/ADR-0022.md)).
+- **6/6 Stdio MCP Parity (`hooks_zero = True`, [ADR-0025](adr/ADR-0025.md), [ADR-0033](adr/ADR-0033.md)):** All 6 repo configs (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, V2 `opencode.json`, `.pi/mcp.json`) wire the exact 4 vetted stdio MCP servers (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) with scoped `.claude/mcp-lanes/{sim,paper,tv,gate}.mcp.json` (`--strict-mcp-config`) and `46/46` SHA-locked standalone skills in `.claude/skills/` (zero-copy AGY discovery via `.agents/skills.json` and `~/.gemini/config/skills.json` per [ADR-0022](adr/ADR-0022.md)).
 
 ---
 
@@ -46,7 +46,7 @@
 | 1 | XERJ Memory/RAG | `http://127.0.0.1:9200/` | `tier0-sota-xerj:latest` |
 | 2 | Zensical Docs | `http://127.0.0.1:8010/` | `zensical` (`tier0-sota-research`) |
 | 3 | MLflow 3 | `http://127.0.0.1:5000/` | `mlflow` (`tier0-sota-research`) |
-| 4 | Dagster Webserver | `http://127.0.0.1:3000/` | `dagster-webserver` (`tier0_sota.definitions`, 8 assets) |
+| 4 | Dagster Webserver | `http://127.0.0.1:3000/` | `dagster-webserver` (`tier0_sota.definitions`, 13 assets) |
 | 5 | Optuna Dashboard | `http://127.0.0.1:8080/` | `optuna-dashboard` (`tier0-sota-research`) |
 | 6 | Inspect AI View | `http://127.0.0.1:7575/` | `inspect view` (`tier0-sota-research`, 7/7 checks) |
 | 7 | Prometheus | `http://127.0.0.1:9090/` | `prom/prometheus:v3.16.0` |
@@ -73,7 +73,7 @@
 
 | Directory | Role | Handling |
 |---|---|---|
-| `Z:\noesis` (`$env:TIER0_REPO_ROOT`) | Standalone Tier-0 SOTA clean repository (`L0..L10`, `46/46` skills, `31` ADRs = `27` accepted + `4` superseded, `0` legacy refs, `0` `yfinance`) | **ACTIVE CANONICAL REPO** |
+| `Z:\noesis` (`$env:TIER0_REPO_ROOT`) | Standalone Tier-0 SOTA clean repository (`L0..L10`, `46/46` skills, `39` ADRs = `35` accepted + `4` superseded, `0` legacy refs, `0` `yfinance`) | **ACTIVE CANONICAL REPO** |
 | WSL2 `Noesis-SOTA` (`~/noesis/.venv`) | Isolated Linux `.venv` synced via `UV_PROJECT_ENVIRONMENT=~/noesis/.venv uv sync --frozen` | **ACTIVE WSL2 PARITY VENV** (`fnox` + `age` key at `~/.config/fnox/age.txt` with `chmod 600`; zero-copy `~/.gemini/config/skills.json`) |
 | `Z:\workspaces` (`orca project setup-update --worktree-base-path /mnt/z/workspaces`) | Clean Orca worktree root | **ACTIVE WORKSPACE ROOT** |
 | `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT\manifests`) | Active Paper Farm & TV manifests/DuckDB ledgers | **PRESERVED SHARED DATA ROOT** (never delete) |

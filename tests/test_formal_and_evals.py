@@ -100,6 +100,44 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     mean_metric = metrics.get("mean") or metrics.get("accuracy")
     assert mean_metric is not None and mean_metric.value == 1.0
 
+    # Standalone CLI invocation must resolve scripts.sync_manifest even with PYTHONPATH unset.
+    from inspect_ai.log import read_eval_log
+
+    inspect_cli = Path(sys.executable).with_name("inspect.exe" if os.name == "nt" else "inspect")
+    assert inspect_cli.is_file(), f"Missing inspect CLI next to {sys.executable}"
+    clean_env = os.environ.copy()
+    clean_env.pop("PYTHONPATH", None)
+    cli_log_dir = tmp_path / "cli_logs"
+    cli_proc = subprocess.run(  # noqa: S603
+        [
+            str(inspect_cli),
+            "eval",
+            str(REPO_ROOT / "evals" / "tier0_inspect_eval.py"),
+            "--model",
+            "mockllm/model",
+            "--no-log-realtime",
+            "--display",
+            "plain",
+            "--log-dir",
+            cli_log_dir.as_posix(),
+        ],
+        cwd=str(REPO_ROOT),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr or cli_proc.stdout
+    eval_logs = sorted(cli_log_dir.glob("*.eval"))
+    assert len(eval_logs) == 1
+    cli_log = read_eval_log(eval_logs[0].as_posix())
+    assert cli_log.status == "success"
+    assert cli_log.results is not None
+    assert cli_log.results.total_samples == 7
+    cli_metrics = cli_log.results.scores[0].metrics
+    cli_mean = cli_metrics.get("mean") or cli_metrics.get("accuracy")
+    assert cli_mean is not None and cli_mean.value == 1.0
+
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:
     import dspy

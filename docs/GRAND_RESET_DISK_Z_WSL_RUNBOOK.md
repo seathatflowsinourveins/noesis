@@ -1,6 +1,6 @@
 # Grand-Reset Runbook: Standalone Zero-Hook Clean Disk-Z, WSL2, Fresh AGY, TradingView, 4-Runtime & Orca Setup
 
-This runbook executes a **standalone, non-destructive, zero-hook, fail-closed Grand Reset** anchored on `Z:\noesis` (`$env:TIER0_REPO_ROOT`): archiving superseded Disk-Z clutter, preparing a fresh Antigravity (AGY 2.0) reinstall (preserving official Orca status hooks), initializing clean Disk-Z + WSL2 `Noesis-SOTA`, syncing `5/5` stdio MCP parity (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) + `.claude/mcp-lanes/*.mcp.json` (`--strict-mcp-config`) + Orca + `46` standalone locked skills (`.agents/skills.json` + zero-copy `~/.gemini/config/skills.json`), bringing up the `15` hosted SOTA portals, syncing TradingView Pine v6 + Paper Farm manifests, and passing all `12/12` gates of the master verifier.
+This runbook executes a **standalone, non-destructive, zero-hook, fail-closed Grand Reset** anchored on `Z:\noesis` (`$env:TIER0_REPO_ROOT`): archiving superseded Disk-Z clutter, preparing a fresh Antigravity (AGY 2.0) reinstall (preserving official Orca status hooks), initializing clean Disk-Z + WSL2 `Noesis-SOTA`, syncing `6/6` stdio MCP parity (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) + `.claude/mcp-lanes/*.mcp.json` (`--strict-mcp-config`) + Orca + `46` standalone locked skills (`.agents/skills.json` + zero-copy `~/.gemini/config/skills.json`), bringing up the `15` hosted SOTA portals, syncing TradingView Pine v6 + Paper Farm manifests, and passing all `12/12` gates of the master verifier.
 
 ## Safety Boundaries (Fail-Closed)
 
@@ -72,8 +72,8 @@ Requires `[VERDICT: PASS]` across all `12/12` gates:
 1. `0` live broker ports (`4001/7496/8798/8796`)
 2. `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`)
 3. `ARCHITECTURE_MANIFEST.json` (`L0..L10`, `11/11` layers)
-4. Living MADR 4.0 ADRs (`ADR-0001..ADR-0034+`) + `zensical build --clean --strict`
-5. `5/5` stdio MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`10/10`)
+4. Living MADR 4.0 ADRs (`ADR-0001..ADR-0041`) + `zensical build --clean --strict`
+5. `6/6` stdio MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`12/12`)
 6. `15/15` hosted portals HTTP `200`
 7. TradingView Pine v6 balance + `schema_v1.json`
 8. Paper Farm preflight + `paper_farm_live_performance_manifest.json`

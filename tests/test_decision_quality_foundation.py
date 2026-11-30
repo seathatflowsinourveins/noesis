@@ -535,6 +535,11 @@ def test_philosophy_and_agents_encode_decision_quality_under_scarcity() -> None:
     assert any(tok in agents_lower for tok in ("1m/5m/15m/1h/1d", "mtf"))
     assert "leverage" in agents_lower
     assert any(tok in agents_lower for tok in ("capital utilization", "capital-utilization"))
+    assert "sim" in agents_lower
+    assert "paper" in agents_lower
+    assert "live" in agents_lower
+    assert "sim==paper==live" in agents_lower
+    assert "2026-10-15" in agents_text
 
 
 def test_workflow_manifest_emits_decision_quality_scarcity_summary(tmp_path: pathlib.Path) -> None:
