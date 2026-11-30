@@ -166,7 +166,7 @@ def run_validated_duckdb_query(
     }
 
 
-def _read_tca_liquid_anchor(path: Path = DEFAULT_TCA_MANIFEST_PATH) -> dict[str, Any]:
+def _read_tca_liquid_anchor(path: Path | None = None) -> dict[str, Any]:
     default = {
         "manifest_loaded": False,
         "duckdb_tca_rows": 155,
@@ -175,17 +175,34 @@ def _read_tca_liquid_anchor(path: Path = DEFAULT_TCA_MANIFEST_PATH) -> dict[str,
         "liquid_ge10_median_is_bps": 4.2283,
         "liquid_ge10_within_2x_envelope": True,
     }
-    if not path.is_file():
+    resolved = (
+        path
+        if path is not None
+        else (
+            Path(os.environ["TIER0_DATA_ROOT"]) / "manifests" / "tca_calibration_manifest.json"
+            if os.environ.get("TIER0_DATA_ROOT")
+            else DEFAULT_TCA_MANIFEST_PATH
+        )
+    )
+    if not resolved.is_file():
         return default
     try:
-        d = json.loads(path.read_text(encoding="utf-8"))
+        d = json.loads(resolved.read_text(encoding="utf-8"))
         return {
             "manifest_loaded": True,
             "generated_at_utc": d.get("generated_at_utc"),
             "duckdb_tca_rows": int(d.get("duckdb_tca_rows") or 0),
             "liquid_ge10_tca_rows": int(d.get("liquid_ge10_tca_rows") or 0),
-            "liquid_ge10_mean_is_bps": float(d.get("liquid_ge10_mean_is_bps") or 7.0112),
-            "liquid_ge10_median_is_bps": float(d.get("liquid_ge10_median_is_bps") or 4.2283),
+            "liquid_ge10_mean_is_bps": (
+                7.0112
+                if d.get("liquid_ge10_mean_is_bps") is None
+                else float(d["liquid_ge10_mean_is_bps"])
+            ),
+            "liquid_ge10_median_is_bps": (
+                4.2283
+                if d.get("liquid_ge10_median_is_bps") is None
+                else float(d["liquid_ge10_median_is_bps"])
+            ),
             "liquid_ge10_within_2x_envelope": bool(d.get("liquid_ge10_within_2x_envelope", True)),
         }
     except (OSError, ValueError, TypeError):
@@ -1384,7 +1401,8 @@ def run_h109_study(
         arms = arms[:4]
 
     cost_1x = Decimal("4.0")
-    cost_cal = Decimal(f"{float(tca_anchor['liquid_ge10_mean_is_bps']):.4f}")
+    raw_cal_bps = float(tca_anchor["liquid_ge10_mean_is_bps"])
+    cost_cal = max(cost_1x, Decimal(f"{max(0.0, raw_cal_bps):.4f}"))
     cost_2x = Decimal("8.0")
     sec_tr_set: set[str] = {str(s) for s in (adr0028.get("sec_active_set_tuning") or ())}
     sec_ho_set: set[str] = {str(s) for s in (adr0028.get("sec_active_set_holdout") or ())}
