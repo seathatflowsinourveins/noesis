@@ -808,28 +808,123 @@ def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp
     assert status["hold_reason_detail"]["TSLA"]["reason"] == "IBKR_PAPER_PLAN_ONLY"
 
 
-def test_live_tier1_owner_lineage_reentry_passes_candidate_build_while_soxs_held(tmp_path):
-    import time
+def test_live_scanner_never_bypasses_tier3_via_historical_owner_adopted_lineage(
+    tmp_path, monkeypatch
+):
+    from tests.test_live_tiers import LIVE_TIERED_VENUE_ID, _live_sim
 
-    from tier0_sota.live.paper_farm import _ensure_entry_decisions_table, open_bounded_duckdb
+    from tier0_sota.live.paper_farm import (
+        AlpacaLiveVenueCoordinator,
+        _ensure_entry_decisions_table,
+        open_bounded_duckdb,
+    )
 
-    live = _live_lane(tmp_path / "live")
-    live.equity_verified_at = time.time()
+    shared_dir = tmp_path / "shared"
+    live_dir = tmp_path / "live"
+    shared_dir.mkdir(parents=True)
+    now = datetime.now(UTC)
+    now_iso = now.isoformat()
+    (shared_dir / "tca_calibration_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.tca-calibration-manifest.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "duckdb_errors": [],
+                "duckdb_tca_rows": 12,
+                "parity_within_2x_envelope": True,
+            }
+        )
+    )
+    (shared_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_iso,
+                "macro_regime": {"regime": 1, "vix_available": True, "vix_proxy_daily_pct": -1.0},
+                "entries": [
+                    {
+                        "symbol": sym,
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        "bar_close_utc": now_iso,
+                        "extreme_mover_eligible": True,
+                        "last_price": px,
+                        "natr_pct": 0.002,
+                        "rvol_normalized": 3.5,
+                    }
+                    for sym, px in (("ANT", 95.0), ("MU", 675.0), ("SOXS", 50.0))
+                ],
+            }
+        )
+    )
+    sim = _live_sim(session="OVERNIGHT")
+    stop, published = threading.Event(), threading.Event()
+
+    class _NoopStream:
+        def subscribe_trades(self, *_args):
+            return None
+
+        def run(self):
+            assert stop.wait(15)
+
+        def stop(self):
+            stop.set()
+
+    farm = AlpacaLiveVenueCoordinator(
+        live_dir,
+        trading_client=sim,
+        data_client=_FakeDataClient({}),
+        autonomous_opt_in=False,
+        market_streams={DataFeed.SIP: _NoopStream(), DataFeed.BOATS: _NoopStream()},
+    )
+    live = farm.lanes["ALPACA_LIVE1"]
     live.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     with open_bounded_duckdb(live.duckdb_path) as db:
         _ensure_entry_decisions_table(db)
-        db.execute(
-            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
-            "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, "
-            "entry_authority, closed_at) "
-            "VALUES ('adopted-live-soxl', 'SOXL', 'LONG', 38.23, 38.23, 'OVERNIGHT', "
-            "'OWNER_ADOPTED_POSITION', 0, 38.00, 0.003, 'OWNER_ADOPTED', "
-            "now() - INTERVAL '2 minutes')"
-        )
-    assert execution._symbol_has_owner_lineage(live, "SOXL") is True
-    assert execution._symbol_has_owner_lineage(live, "SOXS") is False
-    assert live.entry_hold_reason("OWNER_LINEAGE_ENTRY") is None
-    assert live.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=False) == "HOLD_TIER_NOT_GRANTED"
+        for sym, px in (("ANT", 93.0), ("MU", 670.0)):
+            db.execute(
+                "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, "
+                "decision_price, arrival_price, session, origin, annual_rate, initial_stop, "
+                "natr_pct, entry_authority, closed_at) "
+                "VALUES (?, ?, 'LONG', ?, ?, 'OVERNIGHT', 'OWNER_ADOPTED_POSITION', "
+                "0, ?, 0.002, 'OWNER_ADOPTED', now() - INTERVAL '2 minutes')",
+                [f"adopted-{sym.lower()}", sym, px, px, px * 0.99],
+            )
+    assert execution._symbol_has_owner_lineage(live, "ANT") is True
+    assert execution._symbol_has_owner_lineage(live, "MU") is True
+
+    publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+
+    def _on_publish(payload):
+        if payload.get("entry_holds"):
+            published.set()
+            stop.set()
+
+    publisher.publish.side_effect = _on_publish
+
+    monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 0.0)
+    monkeypatch.setattr(execution.runner, "verify_live_environment", lambda: False, raising=False)
+    monkeypatch.setattr(execution, "build_live_venue_coordinator", lambda *_a, **_kw: farm)
+    monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _ns: "OVERNIGHT")
+    monkeypatch.setattr(execution, "_measure_broker_clock_skew", lambda _b: None)
+
+    execution.run_execution(
+        live_dir,
+        stop=stop,
+        venue_profile=LIVE_TIERED_VENUE_ID,
+        shared_dir=shared_dir,
+        valkey_publisher=publisher,
+    )
+    assert published.is_set()
+    assert sim.mutating_call_count == 0
+    assert live.counters["orders_submitted"] == 0
+    status = json.loads((live_dir / "paper_farm_execution_status.json").read_text())
+    assert status["entry_holds"] == {
+        "ANT": "HOLD_TIER_NOT_GRANTED",
+        "MU": "HOLD_TIER_NOT_GRANTED",
+        "SOXS": "HOLD_TIER_NOT_GRANTED",
+    }
+    assert status["live_execution_enabled"] is False
 
 
 def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_lanes(tmp_path):

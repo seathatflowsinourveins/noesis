@@ -5800,11 +5800,10 @@ def run_execution(
                         actionable=False,
                     )
                     continue
-                has_lineage = is_live and _symbol_has_owner_lineage(lane, sym)
                 held, _, _ = _live_entry_hold(
                     lane,
                     sym,
-                    None if has_lineage else "AUTONOMOUS_ENTRY",
+                    "AUTONOMOUS_ENTRY",
                     side=side,
                     origin=origin,
                     now_utc=now,
@@ -5818,7 +5817,6 @@ def run_execution(
                         tgt_lane=lane.profile["lane_id"],
                         reason=entry_holds.get(sym, "HOLD_TIER_NOT_GRANTED"),
                         actionable=False,
-                        has_lineage=has_lineage,
                     )
                     continue
                 _append_rotation(
@@ -5829,7 +5827,6 @@ def run_execution(
                     tgt_lane=lane.profile["lane_id"],
                     reason="NONE",
                     actionable=True,
-                    has_lineage=has_lineage,
                 )
             candidates.setdefault(sym, (lane, target, side, origin))
         active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
