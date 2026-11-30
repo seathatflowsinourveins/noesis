@@ -447,6 +447,7 @@
         "scripts/run_sim_backtest_tearsheet_suite.py",
         "scripts/generate_ml4t_and_shap_tearsheets.py",
         "scripts/build_persymbol_e2e_manifest.py",
+        "scripts/build_persymbol_mtf_playback_manifest.py",
         "evals/formal_risk_z3.py"
       ],
       "manifest_artifacts": [

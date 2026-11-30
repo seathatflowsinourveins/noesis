@@ -436,6 +436,74 @@ def _summarize_movers_by_side(movers_doc: Mapping[str, Any] | None) -> dict[str,
     }
 
 
+def _read_confined_sibling_json_dict(base_dir: Path, filename: str) -> dict[str, Any] | None:
+    """Read a sibling JSON dict only when resolved path stays confined within `base_dir`."""
+    base_resolved = base_dir.resolve(strict=False)
+    candidate = base_dir / filename
+    if not candidate.resolve(strict=False).is_relative_to(base_resolved):
+        return None
+    return _read_optional_json_dict(candidate)
+
+
+def _summarize_adr0040_e2e_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Return compact sanitized ADR-0040 E2E receipt summary without paths or secrets."""
+    raw_tiers = doc.get("auto_leverage_tiers")
+    raw_symbols = doc.get("symbols")
+    symbols = (
+        [str(s).strip().upper() for s in raw_symbols if isinstance(s, str) and s.strip()]
+        if isinstance(raw_symbols, list)
+        else []
+    )
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "mode": doc.get("mode"),
+        "account": doc.get("account"),
+        "session": doc.get("session"),
+        "session_mode": doc.get("session_mode"),
+        "target_symbol": doc.get("target_symbol"),
+        "symbols": symbols,
+        "verdict": doc.get("verdict"),
+        "orders_placed_count": doc.get("orders_placed_count"),
+        "unprotected_shares_count": doc.get("unprotected_shares_count"),
+        "all_shares_protected": doc.get("all_shares_protected"),
+        "target_symbol_flat_after_cleanup": doc.get("target_symbol_flat_after_cleanup"),
+        "paper_only": doc.get("paper_only"),
+        "live_execution_enabled": doc.get("live_execution_enabled"),
+        "risk_kernel_sha256_ok": doc.get("risk_kernel_sha256_ok"),
+        "climax_reconcile_reverse_triggered": doc.get("climax_reconcile_reverse_triggered"),
+        "auto_leverage_tiers": dict(raw_tiers) if isinstance(raw_tiers, Mapping) else None,
+    }
+
+
+def _summarize_persymbol_playback_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Return compact pre-wall playback summary omitting full `per_symbol_profiles`."""
+    raw_cohort = doc.get("cohort_breakdown")
+    raw_bear = doc.get("bear_regime_2022_2023_crosscheck")
+    bear_summary: dict[str, Any] | None = None
+    if isinstance(raw_bear, Mapping):
+        raw_agg = raw_bear.get("aggregate")
+        bear_summary = {
+            "symbol_count": raw_bear.get("symbol_count"),
+            "aggregate": dict(raw_agg) if isinstance(raw_agg, Mapping) else None,
+        }
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "prewall_cutoff_iso": doc.get("prewall_cutoff_iso"),
+        "strict_causal_pit": doc.get("strict_causal_pit"),
+        "zero_postwall_data": doc.get("zero_postwall_data"),
+        "paper_only": doc.get("paper_only"),
+        "live_execution_enabled": doc.get("live_execution_enabled"),
+        "symbol_count": doc.get("symbol_count"),
+        "max_observed_bar_close_utc": doc.get("max_observed_bar_close_utc"),
+        "cohort_breakdown": dict(raw_cohort) if isinstance(raw_cohort, Mapping) else None,
+        "bear_regime_2022_2023_crosscheck": bear_summary,
+    }
+
+
 def _summarize_compounding_doc(comp_doc: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(comp_doc, Mapping):
         return {"present": False, "overall_verdict": None, "cycles_completed": 0}
@@ -619,6 +687,16 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     comp_loop = _read_optional_json_dict(target.parent / "nonstop_compounding_loop_status.json")
     if comp_loop is not None:
         res["compounding_status"] = _summarize_compounding_doc(comp_loop)
+    adr0040_doc = _read_confined_sibling_json_dict(
+        target.parent, "adr0040_real_order_placed_e2e_manifest.json"
+    )
+    if adr0040_doc is not None:
+        res["adr0040_real_order_e2e"] = _summarize_adr0040_e2e_doc(adr0040_doc)
+    playback_doc = _read_confined_sibling_json_dict(
+        target.parent, "persymbol_mtf_volume_playback_quality_manifest.json"
+    )
+    if playback_doc is not None:
+        res["persymbol_mtf_playback_quality"] = _summarize_persymbol_playback_doc(playback_doc)
     return res
 
 

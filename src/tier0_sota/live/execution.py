@@ -1744,6 +1744,211 @@ class Guard:
         self.reconcile_reverse_decision = dict(reconcile_meta)
         return True, decision, dict(enriched)
 
+    def evaluate_live_climax_reconcile_from_row(
+        self,
+        row: Mapping[str, Any],
+        *,
+        current_price: Decimal,
+        session: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Evaluate climax-volume reconcile reversal from a mover/bar row; None if not armed."""
+        if not isinstance(row, Mapping):
+            return None
+        if (
+            self.triggered
+            or self.reverse_flatten
+            or self.lifecycle_closed
+            or self.regt_trim_target_qty is not None
+        ):
+            return None
+        guard_sym = self.symbol.strip().upper()
+        row_sym = str(row.get("symbol") or guard_sym).strip().upper()
+        if row_sym != guard_sym:
+            return None
+        if not current_price.is_finite() or current_price <= Decimal("0"):
+            return None
+        sess_u = str(session or "RTH").strip().upper()
+        if sess_u not in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}:
+            return None
+        sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"] = sess_u  # type: ignore[assignment]
+
+        raw_tech = row.get("technicals")
+        tech: Mapping[str, Any] = raw_tech if isinstance(raw_tech, Mapping) else {}
+        raw_hc = row.get("historical_context")
+        hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+
+        bvr = _parse_finite_decimal(
+            row.get("climax_bar_vol_ratio")
+            if row.get("climax_bar_vol_ratio") is not None
+            else row.get("bar_vol_ratio")
+        )
+        wick_raw = (
+            row.get("rejection_wick_ratio")
+            if row.get("rejection_wick_ratio") is not None
+            else (
+                row.get("upper_wick_ratio") if self.side == "LONG" else row.get("lower_wick_ratio")
+            )
+        )
+        wick = _parse_finite_decimal(wick_raw)
+        if bvr is None or bvr < Decimal("0") or wick is None:
+            return None
+        wick = min(Decimal("1"), max(Decimal("0"), wick))
+
+        vwap_px = (
+            _parse_positive_decimal(row.get("vwap_price"))
+            or _parse_positive_decimal(row.get("vwap"))
+            or _parse_positive_decimal(row.get("avwap_price"))
+            or _parse_positive_decimal(row.get("avwap_trigger_price"))
+            or _parse_positive_decimal(tech.get("vwap"))
+        )
+        reconcile_px = (
+            _parse_positive_decimal(row.get("reconcile_level_px"))
+            or _parse_positive_decimal(row.get("reconcile_level"))
+            or _parse_positive_decimal(row.get("reversal_trigger_price"))
+            or _parse_positive_decimal(tech.get("ema5_1m"))
+        )
+        if vwap_px is None or reconcile_px is None:
+            return None
+
+        natr_raw = _parse_positive_decimal(row.get("natr_pct")) or self.natr
+        natr_val = min(Decimal("0.50"), max(Decimal("0.0001"), natr_raw))
+
+        fav_r = _parse_finite_decimal(row.get("favorable_r_multiple"))
+        if fav_r is None:
+            entry_px = self._reference_entry_price()
+            risk_per_share = (
+                abs(entry_px - self.initial)
+                if entry_px is not None and entry_px > Decimal("0")
+                else Decimal("0")
+            )
+            if entry_px is not None and risk_per_share > Decimal("0"):
+                fav_move = (
+                    (current_price - entry_px)
+                    if self.side == "LONG"
+                    else (entry_px - current_price)
+                )
+                fav_r = fav_move / risk_per_share
+            else:
+                fav_r = Decimal("0")
+
+        vwap_ext = _parse_finite_decimal(row.get("vwap_extension_natr"))
+        if vwap_ext is None:
+            denom = vwap_px * natr_val
+            vwap_ext = (
+                abs(current_price - vwap_px) / denom if denom > Decimal("0") else Decimal("0")
+            )
+
+        tod_rvol = max(
+            Decimal("0"),
+            _parse_finite_decimal(
+                row.get("tod_rvol")
+                if row.get("tod_rvol") is not None
+                else (
+                    row.get("rvol_normalized")
+                    if row.get("rvol_normalized") is not None
+                    else row.get("rvol")
+                )
+            )
+            or Decimal("0"),
+        )
+        vol_z = _parse_finite_decimal(
+            row.get("climax_vol_zscore")
+            if row.get("climax_vol_zscore") is not None
+            else row.get("vol_zscore")
+        ) or Decimal("0")
+
+        if "failed_continuation" in row:
+            failed_cont = bool(row.get("failed_continuation"))
+        elif self.side == "LONG":
+            failed_cont = bool(row.get("peak_confirmed"))
+        else:
+            failed_cont = bool(row.get("oversold_climax_confirmed"))
+
+        n_rec_raw = _parse_finite_decimal(
+            row.get("n_reconcile_events")
+            if row.get("n_reconcile_events") is not None
+            else (
+                hist_ctx.get("n_reconcile_events")
+                if hist_ctx.get("n_reconcile_events") is not None
+                else hist_ctx.get("climax_reverse_events")
+            )
+        )
+        n_rec = max(0, int(n_rec_raw)) if n_rec_raw is not None else 0
+
+        rec_hit_raw = (
+            _parse_finite_decimal(row.get("reconcile_reversal_hit_rate"))
+            or _parse_finite_decimal(hist_ctx.get("reconcile_reversal_hit_rate"))
+            or _parse_finite_decimal(hist_ctx.get("climax_reverse_win_1r"))
+        )
+        rec_hit = (
+            min(Decimal("1"), max(Decimal("0"), rec_hit_raw))
+            if rec_hit_raw is not None
+            else Decimal("0.45")
+        )
+
+        unprotected = 0
+        raw_unprot = _parse_finite_decimal(row.get("unprotected_shares_count"))
+        if raw_unprot is not None:
+            unprotected = max(0, int(raw_unprot))
+        elif self.protection_fault_code and sess_lit == "RTH" and self.child is None:
+            unprotected = 1
+
+        etb_avail = bool(row.get("etb_available") or row.get("easy_to_borrow"))
+        eq_usd = (
+            self.lane.start_equity if self.lane.start_equity > Decimal("0") else Decimal("100000")
+        )
+        prewall_cutoff = str(
+            row.get("prewall_cutoff_date")
+            or hist_ctx.get("prewall_cutoff_date")
+            or hist_ctx.get("prewall_cutoff_iso")
+            or conviction.PREWALL_CUTOFF_ISO
+        ).strip()
+        raw_as_of = (
+            row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+        )
+        as_of_ns = (
+            int(raw_as_of)
+            if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
+            else None
+        )
+
+        req = conviction.ExtremeVolumeReconcileInput(
+            symbol=guard_sym,
+            position_side=self.side,
+            session=sess_lit,
+            current_price=current_price,
+            vwap_price=vwap_px,
+            reconcile_level_px=reconcile_px,
+            natr_pct=natr_val,
+            favorable_r_multiple=fav_r,
+            vwap_extension_natr=vwap_ext,
+            climax_bar_vol_ratio=bvr,
+            tod_rvol=tod_rvol,
+            climax_vol_zscore=vol_z,
+            rejection_wick_ratio=wick,
+            failed_continuation=failed_cont,
+            at_session_extreme=bool(row.get("at_session_extreme", False)),
+            n_reconcile_events=n_rec,
+            reconcile_reversal_hit_rate=rec_hit,
+            etb_available=etb_avail,
+            equity_usd=eq_usd,
+            unprotected_shares_count=unprotected,
+            prewall_cutoff_date=prewall_cutoff,
+            as_of_ns=as_of_ns,
+        )
+        now = now_utc or datetime.now(UTC)
+        triggered, _decision, cand = self.maybe_trigger_extreme_volume_reconcile_reverse(
+            req,
+            now_utc=now,
+            drawdown_breaker=self.lane.breaker,
+            rate_budget=None,
+            now_s=now.timestamp(),
+        )
+        if not triggered or cand is None:
+            return None
+        return cand
+
     def to_position_snapshot(self, session: str) -> dict[str, Any]:
         """Serialize active trailed Paper Farm guard for TV cockpit & FINOS/OpenBB sync."""
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
@@ -1811,6 +2016,12 @@ class Guard:
                     "auto_leverage": self.strategy_assignment.auto_leverage.model_dump(mode="json")
                     if self.strategy_assignment and self.strategy_assignment.auto_leverage
                     else None,
+                    "opportunity_leverage": (
+                        self.strategy_assignment.opportunity_leverage.model_dump(mode="json")
+                        if self.strategy_assignment
+                        and self.strategy_assignment.opportunity_leverage is not None
+                        else None
+                    ),
                 }
                 if self.lane.environment == "PAPER"
                 else {}
@@ -2856,13 +3067,23 @@ def _as_utc(moment: Any) -> datetime | None:
 
 
 def _parse_positive_decimal(raw: Any) -> Decimal | None:
-    if raw in (None, ""):
+    if raw in (None, "") or isinstance(raw, bool):
         return None
     try:
-        val = Decimal(str(raw))
-    except InvalidOperation:
+        val = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except (InvalidOperation, ValueError):
         return None
     return val if val.is_finite() and val > Decimal("0") else None
+
+
+def _parse_finite_decimal(raw: Any) -> Decimal | None:
+    if raw in (None, "") or isinstance(raw, bool):
+        return None
+    try:
+        val = raw if isinstance(raw, Decimal) else Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    return val if val.is_finite() else None
 
 
 def _select_causal_nbbo_mark(quote: Any, side: str) -> Decimal | None:
@@ -9502,13 +9723,30 @@ def run_execution(
         macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
         macro_vix = _macro_stress_vix(macro_doc)
         for g_sym, guard in guards.items():
+            row_meta = rows.get(g_sym)
             _sync_guard_pyramid_metadata(
                 guard,
                 macro_regime=macro_regime,
                 stress_vix_level=macro_vix,
                 crash_detected=bool(macro_doc.get("crash_detected", False)),
-                row_meta=rows.get(g_sym),
+                row_meta=row_meta,
             )
+            if (
+                isinstance(row_meta, Mapping)
+                and not guard.triggered
+                and not guard.reverse_flatten
+                and not guard.lifecycle_closed
+            ):
+                cur_px = _parse_positive_decimal(row_meta.get("last_price"))
+                if cur_px is None and guard.peak_favorable_px > Decimal("0"):
+                    cur_px = guard.peak_favorable_px
+                if cur_px is not None:
+                    guard.evaluate_live_climax_reconcile_from_row(
+                        row_meta,
+                        current_price=cur_px,
+                        session=session,
+                        now_utc=now,
+                    )
         active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
         last = last_feed_trade.get(active_feed)
         report(

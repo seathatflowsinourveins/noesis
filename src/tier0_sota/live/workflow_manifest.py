@@ -60,6 +60,7 @@ _OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
     "multi_interval_sota_decision",
     "h119_prewall_dossier",
     "nonstop_compounding_loop",
+    "adr0040_real_order_e2e",
 )
 _DEFAULT_MTF_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "1h", "1D")
 _QUALITY_TIER_KEYS: tuple[str, ...] = (
@@ -344,6 +345,7 @@ class WorkflowManifestV1(BaseModel):
     )
     movers_summary: dict[str, Any] = Field(default_factory=dict)
     compounding_status: dict[str, Any] = Field(default_factory=dict)
+    adr0040_real_order_e2e: dict[str, Any] | None = None
     live_lane_performance: dict[str, Any] = Field(default_factory=dict)
     unified_performance_scoreboard: dict[str, Any] = Field(default_factory=dict)
     manifests: dict[str, SourceManifestRefV1]
@@ -1281,6 +1283,66 @@ def _summarize_compounding_loop(
     }
 
 
+def _summarize_adr0040_real_order_e2e(
+    e2e_doc: Mapping[str, Any] | None,
+    e2e_ref: SourceManifestRefV1 | None,
+    expected_risk_sha: str,
+) -> dict[str, Any]:
+    """Summarize ADR-0040 real-order E2E receipt without leaking workstation paths or secrets."""
+    if not isinstance(e2e_doc, Mapping):
+        return {"present": False}
+    risk_sha_ok = e2e_doc.get("risk_kernel_sha256_ok")
+    if risk_sha_ok is None and _opt_str(e2e_doc.get("risk_kernel_sha256")) is not None:
+        risk_sha_ok = e2e_doc.get("risk_kernel_sha256") == expected_risk_sha
+    raw_orders = e2e_doc.get("orders")
+    orders_default = len(raw_orders) if isinstance(raw_orders, list) else 0
+    raw_symbols = e2e_doc.get("symbols")
+    symbols = (
+        [str(s).strip().upper() for s in raw_symbols if isinstance(s, str) and s.strip()]
+        if isinstance(raw_symbols, list)
+        else []
+    )
+    raw_tiers = e2e_doc.get("auto_leverage_tiers")
+    return {
+        "present": True,
+        "fresh": bool(e2e_ref.fresh) if e2e_ref is not None else False,
+        "schema_version": _opt_str(e2e_doc.get("schema_version") or e2e_doc.get("schema")),
+        "generated_at_utc": _opt_str(
+            e2e_doc.get("generated_at_utc")
+            or e2e_doc.get("completed_at_utc")
+            or e2e_doc.get("updated_at_utc")
+        ),
+        "session": _opt_str(e2e_doc.get("session")),
+        "paper_only": (
+            bool(e2e_doc.get("paper_only")) if isinstance(e2e_doc.get("paper_only"), bool) else None
+        ),
+        "live_execution_enabled": (
+            bool(e2e_doc.get("live_execution_enabled"))
+            if isinstance(e2e_doc.get("live_execution_enabled"), bool)
+            else None
+        ),
+        "risk_kernel_sha256_ok": bool(risk_sha_ok) if isinstance(risk_sha_ok, bool) else None,
+        "unprotected_shares_count": _opt_int(e2e_doc.get("unprotected_shares_count")),
+        "orders_placed_count": _coalesce_int(
+            _opt_int(e2e_doc.get("orders_placed_count")),
+            _opt_int(e2e_doc.get("orders_submitted_count")),
+            default=orders_default,
+        ),
+        "symbols": symbols,
+        "verdict": _opt_str(
+            e2e_doc.get("verdict") or e2e_doc.get("overall_verdict") or e2e_doc.get("status")
+        ),
+        "auto_leverage_tiers": (
+            _sanitize_json_mapping(raw_tiers) if isinstance(raw_tiers, Mapping) else None
+        ),
+        "climax_reconcile_reverse_triggered": (
+            bool(e2e_doc.get("climax_reconcile_reverse_triggered"))
+            if isinstance(e2e_doc.get("climax_reconcile_reverse_triggered"), bool)
+            else None
+        ),
+    }
+
+
 def _normalize_quality_tier(raw: Any) -> str:
     txt = (_opt_str(raw) or "").upper()
     if txt in (
@@ -1764,6 +1826,7 @@ def build_1000rpm_lossless_workflow_manifest(
         "multi_interval_sota_decision": m_dir / "multi_interval_sota_decision_manifest.json",
         "h119_prewall_dossier": m_dir / "h119_prewall_dossier.json",
         "nonstop_compounding_loop": m_dir / "nonstop_compounding_loop_status.json",
+        "adr0040_real_order_e2e": m_dir / "adr0040_real_order_placed_e2e_manifest.json",
     }
 
     docs: dict[str, dict[str, Any] | None] = {}
@@ -1778,11 +1841,12 @@ def build_1000rpm_lossless_workflow_manifest(
         if err_kind in ("missing", "corrupt"):
             if not (
                 key
-                in (
+                in {
                     "nonstop_compounding_loop",
+                    "adr0040_real_order_e2e",
                     "live_lane_performance",
                     "multi_interval_sota_decision",
-                )
+                }
                 and err_kind == "missing"
             ):
                 degraded_reasons.append(f"{err_kind}:{key}")
@@ -2142,6 +2206,11 @@ def build_1000rpm_lossless_workflow_manifest(
         refs["nonstop_compounding_loop"],
         risk_sha,
     )
+    adr0040_real_order_e2e = _summarize_adr0040_real_order_e2e(
+        docs.get("adr0040_real_order_e2e"),
+        refs["adr0040_real_order_e2e"],
+        risk_sha,
+    )
 
     live_orders_raw = (live_t1 or {}).get("open_orders")
     live_orders_count = len(live_orders_raw) if isinstance(live_orders_raw, list) else 0
@@ -2277,6 +2346,7 @@ def build_1000rpm_lossless_workflow_manifest(
         decision_quality_scarcity=decision_quality_scarcity,
         movers_summary=movers_summary,
         compounding_status=compounding_status,
+        adr0040_real_order_e2e=adr0040_real_order_e2e,
         live_lane_performance=live_perf_summary_out,
         unified_performance_scoreboard=unified_scoreboard_out,
         manifests=refs,

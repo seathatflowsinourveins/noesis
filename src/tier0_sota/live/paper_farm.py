@@ -91,7 +91,9 @@ __all__ = [
     "borrow_accrual_days",
     "build_alpaca_live_clients",
     "build_alpaca_rth_trailing_stop_request",
+    "build_conviction_signal_from_mover_row",
     "build_live_venue_coordinator",
+    "build_opportunity_from_mover_row",
     "build_symbol_24x5_session_presets",
     "classify_symbol_liquidity_quality",
     "compute_dynamic_lossless_profit_stop",
@@ -2917,6 +2919,415 @@ def _paper_scanner_rows(
     return rows
 
 
+def _first_optional_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        raw = mapping.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            return int(val)
+    return None
+
+
+def _first_optional_decimal(mapping: Mapping[str, Any], *keys: str) -> Decimal | None:
+    for key in keys:
+        dec = _parse_optional_decimal(mapping.get(key))
+        if dec is not None:
+            return dec
+    return None
+
+
+def _normalize_session_literal(
+    session: str | None,
+) -> Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] | None:
+    sess_u = str(session or "RTH").strip().upper()
+    if sess_u == "PRE_MARKET":
+        return "PRE_MARKET"
+    if sess_u == "RTH":
+        return "RTH"
+    if sess_u == "AFTER_HOURS":
+        return "AFTER_HOURS"
+    if sess_u == "OVERNIGHT":
+        return "OVERNIGHT"
+    if sess_u == "CLOSED":
+        return "CLOSED"
+    return None
+
+
+def _row_has_opportunity_metrics(row: Mapping[str, Any]) -> bool:
+    raw_hc = row.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    raw_mtf = row.get("mtf_summary")
+    mtf_sum: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    playback_keys = (
+        "playback_event_count",
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "ignition_events",
+        "symbol_quality_score",
+        "opportunity_confidence",
+        "opportunity_quality_score",
+        "recommended_auto_leverage_tier",
+        "early_extreme_volume_confirmed",
+    )
+    if any(row.get(k) is not None or hist_ctx.get(k) is not None for k in playback_keys):
+        return True
+    return bool(
+        row.get("bar_vol_ratio") is not None
+        and row.get("vol_zscore") is not None
+        and (mtf_sum or row.get("mtf_alignment_score") is not None)
+    )
+
+
+def build_opportunity_from_mover_row(
+    row: Mapping[str, Any],
+    *,
+    target: str | None = None,
+    side: rk.Side | None = None,
+    session: str | None = None,
+    macro_regime: int | None = None,
+    market_indicator_mtf_sync: Mapping[str, Any] | None = None,
+) -> conviction.SymbolOpportunityConfidence | None:
+    """Build ADR-0040 SymbolOpportunityConfidence from enriched mover row; None on minimal rows."""
+    if not isinstance(row, Mapping) or not _row_has_opportunity_metrics(row):
+        return None
+    sym = str(target or row.get("symbol") or "").strip().upper()
+    if not sym:
+        return None
+    if side in ("LONG", "SHORT"):
+        eff_side: rk.Side = side
+    else:
+        raw_side = str(row.get("side") or "").strip().upper()
+        if raw_side in {"BUY", "LONG"}:
+            eff_side = "LONG"
+        elif raw_side in {"SELL", "SHORT"}:
+            eff_side = "SHORT"
+        else:
+            return None
+    sess_lit = _normalize_session_literal(
+        session if session is not None else str(row.get("session") or "RTH")
+    )
+    if sess_lit is None:
+        return None
+
+    raw_hc = row.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    raw_mtf = row.get("mtf_summary")
+    mtf_sum: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+
+    spread_d = (
+        _first_optional_decimal(row, "spread_bps")
+        or _first_optional_decimal(hist_ctx, "spread_bps_est")
+        or Decimal("5.0")
+    )
+    spread_d = max(_DEC_ZERO, spread_d)
+
+    dvol_d = (
+        _first_optional_decimal(row, "dollar_vol", "dollar_vol_usd")
+        or _first_optional_decimal(hist_ctx, "dollar_vol_20d_usd")
+        or Decimal("10000000")
+    )
+    dvol_d = max(_DEC_ZERO, dvol_d)
+
+    natr_d = (
+        _first_optional_decimal(row, "natr_pct")
+        or _first_optional_decimal(mtf_sum, "natr_pct")
+        or _first_optional_decimal(hist_ctx, "natr_pct_median")
+        or Decimal("0.015")
+    )
+    natr_d = min(Decimal("0.50"), max(_DEC_ZERO, natr_d))
+
+    mtf_score_d = _first_optional_decimal(mtf_sum, "mtf_alignment_score")
+    if mtf_score_d is None:
+        mtf_score_d = _first_optional_decimal(row, "mtf_alignment_score")
+    if mtf_score_d is None:
+        mtf_score_d = Decimal("50.0")
+    mtf_score_d = min(Decimal("100"), max(_DEC_ZERO, mtf_score_d))
+
+    iv_count = _first_optional_int(mtf_sum, "intervals_available_count")
+    if iv_count is None:
+        iv_count = _first_optional_int(
+            row,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
+        )
+    if iv_count is None:
+        iv_count = _first_optional_int(
+            hist_ctx,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
+        )
+    if iv_count is None:
+        votes = mtf_sum.get("per_interval_votes")
+        ivs = mtf_sum.get("intervals")
+        if isinstance(votes, Mapping) and votes:
+            iv_count = len(votes)
+        elif isinstance(ivs, Mapping) and ivs:
+            iv_count = len(ivs)
+        elif (
+            mtf_sum.get("mtf_alignment_score") is not None
+            or row.get("mtf_alignment_score") is not None
+        ):
+            iv_count = 5
+        else:
+            iv_count = 0
+    iv_val = min(5, max(0, iv_count))
+
+    tod_rvol_d = max(
+        _DEC_ZERO,
+        _first_optional_decimal(row, "tod_rvol", "rvol_normalized", "rvol") or Decimal("1.0"),
+    )
+    bvr_d = max(_DEC_ZERO, _first_optional_decimal(row, "bar_vol_ratio") or Decimal("1.0"))
+    vbr_d = max(_DEC_ZERO, _first_optional_decimal(row, "vol_buildup_ratio") or Decimal("1.0"))
+    vz_d = _first_optional_decimal(row, "vol_zscore") or _DEC_ZERO
+    mfo_d = (
+        _first_optional_decimal(row, "move_from_open_pct", "daily_change_pct", "session_move_pct")
+        or _DEC_ZERO
+    )
+
+    n_ign = _first_optional_int(
+        row,
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "playback_event_count",
+        "ignition_events",
+    )
+    if n_ign is None:
+        n_ign = _first_optional_int(
+            hist_ctx,
+            "n_ignition_events",
+            "early_extreme_volume_events",
+            "playback_event_count",
+            "ignition_events",
+        )
+    n_ign_val = max(0, n_ign or 0)
+
+    n_rec = _first_optional_int(row, "n_reconcile_events", "climax_reverse_events")
+    if n_rec is None:
+        n_rec = _first_optional_int(hist_ctx, "n_reconcile_events", "climax_reverse_events")
+    n_rec_val = max(0, n_rec or 0)
+
+    hit_1r_d = _first_optional_decimal(row, "ignition_1r_hit_rate", "early_extreme_volume_win_1r")
+    if hit_1r_d is None:
+        hit_1r_d = _first_optional_decimal(
+            hist_ctx, "ignition_1r_hit_rate", "early_extreme_volume_win_1r"
+        )
+    if hit_1r_d is None:
+        hist_wr = _first_optional_decimal(hist_ctx, "historical_win_rate")
+        if hist_wr is not None and _DEC_ZERO <= hist_wr <= _DEC_ONE:
+            hit_1r_d = hist_wr
+    hit_1r_val = (
+        min(_DEC_ONE, max(_DEC_ZERO, hit_1r_d)) if hit_1r_d is not None else Decimal("0.45")
+    )
+
+    surv_d = _first_optional_decimal(row, "ignition_stop_survival_rate") or _first_optional_decimal(
+        hist_ctx, "ignition_stop_survival_rate"
+    )
+    surv_val = min(_DEC_ONE, max(_DEC_ZERO, surv_d)) if surv_d is not None else Decimal("0.55")
+
+    rec_hit_d = _first_optional_decimal(
+        row, "reconcile_reversal_hit_rate", "climax_reverse_win_1r"
+    ) or _first_optional_decimal(hist_ctx, "reconcile_reversal_hit_rate", "climax_reverse_win_1r")
+    rec_hit_val = (
+        min(_DEC_ONE, max(_DEC_ZERO, rec_hit_d)) if rec_hit_d is not None else Decimal("0.45")
+    )
+
+    raw_macro = macro_regime if macro_regime is not None else row.get("macro_regime")
+    if raw_macro is None and isinstance(market_indicator_mtf_sync, Mapping):
+        raw_macro = market_indicator_mtf_sync.get("macro_regime")
+    macro_lit: Literal[-1, 0, 1] = (
+        raw_macro
+        if raw_macro in (-1, 0, 1) and not isinstance(raw_macro, bool)
+        else (1 if eff_side == "LONG" else -1)
+    )
+    crash_detected = bool(
+        row.get("crash_detected")
+        or (
+            isinstance(market_indicator_mtf_sync, Mapping)
+            and market_indicator_mtf_sync.get("crash_detected")
+        )
+    )
+    stress_vix = _first_optional_decimal(row, "stress_vix_level")
+    if stress_vix is None and isinstance(market_indicator_mtf_sync, Mapping):
+        stress_vix = _first_optional_decimal(market_indicator_mtf_sync, "stress_vix_level")
+    if stress_vix is not None and stress_vix < _DEC_ZERO:
+        stress_vix = _DEC_ZERO
+
+    hist_tier = str(
+        mtf_sum.get("historical_edge_tier")
+        or hist_ctx.get("historical_edge_tier")
+        or row.get("historical_edge_tier")
+        or "UNMAPPED"
+    ).strip()
+    res_conv = _first_optional_decimal(row, "research_conviction_score") or _first_optional_decimal(
+        hist_ctx, "research_conviction_score"
+    )
+    if res_conv is None:
+        if hist_tier == "PROVEN_POSITIVE_EDGE":
+            res_conv = Decimal("85.0")
+        elif hist_tier == "MIXED_POSITIVE_WINRATE":
+            res_conv = Decimal("65.0")
+        else:
+            res_conv = Decimal("55.0")
+    res_conv = min(Decimal("100"), max(_DEC_ZERO, res_conv))
+
+    prewall_cutoff = str(
+        hist_ctx.get("prewall_cutoff_date")
+        or hist_ctx.get("prewall_cutoff_iso")
+        or row.get("prewall_cutoff_date")
+        or conviction.PREWALL_CUTOFF_ISO
+    ).strip()
+    raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+    as_of_ns = (
+        int(raw_as_of)
+        if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
+        else None
+    )
+
+    inp = conviction.SymbolPlaybackQualityInput(
+        symbol=sym,
+        side=eff_side,
+        session=sess_lit,
+        spread_bps=spread_d,
+        dollar_vol_usd=dvol_d,
+        natr_pct=natr_d,
+        mtf_alignment_score=mtf_score_d,
+        intervals_available_count=iv_val,
+        tod_rvol=tod_rvol_d,
+        bar_vol_ratio=bvr_d,
+        vol_buildup_ratio=vbr_d,
+        vol_zscore=vz_d,
+        move_from_open_pct=mfo_d,
+        n_ignition_events=n_ign_val,
+        n_reconcile_events=n_rec_val,
+        ignition_1r_hit_rate=hit_1r_val,
+        ignition_stop_survival_rate=surv_val,
+        reconcile_reversal_hit_rate=rec_hit_val,
+        macro_regime=macro_lit,
+        crash_detected=crash_detected,
+        stress_vix_level=stress_vix,
+        research_conviction_score=res_conv,
+        prewall_cutoff_date=prewall_cutoff,
+        as_of_ns=as_of_ns,
+    )
+    return conviction.evaluate_symbol_opportunity_confidence(inp)
+
+
+def build_conviction_signal_from_mover_row(
+    row: Mapping[str, Any],
+    *,
+    target: str,
+    side: rk.Side,
+    session: str,
+    macro_regime: int,
+    origin: str,
+    opportunity: conviction.SymbolOpportunityConfidence | None = None,
+    market_rows: Mapping[str, Mapping[str, Any]] | None = None,
+) -> conviction.ConvictionSignalInput | None:
+    """Build a PIT-safe ConvictionSignalInput from an enriched mover row; None on minimal rows."""
+    if not isinstance(row, Mapping):
+        return None
+    tgt = str(target or "").strip().upper()
+    if not tgt or side not in ("LONG", "SHORT"):
+        return None
+    sess_lit = _normalize_session_literal(session)
+    if sess_lit is None:
+        return None
+    eff_opp = (
+        opportunity
+        if opportunity is not None
+        else build_opportunity_from_mover_row(
+            row,
+            target=tgt,
+            side=side,
+            session=sess_lit,
+            macro_regime=macro_regime,
+        )
+    )
+    if eff_opp is None:
+        return None
+
+    source = str(row.get("symbol") or tgt).strip().upper()
+    target_row: Mapping[str, Any] = (market_rows or {}).get(tgt) or {}
+    if tgt != source and market_rows is not None and not target_row:
+        return None
+    price_src = _first_optional_decimal(target_row, "last_price", "price")
+    if price_src is None and tgt == source:
+        price_src = _first_optional_decimal(row, "last_price", "price")
+    if price_src is None or price_src <= _DEC_ZERO:
+        return None
+
+    natr_src = _first_optional_decimal(target_row, "natr_pct")
+    if natr_src is None and tgt == source:
+        natr_src = _first_optional_decimal(row, "natr_pct")
+    natr_clamped = min(Decimal("0.50"), max(_DEC_ZERO, natr_src or Decimal("0.015")))
+
+    raw_hc = row.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    res_conv = _first_optional_decimal(row, "research_conviction_score") or _first_optional_decimal(
+        hist_ctx, "research_conviction_score"
+    )
+    if res_conv is None:
+        if eff_opp.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+            res_conv = Decimal("85.00")
+        elif eff_opp.leverage_tier == "STANDARD_CONVICTION":
+            res_conv = Decimal("70.00")
+        else:
+            res_conv = Decimal("50.00")
+    res_conv = min(Decimal("100"), max(_DEC_ZERO, res_conv))
+
+    macro_val: Literal[-1, 0, 1] = (
+        macro_regime
+        if macro_regime in (-1, 0, 1) and not isinstance(macro_regime, bool)
+        else (1 if side == "LONG" else -1)
+    )
+    direct_etb = origin == "DIRECT_SHORT_ETB" or _verified_etb(target_row) or _verified_etb(row)
+    archetype = (
+        str(
+            row.get("potential_category")
+            or row.get("setup_archetype")
+            or row.get("archetype")
+            or "LONG_TERM_CONVICTION_LEADER"
+        ).strip()
+        or "LONG_TERM_CONVICTION_LEADER"
+    )
+    prewall_cutoff = str(
+        hist_ctx.get("prewall_cutoff_date")
+        or hist_ctx.get("prewall_cutoff_iso")
+        or row.get("prewall_cutoff_date")
+        or conviction.PREWALL_CUTOFF_ISO
+    ).strip()
+    raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+    as_of_ns = (
+        int(raw_as_of)
+        if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
+        else conviction.PREWALL_CUTOFF_UTC_NS
+    )
+    return conviction.ConvictionSignalInput(
+        symbol=tgt,
+        as_of_ns=as_of_ns,
+        prewall_cutoff_date=prewall_cutoff,
+        side=side,
+        session=sess_lit,
+        entry_price=price_src,
+        natr_pct=natr_clamped,
+        macro_regime=macro_val,
+        stress_vix_level=_first_optional_decimal(row, "stress_vix_level"),
+        crash_detected=bool(row.get("crash_detected", False)),
+        etb_available=direct_etb,
+        research_conviction_score=res_conv,
+        archetype=archetype,
+        realized_vol_annual=_first_optional_decimal(row, "realized_vol_annual") or Decimal("0.35"),
+        target_vol_annual=_first_optional_decimal(row, "target_vol_annual") or Decimal("0.30"),
+    )
+
+
 def _synthesize_opportunity_signal(
     *,
     source: str,
@@ -5505,6 +5916,54 @@ class PaperFarmCoordinator:
                 }
             )
             target, side = source, signal.side
+        opp_row = (
+            dict(item)
+            if target == source
+            else dict(item)
+            | {
+                k: v
+                for k, v in (market_rows.get(target) or {}).items()
+                if k
+                in (
+                    "last_price",
+                    "natr_pct",
+                    "spread_bps",
+                    "dollar_vol",
+                    "asset_margin_policy",
+                )
+                and v is not None
+            }
+        )
+        opportunity = build_opportunity_from_mover_row(
+            opp_row,
+            target=target,
+            side=side,
+            session=session,
+            macro_regime=macro_regime,
+            market_indicator_mtf_sync=market_indicator_mtf_sync,
+        )
+        if signal is None and opportunity is not None:
+            overnight_non_ibkr_short = (
+                session == "OVERNIGHT"
+                and side == "SHORT"
+                and not (ibkr_ready and origin == "DIRECT_SHORT_ETB")
+            )
+            if not overnight_non_ibkr_short:
+                signal = build_conviction_signal_from_mover_row(
+                    opp_row,
+                    target=target,
+                    side=side,
+                    session=session,
+                    macro_regime=macro_regime,
+                    origin=origin,
+                    opportunity=opportunity,
+                    market_rows=market_rows,
+                )
+        eff_conviction_stage = item.get("conviction_stage")
+        if eff_conviction_stage is None and opportunity is not None:
+            eff_policy = conviction.extract_asset_margin_policy(None, side=side, symbol=target)
+            if not (eff_policy.is_leveraged_or_inverse or eff_policy.cash_only):
+                eff_conviction_stage = "STAGE2_VOL_MARGIN"
         setup_arch = str(item.get("setup_archetype") or "").strip()
         explicit_arch = str(item.get("archetype") or "").strip()
         potential_cat = str(item.get("potential_category") or "").strip()
@@ -5532,8 +5991,9 @@ class PaperFarmCoordinator:
             session=session,
             origin=origin,
             archetype=resolved_archetype,
-            conviction_stage=item.get("conviction_stage"),
+            conviction_stage=eff_conviction_stage,
             signal=signal,
+            opportunity=opportunity,
             leverage_ceiling=_to_finite_decimal(
                 item["conviction_leverage_ceiling"], "conviction_leverage_ceiling"
             )
