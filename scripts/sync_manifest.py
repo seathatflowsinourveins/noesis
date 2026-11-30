@@ -181,6 +181,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_catalyst_contracts.py",
         "tests/test_catalyst_schedule.py",
         "tests/test_catalyst_multi_model_rag.py",
+        "tests/test_catalyst_auto_leverage_coordination.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
     ],

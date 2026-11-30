@@ -777,6 +777,7 @@
         "tests/test_catalyst_contracts.py",
         "tests/test_catalyst_schedule.py",
         "tests/test_catalyst_multi_model_rag.py",
+        "tests/test_catalyst_auto_leverage_coordination.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1221,6 +1222,7 @@
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
+    "tests/test_catalyst_auto_leverage_coordination.py",
     "tests/test_catalyst_contracts.py",
     "tests/test_catalyst_multi_model_rag.py",
     "tests/test_catalyst_schedule.py",
