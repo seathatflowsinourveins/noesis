@@ -1,4 +1,4 @@
-"""Tests for ADR-0039 MTF playback confidence, scarcity-gated auto-leverage & climax reverse."""
+"""Tests for ADR-0040 MTF playback confidence, scarcity-gated auto-leverage & climax reverse."""
 
 from __future__ import annotations
 
@@ -218,8 +218,8 @@ def _make_nvda_signal(**overrides: Any) -> conv.ConvictionSignalInput:
     return conv.ConvictionSignalInput.model_validate(base)
 
 
-def test_risk_kernel_sha256_preserved_for_adr0039() -> None:
-    """ADR-0039 leaves src/tier0_sota/risk.py byte-identical and enforces strict Pydantic guards."""
+def test_risk_kernel_sha256_preserved_for_adr0040() -> None:
+    """ADR-0040 leaves src/tier0_sota/risk.py byte-identical and enforces strict Pydantic guards."""
     risk_path = REPO_ROOT / "src" / "tier0_sota" / "risk.py"
     digest = hashlib.sha256(risk_path.read_bytes()).hexdigest()
     assert digest == EXPECTED_RISK_SHA256

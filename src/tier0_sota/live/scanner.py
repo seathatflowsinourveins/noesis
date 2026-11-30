@@ -2030,7 +2030,7 @@ def _compute_first_hint_opportunity_enrichment(
     hist_tier: str,
     sync_state: str,
 ) -> dict[str, Any]:
-    """Compute additive ADR-0039 MTF/playback opportunity confidence fields for First-Hint."""
+    """Compute additive ADR-0040 MTF/playback opportunity confidence fields for First-Hint."""
     playback_ctx = dict(hist_edge_entry) | dict(hist_ctx)
     raw_session = str(row.get("session") or "RTH").strip().upper()
     session_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
