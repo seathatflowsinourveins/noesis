@@ -7937,7 +7937,11 @@ def run_execution(
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         prev_guards = dict(guards)
         cal_trails = _get_calibration_trails()
-        with open_bounded_duckdb(manifest_dir / "paper_farm_runner.duckdb"):
+        with open_bounded_duckdb(
+            manifest_dir / "paper_farm_runner.duckdb",
+            lock_attempts=30,
+            lock_retry_base_sec=0.1,
+        ):
             positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
             guards = restore_guards(farm, positions, existing_guards=guards)
             adoption_skips.clear()
@@ -8124,7 +8128,11 @@ def run_execution(
             if forced or now_mono >= rebuild_hold_until.get(key, 0.0)
         }
         if due:
-            with open_bounded_duckdb(manifest_dir / "paper_farm_runner.duckdb"):
+            with open_bounded_duckdb(
+                manifest_dir / "paper_farm_runner.duckdb",
+                lock_attempts=30,
+                lock_retry_base_sec=0.1,
+            ):
                 positions = {
                     acct: {
                         str(pos.symbol): pos
@@ -10325,7 +10333,11 @@ def submit_confirmed_tv_preset_paper(
     if dry_run:
         return _evaluate_and_maybe_submit()
     manifest_dir.mkdir(parents=True, exist_ok=True)
-    with open_bounded_duckdb(manifest_dir / "paper_farm_runner.duckdb"):
+    with open_bounded_duckdb(
+        manifest_dir / "paper_farm_runner.duckdb",
+        lock_attempts=30,
+        lock_retry_base_sec=0.1,
+    ):
         return _evaluate_and_maybe_submit()
 
 
@@ -10762,5 +10774,9 @@ def submit_confirmed_tv_preset_live(
     if dry_run:
         return _evaluate_and_maybe_submit()
     live_dir.mkdir(parents=True, exist_ok=True)
-    with open_bounded_duckdb(live_dir / "paper_farm_runner.duckdb"):
+    with open_bounded_duckdb(
+        live_dir / "paper_farm_runner.duckdb",
+        lock_attempts=30,
+        lock_retry_base_sec=0.1,
+    ):
         return _evaluate_and_maybe_submit()
