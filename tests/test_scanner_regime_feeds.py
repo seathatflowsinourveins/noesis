@@ -16,6 +16,9 @@ from tier0_sota.live.scanner import (
     _compute_multifeed_conviction_fusion,
     _reconcile_causal_macro_regime,
     build_live_lane_preset_bundle,
+    compute_causal_multi_interval_indicators,
+    compute_market_indicator_mtf_sync,
+    load_historical_edge_bridge,
 )
 
 
@@ -304,3 +307,285 @@ def test_flagship_tqqq_preserved_against_microcaps_and_multifeed_fusion_is_pit_s
     )
     assert max_boost == 25.0
     assert max_mf["feeds_confirming_count"] == 4
+
+
+def _make_1m_series(
+    start_utc: datetime,
+    closes: list[float],
+    *,
+    vol: float = 25_000.0,
+) -> list[SimpleNamespace]:
+    bars: list[SimpleNamespace] = []
+    prev = closes[0]
+    for idx, px in enumerate(closes):
+        ts = start_utc + timedelta(minutes=idx)
+        o = prev
+        hi = max(o, px) * 1.001
+        lo = min(o, px) * 0.999
+        bars.append(_bar(ts, o, hi, lo, px, vol))
+        prev = px
+    return bars
+
+
+def test_causal_multi_interval_resampling_and_pit_zero_leak() -> None:
+    """1m/5m/15m/1h/1D MTF computation strictly ignores bars after cutoff_utc."""
+    t0 = datetime(2026, 10, 15, 13, 30, tzinfo=UTC)
+    up_closes = [100.0 + i * 0.12 for i in range(100)]  # t0 .. t0+99m (steady uptrend)
+    cutoff = t0 + timedelta(minutes=99)
+    causal_bars = _make_1m_series(t0, up_closes)
+    # Inject extreme future crash bars after cutoff -> must be completely ignored.
+    future_crash = _make_1m_series(
+        cutoff + timedelta(minutes=1),
+        [50.0 - i * 1.0 for i in range(20)],
+        vol=999_999.0,
+    )
+
+    per_clean, sum_clean = compute_causal_multi_interval_indicators(
+        causal_bars,
+        cutoff_utc=cutoff,
+        daily_change_pct=11.8,
+        prev_close=100.0,
+    )
+    per_leaked, sum_leaked = compute_causal_multi_interval_indicators(
+        [*causal_bars, *future_crash],
+        cutoff_utc=cutoff,
+        daily_change_pct=11.8,
+        prev_close=100.0,
+    )
+
+    assert per_clean == per_leaked
+    assert sum_clean == sum_leaked
+    assert set(per_clean) == {"1m", "5m", "15m", "1h", "1D"}
+    for iv, stats in per_clean.items():
+        assert stats["bars"] >= 1, iv
+        assert stats["vote"] in (-1, 0, 1)
+        assert stats["vwap"] > 0.0
+        assert stats["avwap"] > 0.0
+        assert stats["ema_fast"] is not None
+        assert stats["ema_slow"] is not None
+    assert sum_clean["intervals_aligned_long"] >= 4
+    assert sum_clean["recommended_side"] == "LONG"
+    assert sum_clean["mtf_alignment_score"] > 70.0
+
+
+def test_market_indicator_mtf_sync_states_including_pullback_dip() -> None:
+    """Benchmark MTF matrix detects STRONG_LONG, PULLBACK_LONG_DIP, BOUNCE_SHORT_FADE, SHORT."""
+    t0 = datetime(2026, 10, 15, 13, 30, tzinfo=UTC)
+    cutoff = t0 + timedelta(minutes=99)
+
+    # 1. Strong uptrend on all intervals + negative VIXY -> STRONG_LONG.
+    bull_closes = [100.0 + i * 0.08 for i in range(100)]
+    bull_map = {bm: _make_1m_series(t0, bull_closes) for bm in ("SPY", "QQQ", "SOXX", "RSP")}
+    strong_long = compute_market_indicator_mtf_sync(
+        bull_map,
+        cutoff_utc=cutoff,
+        daily_pcts={"SPY": 1.6, "QQQ": 2.4, "SOXX": 4.1, "RSP": 1.1},
+        prev_closes={bm: 100.0 for bm in ("SPY", "QQQ", "SOXX", "RSP")},
+        vix_proxy_daily_pct=-7.5,
+    )
+    assert strong_long["mtf_sync_state"] == "STRONG_LONG"
+    assert strong_long["long_bias_score"] > strong_long["short_bias_score"]
+    assert strong_long["per_interval"]["1D"]["consensus_vote"] == 1
+    assert strong_long["per_interval"]["1m"]["consensus_vote"] == 1
+
+    # 2. Green 1D/1h/15m with shallow last-few-minute 1m pullback -> PULLBACK_LONG_DIP.
+    dip_closes = [100.0 + i * 0.09 for i in range(96)] + [108.1, 107.8, 107.5, 107.2]
+    dip_map = {bm: _make_1m_series(t0, dip_closes) for bm in ("SPY", "QQQ", "SOXX", "RSP")}
+    dip_sync = compute_market_indicator_mtf_sync(
+        dip_map,
+        cutoff_utc=cutoff,
+        daily_pcts={"SPY": 1.8, "QQQ": 2.9, "SOXX": 4.8, "RSP": 1.0},
+        prev_closes={bm: 100.0 for bm in ("SPY", "QQQ", "SOXX", "RSP")},
+        vix_proxy_daily_pct=-4.2,
+    )
+    assert dip_sync["per_interval"]["1D"]["consensus_vote"] == 1
+    assert dip_sync["per_interval"]["1h"]["consensus_vote"] == 1
+    assert dip_sync["per_interval"]["1m"]["consensus_vote"] == -1
+    assert dip_sync["mtf_sync_state"] == "PULLBACK_LONG_DIP"
+
+    # 3. Strong downtrend + VIXY surge -> STRONG_SHORT.
+    bear_closes = [100.0 - i * 0.08 for i in range(100)]
+    bear_map = {bm: _make_1m_series(t0, bear_closes) for bm in ("SPY", "QQQ", "SOXX", "RSP")}
+    strong_short = compute_market_indicator_mtf_sync(
+        bear_map,
+        cutoff_utc=cutoff,
+        daily_pcts={"SPY": -1.9, "QQQ": -2.7, "SOXX": -4.2, "RSP": -1.3},
+        prev_closes={bm: 100.0 for bm in ("SPY", "QQQ", "SOXX", "RSP")},
+        vix_proxy_daily_pct=8.4,
+    )
+    assert strong_short["mtf_sync_state"] == "STRONG_SHORT"
+    assert strong_short["short_bias_score"] > strong_short["long_bias_score"]
+
+    # 4. Red 1D/1h/15m with tiny 1m bounce -> BOUNCE_SHORT_FADE.
+    bounce_closes = [100.0 - i * 0.09 for i in range(96)] + [91.9, 92.2, 92.5, 92.8]
+    bounce_map = {bm: _make_1m_series(t0, bounce_closes) for bm in ("SPY", "QQQ", "SOXX", "RSP")}
+    bounce_sync = compute_market_indicator_mtf_sync(
+        bounce_map,
+        cutoff_utc=cutoff,
+        daily_pcts={"SPY": -1.7, "QQQ": -2.5, "SOXX": -3.9, "RSP": -1.0},
+        prev_closes={bm: 100.0 for bm in ("SPY", "QQQ", "SOXX", "RSP")},
+        vix_proxy_daily_pct=5.0,
+    )
+    assert bounce_sync["mtf_sync_state"] == "BOUNCE_SHORT_FADE"
+
+
+def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) -> None:
+    """Scanner joins PIT pre-wall parquet+calibration & writes MTF decision manifest."""
+    import json
+
+    import polars as pl
+
+    pq_path = tmp_path / "persymbol_unified_summary.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "TQQQ", "LEAK_POSTWALL"],
+            "category": ["EP_MOMENTUM_BURST", "LARGE_CAP_LIQUID", "EP_MOMENTUM_BURST"],
+            "sim_prewall_only": [True, True, False],
+            "sim_nautilus_60d_win_rate": [0.64, 0.58, 0.99],
+            "sim_nautilus_60d_profit_factor": [2.15, 1.65, 9.9],
+            "rth_min_trailing_pct": [0.05, 0.0075, 0.015],  # NVDA 0.05 -> clamped to 0.02
+        }
+    ).write_parquet(pq_path)
+
+    cal_path = tmp_path / "historical_extreme_mover_calibration_manifest.json"
+    cal_path.write_text(
+        json.dumps(
+            {
+                "prewall_cutoff_iso": "2026-10-15",
+                "per_symbol_min_trailing_pct": {"TQQQ": 0.0065, "NVDA": 0.05},  # >2% ignored
+                "per_symbol_indicator_interval_profiles": {
+                    "TQQQ": {"category": "EXTREME_FLAGSHIP"}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    by_hist, prov = load_historical_edge_bridge(
+        parquet_path=pq_path,
+        calibration_manifest_path=cal_path,
+    )
+    assert prov["pit_safe"] is True
+    assert prov["prewall_cutoff_iso"] == "2026-10-15"
+    assert "LEAK_POSTWALL" not in by_hist
+    assert by_hist["TQQQ"]["calibrated_min_trailing_pct"] == pytest.approx(0.0065)
+    assert by_hist["NVDA"]["calibrated_min_trailing_pct"] == pytest.approx(0.02)
+    assert by_hist["NVDA"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert by_hist["NVDA"]["historical_sharpe"] is not None
+
+    # Also verify a post-wall calibration manifest date (> 2026-10-15) is rejected safely.
+    bad_cal_path = tmp_path / "postwall_cal.json"
+    bad_cal_path.write_text(
+        json.dumps(
+            {"prewall_cutoff_iso": "2026-10-20", "per_symbol_min_trailing_pct": {"NVDA": 0.01}}
+        ),
+        encoding="utf-8",
+    )
+    _, bad_prov = load_historical_edge_bridge(
+        parquet_path=pq_path, calibration_manifest_path=bad_cal_path
+    )
+    assert bad_prov["calibration_loaded"] is False
+
+    # Run ExtremeMoverScanner.scan() end-to-end writing multi_interval_sota_decision_manifest.json.
+    now_utc = datetime(2026, 10, 15, 15, 10, 15, tzinfo=UTC)
+    start_ts = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=80)
+    closes_up = [100.0 + i * 0.10 for i in range(80)]
+    bars_map: dict[str, list[Any]] = {}
+    snaps: dict[str, Any] = {}
+    for sym, pc, px in (
+        ("SPY", 580.0, 588.0),
+        ("QQQ", 495.0, 507.0),
+        ("SOXX", 220.0, 231.0),
+        ("RSP", 180.0, 182.0),
+        ("VIXY", 25.0, 23.0),
+        ("TQQQ", 70.0, 76.5),
+        ("NVDA", 125.0, 134.0),
+    ):
+        scale = px / closes_up[-1]
+        bars_map[sym] = _make_1m_series(start_ts, [c * scale for c in closes_up], vol=80_000.0)
+        snaps[sym] = SimpleNamespace(
+            latest_trade=SimpleNamespace(price=px, size=100, timestamp=now_utc),
+            latest_quote=SimpleNamespace(bid_price=px * 0.9995, ask_price=px * 1.0005),
+            minute_bar=bars_map[sym][-1],
+            daily_bar=SimpleNamespace(open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985),
+            previous_daily_bar=SimpleNamespace(close=pc, volume=6_000_000),
+        )
+
+    class _Trading:
+        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
+            return [SimpleNamespace(symbol=s, tradable=True, exchange="NASDAQ") for s in snaps]
+
+        def get_asset(self, sym: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                symbol=sym, shortable=True, easy_to_borrow=True, exchange="NASDAQ"
+            )
+
+        def get_option_contracts(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(option_contracts=[])
+
+    class _Data:
+        def get_stock_snapshot(self, req: Any) -> dict[str, Any]:
+            syms = (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else list(req.symbol_or_symbols)
+            )
+            return {s: snaps[s] for s in syms if s in snaps}
+
+        def get_stock_bars(self, req: Any) -> SimpleNamespace:
+            syms = (
+                [req.symbol_or_symbols]
+                if isinstance(req.symbol_or_symbols, str)
+                else list(req.symbol_or_symbols)
+            )
+            if "Day" in str(getattr(req, "timeframe", "")):
+                return SimpleNamespace(data={})
+            return SimpleNamespace(data={s: bars_map[s] for s in syms if s in bars_map})
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    scanner = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=_Data(),
+        trading_client=_Trading(),
+        calibration_manifest_path=cal_path,
+        persymbol_summary_parquet_path=pq_path,
+        universe_cache_path=tmp_path / "universe_cache.json",
+        enable_sec_pit_catalysts=False,
+    )
+    out_movers = tmp_path / "whole_market_movers_latest.json"
+    doc = scanner.scan(top_k=5, now_utc=now_utc, output_path=out_movers)
+    decision_path = tmp_path / "multi_interval_sota_decision_manifest.json"
+    assert out_movers.is_file()
+    assert decision_path.is_file()
+    decision_doc = json.loads(decision_path.read_text(encoding="utf-8"))
+    assert decision_doc["schema_version"] == "tier0.multi-interval-sota-decision.v1"
+    assert decision_doc["paper_only"] is True
+    assert decision_doc["live_execution_enabled"] is False
+    assert decision_doc["market_indicator_mtf_sync"]["mtf_sync_state"] == "STRONG_LONG"
+    assert decision_doc["historical_manifest_provenance"]["prewall_cutoff_iso"] == "2026-10-15"
+    assert "TQQQ" in decision_doc["symbol_mtf_decisions"]
+    tqqq_dec = decision_doc["symbol_mtf_decisions"]["TQQQ"]
+    assert "1m" in tqqq_dec["intervals"]
+    assert "1D" in tqqq_dec["intervals"]
+    assert tqqq_dec["mtf_alignment_score"] > 70.0
+    assert tqqq_dec["mtf_sync_state"] == "STRONG_LONG"
+    assert tqqq_dec["recommended_side"] == "LONG"
+    assert tqqq_dec["intervals_aligned_long"] >= 4
+    assert tqqq_dec["intervals_aligned_short"] == 0
+    assert tqqq_dec["per_interval_votes"]["1D"] == 1
+    assert tqqq_dec["mtf_summary"]["mtf_alignment_score"] == tqqq_dec["mtf_alignment_score"]
+
+    by_sym = {e["symbol"]: e for e in doc["entries"]}
+    assert by_sym["NVDA"]["mtf_summary"]["mtf_sync_state"] == "STRONG_LONG"
+    assert by_sym["NVDA"]["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert by_sym["NVDA"]["historical_context"]["calibrated_min_trailing_pct"] == pytest.approx(
+        0.02
+    )
+
+    bundle = build_live_lane_preset_bundle(doc)
+    assert bundle["market_indicator_mtf_sync"]["mtf_sync_state"] == "STRONG_LONG"
+    b_nvda = next(r for r in bundle["top_potential_symbols"] if r["symbol"] == "NVDA")
+    assert b_nvda["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert b_nvda["historical_context"]["historical_profit_factor"] == pytest.approx(2.15)

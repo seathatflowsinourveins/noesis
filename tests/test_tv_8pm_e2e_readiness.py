@@ -805,3 +805,119 @@ def test_tickets_expose_multifeed_signals_summary_with_semi_auto_false(tmp_path:
         "opra_uoa_gex",
         "sec_edgar_pit",
     ]
+
+
+def test_tickets_and_watchlist_sync_propagate_mtf_and_historical_bridge_safely(
+    tmp_path: Path,
+) -> None:
+    """Wave 10 MTF + pre-wall historical bridge flow through tickets & pack with qty=1."""
+    from tier0_sota.tv.tickets import refresh_tickets_from_paths
+
+    now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
+    mtf_sync = {
+        "schema_version": "tier0.market-indicator-mtf-sync.v1",
+        "long_bias_score": 84.5,
+        "short_bias_score": 0.0,
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+    }
+    hist_prov = {
+        "prewall_cutoff_iso": "2026-10-15",
+        "pit_safe": True,
+        "calibration_loaded": True,
+        "symbols_enriched_count": 2,
+    }
+    mtf_summary = {
+        "mtf_alignment_score": 81.25,
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+        "intervals_aligned_long": 4,
+        "intervals_aligned_short": 1,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "per_interval_votes": {"1m": -1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+        "recommended_side": "LONG",
+    }
+    hist_ctx = {
+        "prewall_cutoff_iso": "2026-10-15",
+        "historical_sharpe": 1.85,
+        "historical_win_rate": 0.62,
+        "historical_profit_factor": 2.1,
+        "calibrated_category": "EP_MOMENTUM_BURST",
+        "calibrated_min_trailing_pct": 0.0055,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+    }
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now_utc.isoformat(),
+                "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+                "macro_regime": {"regime": 1, "regime_label": "BULL"},
+                "market_indicator_mtf_sync": mtf_sync,
+                "historical_manifest_provenance": hist_prov,
+                "pin_symbols": ["NVDA"],
+                "entries": [
+                    {
+                        "symbol": "NVDA",
+                        "rank": 1,
+                        "side": "BUY",
+                        "last_price": 134.5,
+                        "prior_close": 125.0,
+                        "session_move_pct": 7.6,
+                        "rvol_normalized": 3.4,
+                        "dollar_vol": 250_000_000.0,
+                        "natr_pct": 0.015,
+                        "min_trailing_pct": 0.0055,
+                        "liquidity_tier": "LARGE_CAP_LIQUID",
+                        "extreme_mover_eligible": True,
+                        "bar_close_utc": "2026-10-15T14:30:00+00:00",
+                        "mtf_summary": mtf_summary,
+                        "historical_context": hist_ctx,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "tv_sota_pack"
+    doc = refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=now_utc,
+    )
+    assert doc["charter_guards"]["qty"] == 1
+    assert doc["charter_guards"]["semi_auto_confirmed"] is False
+    assert doc["charter_guards"]["live_execution_enabled"] is False
+    assert doc["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
+    assert doc["historical_manifest_provenance"]["prewall_cutoff_iso"] == "2026-10-15"
+
+    t = doc["tickets"][0]
+    assert t["mtf_summary"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
+    assert t["mtf_summary"]["intervals_aligned_long"] == 4
+    assert t["historical_context"]["historical_profit_factor"] == pytest.approx(2.1)
+    assert t["tv_alert_preset"]["qty"] == 1
+    assert t["tv_alert_preset"]["semi_auto_confirmed"] is False
+    assert (
+        t["tv_alert_preset"]["momentum_trigger_reason"]["mtf_summary"]["recommended_side"] == "LONG"
+    )
+    assert (
+        t["tv_alert_preset"]["momentum_trigger_reason"]["historical_context"][
+            "historical_edge_tier"
+        ]
+        == "PROVEN_POSITIVE_EDGE"
+    )
+
+    cards_doc = json.loads((out_dir / "tv_order_presets.json").read_text(encoding="utf-8"))
+    nvda_card = next(c for c in cards_doc["symbol_order_cards"] if c["symbol"] == "NVDA")
+    assert nvda_card["mtf_summary"]["mtf_alignment_score"] == pytest.approx(81.25)
+    assert nvda_card["historical_context"]["historical_sharpe"] == pytest.approx(1.85)
+
+    pack = json.loads((out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8"))
+    assert pack["qty"] == 1
+    assert pack["semi_auto_confirmed"] is False
+    assert pack["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
+    assert pack["historical_manifest_provenance"]["prewall_cutoff_iso"] == "2026-10-15"
+    nvda_cat = next(r for r in pack["categorized_symbols"] if r["symbol"] == "NVDA")
+    assert nvda_cat["mtf_summary"]["historical_edge_tier"] == "PROVEN_POSITIVE_EDGE"
+    assert nvda_cat["historical_context"]["calibrated_min_trailing_pct"] == pytest.approx(0.0055)
