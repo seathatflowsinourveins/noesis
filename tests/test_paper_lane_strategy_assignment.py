@@ -980,3 +980,86 @@ def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_la
     assert _audit("OVERNIGHT", t1)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
     guard._reset_stop_attach_backoff()
     assert not guard.native_stop_crossed_price_backoff
+
+
+def test_adverse_below_entry_cut_triggers_before_initial_stop_with_confirmation(tmp_path):
+    """Guard cuts pre-BE losing trades past non_noise_min_trail_pct once confirmation holds."""
+    from datetime import timedelta
+
+    from tests.test_live_tiers import FaultInjectingAlpacaSim, _live_farm
+
+    # Case 1: 3 consecutive adverse ticks below entry past non_noise_min_trail_pct (30 bps)
+    # exit cleanly BEFORE initial stop ($98.00) while 1-tick noise bounce resets count.
+    sim = FaultInjectingAlpacaSim(paper=False, session="RTH", auto_fill=True)
+    sim.open_position("NVDA", 1, "100.00")
+    sim.set_price("NVDA", "100.00")
+    _farm, lane = _live_farm(tmp_path / "live-ticks", sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        _farm,
+        guards,
+        session="RTH",
+        calibration_trails={"NVDA": Decimal("0.0030")},
+    )
+    assert guard.lock_tier == 0 and guard.stop == Decimal("98.50")
+
+    # 1 adverse print below -0.30% does not fire alone; bounce back inside resets counter.
+    sim.set_price("NVDA", "99.65")
+    guard.on_price(D("99.65"), "RTH")
+    assert guard.triggered is False and guard.adverse_below_entry_ticks == 1
+    sim.set_price("NVDA", "99.85")
+    guard.on_price(D("99.85"), "RTH")
+    assert guard.triggered is False and guard.adverse_below_entry_ticks == 0
+
+    # 3 consecutive adverse prints past non-noise floor trigger early adverse cut above $98.50.
+    for px in ("99.65", "99.62", "99.60"):
+        guard.last_exit_check = 0.0
+        sim.set_price("NVDA", px)
+        guard.on_price(D(px), "RTH")
+    assert guard.triggered is True
+    assert guard.trigger_cause == "ADVERSE_BELOW_ENTRY_CUT"
+    assert guard.adverse_below_entry_cut is True
+    assert guard.adverse_cut_trigger_px == D("99.60")
+    assert lane.counters["adverse_below_entry_cuts"] == 1
+    # Next tick submits the RTH market exit after resting stop cancellation and reaches flat.
+    guard.last_exit_check = 0.0
+    guard.on_price(D("99.58"), "RTH")
+    assert sim.inspect_position("NVDA") is None
+
+    # Case 2: Opposing causal macro_regime (-1 on LONG) triggers on first confirmed print;
+    # and once lock_tier >= 1 (fast_sell_armed), adverse_below_entry_cut does NOT fire.
+    sim_reg = FaultInjectingAlpacaSim(paper=False, session="OVERNIGHT", auto_fill=True)
+    sim_reg.set_asset("NVDA", attributes=["overnight_tradable"])
+    sim_reg.open_position("NVDA", 1, "100.00")
+    sim_reg.set_price("NVDA", "100.00")
+    farm_reg, _lane_reg = _live_farm(tmp_path / "live-regime", sim_reg)
+    guards_reg: dict[str, execution.Guard] = {}
+    (guard_reg,) = execution.adopt_unmanaged_broker_positions(
+        farm_reg,
+        guards_reg,
+        session="OVERNIGHT",
+        calibration_trails={"NVDA": Decimal("0.0030")},
+    )
+    execution.apply_regime_flip_policy(
+        guards_reg,
+        market_regime=-1,
+        rows={},
+        session="OVERNIGHT",
+        generation_utc=sim_reg.now + timedelta(seconds=1),
+    )
+    assert guard_reg.adverse_macro_regime == -1
+    sim_reg.set_price("NVDA", "99.60")
+    guard_reg.on_price(D("99.60"), "OVERNIGHT")
+    assert guard_reg.trigger_cause == "ADVERSE_BELOW_ENTRY_CUT"
+    assert guard_reg.adverse_below_entry_cut is True
+    assert sim_reg.inspect_position("NVDA") is None
+
+    # Guard with lock_tier >= 1 ignores _evaluate_adverse_below_entry_cut.
+    guard_reg.triggered = False
+    guard_reg.lock_tier = 1
+    assert (
+        guard_reg._evaluate_adverse_below_entry_cut(
+            D("99.00"), D("100.00"), eff_lock_tier=1, filled=D("1")
+        )
+        is False
+    )

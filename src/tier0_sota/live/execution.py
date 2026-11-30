@@ -46,6 +46,8 @@ from tier0_sota.live.paper_farm import (
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
+    MICRO_LIVE_MAX_QTY,
+    MICRO_LIVE_ORIGIN_PREFIX,
     RTH_ENTRY_COLLAR_PCT,
     SINGLE_STOCK_INVERSE_ETF_MAP,
     AlpacaPaperLane,
@@ -64,6 +66,8 @@ from tier0_sota.live.paper_farm import (
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
     default_live_manifest_dir,
+    is_live_micro_1share_enabled,
+    is_micro_live_origin,
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
@@ -119,6 +123,15 @@ DEFAULT_VALKEY_HOST = "127.0.0.1"
 DEFAULT_VALKEY_PORT = 6379
 DEFAULT_VALKEY_EXECUTION_CHANNEL = "tier0:live:execution"
 _VALKEY_FORBIDDEN_PORTS = frozenset({4001, 7496, 8798, 8796})
+ADVERSE_BELOW_ENTRY_MIN_TICKS = 3
+
+
+def _format_micro_live_origin(origin: str) -> str:
+    """Tag an entry/reverse/re-entry origin with the 1-share micro-live prefix."""
+    raw = str(origin or "").strip().upper() or "AUTO_ENTRY"
+    if raw.startswith(MICRO_LIVE_ORIGIN_PREFIX):
+        return raw
+    return f"{MICRO_LIVE_ORIGIN_PREFIX}{raw}"
 
 
 def encode_resp_publish(channel: str, payload: str) -> bytes:
@@ -863,6 +876,11 @@ class Guard:
     regime_flip_flatten: bool = False
     trigger_cause: str = ""
     strategy_assignment: PaperLaneEntryPlan | None = None
+    entry_origin: str = ""
+    adverse_below_entry_ticks: int = 0
+    adverse_macro_regime: int | None = None
+    adverse_below_entry_cut: bool = False
+    adverse_cut_trigger_px: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -1231,6 +1249,14 @@ class Guard:
             ),
             "regime_flip_generations": int(self.regime_flip_generations),
             "regime_flip_flatten": bool(self.regime_flip_flatten),
+            "entry_origin": self.entry_origin,
+            "adverse_below_entry_cut": bool(self.adverse_below_entry_cut),
+            "adverse_below_entry_ticks": int(self.adverse_below_entry_ticks),
+            "adverse_cut_trigger_px": (
+                float(self.adverse_cut_trigger_px)
+                if self.adverse_cut_trigger_px is not None
+                else None
+            ),
         }
 
     def save(self) -> None:
@@ -1380,6 +1406,37 @@ class Guard:
             if self.lock_tier >= 1:
                 self.fast_sell_armed = True
 
+    def _evaluate_adverse_below_entry_cut(
+        self,
+        price: Decimal,
+        entry_px: Decimal | None,
+        *,
+        eff_lock_tier: int,
+        filled: Decimal,
+    ) -> bool:
+        """Causal early cut before full initial stop when lock_tier == 0 and adverse holds."""
+        if (
+            self.triggered
+            or filled <= Decimal("0")
+            or entry_px is None
+            or entry_px <= Decimal("0")
+            or eff_lock_tier > 0
+            or self.fast_sell_armed
+            or self.non_noise_min_trail_pct <= Decimal("0")
+        ):
+            self.adverse_below_entry_ticks = 0
+            return False
+        long = self.side == "LONG"
+        adverse_pct = (entry_px - price) / entry_px if long else (price - entry_px) / entry_px
+        if adverse_pct < self.non_noise_min_trail_pct:
+            self.adverse_below_entry_ticks = 0
+            return False
+        self.adverse_below_entry_ticks += 1
+        opposing_regime = self.adverse_macro_regime is not None and (
+            (long and self.adverse_macro_regime < 0) or (not long and self.adverse_macro_regime > 0)
+        )
+        return opposing_regime or self.adverse_below_entry_ticks >= ADVERSE_BELOW_ENTRY_MIN_TICKS
+
     def on_price(self, price: Decimal, session: str) -> None:
         """Tighten a native stop or supervise a collared extended-session exit."""
         if self.lifecycle_closed:
@@ -1433,12 +1490,29 @@ class Guard:
             )
             if pullback_pct >= self.non_noise_min_trail_pct:
                 breached = True
-        force_exit = self.reverse_flatten
         filled = Decimal(self.parent.filled_qty or "0")
+        eff_lock_tier = max(
+            int(self.lock_tier),
+            _infer_lock_tier(entry_px, self.initial, self.stop, self.side)
+            if entry_px is not None
+            else 0,
+        )
+        self.lock_tier = max(int(self.lock_tier), eff_lock_tier)
+        adverse_cut_fired = (
+            False
+            if breached
+            else self._evaluate_adverse_below_entry_cut(
+                price,
+                entry_px,
+                eff_lock_tier=eff_lock_tier,
+                filled=filled,
+            )
+        )
+        force_exit = self.reverse_flatten
         native = session == "RTH" and self.child and self.child.status.value in {"new", "accepted"}
-        if not filled and not breached and not force_exit:
+        if not filled and not breached and not force_exit and not adverse_cut_fired:
             return
-        if not breached and not self.triggered and not force_exit:
+        if not breached and not self.triggered and not force_exit and not adverse_cut_fired:
             if entry_px is None:
                 return
             desired, tier, _ = engine.compute_progressive_trailing_stop(
@@ -1526,13 +1600,28 @@ class Guard:
                 and price >= Decimal(self.child.stop_price)
             )
         )
-        if not force_exit and broker_stop_covers_price:
+        if (
+            not force_exit
+            and not self.adverse_below_entry_cut
+            and not adverse_cut_fired
+            and broker_stop_covers_price
+        ):
             return  # The broker owns this trigger.
         if not self.triggered:
             self.triggered = True
             # A trigger that came from a flatten request alone can be withdrawn while no exit
-            # has been sent (R7); one that came from the stop cannot.
-            self.trigger_cause = "STOP_BREACH" if breached else "REVERSE_FLATTEN"
+            # has been sent (R7); one that came from the stop or adverse cut cannot.
+            if breached:
+                self.trigger_cause = "STOP_BREACH"
+            elif adverse_cut_fired:
+                self.trigger_cause = "ADVERSE_BELOW_ENTRY_CUT"
+                self.adverse_below_entry_cut = True
+                self.adverse_cut_trigger_px = price
+                self.lane.counters["adverse_below_entry_cuts"] = (
+                    self.lane.counters.get("adverse_below_entry_cuts", 0) + 1
+                )
+            else:
+                self.trigger_cause = "REVERSE_FLATTEN"
             self.save()
         if time.monotonic() - self.last_exit_check < 1:
             return
@@ -1961,6 +2050,7 @@ def apply_regime_flip_policy(
     for sym, guard in guards.items():
         if guard.lifecycle_closed:
             continue
+        guard.adverse_macro_regime = int(market_regime)
         if not guard_should_flatten_for_flip(
             guard, market_regime=market_regime, rows=rows, session=session
         ):
@@ -3739,6 +3829,18 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.regime_flip_since = prev.regime_flip_since
     guard.regime_flip_flatten = bool(prev.regime_flip_flatten)
     guard.trigger_cause = prev.trigger_cause
+    if not guard.entry_origin and prev.entry_origin:
+        guard.entry_origin = prev.entry_origin
+    guard.adverse_below_entry_ticks = max(
+        int(guard.adverse_below_entry_ticks), int(prev.adverse_below_entry_ticks)
+    )
+    if guard.adverse_macro_regime is None:
+        guard.adverse_macro_regime = prev.adverse_macro_regime
+    guard.adverse_below_entry_cut = bool(
+        guard.adverse_below_entry_cut or prev.adverse_below_entry_cut
+    )
+    if guard.adverse_cut_trigger_px is None:
+        guard.adverse_cut_trigger_px = prev.adverse_cut_trigger_px
     return guard
 
 
@@ -3938,6 +4040,7 @@ def restore_guards(
                 parent,
                 adopted_external=is_tv_adopted,
                 strategy_assignment=entry_plan,
+                entry_origin=str(origin or ""),
             )
             guard.fetch()
             held = positions.get(acct, {}).get(sym)
@@ -4249,7 +4352,16 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             continue
         prev_guard.lane.assert_integrity()
         is_live_lane = prev_guard.lane.environment == "LIVE"
-        if is_live_lane and not _symbol_has_owner_lineage(prev_guard.lane, sym):
+        has_owner_lineage = (
+            _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
+        )
+        is_micro_guard = is_live_lane and (
+            is_micro_live_origin(prev_guard.entry_origin)
+            or (not has_owner_lineage and is_live_micro_1share_enabled())
+        )
+        if is_live_lane and not has_owner_lineage and not is_micro_guard:
+            continue
+        if is_micro_guard and not is_live_micro_1share_enabled():
             continue
         raw_cand = prev_guard.reverse_candidate
         if raw_cand is None:
@@ -4292,13 +4404,14 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         )
         if not trig_px.is_finite() or trig_px <= Decimal("0"):
             trig_px = prev_guard.initial
+        pending_rev_origin = _format_micro_live_origin(rev_origin) if is_micro_guard else rev_origin
         pending_reverses[rev_sym] = PendingReverseCandidate(
             source_symbol=sym,
             source_side=prev_guard.side,
             source_client_id=prev_guard.client_id,
             reverse_symbol=rev_sym,
             reverse_side=rev_side,
-            reverse_origin=rev_origin,
+            reverse_origin=pending_rev_origin,
             fallback_inverse_symbol=fallback_inv,
             session=session,
             natr_pct=prev_guard.natr,
@@ -4316,7 +4429,11 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             paper_only=not is_live_lane,
             live_execution_enabled=prev_guard.lane.live_execution_enabled is True,
             flatten_first=True,
-            entry_authority="OWNER_LINEAGE" if is_live_lane else "AUTONOMOUS",
+            entry_authority=(
+                "OPERATOR_CONFIRMED"
+                if is_micro_guard
+                else ("OWNER_LINEAGE" if is_live_lane else "AUTONOMOUS")
+            ),
         )
         enqueued_reverses.append(rev_sym)
 
@@ -4398,7 +4515,13 @@ def admit_pending_reverse_on_tick(
         raise PermissionError("Live execution disabled; paper_only=True enforced.")
     if not pending_rev.flatten_first:
         return False, "NOT_CONFIRMED_FLAT"
-    if is_live_farm and pending_rev.entry_authority != "OWNER_LINEAGE":
+    is_micro_live_rev = (
+        is_live_farm
+        and pending_rev.entry_authority == "OPERATOR_CONFIRMED"
+        and is_live_micro_1share_enabled()
+        and is_micro_live_origin(pending_rev.reverse_origin)
+    )
+    if is_live_farm and pending_rev.entry_authority != "OWNER_LINEAGE" and not is_micro_live_rev:
         return False, "HOLD_LIVE_LINEAGE_UNRESOLVED"
 
     now = now_utc or datetime.now(UTC)
@@ -4488,7 +4611,9 @@ def admit_pending_reverse_on_tick(
             pending_rev,
             reverse_symbol=eff_sym,
             reverse_side=eff_side,
-            reverse_origin=eff_origin,
+            reverse_origin=(
+                _format_micro_live_origin(eff_origin) if is_micro_live_rev else eff_origin
+            ),
             session=session,
             calibrated_min_trailing_pct=None,
             strategy_assignment=None,
@@ -4519,10 +4644,10 @@ def admit_pending_reverse_on_tick(
         )
         if lane is None:
             return False, lane_reason
-        if (
-            is_live_farm
-            and (hold_reason := lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")) is not None
-        ):
+        rev_hold_intent: engine.VenueOrderIntent = (
+            "OPERATOR_CONFIRMED_ENTRY" if is_micro_live_rev else "OWNER_LINEAGE_ENTRY"
+        )
+        if is_live_farm and (hold_reason := lane.entry_hold_reason(rev_hold_intent)) is not None:
             return False, hold_reason
         cd_ok, cd_reason = is_rapid_reentry_ready_for_lane(
             lane, target_cd, side=eff_side, now_utc=now
@@ -4566,7 +4691,9 @@ def admit_pending_reverse_on_tick(
                     pending_rev,
                     reverse_symbol=fb_sym,
                     reverse_side=fb_side,
-                    reverse_origin=fb_origin,
+                    reverse_origin=(
+                        _format_micro_live_origin(fb_origin) if is_micro_live_rev else fb_origin
+                    ),
                     session=session,
                     preferred_account=lane.account,
                     calibrated_min_trailing_pct=None,
@@ -4619,6 +4746,8 @@ def admit_pending_reverse_on_tick(
     effective_origin = eff_origin
     if "REVERSE" not in effective_origin:
         effective_origin = f"{effective_origin}_AUTO_REVERSE"
+    if is_micro_live_rev:
+        effective_origin = _format_micro_live_origin(effective_origin)
 
     annual_borrow_rate: Decimal | None = None
     prior_close: Decimal | None = None
@@ -4692,6 +4821,7 @@ def admit_pending_reverse_on_tick(
         prior_close=prior_close,
         now_s=now.timestamp(),
         entry_authority=pending_rev.entry_authority,
+        max_qty=MICRO_LIVE_MAX_QTY if is_micro_live_rev else None,
         entry_plan=plan,
         asset_margin_policy=conviction.extract_asset_margin_policy(
             asset, side=eff_side, symbol=eff_sym
@@ -4722,6 +4852,7 @@ def admit_pending_reverse_on_tick(
         spread_bps=target_spread_bps,
         calibrated_min_trailing_pct=rev_cal_trail,
         strategy_assignment=plan,
+        entry_origin=effective_origin,
     )
     guards[eff_sym].fetch()
     if session == "RTH":
@@ -5033,6 +5164,15 @@ def run_execution(
                     reason = "HOLD_ENTRY_CHECK_FAILED"
             else:
                 reason = "HOLD_LIVE_LINEAGE_UNRESOLVED"
+        elif intent == "OPERATOR_CONFIRMED_ENTRY":
+            if is_live_micro_1share_enabled() and is_micro_live_origin(origin):
+                resolved_authority = "OPERATOR_CONFIRMED"
+                try:
+                    reason = lane.entry_hold_reason("OPERATOR_CONFIRMED_ENTRY")
+                except Exception:
+                    reason = "HOLD_ENTRY_CHECK_FAILED"
+            else:
+                reason = "HOLD_TIER_NOT_GRANTED"
         else:
             try:
                 if intent == "AUTONOMOUS_ENTRY":
@@ -5368,6 +5508,13 @@ def run_execution(
             # From the coordinator's environment and tier-3 opt-in, never constants.
             "paper_only": farm.environment == "PAPER",
             "live_execution_enabled": farm.autonomous_opt_in is True,
+            "micro_live_1share_enabled": is_live and is_live_micro_1share_enabled(),
+            "micro_live_1share_entries_total": sum(
+                int(ln.counters.get("micro_live_1share_entries", 0)) for ln in farm.lanes.values()
+            ),
+            "adverse_below_entry_cuts_total": sum(
+                int(ln.counters.get("adverse_below_entry_cuts", 0)) for ln in farm.lanes.values()
+            ),
             "managed_symbols": sorted(guards),
             **(
                 {
@@ -5803,12 +5950,13 @@ def run_execution(
                         actionable=False,
                     )
                     continue
+                micro_live_active = is_live and is_live_micro_1share_enabled()
                 held, _, _ = _live_entry_hold(
                     lane,
                     sym,
-                    "AUTONOMOUS_ENTRY",
+                    "OPERATOR_CONFIRMED_ENTRY" if micro_live_active else "AUTONOMOUS_ENTRY",
                     side=side,
-                    origin=origin,
+                    origin=_format_micro_live_origin(origin) if micro_live_active else origin,
                     now_utc=now,
                 )
                 if held:
@@ -6065,14 +6213,24 @@ def run_execution(
         ):
             return
         # Live: a first-time scanner candidate is an autonomous (tier-3) entry gated by Key A
-        # merit + Key B opt-in. A reverse or re-entry candidate resolves against owner lineage.
+        # merit + Key B opt-in. When TIER0_LIVE_MICRO_1SHARE_ENABLED=true, scanner entries,
+        # reverses, and 60s re-entries route via Tier-2 OPERATOR_CONFIRMED_ENTRY capped at qty=1.
         lineage_candidate = prior_opp_closed or prior_same_closed
+        micro_live_active = is_live and is_live_micro_1share_enabled()
+        if micro_live_active:
+            submit_origin = _format_micro_live_origin(effective_origin)
+            submit_intent: engine.VenueOrderIntent | None = "OPERATOR_CONFIRMED_ENTRY"
+            submit_max_qty: int | None = MICRO_LIVE_MAX_QTY
+        else:
+            submit_origin = effective_origin
+            submit_intent = None if lineage_candidate else "AUTONOMOUS_ENTRY"
+            submit_max_qty = None
         held_submit, resolved_authority, resolved_merit = _live_entry_hold(
             lane,
             sym,
-            None if lineage_candidate else "AUTONOMOUS_ENTRY",
+            submit_intent,
             side=side,
-            origin=effective_origin,
+            origin=submit_origin,
             now_utc=now,
         )
         if held_submit:
@@ -6116,7 +6274,7 @@ def run_execution(
                 decision_price=Decimal(str(trade.price)),
                 natr_pct=Decimal(str(row["natr_pct"])),
                 session=session,
-                origin=effective_origin,
+                origin=submit_origin,
                 client_order_id=cid,
                 overnight_tradable=overnight,
                 annual_borrow_rate=(
@@ -6131,6 +6289,7 @@ def run_execution(
                 ),
                 entry_authority=resolved_authority,
                 leg_merit=resolved_merit,
+                max_qty=submit_max_qty,
                 entry_plan=entry_plan,
                 asset_margin_policy=conviction.extract_asset_margin_policy(
                     asset, side=side, symbol=sym
@@ -6194,6 +6353,7 @@ def run_execution(
                 strategy_assignment=entry_plan,
                 spread_bps=entry_spread_bps,
                 calibrated_min_trailing_pct=entry_cal_trail,
+                entry_origin=submit_origin,
             )
             guards[sym].fetch()
             if session == "RTH":

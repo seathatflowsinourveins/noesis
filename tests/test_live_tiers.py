@@ -5713,3 +5713,292 @@ def test_protective_exit_auto_cancels_blocking_opposite_side_order(
     _tick(guard, breach, session)
     assert guard.lifecycle_closed is True
     assert guard.protection_fault_count == 0
+
+
+def test_micro_live_1share_defaults_false_and_enforces_qty1_choke_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TIER0_LIVE_MICRO_1SHARE_ENABLED defaults False and hard-enforces qty == 1 at choke point."""
+    assert pf.TIER0_LIVE_MICRO_1SHARE_ENABLED is False
+    monkeypatch.delenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", raising=False)
+    assert pf.is_live_micro_1share_enabled() is False
+
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100.00")
+    sim.set_price("AMD", "100.00")
+    farm, lane = _live_farm(tmp_path / "live", sim)
+    assert lane.live_execution_enabled is False
+    lane.equity_verified_at = time.time()
+
+    # 1. Default False: micro-live requests are held quietly and broker_submit refuses.
+    held = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="RTH",
+        now_s=time.time(),
+        client_order_id="micro-default-off",
+        origin="OWNER_1SHARE_MICRO_LIVE_TREND_ALIGNED_LONG",
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=1,
+    )
+    assert held is None and sim.call_log == [] and lane.counters["orders_submitted"] == 0
+
+    req_qty1 = LimitOrderRequest(
+        symbol="NVDA",
+        qty=1,
+        side=OrderSide.BUY,
+        limit_price=100.05,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(PermissionError, match="TIER0_LIVE_MICRO_1SHARE_ENABLED=false"):
+        lane.broker_submit(
+            req_qty1,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            micro_live_1share=True,
+            entry_origin="OWNER_1SHARE_MICRO_LIVE_ENTRY",
+        )
+    assert sim.call_log == []
+
+    # 2. Enabled: qty >= 2 at choke point or submit_guarded_entry raises PermissionError;
+    #    autonomous qty >= 2 remains strictly refused behind LIVE_EXECUTION_ENABLED=false.
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    assert pf.is_live_micro_1share_enabled() is True
+
+    req_qty2 = LimitOrderRequest(
+        symbol="NVDA",
+        qty=2,
+        side=OrderSide.BUY,
+        limit_price=100.05,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(PermissionError, match="qty must equal 1"):
+        lane.broker_submit(
+            req_qty2,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            micro_live_1share=True,
+        )
+    with pytest.raises(PermissionError, match="qty must equal 1"):
+        lane.broker_submit(
+            req_qty2,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            entry_origin="OWNER_1SHARE_MICRO_LIVE_ENTRY",
+        )
+    with pytest.raises(PermissionError, match="max_qty must be 1"):
+        lane.submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="RTH",
+            now_s=time.time(),
+            client_order_id="micro-bad-max-qty",
+            origin="OWNER_1SHARE_MICRO_LIVE_ENTRY",
+            entry_authority="OPERATOR_CONFIRMED",
+            max_qty=2,
+        )
+    assert sim.mutating_call_count == 0
+
+    auto_held = lane.submit_guarded_entry(
+        symbol="AMD",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="RTH",
+        now_s=time.time(),
+        client_order_id="auto-qty5-held",
+        origin="TREND_ALIGNED_LONG",
+        entry_authority="AUTONOMOUS",
+        leg_merit=False,
+        max_qty=5,
+    )
+    assert auto_held is None and sim.mutating_call_count == 0
+
+    # 3. Valid 1-share micro-live entry executes with qty == 1 and zero unprotected shares.
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="RTH",
+        now_s=time.time(),
+        client_order_id="micro-live-ok-1",
+        origin="OWNER_1SHARE_MICRO_LIVE_EARLY_EP",
+        entry_authority="OPERATOR_CONFIRMED",
+        max_qty=1,
+    )
+    assert res is not None and res["qty"] == 1
+    assert lane.counters["micro_live_1share_entries"] == 1
+    row = _tier_ledger_row(lane, "micro-live-ok-1")
+    assert row is not None and row[0] == "OPERATOR_CONFIRMED" and row[4] == Decimal("1")
+    guards: dict[str, execution.Guard] = {}
+    execution.restore_guards(farm, _broker_positions(sim), existing_guards=guards)
+    rec = execution.build_lossless_coverage_record(
+        farm, guards, _broker_positions(sim), session="RTH", now_utc=sim.now, last_feed_trade={}
+    )
+    assert rec["all_shares_protected"] is True and rec["unprotected_shares_count"] == 0
+
+
+def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Micro-live 1-share runs scanner entry, climax reverse, and 60s re-entry with 0 gaps."""
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    shared_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    shared_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    scan_doc, symbol, _side = _scan_with_one_mover("OVERNIGHT", "LONG")
+    (shared_dir / _SCAN_MANIFEST).write_text(json.dumps(scan_doc), encoding="utf-8")
+    (shared_dir / _TCA_MANIFEST).write_text(json.dumps(_MEASURED_TCA_RECEIPT), encoding="utf-8")
+
+    sim = _live_sim(session="OVERNIGHT")
+    sim.set_price(symbol, "100.00")
+    sim.set_asset(symbol, attributes=["overnight_tradable"])
+    sim.set_price("NVDS", "25.00")
+    sim.set_asset("NVDS", attributes=["overnight_tradable"])
+    drive = _SupervisorDrive(DataFeed.BOATS, (symbol,))
+    built: list[pf.AlpacaLiveVenueCoordinator] = []
+
+    def refresh_accounts(
+        farm: pf.PaperFarmCoordinator, now: datetime, _session: str, **_kwargs: Any
+    ) -> dict[str, dict[str, Any]]:
+        inventory: dict[str, dict[str, Any]] = {}
+        owners: dict[str, str] = {}
+        for acct, lane in farm.lanes.items():
+            broker = lane.trading_client
+            account = broker.get_account()
+            positions = broker.get_all_positions()
+            orders = broker.get_orders(GetOrdersRequest(limit=500))
+            inventory[acct] = {pos.symbol: pos for pos in positions}
+            owners.update(dict.fromkeys({item.symbol for item in [*positions, *orders]}, acct))
+            lane.start_equity = Decimal(str(account.equity))
+            lane.equity_verified_at = now.timestamp()
+        farm.symbol_lock.reconcile(owners)
+        return inventory
+
+    def build_coordinator(
+        manifest_dir: Path, *, autonomous_opt_in: bool
+    ) -> pf.AlpacaLiveVenueCoordinator:
+        farm = pf.AlpacaLiveVenueCoordinator(
+            manifest_dir,
+            trading_client=sim,
+            data_client=_FreshQuotes(),
+            autonomous_opt_in=autonomous_opt_in,
+            market_streams=drive.streams,
+        )
+        built.append(farm)
+        return farm
+
+    with contextlib.ExitStack() as stack:
+        for target, name, replacement in (
+            (execution, "build_live_venue_coordinator", build_coordinator),
+            (execution, "refresh_accounts", refresh_accounts),
+            (execution, "wait", drive.wait),
+            (execution, "_atomic_write_json", drive.write_json),
+            (execution.engine, "classify_us_equity_session_et", _session_classifier("OVERNIGHT")),
+            (execution, "_measure_broker_clock_skew", lambda _broker: None),
+        ):
+            stack.enter_context(mock.patch.object(target, name, replacement))
+        stack.enter_context(
+            mock.patch.object(
+                execution.runner, "verify_live_environment", lambda: False, create=True
+            )
+        )
+        execution.run_execution(live_dir, venue_profile=LIVE_TIERED_VENUE_ID, shared_dir=shared_dir)
+
+        (farm,) = built
+        lane = farm.lanes[_LIVE_ACCOUNT]
+        assert lane.live_execution_enabled is False
+        status = json.loads((live_dir / _EXECUTION_STATUS).read_text("utf-8"))
+        assert status["micro_live_1share_enabled"] is True
+        assert status["live_execution_enabled"] is False
+        assert status["micro_live_1share_entries_total"] == 1
+        assert _position_qty(sim, symbol) == Decimal("1")
+        assert _stop_cover_qty(sim, symbol) == Decimal("1")
+
+        # Stage 2: Verify 0 unprotected shares under OVERNIGHT BOATS synthetic protection,
+        # then trigger climax peak -> flatten-first auto-reverse to SOXS at qty == 1.
+        guards = execution.restore_guards(farm, _broker_positions(sim))
+        guard = guards[symbol]
+        assert execution.drive_guard_price(
+            guard, Decimal("100.00"), "OVERNIGHT", trade_ts=sim.now, now_utc=sim.now
+        )
+        rec_entry = execution.build_lossless_coverage_record(
+            farm,
+            guards,
+            _broker_positions(sim),
+            session="OVERNIGHT",
+            now_utc=sim.now,
+            last_feed_trade={},
+        )
+        assert (
+            rec_entry["all_shares_protected"] is True and rec_entry["unprotected_shares_count"] == 0
+        )
+        assert pf.is_micro_live_origin(guard.entry_origin)
+        sim.set_price(symbol, "105.00")
+        guard.flatten_first_climax_reverse(Decimal("105.00"), "OVERNIGHT", now_utc=sim.now)
+        _tick(guard, "105.00", "OVERNIGHT")
+        _tick(guard, "105.00", "OVERNIGHT")
+        assert sim.inspect_position(symbol) is None
+
+        pending_reverses: dict[str, execution.PendingReverseCandidate] = {}
+        reentry_cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+        rec_close = execution.reconcile_closed_guards_for_reverse_and_reentry(
+            farm,
+            prev_guards={symbol: guard},
+            active_guards={},
+            positions=_broker_positions(sim),
+            pending_reverses=pending_reverses,
+            reentry_cooldowns=reentry_cooldowns,
+            session="OVERNIGHT",
+            now_utc=sim.now,
+        )
+        assert rec_close["enqueued_reverses"] == ["NVDS"]
+        assert pending_reverses["NVDS"].entry_authority == "OPERATOR_CONFIRMED"
+        assert pf.is_micro_live_origin(pending_reverses["NVDS"].reverse_origin)
+
+        sim.set_price("NVDS", "100.00")
+        rev_quotes = SimpleNamespace(
+            get_stock_latest_quote=lambda req: {
+                str(req.symbol_or_symbols): SimpleNamespace(
+                    bid_price=99.98, ask_price=100.02, timestamp=sim.now
+                )
+            }
+        )
+        ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
+            farm=farm,
+            manifest_dir=shared_dir,
+            data=rev_quotes,
+            trade=SimpleNamespace(symbol="NVDS", price=100.00, timestamp=sim.now),
+            feed=DataFeed.BOATS,
+            session="OVERNIGHT",
+            guards={},
+            pending_reverses=pending_reverses,
+            reentry_cooldowns=reentry_cooldowns,
+            now_utc=sim.now,
+        )
+        assert ok_rev is True and reason_rev == "AUTO_REVERSE_DISPATCHED", reason_rev
+        assert _position_qty(sim, "NVDS") == Decimal("1")
+
+        # Stage 3: 60s rapid re-entry blocked before 60s, permitted at qty == 1 after 60s.
+        ready_early, reason_early = execution.is_rapid_reentry_ready_for_lane(
+            lane, reentry_cooldowns[symbol], side="LONG", now_utc=sim.now + timedelta(seconds=10)
+        )
+        assert ready_early is False and reason_early == "REENTRY_COOLDOWN_ACTIVE"
+        ready_ok, _ = execution.is_rapid_reentry_ready_for_lane(
+            lane, reentry_cooldowns[symbol], side="LONG", now_utc=sim.now + timedelta(seconds=61)
+        )
+        assert ready_ok is True
+        sim.set_price(symbol, "100.00")
+        reentry = lane.submit_guarded_entry(
+            symbol=symbol,
+            side="LONG",
+            ref_price=Decimal("100.00"),
+            session="OVERNIGHT",
+            now_s=sim.now.timestamp() + 61,
+            client_order_id="micro-reentry-1",
+            origin="OWNER_1SHARE_MICRO_LIVE_TREND_ALIGNED_LONG_REENTRY",
+            entry_authority="OPERATOR_CONFIRMED",
+            overnight_tradable=True,
+            max_qty=1,
+        )
+        assert reentry is not None and reentry["qty"] == 1
+        assert _position_qty(sim, symbol) == Decimal("1")

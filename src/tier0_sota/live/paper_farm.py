@@ -61,11 +61,14 @@ __all__ = [
     "INVERSE_HEDGE_SYMBOLS",
     "LIVE_LINEAGE_ENTRIES_ENABLED",
     "MAX_RTH_ENTRY_COLLAR_PCT",
+    "MICRO_LIVE_MAX_QTY",
+    "MICRO_LIVE_ORIGIN_PREFIX",
     "PAPER_ALPACA_ENDPOINT",
     "RTH_ENTRY_COLLAR_PCT",
     "SESSIONS_24X5",
     "SINGLE_STOCK_INVERSE_ETF_MAP",
     "STAGE4_DRILLS_SCHEMA_VERSION",
+    "TIER0_LIVE_MICRO_1SHARE_ENABLED",
     "TIGHT_NATR_MAX",
     "WIDE_NATR_MIN",
     "AlpacaLiveClients",
@@ -95,6 +98,8 @@ __all__ = [
     "duckdb_connect_config",
     "ensure_tca_table",
     "ensure_wire_table",
+    "is_live_micro_1share_enabled",
+    "is_micro_live_origin",
     "join_fills_with_quotes_asof",
     "load_armed_supervised_stops_duckdb",
     "open_bounded_duckdb",
@@ -128,7 +133,30 @@ _NY_TZ = ZoneInfo("America/New_York")
 # Tier-1 owner-lineage flatten-first auto-reverse & 60s rapid re-entry on ALPACA_LIVE_PRO_LINE_1000
 # is gated by the DuckDB owner-lineage resolver (OWNER_ADOPTED / OWNER_LINEAGE) + this toggle.
 LIVE_LINEAGE_ENTRIES_ENABLED = True
+# Fail-closed owner opt-in for Tier-2 1-share micro-live entries (ADR-0037); default False.
+TIER0_LIVE_MICRO_1SHARE_ENABLED = False
+MICRO_LIVE_ORIGIN_PREFIX = "OWNER_1SHARE_MICRO_LIVE_"
+MICRO_LIVE_MAX_QTY = 1
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
+
+
+def is_live_micro_1share_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True iff owner-directed 1-share Tier-2 micro-live mode is explicitly enabled."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get("TIER0_LIVE_MICRO_1SHARE_ENABLED")
+    if raw is not None:
+        norm = str(raw).strip().lower()
+        return norm == "true"
+    if env is None:
+        return TIER0_LIVE_MICRO_1SHARE_ENABLED is True
+    return False
+
+
+def is_micro_live_origin(origin: str | None) -> bool:
+    """Return True iff ``origin`` identifies an owner-directed 1-share micro-live entry."""
+    return str(origin or "").strip().upper().startswith(MICRO_LIVE_ORIGIN_PREFIX)
+
+
 _LIVE_KEY_ID_PREFIX = "AK"
 _LIVE_CREDENTIAL_ENV_NAMES = ("ALPACA_LIVE_API_KEY", "ALPACA_LIVE_SECRET_KEY")
 
@@ -339,10 +367,11 @@ def _entry_refusal_http(exc: APIError) -> int | None:
     return None
 
 
-EntryAuthority = Literal["AUTONOMOUS", "OWNER_LINEAGE"]
+EntryAuthority = Literal["AUTONOMOUS", "OWNER_LINEAGE", "OPERATOR_CONFIRMED"]
 _ENTRY_AUTHORITY_INTENTS: Mapping[str, eng.VenueOrderIntent] = {
     "AUTONOMOUS": "AUTONOMOUS_ENTRY",
     "OWNER_LINEAGE": "OWNER_LINEAGE_ENTRY",
+    "OPERATOR_CONFIRMED": "OPERATOR_CONFIRMED_ENTRY",
 }
 _ENTRY_INTENTS: frozenset[str] = frozenset(
     {"OWNER_LINEAGE_ENTRY", "OPERATOR_CONFIRMED_ENTRY", "AUTONOMOUS_ENTRY"}
@@ -2050,6 +2079,44 @@ class AlpacaPaperLane:
         if reason is not None:
             raise PermissionError(f"Refused {intent} on {self.account}: {reason}")
 
+    def _enforce_micro_live_qty_one(
+        self,
+        request: Any,
+        *,
+        intent: Any,
+        micro_live_1share: bool,
+        entry_origin: str | None,
+    ) -> None:
+        """Fail closed unless a micro-live Tier-2 entry is strictly qty == 1."""
+        is_micro = micro_live_1share is True or is_micro_live_origin(entry_origin)
+        if not is_micro:
+            return
+        if self.environment != "LIVE" or intent != "OPERATOR_CONFIRMED_ENTRY":
+            raise PermissionError(
+                f"Refused micro-live entry on {self.account}: "
+                "requires LIVE OPERATOR_CONFIRMED_ENTRY"
+            )
+        if not is_live_micro_1share_enabled():
+            raise PermissionError(
+                f"Refused micro-live entry on {self.account}: TIER0_LIVE_MICRO_1SHARE_ENABLED=false"
+            )
+        raw_qty = getattr(request, "qty", None)
+        try:
+            req_qty = Decimal(str(raw_qty))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise PermissionError(
+                f"Refused micro-live entry on {self.account}: invalid qty={raw_qty!r}"
+            ) from exc
+        if (
+            raw_qty is None
+            or isinstance(raw_qty, bool)
+            or not req_qty.is_finite()
+            or req_qty != Decimal(MICRO_LIVE_MAX_QTY)
+        ):
+            raise PermissionError(
+                f"Refused micro-live entry on {self.account}: qty must equal 1, got {raw_qty!r}"
+            )
+
     def broker_submit(
         self,
         request: Any,
@@ -2057,9 +2124,17 @@ class AlpacaPaperLane:
         intent: eng.VenueOrderIntent,
         leg_merit: bool = False,
         journaled_entry: bool = False,
+        micro_live_1share: bool = False,
+        entry_origin: str | None = None,
     ) -> Any:
         """Send through the tier gate; settle a journaled entry only on a definitive refusal."""
         self._authorize_broker_mutation(intent, leg_merit=leg_merit)
+        self._enforce_micro_live_qty_one(
+            request,
+            intent=intent,
+            micro_live_1share=micro_live_1share,
+            entry_origin=entry_origin,
+        )
         try:
             return self.trading_client.submit_order(request)
         except APIError as exc:
@@ -2238,9 +2313,21 @@ class AlpacaPaperLane:
                 entry_plan.natr_pct,
             ) != (self.account, symbol.strip().upper(), side, ref_price, session, natr_pct):
                 raise ValueError("Paper assignment no longer matches the entry")
-        authority: EntryAuthority = (
-            "OWNER_LINEAGE" if entry_authority == "OWNER_LINEAGE" else "AUTONOMOUS"
+        raw_origin = str(origin or "").strip().upper()
+        is_micro_live_request = (
+            self.environment == "LIVE"
+            and entry_authority == "OPERATOR_CONFIRMED"
+            and is_micro_live_origin(raw_origin)
         )
+        if is_micro_live_request and not is_live_micro_1share_enabled():
+            self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
+            return None
+        if entry_authority == "OWNER_LINEAGE":
+            authority: EntryAuthority = "OWNER_LINEAGE"
+        elif is_micro_live_request:
+            authority = "OPERATOR_CONFIRMED"
+        else:
+            authority = "AUTONOMOUS"
         intent = _ENTRY_AUTHORITY_INTENTS[authority]
         if self.entry_hold_reason(intent, leg_merit=leg_merit) is not None:
             self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
@@ -2250,6 +2337,10 @@ class AlpacaPaperLane:
                 raise ValueError(f"max_qty must be an integer share count, got {max_qty!r}")
             if max_qty < 1:
                 return None
+            if is_micro_live_request and max_qty > MICRO_LIVE_MAX_QTY:
+                raise PermissionError(
+                    f"Refused micro-live entry on {self.account}: max_qty must be 1, got {max_qty}"
+                )
         if session == "OVERNIGHT" and (side == "SHORT" or not overnight_tradable):
             return None
         if (
@@ -2302,8 +2393,14 @@ class AlpacaPaperLane:
             qty = min(qty, entry_plan.qty)
         if max_qty is not None:
             qty = min(qty, max_qty)
+        if is_micro_live_request:
+            qty = min(qty, MICRO_LIVE_MAX_QTY)
         if qty < 1:
             return None
+        if is_micro_live_request and qty != MICRO_LIVE_MAX_QTY:
+            raise PermissionError(
+                f"Refused micro-live entry on {self.account}: qty must be 1, got {qty}"
+            )
         if self.margin_snapshot is not None and asset_margin_policy is not None:
             aff = conviction.evaluate_broker_margin_affordability(
                 snapshot=self.margin_snapshot,
@@ -2386,7 +2483,12 @@ class AlpacaPaperLane:
                 _ensure_entry_decisions_table(conn)
                 conn.execute(entry_sql, entry_params)
         order = self.broker_submit(
-            request, intent=intent, leg_merit=leg_merit, journaled_entry=True
+            request,
+            intent=intent,
+            leg_merit=leg_merit,
+            journaled_entry=True,
+            micro_live_1share=is_micro_live_request,
+            entry_origin=raw_origin,
         )
         now_iso = datetime.now(UTC).isoformat()
         broker_order_id = str(getattr(order, "id", ""))
@@ -2396,6 +2498,10 @@ class AlpacaPaperLane:
         self.counters["auto_shorts"] += int(side == "SHORT")
         self.counters["reverses"] += int("REVERSE" in origin)
         self.counters["reentries"] += int("REENTRY" in origin)
+        if is_micro_live_request:
+            self.counters["micro_live_1share_entries"] = (
+                self.counters.get("micro_live_1share_entries", 0) + 1
+            )
 
         supervision: ExtendedHoursStopSupervision | None = None
         if is_ext and stop_limit_d is not None:
