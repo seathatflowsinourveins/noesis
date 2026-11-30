@@ -327,3 +327,93 @@ def test_console_replays_into_isolated_data_root(
     watchlist = json.loads((pack / "tv_watchlist_sync_payload.json").read_text())
     assert watchlist["movers_generated_at_utc"] == movers["generated_at_utc"]
     assert watchlist["zero_cdp"] is True and watchlist["live_execution_enabled"] is False
+
+
+def test_preset_setup_filters_illiquid_spreads_sub10_and_non_overnight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.tv.tickets import run_preset_setup_automation
+
+    now = datetime(2026, 11, 30, 1, 2, 10, tzinfo=UTC)  # 20:02:10 ET OVERNIGHT
+    close_iso = "2026-11-30T01:01:00Z"
+    rows = [
+        {
+            "symbol": "AEHL",
+            "last_price": 13.05,
+            "spread_bps": 85.0,
+            "side": "BUY",
+            "bar_close_utc": close_iso,
+            "extreme_mover_eligible": True,
+            "overnight_tradable": True,
+        },
+        {
+            "symbol": "TINY",
+            "last_price": 8.50,
+            "spread_bps": 5.0,
+            "side": "BUY",
+            "bar_close_utc": close_iso,
+            "extreme_mover_eligible": True,
+            "overnight_tradable": True,
+        },
+        {
+            "symbol": "DAYONLY",
+            "last_price": 42.00,
+            "spread_bps": 4.0,
+            "side": "BUY",
+            "bar_close_utc": close_iso,
+            "extreme_mover_eligible": True,
+            "overnight_tradable": False,
+        },
+        {
+            "symbol": "SOXL",
+            "last_price": 39.25,
+            "spread_bps": 4.0,
+            "side": "BUY",
+            "bar_close_utc": close_iso,
+            "overnight_tradable": True,
+        },
+    ]
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": now.isoformat(),
+                "feed_sources": ["alpaca_boats"],
+                "entries": rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: int(now.timestamp()) * 10**9)
+    summary = run_preset_setup_automation(
+        manifest_dir=tmp_path,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        max_stage=3,
+        now_utc=now,
+        live_intake=True,
+    )
+    assert summary["newly_staged_symbols"] == ["SOXL"]
+    assert summary["active_staged_symbols"] == ["SOXL"]
+
+
+def test_justfile_paper_recipes_default_to_1000rpm() -> None:
+    import re
+
+    just_txt = (Path(__file__).resolve().parents[1] / "justfile").read_text(encoding="utf-8")
+    tv_blocks = dict(
+        re.findall(
+            r"(?ms)^\[(unix|windows)\]\ntv-confirm-paper alert_id \*args:\n((?:    [^\n]*\n?)+)",
+            just_txt,
+        )
+    )
+    assert set(tv_blocks.keys()) == {"unix", "windows"}
+    assert 'TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"' in tv_blocks["unix"]
+    assert "TIER0_ALPACA_RPM" in tv_blocks["windows"] and "'1000'" in tv_blocks["windows"]
+
+    pf_unix = re.search(
+        r"(?ms)^\[unix\]\npaper-farm \*args:\n((?:    [^\n]*\n?)+)",
+        just_txt,
+    )
+    assert pf_unix is not None
+    assert 'TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"' in pf_unix.group(1)
