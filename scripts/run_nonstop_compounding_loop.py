@@ -964,8 +964,15 @@ def _run_stage_4_parity_and_workflow_refresh(
         steps["persymbol_e2e"] = {"status": "skipped", "reason": "skip_persymbol_refresh_flag"}
 
     try:
+        from tier0_sota.live.performance import write_live_lane_performance_manifest
         from tier0_sota.live.workflow_manifest import write_1000rpm_lossless_workflow_manifest
 
+        _, live_perf_doc = write_live_lane_performance_manifest(manifest_dir)
+        steps["live_lane_performance"] = {
+            "status": "ok",
+            "tca_fills_count": (live_perf_doc.get("live_summary") or {}).get("tca_fills_count"),
+            "cash_utilization_pct": live_perf_doc.get("cash_utilization_pct"),
+        }
         _, wf_doc = write_1000rpm_lossless_workflow_manifest(
             data_root=data_root,
             output_path=manifest_dir / WORKFLOW_1000RPM_FILENAME,
