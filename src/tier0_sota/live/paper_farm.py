@@ -176,9 +176,13 @@ def resolve_alpaca_paper_venue_profile(
     return vp, rpm
 
 
+class _DefaultAlpacaRateBudget(rk.ProtectiveExitRateBudget):
+    """Marker subclass distinguishing an omitted `rate_budget` default from caller-supplied."""
+
+
 def _default_alpaca_rate_budget() -> rk.ProtectiveExitRateBudget:
     _, rpm = resolve_alpaca_paper_venue_profile()
-    return rk.ProtectiveExitRateBudget(rpm, rk.MIN_EXIT_RATE_RESERVE_FRACTION)
+    return _DefaultAlpacaRateBudget(rpm, rk.MIN_EXIT_RATE_RESERVE_FRACTION)
 
 
 def _assert_paper_trading_client(client: Any) -> None:
@@ -1881,6 +1885,7 @@ class AlpacaPaperLane:
         if not self.paper_only or self.live_execution_enabled:
             raise PermissionError(_NON_PAPER_REFUSAL)
         _assert_paper_trading_client(self.trading_client)
+        rate_budget_omitted = isinstance(self.rate_budget, _DefaultAlpacaRateBudget)
         explicit_vp = self.venue_profile.strip().upper()
         if explicit_vp:
             prof = eng.validate_venue_order_capability(explicit_vp)
@@ -1888,14 +1893,7 @@ class AlpacaPaperLane:
                 raise ValueError(
                     f"AlpacaPaperLane requires an ALPACA paper venue profile, got {explicit_vp!r}"
                 )
-            if (
-                prof.venue_id == "ALPACA_PAPER_1000"
-                and self.rate_budget.max_rpm == ALPACA_PAPER_STANDARD_MAX_RPM
-            ) or (
-                prof.venue_id == "ALPACA_PAPER_200"
-                and self.rate_budget.max_rpm == ALPACA_PAPER_PRO_LINE_MAX_RPM
-                and not str(os.environ.get("TIER0_ALPACA_RPM", "")).strip()
-            ):
+            if rate_budget_omitted:
                 self.rate_budget = rk.ProtectiveExitRateBudget(
                     prof.max_rpm, prof.min_exit_reserve_fraction
                 )
@@ -1905,6 +1903,10 @@ class AlpacaPaperLane:
                 )
             self.venue_profile = prof.venue_id
         else:
+            if rate_budget_omitted:
+                self.rate_budget = rk.ProtectiveExitRateBudget(
+                    self.rate_budget.max_rpm, self.rate_budget.exit_reserve_fraction
+                )
             inferred_vp = (
                 "ALPACA_PAPER_1000"
                 if self.rate_budget.max_rpm > ALPACA_PAPER_STANDARD_MAX_RPM
@@ -1929,10 +1931,7 @@ class AlpacaPaperLane:
         except ValueError as exc:
             raise PermissionError(_NON_PAPER_REFUSAL) from exc
         prof = eng.validate_venue_order_capability(self.venue_profile, intent="PROTECTIVE")
-        if self.rate_budget.max_rpm in (
-            ALPACA_PAPER_STANDARD_MAX_RPM,
-            ALPACA_PAPER_PRO_LINE_MAX_RPM,
-        ):
+        if isinstance(self.rate_budget, _DefaultAlpacaRateBudget):
             # The dataclass default is the paper-env budget; a live lane takes the venue's own.
             self.rate_budget = rk.ProtectiveExitRateBudget(
                 prof.max_rpm, prof.min_exit_reserve_fraction

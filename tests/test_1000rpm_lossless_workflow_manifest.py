@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 from scripts import generate_1000rpm_lossless_manifest as gen_cli
 
+from tier0_sota.live import paper_farm as pf
 from tier0_sota.live.performance import PaperPerformanceAggregator
 from tier0_sota.live.workflow_manifest import (
     EXPECTED_RISK_SHA256,
@@ -403,6 +405,7 @@ def test_workflow_manifest_fail_closed_missing_stale_and_sha_mismatch(tmp_path: 
     assert empty_doc["coverage"]["live"]["available"] is False
     assert empty_doc["coverage"]["paper"]["available"] is False
     assert empty_doc["lossless_trailing"]["all_shares_protected"] is False
+    assert empty_doc["tiers"]["tier1_protective"]["owner_lineage_enabled"] is False
     assert "missing:live_lossless_coverage" in empty_doc["degraded_reasons"]
 
     # 2. Stale runtime inputs -> DEGRADED & stale=True
@@ -459,3 +462,226 @@ def test_workflow_manifest_cli_and_performance_auto_emission(tmp_path: Path, cap
     # Atomic writer helper round-trip works independently.
     written_path, _ = write_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
     assert written_path == out_file
+
+
+def test_workflow_manifest_owner_lineage_fail_closed_and_split_brain_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
+
+    # 1a. Missing live_cov / live_exec -> owner_lineage_enabled MUST be False (never True).
+    empty_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "empty", now_utc=now)
+    assert empty_doc["tiers"]["tier1_protective"]["owner_lineage_enabled"] is False
+
+    # 1b. LIVE_LINEAGE_ENTRIES_ENABLED=False in paper_farm -> False when telemetry omits key.
+    _seed_full_disk_z_fixture(tmp_path / "gate_off", now)
+    monkeypatch.setattr(pf, "LIVE_LINEAGE_ENTRIES_ENABLED", False)
+    gate_off_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "gate_off", now_utc=now
+    )
+    assert gate_off_doc["tiers"]["tier1_protective"]["owner_lineage_enabled"] is False
+
+    # 1c. Runtime live_exec["owner_lineage_enabled"]=False overrides LIVE_LINEAGE_ENTRIES_ENABLED.
+    monkeypatch.setattr(pf, "LIVE_LINEAGE_ENTRIES_ENABLED", True)
+    _seed_full_disk_z_fixture(tmp_path / "exec_off", now)
+    live_exec_path = (
+        tmp_path / "exec_off" / "live" / "manifests" / "paper_farm_execution_status.json"
+    )
+    live_exec_data = json.loads(live_exec_path.read_text(encoding="utf-8"))
+    live_exec_data["owner_lineage_enabled"] = False
+    _write_json(live_exec_path, live_exec_data)
+    exec_off_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "exec_off", now_utc=now
+    )
+    assert exec_off_doc["tiers"]["tier1_protective"]["owner_lineage_enabled"] is False
+
+    # 1d. Runtime live_exec["owner_lineage_enabled"]=True surfaces True when live_cov agrees/omits.
+    live_exec_data["owner_lineage_enabled"] = True
+    _write_json(live_exec_path, live_exec_data)
+    exec_on_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "exec_off", now_utc=now
+    )
+    assert exec_on_doc["tiers"]["tier1_protective"]["owner_lineage_enabled"] is True
+
+    # 2a. Split-brain live_execution_enabled (live_cov=False, live_exec=True) degrades.
+    _seed_full_disk_z_fixture(tmp_path / "split_exec", now)
+    split_exec_path = (
+        tmp_path / "split_exec" / "live" / "manifests" / "paper_farm_execution_status.json"
+    )
+    split_exec_data = json.loads(split_exec_path.read_text(encoding="utf-8"))
+    split_exec_data["live_execution_enabled"] = True
+    _write_json(split_exec_path, split_exec_data)
+    split_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "split_exec", now_utc=now
+    )
+    assert split_doc["live_execution_enabled"] is True
+    assert split_doc["paper_only_enforced"] is False
+    assert split_doc["manifest_health"] == "DEGRADED"
+    assert "live_execution_enabled_mismatch" in split_doc["degraded_reasons"]
+    assert "paper_only_not_enforced" in split_doc["degraded_reasons"]
+
+    # 2b. paper_cov["paper_only"]=False degrades manifest with paper_only_not_enforced.
+    _seed_full_disk_z_fixture(tmp_path / "paper_false", now)
+    paper_cov_path = tmp_path / "paper_false" / "manifests" / "lossless_coverage_manifest.json"
+    paper_cov_data = json.loads(paper_cov_path.read_text(encoding="utf-8"))
+    paper_cov_data["paper_only"] = False
+    _write_json(paper_cov_path, paper_cov_data)
+    paper_false_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "paper_false", now_utc=now
+    )
+    assert paper_false_doc["paper_only_enforced"] is False
+    assert paper_false_doc["manifest_health"] == "DEGRADED"
+    assert "paper_only_not_enforced" in paper_false_doc["degraded_reasons"]
+
+
+def test_workflow_manifest_preserves_dict_hold_reason_detail(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
+    _seed_full_disk_z_fixture(tmp_path, now)
+    paper_exec_path = tmp_path / "manifests" / "paper_farm_execution_status.json"
+    paper_exec_data = json.loads(paper_exec_path.read_text(encoding="utf-8"))
+    detail_payload = {
+        "ANT": {"symbol": "ANT", "reason": "NO_AVAILABLE_LANE", "tier": "PAPER"},
+        "NVDA": {"symbol": "NVDA", "reason": "DIRECTION_REGIME_MISMATCH", "tier": "PAPER"},
+    }
+    paper_exec_data["hold_reason_detail"] = detail_payload
+    _write_json(paper_exec_path, paper_exec_data)
+
+    doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    validated = WorkflowManifestV1.model_validate(doc)
+    assert validated.coverage.paper.entry_hold["hold_reason_detail"] == detail_payload
+
+
+def test_workflow_manifest_rejects_nan_and_infinity_strict_rfc8259(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
+    _seed_full_disk_z_fixture(tmp_path, now)
+
+    live_cov_path = tmp_path / "live" / "manifests" / "lossless_coverage_manifest.json"
+    live_cov_data = json.loads(live_cov_path.read_text(encoding="utf-8"))
+    live_cov_data["share_protection_table"][0]["position_qty"] = "NaN"
+    _write_json(live_cov_path, live_cov_data)
+
+    live_exec_path = tmp_path / "live" / "manifests" / "paper_farm_execution_status.json"
+    live_exec_data = json.loads(live_exec_path.read_text(encoding="utf-8"))
+    live_exec_data["active_positions"][0]["qty"] = "NaN"
+    live_exec_data["active_positions"][0]["entry_price"] = "inf"
+    live_exec_data["active_positions"][0]["reverse_trigger_px"] = "-Infinity"
+    live_exec_data["reentry_cooldowns"] = {"SOXL": {"cooldown_remaining_secs": float("nan")}}
+    _write_json(live_exec_path, live_exec_data)
+
+    staged_path = tmp_path / "manifests" / "tv_sota_pack" / "staged_tv_presets.json"
+    staged_data = json.loads(staged_path.read_text(encoding="utf-8"))
+    staged_data["presets"][0]["trigger_price"] = "nan"
+    staged_data["presets"][0]["quote"]["entry_ref"] = "nan"
+    staged_data["presets"][0]["quote"]["boats_vs_sip_delta_bps"] = float("inf")
+    _write_json(staged_path, staged_data)
+
+    out_path, payload = write_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+
+    def _reject_non_rfc8259(token: str) -> None:
+        raise ValueError(f"Non-RFC8259 JSON constant: {token}")
+
+    strict_loaded = json.loads(
+        out_path.read_text(encoding="utf-8"), parse_constant=_reject_non_rfc8259
+    )
+    assert strict_loaded["lossless_trailing"]["protected_positions"][0]["qty"] == 0.0
+    assert strict_loaded["lossless_trailing"]["protected_positions"][0]["entry_price"] is None
+    assert strict_loaded["feeds"]["delta_bps"] is None
+
+    # Direct Pydantic validation rejects NaN/Inf on float fields.
+    bad_payload = json.loads(json.dumps(payload))
+    bad_payload["feeds"]["delta_bps"] = math.nan
+    with pytest.raises(ValidationError):
+        WorkflowManifestV1.model_validate(bad_payload)
+
+
+def test_workflow_manifest_rejects_fractional_and_negative_unprotected_shares(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
+
+    # Fractional float 0.5 must NOT truncate to 0; marks coverage incomplete & unprotected.
+    _seed_full_disk_z_fixture(tmp_path / "frac", now)
+    frac_cov_path = tmp_path / "frac" / "live" / "manifests" / "lossless_coverage_manifest.json"
+    frac_cov = json.loads(frac_cov_path.read_text(encoding="utf-8"))
+    frac_cov["unprotected_shares_count"] = 0.5
+    frac_cov["all_shares_protected"] = True
+    _write_json(frac_cov_path, frac_cov)
+    frac_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "frac", now_utc=now)
+    assert frac_doc["coverage"]["live"]["complete"] is False
+    assert frac_doc["coverage"]["live"]["all_shares_protected"] is False
+    assert frac_doc["manifest_health"] == "DEGRADED"
+    assert "live_unprotected_shares" in frac_doc["degraded_reasons"]
+
+    # Negative unprotected_shares_count must NOT leave complete=True.
+    _seed_full_disk_z_fixture(tmp_path / "neg", now)
+    neg_cov_path = tmp_path / "neg" / "live" / "manifests" / "lossless_coverage_manifest.json"
+    neg_cov = json.loads(neg_cov_path.read_text(encoding="utf-8"))
+    neg_cov["unprotected_shares_count"] = -5
+    neg_cov["all_shares_protected"] = True
+    _write_json(neg_cov_path, neg_cov)
+    neg_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "neg", now_utc=now)
+    assert neg_doc["coverage"]["live"]["complete"] is False
+    assert neg_doc["coverage"]["live"]["all_shares_protected"] is False
+    assert neg_doc["coverage"]["live"]["unprotected_shares_count"] == 0
+    assert neg_doc["manifest_health"] == "DEGRADED"
+    assert "live_unprotected_shares" in neg_doc["degraded_reasons"]
+
+
+def test_workflow_manifest_preserves_explicit_zero_and_flags_future_clock_skew(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
+    _seed_full_disk_z_fixture(tmp_path / "zeros", now)
+
+    # Explicit 0 values must not be overridden by `or` fallbacks.
+    live_t1_path = tmp_path / "zeros" / "manifests" / "live_account_tier1_telemetry_manifest.json"
+    live_t1 = json.loads(live_t1_path.read_text(encoding="utf-8"))
+    live_t1["live_open_positions_count"] = 0
+    _write_json(live_t1_path, live_t1)
+
+    tv_comp_path = (
+        tmp_path / "zeros" / "manifests" / "tv_sota_pack" / "tv_compounding_manifest.json"
+    )
+    tv_comp = json.loads(tv_comp_path.read_text(encoding="utf-8"))
+    tv_comp["staged_presets_total"] = 0
+    _write_json(tv_comp_path, tv_comp)
+
+    paper_cov_path = tmp_path / "zeros" / "manifests" / "lossless_coverage_manifest.json"
+    paper_cov = json.loads(paper_cov_path.read_text(encoding="utf-8"))
+    paper_cov["rate_budget"]["ALPACA_PA1"]["entry_modify_rpm_budget"] = 0
+    _write_json(paper_cov_path, paper_cov)
+
+    live_exec_path = tmp_path / "zeros" / "live" / "manifests" / "paper_farm_execution_status.json"
+    live_exec = json.loads(live_exec_path.read_text(encoding="utf-8"))
+    live_exec["active_positions"][0]["qty"] = 0.0
+    _write_json(live_exec_path, live_exec)
+
+    zeros_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "zeros", now_utc=now)
+    assert zeros_doc["tiers"]["tier1_protective"]["live_open_positions_count"] == 0
+    assert zeros_doc["tiers"]["tier2_tv_half_auto"]["staged_presets_total"] == 0
+    assert zeros_doc["venues"]["per_account"]["ALPACA_PA1"]["entry_modify_rpm_budget"] == 0
+    live_pos = next(
+        p
+        for p in zeros_doc["lossless_trailing"]["protected_positions"]
+        if p["environment"] == "LIVE"
+    )
+    assert live_pos["qty"] == 0.0
+
+    # Minor NTP jitter (-10s) stays fresh=True; >60s future skew (+1h) is flagged fresh=False.
+    _seed_full_disk_z_fixture(tmp_path / "jitter", now + timedelta(seconds=10))
+    jitter_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "jitter", now_utc=now
+    )
+    assert jitter_doc["manifest_health"] == "OK"
+    assert jitter_doc["manifests"]["live_lossless_coverage"]["fresh"] is True
+
+    _seed_full_disk_z_fixture(tmp_path / "future", now + timedelta(hours=1))
+    future_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "future", now_utc=now
+    )
+    assert future_doc["manifest_health"] == "DEGRADED"
+    assert future_doc["manifests"]["live_lossless_coverage"]["fresh"] is False
+    assert future_doc["manifests"]["live_lossless_coverage"]["age_secs"] == -3600.0
+    assert "future_clock_skew:live_lossless_coverage" in future_doc["degraded_reasons"]
+    assert future_doc["feeds"]["delta_status"] == "STALE"
+    assert future_doc["feeds"]["boats"]["active_in_session"] is False

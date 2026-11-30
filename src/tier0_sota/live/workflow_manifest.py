@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -19,10 +20,12 @@ from pydantic import BaseModel, ConfigDict
 
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.live import paper_farm as pf
 
 WORKFLOW_MANIFEST_SCHEMA = "tier0.1000rpm-lossless-workflow.v1"
 WORKFLOW_MANIFEST_FILENAME = "1000rpm_lossless_workflow_manifest.json"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+_MAX_FUTURE_CLOCK_SKEW_SECS = 60.0
 
 _DEFAULT_RISK_PATH = Path(__file__).resolve().parents[1] / "risk.py"
 _ALPACA_PAPER_LANE_IDS: dict[str, str] = {
@@ -57,7 +60,7 @@ _OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
 
 
 class SessionInfoV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     active_session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
     order_mode: Literal["STOP_MARKET", "STOP_LIMIT"]
@@ -69,7 +72,7 @@ class SessionInfoV1(BaseModel):
 
 
 class AccountRateUtilizationV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     account: str
     environment: Literal["LIVE", "PAPER"]
@@ -85,7 +88,7 @@ class AccountRateUtilizationV1(BaseModel):
 
 
 class VenuesBudgetSummaryV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     live_profile: str
     live_max_rpm: int
@@ -103,7 +106,7 @@ class VenuesBudgetSummaryV1(BaseModel):
 
 
 class AutoGainLockTiersV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     be_fee_protected_count: int
     tier_0_initial_count: int
@@ -115,7 +118,7 @@ class AutoGainLockTiersV1(BaseModel):
 
 
 class ProtectedPositionSummaryV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     environment: Literal["LIVE", "PAPER"]
     account: str
@@ -141,7 +144,7 @@ class ProtectedPositionSummaryV1(BaseModel):
 
 
 class LosslessTrailingSummaryV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     be_fee_protected_count: int
     auto_gain_lock_tiers: AutoGainLockTiersV1
@@ -157,7 +160,7 @@ class LosslessTrailingSummaryV1(BaseModel):
 
 
 class LaneCoverageSnapshotV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     available: bool
     stale: bool
@@ -177,14 +180,14 @@ class LaneCoverageSnapshotV1(BaseModel):
 
 
 class CoverageSectionV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     live: LaneCoverageSnapshotV1
     paper: LaneCoverageSnapshotV1
 
 
 class FeedEndpointTelemetryV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     feed: Literal["boats", "sip"]
     last_trade_utc: str | None = None
@@ -195,7 +198,7 @@ class FeedEndpointTelemetryV1(BaseModel):
 
 
 class FeedsTelemetryV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     boats: FeedEndpointTelemetryV1
     sip: FeedEndpointTelemetryV1
@@ -207,7 +210,7 @@ class FeedsTelemetryV1(BaseModel):
 
 
 class TiersStateV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     tier1_protective: dict[str, Any]
     tier2_tv_half_auto: dict[str, Any]
@@ -215,7 +218,7 @@ class TiersStateV1(BaseModel):
 
 
 class SourceManifestRefV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     path: str
     present: bool
@@ -226,7 +229,7 @@ class SourceManifestRefV1(BaseModel):
 
 
 class WorkflowManifestV1(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     schema_version: Literal["tier0.1000rpm-lossless-workflow.v1"]
     generated_at_utc: str
@@ -297,7 +300,9 @@ def _opt_float(val: Any) -> float | None:
         return None
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
         return None
     return num
 
@@ -305,9 +310,20 @@ def _opt_float(val: Any) -> float | None:
 def _opt_int(val: Any) -> int | None:
     if val is None or isinstance(val, bool):
         return None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -315,6 +331,34 @@ def _opt_str(val: Any) -> str | None:
     if isinstance(val, str) and val.strip():
         return val.strip()
     return None
+
+
+def _coalesce_int(*vals: int | None, default: int) -> int:
+    for v in vals:
+        if v is not None:
+            return v
+    return default
+
+
+def _coalesce_float(*vals: float | None, default: float) -> float:
+    for v in vals:
+        if v is not None:
+            return v
+    return default
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
+def _sanitize_json_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    return {str(k): _sanitize_json_value(v) for k, v in mapping.items()}
 
 
 def _read_json_with_meta(
@@ -353,9 +397,17 @@ def _read_json_with_meta(
     ts_dt = _parse_iso_dt(ts_raw)
     age_secs: float | None = None
     fresh = False
+    err_kind: str | None = "stale"
     if ts_dt is not None:
-        age_secs = round(max(0.0, (now_utc - ts_dt).total_seconds()), 3)
-        fresh = age_secs <= max_age_secs
+        raw_delta = (now_utc - ts_dt).total_seconds()
+        if raw_delta < -_MAX_FUTURE_CLOCK_SKEW_SECS:
+            age_secs = round(raw_delta, 3)
+            fresh = False
+            err_kind = "future_clock_skew"
+        else:
+            age_secs = round(max(0.0, raw_delta), 3)
+            fresh = age_secs <= max_age_secs
+            err_kind = None if fresh else "stale"
     schema_ver = _opt_str(raw.get("schema_version") or raw.get("schema"))
     ref = SourceManifestRefV1(
         path=str(path),
@@ -365,7 +417,7 @@ def _read_json_with_meta(
         age_secs=age_secs,
         schema_version=schema_ver,
     )
-    return raw, ref, (None if fresh else "stale")
+    return raw, ref, err_kind
 
 
 def _extract_native_waiting_shares(
@@ -448,7 +500,7 @@ def _build_lane_coverage(
 
     complete = bool(cov_doc.get("complete", True))
     unprot_cnt = _opt_int(cov_doc.get("unprotected_shares_count"))
-    if unprot_cnt is None:
+    if unprot_cnt is None or unprot_cnt < 0:
         unprot_cnt = 0
         complete = False
     frac_unprot = str(cov_doc.get("fractional_unprotected_qty") or "0")
@@ -459,10 +511,15 @@ def _build_lane_coverage(
     if not isinstance(raw_hold, Mapping):
         raw_hold = (exec_doc or {}).get("entry_hold")
     entry_hold: dict[str, Any] = (
-        dict(raw_hold) if isinstance(raw_hold, Mapping) else {"held": False}
+        _sanitize_json_mapping(raw_hold) if isinstance(raw_hold, Mapping) else {"held": False}
     )
-    hold_detail = _opt_str((exec_doc or {}).get("hold_reason_detail"))
-    if hold_detail is not None and "hold_reason_detail" not in entry_hold:
+    raw_detail = (exec_doc or {}).get("hold_reason_detail")
+    hold_detail: dict[str, Any] | str | None
+    if isinstance(raw_detail, Mapping):
+        hold_detail = _sanitize_json_mapping(raw_detail)
+    else:
+        hold_detail = _opt_str(raw_detail)
+    if hold_detail is not None and entry_hold.get("hold_reason_detail") is None:
         entry_hold["hold_reason_detail"] = hold_detail
 
     waiting_shares, waiting_src = _extract_native_waiting_shares(cov_doc, exec_doc, session_name)
@@ -474,7 +531,9 @@ def _build_lane_coverage(
         cnt = _opt_int(row.get("protection_fault_count")) or 0
         if code or cnt > 0:
             sym_key = f"{row.get('account', '')}:{row.get('symbol', '')}"
-            faults[sym_key] = {"code": code, "count": cnt, "mode": row.get("mode")}
+            faults[sym_key] = _sanitize_json_mapping(
+                {"code": code, "count": cnt, "mode": row.get("mode")}
+            )
 
     return LaneCoverageSnapshotV1(
         available=True,
@@ -490,7 +549,7 @@ def _build_lane_coverage(
         ),
         native_stop_waiting_for_price_shares=waiting_shares,
         native_stop_waiting_source=waiting_src,
-        unprotected_shares_count=max(0, unprot_cnt),
+        unprotected_shares_count=unprot_cnt,
         fractional_unprotected_qty=frac_unprot,
         entry_hold=entry_hold,
         protection_faults=faults,
@@ -531,22 +590,22 @@ def _extract_account_utilization(
         or venue_profile
     )
     resolved_lane = _opt_str(exec_m.get("lane_id")) or _opt_str(perf_m.get("lane_id")) or lane_id
-    max_rpm = (
-        _opt_int(cov_m.get("max_rpm"))
-        or _opt_int(exec_m.get("max_rpm"))
-        or _opt_int(perf_m.get("rate_budget_max_rpm"))
-        or default_max_rpm
+    max_rpm = _coalesce_int(
+        _opt_int(cov_m.get("max_rpm")),
+        _opt_int(exec_m.get("max_rpm")),
+        _opt_int(perf_m.get("rate_budget_max_rpm")),
+        default=default_max_rpm,
     )
-    exit_res = (
-        _opt_int(cov_m.get("exit_reserve_rpm"))
-        or _opt_int(exec_m.get("exit_reserve_rpm"))
-        or _opt_int(perf_m.get("exit_reserve_rpm"))
-        or max(1, (max_rpm + 9) // 10)
+    exit_res = _coalesce_int(
+        _opt_int(cov_m.get("exit_reserve_rpm")),
+        _opt_int(exec_m.get("exit_reserve_rpm")),
+        _opt_int(perf_m.get("exit_reserve_rpm")),
+        default=max(1, (max_rpm + 9) // 10),
     )
-    entry_budget = (
-        _opt_int(cov_m.get("entry_modify_rpm_budget"))
-        or _opt_int(exec_m.get("entry_modify_budget_rpm"))
-        or max(0, max_rpm - exit_res)
+    entry_budget = _coalesce_int(
+        _opt_int(cov_m.get("entry_modify_rpm_budget")),
+        _opt_int(exec_m.get("entry_modify_budget_rpm")),
+        default=max(0, max_rpm - exit_res),
     )
 
     used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
@@ -633,7 +692,11 @@ def _collect_trailing_and_positions(
                     account=acct,
                     symbol=sym,
                     side=side_lit,
-                    qty=_opt_float(pos.get("qty")) or _opt_float(cov_r.get("position_qty")) or 0.0,
+                    qty=_coalesce_float(
+                        _opt_float(pos.get("qty")),
+                        _opt_float(cov_r.get("position_qty")),
+                        default=0.0,
+                    ),
                     entry_price=_opt_float(pos.get("entry_price")),
                     initial_stop=_opt_float(pos.get("initial_stop")),
                     active_stop=_opt_float(pos.get("active_stop")),
@@ -675,7 +738,7 @@ def _collect_trailing_and_positions(
                 account=acct,
                 symbol=sym,
                 side=side_lit,
-                qty=_opt_float(cov_r.get("position_qty")) or 0.0,
+                qty=_coalesce_float(_opt_float(cov_r.get("position_qty")), default=0.0),
                 lock_tier=0,
                 be_fee_protected=False,
                 trailing_schedule="unknown",
@@ -705,7 +768,7 @@ def _collect_trailing_and_positions(
         if isinstance(raw_cd, Mapping):
             for sym_k, cd_v in raw_cd.items():
                 if isinstance(cd_v, Mapping):
-                    cooldowns[f"{prefix}:{sym_k}"] = dict(cd_v)
+                    cooldowns[f"{prefix}:{sym_k}"] = _sanitize_json_mapping(cd_v)
         raw_rev = doc.get("reverse_candidates")
         if isinstance(raw_rev, (list, dict)):
             rev_candidates += len(raw_rev)
@@ -779,8 +842,22 @@ def _build_feeds_telemetry(
     boats_iso, boats_dt = _pick_freshest_feed_ts("boats", docs)
     sip_iso, sip_dt = _pick_freshest_feed_ts("sip", docs)
 
-    boats_age = round(max(0.0, (now_utc - boats_dt).total_seconds()), 3) if boats_dt else None
-    sip_age = round(max(0.0, (now_utc - sip_dt).total_seconds()), 3) if sip_dt else None
+    boats_raw_delta = (now_utc - boats_dt).total_seconds() if boats_dt else None
+    sip_raw_delta = (now_utc - sip_dt).total_seconds() if sip_dt else None
+    boats_future_skew = (
+        boats_raw_delta is not None and boats_raw_delta < -_MAX_FUTURE_CLOCK_SKEW_SECS
+    )
+    sip_future_skew = sip_raw_delta is not None and sip_raw_delta < -_MAX_FUTURE_CLOCK_SKEW_SECS
+    boats_age = (
+        round(boats_raw_delta, 3)
+        if boats_future_skew and boats_raw_delta is not None
+        else (round(max(0.0, boats_raw_delta), 3) if boats_raw_delta is not None else None)
+    )
+    sip_age = (
+        round(sip_raw_delta, 3)
+        if sip_future_skew and sip_raw_delta is not None
+        else (round(max(0.0, sip_raw_delta), 3) if sip_raw_delta is not None else None)
+    )
 
     streams_set: list[str] = []
     for doc in (live_exec, paper_exec):
@@ -804,14 +881,18 @@ def _build_feeds_telemetry(
         if not isinstance(item, Mapping):
             continue
         q_map = item.get("quote") if isinstance(item.get("quote"), Mapping) else {}
-        cand_sip = _opt_float(item.get("sip_reference_price") or q_map.get("sip_reference_price"))
-        cand_delta_bps = _opt_float(
-            item.get("boats_vs_sip_delta_bps") or q_map.get("boats_vs_sip_delta_bps")
-        )
-        cand_delta_usd = _opt_float(
-            item.get("boats_vs_sip_delta_usd") or q_map.get("boats_vs_sip_delta_usd")
-        )
-        cand_trig = _opt_float(q_map.get("entry_ref") or item.get("trigger_price"))
+        cand_sip = _opt_float(item.get("sip_reference_price"))
+        if cand_sip is None:
+            cand_sip = _opt_float(q_map.get("sip_reference_price"))
+        cand_delta_bps = _opt_float(item.get("boats_vs_sip_delta_bps"))
+        if cand_delta_bps is None:
+            cand_delta_bps = _opt_float(q_map.get("boats_vs_sip_delta_bps"))
+        cand_delta_usd = _opt_float(item.get("boats_vs_sip_delta_usd"))
+        if cand_delta_usd is None:
+            cand_delta_usd = _opt_float(q_map.get("boats_vs_sip_delta_usd"))
+        cand_trig = _opt_float(q_map.get("entry_ref"))
+        if cand_trig is None:
+            cand_trig = _opt_float(item.get("trigger_price"))
         src = _opt_str(item.get("data_source")) or ""
         if src == "alpaca_boats" and cand_trig is not None and boats_ref is None:
             boats_ref = cand_trig
@@ -830,8 +911,8 @@ def _build_feeds_telemetry(
         delta_usd = round(boats_ref - sip_ref, 4)
         delta_bps = round(((boats_ref - sip_ref) / sip_ref) * 10_000.0, 2)
 
-    boats_fresh = boats_age is not None and boats_age <= max_age_secs
-    sip_fresh = sip_age is not None and sip_age <= max_age_secs
+    boats_fresh = boats_age is not None and not boats_future_skew and boats_age <= max_age_secs
+    sip_fresh = sip_age is not None and not sip_future_skew and sip_age <= max_age_secs
     if delta_bps is not None:
         delta_status: Literal["COMPUTED", "UNAVAILABLE_SINGLE_FEED", "STALE"] = (
             "COMPUTED" if (boats_fresh or sip_fresh) else "STALE"
@@ -844,7 +925,10 @@ def _build_feeds_telemetry(
             feed="boats",
             last_trade_utc=boats_iso,
             age_secs=boats_age,
-            active_in_session=boats_fresh or ("boats" in streams_set and boats_iso is not None),
+            active_in_session=(
+                boats_fresh
+                or ("boats" in streams_set and boats_iso is not None and not boats_future_skew)
+            ),
             reference_price=boats_ref,
             source=boats_src,
         ),
@@ -852,7 +936,9 @@ def _build_feeds_telemetry(
             feed="sip",
             last_trade_utc=sip_iso,
             age_secs=sip_age,
-            active_in_session=sip_fresh or ("sip" in streams_set and sip_iso is not None),
+            active_in_session=(
+                sip_fresh or ("sip" in streams_set and sip_iso is not None and not sip_future_skew)
+            ),
             reference_price=sip_ref,
             source=sip_src,
         ),
@@ -911,6 +997,8 @@ def build_1000rpm_lossless_workflow_manifest(
             degraded_reasons.append(f"{err_kind}:{key}")
             if key in _CORE_RUNTIME_KEYS:
                 missing_or_corrupt_core = True
+        elif err_kind == "future_clock_skew":
+            degraded_reasons.append(f"future_clock_skew:{key}")
         elif err_kind == "stale" and key in _CORE_RUNTIME_KEYS:
             degraded_reasons.append(f"stale:{key}")
 
@@ -1013,15 +1101,19 @@ def build_1000rpm_lossless_workflow_manifest(
         and refs["ibkr_status"].fresh
     )
     ibkr_prof = eng.EXECUTION_VENUE_PROFILES["IBKR_PAPER_4002"]
-    ibkr_max_rpm = _opt_int((ibkr_doc or {}).get("rate_budget_max_rpm")) or ibkr_prof.max_rpm
-    ibkr_res_rpm = (
-        _opt_int((ibkr_doc or {}).get("exit_reserve_rpm"))
-        or rk.ProtectiveExitRateBudget(
-            ibkr_max_rpm, ibkr_prof.min_exit_reserve_fraction
-        ).exit_reserve_rpm
+    ibkr_max_rpm = _coalesce_int(
+        _opt_int((ibkr_doc or {}).get("rate_budget_max_rpm")),
+        default=ibkr_prof.max_rpm,
     )
-    ibkr_entry_rpm = _opt_int((ibkr_doc or {}).get("entry_modify_rpm_budget")) or max(
-        0, ibkr_max_rpm - ibkr_res_rpm
+    ibkr_res_rpm = _coalesce_int(
+        _opt_int((ibkr_doc or {}).get("exit_reserve_rpm")),
+        default=rk.ProtectiveExitRateBudget(
+            ibkr_max_rpm, ibkr_prof.min_exit_reserve_fraction
+        ).exit_reserve_rpm,
+    )
+    ibkr_entry_rpm = _coalesce_int(
+        _opt_int((ibkr_doc or {}).get("entry_modify_rpm_budget")),
+        default=max(0, ibkr_max_rpm - ibkr_res_rpm),
     )
     per_account["IBKR_DU_4002"] = AccountRateUtilizationV1(
         account="IBKR_DU_4002",
@@ -1117,20 +1209,50 @@ def build_1000rpm_lossless_workflow_manifest(
         staged_tv=staged_tv,
     )
 
-    live_exec_enabled = bool((live_cov or {}).get("live_execution_enabled") is True)
+    cov_live_exec = (live_cov or {}).get("live_execution_enabled")
+    exec_live_exec = (live_exec or {}).get("live_execution_enabled")
+    live_exec_enabled = bool(cov_live_exec is True or exec_live_exec is True)
+    if (
+        isinstance(cov_live_exec, bool)
+        and isinstance(exec_live_exec, bool)
+        and cov_live_exec != exec_live_exec
+    ):
+        degraded_reasons.append("live_execution_enabled_mismatch")
+
     paper_only_enforced = bool(
-        not live_exec_enabled and (paper_cov is None or paper_cov.get("paper_only") is not False)
+        not live_exec_enabled
+        and (paper_cov is None or paper_cov.get("paper_only") is not False)
+        and (paper_exec is None or paper_exec.get("paper_only") is not False)
+        and (paper_cov is None or paper_cov.get("live_execution_enabled") is not True)
+        and (paper_exec is None or paper_exec.get("live_execution_enabled") is not True)
     )
+    if not paper_only_enforced:
+        degraded_reasons.append("paper_only_not_enforced")
+
+    raw_exec_lineage = (live_exec or {}).get("owner_lineage_enabled")
+    raw_cov_lineage = (live_cov or {}).get("owner_lineage_enabled")
+    code_lineage_enabled = getattr(pf, "LIVE_LINEAGE_ENTRIES_ENABLED", False) is True
+    if live_cov is None or live_exec is None:
+        owner_lineage_enabled = False
+    elif isinstance(raw_exec_lineage, bool):
+        owner_lineage_enabled = bool(raw_exec_lineage and raw_cov_lineage is not False)
+    elif isinstance(raw_cov_lineage, bool):
+        owner_lineage_enabled = raw_cov_lineage
+    else:
+        owner_lineage_enabled = code_lineage_enabled
 
     live_orders_raw = (live_t1 or {}).get("open_orders")
     live_orders_count = len(live_orders_raw) if isinstance(live_orders_raw, list) else 0
+    live_open_positions_count = _coalesce_int(
+        _opt_int((live_t1 or {}).get("live_open_positions_count")),
+        default=len([p for p in lossless_trailing.protected_positions if p.environment == "LIVE"]),
+    )
     tier1_state = {
         "enabled": True,
         "venue_profile": eng.LIVE_TIERED_VENUE_ID,
-        "owner_lineage_enabled": True,
+        "owner_lineage_enabled": owner_lineage_enabled,
         "execution_status": live_cov_snap.execution_status,
-        "live_open_positions_count": _opt_int((live_t1 or {}).get("live_open_positions_count"))
-        or len([p for p in lossless_trailing.protected_positions if p.environment == "LIVE"]),
+        "live_open_positions_count": live_open_positions_count,
         "dormant_or_pending_orders_count": live_orders_count,
     }
 
@@ -1138,13 +1260,17 @@ def build_1000rpm_lossless_workflow_manifest(
     tv_cloud: dict[str, Any] = dict(raw_cloud) if isinstance(raw_cloud, Mapping) else {}
     raw_lanes = tv_comp.get("paper_farm_lanes_summary") if isinstance(tv_comp, Mapping) else None
     tv_lanes: dict[str, Any] = dict(raw_lanes) if isinstance(raw_lanes, Mapping) else {}
+    staged_presets_raw = (staged_tv or {}).get("presets")
+    staged_presets_total = _coalesce_int(
+        _opt_int((tv_comp or {}).get("staged_presets_total")),
+        default=len(staged_presets_raw) if isinstance(staged_presets_raw, list) else 0,
+    )
     tier2_state = {
         "venue_profile": _opt_str((tv_comp or {}).get("venue_profile")) or paper_alpaca_vp,
         "semi_auto_confirmed": bool((tv_comp or {}).get("semi_auto_confirmed") is True),
         "tickets_count": _opt_int((tv_comp or {}).get("tickets_count")) or 0,
         "ready_tickets_count": _opt_int((tv_comp or {}).get("ready_tickets_count")) or 0,
-        "staged_presets_total": _opt_int((tv_comp or {}).get("staged_presets_total"))
-        or len((staged_tv or {}).get("presets") or []),
+        "staged_presets_total": staged_presets_total,
         "coordination_ready_count": _opt_int(tv_lanes.get("ready_for_operator_confirm_count")) or 0,
         "cloud_watchlist_symbol_count": _opt_int(tv_cloud.get("cloud_watchlist_symbol_count")) or 0,
         "tv_compounding_generated_at_et": _opt_str((tv_comp or {}).get("generated_at_et")),
@@ -1173,9 +1299,9 @@ def build_1000rpm_lossless_workflow_manifest(
         "live_execution_enabled": live_exec_enabled,
         "long_status": _opt_str(long_leg.get("status")) or "UNKNOWN",
         "short_status": _opt_str(short_leg.get("status")) or "UNKNOWN",
-        "long_hold_reasons": list(long_leg.get("hold_reasons") or []),
-        "short_hold_reasons": list(short_leg.get("hold_reasons") or []),
-        "capital_step": dict(cap_step) if isinstance(cap_step, Mapping) else {},
+        "long_hold_reasons": _sanitize_json_value(list(long_leg.get("hold_reasons") or [])),
+        "short_hold_reasons": _sanitize_json_value(list(short_leg.get("hold_reasons") or [])),
+        "capital_step": _sanitize_json_mapping(cap_step) if isinstance(cap_step, Mapping) else {},
         "h119_regime_gate": {
             "present": h119_doc is not None,
             "hypothesis_id": _opt_str((h119_doc or {}).get("hypothesis_id")),
@@ -1243,7 +1369,7 @@ def write_1000rpm_lossless_workflow_manifest(
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     os.replace(tmp, target)
     return target, payload
 
