@@ -46,6 +46,7 @@ from tier0_sota.live import runner
 from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     ALPACA_LANE_PROFILES,
+    CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
     MICRO_LIVE_MAX_QTY,
@@ -68,14 +69,18 @@ from tier0_sota.live.paper_farm import (
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
     default_live_manifest_dir,
+    evaluate_mtf_decisive_entry,
     has_causal_structural_trigger,
     is_causal_neutral_admission,
+    is_confidence_scaled_live_origin,
+    is_live_dynamic_confidence_sizing_enabled,
     is_live_micro_1share_enabled,
     is_micro_live_origin,
     load_adverse_selection_tca_map,
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
+    resolve_dynamic_confidence_sizing,
     resolve_lane_entry_plan,
     resolve_mtf_sync_context,
     select_short_or_inverse_fallback,
@@ -138,6 +143,30 @@ def _format_micro_live_origin(origin: str) -> str:
     if raw.startswith(MICRO_LIVE_ORIGIN_PREFIX):
         return raw
     return f"{MICRO_LIVE_ORIGIN_PREFIX}{raw}"
+
+
+def _format_confidence_scaled_live_origin(origin: str) -> str:
+    """Tag an entry/reverse/re-entry origin with the confidence-scaled live prefix."""
+    raw = str(origin or "").strip().upper() or "AUTO_ENTRY"
+    if raw.startswith(CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX):
+        return raw
+    if raw.startswith(MICRO_LIVE_ORIGIN_PREFIX):
+        raw = raw[len(MICRO_LIVE_ORIGIN_PREFIX) :] or "AUTO_ENTRY"
+    return f"{CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}{raw}"
+
+
+def _open_live_notional_usd(guards: Mapping[str, Any]) -> Decimal:
+    """Return total open LIVE guard notional in exact Decimal USD."""
+    total = Decimal("0")
+    for g in guards.values():
+        if g.lane.environment != "LIVE":
+            continue
+        qty_i = g._closed_qty() or 0
+        if qty_i <= 0:
+            continue
+        ref_px = g._reference_entry_price() or g.initial
+        total += abs(Decimal(qty_i)) * ref_px
+    return total
 
 
 def encode_resp_publish(channel: str, payload: str) -> bytes:
@@ -6918,11 +6947,26 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         has_owner_lineage = (
             _symbol_has_owner_lineage(prev_guard.lane, sym) if is_live_lane else False
         )
-        is_micro_guard = is_live_lane and (
-            is_micro_live_origin(prev_guard.entry_origin)
-            or (not has_owner_lineage and is_live_micro_1share_enabled())
+        is_conf_scaled_guard = is_live_lane and (
+            is_confidence_scaled_live_origin(prev_guard.entry_origin)
+            or (not has_owner_lineage and is_live_dynamic_confidence_sizing_enabled())
         )
-        if is_live_lane and not has_owner_lineage and not is_micro_guard:
+        is_micro_guard = (
+            is_live_lane
+            and not is_conf_scaled_guard
+            and (
+                is_micro_live_origin(prev_guard.entry_origin)
+                or (not has_owner_lineage and is_live_micro_1share_enabled())
+            )
+        )
+        if (
+            is_live_lane
+            and not has_owner_lineage
+            and not is_micro_guard
+            and not is_conf_scaled_guard
+        ):
+            continue
+        if is_conf_scaled_guard and not is_live_dynamic_confidence_sizing_enabled():
             continue
         if is_micro_guard and not is_live_micro_1share_enabled():
             continue
@@ -6967,7 +7011,11 @@ def reconcile_closed_guards_for_reverse_and_reentry(
         )
         if not trig_px.is_finite() or trig_px <= Decimal("0"):
             trig_px = prev_guard.initial
-        pending_rev_origin = _format_micro_live_origin(rev_origin) if is_micro_guard else rev_origin
+        pending_rev_origin = (
+            _format_confidence_scaled_live_origin(rev_origin)
+            if is_conf_scaled_guard
+            else (_format_micro_live_origin(rev_origin) if is_micro_guard else rev_origin)
+        )
         pending_reverses[rev_sym] = PendingReverseCandidate(
             source_symbol=sym,
             source_side=prev_guard.side,
@@ -6994,7 +7042,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             flatten_first=True,
             entry_authority=(
                 "OPERATOR_CONFIRMED"
-                if is_micro_guard
+                if (is_micro_guard or is_conf_scaled_guard)
                 else ("OWNER_LINEAGE" if is_live_lane else "AUTONOMOUS")
             ),
         )
@@ -7078,13 +7126,25 @@ def admit_pending_reverse_on_tick(
         raise PermissionError("Live execution disabled; paper_only=True enforced.")
     if not pending_rev.flatten_first:
         return False, "NOT_CONFIRMED_FLAT"
+    is_conf_scaled_live_rev = (
+        is_live_farm
+        and pending_rev.entry_authority == "OPERATOR_CONFIRMED"
+        and is_live_dynamic_confidence_sizing_enabled()
+        and is_confidence_scaled_live_origin(pending_rev.reverse_origin)
+    )
     is_micro_live_rev = (
         is_live_farm
+        and not is_conf_scaled_live_rev
         and pending_rev.entry_authority == "OPERATOR_CONFIRMED"
         and is_live_micro_1share_enabled()
         and is_micro_live_origin(pending_rev.reverse_origin)
     )
-    if is_live_farm and pending_rev.entry_authority != "OWNER_LINEAGE" and not is_micro_live_rev:
+    if (
+        is_live_farm
+        and pending_rev.entry_authority != "OWNER_LINEAGE"
+        and not is_micro_live_rev
+        and not is_conf_scaled_live_rev
+    ):
         return False, "HOLD_LIVE_LINEAGE_UNRESOLVED"
 
     now = now_utc or datetime.now(UTC)
@@ -7309,7 +7369,9 @@ def admit_pending_reverse_on_tick(
     effective_origin = eff_origin
     if "REVERSE" not in effective_origin:
         effective_origin = f"{effective_origin}_AUTO_REVERSE"
-    if is_micro_live_rev:
+    if is_conf_scaled_live_rev:
+        effective_origin = _format_confidence_scaled_live_origin(effective_origin)
+    elif is_micro_live_rev:
         effective_origin = _format_micro_live_origin(effective_origin)
 
     annual_borrow_rate: Decimal | None = None
@@ -7369,6 +7431,41 @@ def admit_pending_reverse_on_tick(
         if plan.account == IBKR_PAPER_ACCOUNT:
             pending_reverses[sym] = replace(pending_rev, strategy_assignment=plan)
             return False, "IBKR_PAPER_PLAN_ONLY"
+    rev_conf_risk_pct: Decimal | None = None
+    rev_conf_notional_pct: Decimal | None = None
+    rev_quality_tier: str | None = None
+    rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
+    if is_conf_scaled_live_rev:
+        rev_row = _lookup_mover_entry(manifest_dir, eff_sym) or {}
+        rev_meta = dict(rev_row)
+        if not rev_meta:
+            rev_meta = {
+                "symbol": eff_sym,
+                "last_price": str(ask if eff_side == "LONG" else bid),
+                "spread_bps": str(target_spread_bps),
+                "peak_confirmed": True,
+            }
+        rev_dec = evaluate_mtf_decisive_entry(rev_meta, side=eff_side)
+        if not rev_dec["admitted"]:
+            lane.counters["disarmed_false_alarms"] = (
+                lane.counters.get("disarmed_false_alarms", 0) + 1
+            )
+            return False, "MTF_LOW_CONFIDENCE_DISARMED"
+        open_live_notional = _open_live_notional_usd(guards)
+        rev_dyn = resolve_dynamic_confidence_sizing(
+            rev_dec,
+            environment="LIVE",
+            lane_profile=lane.profile,
+            equity=lane.start_equity,
+            current_open_notional_usd=open_live_notional,
+        )
+        if not rev_dyn["admitted"]:
+            return False, "MTF_LOW_CONFIDENCE_DISARMED"
+        rev_conf_risk_pct = rev_dyn["risk_per_trade_pct"]
+        rev_conf_notional_pct = rev_dyn["max_notional_pct"]
+        rev_quality_tier = rev_dec["symbol_quality_tier"]
+        rev_max_qty = MICRO_LIVE_MAX_QTY if rev_dyn["force_qty_one"] else None
+
     res = lane.submit_guarded_entry(
         symbol=eff_sym,
         side=eff_side,
@@ -7384,11 +7481,14 @@ def admit_pending_reverse_on_tick(
         prior_close=prior_close,
         now_s=now.timestamp(),
         entry_authority=pending_rev.entry_authority,
-        max_qty=MICRO_LIVE_MAX_QTY if is_micro_live_rev else None,
+        max_qty=rev_max_qty,
         entry_plan=plan,
         asset_margin_policy=conviction.extract_asset_margin_policy(
             asset, side=eff_side, symbol=eff_sym
         ),
+        confidence_risk_pct=rev_conf_risk_pct,
+        confidence_notional_pct=rev_conf_notional_pct,
+        symbol_quality_tier=rev_quality_tier,
     )
     if not res:
         return False, "SUBMIT_REJECTED"
@@ -7590,6 +7690,7 @@ def run_execution(
     asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
     hold_reason_detail: dict[str, dict[str, Any]] = {}
     next_mover_rotation_queue: list[dict[str, Any]] = []
+    disarmed_false_alarms_total = 0
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
     adoption_skips: dict[str, dict[str, Any]] = {}
     rebuild_hold_until: dict[str, float] = {}
@@ -7769,7 +7870,10 @@ def run_execution(
             else:
                 reason = "HOLD_LIVE_LINEAGE_UNRESOLVED"
         elif intent == "OPERATOR_CONFIRMED_ENTRY":
-            if is_live_micro_1share_enabled() and is_micro_live_origin(origin):
+            if (
+                is_live_dynamic_confidence_sizing_enabled()
+                and is_confidence_scaled_live_origin(origin)
+            ) or (is_live_micro_1share_enabled() and is_micro_live_origin(origin)):
                 resolved_authority = "OPERATOR_CONFIRMED"
                 try:
                     reason = lane.entry_hold_reason("OPERATOR_CONFIRMED_ENTRY")
@@ -8158,6 +8262,16 @@ def run_execution(
             "micro_live_1share_entries_total": sum(
                 int(ln.counters.get("micro_live_1share_entries", 0)) for ln in farm.lanes.values()
             ),
+            "dynamic_confidence_sizing_enabled": (
+                is_live and is_live_dynamic_confidence_sizing_enabled()
+            ),
+            "confidence_scaled_entries_total": sum(
+                int(ln.counters.get("confidence_scaled_entries", 0))
+                + int(ln.counters.get("confidence_scaled_live_entries", 0))
+                for ln in farm.lanes.values()
+            ),
+            "disarmed_false_alarms_total": disarmed_false_alarms_total
+            + sum(int(ln.counters.get("disarmed_false_alarms", 0)) for ln in farm.lanes.values()),
             "adverse_below_entry_cuts_total": sum(
                 int(ln.counters.get("adverse_below_entry_cuts", 0)) for ln in farm.lanes.values()
             ),
@@ -8319,6 +8433,7 @@ def run_execution(
                 paper_candidates.clear()
                 report("TCA_RECALIBRATION_REQUIRED")
             return
+        nonlocal disarmed_false_alarms_total
         session = current_session()
         candidates.clear()
         paper_candidates.clear()
@@ -8511,6 +8626,23 @@ def run_execution(
                     actionable=False,
                 )
                 continue
+            decisive_row = evaluate_mtf_decisive_entry(
+                row,
+                mtf_sync=mtf_sync_doc,
+                market_rows=rows,
+            )
+            if not decisive_row["admitted"]:
+                disarmed_false_alarms_total += 1
+                _append_rotation(
+                    row,
+                    tgt_sym=row.get("symbol"),
+                    tgt_side=row.get("side"),
+                    tgt_acct=None,
+                    tgt_lane=None,
+                    reason="MTF_LOW_CONFIDENCE_DISARMED",
+                    actionable=False,
+                )
+                continue
             plan = None
             if is_live:
                 route = select_short_or_inverse_fallback(
@@ -8675,13 +8807,26 @@ def run_execution(
                         actionable=False,
                     )
                     continue
-                micro_live_active = is_live and is_live_micro_1share_enabled()
+                dyn_live_active = is_live and is_live_dynamic_confidence_sizing_enabled()
+                micro_live_active = (
+                    is_live and not dyn_live_active and is_live_micro_1share_enabled()
+                )
+                check_intent: engine.VenueOrderIntent = (
+                    "OPERATOR_CONFIRMED_ENTRY"
+                    if (dyn_live_active or micro_live_active)
+                    else "AUTONOMOUS_ENTRY"
+                )
+                check_origin = (
+                    _format_confidence_scaled_live_origin(origin)
+                    if dyn_live_active
+                    else (_format_micro_live_origin(origin) if micro_live_active else origin)
+                )
                 held, _, _ = _live_entry_hold(
                     lane,
                     sym,
-                    "OPERATOR_CONFIRMED_ENTRY" if micro_live_active else "AUTONOMOUS_ENTRY",
+                    check_intent,
                     side=side,
-                    origin=_format_micro_live_origin(origin) if micro_live_active else origin,
+                    origin=check_origin,
                     now_utc=now,
                 )
                 if held:
@@ -8704,6 +8849,7 @@ def run_execution(
                     reason="NONE",
                     actionable=True,
                 )
+            target = target | {"_decisive_decision": decisive_row, "_mtf_sync_doc": mtf_sync_doc}
             candidates.setdefault(sym, (lane, target, side, origin))
         raw_macro_doc = doc.get("macro_regime")
         macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
@@ -8727,6 +8873,7 @@ def run_execution(
         )
 
     def handle(trade: Any, feed: DataFeed) -> None:
+        nonlocal disarmed_false_alarms_total
         session = current_session()
         if session == "CLOSED" or (session == "OVERNIGHT") != (feed == DataFeed.BOATS):
             return
@@ -9057,12 +9204,42 @@ def run_execution(
         # Live: a first-time scanner candidate is an autonomous (tier-3) entry gated by Key A
         # merit + Key B opt-in. When TIER0_LIVE_MICRO_1SHARE_ENABLED=true, scanner entries,
         # reverses, and 60s re-entries route via Tier-2 OPERATOR_CONFIRMED_ENTRY capped at qty=1.
+        decisive = row.get("_decisive_decision") or evaluate_mtf_decisive_entry(
+            dict(row.get("_source_row") or row) | dict(row),
+            mtf_sync=row.get("_mtf_sync_doc"),
+            side=side,
+        )
+        if not decisive["admitted"]:
+            disarmed_false_alarms_total += 1
+            return
+
         lineage_candidate = prior_opp_closed or prior_same_closed
-        micro_live_active = is_live and is_live_micro_1share_enabled()
-        if micro_live_active:
-            submit_origin = _format_micro_live_origin(effective_origin)
+        dyn_live_active = is_live and is_live_dynamic_confidence_sizing_enabled()
+        micro_live_active = is_live and not dyn_live_active and is_live_micro_1share_enabled()
+        submit_conf_risk_pct: Decimal | None = None
+        submit_conf_notional_pct: Decimal | None = None
+        submit_quality_tier: str | None = str(decisive.get("symbol_quality_tier") or "") or None
+        if dyn_live_active:
+            open_live_notional = _open_live_notional_usd(guards)
+            dyn_res = resolve_dynamic_confidence_sizing(
+                decisive,
+                environment="LIVE",
+                lane_profile=lane.profile,
+                equity=lane.start_equity,
+                current_open_notional_usd=open_live_notional,
+            )
+            if not dyn_res["admitted"]:
+                disarmed_false_alarms_total += 1
+                return
+            submit_origin = _format_confidence_scaled_live_origin(effective_origin)
             submit_intent: engine.VenueOrderIntent | None = "OPERATOR_CONFIRMED_ENTRY"
-            submit_max_qty: int | None = MICRO_LIVE_MAX_QTY
+            submit_max_qty: int | None = MICRO_LIVE_MAX_QTY if dyn_res["force_qty_one"] else None
+            submit_conf_risk_pct = dyn_res["risk_per_trade_pct"]
+            submit_conf_notional_pct = dyn_res["max_notional_pct"]
+        elif micro_live_active:
+            submit_origin = _format_micro_live_origin(effective_origin)
+            submit_intent = "OPERATOR_CONFIRMED_ENTRY"
+            submit_max_qty = MICRO_LIVE_MAX_QTY
         else:
             submit_origin = effective_origin
             submit_intent = None if lineage_candidate else "AUTONOMOUS_ENTRY"
@@ -9176,6 +9353,9 @@ def run_execution(
                 asset_margin_policy=conviction.extract_asset_margin_policy(
                     asset, side=side, symbol=sym
                 ),
+                confidence_risk_pct=submit_conf_risk_pct,
+                confidence_notional_pct=submit_conf_notional_pct,
+                symbol_quality_tier=submit_quality_tier,
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -9185,6 +9365,10 @@ def run_execution(
             entry_rejections[str(reject_code)] = entry_rejections.get(str(reject_code), 0) + 1
             return
         if res:
+            if entry_plan is not None and entry_plan.confidence_notional_pct is not None:
+                lane.counters["confidence_scaled_entries"] = (
+                    lane.counters.get("confidence_scaled_entries", 0) + 1
+                )
             if is_rapid_reentry or prior_same_closed:
                 lane.counters["rapid_reentries_admitted"] = (
                     lane.counters.get("rapid_reentries_admitted", 0) + 1

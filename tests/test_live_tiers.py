@@ -6571,3 +6571,167 @@ def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
     assert breakdown["exit_reserve_rpm_remaining"] == 100
     assert run.status["entry_repegs_total"] == 0
     assert run.status["passive_entry_fills_total"] == 0
+
+
+def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 12 live confidence sizing defaults False, caps TIER_3=1, and bounds TIER_1/TIER_2."""
+    assert pf.TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED is False
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    assert pf.is_live_dynamic_confidence_sizing_enabled() is False
+
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100.00")
+    sim.set_price("IONQ", "25.00")
+    _, lane = _live_farm(tmp_path / "live_w12", sim)
+    assert lane.live_execution_enabled is False
+    lane.equity_verified_at = time.time()
+
+    # 1. Default False: confidence-scaled origin held silently and refused at broker_submit.
+    held = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="RTH",
+        now_s=time.time(),
+        client_order_id="conf-default-off",
+        origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+        entry_authority="OPERATOR_CONFIRMED",
+        confidence_risk_pct=Decimal("0.0050"),
+        confidence_notional_pct=Decimal("0.18"),
+        symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+    )
+    assert held is None and sim.mutating_call_count == 0
+
+    req_10 = LimitOrderRequest(
+        symbol="NVDA",
+        qty=10,
+        side=OrderSide.BUY,
+        limit_price=100.05,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(PermissionError, match="TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false"):
+        lane.broker_submit(
+            req_10,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+            entry_price=Decimal("100.05"),
+            symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+        )
+
+    # 2. Opt-in enabled: TIER_3 strictly capped qty == 1; MICRO_LIVE origin remains qty == 1;
+    #    over-notional at broker_submit fails closed; valid TIER_1 x DECISIVE_TIER_S scales > 1.
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    assert pf.is_live_dynamic_confidence_sizing_enabled() is True
+
+    with pytest.raises(PermissionError, match="TIER_3_SMALL_CAP_OR_WIDE_SPREAD requires qty == 1"):
+        lane.broker_submit(
+            req_10,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+            entry_price=Decimal("25.00"),
+            symbol_quality_tier="TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+        )
+
+    # Over-notional (> 20% equity = $20,000 on $100,000 equity) fails closed at choke point.
+    req_oversized = LimitOrderRequest(
+        symbol="NVDA",
+        qty=250,
+        side=OrderSide.BUY,
+        limit_price=100.05,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(PermissionError, match="exceeds"):
+        lane.broker_submit(
+            req_oversized,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+            entry_price=Decimal("100.05"),
+            stop_price=Decimal("98.55"),
+            live_max_notional_pct=Decimal("0.18"),
+            symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+        )
+
+    t3_res = lane.submit_guarded_entry(
+        symbol="IONQ",
+        side="LONG",
+        ref_price=Decimal("25.00"),
+        session="RTH",
+        now_s=time.time(),
+        client_order_id="conf-t3-cap1",
+        origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+        entry_authority="OPERATOR_CONFIRMED",
+        confidence_risk_pct=Decimal("0.0025"),
+        confidence_notional_pct=Decimal("0.05"),
+        symbol_quality_tier="TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    )
+    assert t3_res is not None and t3_res["qty"] == 1
+
+    t1_res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="RTH",
+        now_s=time.time(),
+        client_order_id="conf-t1-scaled",
+        origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+        entry_authority="OPERATOR_CONFIRMED",
+        confidence_risk_pct=Decimal("0.0050"),
+        confidence_notional_pct=Decimal("0.18"),
+        symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+    )
+    assert t1_res is not None and 1 < t1_res["qty"] <= 180
+    assert Decimal(str(t1_res["qty"])) * Decimal("100.05") <= Decimal("0.20") * lane.start_equity
+    assert lane.counters["confidence_scaled_live_entries"] == 2
+
+    # 3. Micro-live origin still hard-enforces qty == 1 even when confidence sizing is True.
+    req_micro_2 = LimitOrderRequest(
+        symbol="NVDA",
+        qty=2,
+        side=OrderSide.BUY,
+        limit_price=100.05,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(PermissionError, match="qty must equal 1"):
+        lane.broker_submit(
+            req_micro_2,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            micro_live_1share=True,
+            entry_origin=f"{pf.MICRO_LIVE_ORIGIN_PREFIX}EARLY_EP",
+        )
+
+    # 4. Decision engine + portfolio notional cap check on LIVE.
+    tier_s = {
+        "admitted": True,
+        "decisive_confidence_score": Decimal("92"),
+        "confidence_tier": "DECISIVE_TIER_S",
+        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+    }
+    capped_res = pf.resolve_dynamic_confidence_sizing(
+        tier_s,
+        environment="LIVE",
+        lane_profile=lane.profile,
+        equity=Decimal("100000"),
+        current_open_notional_usd=Decimal("55000"),
+    )
+    assert capped_res["admitted"] is True
+    assert capped_res["max_notional_pct"] == Decimal("0.05")
+    full_res = pf.resolve_dynamic_confidence_sizing(
+        tier_s,
+        environment="LIVE",
+        lane_profile=lane.profile,
+        equity=Decimal("100000"),
+        current_open_notional_usd=Decimal("60000"),
+    )
+    assert full_res["admitted"] is False
+    assert "LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED" in full_res["disarm_reasons"]
+
+    # 5. Live supervisor systemd unit keeps LIVE_EXECUTION_ENABLED=false & appends opt-in env.
+    unit = (
+        Path(__file__).resolve().parents[1] / "docker" / "systemd" / "tier0-live-supervisor.service"
+    ).read_text(encoding="utf-8")
+    assert "LIVE_EXECUTION_ENABLED=false" in unit
+    assert "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true" in unit
+    assert "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60" in unit
