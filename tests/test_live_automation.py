@@ -11348,3 +11348,48 @@ def test_wave12e_broker_owned_native_stop_fill_and_latest_close_cause_regression
     assert guard_behind.triggered is False
     assert guard_behind.stop < Decimal("100.08")
     assert all(px < 100.08 for px in beh_broker.replaced)
+
+
+def test_open_bounded_duckdb_retries_transient_readonly_config_race(tmp_path: Path) -> None:
+    """Brief read_only=True connection does not fail concurrent read_only=False opener."""
+    import threading
+    import time as _time
+
+    import duckdb
+
+    from tier0_sota.live.paper_farm import _is_transient_duckdb_config_race, open_bounded_duckdb
+
+    assert _is_transient_duckdb_config_race(
+        duckdb.ConnectionException(
+            "Connection Error: Can't open a connection to same database file "
+            "with a different configuration than existing connections"
+        )
+    )
+    assert _is_transient_duckdb_config_race(duckdb.ConnectionException("unrelated error")) is False
+
+    db_path = tmp_path / "readonly_race.duckdb"
+    with open_bounded_duckdb(db_path, read_only=False) as init_conn:
+        init_conn.execute("CREATE TABLE t (x INTEGER)")
+        init_conn.execute("INSERT INTO t VALUES (42)")
+
+    ro_opened = threading.Event()
+    ro_err: list[BaseException] = []
+
+    def _hold_readonly() -> None:
+        try:
+            with open_bounded_duckdb(db_path, read_only=True) as ro_conn:
+                ro_conn.execute("SELECT x FROM t").fetchone()
+                ro_opened.set()
+                _time.sleep(0.05)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            ro_err.append(exc)
+            ro_opened.set()
+
+    holder = threading.Thread(target=_hold_readonly, daemon=True)
+    holder.start()
+    assert ro_opened.wait(timeout=5.0)
+    with open_bounded_duckdb(db_path, read_only=False) as rw_conn:
+        assert rw_conn.execute("SELECT x FROM t").fetchone() == (42,)
+    holder.join(timeout=5.0)
+    assert not holder.is_alive()
+    assert ro_err == []
