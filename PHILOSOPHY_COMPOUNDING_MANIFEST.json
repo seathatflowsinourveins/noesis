@@ -227,6 +227,7 @@
         "Z:\\sota-data\\manifests\\prewall_h109_falsification_dossier.json",
         "Z:\\sota-data\\manifests\\h119_prewall_dossier.json",
         "Z:\\sota-data\\manifests\\h120_prewall_dossier.json",
+        "Z:\\sota-data\\manifests\\h121_prewall_dossier.json",
         "Z:\\sota-data\\manifests\\sim_tod_rvol_prewall_study.json",
         "Z:\\sota-data\\manifests\\persymbol_e2e_2020_2026_manifest.json",
         "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
@@ -238,6 +239,7 @@
         "just test tests/test_starred_frontier_landscape.py",
         "just test tests/test_prewall_h109.py",
         "just test tests/test_h120_study.py",
+        "just test tests/test_h121_study.py",
         "just test tests/test_extreme_mover_calibration.py",
         "just test tests/test_nonstop_compounding_loop.py",
         "just z3",
@@ -250,6 +252,50 @@
       "mcp_lane": ".claude/mcp-lanes/paper.mcp.json",
       "status": "ungated_continuous_compounding",
       "accounts": ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002"],
+      "paper_lane_handbook_variants": {
+        "ALPACA_PA1": {
+          "lane_id": "L1_ORB_BURST",
+          "handbook_variant": "AGGRESSIVE_ORB_BURST_AUTO_LEVERAGE",
+          "risk_per_trade_pct": 0.009,
+          "max_notional_pct": 0.75,
+          "rev_vote_exit": 3,
+          "stall_secs": 45.0,
+          "profit_lock_mid": 0.50,
+          "profit_lock_high": 0.65,
+          "reentry_cooldown_secs": 30.0,
+          "trailing_modify_cadence_secs": 0.75
+        },
+        "ALPACA_PA2": {
+          "lane_id": "L2_STRUCTURAL_TREND",
+          "handbook_variant": "STRUCTURAL_AVWAP_CATALYST_RUNNER",
+          "risk_per_trade_pct": 0.005,
+          "max_notional_pct": 0.35,
+          "rev_vote_exit": 3,
+          "stall_secs": 60.0,
+          "profit_lock_mid": 0.55,
+          "profit_lock_high": 0.70,
+          "reentry_cooldown_secs": 45.0,
+          "trailing_modify_cadence_secs": 1.0
+        },
+        "ALPACA_PA3": {
+          "lane_id": "L3_AVWAP_TIGHT_LOCK",
+          "handbook_variant": "TIGHT_LOSSLESS_CLIMAX_REVERSE_HEDGE",
+          "risk_per_trade_pct": 0.004,
+          "max_notional_pct": 0.25,
+          "rev_vote_exit": 2,
+          "stall_secs": 30.0,
+          "profit_lock_mid": 0.60,
+          "profit_lock_high": 0.75,
+          "reentry_cooldown_secs": 25.0,
+          "trailing_modify_cadence_secs": 0.60
+        },
+        "IBKR_DU_4002": {
+          "venue_profile": "IBKR_PAPER_4002",
+          "port": 4002,
+          "max_rpm": 3000,
+          "paper_only": true
+        }
+      },
       "upstream_stack": [
         "nautilus_trader",
         "alpaca-py",
