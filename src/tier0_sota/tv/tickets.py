@@ -1862,6 +1862,20 @@ def _build_order_level_row(
         else b_row.get("min_trailing_pct"),
         min_val=0.0,
     ) or float(trail_spec["non_noise_min_trail_pct"])
+    raw_mf_summary = e.get("multifeed_signals_summary") or b_row.get("multifeed_signals_summary")
+    multifeed_signals_summary: dict[str, Any] = (
+        dict(raw_mf_summary) if isinstance(raw_mf_summary, Mapping) else {}
+    )
+    multifeed_conviction_boost = _opt_float(
+        e.get("multifeed_conviction_boost")
+        if e.get("multifeed_conviction_boost") is not None
+        else b_row.get("multifeed_conviction_boost"),
+        min_val=0.0,
+    )
+    if multifeed_conviction_boost is None and multifeed_signals_summary:
+        multifeed_conviction_boost = _opt_float(
+            multifeed_signals_summary.get("multifeed_conviction_boost"), min_val=0.0
+        )
     row |= {
         "potential_category": potential_category,
         "calibrated_category": cal_cat,
@@ -1875,6 +1889,8 @@ def _build_order_level_row(
         "avwap_trigger_price": avwap_trigger_price,
         "reversal_trigger_price": reversal_trigger_price,
         "min_trailing_pct": eff_min_trail,
+        "multifeed_conviction_boost": multifeed_conviction_boost or 0.0,
+        "multifeed_signals_summary": multifeed_signals_summary,
         "technicals": technicals_dict,
         "early_detection": (
             dict(raw_ed)
@@ -1913,6 +1929,8 @@ def _build_order_level_row(
             "entry_trigger_price": entry_trigger_price,
             "avwap_trigger_price": avwap_trigger_price,
             "reversal_trigger_price": reversal_trigger_price,
+            "multifeed_conviction_boost": multifeed_conviction_boost or 0.0,
+            "multifeed_signals_summary": multifeed_signals_summary,
         },
         "technical_alignment_score": tech_align_score,
         "early_ignition_detected": early_ignition_detected,
@@ -3401,6 +3419,28 @@ def _build_symbol_order_card(
             )
             or float(levels["fast_sell_rev"])
         ),
+        "multifeed_conviction_boost": (
+            card_mf_boost := _opt_float(
+                row.get("multifeed_conviction_boost")
+                if row.get("multifeed_conviction_boost") is not None
+                else sym_ctx.get("multifeed_conviction_boost"),
+                min_val=0.0,
+            )
+            or 0.0
+        ),
+        "multifeed_signals_summary": (
+            card_mf_summary := (
+                dict(raw_mf_card)
+                if isinstance(
+                    (
+                        raw_mf_card := row.get("multifeed_signals_summary")
+                        or sym_ctx.get("multifeed_signals_summary")
+                    ),
+                    Mapping,
+                )
+                else {}
+            )
+        ),
         "technicals": card_technicals,
         "early_detection": card_early_det,
         "session_order_presets": _ensure_symbol_session_order_presets(
@@ -3439,6 +3479,8 @@ def _build_symbol_order_card(
             "entry_trigger_price": card_entry_trig,
             "avwap_trigger_price": card_avwap_trig,
             "reversal_trigger_price": card_rev_trig,
+            "multifeed_conviction_boost": card_mf_boost,
+            "multifeed_signals_summary": card_mf_summary,
         },
         "technical_alignment_score": ta_score,
         "early_ignition_detected": early_ign,
@@ -5773,6 +5815,15 @@ def build_tv_watchlist_sync_payload(
                 "entry_trigger_price": r.get("entry_trigger_price"),
                 "avwap_trigger_price": r.get("avwap_trigger_price"),
                 "reversal_trigger_price": r.get("reversal_trigger_price"),
+                "multifeed_conviction_boost": _opt_float(
+                    r.get("multifeed_conviction_boost"), min_val=0.0
+                )
+                or 0.0,
+                "multifeed_signals_summary": (
+                    dict(r["multifeed_signals_summary"])
+                    if isinstance(r.get("multifeed_signals_summary"), Mapping)
+                    else {}
+                ),
                 "technical_alignment_score": r.get("technical_alignment_score"),
                 "tv_technicals_rating": r.get("tv_technicals_rating"),
                 "tv_technicals_score": r.get("tv_technicals_score"),
@@ -7067,6 +7118,15 @@ def run_preset_setup_automation(
                 ),
                 "oversold_climax_confirmed": bool(e.get("oversold_climax_confirmed") is True),
                 "avwap_reclaim": bool(e.get("avwap_reclaim") is True),
+                "multifeed_conviction_boost": _opt_float(
+                    e.get("multifeed_conviction_boost"), min_val=0.0
+                )
+                or 0.0,
+                "multifeed_signals_summary": (
+                    dict(e["multifeed_signals_summary"])
+                    if isinstance(e.get("multifeed_signals_summary"), Mapping)
+                    else {}
+                ),
             }
             payload["momentum_trigger_reason"] = trig_reason
             if side == "SELL":

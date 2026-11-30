@@ -56,6 +56,18 @@ from tier0_sota import risk as rk
 _NY_TZ = ZoneInfo("America/New_York")
 VIX_PROXY_SYMBOL: str = "VIXY"
 DEFAULT_PIN_SYMBOLS: tuple[str, ...] = ("SOXL", "SOXS", "TQQQ", "SQQQ")
+FLAGSHIP_LIQUID_SYMBOLS: tuple[str, ...] = (
+    "TQQQ",
+    "SQQQ",
+    "SOXL",
+    "SOXS",
+    "NVDA",
+    "MU",
+    "AMD",
+    "TSLA",
+    "QQQ",
+    "SPY",
+)
 DEFAULT_EARLY_MOVER_TUNING_FILENAME = "early_mover_tuning_manifest.json"
 EARLY_MOVER_TUNING_MAX_AGE_HOURS = 168.0
 OVERNIGHT_SEED_SYMBOLS: tuple[str, ...] = (
@@ -816,6 +828,14 @@ def _reconcile_causal_macro_regime(
     """Reconcile causal intraday 1m benchmark regime with daily-vs-prev_close & VIXY context."""
     daily_core_vals = (spy_daily_mv, qqq_daily_mv, soxx_daily_mv)
     has_all_daily_core = all(v is not None for v in daily_core_vals)
+    mean_daily = (
+        ((spy_daily_mv + qqq_daily_mv + soxx_daily_mv) / 3.0)
+        if has_all_daily_core
+        and spy_daily_mv is not None
+        and qqq_daily_mv is not None
+        and soxx_daily_mv is not None
+        else 0.0
+    )
     all_daily_green = (
         has_all_daily_core
         and spy_daily_mv is not None
@@ -824,12 +844,14 @@ def _reconcile_causal_macro_regime(
         and spy_daily_mv > 0.0
         and qqq_daily_mv > 0.0
         and soxx_daily_mv > 0.0
-        and ((spy_daily_mv + qqq_daily_mv + soxx_daily_mv) / 3.0) >= 0.25
+        and mean_daily >= 0.25
     )
     core_intraday_vals = (spy_intraday_mv, qqq_intraday_mv, soxx_intraday_mv)
-    intraday_nonfading = min(core_intraday_vals) >= -0.05 and (sum(core_intraday_vals) / 3.0) > 0.0
+    mean_intraday = sum(core_intraday_vals) / 3.0
+    intraday_nonfading = min(core_intraday_vals) >= -0.05 and mean_intraday > 0.0
     rsp_agrees_green = rsp_daily_mv is None or rsp_daily_mv > 0.0
     vix_calm_or_falling = vix_proxy_daily_pct is None or vix_proxy_daily_pct <= 1.0
+    vix_strongly_confirming = vix_proxy_daily_pct is None or vix_proxy_daily_pct <= 0.0
 
     if raw_intraday_regime == -1 and all_daily_green:
         return (
@@ -868,36 +890,59 @@ def _reconcile_causal_macro_regime(
         and sess != "CLOSED"
         and all(bm in regime_ready for bm in CORE_REGIME_BENCHMARKS)
         and all_daily_green
-        and intraday_nonfading
-        and rsp_agrees_green
-        and vix_calm_or_falling
     ):
         rsp_note = f", RSP {rsp_daily_mv:+.2f}%" if rsp_daily_mv is not None else ""
         vix_note = f", VIXY {vix_proxy_daily_pct:+.2f}%" if vix_proxy_daily_pct is not None else ""
-        return (
-            1,
-            "RISK_ON_EXPANSION",
-            (
-                f"RISK_ON_EXPANSION: Unanimous green benchmarks vs prev_close "
-                f"with intraday follow-through "
-                f"(SPY {spy_daily_mv:+.2f}%/{spy_intraday_mv:+.2f}%, "
-                f"QQQ {qqq_daily_mv:+.2f}%/{qqq_intraday_mv:+.2f}%, "
-                f"SOXX {soxx_daily_mv:+.2f}%/{soxx_intraday_mv:+.2f}%{rsp_note}{vix_note}; "
-                f"basis={regime_basis})."
-            ),
-        )
-    if raw_intraday_regime == 0 and all_daily_green and (sum(core_intraday_vals) / 3.0) < -0.10:
-        return (
-            0,
-            "INTRADAY_GAP_FADE_IN_GREEN_TAPE",
-            (
-                f"INTRADAY_GAP_FADE_IN_GREEN_TAPE: Daily vs prev_close GREEN "
-                f"(SPY {spy_daily_mv:+.2f}%, QQQ {qqq_daily_mv:+.2f}%, SOXX {soxx_daily_mv:+.2f}%) "
-                f"while intraday momentum faded (SPY {spy_intraday_mv:+.2f}%, "
-                f"QQQ {qqq_intraday_mv:+.2f}%, SOXX {soxx_intraday_mv:+.2f}%); "
-                "held NEUTRAL(0) pending intraday reclaim."
-            ),
-        )
+        if mean_daily >= 0.75 and rsp_agrees_green and vix_strongly_confirming:
+            if mean_intraday < -0.50:
+                return (
+                    0,
+                    "INTRADAY_GAP_FADE_IN_GREEN_TAPE",
+                    (
+                        f"INTRADAY_GAP_FADE_IN_GREEN_TAPE: Strong daily GREEN "
+                        f"(mean {mean_daily:+.2f}%: SPY {spy_daily_mv:+.2f}%, "
+                        f"QQQ {qqq_daily_mv:+.2f}%, SOXX {soxx_daily_mv:+.2f}%"
+                        f"{rsp_note}{vix_note}) "
+                        f"while intraday pulled back {mean_intraday:+.2f}% (< -0.50%); "
+                        "held NEUTRAL(0) pending intraday reclaim."
+                    ),
+                )
+            return (
+                1,
+                "RISK_ON_EXPANSION",
+                (
+                    f"RISK_ON_EXPANSION: Strong green tape confirmed "
+                    f"(mean {mean_daily:+.2f}%: SPY {spy_daily_mv:+.2f}%, "
+                    f"QQQ {qqq_daily_mv:+.2f}%, SOXX {soxx_daily_mv:+.2f}%{rsp_note}{vix_note}; "
+                    f"intraday mean {mean_intraday:+.2f}% >= -0.50%; basis={regime_basis})."
+                ),
+            )
+        if intraday_nonfading and rsp_agrees_green and vix_calm_or_falling:
+            return (
+                1,
+                "RISK_ON_EXPANSION",
+                (
+                    f"RISK_ON_EXPANSION: Unanimous green benchmarks vs prev_close "
+                    f"with intraday follow-through "
+                    f"(SPY {spy_daily_mv:+.2f}%/{spy_intraday_mv:+.2f}%, "
+                    f"QQQ {qqq_daily_mv:+.2f}%/{qqq_intraday_mv:+.2f}%, "
+                    f"SOXX {soxx_daily_mv:+.2f}%/{soxx_intraday_mv:+.2f}%{rsp_note}{vix_note}; "
+                    f"basis={regime_basis})."
+                ),
+            )
+        if mean_intraday < -0.10:
+            return (
+                0,
+                "INTRADAY_GAP_FADE_IN_GREEN_TAPE",
+                (
+                    f"INTRADAY_GAP_FADE_IN_GREEN_TAPE: Daily vs prev_close GREEN "
+                    f"(SPY {spy_daily_mv:+.2f}%, QQQ {qqq_daily_mv:+.2f}%, "
+                    f"SOXX {soxx_daily_mv:+.2f}%) "
+                    f"while intraday momentum faded (SPY {spy_intraday_mv:+.2f}%, "
+                    f"QQQ {qqq_intraday_mv:+.2f}%, SOXX {soxx_intraday_mv:+.2f}%); "
+                    "held NEUTRAL(0) pending intraday reclaim."
+                ),
+            )
     return (
         0,
         "MIXED_OR_TRANSITIONAL",
@@ -972,47 +1017,138 @@ def _compute_causal_trigger_points(
 
 
 def _select_balanced_top_k(scored: Sequence[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
-    """Rank deterministically by score while reserving tail slots for unrepresented SOTA setups."""
+    """Rank deterministically by score while preserving flagship movers & SOTA setups."""
     ordered = sorted(scored, key=lambda r: (-float(r["score"]), str(r["symbol"])))
     cap = max(1, int(top_k))
     selected = list(ordered[:cap])
-    if len(ordered) <= cap or cap < 6:
+    if len(ordered) <= cap:
         return selected
 
     selected_syms = {str(r["symbol"]) for r in selected}
-    max_reserve = min(3, cap // 4)
     reserves: list[dict[str, Any]] = []
+    reserve_syms: set[str] = set()
+    max_flagship_reserve = min(4, max(1, cap // 3))
+    for cand in ordered:
+        if len(reserves) >= max_flagship_reserve:
+            break
+        sym = str(cand["symbol"])
+        if sym in selected_syms or sym in reserve_syms:
+            continue
+        if bool(cand.get("flagship_top_k_eligible")):
+            reserves.append(cand)
+            reserve_syms.add(sym)
 
-    def _add_if_missing(predicate: Callable[[Mapping[str, Any]], bool], limit: int = 1) -> None:
-        if any(predicate(r) for r in selected):
-            return
-        added = 0
-        for cand in ordered:
-            if len(reserves) >= max_reserve or added >= limit:
-                break
-            sym = str(cand["symbol"])
-            if sym in selected_syms or sym in {str(x["symbol"]) for x in reserves}:
-                continue
-            if predicate(cand):
-                reserves.append(cand)
-                added += 1
+    if cap >= 6:
+        max_total_reserve = min(len(reserves) + 3, max(len(reserves), cap // 2))
 
-    _add_if_missing(lambda r: str(r.get("side") or "") == "SELL", limit=1)
-    _add_if_missing(
-        lambda r: (
-            str(r.get("potential_category") or "")
-            in {"OVERSOLD_CLIMAX_REVERSAL", "AVWAP_RECLAIM_PULLBACK"}
-        ),
-        limit=1,
-    )
-    _add_if_missing(lambda r: str(r.get("liquidity_tier") or "") == "LARGE_CAP_LIQUID", limit=1)
+        def _add_if_missing(predicate: Callable[[Mapping[str, Any]], bool], limit: int = 1) -> None:
+            if any(predicate(r) for r in selected) or any(predicate(r) for r in reserves):
+                return
+            added = 0
+            for cand in ordered:
+                if len(reserves) >= max_total_reserve or added >= limit:
+                    break
+                sym = str(cand["symbol"])
+                if sym in selected_syms or sym in reserve_syms:
+                    continue
+                if predicate(cand):
+                    reserves.append(cand)
+                    reserve_syms.add(sym)
+                    added += 1
+
+        _add_if_missing(lambda r: str(r.get("side") or "") == "SELL", limit=1)
+        _add_if_missing(
+            lambda r: (
+                str(r.get("potential_category") or "")
+                in {"OVERSOLD_CLIMAX_REVERSAL", "AVWAP_RECLAIM_PULLBACK"}
+            ),
+            limit=1,
+        )
+        _add_if_missing(
+            lambda r: str(r.get("liquidity_tier") or "") in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"},
+            limit=1,
+        )
 
     if not reserves:
         return selected
-    keep_head = selected[: cap - len(reserves)]
-    merged = [*keep_head, *reserves]
+    keep_head = [r for r in selected if bool(r.get("flagship_top_k_eligible"))]
+    non_flagship_head = [r for r in selected if not bool(r.get("flagship_top_k_eligible"))]
+    slots_for_non_flagship = max(0, cap - len(keep_head) - len(reserves))
+    merged = [*keep_head, *non_flagship_head[:slots_for_non_flagship], *reserves]
     merged.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
-    return merged
+    return merged[:cap]
+
+
+def _compute_multifeed_conviction_fusion(
+    enriched: Mapping[str, Any],
+) -> tuple[float, dict[str, Any]]:
+    """Fuse FINRA TRF, OPRA UOA/GEX, News/FiscalAI & SEC PIT into a bounded [0, 25] boost."""
+    trf_ratio = max(0.0, _f(enriched.get("darkpool_trf_ratio"), 0.0))
+    trf_block = max(0.0, _f(enriched.get("trf_block_ratio"), 0.0))
+    lit_iso = max(0.0, _f(enriched.get("lit_iso_sweep_ratio"), 0.0))
+    trf_pts = (
+        min(7.0, trf_ratio * 8.0 + trf_block * 6.0 + lit_iso * 8.0)
+        if (trf_ratio > 0.0 or trf_block > 0.0 or lit_iso > 0.0)
+        else 0.0
+    )
+
+    uoa_active = bool(enriched.get("uoa_active"))
+    uoa_vol_oi = max(0.0, _f(enriched.get("uoa_vol_oi_ratio"), 0.0))
+    raw_gex = enriched.get("net_dealer_gex_usd")
+    has_gex = raw_gex is not None and abs(_f(raw_gex, 0.0)) > 0.0
+    opra_pts = min(
+        7.0,
+        (3.0 if uoa_active else 0.0) + min(3.0, uoa_vol_oi * 0.75) + (1.0 if has_gex else 0.0),
+    )
+
+    news_cnt = max(0, int(enriched.get("catalyst_news_24h_count") or 0))
+    news_pts = min(5.5, math.log1p(news_cnt) * 2.5) if news_cnt > 0 else 0.0
+
+    sec_score = max(0.0, _f(enriched.get("sec_catalyst_score"), 0.0))
+    sec_pts = min(5.5, sec_score * 1.1) if sec_score > 0.0 else 0.0
+
+    boost = round(min(25.0, trf_pts + opra_pts + news_pts + sec_pts), 2)
+    active_feeds: list[str] = []
+    if trf_pts > 0.0:
+        active_feeds.append("finra_trf")
+    if opra_pts > 0.0:
+        active_feeds.append("opra_uoa_gex")
+    if news_pts > 0.0:
+        active_feeds.append("alpaca_news_fiscal_ai")
+    if sec_pts > 0.0:
+        active_feeds.append("sec_edgar_pit")
+
+    summary: dict[str, Any] = {
+        "multifeed_conviction_boost": boost,
+        "feeds_confirming_count": len(active_feeds),
+        "active_feeds": active_feeds,
+        "pit_safe": True,
+        "finra_trf": {
+            "active": trf_pts > 0.0,
+            "score_component": round(trf_pts, 2),
+            "darkpool_trf_ratio": enriched.get("darkpool_trf_ratio"),
+            "trf_block_ratio": enriched.get("trf_block_ratio"),
+            "lit_iso_sweep_ratio": enriched.get("lit_iso_sweep_ratio"),
+        },
+        "opra_options": {
+            "active": opra_pts > 0.0,
+            "score_component": round(opra_pts, 2),
+            "uoa_active": uoa_active,
+            "uoa_vol_oi_ratio": enriched.get("uoa_vol_oi_ratio"),
+            "net_dealer_gex_usd": enriched.get("net_dealer_gex_usd"),
+        },
+        "alpaca_news_fiscal_ai": {
+            "active": news_pts > 0.0,
+            "score_component": round(news_pts, 2),
+            "catalyst_news_24h_count": news_cnt,
+        },
+        "sec_edgar_pit": {
+            "active": sec_pts > 0.0,
+            "score_component": round(sec_pts, 2),
+            "sec_catalyst_score": round(sec_score, 3),
+        },
+    }
+    return boost, summary
 
 
 def _extract_symbol_min_trails(doc: Mapping[str, Any]) -> dict[str, float]:
@@ -1911,14 +2047,17 @@ class ExtremeMoverScanner:
 
         def _prio_key(
             item: tuple[str, dict[str, Any]],
-        ) -> tuple[int, int, float, float, float, str]:
+        ) -> tuple[int, int, float, int, float, float, str]:
             sym, m = item
+            mv_abs = abs(_f(m.get("move"), 0.0))
             is_prio = 0 if sym in prio else 1
+            is_active_flagship = 0 if (sym in FLAGSHIP_LIQUID_SYMBOLS and mv_abs >= 3.0) else 1
             is_leader = 0 if sym in TECHNICAL_BREAKOUT_LEADER_SYMBOLS else 1
             return (
                 is_prio,
+                is_active_flagship,
+                -mv_abs,
                 is_leader,
-                -abs(_f(m.get("move"), 0.0)),
                 -_f(m.get("volume"), 0.0),
                 -_f(m.get("trade_count"), 0.0),
                 sym,
@@ -2376,9 +2515,11 @@ class ExtremeMoverScanner:
                 parts = list(pool.map(_fetch_chunk, chunks))
 
         parsed_all: dict[str, dict[str, Any]] = {}
-        adv_targets: set[str] = {
-            p.strip().upper() for p in self.pin_symbols if p and p.strip()
-        } | set(EQUITY_BENCHMARKS)
+        adv_targets: set[str] = (
+            {p.strip().upper() for p in self.pin_symbols if p and p.strip()}
+            | set(EQUITY_BENCHMARKS)
+            | set(FLAGSHIP_LIQUID_SYMBOLS)
+        )
         adv_targets.add(VIX_PROXY_SYMBOL)
 
         for part in parts:
@@ -2433,6 +2574,7 @@ class ExtremeMoverScanner:
                 intra_open_pct = (((px / dopen) - 1.0) * 100.0) if dopen > 0.0 else None
                 vwap_dist_pct = (((px / dvwap) - 1.0) * 100.0) if dvwap > 0.0 else None
                 dollar_vol = px * dvol
+                is_flagship = sym in FLAGSHIP_LIQUID_SYMBOLS
                 is_large_cap_liquid = (
                     px >= 10.0
                     and dollar_vol >= 10_000_000.0
@@ -2440,9 +2582,17 @@ class ExtremeMoverScanner:
                 )
                 is_qual = (
                     px >= self.early_mover_min_price
-                    and dvol >= 100_000.0
                     and dollar_vol >= self.early_mover_min_dollar_vol
-                    and (abs(daily_pct) >= 3.0 or (is_large_cap_liquid and abs(daily_pct) >= 1.5))
+                    and (
+                        (
+                            dvol >= 100_000.0
+                            and (
+                                abs(daily_pct) >= 3.0
+                                or (is_large_cap_liquid and abs(daily_pct) >= 1.5)
+                            )
+                        )
+                        or (is_flagship and px >= 10.0 and abs(daily_pct) >= 1.5)
+                    )
                 )
                 if is_qual:
                     adv_targets.add(sym)
@@ -2595,7 +2745,16 @@ class ExtremeMoverScanner:
             large_cap_early_ok = (
                 is_large_cap_liquid and 1.5 <= abs(daily_pct) < 25.0 and tod_rvol >= 1.5
             )
-            if (early_move_ok or large_cap_early_ok) and vwap_aligned and spread_ok_early:
+            flagship_early_ok = (
+                sym in FLAGSHIP_LIQUID_SYMBOLS
+                and 3.0 <= abs(daily_pct) < 25.0
+                and dollar_vol >= self.early_mover_min_dollar_vol
+            )
+            if (
+                (early_move_ok or large_cap_early_ok or flagship_early_ok)
+                and vwap_aligned
+                and spread_ok_early
+            ):
                 open_expand = (
                     3.0
                     if intra_open_pct is not None
@@ -2638,6 +2797,13 @@ class ExtremeMoverScanner:
         top_early_pool: list[dict[str, Any]] = list(early_candidates[:15])
         seen_early = {r["symbol"] for r in top_early_pool}
         if len(early_candidates) > 15:
+            flagship_early = [
+                r
+                for r in early_candidates
+                if r["symbol"] in FLAGSHIP_LIQUID_SYMBOLS
+                and abs(float(r["daily_change_pct"])) >= 3.0
+                and r["symbol"] not in seen_early
+            ]
             sell_early = [
                 r for r in early_candidates if r["side"] == "SELL" and r["symbol"] not in seen_early
             ]
@@ -2646,7 +2812,7 @@ class ExtremeMoverScanner:
                 for r in early_candidates
                 if r.get("liquidity_tier") == "LARGE_CAP_LIQUID" and r["symbol"] not in seen_early
             ]
-            inject_early = [*sell_early[:2], *lc_early[:2]]
+            inject_early = [*flagship_early[:3], *sell_early[:2], *lc_early[:2]]
             if inject_early:
                 keep_n = max(1, 15 - len(inject_early))
                 merged_early: list[dict[str, Any]] = []
@@ -2823,7 +2989,9 @@ class ExtremeMoverScanner:
         tuned_weights: dict[str, float] = dict(tuning_cfg["weights"])
         tuning_run_id = str(tuning_cfg["tuning_run_id"])
         overnight_seeds = (
-            (*OVERNIGHT_SEED_SYMBOLS, *DEFAULT_PIN_SYMBOLS) if sess == "OVERNIGHT" else ()
+            (*OVERNIGHT_SEED_SYMBOLS, *DEFAULT_PIN_SYMBOLS)
+            if sess == "OVERNIGHT"
+            else (FLAGSHIP_LIQUID_SYMBOLS if sess != "CLOSED" else ())
         )
         raw_cands = self._discover_raw(
             include_screener=(sess != "CLOSED"),
@@ -2833,8 +3001,14 @@ class ExtremeMoverScanner:
         full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = (
             self._sweep_full_market_movers(now, sess, feed)
         )
-        # Inject top liquid (>= min_price) whole-market movers (including SHORT & large-cap) into
-        # raw_cands so warrant-clogged or single-side screener responses never hide balanced setups.
+        # Inject liquid (>= min_price) whole-market movers (SHORT, flagship & large-cap)
+        # into raw_cands so warrant/micro-cap sweeps never hide flagship leaders like TQQQ.
+        flagship_sweep = [
+            r
+            for r in (*early_stage_top, *full_market_top)
+            if r.get("symbol") in FLAGSHIP_LIQUID_SYMBOLS
+            and abs(_f(r.get("daily_change_pct"), 0.0)) >= 3.0
+        ]
         sell_sweep = [
             r
             for r in (*early_stage_top, *full_market_top)
@@ -2847,14 +3021,20 @@ class ExtremeMoverScanner:
         ]
         liquid_sweep_hits: list[dict[str, Any]] = []
         seen_sweep_syms: set[str] = set()
-        for row in (*early_stage_top, *sell_sweep[:6], *lc_sweep[:6], *full_market_top):
+        for row in (
+            *flagship_sweep,
+            *early_stage_top,
+            *sell_sweep[:6],
+            *lc_sweep[:6],
+            *full_market_top,
+        ):
             if _f(row.get("last_price"), 0.0) < self.min_price:
                 continue
             s_sym = str(row["symbol"])
             if s_sym not in seen_sweep_syms:
                 seen_sweep_syms.add(s_sym)
                 liquid_sweep_hits.append(row)
-        for row in liquid_sweep_hits[:32]:
+        for row in liquid_sweep_hits[:36]:
             s_sym = str(row["symbol"])
             rec = raw_cands.setdefault(
                 s_sym,
@@ -2875,7 +3055,15 @@ class ExtremeMoverScanner:
                 rec["tags"].append("full_market_sweep")
 
         pins = {p.strip().upper() for p in self.pin_symbols if p.strip()}
-        priority_enrichment = sorted(pins | set(overnight_seeds))
+        flagship_movers = {
+            f_sym
+            for f_sym in FLAGSHIP_LIQUID_SYMBOLS
+            if abs(_f((sweep_snap_meta.get(f_sym) or {}).get("daily_change_pct"), 0.0)) >= 3.0
+            and _f((sweep_snap_meta.get(f_sym) or {}).get("dollar_vol"), 0.0) >= self.min_dollar_vol
+        }
+        priority_enrichment = sorted(
+            pins | flagship_movers | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
+        )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
         bars_map, trf_stats = self._enrich_sip(
             sorted(cands),
@@ -3266,10 +3454,20 @@ class ExtremeMoverScanner:
                 and dollar_vol >= 10_000_000.0
                 and (sm.get("spread_bps") is None or float(sm["spread_bps"]) <= 35.0)
             )
+            is_flagship_liquid = sym in FLAGSHIP_LIQUID_SYMBOLS
+            flagship_top_k_eligible = bool(
+                is_flagship_liquid and abs(mv) >= 3.0 and dollar_vol >= self.min_dollar_vol
+            )
             liquidity_tier = (
-                "LARGE_CAP_LIQUID"
-                if is_large_cap_liquid
-                else ("INSTITUTIONAL_GE10" if px >= self.min_price else "SMALLCAP_EARLY_1_TO_10")
+                "FLAGSHIP_LIQUID"
+                if flagship_top_k_eligible
+                else (
+                    "LARGE_CAP_LIQUID"
+                    if is_large_cap_liquid
+                    else (
+                        "INSTITUTIONAL_GE10" if px >= self.min_price else "SMALLCAP_EARLY_1_TO_10"
+                    )
+                )
             )
             watch_tier = (
                 "EXTREME_READY"
@@ -3542,6 +3740,8 @@ class ExtremeMoverScanner:
                     "reversal_confirmed": bool(peak_confirmed or oversold_climax_confirmed),
                     "lower_wick_ratio": lower_wick_ratio,
                     "technical_breakout_leader": is_tech_breakout_leader,
+                    "is_flagship_liquid": is_flagship_liquid,
+                    "flagship_top_k_eligible": flagship_top_k_eligible,
                     "liquidity_tier": liquidity_tier,
                     "setup_archetype": archetype,
                     "setup_signal": setup_signal,
@@ -3651,6 +3851,12 @@ class ExtremeMoverScanner:
                 },
             )
             enriched = row | opra | cat | sec_cat | {"rank": i}
+            mf_boost, mf_summary = _compute_multifeed_conviction_fusion(enriched)
+            base_score = round(_f(row["score"], 0.0), 2)
+            enriched["base_score"] = base_score
+            enriched["multifeed_conviction_boost"] = mf_boost
+            enriched["multifeed_signals_summary"] = mf_summary
+            enriched["score"] = round(base_score + mf_boost, 2)
             if bool(opra.get("uoa_active")) or int(cat.get("catalyst_news_24h_count") or 0) > 0:
                 enriched["calibrated_category"] = _classify_calibrated_category(
                     symbol=sym,
@@ -3698,10 +3904,16 @@ class ExtremeMoverScanner:
                 reason_parts.append(f"News({int(cat['catalyst_news_24h_count'])})")
             if _f(sec_cat.get("sec_catalyst_score"), 0.0) > 0.0:
                 reason_parts.append(f"SEC({_f(sec_cat['sec_catalyst_score'], 0.0):.1f})")
+            if mf_boost > 0.0:
+                reason_parts.append(f"MultiFeed(+{mf_boost:.1f})")
             reason_parts.append(f"Macro:{regime_substate}")
             enriched["market_feed_reason"] = regime_reason
             enriched["ranking_reason"] = " | ".join(reason_parts)
             entries.append(enriched)
+
+        entries.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
+        for idx_rank, entry_row in enumerate(entries, 1):
+            entry_row["rank"] = idx_rank
 
         def _attach_sweep_reasons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             out_rows: list[dict[str, Any]] = []
@@ -4019,6 +4231,12 @@ def build_live_lane_preset_bundle(
                 "corp_action_flag": row.get("corp_action_flag"),
                 "sec_catalyst_score": _f(row.get("sec_catalyst_score"), 0.0),
                 "sec_catalyst_summary": row.get("sec_catalyst_summary"),
+                "multifeed_conviction_boost": _f(row.get("multifeed_conviction_boost"), 0.0),
+                "multifeed_signals_summary": (
+                    dict(row["multifeed_signals_summary"])
+                    if isinstance(row.get("multifeed_signals_summary"), Mapping)
+                    else {}
+                ),
                 "shortable": bool(row.get("shortable")),
                 "easy_to_borrow": bool(row.get("easy_to_borrow")),
                 "lossless_trailing": {
