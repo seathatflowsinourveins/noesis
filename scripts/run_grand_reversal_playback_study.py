@@ -329,12 +329,12 @@ def compute_symbol_causal_features(
     df = df.with_columns(
         et_expr.alias("ts_ny"),
         et_expr.dt.date().alias("ny_day"),
-        (
-            et_expr.dt.hour().cast(pl.Int32) * 60 + et_expr.dt.minute().cast(pl.Int32)
-        ).alias("minute_et"),
-        (
-            et_expr.dt.hour().cast(pl.Int32) * 60 + et_expr.dt.minute().cast(pl.Int32) + 1
-        ).alias("close_m"),
+        (et_expr.dt.hour().cast(pl.Int32) * 60 + et_expr.dt.minute().cast(pl.Int32)).alias(
+            "minute_et"
+        ),
+        (et_expr.dt.hour().cast(pl.Int32) * 60 + et_expr.dt.minute().cast(pl.Int32) + 1).alias(
+            "close_m"
+        ),
     )
     day_rth_close = {
         d: disc.xnys_rth_close_minute_et(d)
@@ -571,14 +571,12 @@ def compute_symbol_causal_features(
             ((c("c") - c("vwap")).abs() / c("vwap").clip(lower_bound=1e-6))
             / c("natr_frac").clip(lower_bound=1e-4)
         ).alias("vwap_dist_natr"),
-        (
-            (c("h") >= c("_prior_h15"))
-            & ((c("clv") < -0.10) | (c("cvd") < c("_prior_cvd_max15")))
-        ).fill_null(False).alias("bearish_clv_div"),
-        (
-            (c("l") <= c("_prior_l15"))
-            & ((c("clv") > 0.10) | (c("cvd") > c("_prior_cvd_min15")))
-        ).fill_null(False).alias("bullish_clv_div"),
+        ((c("h") >= c("_prior_h15")) & ((c("clv") < -0.10) | (c("cvd") < c("_prior_cvd_max15"))))
+        .fill_null(False)
+        .alias("bearish_clv_div"),
+        ((c("l") <= c("_prior_l15")) & ((c("clv") > 0.10) | (c("cvd") > c("_prior_cvd_min15"))))
+        .fill_null(False)
+        .alias("bullish_clv_div"),
     )
 
     # MTF alignment votes (1m / 5m / 15m / 1h) in direction of move_from_open_pct
@@ -771,9 +769,7 @@ def _simulate_reversal_trade_lossless(
             lock_r = 0.05  # BE + fee lock
 
         if lock_r is not None:
-            cand_stop = (
-                entry_px + lock_r * risk_px if rev_sign > 0 else entry_px - lock_r * risk_px
-            )
+            cand_stop = entry_px + lock_r * risk_px if rev_sign > 0 else entry_px - lock_r * risk_px
             stop_px = max(stop_px, cand_stop) if rev_sign > 0 else min(stop_px, cand_stop)
 
         # If VWAP reconciled and trailing locked >= +0.5R, take profit if price closes past VWAP
@@ -1262,12 +1258,8 @@ def _evaluate_early_breakpoint_and_eb(
     # Empirical-Bayes shrinkage k_prior calibration via chronological split-half OOS RMSE
     # Prior rate = global RICH cohort baseline hit_1r_rate
     rich_ign = [ev for ev in all_ign if ev["scarcity_tier"] == "RICH"]
-    prior_hit1r = (
-        sum(1 for e in rich_ign if e["hit_1r"]) / len(rich_ign) if rich_ign else 0.35
-    )
-    prior_surv = (
-        sum(1 for e in rich_ign if e["surv_60m"]) / len(rich_ign) if rich_ign else 0.70
-    )
+    prior_hit1r = sum(1 for e in rich_ign if e["hit_1r"]) / len(rich_ign) if rich_ign else 0.35
+    prior_surv = sum(1 for e in rich_ign if e["surv_60m"]) / len(rich_ign) if rich_ign else 0.70
     eb_sweep: list[dict[str, Any]] = []
     for k_prior in (5, 10, 15, 20, 30, 50):
         sq_errs_1r: list[float] = []
@@ -1772,17 +1764,13 @@ def _evaluate_nvda_observational_postwall(
                 ext_natr_up >= app_cfg["vwap_dist_natr_min"]
                 and ext_r_up >= app_cfg["vwap_dist_r_min"]
                 and (
-                    rsi_i >= app_cfg["rsi_overbought_min"]
-                    or bvr_i >= app_cfg["bar_vol_ratio_min"]
+                    rsi_i >= app_cfg["rsi_overbought_min"] or bvr_i >= app_cfg["bar_vol_ratio_min"]
                 )
             )
             app_long = (
                 ext_natr_dn >= app_cfg["vwap_dist_natr_min"]
                 and ext_r_dn >= app_cfg["vwap_dist_r_min"]
-                and (
-                    rsi_i <= app_cfg["rsi_oversold_max"]
-                    or bvr_i >= app_cfg["bar_vol_ratio_min"]
-                )
+                and (rsi_i <= app_cfg["rsi_oversold_max"] or bvr_i >= app_cfg["bar_vol_ratio_min"])
             )
             clx_short = (
                 ext_natr_up >= rev_cfg["vwap_dist_natr_min"]

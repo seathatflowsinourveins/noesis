@@ -2174,9 +2174,7 @@ def _compute_first_hint_opportunity_enrichment(
                 natr_pct=Decimal(
                     str(round(min(0.50, max(0.0, _safe_finite(row.get("natr_pct")) or 0.015)), 6))
                 ),
-                mtf_alignment_score=Decimal(
-                    str(round(min(100.0, max(0.0, mtf_score or 50.0)), 4))
-                ),
+                mtf_alignment_score=Decimal(str(round(min(100.0, max(0.0, mtf_score or 50.0)), 4))),
                 intervals_available_count=int(pb_stats["mtf_intervals_available"]),
                 tod_rvol=Decimal(str(round(max(0.0, eff_tod), 4))),
                 bar_vol_ratio=Decimal(str(round(max(0.0, bvr), 4))),
@@ -5767,9 +5765,8 @@ def _build_volume_breakpoint_payload(
 
     sess_u = active_session.strip().upper()
     pm_break = sess_u == "PRE_MARKET" and (bvr_v >= pm_bvr or tod_v >= pm_tod) and vz_v >= pm_vz
-    rth_break = (
-        sess_u == "RTH"
-        and ((bvr_v >= rth_bvr and tod_v >= rth_tod) or (bvr_v >= 3.0 and vz_v >= rth_vz))
+    rth_break = sess_u == "RTH" and (
+        (bvr_v >= rth_bvr and tod_v >= rth_tod) or (bvr_v >= 3.0 and vz_v >= rth_vz)
     )
     general_break = tod_v >= 2.5 and (bvr_v >= 3.0 or vbr_v >= 1.8) and abs(chg) >= 1.5
     extreme_bp = bool(
@@ -6105,11 +6102,14 @@ def build_grand_market_ranking(
             if dvol_m is not None:
                 dollar_vol = dvol_m * 1_000_000.0
         spread_bps = _safe_finite(row.get("spread_bps"))
-        chg = _safe_finite(
-            row.get("daily_change_pct")
-            if row.get("daily_change_pct") is not None
-            else row.get("session_move_pct")
-        ) or 0.0
+        chg = (
+            _safe_finite(
+                row.get("daily_change_pct")
+                if row.get("daily_change_pct") is not None
+                else row.get("session_move_pct")
+            )
+            or 0.0
+        )
 
         hist_ctx = (
             dict(raw_hc)
@@ -6243,21 +6243,18 @@ def build_grand_market_ranking(
         is_disarmed = bool(disarm_reasons)
         raw_prod = max(
             1e-6,
-            (conf_score / 100.0)
-            * (opp_qual_score / 100.0)
-            * per_sym_qual
-            * credibility,
+            (conf_score / 100.0) * (opp_qual_score / 100.0) * per_sym_qual * credibility,
         )
         if is_disarmed:
             conf_tier = "DISARMED_FALSE_ALARM"
-            grand_score = round(min(49.0, (raw_prod ** 0.55) * 60.0), 2)
+            grand_score = round(min(49.0, (raw_prod**0.55) * 60.0), 2)
         else:
             conf_tier = (
                 "DECISIVE_TIER_S"
                 if conf_score >= 85.0
                 else ("CONFIDENT_TIER_A" if conf_score >= 70.0 else "APPROACHING_WATCH")
             )
-            grand_score = round(min(100.0, max(0.0, (raw_prod ** 0.55) * 100.0)), 2)
+            grand_score = round(min(100.0, max(0.0, (raw_prod**0.55) * 100.0)), 2)
 
         ex_raw = str(row.get("exchange") or row.get("tv_exchange") or "NASDAQ").strip().upper()
         tv_ex = _TV_EXCHANGE_MAP.get(ex_raw, "NASDAQ")
@@ -6368,9 +6365,7 @@ def build_grand_market_ranking(
             "at_reversal_count": len(tracks["at_decisive_reversal"]),
             "approaching_reversal_count": len(tracks["approaching_reversal_point"]),
             "extreme_vol_max_leverage_eligible_count": sum(
-                1
-                for r in all_ranked
-                if bool(r["auto_leverage_plan"].get("max_leverage_eligible"))
+                1 for r in all_ranked if bool(r["auto_leverage_plan"].get("max_leverage_eligible"))
             ),
             "disarmed_count": len(disarmed_candidates),
             "primary_focus_symbol": top_candidates[0]["symbol"] if top_candidates else None,

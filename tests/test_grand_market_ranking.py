@@ -192,9 +192,7 @@ def test_mtf_volume_playback_strict_causal_pit_and_scarcity() -> None:
     with pytest.raises(disc.PreWallViolationError):
         disc.evaluate_symbol_mtf_volume_playback(post_df, symbol="NVDA")
     with pytest.raises(disc.PreWallViolationError):
-        disc.evaluate_symbol_mtf_volume_playback(
-            post_df, symbol="NVDA", fail_closed_postwall=False
-        )
+        disc.evaluate_symbol_mtf_volume_playback(post_df, symbol="NVDA", fail_closed_postwall=False)
 
 
 def test_causal_decisive_reversal_state_classification() -> None:
@@ -659,3 +657,169 @@ def test_load_grand_reversal_playback_thresholds_pit_guard(tmp_path: pathlib.Pat
     refused = scanner.load_grand_reversal_playback_thresholds(postwall_study)
     assert refused["pm_bar_vol_ratio_min"] == 3.0
     assert refused["k_prior"] == 15.0
+
+
+def test_grand_market_ranking_e2e_scanner_to_paper_tickets_and_mcp(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """E2E: scanner.build_grand_market_ranking -> paper_farm -> tickets -> nautilus_mcp_server."""
+    import scripts.nautilus_mcp_server as mcp_srv
+
+    from tier0_sota.live import paper_farm
+    from tier0_sota.tv import tickets
+
+    manifests = tmp_path / "manifests"
+    tv_pack = manifests / "tv_sota_pack"
+    manifests.mkdir(parents=True)
+    tv_pack.mkdir(parents=True)
+
+    now_utc = datetime(2026, 10, 15, 13, 15, tzinfo=UTC)
+    candidates = [
+        {
+            "symbol": "NVDA",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 140.0,
+            "dollar_vol": 250_000_000.0,
+            "spread_bps": 4.0,
+            "daily_change_pct": 6.5,
+            "session": "PRE_MARKET",
+            "tod_rvol": 4.2,
+            "bar_vol_ratio": 4.5,
+            "vol_zscore": 3.4,
+            "vol_buildup_ratio": 2.9,
+            "hidden_volume_ratio": 2.3,
+            "darkpool_trf_ratio": 0.56,
+            "natr_pct": 0.021,
+            "is_flagship_liquid": True,
+            "mtf_aligned_count": 5,
+            "mtf_summary": {
+                "mtf_alignment_score": 92.0,
+                "intervals_aligned_long": 5,
+                "intervals_aligned_short": 0,
+                "intervals_available_count": 5,
+            },
+            "extreme_early_vol_breakpoint": True,
+            "extreme_mover_eligible": True,
+            "historical_context": {
+                "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                "n_ignition_events": 30,
+                "n_reconcile_events": 12,
+                "ignition_1r_hit_rate": 0.62,
+                "ignition_stop_survival_rate": 0.85,
+                "reconcile_reversal_hit_rate": 0.71,
+            },
+        },
+        {
+            "symbol": "AMD",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 165.0,
+            "dollar_vol": 140_000_000.0,
+            "spread_bps": 5.5,
+            "daily_change_pct": 4.2,
+            "session": "PRE_MARKET",
+            "tod_rvol": 2.8,
+            "bar_vol_ratio": 2.7,
+            "vol_zscore": 2.2,
+            "natr_pct": 0.018,
+            "extreme_mover_eligible": True,
+            "reversal_convergence": {
+                "reversal_stage": "APPROACHING_REVERSAL_POINT",
+                "reversal_direction": "SHORT",
+                "reversal_proximity_score": 76.0,
+                "vwap_dist_natr": 1.85,
+                "reconcile_level_px": 161.2,
+                "reconcile_distance_pct": 2.3,
+                "reconcile_confidence": 0.72,
+                "auto_reverse_ready": False,
+            },
+            "historical_context": {
+                "historical_edge_tier": "MIXED_POSITIVE_WINRATE",
+                "n_ignition_events": 20,
+                "n_reconcile_events": 8,
+            },
+        },
+        {
+            "symbol": "MU",
+            "exchange": "NASDAQ",
+            "side": "BUY",
+            "last_price": 98.0,
+            "dollar_vol": 120_000_000.0,
+            "spread_bps": 6.0,
+            "daily_change_pct": 2.1,
+            "session": "PRE_MARKET",
+            "tod_rvol": 2.4,
+            "extreme_mover_eligible": True,
+            "historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+        },
+    ]
+
+    grand_path = manifests / "grand_market_ranking_manifest.json"
+    grand_doc = scanner.build_grand_market_ranking(
+        candidates,
+        market_indicator_mtf_sync={"mtf_sync_state": "STRONG_LONG"},
+        macro_regime=1,
+        active_session="PRE_MARKET",
+        universe_scanned=11200,
+        generated_at_utc=now_utc.isoformat(),
+        output_path=grand_path,
+    )
+    assert grand_doc["summary"]["primary_focus_symbol"] == "NVDA"
+    assert grand_doc["paper_only"] is True
+    assert grand_doc["live_execution_enabled"] is False
+    assert grand_doc["risk_kernel_sha256"] == EXPECTED_RISK_SHA256
+
+    movers_path = manifests / "live_whole_market_movers_manifest.json"
+    movers_doc = {
+        "schema_version": "tier0.whole-market-movers.v2",
+        "generated_at_utc": now_utc.isoformat(),
+        "active_session": "PRE_MARKET",
+        "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": 18.0},
+        "entries": candidates,
+        "first_hint_summary": {"eligible_count": 2},
+        "first_hint_unusual_volume_movers": [candidates[0], candidates[1]],
+        "grand_market_ranking": grand_doc,
+    }
+    movers_path.write_text(json.dumps(movers_doc, indent=2), encoding="utf-8")
+
+    # 1) Paper farm ingestion quarantines disarmed MU and keeps NVDA grand-ranking fields.
+    paper_rows = paper_farm._paper_scanner_rows(movers_doc, {})
+    assert paper_rows["MU"]["extreme_mover_eligible"] is False
+    assert paper_rows["NVDA"]["auto_leverage_plan"]["resolved_symbol"] == "NVDL"
+    assert paper_rows["NVDA"]["lossless_protection"]["unprotected_shares_count"] == 0
+
+    # 2) TV tickets pack consumes grand_market_ranking and emits watchlists & TvAlertV1 alerts.
+    tickets.refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=tv_pack,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=now_utc,
+    )
+    wl_txt = (tv_pack / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
+    assert "###00_GRAND_RANK_TOP_DECISIVE" in wl_txt
+    assert "###02_DECISIVE_REVERSAL_WATCH" in wl_txt
+    assert "NASDAQ:NVDA" in wl_txt
+    assert "NASDAQ:MU" not in wl_txt
+
+    bp = json.loads((tv_pack / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
+    assert bp["primary_focus_symbol"] == "NASDAQ:NVDA"
+    alerts_doc = json.loads((tv_pack / "tv_grand_rank_alerts.json").read_text(encoding="utf-8"))
+    assert alerts_doc["alerts_count"] >= 2
+    assert alerts_doc["live_execution_enabled"] is False
+    assert alerts_doc["unprotected_shares_count"] == 0
+
+    # 3) FastMCP snapshot reads confined manifests & surfaces unified Grand Ranking + sync status.
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    snap = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
+    assert snap["ok"] is True
+    assert snap["read_only"] is True
+    assert snap["broker_calls"] == 0
+    assert snap["live_execution_enabled"] is False
+    assert snap["grand_market_ranking"]["present"] is True
+    assert snap["grand_market_ranking"]["summary"]["primary_focus_symbol"] == "NVDA"
+    assert snap["decisive_summary"]["primary_focus_symbol"] == "NVDA"
+    assert snap["approaching_reversals"][0]["symbol"] == "AMD"
+    assert snap["tv_sync_status"]["grand_rank_alerts_count"] == alerts_doc["alerts_count"]
+    assert snap["tv_sync_status"]["zero_cdp"] is True

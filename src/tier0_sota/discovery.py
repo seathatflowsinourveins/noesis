@@ -4824,8 +4824,10 @@ def evaluate_causal_decisive_reversal_state(
 
     up = _compute_upstream_reversal_indicators(feat, natr_fallback=float(natrs[-1]))
     natr_eff = max(1e-4, float(up["natr_frac"]))
-    stop_cap = 0.0150 if sess_last in {"PRE_MARKET", "AFTER_HOURS"} else (
-        0.0100 if sess_last == "CLOSED" else 0.0200
+    stop_cap = (
+        0.0150
+        if sess_last in {"PRE_MARKET", "AFTER_HOURS"}
+        else (0.0100 if sess_last == "CLOSED" else 0.0200)
     )
 
     ci = float(closes[-1])
@@ -4875,9 +4877,8 @@ def evaluate_causal_decisive_reversal_state(
         else:
             w_k = max((hk - max(ok, ck)) / rng_k, (min(ok, ck) - lk) / rng_k)
         wick_ratios.append(w_k)
-        if (
-            float(bvrs[k]) >= float(climax_vol_ratio)
-            or float(vzs[k]) >= float(climax_vol_zscore_min)
+        if float(bvrs[k]) >= float(climax_vol_ratio) or float(vzs[k]) >= float(
+            climax_vol_zscore_min
         ):
             climax_bars.append(k)
 

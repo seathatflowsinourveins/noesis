@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 37,
+    "total_adrs": 38,
     "counts_by_status": {
-      "accepted": 33,
+      "accepted": 34,
       "superseded": 4
     },
     "supersession_edges": [
@@ -232,7 +232,8 @@
         "ADR-0026",
         "ADR-0027",
         "ADR-0028",
-        "ADR-0035"
+        "ADR-0035",
+        "ADR-0041"
       ],
       "L10": [
         "ADR-0001",
@@ -246,7 +247,8 @@
         "ADR-0034",
         "ADR-0035",
         "ADR-0038",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0041"
       ],
       "L11": [
         "ADR-0001",
@@ -294,7 +296,8 @@
         "ADR-0015",
         "ADR-0025",
         "ADR-0026",
-        "ADR-0028"
+        "ADR-0028",
+        "ADR-0041"
       ],
       "L3": [
         "ADR-0001",
@@ -327,7 +330,8 @@
         "ADR-0036",
         "ADR-0037",
         "ADR-0038",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0041"
       ],
       "L5": [
         "ADR-0001",
@@ -344,7 +348,8 @@
         "ADR-0036",
         "ADR-0037",
         "ADR-0038",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0041"
       ],
       "L6": [
         "ADR-0001",
@@ -377,7 +382,8 @@
         "ADR-0028",
         "ADR-0029",
         "ADR-0032",
-        "ADR-0033"
+        "ADR-0033",
+        "ADR-0041"
       ],
       "L8": [
         "ADR-0001",
@@ -400,12 +406,13 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0034"
+        "ADR-0034",
+        "ADR-0041"
       ]
     },
-    "fitness_bound_accepted_ratio": "33/33",
+    "fitness_bound_accepted_ratio": "34/34",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "7ca2ec6f72f4d73579f693dab947cba2311d8693181e8c7efbc32b147e5449c0"
+    "corpus_sha256": "814228af28d65a39ccc0d1e06b4d42d52cb5ffd475a8bcb80ad61b9279b594ae"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -697,7 +704,8 @@
         "docs/adr/ADR-0036.md",
         "docs/adr/ADR-0037.md",
         "docs/adr/ADR-0038.md",
-        "docs/adr/ADR-0039.md"
+        "docs/adr/ADR-0039.md",
+        "docs/adr/ADR-0041.md"
       ]
     },
     "L7": {
@@ -1098,6 +1106,7 @@
     "docs/adr/ADR-0037.md",
     "docs/adr/ADR-0038.md",
     "docs/adr/ADR-0039.md",
+    "docs/adr/ADR-0041.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1153,6 +1162,7 @@
     "scripts/remote/setup_noesis_wsl_remote_host.sh",
     "scripts/run_compounding_reflection.py",
     "scripts/run_early_mover_compounding.py",
+    "scripts/run_grand_reversal_playback_study.py",
     "scripts/run_h109_prewall_study.py",
     "scripts/run_h110_prewall_study.py",
     "scripts/run_h111_prewall_study.py",
@@ -1218,6 +1228,7 @@
     "tests/test_extreme_mover_calibration.py",
     "tests/test_formal_and_evals.py",
     "tests/test_github_landing_governance.py",
+    "tests/test_grand_market_ranking.py",
     "tests/test_grand_reset_kit.py",
     "tests/test_h111_pit_panel.py",
     "tests/test_h112_study.py",
@@ -1239,6 +1250,7 @@
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
+    "tests/test_mtf_volume_auto_leverage.py",
     "tests/test_multi_runtime_convergence.py",
     "tests/test_nonstop_compounding_loop.py",
     "tests/test_paper_lane_strategy_assignment.py",

@@ -1485,3 +1485,40 @@ def test_wave12_adr0039_and_sota_decisive_engine_metadata() -> None:
     assert w12["zero_cdp_9223"] is True
     assert w12["zero_tou_scrapers"] is True
     assert w12["semi_auto_confirmed"] is False
+
+
+def test_wave13_adr0041_and_sota_grand_ranking_metadata() -> None:
+    """Verify ADR-0041 and SOTA_STARRED_AND_BEYOND_MANIFEST Wave 13 Grand Ranking metadata."""
+    from scripts.sync_manifest import validate_adr_frontmatter_and_sections
+
+    adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    assert "ADR-0041" in adrs
+    fm, _body = adrs["ADR-0041"]
+    assert fm.status == "accepted"
+
+    sota = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    w13 = sota["grand_market_ranking_reversal_tv_sync_wave13"]
+    assert w13["authoritative_adr"] == "ADR-0041"
+    assert w13["grand_market_ranking_schema"] == "tier0.grand-market-ranking.v1"
+    assert w13["tv_grand_rank_alerts_schema"] == "tier0.tv-grand-rank-alerts.v1"
+    assert w13["prewall_playback_study"]["cutoff_iso"] == "2026-10-15"
+    assert (
+        w13["prewall_playback_study"]["six_gate_cpcv_verdict_standalone_climax_entries"]
+        == "DISCARD"
+    )
+    assert w13["prewall_playback_study"]["nvda_postwall_diagnostic"]["observational_only"] is True
+    assert (
+        w13["prewall_playback_study"]["nvda_postwall_diagnostic"]["excluded_from_calibration"]
+        is True
+    )
+    assert w13["nautilus_engine_mcp_tools_count"] == 12
+    assert w13["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
+    assert w13["paper_only"] is True
+    assert w13["live_execution_enabled"] is False
+    assert w13["semi_auto_confirmed"] is False
+    assert w13["qty"] == 1
+    assert w13["unprotected_shares_count"] == 0
+    assert w13["zero_cdp_9223"] is True
+    assert w13["zero_tou_scrapers"] is True
