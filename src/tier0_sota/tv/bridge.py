@@ -1646,9 +1646,12 @@ def stage_first_hint_top_candidates(
     venue: str = "IBKR",
     venue_profile: str | None = None,
     live_intake: bool = False,
+    min_decisive_score: float = 70.0,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Stage top First-Hint unusual-volume movers through strict TvAlertV1 validation."""
+    """Stage top decisive First-Hint movers through strict TvAlertV1 validation & disarm."""
+    from tier0_sota.live.scanner import evaluate_decisive_moment_and_quality
+
     if top_n < 1:
         raise ValueError(f"top_n must be >= 1, got {top_n}")
     vu = venue.strip().upper()
@@ -1658,7 +1661,7 @@ def stage_first_hint_top_candidates(
         raise ValueError(f"Missing watchlist/movers manifest: {watchlist_path}")
 
     movers_doc = _load_watchlist_manifest(watchlist_path) or {}
-    candidates = _extract_first_hint_candidates(movers_doc)[:top_n]
+    candidates = _extract_first_hint_candidates(movers_doc)
     resolved_vp = (
         venue_profile.strip().upper() if venue_profile else _resolve_default_paper_venue_profile(vu)
     )
@@ -1667,13 +1670,69 @@ def stage_first_hint_top_candidates(
     manifest_regime: int | None = None
     if isinstance(macro_doc, Mapping) and macro_doc.get("regime") in (-1, 0, 1):
         manifest_regime = int(macro_doc["regime"])
+    raw_mtf_sync = movers_doc.get("market_indicator_mtf_sync")
+    eff_mtf_sync: Mapping[str, Any] | None = (
+        raw_mtf_sync
+        if isinstance(raw_mtf_sync, Mapping)
+        else (
+            {"mtf_sync_state": "STRONG_LONG"}
+            if manifest_regime == 1
+            else ({"mtf_sync_state": "STRONG_SHORT"} if manifest_regime == -1 else None)
+        )
+    )
 
     staged: list[dict[str, Any]] = []
+    disarmed_records: list[dict[str, Any]] = []
     valid_archetypes = frozenset(get_args(_Archetype))
     for row in candidates:
         sym = TvAlertV1._clean_symbol(row["symbol"])
         side_raw = str(row.get("side") or "BUY").strip().upper()
         side_u: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+        computed_dec = evaluate_decisive_moment_and_quality(row, mtf_sync=eff_mtf_sync, side=side_u)
+        explicit_sc = row.get("decisive_confidence_score")
+        dec_score = (
+            float(explicit_sc)
+            if isinstance(explicit_sc, (int, float)) and not isinstance(explicit_sc, bool)
+            else float(computed_dec["decisive_confidence_score"])
+        )
+        dec_reasons = (
+            [str(x) for x in row["disarm_reasons"]]
+            if isinstance(row.get("disarm_reasons"), Sequence)
+            and not isinstance(row.get("disarm_reasons"), (str, bytes))
+            else list(computed_dec["disarm_reasons"])
+        )
+        dec_mode = str(row.get("decisive_setup_mode") or computed_dec["decisive_setup_mode"])
+        conf_tier = str(row.get("confidence_tier") or computed_dec["confidence_tier"])
+        qual_tier = str(row.get("symbol_quality_tier") or computed_dec["symbol_quality_tier"])
+        cash_alloc_raw = row.get("recommended_cash_alloc_pct")
+        cash_alloc_pct = (
+            float(cash_alloc_raw)
+            if isinstance(cash_alloc_raw, (int, float)) and not isinstance(cash_alloc_raw, bool)
+            else float(computed_dec["recommended_cash_alloc_pct"])
+        )
+        spread_val = row.get("spread_bps")
+        if (
+            isinstance(spread_val, (int, float))
+            and not isinstance(spread_val, bool)
+            and float(spread_val) > 35.0
+        ):
+            tok = f"WIDE_SPREAD_NOISE({float(spread_val):.1f}bps)"
+            if tok not in dec_reasons:
+                dec_reasons.append(tok)
+        if dec_score < min_decisive_score or dec_reasons or dec_mode == "DISARMED_FALSE_ALARM":
+            reasons_out = dec_reasons or [
+                f"DECISIVE_SCORE_BELOW_MIN({dec_score:.1f}<{min_decisive_score:g})"
+            ]
+            disarmed_records.append(
+                {
+                    "symbol": sym,
+                    "decisive_confidence_score": round(dec_score, 2),
+                    "reasons": reasons_out,
+                }
+            )
+            continue
+        if len(staged) >= top_n:
+            continue
         raw_px = row.get("trigger_price") or row.get("last_price") or row.get("close")
         if raw_px is None or isinstance(raw_px, bool):
             raise ValueError(f"First-Hint candidate {sym} missing numeric trigger/last price")
@@ -1787,6 +1846,14 @@ def stage_first_hint_top_candidates(
             payload["macro_regime"] = manifest_regime
         if row.get("pair_symbol"):
             payload["pair_symbol"] = str(row["pair_symbol"]).strip().upper()
+        payload["momentum_trigger_reason"] = {
+            "decisive_confidence_score": round(dec_score, 2),
+            "confidence_tier": conf_tier,
+            "decisive_setup_mode": dec_mode,
+            "symbol_quality_tier": qual_tier,
+            "recommended_cash_alloc_pct": round(cash_alloc_pct, 2),
+            "disarm_reasons": dec_reasons,
+        }
 
         staged.append(
             stage_tv_alert_preset(
@@ -1802,6 +1869,9 @@ def stage_first_hint_top_candidates(
     return {
         "ok": True,
         "staged_count": len(staged),
+        "disarmed_false_alarms_count": len(disarmed_records),
+        "disarm_reasons": disarmed_records,
+        "decisive_min_score": float(min_decisive_score),
         "top_n": top_n,
         "venue": vu,
         "semi_auto_confirmed": False,

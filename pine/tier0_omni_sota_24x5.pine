@@ -121,6 +121,9 @@ i_show_ord_hud  = input.bool(true, "Show Copy-Ready Native TV Order Preset HUD (
 i_compact_hud   = input.bool(true, "Compact HUD (BOATS/SIP Delta & Presets 1-4 Without Clutter)", group=grp_sig)
 i_show_mtf      = input.bool(true, "Show MTF (1m/5m/15m/D) Alignment Row", group=grp_sig)
 i_show_bg       = input.bool(true, "Show Subtle Regime / VCP Background Tint", group=grp_sig)
+i_disarm_low_quality_alerts = input.bool(true, "Disarm Low-Quality False-Alarm Alerts", group=grp_sig)
+i_decisive_min_score = input.int(70, "Decisive-Moment Min Quality Score", minval=40, maxval=95, step=5, group=grp_sig)
+i_alert_cooldown_bars = input.int(5, "Decisive Alert Cooldown (Bars)", minval=1, maxval=60, step=1, group=grp_sig)
 
 // ── 3b. Venue Order-Handle Resolver (Exact Engine Parity: >=10% Exit Reserve) ─
 resolve_venue_handle(string vp) =>
@@ -669,6 +672,34 @@ plot(first_hint_uv_ignition ? 1.0 : 0.0, title="T0_PINE_SCREENER_FIRST_HINT", co
 plot(hidden_vol_bull ? 1.0 : 0.0,        title="T0_PINE_SCREENER_DP_ABSORB",  color=color.lime, display=display.data_window)
 plot(peak_confirmed ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   color=color.fuchsia, display=display.data_window)
 
+// Decisive-Moment Quality Engine & False-Alarm Disarmer (causal MTF + UV + structure + cooldown)
+bool omni_mtf_1m_up   = close > ema_slow
+int  omni_mtf_bull_n  = (omni_mtf_1m_up ? 1 : 0) + (mtf_5m_up ? 1 : 0) + (mtf_15m_up ? 1 : 0) + (mtf_1h_up ? 1 : 0) + (mtf_d_up ? 1 : 0)
+int  omni_mtf_bear_n  = 5 - omni_mtf_bull_n
+bool omni_liq_ok      = day_dvol_m >= 5.0 or dollar_vol >= 500000.0
+bool omni_bear_dir    = entered_short or short_rev_raw or peak_confirmed or short_crash_align
+int  omni_mtf_aligned = omni_bear_dir ? omni_mtf_bear_n : omni_mtf_bull_n
+float omni_mtf_pts    = math.min(35.0, omni_mtf_aligned * 7.0)
+float omni_uv_pts     = math.min(25.0, (rvol >= 2.5 ? 12.0 : rvol >= 1.5 ? 7.0 : 0.0) + (vol_buildup_ratio >= i_uv_vel_min ? 7.0 : 0.0) + (hidden_vol_ratio >= 1.8 ? 6.0 : 0.0))
+float omni_struct_pts = (first_hint_uv_ignition or vcp_breakout or ep_momentum_burst or exhaustion_hammer or long_extreme_rev or peak_confirmed or short_crash_align) ? 25.0 : first_hint_vwap_ok ? 12.0 : 0.0
+float omni_reg_pts    = omni_liq_ok ? (eff_regime != 0 ? 15.0 : 10.0) : 0.0
+float decisive_score  = math.min(100.0, omni_mtf_pts + omni_uv_pts + omni_struct_pts + omni_reg_pts)
+
+bool omni_raw_cand    = barstate.isconfirmed and (entered_long or entered_short or first_hint_uv_ignition or peak_confirmed or vcp_breakout or ep_momentum_burst or exhaustion_hammer) and decisive_score >= i_decisive_min_score and omni_liq_ok
+int  bars_since_dec   = ta.barssince(omni_raw_cand[1])
+bool dec_cooldown_ok  = na(bars_since_dec) or bars_since_dec >= i_alert_cooldown_bars
+bool dec_gate_ok      = decisive_score >= i_decisive_min_score and omni_liq_ok and dec_cooldown_ok
+bool alert_disarm_ok  = not i_disarm_low_quality_alerts or dec_gate_ok
+
+bool decisive_long_mover  = barstate.isconfirmed and (entered_long or first_hint_uv_ignition or vcp_breakout or ep_momentum_burst or premarket_ignition) and not (exhaustion_hammer or long_extreme_rev) and dec_gate_ok
+bool decisive_short_mover = barstate.isconfirmed and (entered_short or short_crash_align) and not peak_confirmed and dec_gate_ok
+bool decisive_long_rev    = barstate.isconfirmed and (exhaustion_hammer or long_extreme_rev or hidden_vol_bull) and dec_gate_ok
+bool decisive_short_rev   = barstate.isconfirmed and (peak_confirmed or short_peak_rev) and dec_gate_ok
+int  decisive_signal      = decisive_long_mover ? 2 : decisive_short_mover ? -2 : decisive_long_rev ? 1 : decisive_short_rev ? -1 : 0
+
+plot(decisive_score,         title="T0_PINE_SCREENER_DECISIVE_SCORE",  color=color.yellow, display=display.data_window)
+plot(float(decisive_signal), title="T0_PINE_SCREENER_DECISIVE_SIGNAL", color=color.lime,   display=display.data_window)
+
 bgcolor(i_show_bg ? (eff_regime == -1 ? color.new(color.red, 92) : vcp_coil ? color.new(color.aqua, 94) : na) : na, title="Regime / VCP Tint")
 
 var float last_rth_close = na
@@ -679,7 +710,7 @@ float boats_vs_sip_usd = not na(sip_ref_px) ? close - sip_ref_px : na
 float boats_vs_sip_pct = not na(sip_ref_px) and sip_ref_px > 0 ? ((close - sip_ref_px) / sip_ref_px) * 100.0 : na
 
 // ── 11. Institutional SOTA Status HUD (Top-Right) & Order Preset HUD (Bottom-Right) ─
-var table hud = table.new(position.top_right, 2, 16, border_width=1, border_color=color.new(color.gray, 55))
+var table hud = table.new(position.top_right, 2, 17, border_width=1, border_color=color.new(color.gray, 55))
 var table ord_hud = table.new(position.bottom_right, 2, 14, border_width=1, border_color=color.new(color.gray, 55))
 
 string sess_slot_tag   = not is_24x5_open ? "(0) CLOSED" : is_pre ? "(1) PRE 35bp" : is_rth ? "(2) RTH 0bp" : is_after ? "(3) AH 35bp" : "(4) ON 50bp"
@@ -688,7 +719,7 @@ string delta_sign      = not na(boats_vs_sip_usd) and boats_vs_sip_usd >= 0 ? "+
 string feed_delta_txt  = not is_24x5_open ? ("CLOSED " + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " | SIP " + str.tostring(sip_ref_px, "0.00") : "")) : is_rth ? ("LIVE SIP " + str.tostring(close, "0.00")) : ((is_ext ? "EXT " : "BOATS ") + str.tostring(close, "0.00") + (not na(sip_ref_px) ? " vs SIP " + str.tostring(sip_ref_px, "0.00") + " (" + delta_sign + str.tostring(boats_vs_sip_usd, "0.00") + " / " + delta_sign + str.tostring(boats_vs_sip_pct, "0.00") + "%)" : ""))
 
 if barstate.islast and i_show_diag
-    table.clear(hud, 0, 0, 1, 15)
+    table.clear(hud, 0, 0, 1, 16)
     pair_mode  = is_inverse_etf ? "INVERSE_HEDGE" : is_soxl ? "SOXL_BULL_3X" : is_semi_sym ? "SEMI_LEADER" : "EQUITY_BROAD"
     pair_badge = pair_sym != "" ? " <-> " + pair_sym : ""
     reg_txt    = raw_regime == 1 ? "RISK-ON (+1)" : raw_regime == -1 ? "CRASH DEF (-1)" : "NEUTRAL (0)"
@@ -722,6 +753,8 @@ if barstate.islast and i_show_diag
         if i_show_mtf
             table.cell(hud, 0, 7, "MTF 1m-1D Sync", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
             table.cell(hud, 1, 7, mtf_txt + " · FH=" + str.tostring(first_hint_uv_ignition), bgcolor=first_hint_uv_ignition ? color.new(color.teal, 50) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+        table.cell(hud, 0, 8, "Decisive Gate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 8, str.tostring(decisive_score, "0") + "/100 · Sig=" + str.tostring(decisive_signal) + " " + (dec_gate_ok ? "[DECISIVE]" : i_disarm_low_quality_alerts ? "[DISARMED]" : "[WATCH]"), bgcolor=dec_gate_ok ? color.new(color.green, 60) : color.new(color.gray, 85), text_color=dec_gate_ok ? color.lime : color.silver, text_size=size.small)
     else
         table.cell(hud, 0, 3,  "Market Status", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(hud, 1, 3,  reg_txt + " | VIX " + vix_txt, bgcolor=reg_bg, text_color=color.white, text_size=size.small)
@@ -753,6 +786,8 @@ if barstate.islast and i_show_diag
         table.cell(hud, 0, 15, "1000rpm Rapid", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         rapid_txt = str.tostring(vh.max_rpm, "0") + "rpm (" + str.tostring(vh.cadence_secs, "0.##") + "s) · Re=" + str.tostring(i_cooldown_sec, "0") + "s · PeakRev=" + (peak_confirmed ? "ARMED" : "READY")
         table.cell(hud, 1, 15, rapid_txt,       bgcolor=peak_confirmed ? color.new(color.fuchsia, 55) : color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
+        table.cell(hud, 0, 16, "Decisive Gate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+        table.cell(hud, 1, 16, str.tostring(decisive_score, "0") + "/100 · Sig=" + str.tostring(decisive_signal) + " " + (dec_gate_ok ? "[DECISIVE]" : i_disarm_low_quality_alerts ? "[DISARMED]" : "[WATCH]"), bgcolor=dec_gate_ok ? color.new(color.green, 60) : color.new(color.gray, 85), text_color=dec_gate_ok ? color.lime : color.silver, text_size=size.small)
 
 if barstate.islast and i_show_ord_hud
     table.clear(ord_hud, 0, 0, 1, 13)
@@ -858,11 +893,11 @@ emit_alert_json(string sig_side, float trig_px, float stp_px) =>
         ",\"data_source\":\"tradingview_pine_v6\"}"
     )
 
-if entered_long and standard_minute
+if entered_long and standard_minute and alert_disarm_ok
     alert(emit_alert_json("BUY", entry_px, stop_px), alert.freq_once_per_bar_close)
-if first_hint_uv_ignition and not entered_long and standard_minute
+if first_hint_uv_ignition and not entered_long and standard_minute and alert_disarm_ok
     alert(emit_alert_json("BUY", close, hard_stop(close, 1, auto_init_cap)), alert.freq_once_per_bar_close)
-if entered_short and standard_minute
+if entered_short and standard_minute and alert_disarm_ok
     alert(emit_alert_json("SELL", entry_px, stop_px), alert.freq_once_per_bar_close)
 
 // ── 13. Non-Repainting Alert Conditions (Watchlist & Chart Visual Alerts) ───
@@ -881,3 +916,7 @@ alertcondition(exhaustion_hammer,      title="Tier-0 Stockbee Exhaustion Hammer"
 alertcondition(parabolic_top,          title="Tier-0 Parabolic Exhaustion Top",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PARABOLIC_TOP\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(premarket_ignition,     title="Tier-0 Premarket Early Ignition",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"PREMARKET_EARLY_IGNITION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(peak_hit_exhaustion,    title="Tier-0 Peak-Hit Climax Auto-Reverse", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_long_mover,    title="Tier-0 DECISIVE Extreme Mover LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"DECISIVE_MOVER_LONG\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_short_mover,   title="Tier-0 DECISIVE Extreme Mover SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"CRASH_ALIGNMENT\",\"calibrated_category\":\"DECISIVE_MOVER_SHORT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_long_rev,      title="Tier-0 DECISIVE Reverse Point LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EXHAUSTION_HAMMER\",\"calibrated_category\":\"DECISIVE_REVERSE_LONG\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_short_rev,     title="Tier-0 DECISIVE Reverse Point SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"DECISIVE_REVERSE_SHORT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")

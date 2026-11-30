@@ -59,3 +59,4 @@ receivers:
     webhook_configs:
       - url: http://ntfy:8090/tier0-alerts?template=alertmanager
         send_resolved: true
+        max_alerts: 4

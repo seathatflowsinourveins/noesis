@@ -28,6 +28,9 @@ i_show_hvr  = input.bool(true, "Plot Hidden-Volume Ratio (HVR, Clamped 0-10)", g
 i_show_z    = input.bool(false, "Plot RVOL Z-Score Line", group=grp_dp)
 i_show_hud  = input.bool(true, "Show Volume & Darkpool Proxy HUD (Top-Right)", group=grp_dp)
 i_emit_fh_alert = input.bool(false, "Emit Strict tier0.tv-alert.v1 Webhook JSON on First-Hint/DP Confirm", group=grp_dp)
+i_disarm_low_quality_alerts = input.bool(true, "Disarm Low-Quality False-Alarm Alerts", group=grp_dp)
+i_decisive_min_score = input.int(70, "Decisive-Moment Min Quality Score", minval=40, maxval=95, step=5, group=grp_dp)
+i_alert_cooldown_bars = input.int(5, "Decisive Alert Cooldown (Bars)", minval=1, maxval=60, step=1, group=grp_dp)
 
 // ── Core Volume, Velocity & MTF Confirmation (Non-Repainting) ───────────────
 int htf_idx = barstate.isrealtime ? 1 : 0
@@ -39,6 +42,14 @@ int htf_idx = barstate.isrealtime ? 1 : 0
     lookahead=barmerge.lookahead_off
 )
 rvol_5m = not na(v5_sma) and v5_sma > 0 ? v5_cur / v5_sma : 1.0
+ema_21_dp  = ta.ema(close, 21)
+mtf_1m_up  = close > ema_21_dp
+mtf_5m_up  = request.security(syminfo.tickerid, "5",  close[htf_idx] > ta.ema(close, 21)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+mtf_15m_up = request.security(syminfo.tickerid, "15", close[htf_idx] > ta.ema(close, 21)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+mtf_1h_up  = request.security(syminfo.tickerid, "60", close[htf_idx] > ta.ema(close, 21)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+mtf_d_up   = request.security(syminfo.tickerid, "D",  close[htf_idx] > ta.sma(close, 50)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+int mtf_bull_n = (mtf_1m_up ? 1 : 0) + (mtf_5m_up ? 1 : 0) + (mtf_15m_up ? 1 : 0) + (mtf_1h_up ? 1 : 0) + (mtf_d_up ? 1 : 0)
+int mtf_bear_n = 5 - mtf_bull_n
 
 vol_safe   = nz(volume, 0.0)
 vol_sma    = ta.sma(vol_safe, i_len)
@@ -106,6 +117,25 @@ non_parabolic_dp       = not na(vwap_val) and close <= vwap_val * (1.0 + 2.0 * a
 first_hint_uv_ignition = barstate.isconfirmed and squeeze_contraction and (rvol >= 2.0 or (vol_buildup_ratio >= i_vel_min and rvol >= 1.5)) and liq_ok and vwap_reclaim and non_parabolic_dp
 peak_rev_proxy         = barstate.isconfirmed and (dp_distrib_bear or cvd_bear_div or climax_spike)
 
+// Decisive-Moment False-Alarm Disarmer (0..100 causal quality score + ta.barssince cooldown)
+bool dp_bear_bias      = dp_distrib_bear or cvd_bear_div or (not na(vwap_val) and close < vwap_val and clv < 0.0)
+int  dp_mtf_aligned    = dp_bear_bias ? mtf_bear_n : mtf_bull_n
+float dp_mtf_pts       = math.min(35.0, dp_mtf_aligned * 7.0)
+float dp_uv_pts        = math.min(30.0, (rvol >= 2.5 ? 14.0 : rvol >= 1.8 ? 8.0 : 0.0) + (vol_buildup_ratio >= i_vel_min ? 8.0 : 0.0) + (hidden_vol_ratio >= i_hvr_min ? 8.0 : 0.0))
+float dp_struct_pts    = (vwap_reclaim or dp_absorb_bull or peak_rev_proxy or dp_distrib_bear) ? 20.0 : squeeze_contraction ? 10.0 : 0.0
+float dp_liq_pts       = liq_ok ? 15.0 : 0.0
+float decisive_score   = math.min(100.0, dp_mtf_pts + dp_uv_pts + dp_struct_pts + dp_liq_pts)
+bool dp_raw_candidate  = barstate.isconfirmed and (first_hint_uv_ignition or dp_absorb_bull or uv_ramp or dp_distrib_bear or peak_rev_proxy or cvd_bull_div) and decisive_score >= i_decisive_min_score and liq_ok
+int  bars_since_dp_dec = ta.barssince(dp_raw_candidate[1])
+bool dp_cooldown_ok    = na(bars_since_dp_dec) or bars_since_dp_dec >= i_alert_cooldown_bars
+bool dp_decisive_gate  = decisive_score >= i_decisive_min_score and liq_ok and dp_cooldown_ok
+bool dp_disarm_pass    = not i_disarm_low_quality_alerts or dp_decisive_gate
+bool decisive_long_mover  = barstate.isconfirmed and (first_hint_uv_ignition or uv_ramp) and not dp_absorb_bull and dp_decisive_gate
+bool decisive_short_mover = barstate.isconfirmed and dp_distrib_bear and not climax_spike and not peak_rev_proxy and dp_decisive_gate
+bool decisive_long_rev    = barstate.isconfirmed and (dp_absorb_bull or cvd_bull_div) and dp_decisive_gate
+bool decisive_short_rev   = barstate.isconfirmed and peak_rev_proxy and dp_decisive_gate
+int  decisive_signal      = decisive_long_mover ? 2 : decisive_short_mover ? -2 : decisive_long_rev ? 1 : decisive_short_rev ? -1 : 0
+
 // ── Pane-2 Visualizations & Native Pine Screener Outputs ────────────────────
 hist_col = first_hint_uv_ignition or pre_vol_ignition ? color.aqua : dp_absorb_bull ? color.lime : dp_distrib_bear ? color.maroon : climax_spike ? color.yellow : uv_ramp ? color.aqua : rvol >= i_rvol_hi ? color.teal : color.new(color.gray, 55)
 
@@ -116,6 +146,8 @@ plot(i_show_z ? math.max(-2.0, math.min(10.0, vol_zscore)) : na, "RVOL Z-Score",
 plot(first_hint_uv_ignition ? 1.0 : 0.0, title="T0_PINE_SCREENER_FIRST_HINT", color=color.aqua, display=display.data_window)
 plot(dp_absorb_bull ? 1.0 : 0.0,         title="T0_PINE_SCREENER_DP_ABSORB",  color=color.lime, display=display.data_window)
 plot(peak_rev_proxy ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   color=color.fuchsia, display=display.data_window)
+plot(decisive_score,                     title="T0_PINE_SCREENER_DECISIVE_SCORE",  color=color.yellow, display=display.data_window)
+plot(float(decisive_signal),             title="T0_PINE_SCREENER_DECISIVE_SIGNAL", color=color.lime, display=display.data_window)
 
 hline(1.0, "1.0x Baseline",  color=color.new(color.gray, 65),   linestyle=hline.style_dotted)
 hline(1.8, "1.8x UV Ramp",   color=color.new(color.aqua, 55),   linestyle=hline.style_dashed)
@@ -130,9 +162,9 @@ plotshape(pre_vol_ignition,       title="Premarket Volume Ignition", style=shape
 plotshape(first_hint_uv_ignition, title="First-Hint UV Ignition",    style=shape.labelup,      location=location.bottom, color=color.lime,   text="FH",  textcolor=color.black, size=size.tiny)
 
 // ── Institutional Volume & Darkpool Proxy HUD (Top-Right) ───────────────────
-var table vhud = table.new(position.top_right, 2, 10, border_width=1, border_color=color.new(color.gray, 55))
+var table vhud = table.new(position.top_right, 2, 11, border_width=1, border_color=color.new(color.gray, 55))
 if barstate.islast and i_show_hud
-    table.clear(vhud, 0, 0, 1, 9)
+    table.clear(vhud, 0, 0, 1, 10)
     string state_lbl = first_hint_uv_ignition ? "FIRST-HINT UV IGNITION" : dp_absorb_bull ? "DARKPOOL ABSORB (+)" : dp_distrib_bear ? "DARKPOOL DISTRIB (-)" : vwap_pin_absorb ? "VWAP-PIN CROSS" : climax_spike ? "CLIMAX VOL SPIKE" : uv_ramp ? "UV VELOCITY RAMP" : "NORMAL FLOW"
     color state_bg   = first_hint_uv_ignition ? color.new(color.teal, 35) : dp_absorb_bull ? color.new(color.green, 50) : dp_distrib_bear ? color.new(color.maroon, 45) : vwap_pin_absorb ? color.new(color.teal, 45) : climax_spike ? color.new(color.olive, 45) : uv_ramp ? color.new(color.navy, 45) : color.new(color.gray, 80)
     string cvd_txt   = cvd_bull_div ? "BULL DIV (+)" : cvd_bear_div ? "BEAR DIV (-)" : sess_cvd >= cvd_ema ? "ACCUM (+)" : "DISTRIB (-)"
@@ -157,6 +189,8 @@ if barstate.islast and i_show_hud
     table.cell(vhud, 1, 8, pre_vol_ignition ? "PREMARKET EARLY IGNITION [ACTIVE]" : is_pre ? "PREMARKET WATCH (04:00-09:30 ET)" : "OUTSIDE PREMARKET", bgcolor=pre_vol_ignition ? color.new(color.teal, 45) : color.new(color.gray, 85), text_color=pre_vol_ignition ? color.aqua : color.white, text_size=size.small)
     table.cell(vhud, 0, 9, "First-Hint UV", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(vhud, 1, 9, first_hint_uv_ignition ? "IGNITION [SCREENER=1]" : squeeze_contraction ? "COIL / SQUEEZE READY" : "SCANNING BASE", bgcolor=first_hint_uv_ignition ? color.new(color.green, 55) : squeeze_contraction ? color.new(color.navy, 60) : color.new(color.gray, 85), text_color=first_hint_uv_ignition ? color.lime : color.white, text_size=size.small)
+    table.cell(vhud, 0, 10, "Decisive Gate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(vhud, 1, 10, str.tostring(decisive_score, "0") + "/100 " + (dp_decisive_gate ? "[ARMED]" : i_disarm_low_quality_alerts ? "[DISARMED]" : "[WATCH]"), bgcolor=dp_decisive_gate ? color.new(color.green, 60) : color.new(color.gray, 85), text_color=dp_decisive_gate ? color.lime : color.silver, text_size=size.small)
 
 // ── Strict tier0.tv-alert.v1 Emitter & Non-Repainting Alert Conditions ──────
 dp_is_rth   = ny_mins >= 570 and ny_mins < 960
@@ -204,7 +238,7 @@ emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat) =>
         ",\"data_source\":\"tradingview_pine_v6\"}"
     )
 
-if i_emit_fh_alert and barstate.isconfirmed
+if i_emit_fh_alert and barstate.isconfirmed and dp_disarm_pass
     if first_hint_uv_ignition
         alert(emit_dp_alert_json("BUY", "EARLY_EP_MOMENTUM_BURST", "FIRST_HINT_UV_IGNITION"), alert.freq_once_per_bar_close)
     else if dp_absorb_bull
@@ -220,3 +254,7 @@ alertcondition(vwap_pin_absorb,        title="Tier-0 VWAP-Pin Darkpool Proxy",  
 alertcondition(cvd_bull_div,           title="Tier-0 CVD Bullish Divergence",      message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DARKPOOL_ACCUMULATION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(cvd_bear_div,           title="Tier-0 CVD Bearish Divergence",      message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(pre_vol_ignition,       title="Tier-0 Premarket Volume Ignition",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"PREMARKET_EARLY_IGNITION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_long_mover,    title="Tier-0 DECISIVE Extreme Mover LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"DECISIVE_MOVER_LONG\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_short_mover,   title="Tier-0 DECISIVE Extreme Mover SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"CRASH_ALIGNMENT\",\"calibrated_category\":\"DECISIVE_MOVER_SHORT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_long_rev,      title="Tier-0 DECISIVE Reverse Point LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DECISIVE_REVERSE_LONG\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(decisive_short_rev,     title="Tier-0 DECISIVE Reverse Point SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"DECISIVE_REVERSE_SHORT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")

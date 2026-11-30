@@ -1615,7 +1615,11 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
     verify_paper_environment()
     manifest_dir.mkdir(parents=True, exist_ok=True)
     # DuckDB's exclusive writer lock serializes scheduler invocations and manual cycles.
-    with open_bounded_duckdb(manifest_dir / "paper_farm_runner.duckdb"):
+    with open_bounded_duckdb(
+        manifest_dir / "paper_farm_runner.duckdb",
+        lock_attempts=30,
+        lock_retry_base_sec=0.1,
+    ):
         farm = PaperFarmCoordinator(manifest_dir)
         now = datetime.now(UTC)
         session = engine.classify_us_equity_session_et(int(now.timestamp() * 1e9))

@@ -77,8 +77,40 @@ def test_pine_v6_first_hint_screener_plots_and_invariants() -> None:
         assert 'title="T0_PINE_SCREENER_PEAK_REV"' in src, screener_name
         assert "display=display.data_window" in src, screener_name
 
+    for pine_name in (
+        "tier0_darkpool_uv_buildup.pine",
+        "tier0_market_regime.pine",
+        "tier0_omni_sota_24x5.pine",
+        "tier0_sota_strategy_24x5.pine",
+    ):
+        src = (PINE_DIR / pine_name).read_text(encoding="utf-8")
+        assert "i_disarm_low_quality_alerts" in src, pine_name
+        assert "i_decisive_min_score" in src, pine_name
+        assert "i_alert_cooldown_bars" in src, pine_name
+        assert "ta.barssince" in src, pine_name
+        assert 'title="T0_PINE_SCREENER_DECISIVE_SCORE"' in src, pine_name
+        assert 'title="T0_PINE_SCREENER_DECISIVE_SIGNAL"' in src, pine_name
+        assert "display=display.data_window" in src, pine_name
+
+    for ind_name in ("tier0_omni_sota_24x5.pine", "tier0_darkpool_uv_buildup.pine"):
+        ind_src = (PINE_DIR / ind_name).read_text(encoding="utf-8")
+        for title in (
+            "Tier-0 DECISIVE Extreme Mover LONG",
+            "Tier-0 DECISIVE Extreme Mover SHORT",
+            "Tier-0 DECISIVE Reverse Point LONG",
+            "Tier-0 DECISIVE Reverse Point SHORT",
+        ):
+            assert title in ind_src, f"{ind_name} missing {title}"
+
     strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
     assert "alertcondition(" not in strat_src
+    decl_match = re.search(r"bool\s+dec_gate_ok\s*=", strat_src)
+    use_match = re.search(r"dec_gate_ok\)", strat_src)
+    assert decl_match is not None and use_match is not None
+    assert decl_match.start() < use_match.start()
+
+    reg_src = (PINE_DIR / "tier0_market_regime.pine").read_text(encoding="utf-8")
+    assert "(not i_disarm_low_quality_alerts or reg_cooldown_ok)" in reg_src
 
 
 def test_pine_v6_mtf_1m_to_1d_sync_hud() -> None:
@@ -327,3 +359,103 @@ def test_tv_console_sh_alerts_screener_convergence(tmp_path: Path) -> None:
     listed_doc = json.loads(listed.stdout)
     assert listed_doc["staged_count"] == 2
     assert listed_doc["semi_auto_confirmed"] is False
+
+
+def test_bridge_stage_first_hint_disarms_false_alarms_and_dedups(tmp_path: Path) -> None:
+    """Bridge first-hint staging disarms noise/wide-spread/duplicate alerts."""
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    staged_path = tmp_path / "tv_sota_pack" / "staged_tv_presets.json"
+    bar_iso = "2026-10-15T14:30:00+00:00"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-whole-market-movers.v1",
+                "generated_at_utc": bar_iso,
+                "first_hint_unusual_volume_movers": [
+                    {
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 135.0,
+                        "daily_change_pct": 4.2,
+                        "tod_rvol": 4.5,
+                        "dollar_vol": 450_000_000.0,
+                        "spread_bps": 4.0,
+                        "darkpool_trf_ratio": 0.48,
+                        "ignition_triggers": ["tod_rvol>=2.5", "darkpool_trf>=0.45"],
+                        "bar_close_utc": bar_iso,
+                        "vwap_dist_pct": 1.1,
+                        "technical_alignment_score": 82.0,
+                        "mtf_summary": {
+                            "intervals_aligned_long": 5,
+                            "mtf_alignment_score": 92.0,
+                        },
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 135.2,
+                        "daily_change_pct": 4.3,
+                        "tod_rvol": 4.6,
+                        "dollar_vol": 455_000_000.0,
+                        "spread_bps": 4.0,
+                        "ignition_triggers": ["tod_rvol>=2.5"],
+                        "bar_close_utc": bar_iso,
+                    },
+                    {
+                        "symbol": "NOISE",
+                        "tv_symbol": "NASDAQ:NOISE",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 18.0,
+                        "daily_change_pct": 0.9,
+                        "tod_rvol": 1.05,
+                        "dollar_vol": 8_000_000.0,
+                        "spread_bps": 12.0,
+                        "bar_close_utc": bar_iso,
+                        "mtf_summary": {
+                            "intervals_aligned_long": 1,
+                            "mtf_alignment_score": 30.0,
+                        },
+                    },
+                    {
+                        "symbol": "WIDESPR",
+                        "tv_symbol": "NASDAQ:WIDESPR",
+                        "exchange": "NASDAQ",
+                        "side": "BUY",
+                        "last_price": 22.0,
+                        "daily_change_pct": 5.0,
+                        "tod_rvol": 4.0,
+                        "dollar_vol": 30_000_000.0,
+                        "spread_bps": 55.0,
+                        "bar_close_utc": bar_iso,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = stage_first_hint_top_candidates(
+        watchlist_path=movers_path,
+        staged_path=staged_path,
+        top_n=5,
+        venue="ALPACA",
+        now_utc=datetime(2026, 10, 15, 14, 31, tzinfo=UTC),
+    )
+    assert out["staged_count"] == 1
+    assert [r["symbol"] for r in out["presets"]] == ["NVDA"]
+    assert out["semi_auto_confirmed"] is False
+    assert out["decisive_min_score"] == 70.0
+    assert out["disarmed_false_alarms_count"] == 2
+    disarm_syms = {d["symbol"]: d["reasons"] for d in out["disarm_reasons"]}
+    assert any("WIDE_SPREAD_NOISE" in r for r in disarm_syms["WIDESPR"])
+    assert any("MTF_CONFLUENCE_WEAK" in r for r in disarm_syms["NOISE"])
+    staged_doc = json.loads(staged_path.read_text(encoding="utf-8"))
+    rec = staged_doc["presets"][0]
+    assert rec["qty"] == 1
+    assert rec["semi_auto_confirmed"] is False
+    assert isinstance(rec["momentum_trigger_reason"], dict)
+    assert rec["momentum_trigger_reason"]["decisive_confidence_score"] >= 70.0
