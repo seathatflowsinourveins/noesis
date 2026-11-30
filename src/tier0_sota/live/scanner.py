@@ -2538,7 +2538,11 @@ class ExtremeMoverScanner:
         rsp_mv = rsp_daily_mv if rsp_daily_mv is not None else rsp_intraday_mv
 
         last_open = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
-        regime_tol = timedelta(minutes=1) if sess == "RTH" else timedelta(minutes=3)
+        regime_tol = (
+            timedelta(minutes=1)
+            if sess == "RTH"
+            else (timedelta(minutes=10) if sess == "OVERNIGHT" else timedelta(minutes=3))
+        )
         fresh: list[str] = []
         regime_ready: list[str] = []
         for sym in EQUITY_BENCHMARKS:

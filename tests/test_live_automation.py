@@ -8993,3 +8993,190 @@ def test_alpaca_paper_lane_explicit_venue_profile_vs_explicit_rate_budget(
     assert lane_env_200.venue_profile == "ALPACA_PAPER_200"
     assert lane_env_200.rate_budget.max_rpm == 200
     assert type(lane_env_200.rate_budget) is rk.ProtectiveExitRateBudget
+
+
+def test_midpoint_asof_overnight_causal_boats_quote_and_trade_fallback() -> None:
+    """Overnight BOATS tolerates 60s quotes / 300s trades; RTH stays strict 5s NBBO."""
+    from datetime import timedelta
+
+    from alpaca.data.enums import DataFeed
+
+    from tier0_sota.live.runner import midpoint_asof
+
+    overnight_ts = datetime(2026, 11, 30, 4, 39, 12, tzinfo=UTC)
+    rth_ts = datetime(2026, 11, 30, 15, 30, 0, tzinfo=UTC)
+
+    class _Data:
+        def __init__(self, *, quotes=(), trades=()) -> None:
+            self._quotes = list(quotes)
+            self._trades = list(trades)
+            self.quote_feeds: list[DataFeed] = []
+            self.trade_feeds: list[DataFeed] = []
+
+        def get_stock_quotes(self, req: Any) -> SimpleNamespace:
+            self.quote_feeds.append(req.feed)
+            return SimpleNamespace(data={"SNDK": self._quotes})
+
+        def get_stock_trades(self, req: Any) -> SimpleNamespace:
+            self.trade_feeds.append(req.feed)
+            return SimpleNamespace(data={"SNDK": self._trades})
+
+    # 1. Overnight 6.32s-old BOATS quote is strictly causal and accepted (<= 60s).
+    d_quote = _Data(
+        quotes=[
+            SimpleNamespace(
+                bid_price=90.52,
+                ask_price=90.61,
+                timestamp=overnight_ts - timedelta(seconds=6, microseconds=320_000),
+            )
+        ]
+    )
+    assert midpoint_asof(d_quote, "SNDK", overnight_ts) == Decimal("90.565")
+    assert d_quote.quote_feeds == [DataFeed.BOATS]
+
+    # 2. When overnight NBBO quote is absent, causal BOATS trade (<= 300s) breaks deadlock.
+    d_trade = _Data(
+        quotes=[],
+        trades=[
+            SimpleNamespace(price=90.55, timestamp=overnight_ts - timedelta(seconds=120)),
+        ],
+    )
+    assert midpoint_asof(d_trade, "SNDK", overnight_ts) == Decimal("90.55")
+    assert d_trade.trade_feeds == [DataFeed.BOATS]
+
+    # 3. Anti-lookahead: future timestamps are rejected even if returned by a mocked client.
+    d_future = _Data(
+        quotes=[
+            SimpleNamespace(
+                bid_price=90.52,
+                ask_price=90.61,
+                timestamp=overnight_ts + timedelta(seconds=1),
+            )
+        ],
+        trades=[SimpleNamespace(price=90.55, timestamp=overnight_ts + timedelta(seconds=1))],
+    )
+    assert midpoint_asof(d_future, "SNDK", overnight_ts) is None
+
+    # 4. RTH stays strict: 6.32s quote is rejected and trade fallback never runs in RTH.
+    d_rth_stale = _Data(
+        quotes=[
+            SimpleNamespace(
+                bid_price=90.52,
+                ask_price=90.61,
+                timestamp=rth_ts - timedelta(seconds=6, microseconds=320_000),
+            )
+        ],
+        trades=[SimpleNamespace(price=90.55, timestamp=rth_ts - timedelta(seconds=1))],
+    )
+    assert midpoint_asof(d_rth_stale, "SNDK", rth_ts) is None
+    assert d_rth_stale.quote_feeds == [DataFeed.SIP]
+    assert d_rth_stale.trade_feeds == []
+
+
+def test_refresh_accounts_isolates_causal_quote_fault_without_hiding_integrity_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing causal exit quotes isolate per lane without hiding fail-closed integrity errors."""
+    from tests.test_live_tiers import FaultInjectingAlpacaSim
+
+    from tier0_sota.live import runner
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+
+    farm = PaperFarmCoordinator(
+        tmp_path,
+        alpaca_clients={
+            acct: FaultInjectingAlpacaSim(session="OVERNIGHT") for acct in ALPACA_LANE_PROFILES
+        },
+    )
+    seen_lanes: list[str] = []
+
+    def _quote_fault_reconcile(lane: Any, _data: Any) -> int:
+        seen_lanes.append(lane.account)
+        if lane.account == "ALPACA_PA1":
+            raise ValueError("Owned exit awaits a causal quote at broker submission")
+        return 0
+
+    monkeypatch.setattr(runner, "reconcile_fills", _quote_fault_reconcile)
+    monkeypatch.setattr(runner, "refresh_markouts", lambda _lane, _data: None)
+    now = datetime.now(UTC)
+    runner.refresh_accounts(farm, now, "OVERNIGHT", publish=True, data_client=SimpleNamespace())
+    assert set(seen_lanes) == set(farm.lanes)
+    assert farm.lanes["ALPACA_PA1"].counters["reconcile_faults"] == 1
+    assert (farm.manifest_dir / "paper_farm_ui").is_dir()
+
+    def _integrity_fault(_lane: Any, _data: Any) -> int:
+        raise ValueError("Short borrow evidence missing")
+
+    monkeypatch.setattr(runner, "reconcile_fills", _integrity_fault)
+    with pytest.raises(ValueError, match="Short borrow evidence missing"):
+        runner.refresh_accounts(farm, now, "OVERNIGHT", publish=True, data_client=SimpleNamespace())
+
+
+def test_overnight_scanner_core3_regime_tolerates_sparse_boats_spy_gap_up_to_10m() -> None:
+    """Overnight BOATS SPY gap <= 10m keeps BULL core-3 regime; > 10m falls back fail-closed."""
+    from datetime import timedelta
+
+    now_utc = datetime(2026, 11, 27, 2, 30, tzinfo=UTC)  # 21:30 ET OVERNIGHT
+
+    def _trend(end_at: datetime, base_px: float, step: float, vol: float) -> list[SimpleNamespace]:
+        start = end_at - timedelta(minutes=44)
+        return [
+            _make_ts_bar(
+                start + timedelta(minutes=i),
+                base_px + i * step,
+                base_px + (i + 1) * step,
+                vol,
+            )
+            for i in range(45)
+        ]
+
+    class _Data:
+        def __init__(self, spy_end: datetime) -> None:
+            self._spy_end = spy_end
+
+        def get_stock_bars(self, _req: object) -> SimpleNamespace:
+            fresh_end = now_utc - timedelta(minutes=1)
+            return SimpleNamespace(
+                data={
+                    "SPY": _trend(self._spy_end, 600.0, 0.12, 20_000.0),
+                    "QQQ": _trend(fresh_end, 500.0, 0.12, 20_000.0),
+                    "SOXX": _trend(fresh_end, 220.0, 0.06, 15_000.0),
+                    "NVDA": _trend(fresh_end, 130.0, 0.15, 25_000.0),
+                }
+            )
+
+        def get_stock_trades(self, _req: object) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    class _Trading(_FakeTradingClient):
+        def get_asset(self, symbol: str) -> SimpleNamespace:
+            exch = "ARCA" if symbol in DEFAULT_PIN_SYMBOLS else "NASDAQ"
+            return SimpleNamespace(
+                symbol=symbol,
+                shortable=True,
+                easy_to_borrow=True,
+                exchange=SimpleNamespace(value=exch),
+            )
+
+        def get_all_assets(self, _req: object) -> list[SimpleNamespace]:
+            return [self.get_asset(s) for s in (*DEFAULT_PIN_SYMBOLS, "NVDA")]
+
+    # 1. SPY lagging 6m behind last_open (<= 10m overnight tolerance) stays BULL.
+    doc_ok = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=_Data(now_utc - timedelta(minutes=7)),
+        trading_client=_Trading(),
+    ).scan(top_k=10, now_utc=now_utc)
+    assert doc_ok["macro_regime"]["regime"] == 1
+    assert doc_ok["macro_regime"]["regime_label"] == "BULL"
+    assert doc_ok["macro_regime"]["regime_basis"] == "core_3_spy_qqq_soxx"
+
+    # 2. SPY lagging 12m behind last_open (> 10m overnight tolerance) fails closed to NEUTRAL.
+    doc_stale = ExtremeMoverScanner(
+        screener_client=None,
+        data_client=_Data(now_utc - timedelta(minutes=13)),
+        trading_client=_Trading(),
+    ).scan(top_k=10, now_utc=now_utc)
+    assert doc_stale["macro_regime"]["regime"] == 0
+    assert doc_stale["macro_regime"]["regime_label"] == "NEUTRAL"
+    assert doc_stale["macro_regime"]["regime_basis"] == "insufficient_benchmarks"
