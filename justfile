@@ -118,6 +118,10 @@ manifest-sync:
 manifest-check:
     {{uv_run}} python scripts/sync_manifest.py --check
 
+# Generate unified 1000 RPM Lossless Workflow Manifest (tier0.1000rpm-lossless-workflow.v1)
+workflow-manifest *args:
+    {{uv_run}} python scripts/generate_1000rpm_lossless_manifest.py {{args}}
+
 # Run the full suite, or forward a pytest selection verbatim.
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]

@@ -3489,8 +3489,16 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
     from tier0_sota.live.paper_farm import resolve_alpaca_paper_venue_profile
     from tier0_sota.live.runner import reconcile_staged_tv_presets_for_engine
 
-    # 1. TIER0_ALPACA_RPM resolution (default 200, 1000 Pro-Line, and fail-closed bounds).
-    assert resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_200", 200)
+    # 1. TIER0_ALPACA_RPM resolution (1000 Pro-Line default, explicit 200 opt-down, and bounds).
+    assert resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_1000", 1000)
+    assert resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "200"}) == (
+        "ALPACA_PAPER_200",
+        200,
+    )
+    assert resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "ALPACA_PAPER_200"}) == (
+        "ALPACA_PAPER_200",
+        200,
+    )
     assert resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "1000"}) == (
         "ALPACA_PAPER_1000",
         1000,
@@ -8909,3 +8917,79 @@ def test_early_session_causal_mean_true_range_initializes_natr_under_14_bars() -
     assert by_sym["NVDA"]["natr_pct"] == pytest.approx(expected_natr, rel=1e-9)
     assert by_sym["PLTR"]["natr_pct"] == pytest.approx(1.0 / 50.0, rel=1e-9)
     assert by_sym["AMD"]["natr_pct"] is None
+
+
+def test_alpaca_paper_lane_explicit_venue_profile_vs_explicit_rate_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota import risk as rk
+
+    # 1. With TIER0_ALPACA_RPM=1000 in env, omitted rate_budget aligns to ALPACA_PAPER_200.
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
+    lane_200 = AlpacaPaperLane(
+        "ALPACA_PA1",
+        tmp_path / "env1000_omitted_200",
+        _FakeTradingClient(),
+        CrossLaneSymbolLock(),
+        venue_profile="ALPACA_PAPER_200",
+    )
+    assert lane_200.venue_profile == "ALPACA_PAPER_200"
+    assert lane_200.rate_budget.max_rpm == 200
+    assert lane_200.rate_budget.exit_reserve_rpm == 20
+    assert type(lane_200.rate_budget) is rk.ProtectiveExitRateBudget
+
+    # Explicit rate_budget > 200 with ALPACA_PAPER_200 must still fail closed.
+    with pytest.raises(ValueError, match="requested_rpm=1000 outside"):
+        AlpacaPaperLane(
+            "ALPACA_PA1",
+            tmp_path / "env1000_explicit_mismatch",
+            _FakeTradingClient(),
+            CrossLaneSymbolLock(),
+            rate_budget=rk.ProtectiveExitRateBudget(1000),
+            venue_profile="ALPACA_PAPER_200",
+        )
+
+    # 2. Even with TIER0_ALPACA_RPM unset, explicit rate_budget=1000 + ALPACA_PAPER_200 must raise.
+    monkeypatch.delenv("TIER0_ALPACA_RPM", raising=False)
+    with pytest.raises(ValueError, match="requested_rpm=1000 outside"):
+        AlpacaPaperLane(
+            "ALPACA_PA1",
+            tmp_path / "envunset_explicit_mismatch",
+            _FakeTradingClient(),
+            CrossLaneSymbolLock(),
+            rate_budget=rk.ProtectiveExitRateBudget(1000),
+            venue_profile="ALPACA_PAPER_200",
+        )
+    lane_unset_200 = AlpacaPaperLane(
+        "ALPACA_PA1",
+        tmp_path / "envunset_omitted_200",
+        _FakeTradingClient(),
+        CrossLaneSymbolLock(),
+        venue_profile="ALPACA_PAPER_200",
+    )
+    assert lane_unset_200.venue_profile == "ALPACA_PAPER_200"
+    assert lane_unset_200.rate_budget.max_rpm == 200
+
+    # 3. With TIER0_ALPACA_RPM=200 in env, omitted rate_budget + ALPACA_PAPER_1000 aligns to 1000,
+    # while omitting both inherits env ALPACA_PAPER_200.
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "200")
+    lane_1000 = AlpacaPaperLane(
+        "ALPACA_PA1",
+        tmp_path / "env200_omitted_1000",
+        _FakeTradingClient(),
+        CrossLaneSymbolLock(),
+        venue_profile="ALPACA_PAPER_1000",
+    )
+    assert lane_1000.venue_profile == "ALPACA_PAPER_1000"
+    assert lane_1000.rate_budget.max_rpm == 1000
+    assert lane_1000.rate_budget.exit_reserve_rpm == 100
+
+    lane_env_200 = AlpacaPaperLane(
+        "ALPACA_PA1",
+        tmp_path / "env200_default",
+        _FakeTradingClient(),
+        CrossLaneSymbolLock(),
+    )
+    assert lane_env_200.venue_profile == "ALPACA_PAPER_200"
+    assert lane_env_200.rate_budget.max_rpm == 200
+    assert type(lane_env_200.rate_budget) is rk.ProtectiveExitRateBudget

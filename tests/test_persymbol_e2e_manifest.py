@@ -1631,3 +1631,204 @@ def test_h117_fails_closed_against_forged_verdict_or_non_canonical_gates(tmp_pat
     assert sum2["cross_leg_promoted"] is False
     assert sum2["overall_verdict"] == "UNVERIFIED"
     assert all(leg["verdict"] == "UNVERIFIED" for leg in sum2["legs"].values())
+
+
+def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys) -> None:
+    """Top-level postwall/parity/live/tv symbol counts must always be ints, never None."""
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    for key, dict_key in (
+        ("postwall_paper_tca_symbols", "postwall_paper_tca_by_symbol"),
+        ("tca_parity_symbols", "per_symbol_tca_parity"),
+        ("live_tier1_symbols", "per_symbol_live_tier1"),
+        ("tv_staged_symbols", "per_symbol_tv_staged"),
+    ):
+        assert isinstance(doc[key], int) and not isinstance(doc[key], bool)
+        assert doc[key] == len(doc[dict_key]) == 0
+
+    (manifests / "tca_parity_reconciliation_manifest.json").write_text(
+        json.dumps(
+            {
+                "strata": [
+                    {"symbol": "SOXL", "slippage_bps_drift": 1.2, "notional_usd": 1000.0},
+                    {"symbol": "TQQQ", "slippage_bps_drift": -0.5, "notional_usd": 500.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps({"open_positions": [{"symbol": "SOXL", "qty": 1, "side": "LONG"}]}),
+        encoding="utf-8",
+    )
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir()
+    (tv_pack / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [{"symbol": "SOXL"}, {"symbol": "NVDA"}, {"symbol": "SNDK"}]}),
+        encoding="utf-8",
+    )
+
+    rc = mod.main(["--data-root", str(tmp_path)])
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    written_doc = json.loads(
+        (manifests / "persymbol_e2e_2020_2026_manifest.json").read_text(encoding="utf-8")
+    )
+    for key in (
+        "postwall_paper_tca_symbols",
+        "tca_parity_symbols",
+        "live_tier1_symbols",
+        "tv_staged_symbols",
+    ):
+        assert isinstance(written_doc[key], int)
+        assert written_doc[key] == stdout_doc[key]
+    assert written_doc["tca_parity_symbols"] == 2
+    assert written_doc["live_tier1_symbols"] == 1
+    assert written_doc["tv_staged_symbols"] == 3
+
+
+def test_persymbol_e2e_manifest_nonzero_distinct_counts_with_s5_and_duckdb_replay(
+    tmp_path: Path, capsys
+) -> None:
+    """Non-empty S5 Parquet + PA1/PA2 DuckDB + parity + live Tier-1 + TV staged yield exact ints."""
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+
+    # 1. Synthetic S5 pre-wall Parquet replay (1 row, strictly pre-wall).
+    s5_run = tmp_path / "research-runs" / "paper-rule-replay" / "hash_cnt" / "run_cnt"
+    _write_s5_day_parquet(
+        s5_run / "baseline" / "days" / "2024-05-10",
+        "B1_AS_TRADED_REPLAYABLE__POP_PAPERLIKE.parquet",
+        [
+            {
+                "day": date(2024, 5, 10),
+                "arm_key": mod.DEFAULT_S5_HEADLINE_ARMS[0],
+                "symbol": "NVDA",
+                "leg": "LONG",
+                "gross_pnl": "120.00",
+                "commissions": "2.00",
+                "net_pnl": "118.00",
+                "max_lock_tier": 2,
+                "exit_cause": "NN_TRAIL",
+                "entry_px": "100.00",
+                "qty": 50,
+            }
+        ],
+    )
+
+    # 2. Synthetic PA1 + PA2 DuckDBs -> 3 symbols in postwall_paper_tca_by_symbol.
+    with duckdb.connect(str(manifests / "paper_lane_pa1.duckdb")) as con:
+        con.execute(
+            """
+            CREATE TABLE paper_tca_fills (
+                ts_utc VARCHAR, symbol VARCHAR, implementation_shortfall_bps DOUBLE,
+                markout_60s_bps DOUBLE, total_net_cost_bps DOUBLE,
+                commission_usd DOUBLE, borrow_fee_usd DOUBLE
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO paper_tca_fills VALUES
+            ('2026-11-28T15:00:00Z', 'NVDA', 2.5, 4.0, 3.0, 0.25, 0.0),
+            ('2026-11-28T15:05:00Z', 'SOXL', 4.5, 1.5, 5.0, 0.25, 0.0)
+            """
+        )
+    with duckdb.connect(str(manifests / "paper_lane_pa2.duckdb")) as con:
+        con.execute(
+            """
+            CREATE TABLE paper_tca_fills (
+                ts_utc VARCHAR, symbol VARCHAR, implementation_shortfall_bps DOUBLE,
+                markout_60s_bps DOUBLE, total_net_cost_bps DOUBLE,
+                commission_usd DOUBLE, borrow_fee_usd DOUBLE
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO paper_tca_fills VALUES
+            ('2026-11-28T16:00:00Z', 'SNDK', 3.0, 2.0, 3.5, 0.15, 0.0)
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE paper_supervised_stops (
+                ts_utc VARCHAR, broker_order_id VARCHAR, symbol VARCHAR, session VARCHAR,
+                protective_stop_mode VARCHAR, collar_bps DOUBLE, max_loss_pct DOUBLE, status VARCHAR
+            )
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO paper_supervised_stops VALUES
+            ('2026-11-28T16:00:01Z', 'ord-sndk-1', 'SNDK', 'RTH',
+             'COLLARED_STOP_LIMIT_SUPERVISED', 35.0, 0.015, 'ACTIVE')
+            """
+        )
+
+    # 3. Parity adds TQQQ -> 4 symbols in per_symbol_tca_parity (NVDA, SNDK, SOXL, TQQQ).
+    (manifests / "tca_parity_reconciliation_manifest.json").write_text(
+        json.dumps(
+            {
+                "strata": [
+                    {"symbol": "SOXL", "slippage_bps_drift": 1.1, "notional_usd": 1000.0},
+                    {"symbol": "TQQQ", "slippage_bps_drift": -0.4, "notional_usd": 500.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 4. Live Tier-1 -> 2 symbols (NVDA, AMD).
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "open_positions": [
+                    {"symbol": "NVDA", "qty": 4, "side": "LONG"},
+                    {"symbol": "AMD", "qty": 6, "side": "LONG"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 5. TV staged -> 5 symbols (SOXL, NVDA, SNDK, TQQQ, AMD).
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir(parents=True)
+    (tv_pack / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {"symbol": "SOXL"},
+                    {"symbol": "NVDA"},
+                    {"symbol": "SNDK"},
+                    {"symbol": "TQQQ"},
+                    {"symbol": "AMD"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = mod.main(["--data-root", str(tmp_path)])
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    written_doc = json.loads(
+        (manifests / "persymbol_e2e_2020_2026_manifest.json").read_text(encoding="utf-8")
+    )
+    expected = {
+        "postwall_paper_tca_symbols": ("postwall_paper_tca_by_symbol", 3),
+        "tca_parity_symbols": ("per_symbol_tca_parity", 4),
+        "live_tier1_symbols": ("per_symbol_live_tier1", 2),
+        "tv_staged_symbols": ("per_symbol_tv_staged", 5),
+    }
+    for count_key, (map_key, exp_n) in expected.items():
+        assert type(written_doc[count_key]) is int
+        assert written_doc[count_key] == exp_n
+        assert written_doc[count_key] == len(written_doc[map_key])
+        assert stdout_doc[count_key] == exp_n
+
+    rows_df = pl.read_parquet(manifests / "persymbol_e2e_2020_2026_rows.parquet")
+    assert written_doc["parquet_rows_count"] == rows_df.height == 1
+    assert rows_df.filter(pl.col("postwall_observational")).height == 0

@@ -1,0 +1,1415 @@
+"""Unified 1000 RPM Lossless Workflow Manifest schema, fail-closed builder & atomic writer.
+
+Synthesizes ``tier0.1000rpm-lossless-workflow.v1`` strictly from in-process SSOT
+(``engine.py`` + ``risk.py`` SHA-256) and local Disk-Z manifests with zero network/HTTP/broker
+calls (compliant with ``rules/zero_self_invention.yml``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from tier0_sota import engine as eng
+from tier0_sota import risk as rk
+from tier0_sota.live import paper_farm as pf
+
+WORKFLOW_MANIFEST_SCHEMA = "tier0.1000rpm-lossless-workflow.v1"
+WORKFLOW_MANIFEST_FILENAME = "1000rpm_lossless_workflow_manifest.json"
+EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+_MAX_FUTURE_CLOCK_SKEW_SECS = 60.0
+
+_DEFAULT_RISK_PATH = Path(__file__).resolve().parents[1] / "risk.py"
+_ALPACA_PAPER_LANE_IDS: dict[str, str] = {
+    "ALPACA_PA1": "L1_ORB_BURST",
+    "ALPACA_PA2": "L2_STRUCTURAL_TREND",
+    "ALPACA_PA3": "L3_AVWAP_TIGHT_LOCK",
+}
+_OPENBB_FINOS_BINDINGS: dict[str, str] = {
+    "finos_workspace_url": "http://127.0.0.1:1420/",
+    "openbb_widgets_url": "http://127.0.0.1:6900/widgets.json",
+    "live_tier1_endpoint": "http://127.0.0.1:6900/tier0/live-tier1-stream",
+    "paper_farm_endpoint": "http://127.0.0.1:6900/tier0/paper-farm-live",
+    "duckdb_ui_url": "http://127.0.0.1:4213/",
+    "caddy_manifests_url": "http://127.0.0.1:8793/",
+}
+_CORE_RUNTIME_KEYS: tuple[str, ...] = (
+    "live_lossless_coverage",
+    "paper_lossless_coverage",
+    "live_execution_status",
+    "paper_execution_status",
+)
+_OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
+    "live_promotion_state",
+    "live_account_tier1_telemetry",
+    "paper_performance",
+    "ibkr_status",
+    "tv_compounding_manifest",
+    "staged_tv_presets",
+    "whole_market_movers",
+    "h119_prewall_dossier",
+)
+
+
+class SessionInfoV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    active_session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
+    order_mode: Literal["STOP_MARKET", "STOP_LIMIT"]
+    limit_collar_bps: float
+    outside_rth: bool
+    calendar_consistent: bool
+    calendar_source: Literal["upstream", "fallback"]
+    offhours_exit_note: str
+
+
+class AccountRateUtilizationV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    account: str
+    environment: Literal["LIVE", "PAPER"]
+    lane_id: str | None = None
+    venue_profile: str
+    ready: bool
+    max_rpm: int
+    exit_reserve_rpm: int
+    entry_modify_rpm_budget: int
+    used_rpm_60s: int | None = None
+    utilization_pct: float | None = None
+    telemetry_available: bool
+
+
+class VenuesBudgetSummaryV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    live_profile: str
+    live_max_rpm: int
+    live_exit_reserve_rpm: int
+    live_used_rpm_60s: int | None = None
+    live_utilization_pct: float | None = None
+    paper_alpaca_profile: str
+    paper_ibkr_profile: str
+    paper_combined_max_rpm: int
+    paper_combined_exit_reserve_rpm: int
+    paper_alpaca_used_rpm_60s: int | None = None
+    paper_alpaca_utilization_pct: float | None = None
+    ibkr_gateway_ready: bool
+    per_account: dict[str, AccountRateUtilizationV1]
+
+
+class AutoGainLockTiersV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    be_fee_protected_count: int
+    tier_0_initial_count: int
+    tier_1_be_fee_count: int
+    tier_2_1r_lock_count: int
+    tier_3_2r_lock_count: int
+    tier_4_3r_lock_count: int
+    r_lock_thresholds: dict[str, dict[str, float]]
+
+
+class ProtectedPositionSummaryV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    environment: Literal["LIVE", "PAPER"]
+    account: str
+    symbol: str
+    side: Literal["LONG", "SHORT"]
+    qty: float
+    entry_price: float | None = None
+    initial_stop: float | None = None
+    active_stop: float | None = None
+    peak_favorable_px: float | None = None
+    lock_tier: int
+    be_fee_protected: bool
+    trailing_schedule: str
+    execution_mechanism: str
+    coverage_mode: str
+    fast_sell_armed: bool = False
+    peak_reverse_armed: bool = False
+    reverse_trigger_px: float | None = None
+    rapid_reentry_ready: bool = False
+    reentry_eligible_after_utc: str | None = None
+    protection_fault_code: str | None = None
+    protection_fault_count: int = 0
+
+
+class LosslessTrailingSummaryV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    be_fee_protected_count: int
+    auto_gain_lock_tiers: AutoGainLockTiersV1
+    protected_positions: list[ProtectedPositionSummaryV1]
+    unprotected_shares_count: int
+    all_shares_protected: bool
+    reentry_cooldowns_active_count: int
+    reentry_cooldowns: dict[str, dict[str, Any]]
+    reverse_candidates_count: int
+    auto_reverses_dispatched_total: int
+    rapid_reentries_admitted_total: int
+    reentry_cooldown_blocks_total: int
+
+
+class LaneCoverageSnapshotV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    available: bool
+    stale: bool
+    complete: bool
+    environment: Literal["LIVE", "PAPER"]
+    execution_status: str | None = None
+    all_shares_protected: bool
+    position_shares_total: int
+    natively_protected_shares: int
+    synthetically_supervised_shares: int
+    native_stop_waiting_for_price_shares: int
+    native_stop_waiting_source: Literal["explicit", "inferred_offhours_fault", "none"]
+    unprotected_shares_count: int
+    fractional_unprotected_qty: str
+    entry_hold: dict[str, Any]
+    protection_faults: dict[str, Any]
+
+
+class CoverageSectionV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    live: LaneCoverageSnapshotV1
+    paper: LaneCoverageSnapshotV1
+
+
+class FeedEndpointTelemetryV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    feed: Literal["boats", "sip"]
+    last_trade_utc: str | None = None
+    age_secs: float | None = None
+    active_in_session: bool
+    reference_price: float | None = None
+    source: str | None = None
+
+
+class FeedsTelemetryV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    boats: FeedEndpointTelemetryV1
+    sip: FeedEndpointTelemetryV1
+    delta_bps: float | None = None
+    delta_usd: float | None = None
+    delta_status: Literal["COMPUTED", "UNAVAILABLE_SINGLE_FEED", "STALE"]
+    streams_configured: list[str]
+    openbb_finos_bindings: dict[str, str]
+
+
+class TiersStateV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    tier1_protective: dict[str, Any]
+    tier2_tv_half_auto: dict[str, Any]
+    tier3_merit_gate: dict[str, Any]
+
+
+class SourceManifestRefV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    path: str
+    present: bool
+    fresh: bool
+    generated_at_utc: str | None = None
+    age_secs: float | None = None
+    schema_version: str | None = None
+
+
+class WorkflowManifestV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    schema_version: Literal["tier0.1000rpm-lossless-workflow.v1"]
+    generated_at_utc: str
+    manifest_health: Literal["OK", "DEGRADED", "INCOMPLETE"]
+    degraded_reasons: list[str]
+    paper_only_enforced: bool
+    live_execution_enabled: bool
+    session: SessionInfoV1
+    venues: VenuesBudgetSummaryV1
+    lossless_trailing: LosslessTrailingSummaryV1
+    coverage: CoverageSectionV1
+    feeds: FeedsTelemetryV1
+    tiers: TiersStateV1
+    manifests: dict[str, SourceManifestRefV1]
+    risk_kernel_sha256: str
+
+
+def resolve_data_root(data_root: Path | None = None) -> Path:
+    if data_root is not None:
+        return Path(data_root)
+    raw_env = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    if raw_env:
+        return Path(raw_env)
+    return Path("Z:/sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+
+
+def default_workflow_manifest_path(
+    data_root: Path | None = None,
+    *,
+    manifest_dir: Path | None = None,
+) -> Path:
+    m_dir = (
+        Path(manifest_dir)
+        if manifest_dir is not None
+        else resolve_data_root(data_root) / "manifests"
+    )
+    return m_dir / WORKFLOW_MANIFEST_FILENAME
+
+
+def verify_risk_kernel_sha256(risk_path: Path | None = None) -> str:
+    """Fail closed if immutable ``src/tier0_sota/risk.py`` is missing or modified."""
+    target = Path(risk_path) if risk_path is not None else _DEFAULT_RISK_PATH
+    if not target.is_file():
+        raise RuntimeError(f"Missing immutable risk kernel: {target}")
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    if digest != EXPECTED_RISK_SHA256:
+        raise RuntimeError(
+            f"Risk kernel SHA-256 mismatch for {target}: "
+            f"got {digest}, expected {EXPECTED_RISK_SHA256}"
+        )
+    return digest
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val.strip())
+        except ValueError:
+            return None
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _opt_str(val: Any) -> str | None:
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def _coalesce_int(*vals: int | None, default: int) -> int:
+    for v in vals:
+        if v is not None:
+            return v
+    return default
+
+
+def _coalesce_float(*vals: float | None, default: float) -> float:
+    for v in vals:
+        if v is not None:
+            return v
+    return default
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
+def _sanitize_json_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    return {str(k): _sanitize_json_value(v) for k, v in mapping.items()}
+
+
+def _read_json_with_meta(
+    path: Path,
+    *,
+    now_utc: datetime,
+    max_age_secs: float,
+) -> tuple[dict[str, Any] | None, SourceManifestRefV1, str | None]:
+    if not path.is_file():
+        return (
+            None,
+            SourceManifestRefV1(path=str(path), present=False, fresh=False),
+            "missing",
+        )
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return (
+            None,
+            SourceManifestRefV1(path=str(path), present=True, fresh=False),
+            "corrupt",
+        )
+    if not isinstance(raw, dict):
+        return (
+            None,
+            SourceManifestRefV1(path=str(path), present=True, fresh=False),
+            "corrupt",
+        )
+
+    ts_raw = (
+        raw.get("generated_at_utc")
+        or raw.get("updated_at_utc")
+        or raw.get("updated_at")
+        or raw.get("generated_at_et")
+    )
+    ts_dt = _parse_iso_dt(ts_raw)
+    age_secs: float | None = None
+    fresh = False
+    err_kind: str | None = "stale"
+    if ts_dt is not None:
+        raw_delta = (now_utc - ts_dt).total_seconds()
+        if raw_delta < -_MAX_FUTURE_CLOCK_SKEW_SECS:
+            age_secs = round(raw_delta, 3)
+            fresh = False
+            err_kind = "future_clock_skew"
+        else:
+            age_secs = round(max(0.0, raw_delta), 3)
+            fresh = age_secs <= max_age_secs
+            err_kind = None if fresh else "stale"
+    schema_ver = _opt_str(raw.get("schema_version") or raw.get("schema"))
+    ref = SourceManifestRefV1(
+        path=str(path),
+        present=True,
+        fresh=fresh,
+        generated_at_utc=ts_dt.isoformat() if ts_dt is not None else _opt_str(ts_raw),
+        age_secs=age_secs,
+        schema_version=schema_ver,
+    )
+    return raw, ref, err_kind
+
+
+def _extract_native_waiting_shares(
+    cov_doc: Mapping[str, Any] | None,
+    exec_doc: Mapping[str, Any] | None,
+    session_name: str,
+) -> tuple[int, Literal["explicit", "inferred_offhours_fault", "none"]]:
+    explicit_sum = 0
+    saw_explicit = False
+    for row in (cov_doc or {}).get("share_protection_table") or ():
+        if not isinstance(row, Mapping):
+            continue
+        if "native_stop_waiting_for_price" in row:
+            saw_explicit = True
+            if row.get("native_stop_waiting_for_price") is True:
+                whole = _opt_int(row.get("whole_shares"))
+                if whole is None:
+                    whole = int(_opt_float(row.get("position_qty")) or 0)
+                explicit_sum += max(0, whole)
+    if not saw_explicit:
+        for pos in (exec_doc or {}).get("active_positions") or ():
+            if not isinstance(pos, Mapping):
+                continue
+            if "native_stop_waiting_for_price" in pos:
+                saw_explicit = True
+                if pos.get("native_stop_waiting_for_price") is True:
+                    explicit_sum += max(0, int(_opt_float(pos.get("qty")) or 0))
+    if saw_explicit:
+        return explicit_sum, "explicit"
+
+    inferred_sum = 0
+    saw_inferred = False
+    is_offhours = session_name in ("PRE_MARKET", "AFTER_HOURS", "OVERNIGHT")
+    for row in (cov_doc or {}).get("share_protection_table") or ():
+        if not isinstance(row, Mapping):
+            continue
+        whole = _opt_int(row.get("whole_shares"))
+        if whole is None:
+            whole = int(_opt_float(row.get("position_qty")) or 0)
+        resting = _opt_int(row.get("resting_stop_shares")) or 0
+        fault_code = _opt_str(row.get("protection_fault_code"))
+        mode = _opt_str(row.get("mode")) or ""
+        if fault_code == "STOP_AT_OR_THROUGH_BROKER_PRICE" or (
+            is_offhours and mode == "SYNTHETIC_TICK_SUPERVISED" and resting < whole
+        ):
+            saw_inferred = True
+            inferred_sum += max(0, whole - resting)
+    if saw_inferred:
+        return inferred_sum, "inferred_offhours_fault"
+    return 0, "none"
+
+
+def _build_lane_coverage(
+    *,
+    environment: Literal["LIVE", "PAPER"],
+    cov_doc: Mapping[str, Any] | None,
+    cov_ref: SourceManifestRefV1,
+    exec_doc: Mapping[str, Any] | None,
+    session_name: str,
+) -> LaneCoverageSnapshotV1:
+    exec_status = _opt_str((exec_doc or {}).get("status"))
+    if cov_doc is None:
+        return LaneCoverageSnapshotV1(
+            available=False,
+            stale=not cov_ref.fresh,
+            complete=False,
+            environment=environment,
+            execution_status=exec_status,
+            all_shares_protected=False,
+            position_shares_total=0,
+            natively_protected_shares=0,
+            synthetically_supervised_shares=0,
+            native_stop_waiting_for_price_shares=0,
+            native_stop_waiting_source="none",
+            unprotected_shares_count=0,
+            fractional_unprotected_qty="0",
+            entry_hold={"held": True, "cause": "COVERAGE_MANIFEST_UNAVAILABLE"},
+            protection_faults={},
+        )
+
+    complete = bool(cov_doc.get("complete", True))
+    unprot_cnt = _opt_int(cov_doc.get("unprotected_shares_count"))
+    if unprot_cnt is None or unprot_cnt < 0:
+        unprot_cnt = 0
+        complete = False
+    frac_unprot = str(cov_doc.get("fractional_unprotected_qty") or "0")
+    raw_all_prot = cov_doc.get("all_shares_protected")
+    all_prot = bool(raw_all_prot is True and complete and unprot_cnt == 0)
+
+    raw_hold = cov_doc.get("entry_hold")
+    if not isinstance(raw_hold, Mapping):
+        raw_hold = (exec_doc or {}).get("entry_hold")
+    entry_hold: dict[str, Any] = (
+        _sanitize_json_mapping(raw_hold) if isinstance(raw_hold, Mapping) else {"held": False}
+    )
+    raw_detail = (exec_doc or {}).get("hold_reason_detail")
+    hold_detail: dict[str, Any] | str | None
+    if isinstance(raw_detail, Mapping):
+        hold_detail = _sanitize_json_mapping(raw_detail)
+    else:
+        hold_detail = _opt_str(raw_detail)
+    if hold_detail is not None and entry_hold.get("hold_reason_detail") is None:
+        entry_hold["hold_reason_detail"] = hold_detail
+
+    waiting_shares, waiting_src = _extract_native_waiting_shares(cov_doc, exec_doc, session_name)
+    faults: dict[str, Any] = {}
+    for row in cov_doc.get("share_protection_table") or ():
+        if not isinstance(row, Mapping):
+            continue
+        code = _opt_str(row.get("protection_fault_code"))
+        cnt = _opt_int(row.get("protection_fault_count")) or 0
+        if code or cnt > 0:
+            sym_key = f"{row.get('account', '')}:{row.get('symbol', '')}"
+            faults[sym_key] = _sanitize_json_mapping(
+                {"code": code, "count": cnt, "mode": row.get("mode")}
+            )
+
+    return LaneCoverageSnapshotV1(
+        available=True,
+        stale=not cov_ref.fresh,
+        complete=complete,
+        environment=environment,
+        execution_status=exec_status,
+        all_shares_protected=all_prot,
+        position_shares_total=max(0, _opt_int(cov_doc.get("position_shares_total")) or 0),
+        natively_protected_shares=max(0, _opt_int(cov_doc.get("natively_protected_shares")) or 0),
+        synthetically_supervised_shares=max(
+            0, _opt_int(cov_doc.get("synthetically_supervised_shares")) or 0
+        ),
+        native_stop_waiting_for_price_shares=waiting_shares,
+        native_stop_waiting_source=waiting_src,
+        unprotected_shares_count=unprot_cnt,
+        fractional_unprotected_qty=frac_unprot,
+        entry_hold=entry_hold,
+        protection_faults=faults,
+    )
+
+
+def _extract_account_utilization(
+    *,
+    account: str,
+    environment: Literal["LIVE", "PAPER"],
+    lane_id: str | None,
+    venue_profile: str,
+    ready: bool,
+    default_max_rpm: int,
+    cov_doc: Mapping[str, Any] | None,
+    exec_doc: Mapping[str, Any] | None,
+    perf_lane: Mapping[str, Any] | None = None,
+) -> AccountRateUtilizationV1:
+    cov_rb = (
+        cov_doc.get("rate_budget", {}).get(account)
+        if isinstance(cov_doc, Mapping) and isinstance(cov_doc.get("rate_budget"), Mapping)
+        else None
+    )
+    exec_rb = (
+        exec_doc.get("rate_budget_live_rpm", {}).get("per_account", {}).get(account)
+        if isinstance(exec_doc, Mapping)
+        and isinstance(exec_doc.get("rate_budget_live_rpm"), Mapping)
+        and isinstance(exec_doc["rate_budget_live_rpm"].get("per_account"), Mapping)
+        else None
+    )
+    cov_m = cov_rb if isinstance(cov_rb, Mapping) else {}
+    exec_m = exec_rb if isinstance(exec_rb, Mapping) else {}
+    perf_m = perf_lane if isinstance(perf_lane, Mapping) else {}
+
+    resolved_vp = (
+        _opt_str(exec_m.get("venue_profile"))
+        or _opt_str(perf_m.get("venue_profile"))
+        or venue_profile
+    )
+    resolved_lane = _opt_str(exec_m.get("lane_id")) or _opt_str(perf_m.get("lane_id")) or lane_id
+    max_rpm = _coalesce_int(
+        _opt_int(cov_m.get("max_rpm")),
+        _opt_int(exec_m.get("max_rpm")),
+        _opt_int(perf_m.get("rate_budget_max_rpm")),
+        default=default_max_rpm,
+    )
+    exit_res = _coalesce_int(
+        _opt_int(cov_m.get("exit_reserve_rpm")),
+        _opt_int(exec_m.get("exit_reserve_rpm")),
+        _opt_int(perf_m.get("exit_reserve_rpm")),
+        default=max(1, (max_rpm + 9) // 10),
+    )
+    entry_budget = _coalesce_int(
+        _opt_int(cov_m.get("entry_modify_rpm_budget")),
+        _opt_int(exec_m.get("entry_modify_budget_rpm")),
+        default=max(0, max_rpm - exit_res),
+    )
+
+    used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
+    if used_rpm is None:
+        used_rpm = _opt_int(cov_m.get("used_rpm_60s"))
+    if used_rpm is None:
+        used_rpm = _opt_int(perf_m.get("live_used_rpm_60s"))
+
+    util_pct = _opt_float(exec_m.get("utilization_pct"))
+    if util_pct is None:
+        util_pct = _opt_float(perf_m.get("live_rpm_utilization_pct"))
+    if util_pct is None and used_rpm is not None and max_rpm > 0:
+        util_pct = round((used_rpm / float(max_rpm)) * 100.0, 2)
+
+    return AccountRateUtilizationV1(
+        account=account,
+        environment=environment,
+        lane_id=resolved_lane,
+        venue_profile=resolved_vp,
+        ready=ready,
+        max_rpm=max_rpm,
+        exit_reserve_rpm=exit_res,
+        entry_modify_rpm_budget=entry_budget,
+        used_rpm_60s=used_rpm,
+        utilization_pct=util_pct,
+        telemetry_available=used_rpm is not None,
+    )
+
+
+def _r_lock_thresholds_dict() -> dict[str, dict[str, float]]:
+    out: dict[str, dict[str, float]] = {}
+    for trig, lock_r, mult, floor in eng.DEFAULT_R_LOCK_TIERS:
+        trig_f = float(trig)
+        label = f"+{int(trig_f)}R" if trig_f.is_integer() else f"+{trig_f}R"
+        out[label] = {
+            "r_trigger": trig_f,
+            "r_lock": float(lock_r),
+            "trail_mult": float(mult),
+            "min_trail_floor_pct": float(floor),
+        }
+    return out
+
+
+def _collect_trailing_and_positions(
+    *,
+    live_cov: Mapping[str, Any] | None,
+    paper_cov: Mapping[str, Any] | None,
+    live_exec: Mapping[str, Any] | None,
+    paper_exec: Mapping[str, Any] | None,
+    live_cov_snap: LaneCoverageSnapshotV1,
+    paper_cov_snap: LaneCoverageSnapshotV1,
+) -> LosslessTrailingSummaryV1:
+    cov_rows: dict[tuple[Literal["LIVE", "PAPER"], str, str], Mapping[str, Any]] = {}
+    for env_name, doc in (("LIVE", live_cov), ("PAPER", paper_cov)):
+        env_lit: Literal["LIVE", "PAPER"] = "LIVE" if env_name == "LIVE" else "PAPER"
+        for row in (doc or {}).get("share_protection_table") or ():
+            if not isinstance(row, Mapping):
+                continue
+            acct = _opt_str(row.get("account")) or ""
+            sym = (_opt_str(row.get("symbol")) or "").upper()
+            if acct and sym:
+                cov_rows[(env_lit, acct, sym)] = row
+
+    positions: list[ProtectedPositionSummaryV1] = []
+    seen_keys: set[tuple[Literal["LIVE", "PAPER"], str, str]] = set()
+    for env_name, doc in (("LIVE", live_exec), ("PAPER", paper_exec)):
+        env_lit = "LIVE" if env_name == "LIVE" else "PAPER"
+        for pos in (doc or {}).get("active_positions") or ():
+            if not isinstance(pos, Mapping):
+                continue
+            sym = (_opt_str(pos.get("symbol")) or "").upper()
+            acct = _opt_str(pos.get("account")) or ("ALPACA_LIVE1" if env_lit == "LIVE" else "")
+            if not sym or not acct:
+                continue
+            key = (env_lit, acct, sym)
+            seen_keys.add(key)
+            cov_r = cov_rows.get(key, {})
+            raw_side = (_opt_str(pos.get("side")) or _opt_str(cov_r.get("side")) or "LONG").upper()
+            side_lit: Literal["LONG", "SHORT"] = "SHORT" if raw_side == "SHORT" else "LONG"
+            lock_tier = max(0, _opt_int(pos.get("lock_tier")) or 0)
+            positions.append(
+                ProtectedPositionSummaryV1(
+                    environment=env_lit,
+                    account=acct,
+                    symbol=sym,
+                    side=side_lit,
+                    qty=_coalesce_float(
+                        _opt_float(pos.get("qty")),
+                        _opt_float(cov_r.get("position_qty")),
+                        default=0.0,
+                    ),
+                    entry_price=_opt_float(pos.get("entry_price")),
+                    initial_stop=_opt_float(pos.get("initial_stop")),
+                    active_stop=_opt_float(pos.get("active_stop")),
+                    peak_favorable_px=_opt_float(pos.get("peak_favorable_px")),
+                    lock_tier=lock_tier,
+                    be_fee_protected=lock_tier >= 1,
+                    trailing_schedule=_opt_str(pos.get("trailing_schedule")) or "baseline",
+                    execution_mechanism=_opt_str(pos.get("execution_mechanism"))
+                    or _opt_str(cov_r.get("mode"))
+                    or "UNKNOWN",
+                    coverage_mode=_opt_str(cov_r.get("mode"))
+                    or _opt_str(pos.get("execution_mechanism"))
+                    or "UNKNOWN",
+                    fast_sell_armed=bool(pos.get("fast_sell_armed")),
+                    peak_reverse_armed=bool(pos.get("peak_reverse_armed")),
+                    reverse_trigger_px=_opt_float(pos.get("reverse_trigger_px")),
+                    rapid_reentry_ready=bool(pos.get("rapid_reentry_ready")),
+                    reentry_eligible_after_utc=_opt_str(pos.get("reentry_eligible_after_utc")),
+                    protection_fault_code=_opt_str(
+                        cov_r.get("protection_fault_code") or pos.get("protection_fault_code")
+                    ),
+                    protection_fault_count=max(
+                        _opt_int(cov_r.get("protection_fault_count")) or 0,
+                        _opt_int(pos.get("protection_fault_count")) or 0,
+                    ),
+                )
+            )
+
+    for key, cov_r in cov_rows.items():
+        if key in seen_keys:
+            continue
+        env_lit, acct, sym = key
+        raw_side = (_opt_str(cov_r.get("side")) or "LONG").upper()
+        side_lit = "SHORT" if raw_side == "SHORT" else "LONG"
+        mode_s = _opt_str(cov_r.get("mode")) or "UNKNOWN"
+        positions.append(
+            ProtectedPositionSummaryV1(
+                environment=env_lit,
+                account=acct,
+                symbol=sym,
+                side=side_lit,
+                qty=_coalesce_float(_opt_float(cov_r.get("position_qty")), default=0.0),
+                lock_tier=0,
+                be_fee_protected=False,
+                trailing_schedule="unknown",
+                execution_mechanism=mode_s,
+                coverage_mode=mode_s,
+                protection_fault_code=_opt_str(cov_r.get("protection_fault_code")),
+                protection_fault_count=_opt_int(cov_r.get("protection_fault_count")) or 0,
+            )
+        )
+
+    t0 = sum(1 for p in positions if p.lock_tier == 0)
+    t1 = sum(1 for p in positions if p.lock_tier == 1)
+    t2 = sum(1 for p in positions if p.lock_tier == 2)
+    t3 = sum(1 for p in positions if p.lock_tier == 3)
+    t4 = sum(1 for p in positions if p.lock_tier >= 4)
+    be_cnt = sum(1 for p in positions if p.be_fee_protected)
+
+    cooldowns: dict[str, dict[str, Any]] = {}
+    rev_candidates = 0
+    rev_dispatched = 0
+    reentries_admitted = 0
+    cooldown_blocks = 0
+    for prefix, doc in (("LIVE", live_exec), ("PAPER", paper_exec)):
+        if not isinstance(doc, Mapping):
+            continue
+        raw_cd = doc.get("reentry_cooldowns")
+        if isinstance(raw_cd, Mapping):
+            for sym_k, cd_v in raw_cd.items():
+                if isinstance(cd_v, Mapping):
+                    cooldowns[f"{prefix}:{sym_k}"] = _sanitize_json_mapping(cd_v)
+        raw_rev = doc.get("reverse_candidates")
+        if isinstance(raw_rev, (list, dict)):
+            rev_candidates += len(raw_rev)
+        rev_dispatched += _opt_int(doc.get("auto_reverses_dispatched_total")) or 0
+        reentries_admitted += _opt_int(doc.get("rapid_reentries_admitted_total")) or 0
+        cooldown_blocks += _opt_int(doc.get("reentry_cooldown_blocks_total")) or 0
+
+    unprot_total = live_cov_snap.unprotected_shares_count + paper_cov_snap.unprotected_shares_count
+    all_prot = (
+        live_cov_snap.available
+        and paper_cov_snap.available
+        and live_cov_snap.all_shares_protected
+        and paper_cov_snap.all_shares_protected
+        and unprot_total == 0
+    )
+
+    return LosslessTrailingSummaryV1(
+        be_fee_protected_count=be_cnt,
+        auto_gain_lock_tiers=AutoGainLockTiersV1(
+            be_fee_protected_count=be_cnt,
+            tier_0_initial_count=t0,
+            tier_1_be_fee_count=t1,
+            tier_2_1r_lock_count=t2,
+            tier_3_2r_lock_count=t3,
+            tier_4_3r_lock_count=t4,
+            r_lock_thresholds=_r_lock_thresholds_dict(),
+        ),
+        protected_positions=positions,
+        unprotected_shares_count=unprot_total,
+        all_shares_protected=all_prot,
+        reentry_cooldowns_active_count=len(cooldowns),
+        reentry_cooldowns=cooldowns,
+        reverse_candidates_count=rev_candidates,
+        auto_reverses_dispatched_total=rev_dispatched,
+        rapid_reentries_admitted_total=reentries_admitted,
+        reentry_cooldown_blocks_total=cooldown_blocks,
+    )
+
+
+def _pick_freshest_feed_ts(
+    feed: Literal["boats", "sip"],
+    docs: tuple[Mapping[str, Any] | None, ...],
+) -> tuple[str | None, datetime | None]:
+    best_dt: datetime | None = None
+    best_iso: str | None = None
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        for key in ("last_feed_trade_utc", "last_trade_utc"):
+            mapping = doc.get(key)
+            if isinstance(mapping, Mapping):
+                raw_ts = mapping.get(feed)
+                dt = _parse_iso_dt(raw_ts)
+                if dt is not None and (best_dt is None or dt > best_dt):
+                    best_dt = dt
+                    best_iso = dt.isoformat()
+    return best_iso, best_dt
+
+
+def _build_feeds_telemetry(
+    *,
+    now_utc: datetime,
+    max_age_secs: float,
+    live_cov: Mapping[str, Any] | None,
+    paper_cov: Mapping[str, Any] | None,
+    live_exec: Mapping[str, Any] | None,
+    paper_exec: Mapping[str, Any] | None,
+    staged_tv: Mapping[str, Any] | None,
+) -> FeedsTelemetryV1:
+    docs = (live_cov, paper_cov, live_exec, paper_exec)
+    boats_iso, boats_dt = _pick_freshest_feed_ts("boats", docs)
+    sip_iso, sip_dt = _pick_freshest_feed_ts("sip", docs)
+
+    boats_raw_delta = (now_utc - boats_dt).total_seconds() if boats_dt else None
+    sip_raw_delta = (now_utc - sip_dt).total_seconds() if sip_dt else None
+    boats_future_skew = (
+        boats_raw_delta is not None and boats_raw_delta < -_MAX_FUTURE_CLOCK_SKEW_SECS
+    )
+    sip_future_skew = sip_raw_delta is not None and sip_raw_delta < -_MAX_FUTURE_CLOCK_SKEW_SECS
+    boats_age = (
+        round(boats_raw_delta, 3)
+        if boats_future_skew and boats_raw_delta is not None
+        else (round(max(0.0, boats_raw_delta), 3) if boats_raw_delta is not None else None)
+    )
+    sip_age = (
+        round(sip_raw_delta, 3)
+        if sip_future_skew and sip_raw_delta is not None
+        else (round(max(0.0, sip_raw_delta), 3) if sip_raw_delta is not None else None)
+    )
+
+    streams_set: list[str] = []
+    for doc in (live_exec, paper_exec):
+        raw_streams = (doc or {}).get("streams")
+        if isinstance(raw_streams, list):
+            for s in raw_streams:
+                s_str = _opt_str(s)
+                if s_str and s_str not in streams_set:
+                    streams_set.append(s_str)
+
+    boats_ref: float | None = None
+    sip_ref: float | None = None
+    delta_bps: float | None = None
+    delta_usd: float | None = None
+    boats_src: str | None = "alpaca_boats" if boats_iso else None
+    sip_src: str | None = "alpaca_sip" if sip_iso else None
+
+    presets_raw = (staged_tv or {}).get("presets")
+    presets = presets_raw if isinstance(presets_raw, list) else []
+    for item in presets:
+        if not isinstance(item, Mapping):
+            continue
+        q_map = item.get("quote") if isinstance(item.get("quote"), Mapping) else {}
+        cand_sip = _opt_float(item.get("sip_reference_price"))
+        if cand_sip is None:
+            cand_sip = _opt_float(q_map.get("sip_reference_price"))
+        cand_delta_bps = _opt_float(item.get("boats_vs_sip_delta_bps"))
+        if cand_delta_bps is None:
+            cand_delta_bps = _opt_float(q_map.get("boats_vs_sip_delta_bps"))
+        cand_delta_usd = _opt_float(item.get("boats_vs_sip_delta_usd"))
+        if cand_delta_usd is None:
+            cand_delta_usd = _opt_float(q_map.get("boats_vs_sip_delta_usd"))
+        cand_trig = _opt_float(q_map.get("entry_ref"))
+        if cand_trig is None:
+            cand_trig = _opt_float(item.get("trigger_price"))
+        src = _opt_str(item.get("data_source")) or ""
+        if src == "alpaca_boats" and cand_trig is not None and boats_ref is None:
+            boats_ref = cand_trig
+            boats_src = src
+        elif src == "alpaca_sip" and cand_trig is not None and sip_ref is None:
+            sip_ref = cand_trig
+            sip_src = src
+        if cand_sip is not None and sip_ref is None:
+            sip_ref = cand_sip
+        if cand_delta_bps is not None and delta_bps is None:
+            delta_bps = cand_delta_bps
+        if cand_delta_usd is not None and delta_usd is None:
+            delta_usd = cand_delta_usd
+
+    if delta_bps is None and boats_ref is not None and sip_ref is not None and sip_ref > 0.0:
+        delta_usd = round(boats_ref - sip_ref, 4)
+        delta_bps = round(((boats_ref - sip_ref) / sip_ref) * 10_000.0, 2)
+
+    boats_fresh = boats_age is not None and not boats_future_skew and boats_age <= max_age_secs
+    sip_fresh = sip_age is not None and not sip_future_skew and sip_age <= max_age_secs
+    if delta_bps is not None:
+        delta_status: Literal["COMPUTED", "UNAVAILABLE_SINGLE_FEED", "STALE"] = (
+            "COMPUTED" if (boats_fresh or sip_fresh) else "STALE"
+        )
+    else:
+        delta_status = "UNAVAILABLE_SINGLE_FEED"
+
+    return FeedsTelemetryV1(
+        boats=FeedEndpointTelemetryV1(
+            feed="boats",
+            last_trade_utc=boats_iso,
+            age_secs=boats_age,
+            active_in_session=(
+                boats_fresh
+                or ("boats" in streams_set and boats_iso is not None and not boats_future_skew)
+            ),
+            reference_price=boats_ref,
+            source=boats_src,
+        ),
+        sip=FeedEndpointTelemetryV1(
+            feed="sip",
+            last_trade_utc=sip_iso,
+            age_secs=sip_age,
+            active_in_session=(
+                sip_fresh or ("sip" in streams_set and sip_iso is not None and not sip_future_skew)
+            ),
+            reference_price=sip_ref,
+            source=sip_src,
+        ),
+        delta_bps=delta_bps,
+        delta_usd=delta_usd,
+        delta_status=delta_status,
+        streams_configured=streams_set,
+        openbb_finos_bindings=dict(_OPENBB_FINOS_BINDINGS),
+    )
+
+
+def build_1000rpm_lossless_workflow_manifest(
+    *,
+    data_root: Path | None = None,
+    manifest_dir: Path | None = None,
+    live_manifest_dir: Path | None = None,
+    now_utc: datetime | None = None,
+    max_age_secs: float = 300.0,
+    risk_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build and validate ``tier0.1000rpm-lossless-workflow.v1`` fail-closed from Disk-Z."""
+    risk_sha = verify_risk_kernel_sha256(risk_path)
+
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    root = resolve_data_root(data_root)
+    m_dir = Path(manifest_dir) if manifest_dir is not None else root / "manifests"
+    l_dir = (
+        Path(live_manifest_dir) if live_manifest_dir is not None else root / "live" / "manifests"
+    )
+
+    source_paths: dict[str, Path] = {
+        "live_lossless_coverage": l_dir / "lossless_coverage_manifest.json",
+        "live_execution_status": l_dir / "paper_farm_execution_status.json",
+        "live_promotion_state": l_dir / "live_promotion_state.json",
+        "live_account_tier1_telemetry": m_dir / "live_account_tier1_telemetry_manifest.json",
+        "paper_lossless_coverage": m_dir / "lossless_coverage_manifest.json",
+        "paper_execution_status": m_dir / "paper_farm_execution_status.json",
+        "paper_performance": m_dir / "paper_farm_live_performance_manifest.json",
+        "ibkr_status": m_dir / "ibkr_du_4002_live_automation_status.json",
+        "tv_compounding_manifest": m_dir / "tv_sota_pack" / "tv_compounding_manifest.json",
+        "staged_tv_presets": m_dir / "tv_sota_pack" / "staged_tv_presets.json",
+        "whole_market_movers": m_dir / "live_whole_market_movers_manifest.json",
+        "h119_prewall_dossier": m_dir / "h119_prewall_dossier.json",
+    }
+
+    docs: dict[str, dict[str, Any] | None] = {}
+    refs: dict[str, SourceManifestRefV1] = {}
+    degraded_reasons: list[str] = []
+    missing_or_corrupt_core = False
+
+    for key, path in source_paths.items():
+        doc, ref, err_kind = _read_json_with_meta(path, now_utc=now, max_age_secs=max_age_secs)
+        docs[key] = doc
+        refs[key] = ref
+        if err_kind in ("missing", "corrupt"):
+            degraded_reasons.append(f"{err_kind}:{key}")
+            if key in _CORE_RUNTIME_KEYS:
+                missing_or_corrupt_core = True
+        elif err_kind == "future_clock_skew":
+            degraded_reasons.append(f"future_clock_skew:{key}")
+        elif err_kind == "stale" and key in _CORE_RUNTIME_KEYS:
+            degraded_reasons.append(f"stale:{key}")
+
+    live_cov = docs["live_lossless_coverage"]
+    live_exec = docs["live_execution_status"]
+    live_promo = docs["live_promotion_state"]
+    live_t1 = docs["live_account_tier1_telemetry"]
+    paper_cov = docs["paper_lossless_coverage"]
+    paper_exec = docs["paper_execution_status"]
+    paper_perf = docs["paper_performance"]
+    ibkr_doc = docs["ibkr_status"]
+    tv_comp = docs["tv_compounding_manifest"]
+    staged_tv = docs["staged_tv_presets"]
+    h119_doc = docs["h119_prewall_dossier"]
+
+    now_ns = int(now.timestamp() * 1_000_000_000)
+    raw_sess = (
+        _opt_str((live_cov or {}).get("session"))
+        or _opt_str((paper_cov or {}).get("session"))
+        or _opt_str((live_exec or {}).get("active_session"))
+        or _opt_str((paper_exec or {}).get("active_session"))
+        or eng.classify_us_equity_session_et(now_ns)
+    )
+    sess_upper = raw_sess.upper()
+    active_sess: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
+    if sess_upper in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"):
+        active_sess = sess_upper  # type: ignore[assignment]
+    else:
+        active_sess = "CLOSED"
+
+    sess_prof = eng.get_session_protection_profile(active_sess)
+    cal = eng.session_calendar_consistency(now.date())
+    cal_consistent = bool(cal.get("consistent"))
+    cal_source: Literal["upstream", "fallback"] = (
+        "upstream" if cal.get("source") == "upstream" else "fallback"
+    )
+    if not cal_consistent:
+        degraded_reasons.append("calendar_fallback_or_mismatch")
+
+    offhours_note = (
+        _opt_str((live_cov or {}).get("offhours_exit_note"))
+        or _opt_str((paper_cov or {}).get("offhours_exit_note"))
+        or (
+            "RTH native STOP_MARKET protection"
+            if active_sess == "RTH"
+            else "Off-hours collared STOP_LIMIT + synthetic tick supervision active"
+        )
+    )
+    session_info = SessionInfoV1(
+        active_session=active_sess,
+        order_mode=sess_prof.order_mode,
+        limit_collar_bps=float(sess_prof.limit_collar_bps),
+        outside_rth=bool(sess_prof.outside_rth),
+        calendar_consistent=cal_consistent,
+        calendar_source=cal_source,
+        offhours_exit_note=offhours_note,
+    )
+
+    live_acct_util = _extract_account_utilization(
+        account="ALPACA_LIVE1",
+        environment="LIVE",
+        lane_id="LV1_LOSSLESS_TRAIL",
+        venue_profile=eng.LIVE_TIERED_VENUE_ID,
+        ready=live_cov is not None or live_exec is not None,
+        default_max_rpm=eng.EXECUTION_VENUE_PROFILES[eng.LIVE_TIERED_VENUE_ID].max_rpm,
+        cov_doc=live_cov,
+        exec_doc=live_exec,
+    )
+
+    paper_alpaca_vp = (
+        _opt_str((paper_perf or {}).get("alpaca_venue_profile")) or "ALPACA_PAPER_1000"
+    )
+    if paper_alpaca_vp not in eng.EXECUTION_VENUE_PROFILES:
+        paper_alpaca_vp = "ALPACA_PAPER_1000"
+    paper_default_rpm = eng.EXECUTION_VENUE_PROFILES[paper_alpaca_vp].max_rpm
+
+    per_account: dict[str, AccountRateUtilizationV1] = {"ALPACA_LIVE1": live_acct_util}
+    paper_perf_lanes: dict[str, Any] = (
+        dict(paper_perf["per_lane"])
+        if isinstance(paper_perf, Mapping) and isinstance(paper_perf.get("per_lane"), Mapping)
+        else {}
+    )
+    for acct, lane_id in _ALPACA_PAPER_LANE_IDS.items():
+        raw_lane = paper_perf_lanes.get(acct)
+        per_account[acct] = _extract_account_utilization(
+            account=acct,
+            environment="PAPER",
+            lane_id=lane_id,
+            venue_profile=paper_alpaca_vp,
+            ready=paper_cov is not None or paper_exec is not None or acct in paper_perf_lanes,
+            default_max_rpm=paper_default_rpm,
+            cov_doc=paper_cov,
+            exec_doc=paper_exec,
+            perf_lane=raw_lane if isinstance(raw_lane, Mapping) else None,
+        )
+
+    ibkr_ready = bool(
+        isinstance(ibkr_doc, Mapping)
+        and ibkr_doc.get("ready") is True
+        and refs["ibkr_status"].fresh
+    )
+    ibkr_prof = eng.EXECUTION_VENUE_PROFILES["IBKR_PAPER_4002"]
+    raw_ibkr_max = _opt_int((ibkr_doc or {}).get("rate_budget_max_rpm"))
+    if raw_ibkr_max is not None and raw_ibkr_max < 0:
+        degraded_reasons.append("corrupt_ibkr_rate_budget")
+    ibkr_max_rpm = max(0, _coalesce_int(raw_ibkr_max, default=ibkr_prof.max_rpm))
+
+    raw_ibkr_res = _opt_int((ibkr_doc or {}).get("exit_reserve_rpm"))
+    if raw_ibkr_res is not None and raw_ibkr_res < 0:
+        degraded_reasons.append("corrupt_ibkr_rate_budget")
+    ibkr_res_rpm = (
+        max(0, raw_ibkr_res)
+        if raw_ibkr_res is not None
+        else (
+            rk.ProtectiveExitRateBudget(
+                ibkr_max_rpm, ibkr_prof.min_exit_reserve_fraction
+            ).exit_reserve_rpm
+            if ibkr_max_rpm > 0
+            else 0
+        )
+    )
+
+    raw_ibkr_entry = _opt_int((ibkr_doc or {}).get("entry_modify_rpm_budget"))
+    if raw_ibkr_entry is not None and raw_ibkr_entry < 0:
+        degraded_reasons.append("corrupt_ibkr_rate_budget")
+    ibkr_entry_rpm = max(
+        0,
+        _coalesce_int(
+            raw_ibkr_entry,
+            default=max(0, ibkr_max_rpm - ibkr_res_rpm),
+        ),
+    )
+    per_account["IBKR_DU_4002"] = AccountRateUtilizationV1(
+        account="IBKR_DU_4002",
+        environment="PAPER",
+        lane_id="IBKR_SMART_24X5",
+        venue_profile="IBKR_PAPER_4002",
+        ready=ibkr_ready,
+        max_rpm=ibkr_max_rpm,
+        exit_reserve_rpm=ibkr_res_rpm,
+        entry_modify_rpm_budget=ibkr_entry_rpm,
+        used_rpm_60s=None,
+        utilization_pct=None,
+        telemetry_available=False,
+    )
+
+    paper_alpaca_used: int | None = None
+    paper_alpaca_util: float | None = None
+    alpaca_used_vals = [
+        per_account[a].used_rpm_60s
+        for a in _ALPACA_PAPER_LANE_IDS
+        if per_account[a].used_rpm_60s is not None
+    ]
+    alpaca_max_sum = sum(per_account[a].max_rpm for a in _ALPACA_PAPER_LANE_IDS)
+    if alpaca_used_vals:
+        paper_alpaca_used = sum(int(v) for v in alpaca_used_vals if v is not None)
+        if alpaca_max_sum > 0:
+            paper_alpaca_util = round((paper_alpaca_used / float(alpaca_max_sum)) * 100.0, 2)
+
+    paper_combined_max = sum(v.max_rpm for v in per_account.values() if v.environment == "PAPER")
+    paper_combined_res = sum(
+        v.exit_reserve_rpm for v in per_account.values() if v.environment == "PAPER"
+    )
+
+    venues_summary = VenuesBudgetSummaryV1(
+        live_profile=eng.LIVE_TIERED_VENUE_ID,
+        live_max_rpm=live_acct_util.max_rpm,
+        live_exit_reserve_rpm=live_acct_util.exit_reserve_rpm,
+        live_used_rpm_60s=live_acct_util.used_rpm_60s,
+        live_utilization_pct=live_acct_util.utilization_pct,
+        paper_alpaca_profile=paper_alpaca_vp,
+        paper_ibkr_profile="IBKR_PAPER_4002",
+        paper_combined_max_rpm=paper_combined_max,
+        paper_combined_exit_reserve_rpm=paper_combined_res,
+        paper_alpaca_used_rpm_60s=paper_alpaca_used,
+        paper_alpaca_utilization_pct=paper_alpaca_util,
+        ibkr_gateway_ready=ibkr_ready,
+        per_account=per_account,
+    )
+
+    live_cov_snap = _build_lane_coverage(
+        environment="LIVE",
+        cov_doc=live_cov,
+        cov_ref=refs["live_lossless_coverage"],
+        exec_doc=live_exec,
+        session_name=active_sess,
+    )
+    paper_cov_snap = _build_lane_coverage(
+        environment="PAPER",
+        cov_doc=paper_cov,
+        cov_ref=refs["paper_lossless_coverage"],
+        exec_doc=paper_exec,
+        session_name=active_sess,
+    )
+    coverage_section = CoverageSectionV1.model_validate(
+        {"live": live_cov_snap, "paper": paper_cov_snap}
+    )
+
+    if live_cov_snap.available and not live_cov_snap.all_shares_protected:
+        degraded_reasons.append("live_unprotected_shares")
+    if paper_cov_snap.available and not paper_cov_snap.all_shares_protected:
+        degraded_reasons.append("paper_unprotected_shares")
+    if live_cov_snap.entry_hold.get("held") is True:
+        degraded_reasons.append("live_entry_held")
+    if paper_cov_snap.entry_hold.get("held") is True:
+        degraded_reasons.append("paper_entry_held")
+
+    lossless_trailing = _collect_trailing_and_positions(
+        live_cov=live_cov,
+        paper_cov=paper_cov,
+        live_exec=live_exec,
+        paper_exec=paper_exec,
+        live_cov_snap=live_cov_snap,
+        paper_cov_snap=paper_cov_snap,
+    )
+
+    feeds_telemetry = _build_feeds_telemetry(
+        now_utc=now,
+        max_age_secs=max_age_secs,
+        live_cov=live_cov,
+        paper_cov=paper_cov,
+        live_exec=live_exec,
+        paper_exec=paper_exec,
+        staged_tv=staged_tv,
+    )
+
+    cov_live_exec = (live_cov or {}).get("live_execution_enabled")
+    exec_live_exec = (live_exec or {}).get("live_execution_enabled")
+    live_exec_enabled = bool(cov_live_exec is True or exec_live_exec is True)
+    if (
+        isinstance(cov_live_exec, bool)
+        and isinstance(exec_live_exec, bool)
+        and cov_live_exec != exec_live_exec
+    ):
+        degraded_reasons.append("live_execution_enabled_mismatch")
+
+    paper_only_enforced = bool(
+        not live_exec_enabled
+        and (paper_cov is None or paper_cov.get("paper_only") is not False)
+        and (paper_exec is None or paper_exec.get("paper_only") is not False)
+        and (paper_cov is None or paper_cov.get("live_execution_enabled") is not True)
+        and (paper_exec is None or paper_exec.get("live_execution_enabled") is not True)
+    )
+    if not paper_only_enforced:
+        degraded_reasons.append("paper_only_not_enforced")
+
+    raw_exec_lineage = (live_exec or {}).get("owner_lineage_enabled")
+    raw_cov_lineage = (live_cov or {}).get("owner_lineage_enabled")
+    code_lineage_enabled = getattr(pf, "LIVE_LINEAGE_ENTRIES_ENABLED", False) is True
+    if live_cov is None or live_exec is None:
+        owner_lineage_enabled = False
+    elif isinstance(raw_exec_lineage, bool):
+        owner_lineage_enabled = bool(raw_exec_lineage and raw_cov_lineage is not False)
+    elif isinstance(raw_cov_lineage, bool):
+        owner_lineage_enabled = raw_cov_lineage
+    else:
+        owner_lineage_enabled = code_lineage_enabled
+
+    live_orders_raw = (live_t1 or {}).get("open_orders")
+    live_orders_count = len(live_orders_raw) if isinstance(live_orders_raw, list) else 0
+    live_open_positions_count = _coalesce_int(
+        _opt_int((live_t1 or {}).get("live_open_positions_count")),
+        default=len([p for p in lossless_trailing.protected_positions if p.environment == "LIVE"]),
+    )
+    tier1_state = {
+        "enabled": True,
+        "venue_profile": eng.LIVE_TIERED_VENUE_ID,
+        "owner_lineage_enabled": owner_lineage_enabled,
+        "execution_status": live_cov_snap.execution_status,
+        "live_open_positions_count": live_open_positions_count,
+        "dormant_or_pending_orders_count": live_orders_count,
+    }
+
+    raw_cloud = tv_comp.get("tv_cloud_mcp_sync_summary") if isinstance(tv_comp, Mapping) else None
+    tv_cloud: dict[str, Any] = dict(raw_cloud) if isinstance(raw_cloud, Mapping) else {}
+    raw_lanes = tv_comp.get("paper_farm_lanes_summary") if isinstance(tv_comp, Mapping) else None
+    tv_lanes: dict[str, Any] = dict(raw_lanes) if isinstance(raw_lanes, Mapping) else {}
+    staged_presets_raw = (staged_tv or {}).get("presets")
+    staged_presets_total = _coalesce_int(
+        _opt_int((tv_comp or {}).get("staged_presets_total")),
+        default=len(staged_presets_raw) if isinstance(staged_presets_raw, list) else 0,
+    )
+    tier2_state = {
+        "venue_profile": _opt_str((tv_comp or {}).get("venue_profile")) or paper_alpaca_vp,
+        "semi_auto_confirmed": bool((tv_comp or {}).get("semi_auto_confirmed") is True),
+        "tickets_count": _opt_int((tv_comp or {}).get("tickets_count")) or 0,
+        "ready_tickets_count": _opt_int((tv_comp or {}).get("ready_tickets_count")) or 0,
+        "staged_presets_total": staged_presets_total,
+        "coordination_ready_count": _opt_int(tv_lanes.get("ready_for_operator_confirm_count")) or 0,
+        "cloud_watchlist_symbol_count": _opt_int(tv_cloud.get("cloud_watchlist_symbol_count")) or 0,
+        "tv_compounding_generated_at_et": _opt_str((tv_comp or {}).get("generated_at_et")),
+    }
+
+    raw_legs = live_promo.get("legs") if isinstance(live_promo, Mapping) else None
+    legs_map: dict[str, Any] = dict(raw_legs) if isinstance(raw_legs, Mapping) else {}
+    raw_long = legs_map.get("LONG")
+    long_leg: dict[str, Any] = dict(raw_long) if isinstance(raw_long, Mapping) else {}
+    raw_short = legs_map.get("SHORT")
+    short_leg: dict[str, Any] = dict(raw_short) if isinstance(raw_short, Mapping) else {}
+    h119_verdict = _opt_str((h119_doc or {}).get("verdict"))
+    h119_per_leg = (
+        {str(k): str(v) for k, v in h119_doc["per_leg_verdict"].items()}
+        if isinstance(h119_doc, Mapping) and isinstance(h119_doc.get("per_leg_verdict"), Mapping)
+        else None
+    )
+    h119_ready = bool(
+        h119_doc is not None
+        and h119_verdict == "PROMOTE"
+        and h119_doc.get("risk_kernel_sha256") == risk_sha
+        and h119_doc.get("unprotected_shares_count") == 0
+    )
+    cap_step = long_leg.get("capital_step")
+    tier3_state = {
+        "live_execution_enabled": live_exec_enabled,
+        "long_status": _opt_str(long_leg.get("status")) or "UNKNOWN",
+        "short_status": _opt_str(short_leg.get("status")) or "UNKNOWN",
+        "long_hold_reasons": _sanitize_json_value(list(long_leg.get("hold_reasons") or [])),
+        "short_hold_reasons": _sanitize_json_value(list(short_leg.get("hold_reasons") or [])),
+        "capital_step": _sanitize_json_mapping(cap_step) if isinstance(cap_step, Mapping) else {},
+        "h119_regime_gate": {
+            "present": h119_doc is not None,
+            "hypothesis_id": _opt_str((h119_doc or {}).get("hypothesis_id")),
+            "verdict": h119_verdict,
+            "per_leg_verdict": h119_per_leg,
+            "prewall_cutoff_iso": _opt_str((h119_doc or {}).get("prewall_cutoff_iso")),
+            "ready_for_tier3": h119_ready,
+        },
+    }
+
+    manifest_health: Literal["OK", "DEGRADED", "INCOMPLETE"]
+    if missing_or_corrupt_core:
+        manifest_health = "INCOMPLETE"
+    elif degraded_reasons:
+        manifest_health = "DEGRADED"
+    else:
+        manifest_health = "OK"
+
+    model = WorkflowManifestV1(
+        schema_version=WORKFLOW_MANIFEST_SCHEMA,
+        generated_at_utc=now.isoformat(),
+        manifest_health=manifest_health,
+        degraded_reasons=sorted(set(degraded_reasons)),
+        paper_only_enforced=paper_only_enforced,
+        live_execution_enabled=live_exec_enabled,
+        session=session_info,
+        venues=venues_summary,
+        lossless_trailing=lossless_trailing,
+        coverage=coverage_section,
+        feeds=feeds_telemetry,
+        tiers=TiersStateV1(
+            tier1_protective=tier1_state,
+            tier2_tv_half_auto=tier2_state,
+            tier3_merit_gate=tier3_state,
+        ),
+        manifests=refs,
+        risk_kernel_sha256=risk_sha,
+    )
+    return model.model_dump(mode="json")
+
+
+def write_1000rpm_lossless_workflow_manifest(
+    *,
+    data_root: Path | None = None,
+    manifest_dir: Path | None = None,
+    live_manifest_dir: Path | None = None,
+    output_path: Path | None = None,
+    now_utc: datetime | None = None,
+    max_age_secs: float = 300.0,
+    risk_path: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Build, validate, and atomically write ``1000rpm_lossless_workflow_manifest.json``."""
+    payload = build_1000rpm_lossless_workflow_manifest(
+        data_root=data_root,
+        manifest_dir=manifest_dir,
+        live_manifest_dir=live_manifest_dir,
+        now_utc=now_utc,
+        max_age_secs=max_age_secs,
+        risk_path=risk_path,
+    )
+    target = (
+        Path(output_path)
+        if output_path is not None
+        else default_workflow_manifest_path(data_root, manifest_dir=manifest_dir)
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target, payload
+
+
+__all__ = [
+    "AccountRateUtilizationV1",
+    "AutoGainLockTiersV1",
+    "CoverageSectionV1",
+    "EXPECTED_RISK_SHA256",
+    "FeedEndpointTelemetryV1",
+    "FeedsTelemetryV1",
+    "LaneCoverageSnapshotV1",
+    "LosslessTrailingSummaryV1",
+    "ProtectedPositionSummaryV1",
+    "SessionInfoV1",
+    "SourceManifestRefV1",
+    "TiersStateV1",
+    "VenuesBudgetSummaryV1",
+    "WORKFLOW_MANIFEST_FILENAME",
+    "WORKFLOW_MANIFEST_SCHEMA",
+    "WorkflowManifestV1",
+    "build_1000rpm_lossless_workflow_manifest",
+    "default_workflow_manifest_path",
+    "resolve_data_root",
+    "verify_risk_kernel_sha256",
+    "write_1000rpm_lossless_workflow_manifest",
+]

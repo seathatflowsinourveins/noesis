@@ -121,7 +121,7 @@
         "IBKR_PAPER_4002": {"max_rpm": 3000, "max_rps": 50, "exit_reserve_min_pct": 0.10, "paper_only": true},
         "ALPACA_PAPER_1000": {"max_rpm": 1000, "max_rps": 25, "exit_reserve_min_pct": 0.10, "paper_only": true},
         "ALPACA_PAPER_200": {"max_rpm": 200, "max_rps": 10, "exit_reserve_min_pct": 0.10, "paper_only": true},
-        "ALPACA_LIVE_PRO_LINE_1000": {"max_rpm": 1000, "max_rps": 25, "exit_reserve_min_pct": 0.10, "stage5_parity_only": true, "live_execution_enabled": false}
+        "ALPACA_LIVE_PRO_LINE_1000": {"max_rpm": 1000, "max_rps": 25, "exit_reserve_min_pct": 0.10, "adr_0029_tiers": "tier1_tier2_standing_tier3_merit_and_opt_in_gated", "live_execution_enabled": false}
       },
       "multi_situation_setups": [
         "EARLY_EP_MOMENTUM_BURST",
@@ -149,6 +149,7 @@
       "historical_early_mover_audit_contract": "tier0.historical-early-mover-audit.v1",
       "finos_tv_cockpit_contract": "tier0.finos-openbb-tv-cockpit.v1",
       "tv_compounding_manifest_contract": "tier0.tv-compounding-manifest.v1",
+      "workflow_manifest_contract": "tier0.1000rpm-lossless-workflow.v1",
       "pine_v6_suite": [
         "pine/tier0_omni_sota_24x5.pine",
         "pine/tier0_sota_strategy_24x5.pine",
@@ -163,6 +164,9 @@
         "src/tier0_sota/live/execution.py",
         "src/tier0_sota/live/runner.py",
         "src/tier0_sota/live/performance.py",
+        "src/tier0_sota/live/tca_parity.py",
+        "src/tier0_sota/live/merit.py",
+        "src/tier0_sota/live/workflow_manifest.py",
         "src/tier0_sota/tv/bridge.py",
         "src/tier0_sota/tv/tickets.py"
       ]
@@ -256,7 +260,11 @@
       "compounding_outputs": [
         "Z:\\sota-data\\manifests\\paper_lane_{pa1,pa2,pa3}.duckdb",
         "Z:\\sota-data\\manifests\\paper_farm_live_performance_manifest.json",
-        "Z:\\sota-data\\manifests\\live_session_lossless_trailing_manifest.json",
+        "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
+        "Z:\\sota-data\\manifests\\lossless_coverage_manifest.json",
+        "Z:\\sota-data\\manifests\\paper_farm_execution_status.json",
+        "Z:\\sota-data\\manifests\\tca_calibration_manifest.json",
+        "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
         "Z:\\sota-data\\manifests\\finos_paper_farm_performance.json",
         "Z:\\sota-data\\manifests\\live_whole_market_movers_manifest.json",
         "Z:\\sota-data\\manifests\\live_lane_order_preset_bundle.json",
@@ -352,7 +360,9 @@
         "CrossHair symbolic PEP-316 contract attestations (evals/symbolic_risk_crosshair.py)",
         "Inspect AI safety receipts (evals/tier0_inspect_eval.py)",
         "Read-only Tier-1 live account telemetry manifest (Z:\\sota-data\\manifests\\live_account_tier1_telemetry_manifest.json)",
+        "Unified 1000 RPM lossless workflow manifest (Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json)",
         "Live lossless coverage & fractional-policy manifest (Z:\\sota-data\\live\\manifests\\lossless_coverage_manifest.json)",
+        "Live supervisor execution status manifest (Z:\\sota-data\\live\\manifests\\paper_farm_execution_status.json)",
         "Live Tier-3 per-leg merit & demotion latch manifest (Z:\\sota-data\\live\\manifests\\live_promotion_state.json)",
         "L15 formal & supply-chain audit manifest (Z:\\sota-data\\manifests\\l15_supply_chain_and_formal_audit.json)",
         "Stage-4 operational readiness drills manifest (Z:\\sota-data\\manifests\\stage4_operational_readiness_drills.json)",

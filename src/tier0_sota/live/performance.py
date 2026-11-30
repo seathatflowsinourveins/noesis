@@ -1102,9 +1102,9 @@ class PaperPerformanceAggregator:
             or status.get("daily_drawdown_breaker_latched")
             or dd_pct <= -0.015
         )
-        default_vp = "IBKR_PAPER_4002" if account == IBKR_PAPER_ACCOUNT else "ALPACA_PAPER_200"
-        default_rpm = 3000 if account == IBKR_PAPER_ACCOUNT else 200
-        default_res = 300 if account == IBKR_PAPER_ACCOUNT else 20
+        default_vp = "IBKR_PAPER_4002" if account == IBKR_PAPER_ACCOUNT else "ALPACA_PAPER_1000"
+        default_rpm = 3000 if account == IBKR_PAPER_ACCOUNT else 1000
+        default_res = 300 if account == IBKR_PAPER_ACCOUNT else 100
         metrics = {
             "worker_fills": duck["worker_fills"],
             "account": account,
@@ -1381,7 +1381,7 @@ class PaperPerformanceAggregator:
                     for a in ALPACA_LANE_PROFILES
                     if a in lanes and lanes[a].get("venue_profile")
                 ),
-                "ALPACA_PAPER_200",
+                "ALPACA_PAPER_1000",
             )
         )
         combined_max_rpm = int(
@@ -1471,6 +1471,22 @@ class PaperPerformanceAggregator:
         )
         _atomic_write_json(perf_target, manifest)
         _atomic_write_json(finos_target, finos_doc)
+        if output_path is None:
+            from tier0_sota.live.workflow_manifest import (
+                WORKFLOW_MANIFEST_FILENAME,
+                write_1000rpm_lossless_workflow_manifest,
+            )
+
+            inferred_root = (
+                self.manifest_dir.parent
+                if self.manifest_dir.name == "manifests"
+                else self.manifest_dir
+            )
+            write_1000rpm_lossless_workflow_manifest(
+                data_root=inferred_root,
+                manifest_dir=self.manifest_dir,
+                output_path=self.manifest_dir / WORKFLOW_MANIFEST_FILENAME,
+            )
         if prom_output_path is not None or otlp_endpoint is not None:
             record_paper_farm_telemetry(
                 manifest, prom_output_path=prom_output_path, otlp_endpoint=otlp_endpoint
