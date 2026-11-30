@@ -252,6 +252,39 @@ def test_sim_vs_paper_parity_perold_order_and_notional_weighting(
     assert bad_rep["liquid_ge10_within_2x_envelope"] is False
     assert cost_calibration_allows_entry(manifests_dir) is False
 
+    # Favorable negative IS (-14.09 bps price improvement) must pass and keep 1x sim floor >= 4.0.
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute("DELETE FROM paper_tca_fills")
+        fav_rows = [("ALPACA_PA1", f"fav-{i}", 100.0, 50.0, -14.09) for i in range(5)]
+        con.executemany("INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?)", fav_rows)
+    finally:
+        con.close()
+
+    fav_rep = sim_vs_paper_parity_reconciliation()
+    assert isinstance(fav_rep, dict)
+    assert fav_rep["liquid_ge10_order_mean_is_bps"] == -14.09
+    assert fav_rep["liquid_ge10_within_2x_envelope"] is True
+    assert fav_rep["parity_within_2x_envelope"] is True
+    assert fav_rep["recommended_sim_cost_bps_1x"] == 4.0
+    assert cost_calibration_allows_entry(manifests_dir) is True
+
+    # Corrupt negative IS (< -100 bps, e.g., -250 bps) must fail closed.
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute("DELETE FROM paper_tca_fills")
+        corrupt_rows = [("ALPACA_PA1", f"corrupt-{i}", 100.0, 50.0, -250.0) for i in range(5)]
+        con.executemany("INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?)", corrupt_rows)
+    finally:
+        con.close()
+
+    corrupt_rep = sim_vs_paper_parity_reconciliation()
+    assert isinstance(corrupt_rep, dict)
+    assert corrupt_rep["liquid_ge10_order_mean_is_bps"] == -250.0
+    assert corrupt_rep["liquid_ge10_within_2x_envelope"] is False
+    assert corrupt_rep["parity_within_2x_envelope"] is False
+    assert cost_calibration_allows_entry(manifests_dir) is False
+
 
 def test_frontier_trigger_telemetry_mechanized_upstream_watches(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
