@@ -80,6 +80,17 @@ _IBKR_HEALTH_TIMEOUT_SECS = 4.0
 _IBKR_HEALTH_TTL_SECS_DEFAULT = 600.0
 _IBKR_ERROR_BACKOFF_SECS_DEFAULT = 300.0
 _IBKR_TRANSIENT_BACKOFF_PREFIXES = ("balance_timeout", "node_exited:")
+_SYNTHETIC_EXIT_PARENT_UUID_RE = re.compile(
+    r"^exit-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"(?:-\d+)?$"
+)
+
+
+def _extract_synthetic_parent_id(client_order_id: str | None) -> str | None:
+    """Extract the parent broker UUID from a synthetic ``exit-<uuid>`` client order id."""
+    raw = str(client_order_id or "").strip()
+    match = _SYNTHETIC_EXIT_PARENT_UUID_RE.fullmatch(raw)
+    return match.group(1) if match is not None else None
 
 
 def _is_transient_ibkr_probe_error(err_raw: str) -> bool:
@@ -714,7 +725,62 @@ def refresh_markouts(lane: AlpacaPaperLane, data: Any) -> None:
             )
 
 
-def exit_context(lane: AlpacaPaperLane, order: Any, decisions: dict, data: Any) -> tuple | None:
+def _is_synthetic_exit_cid(order_cid: str | None, base_id: str) -> bool:
+    """Return True iff ``order_cid`` matches ``base_id`` or ``<base_id>-<int>``."""
+    cid_str = str(order_cid or "")
+    return cid_str == base_id or (
+        cid_str.startswith(base_id + "-") and cid_str.removeprefix(base_id + "-").isdecimal()
+    )
+
+
+def _build_exit_context_tuple(
+    *,
+    lane: AlpacaPaperLane,
+    order: Any,
+    cid: str,
+    data: Any,
+    synthetic: bool,
+) -> tuple:
+    """Resolve decision benchmark and causal arrival midpoint for an owned exit order."""
+    if synthetic:
+        with open_bounded_duckdb(lane.duckdb_path) as db:
+            row = db.execute(
+                "SELECT active_stop FROM paper_entry_decisions WHERE client_order_id=?", [cid]
+            ).fetchone()
+        decision = row[0] if row else None
+        ref_ts = order.submitted_at
+    else:
+        decision = order.stop_price
+        filled_ts = getattr(order, "filled_at", None)
+        ref_ts = filled_ts if isinstance(filled_ts, datetime) else order.submitted_at
+    if decision is None or ref_ts is None or data is None:
+        raise ValueError("Owned exit lacks a decision or arrival benchmark")
+    session = engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9))
+    mid = midpoint_asof(data, order.symbol, ref_ts)
+    if mid is None:
+        raise ValueError("Owned exit awaits a causal quote at broker submission")
+    side = "LONG" if order.side.value == "buy" else "SHORT"
+    return (
+        order.symbol,
+        side,
+        Decimal(str(decision)),
+        mid,
+        session,
+        "PROTECTIVE_EXIT",
+        Decimal(0),
+        None,
+        ref_ts,
+    )
+
+
+def exit_context(
+    lane: AlpacaPaperLane,
+    order: Any,
+    decisions: dict,
+    data: Any,
+    *,
+    parent_cache: dict[str, Any] | None = None,
+) -> tuple | None:
     """Prove exit ownership by its parent or replacement ancestry before attributing a fill."""
     broker = lane.trading_client
     parents = [cid for cid, ctx in decisions.items() if ctx[0] == order.symbol]
@@ -732,84 +798,83 @@ def exit_context(lane: AlpacaPaperLane, order: Any, decisions: dict, data: Any) 
             if exc.status_code == 404:
                 return None
             raise
-    for cid in parents:
+
+    order_cid = getattr(order, "client_order_id", None)
+    if parent_id := _extract_synthetic_parent_id(order_cid):
+        cache_key = f"id:{parent_id}"
+        parent: Any = None
+        if parent_cache is not None and cache_key in parent_cache:
+            parent = parent_cache[cache_key]
+        else:
+            try:
+                parent = broker.get_order_by_id(parent_id, GetOrderByIdRequest(nested=True))
+            except APIError as exc:
+                if exc.status_code != 404:
+                    raise
+                parent = None
+            if parent_cache is not None:
+                parent_cache[cache_key] = parent
+        if parent is not None:
+            parent_cid = getattr(parent, "client_order_id", None)
+            if (
+                parent_cid in decisions
+                and decisions[parent_cid][0] == order.symbol
+                and parent.side != order.side
+                and _is_synthetic_exit_cid(order_cid, f"exit-{parent.id}")
+            ):
+                return _build_exit_context_tuple(
+                    lane=lane,
+                    order=order,
+                    cid=str(parent_cid),
+                    data=data,
+                    synthetic=True,
+                )
+
+    def _decided_desc_key(cid: str) -> tuple[int, float]:
+        ctx = decisions[cid]
+        if len(ctx) >= 9 and isinstance(ctx[-1], datetime):
+            dt = ctx[-1]
+            ts = (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).timestamp()
+            return (0, -ts)
+        return (1, 0.0)
+
+    for cid in sorted(parents, key=_decided_desc_key):
         if str(cid).startswith("adopted-"):
-            base_id = f"exit-{cid}"
-            synthetic = order.client_order_id == base_id or (
-                order.client_order_id.startswith(base_id + "-")
-                and order.client_order_id.removeprefix(base_id + "-").isdecimal()
-            )
-            if not synthetic:
+            if not _is_synthetic_exit_cid(order_cid, f"exit-{cid}"):
                 continue
-            with open_bounded_duckdb(lane.duckdb_path) as db:
-                row = db.execute(
-                    "SELECT active_stop FROM paper_entry_decisions WHERE client_order_id=?", [cid]
-                ).fetchone()
-            decision = row[0] if row else None
-            submitted = order.submitted_at
-            if decision is None or submitted is None or data is None:
-                raise ValueError("Owned exit lacks a decision or arrival benchmark")
-            session = engine.classify_us_equity_session_et(int(submitted.timestamp() * 1e9))
-            mid = midpoint_asof(data, order.symbol, submitted)
-            if mid is None:
-                raise ValueError("Owned exit awaits a causal quote at broker submission")
-            side = "LONG" if order.side.value == "buy" else "SHORT"
-            return (
-                order.symbol,
-                side,
-                Decimal(str(decision)),
-                mid,
-                session,
-                "PROTECTIVE_EXIT",
-                Decimal(0),
-                None,
-                submitted,
+            return _build_exit_context_tuple(
+                lane=lane,
+                order=order,
+                cid=cid,
+                data=data,
+                synthetic=True,
             )
-        try:
-            parent = broker.get_order_by_client_id(cid)
-            parent = broker.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
-        except APIError as exc:
-            if exc.status_code == 404:
-                continue
-            raise
-        if parent.side == order.side:
+        if parent_cache is not None and cid in parent_cache:
+            parent = parent_cache[cid]
+        else:
+            try:
+                parent = broker.get_order_by_client_id(cid)
+                parent = broker.get_order_by_id(parent.id, GetOrderByIdRequest(nested=True))
+            except APIError as exc:
+                if exc.status_code == 404:
+                    if parent_cache is not None:
+                        parent_cache[cid] = None
+                    continue
+                raise
+            if parent_cache is not None:
+                parent_cache[cid] = parent
+        if parent is None or parent.side == order.side:
             continue
-        base_id = f"exit-{parent.id}"
-        synthetic = order.client_order_id == base_id or (
-            order.client_order_id.startswith(base_id + "-")
-            and order.client_order_id.removeprefix(base_id + "-").isdecimal()
-        )
+        synthetic = _is_synthetic_exit_cid(order_cid, f"exit-{parent.id}")
         legs = parent.legs or []
         if not synthetic and not any(leg.id in {order.id, ancestor.id, *seen} for leg in legs):
             continue
-        if synthetic:
-            with open_bounded_duckdb(lane.duckdb_path) as db:
-                row = db.execute(
-                    "SELECT active_stop FROM paper_entry_decisions WHERE client_order_id=?", [cid]
-                ).fetchone()
-            decision = row[0] if row else None
-            ref_ts = order.submitted_at
-        else:
-            decision = order.stop_price
-            filled_ts = getattr(order, "filled_at", None)
-            ref_ts = filled_ts if isinstance(filled_ts, datetime) else order.submitted_at
-        if decision is None or ref_ts is None or data is None:
-            raise ValueError("Owned exit lacks a decision or arrival benchmark")
-        session = engine.classify_us_equity_session_et(int(ref_ts.timestamp() * 1e9))
-        mid = midpoint_asof(data, order.symbol, ref_ts)
-        if mid is None:
-            raise ValueError("Owned exit awaits a causal quote at broker submission")
-        side = "LONG" if order.side.value == "buy" else "SHORT"
-        return (
-            order.symbol,
-            side,
-            Decimal(str(decision)),
-            mid,
-            session,
-            "PROTECTIVE_EXIT",
-            Decimal(0),
-            None,
-            ref_ts,
+        return _build_exit_context_tuple(
+            lane=lane,
+            order=order,
+            cid=cid,
+            data=data,
+            synthetic=synthetic,
         )
     return None
 
@@ -844,12 +909,24 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
     if cursor:
         params["page_token"] = cursor[0]
     initial = lane.counters["fills"]
+    order_cache: dict[str, Any] = {}
+    exit_ctx_cache: dict[str, tuple | None] = {}
+    parent_cache: dict[str, Any] = {}
     while activities := broker.get("/account/activities/FILL", params):
         for fill in activities:
-            order = broker.get_order_by_id(fill["order_id"])
+            oid = fill["order_id"]
+            if oid in order_cache:
+                order = order_cache[oid]
+            else:
+                order = broker.get_order_by_id(oid)
+                order_cache[oid] = order
             context = decisions.get(order.client_order_id)
             if context is None:
-                context = exit_context(lane, order, decisions, data)
+                if oid in exit_ctx_cache:
+                    context = exit_ctx_cache[oid]
+                else:
+                    context = exit_context(lane, order, decisions, data, parent_cache=parent_cache)
+                    exit_ctx_cache[oid] = context
                 if context is None:
                     continue
             sym, side, decision, arrival, session, origin, rate, prior_close, _ = context
