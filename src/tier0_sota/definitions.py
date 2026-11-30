@@ -155,10 +155,10 @@ def _resolve_data_root() -> Path:
     return Path(os.environ.get("TIER0_DATA_ROOT", "").strip() or default_root)
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, payload: dict[str, Any], *, sort_keys: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=sort_keys) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -1293,6 +1293,19 @@ def prewall_backtest_suite_run(config: PrewallBacktestSetupConfig) -> dict[str, 
     }
 
 
+def _dossier_verdict(dossier: dict[str, Any]) -> str | None:
+    verdict = dossier.get("verdict")
+    if isinstance(verdict, dict):
+        verdict = verdict.get("overall_verdict")
+    if isinstance(verdict, str):
+        return verdict
+    # The ADR-0035 writer records a two-cost decision rather than a top-level verdict.
+    promoted = dossier.get("promoted_1x_and_2x")
+    if isinstance(promoted, bool):
+        return "PROMOTE" if promoted else "DISCARD"
+    return None
+
+
 @asset(
     group_name="sim_backtest",
     deps=[prewall_pit_audit, risk_kernel_sha256_attestation, prewall_backtest_suite_run],
@@ -1300,6 +1313,7 @@ def prewall_backtest_suite_run(config: PrewallBacktestSetupConfig) -> dict[str, 
 def unified_sota_backtest_manifest() -> dict[str, object]:
     """Emit unified upstream-native pre-wall backtest manifest across Nautilus, QC LEAN & TV."""
     from tier0_sota.discovery import DISCOVERY_WALL_ISO
+    from tier0_sota.live.merit import CONVICTION_DOSSIER_FILE
 
     data_root = _resolve_data_root()
     manifests_dir = data_root / "manifests"
@@ -1309,16 +1323,36 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     sota_native = _read_json_optional(manifests_dir / "sota_upstream_native_manifest.json")
     tv_v4 = _read_json_optional(manifests_dir / "tv_official_backtest_v4_manifest.json")
 
+    dossiers = (
+        (int(match[1]), path)
+        for path in manifests_dir.glob("h*_prewall_dossier.json")
+        if (match := re.fullmatch(r"h([1-9][0-9]*)_prewall_dossier\.json", path.name))
+    )
     hypotheses: dict[str, Any] = {}
-    for hid in ("h111", "h112", "h113", "h114", "h115"):
-        dossier = _read_json_optional(manifests_dir / f"{hid}_prewall_dossier.json")
-        if dossier:
-            hypotheses[hid] = {
-                "schema_version": dossier.get("schema_version"),
-                "generated_at_utc": dossier.get("generated_at_utc"),
-                "status": dossier.get("status"),
-                "selected_arm_id": (dossier.get("tuning") or {}).get("selected_arm_id"),
-            }
+    for number, path in sorted(dossiers):
+        if number < 111 or not path.is_file():
+            continue
+        dossier = _read_json_optional(path)
+        if not dossier:
+            raise ValueError(f"Unreadable or empty pre-wall dossier: {path.name}")
+        verdict = _dossier_verdict(dossier)
+        selected_arm = (
+            (dossier.get("tuning") or {}).get("selected_arm_id")
+            or dossier.get("selected_arm_id")
+            or dossier.get("selected_arm")
+        )
+        hypotheses[f"h{number}"] = {
+            "schema_version": dossier.get("schema_version"),
+            "generated_at_utc": dossier.get("generated_at_utc") or dossier.get("created_utc"),
+            "status": dossier.get("status") or verdict,
+            "verdict": verdict,
+            "selected_arm_id": selected_arm if isinstance(selected_arm, str) else None,
+        }
+
+    conviction_path = manifests_dir / CONVICTION_DOSSIER_FILE
+    conviction = _read_json_optional(conviction_path)
+    if conviction_path.is_file() and not conviction:
+        raise ValueError(f"Unreadable or empty pre-wall dossier: {conviction_path.name}")
 
     qc_report_path = tearsheet_dir / "qc_lean_prewall_report.html"
     qc_summary = (sota_native.get("engine_reports") or {}).get("quantconnect_lean") or {}
@@ -1337,6 +1371,13 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
             "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
             "risk_kernel_sha256": EXPECTED_RISK_SHA256,
             "risk_kernel_sha256_match": risk_match,
+            "conviction_leverage_dossier": {
+                "present": bool(conviction),
+                "verdict": _dossier_verdict(conviction),
+                "risk_kernel_sha256": conviction.get("risk_kernel_sha256"),
+                "generated_at_utc": conviction.get("generated_at_utc")
+                or conviction.get("created_utc"),
+            },
             "nautilus_v2": {
                 "sim_backtest_coverage_present": bool(sim_cov),
                 "compounding_run_id": sim_cov.get("compounding_run_id"),
@@ -1371,7 +1412,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     )
 
     out_path = manifests_dir / "unified_sota_backtest_manifest.json"
-    _write_json_atomic(out_path, payload)
+    _write_json_atomic(out_path, payload, sort_keys=False)  # retain numeric hypothesis order
 
     mlflow_logged = False
     mlflow_run_id: str | None = None

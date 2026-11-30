@@ -701,3 +701,72 @@ def test_persymbol_performance_manifest_dagster_asset_offline(
     assert (manifests / "persymbol_e2e_2020_2026_manifest.json").is_file()
     assert (manifests / "persymbol_e2e_2020_2026_rows.parquet").is_file()
     assert (manifests / "persymbol_unified_summary.parquet").is_file()
+
+
+def test_unified_manifest_discovers_prewall_dossiers_in_hypothesis_order(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.definitions import EXPECTED_RISK_SHA256, unified_sota_backtest_manifest
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
+    manifests = tmp_path / "manifests"
+    (manifests / "dossiers").mkdir(parents=True)
+    stamp = "2026-11-29T22:35:11Z"
+    for hid, doc in {
+        "h1000": {"status": "PENDING", "selected_arm_id": "baseline"},
+        "h117": {
+            "schema_version": "tier0.h117.dossier.v1",
+            "created_utc": stamp,
+            "verdict": "DISCARD",
+            "selected_arm": "selective",
+        },
+        "h116": {
+            "schema_version": "tier0.prewall-h116-falsification-dossier.v1",
+            "generated_at_utc": stamp,
+            "verdict": {"overall_verdict": "DISCARD"},
+            "tuning": {"widths": {"LONG": 4, "SHORT": 4}},
+        },
+        "h111": {"status": "COMPLETE", "tuning": {"selected_arm_id": "H111_A02"}},
+        "h110": {"status": "OUT_OF_SCOPE"},
+        "historical": {"status": "NOT_A_HYPOTHESIS"},
+    }.items():
+        (manifests / f"{hid}_prewall_dossier.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    unified_sota_backtest_manifest()
+    output = manifests / "unified_sota_backtest_manifest.json"
+    result = json.loads(output.read_bytes())
+    hypotheses = result["nautilus_v2"]["hypotheses_dossiers"]
+    assert list(hypotheses) == ["h111", "h116", "h117", "h1000"]
+    assert hypotheses["h111"]["status"] == "COMPLETE"
+    assert hypotheses["h111"]["selected_arm_id"] == "H111_A02"
+    assert hypotheses["h116"]["status"] == hypotheses["h117"]["status"] == "DISCARD"
+    assert hypotheses["h116"]["generated_at_utc"] == hypotheses["h117"]["generated_at_utc"] == stamp
+    assert hypotheses["h116"]["selected_arm_id"] is None  # Per-leg widths, not a single arm ID.
+    assert hypotheses["h117"]["selected_arm_id"] == "selective"
+    assert hypotheses["h117"]["schema_version"] == "tier0.h117.dossier.v1"
+    assert hypotheses["h1000"]["selected_arm_id"] == "baseline"
+    assert result["conviction_leverage_dossier"] == {
+        "present": False,
+        "verdict": None,
+        "risk_kernel_sha256": None,
+        "generated_at_utc": None,
+    }
+
+    # research.write_conviction_leverage_prewall_dossier emits the verdict on its measured leg.
+    conviction = {
+        "holdout_six_gate": {"SHORT": {"verdict": "DISCARD"}},
+        "promoted_1x_and_2x": False,
+        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+        "generated_at_utc": stamp,
+    }
+    (manifests / "dossiers" / "conviction_leverage_prewall_dossier.json").write_text(
+        json.dumps(conviction), encoding="utf-8"
+    )
+    unified_sota_backtest_manifest()
+    assert json.loads(output.read_bytes())["conviction_leverage_dossier"] == {
+        "present": True,
+        "verdict": "DISCARD",
+        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+        "generated_at_utc": stamp,
+    }
