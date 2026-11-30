@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 34,
+    "total_adrs": 35,
     "counts_by_status": {
-      "accepted": 30,
+      "accepted": 31,
       "superseded": 4
     },
     "supersession_edges": [
@@ -319,7 +319,8 @@
         "ADR-0027",
         "ADR-0029",
         "ADR-0035",
-        "ADR-0036"
+        "ADR-0036",
+        "ADR-0037"
       ],
       "L5": [
         "ADR-0001",
@@ -333,7 +334,8 @@
         "ADR-0026",
         "ADR-0028",
         "ADR-0035",
-        "ADR-0036"
+        "ADR-0036",
+        "ADR-0037"
       ],
       "L6": [
         "ADR-0001",
@@ -391,9 +393,9 @@
         "ADR-0034"
       ]
     },
-    "fitness_bound_accepted_ratio": "30/30",
+    "fitness_bound_accepted_ratio": "31/31",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "43bca74a66b0b6de471c47e51fc2b337153dcdf445a1d7758b38f58baa90cdb5"
+    "corpus_sha256": "c7fafd94b52609d2af55fc5c11c6d844483270f9d92daaa12dcf1b18e340d92a"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -682,7 +684,8 @@
         "docs/adr/ADR-0033.md",
         "docs/adr/ADR-0034.md",
         "docs/adr/ADR-0035.md",
-        "docs/adr/ADR-0036.md"
+        "docs/adr/ADR-0036.md",
+        "docs/adr/ADR-0037.md"
       ]
     },
     "L7": {
@@ -1079,6 +1082,7 @@
     "docs/adr/ADR-0034.md",
     "docs/adr/ADR-0035.md",
     "docs/adr/ADR-0036.md",
+    "docs/adr/ADR-0037.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
