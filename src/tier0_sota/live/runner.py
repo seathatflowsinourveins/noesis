@@ -31,7 +31,7 @@ import duckdb
 from alpaca.common.enums import BaseURL, Sort
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
-from alpaca.data.requests import StockQuotesRequest
+from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
 
 from tier0_sota import conviction, engine, risk
@@ -654,26 +654,43 @@ def ibkr_health(
 
 
 def midpoint_asof(data: Any, symbol: str, at: datetime) -> Decimal | None:
+    """Return a strictly causal midpoint (or off-hours trade price) at or before ``at``."""
     session = engine.classify_us_equity_session_et(int(at.timestamp() * 1e9))
+    feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
+    quote_lookback = 5 if session == "RTH" else 60
     quotes = data.get_stock_quotes(
         StockQuotesRequest(
             symbol_or_symbols=symbol,
-            start=at - timedelta(seconds=5),
+            start=at - timedelta(seconds=quote_lookback),
             end=at,
             limit=1,
             sort=Sort.DESC,
-            feed=DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP,
+            feed=feed,
         )
     ).data.get(symbol, [])
-    if not quotes:
-        return None
-    quote = quotes[0]
-    if (
-        not 0 < quote.bid_price <= quote.ask_price
-        or not 0 <= (at - quote.timestamp).total_seconds() <= 5
-    ):
-        return None
-    return (Decimal(str(quote.bid_price)) + Decimal(str(quote.ask_price))) / 2
+    if quotes:
+        quote = quotes[0]
+        if (
+            0 < quote.bid_price <= quote.ask_price
+            and 0 <= (at - quote.timestamp).total_seconds() <= quote_lookback
+        ):
+            return (Decimal(str(quote.bid_price)) + Decimal(str(quote.ask_price))) / 2
+    if session != "RTH" and hasattr(data, "get_stock_trades"):
+        trades = data.get_stock_trades(
+            StockTradesRequest(
+                symbol_or_symbols=symbol,
+                start=at - timedelta(seconds=300),
+                end=at,
+                limit=1,
+                sort=Sort.DESC,
+                feed=feed,
+            )
+        ).data.get(symbol, [])
+        if trades:
+            trade = trades[0]
+            if trade.price > 0 and 0 <= (at - trade.timestamp).total_seconds() <= 300:
+                return Decimal(str(trade.price))
+    return None
 
 
 def refresh_markouts(lane: AlpacaPaperLane, data: Any) -> None:
@@ -1074,8 +1091,19 @@ def refresh_accounts(
         if publish:
             if shared_data is None:
                 shared_data = ExtremeMoverScanner.from_env(lane.account).data_client
-            reconcile_fills(lane, shared_data)
-            refresh_markouts(lane, shared_data)
+            try:
+                reconcile_fills(lane, shared_data)
+                refresh_markouts(lane, shared_data)
+            except (APIError, ValueError) as exc:
+                if isinstance(exc, ValueError) and "causal quote" not in str(exc):
+                    raise
+                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+                LOG.warning(
+                    "Lane %s fill/markout reconciliation deferred (%s); "
+                    "continuing cycle so scanner stays fresh",
+                    lane.account,
+                    exc,
+                )
             stated_equity = _finite_decimal(account.equity)
             lane.write_status(
                 # What the broker states, also when it is zero; the lane's last figure otherwise.
