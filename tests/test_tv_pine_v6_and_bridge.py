@@ -113,6 +113,46 @@ def test_pine_v6_first_hint_screener_plots_and_invariants() -> None:
     assert "(not i_disarm_low_quality_alerts or reg_cooldown_ok)" in reg_src
 
 
+def test_pine_v6_zero_self_invention_upstream_entry_gates() -> None:
+    """Strategies & Omni purge LOSSLESS_TIGHT_SCALP and gate entries on TV upstreams + dec_gate."""
+    for p in sorted(PINE_DIR.glob("*.pine")):
+        txt = p.read_text(encoding="utf-8")
+        assert "LOSSLESS_TIGHT_SCALP" not in txt, p.name
+        assert "long_tight_scalp" not in txt, p.name
+        assert "short_tight_scalp" not in txt, p.name
+
+    strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
+    assert "UPSTREAM_TR_VWAP_MOMENTUM" in strat_src
+    assert "ta.supertrend(" in strat_src
+    assert "tvtr.calcRatingAll()" in strat_src
+    # tv_rating_all & dec_gate_ok must mechanically gate strategy.entry(...), not just alert().
+    assert "tv_rating_long_ok  = tv_rating_all >= 0.1" in strat_src
+    assert "tv_rating_short_ok = tv_rating_all <= -0.1" in strat_src
+    assert "bool  tv_gate_long      = not i_req_tv_rating or tv_rating_long_ok" in strat_src
+    assert "bool  tv_gate_short     = not i_req_tv_rating or tv_rating_short_ok" in strat_src
+    assert "bool  strat_dec_gate_ok = not i_disarm_low_quality_alerts or dec_gate_ok" in strat_src
+    assert (
+        "bool can_enter_long  = eff_signal == 1  and tv_gate_long  "
+        "and htf_long_ok  and strat_dec_gate_ok" in strat_src
+    )
+    assert (
+        "bool can_enter_short = eff_signal == -1 and can_direct_short "
+        "and tv_gate_short and htf_short_ok and strat_dec_gate_ok" in strat_src
+    )
+    assert re.search(r"if\s+can_enter_long\b[\s\S]{1,400}strategy\.entry\(\"T0_LONG\"", strat_src)
+    assert re.search(
+        r"else\s+if\s+can_enter_short\b[\s\S]{1,400}strategy\.entry\(\"T0_SHORT\"", strat_src
+    )
+    assert 'comment="VWAP_RECONCILE_TP"' in strat_src
+    assert 'comment="RTH_EOD_RECONCILE_FLAT"' in strat_src
+
+    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    assert "UPSTREAM_TR_VWAP_MOMENTUM" in omni_src
+    assert "ta.supertrend(" in omni_src
+    assert "tv_gate_long" in omni_src and "alert_disarm_ok" in omni_src
+    assert "vwap_reconcile_tp" in omni_src and "rth_eod_reconcile" in omni_src
+
+
 def test_pine_v6_mtf_1m_to_1d_sync_hud() -> None:
     """Both Omni and Market Regime scripts render causal 1m/5m/15m/1h/1D MTF sync HUD rows."""
     for name in ("tier0_omni_sota_24x5.pine", "tier0_market_regime.pine"):
