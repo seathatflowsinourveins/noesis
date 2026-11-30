@@ -66,6 +66,7 @@ from tier0_sota.live.paper_farm import (
     _paper_scanner_rows,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
+    compute_dynamic_lossless_profit_stop,
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
     default_live_manifest_dir,
@@ -475,11 +476,13 @@ def compute_execution_transition_signature(
             int(ln.counters.get("fills", 0)),
             int(ln.counters.get("stop_replaces", 0)),
             int(ln.counters.get("fast_sells", 0)),
+            int(ln.counters.get("gain_protect_exits", 0)),
             int(ln.counters.get("reverses", 0)),
             int(ln.counters.get("reentries", 0)),
             int(ln.counters.get("exit_repegs", 0)),
             int(ln.counters.get("auto_reverses_dispatched", 0)),
             int(ln.counters.get("rapid_reentries_admitted", 0)),
+            int(ln.counters.get("fast_sell_reentries", 0)),
             int(ln.counters.get("reentry_cooldown_blocks", 0)),
         )
         for acct, ln in sorted(lanes.items())
@@ -561,70 +564,116 @@ def _is_single_share_qty(qty: int | Decimal | None) -> bool:
         return False
 
 
+DYNAMIC_RATCHET_MIN_REMAINING_RPM = 400
+
+
+def _parse_bounded_secs(raw: Any, default: float, *, allow_zero: bool = False) -> float:
+    """Parse finite positive (or non-negative) seconds config cleanly."""
+    try:
+        secs = float(raw)
+    except (TypeError, ValueError):
+        return default
+    valid = math.isfinite(secs) and (secs >= 0.0 if allow_zero else secs > 0.0)
+    return secs if valid else default
+
+
+def _lane_remaining_total_rpm(lane: AlpacaPaperLane, now_s: float | None = None) -> int:
+    """Remaining 60s request budget on ``lane`` across entries, modifies, and exits."""
+    now = time.time() if now_s is None else now_s
+    rb = lane.rate_budget
+    cutoff = now - 60.0
+    with lane._budget_lock:
+        used = sum(1 for ts in rb._timestamps if ts > cutoff)
+    return max(0, int(rb.max_rpm) - used)
+
+
 def _lane_reentry_cooldown_secs(
     lane: AlpacaPaperLane | None,
     *,
     exit_in_profit: bool = False,
     qty: int | Decimal | None = None,
+    fast_sell_exit: bool = False,
 ) -> float:
-    """Asymmetric re-entry cooldown: fast on winners, strict cooldown on losers/adverse cuts."""
+    """Asymmetric re-entry cooldown: fast-sell gain protect < winner < strict loser cut."""
     if lane is None:
         return RAPID_REENTRY_COOLDOWN_SECS
     if lane.environment == "LIVE":
-        if exit_in_profit and is_live_micro_1share_enabled() and _is_single_share_qty(qty):
-            raw_win = lane.profile.get("winner_reentry_cooldown_secs", 15.0)
-            try:
-                win_secs = float(raw_win)
-            except (TypeError, ValueError):
-                return 15.0
-            return win_secs if math.isfinite(win_secs) and win_secs >= 0.0 else 15.0
+        live_winner_ok = is_live_dynamic_confidence_sizing_enabled() or (
+            is_live_micro_1share_enabled() and _is_single_share_qty(qty)
+        )
+        if exit_in_profit and live_winner_ok:
+            win_secs = _parse_bounded_secs(
+                lane.profile.get("winner_reentry_cooldown_secs", 15.0),
+                15.0,
+                allow_zero=True,
+            )
+            if fast_sell_exit:
+                return _parse_bounded_secs(
+                    lane.profile.get("fast_sell_reentry_cooldown_secs", 8.0),
+                    win_secs,
+                    allow_zero=True,
+                )
+            return win_secs
         return RAPID_REENTRY_COOLDOWN_SECS
-    key = "winner_reentry_cooldown_secs" if exit_in_profit else "reentry_cooldown_secs"
-    default = (
-        float(lane.profile.get("reentry_cooldown_secs", RAPID_REENTRY_COOLDOWN_SECS))
-        if exit_in_profit
-        else RAPID_REENTRY_COOLDOWN_SECS
+    base_loss = _parse_bounded_secs(
+        lane.profile.get("reentry_cooldown_secs", RAPID_REENTRY_COOLDOWN_SECS),
+        RAPID_REENTRY_COOLDOWN_SECS,
+        allow_zero=True,
     )
-    raw = lane.profile.get(key, default)
-    try:
-        secs = float(raw)
-    except (TypeError, ValueError):
-        return default
-    return secs if math.isfinite(secs) and secs >= 0.0 else default
+    if not exit_in_profit:
+        return base_loss
+    win_secs = _parse_bounded_secs(
+        lane.profile.get("winner_reentry_cooldown_secs", base_loss),
+        base_loss,
+        allow_zero=True,
+    )
+    if fast_sell_exit:
+        return _parse_bounded_secs(
+            lane.profile.get("fast_sell_reentry_cooldown_secs", win_secs),
+            win_secs,
+            allow_zero=True,
+        )
+    return win_secs
 
 
 def _lane_trailing_modify_cadence_secs(
     lane: AlpacaPaperLane | None,
     *,
     qty: int | Decimal | None = None,
+    fast_sell_armed: bool = False,
+    remaining_rpm: int | None = None,
 ) -> float:
-    """Sub-second paper trailing cadence; LIVE qty==1 uses 0.50s strictly when micro enabled."""
+    """Adaptive sub-second trailing cadence; steps back to 1.0s when RPM drops < 400."""
     if lane is None:
         return STOP_REPLACE_MIN_INTERVAL_SECS
-    if lane.environment == "LIVE":
-        if is_live_micro_1share_enabled() and _is_single_share_qty(qty):
-            raw_micro = lane.profile.get("micro_live_trailing_modify_cadence_secs", 0.50)
-            try:
-                micro_secs = float(raw_micro)
-            except (TypeError, ValueError):
-                return 0.50
-            return micro_secs if math.isfinite(micro_secs) and micro_secs > 0.0 else 0.50
-        raw_live = lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS)
-        try:
-            live_secs = float(raw_live)
-        except (TypeError, ValueError):
-            return STOP_REPLACE_MIN_INTERVAL_SECS
-        return (
-            live_secs
-            if math.isfinite(live_secs) and live_secs > 0.0
-            else STOP_REPLACE_MIN_INTERVAL_SECS
-        )
-    raw = lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS)
-    try:
-        secs = float(raw)
-    except (TypeError, ValueError):
+    if remaining_rpm is not None and remaining_rpm < DYNAMIC_RATCHET_MIN_REMAINING_RPM:
         return STOP_REPLACE_MIN_INTERVAL_SECS
-    return secs if math.isfinite(secs) and secs > 0.0 else STOP_REPLACE_MIN_INTERVAL_SECS
+    if lane.environment == "LIVE":
+        live_subsec_ok = is_live_dynamic_confidence_sizing_enabled() or (
+            is_live_micro_1share_enabled() and _is_single_share_qty(qty)
+        )
+        if live_subsec_ok:
+            if fast_sell_armed:
+                return _parse_bounded_secs(
+                    lane.profile.get("fast_gain_protect_cadence_secs", 0.40), 0.40
+                )
+            return _parse_bounded_secs(
+                lane.profile.get("micro_live_trailing_modify_cadence_secs", 0.50), 0.50
+            )
+        return _parse_bounded_secs(
+            lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS),
+            STOP_REPLACE_MIN_INTERVAL_SECS,
+        )
+    base_cadence = _parse_bounded_secs(
+        lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS),
+        STOP_REPLACE_MIN_INTERVAL_SECS,
+    )
+    if fast_sell_armed:
+        return _parse_bounded_secs(
+            lane.profile.get("fast_gain_protect_cadence_secs", 0.35),
+            base_cadence,
+        )
+    return base_cadence
 
 
 PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM = 200
@@ -1186,6 +1235,7 @@ class Guard:
     regime_flip_since: datetime | None = None
     regime_flip_flatten: bool = False
     trigger_cause: str = ""
+    gain_protect_counted: bool = False
     strategy_assignment: PaperLaneEntryPlan | None = None
     entry_origin: str = ""
     adverse_below_entry_ticks: int = 0
@@ -1864,7 +1914,18 @@ class Guard:
                 if long
                 else (price - self.peak_favorable_px) / self.peak_favorable_px
             )
-            if pullback_pct >= self.non_noise_min_trail_pct:
+            eff_giveback = self.non_noise_min_trail_pct
+            if entry_px is not None and eff_giveback > Decimal("0"):
+                fav_gain_pct_now = (
+                    (self.peak_favorable_px - entry_px)
+                    if long
+                    else (entry_px - self.peak_favorable_px)
+                ) / entry_px
+                if fav_gain_pct_now >= Decimal("0.0300"):
+                    eff_giveback = min(eff_giveback, Decimal("0.0025"))
+                elif fav_gain_pct_now >= Decimal("0.0150"):
+                    eff_giveback = min(eff_giveback, Decimal("0.0035"))
+            if pullback_pct >= eff_giveback:
                 breached = True
         filled = Decimal(self.parent.filled_qty or "0")
         eff_lock_tier = max(
@@ -1891,7 +1952,7 @@ class Guard:
         if not breached and not self.triggered and not force_exit and not adverse_cut_fired:
             if entry_px is None:
                 return
-            desired, tier, _ = engine.compute_progressive_trailing_stop(
+            prog_stop, tier, _ = engine.compute_progressive_trailing_stop(
                 entry_price=entry_px,
                 side=self.side,
                 favorable_extreme=self.peak_favorable_px,
@@ -1901,6 +1962,22 @@ class Guard:
                 profile=profile,
                 breakeven_trigger_override=eff_be_trigger,
             )
+            desired = self.stop
+            if behind(prog_stop, price):
+                desired = better(desired, prog_stop)
+            lane_prof = self.lane.profile
+            dyn_profit_stop = compute_dynamic_lossless_profit_stop(
+                entry_price=entry_px,
+                side=self.side,
+                favorable_extreme=self.peak_favorable_px,
+                current_stop=self.stop,
+                profit_lock_mid=Decimal(str(lane_prof.get("profit_lock_mid", "0.55"))),
+                profit_lock_high=Decimal(str(lane_prof.get("profit_lock_high", "0.70"))),
+                profit_lock_climax=Decimal(str(lane_prof.get("profit_lock_climax", "0.82"))),
+                be_trigger_pct=eff_be_trigger,
+            )
+            if behind(dyn_profit_stop, price):
+                desired = better(desired, dyn_profit_stop)
             self.lock_tier = max(self.lock_tier, int(tier))
             if tier >= 1 or self.fast_sell_armed:
                 self.fast_sell_armed = True
@@ -1918,7 +1995,12 @@ class Guard:
                 return
             if native:
                 if time.monotonic() - self.last_stop_replace_mono < (
-                    _lane_trailing_modify_cadence_secs(self.lane, qty=self._closed_qty())
+                    _lane_trailing_modify_cadence_secs(
+                        self.lane,
+                        qty=self._closed_qty(),
+                        fast_sell_armed=self.fast_sell_armed,
+                        remaining_rpm=_lane_remaining_total_rpm(self.lane),
+                    )
                 ):
                     return  # Per-lane stop-replace cadence; the next print retries.
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
@@ -1966,6 +2048,9 @@ class Guard:
             return
 
         now_utc = datetime.now(UTC)
+        fast_sell_gain_protect = bool(
+            breached and self.fast_sell_armed and self.is_exit_in_profit(price)
+        )
         if (
             (self.peak_reverse_armed or force_exit)
             and self.reverse_candidate is None
@@ -1980,6 +2065,8 @@ class Guard:
                         self.lane,
                         exit_in_profit=self.is_exit_in_profit(price),
                         qty=self._closed_qty(),
+                        fast_sell_exit=fast_sell_gain_protect
+                        or self.trigger_cause == "FAST_SELL_GAIN_PROTECT",
                     )
                 )
             ).isoformat()
@@ -2000,13 +2087,18 @@ class Guard:
             and not adverse_cut_fired
             and broker_stop_covers_price
         ):
+            if fast_sell_gain_protect and self.trigger_cause != "FAST_SELL_GAIN_PROTECT":
+                self.trigger_cause = "FAST_SELL_GAIN_PROTECT"
+                self.save()
             return  # The broker owns this trigger.
         if not self.triggered:
             self.triggered = True
             # A trigger that came from a flatten request alone can be withdrawn while no exit
             # has been sent (R7); one that came from the stop or adverse cut cannot.
             if breached:
-                self.trigger_cause = "STOP_BREACH"
+                self.trigger_cause = (
+                    "FAST_SELL_GAIN_PROTECT" if fast_sell_gain_protect else "STOP_BREACH"
+                )
             elif adverse_cut_fired:
                 self.trigger_cause = "ADVERSE_BELOW_ENTRY_CUT"
                 self.adverse_below_entry_cut = True
@@ -2056,9 +2148,10 @@ class Guard:
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
             db.execute(
-                "UPDATE paper_entry_decisions SET closed_at=current_timestamp, active_stop=? "
+                "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
+                "active_stop=?, close_cause=coalesce(close_cause, ?) "
                 "WHERE client_order_id=? AND closed_at IS NULL",
-                [float(self.stop), self.client_id],
+                [float(self.stop), self.trigger_cause or None, self.client_id],
             )
 
     def _cancel_open_orders_on_side(
@@ -2378,7 +2471,14 @@ class Guard:
             )
             self.lane.supervised_stops[parent_id] = trig_sup
             persist_supervised_stop_duckdb(self.lane.duckdb_path, trig_sup)
-        if self.fast_sell_armed:
+        if self.trigger_cause == "FAST_SELL_GAIN_PROTECT":
+            if not self.gain_protect_counted:
+                self.gain_protect_counted = True
+                self.lane.counters["fast_sells"] += 1
+                self.lane.counters["gain_protect_exits"] = (
+                    self.lane.counters.get("gain_protect_exits", 0) + 1
+                )
+        elif self.fast_sell_armed:
             self.lane.counters["fast_sells"] += 1
         if force_exit or self.peak_reverse_armed:
             self.lane.counters["reverses"] += 1
@@ -6291,6 +6391,9 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
             else prev.peak_favorable_px
         )
     guard.fast_sell_armed = bool(guard.fast_sell_armed or prev.fast_sell_armed)
+    if not guard.trigger_cause and prev.trigger_cause:
+        guard.trigger_cause = prev.trigger_cause
+    guard.gain_protect_counted = bool(guard.gain_protect_counted or prev.gain_protect_counted)
     guard.peak_reverse_armed = bool(guard.peak_reverse_armed or prev.peak_reverse_armed)
     guard.reverse_flatten = bool(guard.reverse_flatten or prev.reverse_flatten)
     if guard.reverse_candidate is None and prev.reverse_candidate is not None:
@@ -6431,6 +6534,30 @@ def _close_flipped_lifecycle(
     )
 
 
+def _close_flat_entry_decision(
+    lane: AlpacaPaperLane,
+    *,
+    sym: str,
+    cid: str,
+    prev_map: Mapping[str, Guard],
+) -> None:
+    """Close flat entry decision in DuckDB while preserving trigger cause & active stop."""
+    prev_guard_row = prev_map.get(sym)
+    same_cid_prev = prev_guard_row is not None and prev_guard_row.client_id == cid
+    prev_cause = (
+        prev_guard_row.trigger_cause if same_cid_prev and prev_guard_row.trigger_cause else None
+    )
+    prev_stop_f = float(prev_guard_row.stop) if same_cid_prev else None
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET closed_at=current_timestamp, "
+            "active_stop=coalesce(?, active_stop), "
+            "close_cause=coalesce(close_cause, ?) "
+            "WHERE client_order_id=?",
+            [prev_stop_f, prev_cause, cid],
+        )
+
+
 def restore_guards(
     farm: PaperFarmCoordinator,
     positions: dict[str, dict[str, Any]],
@@ -6472,12 +6599,7 @@ def restore_guards(
             if is_synthetic_adopted:
                 pos = positions.get(acct, {}).get(sym)
                 if pos is None:
-                    with open_bounded_duckdb(lane.duckdb_path) as db:
-                        db.execute(
-                            "UPDATE paper_entry_decisions SET closed_at=current_timestamp "
-                            "WHERE client_order_id=?",
-                            [cid],
-                        )
+                    _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
                     continue
                 parsed = _parse_position_for_adoption(pos)
                 if parsed is None:
@@ -6685,12 +6807,7 @@ def restore_guards(
                 and (prev_is_synth or not freshly_filled)
                 and (not guard.child or guard.child.status.value in TERMINAL)
             ):
-                with open_bounded_duckdb(lane.duckdb_path) as db:
-                    db.execute(
-                        "UPDATE paper_entry_decisions SET closed_at=current_timestamp "
-                        "WHERE client_order_id=?",
-                        [cid],
-                    )
+                _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
                 continue
             if (
                 guard.parent.status.value not in TERMINAL | {"pending_cancel"}
@@ -6783,6 +6900,7 @@ class RapidReentryCooldown:
     account: str
     exit_in_profit: bool = False
     closed_qty: int | None = None
+    fast_sell_exit: bool = False
 
     def _eligible_at_dt(self) -> datetime | None:
         try:
@@ -6816,6 +6934,7 @@ class RapidReentryCooldown:
             "source_client_id": self.source_client_id,
             "account": self.account,
             "exit_in_profit": self.exit_in_profit,
+            "fast_sell_exit": self.fast_sell_exit,
         }
 
 
@@ -6941,12 +7060,24 @@ def reconcile_closed_guards_for_reverse_and_reentry(
 
         closed_symbols.append(sym)
         in_profit = prev_guard.is_exit_in_profit()
+        fast_sell_exit = bool(in_profit and prev_guard.trigger_cause == "FAST_SELL_GAIN_PROTECT")
+        if fast_sell_exit and not prev_guard.gain_protect_counted:
+            prev_guard.gain_protect_counted = True
+            prev_guard.lane.counters["fast_sells"] = (
+                prev_guard.lane.counters.get("fast_sells", 0) + 1
+            )
+            prev_guard.lane.counters["gain_protect_exits"] = (
+                prev_guard.lane.counters.get("gain_protect_exits", 0) + 1
+            )
         closed_qty = prev_guard._closed_qty()
         eligible_after = (
             now
             + timedelta(
                 seconds=_lane_reentry_cooldown_secs(
-                    prev_guard.lane, exit_in_profit=in_profit, qty=closed_qty
+                    prev_guard.lane,
+                    exit_in_profit=in_profit,
+                    qty=closed_qty,
+                    fast_sell_exit=fast_sell_exit,
                 )
             )
         ).isoformat()
@@ -6959,6 +7090,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             account=prev_guard.lane.account,
             exit_in_profit=in_profit,
             closed_qty=closed_qty,
+            fast_sell_exit=fast_sell_exit,
         )
         recorded_cooldowns.append(sym)
 
@@ -8228,6 +8360,7 @@ def run_execution(
         now_epoch = time.time()
         cutoff_60s = now_epoch - 60.0
         live_rpm_per_account: dict[str, dict[str, Any]] = {}
+        dyn_cadence_by_acct: dict[str, float] = {}
         total_used_rpm_60s = 0
         total_alpaca_max_rpm = 0
         total_alpaca_exit_reserve_rpm = 0
@@ -8257,6 +8390,22 @@ def run_execution(
             total_used_rpm_60s += used_60s
             total_alpaca_max_rpm += max_rpm_i
             total_alpaca_exit_reserve_rpm += exit_res_i
+            remaining_total_i = max(0, max_rpm_i - used_60s)
+            dyn_cadence = _lane_trailing_modify_cadence_secs(
+                acct_lane,
+                qty=(
+                    MICRO_LIVE_MAX_QTY
+                    if acct_lane.environment == "LIVE"
+                    and is_live_micro_1share_enabled()
+                    and not is_live_dynamic_confidence_sizing_enabled()
+                    else None
+                ),
+                fast_sell_armed=any(
+                    g.lane.account == acct_name and g.fast_sell_armed for g in guards.values()
+                ),
+                remaining_rpm=remaining_total_i,
+            )
+            dyn_cadence_by_acct[acct_name] = dyn_cadence
             live_rpm_per_account[acct_name] = {
                 "lane_id": acct_lane.profile["lane_id"],
                 "venue_profile": acct_lane.venue_profile,
@@ -8264,8 +8413,9 @@ def run_execution(
                 "max_rpm": max_rpm_i,
                 "entry_modify_budget_rpm": entry_cap_i,
                 "exit_reserve_rpm": exit_res_i,
-                "remaining_total_rpm": max(0, max_rpm_i - used_60s),
+                "remaining_total_rpm": remaining_total_i,
                 "remaining_entry_rpm": max(0, entry_cap_i - used_60s),
+                "dynamic_ratchet_cadence_secs": dyn_cadence,
                 "utilization_pct": round((used_60s / max_rpm_i) * 100.0, 2) if max_rpm_i else 0.0,
                 "counters": {k: int(v) for k, v in acct_lane.counters.items()},
             }
@@ -8343,6 +8493,13 @@ def run_execution(
             "rapid_reentries_admitted_total": sum(
                 int(ln.counters.get("rapid_reentries_admitted", 0)) for ln in farm.lanes.values()
             ),
+            "gain_protect_exits_total": sum(
+                int(ln.counters.get("gain_protect_exits", 0)) for ln in farm.lanes.values()
+            ),
+            "fast_sell_reentries_total": sum(
+                int(ln.counters.get("fast_sell_reentries", 0)) for ln in farm.lanes.values()
+            ),
+            "dynamic_ratchet_cadence_secs": dyn_cadence_by_acct,
             "reentry_cooldown_blocks_total": sum(
                 int(ln.counters.get("reentry_cooldown_blocks", 0)) for ln in farm.lanes.values()
             ),
@@ -9144,6 +9301,8 @@ def run_execution(
         )
         effective_origin = origin
         prior_same_closed = False
+        latest_closed_dt: datetime | None = None
+        latest_closed_cause: str | None = None
         prior_opp_closed = False
         for other in farm.lanes.values():
             with open_bounded_duckdb(other.duckdb_path) as db:
@@ -9159,16 +9318,15 @@ def run_execution(
                 # An entry the broker refused never was a position: it makes the next
                 # candidate neither a re-entry nor a reverse.
                 now_cd = datetime.now(UTC)
+                cd_qty = MICRO_LIVE_MAX_QTY if is_live and is_live_micro_1share_enabled() else None
                 loser_secs = _lane_reentry_cooldown_secs(lane, exit_in_profit=False)
                 winner_secs = _lane_reentry_cooldown_secs(
-                    lane,
-                    exit_in_profit=True,
-                    qty=(
-                        MICRO_LIVE_MAX_QTY if is_live and is_live_micro_1share_enabled() else None
-                    ),
+                    lane, exit_in_profit=True, qty=cd_qty, fast_sell_exit=False
+                )
+                fast_sell_secs = _lane_reentry_cooldown_secs(
+                    lane, exit_in_profit=True, qty=cd_qty, fast_sell_exit=True
                 )
                 loser_cutoff = now_cd - timedelta(seconds=loser_secs)
-                winner_cutoff = now_cd - timedelta(seconds=winner_secs)
                 recent_closed_rows = db.execute(
                     "SELECT closed_at, decision_price, active_stop, close_cause, entry_qty "
                     "FROM paper_entry_decisions WHERE symbol=? AND side=? "
@@ -9181,12 +9339,6 @@ def run_execution(
                         c_dt = c_ts if c_ts.tzinfo is not None else c_ts.replace(tzinfo=UTC)
                     else:
                         c_dt = now_cd
-                    if c_dt > winner_cutoff:
-                        lane.counters["reentry_cooldown_blocks"] = (
-                            lane.counters.get("reentry_cooldown_blocks", 0) + 1
-                        )
-                        attempts.discard(sym)
-                        return
                     row_in_profit = False
                     if c_cause != "ADVERSE_BELOW_ENTRY_CUT" and (
                         c_dec_px is not None and c_act_stop is not None
@@ -9196,22 +9348,40 @@ def run_execution(
                             row_in_profit = stop_d > dec_d if side == "LONG" else stop_d < dec_d
                         except InvalidOperation:
                             row_in_profit = False
-                    live_qty_ok = not is_live or (
-                        is_live_micro_1share_enabled() and _is_single_share_qty(c_qty)
+                    live_qty_ok = (
+                        not is_live
+                        or is_live_dynamic_confidence_sizing_enabled()
+                        or (is_live_micro_1share_enabled() and _is_single_share_qty(c_qty))
                     )
-                    if not (row_in_profit and live_qty_ok):
+                    row_cd_secs = (
+                        fast_sell_secs
+                        if (row_in_profit and live_qty_ok and c_cause == "FAST_SELL_GAIN_PROTECT")
+                        else (winner_secs if (row_in_profit and live_qty_ok) else loser_secs)
+                    )
+                    if (now_cd - c_dt).total_seconds() < row_cd_secs:
                         lane.counters["reentry_cooldown_blocks"] = (
                             lane.counters.get("reentry_cooldown_blocks", 0) + 1
                         )
                         attempts.discard(sym)
                         return
-                if db.execute(
-                    "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
-                    "AND closed_at IS NOT NULL "
-                    "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?)) LIMIT 1",
+                latest_row = db.execute(
+                    "SELECT closed_at, close_cause FROM paper_entry_decisions "
+                    "WHERE symbol=? AND side=? AND closed_at IS NOT NULL "
+                    "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?)) "
+                    "ORDER BY closed_at DESC LIMIT 1",
                     [sym, side, _ENTRY_REJECT_CAUSE_PREFIX],
-                ).fetchone():
+                ).fetchone()
+                if latest_row is not None:
                     prior_same_closed = True
+                    l_ts, l_cause = latest_row
+                    l_dt = (
+                        (l_ts if l_ts.tzinfo is not None else l_ts.replace(tzinfo=UTC))
+                        if isinstance(l_ts, datetime)
+                        else datetime.min.replace(tzinfo=UTC)
+                    )
+                    if latest_closed_dt is None or l_dt >= latest_closed_dt:
+                        latest_closed_dt = l_dt
+                        latest_closed_cause = l_cause
                 if db.execute(
                     "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side<>? "
                     "AND closed_at IS NOT NULL "
@@ -9219,6 +9389,7 @@ def run_execution(
                     [sym, side, _ENTRY_REJECT_CAUSE_PREFIX],
                 ).fetchone():
                     prior_opp_closed = True
+        prior_fast_sell_closed = latest_closed_cause == "FAST_SELL_GAIN_PROTECT"
         if prior_opp_closed and "REVERSE" not in effective_origin:
             effective_origin = f"{effective_origin}_AUTO_REVERSE"
         elif (is_rapid_reentry or prior_same_closed) and "REENTRY" not in effective_origin:
@@ -9405,6 +9576,13 @@ def run_execution(
                 lane.counters["rapid_reentries_admitted"] = (
                     lane.counters.get("rapid_reentries_admitted", 0) + 1
                 )
+                if prior_fast_sell_closed or (
+                    sym_cooldown is not None
+                    and bool(getattr(sym_cooldown, "fast_sell_exit", False))
+                ):
+                    lane.counters["fast_sell_reentries"] = (
+                        lane.counters.get("fast_sell_reentries", 0) + 1
+                    )
                 reentry_cooldowns.pop(sym, None)
             parent = broker.get_order_by_id(
                 res["broker_order_id"], GetOrderByIdRequest(nested=True)
