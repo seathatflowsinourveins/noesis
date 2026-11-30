@@ -1189,6 +1189,7 @@
     "tests/test_core_engine.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
+    "tests/test_e2e_1000rpm_ecosystem_resolution.py",
     "tests/test_early_mover_compounding.py",
     "tests/test_engine_sota_fidelity.py",
     "tests/test_execution_auto_reverse_reentry.py",
