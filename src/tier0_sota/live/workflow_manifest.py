@@ -1101,19 +1101,35 @@ def build_1000rpm_lossless_workflow_manifest(
         and refs["ibkr_status"].fresh
     )
     ibkr_prof = eng.EXECUTION_VENUE_PROFILES["IBKR_PAPER_4002"]
-    ibkr_max_rpm = _coalesce_int(
-        _opt_int((ibkr_doc or {}).get("rate_budget_max_rpm")),
-        default=ibkr_prof.max_rpm,
+    raw_ibkr_max = _opt_int((ibkr_doc or {}).get("rate_budget_max_rpm"))
+    if raw_ibkr_max is not None and raw_ibkr_max < 0:
+        degraded_reasons.append("corrupt_ibkr_rate_budget")
+    ibkr_max_rpm = max(0, _coalesce_int(raw_ibkr_max, default=ibkr_prof.max_rpm))
+
+    raw_ibkr_res = _opt_int((ibkr_doc or {}).get("exit_reserve_rpm"))
+    if raw_ibkr_res is not None and raw_ibkr_res < 0:
+        degraded_reasons.append("corrupt_ibkr_rate_budget")
+    ibkr_res_rpm = (
+        max(0, raw_ibkr_res)
+        if raw_ibkr_res is not None
+        else (
+            rk.ProtectiveExitRateBudget(
+                ibkr_max_rpm, ibkr_prof.min_exit_reserve_fraction
+            ).exit_reserve_rpm
+            if ibkr_max_rpm > 0
+            else 0
+        )
     )
-    ibkr_res_rpm = _coalesce_int(
-        _opt_int((ibkr_doc or {}).get("exit_reserve_rpm")),
-        default=rk.ProtectiveExitRateBudget(
-            ibkr_max_rpm, ibkr_prof.min_exit_reserve_fraction
-        ).exit_reserve_rpm,
-    )
-    ibkr_entry_rpm = _coalesce_int(
-        _opt_int((ibkr_doc or {}).get("entry_modify_rpm_budget")),
-        default=max(0, ibkr_max_rpm - ibkr_res_rpm),
+
+    raw_ibkr_entry = _opt_int((ibkr_doc or {}).get("entry_modify_rpm_budget"))
+    if raw_ibkr_entry is not None and raw_ibkr_entry < 0:
+        degraded_reasons.append("corrupt_ibkr_rate_budget")
+    ibkr_entry_rpm = max(
+        0,
+        _coalesce_int(
+            raw_ibkr_entry,
+            default=max(0, ibkr_max_rpm - ibkr_res_rpm),
+        ),
     )
     per_account["IBKR_DU_4002"] = AccountRateUtilizationV1(
         account="IBKR_DU_4002",

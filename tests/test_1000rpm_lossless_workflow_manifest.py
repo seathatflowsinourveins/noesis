@@ -656,16 +656,57 @@ def test_workflow_manifest_preserves_explicit_zero_and_flags_future_clock_skew(
     live_exec["active_positions"][0]["qty"] = 0.0
     _write_json(live_exec_path, live_exec)
 
+    ibkr_path = tmp_path / "zeros" / "manifests" / "ibkr_du_4002_live_automation_status.json"
+    ibkr_doc = json.loads(ibkr_path.read_text(encoding="utf-8"))
+    ibkr_doc["rate_budget_max_rpm"] = 0
+    ibkr_doc["exit_reserve_rpm"] = 0
+    ibkr_doc["entry_modify_rpm_budget"] = 0
+    _write_json(ibkr_path, ibkr_doc)
+
     zeros_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "zeros", now_utc=now)
     assert zeros_doc["tiers"]["tier1_protective"]["live_open_positions_count"] == 0
     assert zeros_doc["tiers"]["tier2_tv_half_auto"]["staged_presets_total"] == 0
     assert zeros_doc["venues"]["per_account"]["ALPACA_PA1"]["entry_modify_rpm_budget"] == 0
+    assert zeros_doc["venues"]["per_account"]["IBKR_DU_4002"]["max_rpm"] == 0
+    assert zeros_doc["venues"]["per_account"]["IBKR_DU_4002"]["exit_reserve_rpm"] == 0
+    assert zeros_doc["venues"]["per_account"]["IBKR_DU_4002"]["entry_modify_rpm_budget"] == 0
     live_pos = next(
         p
         for p in zeros_doc["lossless_trailing"]["protected_positions"]
         if p["environment"] == "LIVE"
     )
     assert live_pos["qty"] == 0.0
+
+    # IBKR rate_budget_max_rpm=0 with exit_reserve_rpm & entry_modify_rpm_budget omitted
+    # must compute lazily without ProtectiveExitRateBudget(0) ValueError.
+    _seed_full_disk_z_fixture(tmp_path / "ibkr_zero_omit", now)
+    ibkr_omit_path = (
+        tmp_path / "ibkr_zero_omit" / "manifests" / "ibkr_du_4002_live_automation_status.json"
+    )
+    ibkr_omit = json.loads(ibkr_omit_path.read_text(encoding="utf-8"))
+    ibkr_omit["rate_budget_max_rpm"] = 0
+    ibkr_omit.pop("exit_reserve_rpm", None)
+    ibkr_omit.pop("entry_modify_rpm_budget", None)
+    _write_json(ibkr_omit_path, ibkr_omit)
+
+    ibkr_omit_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "ibkr_zero_omit", now_utc=now
+    )
+    assert ibkr_omit_doc["venues"]["per_account"]["IBKR_DU_4002"]["max_rpm"] == 0
+    assert ibkr_omit_doc["venues"]["per_account"]["IBKR_DU_4002"]["exit_reserve_rpm"] == 0
+    assert ibkr_omit_doc["venues"]["per_account"]["IBKR_DU_4002"]["entry_modify_rpm_budget"] == 0
+
+    # Negative IBKR rate_budget_max_rpm clamps to 0 and flags corrupt_ibkr_rate_budget.
+    ibkr_omit["rate_budget_max_rpm"] = -10
+    _write_json(ibkr_omit_path, ibkr_omit)
+    ibkr_neg_doc = build_1000rpm_lossless_workflow_manifest(
+        data_root=tmp_path / "ibkr_zero_omit", now_utc=now
+    )
+    assert ibkr_neg_doc["venues"]["per_account"]["IBKR_DU_4002"]["max_rpm"] == 0
+    assert ibkr_neg_doc["venues"]["per_account"]["IBKR_DU_4002"]["exit_reserve_rpm"] == 0
+    assert ibkr_neg_doc["venues"]["per_account"]["IBKR_DU_4002"]["entry_modify_rpm_budget"] == 0
+    assert ibkr_neg_doc["manifest_health"] == "DEGRADED"
+    assert "corrupt_ibkr_rate_budget" in ibkr_neg_doc["degraded_reasons"]
 
     # Minor NTP jitter (-10s) stays fresh=True; >60s future skew (+1h) is flagged fresh=False.
     _seed_full_disk_z_fixture(tmp_path / "jitter", now + timedelta(seconds=10))
