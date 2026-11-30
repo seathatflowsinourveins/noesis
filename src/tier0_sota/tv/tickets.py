@@ -1876,6 +1876,14 @@ def _build_order_level_row(
         multifeed_conviction_boost = _opt_float(
             multifeed_signals_summary.get("multifeed_conviction_boost"), min_val=0.0
         )
+    raw_mtf_summary = e.get("mtf_summary") or b_row.get("mtf_summary")
+    mtf_summary: dict[str, Any] = (
+        dict(raw_mtf_summary) if isinstance(raw_mtf_summary, Mapping) else {}
+    )
+    raw_hist_ctx = e.get("historical_context") or b_row.get("historical_context")
+    historical_context: dict[str, Any] = (
+        dict(raw_hist_ctx) if isinstance(raw_hist_ctx, Mapping) else {}
+    )
     row |= {
         "potential_category": potential_category,
         "calibrated_category": cal_cat,
@@ -1891,6 +1899,8 @@ def _build_order_level_row(
         "min_trailing_pct": eff_min_trail,
         "multifeed_conviction_boost": multifeed_conviction_boost or 0.0,
         "multifeed_signals_summary": multifeed_signals_summary,
+        "mtf_summary": mtf_summary,
+        "historical_context": historical_context,
         "technicals": technicals_dict,
         "early_detection": (
             dict(raw_ed)
@@ -1931,6 +1941,8 @@ def _build_order_level_row(
             "reversal_trigger_price": reversal_trigger_price,
             "multifeed_conviction_boost": multifeed_conviction_boost or 0.0,
             "multifeed_signals_summary": multifeed_signals_summary,
+            "mtf_summary": mtf_summary,
+            "historical_context": historical_context,
         },
         "technical_alignment_score": tech_align_score,
         "early_ignition_detected": early_ignition_detected,
@@ -2394,6 +2406,16 @@ def build_half_auto_tickets(
         "venue_order_handles": venue_handles,
         "movers_generated_at_utc": movers.get("generated_at_utc"),
         "macro_regime": macro,
+        "market_indicator_mtf_sync": (
+            dict(movers["market_indicator_mtf_sync"])
+            if isinstance(movers.get("market_indicator_mtf_sync"), Mapping)
+            else {}
+        ),
+        "historical_manifest_provenance": (
+            dict(movers["historical_manifest_provenance"])
+            if isinstance(movers.get("historical_manifest_provenance"), Mapping)
+            else {}
+        ),
         "pin_symbols": pins,
         "feed_sources": admitted,
         "upstream_unadmitted_feed_count": len(raw_feeds) - len(admitted),
@@ -3441,6 +3463,29 @@ def _build_symbol_order_card(
                 else {}
             )
         ),
+        "mtf_summary": (
+            card_mtf_summary := (
+                dict(raw_mtf_card)
+                if isinstance(
+                    (raw_mtf_card := row.get("mtf_summary") or sym_ctx.get("mtf_summary")),
+                    Mapping,
+                )
+                else {}
+            )
+        ),
+        "historical_context": (
+            card_hist_ctx := (
+                dict(raw_hist_card)
+                if isinstance(
+                    (
+                        raw_hist_card := row.get("historical_context")
+                        or sym_ctx.get("historical_context")
+                    ),
+                    Mapping,
+                )
+                else {}
+            )
+        ),
         "technicals": card_technicals,
         "early_detection": card_early_det,
         "session_order_presets": _ensure_symbol_session_order_presets(
@@ -3481,6 +3526,8 @@ def _build_symbol_order_card(
             "reversal_trigger_price": card_rev_trig,
             "multifeed_conviction_boost": card_mf_boost,
             "multifeed_signals_summary": card_mf_summary,
+            "mtf_summary": card_mtf_summary,
+            "historical_context": card_hist_ctx,
         },
         "technical_alignment_score": ta_score,
         "early_ignition_detected": early_ign,
@@ -5824,6 +5871,14 @@ def build_tv_watchlist_sync_payload(
                     if isinstance(r.get("multifeed_signals_summary"), Mapping)
                     else {}
                 ),
+                "mtf_summary": (
+                    dict(r["mtf_summary"]) if isinstance(r.get("mtf_summary"), Mapping) else {}
+                ),
+                "historical_context": (
+                    dict(r["historical_context"])
+                    if isinstance(r.get("historical_context"), Mapping)
+                    else {}
+                ),
                 "technical_alignment_score": r.get("technical_alignment_score"),
                 "tv_technicals_rating": r.get("tv_technicals_rating"),
                 "tv_technicals_score": r.get("tv_technicals_score"),
@@ -5884,6 +5939,26 @@ def build_tv_watchlist_sync_payload(
         "venue": str(doc.get("venue") or "IBKR"),
         "venue_profile": vp,
         "macro_regime": dict(doc.get("macro_regime") or {}),
+        "market_indicator_mtf_sync": (
+            dict(doc["market_indicator_mtf_sync"])
+            if isinstance(doc.get("market_indicator_mtf_sync"), Mapping)
+            else (
+                dict(movers["market_indicator_mtf_sync"])
+                if isinstance(movers, Mapping)
+                and isinstance(movers.get("market_indicator_mtf_sync"), Mapping)
+                else {}
+            )
+        ),
+        "historical_manifest_provenance": (
+            dict(doc["historical_manifest_provenance"])
+            if isinstance(doc.get("historical_manifest_provenance"), Mapping)
+            else (
+                dict(movers["historical_manifest_provenance"])
+                if isinstance(movers, Mapping)
+                and isinstance(movers.get("historical_manifest_provenance"), Mapping)
+                else {}
+            )
+        ),
         "zero_cdp": True,
         "paper_only": True,
         "semi_auto_confirmed": False,
@@ -7125,6 +7200,14 @@ def run_preset_setup_automation(
                 "multifeed_signals_summary": (
                     dict(e["multifeed_signals_summary"])
                     if isinstance(e.get("multifeed_signals_summary"), Mapping)
+                    else {}
+                ),
+                "mtf_summary": (
+                    dict(e["mtf_summary"]) if isinstance(e.get("mtf_summary"), Mapping) else {}
+                ),
+                "historical_context": (
+                    dict(e["historical_context"])
+                    if isinstance(e.get("historical_context"), Mapping)
                     else {}
                 ),
             }
