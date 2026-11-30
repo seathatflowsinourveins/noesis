@@ -7,6 +7,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+# Ensure user-systemd calls work under non-login/system-unit contexts when bus exists.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
 MANIFEST_PATH="${DATA_ROOT}/manifests/workstation_preflight_resume_manifest.json"
 EXPECTED_WSL_DISTRO="Noesis-SOTA"
 EXPECTED_RISK_SHA="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -178,7 +183,8 @@ if [[ "$RECONCILE" == "true" ]]; then
       fi
     fi
   done
-  if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q 'tier0-marimo-workbench.service'; then
+  MARIMO_USER_UNITS="$(systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null || true)"
+  if grep -q 'tier0-marimo-workbench.service' <<<"$MARIMO_USER_UNITS"; then
     if ! systemctl --user is-active --quiet tier0-marimo-workbench.service 2>/dev/null; then
       systemctl --user start tier0-marimo-workbench.service || log_line "WARN" "tier0-marimo-workbench.service failed to start in user systemd"
     fi
