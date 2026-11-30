@@ -867,3 +867,63 @@ def test_workflow_manifest_clamps_negative_account_rpm_and_surfaces_wave8_micro_
     assert w8_doc["compounding_status"]["overall_verdict"] == "PASS"
     assert w8_doc["compounding_status"]["fresh"] is True
     assert home_probe not in json.dumps(w8_doc["compounding_status"])
+
+
+def test_wave10_cli_enriches_rpm_breakdown_and_mtf_with_graceful_fallback(
+    tmp_path: Path, capsys
+) -> None:
+    now = datetime.now(UTC)
+    _seed_full_disk_z_fixture(tmp_path, now)
+    m_dir = tmp_path / "manifests"
+
+    # 1. Absent MTF decision manifest & rpm_activity_breakdown_60s -> graceful fallback.
+    rc = gen_cli.main(["--data-root", str(tmp_path), "--json"])
+    assert rc == 0
+    out_absent = json.loads(capsys.readouterr().out)
+    assert out_absent["rpm_activity_breakdown_60s"]["entries_60s"] == 0
+    assert out_absent["rpm_activity_breakdown_60s"]["exit_reserve_rpm_remaining"] >= 0
+    assert out_absent["multi_interval_sota_decisions"]["present"] is False
+    assert out_absent["multi_interval_sota_decisions"]["mtf_sync_state"] == "UNAVAILABLE"
+
+    # 2. Present rpm_activity_breakdown_60s + MTF manifest -> surfaced cleanly.
+    exec_path = m_dir / "paper_farm_execution_status.json"
+    exec_doc = json.loads(exec_path.read_text(encoding="utf-8"))
+    exec_doc["rpm_activity_breakdown_60s"] = {
+        "entries_60s": 5,
+        "exits_60s": 3,
+        "stop_ratchets_60s": 24,
+        "entry_repegs_60s": 6,
+        "nbbo_keepalive_polls_60s": 9,
+    }
+    exec_path.write_text(json.dumps(exec_doc), encoding="utf-8")
+    _write_json(
+        m_dir / "multi_interval_sota_decision_manifest.json",
+        {
+            "schema_version": "tier0.multi-interval-sota-decision.v1",
+            "generated_at_utc": now.isoformat(),
+            "market_indicator_mtf_sync": {
+                "mtf_sync_state": "STRONG_LONG",
+                "long_bias_score": 0.91,
+                "short_bias_score": 0.05,
+            },
+            "symbol_mtf_decisions": {
+                "SOXL": {
+                    "symbol": "SOXL",
+                    "mtf_alignment_score": 0.88,
+                    "recommended_side": "LONG",
+                }
+            },
+        },
+    )
+    rc2 = gen_cli.main(["--data-root", str(tmp_path), "--json"])
+    assert rc2 == 0
+    out_present = json.loads(capsys.readouterr().out)
+    assert out_present["rpm_activity_breakdown_60s"]["stop_ratchets_60s"] == 24
+    assert out_present["multi_interval_sota_decisions"]["present"] is True
+    assert out_present["multi_interval_sota_decisions"]["mtf_sync_state"] == "STRONG_LONG"
+    persisted = json.loads((m_dir / WORKFLOW_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    WorkflowManifestV1.model_validate(persisted)
+    assert (
+        persisted["compounding_status"]["multi_interval_sota_decisions"]["mtf_sync_state"]
+        == "STRONG_LONG"
+    )

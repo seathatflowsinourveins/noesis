@@ -8,6 +8,8 @@ import os
 import shutil
 import tempfile
 import threading
+from collections import deque
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -46,8 +48,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON with trailing newline."""
     _atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    atomic_write_json(path, payload)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
@@ -168,6 +175,259 @@ def _summarize_tca_fill_details(details: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+_FIFO_BUY_SIDES = frozenset({"BUY", "BUY_TO_COVER", "COVER", "LONG"})
+_FIFO_SELL_SIDES = frozenset({"SELL", "SELL_SHORT", "SHORT", "SELL_TO_CLOSE"})
+
+
+def compute_fifo_roundtrip_attribution(
+    fill_details: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute exact FIFO matched round-trip PnL, win/loss stats & profit factor in Decimal.
+
+    Lots are matched chronologically per ``(account, symbol)``. Open unmatched inventory
+    never invents unrealized PnL.
+    """
+    ordered = sorted(
+        enumerate(fill_details),
+        key=lambda pair: (str(pair[1].get("ts_utc") or ""), pair[0]),
+    )
+    open_lots: dict[tuple[str, str], deque[list[Any]]] = {}
+    roundtrips = 0
+    win_count = 0
+    loss_count = 0
+    total_pnl = _DEC_ZERO
+    gross_win = _DEC_ZERO
+    gross_loss = _DEC_ZERO
+    by_symbol: dict[str, dict[str, Any]] = {}
+
+    for _idx, fill in ordered:
+        symbol = str(fill.get("symbol") or "").strip().upper()
+        side = str(fill.get("side") or "").strip().upper()
+        if not symbol or (side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES):
+            continue
+        qty = _to_dec(fill.get("filled_qty"))
+        price = _to_dec(fill.get("fill_price"))
+        if qty <= _DEC_ZERO or price <= _DEC_ZERO:
+            continue
+
+        account = str(fill.get("account") or "").strip().upper()
+        signed_side = 1 if side in _FIFO_BUY_SIDES else -1
+        total_fee = _to_dec(fill.get("commission_usd")) + _to_dec(fill.get("borrow_fee_usd"))
+        fee_per_unit = total_fee / qty
+
+        dq = open_lots.setdefault((account, symbol), deque())
+        rem_qty = qty
+        matched_qty = _DEC_ZERO
+        matched_pnl = _DEC_ZERO
+
+        while rem_qty > _DEC_ZERO and dq and dq[0][0] != signed_side:
+            lot = dq[0]
+            lot_side = int(lot[0])
+            lot_qty: Decimal = lot[1]
+            lot_price: Decimal = lot[2]
+            lot_fee_per_unit: Decimal = lot[3]
+            slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
+            gross_slice = (
+                (price - lot_price) * slice_qty
+                if lot_side == 1
+                else (lot_price - price) * slice_qty
+            )
+            fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
+            matched_pnl += gross_slice - fee_slice
+            matched_qty += slice_qty
+            rem_qty -= slice_qty
+            if lot_qty - slice_qty <= _DEC_ZERO:
+                dq.popleft()
+            else:
+                lot[1] = lot_qty - slice_qty
+
+        if matched_qty > _DEC_ZERO:
+            roundtrips += 1
+            total_pnl += matched_pnl
+            sym_rec = by_symbol.setdefault(
+                symbol,
+                {
+                    "symbol": symbol,
+                    "roundtrips": 0,
+                    "win_count": 0,
+                    "loss_count": 0,
+                    "_pnl": _DEC_ZERO,
+                },
+            )
+            sym_rec["roundtrips"] += 1
+            sym_rec["_pnl"] += matched_pnl
+            if matched_pnl > _DEC_ZERO:
+                win_count += 1
+                gross_win += matched_pnl
+                sym_rec["win_count"] += 1
+            elif matched_pnl < _DEC_ZERO:
+                loss_count += 1
+                gross_loss += abs(matched_pnl)
+                sym_rec["loss_count"] += 1
+
+        if rem_qty > _DEC_ZERO:
+            dq.append([signed_side, rem_qty, price, fee_per_unit])
+
+    per_symbol_pnl: dict[str, dict[str, Any]] = {}
+    for sym in sorted(by_symbol):
+        rec = by_symbol[sym]
+        rts_s = int(rec["roundtrips"])
+        wins_s = int(rec["win_count"])
+        per_symbol_pnl[sym] = {
+            "symbol": sym,
+            "roundtrips": rts_s,
+            "win_count": wins_s,
+            "loss_count": int(rec["loss_count"]),
+            "win_rate": round(wins_s / rts_s, 6) if rts_s > 0 else 0.0,
+            "realized_pnl_usd": round(float(rec["_pnl"]), 2),
+        }
+
+    open_inventory_lots = sum(len(q) for q in open_lots.values())
+    win_rate = round(win_count / roundtrips, 6) if roundtrips > 0 else 0.0
+    profit_factor = round(float(gross_win / gross_loss), 4) if gross_loss > _DEC_ZERO else None
+    avg_win_usd = round(float(gross_win / win_count), 4) if win_count > 0 else 0.0
+    avg_loss_usd = round(float(-gross_loss / loss_count), 4) if loss_count > 0 else 0.0
+    expectancy_usd = round(float(total_pnl / roundtrips), 4) if roundtrips > 0 else 0.0
+
+    return {
+        "roundtrips": roundtrips,
+        "win_count": win_count,
+        "loss_count": loss_count,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "avg_win_usd": avg_win_usd,
+        "avg_loss_usd": avg_loss_usd,
+        "expectancy_usd": expectancy_usd,
+        "realized_pnl_usd": round(float(total_pnl), 2),
+        "open_inventory_lots": open_inventory_lots,
+        "per_symbol_roundtrip_pnl": per_symbol_pnl,
+    }
+
+
+def _resolve_live_lane_duckdb_path(manifest_dir: Path) -> Path:
+    """Locate sibling ``live/manifests/paper_lane_live1.duckdb`` safely."""
+    local_live = manifest_dir / "live" / "manifests" / "paper_lane_live1.duckdb"
+    if local_live.is_file():
+        return local_live
+    return manifest_dir.parent / "live" / "manifests" / "paper_lane_live1.duckdb"
+
+
+def _collect_live_1share_performance(manifest_dir: Path) -> dict[str, Any]:
+    """Read-only FIFO attribution and TCA summary from ``paper_lane_live1.duckdb``."""
+    live_duck = _resolve_live_lane_duckdb_path(manifest_dir)
+    if not live_duck.is_file():
+        empty_fifo = compute_fifo_roundtrip_attribution(())
+        return {
+            "present": False,
+            "account": "ALPACA_LIVE1",
+            "tca_fills_count": 0,
+            "mean_is_bps": 0.0,
+            **empty_fifo,
+        }
+    duck = _read_duckdb_counts(live_duck)
+    fifo = compute_fifo_roundtrip_attribution(duck["tca_fill_details"])
+    is_vals: list[Decimal] = duck["tca_is_bps"]
+    return {
+        "present": True,
+        "account": "ALPACA_LIVE1",
+        "tca_fills_count": int(duck["tca_fills_count"]),
+        "mean_is_bps": round(float(_mean_decimal(is_vals)), 6),
+        **fifo,
+    }
+
+
+def extract_rpm_activity_breakdown_60s(
+    paper_exec_doc: Mapping[str, Any],
+    live_exec_doc: Mapping[str, Any] | None = None,
+    live_rpm_map: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract rolling 60s RPM breakdown and remaining exit reserve gracefully."""
+    paper_raw = paper_exec_doc.get("rpm_activity_breakdown_60s")
+    raw = paper_raw if isinstance(paper_raw, Mapping) else {}
+    live_doc = live_exec_doc if isinstance(live_exec_doc, Mapping) else {}
+    live_raw = live_doc.get("rpm_activity_breakdown_60s")
+    live_b = live_raw if isinstance(live_raw, Mapping) else {}
+    rpm_map = live_rpm_map if isinstance(live_rpm_map, Mapping) else {}
+    if not rpm_map and isinstance(paper_exec_doc.get("rate_budget_live_rpm"), Mapping):
+        rpm_map = paper_exec_doc["rate_budget_live_rpm"]
+
+    per_acct = rpm_map.get("per_account")
+    exit_reserve_remaining = 0
+    if isinstance(per_acct, Mapping) and per_acct:
+        for info in per_acct.values():
+            if not isinstance(info, Mapping):
+                continue
+            max_rpm = int(info.get("max_rpm") or 1000)
+            exit_res = int(info.get("exit_reserve_rpm") or (300 if max_rpm >= 3000 else 100))
+            used = int(info.get("used_rpm_60s") or 0)
+            exit_reserve_remaining += min(exit_res, max(0, max_rpm - used))
+    else:
+        max_total = int(rpm_map.get("alpaca_max_rpm") or 3000)
+        exit_total = int(rpm_map.get("alpaca_exit_reserve_rpm") or 300)
+        used_total = int(rpm_map.get("alpaca_used_rpm_60s") or 0)
+        exit_reserve_remaining = min(exit_total, max(0, max_total - used_total))
+
+    return {
+        "entries_60s": int(raw.get("entries_60s") or 0),
+        "exits_60s": int(raw.get("exits_60s") or 0),
+        "stop_ratchets_60s": int(raw.get("stop_ratchets_60s") or 0),
+        "entry_repegs_60s": int(raw.get("entry_repegs_60s") or 0),
+        "nbbo_keepalive_polls_60s": int(raw.get("nbbo_keepalive_polls_60s") or 0),
+        "entry_repegs_total": int(paper_exec_doc.get("entry_repegs_total") or 0),
+        "passive_entry_fills_total": int(paper_exec_doc.get("passive_entry_fills_total") or 0),
+        "exit_reserve_rpm_remaining": exit_reserve_remaining,
+        "live_entries_60s": int(live_b.get("entries_60s") or 0),
+        "live_exits_60s": int(live_b.get("exits_60s") or 0),
+        "live_stop_ratchets_60s": int(live_b.get("stop_ratchets_60s") or 0),
+        "live_entry_repegs_60s": int(live_b.get("entry_repegs_60s") or 0),
+        "live_nbbo_keepalive_polls_60s": int(live_b.get("nbbo_keepalive_polls_60s") or 0),
+    }
+
+
+def summarize_multi_interval_decision_manifest(manifest_dir: Path) -> dict[str, Any]:
+    """Summarize ``multi_interval_sota_decision_manifest.json`` safely when present or absent."""
+    doc = _read_json_safe(manifest_dir / "multi_interval_sota_decision_manifest.json")
+    if not doc:
+        return {
+            "present": False,
+            "schema_version": None,
+            "generated_at_utc": None,
+            "mtf_sync_state": "UNAVAILABLE",
+            "long_bias_score": None,
+            "short_bias_score": None,
+            "symbols_count": 0,
+            "top_decisions": [],
+        }
+    sync = doc.get("market_indicator_mtf_sync")
+    sync_map = sync if isinstance(sync, Mapping) else {}
+    raw_decs = doc.get("symbol_mtf_decisions")
+    dec_rows: list[dict[str, Any]] = []
+    if isinstance(raw_decs, Mapping):
+        for sym, item in raw_decs.items():
+            if not isinstance(item, Mapping):
+                continue
+            row = dict(item)
+            row.setdefault("symbol", str(sym).strip().upper())
+            dec_rows.append(row)
+    elif isinstance(raw_decs, list):
+        dec_rows = [dict(item) for item in raw_decs if isinstance(item, Mapping)]
+
+    dec_rows.sort(
+        key=lambda r: abs(float(r.get("mtf_alignment_score") or 0.0)),
+        reverse=True,
+    )
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "mtf_sync_state": str(sync_map.get("mtf_sync_state") or "UNKNOWN"),
+        "long_bias_score": sync_map.get("long_bias_score"),
+        "short_bias_score": sync_map.get("short_bias_score"),
+        "symbols_count": len(dec_rows),
+        "top_decisions": dec_rows[:15],
+    }
+
+
 def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]) -> None:
     tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
     if "paper_wire_orders" in tables:
@@ -230,14 +490,21 @@ def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]
             fpx_v = _col(row, "fill_price")
             exec_v = _col(row, "execution_bps")
             delay_v = _col(row, "delay_bps")
+            comm_v = _col(row, "commission_usd")
+            borrow_v = _col(row, "borrow_fee_usd")
             fill_details.append(
                 {
+                    "ts_utc": str(_col(row, "ts_utc") or ""),
                     "account": str(_col(row, "account", "") or ""),
                     "broker_order_id": str(_col(row, "broker_order_id") or ""),
+                    "symbol": str(_col(row, "symbol") or "").strip().upper(),
+                    "side": str(_col(row, "side") or "").strip().upper(),
                     "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
                     "fill_price": _to_dec(fpx_v) if fpx_v is not None else _DEC_ZERO,
                     "execution_bps": _to_dec(exec_v) if exec_v is not None else _DEC_ZERO,
                     "delay_bps": _to_dec(delay_v) if delay_v is not None else _DEC_ZERO,
+                    "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
+                    "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
                     "is_bps": is_d,
                 }
             )
@@ -1074,16 +1341,35 @@ class PaperPerformanceAggregator:
         else:
             fills = duck["tca_fills_count"]
 
-        rts = max(int(status.get("session_roundtrips") or 0), duck["roundtrips"])
-        pnl_usd = float(status.get("session_realized_pnl_usd") or duck["realized_pnl_usd"])
+        fill_details: list[dict[str, Any]] = duck["tca_fill_details"]
+        lane_tca_detail = _summarize_tca_fill_details(fill_details)
+        lane_fifo = compute_fifo_roundtrip_attribution(fill_details)
+
+        status_rts = int(status.get("session_roundtrips") or 0)
+        db_rts = int(duck["roundtrips"] or 0)
+        rts = max(status_rts, db_rts, int(lane_fifo["roundtrips"]))
+        status_pnl = status.get("session_realized_pnl_usd")
+        if status_pnl is not None and float(status_pnl or 0.0) != 0.0:
+            pnl_usd = float(status_pnl)
+        elif db_rts > 0:
+            pnl_usd = float(duck["realized_pnl_usd"])
+        else:
+            pnl_usd = float(lane_fifo["realized_pnl_usd"])
+
+        if db_rts > 0 and lane_fifo["roundtrips"] == 0:
+            lane_win_count = int(duck["wins"] or 0)
+            lane_loss_count = max(0, db_rts - lane_win_count)
+            lane_win_rate = round(lane_win_count / db_rts, 6)
+        else:
+            lane_win_count = int(lane_fifo["win_count"])
+            lane_loss_count = int(lane_fifo["loss_count"])
+            lane_win_rate = float(lane_fifo["win_rate"])
 
         is_vals: list[Decimal] = duck["tca_is_bps"]
         net_vals: list[Decimal] = duck["tca_total_net_cost_bps"]
         borrow_usd: Decimal = duck["tca_borrow_fee_usd"]
         borrow_bps_vals: list[Decimal] = duck["tca_borrow_bps"]
         mk60_vals: list[Decimal] = duck["tca_markout_60s_bps"]
-        fill_details: list[dict[str, Any]] = duck["tca_fill_details"]
-        lane_tca_detail = _summarize_tca_fill_details(fill_details)
 
         ext_orders = max(int(status.get("extended_hours_orders") or 0), duck["ext_orders_db"])
         ext_protected = max(
@@ -1159,6 +1445,14 @@ class PaperPerformanceAggregator:
             "fast_sells": fast_sells,
             "roundtrips": rts,
             "realized_pnl_usd": round(pnl_usd, 2),
+            "win_count": lane_win_count,
+            "loss_count": lane_loss_count,
+            "win_rate": lane_win_rate,
+            "profit_factor": lane_fifo["profit_factor"],
+            "avg_win_usd": lane_fifo["avg_win_usd"],
+            "avg_loss_usd": lane_fifo["avg_loss_usd"],
+            "expectancy_usd": lane_fifo["expectancy_usd"],
+            "per_symbol_roundtrip_pnl": lane_fifo["per_symbol_roundtrip_pnl"],
             "duckdb_orders": duck["duckdb_orders"],
             "status_present": bool(status),
             "ready": bool(status.get("ready") is True) if account == IBKR_PAPER_ACCOUNT else None,
@@ -1428,7 +1722,32 @@ class PaperPerformanceAggregator:
         combined["ibkr_gateway_ready"] = ibkr_ready
         combined["ibkr_account_id"] = ibkr.get("account_id") if ibkr_ready else None
 
+        combined_fifo = compute_fifo_roundtrip_attribution(all_fill_details)
+        combined["win_count"] = combined_fifo["win_count"]
+        combined["loss_count"] = combined_fifo["loss_count"]
+        combined["win_rate"] = combined_fifo["win_rate"]
+        combined["profit_factor"] = combined_fifo["profit_factor"]
+        combined["avg_win_usd"] = combined_fifo["avg_win_usd"]
+        combined["avg_loss_usd"] = combined_fifo["avg_loss_usd"]
+        combined["expectancy_usd"] = combined_fifo["expectancy_usd"]
+        combined["per_symbol_roundtrip_pnl"] = combined_fifo["per_symbol_roundtrip_pnl"]
+
         live_tier1 = _collect_live_tier1_telemetry(self.manifest_dir)
+        live_1share_perf = _collect_live_1share_performance(self.manifest_dir)
+        live_worker_path = (
+            self.manifest_dir / "live" / "manifests" / "paper_farm_execution_status.json"
+        )
+        if not live_worker_path.is_file():
+            live_worker_path = (
+                self.manifest_dir.parent / "live" / "manifests" / "paper_farm_execution_status.json"
+            )
+        live_worker = _read_json_safe(live_worker_path)
+        rpm_activity = extract_rpm_activity_breakdown_60s(worker, live_worker, live_rpm_map)
+        multi_interval_summary = summarize_multi_interval_decision_manifest(self.manifest_dir)
+        combined["live_1share_performance"] = live_1share_perf
+        combined["rpm_activity_breakdown_60s"] = rpm_activity
+        combined["multi_interval_mtf_sync_state"] = multi_interval_summary["mtf_sync_state"]
+
         persymbol_telemetry = _collect_persymbol_telemetry(
             self.manifest_dir, live_tier1, active_trailed
         )
@@ -1440,6 +1759,9 @@ class PaperPerformanceAggregator:
             tca_summary=tca_summary,
             tv_half_auto=tv_half_auto,
             live_tier1_telemetry=live_tier1,
+            live_1share_performance=live_1share_perf,
+            rpm_activity_breakdown_60s=rpm_activity,
+            multi_interval_sota_decisions=multi_interval_summary,
         )
         manifest: dict[str, Any] = {
             "schema_version": "tier0.paper-farm-live-performance.v1",
@@ -1454,9 +1776,13 @@ class PaperPerformanceAggregator:
             "configured_max_rpm": configured_max_rpm,
             "active_ready_rpm": active_ready_rpm,
             "rate_budget_live_rpm": live_rpm_map,
+            "rpm_activity_breakdown_60s": rpm_activity,
             "active_trailed_positions": active_trailed,
             "summary": combined,
             "tca_summary": tca_summary,
+            "per_symbol_roundtrip_pnl": combined_fifo["per_symbol_roundtrip_pnl"],
+            "live_1share_performance": live_1share_perf,
+            "multi_interval_sota_decisions": multi_interval_summary,
             "tv_half_auto": tv_half_auto,
             "live_tier1_telemetry": live_tier1,
             "persymbol_telemetry": persymbol_telemetry,
@@ -1474,6 +1800,7 @@ class PaperPerformanceAggregator:
         if output_path is None:
             from tier0_sota.live.workflow_manifest import (
                 WORKFLOW_MANIFEST_FILENAME,
+                WorkflowManifestV1,
                 write_1000rpm_lossless_workflow_manifest,
             )
 
@@ -1482,16 +1809,82 @@ class PaperPerformanceAggregator:
                 if self.manifest_dir.name == "manifests"
                 else self.manifest_dir
             )
-            write_1000rpm_lossless_workflow_manifest(
+            wf_path, wf_doc = write_1000rpm_lossless_workflow_manifest(
                 data_root=inferred_root,
                 manifest_dir=self.manifest_dir,
                 output_path=self.manifest_dir / WORKFLOW_MANIFEST_FILENAME,
             )
+            enrich_workflow_compounding_status(
+                wf_doc,
+                manifest_dir=self.manifest_dir,
+                perf_manifest=manifest,
+            )
+            WorkflowManifestV1.model_validate(wf_doc)
+            _atomic_write_json(wf_path, wf_doc)
         if prom_output_path is not None or otlp_endpoint is not None:
             record_paper_farm_telemetry(
                 manifest, prom_output_path=prom_output_path, otlp_endpoint=otlp_endpoint
             )
         return manifest
+
+
+def enrich_workflow_compounding_status(
+    workflow_doc: dict[str, Any],
+    *,
+    manifest_dir: Path,
+    perf_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach Wave 10 RPM breakdown, FIFO PnL & MTF summary under ``compounding_status``."""
+    comp = workflow_doc.get("compounding_status")
+    comp_map = dict(comp) if isinstance(comp, Mapping) else {}
+    perf = perf_manifest or _read_json_safe(
+        manifest_dir / "paper_farm_live_performance_manifest.json"
+    )
+    paper_exec = _read_json_safe(manifest_dir / "paper_farm_execution_status.json")
+    live_exec_path = manifest_dir / "live" / "manifests" / "paper_farm_execution_status.json"
+    if not live_exec_path.is_file():
+        live_exec_path = (
+            manifest_dir.parent / "live" / "manifests" / "paper_farm_execution_status.json"
+        )
+    live_exec = _read_json_safe(live_exec_path)
+    rpm_map = perf.get("rate_budget_live_rpm") if isinstance(perf, Mapping) else None
+    rpm_activity = (
+        dict(perf["rpm_activity_breakdown_60s"])
+        if isinstance(perf, Mapping) and isinstance(perf.get("rpm_activity_breakdown_60s"), Mapping)
+        else extract_rpm_activity_breakdown_60s(
+            paper_exec,
+            live_exec,
+            rpm_map if isinstance(rpm_map, Mapping) else None,
+        )
+    )
+    mtf_summary = (
+        dict(perf["multi_interval_sota_decisions"])
+        if isinstance(perf, Mapping)
+        and isinstance(perf.get("multi_interval_sota_decisions"), Mapping)
+        else summarize_multi_interval_decision_manifest(manifest_dir)
+    )
+    summary_map = perf.get("summary") if isinstance(perf, Mapping) else None
+    fifo_summary: dict[str, Any] = {}
+    if isinstance(summary_map, Mapping):
+        for k in (
+            "roundtrips",
+            "realized_pnl_usd",
+            "win_count",
+            "loss_count",
+            "win_rate",
+            "profit_factor",
+            "avg_win_usd",
+            "avg_loss_usd",
+            "expectancy_usd",
+        ):
+            if k in summary_map:
+                fifo_summary[k] = summary_map[k]
+    comp_map["rpm_activity_breakdown_60s"] = rpm_activity
+    comp_map["multi_interval_sota_decisions"] = mtf_summary
+    if fifo_summary:
+        comp_map["fifo_roundtrip_attribution"] = fifo_summary
+    workflow_doc["compounding_status"] = comp_map
+    return workflow_doc
 
 
 def build_finos_openbb_export(
@@ -1502,6 +1895,9 @@ def build_finos_openbb_export(
     tca_summary: dict[str, Any] | None = None,
     tv_half_auto: dict[str, Any] | None = None,
     live_tier1_telemetry: dict[str, Any] | None = None,
+    live_1share_performance: dict[str, Any] | None = None,
+    rpm_activity_breakdown_60s: dict[str, Any] | None = None,
+    multi_interval_sota_decisions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build declarative FINOS/OpenBB tabular JSON export (ADR-0021, zero figure specs)."""
     accts = list(per_lane.keys())
@@ -1517,6 +1913,9 @@ def build_finos_openbb_export(
         "venue_order_handles": dict((tv_half_auto or {}).get("venue_order_handles") or {}),
         "summary": summary,
         "tca_summary": tca_summary or {},
+        "live_1share_performance": dict(live_1share_performance or {}),
+        "rpm_activity_breakdown_60s": dict(rpm_activity_breakdown_60s or {}),
+        "multi_interval_sota_decisions": dict(multi_interval_sota_decisions or {}),
         "tv_half_auto": tv_half_auto or {},
         "live_tier1_telemetry": dict(live_tier1_telemetry or {}),
     }
