@@ -134,6 +134,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
         "docs/POST_RESTART_RESUME_PLAYBOOK.md",
         "docs/TV_AUTOMATION_PLAYBOOK.md",
+        "docs/catalyst_schedule.md",
         "docker/compose.sota.yml",
         "docker/otel-collector-config.yaml",
         "docker/prometheus.yml",
@@ -143,6 +144,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "docker/workspace.yaml",
         "docker/grafana/dashboards/tier0-workstation-telemetry.json",
         "docker/grafana/dashboards/tier0-order-presets-momentum.json",
+        "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
     ],
     "L7": [
         ".github/workflows/ci.yml",
@@ -182,6 +184,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_catalyst_schedule.py",
         "tests/test_catalyst_multi_model_rag.py",
         "tests/test_catalyst_auto_leverage_coordination.py",
+        "tests/test_catalyst_dashboard_contracts.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
     ],

@@ -407,7 +407,7 @@
     },
     "fitness_bound_accepted_ratio": "33/33",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6a4db6c76863f2b8321e3e56279b60fc49d76173d58e817e025673de072f5869"
+    "corpus_sha256": "661429d24e33c94bed6750d635ef22b7f6caaeae1c0ce1d9f61e66e42a14aa8f"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -656,6 +656,7 @@
         "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
         "docs/POST_RESTART_RESUME_PLAYBOOK.md",
         "docs/TV_AUTOMATION_PLAYBOOK.md",
+        "docs/catalyst_schedule.md",
         "docker/compose.sota.yml",
         "docker/otel-collector-config.yaml",
         "docker/prometheus.yml",
@@ -665,6 +666,7 @@
         "docker/workspace.yaml",
         "docker/grafana/dashboards/tier0-workstation-telemetry.json",
         "docker/grafana/dashboards/tier0-order-presets-momentum.json",
+        "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
         "docs/adr/ADR-0001.md",
         "docs/adr/ADR-0002.md",
         "docs/adr/ADR-0003.md",
@@ -778,6 +780,7 @@
         "tests/test_catalyst_schedule.py",
         "tests/test_catalyst_multi_model_rag.py",
         "tests/test_catalyst_auto_leverage_coordination.py",
+        "tests/test_catalyst_dashboard_contracts.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1037,6 +1040,7 @@
     "docker/grafana/dashboards/tier0-sim-backtest-control-center.json",
     "docker/grafana/dashboards/tier0-sota-observability.json",
     "docker/grafana/dashboards/tier0-workstation-telemetry.json",
+    "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
     "docker/grafana/provisioning/dashboards/provider.yml",
     "docker/grafana/provisioning/datasources/loki.yml",
     "docker/grafana/provisioning/datasources/prometheus.yml",
@@ -1111,6 +1115,7 @@
     "docs/adr/ADR-0038.md",
     "docs/adr/ADR-0040.md",
     "docs/adr/CATALOG.md",
+    "docs/catalyst_schedule.md",
     "docs/index.md",
     "evals/__init__.py",
     "evals/catalyst_research_eval.py",
@@ -1224,6 +1229,7 @@
     "tests/test_backtest_node_and_h110.py",
     "tests/test_catalyst_auto_leverage_coordination.py",
     "tests/test_catalyst_contracts.py",
+    "tests/test_catalyst_dashboard_contracts.py",
     "tests/test_catalyst_multi_model_rag.py",
     "tests/test_catalyst_schedule.py",
     "tests/test_conviction_leverage.py",

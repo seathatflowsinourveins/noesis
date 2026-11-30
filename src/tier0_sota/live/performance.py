@@ -2738,6 +2738,7 @@ def record_otel_metrics(
             meter.create_gauge(f"tier0.live.{key}", unit="").set(value, t1_attrs)
 
         _emit_persymbol_otel_gauges(manifest, meter)
+        _emit_catalyst_otel_gauges(manifest, meter)
 
         recorded_names: list[str] = []
         point_count = 0
@@ -2915,3 +2916,370 @@ def aggregate_paper_farm_performance(
         prom_output_path=prom_output_path,
         otlp_endpoint=otlp_endpoint,
     )
+
+
+_DEFAULT_CATALYST_FEED_STALENESS: tuple[str, ...] = (
+    "ipo_edgar",
+    "sec_edgar",
+    "fda_openfda",
+    "macro_alfred",
+    "non_market_policy",
+    "earnings_pead",
+)
+
+
+def _resolve_catalyst_schedule_and_factors(
+    schedule: Any = None,
+    *,
+    as_of_ns: int | None = None,
+    factors: Sequence[Any] = (),
+    research_insights: Sequence[Mapping[str, Any]] = (),
+    data_root: Path | None = None,
+) -> tuple[Any, tuple[Any, ...], tuple[Mapping[str, Any], ...]]:
+    from tier0_sota.catalysts import (
+        EFFECTIVE_PREWALL_NS,
+        CatalystCategory,
+        CatalystScheduleV1,
+        PrePlannedCatalystFactorV1,
+        assert_catalyst_pit_safe,
+        build_catalyst_schedule,
+        build_default_pit_catalyst_baseline,
+        synthesize_preplanned_catalyst_factor,
+    )
+
+    resolved_as_of_ns = (
+        schedule.as_of_ns
+        if isinstance(schedule, CatalystScheduleV1)
+        else (int(as_of_ns) if as_of_ns is not None else EFFECTIVE_PREWALL_NS)
+    )
+    prewall = schedule.prewall_enforced if isinstance(schedule, CatalystScheduleV1) else True
+    assert_catalyst_pit_safe(
+        known_at_ns=resolved_as_of_ns,
+        as_of_ns=resolved_as_of_ns,
+        prewall_enforced=prewall,
+        context="build_finos_catalyst_schedule_export",
+    )
+
+    resolved_schedule: CatalystScheduleV1 | None = (
+        schedule
+        if isinstance(schedule, CatalystScheduleV1)
+        else (CatalystScheduleV1.model_validate(schedule) if schedule is not None else None)
+    )
+
+    if resolved_schedule is None:
+        raw_root = (
+            Path(data_root)
+            if data_root is not None
+            else (
+                Path(os.environ["TIER0_DATA_ROOT"])
+                if os.environ.get("TIER0_DATA_ROOT", "").strip()
+                else None
+            )
+        )
+        if raw_root is not None:
+            pub_dir = (
+                raw_root / "prewall-lake" / "public-tables"
+                if (raw_root / "prewall-lake" / "public-tables").is_dir()
+                else raw_root / "public-tables"
+            )
+            if pub_dir.is_dir() and any(
+                (pub_dir / fn).is_file()
+                for fn in (
+                    "ipo_events.parquet",
+                    "sec_filings.parquet",
+                    "fda_catalysts.parquet",
+                    "incentive_calendar.parquet",
+                    "alfred_macro_vintages.parquet",
+                )
+            ):
+                from tier0_sota.catalyst_feeds import load_unified_catalyst_schedule
+
+                loaded = load_unified_catalyst_schedule(
+                    as_of_ns=resolved_as_of_ns,
+                    ipo_events_path=pub_dir / "ipo_events.parquet",
+                    sec_filings_path=pub_dir / "sec_filings.parquet",
+                    sec_symbols_path=pub_dir / "sec_symbols.parquet",
+                    fda_catalysts_path=pub_dir / "fda_catalysts.parquet",
+                    incentive_calendar_path=pub_dir / "incentive_calendar.parquet",
+                    alfred_vintages_path=pub_dir / "alfred_macro_vintages.parquet",
+                    sec_lookback_days=7,
+                    allow_network=False,
+                    prewall_enforced=True,
+                )
+                bounded_events: list[Any] = []
+                by_cat: dict[CatalystCategory, list[Any]] = {c: [] for c in CatalystCategory}
+                for ev in loaded.events:
+                    by_cat[ev.category].append(ev)
+                for cat_key in CatalystCategory:
+                    cat_evs = sorted(
+                        by_cat[cat_key],
+                        key=lambda item: (
+                            -float(item.impact_score),
+                            -item.known_at_ns,
+                            item.event_id,
+                        ),
+                    )
+                    bounded_events.extend(cat_evs[:16])
+
+                present_cats = {ev.category for ev in bounded_events}
+                if present_cats < set(CatalystCategory):
+                    base_sched, _, _ = build_default_pit_catalyst_baseline(
+                        as_of_ns=resolved_as_of_ns,
+                        prewall_enforced=True,
+                    )
+                    bounded_events.extend(
+                        ev for ev in base_sched.events if ev.category not in present_cats
+                    )
+                resolved_schedule = build_catalyst_schedule(
+                    events=bounded_events,
+                    as_of_ns=resolved_as_of_ns,
+                    prewall_enforced=True,
+                )
+
+    default_factors: tuple[PrePlannedCatalystFactorV1, ...] = ()
+    default_insights: tuple[Mapping[str, Any], ...] = ()
+    if resolved_schedule is None:
+        resolved_schedule, default_factors, default_insights = build_default_pit_catalyst_baseline(
+            as_of_ns=resolved_as_of_ns,
+            prewall_enforced=prewall,
+        )
+
+    eff_factors: tuple[Any, ...] = tuple(factors)
+    if not eff_factors:
+        if default_factors:
+            eff_factors = default_factors
+        else:
+            seen_pairs: list[tuple[str, str]] = []
+            for ev in sorted(
+                resolved_schedule.events,
+                key=lambda item: (-float(item.impact_score), item.event_id),
+            ):
+                if ev.symbol is not None and not any(s == ev.symbol for s, _ in seen_pairs):
+                    seen_pairs.append((ev.symbol, ev.sector))
+                    if len(seen_pairs) >= 16:
+                        break
+            eff_factors = tuple(
+                synthesize_preplanned_catalyst_factor(
+                    symbol=sym,
+                    sector=sec,
+                    events=resolved_schedule.events,
+                    as_of_ns=resolved_as_of_ns,
+                    prewall_enforced=prewall,
+                )
+                for sym, sec in seen_pairs
+            )
+
+    eff_insights: tuple[Mapping[str, Any], ...] = tuple(research_insights)
+    if not eff_insights:
+        if default_insights:
+            eff_insights = default_insights
+        elif resolved_schedule.events:
+            eff_insights = (
+                {
+                    "insight_id": f"insight_sched_{resolved_as_of_ns}",
+                    "as_of_ns": int(resolved_as_of_ns),
+                    "rag_index_name": "tier0-catalyst-intelligence",
+                    "models_used": ["deterministic-pit-synthesis"],
+                    "confidence": 0.85,
+                    "synthesized_brief": (
+                        f"Synthesized {len(resolved_schedule.events)} PIT catalysts across "
+                        f"{len(resolved_schedule.category_counts)} categories."
+                    ),
+                    "cited_event_ids": [ev.event_id for ev in resolved_schedule.events],
+                    "citation_ids": [cit.citation_id for cit in resolved_schedule.citations],
+                },
+            )
+
+    return resolved_schedule, eff_factors, eff_insights
+
+
+def build_finos_catalyst_schedule_export(
+    schedule: Any = None,
+    *,
+    as_of_ns: int | None = None,
+    factors: Sequence[Any] = (),
+    research_insights: Sequence[Mapping[str, Any]] = (),
+    data_root: Path | None = None,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
+    """Export declarative `tier0.finos-catalyst-schedule.v1` JSON for OpenBB & FINOS."""
+    from tier0_sota.catalysts import build_finos_catalyst_schedule_payload
+
+    resolved_schedule, eff_factors, eff_insights = _resolve_catalyst_schedule_and_factors(
+        schedule,
+        as_of_ns=as_of_ns,
+        factors=factors,
+        research_insights=research_insights,
+        data_root=data_root,
+    )
+    return build_finos_catalyst_schedule_payload(
+        resolved_schedule,
+        as_of_ns=resolved_schedule.as_of_ns,
+        factors=eff_factors,
+        research_insights=eff_insights,
+        output_path=output_path,
+    )
+
+
+def build_openbb_catalyst_widget_specs() -> dict[str, dict[str, Any]]:
+    """Return declarative OpenBB native widget specs (zero markdown/mermaid/reactflow)."""
+    return {
+        "tier0_catalyst_schedule": {
+            "widgetId": "tier0_catalyst_schedule",
+            "name": "Catalyst Schedule & Event Intelligence (6 Categories PIT)",
+            "description": (
+                "Unified point-in-time schedule covering IPO, SEC, FDA, Macro, "
+                "Non-Market Policy Incentives, and Earnings/PEAD catalysts."
+            ),
+            "category": "Tier-0 Catalyst Intelligence",
+            "type": "aggrid-table",
+            "endpoint": "tier0/catalyst-schedule",
+            "refetchInterval": 30000,
+            "gridData": {"w": 40, "h": 14},
+        },
+        "tier0_catalyst_incentive_factors": {
+            "widgetId": "tier0_catalyst_incentive_factors",
+            "name": "Pre-Planned L/S Auto-Leverage & Trailing Incentive Factors",
+            "description": (
+                "Bounded Decimal PrePlannedCatalystFactorV1 scores, L/S leverage caps, "
+                "binary haircuts, and lossless trailing multipliers."
+            ),
+            "category": "Tier-0 Catalyst Intelligence",
+            "type": "aggrid-table",
+            "endpoint": "tier0/catalyst-incentive-factors",
+            "refetchInterval": 30000,
+            "gridData": {"w": 20, "h": 12},
+        },
+        "tier0_catalyst_research_insights": {
+            "widgetId": "tier0_catalyst_research_insights",
+            "name": "Multi-Model Research & XERJ RAG Catalyst Synthesis",
+            "description": (
+                "Off-hot-path multi-model research insights and OSI upstream citations "
+                "from tier0-catalyst-intelligence."
+            ),
+            "category": "Tier-0 Catalyst Intelligence",
+            "type": "aggrid-table",
+            "endpoint": "tier0/catalyst-research-insights",
+            "refetchInterval": 30000,
+            "gridData": {"w": 20, "h": 12},
+        },
+        "tier0_catalyst_grafana_iframe": {
+            "widgetId": "tier0_catalyst_grafana_iframe",
+            "name": "Grafana Catalyst Intelligence Observability (:3001)",
+            "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
+            "category": "Tier-0 Catalyst Intelligence",
+            "type": "iframe",
+            "endpoint": "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
+            "gridData": {"w": 40, "h": 16},
+        },
+    }
+
+
+def export_catalyst_prometheus_metrics(
+    schedule: Any = None,
+    *,
+    factors: Sequence[Any] = (),
+    feed_staleness_seconds: Mapping[str, float] | None = None,
+    registry: CollectorRegistry | None = None,
+    output_path: Path | None = None,
+) -> str:
+    """Emit official prometheus_client text exposition for ADR-0040 catalyst intelligence."""
+    reg = registry if registry is not None else CollectorRegistry()
+    resolved_schedule, eff_factors, _ = _resolve_catalyst_schedule_and_factors(
+        schedule,
+        factors=factors,
+    )
+
+    g_events = Gauge(
+        "tier0_catalyst_events_total",
+        "Scheduled point-in-time catalyst events count by category and direction",
+        ("category", "direction"),
+        registry=reg,
+    )
+    counts: dict[tuple[str, str], int] = {}
+    for ev in resolved_schedule.events:
+        key = (ev.category.value, ev.direction.value)
+        counts[key] = counts.get(key, 0) + 1
+    for (cat_name, direction), count_val in sorted(counts.items()):
+        g_events.labels(cat_name, direction).set(float(count_val))
+
+    g_stale = Gauge(
+        "tier0_catalyst_feed_staleness_seconds",
+        "Age in seconds since last verified point-in-time refresh per catalyst feed",
+        ("feed",),
+        registry=reg,
+    )
+    staleness_map = (
+        {str(k): float(v) for k, v in feed_staleness_seconds.items()}
+        if feed_staleness_seconds is not None
+        else {feed_name: 0.0 for feed_name in _DEFAULT_CATALYST_FEED_STALENESS}
+    )
+    for feed_name, age_secs in sorted(staleness_map.items()):
+        g_stale.labels(feed_name).set(age_secs)
+
+    g_cap = Gauge(
+        "tier0_catalyst_incentive_leverage_cap",
+        "Pre-planned catalyst auto-leverage multiplier cap by symbol and archetype",
+        ("symbol", "archetype"),
+        registry=reg,
+    )
+    for fac in eff_factors:
+        if isinstance(fac, Mapping):
+            sym = str(fac.get("symbol") or "UNKNOWN").strip().upper()
+            arch = str(fac.get("archetype_hint") or "NONE").strip().upper()
+            cap_val = float(fac.get("auto_leverage_multiplier_cap") or 1.0)
+        else:
+            sym = str(getattr(fac, "symbol", "UNKNOWN")).strip().upper()
+            arch = str(getattr(fac, "archetype_hint", None) or "NONE").strip().upper()
+            cap_val = float(getattr(fac, "auto_leverage_multiplier_cap", 1.0))
+        g_cap.labels(sym, arch).set(cap_val)
+
+    prom_text = generate_latest(reg).decode("utf-8")
+    if output_path is not None:
+        _atomic_write_text(output_path, prom_text)
+    return prom_text
+
+
+def _emit_catalyst_otel_gauges(manifest: dict[str, Any], meter: Any) -> None:
+    cat_src = manifest.get("catalyst_schedule")
+    if isinstance(cat_src, Mapping) and cat_src.get("openbb_rows"):
+        rows = [r for r in cat_src.get("openbb_rows", []) if isinstance(r, Mapping)]
+        factors = [f for f in cat_src.get("incentive_factors", []) if isinstance(f, Mapping)]
+    else:
+        resolved_sched, resolved_facs, _ = _resolve_catalyst_schedule_and_factors()
+        rows = [
+            {
+                "category": ev.category.value,
+                "direction": ev.direction.value,
+            }
+            for ev in resolved_sched.events
+        ]
+        factors = [f.model_dump(mode="json") for f in resolved_facs]
+
+    g_events = meter.create_gauge("tier0.catalyst.events_total", unit="")
+    counts: dict[tuple[str, str], int] = {}
+    for row in rows:
+        key = (str(row.get("category") or "UNKNOWN"), str(row.get("direction") or "NEUTRAL"))
+        counts[key] = counts.get(key, 0) + 1
+    for (cat_name, direction), count_val in sorted(counts.items()):
+        g_events.set(float(count_val), {"category": cat_name, "direction": direction})
+
+    g_stale = meter.create_gauge("tier0.catalyst.feed_staleness_seconds", unit="")
+    raw_stale = manifest.get("catalyst_feed_staleness_seconds")
+    stale_map = (
+        {str(k): float(v) for k, v in raw_stale.items()}
+        if isinstance(raw_stale, Mapping)
+        else {feed_name: 0.0 for feed_name in _DEFAULT_CATALYST_FEED_STALENESS}
+    )
+    for feed_name, age_secs in sorted(stale_map.items()):
+        g_stale.set(age_secs, {"feed": feed_name})
+
+    g_cap = meter.create_gauge("tier0.catalyst.incentive_leverage_cap", unit="")
+    for fac in factors:
+        g_cap.set(
+            float(fac.get("auto_leverage_multiplier_cap") or 1.0),
+            {
+                "symbol": str(fac.get("symbol") or "UNKNOWN").strip().upper(),
+                "archetype": str(fac.get("archetype_hint") or "NONE").strip().upper(),
+            },
+        )

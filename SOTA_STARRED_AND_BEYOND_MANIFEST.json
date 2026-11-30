@@ -2248,5 +2248,38 @@
     "live_execution_enabled": false,
     "semi_auto_confirmed": false,
     "qty": 1
+  },
+  "adr0040_catalyst_intelligence": {
+    "verified_date": "2026-11-30",
+    "authoritative_adr": "ADR-0040",
+    "schedule_schema_version": "tier0.finos-catalyst-schedule.v1",
+    "catalyst_categories_count": 6,
+    "catalyst_categories": [
+      "IPO_SCHEDULE",
+      "SEC_FILING",
+      "FDA_CATALYST",
+      "MACRO_INCENTIVE",
+      "NON_MARKET_INCENTIVE",
+      "EARNINGS_PEAD"
+    ],
+    "openbb_catalyst_widgets_count": 4,
+    "openbb_catalyst_widgets": [
+      "tier0_catalyst_schedule",
+      "tier0_catalyst_incentive_factors",
+      "tier0_catalyst_research_insights",
+      "tier0_catalyst_grafana_iframe"
+    ],
+    "finos_plugin_id": "catalyst-schedule",
+    "finos_plugin_version": "1.0.0",
+    "lightweight_charts_api_version": "5",
+    "grafana_dashboard": "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
+    "prometheus_metrics": [
+      "tier0_catalyst_events_total",
+      "tier0_catalyst_feed_staleness_seconds",
+      "tier0_catalyst_incentive_leverage_cap"
+    ],
+    "zero_custom_html_js_in_noesis": true,
+    "paper_only": true,
+    "live_execution_enabled": false
   }
 }
