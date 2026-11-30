@@ -477,3 +477,77 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
     buy = sim.calls("submit_order")[-1]
     assert buy.payload["symbol"] == "SOXL" and buy.at == flat_at + timedelta(seconds=60)
     assert lane.supervised_stops[entry["broker_order_id"]].status == "ARMED"
+
+
+def test_workstation_resource_telemetry_and_otel_host_gauges() -> None:
+    """Workstation resource telemetry and record_otel_metrics emit all tier0.host.* gauges."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
+
+    from tier0_sota.live.performance import (
+        collect_workstation_resource_telemetry,
+        record_otel_metrics,
+    )
+
+    stats = collect_workstation_resource_telemetry(probe_gpu=False)
+    assert stats["gpu_probe_ok"] == 0.0
+    for key in (
+        "swap_total_bytes",
+        "swap_used_bytes",
+        "tmp_used_pct",
+        "cgroup_user_cpu_weight",
+        "cgroup_system_cpu_weight",
+        "peer_worktrees_count",
+    ):
+        assert key in stats and isinstance(stats[key], float) and stats[key] >= 0.0
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    sample_host = {
+        "gpu_probe_ok": 1.0,
+        "gpu_utilization_pct": 18.0,
+        "gpu_memory_used_mib": 4096.0,
+        "gpu_memory_total_mib": 24564.0,
+        "swap_total_bytes": 34359738368.0,
+        "swap_used_bytes": 0.0,
+        "tmp_used_pct": 3.5,
+        "cgroup_user_cpu_weight": 200.0,
+        "cgroup_system_cpu_weight": 400.0,
+        "peer_worktrees_count": 10.0,
+    }
+    try:
+        record_otel_metrics(
+            {"per_lane": {}, "summary": {}, "tv_half_auto": {}},
+            meter_provider=provider,
+            host_telemetry=sample_host,
+        )
+        data = reader.get_metrics_data()
+        assert data is not None
+        recorded: dict[str, tuple[float, dict[str, object]]] = {}
+        for rm in data.resource_metrics:
+            for sm in rm.scope_metrics:
+                for metric in sm.metrics:
+                    if metric.name.startswith("tier0.host."):
+                        dp = metric.data.data_points[0]
+                        assert isinstance(dp, NumberDataPoint)
+                        recorded[metric.name] = (float(dp.value), dict(dp.attributes or {}))
+    finally:
+        provider.shutdown()
+
+    expected = {
+        "tier0.host.gpu.probe_ok": 1.0,
+        "tier0.host.gpu.utilization_pct": 18.0,
+        "tier0.host.gpu.memory_used_mib": 4096.0,
+        "tier0.host.gpu.memory_total_mib": 24564.0,
+        "tier0.host.swap.total_bytes": 34359738368.0,
+        "tier0.host.swap.used_bytes": 0.0,
+        "tier0.host.tmp.used_pct": 3.5,
+        "tier0.host.cgroup.user_cpu_weight": 200.0,
+        "tier0.host.cgroup.system_cpu_weight": 400.0,
+        "tier0.host.peer_worktrees_count": 10.0,
+    }
+    for name, val in expected.items():
+        assert name in recorded, f"Missing OTel host gauge {name}"
+        got_val, got_attrs = recorded[name]
+        assert got_val == pytest.approx(val)
+        assert got_attrs == {"scope": "workstation"}
