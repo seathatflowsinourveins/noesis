@@ -566,8 +566,16 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
     assert decision_doc["market_indicator_mtf_sync"]["mtf_sync_state"] == "STRONG_LONG"
     assert decision_doc["historical_manifest_provenance"]["prewall_cutoff_iso"] == "2026-10-15"
     assert "TQQQ" in decision_doc["symbol_mtf_decisions"]
-    assert "1m" in decision_doc["symbol_mtf_decisions"]["TQQQ"]["intervals"]
-    assert "1D" in decision_doc["symbol_mtf_decisions"]["TQQQ"]["intervals"]
+    tqqq_dec = decision_doc["symbol_mtf_decisions"]["TQQQ"]
+    assert "1m" in tqqq_dec["intervals"]
+    assert "1D" in tqqq_dec["intervals"]
+    assert tqqq_dec["mtf_alignment_score"] > 70.0
+    assert tqqq_dec["mtf_sync_state"] == "STRONG_LONG"
+    assert tqqq_dec["recommended_side"] == "LONG"
+    assert tqqq_dec["intervals_aligned_long"] >= 4
+    assert tqqq_dec["intervals_aligned_short"] == 0
+    assert tqqq_dec["per_interval_votes"]["1D"] == 1
+    assert tqqq_dec["mtf_summary"]["mtf_alignment_score"] == tqqq_dec["mtf_alignment_score"]
 
     by_sym = {e["symbol"]: e for e in doc["entries"]}
     assert by_sym["NVDA"]["mtf_summary"]["mtf_sync_state"] == "STRONG_LONG"
