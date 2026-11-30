@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 36,
+    "total_adrs": 37,
     "counts_by_status": {
-      "accepted": 32,
+      "accepted": 33,
       "superseded": 4
     },
     "supersession_edges": [
@@ -292,7 +292,8 @@
         "ADR-0015",
         "ADR-0025",
         "ADR-0026",
-        "ADR-0028"
+        "ADR-0028",
+        "ADR-0039"
       ],
       "L3": [
         "ADR-0001",
@@ -306,7 +307,8 @@
         "ADR-0027",
         "ADR-0029",
         "ADR-0035",
-        "ADR-0036"
+        "ADR-0036",
+        "ADR-0039"
       ],
       "L4": [
         "ADR-0001",
@@ -323,7 +325,8 @@
         "ADR-0035",
         "ADR-0036",
         "ADR-0037",
-        "ADR-0038"
+        "ADR-0038",
+        "ADR-0039"
       ],
       "L5": [
         "ADR-0001",
@@ -339,7 +342,8 @@
         "ADR-0035",
         "ADR-0036",
         "ADR-0037",
-        "ADR-0038"
+        "ADR-0038",
+        "ADR-0039"
       ],
       "L6": [
         "ADR-0001",
@@ -397,9 +401,9 @@
         "ADR-0034"
       ]
     },
-    "fitness_bound_accepted_ratio": "32/32",
+    "fitness_bound_accepted_ratio": "33/33",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "f21fb1aa162d25a3073eae88beeb78ec6df61505773744f98456ba4485d1a637"
+    "corpus_sha256": "104c822521085d0503da3704d438627445c1812cf275c099fdffd2af73646ece"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -690,7 +694,8 @@
         "docs/adr/ADR-0035.md",
         "docs/adr/ADR-0036.md",
         "docs/adr/ADR-0037.md",
-        "docs/adr/ADR-0038.md"
+        "docs/adr/ADR-0038.md",
+        "docs/adr/ADR-0039.md"
       ]
     },
     "L7": {
@@ -763,6 +768,7 @@
         "tests/test_conviction_leverage.py",
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
+        "tests/test_mtf_volume_auto_leverage.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py"
       ]
@@ -1090,6 +1096,7 @@
     "docs/adr/ADR-0036.md",
     "docs/adr/ADR-0037.md",
     "docs/adr/ADR-0038.md",
+    "docs/adr/ADR-0039.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1231,6 +1238,7 @@
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
+    "tests/test_mtf_volume_auto_leverage.py",
     "tests/test_multi_runtime_convergence.py",
     "tests/test_nonstop_compounding_loop.py",
     "tests/test_paper_lane_strategy_assignment.py",
