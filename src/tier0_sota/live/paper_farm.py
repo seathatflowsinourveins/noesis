@@ -93,6 +93,7 @@ __all__ = [
     "build_live_venue_coordinator",
     "build_symbol_24x5_session_presets",
     "classify_symbol_liquidity_quality",
+    "compute_dynamic_lossless_profit_stop",
     "compute_fast_reverse_trigger",
     "compute_short_borrow_accrual",
     "compute_symbol_min_trailing_pct",
@@ -400,8 +401,11 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 45.0,
         "profit_lock_mid": 0.50,
         "profit_lock_high": 0.65,
+        "profit_lock_climax": 0.82,
+        "fast_sell_reentry_cooldown_secs": 5.0,
         "winner_reentry_cooldown_secs": 10.0,
         "reentry_cooldown_secs": 30.0,
+        "fast_gain_protect_cadence_secs": 0.35,
         "trailing_modify_cadence_secs": 0.50,
     },
     "ALPACA_PA2": {
@@ -413,8 +417,11 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 60.0,
         "profit_lock_mid": 0.55,
         "profit_lock_high": 0.70,
+        "profit_lock_climax": 0.82,
+        "fast_sell_reentry_cooldown_secs": 8.0,
         "winner_reentry_cooldown_secs": 20.0,
         "reentry_cooldown_secs": 45.0,
+        "fast_gain_protect_cadence_secs": 0.35,
         "trailing_modify_cadence_secs": 0.75,
     },
     "ALPACA_PA3": {
@@ -426,8 +433,11 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 30.0,
         "profit_lock_mid": 0.60,
         "profit_lock_high": 0.75,
+        "profit_lock_climax": 0.85,
+        "fast_sell_reentry_cooldown_secs": 5.0,
         "winner_reentry_cooldown_secs": 10.0,
         "reentry_cooldown_secs": 25.0,
+        "fast_gain_protect_cadence_secs": 0.35,
         "trailing_modify_cadence_secs": 0.40,
     },
 }
@@ -474,8 +484,13 @@ ALPACA_LIVE_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "handbook_variant": "LOSSLESS_LIVE_MICRO_ONLY",
         "risk_per_trade_pct": _RISK_SIZING_DEFAULTS["risk_per_trade_pct"],
         "max_notional_pct": _RISK_SIZING_DEFAULTS["max_notional_pct"],
+        "profit_lock_mid": 0.60,
+        "profit_lock_high": 0.75,
+        "profit_lock_climax": 0.82,
+        "fast_sell_reentry_cooldown_secs": 8.0,
         "winner_reentry_cooldown_secs": 15.0,
         "reentry_cooldown_secs": 60.0,
+        "fast_gain_protect_cadence_secs": 0.40,
         "trailing_modify_cadence_secs": 1.0,
         "micro_live_trailing_modify_cadence_secs": 0.50,
     },
@@ -2106,6 +2121,77 @@ def compute_fast_reverse_trigger(
     return rk.quantize_rule_612(max(rk.TICK_SUB_DOLLAR, px_d * mult), side=side, is_stop=True)
 
 
+def compute_dynamic_lossless_profit_stop(
+    *,
+    entry_price: Decimal,
+    side: rk.Side,
+    favorable_extreme: Decimal,
+    current_stop: Decimal,
+    profit_lock_mid: Decimal,
+    profit_lock_high: Decimal,
+    profit_lock_climax: Decimal = Decimal("0.82"),
+    be_trigger_pct: Decimal = Decimal("0.0020"),
+    fee_buffer_pct: Decimal = Decimal("0.0010"),
+) -> Decimal:
+    """Monotonic exact-Decimal stepped profit lock bounded by Rule-612 and lossless BE floor."""
+    entry_d = _to_finite_decimal(entry_price, "entry_price")
+    fav_in_d = _to_finite_decimal(favorable_extreme, "favorable_extreme")
+    cur_d = _to_finite_decimal(current_stop, "current_stop")
+    if (
+        entry_d <= _DEC_ZERO
+        or fav_in_d <= _DEC_ZERO
+        or cur_d <= _DEC_ZERO
+        or side not in ("LONG", "SHORT")
+    ):
+        raise ValueError(
+            f"Invalid entry={entry_price!r}, fav={favorable_extreme!r}, "
+            f"stop={current_stop!r}, or side={side!r}"
+        )
+    mid_d = max(_DEC_ZERO, min(_DEC_ONE, _to_finite_decimal(profit_lock_mid, "profit_lock_mid")))
+    high_d = max(mid_d, min(_DEC_ONE, _to_finite_decimal(profit_lock_high, "profit_lock_high")))
+    climax_d = max(
+        high_d, min(_DEC_ONE, _to_finite_decimal(profit_lock_climax, "profit_lock_climax"))
+    )
+    be_d = max(_DEC_ZERO, _to_finite_decimal(be_trigger_pct, "be_trigger_pct"))
+    fee_d = max(_DEC_ZERO, _to_finite_decimal(fee_buffer_pct, "fee_buffer_pct"))
+
+    is_long = side == "LONG"
+    better = max if is_long else min
+    behind = (lambda a, b: a < b) if is_long else (lambda a, b: a > b)
+    fav_d = better(entry_d, fav_in_d)
+    cur_q = rk.quantize_rule_612(cur_d, side=side, is_stop=True)
+    fav_gain = (fav_d - entry_d) if is_long else (entry_d - fav_d)
+    fav_gain_pct = fav_gain / entry_d
+    if fav_gain_pct < be_d:
+        return cur_q
+
+    cand = cur_q
+    be_raw = max(
+        rk.TICK_SUB_DOLLAR,
+        entry_d * ((_DEC_ONE + fee_d) if is_long else (_DEC_ONE - fee_d)),
+    )
+    be_q = rk.quantize_rule_612(be_raw, side=side, is_stop=True)
+    if behind(be_q, fav_d):
+        cand = better(cand, be_q)
+
+    lock_ratio = _DEC_ZERO
+    if fav_gain_pct >= Decimal("0.0300"):
+        lock_ratio = climax_d
+    elif fav_gain_pct >= Decimal("0.0150"):
+        lock_ratio = high_d
+    elif fav_gain_pct >= Decimal("0.0050"):
+        lock_ratio = mid_d
+
+    if lock_ratio > _DEC_ZERO:
+        raw_lock = (
+            (entry_d + fav_gain * lock_ratio) if is_long else (entry_d - fav_gain * lock_ratio)
+        )
+        lock_q = rk.quantize_rule_612(max(rk.TICK_SUB_DOLLAR, raw_lock), side=side, is_stop=True)
+        if behind(lock_q, fav_d):
+            cand = better(cand, lock_q)
+    return better(cur_q, cand)
+
+
 def build_alpaca_rth_trailing_stop_request(
     *,
     symbol: str,
@@ -2998,6 +3084,8 @@ class AlpacaPaperLane:
             "reverses": 0,
             "reentries": 0,
             "fast_sells": 0,
+            "gain_protect_exits": 0,
+            "fast_sell_reentries": 0,
             "orders_submitted": 0,
             "extended_hours_orders": 0,
             "extended_hours_protected": 0,
@@ -3467,6 +3555,12 @@ class AlpacaPaperLane:
             "handbook_variant": str(
                 self.profile.get("handbook_variant") or self.profile["lane_id"]
             ),
+            "fast_sell_reentry_cooldown_secs": float(
+                self.profile.get(
+                    "fast_sell_reentry_cooldown_secs",
+                    self.profile.get("winner_reentry_cooldown_secs", 15.0),
+                )
+            ),
             "winner_reentry_cooldown_secs": float(
                 self.profile.get(
                     "winner_reentry_cooldown_secs",
@@ -3474,6 +3568,14 @@ class AlpacaPaperLane:
                 )
             ),
             "reentry_cooldown_secs": float(self.profile.get("reentry_cooldown_secs", 60.0)),
+            "fast_gain_protect_cadence_secs": float(
+                self.profile.get(
+                    "fast_gain_protect_cadence_secs",
+                    self.profile.get(
+                        "trailing_modify_cadence_secs", spec["trailing_modify_cadence_secs"]
+                    ),
+                )
+            ),
             "trailing_modify_cadence_secs": float(
                 self.profile.get(
                     "trailing_modify_cadence_secs", spec["trailing_modify_cadence_secs"]

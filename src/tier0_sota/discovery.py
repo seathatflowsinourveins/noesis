@@ -103,6 +103,23 @@ def _env_positive_int(name: str, default: int, *, max_val: int = 32) -> int:
         return default
 
 
+def _catboost_device_kwargs() -> dict[str, Any]:
+    """Return CatBoost task_type (and clamped gpu_ram_part in GPU mode only)."""
+    task = os.environ.get("TIER0_CATBOOST_TASK_TYPE", "CPU").strip().upper() or "CPU"
+    if task != "GPU":
+        return {"task_type": task}
+    raw_part = os.environ.get("TIER0_CATBOOST_GPU_RAM_PART", "").strip()
+    gpu_ram_part = 0.40
+    if raw_part:
+        try:
+            parsed = float(raw_part)
+        except ValueError:
+            parsed = 0.40
+        if math.isfinite(parsed):
+            gpu_ram_part = max(0.05, min(0.95, parsed))
+    return {"task_type": "GPU", "gpu_ram_part": gpu_ram_part}
+
+
 def parse_iso_date(value: date | str) -> date:
     """Parse an ISO YYYY-MM-DD date string or datetime to UTC `date`."""
     if isinstance(value, datetime):
@@ -611,7 +628,6 @@ def fit_causal_gbdt_ranker_with_shap(
     lgbm_model.fit(x_tr, y_tr)
     lgbm_pred = np.asarray(lgbm_model.predict(x_oos), dtype=float)
 
-    cb_task = os.environ.get("TIER0_CATBOOST_TASK_TYPE", "CPU").strip() or "CPU"
     cb_model = CatBoostRegressor(
         iterations=24,
         depth=3,
@@ -620,7 +636,7 @@ def fit_causal_gbdt_ranker_with_shap(
         random_seed=random_state,
         verbose=False,
         allow_writing_files=False,
-        task_type=cb_task,
+        **_catboost_device_kwargs(),
     )
     cb_model.fit(x_tr, y_tr)
     cb_pred = np.asarray(cb_model.predict(x_oos), dtype=float)

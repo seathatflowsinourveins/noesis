@@ -528,3 +528,61 @@ def test_sim_backtest_suite_calls_upstream_create_tearsheet() -> None:
         "nautilus_trader.analysis.tearsheet.create_tearsheet",
         "nautilus_trader.analysis.tearsheet.create_bars_with_fills",
     }
+
+
+def test_catboost_device_kwargs_cpu_default_gpu_clamping_and_optional_gpu_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+    from catboost import CatBoostRegressor
+    from catboost.utils import get_gpu_device_count
+
+    from tier0_sota.discovery import _catboost_device_kwargs
+
+    # 1. Default CPU mode omits gpu_ram_part to avoid CatBoost warnings.
+    monkeypatch.delenv("TIER0_CATBOOST_TASK_TYPE", raising=False)
+    monkeypatch.delenv("TIER0_CATBOOST_GPU_RAM_PART", raising=False)
+    assert _catboost_device_kwargs() == {"task_type": "CPU"}
+
+    monkeypatch.setenv("TIER0_CATBOOST_TASK_TYPE", "cpu")
+    monkeypatch.setenv("TIER0_CATBOOST_GPU_RAM_PART", "0.70")
+    assert _catboost_device_kwargs() == {"task_type": "CPU"}
+
+    # 2. GPU mode normalizes case, defaults to 0.40, clamps [0.05, 0.95], and handles bad values.
+    monkeypatch.setenv("TIER0_CATBOOST_TASK_TYPE", "gpu")
+    monkeypatch.delenv("TIER0_CATBOOST_GPU_RAM_PART", raising=False)
+    assert _catboost_device_kwargs() == {"task_type": "GPU", "gpu_ram_part": 0.40}
+
+    monkeypatch.setenv("TIER0_CATBOOST_GPU_RAM_PART", "0.01")
+    assert _catboost_device_kwargs() == {"task_type": "GPU", "gpu_ram_part": 0.05}
+
+    monkeypatch.setenv("TIER0_CATBOOST_GPU_RAM_PART", "1.50")
+    assert _catboost_device_kwargs() == {"task_type": "GPU", "gpu_ram_part": 0.95}
+
+    monkeypatch.setenv("TIER0_CATBOOST_GPU_RAM_PART", "0.65")
+    assert _catboost_device_kwargs() == {"task_type": "GPU", "gpu_ram_part": 0.65}
+
+    for bad_val in ("invalid", "nan", "inf"):
+        monkeypatch.setenv("TIER0_CATBOOST_GPU_RAM_PART", bad_val)
+        assert _catboost_device_kwargs() == {"task_type": "GPU", "gpu_ram_part": 0.40}
+
+    # 3. Conditional tiny GPU fit when a CUDA device is available.
+    if get_gpu_device_count() > 0:
+        monkeypatch.setenv("TIER0_CATBOOST_TASK_TYPE", "GPU")
+        monkeypatch.setenv("TIER0_CATBOOST_GPU_RAM_PART", "0.25")
+        rng = np.random.default_rng(7)
+        x = rng.normal(size=(10, 3))
+        y = x[:, 0] * 0.5 - x[:, 1] * 0.25 + rng.normal(scale=0.05, size=10)
+        model = CatBoostRegressor(
+            iterations=2,
+            depth=2,
+            learning_rate=0.1,
+            random_seed=7,
+            verbose=False,
+            allow_writing_files=False,
+            **_catboost_device_kwargs(),
+        )
+        model.fit(x, y)
+        preds = np.asarray(model.predict(x), dtype=float)
+        assert preds.shape == (10,)
+        assert np.all(np.isfinite(preds))
