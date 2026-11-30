@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -49,20 +49,101 @@ def _amount(symbol, side, qty, *, broker):
     return (symbol, side), abs(n)
 
 
+def _to_utc_dt(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
 def _snapshot(path):
     with duckdb.connect(str(path), read_only=True) as db:
         db.execute("BEGIN TRANSACTION")
         ids = db.execute(
             "SELECT DISTINCT sha256(CAST(account_id AS VARCHAR)) FROM paper_daily_fuse"
         ).fetchall()
-        rows = db.execute(
-            "SELECT symbol, side, entry_qty FROM paper_entry_decisions WHERE closed_at IS NULL"
-        ).fetchall()
-    qty = Counter()
-    for sym, side, n in rows:
-        key, amount = _amount(sym, side, n, broker=False)
-        qty[key] += amount
-    return ids[0][0] if len(ids) == 1 else None, qty, len(rows)
+        tables = {r[0] for r in db.execute("SHOW TABLES").fetchall()}
+        cols = {r[0] for r in db.execute("DESCRIBE paper_entry_decisions").fetchall()}
+        if "decided_at" in cols and "adopted_external" in cols:
+            query = (
+                "SELECT symbol, side, entry_qty, decided_at, adopted_external "
+                "FROM paper_entry_decisions WHERE closed_at IS NULL"
+            )
+        elif "decided_at" in cols:
+            query = (
+                "SELECT symbol, side, entry_qty, decided_at, FALSE "
+                "FROM paper_entry_decisions WHERE closed_at IS NULL"
+            )
+        elif "adopted_external" in cols:
+            query = (
+                "SELECT symbol, side, entry_qty, NULL, adopted_external "
+                "FROM paper_entry_decisions WHERE closed_at IS NULL"
+            )
+        else:
+            query = (
+                "SELECT symbol, side, entry_qty, NULL, FALSE "
+                "FROM paper_entry_decisions WHERE closed_at IS NULL"
+            )
+        rows = db.execute(query).fetchall()
+        qty: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+        ledger_problems = []
+        if rows:
+            if "paper_tca_fills" not in tables:
+                ledger_problems.append({"kind": "FILL_EVIDENCE_MISSING"})
+            requested: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+            min_decided = {}
+            for sym, side, n, decided_at, adopted in rows:
+                if bool(adopted):
+                    ledger_problems.append({"kind": "OPEN_ADOPTED_FILL_EVIDENCE_MISSING"})
+                    continue
+                key, amount = _amount(sym, side, n, broker=False)
+                decided_dt = _to_utc_dt(decided_at)
+                if decided_dt is None:
+                    ledger_problems.append({"kind": "OPEN_DECISION_TIMESTAMP_MISSING"})
+                    continue
+                requested[key] += amount
+                if key not in min_decided or decided_dt < min_decided[key]:
+                    min_decided[key] = decided_dt
+            if not ledger_problems:
+                for (sym, side), req_amount in sorted(requested.items()):
+                    entry_side = "BUY" if side == "LONG" else "SELL"
+                    exit_side = "SELL" if side == "LONG" else "BUY"
+                    since = min_decided[(sym, side)] - timedelta(seconds=5)
+                    fills = db.execute(
+                        "SELECT UPPER(CAST(side AS VARCHAR)), filled_qty FROM paper_tca_fills "
+                        "WHERE symbol = ? AND TRY_CAST(ts_utc AS TIMESTAMPTZ) >= ?",
+                        [sym, since],
+                    ).fetchall()
+                    entry_filled = Decimal("0")
+                    exit_filled = Decimal("0")
+                    for fill_side, filled_qty in fills:
+                        if filled_qty is None:
+                            ledger_problems.append({"kind": "FILL_LEDGER_INCONSISTENT"})
+                            break
+                        amt = Decimal(str(filled_qty))
+                        if not amt.is_finite() or amt < 0:
+                            ledger_problems.append({"kind": "FILL_LEDGER_INCONSISTENT"})
+                            break
+                        if fill_side == entry_side:
+                            entry_filled += amt
+                        elif fill_side == exit_side:
+                            exit_filled += amt
+                    else:
+                        net_filled = entry_filled - exit_filled
+                        if net_filled < 0 or net_filled > req_amount:
+                            ledger_problems.append(
+                                {"kind": "FILL_LEDGER_INCONSISTENT", "symbol": sym, "side": side}
+                            )
+                        elif net_filled > 0:
+                            qty[(sym, side)] += net_filled
+    return (
+        ids[0][0] if len(ids) == 1 else None,
+        qty,
+        len(rows),
+        ledger_problems,
+    )
 
 
 def _reconcile_lane(lane, path, clients):
@@ -72,11 +153,12 @@ def _reconcile_lane(lane, path, clients):
     ledger_count = broker_count = None
     try:
         local = _snapshot(path)
-        ledger_id, expected, ledger_count = local
+        ledger_id, expected, ledger_count, ledger_problems = local
+        problems.extend(ledger_problems)
     except (duckdb.Error, OSError, ValueError, ArithmeticError):
         problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
         local = None
-        ledger_id, expected = None, Counter()
+        ledger_id, expected, ledger_problems = None, defaultdict(Decimal), []
     if not ledger_id and local is not None:
         problems.append({"kind": "LEDGER_IDENTITY_NOT_SINGLE_VALUED"})
     try:
@@ -92,14 +174,14 @@ def _reconcile_lane(lane, path, clients):
             positions = client.get_all_positions()
             if not isinstance(positions, list):
                 raise ValueError("not a position list")
-            actual = Counter()
+            actual: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
             for p in positions:
                 key, amount = _amount(p.symbol, p.side, p.qty, broker=True)
                 if key in actual:
                     raise ValueError("duplicate broker position")
                 actual[key] = amount
             broker_count = len(positions)
-            if local is not None:
+            if local is not None and not ledger_problems:
                 if local != _snapshot(path):
                     problems.append({"kind": "LEDGER_CHANGED_DURING_OBSERVATION"})
                 else:
@@ -229,7 +311,10 @@ def summarize_merit_blockers(manifests_dir: Path) -> dict:
             ),
             "all_attributable": {b: _counts(rows, b, None) for b in merit.LEGS},
         }
-    identities = {s.name: i for s in sources if (i := merit._ledger_identity(s)) is not None}
+    live_source = merit._load_source(manifests_dir.parent, merit.LIVE_LEDGER, ledger=True)
+    identities = {
+        s.name: i for s in (*sources, live_source) if (i := merit._ledger_identity(s)) is not None
+    }
     view = merit._ledger_view(
         [merit._check_ledger(s, "PAPER_LEDGER_MISSING", now, age) for s in sources],
         kind="PAPER",

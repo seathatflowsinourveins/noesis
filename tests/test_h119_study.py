@@ -149,10 +149,22 @@ def test_pending_dossier_without_ledger_never_publishes(tmp_path):
     path = tmp_path / "ledger.jsonl"
     path.touch()
     dest = tmp_path / "dossier.json"
-    h.save_once(dest.with_suffix(".json.pending"), {"hypothesis_id": h.HID})
+    pending = dest.with_suffix(".json.pending")
+    h.save_once(pending, {"hypothesis_id": h.HID})
     with pytest.raises(ValueError, match="authenticate"):
         h.recover(path, dest)
     assert not dest.exists()
+    assert not pending.exists()
+
+
+def test_causal_corporate_actions_and_distinct_cpcv_splits():
+    import numpy as np
+
+    assert h.causal_corporate_actions([object()]) == ()
+    rets = np.array([-0.005] * 47 + [0.30])
+    pos, splits = h.distinct_cpcv_split_positives(rets)
+    assert splits == 56
+    assert 0 < pos < splits
 
 
 def test_reconciliation_binds_merit_and_mismatches_fail_closed(tmp_path):
@@ -201,6 +213,16 @@ def test_reconciliation_binds_merit_and_mismatches_fail_closed(tmp_path):
             ('PLTR','LONG',7,'2025-09-16 00:45:00+00','2025-09-16 00:10:00+00','TEST',
              'HARNESS_EXIT_FILLED','TREND_ALIGNED_LONG',1,'AUTONOMOUS',?)""",
                 [f"test-{i}-{j}" for j in range(4)],
+            )
+            db.execute(
+                "CREATE TABLE paper_tca_fills("
+                "ts_utc TEXT, symbol TEXT, side TEXT, filled_qty DECIMAL(18,6))"
+            )
+            db.execute(
+                """INSERT INTO paper_tca_fills VALUES
+            (CAST(now() AS VARCHAR),'PLTR','BUY',1),
+            (CAST(now() AS VARCHAR),'PLTR','BUY',2),
+            (CAST(now() AS VARCHAR),'MRVL','SELL',1.25)"""
             )
     receipt = rec.generate_ledger_broker_reconciliation(tmp_path, clients)
     lane = "ALPACA_PA1"
@@ -288,3 +310,99 @@ def test_malformed_exposures_cannot_reconcile(sym, side, qty):
 
     with pytest.raises(ValueError):
         rec._amount(sym, side, qty, broker=True)
+
+
+def test_reconciliation_unfilled_partial_adopted_and_live_collision(tmp_path):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import duckdb
+    from scripts import generate_ledger_broker_reconciliation as rec
+
+    class Client:
+        def __init__(self, uid, pos):
+            self.account = SimpleNamespace(id=uid)
+            self.positions = pos
+
+        def get_account(self):
+            return self.account
+
+        def get_all_positions(self):
+            return self.positions
+
+    def pos(symbol, side, qty):
+        return SimpleNamespace(symbol=symbol, side=side, qty=qty)
+
+    manifests_dir = tmp_path / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    clients = {}
+    uids = {}
+    for _i, (lane, name) in enumerate(rec.merit.PAPER_LEDGERS.items()):
+        uid = uuid4()
+        uids[lane] = uid
+        clients[lane] = Client(uid, [] if lane != "ALPACA_PA1" else [pos("PLTR", "long", "3")])
+        with duckdb.connect(str(manifests_dir / name)) as db:
+            db.execute("CREATE TABLE paper_daily_fuse(account_id UUID)")
+            db.execute("INSERT INTO paper_daily_fuse VALUES (?)", [uid])
+            db.execute(
+                """CREATE TABLE paper_entry_decisions(symbol TEXT, side TEXT,
+                entry_qty DECIMAL(18,6), closed_at TIMESTAMPTZ, decided_at TIMESTAMPTZ,
+                adopted_external BOOLEAN, client_order_id TEXT)"""
+            )
+            db.execute(
+                "CREATE TABLE paper_tca_fills("
+                "ts_utc TEXT, symbol TEXT, side TEXT, filled_qty DECIMAL(18,6))"
+            )
+            if lane == "ALPACA_PA1":
+                # Requested 10, filled 4, exited 1 -> expected 3 net filled.
+                db.execute(
+                    "INSERT INTO paper_entry_decisions VALUES "
+                    "('PLTR','LONG',10,NULL,now(),FALSE,'p1-open')"
+                )
+                db.execute(
+                    "INSERT INTO paper_tca_fills VALUES "
+                    "(CAST(now() AS VARCHAR),'PLTR','BUY',4),"
+                    "(CAST(now() AS VARCHAR),'PLTR','SELL',1)"
+                )
+            elif lane == "ALPACA_PA2":
+                # Unfilled 10-share entry: 0 fills in paper_tca_fills -> expected 0.
+                db.execute(
+                    "INSERT INTO paper_entry_decisions VALUES "
+                    "('NVDA','LONG',10,NULL,now(),FALSE,'p2-open')"
+                )
+    clean = rec.generate_ledger_broker_reconciliation(manifests_dir, clients)
+    assert clean["all_reconciled"]
+
+    # Unrelated 10-share broker position must NOT reconcile against an unfilled 10-share order.
+    clients["ALPACA_PA2"].positions = [pos("NVDA", "long", "10")]
+    delta = rec.generate_ledger_broker_reconciliation(manifests_dir, clients)
+    assert not delta["all_reconciled"]
+    assert any(d["kind"] == "POSITION_DELTA" for d in delta["accounts"]["ALPACA_PA2"]["deltas"])
+
+    # Reset PA2 broker flat and test live ledger identity collision in --summary.
+    clients["ALPACA_PA2"].positions = []
+    assert rec.generate_ledger_broker_reconciliation(manifests_dir, clients)["all_reconciled"]
+    live_path = tmp_path / rec.merit.LIVE_LEDGER
+    live_path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(live_path)) as ldb:
+        ldb.execute("CREATE TABLE paper_daily_fuse(account_id UUID)")
+        ldb.execute("INSERT INTO paper_daily_fuse VALUES (?)", [uids["ALPACA_PA1"]])
+    summary = rec.summarize_merit_blockers(manifests_dir)
+    assert summary["reconciliation"]["status"] == "missing"
+    assert "RECONCILIATION_LEDGER_BINDING_MISSING" in summary["reconciliation"]["reasons"]
+
+    # Adopted open position without fill evidence must fail closed.
+    with duckdb.connect(str(manifests_dir / rec.merit.PAPER_LEDGERS["ALPACA_PA3"])) as db:
+        db.execute(
+            "INSERT INTO paper_entry_decisions VALUES ('SOXL','LONG',5,NULL,now(),TRUE,'p3-adopt')"
+        )
+    adopted = rec.generate_ledger_broker_reconciliation(manifests_dir, clients)
+    assert adopted["accounts"]["ALPACA_PA3"]["status"] == rec.DELTA
+    assert not adopted["accounts"]["ALPACA_PA3"]["positions_compared"]
+
+    # Missing paper_tca_fills with an open decision must fail closed.
+    with duckdb.connect(str(manifests_dir / rec.merit.PAPER_LEDGERS["ALPACA_PA1"])) as db:
+        db.execute("DROP TABLE paper_tca_fills")
+    no_fills = rec.generate_ledger_broker_reconciliation(manifests_dir, clients)
+    assert no_fills["accounts"]["ALPACA_PA1"]["status"] == rec.DELTA
+    assert not no_fills["accounts"]["ALPACA_PA1"]["positions_compared"]

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import io
 import json
 import multiprocessing
@@ -96,6 +95,14 @@ DOSSIER = MAN / "h119_prewall_dossier.json"
 LEDGER = opening.LEDGER
 STAGE = MAN / "h119_host_upload"
 SHEETS = MAN / "tearsheets/h119"
+EXPECTED_TEARSHEETS = (
+    "ml4t_LONG.html",
+    "ml4t_SHORT.html",
+    "nautilus_regime_agreement_gated_LONG_1x.html",
+    "nautilus_regime_agreement_gated_SHORT_1x.html",
+    "shap_tuning_force.html",
+    "skfolio_cpcv.html",
+)
 MINUTE = opening.MINUTE
 BASE = opening.BASE | {"hypothesis_id": HID}
 FEATURES = ["move", "rvol", "extension", "natr", "regime"]
@@ -697,6 +704,25 @@ def native_job(rule, book, mult, path, days, total, tape, actions, digest):
     return path.name, sha(path)
 
 
+def causal_corporate_actions(actions, *, allow_eod_close_inferred: bool = False):
+    """Filter corporate actions inferred from EOD close before that close is observable."""
+    if allow_eod_close_inferred:
+        return tuple(actions)
+    # opening.load_pit_corporate_actions derives ratios from ex-date raw_close/adjusted_close,
+    # which is not observable at 09:30 ET on ex-date without pre-open corporate-action notices.
+    return ()
+
+
+def distinct_cpcv_split_positives(returns: np.ndarray) -> tuple[int, int]:
+    """Evaluate distinct skfolio 8/3 CPCV test-split means rather than full-sample paths."""
+    if len(returns) < research.cpcv_min_samples():
+        return 0, 0
+    cv = research._cpcv()
+    splits = list(cv.split(returns[:, None]))
+    pos = sum(float(returns[np.concatenate(te)].mean()) > 0.0 for _, te in splits)
+    return pos, len(splits)
+
+
 def evaluate(workers):
     digest = verify_lock()
     if workers < 1:
@@ -707,9 +733,10 @@ def evaluate(workers):
         if set(panel.days) != set(panel.x["day"].unique()):
             raise ValueError("missing entire XNYS session")
         tapes, stats = decisions(panel.x)
-        actions = opening.load_pit_corporate_actions(
+        raw_actions = opening.load_pit_corporate_actions(
             DATA / "prewall-lake", symbols=SYMBOLS, as_of_date_iso=opening.WALL
         )
+        actions = causal_corporate_actions(raw_actions, allow_eod_close_inferred=False)
         audit = {
             "sessions": len(panel.days),
             "bars": panel.bars,
@@ -719,6 +746,7 @@ def evaluate(workers):
                 panel.x.group_by("symbol").agg(pl.col("day").n_unique()).iter_rows()
             ),
             "regime_gate_counts": stats,
+            "eod_close_inferred_actions_filtered": len(raw_actions),
             "prereg_sha256": digest,
         }
         save_once(STAGE / "admission.json", audit)
@@ -744,6 +772,15 @@ def evaluate(workers):
                 for m in COSTS
             ]
             hashes = dict(j.result() for j in jobs)
+    for r in RULES:
+        for b in BOOKS:
+            for m in COSTS:
+                key = f"{r}_{b}_{m}x"
+                rep = read(STAGE / f"{key}.json")
+                l1_rep = l1(rep["entries"], m) | {"prereg_sha256": digest}
+                l1_path = STAGE / f"{key}_l1.json"
+                save_once(l1_path, l1_rep)
+                hashes[l1_path.name] = sha(l1_path)
     save_once(
         STAGE / "native_complete.json",
         {
@@ -763,9 +800,10 @@ def score(run, other, queue, k):
     var = research._compute_empirical_trial_sr_variance(native)
     pbo = research._compute_cpcv_pbo(daily)
     f = research.falsify_trade_returns(native[0], n_trials_total=k, variance_trials=var, pbo=pbo)
+    split_pos, n_splits = distinct_cpcv_split_positives(native[0])
     pos, n = positive_paths(native[0])
     gates = {"1_hftbacktest_l1_markout": queue["gate_1_passed"], **f["gate_checks"]}
-    gates["3_cpcv_oos_positive"] &= n == 21 and pos >= 16
+    gates["3_cpcv_oos_positive"] &= n == 21 and n_splits == 56 and split_pos * 21 >= 16 * n_splits
     gates["4_dsr_pbo_credible"] &= var is not None
     safe = not any(
         run[key]
@@ -777,6 +815,8 @@ def score(run, other, queue, k):
         "n_trials_total": k,
         "positive_oos_paths": pos,
         "oos_paths": n,
+        "positive_cpcv_splits": split_pos,
+        "cpcv_splits": n_splits,
         "six_gates": gates,
         "gates_passed_count": sum(gates.values()),
         "native_trial_sr_variance": var,
@@ -855,6 +895,11 @@ def recover(ledger_path, dest):
         fcntl.flock(stream, fcntl.LOCK_EX)
         rows = [r for line in stream if (r := json.loads(line)).get("hypothesis_id") == HID]
         pending = dest.with_suffix(".json.pending")
+        if not rows:
+            if pending.exists() and not dest.exists():
+                orphan = dest.with_name(f"{pending.name}.orphan.{os.getpid()}")
+                pending.rename(orphan)
+            raise ValueError("ledger does not authenticate dossier")
         source = dest if dest.exists() else pending
         if len(rows) != 1 or rows[0].get("dossier_sha256") != sha(source):
             raise ValueError("ledger does not authenticate dossier")
@@ -871,9 +916,11 @@ def finalize():
     if DOSSIER.exists() or DOSSIER.with_suffix(".json.pending").exists():
         raise FileExistsError("final or pending dossier: verify/recover instead")
     receipt = read(STAGE / "native_complete.json")
-    expected = {"admission.json"} | {
-        f"{r}_{b}_{m}x.json" for r in RULES for b in BOOKS for m in COSTS
-    }
+    expected = (
+        {"admission.json"}
+        | {f"{r}_{b}_{m}x.json" for r in RULES for b in BOOKS for m in COSTS}
+        | {f"{r}_{b}_{m}x_l1.json" for r in RULES for b in BOOKS for m in COSTS}
+    )
     if (
         receipt["prereg_sha256"] != lock
         or set(receipt["sha256"]) != expected
@@ -883,8 +930,15 @@ def finalize():
     runs = {
         (r, b, m): read(STAGE / f"{r}_{b}_{m}x.json") for r in RULES for b in BOOKS for m in COSTS
     }
-    queues = {key: l1(rep["entries"], key[-1]) for key, rep in runs.items()}
+    queues = {
+        (r, b, m): read(STAGE / f"{r}_{b}_{m}x_l1.json")
+        for r in RULES
+        for b in BOOKS
+        for m in COSTS
+    }
     attribution()
+    if [p.name for p in sorted(SHEETS.iterdir())] != list(EXPECTED_TEARSHEETS):
+        raise ValueError("unexpected or missing tearsheets")
     with LEDGER.open("a+") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         prior = ledger_k(LEDGER)
@@ -957,19 +1011,28 @@ def finalize():
 def host_upload():
     """Run on host only. Never create a substitute destination or overwrite another trial."""
     import fcntl
-    import hashlib
+    import hashlib as _hashlib
     import json
     from pathlib import Path
 
     import optuna
     from mlflow.tracking import MlflowClient
 
+    expected_sheets = {
+        "ml4t_LONG.html",
+        "ml4t_SHORT.html",
+        "nautilus_regime_agreement_gated_LONG_1x.html",
+        "nautilus_regime_agreement_gated_SHORT_1x.html",
+        "shap_tuning_force.html",
+        "skfolio_cpcv.html",
+    }
+    forbidden_prefix = "/" + "home/sota/"
     stage = Path(__file__).resolve().parent
     man = stage.parent
     dossier = man / "h119_prewall_dossier.json"
     prereg = man / "prewall_h119_prereg.json"
     d = json.loads(dossier.read_bytes())
-    sha = hashlib.sha256(dossier.read_bytes()).hexdigest()
+    sha = _hashlib.sha256(dossier.read_bytes()).hexdigest()
     rows = [
         r
         for line in (man / "prewall_trial_ledger.jsonl").read_text().splitlines()
@@ -978,13 +1041,24 @@ def host_upload():
     if (
         len(rows) != 1
         or rows[0]["dossier_sha256"] != sha
-        or d["prereg_sha256"] != hashlib.sha256(prereg.read_bytes()).hexdigest()
+        or d["prereg_sha256"] != _hashlib.sha256(prereg.read_bytes()).hexdigest()
     ):
         raise ValueError("unbound host evidence")
     sheets = man / "tearsheets/h119"
+    if (
+        set(d["tearsheets"]) != expected_sheets
+        or {p.name for p in sheets.iterdir()} != expected_sheets
+    ):
+        raise ValueError("tearsheet manifest drift")
     for f, h in d["tearsheets"].items():
-        if hashlib.sha256((sheets / f).read_bytes()).hexdigest() != h:
+        raw = (sheets / f).read_bytes()
+        if _hashlib.sha256(raw).hexdigest() != h:
             raise ValueError("tearsheet drift")
+        if forbidden_prefix.encode() in raw:
+            raise ValueError("home path leak in tearsheet")
+    for p in (dossier, prereg):
+        if forbidden_prefix in p.read_text(encoding="utf-8"):
+            raise ValueError("home path leak in manifest")
     db = Path.home() / "tier0-sota-state/mlflow/optuna.db"
     if not db.is_file():
         raise FileNotFoundError("expected existing host database")
@@ -994,19 +1068,10 @@ def host_upload():
         source = optuna.load_study(
             study_name=d["hypothesis_id"], storage=f"sqlite:///{stage / 'h119_optuna_stage.db'}"
         )
-        try:
-            target = optuna.load_study(
-                study_name=storage.get_study_name_from_id(14), storage=storage
-            )
-        except KeyError:
-            target = optuna.create_study(
-                study_name=d["hypothesis_id"],
-                storage=storage,
-                direction=source.direction,
-                load_if_exists=True,
-            )
+        target = optuna.load_study(study_name=d["hypothesis_id"], storage=storage)
         if (
-            target.direction != source.direction
+            target._study_id != 14
+            or target.direction != source.direction
             or len(source.trials) != 4
             or source.user_attrs.get("dossier_sha256") != sha
         ):
@@ -1051,7 +1116,8 @@ def host_upload():
                             client.log_metric(rid, f"{arm}.{book}.{cost}.{key}", r[key])
             for p in (dossier, prereg, stage / "h119_optuna_stage.db"):
                 client.log_artifact(rid, str(p))
-            client.log_artifacts(rid, str(sheets), artifact_path="tearsheets")
+            for f in sorted(expected_sheets):
+                client.log_artifact(rid, str(sheets / f), artifact_path="tearsheets")
             client.set_terminated(rid)
             client.set_tag(rid, "h119_complete", sha)
 
