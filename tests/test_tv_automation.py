@@ -145,7 +145,7 @@ def test_pine_omni_4tier_rlock_climax_reverse_and_60s_reentry() -> None:
     for token in (
         "barstate.isconfirmed",
         "AUTO_REGIME_ADAPTIVE",
-        "LOSSLESS_TIGHT_SCALP",
+        "UPSTREAM_TR_VWAP_MOMENTUM",
         "CRASH_DEFENSIVE_INVERSE",
         "MINERVINI_VCP_BREAKOUT",
         "STOCKBEE_EP_MOMENTUM_BURST",
@@ -179,6 +179,7 @@ def test_pine_omni_4tier_rlock_climax_reverse_and_60s_reentry() -> None:
         '"0.######"',
     ):
         assert token in src
+    assert "LOSSLESS_TIGHT_SCALP" not in src and "long_tight_scalp" not in src
     assert '"#.####"' not in src and '"#.######"' not in src
 
 

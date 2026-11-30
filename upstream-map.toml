@@ -328,16 +328,16 @@ why = "Bridges general research conviction into active 24/5 scanner ranking, Tra
 [files."pine/tier0_omni_sota_24x5.pine"]
 how = "build-on"
 upstream = "TradingView/ta/10"
-secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Relative%1Volume%1at%1Time", "STD;UP_DOWN_Volume", "STD;Technical%1Ratings"]
-feature = "Pane-0 24/5 display-only indicator combining official TradingView/ta/10 RVOL@Time & intrabar CVD, TradingView/TechnicalRating/3, and STD;VWAP stdev bands with Rule-612 lossless trailing HUD & TvAlertV1 JSON"
-why = "Delegates RVOL@Time, intrabar volume delta, VWAP standard-deviation bands, and technical ratings to official TradingView libraries rather than hand-rolling math"
+secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Relative%1Volume%1at%1Time", "STD;UP_DOWN_Volume", "STD;Technical%1Ratings"]
+feature = "Pane-0 24/5 display-only indicator gating entries on official TradingView/TechnicalRating/3 tvtr.calcRatingAll(), ta.supertrend(3.0, 10) + 3/5 MTF sync, TradingView/ta/10 RVOL@Time & intrabar CVD, STD;VWAP +/-1s/+/-2s reconcile/EOD-flat exit geometry, Decisive-Moment disarmer, Rule-612 lossless trailing HUD & TvAlertV1 JSON"
+why = "Delegates RVOL@Time, intrabar CVD, Supertrend, VWAP stdev bands, VWAP-reconcile exit geometry, and technical ratings strictly to official TradingView libraries and pre-wall study thresholds with zero ad-hoc scalp defaults"
 
 [files."pine/tier0_sota_strategy_24x5.pine"]
 how = "build-on"
 upstream = "TradingView/ta/10"
-secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Technical%1Ratings%1Strategy"]
-feature = "Pane-0 Strategy Tester & Deep Backtesting script combining official TradingView/ta/10, TradingView/TechnicalRating/3, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
-why = "Validates and backtests Core Trading Philosophy parameters directly inside TradingView's official Pine v6 strategy engine and MCP compiler"
+secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Technical%1Ratings%1Strategy"]
+feature = "Pane-0 Strategy Tester & Deep Backtesting script mechanically gating strategy.entry() on official TradingView/TechnicalRating/3 tv_rating_all consensus, ta.supertrend(3.0, 10) + 3/5 MTF alignment, Decisive-Moment dec_gate_ok, TradingView/ta/10 RVOL@Time/CVD, STD;VWAP reconcile + RTH EOD-flat exits, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
+why = "Enforces zero-self-invention entry gating and calibrated VWAP-reconcile / EOD-flat exit parity directly inside TradingView's official Pine v6 strategy engine and MCP compiler"
 
 [files."pine/tier0_market_regime.pine"]
 how = "build-on"
