@@ -2871,10 +2871,10 @@ def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> No
     assert "@({{args}})" not in just_text
 
     marker = (
-        '[windows]\n'
-        '[positional-arguments]\n'
+        "[windows]\n"
+        "[positional-arguments]\n"
         '[script("uv", "run", "--no-sync", "python")]\n'
-        'claude-lane lane *args:\n'
+        "claude-lane lane *args:\n"
     )
     start = just_text.index(marker) + len(marker)
     end = just_text.index("\n# Launch Claude Code with opt-in", start)
