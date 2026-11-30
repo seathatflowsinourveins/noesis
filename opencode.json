@@ -303,6 +303,11 @@
           "action": "nautilus-engine_get_live_tier_status_manifest",
           "resource": "*",
           "effect": "allow"
+        },
+        {
+          "action": "nautilus-engine_get_tv_ecosystem_and_first_hint_snapshot",
+          "resource": "*",
+          "effect": "allow"
         }
       ]
     },
