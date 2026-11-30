@@ -220,6 +220,13 @@ secondary_upstreams = ["edgartools", "fredapi", "alpaca-py", "exchange_calendars
 feature = "Offline-first PIT catalyst & incentive feed adapters (IPO S-1/424B4/EFFECT + 180d XNYS lockups, expanded SEC forms & periodic windows, FDA PDUFA/AdCom/ClinicalTrials/openFDA + Stockbee FDA_EP, ALFRED macro vintages + macro-regime-detector, Federal Register/USASpending/Polymarket PIT odds, PEAD weekly candle FSM & Alpaca corp actions)"
 why = "Adapts converged OSI SDKs, exchange calendars and skill rubrics strictly over offline PIT Parquet/JSON/DuckDB stores with zero raw HTTP/sockets or banned libraries"
 
+[files."src/tier0_sota/catalyst_research.py"]
+how = "integrate"
+upstream = "dspy"
+secondary_upstreams = ["gepa", "inspect-ai", "xerj", "mcp", "omniroute", "pydantic"]
+feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.0 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0040)"
+why = "Delegates prompt reflection, safety evals, MCP stdio transport, and semantic memory to pinned OSI upstreams strictly off execution hot paths with zero raw HTTP/sockets in src/"
+
 [files."src/tier0_sota/discovery.py"]
 how = "integrate"
 upstream = "polars"
