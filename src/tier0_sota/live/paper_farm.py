@@ -98,6 +98,7 @@ __all__ = [
     "duckdb_connect_config",
     "ensure_tca_table",
     "ensure_wire_table",
+    "is_causal_neutral_admission",
     "is_live_micro_1share_enabled",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
@@ -329,30 +330,39 @@ TcaSide = Literal["BUY", "SELL"]
 ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
     "ALPACA_PA1": {
         "lane_id": "L1_ORB_BURST",
+        "handbook_variant": "AGGRESSIVE_ORB_BURST_AUTO_LEVERAGE",
         "risk_per_trade_pct": Decimal("0.0090"),
         "max_notional_pct": Decimal("0.75"),
         "rev_vote_exit": 3,
         "stall_secs": 45.0,
         "profit_lock_mid": 0.50,
         "profit_lock_high": 0.65,
+        "reentry_cooldown_secs": 30.0,
+        "trailing_modify_cadence_secs": 0.75,
     },
     "ALPACA_PA2": {
         "lane_id": "L2_STRUCTURAL_TREND",
+        "handbook_variant": "STRUCTURAL_AVWAP_CATALYST_RUNNER",
         "risk_per_trade_pct": Decimal("0.0050"),
         "max_notional_pct": Decimal("0.35"),
         "rev_vote_exit": 3,
         "stall_secs": 60.0,
         "profit_lock_mid": 0.55,
         "profit_lock_high": 0.70,
+        "reentry_cooldown_secs": 45.0,
+        "trailing_modify_cadence_secs": 1.0,
     },
     "ALPACA_PA3": {
         "lane_id": "L3_AVWAP_TIGHT_LOCK",
+        "handbook_variant": "TIGHT_LOSSLESS_CLIMAX_REVERSE_HEDGE",
         "risk_per_trade_pct": Decimal("0.0040"),
         "max_notional_pct": Decimal("0.25"),
         "rev_vote_exit": 2,
         "stall_secs": 30.0,
         "profit_lock_mid": 0.60,
         "profit_lock_high": 0.75,
+        "reentry_cooldown_secs": 25.0,
+        "trailing_modify_cadence_secs": 0.60,
     },
 }
 
@@ -395,8 +405,11 @@ _RISK_SIZING_DEFAULTS: Mapping[str, Decimal] = {
 ALPACA_LIVE_LANE_PROFILES: dict[str, dict[str, Any]] = {
     "ALPACA_LIVE1": {
         "lane_id": "LV1_LOSSLESS_TRAIL",
+        "handbook_variant": "LOSSLESS_LIVE_MICRO_ONLY",
         "risk_per_trade_pct": _RISK_SIZING_DEFAULTS["risk_per_trade_pct"],
         "max_notional_pct": _RISK_SIZING_DEFAULTS["max_notional_pct"],
+        "reentry_cooldown_secs": 60.0,
+        "trailing_modify_cadence_secs": 1.0,
     },
 }
 
@@ -1105,6 +1118,28 @@ def _verified_etb(meta: Mapping[str, Any]) -> bool:
     )
 
 
+def is_causal_neutral_admission(meta: Mapping[str, Any] | None) -> bool:
+    """Return True iff meta carries verified causal setup evidence in NEUTRAL (0) regime."""
+    if not meta:
+        return False
+    if (
+        meta.get("reversal_confirmed") is True
+        or meta.get("avwap_reclaim") is True
+        or meta.get("oversold_climax_confirmed") is True
+        or meta.get("peak_confirmed") is True
+    ):
+        return True
+    if meta.get("extreme_mover_eligible") is True and meta.get("early_ignition_detected") is True:
+        raw_chg = meta.get("change_pct")
+        if raw_chg is not None:
+            try:
+                chg = float(raw_chg)
+            except (TypeError, ValueError):
+                return False
+            return math.isfinite(chg) and abs(chg) >= 5.0
+    return False
+
+
 def select_short_or_inverse_fallback(
     symbol: str,
     *,
@@ -1122,11 +1157,19 @@ def select_short_or_inverse_fallback(
     is_etb = _verified_etb(meta)
     if market_regime not in (-1, 0, 1):
         return None
-    if market_regime == 0 and meta.get("peak_confirmed") is not True:
+    if market_regime == 0 and not is_causal_neutral_admission(meta):
         return None
     if market_regime == -1 and sym_u in INVERSE_HEDGE_SYMBOLS:
         return sym_u, "LONG", f"INVERSE_HEDGE_{sym_u}"
-    if market_regime == -1 or meta.get("peak_confirmed") is True:
+    raw_side = str(meta.get("side") or "").strip().upper()
+    neutral_short = (
+        market_regime == 0
+        and meta.get("peak_confirmed") is not True
+        and raw_side in ("SELL", "SHORT")
+    )
+    if market_regime == -1 or meta.get("peak_confirmed") is True or neutral_short:
+        if neutral_short and sym_u in INVERSE_HEDGE_SYMBOLS:
+            return None
         if is_etb and (session != "OVERNIGHT" or ibkr_ready):
             return sym_u, "SHORT", "DIRECT_SHORT_ETB"
         explicit_inv = str(meta.get("inverse_hedge_symbol") or "").strip().upper()
@@ -1137,6 +1180,11 @@ def select_short_or_inverse_fallback(
         else:
             inv = "SOXS" if sector_hint.upper() in ("SEMI", "SOXX", "SOXL") else "SQQQ"
         return inv, "LONG", f"INVERSE_HEDGE_{inv}"
+    if market_regime == 0:
+        if sym_u in INVERSE_HEDGE_SYMBOLS and raw_side not in ("BUY", "LONG"):
+            return None
+        if meta.get("oversold_climax_confirmed") is True or meta.get("reversal_confirmed") is True:
+            return (sym_u, "LONG", "DIRECT_LONG_REVERSAL")
     return (sym_u, "LONG", "TREND_ALIGNED_LONG")
 
 
@@ -2207,6 +2255,15 @@ class AlpacaPaperLane:
         return spec | {
             "account": self.account,
             "lane_id": self.profile["lane_id"],
+            "handbook_variant": str(
+                self.profile.get("handbook_variant") or self.profile["lane_id"]
+            ),
+            "reentry_cooldown_secs": float(self.profile.get("reentry_cooldown_secs", 60.0)),
+            "trailing_modify_cadence_secs": float(
+                self.profile.get(
+                    "trailing_modify_cadence_secs", spec["trailing_modify_cadence_secs"]
+                )
+            ),
             "effective_max_rpm": eff_rpm,
             "effective_exit_reserve_rpm": eff_exit,
             "effective_entry_modify_rpm_budget": eff_rpm - eff_exit,

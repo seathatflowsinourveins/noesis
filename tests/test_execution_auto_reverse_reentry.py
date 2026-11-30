@@ -386,8 +386,8 @@ def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path)
     assert pending_reverses["NVDA"].reverse_side == "SHORT"
     assert pending_reverses["NVDA"].reverse_origin == "DIRECT_SHORT_ETB"
     assert cooldowns["NVDA"].closed_side == "LONG"
-    assert not cooldowns["NVDA"].is_ready(now + timedelta(seconds=59))
-    assert cooldowns["NVDA"].is_ready(now + timedelta(seconds=60))
+    assert not cooldowns["NVDA"].is_ready(now + timedelta(seconds=29))
+    assert cooldowns["NVDA"].is_ready(now + timedelta(seconds=30))
 
     # 3. Next fresh tick dispatches NVDA SHORT with native OTO stop & increments counter.
     active_guards: dict[str, execution.Guard] = {}

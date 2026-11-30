@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -66,6 +67,7 @@ from tier0_sota.live.paper_farm import (
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
     default_live_manifest_dir,
+    is_causal_neutral_admission,
     is_live_micro_1share_enabled,
     is_micro_live_origin,
     load_armed_supervised_stops_duckdb,
@@ -498,8 +500,8 @@ PROTECTION_FAULT_ALERT_COUNT = 3
 # GUARD_PRICE_REST_FALLBACK_SECS is driven from a REST latest-trade poll (every
 # GUARD_REST_POLL_SECS); above GUARD_DATA_STALE_SECS the status says DATA_STALE.
 ENTRY_PRINT_MAX_AGE_SECS = 5.0
-GUARD_PRICE_REST_FALLBACK_SECS = 5.0
-GUARD_REST_POLL_SECS = 2.0
+GUARD_PRICE_REST_FALLBACK_SECS = 2.0
+GUARD_REST_POLL_SECS = 1.0
 GUARD_DATA_STALE_SECS = 30.0
 # Host clock against the broker clock: read at start and on this cadence. Above the limit
 # entries are blocked and sessions are classified from broker time.
@@ -512,8 +514,34 @@ STREAM_RESTART_BACKOFF_MAX_SECS = 60.0
 STREAM_RESTART_MAX_CONSECUTIVE = 8
 STREAM_HEALTHY_RUN_SECS = 60.0
 STREAM_END_GRACE_SECS = 1.0
-# Rate (R14): at most one stop replace per guard in this many seconds.
+# Rate (R14): at most one stop replace per guard in this many seconds (LIVE and fallback).
 STOP_REPLACE_MIN_INTERVAL_SECS = 1.0
+
+
+def _lane_reentry_cooldown_secs(lane: AlpacaPaperLane | None) -> float:
+    """Per-lane re-entry cooldown; LIVE lanes always enforce RAPID_REENTRY_COOLDOWN_SECS (60s)."""
+    if lane is None or lane.environment == "LIVE":
+        return RAPID_REENTRY_COOLDOWN_SECS
+    raw = lane.profile.get("reentry_cooldown_secs", RAPID_REENTRY_COOLDOWN_SECS)
+    try:
+        secs = float(raw)
+    except (TypeError, ValueError):
+        return RAPID_REENTRY_COOLDOWN_SECS
+    return secs if math.isfinite(secs) and secs >= 0.0 else RAPID_REENTRY_COOLDOWN_SECS
+
+
+def _lane_trailing_modify_cadence_secs(lane: AlpacaPaperLane | None) -> float:
+    """Per-lane stop-replace cadence; LIVE lanes always enforce STOP_REPLACE_MIN_INTERVAL_SECS."""
+    if lane is None or lane.environment == "LIVE":
+        return STOP_REPLACE_MIN_INTERVAL_SECS
+    raw = lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS)
+    try:
+        secs = float(raw)
+    except (TypeError, ValueError):
+        return STOP_REPLACE_MIN_INTERVAL_SECS
+    return secs if math.isfinite(secs) and secs > 0.0 else STOP_REPLACE_MIN_INTERVAL_SECS
+
+
 # Coverage auditor (R12).
 LOSSLESS_COVERAGE_SCHEMA = "tier0.lossless-coverage.v1"
 LOSSLESS_COVERAGE_MANIFEST = "lossless_coverage_manifest.json"
@@ -1103,7 +1131,9 @@ class Guard:
         self.reverse_flatten = True
         self.regime_flip_flatten = False  # the climax owns this flatten: a regime revert keeps it
         cand = self._record_reverse_candidate(price, session, trail_spec, now_utc=now)
-        self.reentry_eligible_after_utc = (now + timedelta(seconds=60)).isoformat()
+        self.reentry_eligible_after_utc = (
+            now + timedelta(seconds=_lane_reentry_cooldown_secs(self.lane))
+        ).isoformat()
         self.on_price(price, session)
         return cand
 
@@ -1541,8 +1571,10 @@ class Guard:
             if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
                 return
             if native:
-                if time.monotonic() - self.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
-                    return  # R14: one stop replace per guard and second; the next print retries.
+                if time.monotonic() - self.last_stop_replace_mono < (
+                    _lane_trailing_modify_cadence_secs(self.lane)
+                ):
+                    return  # Per-lane stop-replace cadence; the next print retries.
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
                     return
                 self.last_stop_replace_mono = time.monotonic()
@@ -1588,7 +1620,9 @@ class Guard:
         if (self.peak_reverse_armed or force_exit) and self.reverse_candidate is None:
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
-            self.reentry_eligible_after_utc = (now_utc + timedelta(seconds=60)).isoformat()
+            self.reentry_eligible_after_utc = (
+                now_utc + timedelta(seconds=_lane_reentry_cooldown_secs(self.lane))
+            ).isoformat()
 
         broker_stop_covers_price = bool(
             native
@@ -2126,13 +2160,38 @@ def _as_utc(moment: Any) -> datetime | None:
     return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
+def _parse_positive_decimal(raw: Any) -> Decimal | None:
+    if raw in (None, ""):
+        return None
+    try:
+        val = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    return val if val.is_finite() and val > Decimal("0") else None
+
+
+def _select_causal_nbbo_mark(quote: Any, side: str) -> Decimal | None:
+    """Return causal protective NBBO mark: bid for LONG, ask for SHORT, midpoint fallback."""
+    bid = _parse_positive_decimal(getattr(quote, "bid_price", None))
+    ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
+    if bid is not None and ask is not None:
+        if bid > ask:
+            return None
+        if side == "LONG":
+            return bid
+        if side == "SHORT":
+            return ask
+        return (bid + ask) / Decimal("2")
+    return bid if side == "LONG" else ask
+
+
 def drive_guard_price(
     guard: Guard,
     price: Decimal,
     session: str,
     *,
     trade_ts: Any,
-    source: Literal["STREAM", "REST"] = "STREAM",
+    source: Literal["STREAM", "REST", "REST_QUOTE"] = "STREAM",
     now_utc: datetime | None = None,
 ) -> bool:
     """Feed one print to a guard (R2); True when the guard acted on it.
@@ -2163,7 +2222,7 @@ def drive_guard_price(
             guard.last_price_mono = now_mono
             guard.last_price_source = source
             return False
-    if stamp is not None:
+    if stamp is not None and (source == "STREAM" or last is None or stamp >= last):
         guard.last_trade_ts = stamp
     guard.last_price_source = source
     try:
@@ -2677,7 +2736,9 @@ def _ensure_guard_stop_coverage(
     raw_stop_px = getattr(stop_order, "stop_price", None)
     stop_px = Decimal(str(raw_stop_px)) if raw_stop_px not in (None, "", "0", 0) else guard.stop
     behind = stop_px < guard.stop if guard.side == "LONG" else stop_px > guard.stop
-    replace_due = time.monotonic() - guard.last_stop_replace_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
+    replace_due = (
+        time.monotonic() - guard.last_stop_replace_mono >= _lane_trailing_modify_cadence_secs(lane)
+    )
     reprice = session == "RTH" and behind and replace_due
     if new_qty == current_qty and not reprice:
         guard._reset_stop_attach_backoff()
@@ -2917,12 +2978,20 @@ def _synthetic_coverage_gap(
     stamp = guard.last_trade_ts
     if stamp is None or not guard.last_price_mono:
         return "NO_CONFIRMED_PRICE"
+    same_session = (
+        engine.classify_us_equity_session_et(int(stamp.timestamp() * 1_000_000_000)) == session
+    )
+    max_exchange_age = (
+        GUARD_DATA_STALE_SECS
+        if guard.last_price_source in ("REST", "REST_QUOTE") and same_session
+        else SYNTHETIC_PRICE_AGE_MAX_SECS
+    )
     age = (now_utc - stamp).total_seconds()
-    if not 0 <= age <= SYNTHETIC_PRICE_AGE_MAX_SECS or (
+    if not 0 <= age <= max_exchange_age or (
         guard.price_age_secs(now_mono) > SYNTHETIC_PRICE_AGE_MAX_SECS
     ):
         return "DATA_STALE"
-    if engine.classify_us_equity_session_et(int(stamp.timestamp() * 1_000_000_000)) != session:
+    if not same_session:
         return "PRICE_OUTSIDE_SESSION"
     if guard.heartbeat_age_secs(now_mono) > SYNTHETIC_HEARTBEAT_MAX_SECS:
         return "HEARTBEAT_STALE"
@@ -4337,7 +4406,9 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             continue
 
         closed_symbols.append(sym)
-        eligible_after = (now + timedelta(seconds=RAPID_REENTRY_COOLDOWN_SECS)).isoformat()
+        eligible_after = (
+            now + timedelta(seconds=_lane_reentry_cooldown_secs(prev_guard.lane))
+        ).isoformat()
         reentry_cooldowns[sym] = RapidReentryCooldown(
             symbol=sym,
             closed_side=prev_guard.side,
@@ -5829,7 +5900,7 @@ def run_execution(
                     session=session,
                 )
                 if route is None:
-                    neutral_blk = macro_regime == 0 and row.get("peak_confirmed") is not True
+                    neutral_blk = macro_regime == 0 and not is_causal_neutral_admission(row)
                     _append_rotation(
                         row,
                         tgt_sym=None,
@@ -5851,7 +5922,7 @@ def run_execution(
                     now_s=now.timestamp(),
                 )
                 if plan is None:
-                    neutral_blk = macro_regime == 0 and row.get("peak_confirmed") is not True
+                    neutral_blk = macro_regime == 0 and not is_causal_neutral_admission(row)
                     _append_rotation(
                         row,
                         tgt_sym=None,
@@ -6175,11 +6246,14 @@ def run_execution(
                     return
                 # An entry the broker refused never was a position: it makes the next
                 # candidate neither a re-entry nor a reverse.
+                cooldown_cutoff = datetime.now(UTC) - timedelta(
+                    seconds=_lane_reentry_cooldown_secs(lane)
+                )
                 if db.execute(
                     "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
-                    "AND closed_at>now()-INTERVAL '60 seconds' "
+                    "AND closed_at>? "
                     "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?))",
-                    [sym, side, _ENTRY_REJECT_CAUSE_PREFIX],
+                    [sym, side, cooldown_cutoff, _ENTRY_REJECT_CAUSE_PREFIX],
                 ).fetchone():
                     lane.counters["reentry_cooldown_blocks"] = (
                         lane.counters.get("reentry_cooldown_blocks", 0) + 1
@@ -6431,15 +6505,17 @@ def run_execution(
                 )
 
     def poll_stale_guards(sess: str) -> None:
-        """REST fallback of the data plane (R2): drive guards the streams have gone quiet on.
+        """REST keepalive of the data plane (R2): NBBO quote + latest-trade fallback.
 
-        One latest-trade request covers every guard whose price is older than
-        ``GUARD_PRICE_REST_FALLBACK_SECS``. It is a market-data request, so it takes nothing
-        from the trading rate budget.
+        Polls ``get_stock_latest_quote`` (causal protective mark: bid for LONG, ask for SHORT,
+        midpoint fallback) with fallback to ``get_stock_latest_trade`` for guards whose price is
+        older than ``GUARD_PRICE_REST_FALLBACK_SECS``. Market-data requests take nothing from the
+        trading rate budget.
         """
         nonlocal rest_polls
+        get_latest_quote = getattr(data, "get_stock_latest_quote", None)
         get_latest_trade = getattr(data, "get_stock_latest_trade", None)
-        if sess == "CLOSED" or not callable(get_latest_trade):
+        if sess == "CLOSED" or (not callable(get_latest_quote) and not callable(get_latest_trade)):
             return
         now_mono = time.monotonic()
         stale = sorted(
@@ -6450,14 +6526,46 @@ def run_execution(
         )
         if not stale:
             return
+        feed = DataFeed.BOATS if sess == "OVERNIGHT" else DataFeed.SIP
         rest_polls += 1
-        latest = get_latest_trade(
-            StockLatestTradeRequest(
-                symbol_or_symbols=stale,
-                feed=DataFeed.BOATS if sess == "OVERNIGHT" else DataFeed.SIP,
-            )
-        )
-        for sym in stale:
+        now_adj = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
+        fed_by_quote: set[str] = set()
+        if callable(get_latest_quote):
+            try:
+                quotes = get_latest_quote(
+                    StockLatestQuoteRequest(symbol_or_symbols=stale, feed=feed)
+                )
+            except Exception:
+                if not callable(get_latest_trade):
+                    raise
+                LOG.warning(
+                    "REST latest-quote keepalive failed; falling back to latest-trade",
+                    exc_info=True,
+                )
+            else:
+                if isinstance(quotes, Mapping):
+                    for sym in stale:
+                        quote = quotes.get(sym)
+                        guard = guards.get(sym)
+                        if quote is None or guard is None:
+                            continue
+                        mark = _select_causal_nbbo_mark(quote, guard.side)
+                        if mark is None:
+                            continue
+                        fed_by_quote.add(sym)
+                        drive_guard_price(
+                            guard,
+                            mark,
+                            sess,
+                            trade_ts=getattr(quote, "timestamp", None),
+                            source="REST_QUOTE",
+                            now_utc=now_adj,
+                        )
+        remaining = [sym for sym in stale if sym not in fed_by_quote]
+        if not remaining or not callable(get_latest_trade):
+            return
+        latest = get_latest_trade(StockLatestTradeRequest(symbol_or_symbols=remaining, feed=feed))
+        for sym in remaining:
             trade = latest.get(sym) if isinstance(latest, Mapping) else None
             guard = guards.get(sym)
             if trade is None or guard is None:
@@ -6471,7 +6579,7 @@ def run_execution(
                 sess,
                 trade_ts=getattr(trade, "timestamp", None),
                 source="REST",
-                now_utc=datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000),
+                now_utc=now_adj,
             )
 
     def refresh_data_stale(sess: str) -> None:

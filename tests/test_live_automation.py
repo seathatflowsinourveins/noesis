@@ -41,6 +41,7 @@ from tier0_sota.live.paper_farm import (
     borrow_accrual_days,
     compute_short_borrow_accrual,
     compute_tca_record,
+    is_causal_neutral_admission,
     join_fills_with_quotes_asof,
     round_lot_up,
     select_situation_lane,
@@ -5243,8 +5244,8 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
     assert rev_cand["reverse_side"] == "LONG"
     assert rev_cand["reverse_origin"] == "INVERSE_HEDGE_NVDS"
     assert rev_cand["flatten_first"] is True
-    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=30)) is False
-    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=61)) is True
+    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=29)) is False
+    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=30)) is True
 
     # 5. Zero-latency TV half-auto adoption while run_execution() is ALREADY running on
     #    an unchanged scan_generation!
@@ -9833,3 +9834,179 @@ def test_exit_context_fallback_reverse_chronological_cache_and_fail_closed(
     # Missing causal quote raises loudly.
     with pytest.raises(ValueError, match="Owned exit awaits a causal quote"):
         exit_context(lane, child, decisions, _Quotes(empty=True), parent_cache=parent_cache)
+
+
+def test_wave9_causal_neutral_admission_and_refusals(tmp_path: Path) -> None:
+    """NEUTRAL (0) admits verified causal setups while refusing unconfirmed movers."""
+    etb = {"shortable": True, "easy_to_borrow": True, "borrow_source": "alpaca_paper_asset"}
+    # Causal confirmations in NEUTRAL regime:
+    assert is_causal_neutral_admission({"reversal_confirmed": True}) is True
+    assert is_causal_neutral_admission({"avwap_reclaim": True}) is True
+    assert is_causal_neutral_admission({"oversold_climax_confirmed": True}) is True
+    assert is_causal_neutral_admission({"peak_confirmed": True}) is True
+    assert (
+        is_causal_neutral_admission(
+            {"extreme_mover_eligible": True, "early_ignition_detected": True, "change_pct": -5.0}
+        )
+        is True
+    )
+    # Fail-closed below 5% or without causal confirmation:
+    assert (
+        is_causal_neutral_admission(
+            {"extreme_mover_eligible": True, "early_ignition_detected": True, "change_pct": 4.99}
+        )
+        is False
+    )
+    assert (
+        is_causal_neutral_admission(
+            {"extreme_mover_eligible": False, "early_ignition_detected": True, "change_pct": 8.0}
+        )
+        is False
+    )
+    assert is_causal_neutral_admission({"extreme_mover_eligible": True, "change_pct": 9.0}) is False
+
+    assert select_short_or_inverse_fallback(
+        "NVDA",
+        market_regime=0,
+        borrow_meta={"side": "BUY", "reversal_confirmed": True},
+        session="RTH",
+    ) == ("NVDA", "LONG", "DIRECT_LONG_REVERSAL")
+    assert select_short_or_inverse_fallback(
+        "NVDA",
+        market_regime=0,
+        borrow_meta={"side": "SELL", "reversal_confirmed": True, **etb},
+        session="RTH",
+    ) == ("NVDA", "SHORT", "DIRECT_SHORT_ETB")
+    assert select_short_or_inverse_fallback(
+        "NVDA",
+        market_regime=0,
+        borrow_meta={"side": "SELL", "reversal_confirmed": True, **etb},
+        session="OVERNIGHT",
+    ) == ("NVDS", "LONG", "INVERSE_HEDGE_NVDS")
+    assert select_short_or_inverse_fallback(
+        "AAPL",
+        market_regime=0,
+        borrow_meta={"side": "BUY", "avwap_reclaim": True},
+        session="RTH",
+    ) == ("AAPL", "LONG", "TREND_ALIGNED_LONG")
+    assert select_short_or_inverse_fallback(
+        "AMD",
+        market_regime=0,
+        borrow_meta={"side": "BUY", "oversold_climax_confirmed": True},
+        session="PRE_MARKET",
+    ) == ("AMD", "LONG", "DIRECT_LONG_REVERSAL")
+    assert select_short_or_inverse_fallback(
+        "TSLA",
+        market_regime=0,
+        borrow_meta={
+            "side": "BUY",
+            "extreme_mover_eligible": True,
+            "early_ignition_detected": True,
+            "change_pct": 5.25,
+        },
+        session="RTH",
+    ) == ("TSLA", "LONG", "TREND_ALIGNED_LONG")
+    assert (
+        select_short_or_inverse_fallback(
+            "TSLA",
+            market_regime=0,
+            borrow_meta={
+                "side": "BUY",
+                "extreme_mover_eligible": True,
+                "early_ignition_detected": True,
+                "change_pct": 4.99,
+            },
+            session="RTH",
+        )
+        is None
+    )
+
+    clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    coord = PaperFarmCoordinator(tmp_path / "neutral", alpaca_clients=clients)
+    rows = {
+        "AAPL": {
+            "symbol": "AAPL",
+            "side": "BUY",
+            "last_price": 190.0,
+            "natr_pct": "0.015",
+            "extreme_mover_eligible": True,
+            "avwap_reclaim": True,
+        },
+        "MSFT": {
+            "symbol": "MSFT",
+            "side": "BUY",
+            "last_price": 410.0,
+            "natr_pct": "0.015",
+            "extreme_mover_eligible": True,
+            "early_ignition_detected": False,
+            "change_pct": 6.5,
+        },
+    }
+    admitted_plan = coord.route_situations(rows["AAPL"], rows, macro_regime=0, session="RTH")
+    assert (
+        admitted_plan is not None
+        and admitted_plan.symbol == "AAPL"
+        and admitted_plan.side == "LONG"
+    )
+    refused_plan = coord.route_situations(rows["MSFT"], rows, macro_regime=0, session="RTH")
+    assert refused_plan is None
+
+
+def test_wave9_paper_handbook_variants_and_per_lane_cooldowns(tmp_path: Path) -> None:
+    """PA1/PA2/PA3 carry distinct variants, cooldowns (30/45/25s), and RTH stop cadences."""
+    from datetime import timedelta
+
+    expected = {
+        "ALPACA_PA1": ("AGGRESSIVE_ORB_BURST_AUTO_LEVERAGE", 30.0, 0.75),
+        "ALPACA_PA2": ("STRUCTURAL_AVWAP_CATALYST_RUNNER", 45.0, 1.0),
+        "ALPACA_PA3": ("TIGHT_LOSSLESS_CLIMAX_REVERSE_HEDGE", 25.0, 0.60),
+    }
+    clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    coord = PaperFarmCoordinator(tmp_path / "variants", alpaca_clients=clients)
+    now = datetime(2026, 10, 15, 14, 30, tzinfo=UTC)
+
+    for acct, (variant, cd_secs, trail_secs) in expected.items():
+        prof = ALPACA_LANE_PROFILES[acct]
+        assert prof["handbook_variant"] == variant
+        assert prof["reentry_cooldown_secs"] == cd_secs
+        assert prof["trailing_modify_cadence_secs"] == trail_secs
+
+        lane = coord.lanes[acct]
+        spec = lane.order_handle_spec(session="RTH")
+        assert spec["handbook_variant"] == variant
+        assert spec["reentry_cooldown_secs"] == cd_secs
+        assert spec["trailing_modify_cadence_secs"] == trail_secs
+        assert execution._lane_reentry_cooldown_secs(lane) == cd_secs
+        assert execution._lane_trailing_modify_cadence_secs(lane) == trail_secs
+
+        guard = Guard(
+            lane=lane,
+            client_id=f"cid-{acct}",
+            symbol="NVDA",
+            side="LONG",
+            initial=Decimal("98.00"),
+            stop=Decimal("98.00"),
+            natr=Decimal("0.015"),
+            entered_session="RTH",
+            triggered=False,
+            parent=SimpleNamespace(
+                id=f"par-{acct}", status=SimpleNamespace(value="filled"), filled_qty="10"
+            ),
+            child=SimpleNamespace(
+                id=f"chi-{acct}", status=SimpleNamespace(value="filled"), stop_price="98.00"
+            ),
+        )
+        cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+        execution.reconcile_closed_guards_for_reverse_and_reentry(
+            coord,
+            prev_guards={"NVDA": guard},
+            active_guards={},
+            positions={a: {} for a in ALPACA_LANE_PROFILES},
+            pending_reverses={},
+            reentry_cooldowns=cooldowns,
+            session="RTH",
+            now_utc=now,
+        )
+        cd = cooldowns["NVDA"]
+        assert cd.is_ready(now + timedelta(seconds=cd_secs - 1)) is False
+        assert cd.is_ready(now + timedelta(seconds=cd_secs)) is True
