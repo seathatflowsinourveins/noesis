@@ -6002,3 +6002,205 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
         )
         assert reentry is not None and reentry["qty"] == 1
         assert _position_qty(sim, symbol) == Decimal("1")
+
+
+def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -> None:
+    """Proactive 1,000 RPM NBBO quote keepalive, trade fallback, and fail-closed DATA_STALE."""
+    assert execution.GUARD_PRICE_REST_FALLBACK_SECS == 2.0
+    assert execution.GUARD_REST_POLL_SECS == 1.0
+    assert execution.GUARD_DATA_STALE_SECS == 30.0
+    assert execution.SYNTHETIC_PRICE_AGE_MAX_SECS == 5.0
+
+    class _LatestQuotesAndTrades:
+        def __init__(self) -> None:
+            self.quote_requests: list[Any] = []
+            self.trade_requests: list[Any] = []
+            self.quotes: dict[str, Any] = {}
+            self.trades: dict[str, Any] = {}
+            self.broken = False
+
+        def get_stock_latest_quote(self, request: Any) -> dict[str, Any]:
+            self.quote_requests.append(request)
+            if self.broken:
+                raise RuntimeError("quote REST down")
+            return {
+                sym: self.quotes[sym] for sym in request.symbol_or_symbols if sym in self.quotes
+            }
+
+        def get_stock_latest_trade(self, request: Any) -> dict[str, Any]:
+            self.trade_requests.append(request)
+            if self.broken:
+                raise RuntimeError("trade REST down")
+            return {
+                sym: self.trades[sym] for sym in request.symbol_or_symbols if sym in self.trades
+            }
+
+    sim = _live_sim(session="OVERNIGHT")
+    sim.open_position("NVDA", 10, "100.00")
+    sim.open_position("AMD", -10, "100.00")
+    sim.open_position("META", 10, "100.00")
+    for sym in ("NVDA", "AMD", "META"):
+        sim.set_asset(sym, attributes=["overnight_tradable"])
+
+    now_q = datetime.now(UTC)
+    data = _LatestQuotesAndTrades()
+    # Idle initial quotes inside initial protective bands:
+    data.quotes = {
+        "NVDA": SimpleNamespace(bid_price=100.10, ask_price=100.30, timestamp=now_q),
+        "AMD": SimpleNamespace(bid_price=99.70, ask_price=99.90, timestamp=now_q),
+        # Crossed quote forces trade fallback for META:
+        "META": SimpleNamespace(bid_price=101.00, ask_price=100.00, timestamp=now_q),
+    }
+    data.trades = {"META": SimpleNamespace(price=100.05, timestamp=now_q)}
+
+    def drive_breach_marks(_ctx: SimpleNamespace) -> None:
+        t_breach = datetime.now(UTC)
+        sim.set_price("NVDA", "97.00")
+        sim.set_price("AMD", "103.00")
+        sim.set_price("META", "96.50")
+        data.quotes["NVDA"] = SimpleNamespace(bid_price=97.00, ask_price=99.80, timestamp=t_breach)
+        data.quotes["AMD"] = SimpleNamespace(bid_price=100.20, ask_price=103.00, timestamp=t_breach)
+        data.trades["META"] = SimpleNamespace(price=96.50, timestamp=t_breach)
+
+    def lift_exit_throttles(ctx: SimpleNamespace) -> None:
+        for guard in ctx.guards.values():
+            guard.last_exit_check = 0.0
+
+    run = _run_p3_supervisor(
+        tmp_path / "nbbo",
+        sim,
+        session="OVERNIGHT",
+        data_client=data,
+        cadence=3600.0,
+        ticks=5,
+        constants={"GUARD_PRICE_REST_FALLBACK_SECS": 0.0, "GUARD_REST_POLL_SECS": 0.0},
+        script={2: drive_breach_marks, 3: lift_exit_throttles, 4: lift_exit_throttles},
+    )
+    assert data.quote_requests and all(req.feed == DataFeed.BOATS for req in data.quote_requests)
+    assert data.trade_requests and {
+        tuple(req.symbol_or_symbols) for req in data.trade_requests
+    } == {("META",)}
+    assert run.ctx.guards["NVDA"].last_price_source == "REST_QUOTE"
+    assert run.ctx.guards["AMD"].last_price_source == "REST_QUOTE"
+    assert run.ctx.guards["META"].last_price_source == "REST"
+    # LONG NVDA used bid (97.00 <= stop), SHORT AMD used ask (103.00 >= stop), META used trade:
+    for sym in ("NVDA", "AMD", "META"):
+        assert sim.inspect_position(sym) is None, f"{sym} should exit flat from NBBO/trade mark"
+
+    # Direct _synthetic_coverage_gap / lossless coverage audit checks:
+    cov_sim = _live_sim(session="OVERNIGHT")
+    cov_sim.open_position("AAPL", 10, "100.00")
+    cov_sim.set_asset("AAPL", attributes=["overnight_tradable"])
+    cov_farm, _ = _live_farm(tmp_path / "cov", cov_sim)
+    cov_guards: dict[str, execution.Guard] = {}
+    (cov_guard,) = execution.adopt_unmanaged_broker_positions(
+        cov_farm, cov_guards, session="OVERNIGHT"
+    )
+    _cover(cov_farm, cov_guards, "OVERNIGHT")
+    now_cov = datetime(2026, 11, 30, 1, 5, 0, tzinfo=UTC)
+
+    def cov_row() -> dict[str, Any]:
+        return execution.build_lossless_coverage_record(
+            cov_farm,
+            cov_guards,
+            _broker_positions(cov_sim),
+            session="OVERNIGHT",
+            now_utc=now_cov,
+            last_feed_trade={DataFeed.BOATS: now_cov},
+        )["share_protection_table"][0]
+
+    # 20s old same-session exchange print confirmed <= 5s via REST_QUOTE is covered (cap = 30s).
+    execution.drive_guard_price(
+        cov_guard,
+        Decimal("100.00"),
+        "OVERNIGHT",
+        trade_ts=now_cov - timedelta(seconds=20),
+        source="REST_QUOTE",
+    )
+    assert cov_row()["unprotected_reason"] is None
+    assert cov_row()["synthetically_supervised_shares"] == 10
+
+    # Same 20s old exchange print via STREAM (not REST) stays DATA_STALE (> 5s).
+    cov_guard.last_price_source = "STREAM"
+    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+
+    # REST_QUOTE > 30s exchange age stays fail-closed DATA_STALE even with fresh mono tick.
+    execution.drive_guard_price(
+        cov_guard,
+        Decimal("100.00"),
+        "OVERNIGHT",
+        trade_ts=now_cov - timedelta(seconds=31),
+        source="REST_QUOTE",
+    )
+    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+
+    # Both stream and REST failing (> 5s monotonic age) stays strict DATA_STALE.
+    execution.drive_guard_price(
+        cov_guard,
+        Decimal("100.00"),
+        "OVERNIGHT",
+        trade_ts=now_cov - timedelta(seconds=10),
+        source="REST_QUOTE",
+    )
+    cov_guard.last_price_mono -= 6.0
+    assert cov_row()["unprotected_reason"] == "DATA_STALE"
+
+
+def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ALPACA_LIVE1 keeps 60.0s cooldown, 1.0s replace cadence, and qty==1 micro cap."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    live_prof = pf.ALPACA_LIVE_LANE_PROFILES[_LIVE_ACCOUNT]
+    assert live_prof["reentry_cooldown_secs"] == 60.0
+    assert live_prof["trailing_modify_cadence_secs"] == 1.0
+
+    sim = _live_sim(session="OVERNIGHT")
+    sim.set_asset("NVDA", attributes=["overnight_tradable"])
+    sim.set_price("NVDA", "100.00")
+    farm, lane = _live_farm(tmp_path / "live60", sim)
+    lane.start_equity = Decimal("100000")
+    lane.equity_verified_at = sim.now.timestamp()
+    assert execution._lane_reentry_cooldown_secs(lane) == 60.0
+    assert execution._lane_trailing_modify_cadence_secs(lane) == 1.0
+    spec = lane.order_handle_spec(session="RTH")
+    assert spec["reentry_cooldown_secs"] == 60.0
+    assert spec["trailing_modify_cadence_secs"] == 1.0
+
+    entry = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        session="OVERNIGHT",
+        now_s=sim.now.timestamp(),
+        client_order_id="live-micro-60s-check",
+        origin="OWNER_1SHARE_MICRO_LIVE_TREND_ALIGNED_LONG",
+        entry_authority="OPERATOR_CONFIRMED",
+        overnight_tradable=True,
+        max_qty=1,
+    )
+    assert entry is not None and entry["qty"] == 1
+
+    # Simulate guard flat and confirm LIVE1 cooldown stays 60.0s (not 25/30/45s).
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    sim.set_price("NVDA", "105.00")
+    guard.flatten_first_climax_reverse(Decimal("105.00"), "OVERNIGHT", now_utc=sim.now)
+    _tick(guard, "105.00", "OVERNIGHT")
+    _tick(guard, "105.00", "OVERNIGHT")
+    assert sim.inspect_position("NVDA") is None
+    cooldowns: dict[str, execution.RapidReentryCooldown] = {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions=_broker_positions(sim),
+        pending_reverses={},
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=sim.now,
+    )
+    cd = cooldowns["NVDA"]
+    assert cd.is_ready(sim.now + timedelta(seconds=59)) is False
+    assert cd.is_ready(sim.now + timedelta(seconds=60)) is True
