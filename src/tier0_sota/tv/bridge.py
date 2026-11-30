@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 from zoneinfo import ZoneInfo
 
 from pydantic import (
@@ -56,6 +56,10 @@ _UUID_TOKEN_RE = re.compile(
 )
 _HEX_DIGEST_TOKEN_RE = re.compile(
     r"(?<![0-9a-z:])(?=[0-9a-f]{16,64}(?![0-9a-z]))(?=[0-9a-f]*[a-f])[0-9a-f]{16,64}"
+)
+_HEX_ALERT_ID_RE = re.compile(
+    r"^(?:[0-9a-f]{16,64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    re.IGNORECASE,
 )
 _FRACTIONAL_DECIMAL_TOKEN_RE = re.compile(r"(?<![0-9a-z:.])\d+\.(?:0*[1-9]\d*)(?![0-9a-z.])")
 _FORBIDDEN_PORT_RE = re.compile(r"(?<!\d)(?:" + _PORT_ALT + r")(?!\d)")
@@ -449,6 +453,20 @@ def _load_watchlist_manifest(watchlist_path: Path) -> Mapping[str, Any] | None:
     if watchlist_path == DEFAULT_WATCHLIST_PATH and DEFAULT_MOVERS_PATH.is_file():
         return cast(Mapping[str, Any], json.loads(DEFAULT_MOVERS_PATH.read_text(encoding="utf-8")))
     return None
+
+
+def _lookup_watchlist_entry(
+    watchlist_manifest: Mapping[str, Any] | None, symbol: str
+) -> Mapping[str, Any] | None:
+    """Return the matching entry dict from a watchlist/movers manifest, if present."""
+    return next(
+        (
+            e
+            for e in (watchlist_manifest or {}).get("entries", [])
+            if isinstance(e, Mapping) and str(e.get("symbol", "")).strip().upper() == symbol
+        ),
+        None,
+    )
 
 
 def _opt_db_float(val: Any) -> float | None:
@@ -1038,14 +1056,7 @@ def validate_tv_alert_payload(
             f"(expected {expected_sched!r})"
         )
 
-    wl_entry = next(
-        (
-            e
-            for e in (watchlist_manifest or {}).get("entries", [])
-            if str(e.get("symbol", "")).strip().upper() == m.symbol
-        ),
-        None,
-    )
+    wl_entry = _lookup_watchlist_entry(watchlist_manifest, m.symbol)
     if m.side == "SELL":
         if m.shortable is False or m.easy_to_borrow is False:
             raise ValueError(f"SELL preset rejected for non-ETB symbol {m.symbol}")
@@ -1246,6 +1257,300 @@ def stage_tv_alert_preset(
     return preset
 
 
+def _build_alpaca_paper_data_client() -> Any:
+    """Build an authenticated Alpaca market data client using paper-profile env credentials."""
+    from alpaca.data.historical import StockHistoricalDataClient
+
+    from tier0_sota.live.scanner import resolve_alpaca_env_creds
+
+    key, sec = resolve_alpaca_env_creds("ALPACA_PA1")
+    if not key or not sec:
+        raise RuntimeError(
+            "Missing Alpaca paper data credentials (run under `fnox exec --profile paper`)"
+        )
+    if key.upper().startswith("AK"):
+        raise PermissionError("Refused live AK* Alpaca key in observational quote fetch")
+    return StockHistoricalDataClient(key, sec)
+
+
+def _extract_valid_quote(
+    raw_quote: Any, *, now_utc: datetime, max_age_secs: float
+) -> dict[str, Any]:
+    """Validate bid/ask positivity, ordering, and quote freshness fail-closed."""
+    bid = float(getattr(raw_quote, "bid_price", 0.0) or 0.0)
+    ask = float(getattr(raw_quote, "ask_price", 0.0) or 0.0)
+    if bid <= 0.0 or ask <= 0.0 or ask < bid:
+        raise ValueError(f"Invalid quote prices (bid={bid}, ask={ask})")
+    q_ts = getattr(raw_quote, "timestamp", None)
+    if not isinstance(q_ts, datetime):
+        raise ValueError("Quote is missing UTC timestamp")
+    q_utc = q_ts.replace(tzinfo=UTC) if q_ts.tzinfo is None else q_ts.astimezone(UTC)
+    age_secs = (now_utc - q_utc).total_seconds()
+    if not -2.0 <= age_secs <= max_age_secs:
+        raise ValueError(f"Stale or future quote (age_secs={age_secs:.2f}s, max={max_age_secs}s)")
+    return {
+        "bid": round(bid, 4),
+        "ask": round(ask, 4),
+        "mid": round((bid + ask) / 2.0, 4),
+        "timestamp_utc": q_utc.isoformat(),
+        "age_secs": round(max(0.0, age_secs), 3),
+    }
+
+
+def fetch_live_quote_stage_inputs(
+    symbol: str,
+    *,
+    side: Literal["BUY", "SELL"] = "BUY",
+    venue: str = "ALPACA",
+    venue_profile: str | None = None,
+    watchlist_path: Path = DEFAULT_MOVERS_PATH,
+    data_client: Any | None = None,
+    now_utc: datetime | None = None,
+    max_quote_age_secs: float = 60.0,
+) -> dict[str, Any]:
+    """Fetch a live BOATS (overnight) or SIP quote and build a fail-closed staged payload."""
+    from alpaca.data.enums import DataFeed
+    from alpaca.data.requests import StockLatestQuoteRequest
+
+    sym = TvAlertV1._clean_symbol(symbol)
+    if not sym:
+        raise ValueError("Symbol must be non-empty")
+    side_u = side.strip().upper()
+    if side_u not in {"BUY", "SELL"}:
+        raise ValueError(f"Side must be BUY or SELL, got {side!r}")
+    vu = venue.strip().upper()
+    if vu not in {"IBKR", "ALPACA"}:
+        raise ValueError(f"TV preset venue must be IBKR or ALPACA, got {venue!r}")
+
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    now_ms = int(now.timestamp() * 1000)
+    bar_ms = (now_ms // 60_000) * 60_000
+    session = _eng.classify_us_equity_session_et(now_ms * 1_000_000)
+    if session == "CLOSED":
+        raise ValueError("Refused live quote stage while XNYS 24/5 session is CLOSED")
+    if vu == "ALPACA" and side_u == "SELL" and session == "OVERNIGHT":
+        raise ValueError(
+            "ALPACA overnight SHORT unsupported: "
+            "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED_ROUTE_IBKR_OR_INVERSE"
+        )
+    if session == "OVERNIGHT":
+        _check_bar_start(bar_ms, session)
+
+    wl_data = _load_watchlist_manifest(watchlist_path)
+    wl_entry = _lookup_watchlist_entry(wl_data, sym) or {}
+    natr_raw = wl_entry.get("natr_pct")
+    try:
+        natr_f = float(natr_raw) if natr_raw is not None else 0.015
+    except (TypeError, ValueError):
+        natr_f = 0.015
+    if not math.isfinite(natr_f) or natr_f <= 0.0:
+        natr_f = 0.015
+    natr_dec = max(Decimal("0.001"), min(Decimal("0.50"), Decimal(str(round(natr_f, 6)))))
+
+    client = data_client if data_client is not None else _build_alpaca_paper_data_client()
+    primary_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
+    feed_label = "boats" if session == "OVERNIGHT" else "sip"
+    quotes_resp = client.get_stock_latest_quote(
+        StockLatestQuoteRequest(symbol_or_symbols=sym, feed=primary_feed)
+    )
+    if not isinstance(quotes_resp, Mapping) or sym not in quotes_resp:
+        raise ValueError(f"Missing live {feed_label.upper()} quote for {sym}")
+    quote_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    q_info = _extract_valid_quote(
+        quotes_resp[sym], now_utc=quote_now, max_age_secs=max_quote_age_secs
+    )
+
+    sip_ref_px: float | None = None
+    boats_vs_sip_usd: float | None = None
+    boats_vs_sip_bps: float | None = None
+    if session == "OVERNIGHT":
+        try:
+            sip_resp = client.get_stock_latest_quote(
+                StockLatestQuoteRequest(symbol_or_symbols=sym, feed=DataFeed.SIP)
+            )
+            if isinstance(sip_resp, Mapping) and sym in sip_resp:
+                sip_q = sip_resp[sym]
+                sip_bid = float(getattr(sip_q, "bid_price", 0.0) or 0.0)
+                sip_ask = float(getattr(sip_q, "ask_price", 0.0) or 0.0)
+                if sip_bid > 0.0 and sip_ask > 0.0:
+                    sip_ref_px = round((sip_bid + sip_ask) / 2.0, 4)
+        except Exception:
+            sip_ref_px = None
+
+    ref_px = q_info["ask"] if side_u == "BUY" else q_info["bid"]
+    if sip_ref_px is not None and sip_ref_px > 0.0:
+        boats_vs_sip_usd = round(ref_px - sip_ref_px, 4)
+        boats_vs_sip_bps = round(((ref_px - sip_ref_px) / sip_ref_px) * 10_000.0, 2)
+
+    sched_name, profiles = _eng.select_pooled_trailing_schedule(natr_dec)
+    prof = _eng.get_session_protection_profile(session, profiles)
+    route_side: _risk.Side = "LONG" if side_u == "BUY" else "SHORT"
+    stop_dec = _risk.compute_capped_stop_price(
+        Decimal(str(ref_px)), route_side, max_loss_pct=prof.initial_max_loss_pct
+    )
+    resolved_vp = (
+        venue_profile.strip().upper() if venue_profile else _resolve_default_paper_venue_profile(vu)
+    )
+    arch = (
+        str(
+            wl_entry.get("setup_archetype")
+            or wl_entry.get("potential_category")
+            or "EARLY_EP_MOMENTUM_BURST"
+        )
+        .strip()
+        .upper()
+    )
+    if arch not in get_args(_Archetype):
+        arch = "EARLY_EP_MOMENTUM_BURST"
+
+    payload: dict[str, Any] = {
+        "schema_version": "tier0.tv-alert.v1",
+        "symbol": sym,
+        "ts_utc_ms": bar_ms,
+        "bar_confirmed": True,
+        "side": side_u,
+        "qty": 1,
+        "venue": vu,
+        "venue_profile": resolved_vp,
+        "session": session,
+        "order_type": prof.order_mode,
+        "trigger_price": ref_px,
+        "stop_price": float(stop_dec),
+        "limit_collar_bps": float(prof.limit_collar_pct * 10_000),
+        "trailing_schedule": sched_name,
+        "natr_pct": float(natr_dec),
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "strategy_id": "SignalExecutionStrategy",
+        "semi_auto_confirmed": False,
+        "setup_archetype": arch,
+        "script_kind": "indicator",
+        "data_source": "alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip",
+    }
+    if wl_entry.get("pair_symbol"):
+        payload["pair_symbol"] = str(wl_entry["pair_symbol"]).strip().upper()
+    return {
+        "ok": True,
+        "symbol": sym,
+        "side": side_u,
+        "venue": vu,
+        "venue_profile": resolved_vp,
+        "session": session,
+        "feed": feed_label,
+        "quote": {
+            **q_info,
+            "entry_ref": ref_px,
+            "stop_price": float(stop_dec),
+            "limit_collar_bps": float(prof.limit_collar_pct * 10_000),
+            "sip_reference_price": sip_ref_px,
+            "boats_vs_sip_delta_usd": boats_vs_sip_usd,
+            "boats_vs_sip_delta_bps": boats_vs_sip_bps,
+        },
+        "payload": payload,
+    }
+
+
+def stage_symbol_from_live_quote(
+    symbol: str,
+    *,
+    side: Literal["BUY", "SELL"] = "BUY",
+    staged_path: Path = DEFAULT_PACK_STAGED_PATH,
+    watchlist_path: Path = DEFAULT_MOVERS_PATH,
+    venue: str = "ALPACA",
+    venue_profile: str | None = None,
+    data_client: Any | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Stage a fresh zero-manual-price BOATS/SIP preset (qty=1, semi_auto_confirmed=False)."""
+    quote_res = fetch_live_quote_stage_inputs(
+        symbol,
+        side=side,
+        venue=venue,
+        venue_profile=venue_profile,
+        watchlist_path=watchlist_path,
+        data_client=data_client,
+        now_utc=now_utc,
+    )
+    preset = stage_tv_alert_preset(
+        quote_res["payload"],
+        staged_path=staged_path,
+        watchlist_path=watchlist_path,
+        venue=venue,
+        live_intake=False,
+        expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
+    )
+    return {
+        "ok": True,
+        "reused": False,
+        "alert_id": preset["alert_id"],
+        "feed": quote_res["feed"],
+        "quote": quote_res["quote"],
+        "preset": preset,
+    }
+
+
+def resolve_or_stage_symbol_alert(
+    symbol_or_alert_id: str,
+    *,
+    side: Literal["BUY", "SELL"] = "BUY",
+    staged_path: Path = DEFAULT_PACK_STAGED_PATH,
+    watchlist_path: Path = DEFAULT_MOVERS_PATH,
+    venue: str = "ALPACA",
+    venue_profile: str | None = None,
+    refresh_quote: bool = False,
+    data_client: Any | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Resolve an active staged alert_id or stage a fresh BOATS/SIP preset for a symbol."""
+    raw = symbol_or_alert_id.strip()
+    if not raw:
+        raise ValueError("symbol_or_alert_id must be non-empty")
+    if _HEX_ALERT_ID_RE.match(raw):
+        return {"ok": True, "reused": True, "alert_id": raw.lower()}
+
+    sym = TvAlertV1._clean_symbol(raw)
+    side_u = side.strip().upper()
+    vu = venue.strip().upper()
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    cur_sess = _eng.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
+    if not refresh_quote and cur_sess != "CLOSED":
+        for cand_path in (staged_path, staged_path.parent / "staged_scan_presets.json"):
+            if not cand_path.is_file():
+                continue
+            try:
+                doc = json.loads(cand_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            for row in doc.get("presets", ()):
+                if not isinstance(row, Mapping):
+                    continue
+                if (
+                    str(row.get("symbol") or "").strip().upper() == sym
+                    and str(row.get("side") or "").strip().upper() == side_u
+                    and str(row.get("venue") or "").strip().upper() == vu
+                    and str(row.get("session") or "").strip().upper() == cur_sess
+                    and row.get("semi_auto_confirmed") is False
+                    and row.get("alert_id")
+                ):
+                    return {
+                        "ok": True,
+                        "reused": True,
+                        "alert_id": str(row["alert_id"]),
+                        "preset": dict(row),
+                    }
+    return stage_symbol_from_live_quote(
+        sym,
+        side=cast(Literal["BUY", "SELL"], side_u),
+        staged_path=staged_path,
+        watchlist_path=watchlist_path,
+        venue=vu,
+        venue_profile=venue_profile,
+        data_client=data_client,
+        now_utc=now,
+    )
+
+
 def ingest_alerts_file(
     alert_file: Path,
     *,
@@ -1270,7 +1575,7 @@ def ingest_alerts_file(
 
 
 def main() -> None:
-    """CLI entrypoint for validating, staging, and pruning TradingView alert JSON."""
+    """CLI entrypoint for validating, staging, live-quoting, and pruning TradingView alerts."""
     p = argparse.ArgumentParser(description="Tier-0 TradingView semi-auto alert bridge")
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--ingest-file", type=Path)
@@ -1280,10 +1585,29 @@ def main() -> None:
         action="store_true",
         help="Prune expired/legacy/executed alerts from staged_tv_presets.json into DuckDB audit.",
     )
+    src.add_argument(
+        "--quote-symbol",
+        metavar="SYMBOL",
+        help="Fetch read-only live BOATS/SIP quote, Rule-612 stop, and SIP delta without staging.",
+    )
+    src.add_argument(
+        "--stage-symbol",
+        metavar="SYMBOL",
+        help="Stage a fresh zero-manual-price BOATS/SIP preset (qty=1, semi_auto_confirmed=False).",
+    )
+    src.add_argument(
+        "--resolve-symbol",
+        metavar="SYMBOL_OR_ALERT_ID",
+        help="Resolve active staged alert_id or stage a fresh BOATS/SIP preset for a symbol.",
+    )
     p.add_argument("--staged-path", type=Path, default=DEFAULT_PACK_STAGED_PATH)
-    p.add_argument("--watchlist-path", type=Path, default=DEFAULT_WATCHLIST_PATH)
+    p.add_argument("--watchlist-path", type=Path, default=DEFAULT_MOVERS_PATH)
     p.add_argument("--manifest-dir", type=Path, default=None)
     p.add_argument("--venue", default="IBKR")
+    p.add_argument("--venue-profile", default=None)
+    p.add_argument("--side", default="BUY", choices=("BUY", "SELL", "buy", "sell"))
+    p.add_argument("--refresh-quote", action="store_true")
+    p.add_argument("--print-alert-id", action="store_true")
     p.add_argument("--live-intake", action="store_true")
     a = p.parse_args()
     if a.prune_stale:
@@ -1292,6 +1616,50 @@ def main() -> None:
             manifest_dir=a.manifest_dir,
             always_write=True,
         )
+        print(json.dumps(res, indent=2))
+        return
+    if a.quote_symbol:
+        res = fetch_live_quote_stage_inputs(
+            a.quote_symbol,
+            side=cast(Literal["BUY", "SELL"], a.side.upper()),
+            venue=a.venue,
+            venue_profile=a.venue_profile,
+            watchlist_path=a.watchlist_path,
+        )
+        print(json.dumps(res, indent=2))
+        return
+    if a.stage_symbol or a.resolve_symbol:
+        if a.stage_symbol:
+            res = stage_symbol_from_live_quote(
+                a.stage_symbol,
+                side=cast(Literal["BUY", "SELL"], a.side.upper()),
+                staged_path=a.staged_path,
+                watchlist_path=a.watchlist_path,
+                venue=a.venue,
+                venue_profile=a.venue_profile,
+            )
+        else:
+            res = resolve_or_stage_symbol_alert(
+                a.resolve_symbol,
+                side=cast(Literal["BUY", "SELL"], a.side.upper()),
+                staged_path=a.staged_path,
+                watchlist_path=a.watchlist_path,
+                venue=a.venue,
+                venue_profile=a.venue_profile,
+                refresh_quote=a.refresh_quote,
+            )
+        if a.print_alert_id:
+            if "quote" in res:
+                q = res["quote"]
+                print(
+                    f"[TV-BOATS] staged {res['preset']['symbol']} {res['preset']['side']} "
+                    f"alert_id={res['alert_id']} feed={res['feed']} entry={q['entry_ref']} "
+                    f"stop={q['stop_price']} sip_ref={q['sip_reference_price']} "
+                    f"delta_bps={q['boats_vs_sip_delta_bps']}",
+                    file=sys.stderr,
+                )
+            print(res["alert_id"])
+            return
         print(json.dumps(res, indent=2))
         return
     if a.ingest_stdin:
