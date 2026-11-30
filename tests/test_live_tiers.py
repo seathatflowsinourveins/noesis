@@ -5660,3 +5660,56 @@ def test_fractional_share_explicit_policy_and_rth_day_close(tmp_path: Path) -> N
     assert close_res["ok"] is True and close_res["submitted"] is True
     assert _position_qty(sim, "HALF") == Decimal("7")
     assert _stop_cover_qty(sim, "HALF") == Decimal("7")
+
+
+@pytest.mark.parametrize("session", ["OVERNIGHT", "RTH"])
+@pytest.mark.parametrize("refusal_detail", ["documented", "forum"])
+def test_protective_exit_auto_cancels_blocking_opposite_side_order(
+    tmp_path: Path,
+    session: Literal["OVERNIGHT", "RTH"],
+    refusal_detail: Literal["documented", "forum"],
+) -> None:
+    from alpaca.trading.requests import StopOrderRequest
+
+    sim = FaultInjectingAlpacaSim(
+        paper=False,
+        session=session,
+        auto_fill=False,
+        wash_trade_protection=True,
+        wash_trade_model="documented",
+        refusal_detail=refusal_detail,
+    )
+    sim.set_asset("SOXL", attributes=["overnight_tradable"])
+    sim.open_position("SOXL", 1, "38.45")
+    sim.set_price("SOXL", "38.50")
+    # Owner submits a resting GTC BUY STOP above market (Wash-Trade 403 blocks protective SELL).
+    blocking = sim.submit_order(
+        StopOrderRequest(
+            symbol="SOXL",
+            qty=1,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            stop_price=38.60,
+        )
+    )
+    assert blocking.status in {OrderStatus.ACCEPTED, OrderStatus.NEW}
+    farm, lane = _live_farm(tmp_path / "live", sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session=session)
+    sim.reset_call_log()
+
+    breach = guard.stop - Decimal("0.20")
+    sim.set_price("SOXL", str(breach))
+    _tick(guard, breach, session)
+    assert sim.inspect_order(blocking.id).status is OrderStatus.CANCELED
+    assert lane.counters["exit_preempted_opposite_side_cancels"] == 1
+    assert guard.protection_fault_count == 0 and guard.exit_refusal_count == 0
+    assert sim.inspect_position("SOXL") is not None
+
+    # Next tick submits the protective exit without backoff and flattens to 0.
+    sim.auto_fill = True
+    _tick(guard, breach, session)
+    assert sim.inspect_position("SOXL") is None
+    _tick(guard, breach, session)
+    assert guard.lifecycle_closed is True
+    assert guard.protection_fault_count == 0

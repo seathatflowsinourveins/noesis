@@ -1578,27 +1578,57 @@ class Guard:
                 [self.client_id],
             )
 
+    def _cancel_open_orders_on_side(
+        self, broker: Any, target_side: str, *, reason_counter: str | None = None
+    ) -> bool:
+        """Cancel open orders for this symbol on ``target_side`` using the exit rate reserve."""
+        open_orders = _read_open_orders(broker)
+        if not open_orders:
+            return False
+        released = False
+        for order in _exit_side_orders(open_orders, self.symbol, target_side):
+            if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                return True  # Out of budget this second: retry release on the next tick.
+            try:
+                self.lane.broker_cancel(order.id)
+            except APIError as exc:
+                if exc.status_code not in (404, 422):
+                    raise
+            if reason_counter:
+                self.lane.counters[reason_counter] = self.lane.counters.get(reason_counter, 0) + 1
+                LOG.warning(
+                    "Cancelled opposite-side %s order %s (%s) on %s/%s so protective exit is "
+                    "not blocked by broker wash-trade protection",
+                    target_side.upper(),
+                    getattr(order, "id", ""),
+                    getattr(order, "client_order_id", ""),
+                    self.lane.account,
+                    self.symbol,
+                )
+            released = True
+        return released
+
     def _release_reserved_shares(self, broker: Any) -> bool:
         """Cancel resting exit-side orders that hold this position's shares; True if any did.
 
         A resting stop (also one this guard does not track, a trailing stop, or a resting limit)
         reserves the shares it would sell, so the protective exit cannot be sent while it rests.
         """
-        open_orders = _read_open_orders(broker)
-        if not open_orders:
-            return False
         exit_side = "sell" if self.side == "LONG" else "buy"
-        released = False
-        for order in _exit_side_orders(open_orders, self.symbol, exit_side):
-            if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
-                return True  # Out of budget this second: the rest are released on the next tick.
-            try:
-                self.lane.broker_cancel(order.id)
-            except APIError as exc:
-                if exc.status_code not in (404, 422):
-                    raise
-            released = True
-        return released
+        return self._cancel_open_orders_on_side(broker, exit_side)
+
+    def _release_opposite_side_orders(self, broker: Any) -> bool:
+        """Cancel resting opposite-side orders blocking a protective exit via wash-trade 403.
+
+        Under the Lossless Harness Rule, protective exits strictly preempt working opposite-side
+        orders on the same symbol using the reserved exit rate budget.
+        """
+        opposite_side = "buy" if self.side == "LONG" else "sell"
+        return self._cancel_open_orders_on_side(
+            broker,
+            opposite_side,
+            reason_counter="exit_preempted_opposite_side_cancels",
+        )
 
     def _run_exit_ladder(
         self,
@@ -1808,11 +1838,13 @@ class Guard:
         try:
             submitted_exit = self.lane.broker_submit(exit_req, intent="PROTECTIVE")
         except APIError as exc:
+            status_code = exc.status_code
+            if status_code == 403 and self._release_opposite_side_orders(broker):
+                return
             # Refused outright: no order exists, so this client id is still free. A definitive
             # refusal (4xx other than rate limiting) climbs the ladder, and a refused
             # close-position order backs off. A transient error (429, 5xx) is retried on the
             # next tick on the same rung.
-            status_code = exc.status_code
             if status_code is not None and 400 <= status_code < 500 and status_code != 429:
                 self.exit_refusal_count += 1
                 if closing:
