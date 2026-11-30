@@ -9522,3 +9522,314 @@ def test_scanner_early_long_short_avwap_oversold_and_parabolic_reversals_with_tr
     early_syms = {r["symbol"]: r for r in doc["early_stage_ignition_movers"]}
     assert "MULA" in early_syms
     assert early_syms["MULA"]["liquidity_tier"] == "LARGE_CAP_LIQUID"
+
+
+def test_exit_context_synthetic_uuid_fast_path_with_50_historical_decisions(
+    tmp_path: Path,
+) -> None:
+    """Synthetic exit-<uuid> and exit-<uuid>-2 resolve in 1 get_order_by_id call."""
+    from datetime import timedelta
+
+    from tier0_sota.live.paper_farm import _ensure_entry_decisions_table
+
+    parent_uuid = "3b9884c8-bc1b-454b-96b1-6801b357dd62"
+    submitted = datetime(2026, 11, 25, 15, 30, tzinfo=UTC)
+    target_cid = "soxs-parent-50"
+    lane = AlpacaPaperLane("ALPACA_PA3", tmp_path, _FakeTradingClient(), CrossLaneSymbolLock())
+    lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(lane.duckdb_path)) as db:
+        _ensure_entry_decisions_table(db)
+        for idx in range(50):
+            cid = target_cid if idx == 49 else f"soxs-hist-{idx}"
+            db.execute(
+                "INSERT INTO paper_entry_decisions "
+                "(client_order_id, symbol, side, decision_price, arrival_price, session, origin, "
+                "annual_rate, initial_stop, active_stop, natr_pct, decided_at) "
+                "VALUES (?, 'SOXS', 'LONG', 25.00, 25.00, 'RTH', 'INVERSE_HEDGE_SOXS', "
+                "0.0095, 24.50, 24.80, 0.02, ?)",
+                [cid, submitted - timedelta(minutes=50 - idx)],
+            )
+        decisions = {
+            row[0]: row[1:]
+            for row in db.execute(
+                "SELECT client_order_id,symbol,side,decision_price,arrival_price,session,"
+                "origin,annual_rate,prior_close,decided_at FROM paper_entry_decisions"
+            ).fetchall()
+        }
+
+    parent_order = SimpleNamespace(
+        id=parent_uuid,
+        client_order_id=target_cid,
+        symbol="SOXS",
+        side=SimpleNamespace(value="buy"),
+        legs=[],
+    )
+
+    class _Quotes:
+        def get_stock_quotes(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                data={
+                    "SOXS": [
+                        SimpleNamespace(
+                            bid_price=24.78,
+                            ask_price=24.82,
+                            timestamp=submitted - timedelta(seconds=1),
+                        )
+                    ]
+                }
+            )
+
+    for suffix in ("", "-2"):
+        by_id_calls: list[str] = []
+        by_cid_calls: list[str] = []
+
+        class _FastBroker(_FakeTradingClient):
+            def get_order_by_id(
+                self, order_id: str, *_args: Any, _calls: list[str] = by_id_calls
+            ) -> Any:
+                _calls.append(order_id)
+                assert order_id == parent_uuid
+                return parent_order
+
+            def get_order_by_client_id(self, cid: str, _calls: list[str] = by_cid_calls) -> Any:
+                _calls.append(cid)
+                raise AssertionError("O(1) fast path must make 0 get_order_by_client_id calls")
+
+        lane.trading_client = _FastBroker()
+        exit_order = SimpleNamespace(
+            id=f"exit-oid{suffix}",
+            replaces=None,
+            symbol="SOXS",
+            side=SimpleNamespace(value="sell"),
+            stop_price=None,
+            client_order_id=f"exit-{parent_uuid}{suffix}",
+            submitted_at=submitted,
+        )
+        ctx = exit_context(lane, exit_order, decisions, _Quotes())
+        assert len(by_id_calls) == 1
+        assert by_cid_calls == []
+        assert ctx is not None
+        assert ctx[:4] == ("SOXS", "SHORT", Decimal("24.80"), Decimal("24.80"))
+        assert ctx[5] == "PROTECTIVE_EXIT"
+        assert ctx[8] == submitted
+
+
+def test_reconcile_fills_caches_partial_exit_slices_and_advances_cursor(tmp_path: Path) -> None:
+    """3 partial fill slices for one synthetic exit call get_order_by_id only twice total."""
+    from datetime import timedelta
+
+    from tier0_sota.live.paper_farm import _ensure_entry_decisions_table
+
+    parent_uuid = "1afe4d65-d2c4-4630-8acc-fb4718b5b1c2"
+    submitted = datetime(2026, 11, 25, 15, 30, tzinfo=UTC)
+    parent_cid = "soxs-entry-parent"
+    exit_oid = "exit-ord-slices"
+
+    lane = AlpacaPaperLane("ALPACA_PA3", tmp_path, _FakeTradingClient(), CrossLaneSymbolLock())
+    lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(lane.duckdb_path)) as db:
+        _ensure_entry_decisions_table(db)
+        for idx in range(48):
+            db.execute(
+                "INSERT INTO paper_entry_decisions "
+                "(client_order_id, symbol, side, decision_price, arrival_price, session, origin, "
+                "annual_rate, initial_stop, active_stop, natr_pct, decided_at) "
+                "VALUES (?, 'SOXS', 'LONG', 25.00, 25.00, 'RTH', 'INVERSE_HEDGE_SOXS', "
+                "0.0095, 24.50, 24.80, 0.02, ?)",
+                [f"soxs-old-{idx}", submitted - timedelta(hours=49 - idx)],
+            )
+        db.execute(
+            "INSERT INTO paper_entry_decisions "
+            "(client_order_id, symbol, side, decision_price, arrival_price, session, origin, "
+            "annual_rate, initial_stop, active_stop, natr_pct, decided_at) "
+            "VALUES (?, 'SOXS', 'LONG', 25.00, 25.00, 'RTH', 'INVERSE_HEDGE_SOXS', "
+            "0.0095, 24.50, 24.80, 0.02, ?)",
+            [parent_cid, submitted - timedelta(minutes=5)],
+        )
+
+    parent_order = SimpleNamespace(
+        id=parent_uuid,
+        client_order_id=parent_cid,
+        symbol="SOXS",
+        side=SimpleNamespace(value="buy"),
+        legs=[],
+    )
+    exit_order = SimpleNamespace(
+        id=exit_oid,
+        replaces=None,
+        symbol="SOXS",
+        side=SimpleNamespace(value="sell"),
+        stop_price=None,
+        client_order_id=f"exit-{parent_uuid}",
+        submitted_at=submitted,
+    )
+    activities = [
+        {
+            "id": f"act-{idx}",
+            "order_id": exit_oid,
+            "symbol": "SOXS",
+            "side": "sell",
+            "qty": "10",
+            "cum_qty": str(idx * 10),
+            "price": "24.79",
+            "transaction_time": (submitted + timedelta(seconds=idx)).isoformat(),
+        }
+        for idx in (1, 2, 3)
+    ]
+
+    by_id_calls: list[str] = []
+    by_cid_calls: list[str] = []
+
+    class _SliceBroker(_FakeTradingClient):
+        def get(self, path: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            assert path == "/account/activities/FILL"
+            return activities if not (params or {}).get("page_token") else []
+
+        def get_order_by_id(self, order_id: str, *_args: Any) -> Any:
+            by_id_calls.append(order_id)
+            if order_id == exit_oid:
+                return exit_order
+            if order_id == parent_uuid:
+                return parent_order
+            raise AssertionError(f"Unexpected order id lookup: {order_id}")
+
+        def get_order_by_client_id(self, cid: str) -> Any:
+            by_cid_calls.append(cid)
+            raise AssertionError("Should not scan by client_order_id for synthetic exit-<uuid>")
+
+    class _Quotes:
+        def get_stock_quotes(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                data={
+                    "SOXS": [
+                        SimpleNamespace(
+                            bid_price=24.78,
+                            ask_price=24.82,
+                            timestamp=submitted - timedelta(seconds=1),
+                        )
+                    ]
+                }
+            )
+
+    lane.trading_client = _SliceBroker()
+    recorded = reconcile_fills(lane, _Quotes())
+    assert recorded == 3
+    assert by_id_calls == [exit_oid, parent_uuid]
+    assert by_cid_calls == []
+    with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
+        tca_row = db.execute("SELECT COUNT(*) FROM paper_tca_fills").fetchone()
+        cursor_tok = db.execute(
+            "SELECT page_token FROM paper_activity_cursor WHERE account=?", [lane.account]
+        ).fetchone()
+    assert tca_row == (3,)
+    assert cursor_tok == ("act-3",)
+
+
+def test_exit_context_fallback_reverse_chronological_cache_and_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Fallback checks newest decided_at first, reuses parent_cache, and stays fail-closed."""
+    from datetime import timedelta
+
+    t_old = datetime(2026, 11, 25, 14, 0, tzinfo=UTC)
+    t_new = datetime(2026, 11, 25, 15, 0, tzinfo=UTC)
+    fill_ts = t_new + timedelta(minutes=10)
+    child = SimpleNamespace(
+        id="oto-leg-new",
+        replaces=None,
+        symbol="NVDA",
+        stop_price="101.00",
+        client_order_id="oto-stop-leg",
+        submitted_at=t_new,
+        filled_at=fill_ts,
+        side=SimpleNamespace(value="sell"),
+    )
+    parent_new = SimpleNamespace(
+        id="par-new",
+        client_order_id="cid-new",
+        side=SimpleNamespace(value="buy"),
+        legs=[child],
+    )
+    decisions = {
+        "cid-old": ("NVDA", "LONG", 100, 100, "RTH", "AUTO", 0, None, t_old),
+        "cid-404": (
+            "NVDA",
+            "LONG",
+            100,
+            100,
+            "RTH",
+            "AUTO",
+            0,
+            None,
+            t_new - timedelta(minutes=5),
+        ),
+        "cid-new": ("NVDA", "LONG", 100, 100, "RTH", "AUTO", 0, None, t_new),
+    }
+
+    cid_lookups: list[str] = []
+    id_lookups: list[str] = []
+
+    class _FallbackBroker(_FakeTradingClient):
+        def get_order_by_client_id(self, cid: str) -> Any:
+            cid_lookups.append(cid)
+            if cid == "cid-404":
+                raise APIError(
+                    "missing",
+                    http_error=SimpleNamespace(response=SimpleNamespace(status_code=404)),
+                )
+            if cid == "cid-new":
+                return parent_new
+            raise AssertionError(f"Older parent {cid} should not be queried after newest matched")
+
+        def get_order_by_id(self, order_id: str, *_args: Any) -> Any:
+            id_lookups.append(order_id)
+            if order_id == "cyc-1":
+                return SimpleNamespace(id="cyc-1", replaces="cyc-2")
+            if order_id == "cyc-2":
+                return SimpleNamespace(id="cyc-2", replaces="cyc-1")
+            return parent_new
+
+    class _Quotes:
+        def __init__(self, *, empty: bool = False) -> None:
+            self.empty = empty
+
+        def get_stock_quotes(self, _req: Any) -> SimpleNamespace:
+            if self.empty:
+                return SimpleNamespace(data={"NVDA": []})
+            return SimpleNamespace(
+                data={
+                    "NVDA": [
+                        SimpleNamespace(
+                            bid_price=100.98,
+                            ask_price=101.02,
+                            timestamp=fill_ts - timedelta(seconds=1),
+                        )
+                    ]
+                }
+            )
+
+    lane = AlpacaPaperLane("ALPACA_PA2", tmp_path, _FallbackBroker(), CrossLaneSymbolLock())
+    parent_cache: dict[str, Any] = {}
+    ctx1 = exit_context(lane, child, decisions, _Quotes(), parent_cache=parent_cache)
+    assert ctx1 is not None and ctx1[2] == Decimal("101.00")
+    assert cid_lookups == ["cid-new"]
+    assert id_lookups == ["par-new"]
+
+    # Second call reuses parent_cache["cid-new"] with 0 extra broker lookups.
+    ctx2 = exit_context(lane, child, decisions, _Quotes(), parent_cache=parent_cache)
+    assert ctx2 == ctx1
+    assert cid_lookups == ["cid-new"] and id_lookups == ["par-new"]
+
+    # 404 entry in decisions is skipped cleanly and cached as None.
+    only_404 = {"cid-404": decisions["cid-404"]}
+    assert exit_context(lane, child, only_404, _Quotes(), parent_cache=parent_cache) is None
+    assert parent_cache["cid-404"] is None
+
+    # Cyclic replacement raises loudly.
+    cyclic_child = SimpleNamespace(id="cyc-0", replaces="cyc-1", symbol="NVDA", client_order_id="x")
+    with pytest.raises(ValueError, match="Cyclic paper order replacement chain"):
+        exit_context(lane, cyclic_child, decisions, _Quotes())
+
+    # Missing causal quote raises loudly.
+    with pytest.raises(ValueError, match="Owned exit awaits a causal quote"):
+        exit_context(lane, child, decisions, _Quotes(empty=True), parent_cache=parent_cache)
