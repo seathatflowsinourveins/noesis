@@ -1132,7 +1132,37 @@ def _compute_multifeed_conviction_fusion(
     sec_score = max(0.0, _f(enriched.get("sec_catalyst_score"), 0.0))
     sec_pts = min(5.5, sec_score * 1.1) if sec_score > 0.0 else 0.0
 
-    boost = round(min(25.0, trf_pts + opra_pts + news_pts + sec_pts), 2)
+    raw_cf = enriched.get("catalyst_factor")
+    cat_pts = 0.0
+    cat_summary: dict[str, Any] | None = None
+    if raw_cf is not None:
+        if isinstance(raw_cf, Mapping):
+            cf_long = max(0.0, _f(raw_cf.get("long_incentive_score"), 0.0))
+            cf_short = max(0.0, _f(raw_cf.get("short_incentive_score"), 0.0))
+            cf_haircut = min(1.0, max(0.0, _f(raw_cf.get("binary_event_haircut"), 0.0)))
+            cf_blackout = bool(raw_cf.get("event_blackout_active"))
+            cf_cap = _f(raw_cf.get("auto_leverage_multiplier_cap"), 1.0)
+            cf_events = tuple(str(e) for e in (raw_cf.get("active_event_ids") or ()))
+        else:
+            cf_long = max(0.0, float(getattr(raw_cf, "long_incentive_score", 0.0)))
+            cf_short = max(0.0, float(getattr(raw_cf, "short_incentive_score", 0.0)))
+            cf_haircut = min(1.0, max(0.0, float(getattr(raw_cf, "binary_event_haircut", 0.0))))
+            cf_blackout = bool(getattr(raw_cf, "event_blackout_active", False))
+            cf_cap = float(getattr(raw_cf, "auto_leverage_multiplier_cap", 1.0))
+            cf_events = tuple(str(e) for e in (getattr(raw_cf, "active_event_ids", ()) or ()))
+        side_str = str(enriched.get("side") or "").strip().upper()
+        aligned = cf_short if side_str in {"SELL", "SHORT"} else cf_long
+        if cf_events or aligned > 0.0:
+            cat_pts = min(5.0, (aligned / 100.0) * 5.0 * max(0.25, 1.0 - 0.5 * cf_haircut))
+        cat_summary = {
+            "active": cat_pts > 0.0,
+            "score_component": round(cat_pts, 2),
+            "active_event_ids": list(cf_events),
+            "event_blackout_active": cf_blackout,
+            "auto_leverage_multiplier_cap": cf_cap,
+        }
+
+    boost = round(min(25.0, trf_pts + opra_pts + news_pts + sec_pts + cat_pts), 2)
     active_feeds: list[str] = []
     if trf_pts > 0.0:
         active_feeds.append("finra_trf")
@@ -1142,6 +1172,8 @@ def _compute_multifeed_conviction_fusion(
         active_feeds.append("alpaca_news_fiscal_ai")
     if sec_pts > 0.0:
         active_feeds.append("sec_edgar_pit")
+    if cat_pts > 0.0:
+        active_feeds.append("scheduled_catalyst_pit")
 
     summary: dict[str, Any] = {
         "multifeed_conviction_boost": boost,
@@ -1173,6 +1205,8 @@ def _compute_multifeed_conviction_fusion(
             "sec_catalyst_score": round(sec_score, 3),
         },
     }
+    if cat_summary is not None:
+        summary["scheduled_catalyst_pit"] = cat_summary
     return boost, summary
 
 
@@ -3073,6 +3107,8 @@ class ExtremeMoverScanner:
     adv20_cache_path: Path | None = None
     persymbol_summary_parquet_path: Path | None = None
     multi_interval_manifest_path: Path | None = None
+    catalyst_factors: Mapping[str, Any] | None = None
+    catalyst_schedule: Any | None = None
 
     @classmethod
     def from_env(cls, account: str = "ALPACA_PA1", **kw: Any) -> ExtremeMoverScanner:
@@ -4137,15 +4173,67 @@ class ExtremeMoverScanner:
         return bars_map, trf_stats
 
     def scan(
-        self, *, top_k: int = 15, output_path: Path | None = None, now_utc: datetime | None = None
+        self,
+        *,
+        top_k: int = 15,
+        output_path: Path | None = None,
+        now_utc: datetime | None = None,
+        catalyst_factors: Mapping[str, Any] | None = None,
+        catalyst_schedule: Any | None = None,
     ) -> dict[str, Any]:
         """Run whole-market Alpaca SIP/BOATS + FINRA TRF + OPRA + Catalyst scan."""
+        from tier0_sota.catalysts import (
+            CatalystScheduleV1,
+            PrePlannedCatalystFactorV1,
+            assert_catalyst_pit_safe,
+            synthesize_preplanned_catalyst_factor,
+        )
         from tier0_sota.live.paper_farm import (
             build_symbol_24x5_session_presets,
             compute_symbol_min_trailing_pct,
         )
 
         now = now_utc or datetime.now(UTC)
+        scan_as_of_ns = int(now.timestamp() * 1_000_000_000)
+        eff_cat_factors_raw = (
+            catalyst_factors if catalyst_factors is not None else self.catalyst_factors
+        )
+        eff_cat_schedule_raw = (
+            catalyst_schedule if catalyst_schedule is not None else self.catalyst_schedule
+        )
+        resolved_cat_factors: dict[str, PrePlannedCatalystFactorV1] = {}
+        if eff_cat_factors_raw is not None:
+            for raw_sym, raw_cf in eff_cat_factors_raw.items():
+                cf_obj = (
+                    raw_cf
+                    if isinstance(raw_cf, PrePlannedCatalystFactorV1)
+                    else PrePlannedCatalystFactorV1.model_validate(raw_cf)
+                )
+                norm_sym = str(raw_sym).strip().upper()
+                if cf_obj.symbol != norm_sym:
+                    raise ValueError(
+                        f"Catalyst factor symbol {cf_obj.symbol!r} does not match key {norm_sym!r}"
+                    )
+                assert_catalyst_pit_safe(
+                    known_at_ns=cf_obj.known_at_ns,
+                    as_of_ns=scan_as_of_ns,
+                    prewall_enforced=cf_obj.prewall_enforced,
+                    context=f"scanner:{cf_obj.symbol}",
+                )
+                resolved_cat_factors[norm_sym] = cf_obj
+        resolved_cat_schedule: CatalystScheduleV1 | None = None
+        if eff_cat_schedule_raw is not None:
+            resolved_cat_schedule = (
+                eff_cat_schedule_raw
+                if isinstance(eff_cat_schedule_raw, CatalystScheduleV1)
+                else CatalystScheduleV1.model_validate(eff_cat_schedule_raw)
+            )
+            assert_catalyst_pit_safe(
+                known_at_ns=resolved_cat_schedule.as_of_ns,
+                as_of_ns=scan_as_of_ns,
+                prewall_enforced=resolved_cat_schedule.prewall_enforced,
+                context="scanner:catalyst_schedule",
+            )
         sess = eng.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
         weights, symbol_min_trails, weight_meta = load_extreme_mover_calibration(
             self.calibration_manifest_path
@@ -4968,6 +5056,42 @@ class ExtremeMoverScanner:
                 }
             )
 
+        if resolved_cat_factors or resolved_cat_schedule is not None:
+            for row in scored:
+                cand_sym = str(row["symbol"])
+                cf_obj = resolved_cat_factors.get(cand_sym)
+                if cf_obj is None and resolved_cat_schedule is not None:
+                    synth = synthesize_preplanned_catalyst_factor(
+                        symbol=cand_sym,
+                        events=resolved_cat_schedule.events,
+                        as_of_ns=scan_as_of_ns,
+                        prewall_enforced=resolved_cat_schedule.prewall_enforced,
+                    )
+                    if synth.active_event_ids:
+                        cf_obj = synth
+                if cf_obj is not None:
+                    aligned_sc = float(
+                        cf_obj.short_incentive_score
+                        if str(row.get("side") or "").upper() in {"SELL", "SHORT"}
+                        else cf_obj.long_incentive_score
+                    )
+                    pre_boost = (
+                        round(
+                            min(
+                                10.0,
+                                (aligned_sc / 100.0)
+                                * 10.0
+                                * max(0.25, 1.0 - 0.5 * float(cf_obj.binary_event_haircut)),
+                            ),
+                            2,
+                        )
+                        if (cf_obj.active_event_ids or aligned_sc > 0.0)
+                        else 0.0
+                    )
+                    row["score"] = round(_f(row.get("score"), 0.0) + pre_boost, 2)
+                    row["catalyst_pre_topk_boost"] = pre_boost
+                    row["catalyst_factor"] = cf_obj.model_dump(mode="json")
+
         selected = _select_balanced_top_k(scored, top_k)
         selected_syms = [r["symbol"] for r in selected]
         b_map = lookup_alpaca_paper_borrow(selected_syms, self.trading_client, as_of=now)
@@ -5086,6 +5210,10 @@ class ExtremeMoverScanner:
                 reason_parts.append(f"News({int(cat['catalyst_news_24h_count'])})")
             if _f(sec_cat.get("sec_catalyst_score"), 0.0) > 0.0:
                 reason_parts.append(f"SEC({_f(sec_cat['sec_catalyst_score'], 0.0):.1f})")
+            cat_pit_sum = mf_summary.get("scheduled_catalyst_pit")
+            if isinstance(cat_pit_sum, Mapping) and cat_pit_sum.get("active"):
+                cat_pts = _f(cat_pit_sum.get("score_component"), 0.0)
+                reason_parts.append(f"Catalyst(+{cat_pts:.1f})")
             if mf_boost > 0.0:
                 reason_parts.append(f"MultiFeed(+{mf_boost:.1f})")
             reason_parts.append(f"Macro:{regime_substate}")
@@ -5592,18 +5720,62 @@ def blend_scanner_entries_with_conviction(
     top_k: int = 15,
     enforce_prewall: bool = True,
     prefer_etf_proxy: bool = True,
+    catalyst_factors: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fuse live scanner entries with PIT-validated research conviction via conviction.py."""
+    from tier0_sota.catalysts import PrePlannedCatalystFactorV1
     from tier0_sota.conviction import (
         ConvictionSignalInput,
         rank_conviction_universe,
         to_tv_watchlist_conviction_overlay,
     )
 
-    validated = [
-        sig if isinstance(sig, ConvictionSignalInput) else ConvictionSignalInput.model_validate(sig)
-        for sig in conviction_signals
-    ]
+    cf_by_sym: dict[str, PrePlannedCatalystFactorV1] = {}
+    for entry in scanner_entries:
+        if isinstance(entry, Mapping) and entry.get("symbol") and entry.get("catalyst_factor"):
+            sym_k = str(entry["symbol"]).strip().upper()
+            raw_cf = entry["catalyst_factor"]
+            cf_obj = (
+                raw_cf
+                if isinstance(raw_cf, PrePlannedCatalystFactorV1)
+                else PrePlannedCatalystFactorV1.model_validate(raw_cf)
+            )
+            if cf_obj.symbol not in (sym_k, "*"):
+                raise ValueError(
+                    f"Catalyst factor symbol {cf_obj.symbol!r} does not match "
+                    f"entry symbol {sym_k!r}"
+                )
+            cf_by_sym[sym_k] = cf_obj
+    if catalyst_factors is not None:
+        for raw_sym, raw_cf in catalyst_factors.items():
+            if raw_cf is None:
+                continue
+            sym_k = str(raw_sym).strip().upper()
+            cf_obj = (
+                raw_cf
+                if isinstance(raw_cf, PrePlannedCatalystFactorV1)
+                else PrePlannedCatalystFactorV1.model_validate(raw_cf)
+            )
+            if cf_obj.symbol not in (sym_k, "*"):
+                raise ValueError(
+                    f"Catalyst factor symbol {cf_obj.symbol!r} does not match key symbol {sym_k!r}"
+                )
+            cf_by_sym[sym_k] = cf_obj
+
+    validated: list[ConvictionSignalInput] = []
+    for raw_sig in conviction_signals:
+        sig = (
+            raw_sig
+            if isinstance(raw_sig, ConvictionSignalInput)
+            else ConvictionSignalInput.model_validate(raw_sig)
+        )
+        if sig.catalyst_factor is None:
+            cf_match = cf_by_sym.get(sig.symbol) or cf_by_sym.get("*")
+            if cf_match is not None:
+                sig = ConvictionSignalInput.model_validate(
+                    sig.model_dump() | {"catalyst_factor": cf_match}
+                )
+        validated.append(sig)
     ranked = rank_conviction_universe(
         validated,
         scanner_entries=scanner_entries,
