@@ -1251,6 +1251,7 @@ class Guard:
     conviction_score: Decimal | None = None
     realized_vol_annual: Decimal | None = None
     target_vol_annual: Decimal = Decimal("0.20")
+    reconcile_reverse_decision: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -1525,6 +1526,70 @@ class Guard:
         self.on_price(price, session)
         return cand
 
+    def maybe_trigger_extreme_volume_reconcile_reverse(
+        self,
+        req: conviction.ExtremeVolumeReconcileInput,
+        *,
+        now_utc: datetime | None = None,
+        drawdown_breaker: risk.DailyDrawdownBreaker | None = None,
+        rate_budget: risk.ProtectiveExitRateBudget | None = None,
+        now_s: float = 0.0,
+    ) -> tuple[bool, conviction.ExtremeVolumeReconcileDecision, dict[str, Any] | None]:
+        """Evaluate climax reconcile reversal; arm flatten-first reverse only when confirmed."""
+        guard_sym = self.symbol.strip().upper()
+        if req.symbol != guard_sym or req.position_side != self.side:
+            raise ValueError(
+                f"ExtremeVolumeReconcileInput ({req.symbol}/{req.position_side}) does not match "
+                f"Guard ({guard_sym}/{self.side})"
+            )
+        decision = conviction.evaluate_extreme_volume_reconcile_reverse(
+            req,
+            drawdown_breaker=drawdown_breaker,
+            rate_budget=rate_budget,
+            now_s=now_s,
+        )
+        if not (decision.should_reverse and decision.flatten_first):
+            return False, decision, None
+
+        cand = self.flatten_first_climax_reverse(req.current_price, req.session, now_utc=now_utc)
+        if decision.route_type == "INVERSE_HEDGE_ETF":
+            rev_origin = f"INVERSE_HEDGE_{decision.resolved_symbol}"
+        elif decision.route_type == "DIRECT_SHORT_ETB":
+            rev_origin = "DIRECT_SHORT_ETB"
+        else:
+            rev_origin = "DIRECT_LONG_REVERSAL"
+
+        reconcile_meta: dict[str, Any] = {
+            "symbol": decision.symbol,
+            "position_side": decision.position_side,
+            "target_side": decision.target_side,
+            "execution_side": decision.execution_side,
+            "resolved_symbol": decision.resolved_symbol,
+            "reconcile_level_px": float(req.reconcile_level_px),
+            "reconcile_confidence": float(decision.reconcile_confidence),
+            "shrunk_reconcile_hit_rate": float(decision.shrunk_reconcile_hit_rate),
+            "high_conviction_climax": bool(decision.high_conviction_climax),
+            "reverse_route": decision.route_type,
+            "reverse_origin": rev_origin,
+            "reverse_stop_price": float(decision.rule_612_stop_price),
+            "reverse_stop_distance_pct": float(decision.rule_612_stop_distance_pct),
+            "reverse_trailing_policy": decision.reverse_trailing_policy,
+            "flatten_first": True,
+            "unprotected_shares_count": 0,
+            "paper_only": bool(cand.get("paper_only", self.lane.environment == "PAPER")),
+            "live_execution_enabled": bool(cand.get("live_execution_enabled", False)),
+            "reasons": list(decision.reasons),
+        }
+        enriched = dict(cand)
+        enriched["reverse_symbol"] = decision.resolved_symbol
+        enriched["reverse_side"] = decision.execution_side
+        enriched["reverse_origin"] = rev_origin
+        enriched["unprotected_shares_count"] = 0
+        enriched["reconcile_reverse_decision"] = reconcile_meta
+        self.reverse_candidate = enriched
+        self.reconcile_reverse_decision = dict(reconcile_meta)
+        return True, decision, dict(enriched)
+
     def to_position_snapshot(self, session: str) -> dict[str, Any]:
         """Serialize active trailed Paper Farm guard for TV cockpit & FINOS/OpenBB sync."""
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
@@ -1640,6 +1705,11 @@ class Guard:
             "peak_reverse_armed": bool(self.peak_reverse_armed),
             "reverse_trigger_px": reverse_trigger_px,
             "reverse_candidate": dict(self.reverse_candidate) if self.reverse_candidate else None,
+            "reconcile_reverse_decision": (
+                dict(self.reconcile_reverse_decision)
+                if self.reconcile_reverse_decision is not None
+                else None
+            ),
             "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
             "rapid_reentry_cooldown_until": self.reentry_eligible_after_utc,
             "rapid_reentry_ready": self.is_rapid_reentry_ready(),
@@ -6398,6 +6468,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.reverse_flatten = bool(guard.reverse_flatten or prev.reverse_flatten)
     if guard.reverse_candidate is None and prev.reverse_candidate is not None:
         guard.reverse_candidate = dict(prev.reverse_candidate)
+    if guard.reconcile_reverse_decision is None and prev.reconcile_reverse_decision is not None:
+        guard.reconcile_reverse_decision = dict(prev.reconcile_reverse_decision)
     if guard.reentry_eligible_after_utc is None and prev.reentry_eligible_after_utc is not None:
         guard.reentry_eligible_after_utc = prev.reentry_eligible_after_utc
     guard.last_exit_check = max(guard.last_exit_check, prev.last_exit_check)
@@ -6848,6 +6920,7 @@ class PendingReverseCandidate:
     archetype: str = ""
     conviction_stage: str | None = None
     strategy_assignment: PaperLaneEntryPlan | None = None
+    reconcile_reverse_decision: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -6861,6 +6934,11 @@ class PendingReverseCandidate:
                 }
                 if _pending_reverse_is_paper(self)
                 else {}
+            ),
+            "reconcile_reverse_decision": (
+                dict(self.reconcile_reverse_decision)
+                if self.reconcile_reverse_decision is not None
+                else None
             ),
             "source_symbol": self.source_symbol,
             "source_side": self.source_side,
@@ -7170,6 +7248,12 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             if is_conf_scaled_guard
             else (_format_micro_live_origin(rev_origin) if is_micro_guard else rev_origin)
         )
+        raw_reconcile_meta = (
+            raw_cand.get("reconcile_reverse_decision") if isinstance(raw_cand, Mapping) else None
+        ) or prev_guard.reconcile_reverse_decision
+        reconcile_rev_meta = (
+            dict(raw_reconcile_meta) if isinstance(raw_reconcile_meta, Mapping) else None
+        )
         pending_reverses[rev_sym] = PendingReverseCandidate(
             source_symbol=sym,
             source_side=prev_guard.side,
@@ -7199,6 +7283,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 if (is_micro_guard or is_conf_scaled_guard)
                 else ("OWNER_LINEAGE" if is_live_lane else "AUTONOMOUS")
             ),
+            reconcile_reverse_decision=reconcile_rev_meta,
         )
         enqueued_reverses.append(rev_sym)
 
@@ -7655,6 +7740,11 @@ def admit_pending_reverse_on_tick(
         rev_cal_trail = _parse_calibrated_min_trailing_pct(
             _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
         )
+    reconcile_rev_meta = (
+        dict(pending_rev.reconcile_reverse_decision)
+        if isinstance(pending_rev.reconcile_reverse_decision, Mapping)
+        else None
+    )
     guards[eff_sym] = Guard(
         lane,
         cid,
@@ -7670,6 +7760,7 @@ def admit_pending_reverse_on_tick(
         calibrated_min_trailing_pct=rev_cal_trail,
         strategy_assignment=plan,
         entry_origin=effective_origin,
+        reconcile_reverse_decision=reconcile_rev_meta,
     )
     guards[eff_sym].fetch()
     if session == "RTH":

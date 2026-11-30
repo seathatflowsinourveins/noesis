@@ -2511,6 +2511,7 @@ class PaperLaneEntryPlan(BaseModel):
     min_trailing_pct: Decimal = Field(gt=0, le=rk.MAX_STOP_LOSS_PCT)
     qty: int = Field(gt=0)
     auto_leverage: conviction.AutoLeverageResolution | None
+    opportunity_leverage: conviction.MaxAutoLeverageDecision | None = None
     decisive_confidence_score: Decimal | None = None
     decisive_setup_mode: str | None = None
     confidence_tier: str | None = None
@@ -2523,6 +2524,11 @@ class PaperLaneEntryPlan(BaseModel):
 
     def capped_notional_pct(self, base: Decimal) -> Decimal:
         """Only Stage 2 can scale margin; never multiply ETF share count by its beta."""
+        opp = self.opportunity_leverage
+        if opp is not None:
+            if opp.is_leveraged_or_inverse or opp.leverage_stage == "STAGE1_ETF_PROXY":
+                return min(_DEC_ONE, base, opp.single_tranche_notional_pct)
+            return min(_DEC_ONE, opp.single_tranche_notional_pct)
         lev = self.auto_leverage
         if lev and lev.leverage_stage == "STAGE2_VOL_MARGIN":
             return min(
@@ -2670,6 +2676,67 @@ def _paper_scanner_rows(
     return rows
 
 
+def _synthesize_opportunity_signal(
+    *,
+    source: str,
+    side: rk.Side,
+    session: str,
+    row_src: Mapping[str, Any],
+    direct_etb: bool,
+    archetype: str,
+    opportunity: conviction.SymbolOpportunityConfidence,
+) -> conviction.ConvictionSignalInput:
+    """Build a PIT-safe ConvictionSignalInput when only SymbolOpportunityConfidence is passed."""
+    price_src = _parse_optional_decimal(row_src.get("last_price"))
+    entry_px = price_src if price_src is not None and price_src > 0 else Decimal("100")
+    natr_src = _parse_optional_decimal(row_src.get("natr_pct")) or Decimal("0.015")
+    natr_clamped = min(Decimal("0.50"), max(Decimal("0"), natr_src))
+    raw_macro = row_src.get("macro_regime")
+    macro_val: Literal[-1, 0, 1] = (
+        raw_macro
+        if raw_macro in (-1, 0, 1) and not isinstance(raw_macro, bool)
+        else (1 if side == "LONG" else -1)
+    )
+    res_conv = _parse_optional_decimal(row_src.get("research_conviction_score"))
+    if res_conv is None:
+        if opportunity.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+            res_conv = Decimal("85.00")
+        elif opportunity.leverage_tier == "STANDARD_CONVICTION":
+            res_conv = Decimal("70.00")
+        else:
+            res_conv = Decimal("50.00")
+    res_conv = min(Decimal("100"), max(Decimal("0"), res_conv))
+    sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
+    if session == "PRE_MARKET":
+        sess_lit = "PRE_MARKET"
+    elif session == "AFTER_HOURS":
+        sess_lit = "AFTER_HOURS"
+    elif session == "OVERNIGHT":
+        sess_lit = "OVERNIGHT"
+    elif session == "CLOSED":
+        sess_lit = "CLOSED"
+    else:
+        sess_lit = "RTH"
+    return conviction.ConvictionSignalInput(
+        symbol=source,
+        as_of_ns=conviction.PREWALL_CUTOFF_UTC_NS,
+        side=side,
+        session=sess_lit,
+        entry_price=entry_px,
+        natr_pct=natr_clamped,
+        macro_regime=macro_val,
+        stress_vix_level=_parse_optional_decimal(row_src.get("stress_vix_level")),
+        crash_detected=bool(row_src.get("crash_detected", False)),
+        etb_available=direct_etb,
+        research_conviction_score=res_conv,
+        archetype=archetype or "LONG_TERM_CONVICTION_LEADER",
+        realized_vol_annual=_parse_optional_decimal(row_src.get("realized_vol_annual"))
+        or Decimal("0.35"),
+        target_vol_annual=_parse_optional_decimal(row_src.get("target_vol_annual"))
+        or Decimal("0.30"),
+    )
+
+
 def resolve_lane_entry_plan(
     lanes: dict[str, AlpacaPaperLane],
     *,
@@ -2681,6 +2748,7 @@ def resolve_lane_entry_plan(
     archetype: str = "",
     conviction_stage: str | None = None,
     signal: conviction.ConvictionSignalInput | None = None,
+    opportunity: conviction.SymbolOpportunityConfidence | None = None,
     leverage_ceiling: Decimal | None = None,
     ibkr: IbkrPaperAdapter | None = None,
     ibkr_ready: bool = False,
@@ -2751,12 +2819,32 @@ def resolve_lane_entry_plan(
             raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
         if (signal.symbol, signal.side, signal.session) != (source, side, session):
             raise ValueError("Conviction signal does not match requested symbol, side and session")
+    if opportunity is not None and (
+        opportunity.symbol,
+        opportunity.side,
+        opportunity.session,
+    ) != (source, side, session):
+        raise ValueError("Opportunity confidence does not match requested symbol, side and session")
+
+    eff_signal: conviction.ConvictionSignalInput | None = signal
+    if eff_signal is None and opportunity is not None:
+        eff_signal = _synthesize_opportunity_signal(
+            source=source,
+            side=side,
+            session=session,
+            row_src=market_rows.get(source, {}),
+            direct_etb=direct_etb,
+            archetype=archetype,
+            opportunity=opportunity,
+        )
+
+    if eff_signal is not None:
         decision = conviction.resolve_two_stage_auto_leverage(
-            signal, prefer_etf_proxy=prefer_proxy, max_margin_leverage=max_margin
+            eff_signal, prefer_etf_proxy=prefer_proxy, max_margin_leverage=max_margin
         )
         target, effective_side = decision.resolved_symbol, decision.effective_side
         conviction_stage = decision.leverage_stage
-        archetype = archetype or signal.archetype
+        archetype = archetype or eff_signal.archetype
         if target != source:
             origin = f"INVERSE_HEDGE_{target}" if side == "SHORT" else "CONVICTION_LEVERAGED_ENTRY"
     if effective_side == "SHORT" and overnight_short and not use_ibkr:
@@ -2786,6 +2874,7 @@ def resolve_lane_entry_plan(
             return None  # Never apply the underlying NATR to a different instrument.
         raw_natr = signal.natr_pct
     natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
+    selected_lane: AlpacaPaperLane | None = None
     if use_ibkr and ibkr is not None:
         ibkr_equity = ibkr.verified_equity()
         if ibkr_equity is None or ibkr_equity <= 0:
@@ -2793,7 +2882,7 @@ def resolve_lane_entry_plan(
         account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
         equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
     else:
-        lane = select_situation_lane(
+        selected_lane = select_situation_lane(
             available,
             origin=origin,
             archetype=archetype,
@@ -2805,13 +2894,17 @@ def resolve_lane_entry_plan(
             rvol_normalized=row.get("rvol_normalized", row.get("rvol")),
             fallback_index=fallback_index,
         )
-        if lane is None:
+        if selected_lane is None:
             return None
-        account, lane_id, venue = lane.account, lane.profile["lane_id"], lane.venue_profile
+        account, lane_id, venue = (
+            selected_lane.account,
+            selected_lane.profile["lane_id"],
+            selected_lane.venue_profile,
+        )
         equity, risk_pct, notional = (
-            lane.start_equity,
-            lane.profile["risk_per_trade_pct"],
-            lane.profile["max_notional_pct"],
+            selected_lane.start_equity,
+            selected_lane.profile["risk_per_trade_pct"],
+            selected_lane.profile["max_notional_pct"],
         )
     _, schedule = eng.select_pooled_trailing_schedule(natr)
     prof = eng.get_session_protection_profile(session, schedule)
@@ -2835,6 +2928,7 @@ def resolve_lane_entry_plan(
     )
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     leverage = None
+    opp_leverage: conviction.MaxAutoLeverageDecision | None = None
     dec_score: Decimal | None = None
     dec_mode: str | None = None
     dec_conf_tier: str | None = None
@@ -2842,7 +2936,7 @@ def resolve_lane_entry_plan(
     dec_alloc_pct: Decimal | None = None
     dec_risk_pct: Decimal | None = None
     dec_notional_pct: Decimal | None = None
-    if decisive_decision is not None and not use_ibkr:
+    if decisive_decision is not None and not use_ibkr and selected_lane is not None:
         if not bool(decisive_decision.get("admitted", True)):
             return None
         dec_score = _opt_dec(decisive_decision.get("decisive_confidence_score"))
@@ -2853,7 +2947,7 @@ def resolve_lane_entry_plan(
             dyn = resolve_dynamic_confidence_sizing(
                 decisive_decision,
                 environment="PAPER",
-                lane_profile=lane.profile,
+                lane_profile=selected_lane.profile,
                 equity=equity,
             )
             if not dyn["admitted"]:
@@ -2864,9 +2958,9 @@ def resolve_lane_entry_plan(
             dec_risk_pct = risk_pct
             dec_notional_pct = notional
     notional = min(_DEC_ONE, notional * prof.max_notional_scale)
-    if signal is not None:
+    if eff_signal is not None:
         leverage = conviction.resolve_two_stage_auto_leverage(
-            signal.model_copy(
+            eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
             ),
             prefer_etf_proxy=prefer_proxy,
@@ -2878,23 +2972,74 @@ def resolve_lane_entry_plan(
         if leverage_ceiling is not None and leverage.leverage_factor > leverage_ceiling:
             return None
         trail = leverage.beta_scaled_trailing_pct
-    stop = rk.compute_capped_stop_price(
-        limit,
-        effective_side,
-        desired_stop=leverage.rule_612_stop_price if leverage else None,
-        max_loss_pct=prof.initial_max_loss_pct,
-    )
-    qty = (
-        leverage.sized_shares
-        if leverage
-        else rk.size_position_by_risk(
-            equity=equity,
-            entry_price=limit,
-            stop_price=stop,
-            risk_per_trade_pct=risk_pct,
-            max_notional_pct=notional,
+
+    if opportunity is not None and eff_signal is not None:
+        raw_policy = row.get("asset_margin_policy")
+        asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
+        opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
+            eff_signal.model_copy(
+                update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
+            ),
+            opportunity,
+            margin_snapshot=selected_lane.margin_snapshot if selected_lane is not None else None,
+            asset_policy=asset_pol,
+            drawdown_breaker=(
+                ibkr.breaker
+                if use_ibkr and ibkr is not None
+                else (selected_lane.breaker if selected_lane is not None else None)
+            ),
+            rate_budget=None,
+            now_s=now,
+            prefer_etf_proxy=prefer_proxy,
+            base_risk_per_trade_pct=risk_pct,
+            max_risk_per_trade_pct=max(risk_pct, Decimal("0.0090")),
+            base_max_notional_pct=min(_DEC_ONE, notional),
+            max_single_tranche_notional_pct=min(_DEC_ONE, max(notional, prof.max_notional_scale)),
         )
-    )
+        if not opp_leverage.entry_allowed or opp_leverage.sized_shares < 1:
+            return None
+        if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
+            return None
+        leverage = opp_leverage.base_resolution if leverage is None else leverage
+        desired_opp_stop = opp_leverage.rule_612_stop_price
+        if (effective_side == "LONG" and desired_opp_stop >= limit) or (
+            effective_side == "SHORT" and desired_opp_stop <= limit
+        ):
+            desired_opp_stop = None
+        stop = rk.compute_capped_stop_price(
+            limit,
+            effective_side,
+            desired_stop=desired_opp_stop,
+            max_loss_pct=min(prof.initial_max_loss_pct, opp_leverage.session_stop_cap_pct),
+        )
+        qty = min(
+            opp_leverage.sized_shares,
+            rk.size_position_by_risk(
+                equity=equity,
+                entry_price=limit,
+                stop_price=stop,
+                risk_per_trade_pct=opp_leverage.risk_per_trade_pct,
+                max_notional_pct=min(_DEC_ONE, opp_leverage.single_tranche_notional_pct),
+            ),
+        )
+    else:
+        stop = rk.compute_capped_stop_price(
+            limit,
+            effective_side,
+            desired_stop=leverage.rule_612_stop_price if leverage else None,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
+        qty = (
+            leverage.sized_shares
+            if leverage
+            else rk.size_position_by_risk(
+                equity=equity,
+                entry_price=limit,
+                stop_price=stop,
+                risk_per_trade_pct=risk_pct,
+                max_notional_pct=notional,
+            )
+        )
     if qty < 1:
         return None
     return PaperLaneEntryPlan(
@@ -2914,6 +3059,7 @@ def resolve_lane_entry_plan(
         natr_pct=natr,
         qty=qty,
         auto_leverage=leverage,
+        opportunity_leverage=opp_leverage,
         decisive_confidence_score=dec_score,
         decisive_setup_mode=dec_mode,
         confidence_tier=dec_conf_tier,
@@ -3673,6 +3819,11 @@ class AlpacaPaperLane:
             if eff_quality_tier is None:
                 eff_quality_tier = entry_plan.symbol_quality_tier
             notional = entry_plan.capped_notional_pct(notional)
+            if entry_plan.opportunity_leverage is not None:
+                risk_per_trade_pct = min(
+                    rk.DAILY_DRAWDOWN_BREAKER_PCT,
+                    entry_plan.opportunity_leverage.risk_per_trade_pct,
+                )
         if self.environment == "PAPER":
             if confidence_notional_pct is not None:
                 notional = min(

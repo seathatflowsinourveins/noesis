@@ -64,9 +64,18 @@ _NY_TZ = ZoneInfo("America/New_York")
 @lru_cache(maxsize=1)
 def get_xnys_calendar() -> Any:
     """Lazily load and cache the XNYS exchange calendar to avoid import-time overhead."""
+    import warnings
+
     import exchange_calendars as xcals
 
-    return xcals.get_calendar("XNYS")
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=DeprecationWarning,
+            message=r".*DatetimeTZDtype.*",
+            module=r"pandas\.core\.series",
+        )
+        return xcals.get_calendar("XNYS")
 
 
 @lru_cache(maxsize=1)
@@ -4033,6 +4042,589 @@ def build_h111_pit_event_panel(
     return panel, meta
 
 
+def _normalize_mtf_playback_bars(
+    bars_1m: pl.DataFrame,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str,
+    fail_closed_postwall: bool,
+) -> tuple[pl.DataFrame, date]:
+    """Normalize 1m bars schema and enforce strict causal pre-wall t_close_ns boundary."""
+    if bars_1m.height == 0:
+        raise ValueError("bars_1m DataFrame is empty")
+    sym = str(symbol).strip().upper()
+    if not sym:
+        raise ValueError("symbol must be non-empty")
+
+    c = pl.col
+    df = bars_1m
+    if "symbol" in df.columns:
+        df = df.filter(c("symbol").cast(pl.String).str.strip_chars().str.to_uppercase() == sym)
+        if df.height == 0:
+            raise ValueError(f"bars_1m contains no rows for symbol={sym!r}")
+
+    if "t_ns" in df.columns:
+        ts_expr = c("t_ns").cast(pl.Int64).alias("t_ns")
+    elif "timestamp" in df.columns:
+        ts_dtype = df.schema["timestamp"]
+        if isinstance(ts_dtype, pl.Datetime):
+            if ts_dtype.time_zone is None:
+                ts_expr = c("timestamp").dt.replace_time_zone("UTC").dt.epoch("ns").alias("t_ns")
+            else:
+                ts_expr = c("timestamp").dt.convert_time_zone("UTC").dt.epoch("ns").alias("t_ns")
+        elif ts_dtype.is_integer():
+            ts_expr = c("timestamp").cast(pl.Int64).alias("t_ns")
+        else:
+            ts_expr = (
+                c("timestamp")
+                .cast(pl.String)
+                .str.to_datetime(time_zone="UTC")
+                .dt.epoch("ns")
+                .alias("t_ns")
+            )
+    else:
+        raise ValueError("bars_1m must contain 't_ns' or 'timestamp' column")
+
+    ohlcv_exprs: list[pl.Expr] = []
+    for short_k, long_k in (
+        ("o", "open"),
+        ("h", "high"),
+        ("l", "low"),
+        ("c", "close"),
+        ("v", "volume"),
+    ):
+        src = short_k if short_k in df.columns else (long_k if long_k in df.columns else None)
+        if src is None:
+            raise ValueError(f"bars_1m missing required column {short_k!r}/{long_k!r}")
+        ohlcv_exprs.append(c(src).cast(pl.Float64).alias(short_k))
+
+    extra_cols = [c("mean_20d_vol").cast(pl.Float64)] if "mean_20d_vol" in df.columns else []
+    norm = (
+        df.select(pl.lit(sym).alias("symbol"), ts_expr, *ohlcv_exprs, *extra_cols)
+        .sort("t_ns")
+        .unique(subset=["t_ns"], keep="last", maintain_order=True)
+        .with_columns((c("t_ns") + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns"))
+    )
+
+    fin = pl.all_horizontal(c(k).is_finite() for k in ("o", "h", "l", "c", "v"))
+    bad = norm.filter(
+        ~fin
+        | (c("o") <= 0.0)
+        | (c("h") <= 0.0)
+        | (c("l") <= 0.0)
+        | (c("c") <= 0.0)
+        | (c("v") < 0.0)
+        | (c("h") < c("l"))
+    ).height
+    if bad > 0:
+        raise ValueError(f"bars_1m contains {bad} non-finite or invalid OHLCV rows")
+
+    cutoff_d = (
+        assert_pre_wall_date(prewall_cutoff_date)
+        if fail_closed_postwall
+        else parse_iso_date(prewall_cutoff_date)
+    )
+    cutoff_ns = (
+        int(
+            datetime(
+                cutoff_d.year, cutoff_d.month, cutoff_d.day, 23, 59, 59, tzinfo=UTC
+            ).timestamp()
+        )
+        * 1_000_000_000
+        + 999_999_999
+    )
+    if fail_closed_postwall:
+        hard_wall = min(cutoff_ns, DISCOVERY_WALL_UTC_NS)
+        max_close = norm.select(c("t_close_ns").max()).item()
+        if isinstance(max_close, int) and max_close > hard_wall:
+            raise PreWallViolationError(
+                f"Refused post-wall bar close t_close_ns={max_close} > wall={hard_wall}"
+            )
+
+    ts_ny_expr = (
+        pl.from_epoch("t_ns", time_unit="ns")
+        .dt.replace_time_zone("UTC")
+        .dt.convert_time_zone("America/New_York")
+    )
+    norm = norm.with_columns(
+        ts_ny_expr.alias("ts_ny"),
+        ts_ny_expr.dt.date().alias("ny_day"),
+        (
+            ts_ny_expr.dt.hour().cast(pl.Int32) * 60 + ts_ny_expr.dt.minute().cast(pl.Int32) + 1
+        ).alias("close_m"),
+    )
+    day_rth_close = {
+        d: xnys_rth_close_minute_et(d) for d in norm["ny_day"].unique().to_list() if d is not None
+    }
+    norm = norm.with_columns(
+        c("ny_day")
+        .replace_strict(day_rth_close, default=960, return_dtype=pl.Int32)
+        .alias("rth_close_m")
+    ).with_columns(
+        pl.when((c("close_m") >= 241) & (c("close_m") <= 570))
+        .then(pl.lit("PRE_MARKET"))
+        .when((c("close_m") > 570) & (c("close_m") <= c("rth_close_m")))
+        .then(pl.lit("RTH"))
+        .when((c("close_m") > c("rth_close_m")) & (c("close_m") <= 1200))
+        .then(pl.lit("AFTER_HOURS"))
+        .otherwise(pl.lit("CLOSED"))
+        .alias("sess")
+    )
+    return norm, cutoff_d
+
+
+def _attach_causal_mtf_intervals(
+    df: pl.DataFrame,
+) -> tuple[pl.DataFrame, int, float]:
+    """Resample 1m -> 5m/15m/1h/1D via group_by_dynamic(closed='left', label='left') causally."""
+    c = pl.col
+    max_obs_close_ns = int(df.select(c("t_close_ns").max()).item())
+    out = df.sort("t_close_ns").with_columns(
+        c("c").ewm_mean(span=5, adjust=False).alias("ema5_1m"),
+        c("c").ewm_mean(span=13, adjust=False).alias("ema13_1m"),
+    )
+
+    avail_flags: list[bool] = [df.height >= 1]
+    avail_cols: list[pl.Expr] = [pl.lit(1, dtype=pl.Int32)]
+
+    for lbl, every, dur_ns in (
+        ("5m", "5m", 300_000_000_000),
+        ("15m", "15m", 900_000_000_000),
+        ("1h", "1h", 3_600_000_000_000),
+    ):
+        iv = (
+            df.sort("ts_ny")
+            .group_by_dynamic("ts_ny", every=every, closed="left", label="left")
+            .agg(
+                c("ny_day").first().alias(f"iv_day_{lbl}"),
+                c("o").first().alias(f"o_{lbl}"),
+                c("c").last().alias(f"c_{lbl}"),
+            )
+            .with_columns(
+                (c("ts_ny").dt.epoch("ns") + pl.lit(dur_ns, dtype=pl.Int64)).alias(
+                    f"iv_close_ns_{lbl}"
+                )
+            )
+            .filter(c(f"iv_close_ns_{lbl}") <= max_obs_close_ns)
+            .sort(f"iv_close_ns_{lbl}")
+            .with_columns(
+                c(f"c_{lbl}").ewm_mean(span=5, adjust=False).alias(f"ema5_{lbl}"),
+                c(f"c_{lbl}").ewm_mean(span=13, adjust=False).alias(f"ema13_{lbl}"),
+            )
+            .select(
+                f"iv_close_ns_{lbl}",
+                f"iv_day_{lbl}",
+                f"o_{lbl}",
+                f"c_{lbl}",
+                f"ema5_{lbl}",
+                f"ema13_{lbl}",
+            )
+        )
+        avail_flags.append(iv.height >= 1)
+        if iv.height > 0:
+            out = out.join_asof(
+                iv,
+                left_on="t_close_ns",
+                right_on=f"iv_close_ns_{lbl}",
+                strategy="backward",
+            )
+        else:
+            out = out.with_columns(
+                pl.lit(None, dtype=pl.Int64).alias(f"iv_close_ns_{lbl}"),
+                pl.lit(None, dtype=pl.Date).alias(f"iv_day_{lbl}"),
+                pl.lit(None, dtype=pl.Float64).alias(f"o_{lbl}"),
+                pl.lit(None, dtype=pl.Float64).alias(f"c_{lbl}"),
+                pl.lit(None, dtype=pl.Float64).alias(f"ema5_{lbl}"),
+                pl.lit(None, dtype=pl.Float64).alias(f"ema13_{lbl}"),
+            )
+        avail_cols.append(
+            (c(f"iv_close_ns_{lbl}").is_not_null() & (c(f"iv_day_{lbl}") == c("ny_day"))).cast(
+                pl.Int32
+            )
+        )
+
+    max_day = df.select(c("ny_day").max()).item()
+    iv_1d = (
+        df.sort("ts_ny")
+        .group_by_dynamic("ts_ny", every="1d", closed="left", label="left")
+        .agg(
+            c("ny_day").first().alias("iv_day_1D"),
+            c("c").last().alias("c_1D"),
+            c("t_close_ns").max().alias("iv_close_ns_1D"),
+            c("close_m").max().alias("_max_cm_1D"),
+            c("rth_close_m").max().alias("_rth_cm_1D"),
+        )
+        .filter((c("iv_day_1D") < max_day) | (c("_max_cm_1D") >= c("_rth_cm_1D")))
+        .sort("iv_close_ns_1D")
+        .select("iv_close_ns_1D", "iv_day_1D", "c_1D")
+    )
+    avail_flags.append(iv_1d.height >= 1)
+    if iv_1d.height > 0:
+        out = out.join_asof(
+            iv_1d,
+            left_on="t_close_ns",
+            right_on="iv_close_ns_1D",
+            strategy="backward",
+            allow_exact_matches=False,
+        )
+    else:
+        out = out.with_columns(
+            pl.lit(None, dtype=pl.Int64).alias("iv_close_ns_1D"),
+            pl.lit(None, dtype=pl.Date).alias("iv_day_1D"),
+            pl.lit(None, dtype=pl.Float64).alias("c_1D"),
+        )
+    avail_cols.append(c("iv_close_ns_1D").is_not_null().cast(pl.Int32))
+
+    out = out.with_columns(pl.sum_horizontal(avail_cols).alias("_sess_iv_avail"))
+    iv_count = sum(1 for flag in avail_flags if flag)
+    sess_med_raw = out.select(c("_sess_iv_avail").median()).item()
+    sess_med = float(sess_med_raw) if sess_med_raw is not None else float(iv_count)
+    return out, int(iv_count), round(sess_med, 4)
+
+
+def _add_causal_playback_features(df: pl.DataFrame) -> pl.DataFrame:
+    """Compute strictly causal ToD RVOL, bar_vol_ratio, NATR, VWAP, and 1m-1h alignment."""
+    c = pl.col
+    has_base = "mean_20d_vol" in df.columns
+    if not has_base:
+        day_vols = (
+            df.group_by("ny_day")
+            .agg(c("v").sum().alias("_day_v"))
+            .sort("ny_day")
+            .with_columns(
+                c("_day_v").shift(1).rolling_mean(20, min_samples=1).alias("mean_20d_vol")
+            )
+            .select("ny_day", "mean_20d_vol")
+        )
+        df = df.join(day_vols, on="ny_day", how="left")
+
+    grp = ["ny_day", "sess"]
+    is_open = (c("close_m") == RTH_OPEN_AUCTION_CLOSE_M).cast(pl.Float64)
+    tp = (c("h") + c("l") + c("c")) / 3.0
+    prev_c = c("c").shift(1).fill_null(c("o"))
+    tr = pl.max_horizontal(
+        c("h") - c("l"),
+        (c("h") - prev_c).abs(),
+        (c("l") - prev_c).abs(),
+    )
+
+    out = df.sort("t_ns").with_columns(
+        pl.int_range(0, pl.len()).over(grp).cast(pl.Float64).alias("_rv_idx"),
+        c("v").cum_sum().over(grp).alias("_rv_cum"),
+        c("v").rolling_sum(5, min_samples=1).over(grp).alias("_rv_rec5"),
+        (c("v") * is_open).cum_sum().shift(5).over(grp).fill_null(0.0).alias("_rv_open_v"),
+        is_open.cum_sum().shift(5).over(grp).fill_null(0.0).alias("_rv_open_n"),
+        c("v").cum_sum().over("ny_day").alias("_rv_day_cum"),
+        (tp * c("v")).cum_sum().over("ny_day").alias("_cum_pv"),
+        c("o").first().over("ny_day").alias("day_open"),
+        c("v").shift(1).rolling_mean(20, min_samples=1).alias("_v_mean20_prior"),
+        c("v").shift(1).rolling_std(20, min_samples=2).alias("_v_std20_prior"),
+        tr.rolling_mean(14, min_samples=1).alias("atr14"),
+    )
+
+    prior_n = c("_rv_idx") - 4.0
+    prior_v = c("_rv_cum") - c("_rv_rec5")
+    excl = (
+        (c("sess") == "RTH")
+        & (prior_n >= 3.0)
+        & (c("_rv_open_n") >= 1.0)
+        & ((prior_n - c("_rv_open_n")) >= 2.0)
+    )
+    prior_v_x = pl.when(excl).then(prior_v - c("_rv_open_v")).otherwise(prior_v)
+    prior_n_x = pl.when(excl).then(prior_n - c("_rv_open_n")).otherwise(prior_n)
+    early_prior = c("_rv_cum") - c("v")
+    expected = tod_expected_volume_fraction_expr(c("close_m"), c("sess"), rth_close_m=960)
+
+    out = out.with_columns(
+        pl.when(c("_rv_idx") >= 5.0)
+        .then(
+            pl.when(prior_v_x > 0.0)
+            .then((c("_rv_rec5") / 5.0) / (prior_v_x / prior_n_x))
+            .otherwise(0.0)
+        )
+        .when(c("_rv_idx") >= 1.0)
+        .then(pl.when(early_prior > 0.0).then(c("v") / (early_prior / c("_rv_idx"))).otherwise(0.0))
+        .otherwise(pl.when(c("v") > 0.0).then(1.5).otherwise(0.0))
+        .alias("rvol_same_session"),
+        pl.when(
+            (c("_rv_day_cum") > 0.0)
+            & c("mean_20d_vol").is_not_null()
+            & (c("mean_20d_vol") > 0.0)
+            & (c("sess") != "CLOSED")
+        )
+        .then((c("_rv_day_cum") / c("mean_20d_vol")) / expected)
+        .otherwise(0.0)
+        .alias("tod_rvol"),
+        pl.when(c("_rv_day_cum") > 0.0)
+        .then(c("_cum_pv") / c("_rv_day_cum"))
+        .otherwise(c("c"))
+        .alias("vwap"),
+        ((c("c") / c("day_open").clip(lower_bound=1e-6) - 1.0) * 100.0).alias("move_from_open_pct"),
+        pl.when(c("_v_mean20_prior").is_not_null() & (c("_v_mean20_prior") > 0.0))
+        .then(c("v") / c("_v_mean20_prior"))
+        .otherwise(1.0)
+        .alias("bar_vol_ratio"),
+        pl.when(c("_v_std20_prior").is_not_null() & (c("_v_std20_prior") > 1e-6))
+        .then((c("v") - c("_v_mean20_prior")) / c("_v_std20_prior"))
+        .otherwise(0.0)
+        .alias("vol_zscore"),
+        (c("atr14") / c("c").clip(lower_bound=1e-6)).clip(lower_bound=1e-4).alias("natr_frac"),
+    )
+
+    out = out.with_columns(
+        pl.when(c("tod_rvol") > 0.0)
+        .then(c("tod_rvol"))
+        .otherwise(c("rvol_same_session"))
+        .alias("eff_tod_rvol"),
+    )
+
+    bull_dir = c("move_from_open_pct") >= 0.0
+    v_1m = (
+        pl.when(bull_dir)
+        .then((c("c") > c("vwap")) & (c("ema5_1m") >= c("ema13_1m")))
+        .otherwise((c("c") < c("vwap")) & (c("ema5_1m") <= c("ema13_1m")))
+        .cast(pl.Int32)
+    )
+    iv_votes: list[pl.Expr] = [v_1m]
+    for lbl in ("5m", "15m", "1h"):
+        iv_ok = c(f"iv_close_ns_{lbl}").is_not_null()
+        v_iv = (
+            pl.when(~iv_ok)
+            .then(0)
+            .when(bull_dir)
+            .then(
+                (c(f"c_{lbl}") > c("vwap"))
+                & ((c(f"ema5_{lbl}") >= c(f"ema13_{lbl}")) | (c(f"c_{lbl}") > c(f"o_{lbl}")))
+            )
+            .otherwise(
+                (c(f"c_{lbl}") < c("vwap"))
+                & ((c(f"ema5_{lbl}") <= c(f"ema13_{lbl}")) | (c(f"c_{lbl}") < c(f"o_{lbl}")))
+            )
+            .cast(pl.Int32)
+        )
+        iv_votes.append(v_iv)
+
+    return out.with_columns(pl.sum_horizontal(iv_votes).alias("mtf_1m_1h"))
+
+
+def _simulate_causal_forward_mfe(
+    *,
+    start_idx: int,
+    end_idx_excl: int,
+    entry_px: float,
+    side_sign: int,
+    stop_pct: float,
+    highs: np.ndarray,
+    lows: np.ndarray,
+) -> tuple[float, bool]:
+    """Measure strictly forward (j > start_idx) MFE in R and Rule-612 stop survival."""
+    risk_px = max(1e-6, entry_px * stop_pct)
+    stop_px = entry_px * (1.0 - stop_pct) if side_sign > 0 else entry_px * (1.0 + stop_pct)
+    max_fav_r = 0.0
+    survived = True
+    for j in range(start_idx + 1, end_idx_excl):
+        hj = float(highs[j])
+        lj = float(lows[j])
+        if (side_sign > 0 and lj <= stop_px) or (side_sign < 0 and hj >= stop_px):
+            survived = False
+            break
+        fav_r = ((hj - entry_px) / risk_px) if side_sign > 0 else ((entry_px - lj) / risk_px)
+        if fav_r > max_fav_r:
+            max_fav_r = fav_r
+    return max(0.0, max_fav_r), survived
+
+
+def evaluate_symbol_mtf_volume_playback(
+    bars_1m: pl.DataFrame,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str = "2026-10-15",
+    min_early_vol_ratio: float = 3.5,
+    premarket_min_vol_ratio: float = 3.0,
+    climax_vol_ratio: float = 3.5,
+    min_wick_rejection: float = 0.35,
+    min_extension_natr: float = 2.0,
+    fail_closed_postwall: bool = True,
+) -> dict[str, Any]:
+    """Evaluate causal Polars MTF (1m/5m/15m/1h/1D) ignition & climax-reconcile playback."""
+    norm, cutoff_d = _normalize_mtf_playback_bars(
+        bars_1m,
+        symbol=symbol,
+        prewall_cutoff_date=prewall_cutoff_date,
+        fail_closed_postwall=fail_closed_postwall,
+    )
+    mtf_df, intervals_available_count, intervals_available_session_median = (
+        _attach_causal_mtf_intervals(norm)
+    )
+    feat = _add_causal_playback_features(mtf_df)
+
+    opens = feat["o"].to_numpy().astype(float)
+    highs = feat["h"].to_numpy().astype(float)
+    lows = feat["l"].to_numpy().astype(float)
+    closes = feat["c"].to_numpy().astype(float)
+    vwaps = feat["vwap"].to_numpy().astype(float)
+    ema5_1m = feat["ema5_1m"].to_numpy().astype(float)
+    ema5_5m = feat["ema5_5m"].fill_null(feat["ema5_1m"]).to_numpy().astype(float)
+    natrs = feat["natr_frac"].to_numpy().astype(float)
+    bvrs = feat["bar_vol_ratio"].to_numpy().astype(float)
+    tod_rvols = feat["eff_tod_rvol"].to_numpy().astype(float)
+    mfos = feat["move_from_open_pct"].to_numpy().astype(float)
+    mtf_votes = feat["mtf_1m_1h"].to_numpy().astype(int)
+    close_ms = feat["close_m"].to_numpy().astype(int)
+    sess_list = feat["sess"].to_list()
+    day_list = feat["ny_day"].to_list()
+
+    n = feat.height
+    day_end_idx: dict[Any, int] = {}
+    for idx, d_val in enumerate(day_list):
+        day_end_idx[d_val] = idx + 1
+
+    ign_mfes: list[float] = []
+    ign_survivals: list[bool] = []
+    pm_ign_count = 0
+    early_rth_ign_count = 0
+    last_ign_idx = -100
+
+    rec_mfes: list[float] = []
+    rec_hits: list[bool] = []
+    last_rec_idx = -100
+
+    for i in range(n):
+        d_i = day_list[i]
+        d_end = day_end_idx[d_i]
+        if i + 1 >= d_end:
+            continue
+
+        sess_i = str(sess_list[i])
+        cm_i = int(close_ms[i])
+        mfo_abs = abs(float(mfos[i]))
+        bvr_i = float(bvrs[i])
+        tod_i = float(tod_rvols[i])
+        mtf_i = int(mtf_votes[i])
+        stop_pct_i = 0.0150 if sess_i == "PRE_MARKET" else 0.0200
+
+        # 1. Early-stage extreme-volume ignition (PRE_MARKET or EARLY_RTH 09:30-10:30 ET)
+        pm_ign = (
+            sess_i == "PRE_MARKET"
+            and (bvr_i >= float(premarket_min_vol_ratio) or tod_i >= 2.0)
+            and mfo_abs >= 1.5
+            and mtf_i >= 3
+        )
+        early_rth_ign = (
+            sess_i == "RTH"
+            and 570 < cm_i <= 630
+            and ((tod_i >= 1.5 and bvr_i >= float(min_early_vol_ratio)) or tod_i >= 2.0)
+            and mfo_abs >= 1.5
+            and mtf_i >= 3
+        )
+        if (pm_ign or early_rth_ign) and (i - last_ign_idx >= 5):
+            side_sign = 1 if mfos[i] >= 0.0 else -1
+            mfe_r, survived = _simulate_causal_forward_mfe(
+                start_idx=i,
+                end_idx_excl=d_end,
+                entry_px=float(closes[i]),
+                side_sign=side_sign,
+                stop_pct=stop_pct_i,
+                highs=highs,
+                lows=lows,
+            )
+            ign_mfes.append(mfe_r)
+            ign_survivals.append(survived)
+            if pm_ign:
+                pm_ign_count += 1
+            else:
+                early_rth_ign_count += 1
+            last_ign_idx = i
+
+        # 2. Extreme-volume climax reconcile-point detection (0-3 bars confirm)
+        if (i - last_rec_idx >= 5) and bvr_i >= float(climax_vol_ratio):
+            oi, hi, li, ci = float(opens[i]), float(highs[i]), float(lows[i]), float(closes[i])
+            rng = hi - li
+            vw_i = max(1e-6, float(vwaps[i]))
+            natr_i = float(natrs[i])
+            if rng > 0.0:
+                ext_bull = (hi - vw_i) / vw_i
+                ext_bear = (vw_i - li) / vw_i
+                upper_wick = (hi - max(oi, ci)) / rng
+                lower_wick = (min(oi, ci) - li) / rng
+                ext_req_natr = float(min_extension_natr) * natr_i
+                ext_req_2r = 2.0 * stop_pct_i
+
+                bull_climax = (
+                    ext_bull >= ext_req_natr or ext_bull >= ext_req_2r
+                ) and upper_wick >= float(min_wick_rejection)
+                bear_climax = (
+                    ext_bear >= ext_req_natr or ext_bear >= ext_req_2r
+                ) and lower_wick >= float(min_wick_rejection)
+                rev_sign = -1 if bull_climax else (1 if bear_climax else 0)
+                if rev_sign != 0:
+                    max_off = min(3, (d_end - 1) - i)
+                    brk_idx: int | None = None
+                    for off in range(0, max_off + 1):
+                        k = i + off
+                        ck = float(closes[k])
+                        ok = float(opens[k])
+                        vw_k = float(vwaps[k])
+                        e1_k = float(ema5_1m[k])
+                        e5_k = float(ema5_5m[k])
+                        if rev_sign == -1:
+                            reconcile_brk = (ck < ok or ck < ci) and (
+                                (off > 0 and ck < li) or ck < e1_k or ck < e5_k or ck < vw_k
+                            )
+                        else:
+                            reconcile_brk = (ck > ok or ck > ci) and (
+                                (off > 0 and ck > hi) or ck > e1_k or ck > e5_k or ck > vw_k
+                            )
+                        if reconcile_brk and (k + 1 < d_end):
+                            brk_idx = k
+                            break
+                    if brk_idx is not None:
+                        brk_stop_pct = 0.0150 if str(sess_list[brk_idx]) == "PRE_MARKET" else 0.0200
+                        rec_mfe, _ = _simulate_causal_forward_mfe(
+                            start_idx=brk_idx,
+                            end_idx_excl=d_end,
+                            entry_px=float(closes[brk_idx]),
+                            side_sign=rev_sign,
+                            stop_pct=brk_stop_pct,
+                            highs=highs,
+                            lows=lows,
+                        )
+                        rec_mfes.append(rec_mfe)
+                        rec_hits.append(rec_mfe >= 1.0)
+                        last_rec_idx = brk_idx
+
+    n_ign = len(ign_mfes)
+    n_rec = len(rec_mfes)
+    return {
+        "symbol": str(symbol).strip().upper(),
+        "prewall_cutoff_date": cutoff_d.isoformat(),
+        "intervals_available_count": intervals_available_count,
+        "intervals_available_session_median": intervals_available_session_median,
+        "n_ignition_events": n_ign,
+        "n_reconcile_events": n_rec,
+        "ignition_1r_hit_rate": (
+            round(sum(1 for m in ign_mfes if m >= 1.0) / n_ign, 4) if n_ign else 0.0
+        ),
+        "ignition_2r_hit_rate": (
+            round(sum(1 for m in ign_mfes if m >= 2.0) / n_ign, 4) if n_ign else 0.0
+        ),
+        "ignition_3r_hit_rate": (
+            round(sum(1 for m in ign_mfes if m >= 3.0) / n_ign, 4) if n_ign else 0.0
+        ),
+        "ignition_stop_survival_rate": round(sum(1 for s in ign_survivals if s) / n_ign, 4)
+        if n_ign
+        else 0.0,
+        "reconcile_reversal_hit_rate": round(sum(1 for h in rec_hits if h) / n_rec, 4)
+        if n_rec
+        else 0.0,
+        "median_ignition_mfe_r": round(float(np.median(ign_mfes)), 4) if n_ign else 0.0,
+        "median_reconcile_mfe_r": round(float(np.median(rec_mfes)), 4) if n_rec else 0.0,
+        "premarket_ignition_events": pm_ign_count,
+        "early_rth_ignition_events": early_rth_ign_count,
+        "scarcity_flag": bool(n_ign < 8 or intervals_available_count < 3),
+    }
+
+
 __all__ = [
     "BAR_DURATION_NS",
     "CATEGORY_TO_ENGINE_ARCHETYPE",
@@ -4081,6 +4673,7 @@ __all__ = [
     "df_to_equity_and_bars",
     "evaluate_early_mover_detection",
     "evaluate_early_mover_weights",
+    "evaluate_symbol_mtf_volume_playback",
     "extract_causal_intraday_mover_features",
     "fit_causal_gbdt_ranker_with_shap",
     "generate_upstream_reversal_signals",
