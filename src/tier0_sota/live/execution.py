@@ -68,13 +68,16 @@ from tier0_sota.live.paper_farm import (
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
     default_live_manifest_dir,
+    has_causal_structural_trigger,
     is_causal_neutral_admission,
     is_live_micro_1share_enabled,
     is_micro_live_origin,
+    load_adverse_selection_tca_map,
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
     resolve_lane_entry_plan,
+    resolve_mtf_sync_context,
     select_short_or_inverse_fallback,
     select_situation_lane,
 )
@@ -519,28 +522,253 @@ STREAM_END_GRACE_SECS = 1.0
 STOP_REPLACE_MIN_INTERVAL_SECS = 1.0
 
 
-def _lane_reentry_cooldown_secs(lane: AlpacaPaperLane | None) -> float:
-    """Per-lane re-entry cooldown; LIVE lanes always enforce RAPID_REENTRY_COOLDOWN_SECS (60s)."""
-    if lane is None or lane.environment == "LIVE":
+def _is_single_share_qty(qty: int | Decimal | None) -> bool:
+    if qty is None or isinstance(qty, bool):
+        return False
+    try:
+        return Decimal(str(qty)) == Decimal("1")
+    except InvalidOperation:
+        return False
+
+
+def _lane_reentry_cooldown_secs(
+    lane: AlpacaPaperLane | None,
+    *,
+    exit_in_profit: bool = False,
+    qty: int | Decimal | None = None,
+) -> float:
+    """Asymmetric re-entry cooldown: fast on winners, strict cooldown on losers/adverse cuts."""
+    if lane is None:
         return RAPID_REENTRY_COOLDOWN_SECS
-    raw = lane.profile.get("reentry_cooldown_secs", RAPID_REENTRY_COOLDOWN_SECS)
+    if lane.environment == "LIVE":
+        if exit_in_profit and is_live_micro_1share_enabled() and _is_single_share_qty(qty):
+            raw_win = lane.profile.get("winner_reentry_cooldown_secs", 15.0)
+            try:
+                win_secs = float(raw_win)
+            except (TypeError, ValueError):
+                return 15.0
+            return win_secs if math.isfinite(win_secs) and win_secs >= 0.0 else 15.0
+        return RAPID_REENTRY_COOLDOWN_SECS
+    key = "winner_reentry_cooldown_secs" if exit_in_profit else "reentry_cooldown_secs"
+    default = (
+        float(lane.profile.get("reentry_cooldown_secs", RAPID_REENTRY_COOLDOWN_SECS))
+        if exit_in_profit
+        else RAPID_REENTRY_COOLDOWN_SECS
+    )
+    raw = lane.profile.get(key, default)
     try:
         secs = float(raw)
     except (TypeError, ValueError):
-        return RAPID_REENTRY_COOLDOWN_SECS
-    return secs if math.isfinite(secs) and secs >= 0.0 else RAPID_REENTRY_COOLDOWN_SECS
+        return default
+    return secs if math.isfinite(secs) and secs >= 0.0 else default
 
 
-def _lane_trailing_modify_cadence_secs(lane: AlpacaPaperLane | None) -> float:
-    """Per-lane stop-replace cadence; LIVE lanes always enforce STOP_REPLACE_MIN_INTERVAL_SECS."""
-    if lane is None or lane.environment == "LIVE":
+def _lane_trailing_modify_cadence_secs(
+    lane: AlpacaPaperLane | None,
+    *,
+    qty: int | Decimal | None = None,
+) -> float:
+    """Sub-second paper trailing cadence; LIVE qty==1 uses 0.50s strictly when micro enabled."""
+    if lane is None:
         return STOP_REPLACE_MIN_INTERVAL_SECS
+    if lane.environment == "LIVE":
+        if is_live_micro_1share_enabled() and _is_single_share_qty(qty):
+            raw_micro = lane.profile.get("micro_live_trailing_modify_cadence_secs", 0.50)
+            try:
+                micro_secs = float(raw_micro)
+            except (TypeError, ValueError):
+                return 0.50
+            return micro_secs if math.isfinite(micro_secs) and micro_secs > 0.0 else 0.50
+        raw_live = lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS)
+        try:
+            live_secs = float(raw_live)
+        except (TypeError, ValueError):
+            return STOP_REPLACE_MIN_INTERVAL_SECS
+        return (
+            live_secs
+            if math.isfinite(live_secs) and live_secs > 0.0
+            else STOP_REPLACE_MIN_INTERVAL_SECS
+        )
     raw = lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS)
     try:
         secs = float(raw)
     except (TypeError, ValueError):
         return STOP_REPLACE_MIN_INTERVAL_SECS
     return secs if math.isfinite(secs) and secs > 0.0 else STOP_REPLACE_MIN_INTERVAL_SECS
+
+
+PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM = 200
+PASSIVE_ENTRY_COLLAR_MAX_PCT = Decimal("0.0010")
+ADVERSE_WATCH_ENTRY_COLLAR_MAX_PCT = Decimal("0.0005")
+PASSIVE_ENTRY_REPEG_MAX_ATTEMPTS = 3
+PASSIVE_ENTRY_REPEG_CADENCE_SECS = 1.0
+
+
+def unused_entry_modify_rpm_headroom(lane: AlpacaPaperLane, now_s: float | None = None) -> int:
+    """Unused entry/modify RPM headroom outside the protected 10% exit reserve."""
+    now = time.time() if now_s is None else now_s
+    rb = lane.rate_budget
+    entry_budget = max(0, int(rb.max_rpm) - int(rb.exit_reserve_rpm))
+    cutoff = now - 60.0
+    with lane._budget_lock:
+        used = sum(1 for ts in rb._timestamps if ts > cutoff)
+    return max(0, entry_budget - used)
+
+
+def compute_passive_first_entry_limit(
+    bid: Decimal,
+    ask: Decimal,
+    *,
+    side: risk.Side,
+    session: str,
+    max_collar_pct: Decimal = PASSIVE_ENTRY_COLLAR_MAX_PCT,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return ``(passive_initial_limit, hard_session_limit, passive_collar_pct)``."""
+    prof = engine.get_session_protection_profile(session)
+    session_collar = prof.limit_collar_pct if session != "RTH" else RTH_ENTRY_COLLAR_PCT
+    ref_px = ask if side == "LONG" else bid
+    hard_limit = engine.compute_collared_entry_limit_price(ref_px, side, session_collar)
+    passive_collar = min(max_collar_pct, session_collar)
+    mid = (bid + ask) / Decimal("2")
+    raw_passive = engine.compute_collared_entry_limit_price(mid, side, passive_collar)
+    passive_limit = min(hard_limit, raw_passive) if side == "LONG" else max(hard_limit, raw_passive)
+    return passive_limit, hard_limit, passive_collar
+
+
+@dataclass
+class PendingEntryRepeg:
+    """Bounded passive-first entry limit re-pegger (max 3 re-pegs at 1.0s cadence)."""
+
+    lane: AlpacaPaperLane
+    symbol: str
+    side: risk.Side
+    client_order_id: str
+    broker_order_id: str
+    session: str
+    initial_limit_price: Decimal
+    current_limit_price: Decimal
+    hard_limit_price: Decimal
+    qty: int = 1
+    repeg_count: int = 0
+    max_repegs: int = PASSIVE_ENTRY_REPEG_MAX_ATTEMPTS
+    cadence_secs: float = PASSIVE_ENTRY_REPEG_CADENCE_SECS
+    last_repeg_mono: float = 0.0
+    completed: bool = False
+    passive_filled: bool = False
+
+
+def reconcile_pending_entry_repeg(
+    repeg: PendingEntryRepeg,
+    *,
+    data: Any,
+    feed: DataFeed,
+    now_mono: float | None = None,
+    now_s: float | None = None,
+) -> str:
+    """Advance one working passive entry order up to 3 bounded steps within hard collar."""
+    if repeg.completed:
+        return "COMPLETED"
+    repeg.lane.assert_integrity()
+    if repeg.lane.environment == "LIVE":
+        if os.environ.get("LIVE_EXECUTION_ENABLED", "false").lower() != "false":
+            raise PermissionError("Refused entry re-peg when LIVE_EXECUTION_ENABLED is not false")
+        if int(repeg.qty) != MICRO_LIVE_MAX_QTY:
+            repeg.completed = True
+            return "LIVE_QTY_CAP_REFUSED"
+    broker = repeg.lane.trading_client
+    try:
+        order = broker.get_order_by_id(repeg.broker_order_id)
+    except APIError as exc:
+        if exc.status_code in (404, 422):
+            repeg.completed = True
+            return "ORDER_MISSING"
+        raise
+    status = _enum_text(getattr(order, "status", ""))
+    if status == "filled":
+        repeg.completed = True
+        if repeg.repeg_count == 0 or (
+            repeg.current_limit_price < repeg.hard_limit_price
+            if repeg.side == "LONG"
+            else repeg.current_limit_price > repeg.hard_limit_price
+        ):
+            repeg.passive_filled = True
+            repeg.lane.counters["passive_entry_fills"] = (
+                repeg.lane.counters.get("passive_entry_fills", 0) + 1
+            )
+        return "FILLED"
+    if status in TERMINAL:
+        repeg.completed = True
+        return "TERMINAL"
+    if status in {"pending_new", "pending_replace", "pending_cancel"}:
+        return "PENDING_REPLACE"
+    if repeg.repeg_count >= repeg.max_repegs:
+        repeg.completed = True
+        return "MAX_REPEGS_REACHED"
+    now_m = time.monotonic() if now_mono is None else now_mono
+    if now_m - repeg.last_repeg_mono < repeg.cadence_secs:
+        return "CADENCE_WAIT"
+    now_epoch = time.time() if now_s is None else now_s
+    if unused_entry_modify_rpm_headroom(repeg.lane, now_s=now_epoch) < (
+        PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM
+    ):
+        return "LOW_HEADROOM"
+    if not repeg.lane.rate_budget.try_consume(now_epoch, is_exit=False):
+        return "RATE_LIMITED"
+    next_step = repeg.repeg_count + 1
+    target_limit = repeg.hard_limit_price
+    if next_step < repeg.max_repegs:
+        try:
+            quotes = data.get_stock_latest_quote(
+                StockLatestQuoteRequest(symbol_or_symbols=repeg.symbol, feed=feed)
+            )
+            quote = quotes.get(repeg.symbol) if isinstance(quotes, Mapping) else None
+            bid = _parse_positive_decimal(getattr(quote, "bid_price", None))
+            ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
+        except Exception:
+            bid = ask = None
+        frac = Decimal(next_step) / Decimal(repeg.max_repegs)
+        anchor = (
+            repeg.hard_limit_price
+            if bid is None or ask is None or bid > ask
+            else (
+                min(repeg.hard_limit_price, ask)
+                if repeg.side == "LONG"
+                else max(repeg.hard_limit_price, bid)
+            )
+        )
+        raw_step = repeg.initial_limit_price + (anchor - repeg.initial_limit_price) * frac
+        target_limit = risk.quantize_rule_612(raw_step, side=repeg.side, is_stop=False)
+    if repeg.side == "LONG":
+        target_limit = min(repeg.hard_limit_price, max(repeg.current_limit_price, target_limit))
+    else:
+        target_limit = max(repeg.hard_limit_price, min(repeg.current_limit_price, target_limit))
+    if target_limit == repeg.current_limit_price and next_step == repeg.max_repegs:
+        target_limit = repeg.hard_limit_price
+    if target_limit == repeg.current_limit_price:
+        repeg.repeg_count = next_step
+        repeg.last_repeg_mono = now_m
+        if repeg.repeg_count >= repeg.max_repegs:
+            repeg.completed = True
+        return "NOOP_UNCHANGED"
+    try:
+        replaced = repeg.lane.broker_replace(
+            repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
+        )
+    except APIError as exc:
+        if exc.status_code in (404, 422):
+            repeg.completed = True
+            return "REPLACE_RACE"
+        raise
+    repeg.broker_order_id = str(getattr(replaced, "id", "") or repeg.broker_order_id)
+    repeg.client_order_id = str(getattr(replaced, "client_order_id", "") or repeg.client_order_id)
+    repeg.repeg_count = next_step
+    repeg.current_limit_price = target_limit
+    repeg.last_repeg_mono = now_m
+    repeg.lane.counters["entry_repegs"] = repeg.lane.counters.get("entry_repegs", 0) + 1
+    repeg.lane.record_rpm_activity("entry_repegs", now_epoch)
+    if repeg.repeg_count >= repeg.max_repegs:
+        repeg.completed = True
+    return "REPEGGED"
 
 
 # Coverage auditor (R12).
@@ -973,6 +1201,45 @@ class Guard:
             return anchor
         return self._filled_entry_price()
 
+    def _closed_qty(self) -> int | None:
+        for obj in (self.parent, self.child):
+            for attr in ("filled_qty", "qty"):
+                raw = getattr(obj, attr, None)
+                if raw in (None, "", "0", 0) or isinstance(raw, bool):
+                    continue
+                try:
+                    val = int(Decimal(str(raw)))
+                except (InvalidOperation, ValueError):
+                    continue
+                if val > 0:
+                    return val
+        return None
+
+    def is_exit_in_profit(self, exit_price: Decimal | None = None) -> bool:
+        """True when position closes in locked profit without an adverse below-entry cut."""
+        if self.adverse_below_entry_cut or self.trigger_cause == "ADVERSE_BELOW_ENTRY_CUT":
+            return False
+        if self.lock_tier >= 1:
+            return True
+        entry_px = self._reference_entry_price()
+        if entry_px is None or entry_px <= Decimal("0"):
+            return False
+        candidates: list[Decimal] = []
+        if exit_price is not None and exit_price.is_finite() and exit_price > Decimal("0"):
+            candidates.append(exit_price)
+        child_fill = getattr(self.child, "filled_avg_price", None)
+        parsed_child = _parse_positive_decimal(child_fill)
+        if parsed_child is not None:
+            candidates.append(parsed_child)
+        if self.stop.is_finite() and self.stop > Decimal("0"):
+            candidates.append(self.stop)
+        for ref in candidates:
+            if self.side == "LONG" and ref > entry_px:
+                return True
+            if self.side == "SHORT" and ref < entry_px:
+                return True
+        return False
+
     def _order_id_stem(self) -> str:
         """Lifecycle-unique stem of this guard's client order ids.
 
@@ -1142,7 +1409,14 @@ class Guard:
         self.regime_flip_flatten = False  # the climax owns this flatten: a regime revert keeps it
         cand = self._record_reverse_candidate(price, session, trail_spec, now_utc=now)
         self.reentry_eligible_after_utc = (
-            now + timedelta(seconds=_lane_reentry_cooldown_secs(self.lane))
+            now
+            + timedelta(
+                seconds=_lane_reentry_cooldown_secs(
+                    self.lane,
+                    exit_in_profit=self.is_exit_in_profit(price),
+                    qty=self._closed_qty(),
+                )
+            )
         ).isoformat()
         self.on_price(price, session)
         return cand
@@ -1582,7 +1856,7 @@ class Guard:
                 return
             if native:
                 if time.monotonic() - self.last_stop_replace_mono < (
-                    _lane_trailing_modify_cadence_secs(self.lane)
+                    _lane_trailing_modify_cadence_secs(self.lane, qty=self._closed_qty())
                 ):
                     return  # Per-lane stop-replace cadence; the next print retries.
                 if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
@@ -1610,6 +1884,7 @@ class Guard:
                     raise RuntimeError("Broker rejected protective stop replacement")
                 self._reset_stop_attach_backoff()
                 self.lane.counters["stop_replaces"] = self.lane.counters.get("stop_replaces", 0) + 1
+                self.lane.record_rpm_activity("stop_ratchets")
                 if self.child.status.value not in {"new", "accepted"}:
                     return
                 desired = Decimal(self.child.stop_price)
@@ -1620,6 +1895,8 @@ class Guard:
                 and self.child.status.value not in TERMINAL
             ):
                 return  # A pending replacement has no confirmed new stop price yet.
+            if not native and desired != self.stop:
+                self.lane.record_rpm_activity("stop_ratchets")
             self.stop = desired
             if session != "RTH":
                 self._sync_supervised_stop_floor(session, profile.limit_collar_pct, profile=profile)
@@ -1635,7 +1912,14 @@ class Guard:
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
             self.reentry_eligible_after_utc = (
-                now_utc + timedelta(seconds=_lane_reentry_cooldown_secs(self.lane))
+                now_utc
+                + timedelta(
+                    seconds=_lane_reentry_cooldown_secs(
+                        self.lane,
+                        exit_in_profit=self.is_exit_in_profit(price),
+                        qty=self._closed_qty(),
+                    )
+                )
             ).isoformat()
 
         broker_stop_covers_price = bool(
@@ -1710,9 +1994,9 @@ class Guard:
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
             db.execute(
-                "UPDATE paper_entry_decisions SET closed_at=current_timestamp "
+                "UPDATE paper_entry_decisions SET closed_at=current_timestamp, active_stop=? "
                 "WHERE client_order_id=? AND closed_at IS NULL",
-                [self.client_id],
+                [float(self.stop), self.client_id],
             )
 
     def _cancel_open_orders_on_side(
@@ -1992,6 +2276,7 @@ class Guard:
             self._note_protection_fault(f"EXIT_REFUSED_HTTP_{status_code}", exc)
             return
         self.last_exit_submit_mono = time.monotonic()
+        self.lane.record_rpm_activity("exits")
         exit_ack = _enum_text(getattr(submitted_exit, "status", ""))
         exit_oid = str(getattr(submitted_exit, "id", "") or "")
         if exit_oid:
@@ -2814,7 +3099,8 @@ def _ensure_guard_stop_coverage(
     stop_px = Decimal(str(raw_stop_px)) if raw_stop_px not in (None, "", "0", 0) else guard.stop
     behind = stop_px < guard.stop if guard.side == "LONG" else stop_px > guard.stop
     replace_due = (
-        time.monotonic() - guard.last_stop_replace_mono >= _lane_trailing_modify_cadence_secs(lane)
+        time.monotonic() - guard.last_stop_replace_mono
+        >= _lane_trailing_modify_cadence_secs(lane, qty=guard._closed_qty())
     )
     reprice = session == "RTH" and behind and replace_due
     if new_qty == current_qty and not reprice:
@@ -2864,6 +3150,7 @@ def _ensure_guard_stop_coverage(
     guard._reset_stop_attach_backoff()
     counter = "stop_resizes" if new_qty != current_qty else "stop_reprices"
     lane.counters[counter] = lane.counters.get(counter, 0) + 1
+    lane.record_rpm_activity("stop_ratchets")
     if guard._synthetic_parent:
         guard.child = _normalize_broker_stop_child(
             replaced, symbol=guard.symbol, exit_side=exit_side, stop_price=guard.stop
@@ -4620,6 +4907,7 @@ def reconcile_eod_regt_trims(
                     actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
                     continue
                 lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
+                lane.record_rpm_activity("exits", now_utc.timestamp())
                 guard.last_exit_submit_mono = time.monotonic()
                 guard.last_heartbeat_mono = guard.last_exit_submit_mono
                 flat_oid = str(getattr(submitted_flat, "id", "") or "")
@@ -6423,7 +6711,7 @@ class PendingReverseCandidate:
 
 @dataclass(frozen=True)
 class RapidReentryCooldown:
-    """Per-symbol 60s rapid re-entry cooldown recorded on confirmed guard close."""
+    """Per-symbol asymmetric rapid re-entry cooldown recorded on confirmed guard close."""
 
     symbol: str
     closed_side: risk.Side
@@ -6431,6 +6719,8 @@ class RapidReentryCooldown:
     closed_at_utc: str
     source_client_id: str
     account: str
+    exit_in_profit: bool = False
+    closed_qty: int | None = None
 
     def _eligible_at_dt(self) -> datetime | None:
         try:
@@ -6463,6 +6753,7 @@ class RapidReentryCooldown:
             "closed_at_utc": self.closed_at_utc,
             "source_client_id": self.source_client_id,
             "account": self.account,
+            "exit_in_profit": self.exit_in_profit,
         }
 
 
@@ -6587,8 +6878,15 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             continue
 
         closed_symbols.append(sym)
+        in_profit = prev_guard.is_exit_in_profit()
+        closed_qty = prev_guard._closed_qty()
         eligible_after = (
-            now + timedelta(seconds=_lane_reentry_cooldown_secs(prev_guard.lane))
+            now
+            + timedelta(
+                seconds=_lane_reentry_cooldown_secs(
+                    prev_guard.lane, exit_in_profit=in_profit, qty=closed_qty
+                )
+            )
         ).isoformat()
         reentry_cooldowns[sym] = RapidReentryCooldown(
             symbol=sym,
@@ -6597,6 +6895,8 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             closed_at_utc=now_iso,
             source_client_id=prev_guard.client_id,
             account=prev_guard.lane.account,
+            exit_in_profit=in_profit,
+            closed_qty=closed_qty,
         )
         recorded_cooldowns.append(sym)
 
@@ -7269,6 +7569,10 @@ def run_execution(
     cached_tca_sig: tuple[object, ...] | None = None
     cached_tca_ok: bool | None = None
     cached_ledger_sig: tuple[object, ...] | None = None
+    cached_tca_watch_sig: tuple[int, int, int] | None = None
+    cached_tca_watch_map: dict[str, dict[str, Any]] = {}
+    adverse_watch_symbols: set[str] = set()
+    pending_entry_repegs: dict[str, PendingEntryRepeg] = {}
     # Live only: symbol -> why its scanner candidate is held (a quiet HOLD, never a fault).
     entry_holds: dict[str, str] = {}
     entry_capital_steps: dict[str, dict[str, Any]] = {}
@@ -7388,6 +7692,37 @@ def run_execution(
         if is_live:
             return cost_calibration_allows_entry(evidence_dir, environment="LIVE")
         return cost_calibration_allows_entry(manifest_dir)
+
+    perf_manifest_path = manifest_dir / "paper_farm_live_performance_manifest.json"
+    mtf_manifest_path = manifest_dir / "multi_interval_sota_decision_manifest.json"
+
+    def _get_adverse_watch_map() -> dict[str, dict[str, Any]]:
+        nonlocal cached_tca_watch_sig, cached_tca_watch_map
+        sig = _file_stat_sig(perf_manifest_path)
+        if sig is None:
+            cached_tca_watch_sig = None
+            cached_tca_watch_map = {}
+            return cached_tca_watch_map
+        if sig != cached_tca_watch_sig:
+            cached_tca_watch_map = load_adverse_selection_tca_map(manifest_dir)
+            cached_tca_watch_sig = sig
+        return cached_tca_watch_map
+
+    def _get_mtf_sync_doc(scan_doc: Mapping[str, Any] | None) -> dict[str, Any] | None:
+        if isinstance(scan_doc, Mapping) and isinstance(
+            scan_doc.get("market_indicator_mtf_sync"), Mapping
+        ):
+            return dict(scan_doc["market_indicator_mtf_sync"])
+        if mtf_manifest_path.is_file():
+            try:
+                mtf_doc = json.loads(mtf_manifest_path.read_text("utf-8"))
+                if isinstance(mtf_doc, Mapping) and isinstance(
+                    mtf_doc.get("market_indicator_mtf_sync"), Mapping
+                ):
+                    return dict(mtf_doc["market_indicator_mtf_sync"])
+            except (OSError, ValueError):
+                return None
+        return None
 
     def _live_entry_hold(
         lane: AlpacaPaperLane,
@@ -7751,11 +8086,26 @@ def run_execution(
         total_used_rpm_60s = 0
         total_alpaca_max_rpm = 0
         total_alpaca_exit_reserve_rpm = 0
+        rpm_breakdown_totals = {
+            "entries_60s": 0,
+            "exits_60s": 0,
+            "stop_ratchets_60s": 0,
+            "entry_repegs_60s": 0,
+            "nbbo_keepalive_polls_60s": 0,
+        }
         for acct_name in sorted(farm.lanes):
             acct_lane = farm.lanes[acct_name]
             rb = acct_lane.rate_budget
             raw_ts = getattr(rb, "_timestamps", ())
             used_60s = sum(1 for ts in raw_ts if ts > cutoff_60s)
+            lane_act = acct_lane.rpm_activity_counts(now_epoch)
+            rpm_breakdown_totals["entries_60s"] += int(lane_act.get("entries", 0))
+            rpm_breakdown_totals["exits_60s"] += int(lane_act.get("exits", 0))
+            rpm_breakdown_totals["stop_ratchets_60s"] += int(lane_act.get("stop_ratchets", 0))
+            rpm_breakdown_totals["entry_repegs_60s"] += int(lane_act.get("entry_repegs", 0))
+            rpm_breakdown_totals["nbbo_keepalive_polls_60s"] += int(
+                lane_act.get("nbbo_keepalive_polls", 0)
+            )
             max_rpm_i = int(rb.max_rpm)
             exit_res_i = int(rb.exit_reserve_rpm)
             entry_cap_i = max(0, max_rpm_i - exit_res_i)
@@ -7774,6 +8124,16 @@ def run_execution(
                 "utilization_pct": round((used_60s / max_rpm_i) * 100.0, 2) if max_rpm_i else 0.0,
                 "counters": {k: int(v) for k, v in acct_lane.counters.items()},
             }
+        exit_reserve_remaining = max(
+            0,
+            min(
+                total_alpaca_exit_reserve_rpm,
+                total_alpaca_max_rpm - total_used_rpm_60s,
+            ),
+        )
+        rpm_activity_breakdown_60s = rpm_breakdown_totals | {
+            "exit_reserve_rpm_remaining": exit_reserve_remaining
+        }
         payload = {
             "generated_at_utc": datetime.now(UTC).isoformat(),
             "status": status,
@@ -7831,6 +8191,14 @@ def run_execution(
             "reentry_cooldown_blocks_total": sum(
                 int(ln.counters.get("reentry_cooldown_blocks", 0)) for ln in farm.lanes.values()
             ),
+            "entry_repegs_total": sum(
+                int(ln.counters.get("entry_repegs", 0)) for ln in farm.lanes.values()
+            ),
+            "passive_entry_fills_total": sum(
+                int(ln.counters.get("passive_entry_fills", 0)) for ln in farm.lanes.values()
+            ),
+            "adverse_selection_watch_symbols": sorted(adverse_watch_symbols),
+            "rpm_activity_breakdown_60s": rpm_activity_breakdown_60s,
             "opposing_pair_conflicts": opposing_pair_conflicts,
             "rate_budget_live_rpm": {
                 "window_secs": 60,
@@ -7994,10 +8362,27 @@ def run_execution(
                 _get_calibration_trails(),
                 rank_path=evidence_dir / "conviction_potential_universe.json",
             )
+        adverse_watch_map = _get_adverse_watch_map()
+        adverse_watch_symbols.clear()
+        adverse_watch_symbols.update(
+            s for s, st in adverse_watch_map.items() if st.get("adverse_selection_watch")
+        )
+        mtf_sync_doc = _get_mtf_sync_doc(doc)
+
+        def _mtf_priority_rank(r: Mapping[str, Any]) -> int:
+            ctx = resolve_mtf_sync_context(r, mtf_sync=mtf_sync_doc, market_rows=rows)
+            r_side = str(r.get("side") or "").strip().upper()
+            if ctx["prioritize_longs"]:
+                return 0 if r_side in ("BUY", "LONG") else 1
+            if ctx["prioritize_shorts"]:
+                return 0 if r_side in ("SELL", "SHORT") else 1
+            return 0
+
         sources = (
             sorted(
                 rows.values(),
                 key=lambda r: (
+                    _mtf_priority_rank(r),
                     r.get("extreme_mover_eligible") is not True,
                     -float(_row_rvol(r) or 0.0),
                 ),
@@ -8006,6 +8391,7 @@ def run_execution(
             else sorted(
                 rows.values(),
                 key=lambda r: (
+                    _mtf_priority_rank(r),
                     r.get("conviction_signal") is None,
                     r.get("extreme_mover_eligible") is not True,
                     -float(_row_rvol(r) or 0.0),
@@ -8099,6 +8485,21 @@ def run_execution(
                     actionable=False,
                 )
                 continue
+            row_sym_u = str(row.get("symbol") or "").strip().upper()
+            row_adverse_watch = row_sym_u in adverse_watch_symbols or (
+                row.get("adverse_selection_watch") is True
+            )
+            if row_adverse_watch and not has_causal_structural_trigger(row):
+                _append_rotation(
+                    row,
+                    tgt_sym=None,
+                    tgt_side=None,
+                    tgt_acct=None,
+                    tgt_lane=None,
+                    reason="ADVERSE_SELECTION_WATCH_NO_STRUCTURAL_TRIGGER",
+                    actionable=False,
+                )
+                continue
             plan = None
             if is_live:
                 route = select_short_or_inverse_fallback(
@@ -8106,8 +8507,13 @@ def run_execution(
                     market_regime=macro_regime,
                     borrow_meta=row,
                     session=session,
+                    mtf_sync=mtf_sync_doc,
+                    market_rows=rows,
                 )
                 if route is None:
+                    mtf_blk = resolve_mtf_sync_context(
+                        row, mtf_sync=mtf_sync_doc, market_rows=rows
+                    )["block_countertrend_inverse"]
                     neutral_blk = macro_regime == 0 and not is_causal_neutral_admission(row)
                     _append_rotation(
                         row,
@@ -8115,7 +8521,11 @@ def run_execution(
                         tgt_side=None,
                         tgt_acct=None,
                         tgt_lane=None,
-                        reason="MACRO_REGIME_NEUTRAL" if neutral_blk else "NO_AVAILABLE_LANE",
+                        reason=(
+                            "MTF_GREEN_TAPE_INVERSE_BLOCKED"
+                            if mtf_blk
+                            else ("MACRO_REGIME_NEUTRAL" if neutral_blk else "NO_AVAILABLE_LANE")
+                        ),
                         actionable=False,
                     )
                     continue
@@ -8128,8 +8538,13 @@ def run_execution(
                     macro_regime=macro_regime,
                     ibkr_ready=ibkr_ready,
                     now_s=now.timestamp(),
+                    adverse_watch_symbols=adverse_watch_symbols,
+                    market_indicator_mtf_sync=mtf_sync_doc,
                 )
                 if plan is None:
+                    mtf_blk = resolve_mtf_sync_context(
+                        row, mtf_sync=mtf_sync_doc, market_rows=rows
+                    )["block_countertrend_inverse"]
                     neutral_blk = macro_regime == 0 and not is_causal_neutral_admission(row)
                     _append_rotation(
                         row,
@@ -8137,11 +8552,26 @@ def run_execution(
                         tgt_side=None,
                         tgt_acct=None,
                         tgt_lane=None,
-                        reason="MACRO_REGIME_NEUTRAL" if neutral_blk else "NO_AVAILABLE_LANE",
+                        reason=(
+                            "MTF_GREEN_TAPE_INVERSE_BLOCKED"
+                            if mtf_blk
+                            else ("MACRO_REGIME_NEUTRAL" if neutral_blk else "NO_AVAILABLE_LANE")
+                        ),
                         actionable=False,
                     )
                     continue
                 sym, side, origin = plan.symbol, plan.side, plan.origin
+                if sym in adverse_watch_symbols and not has_causal_structural_trigger(row):
+                    _append_rotation(
+                        row,
+                        tgt_sym=sym,
+                        tgt_side=side,
+                        tgt_acct=plan.account,
+                        tgt_lane=plan.lane_id,
+                        reason="ADVERSE_SELECTION_WATCH_NO_STRUCTURAL_TRIGGER",
+                        actionable=False,
+                    )
+                    continue
             target = rows.get(sym)
             requested_side = (
                 plan.auto_leverage.requested_side if plan and plan.auto_leverage else side
@@ -8201,7 +8631,12 @@ def run_execution(
                     )
                     continue
                 lane = farm.lanes[plan.account]
-                target = target | {"_source_row": row, "_macro_regime": macro_regime}
+                target = target | {
+                    "_source_row": row,
+                    "_macro_regime": macro_regime,
+                    "_adverse_selection_watch": (row_adverse_watch or sym in adverse_watch_symbols),
+                    "_mtf_sync_doc": mtf_sync_doc,
+                }
                 _append_rotation(
                     row,
                     tgt_sym=sym,
@@ -8535,20 +8970,53 @@ def run_execution(
                     return
                 # An entry the broker refused never was a position: it makes the next
                 # candidate neither a re-entry nor a reverse.
-                cooldown_cutoff = datetime.now(UTC) - timedelta(
-                    seconds=_lane_reentry_cooldown_secs(lane)
+                now_cd = datetime.now(UTC)
+                loser_secs = _lane_reentry_cooldown_secs(lane, exit_in_profit=False)
+                winner_secs = _lane_reentry_cooldown_secs(
+                    lane,
+                    exit_in_profit=True,
+                    qty=(
+                        MICRO_LIVE_MAX_QTY if is_live and is_live_micro_1share_enabled() else None
+                    ),
                 )
-                if db.execute(
-                    "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
+                loser_cutoff = now_cd - timedelta(seconds=loser_secs)
+                winner_cutoff = now_cd - timedelta(seconds=winner_secs)
+                recent_closed_rows = db.execute(
+                    "SELECT closed_at, decision_price, active_stop, close_cause, entry_qty "
+                    "FROM paper_entry_decisions WHERE symbol=? AND side=? "
                     "AND closed_at>? "
                     "AND (close_cause IS NULL OR NOT starts_with(close_cause, ?))",
-                    [sym, side, cooldown_cutoff, _ENTRY_REJECT_CAUSE_PREFIX],
-                ).fetchone():
-                    lane.counters["reentry_cooldown_blocks"] = (
-                        lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                    [sym, side, loser_cutoff, _ENTRY_REJECT_CAUSE_PREFIX],
+                ).fetchall()
+                for c_ts, c_dec_px, c_act_stop, c_cause, c_qty in recent_closed_rows:
+                    if isinstance(c_ts, datetime):
+                        c_dt = c_ts if c_ts.tzinfo is not None else c_ts.replace(tzinfo=UTC)
+                    else:
+                        c_dt = now_cd
+                    if c_dt > winner_cutoff:
+                        lane.counters["reentry_cooldown_blocks"] = (
+                            lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                        )
+                        attempts.discard(sym)
+                        return
+                    row_in_profit = False
+                    if c_cause != "ADVERSE_BELOW_ENTRY_CUT" and (
+                        c_dec_px is not None and c_act_stop is not None
+                    ):
+                        try:
+                            dec_d, stop_d = Decimal(str(c_dec_px)), Decimal(str(c_act_stop))
+                            row_in_profit = stop_d > dec_d if side == "LONG" else stop_d < dec_d
+                        except InvalidOperation:
+                            row_in_profit = False
+                    live_qty_ok = not is_live or (
+                        is_live_micro_1share_enabled() and _is_single_share_qty(c_qty)
                     )
-                    attempts.discard(sym)
-                    return
+                    if not (row_in_profit and live_qty_ok):
+                        lane.counters["reentry_cooldown_blocks"] = (
+                            lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                        )
+                        attempts.discard(sym)
+                        return
                 if db.execute(
                     "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
                     "AND closed_at IS NOT NULL "
@@ -8607,6 +9075,26 @@ def run_execution(
                 return
             ladder_max_qty = step_cap["max_qty"]
             ladder_risk_fraction = step_cap["risk_qty_fraction"]
+        adv_watch_entry = bool(row.get("_adverse_selection_watch") or sym in adverse_watch_symbols)
+        if adv_watch_entry and not has_causal_structural_trigger(row.get("_source_row") or row):
+            return
+        headroom_rpm = unused_entry_modify_rpm_headroom(lane)
+        use_passive_first = adv_watch_entry or headroom_rpm >= PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM
+        passive_limit_d: Decimal | None = None
+        hard_limit_d: Decimal | None = None
+        if use_passive_first:
+            max_collar = (
+                ADVERSE_WATCH_ENTRY_COLLAR_MAX_PCT
+                if adv_watch_entry
+                else PASSIVE_ENTRY_COLLAR_MAX_PCT
+            )
+            passive_limit_d, hard_limit_d, _ = compute_passive_first_entry_limit(
+                bid,
+                ask,
+                side=side,
+                session=session,
+                max_collar_pct=max_collar,
+            )
         entry_plan = None
         if not is_live:
             source_bar = row["_source_row"].get("bar_close_utc")
@@ -8630,6 +9118,11 @@ def run_execution(
                 macro_regime=row["_macro_regime"],
                 session=session,
                 ibkr_ready=ibkr_ready,
+                adverse_watch_symbols=adverse_watch_symbols,
+                market_indicator_mtf_sync=row.get("_mtf_sync_doc"),
+                entry_collar_override=(
+                    ADVERSE_WATCH_ENTRY_COLLAR_MAX_PCT if adv_watch_entry else None
+                ),
             )
             if entry_plan is None or (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
                 lane.account,
@@ -8668,6 +9161,7 @@ def run_execution(
                 ),
                 risk_qty_fraction=ladder_risk_fraction,
                 entry_plan=entry_plan,
+                entry_limit_override=passive_limit_d,
                 asset_margin_policy=conviction.extract_asset_margin_policy(
                     asset, side=side, symbol=sym
                 ),
@@ -8688,6 +9182,34 @@ def run_execution(
             parent = broker.get_order_by_id(
                 res["broker_order_id"], GetOrderByIdRequest(nested=True)
             )
+            if passive_limit_d is not None and hard_limit_d is not None:
+                p_status = _enum_text(getattr(parent, "status", ""))
+                submitted_lim = Decimal(str(res["limit_price"]))
+                if p_status == "filled":
+                    if (
+                        submitted_lim < hard_limit_d
+                        if side == "LONG"
+                        else submitted_lim > hard_limit_d
+                    ):
+                        lane.counters["passive_entry_fills"] = (
+                            lane.counters.get("passive_entry_fills", 0) + 1
+                        )
+                elif p_status not in TERMINAL and (
+                    submitted_lim < hard_limit_d if side == "LONG" else submitted_lim > hard_limit_d
+                ):
+                    pending_entry_repegs[sym] = PendingEntryRepeg(
+                        lane=lane,
+                        symbol=sym,
+                        side=side,
+                        client_order_id=cid,
+                        broker_order_id=str(res["broker_order_id"]),
+                        session=session,
+                        initial_limit_price=submitted_lim,
+                        current_limit_price=submitted_lim,
+                        hard_limit_price=hard_limit_d,
+                        qty=int(res["qty"]),
+                        last_repeg_mono=time.monotonic(),
+                    )
             stop = Decimal(str(res["stop_price"]))
             cal_trails = _get_calibration_trails()
             entry_cal_trail = _parse_calibrated_min_trailing_pct(
@@ -8846,6 +9368,9 @@ def run_execution(
             return
         feed = DataFeed.BOATS if sess == "OVERNIGHT" else DataFeed.SIP
         rest_polls += 1
+        first_lane = next(iter(farm.lanes.values()), None)
+        if first_lane is not None:
+            first_lane.record_rpm_activity("nbbo_keepalive_polls")
         now_adj = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
         fed_by_quote: set[str] = set()
         if callable(get_latest_quote):
@@ -9054,6 +9579,24 @@ def run_execution(
                             except Exception:
                                 supervision_faults["rest_poll"] += 1
                                 LOG.exception("REST latest-trade fallback failed")
+                        if pending_entry_repegs and tick_sess != "CLOSED":
+                            repeg_feed = (
+                                DataFeed.BOATS if tick_sess == "OVERNIGHT" else DataFeed.SIP
+                            )
+                            for rp_sym, repeg_item in list(pending_entry_repegs.items()):
+                                try:
+                                    rp_outcome = reconcile_pending_entry_repeg(
+                                        repeg_item, data=data, feed=repeg_feed
+                                    )
+                                except Exception:
+                                    supervision_faults["process"] += 1
+                                    LOG.exception("Entry limit re-peg failed for %s", rp_sym)
+                                    repeg_item.completed = True
+                                    rp_outcome = "ERROR"
+                                if repeg_item.completed:
+                                    pending_entry_repegs.pop(rp_sym, None)
+                                elif rp_outcome == "REPEGGED" and rp_sym in guards:
+                                    guards[rp_sym].fetch()
                         refresh_data_stale(tick_sess)
                         desired = (
                             {"SPY", "QQQ"} | set(guards) | set(candidates) | set(pending_reverses)

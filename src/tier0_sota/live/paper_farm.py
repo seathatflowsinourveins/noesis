@@ -16,7 +16,8 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Generator, Mapping
+from collections import deque
+from collections.abc import Collection, Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -98,10 +99,13 @@ __all__ = [
     "duckdb_connect_config",
     "ensure_tca_table",
     "ensure_wire_table",
+    "has_causal_structural_trigger",
+    "is_adverse_selection_watch",
     "is_causal_neutral_admission",
     "is_live_micro_1share_enabled",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
+    "load_adverse_selection_tca_map",
     "load_armed_supervised_stops_duckdb",
     "open_bounded_duckdb",
     "persist_supervised_stop_duckdb",
@@ -111,6 +115,7 @@ __all__ = [
     "resolve_alpaca_live_env_creds",
     "resolve_alpaca_paper_venue_profile",
     "resolve_lane_entry_plan",
+    "resolve_mtf_sync_context",
     "round_lot_up",
     "run_all_stage4_drills",
     "run_k3_trading_state_drill",
@@ -337,8 +342,9 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 45.0,
         "profit_lock_mid": 0.50,
         "profit_lock_high": 0.65,
+        "winner_reentry_cooldown_secs": 10.0,
         "reentry_cooldown_secs": 30.0,
-        "trailing_modify_cadence_secs": 0.75,
+        "trailing_modify_cadence_secs": 0.50,
     },
     "ALPACA_PA2": {
         "lane_id": "L2_STRUCTURAL_TREND",
@@ -349,8 +355,9 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 60.0,
         "profit_lock_mid": 0.55,
         "profit_lock_high": 0.70,
+        "winner_reentry_cooldown_secs": 20.0,
         "reentry_cooldown_secs": 45.0,
-        "trailing_modify_cadence_secs": 1.0,
+        "trailing_modify_cadence_secs": 0.75,
     },
     "ALPACA_PA3": {
         "lane_id": "L3_AVWAP_TIGHT_LOCK",
@@ -361,8 +368,9 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 30.0,
         "profit_lock_mid": 0.60,
         "profit_lock_high": 0.75,
+        "winner_reentry_cooldown_secs": 10.0,
         "reentry_cooldown_secs": 25.0,
-        "trailing_modify_cadence_secs": 0.60,
+        "trailing_modify_cadence_secs": 0.40,
     },
 }
 
@@ -408,8 +416,10 @@ ALPACA_LIVE_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "handbook_variant": "LOSSLESS_LIVE_MICRO_ONLY",
         "risk_per_trade_pct": _RISK_SIZING_DEFAULTS["risk_per_trade_pct"],
         "max_notional_pct": _RISK_SIZING_DEFAULTS["max_notional_pct"],
+        "winner_reentry_cooldown_secs": 15.0,
         "reentry_cooldown_secs": 60.0,
         "trailing_modify_cadence_secs": 1.0,
+        "micro_live_trailing_modify_cadence_secs": 0.50,
     },
 }
 
@@ -1118,25 +1128,198 @@ def _verified_etb(meta: Mapping[str, Any]) -> bool:
     )
 
 
+def _parse_finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def has_causal_structural_trigger(meta: Mapping[str, Any] | None) -> bool:
+    """Return True iff meta carries a verified causal structural trigger."""
+    if not meta:
+        return False
+    return bool(
+        meta.get("avwap_reclaim") is True
+        or meta.get("reversal_confirmed") is True
+        or meta.get("oversold_climax_confirmed") is True
+        or meta.get("peak_confirmed") is True
+    )
+
+
+def is_adverse_selection_watch(stats: Mapping[str, Any] | None) -> bool:
+    """Flag symbols suffering negative 60s markout or excessive implementation shortfall."""
+    if not stats:
+        return False
+    fills = _parse_finite_float(stats.get("fills_count"))
+    if fills is None or fills < 10.0:
+        return False
+    mk60 = _parse_finite_float(
+        stats.get("markout_60s_bps")
+        if stats.get("markout_60s_bps") is not None
+        else stats.get("mean_markout_60s_bps")
+    )
+    mean_is = _parse_finite_float(stats.get("mean_is_bps"))
+    return bool((mk60 is not None and mk60 < -8.0) or (mean_is is not None and mean_is > 12.0))
+
+
+def load_adverse_selection_tca_map(manifest_dir: Path | str | None) -> dict[str, dict[str, Any]]:
+    """Load lagged per-symbol TCA stats from paper_farm_live_performance_manifest.json."""
+    if not manifest_dir:
+        return {}
+    path = Path(manifest_dir) / "paper_farm_live_performance_manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, Mapping):
+        return {}
+    persym = doc.get("persymbol_telemetry")
+    raw_rows: Any = None
+    if isinstance(persym, Mapping):
+        raw_rows = persym.get("paper_tca")
+    if raw_rows is None:
+        raw_rows = doc.get("paper_tca") or doc.get("per_symbol_tca")
+    out: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_rows, list):
+        items: list[tuple[str, Mapping[str, Any]]] = [
+            (str(r.get("symbol") or "").strip().upper(), r)
+            for r in raw_rows
+            if isinstance(r, Mapping)
+        ]
+    elif isinstance(raw_rows, Mapping):
+        items = [(str(k).strip().upper(), v) for k, v in raw_rows.items() if isinstance(v, Mapping)]
+    else:
+        return {}
+    for sym, row in items:
+        if not sym:
+            continue
+        fills_v = _parse_finite_float(row.get("fills_count")) or 0.0
+        mk60_v = _parse_finite_float(
+            row.get("markout_60s_bps")
+            if row.get("markout_60s_bps") is not None
+            else row.get("mean_markout_60s_bps")
+        )
+        mean_is_v = _parse_finite_float(row.get("mean_is_bps"))
+        entry = {
+            "fills_count": fills_v,
+            "markout_60s_bps": mk60_v,
+            "mean_is_bps": mean_is_v,
+        }
+        out[sym] = entry | {"adverse_selection_watch": is_adverse_selection_watch(entry)}
+    return out
+
+
+def _extract_benchmark_daily_pct(node: Any, *, key: str | None = None) -> float | None:
+    if isinstance(node, Mapping):
+        for field_name in ("daily_change_pct", "change_pct", "return_pct", "move_pct", "1D"):
+            val = node.get(field_name)
+            if isinstance(val, Mapping):
+                val = val.get("return_pct", val.get("change_pct", val.get("daily_change_pct")))
+            parsed = _parse_finite_float(val)
+            if parsed is not None:
+                return parsed
+        if key:
+            for field_name in (f"{key.lower()}_daily_change_pct", f"{key.lower()}_change_pct"):
+                parsed = _parse_finite_float(node.get(field_name))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def resolve_mtf_sync_context(
+    meta: Mapping[str, Any] | None = None,
+    *,
+    mtf_sync: Mapping[str, Any] | None = None,
+    market_rows: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Resolve MTF sync state & SOXX/QQQ green-tape status cleanly when present."""
+    row: Mapping[str, Any] = meta or {}
+    raw_mtf = row.get("mtf_summary")
+    row_mtf: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    raw_sync = row.get("market_indicator_mtf_sync")
+    row_sync: Mapping[str, Any] = raw_sync if isinstance(raw_sync, Mapping) else {}
+    sync_doc: Mapping[str, Any] = mtf_sync if isinstance(mtf_sync, Mapping) else row_sync
+    state = ""
+    for candidate in (
+        row_mtf.get("mtf_sync_state"),
+        sync_doc.get("mtf_sync_state"),
+        row.get("mtf_sync_state"),
+        row.get("potential_category"),
+        row.get("setup_archetype"),
+        row.get("watch_tier"),
+    ):
+        txt = str(candidate or "").strip().upper()
+        if txt in (
+            "STRONG_LONG",
+            "PULLBACK_LONG_DIP",
+            "BALANCED_ROTATION",
+            "BOUNCE_SHORT_FADE",
+            "STRONG_SHORT",
+            "INTRADAY_GAP_FADE_IN_GREEN_TAPE",
+        ):
+            state = txt
+            break
+    if not state and str(row.get("potential_category") or "").strip().upper() == (
+        "INTRADAY_GAP_FADE_IN_GREEN_TAPE"
+    ):
+        state = "INTRADAY_GAP_FADE_IN_GREEN_TAPE"
+    idx_changes: list[float] = []
+    for source_map in (sync_doc, row_mtf, row):
+        for bench_key in ("SOXX", "QQQ"):
+            for container_key in ("benchmarks", "indices", "market_benchmarks"):
+                cont = source_map.get(container_key)
+                if isinstance(cont, Mapping) and isinstance(cont.get(bench_key), Mapping):
+                    val = _extract_benchmark_daily_pct(cont[bench_key], key=bench_key)
+                    if val is not None:
+                        idx_changes.append(val)
+            direct_val = _extract_benchmark_daily_pct(source_map, key=bench_key)
+            if direct_val is not None:
+                idx_changes.append(direct_val)
+        for direct_key in ("underlying_index_daily_pct", "index_daily_change_pct"):
+            parsed = _parse_finite_float(source_map.get(direct_key))
+            if parsed is not None:
+                idx_changes.append(parsed)
+    if market_rows:
+        for bench_key in ("SOXX", "QQQ"):
+            b_row = market_rows.get(bench_key)
+            if isinstance(b_row, Mapping):
+                val = _extract_benchmark_daily_pct(b_row, key=bench_key)
+                if val is not None:
+                    idx_changes.append(val)
+    max_idx_pct = max(idx_changes) if idx_changes else None
+    green_tape_ge_3pct = bool(max_idx_pct is not None and max_idx_pct >= 3.0)
+    block_countertrend_inverse = bool(
+        green_tape_ge_3pct and state in ("PULLBACK_LONG_DIP", "INTRADAY_GAP_FADE_IN_GREEN_TAPE")
+    )
+    return {
+        "mtf_sync_state": state,
+        "index_daily_change_pct": max_idx_pct,
+        "green_tape_ge_3pct": green_tape_ge_3pct,
+        "block_countertrend_inverse": block_countertrend_inverse,
+        "prioritize_longs": bool(
+            block_countertrend_inverse or state in ("PULLBACK_LONG_DIP", "STRONG_LONG")
+        ),
+        "prioritize_shorts": bool(state in ("BOUNCE_SHORT_FADE", "STRONG_SHORT")),
+    }
+
+
 def is_causal_neutral_admission(meta: Mapping[str, Any] | None) -> bool:
     """Return True iff meta carries verified causal setup evidence in NEUTRAL (0) regime."""
     if not meta:
         return False
-    if (
-        meta.get("reversal_confirmed") is True
-        or meta.get("avwap_reclaim") is True
-        or meta.get("oversold_climax_confirmed") is True
-        or meta.get("peak_confirmed") is True
-    ):
+    if has_causal_structural_trigger(meta):
         return True
     if meta.get("extreme_mover_eligible") is True and meta.get("early_ignition_detected") is True:
         raw_chg = meta.get("change_pct")
         if raw_chg is not None:
-            try:
-                chg = float(raw_chg)
-            except (TypeError, ValueError):
-                return False
-            return math.isfinite(chg) and abs(chg) >= 5.0
+            chg = _parse_finite_float(raw_chg)
+            return chg is not None and abs(chg) >= 5.0
     return False
 
 
@@ -1148,6 +1331,8 @@ def select_short_or_inverse_fallback(
     session: str,
     sector_hint: str = "SEMI",
     ibkr_ready: bool = False,
+    mtf_sync: Mapping[str, Any] | None = None,
+    market_rows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[str, rk.Side, str] | None:
     """Market-aligned always-short with verified ETB or fail-closed inverse ETF fallback."""
     if session == "CLOSED":
@@ -1157,17 +1342,37 @@ def select_short_or_inverse_fallback(
     is_etb = _verified_etb(meta)
     if market_regime not in (-1, 0, 1):
         return None
-    if market_regime == 0 and not is_causal_neutral_admission(meta):
+    raw_side = str(meta.get("side") or "").strip().upper()
+    mtf_ctx = resolve_mtf_sync_context(meta, mtf_sync=mtf_sync, market_rows=market_rows)
+    mtf_state = mtf_ctx["mtf_sync_state"]
+    mtf_neutral_long = (
+        market_regime == 0
+        and mtf_state in ("PULLBACK_LONG_DIP", "STRONG_LONG")
+        and raw_side not in ("SELL", "SHORT")
+    )
+    mtf_neutral_short = (
+        market_regime == 0 and mtf_ctx["prioritize_shorts"] and raw_side in ("SELL", "SHORT")
+    )
+    if market_regime == 0 and not (
+        is_causal_neutral_admission(meta) or mtf_neutral_long or mtf_neutral_short
+    ):
         return None
     if market_regime == -1 and sym_u in INVERSE_HEDGE_SYMBOLS:
+        if (
+            mtf_ctx["block_countertrend_inverse"]
+            and sym_u in ("SOXS", "SQQQ")
+            and meta.get("peak_confirmed") is not True
+        ):
+            return None
         return sym_u, "LONG", f"INVERSE_HEDGE_{sym_u}"
-    raw_side = str(meta.get("side") or "").strip().upper()
     neutral_short = (
         market_regime == 0
         and meta.get("peak_confirmed") is not True
         and raw_side in ("SELL", "SHORT")
     )
-    if market_regime == -1 or meta.get("peak_confirmed") is True or neutral_short:
+    if (market_regime == -1 or meta.get("peak_confirmed") is True or neutral_short) and not (
+        mtf_ctx["block_countertrend_inverse"] and raw_side in ("BUY", "LONG")
+    ):
         if neutral_short and sym_u in INVERSE_HEDGE_SYMBOLS:
             return None
         if is_etb and (session != "OVERNIGHT" or ibkr_ready):
@@ -1179,6 +1384,12 @@ def select_short_or_inverse_fallback(
             inv = SINGLE_STOCK_INVERSE_ETF_MAP[sym_u]
         else:
             inv = "SOXS" if sector_hint.upper() in ("SEMI", "SOXX", "SOXL") else "SQQQ"
+        if (
+            mtf_ctx["block_countertrend_inverse"]
+            and inv in ("SOXS", "SQQQ")
+            and meta.get("peak_confirmed") is not True
+        ):
+            return None
         return inv, "LONG", f"INVERSE_HEDGE_{inv}"
     if market_regime == 0:
         if sym_u in INVERSE_HEDGE_SYMBOLS and raw_side not in ("BUY", "LONG"):
@@ -1722,6 +1933,7 @@ def resolve_lane_entry_plan(
     symbol_lock: CrossLaneSymbolLock | None = None,
     fallback_index: int | None = None,
     now_s: float | None = None,
+    entry_collar_override: Decimal | None = None,
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> PaperLaneEntryPlan | None:
@@ -1849,6 +2061,11 @@ def resolve_lane_entry_plan(
     _, schedule = eng.select_pooled_trailing_schedule(natr)
     prof = eng.get_session_protection_profile(session, schedule)
     collar = RTH_ENTRY_COLLAR_PCT if session == "RTH" else prof.limit_collar_pct
+    if entry_collar_override is not None:
+        ovr_collar = _to_finite_decimal(entry_collar_override, "entry_collar_override")
+        if ovr_collar <= _DEC_ZERO:
+            raise ValueError(f"Invalid entry_collar_override: {entry_collar_override!r}")
+        collar = min(collar, ovr_collar)
     limit = eng.compute_collared_entry_limit_price(price, effective_side, collar)
     spec = eng.compute_non_noise_min_trail_spec(
         symbol=target,
@@ -1946,7 +2163,21 @@ class AlpacaPaperLane:
             "extended_hours_protected": 0,
             "adopted_external": 0,
             "margin_affordability_caps": 0,
+            "entry_repegs": 0,
+            "passive_entry_fills": 0,
         }
+    )
+    _activity_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _rpm_activity_timestamps: dict[str, deque[float]] = field(
+        default_factory=lambda: {
+            "entries": deque(maxlen=4096),
+            "exits": deque(maxlen=4096),
+            "stop_ratchets": deque(maxlen=4096),
+            "entry_repegs": deque(maxlen=4096),
+            "nbbo_keepalive_polls": deque(maxlen=4096),
+        },
+        init=False,
+        repr=False,
     )
     venue_profile: str = ""
     # Epoch seconds at which ``start_equity`` was last read from the broker account. A live lane
@@ -2258,6 +2489,30 @@ class AlpacaPaperLane:
         intent = _ENTRY_AUTHORITY_INTENTS[authority]
         return self.broker_submit(request, intent=intent, leg_merit=leg_merit)
 
+    def record_rpm_activity(self, category: str, now_s: float | None = None) -> None:
+        """Record a monotonic/epoch timestamp in the rolling 60s RPM activity tracker."""
+        ts = time.time() if now_s is None else float(now_s)
+        if not math.isfinite(ts):
+            return
+        with self._activity_lock:
+            dq = self._rpm_activity_timestamps.setdefault(category, deque(maxlen=4096))
+            dq.append(ts)
+            cutoff = ts - 60.0
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+
+    def rpm_activity_counts(self, now_s: float | None = None) -> dict[str, int]:
+        """Return rolling 60s event counts for each RPM activity category."""
+        ts = time.time() if now_s is None else float(now_s)
+        cutoff = ts - 60.0
+        out: dict[str, int] = {}
+        with self._activity_lock:
+            for key, dq in self._rpm_activity_timestamps.items():
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                out[key] = sum(1 for item_ts in dq if item_ts > cutoff)
+        return out
+
     def order_handle_spec(
         self, session: str = "RTH", trailing_schedule: str = "baseline"
     ) -> dict[str, Any]:
@@ -2272,6 +2527,12 @@ class AlpacaPaperLane:
             "lane_id": self.profile["lane_id"],
             "handbook_variant": str(
                 self.profile.get("handbook_variant") or self.profile["lane_id"]
+            ),
+            "winner_reentry_cooldown_secs": float(
+                self.profile.get(
+                    "winner_reentry_cooldown_secs",
+                    self.profile.get("reentry_cooldown_secs", 60.0),
+                )
             ),
             "reentry_cooldown_secs": float(self.profile.get("reentry_cooldown_secs", 60.0)),
             "trailing_modify_cadence_secs": float(
@@ -2364,6 +2625,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         entry_plan: PaperLaneEntryPlan | None = None,
+        entry_limit_override: Decimal | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
@@ -2447,16 +2709,36 @@ class AlpacaPaperLane:
         prof = eng.get_session_protection_profile(session, sp_map)
         is_ext = session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else rth_collar
-        lim_d = eng.compute_collared_entry_limit_price(ref_price, side, entry_collar)
+        hard_lim_d = eng.compute_collared_entry_limit_price(ref_price, side, entry_collar)
+        lim_d = hard_lim_d
+        if entry_limit_override is not None:
+            ovr_d = rk.quantize_rule_612(
+                _to_finite_decimal(entry_limit_override, "entry_limit_override"),
+                side=side,
+                is_stop=False,
+            )
+            if ovr_d <= _DEC_ZERO:
+                raise ValueError(f"Invalid entry_limit_override: {entry_limit_override!r}")
+            lim_d = min(hard_lim_d, ovr_d) if side == "LONG" else max(hard_lim_d, ovr_d)
         # Preserve the immutable 2% cap even at the worst permitted entry fill.
-        if entry_plan is not None and lim_d != entry_plan.limit_price:
-            raise ValueError("Paper assignment has a different collared limit")
+        if entry_plan is not None:
+            if entry_limit_override is None and lim_d != entry_plan.limit_price:
+                raise ValueError("Paper assignment has a different collared limit")
+            if entry_limit_override is not None and (
+                (side == "LONG" and lim_d > entry_plan.limit_price)
+                or (side == "SHORT" and lim_d < entry_plan.limit_price)
+            ):
+                raise ValueError("Passive entry limit exceeds paper assignment collared limit")
         stop_d = rk.compute_capped_stop_price(
             lim_d,
             side,
             desired_stop=entry_plan.stop_price if entry_plan else None,
             max_loss_pct=prof.initial_max_loss_pct,
         )
+        ref_stop_d = rk.compute_capped_stop_price(
+            ref_price, side, max_loss_pct=prof.initial_max_loss_pct
+        )
+        stop_d = max(stop_d, ref_stop_d) if side == "LONG" else min(stop_d, ref_stop_d)
         notional = self.profile["max_notional_pct"]
         if entry_plan:
             notional = entry_plan.capped_notional_pct(notional)
@@ -2580,6 +2862,7 @@ class AlpacaPaperLane:
         self.counters["auto_shorts"] += int(side == "SHORT")
         self.counters["reverses"] += int("REVERSE" in origin)
         self.counters["reentries"] += int("REENTRY" in origin)
+        self.record_rpm_activity("entries", ts_s)
         if is_micro_live_request:
             self.counters["micro_live_1share_entries"] = (
                 self.counters.get("micro_live_1share_entries", 0) + 1
@@ -3251,6 +3534,10 @@ class IbkrPaperAdapter:
             desired_stop=entry_plan.stop_price if entry_plan else None,
             max_loss_pct=prof.initial_max_loss_pct,
         )
+        ref_stop_d = rk.compute_capped_stop_price(
+            ref_price, side, max_loss_pct=prof.initial_max_loss_pct
+        )
+        stop_d = max(stop_d, ref_stop_d) if side == "LONG" else min(stop_d, ref_stop_d)
         stop_lim_d = (
             eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             if is_ext
@@ -3675,6 +3962,9 @@ class PaperFarmCoordinator:
         fallback_index: int | None = None,
         ibkr_ready: bool = False,
         now_s: float | None = None,
+        adverse_watch_symbols: Mapping[str, Mapping[str, Any]] | Collection[str] | None = None,
+        market_indicator_mtf_sync: Mapping[str, Any] | None = None,
+        entry_collar_override: Decimal | None = None,
     ) -> PaperLaneEntryPlan | None:
         """Resolve a scanner row and its tradable quote before selecting an account."""
         if self.environment != "PAPER" or self.autonomous_opt_in:
@@ -3688,10 +3978,34 @@ class PaperFarmCoordinator:
             borrow_meta=dict(item),
             session=session,
             ibkr_ready=ibkr_ready,
+            mtf_sync=market_indicator_mtf_sync,
+            market_rows=market_rows,
         )
         if route is None:
             return None
         target, side, origin = route
+        watch_hit = item.get("adverse_selection_watch") is True
+        if not watch_hit and adverse_watch_symbols:
+            if isinstance(adverse_watch_symbols, Mapping):
+                for check_sym in (source, target):
+                    st = adverse_watch_symbols.get(check_sym)
+                    if st is not None and (
+                        bool(st.get("adverse_selection_watch"))
+                        if isinstance(st, Mapping)
+                        else bool(st)
+                    ):
+                        watch_hit = True
+                        break
+            elif source in adverse_watch_symbols or target in adverse_watch_symbols:
+                watch_hit = True
+        if watch_hit and not has_causal_structural_trigger(item):
+            return None
+        eff_collar_override = entry_collar_override
+        if watch_hit:
+            adv_cap = Decimal("0.0005")
+            eff_collar_override = (
+                min(eff_collar_override, adv_cap) if eff_collar_override is not None else adv_cap
+            )
         if target != source and source in self.symbol_lock.snapshot():
             return None  # An inverse substitution must not bypass ownership of the underlying.
         signal = None
@@ -3744,6 +4058,7 @@ class PaperFarmCoordinator:
             fallback_index=fallback_index,
             market_rows=market_rows,
             now_s=now_s,
+            entry_collar_override=eff_collar_override,
         )
 
         return (
