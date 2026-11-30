@@ -1102,7 +1102,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         assert "mcp__edgartools__*" in str(win_pi_argv[6])
         assert win_pi_argv[7:] == ["--", prompt]
 
-        win_gemini = _run_win_recipe("review-gemini", "gemini", [prompt, "-m", "gemini-2.5-pro"])
+        win_gemini = _run_win_recipe("review-gemini", "gemini", [prompt, "-m", "gemini-3-pro"])
         assert win_gemini == {
             "argv": [
                 "--approval-mode",
@@ -1113,7 +1113,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
                 "-p",
                 "",
                 "-m",
-                "gemini-2.5-pro",
+                "gemini-3-pro",
             ],
             "stdin": prompt,
         }
@@ -1222,7 +1222,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         assert pi_call["argv"][7:] == ["--", prompt]
 
         subprocess.run(  # noqa: S603
-            [just_bin, "review-gemini", prompt, "-m", "gemini-2.5-pro"],
+            [just_bin, "review-gemini", prompt, "-m", "gemini-3-pro"],
             cwd=REPO_ROOT,
             env=env,
             check=True,
@@ -1239,7 +1239,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
                 "-p",
                 "",
                 "-m",
-                "gemini-2.5-pro",
+                "gemini-3-pro",
             ],
             "stdin": prompt,
         }
