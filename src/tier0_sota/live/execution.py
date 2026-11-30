@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import duckdb
 from alpaca.common.exceptions import APIError
@@ -909,6 +910,15 @@ class Guard:
     adverse_macro_regime: int | None = None
     adverse_below_entry_cut: bool = False
     adverse_cut_trigger_px: Decimal | None = None
+    regt_trim_target_qty: int | None = None
+    regt_trim_reserved_exit_ts: float | None = None
+    last_pyramid_mono: float = 0.0
+    macro_regime: int | None = None
+    stress_vix_level: Decimal | None = None
+    crash_detected: bool = False
+    conviction_score: Decimal | None = None
+    realized_vol_annual: Decimal | None = None
+    target_vol_annual: Decimal = Decimal("0.20")
 
     def __post_init__(self) -> None:
         if self.strategy_assignment is not None:
@@ -1617,7 +1627,11 @@ class Guard:
             return
 
         now_utc = datetime.now(UTC)
-        if (self.peak_reverse_armed or force_exit) and self.reverse_candidate is None:
+        if (
+            (self.peak_reverse_armed or force_exit)
+            and self.reverse_candidate is None
+            and self.regt_trim_target_qty != 0
+        ):
             self._record_reverse_candidate(price, session, trail_spec, now_utc=now_utc)
         if self.reentry_eligible_after_utc is None:
             self.reentry_eligible_after_utc = (
@@ -2397,6 +2411,39 @@ def _exit_side_orders(open_orders: Iterable[Any], symbol: str, exit_side: str) -
     return matched
 
 
+def _pending_cancel_cover_stops(
+    open_orders: Iterable[Any], symbol: str, exit_side: str
+) -> list[Any]:
+    """Resting GTC stops in ``pending_cancel`` that still reserve shares and protect position."""
+    matched: list[Any] = []
+    for order in open_orders:
+        if str(getattr(order, "symbol", "") or "").strip().upper() != symbol:
+            continue
+        if _enum_text(getattr(order, "side", "")) != exit_side:
+            continue
+        if _enum_text(getattr(order, "status", "")) != "pending_cancel":
+            continue
+        if _is_resting_cover_stop(order):
+            matched.append(order)
+    return matched
+
+
+def _rate_budget_has_capacity(
+    budget: risk.ProtectiveExitRateBudget,
+    now_s: float,
+    *,
+    is_exit: bool,
+    slots: int = 1,
+) -> bool:
+    """Read-only check whether ``budget`` has ``slots`` capacity without consuming tokens."""
+    if slots < 1:
+        return True
+    cutoff = now_s - 60.0
+    used = sum(1 for ts in getattr(budget, "_timestamps", ()) if ts > cutoff)
+    limit = budget.max_rpm if is_exit else max(0, budget.max_rpm - budget.exit_reserve_rpm)
+    return used + slots <= limit
+
+
 def _is_resting_cover_stop(order: Any) -> bool:
     """True for a GTC stop, stop-limit or trailing stop: the only orders that count as cover.
 
@@ -2562,7 +2609,22 @@ def _ensure_guard_stop_coverage(
         return []  # An exit of this guard is in flight.
     if whole < 1:
         return [tag + "FRACTIONAL_ONLY"]
+    target_whole = whole
+    if guard.regt_trim_target_qty is not None:
+        if whole <= Decimal(guard.regt_trim_target_qty):
+            guard.regt_trim_target_qty = None
+            guard.regt_trim_reserved_exit_ts = None
+        elif guard.regt_trim_target_qty >= 1:
+            target_whole = Decimal(guard.regt_trim_target_qty)
     cover = [order for order in working if _is_resting_cover_stop(order)]
+    pending_cancel_cover = _pending_cancel_cover_stops(open_orders, guard.symbol, exit_side)
+    pending_cancel_qty = sum(
+        (
+            rem if (rem := _order_remaining_qty(order)) is not None else whole
+            for order in pending_cancel_cover
+        ),
+        Decimal("0"),
+    )
     own: list[Any] = []
     other_qty = Decimal("0")
     for order in cover:
@@ -2579,11 +2641,16 @@ def _ensure_guard_stop_coverage(
         for order in own
     ):
         return []  # A harness stop replacement is in transit; wait for broker settlement.
+    if guard.regt_trim_target_qty is not None and any(
+        _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
+        for order in cover
+    ):
+        return []  # An EOD Reg-T cover-stop replacement is in transit; wait before releasing own.
     own_qty = sum((_order_remaining_qty(order) or Decimal("0") for order in own), Decimal("0"))
     child = guard.child
     listed = {str(getattr(order, "id", "") or "") for order in cover}
     if (
-        other_qty + own_qty < whole
+        other_qty + own_qty + pending_cancel_qty < whole
         and child is not None
         and str(getattr(child, "id", "") or "") not in listed
     ):
@@ -2599,16 +2666,24 @@ def _ensure_guard_stop_coverage(
         child = guard.child
         if (
             child is not None
-            and _enum_text(getattr(child, "status", "")) in _WORKING_ORDER_STATUSES
+            and str(getattr(child, "id", "") or "") not in listed
+            and _enum_text(getattr(child, "status", ""))
+            in (_WORKING_ORDER_STATUSES | {"pending_cancel"})
         ):
             remaining = _order_remaining_qty(child)
             child_qty = remaining if remaining is not None else whole
-            if _is_harness_stop(child):
+            if _enum_text(getattr(child, "status", "")) == "pending_cancel":
+                if _is_resting_cover_stop(child) and str(getattr(child, "id", "") or "") not in {
+                    str(getattr(o, "id", "") or "") for o in pending_cancel_cover
+                }:
+                    pending_cancel_cover.append(child)
+                    pending_cancel_qty += child_qty
+            elif _is_harness_stop(child):
                 own.append(child)
                 own_qty += child_qty
             else:
                 other_qty += child_qty
-    target_own = max(Decimal("0"), whole - other_qty)
+    target_own = max(Decimal("0"), target_whole - other_qty)
     available = (
         qty_available.to_integral_value(rounding=ROUND_FLOOR)
         if qty_available is not None
@@ -2660,6 +2735,8 @@ def _ensure_guard_stop_coverage(
             return []
         attach_qty = min(target_own, available)
         if attach_qty < 1:
+            if pending_cancel_cover and other_qty + pending_cancel_qty >= target_whole:
+                return []  # Deferred cancel stop still protects the shares and holds qty_available.
             return [tag + "UNCOVERED_NO_QTY_AVAILABLE"]
         if guard.native_stop_waiting_for_price or (
             current_price is not None
@@ -2743,7 +2820,11 @@ def _ensure_guard_stop_coverage(
     if new_qty == current_qty and not reprice:
         guard._reset_stop_attach_backoff()
         link_child()
-        return [] if new_qty == target_own else [tag + "UNCOVERED_NO_QTY_AVAILABLE"]
+        if new_qty == target_own:
+            return []
+        if pending_cancel_cover and other_qty + own_qty + pending_cancel_qty >= target_whole:
+            return []
+        return [tag + "UNCOVERED_NO_QTY_AVAILABLE"]
     if not replace_due:
         # R14: one stop replace per guard and second, a resize included. The next reconcile
         # sends it; until then the coverage audit shows what this stop does not cover.
@@ -3049,15 +3130,18 @@ def _coverage_rows(
             whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
             exit_side = "sell" if side == "LONG" else "buy"
             working = _exit_side_orders(lane_orders or (), sym, exit_side)
+            pending_cancel_stops = _pending_cancel_cover_stops(lane_orders or (), sym, exit_side)
             resting = Decimal("0")
             exit_qty = Decimal("0")
+            market_exit_qty = Decimal("0")
             stop_ids: list[str] = []
-            for order in working:
+            for order in (*working, *pending_cancel_stops):
                 if _enum_text(getattr(order, "status", "")) not in {
                     "new",
                     "accepted",
                     "partially_filled",
                     "pending_replace",
+                    "pending_cancel",
                 }:
                     # A replacement successor holds no shares until accepted.
                     continue
@@ -3070,6 +3154,8 @@ def _coverage_rows(
                     resting += remaining
                     stop_ids.append(str(getattr(order, "id", "") or ""))
                     continue
+                if _enum_text(getattr(order, "status", "")) == "pending_cancel":
+                    continue
                 if not str(getattr(order, "client_order_id", "")).startswith(_HARNESS_EXIT_PREFIX):
                     continue
                 if (session == "RTH" and kind in {"market", "limit"}) or (
@@ -3079,6 +3165,8 @@ def _coverage_rows(
                     and tif in {"day", "gtc"}
                 ):
                     exit_qty += remaining
+                    if session == "RTH" and kind == "market":
+                        market_exit_qty += remaining
             resting_shares = min(whole, int(resting))
             native_shares = resting_shares if session == "RTH" else 0
             guard = guards.get(sym)
@@ -3090,13 +3178,15 @@ def _coverage_rows(
             heartbeat_age = guard.heartbeat_age_secs(now_mono) if guard is not None else None
             remainder = whole - native_shares
             reason = ""
-            if remainder:
+            market_covered = min(remainder, int(market_exit_qty)) if session == "RTH" else 0
+            unbacked_remainder = remainder - market_covered
+            if unbacked_remainder:
                 reason = (
                     _synthetic_coverage_gap(guard, session, now_utc, now_mono)
                     if lane_orders is not None
                     else "ORDERS_UNREADABLE"
                 )
-            synthetic_shares = 0 if reason else remainder
+            synthetic_shares = remainder if not reason else market_covered
             unprotected_shares = remainder - synthetic_shares
             if whole < 1:
                 mode = "UNPROTECTED:FRACTIONAL_ONLY"
@@ -3414,6 +3504,2004 @@ def close_fractional_remainder_rth(
         "broker_order_id": str(getattr(order, "id", "")),
         "client_order_id": cid,
         "status": _enum_text(getattr(order, "status", "")),
+    }
+
+
+_NY_TZ = ZoneInfo("America/New_York")
+_REGT_TRIM_EXIT_PREFIX = f"{_HARNESS_EXIT_PREFIX}regt-trim-"
+
+
+def _minute_of_day_et(now_utc: datetime) -> int:
+    utc_dt = now_utc.replace(tzinfo=UTC) if now_utc.tzinfo is None else now_utc.astimezone(UTC)
+    et_dt = utc_dt.astimezone(_NY_TZ)
+    return et_dt.hour * 60 + et_dt.minute
+
+
+def _extract_valid_capital_step(detail: Any, leg: str | None) -> dict[str, Any] | None:
+    """Validate and extract the active CAPITAL_LADDER step from live merit detail."""
+    if leg is None or not isinstance(detail, Mapping):
+        return None
+    state = detail.get("state")
+    legs = state.get("legs") if isinstance(state, Mapping) else None
+    leg_entry = legs.get(leg) if isinstance(legs, Mapping) else None
+    step = leg_entry.get("capital_step") if isinstance(leg_entry, Mapping) else None
+    if not isinstance(step, Mapping):
+        return None
+    idx = step.get("index")
+    if (
+        isinstance(idx, bool)
+        or not isinstance(idx, int)
+        or not (0 <= idx < len(live_merit.CAPITAL_LADDER))
+    ):
+        return None
+    max_qty_val = step.get("max_qty")
+    if max_qty_val is not None and (
+        isinstance(max_qty_val, bool) or not isinstance(max_qty_val, int) or max_qty_val < 1
+    ):
+        return None
+    frac_raw = step.get("risk_qty_fraction")
+    frac_dec: Decimal | None = None
+    if frac_raw is not None:
+        if isinstance(frac_raw, bool):
+            return None
+        try:
+            frac_dec = Decimal(str(frac_raw))
+        except (InvalidOperation, ValueError):
+            return None
+        if not frac_dec.is_finite() or not (Decimal("0") < frac_dec <= Decimal("1")):
+            return None
+    if max_qty_val is None and frac_dec is None:
+        return None
+    return {
+        "index": idx,
+        "name": str(step.get("name") or ""),
+        "max_qty": max_qty_val,
+        "risk_qty_fraction": frac_dec,
+    }
+
+
+def _get_or_fetch_asset_margin_policy(
+    broker: Any,
+    sym: str,
+    side: risk.Side,
+    asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
+) -> conviction.AssetMarginPolicy:
+    cache_key = (sym, side)
+    if asset_cache is not None:
+        cached = asset_cache.get(cache_key)
+        if cached is not None and cached.side == side:
+            return cached
+        legacy_cached = asset_cache.get(sym)
+        if legacy_cached is not None and legacy_cached.side == side:
+            return legacy_cached
+    asset = broker.get_asset(sym)
+    policy = conviction.extract_asset_margin_policy(asset, side=side, symbol=sym)
+    if asset_cache is not None:
+        asset_cache[cache_key] = policy
+    return policy
+
+
+def _sync_guard_pyramid_metadata(
+    guard: Guard,
+    *,
+    macro_regime: int | None = None,
+    stress_vix_level: Decimal | None = None,
+    crash_detected: bool | None = None,
+    row_meta: Mapping[str, Any] | None = None,
+) -> None:
+    if macro_regime is not None:
+        guard.macro_regime = int(macro_regime)
+    if crash_detected is not None:
+        guard.crash_detected = bool(crash_detected)
+    if stress_vix_level is not None and stress_vix_level.is_finite() and stress_vix_level >= 0:
+        guard.stress_vix_level = stress_vix_level
+    if not isinstance(row_meta, Mapping):
+        return
+    if "_macro_regime" in row_meta and row_meta["_macro_regime"] is not None:
+        guard.macro_regime = int(row_meta["_macro_regime"])
+    if "crash_detected" in row_meta and row_meta["crash_detected"] is not None:
+        guard.crash_detected = bool(row_meta["crash_detected"])
+    raw_vix = row_meta.get("stress_vix_level")
+    if raw_vix not in (None, "") and not isinstance(raw_vix, bool):
+        try:
+            vix_d = Decimal(str(raw_vix))
+            if vix_d.is_finite() and vix_d >= Decimal("0"):
+                guard.stress_vix_level = vix_d
+        except (InvalidOperation, ValueError):
+            pass
+    sig = row_meta.get("conviction_signal")
+    if sig is not None:
+        raw_score = getattr(sig, "research_conviction_score", None)
+        raw_rvol = getattr(sig, "realized_vol_annual", None)
+        raw_tvol = getattr(sig, "target_vol_annual", None)
+    else:
+        raw_score = row_meta.get("research_conviction_score")
+        raw_rvol = row_meta.get("realized_vol_annual")
+        raw_tvol = row_meta.get("target_vol_annual")
+    for attr_name, raw_val, positive_only in (
+        ("conviction_score", raw_score, False),
+        ("realized_vol_annual", raw_rvol, True),
+        ("target_vol_annual", raw_tvol, True),
+    ):
+        if raw_val in (None, "") or isinstance(raw_val, bool):
+            continue
+        try:
+            dec = Decimal(str(raw_val))
+        except (InvalidOperation, ValueError):
+            continue
+        if dec.is_finite() and (dec > Decimal("0") if positive_only else dec >= Decimal("0")):
+            setattr(guard, attr_name, dec)
+
+
+def _macro_stress_vix(macro_doc: Mapping[str, Any] | None) -> Decimal | None:
+    if not isinstance(macro_doc, Mapping):
+        return None
+    raw_vix = macro_doc.get("stress_vix_level")
+    if raw_vix not in (None, "") and not isinstance(raw_vix, bool):
+        try:
+            vix_d = Decimal(str(raw_vix))
+            if vix_d.is_finite() and vix_d >= Decimal("0"):
+                return vix_d
+        except (InvalidOperation, ValueError):
+            pass
+    raw_vixy = macro_doc.get("vix_proxy_daily_pct")
+    if raw_vixy not in (None, "") and not isinstance(raw_vixy, bool):
+        try:
+            vixy_d = Decimal(str(raw_vixy))
+            if vixy_d.is_finite():
+                if vixy_d >= Decimal("15"):
+                    return Decimal("30")
+                if vixy_d >= Decimal("7.5"):
+                    return Decimal("25")
+        except (InvalidOperation, ValueError):
+            pass
+    if macro_doc.get("vix_available") is not True:
+        return Decimal("25")
+    return None
+
+
+def _clear_regt_trim_target(guard: Guard) -> None:
+    guard.regt_trim_target_qty = None
+    guard.regt_trim_reserved_exit_ts = None
+
+
+def _has_active_regt_reserved_exit(guard: Guard, now_s: float) -> bool:
+    reserved_ts = guard.regt_trim_reserved_exit_ts
+    return reserved_ts is not None and (now_s - reserved_ts) < 60.0
+
+
+def _reserve_regt_followup_exit(lane: AlpacaPaperLane, guard: Guard, now_s: float) -> None:
+    if _has_active_regt_reserved_exit(guard, now_s):
+        return
+    with lane._budget_lock:
+        if lane.rate_budget.try_consume(now_s, is_exit=True):
+            guard.regt_trim_reserved_exit_ts = now_s
+        else:
+            guard.regt_trim_reserved_exit_ts = None
+
+
+def _consume_regt_stop_budget(
+    lane: AlpacaPaperLane, guard: Guard, now_utc: datetime, *, needed_slots: int
+) -> str | None:
+    if time.monotonic() < guard.next_stop_attach_mono:
+        return "BACKOFF"
+    now_s = now_utc.timestamp()
+    reserved_followup = 1 if _has_active_regt_reserved_exit(guard, now_s) else 0
+    effective_slots = max(1, needed_slots - reserved_followup)
+    with lane._budget_lock:
+        has_budget = _rate_budget_has_capacity(
+            lane.rate_budget, now_s, is_exit=True, slots=effective_slots
+        )
+        if has_budget:
+            has_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
+    if not has_budget:
+        lane.counters["stop_attach_deferred_total"] = (
+            lane.counters.get("stop_attach_deferred_total", 0) + 1
+        )
+        return "REGT_TRIM_DEFERRED_RATE_BUDGET"
+    return None
+
+
+def _consume_regt_additional_exit_slot(lane: AlpacaPaperLane, now_s: float) -> bool:
+    with lane._budget_lock:
+        return lane.rate_budget.try_consume(now_s, is_exit=True)
+
+
+def _replace_fixed_stop_for_regt(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    target_stop: Any,
+    *,
+    desired_stop_qty: int,
+    side: risk.Side,
+    sym: str,
+    exit_side: str,
+    assign_harness_id: bool,
+) -> tuple[str | None, bool]:
+    """Cancel or replace one fixed stop for EOD Reg-T trim.
+
+    Returns ``(action_tag, pending_replace)`` where ``action_tag is None`` on sync/settled
+    completion and ``pending_replace=True`` when the replacement awaits broker settlement.
+    """
+    better = max if side == "LONG" else min
+    raw_stop_px = getattr(target_stop, "stop_price", None)
+    stop_px = Decimal(str(raw_stop_px)) if raw_stop_px not in (None, "", "0", 0) else guard.stop
+    replace_price = better(guard.stop, stop_px)
+    filled = Decimal(str(getattr(target_stop, "filled_qty", None) or "0"))
+    if desired_stop_qty == 0 and filled == 0:
+        try:
+            lane.broker_cancel(target_stop.id)
+        except APIError as exc:
+            _clear_regt_trim_target(guard)
+            if exc.status_code == 422:
+                return "REGT_TRIM_REPLACE_DEFERRED_422", False
+            return (
+                _note_stop_fault(
+                    lane,
+                    guard,
+                    exc,
+                    fault_counter="stop_attach_faults",
+                    action="regt_trim_release",
+                ),
+                False,
+            )
+        guard.last_stop_replace_mono = time.monotonic()
+        lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+        if guard._synthetic_parent and str(getattr(guard.child, "id", "")) == str(target_stop.id):
+            guard.child = None
+        return None, False
+
+    replace_kwargs: dict[str, Any] = {
+        "qty": int(Decimal(desired_stop_qty) + filled),
+        "stop_price": float(replace_price),
+    }
+    if assign_harness_id:
+        replace_kwargs["client_order_id"] = guard._next_stop_client_id()
+    try:
+        replaced = lane.broker_replace(target_stop.id, ReplaceOrderRequest(**replace_kwargs))
+    except APIError as exc:
+        _clear_regt_trim_target(guard)
+        if exc.status_code == 422:
+            return "REGT_TRIM_REPLACE_DEFERRED_422", False
+        return (
+            _note_stop_fault(
+                lane,
+                guard,
+                exc,
+                fault_counter="stop_attach_faults",
+                action="regt_trim_resize",
+            ),
+            False,
+        )
+    rep_status = _enum_text(getattr(replaced, "status", ""))
+    if rep_status == "rejected":
+        lane.counters["stop_attach_faults"] = lane.counters.get("stop_attach_faults", 0) + 1
+        guard.stop_attach_fault_count += 1
+        delay = min(
+            STOP_ATTACH_BACKOFF_MAX_SECS,
+            STOP_ATTACH_BACKOFF_BASE_SECS * float(2 ** min(guard.stop_attach_fault_count - 1, 6)),
+        )
+        guard.next_stop_attach_mono = time.monotonic() + delay
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_STOP_RESIZE_REJECTED", False
+    guard._reset_stop_attach_backoff()
+    guard.last_stop_replace_mono = time.monotonic()
+    lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
+    if guard._synthetic_parent and assign_harness_id:
+        guard.child = _normalize_broker_stop_child(
+            replaced, symbol=sym, exit_side=exit_side, stop_price=replace_price
+        )
+    if rep_status in ("pending_new", "pending_replace"):
+        return "REGT_TRIM_STOP_RESIZE_PENDING", True
+    return None, False
+
+
+def _attach_fixed_stop_for_regt(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    qty: int,
+    side: risk.Side,
+    sym: str,
+    exit_side: str,
+    client_order_id: str | None = None,
+) -> str | None:
+    """Attach a fixed GTC protective stop for ``qty`` shares during EOD Reg-T reconciliation."""
+    stop_req = StopOrderRequest(
+        symbol=sym,
+        qty=int(qty),
+        side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+        stop_price=float(guard.stop),
+        time_in_force=TimeInForce.GTC,
+        client_order_id=client_order_id or guard._next_stop_client_id(),
+    )
+    try:
+        submitted = lane.broker_submit(stop_req, intent="PROTECTIVE")
+    except APIError as exc:
+        _clear_regt_trim_target(guard)
+        return _note_stop_fault(
+            lane,
+            guard,
+            exc,
+            fault_counter="stop_attach_faults",
+            action="regt_trim_attach",
+        )
+    sub_status = _enum_text(getattr(submitted, "status", ""))
+    if sub_status == "rejected":
+        lane.counters["stop_attach_faults"] = lane.counters.get("stop_attach_faults", 0) + 1
+        guard.stop_attach_fault_count += 1
+        guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
+        _clear_regt_trim_target(guard)
+        return "STOP_REJECTED"
+    guard._reset_stop_attach_backoff()
+    guard.last_stop_replace_mono = time.monotonic()
+    lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
+    if guard._synthetic_parent and client_order_id is None:
+        guard.child = _normalize_broker_stop_child(
+            submitted, symbol=sym, exit_side=exit_side, stop_price=guard.stop
+        )
+    if sub_status == "pending_new":
+        return "REGT_TRIM_STOP_RESIZE_PENDING"
+    return None
+
+
+def _pick_single_fixed_target(
+    own: list[Any],
+    other_fixed: list[Any],
+    *,
+    cover_qty: Decimal,
+    remaining_qty: int,
+) -> tuple[Any | None, int, bool]:
+    """Choose one fixed stop that brings total cover to ``remaining_qty`` in a single mutation.
+
+    Prefers keeping ``own[0]`` active when ``desired >= 1``, else shrinking/canceling an external
+    fixed stop first so ``own[0]`` is never canceled while ``other_qty > remaining_qty``.
+    """
+    for stop_ord in own:
+        q = _order_remaining_qty(stop_ord) or Decimal("0")
+        other_qty = int(cover_qty - q)
+        if other_qty < remaining_qty:
+            return stop_ord, remaining_qty - other_qty, True
+    for stop_ord in other_fixed:
+        q = _order_remaining_qty(stop_ord) or Decimal("0")
+        other_qty = int(cover_qty - q)
+        if other_qty <= remaining_qty:
+            return stop_ord, remaining_qty - other_qty, len(own) == 0
+    for stop_ord in own:
+        q = _order_remaining_qty(stop_ord) or Decimal("0")
+        other_qty = int(cover_qty - q)
+        if other_qty <= remaining_qty:
+            return stop_ord, remaining_qty - other_qty, True
+    return None, 0, False
+
+
+def _reconcile_regt_split_cover(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    sym: str,
+    side: risk.Side,
+    whole: int,
+    exit_side: str,
+    cover: list[Any],
+    cover_qty: Decimal,
+    trim_plan: conviction.RegTCloseTrimPlan,
+    now_utc: datetime,
+) -> tuple[str | None, bool]:
+    """Bring split/trailing resting stops to ``trim_plan.remaining_qty`` without coverage drops.
+
+    Returns ``(action_tag, stop_released)`` where ``stop_released`` is ``True`` whenever any
+    stop was canceled/released during reconciliation (so the caller can recheck ``qty_available``
+    and immediately submit a partial trim for any freed shares).
+    """
+    effective_cover = [
+        order for order in cover if _enum_text(getattr(order, "status", "")) != "pending_new"
+    ]
+    if len(effective_cover) != len(cover):
+        cover = effective_cover
+        cover_qty = sum(
+            (_order_remaining_qty(order) or Decimal("0") for order in cover), Decimal("0")
+        )
+    if cover_qty <= Decimal(trim_plan.remaining_qty):
+        return "REGT_TRIM_AWAITING_QTY_AVAILABLE", False
+    if time.monotonic() - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS:
+        return "REGT_TRIM_REPLACE_THROTTLED", False
+
+    own = sorted(
+        (order for order in cover if _is_harness_stop(order)),
+        key=lambda order: _order_remaining_qty(order) or Decimal("0"),
+        reverse=True,
+    )
+    other_fixed = sorted(
+        (
+            order
+            for order in cover
+            if not _is_harness_stop(order) and _order_type_text(order) != _TRAILING_STOP_ORDER_TYPE
+        ),
+        key=lambda order: _order_remaining_qty(order) or Decimal("0"),
+        reverse=True,
+    )
+    other_trailing = sorted(
+        (order for order in cover if _order_type_text(order) == _TRAILING_STOP_ORDER_TYPE),
+        key=lambda order: _order_remaining_qty(order) or Decimal("0"),
+        reverse=True,
+    )
+
+    single_target, single_desired, assign_id = _pick_single_fixed_target(
+        own, other_fixed, cover_qty=cover_qty, remaining_qty=trim_plan.remaining_qty
+    )
+    if single_target is not None:
+        if (gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=2)) is not None:
+            _clear_regt_trim_target(guard)
+            return gate, False
+        tag, is_pending = _replace_fixed_stop_for_regt(
+            lane,
+            guard,
+            single_target,
+            desired_stop_qty=single_desired,
+            side=side,
+            sym=sym,
+            exit_side=exit_side,
+            assign_harness_id=assign_id,
+        )
+        if is_pending:
+            _reserve_regt_followup_exit(lane, guard, now_utc.timestamp())
+        return tag, (tag is None and single_desired == 0)
+
+    broker = lane.trading_client
+    now_s = now_utc.timestamp()
+
+    if other_trailing:
+        trail_stop = other_trailing[0]
+        trail_qty = int(_order_remaining_qty(trail_stop) or Decimal("0"))
+        other_excl_trail = int(cover_qty) - trail_qty
+        desired_trail_qty = max(0, trim_plan.remaining_qty - other_excl_trail)
+        trail_filled = Decimal(str(getattr(trail_stop, "filled_qty", None) or "0"))
+        need_fixed_topup = other_excl_trail < trim_plan.remaining_qty
+        need_fixed_shrink = other_excl_trail > trim_plan.remaining_qty
+        try_replace_trail = desired_trail_qty >= 1 and trail_filled == 0
+        fixed_op_slots = 0
+        if need_fixed_topup and own:
+            own_qty_0 = int(_order_remaining_qty(own[0]) or Decimal("0"))
+            new_own_qty = own_qty_0 + (trim_plan.remaining_qty - other_excl_trail)
+            avail_after_cancel_est = max(0, whole - other_excl_trail)
+            fixed_op_slots = 2 if new_own_qty <= avail_after_cancel_est else 1
+        elif need_fixed_topup or need_fixed_shrink:
+            fixed_op_slots = 1
+        needed_slots = (1 if try_replace_trail else 0) + 1 + fixed_op_slots + 1
+        if (
+            gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
+        ) is not None:
+            _clear_regt_trim_target(guard)
+            return gate, False
+
+        trail_gone = False
+        if try_replace_trail:
+            try:
+                replaced_trail = lane.broker_replace(
+                    trail_stop.id,
+                    ReplaceOrderRequest(
+                        qty=int(Decimal(desired_trail_qty) + trail_filled),
+                        client_order_id=f"regt-trail-{guard._order_id_stem()}-{uuid4().hex[:8]}",
+                    ),
+                )
+            except NotImplementedError:
+                pass
+            except APIError as exc:
+                if exc.status_code == 404:
+                    trail_gone = True
+            else:
+                rep_st = _enum_text(getattr(replaced_trail, "status", ""))
+                if rep_st != "rejected":
+                    guard._reset_stop_attach_backoff()
+                    guard.last_stop_replace_mono = time.monotonic()
+                    lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
+                    if rep_st in ("pending_new", "pending_replace"):
+                        _reserve_regt_followup_exit(lane, guard, now_s)
+                        return "REGT_TRIM_STOP_RESIZE_PENDING", False
+                    return None, False
+            if not trail_gone and not _consume_regt_additional_exit_slot(lane, now_s):
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_DEFERRED_RATE_BUDGET", False
+
+        if not trail_gone:
+            try:
+                lane.broker_cancel(trail_stop.id)
+            except APIError as exc:
+                if exc.status_code == 422:
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_REPLACE_DEFERRED_422", False
+                if exc.status_code != 404:
+                    _clear_regt_trim_target(guard)
+                    return (
+                        _note_stop_fault(
+                            lane,
+                            guard,
+                            exc,
+                            fault_counter="stop_attach_faults",
+                            action="regt_trim_release_trailing",
+                        ),
+                        False,
+                    )
+            lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+
+        open_after = _read_open_orders(broker)
+        if open_after is not None and any(
+            str(getattr(o, "id", "") or "") == str(trail_stop.id)
+            and _enum_text(getattr(o, "status", ""))
+            in (_WORKING_ORDER_STATUSES | {"pending_cancel"})
+            for o in open_after
+        ):
+            _reserve_regt_followup_exit(lane, guard, now_s)
+            guard.regt_trim_target_qty = None
+            return "REGT_TRIM_PENDING_CANCEL", True
+
+        try:
+            pos_after = broker.get_open_position(sym)
+        except APIError as exc:
+            if exc.status_code == 404:
+                _clear_regt_trim_target(guard)
+                return None, True
+            _clear_regt_trim_target(guard)
+            return f"REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}", True
+        avail_after_raw = _available_qty(pos_after, long=side == "LONG")
+        avail_after = (
+            avail_after_raw.to_integral_value(rounding=ROUND_FLOOR)
+            if avail_after_raw is not None
+            else max(Decimal("0"), Decimal(whole - other_excl_trail))
+        )
+
+        if need_fixed_topup:
+            shortfall = trim_plan.remaining_qty - other_excl_trail
+            if own:
+                own_0 = own[0]
+                own_qty_0 = int(_order_remaining_qty(own_0) or Decimal("0"))
+                new_own_qty = own_qty_0 + shortfall
+                if Decimal(new_own_qty) <= avail_after:
+                    if not _consume_regt_additional_exit_slot(lane, now_s):
+                        _clear_regt_trim_target(guard)
+                        return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
+                    attach_tag = _attach_fixed_stop_for_regt(
+                        lane, guard, qty=new_own_qty, side=side, sym=sym, exit_side=exit_side
+                    )
+                    if attach_tag is not None:
+                        return attach_tag, True
+                    if _consume_regt_additional_exit_slot(lane, now_s):
+                        try:
+                            lane.broker_cancel(own_0.id)
+                        except APIError as exc:
+                            if exc.status_code not in (404, 422):
+                                return (
+                                    _note_stop_fault(
+                                        lane,
+                                        guard,
+                                        exc,
+                                        fault_counter="stop_attach_faults",
+                                        action="regt_trim_release_old_own",
+                                    ),
+                                    True,
+                                )
+                        else:
+                            lane.counters["stop_releases"] = (
+                                lane.counters.get("stop_releases", 0) + 1
+                            )
+                    return None, True
+                if not _consume_regt_additional_exit_slot(lane, now_s):
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
+                tag, is_pending = _replace_fixed_stop_for_regt(
+                    lane,
+                    guard,
+                    own_0,
+                    desired_stop_qty=new_own_qty,
+                    side=side,
+                    sym=sym,
+                    exit_side=exit_side,
+                    assign_harness_id=True,
+                )
+                if is_pending:
+                    _reserve_regt_followup_exit(lane, guard, now_s)
+                return tag, True
+            if not _consume_regt_additional_exit_slot(lane, now_s):
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
+            return (
+                _attach_fixed_stop_for_regt(
+                    lane, guard, qty=shortfall, side=side, sym=sym, exit_side=exit_side
+                ),
+                True,
+            )
+
+        if need_fixed_shrink:
+            rem_fixed_qty = Decimal(other_excl_trail)
+            rem_target, rem_desired, rem_assign = _pick_single_fixed_target(
+                own, other_fixed, cover_qty=rem_fixed_qty, remaining_qty=trim_plan.remaining_qty
+            )
+            if rem_target is not None:
+                if not _consume_regt_additional_exit_slot(lane, now_s):
+                    _clear_regt_trim_target(guard)
+                    return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
+                tag, is_pending = _replace_fixed_stop_for_regt(
+                    lane,
+                    guard,
+                    rem_target,
+                    desired_stop_qty=rem_desired,
+                    side=side,
+                    sym=sym,
+                    exit_side=exit_side,
+                    assign_harness_id=rem_assign,
+                )
+                if is_pending:
+                    _reserve_regt_followup_exit(lane, guard, now_s)
+                return tag, True
+        return None, True
+
+    # Multiple fixed stops where no single stop can absorb the full reduction alone.
+    anchor = own[0] if own else (other_fixed[-1] if other_fixed else None)
+    if anchor is None:
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_NO_FIXED_STOP", False
+    anchor_qty = int(_order_remaining_qty(anchor) or Decimal("0"))
+    candidates = [s for s in (*other_fixed, *own) if s is not anchor]
+    cancels: list[Any] = []
+    rem_cover = int(cover_qty)
+    for cand in candidates:
+        if rem_cover - anchor_qty <= trim_plan.remaining_qty:
+            break
+        cancels.append(cand)
+        rem_cover -= int(_order_remaining_qty(cand) or Decimal("0"))
+    anchor_desired = max(0, trim_plan.remaining_qty - (rem_cover - anchor_qty))
+    grow_slots = 1 if anchor_desired > anchor_qty and cancels else 0
+    needed_slots = max(1, len(cancels)) + 1 + grow_slots + 1
+    if (
+        gate := _consume_regt_stop_budget(lane, guard, now_utc, needed_slots=needed_slots)
+    ) is not None:
+        _clear_regt_trim_target(guard)
+        return gate, False
+    canceled_any = False
+    for idx, cand in enumerate(cancels):
+        if idx > 0 and not _consume_regt_additional_exit_slot(lane, now_s):
+            _clear_regt_trim_target(guard)
+            return "REGT_TRIM_DEFERRED_RATE_BUDGET", canceled_any
+        try:
+            lane.broker_cancel(cand.id)
+        except APIError as exc:
+            if exc.status_code == 422:
+                _clear_regt_trim_target(guard)
+                return "REGT_TRIM_REPLACE_DEFERRED_422", canceled_any
+            if exc.status_code != 404:
+                _clear_regt_trim_target(guard)
+                return (
+                    _note_stop_fault(
+                        lane,
+                        guard,
+                        exc,
+                        fault_counter="stop_attach_faults",
+                        action="regt_trim_release_split",
+                    ),
+                    canceled_any,
+                )
+        canceled_any = True
+        lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+    assign_anchor_id = (anchor in own) or (len(own) == 0)
+    if anchor_desired == anchor_qty:
+        return None, canceled_any
+    if cancels and not _consume_regt_additional_exit_slot(lane, now_s):
+        _clear_regt_trim_target(guard)
+        return "REGT_TRIM_DEFERRED_RATE_BUDGET", canceled_any
+    if anchor_desired > anchor_qty and canceled_any:
+        try:
+            pos_split = broker.get_open_position(sym)
+        except APIError:
+            pos_split = None
+        avail_split_raw = _available_qty(pos_split, long=side == "LONG") if pos_split else None
+        avail_split = (
+            avail_split_raw.to_integral_value(rounding=ROUND_FLOOR)
+            if avail_split_raw is not None
+            else Decimal("0")
+        )
+        if Decimal(anchor_desired) <= avail_split:
+            attach_tag = _attach_fixed_stop_for_regt(
+                lane, guard, qty=anchor_desired, side=side, sym=sym, exit_side=exit_side
+            )
+            if attach_tag is not None:
+                return attach_tag, True
+            if _consume_regt_additional_exit_slot(lane, now_s):
+                try:
+                    lane.broker_cancel(anchor.id)
+                except APIError as exc:
+                    if exc.status_code not in (404, 422):
+                        return (
+                            _note_stop_fault(
+                                lane,
+                                guard,
+                                exc,
+                                fault_counter="stop_attach_faults",
+                                action="regt_trim_release_old_anchor",
+                            ),
+                            True,
+                        )
+                else:
+                    lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
+            return None, True
+    tag, is_pending = _replace_fixed_stop_for_regt(
+        lane,
+        guard,
+        anchor,
+        desired_stop_qty=anchor_desired,
+        side=side,
+        sym=sym,
+        exit_side=exit_side,
+        assign_harness_id=assign_anchor_id,
+    )
+    if is_pending:
+        _reserve_regt_followup_exit(lane, guard, now_s)
+    return tag, canceled_any or (tag is None and anchor_desired == 0)
+
+
+def reconcile_eod_regt_trims(
+    farm: PaperFarmCoordinator,
+    guards: Mapping[str, Guard],
+    *,
+    session: str,
+    now_utc: datetime,
+    snapshots: Mapping[str, tuple[list[Any], list[Any]]] | None = None,
+    asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
+    minute_of_day_et: int | None = None,
+) -> list[str]:
+    """Enforce 15:50 ET RTH Reg-T trim while keeping ``unprotected_shares_count == 0``.
+
+    For positions exceeding Reg-T overnight notional limits when ``minute_of_day_et >= 950``:
+    - If ``remaining_qty >= 1``: resizes the resting protective stop down to ``remaining_qty``
+      first (respecting ``STOP_REPLACE_MIN_INTERVAL_SECS`` and ``pending_replace``/``422``
+      deferrals), prevents ``_ensure_guard_stop_coverage`` from resizing it back up via
+      ``guard.regt_trim_target_qty``, and once ``qty_available >= trim_qty`` submits an idempotent
+      ``PROTECTIVE`` RTH ``MarketOrderRequest`` (``client_order_id`` prefixed ``exit-regt-trim-``).
+    - If ``remaining_qty == 0``: triggers a safe full flatten via ``guard.reverse_flatten = True``
+      and ``guard.on_price`` without queuing an overnight reverse entry.
+    """
+    if session != "RTH":
+        return []
+    et_minute = minute_of_day_et if minute_of_day_et is not None else _minute_of_day_et(now_utc)
+    if et_minute < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+        return []
+
+    actions: list[str] = []
+    heartbeat_mono = time.monotonic()
+    for acct, lane in farm.lanes.items():
+        lane.assert_integrity()
+        if lane.margin_snapshot is None:
+            continue
+        lane_guards = [
+            g
+            for g in guards.values()
+            if g.lane is lane
+            and not g.lifecycle_closed
+            and (not g.triggered or g.regt_trim_target_qty == 0)
+        ]
+        if not lane_guards and snapshots is None:
+            continue
+        broker = lane.trading_client
+        open_orders: list[Any] | None
+        if snapshots is not None:
+            if acct not in snapshots:
+                continue
+            positions, open_orders = snapshots[acct]
+        else:
+            try:
+                positions = list(broker.get_all_positions() or ())
+            except (APIError, OSError) as exc:
+                LOG.warning("EOD Reg-T trim: positions of %s unreadable: %s", acct, exc)
+                actions.append(f"{acct}:*:READ_FAULT")
+                continue
+            open_orders = _read_open_orders(broker)
+            if open_orders is None:
+                LOG.warning("EOD Reg-T trim: open orders of %s unreadable", acct)
+                actions.append(f"{acct}:*:READ_FAULT")
+                continue
+        if open_orders is None:
+            continue
+
+        pos_contexts: list[dict[str, Any]] = []
+        account_inputs: list[conviction.AccountRegTPositionInput] = []
+        for pos in positions:
+            parsed = _parse_position_for_adoption(pos)
+            if parsed is None:
+                continue
+            sym, side, abs_qty, _entry_px, curr_px = parsed
+            whole = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
+            frac_qty = max(Decimal("0"), abs_qty - Decimal(whole))
+            guard = guards.get(sym)
+            exit_side = "sell" if side == "LONG" else "buy"
+            working_exits = _exit_side_orders(open_orders, sym, exit_side) if whole >= 1 else []
+            has_regt_in_flight = any(
+                str(getattr(order, "client_order_id", "") or "").startswith(_REGT_TRIM_EXIT_PREFIX)
+                for order in working_exits
+            )
+            has_harness_exit = any(
+                str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
+                for order in working_exits
+            )
+            in_flight_exit_whole = int(
+                sum(
+                    (
+                        _order_remaining_qty(order) or Decimal("0")
+                        for order in working_exits
+                        if str(getattr(order, "client_order_id", "") or "").startswith(
+                            _HARNESS_EXIT_PREFIX
+                        )
+                    ),
+                    Decimal("0"),
+                ).to_integral_value(rounding=ROUND_FLOOR)
+            )
+
+            if (
+                whole < 1
+                or guard is None
+                or guard.lane is not lane
+                or guard.lifecycle_closed
+                or guard.side != side
+            ):
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole)
+                        if has_harness_exit
+                        else whole,
+                    )
+                )
+                continue
+
+            if guard.triggered and guard.regt_trim_target_qty != 0:
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole)
+                        if has_harness_exit
+                        else whole,
+                    )
+                )
+                continue
+
+            guard.last_heartbeat_mono = heartbeat_mono
+            if has_regt_in_flight:
+                actions.append(f"{acct}:{sym}:REGT_TRIM_IN_FLIGHT")
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole),
+                    )
+                )
+                continue
+            if has_harness_exit:
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=max(0, whole - in_flight_exit_whole),
+                    )
+                )
+                continue
+
+            if guard.triggered or guard.reverse_flatten:
+                if guard.regt_trim_target_qty == 0:
+                    guard.last_price_mono = time.monotonic()
+                    try:
+                        guard.on_price(curr_px, session)
+                    except Exception as exc:  # noqa: BLE001
+                        guard._note_protection_fault(
+                            f"{_SUPERVISION_FAULT_PREFIX}{type(exc).__name__.upper()}", exc
+                        )
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=0
+                        if guard.regt_trim_target_qty == 0
+                        else max(0, whole - in_flight_exit_whole),
+                    )
+                )
+                continue
+
+            try:
+                asset_policy = _get_or_fetch_asset_margin_policy(
+                    broker, sym, side, asset_cache=asset_cache
+                )
+            except (APIError, OSError) as exc:
+                LOG.warning("EOD Reg-T trim: get_asset(%s) failed: %s", sym, exc)
+                actions.append(f"{acct}:{sym}:REGT_TRIM_ASSET_UNREADABLE")
+                account_inputs.append(
+                    conviction.AccountRegTPositionInput(
+                        symbol=sym,
+                        side=side,
+                        current_qty=whole,
+                        fractional_qty=frac_qty,
+                        mark_price=curr_px,
+                        asset_policy=None,
+                        trimmable=False,
+                        projected_qty_override=whole,
+                    )
+                )
+                continue
+
+            proj_override = (
+                guard.regt_trim_target_qty
+                if guard.regt_trim_target_qty is not None
+                and 0 <= guard.regt_trim_target_qty < whole
+                else None
+            )
+            account_inputs.append(
+                conviction.AccountRegTPositionInput(
+                    symbol=sym,
+                    side=side,
+                    current_qty=whole,
+                    fractional_qty=frac_qty,
+                    mark_price=curr_px,
+                    asset_policy=asset_policy,
+                    trimmable=True,
+                    projected_qty_override=proj_override,
+                )
+            )
+            pos_contexts.append(
+                {
+                    "pos": pos,
+                    "sym": sym,
+                    "side": side,
+                    "whole": whole,
+                    "curr_px": curr_px,
+                    "guard": guard,
+                    "exit_side": exit_side,
+                    "working_exits": working_exits,
+                }
+            )
+
+        if not pos_contexts:
+            continue
+
+        trim_plans = conviction.plan_account_eod_regt_trims(
+            positions=account_inputs,
+            snapshot=lane.margin_snapshot,
+            minute_of_day_et=et_minute,
+        )
+
+        for ctx in pos_contexts:
+            pos = ctx["pos"]
+            sym = ctx["sym"]
+            side = ctx["side"]
+            whole = ctx["whole"]
+            curr_px = ctx["curr_px"]
+            guard = ctx["guard"]
+            exit_side = ctx["exit_side"]
+            working_exits = ctx["working_exits"]
+
+            trim_plan = trim_plans[sym]
+            if not trim_plan.trim_required:
+                if (
+                    guard.regt_trim_target_qty is not None
+                    or guard.regt_trim_reserved_exit_ts is not None
+                ):
+                    _clear_regt_trim_target(guard)
+                    guard.last_stop_replace_mono = 0.0
+                continue
+
+            if trim_plan.remaining_qty == 0:
+                stated_avail = _available_qty(pos, long=side == "LONG")
+                avail_whole = (
+                    stated_avail.to_integral_value(rounding=ROUND_FLOOR)
+                    if stated_avail is not None
+                    else Decimal(whole)
+                )
+                stops_to_cancel = working_exits if avail_whole < Decimal(whole) else []
+                needed_tokens = len(stops_to_cancel) + 1
+                with lane._budget_lock:
+                    has_budget = _rate_budget_has_capacity(
+                        lane.rate_budget, now_utc.timestamp(), is_exit=True, slots=needed_tokens
+                    )
+                if not has_budget:
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                    continue
+
+                guard.regt_trim_target_qty = 0
+                guard.regt_trim_reserved_exit_ts = None
+                guard.reverse_flatten = True
+                guard.triggered = True
+                guard.trigger_cause = "REVERSE_FLATTEN"
+                guard.last_price_mono = time.monotonic()
+                guard.save()
+                if stops_to_cancel:
+                    cancel_failed = False
+                    canceled_any = False
+                    for ord_ in stops_to_cancel:
+                        if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+                            actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                            cancel_failed = True
+                            break
+                        try:
+                            lane.broker_cancel(ord_.id)
+                            canceled_any = True
+                        except APIError as exc:
+                            if exc.status_code not in (404, 422):
+                                guard._note_protection_fault(
+                                    f"REGT_FLATTEN_CANCEL_HTTP_{exc.status_code}", exc
+                                )
+                    if cancel_failed:
+                        if not canceled_any:
+                            guard.reverse_flatten = False
+                            guard.triggered = False
+                            guard.trigger_cause = ""
+                            _clear_regt_trim_target(guard)
+                            guard.last_stop_replace_mono = 0.0
+                            guard.save()
+                        continue
+                    try:
+                        pos_after = broker.get_open_position(sym)
+                    except APIError as exc:
+                        if exc.status_code == 404:
+                            _clear_regt_trim_target(guard)
+                            actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                            continue
+                        avail_whole = Decimal("0")
+                    else:
+                        avail_after = _available_qty(pos_after, long=side == "LONG")
+                        avail_whole = (
+                            avail_after.to_integral_value(rounding=ROUND_FLOOR)
+                            if avail_after is not None
+                            else Decimal(whole)
+                        )
+                if avail_whole < Decimal(whole):
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                    continue
+                if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+                    guard.reverse_flatten = False
+                    guard.triggered = False
+                    guard.trigger_cause = ""
+                    _clear_regt_trim_target(guard)
+                    guard.last_stop_replace_mono = 0.0
+                    guard.save()
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                    continue
+                flat_cid = f"{_REGT_TRIM_EXIT_PREFIX}{guard._order_id_stem()}-{uuid4().hex[:8]}"
+                flat_req = MarketOrderRequest(
+                    symbol=sym,
+                    qty=int(whole),
+                    side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+                    time_in_force=TimeInForce.DAY,
+                    client_order_id=flat_cid,
+                )
+                try:
+                    submitted_flat = lane.broker_submit(flat_req, intent="PROTECTIVE")
+                except APIError as exc:
+                    guard.reverse_flatten = False
+                    guard.triggered = False
+                    guard.trigger_cause = ""
+                    _clear_regt_trim_target(guard)
+                    guard.last_stop_replace_mono = 0.0
+                    guard.save()
+                    guard._note_protection_fault(f"REGT_FLATTEN_SUBMIT_HTTP_{exc.status_code}", exc)
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMIT_HTTP_{exc.status_code}")
+                    continue
+                if _enum_text(getattr(submitted_flat, "status", "")) == "rejected":
+                    guard.reverse_flatten = False
+                    guard.triggered = False
+                    guard.trigger_cause = ""
+                    _clear_regt_trim_target(guard)
+                    guard.last_stop_replace_mono = 0.0
+                    guard.save()
+                    guard._note_protection_fault("REGT_FLATTEN_REJECTED", flat_cid)
+                    actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
+                    continue
+                lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
+                guard.last_exit_submit_mono = time.monotonic()
+                guard.last_heartbeat_mono = guard.last_exit_submit_mono
+                flat_oid = str(getattr(submitted_flat, "id", "") or "")
+                if flat_oid:
+                    flat_raw_st = getattr(submitted_flat, "status", "submitted")
+                    flat_st = str(getattr(flat_raw_st, "value", flat_raw_st) or "submitted")
+                    lane._record_order(
+                        (
+                            now_utc.isoformat(),
+                            lane.account,
+                            lane.profile["lane_id"],
+                            flat_oid,
+                            sym,
+                            "SHORT" if side == "LONG" else "LONG",
+                            float(whole),
+                            "REGT_EOD_TRIM_MARKET",
+                            float(curr_px),
+                            float(guard.stop),
+                            session,
+                            flat_st,
+                            0.0,
+                        )
+                    )
+                actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
+                continue
+
+            cover = [order for order in working_exits if _is_resting_cover_stop(order)]
+            effective_cover = [
+                order
+                for order in cover
+                if _enum_text(getattr(order, "status", "")) != "pending_new"
+            ]
+            effective_cover_qty = sum(
+                (_order_remaining_qty(order) or Decimal("0") for order in effective_cover),
+                Decimal("0"),
+            )
+            pending_cancel_cover = _pending_cancel_cover_stops(open_orders, sym, exit_side)
+            pending_cancel_qty = sum(
+                (_order_remaining_qty(order) or Decimal("0") for order in pending_cancel_cover),
+                Decimal("0"),
+            )
+            stated_avail = _available_qty(pos, long=side == "LONG")
+            avail_whole = (
+                stated_avail.to_integral_value(rounding=ROUND_FLOOR)
+                if stated_avail is not None
+                else max(Decimal("0"), Decimal(whole) - effective_cover_qty - pending_cancel_qty)
+            )
+            has_pending_replace = any(
+                _enum_text(getattr(order, "status", ""))
+                in ("pending_replace", "pending_new", "partially_filled")
+                for order in cover
+            )
+            trim_qty_now = int(trim_plan.trim_qty)
+            if avail_whole < Decimal(trim_plan.trim_qty):
+                uncovered_by_all_stops = max(
+                    0, whole - int(effective_cover_qty + pending_cancel_qty)
+                )
+                if pending_cancel_cover:
+                    if avail_whole >= Decimal("1") and uncovered_by_all_stops >= 1:
+                        trim_qty_now = min(trim_qty_now, int(avail_whole), uncovered_by_all_stops)
+                        guard.regt_trim_target_qty = max(
+                            trim_plan.remaining_qty, whole - trim_qty_now
+                        )
+                    else:
+                        guard.regt_trim_target_qty = (
+                            trim_plan.remaining_qty if has_pending_replace else None
+                        )
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_CANCEL")
+                        continue
+                elif has_pending_replace:
+                    uncovered_by_cover = max(0, whole - int(effective_cover_qty))
+                    if avail_whole >= Decimal("1") and uncovered_by_cover >= 1:
+                        trim_qty_now = min(trim_qty_now, int(avail_whole), uncovered_by_cover)
+                        guard.regt_trim_target_qty = max(
+                            trim_plan.remaining_qty, whole - trim_qty_now
+                        )
+                    else:
+                        guard.regt_trim_target_qty = trim_plan.remaining_qty
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_PENDING_REPLACE")
+                        continue
+                elif avail_whole >= Decimal("1") and (
+                    effective_cover_qty < Decimal(whole)
+                    or _has_active_regt_reserved_exit(guard, now_utc.timestamp())
+                ):
+                    trim_qty_now = min(trim_qty_now, int(avail_whole))
+                    guard.regt_trim_target_qty = max(trim_plan.remaining_qty, whole - trim_qty_now)
+                else:
+                    guard.regt_trim_target_qty = trim_plan.remaining_qty
+                    split_tag, stop_released = _reconcile_regt_split_cover(
+                        lane,
+                        guard,
+                        sym=sym,
+                        side=side,
+                        whole=whole,
+                        exit_side=exit_side,
+                        cover=effective_cover,
+                        cover_qty=effective_cover_qty,
+                        trim_plan=trim_plan,
+                        now_utc=now_utc,
+                    )
+                    if split_tag is not None and not stop_released:
+                        if split_tag != "REGT_TRIM_STOP_RESIZE_PENDING":
+                            if split_tag == "REGT_TRIM_PENDING_CANCEL":
+                                guard.regt_trim_target_qty = None
+                            else:
+                                _clear_regt_trim_target(guard)
+                        actions.append(f"{acct}:{sym}:{split_tag}")
+                        continue
+                    try:
+                        pos_after = broker.get_open_position(sym)
+                    except APIError as exc:
+                        if exc.status_code == 404:
+                            _clear_regt_trim_target(guard)
+                            continue
+                        _clear_regt_trim_target(guard)
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_POS_RECHECK_HTTP_{exc.status_code}")
+                        continue
+                    avail_after = _available_qty(pos_after, long=side == "LONG")
+                    avail_whole = (
+                        avail_after.to_integral_value(rounding=ROUND_FLOOR)
+                        if avail_after is not None
+                        else (Decimal(trim_plan.trim_qty) if split_tag is None else Decimal("0"))
+                    )
+                    if avail_whole >= Decimal("1"):
+                        if (open_orders_after := _read_open_orders(broker)) is not None:
+                            working_after = _exit_side_orders(open_orders_after, sym, exit_side)
+                            cover = [o for o in working_after if _is_resting_cover_stop(o)]
+                            effective_cover = [
+                                o
+                                for o in cover
+                                if _enum_text(getattr(o, "status", "")) != "pending_new"
+                            ]
+                            effective_cover_qty = sum(
+                                (_order_remaining_qty(o) or Decimal("0") for o in effective_cover),
+                                Decimal("0"),
+                            )
+                            pending_cancel_cover = _pending_cancel_cover_stops(
+                                open_orders_after, sym, exit_side
+                            )
+                            pending_cancel_qty = sum(
+                                (
+                                    _order_remaining_qty(o) or Decimal("0")
+                                    for o in pending_cancel_cover
+                                ),
+                                Decimal("0"),
+                            )
+                        trim_qty_now = min(trim_plan.trim_qty, int(avail_whole))
+                        guard.regt_trim_target_qty = max(
+                            trim_plan.remaining_qty, whole - trim_qty_now
+                        )
+                    else:
+                        if split_tag is not None:
+                            if split_tag != "REGT_TRIM_STOP_RESIZE_PENDING":
+                                if split_tag == "REGT_TRIM_PENDING_CANCEL":
+                                    guard.regt_trim_target_qty = None
+                                else:
+                                    _clear_regt_trim_target(guard)
+                            actions.append(f"{acct}:{sym}:{split_tag}")
+                            continue
+                        _reserve_regt_followup_exit(lane, guard, now_utc.timestamp())
+                        guard.regt_trim_target_qty = None
+                        actions.append(f"{acct}:{sym}:REGT_TRIM_AWAITING_QTY_AVAILABLE")
+                        continue
+            else:
+                guard.regt_trim_target_qty = trim_plan.remaining_qty
+
+            now_s = now_utc.timestamp()
+            protected_qty = int(
+                effective_cover_qty + pending_cancel_qty
+                if pending_cancel_cover
+                else effective_cover_qty
+            )
+            if whole - trim_qty_now > protected_qty and trim_plan.remaining_qty >= 1:
+                shortfall = (whole - trim_qty_now) - protected_qty
+                saved_reserved_ts = (
+                    guard.regt_trim_reserved_exit_ts
+                    if _has_active_regt_reserved_exit(guard, now_s)
+                    else None
+                )
+                attach_budget_slots = 1 if saved_reserved_ts is not None else 2
+                stop_invalid = guard.native_stop_waiting_for_price or runner._at_or_through(
+                    curr_px, guard.stop, long=side == "LONG"
+                )
+                attached_ok = False
+                attach_err_tag: str | None = (
+                    "STOP_AT_OR_THROUGH_BROKER_PRICE" if stop_invalid else None
+                )
+                if (
+                    not stop_invalid
+                    and int(avail_whole) >= trim_qty_now + shortfall
+                    and time.monotonic() >= guard.next_stop_attach_mono
+                ):
+                    with lane._budget_lock:
+                        has_attach_budget = _rate_budget_has_capacity(
+                            lane.rate_budget, now_s, is_exit=True, slots=attach_budget_slots
+                        )
+                        if has_attach_budget:
+                            has_attach_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
+                    if not has_attach_budget:
+                        attach_err_tag = "REGT_TRIM_DEFERRED_RATE_BUDGET"
+                    else:
+                        has_own_stop = any(_is_harness_stop(order) for order in cover)
+                        sup_cid = (
+                            f"regt-stop-{guard._order_id_stem()}-{uuid4().hex[:8]}"
+                            if has_own_stop
+                            else None
+                        )
+                        attach_err_tag = _attach_fixed_stop_for_regt(
+                            lane,
+                            guard,
+                            qty=shortfall,
+                            side=side,
+                            sym=sym,
+                            exit_side=exit_side,
+                            client_order_id=sup_cid,
+                        )
+                        if attach_err_tag is None:
+                            attached_ok = True
+                            effective_cover_qty += Decimal(shortfall)
+                            protected_qty += shortfall
+                            avail_whole = max(Decimal("0"), avail_whole - Decimal(shortfall))
+                if not attached_ok and whole - trim_qty_now > protected_qty:
+                    if protected_qty > 0:
+                        needed_to_cover = max(0, whole - protected_qty)
+                        if int(avail_whole) >= needed_to_cover and needed_to_cover >= 1:
+                            if saved_reserved_ts is not None:
+                                guard.regt_trim_reserved_exit_ts = saved_reserved_ts
+                            trim_qty_now = min(int(avail_whole), needed_to_cover)
+                            guard.regt_trim_target_qty = max(
+                                trim_plan.remaining_qty, whole - trim_qty_now
+                            )
+                        else:
+                            _clear_regt_trim_target(guard)
+                            err_act = attach_err_tag or "REGT_TRIM_AWAITING_QTY_AVAILABLE"
+                            actions.append(f"{acct}:{sym}:{err_act}")
+                            continue
+                    else:
+                        _clear_regt_trim_target(guard)
+                        actions.append(
+                            f"{acct}:{sym}:{attach_err_tag or 'REGT_TRIM_DEFERRED_RATE_BUDGET'}"
+                        )
+                        continue
+
+            with lane._budget_lock:
+                if _has_active_regt_reserved_exit(guard, now_s):
+                    guard.regt_trim_reserved_exit_ts = None
+                    can_submit_trim = True
+                else:
+                    guard.regt_trim_reserved_exit_ts = None
+                    can_submit_trim = lane.rate_budget.try_consume(now_s, is_exit=True)
+            if not can_submit_trim:
+                _clear_regt_trim_target(guard)
+                actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
+                continue
+            trim_cid = f"{_REGT_TRIM_EXIT_PREFIX}{guard._order_id_stem()}-{uuid4().hex[:8]}"
+            trim_req = MarketOrderRequest(
+                symbol=sym,
+                qty=trim_qty_now,
+                side=OrderSide.SELL if side == "LONG" else OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=trim_cid,
+            )
+            try:
+                submitted_trim = lane.broker_submit(trim_req, intent="PROTECTIVE")
+            except APIError as exc:
+                _clear_regt_trim_target(guard)
+                guard.last_stop_replace_mono = 0.0
+                actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMIT_HTTP_{exc.status_code}")
+                continue
+            if _enum_text(getattr(submitted_trim, "status", "")) == "rejected":
+                _clear_regt_trim_target(guard)
+                guard.last_stop_replace_mono = 0.0
+                actions.append(f"{acct}:{sym}:REGT_TRIM_REJECTED")
+                continue
+            lane.counters["regt_eod_trims"] = lane.counters.get("regt_eod_trims", 0) + 1
+            guard.last_heartbeat_mono = time.monotonic()
+            trim_oid = str(getattr(submitted_trim, "id", "") or "")
+            if trim_oid:
+                trim_raw_st = getattr(submitted_trim, "status", "submitted")
+                trim_st = str(getattr(trim_raw_st, "value", trim_raw_st) or "submitted")
+                lane._record_order(
+                    (
+                        now_utc.isoformat(),
+                        lane.account,
+                        lane.profile["lane_id"],
+                        trim_oid,
+                        sym,
+                        "SHORT" if side == "LONG" else "LONG",
+                        float(trim_qty_now),
+                        "REGT_EOD_TRIM_MARKET",
+                        float(curr_px),
+                        float(guard.stop),
+                        session,
+                        trim_st,
+                        0.0,
+                    )
+                )
+            actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMITTED")
+    return actions
+
+
+def _restore_protective_stop_after_pyramid_abort(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    sym: str,
+    qty: int,
+    stop_side: OrderSide,
+    exit_side: str,
+) -> bool:
+    """Immediately re-attach a resting GTC stop for ``qty`` at ``guard.stop`` after an abort."""
+    restore_req = StopOrderRequest(
+        symbol=sym,
+        qty=qty,
+        side=stop_side,
+        stop_price=float(guard.stop),
+        time_in_force=TimeInForce.GTC,
+        client_order_id=guard._next_stop_client_id(),
+    )
+    try:
+        restored = lane.broker_submit(restore_req, intent="PROTECTIVE")
+    except APIError as exc:
+        guard.child = None
+        guard._note_protection_fault(f"PYRAMID_STOP_RESTORE_HTTP_{exc.status_code}", exc)
+        return False
+    if _enum_text(getattr(restored, "status", "")) == "rejected":
+        guard.child = None
+        guard._note_protection_fault(
+            "PYRAMID_STOP_RESTORE_REJECTED",
+            f"restore stop {restore_req.client_order_id} returned status=rejected",
+        )
+        return False
+    guard._synthetic_parent = True
+    guard.child = _normalize_broker_stop_child(
+        restored, symbol=sym, exit_side=exit_side, stop_price=guard.stop
+    )
+    guard.last_stop_replace_mono = time.monotonic()
+    guard._reset_stop_attach_backoff()
+    return True
+
+
+def _pyramid_in_memory_preflight_reason(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    session: str,
+    minute_et: int,
+    quote_price: Decimal | None = None,
+    spread_bps: Decimal | None = None,
+    macro_regime: int | None = None,
+    conviction_score: Decimal | None = None,
+    realized_vol_annual: Decimal | None = None,
+    target_vol_annual: Decimal | None = None,
+    stress_vix_level: Decimal | None = None,
+    crash_detected: bool | None = None,
+    already_realized_pnl_usd: Decimal | None = None,
+    now_s: float | None = None,
+    unprotected_shares_count: int = 0,
+    entry_hold_held: bool = False,
+    check_spread: bool = True,
+) -> tuple[str | None, dict[str, Any]]:
+    """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
+    sym = guard.symbol.strip().upper()
+    if entry_hold_held:
+        return "ENTRY_HOLD_ACTIVE", {}
+    if unprotected_shares_count != 0:
+        return "UNPROTECTED_SHARES_PRESENT", {}
+    if session != "RTH":
+        return "RTH_ONLY_FOR_PYRAMID", {}
+    if minute_et >= conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET:
+        return "EOD_REGT_TRIM_WINDOW_NO_NEW_PYRAMID", {}
+    if lane.margin_snapshot is None:
+        return "MARGIN_SNAPSHOT_MISSING", {}
+    if (
+        guard.lock_tier < 1
+        or guard.triggered
+        or guard.reverse_flatten
+        or guard.lifecycle_closed
+        or guard.protection_fault_code
+        or guard.regt_trim_target_qty is not None
+    ):
+        return "GUARD_NOT_ELIGIBLE_FOR_PYRAMID", {}
+    now_mono = time.monotonic()
+    if (
+        now_mono - guard.last_pyramid_mono < STOP_REPLACE_MIN_INTERVAL_SECS
+        or now_mono - guard.last_stop_replace_mono < STOP_REPLACE_MIN_INTERVAL_SECS
+    ):
+        return "PYRAMID_COOLDOWN_ACTIVE", {}
+    if quote_price is not None and (not quote_price.is_finite() or quote_price <= Decimal("0")):
+        return "INVALID_QUOTE_PRICE", {}
+
+    eff_macro = macro_regime if macro_regime is not None else guard.macro_regime
+    eff_conv = conviction_score if conviction_score is not None else guard.conviction_score
+    eff_rvol = realized_vol_annual if realized_vol_annual is not None else guard.realized_vol_annual
+    eff_tvol = target_vol_annual if target_vol_annual is not None else guard.target_vol_annual
+    eff_vix = stress_vix_level if stress_vix_level is not None else guard.stress_vix_level
+    eff_crash = guard.crash_detected if crash_detected is None else bool(crash_detected)
+    eff_spread = spread_bps if spread_bps is not None else guard.spread_bps
+    if eff_macro is None or eff_conv is None or eff_rvol is None:
+        return "PYRAMID_METADATA_UNAVAILABLE", {}
+    if eff_macro == -1:
+        macro_literal: Literal[-1, 0, 1] = -1
+    elif eff_macro == 0:
+        macro_literal = 0
+    elif eff_macro == 1:
+        macro_literal = 1
+    else:
+        return "INVALID_MACRO_REGIME", {}
+
+    is_proxy_sym, _, _ = conviction._lookup_proxy_leverage(sym, None)
+    if is_proxy_sym:
+        return "LEVERAGED_ETF_PYRAMID_FORBIDDEN", {}
+    if (
+        eff_crash
+        or (guard.side == "LONG" and macro_literal != 1)
+        or (guard.side == "SHORT" and macro_literal != -1)
+        or (eff_vix is not None and eff_vix >= Decimal("25"))
+    ):
+        return "REGIME_OR_STRESS_VETO", {}
+    if eff_conv < conviction.MIN_PROXY_CONVICTION_SCORE:
+        return "CONVICTION_BELOW_THRESHOLD", {}
+    if eff_tvol / eff_rvol <= Decimal("1"):
+        return "REALIZED_VOL_EXCEEDS_TARGET", {}
+    if check_spread and eff_spread > conviction.DEFAULT_PYRAMID_MAX_SPREAD_BPS:
+        return "SPREAD_ABOVE_ULTRA_LIQUID_LIMIT", {}
+
+    if already_realized_pnl_usd is not None:
+        eff_realized = already_realized_pnl_usd
+    else:
+        snap = lane.margin_snapshot
+        realized_from_equity = min(Decimal("0"), snap.equity_usd - lane.start_equity)
+        realized_from_breaker = min(
+            Decimal("0"), getattr(lane.breaker, "realized_pnl", Decimal("0"))
+        )
+        eff_realized = min(realized_from_equity, realized_from_breaker)
+    prior_loss_usd = max(Decimal("0"), -eff_realized)
+    fuse_start_eq = getattr(lane.breaker, "start_equity", None) or lane.start_equity
+    if not lane.breaker.allow_entry() or (
+        fuse_start_eq > Decimal("0")
+        and prior_loss_usd / fuse_start_eq >= risk.DAILY_DRAWDOWN_BREAKER_PCT
+    ):
+        return "DAILY_DRAWDOWN_FUSE_TRIPPED", {}
+
+    if now_s is not None:
+        with lane._budget_lock:
+            has_entry_slot = _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False)
+        if not has_entry_slot:
+            return "PROTECTIVE_EXIT_RATE_RESERVE_ONLY", {}
+
+    return None, {
+        "macro_literal": macro_literal,
+        "eff_conv": eff_conv,
+        "eff_rvol": eff_rvol,
+        "eff_tvol": eff_tvol,
+        "eff_vix": eff_vix,
+        "eff_crash": eff_crash,
+        "eff_spread": eff_spread,
+        "eff_realized": eff_realized,
+    }
+
+
+def execute_house_money_pyramid_tranche(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    *,
+    session: str,
+    now_utc: datetime,
+    quote_price: Decimal,
+    spread_bps: Decimal | None = None,
+    macro_regime: int | None = None,
+    conviction_score: Decimal | None = None,
+    realized_vol_annual: Decimal | None = None,
+    target_vol_annual: Decimal | None = None,
+    stress_vix_level: Decimal | None = None,
+    crash_detected: bool | None = None,
+    already_realized_pnl_usd: Decimal | None = None,
+    asset_policy: conviction.AssetMarginPolicy | None = None,
+    asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
+    evidence_dir: Path | None = None,
+    manifest_dir: Path | None = None,
+    entry_authority: EntryAuthority = "AUTONOMOUS",
+    unprotected_shares_count: int = 0,
+    entry_hold_held: bool = False,
+) -> dict[str, Any]:
+    """Execute a wash-trade-safe RTH house-money pyramid tranche with pooled monotonic stops.
+
+    Enforces ``session == "RTH"``, ``minute_of_day_et < 950``, ``lock_tier >= 1``,
+    ``unprotected_shares_count == 0``, ``STOP_REPLACE_MIN_INTERVAL_SECS`` cooldown,
+    ``LIVE`` Tier-3 merit + opt-in + ``CAPITAL_LADDER`` caps (or ``OWNER_LINEAGE``),
+    and ``conviction.evaluate_house_money_pyramid_tranche`` before executing:
+    1. Cancel existing resting protective stop (abort cleanly if ``defer_cancels`` leaves it open).
+    2. Submit IOC ``LimitOrderRequest`` via ``lane.broker_submit``.
+    3. Read updated position, monotonically tighten ``guard.stop``, and immediately attach
+       the pooled GTC ``StopOrderRequest`` (or restore the prior stop on any refusal/0-fill).
+    """
+    lane.assert_integrity()
+    sym = guard.symbol.strip().upper()
+
+    def _blocked(
+        reason: str,
+        *,
+        plan: conviction.HouseMoneyPyramidPlan | None = None,
+        touch_cooldown: bool = True,
+    ) -> dict[str, Any]:
+        if touch_cooldown:
+            guard.last_pyramid_mono = time.monotonic()
+        return {
+            "ok": False,
+            "allowed": False,
+            "reason": reason,
+            "symbol": sym,
+            "plan": plan,
+        }
+
+    minute_et = _minute_of_day_et(now_utc)
+    pre_reason, pre_ctx = _pyramid_in_memory_preflight_reason(
+        lane,
+        guard,
+        session=session,
+        minute_et=minute_et,
+        quote_price=quote_price,
+        spread_bps=spread_bps,
+        macro_regime=macro_regime,
+        conviction_score=conviction_score,
+        realized_vol_annual=realized_vol_annual,
+        target_vol_annual=target_vol_annual,
+        stress_vix_level=stress_vix_level,
+        crash_detected=crash_detected,
+        already_realized_pnl_usd=already_realized_pnl_usd,
+        now_s=now_utc.timestamp(),
+        unprotected_shares_count=unprotected_shares_count,
+        entry_hold_held=entry_hold_held,
+        check_spread=True,
+    )
+    if pre_reason is not None:
+        return _blocked(pre_reason, touch_cooldown=pre_reason != "PYRAMID_COOLDOWN_ACTIVE")
+
+    margin_snapshot = lane.margin_snapshot
+    if margin_snapshot is None:
+        return _blocked("MARGIN_SNAPSHOT_MISSING")
+
+    macro_literal: Literal[-1, 0, 1] = pre_ctx["macro_literal"]
+    eff_conv: Decimal = pre_ctx["eff_conv"]
+    eff_rvol: Decimal = pre_ctx["eff_rvol"]
+    eff_tvol: Decimal = pre_ctx["eff_tvol"]
+    eff_vix: Decimal | None = pre_ctx["eff_vix"]
+    eff_crash: bool = pre_ctx["eff_crash"]
+    eff_spread: Decimal = pre_ctx["eff_spread"]
+    eff_realized: Decimal = pre_ctx["eff_realized"]
+
+    authority: EntryAuthority = (
+        "OWNER_LINEAGE" if entry_authority == "OWNER_LINEAGE" else "AUTONOMOUS"
+    )
+    leg_merit = False
+    capital_step: dict[str, Any] | None = None
+    if lane.environment == "LIVE":
+        if authority == "AUTONOMOUS":
+            ev_dir = evidence_dir or lane.manifest_dir
+            mf_dir = manifest_dir or lane.manifest_dir
+            leg = guard.side
+            leg_merit, merit_detail = evaluate_live_tier3_leg_merit(
+                ev_dir, mf_dir, leg, now_utc=now_utc
+            )
+            hold_reason = lane.entry_hold_reason("AUTONOMOUS_ENTRY", leg_merit=leg_merit)
+            if hold_reason is not None:
+                return _blocked(hold_reason)
+            capital_step = _extract_valid_capital_step(merit_detail, leg)
+            if capital_step is None:
+                return _blocked("HOLD_LIVE_CAPITAL_STEP_INVALID")
+        else:
+            hold_reason = lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")
+            if hold_reason is not None:
+                return _blocked(hold_reason)
+
+    broker = lane.trading_client
+    try:
+        pos = broker.get_open_position(sym)
+    except APIError as exc:
+        return _blocked(f"POSITION_UNREADABLE_HTTP_{exc.status_code}")
+    parsed = _parse_position_for_adoption(pos)
+    if parsed is None:
+        return _blocked("POSITION_INVALID")
+    _psym, pos_side, abs_qty, avg_entry_price, _curr_px = parsed
+    if pos_side != guard.side:
+        return _blocked("POSITION_SIDE_MISMATCH")
+    existing_qty = int(abs_qty.to_integral_value(rounding=ROUND_FLOOR))
+    if existing_qty < 1:
+        return _blocked("NO_WHOLE_SHARES")
+
+    open_orders = _read_open_orders(broker)
+    if open_orders is None:
+        return _blocked("OPEN_ORDERS_UNREADABLE")
+    exit_side = "sell" if guard.side == "LONG" else "buy"
+    working_exits = _exit_side_orders(open_orders, sym, exit_side)
+    if any(
+        str(getattr(order, "client_order_id", "") or "").startswith(_HARNESS_EXIT_PREFIX)
+        for order in working_exits
+    ):
+        return _blocked("EXIT_IN_FLIGHT")
+    if _pending_cancel_cover_stops(open_orders, sym, exit_side):
+        return _blocked("STOP_CANCEL_DEFERRED")
+    cover = [order for order in working_exits if _is_resting_cover_stop(order)]
+    if any(
+        _enum_text(getattr(order, "status", "")) in ("pending_replace", "pending_new")
+        for order in cover
+    ):
+        return _blocked("STOP_REPLACE_IN_TRANSIT")
+    cover_qty = sum((_order_remaining_qty(order) or Decimal("0") for order in cover), Decimal("0"))
+    if cover_qty < Decimal(existing_qty):
+        return _blocked("UNPROTECTED_SHARES_PRESENT")
+    fixed_stops = [order for order in cover if _order_type_text(order) != _TRAILING_STOP_ORDER_TYPE]
+    if len(cover) != 1 or len(fixed_stops) != 1:
+        return _blocked("NO_SINGLE_FIXED_PROTECTIVE_STOP")
+    stop_order = fixed_stops[0]
+
+    if asset_policy is None:
+        try:
+            asset_policy = _get_or_fetch_asset_margin_policy(
+                broker, sym, guard.side, asset_cache=asset_cache
+            )
+        except (APIError, OSError) as exc:
+            return _blocked(f"ASSET_UNREADABLE_HTTP_{getattr(exc, 'status_code', 'IO')}")
+
+    fuse_start_eq = getattr(lane.breaker, "start_equity", None) or lane.start_equity
+    pyramid_req = conviction.HouseMoneyPyramidInput(
+        symbol=sym,
+        side=guard.side,
+        session="RTH",
+        equity_usd=margin_snapshot.equity_usd,
+        start_equity_usd=fuse_start_eq,
+        existing_qty=existing_qty,
+        avg_entry_price=avg_entry_price,
+        current_price=quote_price,
+        current_stop_price=guard.stop,
+        current_lock_tier=guard.lock_tier,
+        unprotected_shares_count=unprotected_shares_count,
+        already_realized_pnl_usd=eff_realized,
+        macro_regime=macro_literal,
+        crash_detected=eff_crash,
+        stress_vix_level=eff_vix,
+        research_conviction_score=eff_conv,
+        target_vol_annual=eff_tvol,
+        realized_vol_annual=eff_rvol,
+        natr_pct=guard.natr,
+        spread_bps=eff_spread,
+        minute_of_day_et=minute_et,
+        is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
+    )
+    plan = conviction.evaluate_house_money_pyramid_tranche(
+        pyramid_req,
+        margin_snapshot=margin_snapshot,
+        asset_policy=asset_policy,
+        drawdown_breaker=lane.breaker,
+        rate_budget=None,
+        now_s=now_utc.timestamp(),
+    )
+    if not plan.allowed or plan.add_qty < 1:
+        return _blocked(plan.blocked_reason or "PYRAMID_NOT_ALLOWED", plan=plan)
+
+    add_qty = plan.add_qty
+    if capital_step is not None:
+        if capital_step["risk_qty_fraction"] is not None:
+            add_qty = int(
+                (Decimal(add_qty) * capital_step["risk_qty_fraction"]).to_integral_value(
+                    rounding=ROUND_FLOOR
+                )
+            )
+        if capital_step["max_qty"] is not None:
+            add_qty = min(add_qty, max(0, capital_step["max_qty"] - existing_qty))
+        if add_qty < 1:
+            return _blocked("CAPITAL_LADDER_CAPPED", plan=plan)
+
+    with lane._budget_lock:
+        if not _rate_budget_has_capacity(lane.rate_budget, now_utc.timestamp(), is_exit=False):
+            return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
+        can_cancel_and_reattach = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True)
+    if not can_cancel_and_reattach:
+        return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_EXHAUSTED", plan=plan)
+
+    stop_side = OrderSide.SELL if guard.side == "LONG" else OrderSide.BUY
+    try:
+        lane.broker_cancel(stop_order.id)
+    except APIError as exc:
+        if exc.status_code == 422:
+            return _blocked("STOP_CANCEL_DEFERRED_422", plan=plan)
+        return _blocked(f"STOP_CANCEL_HTTP_{exc.status_code}", plan=plan)
+
+    post_cancel_orders = _read_open_orders(broker)
+    if post_cancel_orders is None:
+        still_open = False
+        try:
+            pos_chk = broker.get_open_position(sym)
+            avail_chk = _available_qty(pos_chk, long=guard.side == "LONG")
+            if avail_chk is not None and avail_chk < Decimal(existing_qty):
+                still_open = True
+        except APIError:
+            try:
+                ord_chk = broker.get_order_by_id(stop_order.id)
+                if _enum_text(getattr(ord_chk, "status", "")) not in TERMINAL:
+                    still_open = True
+            except APIError:
+                still_open = False
+        if still_open:
+            return _blocked("STOP_CANCEL_DEFERRED", plan=plan)
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        return _blocked("STOP_CANCEL_READ_FAULT_RESTORED", plan=plan)
+    if any(
+        str(getattr(o, "symbol", "") or "").strip().upper() == sym
+        and _enum_text(getattr(o, "side", "")) == exit_side
+        and _enum_text(getattr(o, "status", "")) not in TERMINAL
+        and (str(getattr(o, "id", "") or "") == str(stop_order.id) or _is_resting_cover_stop(o))
+        for o in post_cancel_orders
+    ):
+        return _blocked("STOP_CANCEL_DEFERRED", plan=plan)
+
+    with lane._budget_lock:
+        can_submit_entry = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=False)
+    if not can_submit_entry:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
+
+    limit_px = engine.compute_collared_entry_limit_price(
+        quote_price, guard.side, RTH_ENTRY_COLLAR_PCT
+    )
+    add_cid = f"noesis-pyr-{guard._order_id_stem()}-{uuid4().hex[:8]}"
+    add_req = LimitOrderRequest(
+        symbol=sym,
+        qty=add_qty,
+        side=OrderSide.BUY if guard.side == "LONG" else OrderSide.SELL,
+        limit_price=float(limit_px),
+        time_in_force=TimeInForce.IOC,
+        client_order_id=add_cid,
+    )
+    try:
+        add_order = lane.submit_house_money_pyramid_entry(
+            add_req, entry_authority=authority, leg_merit=leg_merit
+        )
+    except (APIError, PermissionError, ValueError) as exc:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        code = getattr(exc, "status_code", None)
+        reason = (
+            f"PYRAMID_ENTRY_REFUSED_HTTP_{code}" if code is not None else "PYRAMID_ENTRY_REFUSED"
+        )
+        return _blocked(reason, plan=plan)
+    except Exception:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        raise
+
+    try:
+        updated_pos = broker.get_open_position(sym)
+    except APIError:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        return _blocked("PYRAMID_POSITION_UNREADABLE", plan=plan)
+
+    updated_parsed = _parse_position_for_adoption(updated_pos)
+    new_whole_qty = (
+        int(updated_parsed[2].to_integral_value(rounding=ROUND_FLOOR))
+        if updated_parsed is not None
+        else existing_qty
+    )
+    new_avg_px = updated_parsed[3] if updated_parsed is not None else avg_entry_price
+
+    if new_whole_qty <= existing_qty:
+        _restore_protective_stop_after_pyramid_abort(
+            lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
+        )
+        return _blocked("PYRAMID_IOC_UNFILLED", plan=plan)
+
+    better = max if guard.side == "LONG" else min
+    guard.stop = better(guard.stop, plan.pooled_stop_price)
+    guard._synthetic_parent = True
+    guard.parent = SimpleNamespace(
+        id=str(getattr(guard.parent, "id", "") or guard.client_id),
+        client_order_id=guard.client_id,
+        symbol=sym,
+        status=SimpleNamespace(value="filled"),
+        filled_qty=str(new_whole_qty),
+        filled_avg_price=str(new_avg_px),
+        submitted_at=getattr(guard.parent, "submitted_at", None),
+        filled_at=getattr(guard.parent, "filled_at", None),
+    )
+    guard.last_pyramid_mono = time.monotonic()
+    guard.last_heartbeat_mono = guard.last_pyramid_mono
+    guard.save()
+    if lane.duckdb_path.is_file():
+        with open_bounded_duckdb(lane.duckdb_path) as db:
+            _ensure_entry_decisions_table(db)
+            db.execute(
+                "UPDATE paper_entry_decisions SET entry_qty=? "
+                "WHERE client_order_id=? AND closed_at IS NULL",
+                (new_whole_qty, guard.client_id),
+            )
+    lane.counters["house_money_pyramids"] = lane.counters.get("house_money_pyramids", 0) + 1
+    lane.counters["orders_submitted"] = lane.counters.get("orders_submitted", 0) + 1
+
+    pooled_stop_req = StopOrderRequest(
+        symbol=sym,
+        qty=new_whole_qty,
+        side=stop_side,
+        stop_price=float(guard.stop),
+        time_in_force=TimeInForce.GTC,
+        client_order_id=guard._next_stop_client_id(),
+    )
+    try:
+        attached_stop = lane.broker_submit(pooled_stop_req, intent="PROTECTIVE")
+    except APIError as exc:
+        guard.child = None
+        guard._note_protection_fault(f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}", exc)
+        return {
+            "ok": False,
+            "allowed": True,
+            "reason": f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}",
+            "symbol": sym,
+            "add_qty": new_whole_qty - existing_qty,
+            "total_qty_after": new_whole_qty,
+            "pooled_stop_price": str(guard.stop),
+            "plan": plan,
+        }
+    if _enum_text(getattr(attached_stop, "status", "")) == "rejected":
+        guard.child = None
+        guard._note_protection_fault(
+            "PYRAMID_STOP_ATTACH_REJECTED",
+            f"pooled stop {pooled_stop_req.client_order_id} returned status=rejected",
+        )
+        return {
+            "ok": False,
+            "allowed": True,
+            "reason": "PYRAMID_STOP_ATTACH_REJECTED",
+            "symbol": sym,
+            "add_qty": new_whole_qty - existing_qty,
+            "total_qty_after": new_whole_qty,
+            "pooled_stop_price": str(guard.stop),
+            "plan": plan,
+        }
+
+    guard.child = _normalize_broker_stop_child(
+        attached_stop, symbol=sym, exit_side=exit_side, stop_price=guard.stop
+    )
+    guard.last_stop_replace_mono = time.monotonic()
+    guard._reset_stop_attach_backoff()
+    add_oid = str(getattr(add_order, "id", "") or "")
+    if add_oid:
+        add_raw_st = getattr(add_order, "status", "submitted")
+        add_st = str(getattr(add_raw_st, "value", add_raw_st) or "submitted")
+        lane._record_order(
+            (
+                now_utc.isoformat(),
+                lane.account,
+                lane.profile["lane_id"],
+                add_oid,
+                sym,
+                guard.side,
+                float(new_whole_qty - existing_qty),
+                "PYRAMID_IOC_LIMIT",
+                float(limit_px),
+                float(guard.stop),
+                session,
+                add_st,
+                0.0,
+            )
+        )
+    return {
+        "ok": True,
+        "allowed": True,
+        "reason": "PYRAMID_EXECUTED",
+        "symbol": sym,
+        "add_qty": new_whole_qty - existing_qty,
+        "total_qty_after": new_whole_qty,
+        "pooled_stop_price": str(guard.stop),
+        "requires_eod_regt_trim": Decimal(new_whole_qty) * quote_price
+        > margin_snapshot.equity_usd * conviction.DEFAULT_REGT_OVERNIGHT_MULT,
+        "plan": plan,
     }
 
 
@@ -3875,10 +5963,41 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     # survive a rebuild, so a bounded ladder cannot start over on every reconcile.
     if guard.adoption_anchor_price is None:
         guard.adoption_anchor_price = prev.adoption_anchor_price
-    if guard._synthetic_parent and guard.child is None and prev.child is not None:
+    if prev._synthetic_parent and not guard._synthetic_parent:
+        guard._synthetic_parent = True
+        guard.parent = prev.parent
+        guard.fractional_remainder = prev.fractional_remainder
+        if prev.child is not None:
+            guard.child = prev.child
+    elif guard._synthetic_parent and guard.child is None and prev.child is not None:
         # The open-order list did not show the stop this guard was tracking. Keep it: the
         # stop-coverage reconciler asks for it by id before it sends another.
         guard.child = prev.child
+    if guard.regt_trim_target_qty is None and prev.regt_trim_target_qty is not None:
+        guard.regt_trim_target_qty = prev.regt_trim_target_qty
+    if (
+        guard.regt_trim_reserved_exit_ts is None
+        and prev.regt_trim_reserved_exit_ts is not None
+        and (
+            guard.regt_trim_target_qty is not None
+            or _has_active_regt_reserved_exit(prev, time.time())
+        )
+    ):
+        guard.regt_trim_reserved_exit_ts = prev.regt_trim_reserved_exit_ts
+    guard.last_pyramid_mono = max(guard.last_pyramid_mono, prev.last_pyramid_mono)
+    if guard.macro_regime is None and prev.macro_regime is not None:
+        guard.macro_regime = prev.macro_regime
+    if guard.stress_vix_level is None and prev.stress_vix_level is not None:
+        guard.stress_vix_level = prev.stress_vix_level
+    guard.crash_detected = bool(guard.crash_detected or prev.crash_detected)
+    if guard.conviction_score is None and prev.conviction_score is not None:
+        guard.conviction_score = prev.conviction_score
+    if guard.realized_vol_annual is None and prev.realized_vol_annual is not None:
+        guard.realized_vol_annual = prev.realized_vol_annual
+    if prev.target_vol_annual != Decimal("0.20") and guard.target_vol_annual == Decimal("0.20"):
+        guard.target_vol_annual = prev.target_vol_annual
+    if prev.spread_bps != Decimal("5") and guard.spread_bps == Decimal("5"):
+        guard.spread_bps = prev.spread_bps
     guard.protection_fault_code = prev.protection_fault_code
     guard.protection_fault_count = int(prev.protection_fault_count)
     guard.exit_refusal_count = int(prev.exit_refusal_count)
@@ -4133,6 +6252,68 @@ def restore_guards(
                     parent=guard.parent,
                 )
                 continue
+            prev_guard = prev_map.get(sym)
+            prev_is_synth = (
+                prev_guard is not None
+                and prev_guard.client_id == cid
+                and prev_guard.side == side
+                and prev_guard._synthetic_parent
+            )
+            parent_filled = Decimal(str(getattr(guard.parent, "filled_qty", None) or "0"))
+            oto_child_status = (
+                _enum_text(getattr(guard.child, "status", "")) if guard.child is not None else ""
+            )
+            if (
+                held_parsed is not None
+                and held_parsed[1] == side
+                and (
+                    prev_is_synth
+                    or (
+                        parent_filled > Decimal("0")
+                        and (
+                            oto_child_status in {"canceled", "expired", "rejected"}
+                            or guard.child is None
+                            or held_parsed[2] != parent_filled
+                        )
+                    )
+                )
+            ):
+                if lane_open_orders is None:
+                    lane_open_orders = _read_open_orders(lane.trading_client) or []
+                exit_side_str = "sell" if side == "LONG" else "buy"
+                pooled_child = _find_open_broker_stop(
+                    lane.trading_client, sym, exit_side_str, open_orders=lane_open_orders
+                )
+                abs_qty_pos = held_parsed[2]
+                entry_px_pos = held_parsed[3]
+                whole_pos = abs_qty_pos.to_integral_value(rounding=ROUND_FLOOR)
+                guard._synthetic_parent = True
+                guard.parent = SimpleNamespace(
+                    id=str(getattr(guard.parent, "id", "") or cid),
+                    client_order_id=cid,
+                    symbol=sym,
+                    status=SimpleNamespace(value="filled"),
+                    filled_qty=str(abs_qty_pos),
+                    filled_avg_price=str(entry_px_pos),
+                    legs=[pooled_child] if pooled_child is not None else [],
+                    submitted_at=getattr(guard.parent, "submitted_at", None),
+                    filled_at=getattr(guard.parent, "filled_at", None),
+                )
+                guard.child = pooled_child
+                guard.fractional_remainder = abs_qty_pos - whole_pos
+                if pooled_child is not None and _enum_text(getattr(pooled_child, "status", "")) in {
+                    "new",
+                    "accepted",
+                }:
+                    better = max if side == "LONG" else min
+                    guard.stop = better(guard.stop, Decimal(str(pooled_child.stop_price)))
+                if entry_px_pos > Decimal("0"):
+                    guard.lock_tier = max(
+                        int(guard.lock_tier),
+                        _infer_lock_tier(entry_px_pos, guard.initial, guard.stop, guard.side),
+                    )
+                    if guard.lock_tier >= 1:
+                        guard.fast_sell_armed = True
             filled_at = getattr(guard.parent, "filled_at", None)
             freshly_filled = False
             if (
@@ -4151,7 +6332,7 @@ def restore_guards(
             if (
                 guard.parent.status.value in TERMINAL
                 and sym not in positions[acct]
-                and not freshly_filled
+                and (prev_is_synth or not freshly_filled)
                 and (not guard.child or guard.child.status.value in TERMINAL)
             ):
                 with open_bounded_duckdb(lane.duckdb_path) as db:
@@ -5090,6 +7271,8 @@ def run_execution(
     cached_ledger_sig: tuple[object, ...] | None = None
     # Live only: symbol -> why its scanner candidate is held (a quiet HOLD, never a fault).
     entry_holds: dict[str, str] = {}
+    entry_capital_steps: dict[str, dict[str, Any]] = {}
+    asset_policy_cache: dict[Any, conviction.AssetMarginPolicy] = {}
     hold_reason_detail: dict[str, dict[str, Any]] = {}
     next_mover_rotation_queue: list[dict[str, Any]] = []
     # Stop coverage and adoption run from broker truth on their own timer (R1, R5).
@@ -5223,10 +7406,14 @@ def run_execution(
         A paper lane is never held here.
         """
         if lane.environment != "LIVE":
+            entry_capital_steps.pop(sym, None)
             return False, "AUTONOMOUS", False
         resolved_authority: EntryAuthority = "AUTONOMOUS"
         resolved_merit = False
+        merit_detail: dict[str, Any] | None = None
+        merit_leg: str | None = None
         if intent is None:
+            entry_capital_steps.pop(sym, None)
             if _symbol_has_owner_lineage(lane, sym):
                 resolved_authority = "OWNER_LINEAGE"
                 try:
@@ -5247,21 +7434,28 @@ def run_execution(
         else:
             try:
                 if intent == "AUTONOMOUS_ENTRY":
-                    leg = (
+                    merit_leg = (
                         live_merit.leg_of_entry(side, origin)
                         if side is not None and origin is not None
                         else (side if side in live_merit.LEGS else None)
                     )
-                    if leg is not None:
-                        resolved_merit, _ = evaluate_live_tier3_leg_merit(
-                            evidence_dir, manifest_dir, leg, now_utc=now_utc
+                    if merit_leg is not None:
+                        resolved_merit, merit_detail = evaluate_live_tier3_leg_merit(
+                            evidence_dir, manifest_dir, merit_leg, now_utc=now_utc
                         )
                 reason = lane.entry_hold_reason(intent, leg_merit=resolved_merit)
             except Exception:
                 reason = "HOLD_ENTRY_CHECK_FAILED"
+            if reason is None and intent == "AUTONOMOUS_ENTRY" and resolved_merit:
+                capital_step = _extract_valid_capital_step(merit_detail, merit_leg)
+                if capital_step is None:
+                    reason = "HOLD_LIVE_CAPITAL_STEP_INVALID"
+                else:
+                    entry_capital_steps[sym] = capital_step
         if reason is None:
             entry_holds.pop(sym, None)
             return False, resolved_authority, resolved_merit
+        entry_capital_steps.pop(sym, None)
         entry_holds[sym] = reason
         return True, resolved_authority, False
 
@@ -5307,6 +7501,16 @@ def run_execution(
                         cand_sp = Decimal(str(raw_sp))
                         if cand_sp.is_finite() and cand_sp >= Decimal("0"):
                             guard.spread_bps = cand_sp
+                _sync_guard_pyramid_metadata(
+                    guard,
+                    macro_regime=(
+                        cached_scan_doc.get("macro_regime", {}).get("regime")
+                        if isinstance(cached_scan_doc, Mapping)
+                        and isinstance(cached_scan_doc.get("macro_regime"), Mapping)
+                        else None
+                    ),
+                    row_meta=row_meta if isinstance(row_meta, Mapping) else None,
+                )
                 cal_raw = (
                     row_meta.get("min_trailing_pct")
                     if isinstance(row_meta, dict) and row_meta.get("min_trailing_pct") is not None
@@ -5757,7 +7961,11 @@ def run_execution(
             generation_utc=scan_ts,
         )
         for guard in guards.values():
-            if guard.reverse_flatten and guard.reverse_candidate is None:
+            if (
+                guard.reverse_flatten
+                and guard.reverse_candidate is None
+                and guard.regt_trim_target_qty != 0
+            ):
                 entry_ref = guard._reference_entry_price() or guard.initial
                 row_px = rows.get(guard.symbol, {}).get("last_price")
                 trig_px = (
@@ -6051,6 +8259,17 @@ def run_execution(
                     actionable=True,
                 )
             candidates.setdefault(sym, (lane, target, side, origin))
+        raw_macro_doc = doc.get("macro_regime")
+        macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
+        macro_vix = _macro_stress_vix(macro_doc)
+        for g_sym, guard in guards.items():
+            _sync_guard_pyramid_metadata(
+                guard,
+                macro_regime=macro_regime,
+                stress_vix_level=macro_vix,
+                crash_detected=bool(macro_doc.get("crash_detected", False)),
+                row_meta=rows.get(g_sym),
+            )
         active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
         last = last_feed_trade.get(active_feed)
         report(
@@ -6071,16 +8290,86 @@ def run_execution(
         if sym in guards:
             # R2: a guard acts on any print that is not older than the last one it saw. No
             # wall clock decides here, so a skewed host clock cannot stop a protective exit.
+            guard = guards[sym]
+            now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
             if drive_guard_price(
-                guards[sym],
+                guard,
                 Decimal(str(trade.price)),
                 session,
                 trade_ts=trade.timestamp,
-                now_utc=datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000),
+                now_utc=now_et_dt,
             ):
                 stamp = _as_utc(trade.timestamp)
                 if stamp is not None:
                     last_feed_trade[feed] = max(stamp, last_feed_trade.get(feed, stamp))
+            if (
+                session == "RTH"
+                and not entry_hold["held"]
+                and not clock_state["entries_blocked"]
+                and not guard.triggered
+                and not guard.reverse_flatten
+                and not guard.lifecycle_closed
+                and not guard.protection_fault_code
+                and guard.regt_trim_target_qty is None
+                and guard.lane.margin_snapshot is not None
+                and guard.lock_tier >= 1
+                and coverage_summary.get("unprotected_shares_count", 0) == 0
+                and _minute_of_day_et(now_et_dt) < conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
+                and time.monotonic() - guard.last_pyramid_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
+                and time.monotonic() - guard.last_stop_replace_mono
+                >= STOP_REPLACE_MIN_INTERVAL_SECS
+            ):
+                minute_et = _minute_of_day_et(now_et_dt)
+                pre_reason, _ = _pyramid_in_memory_preflight_reason(
+                    guard.lane,
+                    guard,
+                    session=session,
+                    minute_et=minute_et,
+                    now_s=now_et_dt.timestamp(),
+                    unprotected_shares_count=int(
+                        coverage_summary.get("unprotected_shares_count", 0)
+                    ),
+                    entry_hold_held=bool(entry_hold["held"]),
+                    check_spread=False,
+                )
+                if pre_reason is not None:
+                    if pre_reason != "PYRAMID_COOLDOWN_ACTIVE":
+                        guard.last_pyramid_mono = time.monotonic()
+                else:
+                    pyr_price = Decimal(str(trade.price))
+                    pyr_spread = guard.spread_bps
+                    get_quote = getattr(data, "get_stock_latest_quote", None)
+                    if callable(get_quote):
+                        try:
+                            q_resp = get_quote(
+                                StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
+                            )
+                            q_obj = q_resp.get(sym) if isinstance(q_resp, Mapping) else None
+                            if q_obj is not None:
+                                q_bid = Decimal(str(q_obj.bid_price))
+                                q_ask = Decimal(str(q_obj.ask_price))
+                                if Decimal("0") < q_bid <= q_ask:
+                                    pyr_price = q_ask if guard.side == "LONG" else q_bid
+                                    pyr_spread = (
+                                        (q_ask - q_bid) * Decimal("20000") / (q_bid + q_ask)
+                                    )
+                        except Exception:  # noqa: BLE001
+                            LOG.debug("Pyramid quote lookup fallback for %s", sym)
+                    execute_house_money_pyramid_tranche(
+                        guard.lane,
+                        guard,
+                        session=session,
+                        now_utc=now_et_dt,
+                        quote_price=pyr_price,
+                        spread_bps=pyr_spread,
+                        asset_cache=asset_policy_cache,
+                        evidence_dir=evidence_dir,
+                        manifest_dir=manifest_dir,
+                        unprotected_shares_count=int(
+                            coverage_summary.get("unprotected_shares_count", 0)
+                        ),
+                        entry_hold_held=bool(entry_hold["held"]),
+                    )
             report("SUPERVISING")
             return
         # Entries only: the wall-clock freshness gate stays.
@@ -6309,6 +8598,15 @@ def run_execution(
         )
         if held_submit:
             return
+        ladder_max_qty: int | None = None
+        ladder_risk_fraction: Decimal | None = None
+        if is_live and resolved_authority == "AUTONOMOUS":
+            step_cap = entry_capital_steps.get(sym)
+            if step_cap is None:
+                entry_holds[sym] = "HOLD_LIVE_CAPITAL_STEP_INVALID"
+                return
+            ladder_max_qty = step_cap["max_qty"]
+            ladder_risk_fraction = step_cap["risk_qty_fraction"]
         entry_plan = None
         if not is_live:
             source_bar = row["_source_row"].get("bar_close_utc")
@@ -6363,7 +8661,12 @@ def run_execution(
                 ),
                 entry_authority=resolved_authority,
                 leg_merit=resolved_merit,
-                max_qty=submit_max_qty,
+                max_qty=(
+                    min(submit_max_qty, ladder_max_qty)
+                    if submit_max_qty is not None and ladder_max_qty is not None
+                    else (submit_max_qty if submit_max_qty is not None else ladder_max_qty)
+                ),
+                risk_qty_fraction=ladder_risk_fraction,
                 entry_plan=entry_plan,
                 asset_margin_policy=conviction.extract_asset_margin_policy(
                     asset, side=side, symbol=sym
@@ -6428,6 +8731,21 @@ def run_execution(
                 spread_bps=entry_spread_bps,
                 calibrated_min_trailing_pct=entry_cal_trail,
                 entry_origin=submit_origin,
+            )
+            macro_doc_entry = (
+                cached_scan_doc.get("macro_regime")
+                if isinstance(cached_scan_doc, Mapping)
+                and isinstance(cached_scan_doc.get("macro_regime"), Mapping)
+                else {}
+            )
+            _sync_guard_pyramid_metadata(
+                guards[sym],
+                macro_regime=(macro_doc_entry.get("regime") if macro_doc_entry else None),
+                stress_vix_level=_macro_stress_vix(macro_doc_entry),
+                crash_detected=(
+                    bool(macro_doc_entry.get("crash_detected", False)) if macro_doc_entry else None
+                ),
+                row_meta=row,
             )
             guards[sym].fetch()
             if session == "RTH":
@@ -6700,9 +9018,30 @@ def run_execution(
                         ):
                             reconcile_requested.clear()
                             last_stop_coverage = time.monotonic()
+                            reconcile_now = datetime.now(UTC)
+                            reconcile_sess = current_session()
+                            try:
+                                trim_now_et = reconcile_now + timedelta(
+                                    microseconds=clock_offset_ns // 1000
+                                )
+                                if (
+                                    reconcile_sess == "RTH"
+                                    and _minute_of_day_et(trim_now_et)
+                                    >= conviction.DEFAULT_EOD_REGT_TRIM_MINUTE_ET
+                                ):
+                                    reconcile_eod_regt_trims(
+                                        farm,
+                                        guards,
+                                        session=reconcile_sess,
+                                        now_utc=trim_now_et,
+                                        asset_cache=asset_policy_cache,
+                                    )
+                            except Exception:
+                                supervision_faults["reconcile"] += 1
+                                LOG.exception("EOD Reg-T trim reconcile failed")
                             try:
                                 _reconcile_stop_coverage(
-                                    datetime.now(UTC), current_session(), forced=forced
+                                    reconcile_now, reconcile_sess, forced=forced
                                 )
                             except Exception:
                                 stop_coverage_faults += 1
