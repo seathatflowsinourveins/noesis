@@ -122,6 +122,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "src/tier0_sota/live/performance.py",
         "zensical.toml",
         "docs/index.md",
+        "docs/AGENT_HARNESS_RUNBOOK.md",
         "docs/adr/CATALOG.md",
         "docs/CLEAN_ECOSYSTEM_MANIFEST.md",
         "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
