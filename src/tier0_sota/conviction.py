@@ -387,6 +387,11 @@ def load_conviction_universe_file(path: Path) -> ConvictionUniverseRankV1:
         raise FileNotFoundError(f"Conviction universe file not found: {resolved_path}")
     raw_text = resolved_path.read_text(encoding="utf-8")
     rank = ConvictionUniverseRankV1.model_validate_json(raw_text)
+    if rank.risk_kernel_sha256 != RISK_KERNEL_SHA256:
+        raise ValueError(
+            "Conviction universe risk_kernel_sha256 mismatch: "
+            f"expected {RISK_KERNEL_SHA256}, got {rank.risk_kernel_sha256}"
+        )
     if not rank.paper_only:
         raise ValueError("Conviction universe must enforce paper_only=True")
     if rank.live_execution_enabled:
