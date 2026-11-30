@@ -317,6 +317,32 @@ def test_get_live_tier_status_manifest_read_only(
     assert ok_res["micro_live_1share"]["fast_sell_reentries_total"] == 2
     assert ok_res["micro_live_1share"]["dynamic_ratchet_cadence_secs"] == pytest.approx(0.4)
 
+    # Verify Track 12E telemetry keys merge cleanly even when observer["micro_live_1share"] exists!
+    (tmp_path / "manifests" / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "read_only": True,
+                "live_execution_enabled": False,
+                "live_total_open_shares": 166,
+                "live_protected_shares_count": 166,
+                "live_unprotected_shares_count": 0,
+                "micro_live_1share": {
+                    "enabled": True,
+                    "max_qty": 1,
+                    "entries_submitted": 7,
+                    "fills_confirmed": 6,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    obs_res = mcp_srv.get_live_tier_status_manifest()
+    assert obs_res["micro_live_1share"]["entries_submitted"] == 7
+    assert obs_res["micro_live_1share"]["gain_protect_exits_total"] == 3
+    assert obs_res["micro_live_1share"]["fast_sell_reentries_total"] == 2
+    assert obs_res["micro_live_1share"]["dynamic_ratchet_cadence_secs"] == pytest.approx(0.4)
+
 
 def test_manifest_tools_refuse_secret_and_out_of_root_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
