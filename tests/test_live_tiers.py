@@ -6806,3 +6806,186 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
     assert "LIVE_EXECUTION_ENABLED=false" in unit
     assert "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true" in unit
     assert "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60" in unit
+
+
+def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_ratchet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact Decimal stepped profit lock, 5s/8s fast-sell cooldowns, and RPM-guarded ratchets."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    # 1. Exact Decimal stepped profit lock for LONG & SHORT (+0.30%, +0.60%, +2.00%, +6.80%).
+    entry = Decimal("100.00")
+    s0 = Decimal("98.50")
+    assert (
+        pf.compute_dynamic_lossless_profit_stop(
+            entry_price=entry,
+            side="LONG",
+            favorable_extreme=Decimal("100.15"),
+            current_stop=s0,
+            profit_lock_mid=Decimal("0.55"),
+            profit_lock_high=Decimal("0.70"),
+        )
+        == s0
+    )
+    be_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("100.30"),
+        current_stop=s0,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+    )
+    assert be_stop >= Decimal("100.10")
+    mid_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("100.60"),
+        current_stop=be_stop,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+    )
+    assert mid_stop == Decimal("100.33")
+    high_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("102.00"),
+        current_stop=mid_stop,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+    )
+    assert high_stop == Decimal("101.40")
+    climax_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("106.80"),
+        current_stop=high_stop,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+        profit_lock_climax=Decimal("0.82"),
+    )
+    assert climax_stop == Decimal("105.58")
+    # Monotonic: pullback extreme must NEVER loosen current_stop.
+    assert (
+        pf.compute_dynamic_lossless_profit_stop(
+            entry_price=entry,
+            side="LONG",
+            favorable_extreme=Decimal("101.00"),
+            current_stop=climax_stop,
+            profit_lock_mid=Decimal("0.55"),
+            profit_lock_high=Decimal("0.70"),
+            profit_lock_climax=Decimal("0.82"),
+        )
+        == climax_stop
+    )
+    short_climax = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="SHORT",
+        favorable_extreme=Decimal("93.20"),
+        current_stop=Decimal("101.50"),
+        profit_lock_mid=Decimal("0.60"),
+        profit_lock_high=Decimal("0.75"),
+        profit_lock_climax=Decimal("0.85"),
+    )
+    assert short_climax <= Decimal("94.22")
+
+    # 2. Lane profiles + order_handle_spec fast-sell & climax defaults, asymmetric cooldowns & RPM.
+    clients = {acct: FaultInjectingAlpacaSim(session="RTH") for acct in pf.ALPACA_LANE_PROFILES}
+    farm = pf.PaperFarmCoordinator(tmp_path / "w12e_paper", alpaca_clients=clients)
+    expected_paper = {
+        "ALPACA_PA1": (5.0, 30.0, 0.35),
+        "ALPACA_PA2": (8.0, 45.0, 0.35),
+        "ALPACA_PA3": (5.0, 25.0, 0.35),
+    }
+    for acct, (fs_cd, loss_cd, fast_cadence) in expected_paper.items():
+        lane = farm.lanes[acct]
+        spec = lane.order_handle_spec(session="RTH")
+        assert spec["fast_sell_reentry_cooldown_secs"] == fs_cd
+        assert spec["fast_gain_protect_cadence_secs"] == fast_cadence
+        assert (
+            execution._lane_reentry_cooldown_secs(lane, exit_in_profit=True, fast_sell_exit=True)
+            == fs_cd
+        )
+        assert (
+            execution._lane_reentry_cooldown_secs(lane, exit_in_profit=False, fast_sell_exit=True)
+            == loss_cd
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                lane, fast_sell_armed=True, remaining_rpm=800
+            )
+            == fast_cadence
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                lane, fast_sell_armed=True, remaining_rpm=399
+            )
+            == 1.0
+        )
+
+    # 3. LIVE1: micro 1-share AND dynamic confidence sizing qty>1 get 8s fast-sell & 0.40s ratchet;
+    #    losers strictly keep 60s; remaining_rpm < 400 steps back to 1.0s.
+    live_sim = _live_sim(session="RTH")
+    _, live_lane = _live_farm(tmp_path / "w12e_live", live_sim)
+    live_spec = live_lane.order_handle_spec(session="RTH")
+    assert live_spec["fast_sell_reentry_cooldown_secs"] == 8.0
+    assert live_spec["fast_gain_protect_cadence_secs"] == 0.40
+    assert (
+        execution._lane_reentry_cooldown_secs(
+            live_lane, exit_in_profit=True, qty=1, fast_sell_exit=True
+        )
+        == 8.0
+    )
+    assert (
+        execution._lane_reentry_cooldown_secs(
+            live_lane, exit_in_profit=False, qty=1, fast_sell_exit=True
+        )
+        == 60.0
+    )
+    assert (
+        execution._lane_trailing_modify_cadence_secs(
+            live_lane, qty=1, fast_sell_armed=True, remaining_rpm=700
+        )
+        == 0.40
+    )
+    assert (
+        execution._lane_trailing_modify_cadence_secs(
+            live_lane, qty=1, fast_sell_armed=True, remaining_rpm=350
+        )
+        == 1.0
+    )
+
+    with monkeypatch.context() as m_dyn:
+        m_dyn.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+        assert (
+            execution._lane_reentry_cooldown_secs(
+                live_lane, exit_in_profit=True, qty=10, fast_sell_exit=True
+            )
+            == 8.0
+        )
+        assert (
+            execution._lane_reentry_cooldown_secs(
+                live_lane, exit_in_profit=True, qty=10, fast_sell_exit=False
+            )
+            == 15.0
+        )
+        assert (
+            execution._lane_reentry_cooldown_secs(
+                live_lane, exit_in_profit=False, qty=10, fast_sell_exit=True
+            )
+            == 60.0
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                live_lane, qty=10, fast_sell_armed=True, remaining_rpm=700
+            )
+            == 0.40
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                live_lane, qty=10, fast_sell_armed=True, remaining_rpm=399
+            )
+            == 1.0
+        )
