@@ -205,8 +205,8 @@ mutate-risk *args:
     pytest_add_cli_args = ["-q", "-p", "no:cacheprovider", "-k", "test_rule_612_stop_cap_property or test_24x5_session_protection_and_4tier_progressive_trailing or test_compute_non_noise_min_trail_spec_24x5_and_invariants"]
     EOF
     cd "$tmp_work"
-    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}} || true
-    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut results || true
+    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}}
+    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut results
 
 # Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false)
 tv-tickets:
@@ -328,10 +328,10 @@ agent-scan:
     export SNYK_CFG_TELEMETRY=0
     export SNYK_DISABLE_ANALYTICS=1
     targets=(.mcp.json .claude/settings.json .gemini/settings.json opencode.json .codex/config.toml .pi/mcp.json .claude/skills)
-    if command -v agent-scan >/dev/null 2>&1; then
-      agent-scan inspect --opt-out "${targets[@]}"
-    elif command -v uvx >/dev/null 2>&1 && uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help >/dev/null 2>&1; then
+    if command -v uvx >/dev/null 2>&1 && uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help >/dev/null 2>&1; then
       uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out "${targets[@]}"
+    elif command -v agent-scan >/dev/null 2>&1; then
+      agent-scan inspect --opt-out "${targets[@]}"
     else
       echo "[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)"
     fi
@@ -339,7 +339,7 @@ agent-scan:
 # Run guarded offline static MCP & skills supply-chain audit via snyk/agent-scan (L15; telemetry off, zero secrets)
 [windows]
 agent-scan:
-    $env:SNYK_CFG_TELEMETRY = '0'; $env:SNYK_DISABLE_ANALYTICS = '1'; foreach ($v in @('SNYK_TOKEN','ALPACA_PA1_API_KEY','ALPACA_PA1_SECRET','ALPACA_PA1_SECRET_KEY','ALPACA_PA2_API_KEY','ALPACA_PA2_SECRET','ALPACA_PA2_SECRET_KEY','ALPACA_PA3_API_KEY','ALPACA_PA3_SECRET','ALPACA_PA3_SECRET_KEY','APCA_API_KEY_ID','APCA_API_SECRET_KEY','ALPACA_LIVE_API_KEY','ALPACA_LIVE_SECRET_KEY')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }; $targets = @('.mcp.json','.claude/settings.json','.gemini/settings.json','opencode.json','.codex/config.toml','.pi/mcp.json','.claude/skills'); if (Get-Command agent-scan -ErrorAction SilentlyContinue) { agent-scan inspect --opt-out @targets } elseif (Get-Command uvx -ErrorAction SilentlyContinue) { & uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help *> $null; if ($LASTEXITCODE -eq 0) { uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out @targets } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' } } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' }
+    $env:SNYK_CFG_TELEMETRY = '0'; $env:SNYK_DISABLE_ANALYTICS = '1'; foreach ($v in @('SNYK_TOKEN','ALPACA_PA1_API_KEY','ALPACA_PA1_SECRET','ALPACA_PA1_SECRET_KEY','ALPACA_PA2_API_KEY','ALPACA_PA2_SECRET','ALPACA_PA2_SECRET_KEY','ALPACA_PA3_API_KEY','ALPACA_PA3_SECRET','ALPACA_PA3_SECRET_KEY','APCA_API_KEY_ID','APCA_API_SECRET_KEY','ALPACA_LIVE_API_KEY','ALPACA_LIVE_SECRET_KEY')) { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }; $targets = @('.mcp.json','.claude/settings.json','.gemini/settings.json','opencode.json','.codex/config.toml','.pi/mcp.json','.claude/skills'); $uvxCmd = Get-Command uvx -ErrorAction SilentlyContinue; $pinnedReady = $false; if ($uvxCmd) { & uvx --offline --from snyk-agent-scan==0.7.1 agent-scan --help *> $null; if ($LASTEXITCODE -eq 0) { $pinnedReady = $true } }; if ($pinnedReady) { uvx --offline --from snyk-agent-scan==0.7.1 agent-scan inspect --opt-out @targets } elseif (Get-Command agent-scan -ErrorAction SilentlyContinue) { agent-scan inspect --opt-out @targets } else { Write-Host '[SKIP] agent-scan: snyk/agent-scan unavailable offline (SNYK_CFG_TELEMETRY=0 SNYK_DISABLE_ANALYTICS=1 SNYK_TOKEN unset)' }
 
 # Start WSL2/Docker hosted SOTA research stack (-p docker --profile alerting) with Tailscale origins & --wait
 [unix]
