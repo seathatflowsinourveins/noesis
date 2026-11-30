@@ -53,6 +53,7 @@ __all__ = [
     "ALPACA_LIVE_LANE_PROFILES",
     "ALPACA_PAPER_DEFAULT_MAX_RPM",
     "ALPACA_PAPER_PRO_LINE_MAX_RPM",
+    "ALPACA_PAPER_STANDARD_MAX_RPM",
     "EXPECTED_RISK_SHA256",
     "HIGH_RVOL_MIN",
     "IBKR_PAPER_ACCOUNT",
@@ -118,8 +119,9 @@ STAGE4_DRILLS_SCHEMA_VERSION = "tier0.stage4-drills-receipt.v1"
 PAPER_ALPACA_ENDPOINT = "https://paper-api.alpaca.markets"
 IBKR_PAPER_ACCOUNT = "IBKR_DU_4002"
 IBKR_PAPER_MAX_RPM = 3000
-ALPACA_PAPER_DEFAULT_MAX_RPM = 200
+ALPACA_PAPER_STANDARD_MAX_RPM = 200
 ALPACA_PAPER_PRO_LINE_MAX_RPM = 1000
+ALPACA_PAPER_DEFAULT_MAX_RPM = ALPACA_PAPER_PRO_LINE_MAX_RPM
 RTH_ENTRY_COLLAR_PCT = Decimal("0.0005")
 MAX_RTH_ENTRY_COLLAR_PCT = Decimal("0.0010")
 _NY_TZ = ZoneInfo("America/New_York")
@@ -136,7 +138,7 @@ def resolve_alpaca_paper_venue_profile(
     *,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, int]:
-    """Resolve Alpaca Paper venue profile (ALPACA_PAPER_200 / ALPACA_PAPER_1000) fail-closed."""
+    """Resolve Alpaca Paper venue profile (1000 RPM default / 200 RPM opt-down)."""
     if rate_budget_max_rpm is not None:
         if (
             isinstance(rate_budget_max_rpm, bool)
@@ -149,7 +151,7 @@ def resolve_alpaca_paper_venue_profile(
             )
         vp = (
             "ALPACA_PAPER_1000"
-            if rate_budget_max_rpm > ALPACA_PAPER_DEFAULT_MAX_RPM
+            if rate_budget_max_rpm > ALPACA_PAPER_STANDARD_MAX_RPM
             else "ALPACA_PAPER_200"
         )
         return vp, rate_budget_max_rpm
@@ -157,11 +159,11 @@ def resolve_alpaca_paper_venue_profile(
     source = os.environ if env is None else env
     raw = str(source.get("TIER0_ALPACA_RPM", "")).strip().upper()
     if not raw:
-        return "ALPACA_PAPER_200", ALPACA_PAPER_DEFAULT_MAX_RPM
+        return "ALPACA_PAPER_1000", ALPACA_PAPER_DEFAULT_MAX_RPM
     if raw == "ALPACA_PAPER_1000":
         return "ALPACA_PAPER_1000", ALPACA_PAPER_PRO_LINE_MAX_RPM
     if raw == "ALPACA_PAPER_200":
-        return "ALPACA_PAPER_200", ALPACA_PAPER_DEFAULT_MAX_RPM
+        return "ALPACA_PAPER_200", ALPACA_PAPER_STANDARD_MAX_RPM
     try:
         rpm = int(raw)
     except ValueError as exc:
@@ -170,7 +172,7 @@ def resolve_alpaca_paper_venue_profile(
         raise ValueError(
             f"TIER0_ALPACA_RPM={rpm} out of bounds [1, {ALPACA_PAPER_PRO_LINE_MAX_RPM}]"
         )
-    vp = "ALPACA_PAPER_1000" if rpm > ALPACA_PAPER_DEFAULT_MAX_RPM else "ALPACA_PAPER_200"
+    vp = "ALPACA_PAPER_1000" if rpm > ALPACA_PAPER_STANDARD_MAX_RPM else "ALPACA_PAPER_200"
     return vp, rpm
 
 
@@ -1888,7 +1890,11 @@ class AlpacaPaperLane:
                 )
             if (
                 prof.venue_id == "ALPACA_PAPER_1000"
-                and self.rate_budget.max_rpm == ALPACA_PAPER_DEFAULT_MAX_RPM
+                and self.rate_budget.max_rpm == ALPACA_PAPER_STANDARD_MAX_RPM
+            ) or (
+                prof.venue_id == "ALPACA_PAPER_200"
+                and self.rate_budget.max_rpm == ALPACA_PAPER_PRO_LINE_MAX_RPM
+                and not str(os.environ.get("TIER0_ALPACA_RPM", "")).strip()
             ):
                 self.rate_budget = rk.ProtectiveExitRateBudget(
                     prof.max_rpm, prof.min_exit_reserve_fraction
@@ -1901,7 +1907,7 @@ class AlpacaPaperLane:
         else:
             inferred_vp = (
                 "ALPACA_PAPER_1000"
-                if self.rate_budget.max_rpm > ALPACA_PAPER_DEFAULT_MAX_RPM
+                if self.rate_budget.max_rpm > ALPACA_PAPER_STANDARD_MAX_RPM
                 else "ALPACA_PAPER_200"
             )
             eng.validate_venue_order_capability(inferred_vp, requested_rpm=self.rate_budget.max_rpm)
@@ -1923,7 +1929,10 @@ class AlpacaPaperLane:
         except ValueError as exc:
             raise PermissionError(_NON_PAPER_REFUSAL) from exc
         prof = eng.validate_venue_order_capability(self.venue_profile, intent="PROTECTIVE")
-        if self.rate_budget.max_rpm == ALPACA_PAPER_DEFAULT_MAX_RPM:
+        if self.rate_budget.max_rpm in (
+            ALPACA_PAPER_STANDARD_MAX_RPM,
+            ALPACA_PAPER_PRO_LINE_MAX_RPM,
+        ):
             # The dataclass default is the paper-env budget; a live lane takes the venue's own.
             self.rate_budget = rk.ProtectiveExitRateBudget(
                 prof.max_rpm, prof.min_exit_reserve_fraction
@@ -3292,9 +3301,20 @@ class PaperFarmCoordinator:
         # Accounts that must all be present and healthy before entries are allowed.
         self.required_accounts: tuple[str, ...] = tuple(ALPACA_LANE_PROFILES)
         self._trade_update_streams: dict[str, Any] | None = None
-        self.alpaca_venue_profile, self.alpaca_max_rpm = resolve_alpaca_paper_venue_profile(
-            alpaca_rate_budget_max_rpm
-        )
+        if (
+            alpaca_rate_budget_max_rpm is None
+            and not str(os.environ.get("TIER0_ALPACA_RPM", "")).strip()
+        ):
+            # Preserve PaperFarmCoordinator's explicit 200 RPM fallback when both
+            # alpaca_rate_budget_max_rpm and TIER0_ALPACA_RPM are unset.
+            self.alpaca_venue_profile, self.alpaca_max_rpm = (
+                "ALPACA_PAPER_200",
+                ALPACA_PAPER_STANDARD_MAX_RPM,
+            )
+        else:
+            self.alpaca_venue_profile, self.alpaca_max_rpm = resolve_alpaca_paper_venue_profile(
+                alpaca_rate_budget_max_rpm
+            )
         self.lanes: dict[str, AlpacaPaperLane] = {}
         for acct in ALPACA_LANE_PROFILES:
             client = (alpaca_clients or {}).get(acct)
@@ -4375,7 +4395,7 @@ def run_k4_broker_flatten_drill(*, work_dir: Path | None = None) -> dict[str, An
             base_dir,
             alpaca_clients=mock_clients,
             ibkr_port=4002,
-            alpaca_rate_budget_max_rpm=ALPACA_PAPER_DEFAULT_MAX_RPM,
+            alpaca_rate_budget_max_rpm=ALPACA_PAPER_STANDARD_MAX_RPM,
         )
         for acct, (sym, _, _) in seed_positions.items():
             coord.symbol_lock.try_claim(sym, acct)

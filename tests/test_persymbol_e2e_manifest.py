@@ -1631,3 +1631,58 @@ def test_h117_fails_closed_against_forged_verdict_or_non_canonical_gates(tmp_pat
     assert sum2["cross_leg_promoted"] is False
     assert sum2["overall_verdict"] == "UNVERIFIED"
     assert all(leg["verdict"] == "UNVERIFIED" for leg in sum2["legs"].values())
+
+
+def test_persymbol_e2e_manifest_top_level_integer_counts(tmp_path: Path, capsys) -> None:
+    """Top-level postwall/parity/live/tv symbol counts must always be ints, never None."""
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    doc = mod.build_persymbol_e2e_manifest(data_root=tmp_path)
+    for key, dict_key in (
+        ("postwall_paper_tca_symbols", "postwall_paper_tca_by_symbol"),
+        ("tca_parity_symbols", "per_symbol_tca_parity"),
+        ("live_tier1_symbols", "per_symbol_live_tier1"),
+        ("tv_staged_symbols", "per_symbol_tv_staged"),
+    ):
+        assert isinstance(doc[key], int) and not isinstance(doc[key], bool)
+        assert doc[key] == len(doc[dict_key]) == 0
+
+    (manifests / "tca_parity_reconciliation_manifest.json").write_text(
+        json.dumps(
+            {
+                "strata": [
+                    {"symbol": "SOXL", "slippage_bps_drift": 1.2, "notional_usd": 1000.0},
+                    {"symbol": "TQQQ", "slippage_bps_drift": -0.5, "notional_usd": 500.0},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps({"open_positions": [{"symbol": "SOXL", "qty": 1, "side": "LONG"}]}),
+        encoding="utf-8",
+    )
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir()
+    (tv_pack / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [{"symbol": "SOXL"}, {"symbol": "NVDA"}, {"symbol": "SNDK"}]}),
+        encoding="utf-8",
+    )
+
+    rc = mod.main(["--data-root", str(tmp_path)])
+    assert rc == 0
+    stdout_doc = json.loads(capsys.readouterr().out)
+    written_doc = json.loads(
+        (manifests / "persymbol_e2e_2020_2026_manifest.json").read_text(encoding="utf-8")
+    )
+    for key in (
+        "postwall_paper_tca_symbols",
+        "tca_parity_symbols",
+        "live_tier1_symbols",
+        "tv_staged_symbols",
+    ):
+        assert isinstance(written_doc[key], int)
+        assert written_doc[key] == stdout_doc[key]
+    assert written_doc["tca_parity_symbols"] == 2
+    assert written_doc["live_tier1_symbols"] == 1
+    assert written_doc["tv_staged_symbols"] == 3

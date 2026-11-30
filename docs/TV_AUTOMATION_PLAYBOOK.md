@@ -1,6 +1,6 @@
 # Tier-0 SOTA TradingView Automation Playbook
 
-Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true`, `live_execution_enabled = false`, zero CDP `:9223`, zero live broker endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), and [ADR-0027](adr/ADR-0027.md).
+Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), and [ADR-0029](adr/ADR-0029.md).
 
 ---
 
@@ -13,10 +13,10 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 | Venue Profile | Environment | Rate Limit | Exit Reserve | Status |
 |---|---|---:|---:|---|
-| `ALPACA_PAPER_200` (`PA1..PA3`) | `PAPER` | `200 rpm` / lane (`600 rpm` total) | `20 rpm` / lane | Active default (`paper_only = true`, `fnox --profile paper`) |
-| `ALPACA_PAPER_1000` (`PA1..PA3`) | `PAPER` | `1,000 rpm` / `25 rps` / lane (`3,000 rpm` total) | `100 rpm` / lane | Opt-in paper (`TIER0_ALPACA_RPM=1000`, `6,000 rpm` combined Paper Farm, `paper_only = true`) |
-| `IBKR_PAPER_4002` (`IBKR_DU_4002`) | `PAPER` | `3,000 rpm` (`50 rps`) | `300 rpm` | Active 24/5 overnight paper (`3,600 rpm` default / `6,000 rpm` with `ALPACA_PAPER_1000`) |
-| `ALPACA_LIVE_PRO_LINE_1000` | `LIVE` (SANDBOX spec) | `1,000 rpm` (`25 rps`) | `100 rpm` | **LIVE REFUSED** (`live_execution_enabled = false`, `LIVE_REFUSED_PAPER_ONLY_SANDBOX_SPEC`, dormant `~/.config/fnox/live-age.txt` per [ADR-0023](adr/ADR-0023.md)) |
+| `ALPACA_PAPER_1000` (`PA1..PA3`) | `PAPER` | `1,000 rpm` / `25 rps` / lane (`3,000 rpm` total) | `100 rpm` / lane | Active default (`TIER0_ALPACA_RPM=1000` / `resolve_alpaca_paper_venue_profile()`, `6,000 rpm` combined Paper Farm, `paper_only = true`, `fnox --profile paper`) |
+| `ALPACA_PAPER_200` (`PA1..PA3`) | `PAPER` | `200 rpm` / lane (`600 rpm` total) | `20 rpm` / lane | Explicit opt-down (`TIER0_ALPACA_RPM=200` / `PaperFarmCoordinator(alpaca_rate_budget_max_rpm=None)` backward-compat, `paper_only = true`) |
+| `IBKR_PAPER_4002` (`IBKR_DU_4002`) | `PAPER` | `3,000 rpm` (`50 rps`) | `300 rpm` | Active 24/5 overnight paper (`6,000 rpm` combined with `ALPACA_PAPER_1000` / `3,600 rpm` at `ALPACA_PAPER_200`) |
+| `ALPACA_LIVE_PRO_LINE_1000` | `LIVE` ([ADR-0029](adr/ADR-0029.md)) | `1,000 rpm` (`25 rps`) | `100 rpm` | **Tier 1 & Tier 2 standing** (`just live-telemetry`, `just live-up`, `just tv-confirm-live <alert_id>`, `fnox --profile live`); **Tier 3 fail-closed** (`live_execution_enabled = false`, Key A `merit.py` + Key B `LIVE_EXECUTION_ENABLED`). `IBKR_LIVE_3000`, `ALPACA_LIVE_ELITE_SMART_ROUTER`, and `:4001/:7496/:8798/:8796` remain **hard-refused**. |
 
 ---
 
@@ -37,7 +37,7 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 
 1. `tier0_sota_tv_watchlists_live.txt` — TradingView-importable `EXCHANGE:SYMBOL` sectioned watchlist (`###01_MACRO_REGIME_BREADTH` through `###06_OVERNIGHT_24X5_LEADERS`, plus manual staged preservation).
 2. `live_half_auto_tickets.json` + `LIVE_HALF_AUTO_ORDER_TICKETS.md` — Active extreme-mover tickets (strict `<60s` bar freshness + XNYS session match, `TvAlertV1`-validated) + standby Rule-612 presets + manual Pine staged section.
-3. `tv_order_presets.json` + `TV_ORDER_PRESET_CARDS.md` — `3 x 4` NATR×Session matrix, 8 Omni presets, 4-tier R-lock ladder, copy-ready TV Order Panel cards, and venue order-handle parity metadata (`3,600 rpm` default / `6,000 rpm` with `ALPACA_PAPER_1000` Paper Farm; `1,000 rpm` SANDBOX-refused live spec).
+3. `tv_order_presets.json` + `TV_ORDER_PRESET_CARDS.md` — `3 x 4` NATR×Session matrix, 8 Omni presets, 4-tier R-lock ladder, copy-ready TV Order Panel cards, and venue order-handle parity metadata (`6,000 rpm` Paper Farm with `ALPACA_PAPER_1000` + `IBKR_PAPER_4002` / `3,600 rpm` at `ALPACA_PAPER_200`; `ALPACA_LIVE_PRO_LINE_1000` `1,000 rpm` ADR-0029 Tier 1–2 standing / Tier 3 gated).
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
 6. `finos_tv_cockpit.json` — Zero-import live cockpit export (`@finos-workspace/plotly-charts@2.5.0`, `openbb_rows`, `tradingview/lightweight-charts` v5 markers & rungs) consumed by FINOS (`http://localhost:1420/`) and OpenBB (`http://127.0.0.1:6900/widgets.json`).
@@ -115,9 +115,14 @@ bash scripts/tv_console.sh ingest /path/to/alert.json IBKR --live-intake
 bash scripts/tv_console.sh stage NVDA SELL 146.85 148.68 0.012 IBKR
 
 # 6. Explicit human-confirmed PAPER-ONLY handoff (src/tier0_sota/live/execution.py::submit_confirmed_tv_preset_paper)
-#    Strictly fnox exec --profile paper; zero live keys; supports --dry-run precheck first.
+#    Strictly fnox exec --profile paper; supports --dry-run precheck first.
 just tv-confirm-paper <16-hex-alert-id> --dry-run
 bash scripts/tv_console.sh confirm-paper <16-hex-alert-id> --qty 1
+
+# 6b. Explicit operator-confirmed ADR-0029 Tier-2 LIVE handoff on ALPACA_LIVE_PRO_LINE_1000
+#     (frozen release + fnox --profile live; qty=1 default; Tier-3 autonomous remains fail-closed)
+just tv-confirm-live <16-hex-alert-id> --tv-qty 1 --dry-run
+bash scripts/tv_console.sh confirm-live <SYMBOL> --dry-run --qty 1
 
 # 7. Audit DuckDB summary, inspect live portals, and run TV E2E gate
 bash scripts/tv_console.sh audit

@@ -252,7 +252,7 @@ why = "Uses official alpaca-py data/trading/option/news clients and offline-firs
 how = "integrate"
 upstream = "nautilus_trader"
 secondary_upstreams = ["alpaca-py", "duckdb"]
-feature = "3-lane non-overlapping Alpaca Paper (ALPACA_PA1..PA3 default 200 rpm ALPACA_PAPER_200 per lane via ALPACA_PAPER_DEFAULT_MAX_RPM / resolve_alpaca_paper_venue_profile(), with optional 1,000 rpm ALPACA_PAPER_1000 via TIER0_ALPACA_RPM) + IBKR :4002 (3000rpm) adapter, 4-session 24/5 lossless trailing presets (native TrailingStopOrderRequest vs collared STOP_LIMIT), NVDA->NVDS inverse hedge routing, isolated per-account DuckDB & ADR-0020 Stage-4 K3/K4/3-way restart reconciliation drills"
+feature = "3-lane non-overlapping Alpaca Paper (ALPACA_PA1..PA3 1,000 rpm ALPACA_PAPER_1000 default via resolve_alpaca_paper_venue_profile(), explicit 200 rpm ALPACA_PAPER_200 opt-down via TIER0_ALPACA_RPM=200, and PaperFarmCoordinator backward-compatible 200 rpm fallback when both arg and env are unset) + IBKR :4002 (3000rpm) adapter, 4-session 24/5 lossless trailing presets (native TrailingStopOrderRequest vs collared STOP_LIMIT), NVDA->NVDS inverse hedge routing, isolated per-account DuckDB & ADR-0020 Stage-4 K3/K4/3-way restart reconciliation drills"
 why = "Delegates Paper Farm execution, native trailing order requests, NautilusTrader v2 RiskEngine/TradingState drills and isolated per-account telemetry to pinned upstreams"
 
 [files."src/tier0_sota/live/runner.py"]
@@ -287,8 +287,15 @@ why = "Closes the live/paper-to-simulation execution calibration loop directly i
 how = "integrate"
 upstream = "duckdb"
 secondary_upstreams = ["pydantic", "exchange_calendars"]
-feature = "Tier-3 Key A per-leg (LONG/SHORT) paper-merit record, latched demotion and capital ladder from read-only DuckDB ledger snapshots, the pre-wall dossier and drill/reconciliation receipts (not wired: no caller yet)"
+feature = "Tier-3 Key A per-leg (LONG/SHORT) paper-merit record, latched demotion and capital ladder from read-only DuckDB ledger snapshots, the pre-wall dossier and drill/reconciliation receipts (wired to execution.py::evaluate_live_tier3_leg_merit and runner.py::run_live_tier3_status / just live-tier3)"
 why = "Reads each paper ledger once into a private read-only DuckDB snapshot (SHA-256 of the evaluated bytes) and validates the record with Pydantic v2 models; XNYS session days from exchange_calendars; no broker call, no network"
+
+[files."src/tier0_sota/live/workflow_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["nautilus_trader", "duckdb"]
+feature = "Unified 1000 RPM Lossless Workflow Manifest (tier0.1000rpm-lossless-workflow.v1) synthesizing 4-lane RPM budgets/reserves, BE+fee + 4-tier auto gain protection, native vs synthetic coverage, BOATS/SIP feed deltas, and ADR-0029 Tier 1-3 state fail-closed from local Disk-Z manifests and risk.py SHA-256"
+why = "Delegates strict contract validation to Pydantic v2 (ConfigDict(extra=\"forbid\")) and reads only local Disk-Z JSONs and engine.py/risk.py SSOT with zero network or broker calls"
 
 [files."src/tier0_sota/tv/__init__.py"]
 how = "integrate"
@@ -384,7 +391,7 @@ why = "Uses native systemd restart and cgroup limits; production sync does not i
 how = "integrate"
 upstream = "systemd"
 secondary_upstreams = ["fnox", "uv", "alpaca-py", "nautilus_trader"]
-feature = "WSL2 native persistent systemd supervisor running 24/5 continuous SIP+BOATS lossless trailing and zero-latency TV preset adoption (default ALPACA_PA1..PA3 200 rpm per lane in paper_farm.py, with systemd unit configured for optional TIER0_ALPACA_RPM=1000 ALPACA_PAPER_1000 override)"
+feature = "WSL2 native persistent systemd supervisor running 24/5 continuous SIP+BOATS lossless trailing and zero-latency TV preset adoption at 1,000 rpm ALPACA_PAPER_1000 (TIER0_ALPACA_RPM=1000, aligned with resolve_alpaca_paper_venue_profile() and performance.py defaults; explicit TIER0_ALPACA_RPM=200 opt-down supported)"
 why = "Delegates always-on process supervision, restart recovery, and cgroup bounds strictly to native OS systemd with passive live-port and immutable risk.py pre-start checks"
 
 [files."docker/compose.sota.yml"]

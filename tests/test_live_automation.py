@@ -3489,8 +3489,16 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
     from tier0_sota.live.paper_farm import resolve_alpaca_paper_venue_profile
     from tier0_sota.live.runner import reconcile_staged_tv_presets_for_engine
 
-    # 1. TIER0_ALPACA_RPM resolution (default 200, 1000 Pro-Line, and fail-closed bounds).
-    assert resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_200", 200)
+    # 1. TIER0_ALPACA_RPM resolution (1000 Pro-Line default, explicit 200 opt-down, and bounds).
+    assert resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_1000", 1000)
+    assert resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "200"}) == (
+        "ALPACA_PAPER_200",
+        200,
+    )
+    assert resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "ALPACA_PAPER_200"}) == (
+        "ALPACA_PAPER_200",
+        200,
+    )
     assert resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": "1000"}) == (
         "ALPACA_PAPER_1000",
         1000,

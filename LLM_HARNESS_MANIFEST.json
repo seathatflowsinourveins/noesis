@@ -501,11 +501,13 @@
       "primary_scripts": [
         "justfile (just paper-farm)",
         "src/tier0_sota/live/tca_parity.py",
+        "scripts/generate_1000rpm_lossless_manifest.py",
         "scripts/run_live_paper_farm.ps1",
         "scripts/launch_clean_lanes.ps1",
         "scripts/setup_clean_ecosystem.ps1"
       ],
       "manifest_artifacts": [
+        "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
         "Z:\\sota-data\\manifests\\paper_farm_live_performance_manifest.json",
         "Z:\\sota-data\\manifests\\finos_paper_farm_performance.json",
         "Z:\\sota-data\\manifests\\live_whole_market_movers_manifest.json",
@@ -621,6 +623,7 @@
         "scripts/live_release.sh",
         "src/tier0_sota/live/runner.py",
         "src/tier0_sota/live/merit.py",
+        "scripts/generate_1000rpm_lossless_manifest.py",
         "evals/formal_risk_z3.py",
         "evals/tier0_inspect_eval.py",
         "scripts/sync_manifest.py",
@@ -660,6 +663,7 @@
         "LLM_HARNESS_MANIFEST.json",
         "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
         "Z:\\sota-data\\manifests\\live_account_tier1_telemetry_manifest.json",
+        "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
         "Z:\\sota-data\\live\\manifests\\lossless_coverage_manifest.json",
         "Z:\\sota-data\\live\\manifests\\live_promotion_state.json"
       ]
