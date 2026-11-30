@@ -110,6 +110,7 @@ __all__ = [
     "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
     "resolve_dynamic_confidence_sizing",
+    "resolve_live_confidence_bounds",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
     "load_adverse_selection_tca_map",
@@ -192,7 +193,7 @@ def is_confidence_scaled_live_origin(origin: str | None) -> bool:
     return str(origin or "").strip().upper().startswith(CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX)
 
 
-def _resolve_live_confidence_bounds(
+def resolve_live_confidence_bounds(
     env: Mapping[str, str] | None = None,
 ) -> tuple[Decimal, Decimal, Decimal]:
     """Return clamped exact-Decimal (max_notional_pct, risk_per_trade_pct, max_portfolio_pct)."""
@@ -1410,8 +1411,17 @@ _SCANNER_LIQ_KEYS = frozenset(
     {"dollar_volume", "dollar_vol", "cum_dollar_vol", "cum_dollar_volume_m", "dollar_volume_m"}
 )
 _SCANNER_UV_KEYS = frozenset(
-    {"vol_buildup_ratio", "hidden_volume_ratio", "darkpool_trf_ratio", "rvol_normalized", "rvol"}
+    {
+        "vol_buildup_ratio",
+        "hidden_volume_ratio",
+        "darkpool_trf_ratio",
+        "rvol_normalized",
+        "tod_rvol",
+        "rvol",
+    }
 )
+_POSITIVE_EDGE_TIERS = frozenset({"POSITIVE_PREWALL_EDGE", "PROVEN_POSITIVE_EDGE"})
+_NEGATIVE_EDGE_TIERS = frozenset({"NEGATIVE_PREWALL_EDGE", "PROVEN_NEGATIVE_EDGE"})
 _REVERSE_SETUP_TOKENS = frozenset(
     {
         "PEAK_REVERSAL",
@@ -1457,6 +1467,21 @@ def _extract_dollar_vol_decimal(meta: Mapping[str, Any]) -> Decimal | None:
     return None
 
 
+def _resolve_historical_edge_label(meta: Mapping[str, Any]) -> str:
+    """Resolve pre-wall / historical edge tier label across Wave 10-12 scanner schemas."""
+    mtf_sum = meta.get("mtf_summary")
+    hist_ctx = meta.get("historical_context")
+    containers: tuple[Mapping[str, Any], ...] = tuple(
+        c for c in (meta, mtf_sum, hist_ctx) if isinstance(c, Mapping)
+    )
+    for src in containers:
+        for key in ("historical_edge_tier", "prewall_edge_tier", "edge_tier", "prewall_edge_label"):
+            txt = str(src.get(key) or "").strip().upper()
+            if txt:
+                return txt
+    return ""
+
+
 def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[str, Any]:
     """Classify symbol liquidity quality into TIER_1/TIER_2/TIER_3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
@@ -1464,17 +1489,8 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
     dollar_vol = _extract_dollar_vol_decimal(row)
     spread_bps = _opt_dec(row.get("spread_bps"))
     adverse = row.get("adverse_selection_watch") is True
-    edge_label = (
-        str(
-            row.get("prewall_edge_tier")
-            or row.get("edge_tier")
-            or row.get("prewall_edge_label")
-            or ""
-        )
-        .strip()
-        .upper()
-    )
-    neg_edge = edge_label == "NEGATIVE_PREWALL_EDGE" or row.get("negative_prewall_edge") is True
+    edge_label = _resolve_historical_edge_label(row)
+    neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
     reasons: list[str] = []
     if adverse:
         reasons.append("ADVERSE_SELECTION_WATCH")
@@ -1583,7 +1599,9 @@ def evaluate_mtf_decisive_entry(
     mtf_summary: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
     raw_iv = row.get("intervals")
     intervals: Mapping[str, Any] = raw_iv if isinstance(raw_iv, Mapping) else {}
-    iv_map: Mapping[str, Any] = intervals or mtf_summary
+    raw_votes = mtf_summary.get("per_interval_votes")
+    per_votes: Mapping[str, Any] = raw_votes if isinstance(raw_votes, Mapping) else {}
+    iv_map: Mapping[str, Any] = intervals or per_votes or mtf_summary
     aligned_count = 0
     explicit_iv_seen = False
     for iv in ("1m", "5m", "15m", "1h", "1D"):
@@ -1596,7 +1614,12 @@ def evaluate_mtf_decisive_entry(
             if _interval_direction_matches(candidate, eff_side):
                 aligned_count += 1
     if not explicit_iv_seen:
-        cnt_dec = _opt_dec(row.get("mtf_aligned_count") or mtf_summary.get("mtf_aligned_count"))
+        aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+        cnt_dec = _opt_dec(
+            mtf_summary.get(aligned_key)
+            or row.get("mtf_aligned_count")
+            or mtf_summary.get("mtf_aligned_count")
+        )
         if cnt_dec is not None:
             aligned_count = max(0, min(5, int(cnt_dec)))
             explicit_iv_seen = True
@@ -1617,7 +1640,9 @@ def evaluate_mtf_decisive_entry(
 
     # 2. Sudden unusual volume / RVOL / velocity / darkpool TRF + early-stage bonus (0..25)
     rvol = _opt_dec(
-        row.get("rvol_normalized") if row.get("rvol_normalized") is not None else row.get("rvol")
+        row.get("rvol_normalized")
+        if row.get("rvol_normalized") is not None
+        else (row.get("tod_rvol") if row.get("tod_rvol") is not None else row.get("rvol"))
     )
     vbr = _opt_dec(row.get("vol_buildup_ratio"))
     hvr = _opt_dec(row.get("hidden_volume_ratio"))
@@ -1687,7 +1712,13 @@ def evaluate_mtf_decisive_entry(
 
     # 4. market_indicator_mtf_sync + <=2026-10-15 pre-wall edge (0..15)
     sync_ctx = resolve_mtf_sync_context(row, mtf_sync=mtf_sync, market_rows=market_rows)
-    if sync_ctx["block_countertrend_inverse"]:
+    sym_u = str(row.get("symbol") or "").strip().upper()
+    countertrend_blocked = bool(
+        sync_ctx["block_countertrend_inverse"]
+        and (eff_side == "SHORT" or sym_u in INVERSE_HEDGE_SYMBOLS)
+        and row.get("peak_confirmed") is not True
+    )
+    if countertrend_blocked:
         macro_pts = _DEC_ZERO
         disarm_reasons.append("MTF_GREEN_TAPE_COUNTERTREND")
     elif (eff_side == "LONG" and sync_ctx["prioritize_longs"]) or (
@@ -1697,20 +1728,13 @@ def evaluate_mtf_decisive_entry(
     else:
         macro_pts = Decimal("5")
 
-    edge_label = (
-        str(
-            row.get("prewall_edge_tier")
-            or row.get("edge_tier")
-            or row.get("prewall_edge_label")
-            or ""
-        )
-        .strip()
-        .upper()
-    )
-    if edge_label == "NEGATIVE_PREWALL_EDGE" or row.get("negative_prewall_edge") is True:
+    edge_label = _resolve_historical_edge_label(row)
+    if edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True:
         disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
-    elif edge_label == "POSITIVE_PREWALL_EDGE" or row.get("positive_prewall_edge") is True:
+    elif edge_label in _POSITIVE_EDGE_TIERS or row.get("positive_prewall_edge") is True:
         macro_pts += Decimal("6")
+    elif edge_label == "MIXED_POSITIVE_WINRATE":
+        macro_pts += Decimal("4")
     else:
         macro_pts += Decimal("3")
     macro_pts = min(Decimal("15"), macro_pts)
@@ -1721,7 +1745,7 @@ def evaluate_mtf_decisive_entry(
     if not explicit_iv_seen and explicit_score is not None:
         total_score = min(Decimal("100"), max(_DEC_ZERO, explicit_score))
 
-    if sync_ctx["block_countertrend_inverse"] or total_score < Decimal("65"):
+    if countertrend_blocked or total_score < Decimal("65"):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False
@@ -1837,7 +1861,7 @@ def resolve_dynamic_confidence_sizing(
         }
 
     # LIVE environment: strictly fail-closed opt-in + hard equity & portfolio bounds
-    live_max_notional_bound, live_risk_bound, live_port_bound = _resolve_live_confidence_bounds(env)
+    live_max_notional_bound, live_risk_bound, live_port_bound = resolve_live_confidence_bounds(env)
     remaining_port_usd = max(_DEC_ZERO, eq_d * live_port_bound - open_d)
     if remaining_port_usd <= _DEC_ZERO:
         return {
@@ -3086,34 +3110,43 @@ class AlpacaPaperLane:
                 f"Refused confidence-scaled live entry on {self.account}: "
                 f"{_QUALITY_TIER_3} requires qty == 1, got {raw_qty!r}"
             )
-        max_notional_bound, risk_bound, _ = _resolve_live_confidence_bounds()
+        max_notional_bound, risk_bound, _ = resolve_live_confidence_bounds()
         eff_notional_bound = (
             min(max_notional_bound, live_max_notional_pct)
             if live_max_notional_pct is not None
             else max_notional_bound
         )
         px_d = entry_price or _opt_dec(getattr(request, "limit_price", None))
-        if px_d is not None and px_d > _DEC_ZERO and self.start_equity > _DEC_ZERO:
-            req_notional = req_qty * px_d
-            max_allowed_notional = eff_notional_bound * self.start_equity
-            if req_notional > max_allowed_notional:
+        if px_d is None or px_d <= _DEC_ZERO or self.start_equity <= _DEC_ZERO:
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                "positive entry_price and equity required"
+            )
+        req_notional = req_qty * px_d
+        max_allowed_notional = eff_notional_bound * self.start_equity
+        if req_notional > max_allowed_notional:
+            raise PermissionError(
+                f"Refused confidence-scaled live entry on {self.account}: "
+                f"notional {req_notional} exceeds {eff_notional_bound} * {self.start_equity}"
+            )
+        if req_qty > Decimal(MICRO_LIVE_MAX_QTY):
+            if stop_price is None or stop_price <= _DEC_ZERO or stop_price == px_d:
                 raise PermissionError(
                     f"Refused confidence-scaled live entry on {self.account}: "
-                    f"notional {req_notional} exceeds {eff_notional_bound} * {self.start_equity}"
+                    "stop_price required for risk.size_position_by_risk bound"
                 )
-            if stop_price is not None and stop_price > _DEC_ZERO and stop_price != px_d:
-                max_risk_qty = rk.size_position_by_risk(
-                    equity=self.start_equity,
-                    entry_price=px_d,
-                    stop_price=stop_price,
-                    risk_per_trade_pct=risk_bound,
-                    max_notional_pct=eff_notional_bound,
+            max_risk_qty = rk.size_position_by_risk(
+                equity=self.start_equity,
+                entry_price=px_d,
+                stop_price=stop_price,
+                risk_per_trade_pct=risk_bound,
+                max_notional_pct=eff_notional_bound,
+            )
+            if req_qty > Decimal(max_risk_qty):
+                raise PermissionError(
+                    f"Refused confidence-scaled live entry on {self.account}: "
+                    f"qty {req_qty} exceeds risk.size_position_by_risk bound {max_risk_qty}"
                 )
-                if req_qty > Decimal(max_risk_qty):
-                    raise PermissionError(
-                        f"Refused confidence-scaled live entry on {self.account}: "
-                        f"qty {req_qty} exceeds risk.size_position_by_risk bound {max_risk_qty}"
-                    )
 
     def broker_submit(
         self,
@@ -3508,7 +3541,7 @@ class AlpacaPaperLane:
             if confidence_risk_pct is not None:
                 risk_per_trade_pct = _to_finite_decimal(confidence_risk_pct, "confidence_risk_pct")
         elif is_confidence_scaled_live_request:
-            live_max_notional_bound, live_risk_bound, _ = _resolve_live_confidence_bounds()
+            live_max_notional_bound, live_risk_bound, _ = resolve_live_confidence_bounds()
             notional = min(
                 live_max_notional_bound,
                 _to_finite_decimal(confidence_notional_pct, "confidence_notional_pct")

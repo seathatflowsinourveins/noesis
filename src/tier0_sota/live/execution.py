@@ -82,6 +82,7 @@ from tier0_sota.live.paper_farm import (
     persist_supervised_stop_duckdb,
     resolve_dynamic_confidence_sizing,
     resolve_lane_entry_plan,
+    resolve_live_confidence_bounds,
     resolve_mtf_sync_context,
     select_short_or_inverse_fallback,
     select_situation_lane,
@@ -684,6 +685,8 @@ class PendingEntryRepeg:
     last_repeg_mono: float = 0.0
     completed: bool = False
     passive_filled: bool = False
+    entry_origin: str = ""
+    symbol_quality_tier: str | None = None
 
 
 def reconcile_pending_entry_repeg(
@@ -701,12 +704,31 @@ def reconcile_pending_entry_repeg(
     if repeg.lane.environment == "LIVE":
         if os.environ.get("LIVE_EXECUTION_ENABLED", "false").lower() != "false":
             raise PermissionError("Refused entry re-peg when LIVE_EXECUTION_ENABLED is not false")
-        if not is_live_micro_1share_enabled():
+        qty_i = int(repeg.qty)
+        is_conf_scaled = (
+            is_live_dynamic_confidence_sizing_enabled()
+            and is_confidence_scaled_live_origin(repeg.entry_origin)
+        )
+        if not is_live_micro_1share_enabled() and not is_conf_scaled:
             repeg.completed = True
             return "LIVE_MICRO_DISABLED"
-        if int(repeg.qty) != MICRO_LIVE_MAX_QTY:
-            repeg.completed = True
-            return "LIVE_QTY_CAP_REFUSED"
+        if qty_i != MICRO_LIVE_MAX_QTY:
+            if not is_conf_scaled:
+                repeg.completed = True
+                return "LIVE_QTY_CAP_REFUSED"
+            qual = (
+                str(repeg.symbol_quality_tier or "TIER_3_SMALL_CAP_OR_WIDE_SPREAD").strip().upper()
+            )
+            if qual == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD" or qty_i < MICRO_LIVE_MAX_QTY:
+                repeg.completed = True
+                return "LIVE_QTY_CAP_REFUSED"
+            max_notional_bound, _, _ = resolve_live_confidence_bounds()
+            if (
+                Decimal(qty_i) * repeg.hard_limit_price
+                > max_notional_bound * repeg.lane.start_equity
+            ):
+                repeg.completed = True
+                return "LIVE_QTY_CAP_REFUSED"
     broker = repeg.lane.trading_client
     try:
         order = broker.get_order_by_id(repeg.broker_order_id)
@@ -9220,6 +9242,8 @@ def run_execution(
         submit_conf_notional_pct: Decimal | None = None
         submit_quality_tier: str | None = str(decisive.get("symbol_quality_tier") or "") or None
         if dyn_live_active:
+            if int(coverage_summary.get("unprotected_shares_count", 0)) != 0:
+                return
             open_live_notional = _open_live_notional_usd(guards)
             dyn_res = resolve_dynamic_confidence_sizing(
                 decisive,
@@ -9404,6 +9428,8 @@ def run_execution(
                         hard_limit_price=hard_limit_d,
                         qty=int(res["qty"]),
                         last_repeg_mono=time.monotonic(),
+                        entry_origin=submit_origin,
+                        symbol_quality_tier=submit_quality_tier,
                     )
             stop = Decimal(str(res["stop_price"]))
             cal_trails = _get_calibration_trails()

@@ -10311,7 +10311,66 @@ def test_wave12_mtf_decisive_entry_liquidity_tiers_and_paper_cash_scaling(
     )
     assert t3_scale["max_notional_pct"] <= Decimal("0.10")
 
-    # 6. PaperFarmCoordinator.route_situations disarms weak false alarm & scales PA3 strong plan.
+    # 6. Real Wave 10/11 scanner.py entries[] schema (`per_interval_votes`,
+    #    `intervals_aligned_long`, `historical_edge_tier`, `tod_rvol`) + PULLBACK_LONG_DIP:
+    scanner_real_row = {
+        "symbol": "NVDA",
+        "side": "BUY",
+        "last_price": 140.0,
+        "natr_pct": "0.012",
+        "dollar_vol": 450_000_000,
+        "spread_bps": 4.0,
+        "tod_rvol": 3.0,
+        "vol_buildup_ratio": 2.1,
+        "hidden_volume_ratio": 2.2,
+        "darkpool_trf_ratio": 0.42,
+        "avwap_reclaim": True,
+        "historical_context": {"historical_edge_tier": "PROVEN_POSITIVE_EDGE"},
+        "mtf_summary": {
+            "mtf_sync_state": "PULLBACK_LONG_DIP",
+            "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+            "intervals_aligned_long": 5,
+            "intervals_aligned_short": 0,
+            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        },
+        "extreme_mover_eligible": True,
+    }
+    green_sync = {
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+        "benchmark_daily_pct": {"SPY": 1.8, "QQQ": 3.4, "SOXX": 3.8},
+    }
+    nvda_green = evaluate_mtf_decisive_entry(scanner_real_row, mtf_sync=green_sync)
+    assert nvda_green["admitted"] is True
+    assert nvda_green["confidence_tier"] == "DECISIVE_TIER_S"
+    assert nvda_green["decisive_confidence_score"] >= Decimal("85")
+
+    # Counter-trend inverse (SOXS) and SHORT without peak_confirmed MUST be disarmed on +3% tape.
+    soxs_blocked = evaluate_mtf_decisive_entry(
+        scanner_real_row | {"symbol": "SOXS", "side": "BUY", "peak_confirmed": False},
+        mtf_sync=green_sync,
+    )
+    assert soxs_blocked["admitted"] is False
+    assert "MTF_GREEN_TAPE_COUNTERTREND" in soxs_blocked["disarm_reasons"]
+
+    nvda_short_blocked = evaluate_mtf_decisive_entry(
+        scanner_real_row | {"side": "SELL", "peak_confirmed": False},
+        mtf_sync=green_sync,
+        side="SHORT",
+    )
+    assert nvda_short_blocked["admitted"] is False
+    assert "MTF_GREEN_TAPE_COUNTERTREND" in nvda_short_blocked["disarm_reasons"]
+
+    # NEGATIVE_PREWALL_EDGE from historical_context demotes symbol quality strictly to TIER_3.
+    neg_q = classify_symbol_liquidity_quality(
+        scanner_real_row
+        | {
+            "historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+            "mtf_summary": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+        }
+    )
+    assert neg_q["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+    # 7. PaperFarmCoordinator.route_situations disarms weak false alarm & scales PA3 strong plan.
     clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
     coord = PaperFarmCoordinator(tmp_path / "w12_paper", alpaca_clients=clients)
     rows = {"DRIFT": weak_row, "NVDA": strong_row}

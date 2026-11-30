@@ -31,6 +31,7 @@ from alpaca.trading.requests import (
     GetOrderByIdRequest,
     GetOrdersRequest,
     LimitOrderRequest,
+    MarketOrderRequest,
     ReplaceOrderRequest,
     StopOrderRequest,
     TrailingStopOrderRequest,
@@ -6654,6 +6655,29 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
             symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
         )
 
+    # Missing price or stop_price for qty > 1 on LIVE fails closed at broker_submit.
+    req_mkt_no_price = MarketOrderRequest(
+        symbol="NVDA",
+        qty=5,
+        side=OrderSide.BUY,
+        time_in_force=TimeInForce.DAY,
+    )
+    with pytest.raises(PermissionError, match="positive entry_price and equity required"):
+        lane.broker_submit(
+            req_mkt_no_price,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+            symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+        )
+    with pytest.raises(PermissionError, match="stop_price required"):
+        lane.broker_submit(
+            req_10,
+            intent="OPERATOR_CONFIRMED_ENTRY",
+            entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+            entry_price=Decimal("100.05"),
+            symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+        )
+
     t3_res = lane.submit_guarded_entry(
         symbol="IONQ",
         side="LONG",
@@ -6685,6 +6709,53 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
     assert t1_res is not None and 1 < t1_res["qty"] <= 180
     assert Decimal(str(t1_res["qty"])) * Decimal("100.05") <= Decimal("0.20") * lane.start_equity
     assert lane.counters["confidence_scaled_live_entries"] == 2
+
+    # Re-peg supports confidence-scaled qty > 1 for TIER_1, refuses TIER_3 or over-notional.
+    repeg_data = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {
+            "NVDA": SimpleNamespace(bid_price=100.00, ask_price=100.08, timestamp=datetime.now(UTC))
+        }
+    )
+    t1_repeg = execution.PendingEntryRepeg(
+        lane=lane,
+        symbol="NVDA",
+        side="LONG",
+        client_order_id="conf-t1-scaled",
+        broker_order_id=str(t1_res["broker_order_id"]),
+        session="RTH",
+        initial_limit_price=Decimal(str(t1_res["limit_price"])),
+        current_limit_price=Decimal(str(t1_res["limit_price"])),
+        hard_limit_price=Decimal(str(t1_res["limit_price"])),
+        qty=int(t1_res["qty"]),
+        last_repeg_mono=0.0,
+        entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+        symbol_quality_tier="TIER_1_MEGA_FLAGSHIP_LIQUID",
+    )
+    t1_repeg_out = execution.reconcile_pending_entry_repeg(
+        t1_repeg, data=repeg_data, feed=DataFeed.SIP, now_mono=100.0, now_s=time.time()
+    )
+    assert t1_repeg_out not in {"LIVE_QTY_CAP_REFUSED", "LIVE_MICRO_DISABLED"}
+    t3_repeg = execution.PendingEntryRepeg(
+        lane=lane,
+        symbol="IONQ",
+        side="LONG",
+        client_order_id="repeg-t3-cid",
+        broker_order_id=str(t3_res["broker_order_id"]),
+        session="RTH",
+        initial_limit_price=Decimal("25.00"),
+        current_limit_price=Decimal("25.00"),
+        hard_limit_price=Decimal("25.05"),
+        qty=5,
+        last_repeg_mono=0.0,
+        entry_origin=f"{pf.CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX}EARLY_EP",
+        symbol_quality_tier="TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    )
+    assert (
+        execution.reconcile_pending_entry_repeg(
+            t3_repeg, data=repeg_data, feed=DataFeed.SIP, now_mono=100.0, now_s=time.time()
+        )
+        == "LIVE_QTY_CAP_REFUSED"
+    )
 
     # 3. Micro-live origin still hard-enforces qty == 1 even when confidence sizing is True.
     req_micro_2 = LimitOrderRequest(
