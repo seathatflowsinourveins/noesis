@@ -1,0 +1,680 @@
+"""Wave 6: exercise actual paper lane selection, guarded orders, and supervisor readback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from alpaca.data.enums import DataFeed
+from tests.test_execution_auto_reverse_reentry import (
+    _FakeDataClient,
+    _make_closed_or_open_guard,
+    _make_farm,
+)
+from tests.test_live_tiers import _live_lane
+
+from tier0_sota import conviction, engine, risk
+from tier0_sota.live import execution
+from tier0_sota.live.paper_farm import (
+    IBKR_PAPER_ACCOUNT,
+    PaperFarmCoordinator,
+    _paper_scanner_rows,
+    preferred_situation_lane_order,
+    resolve_lane_entry_plan,
+    select_situation_lane,
+)
+
+D = Decimal
+
+
+@pytest.fixture
+def farm(tmp_path: Path) -> PaperFarmCoordinator:
+    return _make_farm(tmp_path)[0]
+
+
+def signal(symbol: str, **overrides: Any) -> conviction.ConvictionSignalInput:
+    return conviction.ConvictionSignalInput.model_validate(
+        {
+            "symbol": symbol,
+            "as_of_ns": conviction.PREWALL_CUTOFF_UTC_NS,
+            "entry_price": "500",
+            "research_conviction_score": 95,
+            "realized_vol_annual": "0.10",
+            "target_vol_annual": "0.35",
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("archetype", "stage", "account"),
+    [
+        ("EARLY_EP_MOMENTUM_BURST", None, "ALPACA_PA1"),
+        ("CONVICTION_LEVERAGED_ENTRY", "STAGE1_ETF_PROXY", "ALPACA_PA1"),
+        ("VCP_BREAKOUT", None, "ALPACA_PA2"),
+        ("PEAD_DRIFT", None, "ALPACA_PA2"),
+        ("LONG_TERM_CONVICTION_LEADER", None, "ALPACA_PA2"),
+        ("CONVICTION_LEVERAGED_ENTRY", "STAGE2_VOL_MARGIN", "ALPACA_PA2"),
+        ("EXHAUSTION_HAMMER", None, "ALPACA_PA3"),
+        ("CONVICTION_INVERSE_HEDGE", None, "ALPACA_PA3"),
+    ],
+)
+def test_archetypes_override_blind_rotation(farm, archetype, stage, account):
+    lane = select_situation_lane(
+        farm.lanes,
+        archetype=archetype,
+        conviction_stage=stage,
+        fallback_index=list(farm.lanes).index(account) + 1,
+    )
+    assert lane is farm.lanes[account]
+
+
+def test_ready_overnight_etb_or_inverse_fallback(farm):
+    args: dict[str, Any] = dict(origin="DIRECT_SHORT_ETB", session="OVERNIGHT", side="SHORT")
+    assert preferred_situation_lane_order(**args, ibkr_ready=True) == (
+        IBKR_PAPER_ACCOUNT,
+        "ALPACA_PA3",
+        "ALPACA_PA2",
+        "ALPACA_PA1",
+    )
+    assert preferred_situation_lane_order(natr_pct="0.022") == (
+        "ALPACA_PA2",
+        "ALPACA_PA3",
+        "ALPACA_PA1",
+    )
+    rows = {
+        "NVDA": {
+            "symbol": "NVDA",
+            "shortable": True,
+            "easy_to_borrow": True,
+            "borrow_source": "alpaca_paper_asset",
+            "last_price": 145,
+        },
+        "NVDS": {"symbol": "NVDS", "last_price": 23},
+    }
+
+    def route(ready):
+        return farm.route_situations(
+            rows["NVDA"], rows, macro_regime=-1, session="OVERNIGHT", ibkr_ready=ready
+        )
+
+    assert route(True) is None  # Hold until IBKR status confirms verified DU equity
+    farm.ibkr.write_status(gateway_ready=True, equity=100000.0)
+    plan = route(True)
+    assert (plan.account, plan.lane_id, plan.symbol, plan.side) == (
+        IBKR_PAPER_ACCOUNT,
+        "IBKR_SMART_24X5",
+        "NVDA",
+        "SHORT",
+    )
+    (receipt,) = farm.dispatch_movers([rows["NVDA"]], macro_regime=-1, session="OVERNIGHT")
+    assert receipt["plan_only"] and receipt["account"] == IBKR_PAPER_ACCOUNT
+    assert receipt["qty"] == plan.qty and "broker_order_id" not in receipt
+    assert not farm.symbol_lock.snapshot() and not farm.ibkr.rate_budget._timestamps
+
+    # Two verified IBKR balances produce proportional preview quantities; zero/missing holds.
+    farm.ibkr.write_status(gateway_ready=True, equity=25000.0)
+    plan_small = route(True)
+    assert plan_small is not None and plan_small.qty < plan.qty
+    farm.ibkr.write_status(gateway_ready=True, equity=0.0)
+    assert route(True) is None
+    farm.ibkr.write_status(gateway_ready=True, equity=100000.0)
+    assert farm.symbol_lock.try_claim("NVDA", "ALPACA_PA1")
+    assert route(False) is None
+    farm.symbol_lock.release("NVDA", "ALPACA_PA1")
+    for ready in (False, True):
+        if ready:
+            assert not farm.ibkr.breaker.update(realized_pnl=D("-1500"))
+        fallback = route(ready)
+        assert (
+            fallback.account,
+            fallback.lane_id,
+            fallback.symbol,
+            fallback.side,
+            fallback.ref_price,
+        ) == (
+            "ALPACA_PA3",
+            "L3_AVWAP_TIGHT_LOCK",
+            "NVDS",
+            "LONG",
+            D("23"),
+        )
+    del rows["NVDS"]
+    assert route(False) is None  # never price the hedge at its underlying
+
+
+@pytest.mark.parametrize(
+    ("underlying", "long_etf", "short_etf"),
+    [
+        ("SOXX", "SOXL", "SOXS"),
+        ("NVDA", "NVDL", "NVDS"),
+        ("TSLA", "TSLL", "TSLQ"),
+    ],
+)
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_proxy_uses_target_market_and_calibration(farm, underlying, long_etf, short_etf, side):
+    proxy = long_etf if side == "LONG" else short_etf
+    row = {"last_price": 30, "natr_pct": "0.025", "min_trailing_pct": "0.008"}
+    req: dict[str, Any] = dict(
+        symbol=underlying, side=side, session="RTH", signal=signal(underlying, side=side)
+    )
+    assert resolve_lane_entry_plan(farm.lanes, **req, market_rows={underlying: row}) is None
+    plan = resolve_lane_entry_plan(farm.lanes, **req, market_rows={proxy: row})
+    assert plan is not None
+    assert (plan.symbol, plan.side, plan.ref_price) == (proxy, "LONG", D("30"))
+    assert plan.account == ("ALPACA_PA1" if side == "LONG" else "ALPACA_PA3")
+    resolution = plan.auto_leverage
+    assert resolution is not None
+    assert resolution.leverage_stage == "STAGE1_ETF_PROXY"
+    spec = engine.compute_non_noise_min_trail_spec(
+        symbol=proxy,
+        side="LONG",
+        entry_price=plan.limit_price,
+        session="RTH",
+        natr_pct=row["natr_pct"],
+        calibrated_min_trailing_pct=row["min_trailing_pct"],
+        archetype=plan.archetype,
+        venue_profile=farm.lanes[plan.account].venue_profile,
+    )
+    assert resolution.base_trailing_pct == spec["non_noise_min_trail_pct"]
+    assert plan.min_trailing_pct == min(
+        risk.MAX_STOP_LOSS_PCT,
+        resolution.base_trailing_pct * resolution.leverage_factor,
+    )
+    assert 0 < (plan.limit_price - plan.stop_price) / plan.limit_price <= risk.MAX_STOP_LOSS_PCT
+
+
+@pytest.mark.parametrize(
+    ("conditions", "cap"),
+    [
+        ({}, "2"),
+        ({"crash_detected": True}, "0.5"),
+        ({"macro_regime": -1}, "0.5"),
+        ({"stress_vix_level": 25}, "1"),
+        ({"stress_vix_level": 30}, "0.5"),
+    ],
+)
+def test_vol_target_reaches_the_guarded_order(farm, conditions, cap):
+    sig = signal("IBM", **conditions)
+    rows = {"IBM": {"last_price": 50, "natr_pct": "0.022", "min_trailing_pct": "0.002"}}
+    plan = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows=rows,
+        signal=sig,
+        symbol_lock=farm.symbol_lock,
+    )
+    assert plan is not None and plan.auto_leverage is not None
+    assert (plan.account, plan.lane_id) == ("ALPACA_PA2", "L2_STRUCTURAL_TREND")
+    assert plan.auto_leverage.leverage_factor == D(cap)
+    lane = farm.lanes[plan.account]
+    assert not lane.rate_budget._timestamps  # planning is not a broker mutation
+    receipt = lane.submit_guarded_entry(
+        symbol="IBM",
+        side="LONG",
+        ref_price=plan.ref_price,
+        natr_pct=plan.natr_pct,
+        session="RTH",
+        entry_plan=plan,
+    )
+    assert receipt is not None
+    assert receipt["qty"] == plan.qty == plan.auto_leverage.sized_shares
+    if not conditions:
+        assert D(plan.qty) * plan.limit_price > lane.start_equity * lane.profile["max_notional_pct"]
+    req = lane.trading_client.submitted_requests[0]
+    assert D(str(req.stop_loss.stop_price)) == plan.stop_price
+    assert len(lane.rate_budget._timestamps) == 1
+    assert (
+        resolve_lane_entry_plan(
+            {"ALPACA_PA1": farm.lanes["ALPACA_PA1"]},
+            symbol="IBM",
+            side="LONG",
+            session="RTH",
+            market_rows=rows,
+            signal=sig,
+            symbol_lock=farm.symbol_lock,
+        )
+        is None
+    )
+
+
+def test_exit_slots_and_daily_fuse_are_never_entries(farm):
+    lane = farm.lanes["ALPACA_PA1"]
+    lane.rate_budget = risk.ProtectiveExitRateBudget(10)
+    req: dict[str, Any] = dict(
+        symbol="SOXX",
+        side="LONG",
+        session="RTH",
+        market_rows={"SOXL": {"last_price": 80, "natr_pct": "0.022"}},
+        signal=signal("SOXX"),
+        now_s=5,
+    )
+    for _ in range(9):
+        assert lane.rate_budget.try_consume(5, is_exit=False)
+    fallback = resolve_lane_entry_plan(farm.lanes, **req)
+    assert fallback is not None and fallback.account == "ALPACA_PA2"
+    assert lane.rate_budget.try_consume(5, is_exit=True)
+    for ln in farm.lanes.values():
+        assert not ln.breaker.update(realized_pnl=D("-1500"))
+    assert resolve_lane_entry_plan(farm.lanes, **req) is None
+
+
+def test_live_tier_one_cannot_consume_paper_plans(farm, tmp_path):
+    req: dict[str, Any] = dict(
+        symbol="IBM", side="LONG", session="RTH", market_rows={"IBM": {"last_price": 70}}
+    )
+    plan = resolve_lane_entry_plan(farm.lanes, **req)
+    for flags in ({"live_execution_enabled": True}, {"paper_only": False}):
+        with pytest.raises(PermissionError):
+            resolve_lane_entry_plan(farm.lanes, **req, **flags)
+    live = _live_lane(tmp_path / "live")
+    with pytest.raises(PermissionError):
+        resolve_lane_entry_plan({live.account: live}, **req)
+    with pytest.raises(PermissionError):
+        live.submit_guarded_entry(symbol="IBM", side="LONG", ref_price=D("70"), entry_plan=plan)
+    assert live.entry_hold_reason("AUTONOMOUS_ENTRY") is not None
+    assert not live.symbol_lock.snapshot()
+
+
+def test_flat_first_then_inverse_admission_and_cooldown(farm, tmp_path):
+    now = datetime.now(UTC)
+    guard = _make_closed_or_open_guard(farm, symbol="NVDA", now_utc=now)
+    guard.strategy_assignment = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="NVDA",
+        side="LONG",
+        session="RTH",
+        market_rows={"NVDA": {"last_price": 140}},
+        archetype="VCP_BREAKOUT",
+    )
+    positions = {acct: {} for acct in farm.lanes}
+    pending, cooldowns = {}, {}
+    args: dict[str, Any] = dict(
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=now,
+    )
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm, positions={"ALPACA_PA1": {}}, **args
+    )
+    assert not pending and not cooldowns
+    execution.reconcile_closed_guards_for_reverse_and_reentry(farm, positions=positions, **args)
+    cd = cooldowns["NVDA"]
+    assert not cd.is_ready(now + timedelta(seconds=59))
+    assert cd.is_ready(now + timedelta(seconds=60))
+    assert pending["NVDS"].flatten_first
+    farm.lanes["ALPACA_PA3"].trading_client.overnight_symbols.add("NVDS")
+    quotes = _FakeDataClient({"NVDS": (24.99, 25.01)})
+    quotes.now_override = now
+    guards = {}
+    admitted = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=quotes,
+        trade=SimpleNamespace(symbol="NVDS", price=25, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert admitted == (True, "AUTO_REVERSE_DISPATCHED")
+    assert guards["NVDS"].strategy_assignment.account == "ALPACA_PA3"
+    assert not pending
+
+
+def test_ibkr_reverse_is_only_a_plan_and_loses_preference_when_gateway_drops(farm, tmp_path):
+    now = datetime.now(UTC)
+    broker = farm.lanes["ALPACA_PA1"].trading_client
+    broker.overnight_symbols.add("NVDA")
+    broker.etb_symbols.add("NVDA")
+    farm.ibkr.write_status(gateway_ready=True, equity=100000.0)
+    guard = _make_closed_or_open_guard(farm, symbol="NVDA", now_utc=now)
+    pending, cooldowns = {}, {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={k: {} for k in farm.lanes},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=now,
+    )
+    quotes = _FakeDataClient({"NVDA": (139.99, 140.01)})
+    quotes.now_override = now
+    args: dict[str, Any] = dict(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=quotes,
+        guards={},
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        feed=DataFeed.BOATS,
+        trade=SimpleNamespace(symbol="NVDA", price=140, timestamp=now),
+        now_utc=now,
+    )
+    assert execution.admit_pending_reverse_on_tick(**args) == (False, "IBKR_PAPER_PLAN_ONLY")
+    plan = pending["NVDA"].strategy_assignment
+    assert (plan.account, plan.symbol, plan.side) == (IBKR_PAPER_ACCOUNT, "NVDA", "SHORT")
+    assert args["guards"] == {} and farm.symbol_lock.snapshot() == {}
+    assert not broker.submitted_requests
+    calls_after_first = len(getattr(broker, "submitted_requests", []))
+    get_acct_calls = [0]
+    orig_get_acct = broker.get_account
+
+    def _counting_get_account():
+        get_acct_calls[0] += 1
+        return orig_get_acct()
+
+    broker.get_account = _counting_get_account
+    assert execution.admit_pending_reverse_on_tick(**args) == (False, "IBKR_PAPER_PLAN_ONLY")
+    assert get_acct_calls[0] == 0 and calls_after_first == 0
+    # Identity-free or expired IBKR status falls back immediately to Alpaca inverse hedge.
+    farm.ibkr.status_path.write_text(json.dumps({"ready": True}))
+    assert not farm.ibkr.is_gateway_ready(now_utc=now)
+    assert execution.admit_pending_reverse_on_tick(**args) == (False, "REROUTED_TO_NVDS")
+    assert pending["NVDS"].strategy_assignment is None
+
+
+def test_scanner_proxy_submission_and_execution_report(farm, tmp_path, monkeypatch):
+    now = datetime.now(UTC).isoformat()
+    source = {
+        "symbol": "NVDA",
+        "side": "BUY",
+        "session": "RTH",
+        "bar_close_utc": now,
+        "extreme_mover_eligible": True,
+        "last_price": 500,
+        "natr_pct": 0.022,
+    }
+    proxy = {
+        "symbol": "NVDL",
+        "session": "RTH",
+        "bar_close_utc": now,
+        "natr_pct": 0.024,
+        "min_trailing_pct": 0.003,
+        "last_price": 25,
+        "extreme_mover_eligible": False,
+    }
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now,
+                "macro_regime": {
+                    "regime": 1,
+                    "vix_available": True,
+                    "vix_proxy_daily_pct": 0.5,
+                    "stress_vix_level": 18,
+                },
+                "entries": [source, proxy],
+            }
+        )
+    )
+    (tmp_path / "conviction_potential_universe.json").write_text(
+        conviction.rank_conviction_universe(
+            [
+                signal(
+                    "NVDA",
+                    as_of_ns=min(
+                        conviction.PREWALL_CUTOFF_UTC_NS,
+                        int(datetime.fromisoformat(now).timestamp()) * 1_000_000_000,
+                    ),
+                )
+            ],
+            scanner_entries=[source, proxy],
+        ).model_dump_json()
+    )
+    stop, subscribed = threading.Event(), threading.Event()
+
+    class Stream:
+        def __init__(self, *_args, feed):
+            self.feed = feed
+
+        def subscribe_trades(self, callback, *symbols):
+            self.callback = callback
+            if self.feed == DataFeed.SIP and "NVDL" in symbols:
+                subscribed.set()
+
+        def run(self):
+            if self.feed == DataFeed.SIP:
+                assert subscribed.wait(15)
+                asyncio.run(
+                    self.callback(
+                        SimpleNamespace(symbol="NVDL", price=25, timestamp=datetime.now(UTC))
+                    )
+                )
+                stop.set()
+            assert stop.wait(15)
+
+        def stop(self):
+            stop.set()
+
+    monkeypatch.setattr(execution, "STEADY_STATE_REPORT_INTERVAL_SECS", 0.0)
+    monkeypatch.setattr(execution, "StockDataStream", Stream)
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(engine, "classify_us_equity_session_et", lambda _: "RTH")
+    quotes = _FakeDataClient({"NVDL": (24.99, 25.01)})
+    monkeypatch.setattr(
+        execution.ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=quotes)
+    )
+    publisher = Mock(spec=execution.ValkeyExecutionPublisher)
+    execution.run_execution(tmp_path, stop=stop, valkey_publisher=publisher)
+    assert any(
+        "NVDL" in call.args[0]["paper_lane_assignments"]["candidates"]
+        for call in publisher.publish.call_args_list
+    )
+    status = json.loads((tmp_path / "paper_farm_execution_status.json").read_text())
+    plan = status["paper_lane_assignments"]["positions"]["NVDL"]
+    assert (plan["source_symbol"], plan["account"], plan["lane_id"]) == (
+        "NVDA",
+        "ALPACA_PA1",
+        "L1_ORB_BURST",
+    )
+    assert D(plan["ref_price"]) == D("25.01")
+    assert D(plan["min_trailing_pct"]) == D("0.006")
+    (pos,) = status["active_positions"]
+    assert pos["auto_leverage"]["resolved_symbol"] == "NVDL"
+    (req,) = farm.lanes["ALPACA_PA1"].trading_client.submitted_requests
+    assert (req.symbol, int(req.qty), D(str(req.stop_loss.stop_price))) == (
+        "NVDL",
+        plan["qty"],
+        D(plan["stop_price"]),
+    )
+
+
+def test_alpaca_overnight_enforces_session_notional_scale(farm):
+    soxl = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="SOXX",
+        side="LONG",
+        session="OVERNIGHT",
+        market_rows={"SOXL": {"last_price": 40, "natr_pct": "0.025", "min_trailing_pct": "0.008"}},
+        signal=signal("SOXX", session="OVERNIGHT"),
+    )
+    assert soxl is not None
+    lane_cap = (
+        farm.lanes[soxl.account].start_equity
+        * farm.lanes[soxl.account].profile["max_notional_pct"]
+        * D("0.35")
+    )
+    assert D(soxl.qty) * soxl.limit_price <= lane_cap
+
+    ibm = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="OVERNIGHT",
+        market_rows={"IBM": {"last_price": 50, "natr_pct": "0.022", "min_trailing_pct": "0.002"}},
+        signal=signal("IBM", session="OVERNIGHT"),
+    )
+    assert ibm is not None
+    assert ibm.auto_leverage is not None
+    ibm_cap = (
+        farm.lanes[ibm.account].start_equity
+        * min(
+            D("1"),
+            farm.lanes[ibm.account].profile["max_notional_pct"] * ibm.auto_leverage.leverage_factor,
+        )
+        * D("0.35")
+    )
+    assert D(ibm.qty) * ibm.limit_price <= ibm_cap
+    assert (
+        D(ibm.qty) * ibm.limit_price
+        < farm.lanes[ibm.account].start_equity
+        * farm.lanes[ibm.account].profile["max_notional_pct"]
+        * ibm.auto_leverage.leverage_factor
+    )
+
+
+def test_scanner_vix_stress_and_unranked_signal_strip(farm):
+    now_iso = datetime.now(UTC).isoformat()
+    base_entry = {
+        "symbol": "IBM",
+        "side": "BUY",
+        "session": "RTH",
+        "extreme_mover_eligible": True,
+        "last_price": 50,
+        "natr_pct": 0.022,
+        "conviction_signal": signal("IBM").model_dump(mode="json"),
+        "conviction_leverage_ceiling": "2.0",
+    }
+    doc_missing = {
+        "generated_at_utc": now_iso,
+        "macro_regime": {"regime": 1, "vix_available": False, "vix_proxy_daily_pct": None},
+        "entries": [base_entry],
+    }
+    rows_missing = _paper_scanner_rows(doc_missing, {})
+    assert "conviction_signal" not in rows_missing["IBM"]
+    assert rows_missing["IBM"]["stress_vix_level"] >= D("25")
+    plan_missing = farm.route_situations(
+        rows_missing["IBM"], rows_missing, macro_regime=1, session="RTH"
+    )
+    assert plan_missing is not None and plan_missing.auto_leverage is None
+
+    doc_spike = {
+        "generated_at_utc": now_iso,
+        "macro_regime": {"regime": 1, "vix_available": True, "vix_proxy_daily_pct": 16.0},
+        "entries": [
+            {"symbol": "IBM", "side": "BUY", "session": "RTH", "last_price": 50, "natr_pct": 0.022}
+        ],
+    }
+    assert _paper_scanner_rows(doc_spike, {})["IBM"]["stress_vix_level"] == D("30")
+
+
+@pytest.mark.parametrize("sym", ["TSLQ", "TECS", "TZA", "MSTZ"])
+def test_inverse_proxy_bear_holds_and_bull_flattens(farm, sym):
+    guard = _make_closed_or_open_guard(farm, symbol=sym, side="LONG", account="ALPACA_PA3")
+    assert not execution.guard_should_flatten_for_flip(
+        guard, market_regime=-1, rows={}, session="RTH"
+    )
+    assert execution.guard_should_flatten_for_flip(guard, market_regime=1, rows={}, session="RTH")
+
+
+def test_restore_guards_preserves_ordinary_paper_min_trailing(farm):
+    lane = farm.lanes["ALPACA_PA2"]
+    plan = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows={"IBM": {"last_price": 50, "natr_pct": "0.022", "min_trailing_pct": "0.003"}},
+        archetype="VCP",
+    )
+    assert plan is not None and plan.auto_leverage is None
+    rec = lane.submit_guarded_entry(
+        symbol="IBM",
+        side="LONG",
+        ref_price=plan.ref_price,
+        natr_pct=plan.natr_pct,
+        session="RTH",
+        entry_plan=plan,
+    )
+    assert rec is not None
+    restored = execution.restore_guards(farm, {"ALPACA_PA2": {}})
+    guard = restored["IBM"]
+    assert guard.strategy_assignment is not None
+    assert guard._effective_non_noise_min_trail_pct(
+        "RTH", D("50"), guard._trail_spec("RTH", D("50"))
+    ) == D("0.003000")
+
+
+def test_inverse_reverse_uses_target_natr_and_spread(farm, tmp_path):
+    now = datetime.now(UTC)
+    guard = _make_closed_or_open_guard(farm, symbol="NVDA", now_utc=now)
+    guard.natr = D("0.045")
+    positions = {acct: {} for acct in farm.lanes}
+    pending, cooldowns = {}, {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions=positions,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        session="OVERNIGHT",
+        now_utc=now,
+    )
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"symbol": "NVDA", "natr_pct": 0.045, "prior_close": 140.0},
+                    {"symbol": "NVDS", "natr_pct": 0.012, "prior_close": 25.0},
+                ]
+            }
+        )
+    )
+    for ln in farm.lanes.values():
+        ln.trading_client.overnight_symbols.add("NVDS")
+    quotes = _FakeDataClient({"NVDS": (24.97, 25.03)})
+    quotes.now_override = now
+    guards: dict[str, Any] = {}
+    ok, reason = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=quotes,
+        trade=SimpleNamespace(symbol="NVDS", price=25.0, timestamp=now),
+        feed=DataFeed.BOATS,
+        session="OVERNIGHT",
+        guards=guards,
+        pending_reverses=pending,
+        reentry_cooldowns=cooldowns,
+        now_utc=now,
+    )
+    assert (ok, reason) == (True, "AUTO_REVERSE_DISPATCHED")
+    assert guards["NVDS"].strategy_assignment.natr_pct == D("0.012")
+    assert guards["NVDS"].natr == D("0.012")
+    assert guards["NVDS"].spread_bps > D("20")
+
+
+def test_route_situations_unmasks_potential_category_from_generic_setup(farm):
+    rows = {"IBM": {"symbol": "IBM", "last_price": 50, "natr_pct": "0.012"}}
+    item = {
+        "symbol": "IBM",
+        "side": "BUY",
+        "setup_archetype": "EXTREME_REVERSAL",
+        "potential_category": "VCP_STAGE2_BREAKOUT",
+        "natr_pct": "0.012",
+        "last_price": 50,
+    }
+    plan = farm.route_situations(item, rows, macro_regime=1, session="RTH")
+    assert plan is not None and plan.account == "ALPACA_PA2"
+    assert plan.archetype == "VCP_STAGE2_BREAKOUT"
