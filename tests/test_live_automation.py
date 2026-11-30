@@ -43,6 +43,8 @@ from tier0_sota.live.paper_farm import (
     compute_tca_record,
     is_causal_neutral_admission,
     join_fills_with_quotes_asof,
+    load_adverse_selection_tca_map,
+    resolve_mtf_sync_context,
     round_lot_up,
     select_situation_lane,
 )
@@ -5244,8 +5246,8 @@ def test_per_symbol_24x5_presets_zero_latency_tv_adoption_and_1000rpm_autorevers
     assert rev_cand["reverse_side"] == "LONG"
     assert rev_cand["reverse_origin"] == "INVERSE_HEDGE_NVDS"
     assert rev_cand["flatten_first"] is True
-    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=29)) is False
-    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=30)) is True
+    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=9)) is False
+    assert nvda_guard.is_rapid_reentry_ready(now_utc=pre_now + timedelta(seconds=10)) is True
 
     # 5. Zero-latency TV half-auto adoption while run_execution() is ALREADY running on
     #    an unchanged scan_generation!
@@ -9957,9 +9959,9 @@ def test_wave9_paper_handbook_variants_and_per_lane_cooldowns(tmp_path: Path) ->
     from datetime import timedelta
 
     expected = {
-        "ALPACA_PA1": ("AGGRESSIVE_ORB_BURST_AUTO_LEVERAGE", 30.0, 0.75),
-        "ALPACA_PA2": ("STRUCTURAL_AVWAP_CATALYST_RUNNER", 45.0, 1.0),
-        "ALPACA_PA3": ("TIGHT_LOSSLESS_CLIMAX_REVERSE_HEDGE", 25.0, 0.60),
+        "ALPACA_PA1": ("AGGRESSIVE_ORB_BURST_AUTO_LEVERAGE", 30.0, 0.50),
+        "ALPACA_PA2": ("STRUCTURAL_AVWAP_CATALYST_RUNNER", 45.0, 0.75),
+        "ALPACA_PA3": ("TIGHT_LOSSLESS_CLIMAX_REVERSE_HEDGE", 25.0, 0.40),
     }
     clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
     coord = PaperFarmCoordinator(tmp_path / "variants", alpaca_clients=clients)
@@ -10010,3 +10012,193 @@ def test_wave9_paper_handbook_variants_and_per_lane_cooldowns(tmp_path: Path) ->
         cd = cooldowns["NVDA"]
         assert cd.is_ready(now + timedelta(seconds=cd_secs - 1)) is False
         assert cd.is_ready(now + timedelta(seconds=cd_secs)) is True
+
+
+def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path) -> None:
+    """Lagged TCA watch gate (<=5 bps + structural trigger) & MTF green-tape inverse guard."""
+    perf_dir = tmp_path / "perf"
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    (perf_dir / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "persymbol_telemetry": {
+                    "paper_tca": [
+                        {
+                            "symbol": "BADMK",
+                            "fills_count": 12,
+                            "markout_60s_bps": -10.5,
+                            "mean_is_bps": 2.0,
+                        },
+                        {
+                            "symbol": "HIGHIS",
+                            "fills_count": 10,
+                            "markout_60s_bps": 1.0,
+                            "mean_is_bps": 14.2,
+                        },
+                        {
+                            "symbol": "SMALLN",
+                            "fills_count": 9,
+                            "markout_60s_bps": -20.0,
+                            "mean_is_bps": 20.0,
+                        },
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    watch_map = load_adverse_selection_tca_map(perf_dir)
+    assert watch_map["BADMK"]["adverse_selection_watch"] is True
+    assert watch_map["HIGHIS"]["adverse_selection_watch"] is True
+    assert watch_map["SMALLN"]["adverse_selection_watch"] is False
+
+    clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    coord = PaperFarmCoordinator(perf_dir, alpaca_clients=clients)
+    rows = {
+        "BADMK": {
+            "symbol": "BADMK",
+            "side": "BUY",
+            "last_price": 100.0,
+            "natr_pct": "0.015",
+            "extreme_mover_eligible": True,
+        },
+        "HIGHIS": {
+            "symbol": "HIGHIS",
+            "side": "BUY",
+            "last_price": 100.0,
+            "natr_pct": "0.015",
+            "extreme_mover_eligible": True,
+            "avwap_reclaim": True,
+        },
+        "SMALLN": {
+            "symbol": "SMALLN",
+            "side": "BUY",
+            "last_price": 100.0,
+            "natr_pct": "0.015",
+            "extreme_mover_eligible": True,
+        },
+    }
+    # BADMK lacks structural trigger -> blocked!
+    assert (
+        coord.route_situations(
+            rows["BADMK"],
+            rows,
+            macro_regime=1,
+            session="OVERNIGHT",
+            adverse_watch_symbols=watch_map,
+        )
+        is None
+    )
+    # HIGHIS has avwap_reclaim -> admitted, capped strictly to <= 5 bps passive collar!
+    hi_plan = coord.route_situations(
+        rows["HIGHIS"],
+        rows,
+        macro_regime=1,
+        session="OVERNIGHT",
+        adverse_watch_symbols=watch_map,
+    )
+    assert hi_plan is not None and hi_plan.limit_price == Decimal("100.05")
+    # SMALLN (< 10 fills) stays normal overnight 50 bps collar!
+    sm_plan = coord.route_situations(
+        rows["SMALLN"],
+        rows,
+        macro_regime=1,
+        session="OVERNIGHT",
+        adverse_watch_symbols=watch_map,
+    )
+    assert sm_plan is not None and sm_plan.limit_price == Decimal("100.50")
+
+    # MTF sync: PULLBACK_LONG_DIP / INTRADAY_GAP_FADE_IN_GREEN_TAPE with SOXX >= +3.0%
+    # blocks counter-trend INVERSE_HEDGE_SOXS/SQQQ unless peak_confirmed=True.
+    mtf_green = {
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+        "benchmarks": {"SOXX": {"daily_change_pct": 3.4}},
+    }
+    ctx_green = resolve_mtf_sync_context(
+        {"potential_category": "INTRADAY_GAP_FADE_IN_GREEN_TAPE"}, mtf_sync=mtf_green
+    )
+    assert ctx_green["green_tape_ge_3pct"] is True
+    assert ctx_green["block_countertrend_inverse"] is True
+    assert ctx_green["prioritize_longs"] is True
+
+    assert (
+        select_short_or_inverse_fallback(
+            "SMCI",
+            market_regime=-1,
+            borrow_meta={"side": "SELL", "peak_confirmed": False},
+            session="OVERNIGHT",
+            mtf_sync=mtf_green,
+        )
+        is None
+    )
+    assert (
+        select_short_or_inverse_fallback(
+            "AAPL",
+            market_regime=-1,
+            borrow_meta={"side": "SELL", "peak_confirmed": False},
+            session="OVERNIGHT",
+            sector_hint="QQQ",
+            mtf_sync=mtf_green,
+        )
+        is None
+    )
+    assert select_short_or_inverse_fallback(
+        "SMCI",
+        market_regime=-1,
+        borrow_meta={"side": "SELL", "peak_confirmed": True},
+        session="OVERNIGHT",
+        mtf_sync=mtf_green,
+    ) == ("SOXS", "LONG", "INVERSE_HEDGE_SOXS")
+    assert (
+        select_short_or_inverse_fallback(
+            "SOXS",
+            market_regime=-1,
+            borrow_meta={"side": "BUY", "peak_confirmed": False},
+            session="RTH",
+            mtf_sync=mtf_green,
+        )
+        is None
+    )
+    assert select_short_or_inverse_fallback(
+        "NVDA",
+        market_regime=0,
+        borrow_meta={"side": "BUY"},
+        session="RTH",
+        mtf_sync=mtf_green,
+    ) == ("NVDA", "LONG", "TREND_ALIGNED_LONG")
+
+    # BOUNCE_SHORT_FADE / STRONG_SHORT prioritizes aligned SHORTs cleanly.
+    mtf_short = {"mtf_sync_state": "BOUNCE_SHORT_FADE"}
+    ctx_short = resolve_mtf_sync_context(mtf_sync=mtf_short)
+    assert ctx_short["prioritize_shorts"] is True
+    etb = {"shortable": True, "easy_to_borrow": True, "borrow_source": "alpaca_paper_asset"}
+    assert select_short_or_inverse_fallback(
+        "NVDA",
+        market_regime=0,
+        borrow_meta={"side": "SELL", **etb},
+        session="RTH",
+        mtf_sync=mtf_short,
+    ) == ("NVDA", "SHORT", "DIRECT_SHORT_ETB")
+
+    # PR #151 real producer schema (`benchmark_daily_pct` flat + `per_benchmark` 1D return_pct)
+    # works even when `market_rows={}`.
+    pr151_sync = {
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+        "benchmark_daily_pct": {"SPY": 1.5, "QQQ": 3.25, "SOXX": 2.1},
+        "per_benchmark": {"QQQ": {"1D": {"return_pct": 3.25}}},
+    }
+    pr151_ctx = resolve_mtf_sync_context(mtf_sync=pr151_sync, market_rows={})
+    assert pr151_ctx["green_tape_ge_3pct"] is True
+    assert pr151_ctx["block_countertrend_inverse"] is True
+    assert (
+        select_short_or_inverse_fallback(
+            "AAPL",
+            market_regime=-1,
+            borrow_meta={"side": "SELL", "peak_confirmed": False},
+            session="OVERNIGHT",
+            sector_hint="QQQ",
+            mtf_sync=pr151_sync,
+        )
+        is None
+    )

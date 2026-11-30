@@ -6204,3 +6204,370 @@ def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(
     cd = cooldowns["NVDA"]
     assert cd.is_ready(sim.now + timedelta(seconds=59)) is False
     assert cd.is_ready(sim.now + timedelta(seconds=60)) is True
+
+
+def test_wave10_asymmetric_winner_loser_cooldowns_and_live1_micro_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asymmetric winner-fast vs loser cooldowns & sub-second trailing for paper + 1-share live."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    # 1. ALPACA_PA1/PA2/PA3 winner vs loser cooldowns and sub-second trailing cadences.
+    clients = {acct: FaultInjectingAlpacaSim(session="RTH") for acct in pf.ALPACA_LANE_PROFILES}
+    farm = pf.PaperFarmCoordinator(tmp_path / "asym_paper", alpaca_clients=clients)
+    now = datetime(2026, 10, 15, 14, 30, tzinfo=UTC)
+    expected_paper = {
+        "ALPACA_PA1": (10.0, 30.0, 0.50),
+        "ALPACA_PA2": (20.0, 45.0, 0.75),
+        "ALPACA_PA3": (10.0, 25.0, 0.40),
+    }
+    for acct, (win_cd, loss_cd, trail_s) in expected_paper.items():
+        lane = farm.lanes[acct]
+        assert execution._lane_trailing_modify_cadence_secs(lane) == trail_s
+        assert execution._lane_reentry_cooldown_secs(lane, exit_in_profit=True) == win_cd
+        assert execution._lane_reentry_cooldown_secs(lane, exit_in_profit=False) == loss_cd
+
+        win_guard = execution.Guard(
+            lane=lane,
+            client_id=f"win-{acct}",
+            symbol="NVDA",
+            side="LONG",
+            initial=Decimal("98.00"),
+            stop=Decimal("101.00"),
+            natr=Decimal("0.015"),
+            entered_session="RTH",
+            triggered=True,
+            lock_tier=1,
+            parent=SimpleNamespace(
+                id=f"pw-{acct}",
+                status=SimpleNamespace(value="filled"),
+                filled_qty="10",
+                filled_avg_price="100.00",
+            ),
+            child=SimpleNamespace(
+                id=f"cw-{acct}", status=SimpleNamespace(value="filled"), stop_price="101.00"
+            ),
+        )
+        win_cd_map: dict[str, execution.RapidReentryCooldown] = {}
+        execution.reconcile_closed_guards_for_reverse_and_reentry(
+            farm,
+            prev_guards={"NVDA": win_guard},
+            active_guards={},
+            positions={a: {} for a in pf.ALPACA_LANE_PROFILES},
+            pending_reverses={},
+            reentry_cooldowns=win_cd_map,
+            session="RTH",
+            now_utc=now,
+        )
+        assert win_cd_map["NVDA"].exit_in_profit is True
+        assert win_cd_map["NVDA"].is_ready(now + timedelta(seconds=win_cd - 1)) is False
+        assert win_cd_map["NVDA"].is_ready(now + timedelta(seconds=win_cd)) is True
+
+        loss_guard = execution.Guard(
+            lane=lane,
+            client_id=f"loss-{acct}",
+            symbol="AMD",
+            side="LONG",
+            initial=Decimal("98.00"),
+            stop=Decimal("99.50"),
+            natr=Decimal("0.015"),
+            entered_session="RTH",
+            triggered=True,
+            adverse_below_entry_cut=True,
+            trigger_cause="ADVERSE_BELOW_ENTRY_CUT",
+            parent=SimpleNamespace(
+                id=f"pl-{acct}",
+                status=SimpleNamespace(value="filled"),
+                filled_qty="10",
+                filled_avg_price="100.00",
+            ),
+            child=SimpleNamespace(
+                id=f"cl-{acct}", status=SimpleNamespace(value="filled"), stop_price="99.50"
+            ),
+        )
+        loss_cd_map: dict[str, execution.RapidReentryCooldown] = {}
+        execution.reconcile_closed_guards_for_reverse_and_reentry(
+            farm,
+            prev_guards={"AMD": loss_guard},
+            active_guards={},
+            positions={a: {} for a in pf.ALPACA_LANE_PROFILES},
+            pending_reverses={},
+            reentry_cooldowns=loss_cd_map,
+            session="RTH",
+            now_utc=now,
+        )
+        assert loss_cd_map["AMD"].exit_in_profit is False
+        assert loss_cd_map["AMD"].is_ready(now + timedelta(seconds=loss_cd - 1)) is False
+        assert loss_cd_map["AMD"].is_ready(now + timedelta(seconds=loss_cd)) is True
+
+    # 2. ALPACA_LIVE1: qty==1 winner -> 15s & 0.50s cadence when micro enabled;
+    #    loser/qty!=1/disabled -> strict 60s & 1.0s cadence, 100 RPM exit reserve intact.
+    live_sim = _live_sim(session="RTH")
+    live_farm, live_lane = _live_farm(tmp_path / "asym_live", live_sim)
+    assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (1000, 100)
+    assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 15.0
+    assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=False, qty=1) == 60.0
+    assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=10) == 60.0
+    assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 0.50
+    assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=10) == 1.0
+
+    with monkeypatch.context() as m_off:
+        m_off.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "false")
+        assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 60.0
+        assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 1.0
+
+
+def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1,000 RPM passive-first limit re-pegger (max 3 @ 1.0s) & rolling 60s RPM breakdown."""
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
+    sim = FaultInjectingAlpacaSim(session="RTH")
+    sim.set_asset("NVDA", attributes=["overnight_tradable"])
+    sim.set_price("NVDA", "100.40")
+    farm = pf.PaperFarmCoordinator(
+        tmp_path / "repeg",
+        alpaca_clients={
+            a: sim if a == "ALPACA_PA1" else FaultInjectingAlpacaSim(session="RTH")
+            for a in pf.ALPACA_LANE_PROFILES
+        },
+    )
+    lane = farm.lanes["ALPACA_PA1"]
+    assert execution.unused_entry_modify_rpm_headroom(lane) == 900
+
+    # Spread 100.00 x 100.40 -> midpoint 100.20 -> passive OVERNIGHT collar min(10, 50 bps)
+    # = 100.30 vs hard session collar 100.40 * 1.0050 = 100.90.
+    ovn_passive, ovn_hard, ovn_collar = execution.compute_passive_first_entry_limit(
+        Decimal("100.00"), Decimal("100.40"), side="LONG", session="OVERNIGHT"
+    )
+    assert ovn_collar == Decimal("0.0010")
+    assert ovn_passive == Decimal("100.30")
+    assert ovn_hard == Decimal("100.90")
+
+    # RTH spread 100.00 x 100.40 -> passive 100.25 (< ask 100.40, hard_lim 100.45).
+    passive_lim, hard_lim, rth_collar = execution.compute_passive_first_entry_limit(
+        Decimal("100.00"), Decimal("100.40"), side="LONG", session="RTH"
+    )
+    assert rth_collar == Decimal("0.0005")
+    assert passive_lim == Decimal("100.25")
+    assert hard_lim == Decimal("100.45")
+
+    # Submit a resting working RTH limit entry at passive_lim (< sim price 100.46 -> "new").
+    sim.set_price("NVDA", "100.46")
+    res = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.40"),
+        session="RTH",
+        origin="TREND_ALIGNED_LONG",
+        client_order_id="cid-repeg-1",
+        overnight_tradable=True,
+        entry_limit_override=passive_lim,
+    )
+    assert res is not None and Decimal(str(res["limit_price"])) == Decimal("100.25")
+    # OTO stop is anchored to hard_lim (100.45) so worst-case fill after re-peg stays <= 2.00%!
+    assert (hard_lim - Decimal(str(res["stop_price"]))) / hard_lim <= Decimal("0.02")
+    assert lane.rpm_activity_counts()["entries"] == 1
+
+    repeg = execution.PendingEntryRepeg(
+        lane=lane,
+        symbol="NVDA",
+        side="LONG",
+        client_order_id="cid-repeg-1",
+        broker_order_id=res["broker_order_id"],
+        session="RTH",
+        initial_limit_price=passive_lim,
+        current_limit_price=passive_lim,
+        hard_limit_price=hard_lim,
+        qty=res["qty"],
+        last_repeg_mono=0.0,
+    )
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {
+            "NVDA": SimpleNamespace(bid_price=100.00, ask_price=100.40, timestamp=sim.now)
+        }
+    )
+    # Cadence block when elapsed < 1.0s:
+    repeg.last_repeg_mono = time.monotonic()
+    assert (
+        execution.reconcile_pending_entry_repeg(repeg, data=data, feed=DataFeed.SIP)
+        == "CADENCE_WAIT"
+    )
+    # Step 1, Step 2, Step 3 bounded within hard_lim; exit reserve (100 RPM) remains untouched!
+    for step in (1, 2, 3):
+        repeg.last_repeg_mono = time.monotonic() - 2.0
+        outcome = execution.reconcile_pending_entry_repeg(repeg, data=data, feed=DataFeed.SIP)
+        assert outcome == "REPEGGED"
+        sim.complete_replace()
+        assert repeg.repeg_count == step
+        assert repeg.current_limit_price <= hard_lim
+    assert repeg.completed is True and repeg.current_limit_price == hard_lim
+    assert lane.counters["entry_repegs"] == 3
+    assert lane.rpm_activity_counts()["entry_repegs"] == 3
+
+    # Refuse when entry headroom < 200 RPM (leaving 100 RPM exit reserve completely intact).
+    now_ep = time.time()
+    for _ in range(701):
+        lane.rate_budget.try_consume(now_ep, is_exit=False)
+    assert execution.unused_entry_modify_rpm_headroom(lane, now_s=now_ep) < 200
+    repeg_low = execution.PendingEntryRepeg(
+        lane=lane,
+        symbol="NVDA",
+        side="LONG",
+        client_order_id="cid-low",
+        broker_order_id=res["broker_order_id"],
+        session="OVERNIGHT",
+        initial_limit_price=Decimal("100.30"),
+        current_limit_price=Decimal("100.30"),
+        hard_limit_price=Decimal("100.90"),
+        qty=1,
+        last_repeg_mono=0.0,
+    )
+    assert (
+        execution.reconcile_pending_entry_repeg(
+            repeg_low, data=data, feed=DataFeed.BOATS, now_s=now_ep
+        )
+        == "LOW_HEADROOM"
+    )
+    # LIVE1 qty != 1 and TIER0_LIVE_MICRO_1SHARE_ENABLED=false both refused cleanly.
+    live_sim = _live_sim(session="RTH")
+    _, live_lane = _live_farm(tmp_path / "live_repeg_guard", live_sim)
+    repeg_micro_off = execution.PendingEntryRepeg(
+        lane=live_lane,
+        symbol="NVDA",
+        side="LONG",
+        client_order_id="cid-micro-off",
+        broker_order_id="ord-off",
+        session="RTH",
+        initial_limit_price=Decimal("100.00"),
+        current_limit_price=Decimal("100.00"),
+        hard_limit_price=Decimal("100.05"),
+        qty=1,
+    )
+    with monkeypatch.context() as m_off:
+        m_off.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "false")
+        assert (
+            execution.reconcile_pending_entry_repeg(repeg_micro_off, data=data, feed=DataFeed.SIP)
+            == "LIVE_MICRO_DISABLED"
+        )
+    with monkeypatch.context() as m_on:
+        m_on.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+        repeg_bad_qty = execution.PendingEntryRepeg(
+            lane=live_lane,
+            symbol="NVDA",
+            side="LONG",
+            client_order_id="cid-bad-qty",
+            broker_order_id="ord-bad",
+            session="RTH",
+            initial_limit_price=Decimal("100.00"),
+            current_limit_price=Decimal("100.00"),
+            hard_limit_price=Decimal("100.05"),
+            qty=2,
+        )
+        assert (
+            execution.reconcile_pending_entry_repeg(repeg_bad_qty, data=data, feed=DataFeed.SIP)
+            == "LIVE_QTY_CAP_REFUSED"
+        )
+
+    # Guard.fetch() chases parent replaced_by (new order UUID after Alpaca entry re-peg) and
+    # raises RuntimeError on cyclic replacement chains.
+    old_child = SimpleNamespace(
+        id="chi-old",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        stop_price="98.45",
+        status=SimpleNamespace(value="held"),
+        replaced_by=None,
+    )
+    new_child = SimpleNamespace(
+        id="chi-new",
+        symbol="NVDA",
+        side=SimpleNamespace(value="sell"),
+        stop_price="98.45",
+        status=SimpleNamespace(value="new"),
+        replaced_by=None,
+    )
+    old_parent = SimpleNamespace(
+        id="par-old",
+        status=SimpleNamespace(value="replaced"),
+        replaced_by="par-new",
+        filled_qty="0",
+        filled_avg_price=None,
+        legs=[old_child],
+    )
+    new_parent = SimpleNamespace(
+        id="par-new",
+        status=SimpleNamespace(value="filled"),
+        replaced_by=None,
+        filled_qty="5",
+        filled_avg_price="100.35",
+        legs=[new_child],
+    )
+    fetch_orders = {"par-old": old_parent, "par-new": new_parent}
+    fetch_lane = pf.AlpacaPaperLane(
+        "ALPACA_PA1",
+        tmp_path / "fetch_rep",
+        SimpleNamespace(get_order_by_id=lambda oid, *_a: fetch_orders[oid]),
+        pf.CrossLaneSymbolLock(),
+    )
+    fetch_guard = execution.Guard(
+        lane=fetch_lane,
+        client_id="cid-rep",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.45"),
+        stop=Decimal("98.45"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=old_parent,
+        child=old_child,
+    )
+    fetch_guard.fetch()
+    assert fetch_guard.parent.id == "par-new"
+    assert fetch_guard.child.id == "chi-new"
+    assert fetch_guard._filled_entry_price() == Decimal("100.35")
+
+    cyc_a = SimpleNamespace(id="cyc-a", replaced_by="cyc-b", legs=[])
+    cyc_b = SimpleNamespace(id="cyc-b", replaced_by="cyc-a", legs=[])
+    fetch_orders.update({"cyc-a": cyc_a, "cyc-b": cyc_b})
+    fetch_guard.parent = cyc_a
+    with pytest.raises(RuntimeError, match="Cyclic broker replacement chain"):
+        fetch_guard.fetch()
+
+    # Full run_execution emission check for rpm_activity_breakdown_60s & entry_repegs_total.
+    exec_dir = tmp_path / "status_rpm"
+    exec_sim = _live_sim(session="OVERNIGHT")
+    exec_sim.open_position("NVDA", 1, "100.00")
+    exec_sim.set_asset("NVDA", attributes=["overnight_tradable"])
+    rest = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {
+            "NVDA": SimpleNamespace(bid_price=100.10, ask_price=100.30, timestamp=datetime.now(UTC))
+        },
+        get_stock_latest_trade=lambda req: {
+            "NVDA": SimpleNamespace(price=100.15, timestamp=datetime.now(UTC))
+        },
+    )
+    run = _run_p3_supervisor(
+        exec_dir,
+        exec_sim,
+        session="OVERNIGHT",
+        data_client=rest,
+        cadence=3600.0,
+        ticks=3,
+        constants={"GUARD_PRICE_REST_FALLBACK_SECS": 0.0, "GUARD_REST_POLL_SECS": 0.0},
+    )
+    breakdown = run.status["rpm_activity_breakdown_60s"]
+    assert set(breakdown) == {
+        "entries_60s",
+        "exits_60s",
+        "stop_ratchets_60s",
+        "entry_repegs_60s",
+        "nbbo_keepalive_polls_60s",
+        "exit_reserve_rpm_remaining",
+    }
+    assert breakdown["nbbo_keepalive_polls_60s"] >= 1
+    assert breakdown["exit_reserve_rpm_remaining"] == 100
+    assert run.status["entry_repegs_total"] == 0
+    assert run.status["passive_entry_fills_total"] == 0
