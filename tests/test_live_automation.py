@@ -39,11 +39,14 @@ from tier0_sota.live.execution import Guard
 from tier0_sota.live.paper_farm import (
     IBKR_PAPER_MAX_RPM,
     borrow_accrual_days,
+    classify_symbol_liquidity_quality,
     compute_short_borrow_accrual,
     compute_tca_record,
+    evaluate_mtf_decisive_entry,
     is_causal_neutral_admission,
     join_fills_with_quotes_asof,
     load_adverse_selection_tca_map,
+    resolve_dynamic_confidence_sizing,
     resolve_mtf_sync_context,
     round_lot_up,
     select_situation_lane,
@@ -10202,3 +10205,179 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
         )
         is None
     )
+
+
+def test_wave12_mtf_decisive_entry_liquidity_tiers_and_paper_cash_scaling(
+    tmp_path: Path,
+) -> None:
+    """Wave 12 decisive scoring disarms false alarms and scales PA3/Paper cash by tier."""
+    # 1. Liquidity quality classification.
+    q_t1 = classify_symbol_liquidity_quality(
+        {"last_price": 120.0, "dollar_vol": 250_000_000, "spread_bps": 4.0}
+    )
+    assert q_t1["symbol_quality_tier"] == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    q_t2 = classify_symbol_liquidity_quality(
+        {"last_price": 18.0, "dollar_vol": 25_000_000, "spread_bps": 12.0}
+    )
+    assert q_t2["symbol_quality_tier"] == "TIER_2_MID_INSTITUTIONAL_LIQUID"
+    q_t3 = classify_symbol_liquidity_quality(
+        {
+            "last_price": 120.0,
+            "dollar_vol": 250_000_000,
+            "spread_bps": 4.0,
+            "adverse_selection_watch": True,
+        }
+    )
+    assert q_t3["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+    # 2. Weak 1/5 MTF + low volume mega-cap false alarm is disarmed (< 65).
+    weak_row = {
+        "symbol": "DRIFT",
+        "side": "BUY",
+        "last_price": 150.0,
+        "natr_pct": "0.015",
+        "dollar_vol": 150_000_000,
+        "spread_bps": 4.0,
+        "rvol_normalized": 1.0,
+        "vol_buildup_ratio": 1.1,
+        "mtf_summary": {"1m": "UP", "5m": "DOWN", "15m": "DOWN", "1h": "DOWN", "1D": "DOWN"},
+        "extreme_mover_eligible": True,
+    }
+    weak_dec = evaluate_mtf_decisive_entry(weak_row)
+    assert weak_dec["admitted"] is False
+    assert weak_dec["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert weak_dec["decisive_setup_mode"] == "DISARMED_FALSE_ALARM"
+    assert "LOW_VOLUME_CONVICTION" in weak_dec["disarm_reasons"]
+
+    # 3. High-conviction 5/5 MTF + UV + AVWAP reclaim hits DECISIVE_TIER_S (>= 85).
+    strong_row = {
+        "symbol": "NVDA",
+        "side": "BUY",
+        "last_price": 140.0,
+        "natr_pct": "0.012",
+        "dollar_vol": 500_000_000,
+        "spread_bps": 3.0,
+        "rvol_normalized": 3.2,
+        "vol_buildup_ratio": 2.3,
+        "hidden_volume_ratio": 2.4,
+        "darkpool_trf_ratio": 0.44,
+        "avwap_reclaim": True,
+        "first_hint_uv_ignition": True,
+        "prewall_edge_tier": "POSITIVE_PREWALL_EDGE",
+        "mtf_summary": {
+            "mtf_sync_state": "STRONG_LONG",
+            "1m": "UP",
+            "5m": "UP",
+            "15m": "UP",
+            "1h": "UP",
+            "1D": "UP",
+        },
+        "extreme_mover_eligible": True,
+    }
+    strong_dec = evaluate_mtf_decisive_entry(strong_row)
+    assert strong_dec["admitted"] is True
+    assert strong_dec["confidence_tier"] == "DECISIVE_TIER_S"
+    assert strong_dec["decisive_setup_mode"] == "MTF_CONFIDENT_MOVER_LONG"
+    assert strong_dec["decisive_confidence_score"] >= Decimal("85")
+
+    # 4. Reversal mode detection.
+    rev_dec = evaluate_mtf_decisive_entry(
+        strong_row
+        | {
+            "side": "SELL",
+            "peak_confirmed": True,
+            "mtf_summary": {"1m": -1, "5m": -1, "15m": -1, "1h": -1, "1D": -1},
+        },
+        side="SHORT",
+    )
+    assert rev_dec["admitted"] is True
+    assert rev_dec["decisive_setup_mode"] == "MTF_DECISIVE_REVERSE_SHORT"
+
+    # 5. Paper cash scaling boosts PA3 L3_AVWAP_TIGHT_LOCK up to 0.95 & clamps TIER_3 <= 0.10.
+    pa3_scale = resolve_dynamic_confidence_sizing(
+        strong_dec,
+        environment="PAPER",
+        lane_profile=ALPACA_LANE_PROFILES["ALPACA_PA3"],
+        equity=Decimal("100000"),
+    )
+    assert pa3_scale["max_notional_pct"] == Decimal("0.95")
+    assert pa3_scale["risk_per_trade_pct"] == Decimal("0.0100")
+
+    t3_scale = resolve_dynamic_confidence_sizing(
+        strong_dec | {"symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"},
+        environment="PAPER",
+        lane_profile=ALPACA_LANE_PROFILES["ALPACA_PA3"],
+        equity=Decimal("100000"),
+    )
+    assert t3_scale["max_notional_pct"] <= Decimal("0.10")
+
+    # 6. Real Wave 10/11 scanner.py entries[] schema (`per_interval_votes`,
+    #    `intervals_aligned_long`, `historical_edge_tier`, `tod_rvol`) + PULLBACK_LONG_DIP:
+    scanner_real_row = {
+        "symbol": "NVDA",
+        "side": "BUY",
+        "last_price": 140.0,
+        "natr_pct": "0.012",
+        "dollar_vol": 450_000_000,
+        "spread_bps": 4.0,
+        "tod_rvol": 3.0,
+        "vol_buildup_ratio": 2.1,
+        "hidden_volume_ratio": 2.2,
+        "darkpool_trf_ratio": 0.42,
+        "avwap_reclaim": True,
+        "historical_context": {"historical_edge_tier": "PROVEN_POSITIVE_EDGE"},
+        "mtf_summary": {
+            "mtf_sync_state": "PULLBACK_LONG_DIP",
+            "per_interval_votes": {"1m": 1, "5m": 1, "15m": 1, "1h": 1, "1D": 1},
+            "intervals_aligned_long": 5,
+            "intervals_aligned_short": 0,
+            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        },
+        "extreme_mover_eligible": True,
+    }
+    green_sync = {
+        "mtf_sync_state": "PULLBACK_LONG_DIP",
+        "benchmark_daily_pct": {"SPY": 1.8, "QQQ": 3.4, "SOXX": 3.8},
+    }
+    nvda_green = evaluate_mtf_decisive_entry(scanner_real_row, mtf_sync=green_sync)
+    assert nvda_green["admitted"] is True
+    assert nvda_green["confidence_tier"] == "DECISIVE_TIER_S"
+    assert nvda_green["decisive_confidence_score"] >= Decimal("85")
+
+    # Counter-trend inverse (SOXS) and SHORT without peak_confirmed MUST be disarmed on +3% tape.
+    soxs_blocked = evaluate_mtf_decisive_entry(
+        scanner_real_row | {"symbol": "SOXS", "side": "BUY", "peak_confirmed": False},
+        mtf_sync=green_sync,
+    )
+    assert soxs_blocked["admitted"] is False
+    assert "MTF_GREEN_TAPE_COUNTERTREND" in soxs_blocked["disarm_reasons"]
+
+    nvda_short_blocked = evaluate_mtf_decisive_entry(
+        scanner_real_row | {"side": "SELL", "peak_confirmed": False},
+        mtf_sync=green_sync,
+        side="SHORT",
+    )
+    assert nvda_short_blocked["admitted"] is False
+    assert "MTF_GREEN_TAPE_COUNTERTREND" in nvda_short_blocked["disarm_reasons"]
+
+    # NEGATIVE_PREWALL_EDGE from historical_context demotes symbol quality strictly to TIER_3.
+    neg_q = classify_symbol_liquidity_quality(
+        scanner_real_row
+        | {
+            "historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+            "mtf_summary": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+        }
+    )
+    assert neg_q["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+    # 7. PaperFarmCoordinator.route_situations disarms weak false alarm & scales PA3 strong plan.
+    clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
+    coord = PaperFarmCoordinator(tmp_path / "w12_paper", alpaca_clients=clients)
+    rows = {"DRIFT": weak_row, "NVDA": strong_row}
+    assert coord.route_situations(weak_row, rows, macro_regime=1, session="RTH") is None
+    nvda_plan = coord.route_situations(strong_row, rows, macro_regime=1, session="RTH")
+    assert nvda_plan is not None
+    assert nvda_plan.confidence_tier == "DECISIVE_TIER_S"
+    assert nvda_plan.symbol_quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    assert nvda_plan.recommended_cash_alloc_pct is not None
+    assert nvda_plan.recommended_cash_alloc_pct >= Decimal("0.65")
