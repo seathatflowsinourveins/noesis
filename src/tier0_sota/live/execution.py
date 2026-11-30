@@ -14,7 +14,7 @@ import time
 from collections.abc import Iterable, Mapping
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
@@ -38,12 +38,13 @@ from alpaca.trading.requests import (
     StopOrderRequest,
 )
 
-from tier0_sota import engine, risk
+from tier0_sota import conviction, engine, risk
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner
 from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     ALPACA_LANE_PROFILES,
+    IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
     RTH_ENTRY_COLLAR_PCT,
     SINGLE_STOCK_INVERSE_ETF_MAP,
@@ -51,10 +52,13 @@ from tier0_sota.live.paper_farm import (
     EntryAuthority,
     ExtendedHoursStopSupervision,
     PaperFarmCoordinator,
+    PaperLaneEntryPlan,
     _atomic_write_json,
     _duckdb_filename,
     _ensure_entry_decisions_table,
     _entry_refusal_http,
+    _lane_exit_reserve_intact,
+    _paper_scanner_rows,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
     compute_fast_reverse_trigger,
@@ -63,6 +67,7 @@ from tier0_sota.live.paper_farm import (
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
     persist_supervised_stop_duckdb,
+    resolve_lane_entry_plan,
     select_short_or_inverse_fallback,
     select_situation_lane,
 )
@@ -80,7 +85,11 @@ TERMINAL = {"filled", "expired", "canceled", "rejected"}
 MIN_LIQUID_ENTRY_PRICE = Decimal("10.00")
 MAX_RTH_QUOTED_SPREAD_BPS = Decimal("12")
 MAX_EXT_QUOTED_SPREAD_BPS = Decimal("35")
-_INVERSE_HEDGE_SYMBOLS = INVERSE_HEDGE_SYMBOLS
+_INVERSE_HEDGE_SYMBOLS = INVERSE_HEDGE_SYMBOLS | frozenset(
+    spec.short_proxy
+    for spec in conviction.VERIFIED_LEVERAGED_PROXY_MAP.values()
+    if spec.short_proxy
+)
 _SEMI_SECTOR_SYMBOLS = frozenset(
     {
         "NVDA",
@@ -852,8 +861,13 @@ class Guard:
     regime_flip_since: datetime | None = None
     regime_flip_flatten: bool = False
     trigger_cause: str = ""
+    strategy_assignment: PaperLaneEntryPlan | None = None
 
     def __post_init__(self) -> None:
+        if self.strategy_assignment is not None:
+            if self.lane.environment != "PAPER":
+                raise PermissionError("Refused paper assignment on a live guard")
+            self.archetype = self.strategy_assignment.archetype or self.archetype
         self.calibrated_min_trailing_pct = _parse_calibrated_min_trailing_pct(
             self.calibrated_min_trailing_pct
         )
@@ -965,17 +979,18 @@ class Guard:
         self, session: str, entry_px: Decimal, trail_spec: Mapping[str, Any]
     ) -> Decimal:
         """Apply calibrated per-symbol min_trailing_pct bounded by Rule-612 & noise floors."""
-        if (
-            self.calibrated_min_trailing_pct is not None
-            and self.calibrated_min_trailing_pct > Decimal("0")
-            and entry_px > Decimal("0")
-        ):
+        calibrated = (
+            self.strategy_assignment.min_trailing_pct
+            if self.strategy_assignment is not None
+            else self.calibrated_min_trailing_pct
+        )
+        if calibrated is not None and calibrated > Decimal("0") and entry_px > Decimal("0"):
             return compute_symbol_min_trailing_pct(
                 price=entry_px,
                 natr_pct=self.natr,
                 session=session,
                 spread_bps=self.spread_bps,
-                calibrated_min_trailing_pct=self.calibrated_min_trailing_pct,
+                calibrated_min_trailing_pct=calibrated,
                 symbol=self.symbol,
                 side=self.side,
                 archetype=self.archetype,
@@ -1111,6 +1126,18 @@ class Guard:
             "symbol": self.symbol,
             "account": self.lane.account,
             "lane_id": self.lane.profile["lane_id"],
+            **(
+                {
+                    "strategy_assignment": self.strategy_assignment.model_dump(mode="json")
+                    if self.strategy_assignment
+                    else {"account": self.lane.account, "lane_id": self.lane.profile["lane_id"]},
+                    "auto_leverage": self.strategy_assignment.auto_leverage.model_dump(mode="json")
+                    if self.strategy_assignment and self.strategy_assignment.auto_leverage
+                    else None,
+                }
+                if self.lane.environment == "PAPER"
+                else {}
+            ),
             "venue_profile": self.lane.venue_profile,
             "side": self.side,
             "qty": float(Decimal(str(filled_qty_raw))),
@@ -1828,7 +1855,10 @@ def guard_should_flatten_for_flip(
     if session == "CLOSED" or market_regime not in (-1, 0, 1):
         return False
     sym = guard.symbol.strip().upper()
-    is_inverse = sym in _INVERSE_HEDGE_SYMBOLS
+    auto_lev = guard.strategy_assignment.auto_leverage if guard.strategy_assignment else None
+    is_inverse = sym in _INVERSE_HEDGE_SYMBOLS or (
+        auto_lev is not None and auto_lev.requested_side == "SHORT" and guard.side == "LONG"
+    )
     if market_regime == -1 and guard.side == "LONG" and not is_inverse:
         return True
     if market_regime == 1 and (guard.side == "SHORT" or (guard.side == "LONG" and is_inverse)):
@@ -3695,11 +3725,23 @@ def restore_guards(
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
-                "natr_pct,session,exit_triggered,origin,adoption_anchor_price "
+                "natr_pct,session,exit_triggered,origin,adoption_anchor_price,strategy_assignment "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             ).fetchall()
         lane_open_orders: list[Any] | None = None
-        for cid, sym, side, initial, stop, natr, session, triggered, origin, anchor in rows:
+        for (
+            cid,
+            sym,
+            side,
+            initial,
+            stop,
+            natr,
+            session,
+            triggered,
+            origin,
+            anchor,
+            assignment,
+        ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
                 "adopted-"
             )
@@ -3785,6 +3827,20 @@ def restore_guards(
                 # An ambiguous submission reserves its symbol in the durable entry journal.
                 continue
             is_tv_adopted = origin == "TV_HALF_AUTO_CONFIRMED" or str(cid).startswith("noesis-tv-")
+            entry_plan = None
+            if assignment and lane.environment == "PAPER":
+                try:
+                    entry_plan = PaperLaneEntryPlan.model_validate_json(assignment)
+                    if (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
+                        acct,
+                        sym,
+                        side,
+                    ):
+                        raise ValueError("assignment does not match broker leg")
+                except ValueError:
+                    # Corrupt optional research metadata must never disable stop supervision.
+                    LOG.exception("Ignoring invalid paper assignment for %s/%s", acct, sym)
+                    entry_plan = None
             guard = Guard(
                 lane,
                 cid,
@@ -3797,6 +3853,7 @@ def restore_guards(
                 triggered,
                 parent,
                 adopted_external=is_tv_adopted,
+                strategy_assignment=entry_plan,
             )
             guard.fetch()
             held = positions.get(acct, {}).get(sym)
@@ -3884,8 +3941,23 @@ class PendingReverseCandidate:
     flatten_first: bool = True
     entry_authority: EntryAuthority = "AUTONOMOUS"
 
+    archetype: str = ""
+    conviction_stage: str | None = None
+    strategy_assignment: PaperLaneEntryPlan | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            **(
+                {
+                    "archetype": self.archetype,
+                    "conviction_stage": self.conviction_stage,
+                    "strategy_assignment": self.strategy_assignment.model_dump(mode="json")
+                    if self.strategy_assignment
+                    else None,
+                }
+                if _pending_reverse_is_paper(self)
+                else {}
+            ),
             "source_symbol": self.source_symbol,
             "source_side": self.source_side,
             "source_client_id": self.source_client_id,
@@ -3942,18 +4014,6 @@ class RapidReentryCooldown:
             "source_client_id": self.source_client_id,
             "account": self.account,
         }
-
-
-def _lane_exit_reserve_intact(lane: AlpacaPaperLane, now_s: float | None = None) -> bool:
-    """Return True iff lane retains entry budget strictly outside the >= 10% exit reserve."""
-    rb = lane.rate_budget
-    entry_cap = int(rb.max_rpm) - int(rb.exit_reserve_rpm)
-    if entry_cap <= 0:
-        return False
-    ts_now = time.time() if now_s is None else now_s
-    cutoff = ts_now - 60.0
-    used_60s = sum(1 for ts in getattr(rb, "_timestamps", ()) if ts > cutoff)
-    return used_60s < entry_cap
 
 
 def is_rapid_reentry_ready_for_lane(
@@ -4108,6 +4168,15 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             session=session,
             venue_profile=prev_guard.lane.venue_profile,
         )
+        if (
+            not is_live_lane
+            and session == "OVERNIGHT"
+            and prev_guard.side == "LONG"
+            and farm.ibkr.is_gateway_ready(now_utc=now)
+            and farm.ibkr.breaker.allow_entry()
+            and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
+        ):
+            rev_sym, rev_side, rev_origin = sym, "SHORT", "DIRECT_SHORT_ETB"
         fallback_inv = (
             str(
                 raw_cand.get("fallback_inverse_symbol")
@@ -4144,6 +4213,9 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             calibrated_min_trailing_pct=(
                 prev_guard.calibrated_min_trailing_pct if rev_sym == sym else None
             ),
+            archetype=(prev_guard.strategy_assignment.archetype or rev_origin)
+            if prev_guard.strategy_assignment is not None
+            else "",
             paper_only=not is_live_lane,
             live_execution_enabled=prev_guard.lane.live_execution_enabled is True,
             flatten_first=True,
@@ -4164,13 +4236,27 @@ def _select_reverse_lane(
     *,
     origin: str,
     now_s: float,
+    session: str,
+    side: risk.Side,
+    ibkr_ready: bool,
 ) -> tuple[AlpacaPaperLane | None, str]:
     """Select an eligible lane with integrity, breaker OK and >= 10% exit RPM reserve intact."""
     ordered: list[AlpacaPaperLane] = []
     pref = farm.lanes.get(pending_rev.preferred_account)
-    if pref is not None:
+    if pref is not None and (
+        farm.environment == "LIVE" or not (pending_rev.archetype or pending_rev.conviction_stage)
+    ):
         ordered.append(pref)
-    sit = select_situation_lane(farm.lanes, origin=origin, natr_pct=pending_rev.natr_pct)
+    sit = select_situation_lane(
+        {k: lane for k, lane in farm.lanes.items() if _lane_exit_reserve_intact(lane, now_s)},
+        origin=origin,
+        natr_pct=pending_rev.natr_pct,
+        archetype=pending_rev.archetype,
+        conviction_stage=pending_rev.conviction_stage,
+        session=session,
+        side=side,
+        ibkr_ready=ibkr_ready,
+    )
     if sit is not None and sit not in ordered:
         ordered.append(sit)
     for acct in sorted(farm.lanes):
@@ -4213,6 +4299,8 @@ def admit_pending_reverse_on_tick(
         not _pending_reverse_is_paper(pending_rev) or pending_rev.live_execution_enabled
     ):
         raise PermissionError("Live execution disabled; paper_only=True enforced.")
+    if not pending_rev.flatten_first:
+        return False, "NOT_CONFIRMED_FLAT"
     if is_live_farm and pending_rev.entry_authority != "OWNER_LINEAGE":
         return False, "HOLD_LIVE_LINEAGE_UNRESOLVED"
 
@@ -4246,6 +4334,19 @@ def admit_pending_reverse_on_tick(
             if hb and (now - datetime.fromisoformat(hb)).total_seconds() < 120:
                 return False, "EXTERNAL_FARM_ACTIVE"
 
+    # Fast-path unchanged IBKR plan-only previews without polling Alpaca REST on every tick.
+    if (
+        not is_live_farm
+        and pending_rev.strategy_assignment is not None
+        and pending_rev.strategy_assignment.account == IBKR_PAPER_ACCOUNT
+        and session == "OVERNIGHT"
+        and pending_rev.source_side == "LONG"
+        and farm.ibkr.is_gateway_ready(now_utc=now)
+        and farm.ibkr.breaker.allow_entry()
+        and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
+    ):
+        return False, "IBKR_PAPER_PLAN_ONLY"
+
     # Re-verify live broker inventory immediately before admission.
     positions = refresh_accounts(farm, now, session, publish=False) or {}
     lock_snap_live = farm.symbol_lock.snapshot()
@@ -4262,32 +4363,38 @@ def admit_pending_reverse_on_tick(
 
     # Re-resolve route for the live session (e.g., AFTER_HOURS -> OVERNIGHT inverse substitution).
     pref_lane = farm.lanes.get(pending_rev.preferred_account) or next(iter(farm.lanes.values()))
-    eff_sym, eff_side, eff_origin = resolve_reverse_candidate_for_session(
-        pending_rev.to_dict(),
-        session=session,
-        venue_profile=pref_lane.venue_profile,
+    ibkr_ready = (
+        not is_live_farm
+        and session == "OVERNIGHT"
+        and pending_rev.source_side == "LONG"
+        and farm.ibkr.is_gateway_ready(now_utc=now)
+        and farm.ibkr.breaker.allow_entry()
+        and _lane_exit_reserve_intact(farm.ibkr, now.timestamp())
     )
+    if (
+        ibkr_ready
+        and lookup_alpaca_paper_borrow([src_sym], pref_lane.trading_client)
+        .get(src_sym, {})
+        .get("easy_to_borrow")
+        is True
+    ):
+        eff_sym, eff_side, eff_origin = src_sym, "SHORT", "DIRECT_SHORT_ETB"
+    else:
+        eff_sym, eff_side, eff_origin = resolve_reverse_candidate_for_session(
+            pending_rev.to_dict(),
+            session=session,
+            venue_profile=pref_lane.venue_profile,
+        )
     if eff_sym != sym:
         pending_reverses.pop(sym, None)
-        pending_reverses[eff_sym] = PendingReverseCandidate(
-            source_symbol=pending_rev.source_symbol,
-            source_side=pending_rev.source_side,
-            source_client_id=pending_rev.source_client_id,
+        pending_reverses[eff_sym] = replace(
+            pending_rev,
             reverse_symbol=eff_sym,
             reverse_side=eff_side,
             reverse_origin=eff_origin,
-            fallback_inverse_symbol=pending_rev.fallback_inverse_symbol,
             session=session,
-            natr_pct=pending_rev.natr_pct,
-            spread_bps=pending_rev.spread_bps,
-            trigger_px=pending_rev.trigger_px,
-            armed_at_utc=pending_rev.armed_at_utc,
-            enqueued_at_utc=now.isoformat(),
-            preferred_account=pending_rev.preferred_account,
-            paper_only=not is_live_farm,
-            live_execution_enabled=farm.autonomous_opt_in is True,
-            flatten_first=True,
-            entry_authority=pending_rev.entry_authority,
+            calibrated_min_trailing_pct=None,
+            strategy_assignment=None,
         )
         return False, f"REROUTED_TO_{eff_sym}"
 
@@ -4295,23 +4402,40 @@ def admit_pending_reverse_on_tick(
     if find_opposing_inverse_pair_conflict(eff_sym, eff_side, open_sides) is not None:
         return False, "OPPOSING_INVERSE_PAIR_CONFLICT"
 
-    lane, lane_reason = _select_reverse_lane(
-        farm, pending_rev, origin=eff_origin, now_s=now.timestamp()
-    )
-    if lane is None:
-        return False, lane_reason
-    if is_live_farm and (hold_reason := lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")) is not None:
-        return False, hold_reason
-
-    # If target (eff_sym, eff_side) matches a recent same-side close < 60s, honor cooldown.
     target_cd = reentry_cooldowns.get(eff_sym)
-    cd_ok, cd_reason = is_rapid_reentry_ready_for_lane(lane, target_cd, side=eff_side, now_utc=now)
-    if not cd_ok:
-        if cd_reason == "REENTRY_COOLDOWN_ACTIVE":
-            lane.counters["reentry_cooldown_blocks"] = (
-                lane.counters.get("reentry_cooldown_blocks", 0) + 1
-            )
-        return False, cd_reason
+    ibkr_short = ibkr_ready and eff_side == "SHORT"
+    if ibkr_short:
+        # Alpaca supplies asset metadata, not admission authority for a different venue.
+        # Its fuse must neither disable IBKR planning nor authorize an IBKR order.
+        lane = pref_lane
+        if target_cd and target_cd.closed_side == eff_side and not target_cd.is_ready(now):
+            return False, "REENTRY_COOLDOWN_ACTIVE"
+    else:
+        lane, lane_reason = _select_reverse_lane(
+            farm,
+            pending_rev,
+            origin=eff_origin,
+            now_s=now.timestamp(),
+            session=session,
+            side=eff_side,
+            ibkr_ready=ibkr_ready,
+        )
+        if lane is None:
+            return False, lane_reason
+        if (
+            is_live_farm
+            and (hold_reason := lane.entry_hold_reason("OWNER_LINEAGE_ENTRY")) is not None
+        ):
+            return False, hold_reason
+        cd_ok, cd_reason = is_rapid_reentry_ready_for_lane(
+            lane, target_cd, side=eff_side, now_utc=now
+        )
+        if not cd_ok:
+            if cd_reason == "REENTRY_COOLDOWN_ACTIVE":
+                lane.counters["reentry_cooldown_blocks"] = (
+                    lane.counters.get("reentry_cooldown_blocks", 0) + 1
+                )
+            return False, cd_reason
 
     if not cost_calibration_allows_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
@@ -4326,7 +4450,7 @@ def admit_pending_reverse_on_tick(
     if not getattr(asset, "tradable", False) or (session == "OVERNIGHT" and not overnight):
         return False, "ASSET_NOT_TRADABLE"
 
-    if eff_side == "SHORT":
+    if eff_side == "SHORT" and not ibkr_ready:
         if session == "OVERNIGHT":
             return False, "OVERNIGHT_SHORT_REFUSED"
         is_etb = (
@@ -4341,25 +4465,15 @@ def admit_pending_reverse_on_tick(
             )
             if fb_sym != eff_sym:
                 pending_reverses.pop(sym, None)
-                pending_reverses[fb_sym] = PendingReverseCandidate(
-                    source_symbol=pending_rev.source_symbol,
-                    source_side=pending_rev.source_side,
-                    source_client_id=pending_rev.source_client_id,
+                pending_reverses[fb_sym] = replace(
+                    pending_rev,
                     reverse_symbol=fb_sym,
                     reverse_side=fb_side,
                     reverse_origin=fb_origin,
-                    fallback_inverse_symbol=pending_rev.fallback_inverse_symbol,
                     session=session,
-                    natr_pct=pending_rev.natr_pct,
-                    spread_bps=pending_rev.spread_bps,
-                    trigger_px=pending_rev.trigger_px,
-                    armed_at_utc=pending_rev.armed_at_utc,
-                    enqueued_at_utc=now.isoformat(),
                     preferred_account=lane.account,
-                    paper_only=not is_live_farm,
-                    live_execution_enabled=farm.autonomous_opt_in is True,
-                    flatten_first=True,
-                    entry_authority=pending_rev.entry_authority,
+                    calibrated_min_trailing_pct=None,
+                    strategy_assignment=None,
                 )
                 return False, f"HTB_REROUTED_TO_{fb_sym}"
             return False, "SHORT_NOT_ETB"
@@ -4418,13 +4532,61 @@ def admit_pending_reverse_on_tick(
     if not cost_calibration_allows_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
 
+    rev_cal_trail = pending_rev.calibrated_min_trailing_pct
+    plan = None
+    target_natr = pending_rev.natr_pct
+    target_spread_bps = (
+        (ask - bid) * Decimal("20000") / (bid + ask) if (bid + ask) > 0 else pending_rev.spread_bps
+    )
+    if not is_live_farm:
+        if eff_sym != pending_rev.source_symbol:
+            target_row = _lookup_mover_entry(manifest_dir, eff_sym)
+            raw_target_natr = target_row.get("natr_pct") if target_row is not None else None
+            if raw_target_natr is not None and not isinstance(raw_target_natr, bool):
+                parsed_natr = Decimal(str(raw_target_natr))
+                if parsed_natr.is_finite() and parsed_natr > 0:
+                    target_natr = parsed_natr
+        if rev_cal_trail is None:
+            rev_cal_trail = _parse_calibrated_min_trailing_pct(
+                _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
+            )
+        plan = resolve_lane_entry_plan(
+            {lane.account: lane},
+            symbol=eff_sym,
+            side=eff_side,
+            session=session,
+            origin=eff_origin,
+            archetype=pending_rev.archetype,
+            conviction_stage=pending_rev.conviction_stage,
+            market_rows={
+                eff_sym: {
+                    "last_price": ask if eff_side == "LONG" else bid,
+                    "natr_pct": target_natr,
+                    "spread_bps": target_spread_bps,
+                    "min_trailing_pct": rev_cal_trail,
+                }
+            },
+            symbol_lock=farm.symbol_lock,
+            ibkr=farm.ibkr,
+            ibkr_ready=ibkr_ready,
+            now_s=now.timestamp(),
+        )
+        if (
+            plan is None
+            or (plan.symbol, plan.side) != (eff_sym, eff_side)
+            or (ibkr_short and plan.account != IBKR_PAPER_ACCOUNT)
+        ):
+            return False, "PAPER_ASSIGNMENT_UNAVAILABLE"
+        if plan.account == IBKR_PAPER_ACCOUNT:
+            pending_reverses[sym] = replace(pending_rev, strategy_assignment=plan)
+            return False, "IBKR_PAPER_PLAN_ONLY"
     res = lane.submit_guarded_entry(
         symbol=eff_sym,
         side=eff_side,
         ref_price=ask if eff_side == "LONG" else bid,
         arrival_price=(bid + ask) / Decimal("2"),
         decision_price=Decimal(str(trade.price)),
-        natr_pct=pending_rev.natr_pct,
+        natr_pct=target_natr,
         session=session,
         origin=effective_origin,
         client_order_id=cid,
@@ -4433,6 +4595,7 @@ def admit_pending_reverse_on_tick(
         prior_close=prior_close,
         now_s=now.timestamp(),
         entry_authority=pending_rev.entry_authority,
+        entry_plan=plan,
     )
     if not res:
         return False, "SUBMIT_REJECTED"
@@ -4441,12 +4604,10 @@ def admit_pending_reverse_on_tick(
     lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
     parent = broker.get_order_by_id(res["broker_order_id"], GetOrderByIdRequest(nested=True))
     stop = Decimal(str(res["stop_price"]))
-    cal_trails = _load_calibration_trails_from_dir(manifest_dir)
-    rev_cal_trail = (
-        pending_rev.calibrated_min_trailing_pct
-        if pending_rev.calibrated_min_trailing_pct is not None
-        else _parse_calibrated_min_trailing_pct(cal_trails.get(eff_sym))
-    )
+    if is_live_farm and rev_cal_trail is None:
+        rev_cal_trail = _parse_calibrated_min_trailing_pct(
+            _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
+        )
     guards[eff_sym] = Guard(
         lane,
         cid,
@@ -4454,12 +4615,13 @@ def admit_pending_reverse_on_tick(
         eff_side,
         stop,
         stop,
-        pending_rev.natr_pct,
+        target_natr,
         session,
         False,
         parent,
-        spread_bps=pending_rev.spread_bps,
+        spread_bps=target_spread_bps,
         calibrated_min_trailing_pct=rev_cal_trail,
+        strategy_assignment=plan,
     )
     guards[eff_sym].fetch()
     if session == "RTH":
@@ -4608,6 +4770,7 @@ def run_execution(
     watching = {"SPY", "QQQ"}
     guards: dict[str, Guard] = {}
     candidates: dict[str, tuple[AlpacaPaperLane, dict[str, Any], risk.Side, str]] = {}
+    paper_candidates: dict[str, PaperLaneEntryPlan] = {}
     pending_reverses: dict[str, PendingReverseCandidate] = {}
     reentry_cooldowns: dict[str, RapidReentryCooldown] = {}
     attempts: set[str] = set()
@@ -5103,6 +5266,23 @@ def run_execution(
             "paper_only": farm.environment == "PAPER",
             "live_execution_enabled": farm.autonomous_opt_in is True,
             "managed_symbols": sorted(guards),
+            **(
+                {
+                    "paper_lane_assignments": {
+                        "candidates": {
+                            s: plan.model_dump(mode="json")
+                            | {"plan_only": plan.account == IBKR_PAPER_ACCOUNT}
+                            for s, plan in sorted(paper_candidates.items())
+                            if s not in guards
+                        },
+                        "positions": {
+                            p["symbol"]: p["strategy_assignment"] for p in active_positions
+                        },
+                    }
+                }
+                if not is_live
+                else {}
+            ),
             "active_positions": active_positions,
             "active_positions_count": len(active_positions),
             "adopted_external_positions_count": adopted_external_n,
@@ -5205,6 +5385,7 @@ def run_execution(
                 cur_sess = current_session()
                 _reconcile_live_guards(now, cur_sess)
             candidates.clear()
+            paper_candidates.clear()
             entry_holds.clear()
             report("STALE_SCAN")
             return
@@ -5225,10 +5406,12 @@ def run_execution(
                 report("SUPERVISING")
             if not calibration_ok:
                 candidates.clear()
+                paper_candidates.clear()
                 report("TCA_RECALIBRATION_REQUIRED")
             return
         session = current_session()
         candidates.clear()
+        paper_candidates.clear()
         entry_holds.clear()
         # Serialize ledger reconciliation with the scheduled observation.
         rows = {r["symbol"]: r for r in doc["entries"]}
@@ -5265,48 +5448,86 @@ def run_execution(
             report("TCA_RECALIBRATION_REQUIRED")
             return
         open_sides_refresh = _collect_open_symbol_sides(farm, guards=guards)
-        for row in doc["entries"]:
+        ibkr_ready = (
+            not is_live and session == "OVERNIGHT" and farm.ibkr.is_gateway_ready(now_utc=now)
+        )
+        if not is_live:
+            rows = _paper_scanner_rows(
+                doc,
+                _get_calibration_trails(),
+                rank_path=evidence_dir / "conviction_potential_universe.json",
+            )
+        sources = (
+            rows.values()
+            if is_live
+            else sorted(rows.values(), key=lambda row: row.get("conviction_signal") is None)
+        )
+        for row in sources:
             if not row.get("extreme_mover_eligible") or row["session"] != session:
                 continue
-            route = select_short_or_inverse_fallback(
-                row["symbol"],
-                market_regime=doc["macro_regime"]["regime"],
-                borrow_meta=row,
-                session=session,
-            )
-            if route:
-                sym, side, origin = route
-                if find_opposing_inverse_pair_conflict(sym, side, open_sides_refresh) is not None:
+            plan = None
+            if is_live:
+                route = select_short_or_inverse_fallback(
+                    row["symbol"],
+                    market_regime=macro_regime,
+                    borrow_meta=row,
+                    session=session,
+                )
+                if route is None:
                     continue
-                target = rows.get(sym)
-                if (
-                    target is not None
-                    and target.get("natr_pct")
-                    and (
-                        sym != row["symbol"]
-                        or (side == "LONG") == (row["side"] == "BUY")
-                        or row.get("peak_confirmed") is True
-                    )
-                ):
-                    lane = select_situation_lane(
-                        farm.lanes,
-                        origin=origin,
-                        natr_pct=target.get("natr_pct"),
-                        rvol_normalized=_row_rvol(target),
-                    )
-                    # A live scanner candidate is an autonomous (tier-3) entry: held quietly
-                    # here, before it is ever subscribed, unless Key A merit + Key B opt-in hold.
-                    if lane is not None:
-                        held_cand, _, _ = _live_entry_hold(
-                            lane,
-                            sym,
-                            "AUTONOMOUS_ENTRY",
-                            side=side,
-                            origin=origin,
-                            now_utc=now,
-                        )
-                        if not held_cand:
-                            candidates.setdefault(sym, (lane, target, side, origin))
+                sym, side, origin = route
+            else:
+                plan = farm.route_situations(
+                    row,
+                    rows,
+                    session=session,
+                    macro_regime=macro_regime,
+                    ibkr_ready=ibkr_ready,
+                    now_s=now.timestamp(),
+                )
+                if plan is None:
+                    continue
+                sym, side, origin = plan.symbol, plan.side, plan.origin
+            target = rows.get(sym)
+            requested_side = (
+                plan.auto_leverage.requested_side if plan and plan.auto_leverage else side
+            )
+            if (
+                target is None
+                or not target.get("natr_pct")
+                or find_opposing_inverse_pair_conflict(sym, side, open_sides_refresh) is not None
+                or (
+                    (sym == row["symbol"] or (plan and plan.auto_leverage))
+                    and (requested_side == "LONG") != (row["side"] == "BUY")
+                    and row.get("peak_confirmed") is not True
+                )
+            ):
+                continue
+            if plan is not None:
+                if sym in paper_candidates:
+                    continue
+                paper_candidates[sym] = plan
+                # :4002 is a plan adapter, not a submit/ack stream. Never submit its
+                # order on an Alpaca lane or manufacture an active broker guard for it.
+                if plan.account == IBKR_PAPER_ACCOUNT:
+                    continue
+                lane = farm.lanes[plan.account]
+                target = target | {"_source_row": row, "_macro_regime": macro_regime}
+            else:
+                lane = select_situation_lane(
+                    farm.lanes,
+                    origin=origin,
+                    natr_pct=target.get("natr_pct"),
+                    rvol_normalized=_row_rvol(target),
+                )
+                if lane is None:
+                    continue
+                held, _, _ = _live_entry_hold(
+                    lane, sym, "AUTONOMOUS_ENTRY", side=side, origin=origin, now_utc=now
+                )
+                if held:
+                    continue
+            candidates.setdefault(sym, (lane, target, side, origin))
         active_feed = DataFeed.BOATS if session == "OVERNIGHT" else DataFeed.SIP
         last = last_feed_trade.get(active_feed)
         report(
@@ -5395,21 +5616,25 @@ def run_execution(
             return
         if not reentry_ok:
             fallback = select_situation_lane(
-                farm.lanes,
+                {
+                    k: v
+                    for k, v in farm.lanes.items()
+                    if _lane_exit_reserve_intact(v, now.timestamp())
+                },
                 origin=origin,
                 natr_pct=row.get("natr_pct"),
                 rvol_normalized=_row_rvol(row),
+                archetype=paper_candidates[sym].archetype if not is_live else "",
+                conviction_stage=paper_candidates[sym].conviction_stage if not is_live else None,
+                session=session,
+                side=side,
+                ibkr_ready=False,
             )
             if fallback is None:
                 return
             reentry_ok, reentry_reason = is_rapid_reentry_ready_for_lane(
                 fallback, sym_cooldown, side=side, now_utc=now
             )
-            if reentry_reason == "REENTRY_COOLDOWN_ACTIVE":
-                fallback.counters["reentry_cooldown_blocks"] = (
-                    fallback.counters.get("reentry_cooldown_blocks", 0) + 1
-                )
-                return
             if not reentry_ok:
                 return
             lane = fallback
@@ -5422,7 +5647,9 @@ def run_execution(
                     return  # The existing external farm has execution ownership.
         # Recheck all three account inventories immediately before admission.
         positions = refresh_accounts(farm, now, session, publish=False) or {}
-        if sym in farm.symbol_lock.snapshot():
+        if (
+            not is_live and not set(farm.required_accounts).issubset(positions)
+        ) or sym in farm.symbol_lock.snapshot():
             return
         if (
             find_opposing_inverse_pair_conflict(
@@ -5444,6 +5671,11 @@ def run_execution(
                 origin=origin,
                 natr_pct=row.get("natr_pct"),
                 rvol_normalized=_row_rvol(row),
+                archetype=paper_candidates[sym].archetype if not is_live else "",
+                conviction_stage=paper_candidates[sym].conviction_stage if not is_live else None,
+                session=session,
+                side=side,
+                ibkr_ready=False,
             )
             if fallback is None:
                 return
@@ -5541,6 +5773,36 @@ def run_execution(
         )
         if held_submit:
             return
+        entry_plan = None
+        if not is_live:
+            source_bar = row["_source_row"].get("bar_close_utc")
+            if (
+                not source_bar
+                or not 0
+                <= (datetime.now(UTC) - datetime.fromisoformat(source_bar)).total_seconds()
+                < 60
+            ):
+                return
+            ibkr_ready = session == "OVERNIGHT" and farm.ibkr.is_gateway_ready(now_utc=now)
+            entry_plan = farm.route_situations(
+                row["_source_row"],
+                {
+                    sym: row
+                    | {
+                        "last_price": ask if side == "LONG" else bid,
+                        "spread_bps": (ask - bid) * Decimal("20000") / (bid + ask),
+                    }
+                },
+                macro_regime=row["_macro_regime"],
+                session=session,
+                ibkr_ready=ibkr_ready,
+            )
+            if entry_plan is None or (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
+                lane.account,
+                sym,
+                side,
+            ):
+                return
         try:
             res = lane.submit_guarded_entry(
                 symbol=sym,
@@ -5565,6 +5827,7 @@ def run_execution(
                 ),
                 entry_authority=resolved_authority,
                 leg_merit=resolved_merit,
+                entry_plan=entry_plan,
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -5621,6 +5884,7 @@ def run_execution(
                 False,
                 parent,
                 archetype=entry_arch,
+                strategy_assignment=entry_plan,
                 spread_bps=entry_spread_bps,
                 calibrated_min_trailing_pct=entry_cal_trail,
             )
@@ -5841,10 +6105,12 @@ def run_execution(
                             refresh()
                         except (FileNotFoundError, duckdb.IOException):
                             candidates.clear()
+                            paper_candidates.clear()
                         except Exception:
                             # R13: a failed reconcile builds no candidates and is retried on
                             # the next tick. It does not hold entries beyond that.
                             candidates.clear()
+                            paper_candidates.clear()
                             supervision_faults["reconcile"] += 1
                             LOG.exception("Paper reconciliation failed")
                         if time.monotonic() - last_clock_check >= CLOCK_SKEW_CHECK_SECS:
@@ -5928,7 +6194,7 @@ def _load_staged_tv_preset(manifest_dir: Path, alert_id: str) -> tuple[dict[str,
     raise ValueError(f"Staged TV alert_id not found: {alert_id!r}")
 
 
-def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None:
+def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | None:
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     if not movers_path.is_file():
         return None
@@ -5937,12 +6203,20 @@ def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None
     except (OSError, json.JSONDecodeError):
         return None
     for row in doc.get("entries") or ():
-        if str(row.get("symbol") or "").strip().upper() == symbol:
-            raw = row.get("prior_close")
-            if raw is not None and not isinstance(raw, bool):
-                val = Decimal(str(raw))
-                if val.is_finite() and val > 0:
-                    return val
+        if isinstance(row, dict) and str(row.get("symbol") or "").strip().upper() == symbol:
+            return row
+    return None
+
+
+def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None:
+    row = _lookup_mover_entry(manifest_dir, symbol)
+    if row is None:
+        return None
+    raw = row.get("prior_close")
+    if raw is not None and not isinstance(raw, bool):
+        val = Decimal(str(raw))
+        if val.is_finite() and val > 0:
+            return val
     return None
 
 
@@ -6054,14 +6328,21 @@ def submit_confirmed_tv_preset_paper(
                 )
         else:
             lane = select_situation_lane(
-                farm.lanes,
+                {
+                    k: ln
+                    for k, ln in farm.lanes.items()
+                    if _lane_exit_reserve_intact(ln, now.timestamp())
+                },
                 origin=origin,
                 natr_pct=natr_d,
                 rvol_normalized=validated.get("rvol"),
+                session=session,
+                side=route_side,
+                ibkr_ready=False,
             )
             if lane is None:
                 raise PermissionError(
-                    "All Alpaca paper lanes unavailable or daily drawdown breaker tripped"
+                    "All Alpaca paper lanes unavailable, breaker tripped or exit reserve exhausted"
                 )
         lane.assert_integrity()
         if lane.environment != "PAPER":
@@ -6148,25 +6429,37 @@ def submit_confirmed_tv_preset_paper(
             archetype=arch,
             venue_profile=lane.venue_profile,
         )
-        eff_min_trail: Decimal = (
-            compute_symbol_min_trailing_pct(
-                price=entry_limit,
-                natr_pct=natr_d,
-                session=session,
-                spread_bps=spread_bps_val,
-                calibrated_min_trailing_pct=cal_trail,
-                symbol=sym,
-                side=route_side,
-                archetype=arch,
-                venue_profile=lane.venue_profile,
-            )
-            if cal_trail is not None
-            else trail_spec["non_noise_min_trail_pct"]
+        plan = resolve_lane_entry_plan(
+            {lane.account: lane},
+            symbol=sym,
+            side=route_side,
+            session=session,
+            origin=origin,
+            archetype=arch,
+            conviction_stage=validated.get("conviction_stage"),
+            symbol_lock=farm.symbol_lock,
+            market_rows={
+                sym: {
+                    "last_price": ref_price,
+                    "natr_pct": natr_d,
+                    "spread_bps": spread_bps_val,
+                    "min_trailing_pct": cal_trail,
+                }
+            },
+            now_s=now.timestamp(),
         )
+        if plan is None or qty > plan.qty:
+            raise PermissionError(
+                "Confirmed ticket exceeds paper lane risk or available entry budget"
+            )
+        plan = plan.model_copy(update={"qty": qty})
+        eff_min_trail = plan.min_trailing_pct
         preview: dict[str, Any] = {
             "ok": True,
             "dry_run": True,
             "would_submit": True,
+            "strategy_assignment": plan.model_dump(mode="json"),
+            "auto_leverage": None,
             "paper_only": farm.environment == "PAPER",
             "live_execution_enabled": farm.autonomous_opt_in is True,
             "semi_auto_confirmed_in_stage": False,
@@ -6270,8 +6563,8 @@ def submit_confirmed_tv_preset_paper(
             conn.execute(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
-                "annual_rate,prior_close,initial_stop,natr_pct) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -6284,6 +6577,7 @@ def submit_confirmed_tv_preset_paper(
                     prior_close,
                     stop_price,
                     natr_d,
+                    plan.model_dump_json(),
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)

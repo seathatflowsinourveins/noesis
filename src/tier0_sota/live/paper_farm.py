@@ -44,6 +44,7 @@ from alpaca.trading.requests import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from tier0_sota import conviction
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 
@@ -75,6 +76,7 @@ __all__ = [
     "ExtendedHoursStopSupervision",
     "IbkrPaperAdapter",
     "PaperFarmCoordinator",
+    "PaperLaneEntryPlan",
     "ProtectiveStopMode",
     "TcaFillRecord",
     "TcaSide",
@@ -101,6 +103,7 @@ __all__ = [
     "reconcile_three_way_positions",
     "resolve_alpaca_live_env_creds",
     "resolve_alpaca_paper_venue_profile",
+    "resolve_lane_entry_plan",
     "round_lot_up",
     "run_all_stage4_drills",
     "run_k3_trading_state_drill",
@@ -875,6 +878,7 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lineage_root_id VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lineage_parent_id VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS lineage_depth INTEGER DEFAULT 0",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS strategy_assignment VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS entry_qty DECIMAL(18,6)",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS close_cause VARCHAR",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS macro_regime INTEGER",
@@ -1058,6 +1062,14 @@ class CrossLaneSymbolLock:
             self._owners = dict(verified_owners)
 
 
+def _verified_etb(meta: Mapping[str, Any]) -> bool:
+    return (
+        meta.get("shortable") is True
+        and meta.get("easy_to_borrow") is True
+        and meta.get("borrow_source") == "alpaca_paper_asset"
+    )
+
+
 def select_short_or_inverse_fallback(
     symbol: str,
     *,
@@ -1065,17 +1077,14 @@ def select_short_or_inverse_fallback(
     borrow_meta: dict[str, Any] | None,
     session: str,
     sector_hint: str = "SEMI",
+    ibkr_ready: bool = False,
 ) -> tuple[str, rk.Side, str] | None:
     """Market-aligned always-short with verified ETB or fail-closed inverse ETF fallback."""
     if session == "CLOSED":
         return None
     meta = borrow_meta or {}
     sym_u = symbol.strip().upper()
-    is_etb = (
-        meta.get("shortable") is True
-        and meta.get("easy_to_borrow") is True
-        and meta.get("borrow_source") == "alpaca_paper_asset"
-    )
+    is_etb = _verified_etb(meta)
     if market_regime not in (-1, 0, 1):
         return None
     if market_regime == 0 and meta.get("peak_confirmed") is not True:
@@ -1083,7 +1092,7 @@ def select_short_or_inverse_fallback(
     if market_regime == -1 and sym_u in INVERSE_HEDGE_SYMBOLS:
         return sym_u, "LONG", f"INVERSE_HEDGE_{sym_u}"
     if market_regime == -1 or meta.get("peak_confirmed") is True:
-        if is_etb and session != "OVERNIGHT":
+        if is_etb and (session != "OVERNIGHT" or ibkr_ready):
             return sym_u, "SHORT", "DIRECT_SHORT_ETB"
         explicit_inv = str(meta.get("inverse_hedge_symbol") or "").strip().upper()
         if explicit_inv in INVERSE_HEDGE_SYMBOLS:
@@ -1344,15 +1353,45 @@ def preferred_situation_lane_order(
     origin: str = "",
     natr_pct: Decimal | float | int | str | None = None,
     rvol_normalized: Decimal | float | int | str | None = None,
+    archetype: str = "",
+    conviction_stage: str | None = None,
+    session: str = "",
+    side: str = "",
+    ibkr_ready: bool = False,
 ) -> tuple[str, ...]:
-    """Return deterministic ALPACA_LANE_PROFILES preference order for a setup."""
-    natr_d = _parse_optional_decimal(natr_pct)
-    rvol_d = _parse_optional_decimal(rvol_normalized)
-    is_inverse_hedge = origin.strip().upper().startswith("INVERSE_HEDGE_")
-    if is_inverse_hedge or (natr_d is not None and natr_d <= TIGHT_NATR_MAX):
+    """Rank venues by session constraints, explicit setup, then NATR and RVOL."""
+    stage = (conviction_stage or "").strip().upper()
+    arch = archetype.strip().upper() or stage
+    inverse = any(
+        tag.startswith(("INVERSE_HEDGE_", "CONVICTION_INVERSE_HEDGE"))
+        or tag in ("CRASH_INVERSE_HEDGE", "CRASH_HEDGE_INVERSE")
+        for tag in (origin.strip().upper(), arch, stage)
+    )
+    if session.upper() == "OVERNIGHT" and side.upper() in ("SHORT", "SELL") and not inverse:
+        fallback = _LANE_FALLBACK_ORDER["ALPACA_PA3"]
+        return (IBKR_PAPER_ACCOUNT, *fallback) if ibkr_ready else fallback
+    natr = _parse_optional_decimal(natr_pct)
+    rvol = _parse_optional_decimal(rvol_normalized)
+    if inverse or arch.startswith("EXHAUSTION"):
         preferred = "ALPACA_PA3"
-    elif (rvol_d is not None and rvol_d >= HIGH_RVOL_MIN) or (
-        natr_d is not None and natr_d > WIDE_NATR_MIN
+    elif stage in ("STAGE1_ETF_PROXY", "STAGE2_VOL_MARGIN"):
+        preferred = "ALPACA_PA1" if stage == "STAGE1_ETF_PROXY" else "ALPACA_PA2"
+    elif (
+        arch in ("CONVICTION_LEVERAGED_ENTRY", "STAGE1_ETF_PROXY", "EP", "EPISODIC_PIVOT")
+        or "MOMENTUM_BURST" in arch
+        or arch.startswith(("EP_", "EARLY_EP_"))
+    ):
+        preferred = "ALPACA_PA1"
+    elif arch.startswith(("VCP", "PEAD")) or arch in (
+        "STAGE2_VOL_MARGIN",
+        "LONG_TERM_CONVICTION_LEADER",
+        "SWING_CONVICTION",
+    ):
+        preferred = "ALPACA_PA2"
+    elif natr is not None and natr <= TIGHT_NATR_MAX:
+        preferred = "ALPACA_PA3"
+    elif (rvol is not None and rvol >= HIGH_RVOL_MIN) or (
+        natr is not None and natr > WIDE_NATR_MIN
     ):
         preferred = "ALPACA_PA1"
     else:
@@ -1367,42 +1406,432 @@ def select_situation_lane(
     natr_pct: Decimal | float | int | str | None = None,
     rvol_normalized: Decimal | float | int | str | None = None,
     fallback_index: int | None = None,
+    archetype: str = "",
+    conviction_stage: str | None = None,
+    session: str = "",
+    side: str = "",
+    ibkr_ready: bool = False,
 ) -> AlpacaPaperLane | None:
-    """Deterministically route a candidate to the matching ALPACA_LANE_PROFILES lane.
-
-    Precedence:
-    1. ``INVERSE_HEDGE_*`` or ``natr_pct <= 0.015`` (tight_near_lossless / exhaustion)
-       -> prefer ``ALPACA_PA3`` (``L3_AVWAP_TIGHT_LOCK``).
-    2. ``rvol_normalized >= 3.0`` or ``natr_pct > 0.030`` (wide_natr_adaptive / EP burst)
-       -> prefer ``ALPACA_PA1`` (``L1_ORB_BURST``).
-    3. Structural baseline (``0.015 < natr_pct <= 0.030`` / VCP / PEAD)
-       -> prefer ``ALPACA_PA2`` (``L2_STRUCTURAL_TREND``).
-
-    Falls back deterministically to the next configured lane whose daily drawdown
-    breaker allows entry; returns ``None`` if all lanes are unavailable or tripped.
-    """
+    """Select an available Alpaca lane; the IBKR adapter is handled by the paper planner."""
     if not lanes:
         return None
-    natr_d = _parse_optional_decimal(natr_pct)
-    rvol_d = _parse_optional_decimal(rvol_normalized)
-    is_inverse_hedge = origin.strip().upper().startswith("INVERSE_HEDGE_")
-
-    if not is_inverse_hedge and natr_d is None and rvol_d is None and fallback_index is not None:
-        lane_names = list(lanes.keys())
-        start = fallback_index % len(lane_names)
-        order = tuple(lane_names[start:] + lane_names[:start])
+    base = preferred_situation_lane_order(
+        origin=origin,
+        natr_pct=natr_pct,
+        rvol_normalized=rvol_normalized,
+        archetype=archetype,
+        conviction_stage=conviction_stage,
+        session=session,
+        side=side,
+        ibkr_ready=ibkr_ready,
+    )
+    if (
+        fallback_index is not None
+        and not archetype
+        and not conviction_stage
+        and not origin.strip().upper().startswith(("INVERSE_HEDGE_", "CONVICTION_INVERSE_HEDGE"))
+        and not (session.upper() == "OVERNIGHT" and side.upper() in ("SHORT", "SELL"))
+        and _parse_optional_decimal(natr_pct) is None
+        and _parse_optional_decimal(rvol_normalized) is None
+    ):
+        names = list(lanes)
+        start = fallback_index % len(names)
+        order = names[start:] + names[:start]
     else:
-        base = preferred_situation_lane_order(
-            origin=origin, natr_pct=natr_d, rvol_normalized=rvol_d
-        )
-        extras = tuple(k for k in lanes if k not in base)
-        order = base + extras
+        order = [*base, *(k for k in lanes if k not in base)]
+    return next(
+        (
+            lanes[k]
+            for k in order
+            if k != IBKR_PAPER_ACCOUNT and k in lanes and lanes[k].breaker.allow_entry()
+        ),
+        None,
+    )
 
-    for acct in order:
-        lane = lanes.get(acct)
-        if lane is not None and lane.breaker.allow_entry():
-            return lane
-    return None
+
+class PaperLaneEntryPlan(BaseModel):
+    """Paper-only, side-effect-free assignment priced on the actual tradable leg."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    account: str
+    lane_id: str
+    source_symbol: str
+    symbol: str
+    side: rk.Side
+    session: str
+    origin: str
+    archetype: str
+    conviction_stage: str | None
+    ref_price: Decimal
+    limit_price: Decimal
+    stop_price: Decimal
+    natr_pct: Decimal
+    min_trailing_pct: Decimal = Field(gt=0, le=rk.MAX_STOP_LOSS_PCT)
+    qty: int = Field(gt=0)
+    auto_leverage: conviction.AutoLeverageResolution | None
+    paper_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
+
+    def capped_notional_pct(self, base: Decimal) -> Decimal:
+        """Only Stage 2 can scale margin; never multiply ETF share count by its beta."""
+        lev = self.auto_leverage
+        if lev and lev.leverage_stage == "STAGE2_VOL_MARGIN":
+            return min(
+                _DEC_ONE, base * min(lev.leverage_factor, conviction.DEFAULT_MAX_MARGIN_LEVERAGE)
+            )
+        return base
+
+
+def _lane_exit_reserve_intact(
+    lane: AlpacaPaperLane | IbkrPaperAdapter,
+    now_s: float | None = None,
+) -> bool:
+    """Inspect the same sliding window as try_consume without spending a preview slot."""
+    now = time.time() if now_s is None else now_s
+    with lane._budget_lock:
+        rb = lane.rate_budget
+        used = sum(ts > now - 60 for ts in rb._timestamps)
+        return used < rb.max_rpm - rb.exit_reserve_rpm
+
+
+def _paper_lane_available(lane: AlpacaPaperLane | IbkrPaperAdapter, now_s: float) -> bool:
+    if lane.paper_only is not True or lane.live_execution_enabled is not False:
+        raise PermissionError(_NON_PAPER_REFUSAL)
+    return lane.breaker.allow_entry() and _lane_exit_reserve_intact(lane, now_s)
+
+
+def _paper_scanner_rows(
+    doc: Mapping[str, Any],
+    calibration: Mapping[str, float],
+    *,
+    rank_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Join current per-leg quotes to the PIT research rank, never to historical share counts."""
+    rows: dict[str, dict[str, Any]] = {}
+    for raw_entry in doc["entries"]:
+        row = dict(raw_entry)
+        # Never accept unverified leverage signals directly from raw mover entries.
+        row.pop("conviction_signal", None)
+        row.pop("conviction_leverage_ceiling", None)
+        rows[row["symbol"]] = row
+    macro = doc["macro_regime"]
+    raw_vix_level = _parse_optional_decimal(macro.get("stress_vix_level"))
+    vixy_pct = _parse_optional_decimal(macro.get("vix_proxy_daily_pct"))
+    inferred_stress_vix: Decimal | None = raw_vix_level
+    if inferred_stress_vix is None:
+        if vixy_pct is not None and vixy_pct >= Decimal("15"):
+            inferred_stress_vix = Decimal("30")
+        elif (vixy_pct is not None and vixy_pct >= Decimal("7.5")) or macro.get(
+            "vix_available"
+        ) is not True:
+            # Fail-closed <= 1.0x cap when verified stress is missing or VIXY spikes.
+            inferred_stress_vix = Decimal("25")
+    for sym, row in rows.items():
+        if row.get("min_trailing_pct") is None:
+            row["min_trailing_pct"] = calibration.get(sym)
+        if inferred_stress_vix is not None:
+            row["stress_vix_level"] = inferred_stress_vix
+        if "crash_detected" in macro:
+            row["crash_detected"] = macro["crash_detected"]
+    embedded_rank = doc.get("conviction_universe_rank")
+    rank_raw: Any = embedded_rank
+    from_separate_file = False
+    if rank_raw is None and rank_path is not None and rank_path.is_file():
+        rank_raw = json.loads(rank_path.read_text(encoding="utf-8"))
+        from_separate_file = True
+    if rank_raw is None:
+        return rows
+    rank = conviction.ConvictionUniverseRankV1.model_validate(rank_raw)
+    if (
+        not rank.paper_only
+        or rank.live_execution_enabled
+        or not rank.enforce_prewall
+        or rank.risk_kernel_sha256 != conviction.RISK_KERNEL_SHA256
+        or rank.unprotected_shares_count
+    ):
+        raise PermissionError("Refused non-paper or unverified pre-wall conviction universe")
+    conviction.validate_pit_timestamps(
+        as_of_ns=rank.generated_at_ns,
+        prewall_cutoff_date=rank.prewall_cutoff_date,
+        enforce_prewall=True,
+    )
+    scan_time = datetime.fromisoformat(doc["generated_at_utc"])
+    if scan_time.tzinfo is None:
+        raise ValueError("Scanner generated_at_utc must be timezone-aware")
+    scan_time_ns = int(scan_time.timestamp() * 1_000_000_000)
+    if rank.generated_at_ns > scan_time_ns:
+        if from_separate_file:
+            return rows
+        raise ValueError("Conviction universe was not available at scanner generation time")
+    if (
+        rank.ranked_count != len(rank.entries)
+        or len({e.symbol for e in rank.entries}) != rank.ranked_count
+    ):
+        raise ValueError("Inconsistent conviction universe count or duplicate source")
+    for entry in rank.entries:
+        prior = entry.leverage_resolution
+        conviction.validate_pit_timestamps(
+            as_of_ns=entry.as_of_ns,
+            sec_accepted_ns=entry.sec_accepted_ns,
+            prewall_cutoff_date=rank.prewall_cutoff_date,
+            enforce_prewall=True,
+        )
+        if (
+            entry.as_of_ns > rank.generated_at_ns
+            or entry.as_of_ns > scan_time_ns
+            or entry.symbol != prior.underlying_symbol
+            or entry.resolved_symbol != prior.resolved_symbol
+        ):
+            raise ValueError("Inconsistent conviction rank identity or generation")
+        row = rows.get(entry.symbol)
+        if row is None or not row.get("extreme_mover_eligible"):
+            continue
+        if not prior.entry_allowed or not prior.sized_shares:
+            row["extreme_mover_eligible"] = False
+            continue
+        # Rerun ADR-0035 at admission. A rank does not carry the original volatility
+        # target; use the signal schema default unless observed, never exceed its approved
+        # exposure. Its historical entry price, stop and share count are not executable.
+        row.update(
+            conviction_signal=conviction.ConvictionSignalInput.model_validate(
+                {
+                    "symbol": entry.symbol,
+                    "as_of_ns": entry.as_of_ns,
+                    "sec_accepted_ns": entry.sec_accepted_ns,
+                    "prewall_cutoff_date": rank.prewall_cutoff_date,
+                    "side": prior.requested_side,
+                    "research_conviction_score": entry.research_conviction_score,
+                    "thesis_horizon": entry.thesis_horizon,
+                    "archetype": entry.archetype,
+                    "entry_price": row["last_price"],
+                    "realized_vol_annual": row.get(
+                        "realized_vol_annual", prior.cost_model.realized_vol_annual
+                    ),
+                    "hold_days_estimate": prior.cost_model.hold_days_estimate,
+                    **(
+                        {"target_vol_annual": row["target_vol_annual"]}
+                        if "target_vol_annual" in row
+                        else {}
+                    ),
+                }
+            ),
+            conviction_stage=prior.leverage_stage,
+            conviction_leverage_ceiling=prior.leverage_factor,
+        )
+    return rows
+
+
+def resolve_lane_entry_plan(
+    lanes: dict[str, AlpacaPaperLane],
+    *,
+    symbol: str,
+    side: rk.Side,
+    session: str,
+    market_rows: Mapping[str, Mapping[str, Any]],
+    origin: str = "",
+    archetype: str = "",
+    conviction_stage: str | None = None,
+    signal: conviction.ConvictionSignalInput | None = None,
+    leverage_ceiling: Decimal | None = None,
+    ibkr: IbkrPaperAdapter | None = None,
+    ibkr_ready: bool = False,
+    symbol_lock: CrossLaneSymbolLock | None = None,
+    fallback_index: int | None = None,
+    now_s: float | None = None,
+    paper_only: bool = True,
+    live_execution_enabled: bool = False,
+) -> PaperLaneEntryPlan | None:
+    """Plan, never claim or consume RPM. Missing target-leg prices and blocked entries HOLD.
+
+    market_rows is keyed by instrument: a proxy must have its own price and calibration.
+    Only a validated research signal authorizes leverage; ordinary entries keep lane sizing.
+    """
+    if (
+        os.environ.get("LIVE_EXECUTION_ENABLED", "false").lower() != "false"
+        or paper_only is not True
+        or live_execution_enabled is not False
+        or (
+            ibkr is not None
+            and (ibkr.paper_only is not True or ibkr.live_execution_enabled is not False)
+        )
+        or any(
+            acct not in ALPACA_LANE_PROFILES or lane.account != acct for acct, lane in lanes.items()
+        )
+    ):
+        raise PermissionError(_NON_PAPER_REFUSAL)
+    now = time.time() if now_s is None else now_s
+    if not math.isfinite(now) or now < 0:
+        raise ValueError("Paper assignment requires a finite non-negative clock")
+    available = {k: v for k, v in lanes.items() if _paper_lane_available(v, now)}
+    if session not in SESSIONS_24X5:
+        return None
+    source = symbol.strip().upper()
+    target, effective_side = source, side
+    overnight_short = session == "OVERNIGHT" and side == "SHORT"
+    direct_etb = (
+        origin == "DIRECT_SHORT_ETB"
+        or (signal is not None and signal.etb_available)
+        or _verified_etb(market_rows.get(source, {}))
+    )
+    max_margin = (
+        conviction.DEFAULT_MAX_MARGIN_LEVERAGE if leverage_ceiling is None else leverage_ceiling
+    )
+    use_ibkr = bool(
+        overnight_short
+        and direct_etb
+        and preferred_situation_lane_order(
+            origin=origin, archetype=archetype, session=session, side=side, ibkr_ready=ibkr_ready
+        )[0]
+        == IBKR_PAPER_ACCOUNT
+        and ibkr is not None
+        and ibkr.port == 4002
+        and _paper_lane_available(ibkr, now)
+    )
+    prefer_proxy = not use_ibkr and (
+        overnight_short
+        or conviction_stage
+        not in (
+            "STAGE2_VOL_MARGIN",
+            "UNLEVERED_DELEVERED",
+        )
+    )
+    if signal is not None:
+        if not signal.enforce_prewall or signal.live_execution_enabled or not signal.paper_only:
+            raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
+        if (signal.symbol, signal.side, signal.session) != (source, side, session):
+            raise ValueError("Conviction signal does not match requested symbol, side and session")
+        decision = conviction.resolve_two_stage_auto_leverage(
+            signal, prefer_etf_proxy=prefer_proxy, max_margin_leverage=max_margin
+        )
+        target, effective_side = decision.resolved_symbol, decision.effective_side
+        conviction_stage = decision.leverage_stage
+        archetype = archetype or signal.archetype
+        if target != source:
+            origin = f"INVERSE_HEDGE_{target}" if side == "SHORT" else "CONVICTION_LEVERAGED_ENTRY"
+    if effective_side == "SHORT" and overnight_short and not use_ibkr:
+        # Without an approved proxy for this thesis, don't apply its sizing to a different
+        # instrument. Ordinary ETB shorts may use the pre-existing unlevered hedge route.
+        if signal is not None:
+            return None
+        choice = select_short_or_inverse_fallback(
+            source, market_regime=-1, borrow_meta=dict(market_rows.get(source, {})), session=session
+        )
+        if choice is None:
+            return None
+        target, effective_side, origin = choice
+    if effective_side == "SHORT" and not direct_etb:
+        return None
+    row = market_rows.get(target)
+    if row is None or (row.get("session") and row["session"] != session):
+        return None
+    price = _parse_optional_decimal(row.get("last_price"))
+    if price is None or price <= 0:
+        return None
+    if symbol_lock is not None and {source, target}.intersection(symbol_lock.snapshot()):
+        return None
+    raw_natr = row.get("natr_pct")
+    if raw_natr is None and signal is not None:
+        if target != source:
+            return None  # Never apply the underlying NATR to a different instrument.
+        raw_natr = signal.natr_pct
+    natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
+    if use_ibkr and ibkr is not None:
+        ibkr_equity = ibkr.verified_equity()
+        if ibkr_equity is None or ibkr_equity <= 0:
+            return None
+        account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
+        equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
+    else:
+        lane = select_situation_lane(
+            available,
+            origin=origin,
+            archetype=archetype,
+            conviction_stage=conviction_stage,
+            session=session,
+            side=effective_side,
+            ibkr_ready=ibkr_ready,
+            natr_pct=raw_natr,
+            rvol_normalized=row.get("rvol_normalized", row.get("rvol")),
+            fallback_index=fallback_index,
+        )
+        if lane is None:
+            return None
+        account, lane_id, venue = lane.account, lane.profile["lane_id"], lane.venue_profile
+        equity, risk_pct, notional = (
+            lane.start_equity,
+            lane.profile["risk_per_trade_pct"],
+            lane.profile["max_notional_pct"],
+        )
+    _, schedule = eng.select_pooled_trailing_schedule(natr)
+    prof = eng.get_session_protection_profile(session, schedule)
+    collar = RTH_ENTRY_COLLAR_PCT if session == "RTH" else prof.limit_collar_pct
+    limit = eng.compute_collared_entry_limit_price(price, effective_side, collar)
+    spec = eng.compute_non_noise_min_trail_spec(
+        symbol=target,
+        side=effective_side,
+        entry_price=limit,
+        session=session,
+        natr_pct=natr,
+        spread_bps=row["spread_bps"] if row.get("spread_bps") is not None else Decimal("5"),
+        archetype=archetype,
+        venue_profile=venue,
+        calibrated_min_trailing_pct=row.get("min_trailing_pct"),
+    )
+    trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
+    leverage = None
+    notional *= prof.max_notional_scale
+    if signal is not None:
+        leverage = conviction.resolve_two_stage_auto_leverage(
+            signal.model_copy(
+                update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
+            ),
+            prefer_etf_proxy=prefer_proxy,
+            max_margin_leverage=max_margin,
+            base_trail_pct=trail,
+            risk_per_trade_pct=risk_pct,
+            max_notional_pct=notional,
+        )
+        if leverage_ceiling is not None and leverage.leverage_factor > leverage_ceiling:
+            return None
+        trail = leverage.beta_scaled_trailing_pct
+    stop = rk.compute_capped_stop_price(
+        limit,
+        effective_side,
+        desired_stop=leverage.rule_612_stop_price if leverage else None,
+        max_loss_pct=prof.initial_max_loss_pct,
+    )
+    qty = (
+        leverage.sized_shares
+        if leverage
+        else rk.size_position_by_risk(
+            equity=equity,
+            entry_price=limit,
+            stop_price=stop,
+            risk_per_trade_pct=risk_pct,
+            max_notional_pct=notional,
+        )
+    )
+    if qty < 1:
+        return None
+    return PaperLaneEntryPlan(
+        account=account,
+        lane_id=lane_id,
+        source_symbol=source,
+        symbol=target,
+        side=effective_side,
+        session=session,
+        origin=origin,
+        archetype=archetype,
+        conviction_stage=conviction_stage,
+        ref_price=price,
+        limit_price=limit,
+        stop_price=stop,
+        min_trailing_pct=trail,
+        natr_pct=natr,
+        qty=qty,
+        auto_leverage=leverage,
+    )
 
 
 @dataclass
@@ -1776,6 +2205,7 @@ class AlpacaPaperLane:
         lineage_parent_id: str | None = None,
         lineage_depth: int = 0,
         macro_regime: int | None = None,
+        entry_plan: PaperLaneEntryPlan | None = None,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -1785,6 +2215,18 @@ class AlpacaPaperLane:
         HOLD: it returns ``None`` before the symbol lock, the rate budget and the ledger.
         """
         self.assert_integrity()
+        if entry_plan is not None:
+            if self.environment != "PAPER":
+                raise PermissionError(_NON_PAPER_REFUSAL)
+            if (
+                entry_plan.account,
+                entry_plan.symbol,
+                entry_plan.side,
+                entry_plan.ref_price,
+                entry_plan.session,
+                entry_plan.natr_pct,
+            ) != (self.account, symbol.strip().upper(), side, ref_price, session, natr_pct):
+                raise ValueError("Paper assignment no longer matches the entry")
         authority: EntryAuthority = (
             "OWNER_LINEAGE" if entry_authority == "OWNER_LINEAGE" else "AUTONOMOUS"
         )
@@ -1804,6 +2246,8 @@ class AlpacaPaperLane:
             or not self.breaker.allow_entry()
         ):
             return None
+        if entry_plan and entry_plan.auto_leverage and origin.startswith("INVERSE_HEDGE_"):
+            annual_borrow_rate = entry_plan.auto_leverage.cost_model.annual_expense_rate
         if origin.startswith("INVERSE_HEDGE_") and (
             annual_borrow_rate is None or prior_close is None
         ):
@@ -1819,32 +2263,43 @@ class AlpacaPaperLane:
                 f"rth_entry_collar_pct out of [0, {MAX_RTH_ENTRY_COLLAR_PCT}]: {rth_collar}"
             )
         sym = symbol.strip().upper()
-        if not self.symbol_lock.try_claim(sym, self.account):
-            return None
-        ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
-        with self._budget_lock:
-            allowed_rpm = self.rate_budget.try_consume(ts_s, is_exit=False)
-        if not allowed_rpm:
-            self.symbol_lock.release(sym, self.account)
-            return None
-
         _, sp_map = eng.select_pooled_trailing_schedule(natr_pct)
         prof = eng.get_session_protection_profile(session, sp_map)
         is_ext = session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else rth_collar
         lim_d = eng.compute_collared_entry_limit_price(ref_price, side, entry_collar)
         # Preserve the immutable 2% cap even at the worst permitted entry fill.
-        stop_d = rk.compute_capped_stop_price(lim_d, side, max_loss_pct=prof.initial_max_loss_pct)
+        if entry_plan is not None and lim_d != entry_plan.limit_price:
+            raise ValueError("Paper assignment has a different collared limit")
+        stop_d = rk.compute_capped_stop_price(
+            lim_d,
+            side,
+            desired_stop=entry_plan.stop_price if entry_plan else None,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
+        notional = self.profile["max_notional_pct"]
+        if entry_plan:
+            notional = entry_plan.capped_notional_pct(notional)
         qty = rk.size_position_by_risk(
             equity=self.start_equity,
             entry_price=lim_d,
             stop_price=stop_d,
             risk_per_trade_pct=self.profile["risk_per_trade_pct"],
-            max_notional_pct=self.profile["max_notional_pct"],
+            max_notional_pct=notional,
         )
+        if entry_plan is not None:
+            qty = min(qty, entry_plan.qty)
         if max_qty is not None:
             qty = min(qty, max_qty)
         if qty < 1:
+            return None
+
+        if not self.symbol_lock.try_claim(sym, self.account):
+            return None
+        ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
+        with self._budget_lock:
+            allowed_rpm = self.rate_budget.try_consume(ts_s, is_exit=False)
+        if not allowed_rpm:
             self.symbol_lock.release(sym, self.account)
             return None
 
@@ -1887,13 +2342,14 @@ class AlpacaPaperLane:
             lineage_depth,
             qty,
             macro_regime,
+            entry_plan.model_dump_json() if entry_plan else None,
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
             "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
             "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,lineage_root_id,"
-            "lineage_parent_id,lineage_depth,entry_qty,macro_regime) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "lineage_parent_id,lineage_depth,entry_qty,macro_regime,strategy_assignment) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if self._batch_conn is not None:
             self._batch_conn.execute(entry_sql, entry_params)
@@ -2509,10 +2965,15 @@ class IbkrPaperAdapter:
         origin: str = "AUTO_ENTRY",
         now_s: float | None = None,
         is_exit: bool = False,
+        entry_plan: PaperLaneEntryPlan | None = None,
         risk_per_trade_pct: Decimal = Decimal("0.0050"),
         max_notional_pct: Decimal = Decimal("0.20"),
     ) -> dict[str, Any] | None:
-        """Build a fail-closed, rate-budgeted 24/5 IBKR :4002 order plan (`paper_only=True`)."""
+        """Build the native protected IBKR paper order spec.
+
+        A situation assignment is a preview: there is no submitter or acknowledgement
+        to own its lock. The legacy burst API reserves its own symbol and RPM slot.
+        """
         if not self.paper_only or self.live_execution_enabled:
             raise PermissionError("IBKR live execution prohibited; paper_only=True required.")
         if self.port in eng.FORBIDDEN_LIVE_IBKR_PORTS or self.port not in (4002, 7497):
@@ -2537,21 +2998,44 @@ class IbkrPaperAdapter:
         max_not_d = _to_finite_decimal(max_notional_pct, "max_notional_pct")
         if risk_d <= _DEC_ZERO or max_not_d <= _DEC_ZERO:
             raise ValueError("risk_per_trade_pct and max_notional_pct must be positive")
-        if not is_exit and not self.symbol_lock.try_claim(sym, IBKR_PAPER_ACCOUNT):
+        if entry_plan is not None and (
+            is_exit
+            or not self.is_gateway_ready()
+            or (
+                entry_plan.account,
+                entry_plan.symbol,
+                entry_plan.side,
+                entry_plan.ref_price,
+                entry_plan.session,
+                entry_plan.natr_pct,
+            )
+            != (IBKR_PAPER_ACCOUNT, sym, side, ref_d, session, natr_d)
+        ):
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
-        with self._budget_lock:
-            allowed = self.rate_budget.try_consume(ts_s, is_exit=is_exit)
-        if not allowed:
-            if not is_exit:
-                self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
-            return None
+        if entry_plan is not None:
+            if sym in self.symbol_lock.snapshot() or not _paper_lane_available(self, ts_s):
+                return None
+        else:
+            if not is_exit and not self.symbol_lock.try_claim(sym, IBKR_PAPER_ACCOUNT):
+                return None
+            with self._budget_lock:
+                allowed = self.rate_budget.try_consume(ts_s, is_exit=is_exit)
+            if not allowed:
+                if not is_exit:
+                    self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
+                return None
         sched, sp_map = eng.select_pooled_trailing_schedule(natr_d)
         prof = eng.get_session_protection_profile(session, sp_map)
         is_ext = session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
-        stop_d = rk.compute_capped_stop_price(lim_d, side, max_loss_pct=prof.initial_max_loss_pct)
+        stop_d = rk.compute_capped_stop_price(
+            lim_d,
+            side,
+            desired_stop=entry_plan.stop_price if entry_plan else None,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
         stop_lim_d = (
             eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             if is_ext
@@ -2562,10 +3046,14 @@ class IbkrPaperAdapter:
             entry_price=lim_d,
             stop_price=stop_d,
             risk_per_trade_pct=risk_d,
-            max_notional_pct=max_not_d * prof.max_notional_scale,
+            max_notional_pct=entry_plan.capped_notional_pct(max_not_d * prof.max_notional_scale)
+            if entry_plan
+            else max_not_d * prof.max_notional_scale,
         )
+        if entry_plan is not None:
+            qty = min(qty, entry_plan.qty)
         if qty < 1:
-            if not is_exit:
+            if not is_exit and entry_plan is None:
                 self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
             return None
         tags = [f"SESSION={session}"]
@@ -2585,6 +3073,7 @@ class IbkrPaperAdapter:
             "session": session,
             "origin": origin,
             "is_exit": is_exit,
+            **({"plan_only": True} if entry_plan is not None else {}),
             "trailing_schedule": sched,
             "entry_order_type": "LIMIT" if (is_ext or not is_exit) else "MARKET",
             "limit_price": float(lim_d),
@@ -2658,15 +3147,66 @@ class IbkrPaperAdapter:
         persist_tca_record_duckdb(self.duckdb_path, record)
         return record
 
-    def is_gateway_ready(self) -> bool:
-        """Return True iff the IBKR :4002 status manifest confirms a verified live handshake."""
+    def _read_verified_status_doc(
+        self,
+        *,
+        max_age_secs: float = 300.0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any] | None:
         if not self.status_path.is_file():
-            return False
+            return None
         try:
             doc = json.loads(self.status_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return False
-        return isinstance(doc, dict) and doc.get("ready") is True
+            return None
+        if not isinstance(doc, dict) or doc.get("ready") is not True:
+            return None
+        if doc.get("paper_only") is False or doc.get("live_execution_enabled") is True:
+            return None
+        if doc.get("account_alias") != IBKR_PAPER_ACCOUNT:
+            return None
+        if doc.get("endpoint") != f"ibkr://127.0.0.1:{self.port}":
+            return None
+        raw_ts = doc.get("generated_at_utc")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            return None
+        try:
+            gen_dt = datetime.fromisoformat(raw_ts)
+        except ValueError:
+            return None
+        if gen_dt.tzinfo is None:
+            return None
+        ref_now = now_utc or datetime.now(UTC)
+        age_s = (ref_now - gen_dt).total_seconds()
+        if age_s < -5.0 or age_s > max_age_secs:
+            return None
+        return doc
+
+    def verified_equity(
+        self,
+        *,
+        max_age_secs: float = 300.0,
+        now_utc: datetime | None = None,
+    ) -> Decimal | None:
+        """Return positive broker-verified IBKR DU equity from health status, else None."""
+        doc = self._read_verified_status_doc(max_age_secs=max_age_secs, now_utc=now_utc)
+        if doc is None:
+            return None
+        eq_d = _parse_optional_decimal(doc.get("equity"))
+        if eq_d is None or eq_d <= _DEC_ZERO:
+            return None
+        return eq_d
+
+    def is_gateway_ready(
+        self,
+        *,
+        max_age_secs: float = 300.0,
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Return True iff the IBKR :4002 status manifest confirms a fresh DU handshake."""
+        return (
+            self._read_verified_status_doc(max_age_secs=max_age_secs, now_utc=now_utc) is not None
+        )
 
     def order_handle_spec(
         self,
@@ -2899,64 +3439,144 @@ class PaperFarmCoordinator:
             synced[IBKR_PAPER_ACCOUNT] = self.ibkr.write_status(gateway_ready=ibkr_gateway_ready)
         return synced
 
+    def route_situations(
+        self,
+        item: Mapping[str, Any],
+        market_rows: Mapping[str, Mapping[str, Any]],
+        *,
+        macro_regime: int,
+        session: str,
+        fallback_index: int | None = None,
+        ibkr_ready: bool = False,
+        now_s: float | None = None,
+    ) -> PaperLaneEntryPlan | None:
+        """Resolve a scanner row and its tradable quote before selecting an account."""
+        if self.environment != "PAPER" or self.autonomous_opt_in:
+            raise PermissionError(_NON_PAPER_REFUSAL)
+        source = str(item.get("symbol") or "").strip().upper()
+        if not source or item.get("extreme_mover_eligible") is False:
+            return None
+        route = select_short_or_inverse_fallback(
+            source,
+            market_regime=macro_regime,
+            borrow_meta=dict(item),
+            session=session,
+            ibkr_ready=ibkr_ready,
+        )
+        if route is None:
+            return None
+        target, side, origin = route
+        if target != source and source in self.symbol_lock.snapshot():
+            return None  # An inverse substitution must not bypass ownership of the underlying.
+        signal = None
+        if item.get("conviction_signal") is not None:
+            raw = conviction.ConvictionSignalInput.model_validate(item["conviction_signal"])
+            requested = "SHORT" if target != source else side
+            if raw.symbol != source or raw.side != requested:
+                return None
+            # Keep the PIT research evidence, but never its stale session, regime or ETB.
+            signal = conviction.ConvictionSignalInput.model_validate(
+                raw.model_dump()
+                | {
+                    "session": session,
+                    "macro_regime": macro_regime,
+                    "etb_available": origin == "DIRECT_SHORT_ETB",
+                    "stress_vix_level": item.get("stress_vix_level", raw.stress_vix_level),
+                    "crash_detected": raw.crash_detected or item.get("crash_detected") is True,
+                }
+            )
+            target, side = source, signal.side
+        setup_arch = str(item.get("setup_archetype") or "").strip()
+        explicit_arch = str(item.get("archetype") or "").strip()
+        potential_cat = str(item.get("potential_category") or "").strip()
+        generic_tags = frozenset(
+            {"EXTREME_REVERSAL", "CRASH_ALIGNMENT", "HIDDEN_VOL_ACCUM", "PEAK_REVERSAL"}
+        )
+        if explicit_arch:
+            resolved_archetype = explicit_arch
+        elif setup_arch and setup_arch.upper() not in generic_tags:
+            resolved_archetype = setup_arch
+        else:
+            resolved_archetype = potential_cat or setup_arch
+        plan = resolve_lane_entry_plan(
+            self.lanes,
+            symbol=target,
+            side=side,
+            session=session,
+            origin=origin,
+            archetype=resolved_archetype,
+            conviction_stage=item.get("conviction_stage"),
+            signal=signal,
+            leverage_ceiling=_to_finite_decimal(
+                item["conviction_leverage_ceiling"], "conviction_leverage_ceiling"
+            )
+            if item.get("conviction_leverage_ceiling") is not None
+            else None,
+            ibkr=self.ibkr,
+            ibkr_ready=ibkr_ready,
+            symbol_lock=self.symbol_lock,
+            fallback_index=fallback_index,
+            market_rows=market_rows,
+            now_s=now_s,
+        )
+
+        return (
+            plan.model_copy(update={"source_symbol": source}) if plan and target != source else plan
+        )
+
     def dispatch_movers(
         self, entries: list[dict[str, Any]], *, macro_regime: int, session: str
     ) -> list[dict[str, Any]]:
-        """Route extreme movers across PA1/PA2/PA3 via situation-aware profile matching."""
+        """Dispatch protected Alpaca entries; the IBKR adapter only prepares order plans."""
+        if self.environment != "PAPER":
+            raise PermissionError(_NON_PAPER_REFUSAL)
+        rows = {str(item.get("symbol", "")).strip().upper(): item for item in entries}
+        ibkr_ready = session == "OVERNIGHT" and self.ibkr.is_gateway_ready()
         routed: list[dict[str, Any]] = []
-        if not self.lanes:
-            return routed
         for idx, item in enumerate(entries):
-            sym = str(item.get("symbol", "")).strip().upper()
-            px = Decimal(str(item.get("last_price") or "0"))
-            if not sym or px <= _DEC_ZERO or item.get("extreme_mover_eligible") is False:
-                continue
-            choice = select_short_or_inverse_fallback(
-                sym, market_regime=macro_regime, borrow_meta=item, session=session
-            )
-            if choice is None:
-                continue
-            target_sym, side, origin = choice
-            target = item
-            if target_sym != sym:
-                target = next((e for e in entries if e.get("symbol") == target_sym), {})
-                px = Decimal(str(target.get("last_price") or "0"))
-                if px <= 0:
-                    continue
-            rvol = (
-                target.get("rvol_normalized")
-                if target.get("rvol_normalized") is not None
-                else target.get("rvol")
-            )
-            lane = select_situation_lane(
-                self.lanes,
-                origin=origin,
-                natr_pct=target.get("natr_pct"),
-                rvol_normalized=rvol,
-                fallback_index=idx,
-            )
-            if lane is None:
-                continue
-            natr_d = _parse_optional_decimal(target.get("natr_pct"))
-            res = lane.submit_guarded_entry(
-                symbol=target_sym,
-                side=side,
-                ref_price=px,
-                natr_pct=natr_d if natr_d is not None and natr_d >= _DEC_ZERO else Decimal("0.015"),
+            plan = self.route_situations(
+                item,
+                rows,
+                macro_regime=macro_regime,
                 session=session,
-                origin=origin,
-                overnight_tradable=target.get("overnight_tradable") is True,
-                prior_close=Decimal(str(target["prior_close"]))
-                if target.get("prior_close")
-                else None,
-                annual_borrow_rate=(
-                    Decimal(str(target["annual_borrow_rate"]))
-                    if target.get("annual_borrow_rate") is not None
-                    else None
-                ),
+                fallback_index=idx,
+                ibkr_ready=ibkr_ready,
             )
+            if plan is None:
+                continue
+            target = rows[plan.symbol]
+            if plan.account == IBKR_PAPER_ACCOUNT:
+                res = self.ibkr.plan_guarded_order(
+                    symbol=plan.symbol,
+                    side=plan.side,
+                    ref_price=plan.ref_price,
+                    session=session,
+                    origin=plan.origin,
+                    natr_pct=plan.natr_pct,
+                    entry_plan=plan,
+                )
+            else:
+                res = self.lanes[plan.account].submit_guarded_entry(
+                    symbol=plan.symbol,
+                    side=plan.side,
+                    ref_price=plan.ref_price,
+                    natr_pct=plan.natr_pct,
+                    session=session,
+                    origin=plan.origin,
+                    entry_plan=plan,
+                    overnight_tradable=target.get("overnight_tradable") is True,
+                    prior_close=_parse_optional_decimal(target.get("prior_close")),
+                    annual_borrow_rate=_parse_optional_decimal(target.get("annual_borrow_rate")),
+                )
             if res is not None:
-                routed.append(res | {"account": lane.account, "lane_id": lane.profile["lane_id"]})
+                routed.append(
+                    res
+                    | {
+                        "account": plan.account,
+                        "lane_id": plan.lane_id,
+                        "strategy_assignment": plan.model_dump(mode="json"),
+                    }
+                )
         return routed
 
     def dispatch_high_throughput(
@@ -3185,6 +3805,66 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
             for acct, lane in self.lanes.items()
             if account in ("ALL", acct)
         }
+
+    def dispatch_movers(
+        self, entries: list[dict[str, Any]], *, macro_regime: int, session: str
+    ) -> list[dict[str, Any]]:
+        """Keep scanner entries on the existing live tier gate, never on a paper entry plan."""
+        routed: list[dict[str, Any]] = []
+        if not self.lanes:
+            return routed
+        for idx, item in enumerate(entries):
+            sym = str(item.get("symbol", "")).strip().upper()
+            px = Decimal(str(item.get("last_price") or "0"))
+            if not sym or px <= _DEC_ZERO or item.get("extreme_mover_eligible") is False:
+                continue
+            choice = select_short_or_inverse_fallback(
+                sym, market_regime=macro_regime, borrow_meta=item, session=session
+            )
+            if choice is None:
+                continue
+            target_sym, side, origin = choice
+            target = item
+            if target_sym != sym:
+                target = next((e for e in entries if e.get("symbol") == target_sym), {})
+                px = Decimal(str(target.get("last_price") or "0"))
+                if px <= 0:
+                    continue
+            rvol = (
+                target.get("rvol_normalized")
+                if target.get("rvol_normalized") is not None
+                else target.get("rvol")
+            )
+            lane = select_situation_lane(
+                self.lanes,
+                origin=origin,
+                natr_pct=target.get("natr_pct"),
+                rvol_normalized=rvol,
+                fallback_index=idx,
+            )
+            if lane is None:
+                continue
+            natr_d = _parse_optional_decimal(target.get("natr_pct"))
+            res = lane.submit_guarded_entry(
+                symbol=target_sym,
+                side=side,
+                ref_price=px,
+                natr_pct=natr_d if natr_d is not None and natr_d >= _DEC_ZERO else Decimal("0.015"),
+                session=session,
+                origin=origin,
+                overnight_tradable=target.get("overnight_tradable") is True,
+                prior_close=Decimal(str(target["prior_close"]))
+                if target.get("prior_close")
+                else None,
+                annual_borrow_rate=(
+                    Decimal(str(target["annual_borrow_rate"]))
+                    if target.get("annual_borrow_rate") is not None
+                    else None
+                ),
+            )
+            if res is not None:
+                routed.append(res | {"account": lane.account, "lane_id": lane.profile["lane_id"]})
+        return routed
 
     def dispatch_high_throughput(
         self,
