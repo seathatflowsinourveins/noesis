@@ -2860,3 +2860,71 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
     # 4. Invalid mode rejected fail-closed with exit code 2
     res_bad = _run_login("invalid-mode", "--dry-run")
     assert res_bad.returncode == 2
+
+
+def test_windows_claude_lane_handles_with_plugins_and_args(tmp_path: Path) -> None:
+    """Verify [windows] claude-lane avoids PowerShell @({{args}}) ParserError on --with-plugins."""
+    import sys
+    import textwrap
+
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    assert "@({{args}})" not in just_text
+
+    marker = (
+        "[windows]\n"
+        "[positional-arguments]\n"
+        '[script("uv", "run", "--no-sync", "python")]\n'
+        "claude-lane lane *args:\n"
+    )
+    start = just_text.index(marker) + len(marker)
+    end = just_text.index("\n# Launch Claude Code with opt-in", start)
+    script_body = textwrap.dedent(just_text[start:end])
+
+    script_file = tmp_path / "win_claude_lane.py"
+    script_file.write_text(script_body, encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude_stub = bin_dir / "claude"
+    claude_stub.write_text(
+        f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    claude_stub.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+
+    def _run_lane(*cli_args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(script_file), *cli_args],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    res_tv = _run_lane("tv", "--with-plugins", "-p", "hello")
+    assert res_tv.returncode == 0, res_tv.stdout + res_tv.stderr
+    assert json.loads(res_tv.stdout.strip()) == [
+        "--mcp-config",
+        ".claude/mcp-lanes/tv.mcp.json",
+        ".claude/mcp-lanes/research-plugins.mcp.json",
+        "--strict-mcp-config",
+        "-p",
+        "hello",
+    ]
+
+    res_res = _run_lane("research", "--with-plugins", "--help")
+    assert res_res.returncode == 0, res_res.stdout + res_res.stderr
+    assert json.loads(res_res.stdout.strip()) == [
+        "--mcp-config",
+        ".claude/mcp-lanes/research-plugins.mcp.json",
+        "--strict-mcp-config",
+        "--help",
+    ]
+
+    res_bad = _run_lane("invalid-lane")
+    assert res_bad.returncode == 2
+    assert "Unknown lane" in res_bad.stderr

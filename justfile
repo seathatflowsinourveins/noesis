@@ -1750,8 +1750,40 @@ claude-lane lane *args:
 
 # Launch Claude Code strictly scoped to a compounding lane MCP profile (--strict-mcp-config, optional --with-plugins, ADR-0033)
 [windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
 claude-lane lane *args:
-    $ErrorActionPreference = 'Stop'; $map = @{ sim = 'sim'; 'sim-backtest' = 'sim'; paper = 'paper'; tv = 'tv'; 'half-auto-tv' = 'tv'; live = 'gate'; gate = 'gate'; research = 'research-plugins'; 'research-plugins' = 'research-plugins' }; if (-not $map.ContainsKey('{{lane}}')) { throw "Unknown lane '{{lane}}' (expected: sim, paper, tv, live, gate, research)" }; $cfgs = @(".claude/mcp-lanes/$($map['{{lane}}']).mcp.json"); $rawArgs = @({{args}}); $passArgs = @(); foreach ($a in $rawArgs) { if ($a -eq '--with-plugins') { $cfgs += '.claude/mcp-lanes/research-plugins.mcp.json' } else { $passArgs += $a } }; & claude --mcp-config @cfgs --strict-mcp-config @passArgs; exit $LASTEXITCODE
+    import pathlib, shutil, subprocess, sys
+    lane_map = {
+        "sim": "sim",
+        "sim-backtest": "sim",
+        "paper": "paper",
+        "tv": "tv",
+        "half-auto-tv": "tv",
+        "live": "gate",
+        "gate": "gate",
+        "research": "research-plugins",
+        "research-plugins": "research-plugins",
+    }
+    lane = sys.argv[1]
+    if lane not in lane_map:
+        sys.stderr.write(f"Unknown lane '{lane}' (expected: sim, paper, tv, live, gate, research)\n")
+        raise SystemExit(2)
+    exe = shutil.which("claude.exe") or shutil.which("claude")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    cfgs = [f".claude/mcp-lanes/{lane_map[lane]}.mcp.json"]
+    pass_args = []
+    for arg in sys.argv[2:]:
+        if arg == "--with-plugins":
+            plugin_cfg = ".claude/mcp-lanes/research-plugins.mcp.json"
+            if plugin_cfg not in cfgs:
+                cfgs.append(plugin_cfg)
+        else:
+            pass_args.append(arg)
+    raise SystemExit(
+        subprocess.run([exe, "--mcp-config", *cfgs, "--strict-mcp-config", *pass_args], check=False).returncode
+    )
 
 # Launch Claude Code with opt-in read-only/paper research MCP plugins (deduplicating sim.mcp.json + research-plugins.mcp.json; ADR-0033 R7)
 [unix]
