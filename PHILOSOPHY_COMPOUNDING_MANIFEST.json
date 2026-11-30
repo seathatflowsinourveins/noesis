@@ -71,6 +71,9 @@
         {"tier": 4, "name": "LOCK_AT_3R_OR_CLIMAX", "trigger": "+3.0R_or_parabolic_climax", "floor": "+2.35R"}
       ],
       "auto_reverse": "flatten_first_climax_reverse",
+      "oversold_and_peak_climax_reversal": "causal_vwap_stretch_rvol_reversal_flatten_or_in_leg",
+      "below_entry_adverse_cut": "causal_pre_tier1_adverse_threshold_bounded_within_rule_612",
+      "per_symbol_ultra_liquid_min_trail": "preholdout_natr_spread_calibrated_rule_612_clamped",
       "reentry_cooldown_secs": 60
     },
     "immutable_risk_kernel": {
@@ -222,13 +225,19 @@
         "Z:\\sota-data\\manifests\\historical_extreme_mover_calibration.duckdb",
         "Z:\\sota-data\\manifests\\starred_frontier_landscape_manifest.json",
         "Z:\\sota-data\\manifests\\prewall_h109_falsification_dossier.json",
+        "Z:\\sota-data\\manifests\\h119_prewall_dossier.json",
+        "Z:\\sota-data\\manifests\\h120_prewall_dossier.json",
         "Z:\\sota-data\\manifests\\sim_tod_rvol_prewall_study.json",
+        "Z:\\sota-data\\manifests\\persymbol_e2e_2020_2026_manifest.json",
+        "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
+        "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
         "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json"
       ],
       "e2e_verification_gates": [
         "just test tests/test_core_engine.py",
         "just test tests/test_starred_frontier_landscape.py",
         "just test tests/test_prewall_h109.py",
+        "just test tests/test_h120_study.py",
         "just test tests/test_extreme_mover_calibration.py",
         "just test tests/test_nonstop_compounding_loop.py",
         "just z3",
@@ -380,6 +389,33 @@
     }
   },
   "cross_cutting_compounding_layer": {
+    "multi_hour_compounding_orchestrator": {
+      "script": "scripts/run_nonstop_compounding_loop.py",
+      "scheduler_authority": "systemd_timer_and_dagster",
+      "stages": [
+        "stage_1_early_mover_pit_calibration",
+        "stage_2_dual_flywheel_reflection",
+        "stage_3_live_paper_tv_heartbeat",
+        "stage_4_parity_and_workflow_refresh"
+      ],
+      "auto_refreshed_manifests": [
+        "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
+        "Z:\\sota-data\\manifests\\persymbol_e2e_2020_2026_manifest.json",
+        "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
+        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json"
+      ],
+      "upstream_tracking_propagation": {
+        "optuna_storage_env": "TIER0_OPTUNA_STORAGE",
+        "mlflow_tracking_uri": "http://127.0.0.1:5000",
+        "upstream_organizations": [
+          "alpacahq/alpaca-py",
+          "nautechsystems/nautilus_trader",
+          "ml4t",
+          "skfolio",
+          "tradermonty/claude-trading-skills"
+        ]
+      }
+    },
     "experiment_ledger": {"tool": "mlflow", "url": "http://127.0.0.1:5000/"},
     "execution_ledgers": {"tool": "duckdb", "root": "Z:\\sota-data\\manifests", "sql_ui": "http://127.0.0.1:4213/"},
     "memory_and_lessons": {"tool": "xerj", "url": "http://127.0.0.1:9200/"},

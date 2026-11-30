@@ -44,6 +44,11 @@ STATUS_FILENAME = "nonstop_compounding_loop_status.json"
 LOCK_REL_PATH = Path("state") / "nonstop_compounding_loop.lock"
 HISTORICAL_CALIBRATION_FILENAME = "historical_extreme_mover_calibration_manifest.json"
 PREWALL_CALIBRATION_FILENAME = "prewall_early_mover_calibration_manifest.json"
+TCA_PARITY_FILENAME = "tca_parity_reconciliation_manifest.json"
+PERSYMBOL_MANIFEST_FILENAME = "persymbol_e2e_2020_2026_manifest.json"
+WORKFLOW_1000RPM_FILENAME = "1000rpm_lossless_workflow_manifest.json"
+OPTUNA_DB_REL_PATH = Path("tier0-sota-state") / "mlflow" / "optuna.db"
+DEFAULT_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
 DEFAULT_INTERVAL_SECS = 7200
 DEFAULT_CALIBRATION_TRIALS = 24
 DEFAULT_SUBPROCESS_TIMEOUT_SECS = 1800
@@ -333,14 +338,52 @@ def _probe_local_http_service(url: str, timeout_secs: float = 1.5) -> dict[str, 
         conn.close()
 
 
+def _resolve_optuna_mlflow_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Resolve Optuna SQLite & loopback MLflow URI for subprocesses without leaking $HOME paths."""
+    source = os.environ if env is None else env
+    extra: dict[str, str] = {}
+    under_pytest = bool(source.get("PYTEST_CURRENT_TEST"))
+    optuna_url = str(source.get("TIER0_OPTUNA_STORAGE") or "").strip()
+    if not optuna_url and not under_pytest:
+        state_root_raw = str(source.get("TIER0_STATE_ROOT") or "").strip()
+        db_path = (
+            Path(state_root_raw) / "mlflow" / "optuna.db"
+            if state_root_raw
+            else ((home_dir or Path.home()) / OPTUNA_DB_REL_PATH)
+        )
+        if db_path.is_file():
+            optuna_url = f"sqlite:///{db_path}"
+    if optuna_url:
+        extra["TIER0_OPTUNA_STORAGE"] = optuna_url
+
+    mlflow_uri = str(source.get("MLFLOW_TRACKING_URI") or "").strip()
+    if not mlflow_uri and not under_pytest:
+        mlflow_uri = DEFAULT_MLFLOW_TRACKING_URI
+    if mlflow_uri:
+        extra["MLFLOW_TRACKING_URI"] = mlflow_uri
+
+    return extra, {
+        "optuna_storage_configured": bool(optuna_url),
+        "optuna_storage_scheme": "sqlite" if optuna_url.startswith("sqlite:") else None,
+        "mlflow_tracking_uri_configured": bool(mlflow_uri),
+    }
+
+
 def _run_stage_subprocess(
     cmd: list[str],
     *,
     cwd: Path,
     timeout_secs: int,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     env = dict(os.environ)
+    if extra_env:
+        env.update({k: str(v) for k, v in extra_env.items()})
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = str(cwd / "src")
     try:
@@ -428,6 +471,7 @@ def _run_stage_1_calibration(
     skip_calibration: bool,
     dry_run: bool,
     timeout_secs: int,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     hist_path = manifest_dir / HISTORICAL_CALIBRATION_FILENAME
@@ -490,7 +534,7 @@ def _run_stage_1_calibration(
             "duration_secs": round(time.monotonic() - t0, 3),
         }
 
-    res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs)
+    res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
     hist_doc = _read_json_optional(hist_path)
     prewall_doc = _read_json_optional(prewall_path)
     res["historical_calibration"] = _extract_calibration_summary(hist_doc)
@@ -509,6 +553,7 @@ def _run_stage_2_reflection(
     skip_reflection: bool,
     dry_run: bool,
     timeout_secs: int,
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     script = repo_root / "scripts" / "run_compounding_reflection.py"
     refl_path = manifest_dir / "compounding_self_reflection_manifest.json"
@@ -540,7 +585,7 @@ def _run_stage_2_reflection(
             "existing_manifest_present": refl_path.is_file(),
             "duration_secs": 0.0,
         }
-    res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs)
+    res = _run_stage_subprocess(cmd, cwd=repo_root, timeout_secs=timeout_secs, extra_env=extra_env)
     refl_doc = _read_json_optional(refl_path)
     if refl_doc is not None:
         optuna_doc = _as_dict(refl_doc.get("optuna"))
@@ -771,6 +816,194 @@ def _run_stage_3_paper_tv_heartbeat(
     }
 
 
+def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
+    parity_doc = _read_json_optional(manifest_dir / TCA_PARITY_FILENAME)
+    persym_doc = _read_json_optional(manifest_dir / PERSYMBOL_MANIFEST_FILENAME)
+    wf_doc = _read_json_optional(manifest_dir / WORKFLOW_1000RPM_FILENAME)
+    parity_verdict: str | None = None
+    reconciled_fills: int | None = None
+    if parity_doc is not None:
+        raw_v = parity_doc.get("parity_verdict")
+        if isinstance(raw_v, str) and raw_v:
+            parity_verdict = raw_v
+        elif parity_doc.get("parity_within_2x_envelope") is True:
+            parity_verdict = "WITHIN_2X_ENVELOPE"
+        elif parity_doc.get("parity_within_2x_envelope") is False:
+            parity_verdict = "OUTSIDE_2X_ENVELOPE"
+        raw_fills = parity_doc.get("total_paper_fills")
+        if isinstance(raw_fills, (int, float)):
+            reconciled_fills = int(raw_fills)
+    return {
+        "tca_parity": {
+            "present": parity_doc is not None,
+            "generated_at_utc": parity_doc.get("generated_at_utc") if parity_doc else None,
+            "parity_verdict": parity_verdict,
+            "reconciled_fills": reconciled_fills,
+            "total_sim_fills": parity_doc.get("total_sim_fills") if parity_doc else None,
+            "realized_notional_weighted_is_bps": (
+                parity_doc.get("realized_notional_weighted_is_bps") if parity_doc else None
+            ),
+            "paper_only": parity_doc.get("paper_only", True) if parity_doc else True,
+            "live_execution_enabled": (
+                parity_doc.get("live_execution_enabled", False) if parity_doc else False
+            ),
+        },
+        "persymbol_e2e": {
+            "present": persym_doc is not None,
+            "generated_at_utc": persym_doc.get("generated_at_utc") if persym_doc else None,
+            "unique_symbols_count": persym_doc.get("unique_symbols_count") if persym_doc else None,
+            "unified_summary_rows_count": (
+                persym_doc.get("unified_summary_rows_count") if persym_doc else None
+            ),
+            "prewall_cutoff_iso": persym_doc.get("prewall_cutoff_iso") if persym_doc else None,
+        },
+        "workflow_1000rpm": {
+            "present": wf_doc is not None,
+            "generated_at_utc": wf_doc.get("generated_at_utc") if wf_doc else None,
+            "manifest_health": wf_doc.get("manifest_health") if wf_doc else None,
+            "unprotected_shares_count": (
+                _as_dict(wf_doc.get("lossless_trailing")).get("unprotected_shares_count")
+                if wf_doc
+                else None
+            ),
+            "paper_only_enforced": wf_doc.get("paper_only_enforced", True) if wf_doc else True,
+            "live_execution_enabled": (
+                wf_doc.get("live_execution_enabled", False) if wf_doc else False
+            ),
+        },
+    }
+
+
+def _run_stage_4_parity_and_workflow_refresh(
+    *,
+    repo_root: Path,
+    manifest_dir: Path,
+    data_root: Path,
+    skip_manifest_refresh: bool,
+    refresh_persymbol: bool,
+    dry_run: bool,
+    timeout_secs: int,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Refresh TCA parity, per-symbol E2E manifest, and 1000 RPM workflow manifest."""
+    t0 = time.monotonic()
+    persym_script = repo_root / "scripts" / "build_persymbol_e2e_manifest.py"
+    planned = [
+        "tier0_sota.live.tca_parity.run_tca_parity_reconciliation",
+        "tier0_sota.live.workflow_manifest.write_1000rpm_lossless_workflow_manifest",
+    ]
+    if refresh_persymbol:
+        planned.append(str(persym_script.relative_to(repo_root)))
+
+    if skip_manifest_refresh:
+        return {
+            "status": "skipped",
+            "reason": "skip_manifest_refresh_flag",
+            "duration_secs": round(time.monotonic() - t0, 3),
+            "manifests": _summarize_stage4_manifests(manifest_dir),
+        }
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "planned_refreshes": planned,
+            "duration_secs": round(time.monotonic() - t0, 3),
+            "manifests": _summarize_stage4_manifests(manifest_dir),
+        }
+
+    violations: list[str] = []
+    warnings: list[str] = []
+    steps: dict[str, Any] = {}
+
+    src_dir = str(repo_root / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+
+    try:
+        from tier0_sota.live.tca_parity import run_tca_parity_reconciliation
+
+        parity_doc = run_tca_parity_reconciliation(
+            manifests_dir=manifest_dir,
+            data_root=data_root,
+            write_manifest=True,
+        )
+        steps["tca_parity"] = {
+            "status": "ok",
+            "parity_within_2x_envelope": parity_doc.get("parity_within_2x_envelope"),
+            "total_paper_fills": parity_doc.get("total_paper_fills"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        steps["tca_parity"] = {"status": "failed", "error": type(exc).__name__}
+        violations.append(f"tca_parity_failed:{type(exc).__name__}")
+
+    if refresh_persymbol:
+        if not persym_script.is_file():
+            steps["persymbol_e2e"] = {"status": "failed", "reason": "script_missing"}
+            violations.append("persymbol_script_missing")
+        else:
+            persym_cmd = [
+                sys.executable,
+                str(persym_script),
+                "--data-root",
+                str(data_root),
+                "--manifest-path",
+                str(manifest_dir / PERSYMBOL_MANIFEST_FILENAME),
+                "--parquet-path",
+                str(manifest_dir / "persymbol_e2e_2020_2026_rows.parquet"),
+                "--summary-parquet-path",
+                str(manifest_dir / "persymbol_unified_summary.parquet"),
+            ]
+            steps["persymbol_e2e"] = _run_stage_subprocess(
+                persym_cmd,
+                cwd=repo_root,
+                timeout_secs=timeout_secs,
+                extra_env=extra_env,
+            )
+            if steps["persymbol_e2e"]["status"] != "ok":
+                violations.append(f"persymbol_e2e_{steps['persymbol_e2e']['status']}")
+    else:
+        steps["persymbol_e2e"] = {"status": "skipped", "reason": "skip_persymbol_refresh_flag"}
+
+    try:
+        from tier0_sota.live.workflow_manifest import write_1000rpm_lossless_workflow_manifest
+
+        _, wf_doc = write_1000rpm_lossless_workflow_manifest(
+            data_root=data_root,
+            output_path=manifest_dir / WORKFLOW_1000RPM_FILENAME,
+        )
+        steps["workflow_1000rpm"] = {
+            "status": "ok",
+            "manifest_health": wf_doc.get("manifest_health"),
+        }
+        if wf_doc.get("manifest_health") != "OK":
+            warnings.append(f"workflow_manifest_health:{wf_doc.get('manifest_health')}")
+    except Exception as exc:  # noqa: BLE001
+        steps["workflow_1000rpm"] = {"status": "failed", "error": type(exc).__name__}
+        violations.append(f"workflow_1000rpm_failed:{type(exc).__name__}")
+
+    summaries = _summarize_stage4_manifests(manifest_dir)
+    if summaries["tca_parity"].get("paper_only") is False:
+        violations.append("paper_only_false:tca_parity")
+    if summaries["tca_parity"].get("live_execution_enabled") is True:
+        violations.append("live_execution_enabled_true:tca_parity")
+    if summaries["workflow_1000rpm"].get("paper_only_enforced") is False:
+        violations.append("paper_only_false:workflow_1000rpm")
+    if summaries["workflow_1000rpm"].get("live_execution_enabled") is True:
+        violations.append("live_execution_enabled_true:workflow_1000rpm")
+    cutoff = str(summaries["persymbol_e2e"].get("prewall_cutoff_iso") or "").strip()
+    if cutoff and cutoff[:10] > PREWALL_CUTOFF_MAX_ISO:
+        violations.append(f"prewall_cutoff_exceeded:persymbol_e2e:{cutoff}")
+
+    status = "failed" if violations else ("warn" if warnings else "ok")
+    return {
+        "status": status,
+        "duration_secs": round(time.monotonic() - t0, 3),
+        "violations": violations,
+        "warnings": warnings,
+        "steps": steps,
+        "manifests": summaries,
+    }
+
+
 def _compute_compounding_totals(
     *,
     manifest_dir: Path,
@@ -778,6 +1011,8 @@ def _compute_compounding_totals(
     stage_1: Mapping[str, Any],
     stage_2: Mapping[str, Any],
     stage_3: Mapping[str, Any],
+    stage_4: Mapping[str, Any] | None = None,
+    tracking_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     prev_totals = (
         _as_dict(prev_status.get("compounding_totals")) if isinstance(prev_status, Mapping) else {}
@@ -825,16 +1060,28 @@ def _compute_compounding_totals(
     if isinstance(tca_info, Mapping) and tca_info.get("duckdb_tca_rows") is not None:
         tca_rows = int(tca_info["duckdb_tca_rows"])
 
+    s4_manifests = _as_dict(stage_4.get("manifests")) if isinstance(stage_4, Mapping) else {}
+    s4_parity = _as_dict(s4_manifests.get("tca_parity"))
+    s4_persym = _as_dict(s4_manifests.get("persymbol_e2e"))
+    s4_wf = _as_dict(s4_manifests.get("workflow_1000rpm"))
+    track = _as_dict(tracking_meta)
+
     prev_cycles = int(prev_totals.get("cycles_completed") or 0)
     return {
         "cycles_completed": prev_cycles + 1,
         "optuna_trials_total": optuna_trials,
+        "optuna_storage_configured": bool(track.get("optuna_storage_configured")),
         "mlflow_runs_logged": mlflow_runs,
+        "mlflow_tracking_uri_configured": bool(track.get("mlflow_tracking_uri_configured")),
         "mlflow_latest_run_id": mlflow_doc.get("run_id") or prev_totals.get("mlflow_latest_run_id"),
         "xerj_lessons_pushed": xerj_pushed,
         "xerj_latest_id": xerj_doc.get("id") or prev_totals.get("xerj_latest_id"),
         "early_mover_calibration_runs": cal_runs,
         "tca_rows_calibrated": tca_rows,
+        "tca_parity_verdict": s4_parity.get("parity_verdict"),
+        "tca_parity_reconciled_fills": s4_parity.get("reconciled_fills"),
+        "persymbol_unique_symbols": s4_persym.get("unique_symbols_count"),
+        "workflow_1000rpm_health": s4_wf.get("manifest_health"),
     }
 
 
@@ -842,15 +1089,19 @@ def run_compounding_iteration(
     *,
     repo_root: Path = REPO_ROOT,
     manifest_dir: Path = DEFAULT_MANIFEST_DIR,
+    data_root: Path | None = None,
     interval_secs: int = DEFAULT_INTERVAL_SECS,
     calibration_trials: int = DEFAULT_CALIBRATION_TRIALS,
     skip_calibration: bool = False,
     skip_reflection: bool = False,
+    skip_manifest_refresh: bool = False,
+    refresh_persymbol: bool = True,
     dry_run: bool = False,
     probe_services: bool = False,
     subprocess_timeout_secs: int = DEFAULT_SUBPROCESS_TIMEOUT_SECS,
     risk_path: Path | None = None,
     env: Mapping[str, str] | None = None,
+    home_dir: Path | None = None,
     live_ports: Sequence[int] = FORBIDDEN_LIVE_PORTS,
     proc_net_paths: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
@@ -863,6 +1114,8 @@ def run_compounding_iteration(
     )
     verify_paper_only_env(env)
     open_live_ports = verify_zero_live_broker_ports(live_ports, proc_net_paths=proc_net_paths)
+    tracking_env, tracking_meta = _resolve_optuna_mlflow_env(env, home_dir=home_dir)
+    resolved_data_root = data_root or manifest_dir.parent
 
     status_path = manifest_dir / STATUS_FILENAME
     lock_path = manifest_dir / LOCK_REL_PATH
@@ -878,6 +1131,7 @@ def run_compounding_iteration(
             skip_calibration=skip_calibration,
             dry_run=dry_run,
             timeout_secs=subprocess_timeout_secs,
+            extra_env=tracking_env,
         )
         stage_2 = _run_stage_2_reflection(
             repo_root=repo_root,
@@ -885,15 +1139,31 @@ def run_compounding_iteration(
             skip_reflection=skip_reflection,
             dry_run=dry_run,
             timeout_secs=subprocess_timeout_secs,
+            extra_env=tracking_env,
         )
         stage_3 = _run_stage_3_paper_tv_heartbeat(
             manifest_dir=manifest_dir,
             now=_utc_now(),
             probe_services=probe_services,
         )
+        stage_4 = _run_stage_4_parity_and_workflow_refresh(
+            repo_root=repo_root,
+            manifest_dir=manifest_dir,
+            data_root=resolved_data_root,
+            skip_manifest_refresh=skip_manifest_refresh,
+            refresh_persymbol=refresh_persymbol,
+            dry_run=dry_run,
+            timeout_secs=subprocess_timeout_secs,
+            extra_env=tracking_env,
+        )
 
         completed = _utc_now()
-        stage_statuses = (stage_1["status"], stage_2["status"], stage_3["status"])
+        stage_statuses = (
+            stage_1["status"],
+            stage_2["status"],
+            stage_3["status"],
+            stage_4["status"],
+        )
         if any(s in {"failed", "timeout"} for s in stage_statuses):
             verdict = "FAIL"
         elif any(s == "warn" for s in stage_statuses):
@@ -907,6 +1177,8 @@ def run_compounding_iteration(
             stage_1=stage_1,
             stage_2=stage_2,
             stage_3=stage_3,
+            stage_4=stage_4,
+            tracking_meta=tracking_meta,
         )
         next_run = (completed + timedelta(seconds=interval_secs)).isoformat()
         heartbeat: dict[str, Any] = {
@@ -926,6 +1198,7 @@ def run_compounding_iteration(
             "paper_only": True,
             "live_execution_enabled": False,
             "live_ports_open": open_live_ports,
+            "upstream_tracking": tracking_meta,
             "venue_posture": {
                 "alpaca_venue_profile": stage_3["alpaca_venue_profile"],
                 "combined_paper_max_rpm": stage_3["combined_paper_max_rpm"],
@@ -939,6 +1212,7 @@ def run_compounding_iteration(
                 "stage_1_early_mover_pit_calibration": stage_1,
                 "stage_2_dual_flywheel_reflection": stage_2,
                 "stage_3_live_paper_tv_heartbeat": stage_3,
+                "stage_4_parity_and_workflow_refresh": stage_4,
             },
             "compounding_totals": totals,
         }
@@ -989,9 +1263,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip Stage 2 reflection subprocess (still emits Stage 3 heartbeat & status JSON).",
     )
     parser.add_argument(
+        "--skip-manifest-refresh",
+        action="store_true",
+        help="Skip Stage 4 TCA parity, per-symbol, and 1000 RPM workflow manifest refreshes.",
+    )
+    parser.add_argument(
+        "--skip-persymbol-refresh",
+        action="store_true",
+        help="Skip only the heavy per-symbol E2E manifest build inside Stage 4.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate safety gates & Stage 3 heartbeat without running heavy Stage 1/2 jobs.",
+        help="Validate safety gates & Stage 3/4 summaries without running heavy Stage 1/2/4 jobs.",
     )
     parser.add_argument(
         "--probe-services",
@@ -1004,6 +1288,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_MANIFEST_DIR,
         help=f"Manifest directory (default: {DEFAULT_MANIFEST_DIR}).",
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help=(
+            "Data root for Stage 4 parity/persymbol/workflow refreshes "
+            "(defaults to manifest-dir parent)."
+        ),
     )
     return parser
 
@@ -1018,10 +1311,13 @@ def main(argv: list[str] | None = None) -> int:
 
     receipt = run_compounding_iteration(
         manifest_dir=args.manifest_dir,
+        data_root=args.data_root,
         interval_secs=args.interval_secs,
         calibration_trials=args.calibration_trials,
         skip_calibration=bool(args.skip_calibration),
         skip_reflection=bool(args.skip_reflection),
+        skip_manifest_refresh=bool(args.skip_manifest_refresh),
+        refresh_persymbol=not bool(args.skip_persymbol_refresh),
         dry_run=bool(args.dry_run),
         probe_services=bool(args.probe_services) and not bool(args.dry_run),
     )
