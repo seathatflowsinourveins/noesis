@@ -928,6 +928,10 @@ class Guard:
         """A fresh client order id for a standalone stop of this lifecycle (never reused)."""
         return f"{_HARNESS_STOP_PREFIX}{self._order_id_stem()}-{uuid4().hex[:8]}"
 
+    def _reset_stop_attach_backoff(self) -> None:
+        self.stop_attach_fault_count = 0
+        self.next_stop_attach_mono = 0.0
+
     def _note_protection_fault(self, code: str, detail: object = "") -> None:
         """Record a protective failure on this guard; it never touches the entry fault."""
         self.protection_fault_code = code
@@ -1469,6 +1473,7 @@ class Guard:
                     return
                 if self.child.status.value == "rejected":
                     raise RuntimeError("Broker rejected protective stop replacement")
+                self._reset_stop_attach_backoff()
                 self.lane.counters["stop_replaces"] = self.lane.counters.get("stop_replaces", 0) + 1
                 if self.child.status.value not in {"new", "accepted"}:
                     return
@@ -2250,6 +2255,7 @@ def _note_stop_fault(
 ) -> str:
     """Count a refused stop order, back the guard off and return the action tag."""
     guard.stop_attach_fault_count += 1
+    lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
     msg = str(exc).lower()
     if exc.status_code == 422 and (
         "stop price must be less than current price" in msg
@@ -2258,9 +2264,21 @@ def _note_stop_fault(
         # The broker's native stop validation price can differ from Position.current_price.
         # A new session-eligible print must supersede this refusal before another attach.
         guard.native_stop_waiting_for_price = True
-        lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
+        delay = 0.0
+        if guard.stop_attach_fault_count >= 2:
+            delay = min(
+                STOP_ATTACH_BACKOFF_MAX_SECS,
+                STOP_ATTACH_BACKOFF_BASE_SECS
+                * float(2 ** min(guard.stop_attach_fault_count - 2, 6)),
+            )
+            guard.next_stop_attach_mono = time.monotonic() + delay
         LOG.warning(
-            "Native stop crossed broker validation price for %s on %s", guard.symbol, lane.account
+            "Native stop crossed broker validation price for %s on %s (HTTP 422, refusal %d); "
+            "awaiting a fresh print, backoff %.0f s; tick supervision remains active",
+            guard.symbol,
+            lane.account,
+            guard.stop_attach_fault_count,
+            delay,
         )
         return "STOP_AT_OR_THROUGH_BROKER_PRICE"
     insufficient_qty = "insufficient qty" in msg or "held_for_orders" in msg
@@ -2276,7 +2294,6 @@ def _note_stop_fault(
         )
     )
     guard.next_stop_attach_mono = time.monotonic() + delay
-    lane.counters[fault_counter] = lane.counters.get(fault_counter, 0) + 1
     if opposite_side:
         lane.counters["stop_attach_blocked_opposite_side"] = (
             lane.counters.get("stop_attach_blocked_opposite_side", 0) + 1
@@ -2437,7 +2454,7 @@ def _ensure_guard_stop_coverage(
 
     if not own:
         if target_own == 0:
-            guard.stop_attach_fault_count = 0
+            guard._reset_stop_attach_backoff()
             link_child()
             return []
         attach_qty = min(target_own, available)
@@ -2481,7 +2498,7 @@ def _ensure_guard_stop_coverage(
             guard.stop_attach_fault_count += 1
             guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
             return [tag + "STOP_REJECTED"]
-        guard.stop_attach_fault_count = 0
+        guard._reset_stop_attach_backoff()
         lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
         if guard._synthetic_parent:
             guard.child = _normalize_broker_stop_child(
@@ -2508,6 +2525,7 @@ def _ensure_guard_stop_coverage(
                         lane, guard, exc, fault_counter=fault_counter, action="release"
                     )
                 ]
+        guard._reset_stop_attach_backoff()
         lane.counters["stop_releases"] = lane.counters.get("stop_releases", 0) + 1
         if guard._synthetic_parent and str(getattr(guard.child, "id", "")) == str(stop_order.id):
             guard.child = None
@@ -2520,7 +2538,7 @@ def _ensure_guard_stop_coverage(
     replace_due = time.monotonic() - guard.last_stop_replace_mono >= STOP_REPLACE_MIN_INTERVAL_SECS
     reprice = session == "RTH" and behind and replace_due
     if new_qty == current_qty and not reprice:
-        guard.stop_attach_fault_count = 0
+        guard._reset_stop_attach_backoff()
         link_child()
         return [] if new_qty == target_own else [tag + "UNCOVERED_NO_QTY_AVAILABLE"]
     if not replace_due:
@@ -2559,7 +2577,7 @@ def _ensure_guard_stop_coverage(
         guard.stop_attach_fault_count += 1
         guard.next_stop_attach_mono = time.monotonic() + STOP_ATTACH_BACKOFF_BASE_SECS
         return [tag + "STOP_REJECTED"]
-    guard.stop_attach_fault_count = 0
+    guard._reset_stop_attach_backoff()
     counter = "stop_resizes" if new_qty != current_qty else "stop_reprices"
     lane.counters[counter] = lane.counters.get(counter, 0) + 1
     if guard._synthetic_parent:

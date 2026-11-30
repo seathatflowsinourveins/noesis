@@ -2611,7 +2611,11 @@ def test_stop_resized_when_position_grows(tmp_path: Path) -> None:
     # The owner adds five shares by hand: one stop still, resized to the whole position.
     sim.open_position("NVDA", 5, "100.00")
     assert _stop_cover_qty(sim, "NVDA") == 10 and _position_qty(sim, "NVDA") == 15
+    # A successful resize also ends an expired stop retry sequence.
+    guard.stop_attach_fault_count = 2
+    guard.next_stop_attach_mono = time.monotonic() - 1
     assert _cover(farm, guards, "RTH") == [f"{_LIVE_ACCOUNT}:NVDA:STOP_RESIZED"]
+    assert (guard.stop_attach_fault_count, guard.next_stop_attach_mono) == (0, 0.0)
     # While the replacement is in transit (pending_new), the reconciler waits instead of cancelling.
     assert _cover(farm, guards, "RTH") == []
     sim.complete_replace()
@@ -4525,6 +4529,20 @@ def test_crossed_stop_waits_for_executable_price_without_loosening(
     assert sent[0].payload["extended_hours"] is True
 
 
+def _crossed_native_stop_error() -> APIError:
+    return APIError(
+        json.dumps(
+            {
+                "code": 42210000,
+                "market_price": "103.00",
+                "stop_price": "104.00",
+                "message": "stop price must be less than current price",
+            }
+        ),
+        SimpleNamespace(response=SimpleNamespace(status_code=422)),
+    )
+
+
 def test_native_stop_422_waits_for_fresh_evidence_when_position_mark_disagrees(
     tmp_path: Path,
 ) -> None:
@@ -4535,22 +4553,10 @@ def test_native_stop_422_waits_for_fresh_evidence_when_position_mark_disagrees(
     guards: dict[str, execution.Guard] = {}
     (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
     guard.stop = Decimal("104.00")
-    sim.fail_next(
-        "submit_order",
-        APIError(
-            json.dumps(
-                {
-                    "code": 42210000,
-                    "market_price": "103.00",
-                    "stop_price": "104.00",
-                    "message": "stop price must be less than current price",
-                }
-            ),
-            SimpleNamespace(response=SimpleNamespace(status_code=422)),
-        ),
-    )
+    sim.fail_next("submit_order", _crossed_native_stop_error())
     tag = f"{_LIVE_ACCOUNT}:AMD:STOP_AT_OR_THROUGH_BROKER_PRICE"
     assert _cover(farm, guards, "CLOSED") == [tag]
+    assert (guard.stop_attach_fault_count, guard.next_stop_attach_mono) == (1, 0.0)
     # The position continues to show 104.50. No price tick arrived while the market was
     # closed. Reconciliation and a rebuild must not re-submit the rejected 104.00 stop.
     guards = execution.restore_guards(farm, _broker_positions(sim), existing_guards=guards)
@@ -4566,6 +4572,88 @@ def test_native_stop_422_waits_for_fresh_evidence_when_position_mark_disagrees(
     assert not guard.native_stop_waiting_for_price
     assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:STOP_ATTACHED"]
     assert guard.stop == Decimal("104.00")
+
+
+@pytest.mark.parametrize("breach", [False, True], ids=["reattach", "synthetic-exit"])
+def test_repeated_native_stop_422_backs_off_overnight_mutations_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, breach: bool
+) -> None:
+    sims = {acct: FaultInjectingAlpacaSim(session="OVERNIGHT") for acct in pf.ALPACA_LANE_PROFILES}
+    sim = sims["ALPACA_PA2"]
+    sim.set_asset("NVDA", attributes=["overnight_tradable"])
+    sim.open_position("NVDA", 1, "104.50")
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    guard.stop = Decimal("104.00")
+
+    now = datetime(2026, 11, 30, 1, 1, tzinfo=UTC)
+    mono = 1000.0
+    monkeypatch.setattr(execution, "time", mock.Mock(wraps=time, monotonic=lambda: mono))
+    tag = "ALPACA_PA2:NVDA:"
+
+    def boats_tick(price: Decimal = Decimal("104.50")) -> None:
+        nonlocal mono, now
+        mono += 2.0
+        now += timedelta(seconds=2)
+        assert execution.drive_guard_price(guard, price, "OVERNIGHT", trade_ts=now, now_utc=now)
+
+    def cover() -> list[str]:
+        return execution.ensure_native_protective_stops(
+            farm, guards, session="OVERNIGHT", now_utc=now
+        )
+
+    delays = (0, 2, 4, 8, 16, 32, 60, 60)
+    for refusals, delay in enumerate(delays, start=1):
+        boats_tick()
+        assert not guard.native_stop_waiting_for_price
+        sim.fail_next("submit_order", _crossed_native_stop_error())
+        assert cover() == [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
+        assert guard.native_stop_waiting_for_price
+        assert guard.next_stop_attach_mono == (mono + delay if delay else 0.0)
+        assert guard.stop_attach_fault_count == refusals
+        assert len(sim.calls("submit_order")) == refusals
+        # The second refusal expires at the next print. Longer delays skip intervening
+        # native submissions without suppressing the guard's synthetic exit.
+        for _ in range(2, delay, 2):
+            if breach:
+                assert mono + 2 < guard.next_stop_attach_mono
+                boats_tick(guard.stop)
+                assert guard.triggered and sim.inspect_position("NVDA") is None
+                exit_order = sim.calls("submit_order")[-1].payload
+                assert exit_order["type"] == "limit" and exit_order["extended_hours"]
+                return
+            boats_tick()
+            assert not guard.native_stop_waiting_for_price
+            assert cover() == [tag + "BACKOFF"]
+            assert len(sim.calls("submit_order")) == refusals
+
+    boats_tick()
+    assert cover() == [tag + "STOP_ATTACHED"]
+    assert _stop_cover_qty(sim, "NVDA") == 1
+    assert (guard.stop_attach_fault_count, guard.next_stop_attach_mono) == (0, 0.0)
+    assert len(sim.calls("submit_order")) == len(delays) + 1
+
+
+@pytest.mark.parametrize("client_id", ["owner-stop", "stop-harness"])
+def test_existing_native_cover_clears_stop_attach_backoff(tmp_path: Path, client_id: str) -> None:
+    sim = _live_sim(session="OVERNIGHT")
+    sim.open_position("AMD", 1, "104.50")
+    farm, _lane = _live_farm(tmp_path, sim)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    sim.fail_next("submit_order", 500)
+    assert _cover(farm, guards, "OVERNIGHT") == [f"{_LIVE_ACCOUNT}:AMD:FAULT_HTTP_500"]
+    assert guard.stop_attach_fault_count == 1 and guard.next_stop_attach_mono > 0
+
+    # Coverage appeared at the broker while the guard was backing off.
+    stop = _sell_stop("AMD", 1, float(guard.stop))
+    stop.client_order_id = client_id
+    sim.submit_order(stop)
+    sim.reset_call_log()
+    assert _cover(farm, guards, "OVERNIGHT") == []
+    assert (guard.stop_attach_fault_count, guard.next_stop_attach_mono) == (0, 0.0)
+    assert sim.mutating_call_count == 0
 
 
 def test_closed_session_counts_dormant_stops_but_holds_only_the_missing_cover(
