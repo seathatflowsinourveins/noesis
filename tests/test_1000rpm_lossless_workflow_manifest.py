@@ -726,3 +726,144 @@ def test_workflow_manifest_preserves_explicit_zero_and_flags_future_clock_skew(
     assert "future_clock_skew:live_lossless_coverage" in future_doc["degraded_reasons"]
     assert future_doc["feeds"]["delta_status"] == "STALE"
     assert future_doc["feeds"]["boats"]["active_in_session"] is False
+
+
+def test_workflow_manifest_clamps_negative_account_rpm_and_surfaces_wave8_micro_live(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
+    _seed_full_disk_z_fixture(tmp_path / "neg_acct", now)
+
+    # Negative ALPACA_PA1 rate budget fields clamp cleanly to 0 and flag corrupt_rate_budget.
+    neg_cov_path = tmp_path / "neg_acct" / "manifests" / "lossless_coverage_manifest.json"
+    neg_cov = json.loads(neg_cov_path.read_text(encoding="utf-8"))
+    neg_cov["rate_budget"]["ALPACA_PA1"] = {
+        "used_rpm_60s": -5,
+        "max_rpm": -100,
+        "entry_modify_rpm_budget": -90,
+        "exit_reserve_rpm": -10,
+    }
+    _write_json(neg_cov_path, neg_cov)
+
+    neg_exec_path = tmp_path / "neg_acct" / "manifests" / "paper_farm_execution_status.json"
+    neg_exec = json.loads(neg_exec_path.read_text(encoding="utf-8"))
+    neg_exec["rate_budget_live_rpm"]["per_account"]["ALPACA_PA1"]["used_rpm_60s"] = -5
+    _write_json(neg_exec_path, neg_exec)
+
+    neg_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "neg_acct", now_utc=now)
+    pa1_neg = neg_doc["venues"]["per_account"]["ALPACA_PA1"]
+    assert pa1_neg["max_rpm"] == 0
+    assert pa1_neg["exit_reserve_rpm"] == 0
+    assert pa1_neg["entry_modify_rpm_budget"] == 0
+    assert pa1_neg["used_rpm_60s"] == 0
+    assert neg_doc["manifest_health"] == "DEGRADED"
+    assert "corrupt_rate_budget:ALPACA_PA1" in neg_doc["degraded_reasons"]
+
+    # Wave 8 happy path: micro_live_1share, broker X-Ratelimit-Limit, adverse cut,
+    # early Long/Short movers, and sanitized nonstop compounding loop status.
+    _seed_full_disk_z_fixture(tmp_path / "wave8", now)
+    w_m = tmp_path / "wave8" / "manifests"
+    w_l = tmp_path / "wave8" / "live" / "manifests"
+
+    live_exec = json.loads((w_l / "paper_farm_execution_status.json").read_text(encoding="utf-8"))
+    live_exec["micro_live_1share_enabled"] = True
+    live_exec["micro_live_max_qty"] = 1
+    live_exec["orders_submitted_total"] = 4
+    live_exec["fills_confirmed_total"] = 3
+    live_exec["auto_reverses_dispatched_total"] = 1
+    live_exec["rapid_reentries_admitted_total"] = 2
+    live_exec["reentry_cooldown_blocks_total"] = 1
+    live_exec["adverse_below_entry_cuts_total"] = 1
+    live_exec["active_positions"][0]["adverse_below_entry_cut_armed"] = True
+    live_exec["active_positions"][0]["adverse_below_entry_trigger_px"] = 38.28
+    live_exec["active_positions"][0]["effective_non_noise_min_trail_pct"] = 0.0044
+    live_exec["rate_budget_live_rpm"]["per_account"]["ALPACA_LIVE1"]["broker_ratelimit_limit"] = (
+        1000
+    )
+    live_exec["rate_budget_live_rpm"]["per_account"]["ALPACA_LIVE1"][
+        "broker_ratelimit_remaining"
+    ] = 945
+    _write_json(w_l / "paper_farm_execution_status.json", live_exec)
+
+    _write_json(
+        w_m / "live_whole_market_movers_manifest.json",
+        {
+            "schema_version": "tier0.whole-market-movers.v2",
+            "generated_at_utc": now.isoformat(),
+            "ranked_count": 3,
+            "macro_regime": {"regime": 1, "regime_label": "BULL"},
+            "entries": [
+                {
+                    "symbol": "MU",
+                    "side": "BUY",
+                    "stage": "EARLY_STAGE_IGNITION",
+                    "early_ignition_detected": True,
+                    "extreme_mover_eligible": True,
+                },
+                {
+                    "symbol": "SNDK",
+                    "side": "BUY",
+                    "setup_archetype": "AVWAP_RECLAIM_PULLBACK",
+                    "extreme_mover_eligible": True,
+                },
+                {
+                    "symbol": "SNDQ",
+                    "side": "SELL",
+                    "setup_archetype": "PARABOLIC_PEAK_REVERSAL",
+                    "extreme_mover_eligible": True,
+                },
+            ],
+        },
+    )
+    home_probe = "/" + "home" + "/sota/private/cmd"
+    _write_json(
+        w_m / "nonstop_compounding_loop_status.json",
+        {
+            "schema_version": "tier0.nonstop-compounding-loop.v1",
+            "completed_at_utc": now.isoformat(),
+            "next_scheduled_utc": (now + timedelta(hours=2)).isoformat(),
+            "interval_secs": 7200,
+            "iteration": 44,
+            "overall_verdict": "PASS",
+            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "risk_kernel_sha256_ok": True,
+            "stages": {"secret_path_probe": {"command": [home_probe]}},
+            "compounding_totals": {
+                "cycles_completed": 44,
+                "early_mover_calibration_runs": 42,
+                "optuna_trials_total": 153,
+                "mlflow_runs_logged": 44,
+                "tca_rows_calibrated": 390,
+                "xerj_lessons_pushed": 44,
+            },
+        },
+    )
+
+    w8_doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path / "wave8", now_utc=now)
+    WorkflowManifestV1.model_validate(w8_doc)
+    assert w8_doc["manifest_health"] == "OK"
+    assert w8_doc["micro_live_1share_enabled"] is True
+    assert w8_doc["micro_live_max_qty"] == 1
+    assert w8_doc["venues"]["live_broker_ratelimit_limit"] == 1000
+    assert w8_doc["venues"]["live_broker_ratelimit_remaining"] == 945
+    assert w8_doc["venues"]["live_utilization_vs_broker_limit_pct"] == 5.5
+    assert w8_doc["lossless_trailing"]["adverse_below_entry_cuts_total"] == 1
+    assert w8_doc["lossless_trailing"]["adverse_below_entry_armed_count"] == 1
+    live_pos = next(
+        p for p in w8_doc["lossless_trailing"]["protected_positions"] if p["environment"] == "LIVE"
+    )
+    assert live_pos["adverse_below_entry_cut_armed"] is True
+    assert live_pos["adverse_below_entry_trigger_px"] == 38.28
+    assert live_pos["effective_non_noise_min_trail_pct"] == 0.0044
+    t1 = w8_doc["tiers"]["tier1_protective"]
+    assert t1["micro_live_1share_enabled"] is True
+    assert t1["live_1share_counters"]["entries_submitted"] == 4
+    assert t1["live_1share_counters"]["fills_confirmed"] == 3
+    assert t1["live_1share_counters"]["adverse_below_entry_cuts"] == 1
+    assert w8_doc["movers_summary"]["early_long_count"] == 2
+    assert w8_doc["movers_summary"]["early_short_count"] == 1
+    assert w8_doc["movers_summary"]["extreme_mover_eligible_count"] == 3
+    assert w8_doc["compounding_status"]["cycles_completed"] == 44
+    assert w8_doc["compounding_status"]["overall_verdict"] == "PASS"
+    assert w8_doc["compounding_status"]["fresh"] is True
+    assert home_probe not in json.dumps(w8_doc["compounding_status"])
