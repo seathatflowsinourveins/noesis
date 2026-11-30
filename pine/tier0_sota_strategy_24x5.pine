@@ -536,6 +536,76 @@ bool  dec_long_rev      = barstate.isconfirmed and (exhaustion_hammer or long_ex
 bool  dec_short_rev     = barstate.isconfirmed and (peak_confirmed or short_peak_rev) and dec_gate_ok
 int   decisive_signal   = dec_long_mv ? 2 : dec_short_mv ? -2 : dec_long_rev ? 1 : dec_short_rev ? -1 : 0
 
+// Grand Ranking Reversal Reconcile Point (VWAP / Half-VWAP / Anchor-AVWAP) & Early Extreme-Vol Ignition
+float strat_upper_wk         = high - math.max(open, close)
+float strat_upper_wk_ratio   = bar_range > 0 ? strat_upper_wk / bar_range : 0.0
+float strat_lower_wk_ratio   = bar_range > 0 ? lower_wk / bar_range : 0.0
+float strat_safe_atr         = math.max(nz(atr_val, close * 0.015), syminfo.mintick)
+float strat_vwap_dist_natr   = not na(vwap_val) ? (close - vwap_val) / strat_safe_atr : 0.0
+bool  extreme_vol_ign_raw    = barstate.isconfirmed and strat_liq_ok and (rvol >= 2.5 or vol_zscore >= 2.0 or vol_buildup_ratio >= 1.8) and (premarket_ignition or first_hint_uv_ignition or (is_pre and rvol >= 2.0) or (vol_zscore >= 2.5 and vol_buildup_ratio >= 1.8))
+var float avwap_anchor_pv    = 0.0
+var float avwap_anchor_vol   = 0.0
+if timeframe.change("D") or extreme_vol_ign_raw
+    avwap_anchor_pv  := hlc3 * vol_safe
+    avwap_anchor_vol := vol_safe
+else
+    avwap_anchor_pv  += hlc3 * vol_safe
+    avwap_anchor_vol += vol_safe
+float avwap_reconcile_px     = avwap_anchor_vol > 0 ? avwap_anchor_pv / avwap_anchor_vol : vwap_val
+float half_vwap_px           = not na(vwap_val) ? (close + vwap_val) * 0.5 : na
+float reconcile_target_px    = not na(vwap_val) ? (math.abs(strat_vwap_dist_natr) >= 2.0 ? half_vwap_px : vwap_val) : avwap_reconcile_px
+bool  reconcile_short_ok     = barstate.isconfirmed and strat_liq_ok and (peak_confirmed or parabolic_top or (strat_vwap_dist_natr >= 2.0 and (rvol >= 2.5 or vol_zscore >= 2.5) and (strat_upper_wk_ratio >= 0.40 or clv <= -0.35) and close < open))
+bool  reconcile_long_ok      = barstate.isconfirmed and strat_liq_ok and (exhaustion_hammer or long_extreme_rev or cvd_bull_div or (strat_vwap_dist_natr <= -2.0 and (rvol >= 2.5 or vol_zscore >= 2.5) and (strat_lower_wk_ratio >= 0.40 or clv >= 0.35) and close > open))
+int   reconcile_rev_sig      = reconcile_short_ok and not reconcile_long_ok ? -1 : reconcile_long_ok and not reconcile_short_ok ? 1 : 0
+bool  approaching_short_ok   = barstate.isconfirmed and strat_liq_ok and reconcile_rev_sig == 0 and strat_vwap_dist_natr >= 1.5 and (rvol >= 1.8 or vol_zscore >= 1.5) and (strat_upper_wk_ratio >= 0.35 or clv <= -0.15)
+bool  approaching_long_ok    = barstate.isconfirmed and strat_liq_ok and reconcile_rev_sig == 0 and strat_vwap_dist_natr <= -1.5 and (rvol >= 1.8 or vol_zscore >= 1.5) and (strat_lower_wk_ratio >= 0.35 or clv >= 0.15)
+int   approaching_rev_sig    = approaching_short_ok and not approaching_long_ok ? -1 : approaching_long_ok and not approaching_short_ok ? 1 : 0
+bool  extreme_vol_ign        = extreme_vol_ign_raw and (not i_disarm_low_quality_alerts or dec_gate_ok or premarket_ignition)
+
+emit_grand_rank_alert_json(string sig_side, float trig_px, string setup_arch, string cal_cat, string rev_stage) =>
+    int side_int = sig_side == "BUY" ? 1 : -1
+    float safe_trig = math.max(0.0001, nz(trig_px, close))
+    float bridge_stp = nz(hard_stop(safe_trig, side_int, auto_init_cap), safe_trig * (1.0 - side_int * auto_init_cap))
+    float stp_dist = math.min(0.02, math.max(0.0, math.round(math.abs(safe_trig - bridge_stp) / safe_trig, 6)))
+    bool force_ibkr_on = vh.broker == "ALPACA" and sig_side == "SELL" and sess_label == "OVERNIGHT"
+    string eff_venue = force_ibkr_on ? "IBKR" : vh.broker
+    string eff_venue_profile = force_ibkr_on ? "IBKR_PAPER_4002" : i_venue_profile
+    float nn_trail_out = math.min(auto_init_cap, math.max(0.0001, nz(min_non_noise_trail_pct, 0.0025)))
+    float rec_px = math.max(0.0001, nz(reconcile_target_px, safe_trig))
+    (
+        "{\"schema_version\":\"tier0.tv-alert.v1\"" +
+        ",\"symbol\":\"" + tkr + "\"" +
+        ",\"ts_utc_ms\":" + str.tostring(time_close, "0") +
+        ",\"bar_confirmed\":true" +
+        ",\"side\":\"" + sig_side + "\"" +
+        ",\"qty\":1" +
+        ",\"venue\":\"" + eff_venue + "\"" +
+        ",\"venue_profile\":\"" + eff_venue_profile + "\"" +
+        ",\"session\":\"" + sess_label + "\"" +
+        ",\"order_type\":\"" + order_type + "\"" +
+        ",\"trigger_price\":" + str.tostring(safe_trig, "0.####") +
+        ",\"stop_price\":" + str.tostring(bridge_stp, "0.####") +
+        ",\"stop_distance_pct\":" + str.tostring(stp_dist, "0.######") +
+        ",\"limit_collar_bps\":" + str.tostring(collar_bps, "0") +
+        ",\"trailing_schedule\":\"" + auto_sched + "\"" +
+        ",\"natr_pct\":" + str.tostring(natr_out, "0.######") +
+        ",\"min_trailing_pct\":" + str.tostring(nn_trail_out, "0.######") +
+        ",\"auto_reverse\":true" +
+        ",\"auto_reentry\":true" +
+        ",\"reentry_cooldown_secs\":" + str.tostring(i_cooldown_sec, "0") +
+        ",\"strategy_id\":\"SignalExecutionStrategy\"" +
+        ",\"semi_auto_confirmed\":false" +
+        ",\"setup_archetype\":\"" + setup_arch + "\"" +
+        ",\"calibrated_category\":\"" + cal_cat + "\"" +
+        ",\"macro_regime\":" + str.tostring(eff_regime, "0") +
+        ",\"rvol\":" + str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##") +
+        ",\"peak_confirmed\":" + str.tostring(reconcile_rev_sig != 0) +
+        ",\"momentum_trigger_reason\":{\"alert_type\":\"" + cal_cat + "\",\"reversal_stage\":\"" + rev_stage + "\",\"reconcile_target_price\":" + str.tostring(rec_px, "0.####") + ",\"vwap_dist_natr\":" + str.tostring(strat_vwap_dist_natr, "0.##") + "}" +
+        ",\"script_kind\":\"strategy\"" +
+        ",\"order_preset_id\":\"" + resolved_mode + "\"" +
+        ",\"data_source\":\"tradingview_pine_v6\"}"
+    )
+
 // ── 10. Latched -1.50% Session Drawdown Fuse & Strategy Execution Engine ────
 var int   last_sess_day   = na
 var float day_start_eq    = na
@@ -754,6 +824,21 @@ plot(peak_confirmed ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   co
 
 plot(decisive_score,         title="T0_PINE_SCREENER_DECISIVE_SCORE",  color=color.yellow, display=display.data_window)
 plot(float(decisive_signal), title="T0_PINE_SCREENER_DECISIVE_SIGNAL", color=color.lime,   display=display.data_window)
+plot(half_vwap_px,           "Half-VWAP Reconcile Line",       color=color.new(color.yellow, 45),  style=plot.style_linebr, linewidth=1)
+plot(avwap_reconcile_px,     "Extreme-Anchor AVWAP Reconcile", color=color.new(color.fuchsia, 35), style=plot.style_linebr, linewidth=1)
+plot(float(approaching_rev_sig), title="T0_PINE_SCREENER_APPROACHING_REV", color=color.orange,  display=display.data_window)
+plot(float(reconcile_rev_sig),   title="T0_PINE_SCREENER_RECONCILE_REV",   color=color.fuchsia, display=display.data_window)
+plot(extreme_vol_ign ? 1.0 : 0.0, title="T0_PINE_SCREENER_EXTREME_VOL_IGN", color=color.aqua,  display=display.data_window)
+plotshape(approaching_rev_sig != 0, title="Approaching Reversal Reconcile", style=shape.circle,  location=location.abovebar, color=color.orange,  size=size.tiny)
+plotshape(reconcile_rev_sig != 0,   title="Decisive Reversal Reconcile",    style=shape.diamond, location=location.abovebar, color=color.fuchsia, size=size.small)
+
+if i_emit_alert_fn and standard_minute and (not i_disarm_low_quality_alerts or dec_gate_ok)
+    if extreme_vol_ign
+        alert(emit_grand_rank_alert_json("BUY", close, "EARLY_EP_MOMENTUM_BURST", "EARLY_EXTREME_VOL_BREAKPOINT", "NONE"), alert.freq_once_per_bar_close)
+    if approaching_rev_sig != 0
+        alert(emit_grand_rank_alert_json(approaching_rev_sig == 1 ? "BUY" : "SELL", close, approaching_rev_sig == 1 ? "EXTREME_REVERSAL" : "PEAK_REVERSAL", "APPROACHING_REVERSAL_EARLY_WARN", "APPROACHING_REVERSAL_POINT"), alert.freq_once_per_bar_close)
+    if reconcile_rev_sig != 0
+        alert(emit_grand_rank_alert_json(reconcile_rev_sig == 1 ? "BUY" : "SELL", close, reconcile_rev_sig == 1 ? "EXHAUSTION_HAMMER" : "PEAK_REVERSAL", "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE", "AT_DECISIVE_REVERSAL"), alert.freq_once_per_bar_close)
 bgcolor(i_show_bg ? (dd_tripped ? color.new(color.maroon, 82) : eff_regime == -1 ? color.new(color.red, 92) : vcp_coil ? color.new(color.aqua, 94) : na) : na, title="Regime / DD / VCP Tint")
 
 // ── 12. Strategy Telemetry HUD (Top-Right) & Order Preset HUD (Bottom-Right) ─

@@ -4948,6 +4948,9 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         "T0_PINE_SCREENER_PEAK_REV",
         "T0_PINE_SCREENER_DECISIVE_SCORE",
         "T0_PINE_SCREENER_DECISIVE_SIGNAL",
+        "T0_PINE_SCREENER_APPROACHING_REV",
+        "T0_PINE_SCREENER_RECONCILE_REV",
+        "T0_PINE_SCREENER_EXTREME_VOL_IGN",
     }
     assert abp["decisive_min_score"] == 70.0
     assert isinstance(abp["decisive_candidates"], list)
@@ -5132,3 +5135,499 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
     peny_rows = [c for c in abp["decisive_candidates"] if c["symbol"] == "PENY"]
     assert len(peny_rows) == 1
     assert peny_rows[0]["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+
+def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
+    tmp_path: Path,
+) -> None:
+    """Verify Grand Ranking focus selection, ###00..###02 watchlists, alerts, and auth parity."""
+    from tier0_sota.tv.bridge import TvAlertV1, validate_tv_alert_payload
+    from tier0_sota.tv.tickets import (
+        _select_primary_focus_symbol,
+        refresh_tickets_from_paths,
+    )
+
+    now_utc = datetime(2026, 10, 15, 14, 30, 10, tzinfo=UTC)
+    grand_ranking = {
+        "schema_version": "tier0.grand-market-ranking.v1",
+        "generated_at_utc": now_utc.isoformat(),
+        "active_session": "RTH",
+        "macro_regime": {"regime": 1, "regime_label": "BULL"},
+        "universe_scanned": 12002,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+        "summary": {
+            "total_candidates": 5,
+            "top_ranked_count": 4,
+            "early_momentum_count": 2,
+            "at_reversal_count": 1,
+            "approaching_reversal_count": 1,
+            "extreme_vol_max_leverage_eligible_count": 1,
+            "disarmed_count": 2,
+            # Intentionally poisoned summary focus to verify disarmed MU is never picked.
+            "primary_focus_symbol": "NASDAQ:MU",
+        },
+        "top_candidates": [
+            {
+                "grand_rank": 1,
+                "symbol": "NVDA",
+                "tv_symbol": "NASDAQ:NVDA",
+                "exchange": "NASDAQ",
+                "side": "BUY",
+                "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+                "grand_rank_score": 94.2,
+                "confidence_score": 91.5,
+                "confidence_tier": "DECISIVE_TIER_S",
+                "opportunity_quality_score": 93.0,
+                "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                "last_price": 138.4,
+                "dollar_vol": 420_000_000.0,
+                "spread_bps": 4.2,
+                "natr_pct": 0.014,
+                "playback_scarcity": {
+                    "scarcity_tier": "RICH",
+                    "playback_events_n": 710,
+                    "mtf_intervals_available": ["1m", "5m", "15m", "1h", "1D"],
+                    "mtf_coverage_ratio": 1.0,
+                    "shrunk_hit_1r_rate": 0.72,
+                    "shrunk_rule612_survival_rate": 0.84,
+                    "shrunk_reconcile_hit_rate": 0.66,
+                    "playback_confidence": 0.91,
+                },
+                "volume_breakpoint": {
+                    "tod_rvol": 4.4,
+                    "bar_vol_ratio": 3.1,
+                    "vol_zscore": 3.6,
+                    "vol_buildup_ratio": 2.4,
+                    "hidden_volume_ratio": 2.1,
+                    "darkpool_trf_ratio": 0.46,
+                    "extreme_early_vol_breakpoint": True,
+                },
+                "reversal_convergence": {
+                    "reversal_stage": "NONE",
+                    "reversal_direction": "NONE",
+                    "reversal_proximity_score": 18.0,
+                    "vwap_dist_natr": 0.9,
+                    "wick_rejection_ratio": 0.12,
+                    "reconcile_level_px": 136.5,
+                    "reconcile_distance_pct": 1.37,
+                    "reconcile_confidence": 0.45,
+                    "auto_reverse_ready": False,
+                },
+                "auto_leverage_plan": {
+                    "max_leverage_eligible": True,
+                    "leverage_stage": "STAGE_1_ETF_PROXY",
+                    "resolved_symbol": "NVDL",
+                    "target_leverage_factor": 2.0,
+                    "blocked_reason": None,
+                },
+                "lossless_protection": {
+                    "entry_px": 138.4,
+                    "initial_stop_px": 136.32,
+                    "stop_pct": 0.015,
+                    "non_noise_min_trail_pct": 0.0042,
+                    "be_plus_fee_px": 138.54,
+                    "lock_1r_px": 139.34,
+                    "lock_2r_px": 141.21,
+                    "lock_3r_px": 143.29,
+                    "session_order_mode": "STOP_MARKET",
+                    "unprotected_shares_count": 0,
+                },
+            },
+            {
+                "grand_rank": 2,
+                "symbol": "AMD",
+                "tv_symbol": "NASDAQ:AMD",
+                "exchange": "NASDAQ",
+                "side": "BUY",
+                "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+                "grand_rank_score": 85.4,
+                "confidence_score": 82.0,
+                "confidence_tier": "CONFIDENT_TIER_A",
+                "opportunity_quality_score": 84.0,
+                "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                "last_price": 154.0,
+                "dollar_vol": 180_000_000.0,
+                "spread_bps": 6.0,
+                "natr_pct": 0.016,
+                "playback_scarcity": {"scarcity_tier": "MID", "playback_events_n": 180},
+                "volume_breakpoint": {"tod_rvol": 2.9, "extreme_early_vol_breakpoint": True},
+                "reversal_convergence": {
+                    "reversal_stage": "NONE",
+                    "reconcile_level_px": 151.8,
+                },
+                "auto_leverage_plan": {
+                    "max_leverage_eligible": False,
+                    "leverage_stage": "BASE_1X",
+                    "resolved_symbol": "AMD",
+                    "target_leverage_factor": 1.0,
+                },
+                "lossless_protection": {
+                    "entry_px": 154.0,
+                    "initial_stop_px": 151.7,
+                    "non_noise_min_trail_pct": 0.0045,
+                    "unprotected_shares_count": 0,
+                },
+            },
+            {
+                "grand_rank": 3,
+                "symbol": "TSLA",
+                "tv_symbol": "NASDAQ:TSLA",
+                "exchange": "NASDAQ",
+                "side": "SELL",
+                "opportunity_track": "AT_DECISIVE_REVERSAL",
+                "grand_rank_score": 89.1,
+                "confidence_score": 88.0,
+                "confidence_tier": "DECISIVE_TIER_S",
+                "opportunity_quality_score": 87.5,
+                "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                "last_price": 258.0,
+                "dollar_vol": 390_000_000.0,
+                "spread_bps": 5.0,
+                "natr_pct": 0.021,
+                "playback_scarcity": {"scarcity_tier": "RICH", "playback_events_n": 680},
+                "volume_breakpoint": {"tod_rvol": 3.8, "vol_zscore": 3.2},
+                "reversal_convergence": {
+                    "reversal_stage": "AT_DECISIVE_REVERSAL",
+                    "reversal_direction": "SHORT",
+                    "reversal_proximity_score": 92.5,
+                    "vwap_dist_natr": 2.6,
+                    "wick_rejection_ratio": 0.52,
+                    "reconcile_level_px": 251.2,
+                    "reconcile_distance_pct": 2.64,
+                    "reconcile_confidence": 0.84,
+                    "auto_reverse_ready": True,
+                },
+                "auto_leverage_plan": {
+                    "max_leverage_eligible": True,
+                    "leverage_stage": "STAGE_1_ETF_PROXY",
+                    "resolved_symbol": "TSLQ",
+                    "target_leverage_factor": 2.0,
+                },
+                "lossless_protection": {
+                    "entry_px": 258.0,
+                    "initial_stop_px": 261.8,
+                    "non_noise_min_trail_pct": 0.005,
+                    "be_plus_fee_px": 257.7,
+                    "lock_1r_px": 256.2,
+                    "lock_2r_px": 252.5,
+                    "lock_3r_px": 248.8,
+                    "unprotected_shares_count": 0,
+                },
+            },
+            {
+                "grand_rank": 4,
+                "symbol": "PLTR",
+                "tv_symbol": "NASDAQ:PLTR",
+                "exchange": "NASDAQ",
+                "side": "SELL",
+                "opportunity_track": "APPROACHING_REVERSAL_POINT",
+                "grand_rank_score": 76.2,
+                "confidence_score": 74.0,
+                "confidence_tier": "APPROACHING_WATCH",
+                "opportunity_quality_score": 78.0,
+                "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                "last_price": 62.5,
+                "dollar_vol": 95_000_000.0,
+                "spread_bps": 7.5,
+                "natr_pct": 0.018,
+                "playback_scarcity": {"scarcity_tier": "SCARCE", "playback_events_n": 32},
+                "volume_breakpoint": {"tod_rvol": 2.3, "vol_zscore": 1.9},
+                "reversal_convergence": {
+                    "reversal_stage": "APPROACHING_REVERSAL_POINT",
+                    "reversal_direction": "SHORT",
+                    "reversal_proximity_score": 74.0,
+                    "vwap_dist_natr": 1.75,
+                    "reconcile_level_px": 60.8,
+                    "reconcile_distance_pct": 2.72,
+                    "reconcile_confidence": 0.68,
+                    "auto_reverse_ready": False,
+                },
+                "auto_leverage_plan": {
+                    "max_leverage_eligible": False,
+                    "leverage_stage": "SCARCITY_CAPPED_1X",
+                    "resolved_symbol": "PLTR",
+                    "target_leverage_factor": 1.0,
+                },
+                "lossless_protection": {
+                    "entry_px": 62.5,
+                    "initial_stop_px": 63.4,
+                    "non_noise_min_trail_pct": 0.0048,
+                    "unprotected_shares_count": 0,
+                },
+            },
+        ],
+        "tracks": {
+            "early_momentum_ignition": [],
+            "at_decisive_reversal": [],
+            "approaching_reversal_point": [],
+        },
+        "disarmed_candidates": [
+            {
+                "symbol": "MU",
+                "tv_symbol": "NASDAQ:MU",
+                "confidence_tier": "DISARMED_FALSE_ALARM",
+                "expected_edge_bps": -14.5,
+                "disarm_reasons": ["NEGATIVE_EDGE_PREWALL", "MTF_CONFLUENCE_WEAK"],
+            },
+            {
+                "symbol": "WIDESPR",
+                "tv_symbol": "NASDAQ:WIDESPR",
+                "spread_bps": 64.0,
+                "disarm_reasons": ["WIDE_SPREAD_NOISE(64.0bps)"],
+            },
+        ],
+    }
+    grand_ranking["tracks"]["early_momentum_ignition"] = [
+        grand_ranking["top_candidates"][0],
+        grand_ranking["top_candidates"][1],
+    ]
+    grand_ranking["tracks"]["at_decisive_reversal"] = [grand_ranking["top_candidates"][2]]
+    grand_ranking["tracks"]["approaching_reversal_point"] = [grand_ranking["top_candidates"][3]]
+
+    movers_doc = {
+        "schema_version": "tier0.whole-market-movers.v2",
+        "generated_at_utc": now_utc.isoformat(),
+        "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
+        "macro_regime": {"regime": 1, "regime_label": "BULL"},
+        "first_hint_summary": {"top_symbol": "MU", "top_tv_symbol": "NASDAQ:MU"},
+        "first_hint_unusual_volume_movers": [
+            {
+                "symbol": "MU",
+                "tv_symbol": "NASDAQ:MU",
+                "exchange": "NASDAQ",
+                "side": "BUY",
+                "last_price": 108.0,
+                "daily_change_pct": 2.2,
+                "dollar_vol": 90_000_000.0,
+                "spread_bps": 8.0,
+                "tod_rvol": 2.9,
+                "confidence_tier": "DISARMED_FALSE_ALARM",
+                "disarm_reasons": ["NEGATIVE_EDGE_PREWALL"],
+            },
+            {
+                "symbol": "WIDESPR",
+                "tv_symbol": "NASDAQ:WIDESPR",
+                "exchange": "NASDAQ",
+                "side": "BUY",
+                "last_price": 22.0,
+                "daily_change_pct": 4.0,
+                "dollar_vol": 15_000_000.0,
+                "spread_bps": 64.0,
+                "tod_rvol": 3.5,
+            },
+        ],
+        "entries": [],
+        "grand_market_ranking": grand_ranking,
+    }
+    movers_path = tmp_path / "live_whole_market_movers_manifest.json"
+    movers_path.write_text(json.dumps(movers_doc), encoding="utf-8")
+
+    # Seed ground-truth tv_mcp_sync_receipt.json with nested official_tv_mcp + pine validations.
+    out_dir = tmp_path / "tv_sota_pack"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    omni_sha = hashlib.sha256(
+        (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_bytes()
+    ).hexdigest()
+    (out_dir / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.tv-mcp-sync-receipt.v1",
+                "official_tv_mcp": {
+                    "server_name": "tradingview-sota-mcp_official",
+                    "authenticated": True,
+                    "status": "AUTHENTICATED_VERIFIED_LIVE",
+                    "checked_at_utc": "2026-10-15T14:25:00+00:00",
+                    "verbatim_error": None,
+                    "cloud_compiler_status": "VERIFIED_LIVE_CLOUD_SYNC",
+                },
+                "pinescript_reference_mcp": {
+                    "package": "pinescript-mcp==0.7.7",
+                    "status": "VERIFIED_PASS",
+                    "valid_count": 49,
+                    "invalid_count": 0,
+                },
+                "pine_cloud_validations": {
+                    "pine/tier0_omni_sota_24x5.pine": {
+                        "script_id": "USER;omni",
+                        "sha256": omni_sha,
+                        "status": "PASS",
+                        "error_count": 0,
+                    },
+                    "pine/tier0_darkpool_uv_buildup.pine": {
+                        "script_id": "USER;dp",
+                        "sha256": "0" * 64,
+                        "status": "PASS",
+                        "error_count": 0,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert _select_primary_focus_symbol([], [], movers=movers_doc) == "NASDAQ:NVDA"
+
+    refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=out_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=now_utc,
+    )
+
+    for wl_name in ("tier0_sota_tv_movers_first_live.txt", "tier0_sota_tv_watchlists_live.txt"):
+        txt = (out_dir / wl_name).read_text(encoding="utf-8")
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        assert lines[0] == "###00_GRAND_RANK_TOP_DECISIVE"
+        assert "###01_EARLY_MOMENTUM_IGNITION" in lines
+        assert "###02_DECISIVE_REVERSAL_WATCH" in lines
+        assert lines.index("###00_GRAND_RANK_TOP_DECISIVE") < lines.index(
+            "###01_EARLY_MOMENTUM_IGNITION"
+        )
+        assert lines.index("###01_EARLY_MOMENTUM_IGNITION") < lines.index(
+            "###02_DECISIVE_REVERSAL_WATCH"
+        )
+        assert "NASDAQ:MU" not in txt
+        assert "NASDAQ:WIDESPR" not in txt
+        assert "NASDAQ:NVDA" in txt and "NASDAQ:TSLA" in txt and "NASDAQ:PLTR" in txt
+
+    wl_payload = json.loads(
+        (out_dir / "tv_watchlist_sync_payload.json").read_text(encoding="utf-8")
+    )
+    assert set(wl_payload["watchlist_sections"].keys()) == {
+        "###00_GRAND_RANK_TOP_DECISIVE",
+        "###01_EARLY_MOMENTUM_IGNITION",
+        "###02_DECISIVE_REVERSAL_WATCH",
+    }
+    assert "NASDAQ:MU" not in wl_payload["watchlists"]["active"]["symbols"]
+    assert "NASDAQ:WIDESPR" not in wl_payload["watchlists"]["active"]["symbols"]
+    assert {"MU", "WIDESPR"}.issubset(set(wl_payload["quarantined_disarmed_symbols"]))
+
+    bp = json.loads((out_dir / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
+    assert bp["primary_focus_symbol"] == "NASDAQ:NVDA"
+
+    alerts_doc = json.loads((out_dir / "tv_grand_rank_alerts.json").read_text(encoding="utf-8"))
+    assert alerts_doc["schema_version"] == "tier0.tv-grand-rank-alerts.v1"
+    assert alerts_doc["paper_only"] is True
+    assert alerts_doc["semi_auto_confirmed"] is False
+    assert alerts_doc["live_execution_enabled"] is False
+    assert alerts_doc["qty"] == 1
+    assert alerts_doc["unprotected_shares_count"] == 0
+    assert alerts_doc["disarmed_quarantined_count"] == 2
+    assert alerts_doc["counts_by_alert_type"] == {
+        "EARLY_EXTREME_VOL_BREAKPOINT": 2,
+        "APPROACHING_REVERSAL_EARLY_WARN": 1,
+        "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE": 1,
+    }
+    for alert_item in alerts_doc["alerts"]:
+        assert alert_item["symbol"] not in {"MU", "WIDESPR"}
+        assert alert_item["semi_auto_confirmed"] is False
+        assert alert_item["qty"] == 1
+        assert alert_item["unprotected_shares_count"] == 0
+        payload = alert_item["payload"]
+        TvAlertV1.model_validate(payload)
+        validate_tv_alert_payload(payload, venue=payload["venue"], live_intake=False)
+        mtr = payload["momentum_trigger_reason"]
+        assert mtr["reconcile_target_price"] > 0
+        assert mtr["scarcity_tier"] in {"RICH", "MID", "SCARCE", "ULTRA_SCARCE"}
+        assert mtr["auto_leverage_stage"]
+        assert mtr["lossless_trailing_stops"]["unprotected_shares_count"] == 0
+
+    conv = json.loads(
+        (out_dir / "tv_upstream_sota_convergence_manifest.json").read_text(encoding="utf-8")
+    )
+    tv_mcp = conv["official_tradingview_upstreams"]["tradingview_official_mcp"]
+    assert tv_mcp["authenticated"] is True
+    assert tv_mcp["status"] == "AUTHENTICATED_VERIFIED_LIVE"
+    assert (
+        tv_mcp["cloud_pine_compiles"]["pine/tier0_omni_sota_24x5.pine"]["sha256_matches_cloud"]
+        is True
+    )
+    assert (
+        tv_mcp["cloud_pine_compiles"]["pine/tier0_darkpool_uv_buildup.pine"]["sha256_matches_cloud"]
+        is False
+    )
+    assert conv["mcp_parity"]["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 49
+
+
+def test_pine_v6_grand_ranking_reconcile_plots_and_alerts() -> None:
+    """Omni, Strategy, and Darkpool Pine v6 scripts expose reconcile lines & Grand Rank alerts."""
+    from tier0_sota.tv.bridge import TvAlertV1, validate_tv_alert_payload
+
+    for name in (
+        "tier0_omni_sota_24x5.pine",
+        "tier0_sota_strategy_24x5.pine",
+        "tier0_darkpool_uv_buildup.pine",
+    ):
+        src = (REPO_ROOT / "pine" / name).read_text(encoding="utf-8")
+        assert src.startswith("//@version=6"), name
+        assert "barstate.isconfirmed" in src, name
+        assert "barmerge.gaps_off" in src, name
+        assert "barmerge.lookahead_off" in src, name
+        assert 'title="T0_PINE_SCREENER_APPROACHING_REV"' in src, name
+        assert 'title="T0_PINE_SCREENER_RECONCILE_REV"' in src, name
+        assert 'title="T0_PINE_SCREENER_EXTREME_VOL_IGN"' in src, name
+        assert "half_vwap_px" in src and "avwap_reconcile_px" in src, name
+        assert "reconcile_target_px" in src, name
+        if name != "tier0_sota_strategy_24x5.pine":
+            for title in (
+                "Tier-0 Early Extreme Vol Breakpoint",
+                "Tier-0 Approaching Reversal Early Warn LONG",
+                "Tier-0 Approaching Reversal Early Warn SHORT",
+                "Tier-0 Decisive Reversal Reconcile Auto-Reverse LONG",
+                "Tier-0 Decisive Reversal Reconcile Auto-Reverse SHORT",
+            ):
+                assert title in src, f"{name} missing alertcondition {title}"
+
+    omni_src = (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    m = re.search(
+        r"emit_grand_rank_alert_json\([^)]*\)\s*=>.*?\(\n(.*?)\n\s*\)", omni_src, re.DOTALL
+    )
+    assert m is not None
+    subs = {
+        "tkr": "NVDA",
+        'str.tostring(time_close, "0")': "1795747260000",
+        "sig_side": "SELL",
+        "eff_venue": "IBKR",
+        "eff_venue_profile": "IBKR_PAPER_4002",
+        "sess_label": "RTH",
+        "order_type": "STOP_MARKET",
+        'str.tostring(safe_trig, "0.####")': "138.4",
+        'str.tostring(bridge_stp, "0.####")': "140.47",
+        'str.tostring(stp_dist, "0.######")': "0.014957",
+        'str.tostring(collar_bps, "0")': "0",
+        "auto_sched": "tight_near_lossless",
+        'str.tostring(natr_out, "0.######")': "0.014",
+        'str.tostring(nn_trail_out, "0.######")': "0.0042",
+        'str.tostring(i_cooldown_sec, "0")': "60",
+        "setup_arch": "PEAK_REVERSAL",
+        "cal_cat": "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+        'str.tostring(eff_regime, "0")': "1",
+        'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "4.2",
+        "str.tostring(reconcile_rev_sig != 0)": "true",
+        "rev_stage": "AT_DECISIVE_REVERSAL",
+        'str.tostring(rec_px, "0.####")': "136.5",
+        'str.tostring(omni_vwap_dist_natr, "0.##")': "2.4",
+        "resolved_mode": "AUTO_REGIME_ADAPTIVE",
+    }
+    parts: list[str] = []
+    for raw_line in m.group(1).splitlines():
+        line = raw_line.strip().rstrip("+").strip()
+        if not line:
+            continue
+        for tok in re.findall(r'"(?:\\.|[^"\\])*"|[^+]+', line):
+            t = tok.strip()
+            if not t:
+                continue
+            if t.startswith('"') and t.endswith('"'):
+                parts.append(json.loads(t))
+            else:
+                parts.append(subs[t])
+    parsed = json.loads("".join(parts))
+    TvAlertV1.model_validate(parsed)
+    staged = validate_tv_alert_payload(parsed, venue="IBKR")
+    assert staged["semi_auto_confirmed"] is False
+    assert staged["qty"] == 1
+    assert staged["momentum_trigger_reason"]["reconcile_target_price"] == pytest.approx(136.5)
