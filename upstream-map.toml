@@ -206,6 +206,13 @@ secondary_upstreams = ["polars", "pydantic", "exchange_calendars"]
 feature = "Four native NautilusTrader v2 US-equities SimulationModules (Reg SHO Rule 201 SSR uptick, LULD 5-min halt freeze & reopening-cross collar slippage, FINRA Rule 4560 daily short-borrow CTB accrual / locate caps / HTB recall buy-ins, PIT corporate actions split/reverse-split/cash-dividend continuity) plus coordinated UsEquitiesMicrostructureFillModel"
 why = "Realizes US-equities regulatory and microstructure constraints natively inside NautilusTrader v2 BacktestEngine and BacktestNode via SimulationModule and FillModel subclasses"
 
+[files."src/tier0_sota/catalysts.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["polars"]
+feature = "Typed PIT & pre-wall-enforced catalyst schedule, upstream citation, pre-planned L/S incentive factor & peer resolution contracts (ADR-0040)"
+why = "Delegates schema validation, strict immutability and exact Decimal constraints to Pydantic v2 with zero custom HTTP/LLM imports"
+
 [files."src/tier0_sota/discovery.py"]
 how = "integrate"
 upstream = "polars"

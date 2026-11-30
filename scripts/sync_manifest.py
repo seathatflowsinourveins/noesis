@@ -90,6 +90,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "scripts/remote/noesis_remote_doctor.sh",
     ],
     "L1": [
+        "src/tier0_sota/catalysts.py",
         "src/tier0_sota/discovery.py",
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py",
@@ -176,6 +177,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_conviction_leverage.py",
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
+        "tests/test_catalyst_contracts.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
     ],
