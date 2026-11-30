@@ -8,6 +8,7 @@ Type=simple
 User=sota
 Restart=always
 RestartSec=5
+SuccessExitStatus=143
 CPUQuota=200%
 MemoryHigh=2G
 MemoryMax=4G
