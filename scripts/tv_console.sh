@@ -713,6 +713,194 @@ tv_portals() {
   printf 'Caddy TV Pack   : http://127.0.0.1:8793/tv_sota_pack/\n'
 }
 
+tv_alerts() {
+  local venue="IBKR"
+  local stage_top=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --stage-first-hint-top|--stage-top)
+        if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+          stage_top="$2"
+          shift 2
+        else
+          stage_top="5"
+          shift
+        fi
+        ;;
+      IBKR|ALPACA|ibkr|alpaca)
+        venue="${1^^}"
+        shift
+        ;;
+      *)
+        printf 'Usage: tv_alerts [IBKR|ALPACA] [--stage-first-hint-top [N]]\n' >&2
+        return 2
+        ;;
+    esac
+  done
+  local py
+  py="$(_tier0_python)"
+  if [[ -n "$stage_top" ]]; then
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+      "$py" -B -m tier0_sota.tv.bridge \
+      --stage-first-hint-top "$stage_top" \
+      --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json" \
+      --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json" \
+      --venue "$venue"
+    return $?
+  fi
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" -B -c "
+import json, sys
+from pathlib import Path
+from tier0_sota.tv.bridge import load_tv_audit_summary
+
+staged_path = Path(sys.argv[1])
+audit_path = Path(sys.argv[2])
+presets = []
+if staged_path.is_file():
+    doc = json.loads(staged_path.read_text(encoding='utf-8'))
+    presets = doc.get('presets', []) if isinstance(doc, dict) else []
+print(json.dumps({
+    'staged_path': str(staged_path),
+    'staged_count': len(presets),
+    'semi_auto_confirmed': False,
+    'alerts': [
+        {
+            'alert_id': p.get('alert_id'),
+            'symbol': p.get('symbol'),
+            'side': p.get('side'),
+            'session': p.get('session'),
+            'setup_archetype': p.get('setup_archetype'),
+            'calibrated_category': p.get('calibrated_category'),
+            'trigger_price': p.get('trigger_price'),
+            'stop_price': p.get('stop_price'),
+            'qty': p.get('qty'),
+            'semi_auto_confirmed': p.get('semi_auto_confirmed'),
+        }
+        for p in presets[:25]
+    ],
+    'audit': load_tv_audit_summary(audit_path),
+}, indent=2))
+" "${TIER0_PACK_DIR}/staged_tv_presets.json" "${TIER0_PACK_DIR}/tv_half_auto_audit.duckdb"
+}
+
+tv_screener() {
+  local top_n="10"
+  local stage_top="0"
+  local venue="IBKR"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --top)
+        if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+          printf '[ERR] --top requires an integer\n' >&2
+          return 2
+        fi
+        top_n="$2"
+        shift 2
+        ;;
+      --stage-top)
+        stage_top="1"
+        shift
+        ;;
+      IBKR|ALPACA|ibkr|alpaca)
+        venue="${1^^}"
+        shift
+        ;;
+      *)
+        printf 'Usage: tv_screener [--top N] [--stage-top] [IBKR|ALPACA]\n' >&2
+        return 2
+        ;;
+    esac
+  done
+  local py
+  py="$(_tier0_python)"
+  if [[ "$stage_top" == "1" ]]; then
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+      "$py" -B -m tier0_sota.tv.bridge \
+      --stage-first-hint-top "$top_n" \
+      --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json" \
+      --watchlist-path "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json" \
+      --venue "$venue"
+    return $?
+  fi
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" -B -c "
+import json, sys
+from pathlib import Path
+from tier0_sota.tv.bridge import _extract_first_hint_candidates, _first_hint_rank_score
+
+movers_path = Path(sys.argv[1])
+top_n = int(sys.argv[2])
+doc = json.loads(movers_path.read_text(encoding='utf-8')) if movers_path.is_file() else {}
+cands = _extract_first_hint_candidates(doc)[:top_n]
+print(json.dumps({
+    'movers_manifest': str(movers_path),
+    'native_pine_screener_plots': [
+        'T0_PINE_SCREENER_FIRST_HINT',
+        'T0_PINE_SCREENER_DP_ABSORB',
+        'T0_PINE_SCREENER_PEAK_REV',
+    ],
+    'candidate_count': len(cands),
+    'candidates': [
+        {
+            'symbol': c.get('symbol'),
+            'side': c.get('side', 'BUY'),
+            'last_price': c.get('last_price'),
+            'rvol': c.get('rvol_normalized', c.get('rvol')),
+            'vol_buildup_ratio': c.get('vol_buildup_ratio'),
+            'hidden_volume_ratio': c.get('hidden_volume_ratio'),
+            'calibrated_category': c.get('calibrated_category', c.get('potential_category')),
+            'rank_score': round(_first_hint_rank_score(c), 3),
+        }
+        for c in cands
+    ],
+}, indent=2))
+" "${TIER0_MANIFEST_DIR}/live_whole_market_movers_manifest.json" "$top_n"
+}
+
+tv_convergence() {
+  local py
+  py="$(_tier0_python)"
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" -B -c "
+import hashlib, json, re, shutil, sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+scripts = [
+    'tier0_omni_sota_24x5.pine',
+    'tier0_sota_strategy_24x5.pine',
+    'tier0_market_regime.pine',
+    'tier0_darkpool_uv_buildup.pine',
+]
+report = []
+all_ok = True
+for name in scripts:
+    p = repo / 'pine' / name
+    txt = p.read_text(encoding='utf-8') if p.is_file() else ''
+    v6 = txt.startswith('//@version=6')
+    official_import = bool(re.search(r'^import\s+(?:TradingView|PineCoders)/', txt, re.M))
+    no_lookahead_on = 'barmerge.lookahead_on' not in txt
+    causal_sec = 'barmerge.gaps_off' in txt and 'barmerge.lookahead_off' in txt
+    is_conf = 'barstate.isconfirmed' in txt
+    ok = bool(txt) and v6 and official_import and no_lookahead_on and causal_sec and is_conf
+    all_ok = all_ok and ok
+    report.append({
+        'script': name,
+        'sha256': hashlib.sha256(txt.encode('utf-8')).hexdigest()[:16] if txt else None,
+        'v6': v6,
+        'official_import': official_import,
+        'causal_non_repainting': no_lookahead_on and causal_sec and is_conf,
+        'has_first_hint_screener': 'T0_PINE_SCREENER_FIRST_HINT' in txt,
+        'ok': ok,
+    })
+print(json.dumps({
+    'ok': all_ok,
+    'uvx_available': shutil.which('uvx') is not None,
+    'pinescript_mcp_pinned': 'pinescript-mcp==0.7.7',
+    'scripts': report,
+}, indent=2))
+sys.exit(0 if all_ok else 1)
+" "${TIER0_REPO_ROOT}"
+}
+
 tv_land() {
   tv_tickets "$@"
   tv_sync_pine
@@ -831,11 +1019,14 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     prune-stale|tv-prune-stale) tv_prune_stale "$@" ;;
     confirm-paper|tv-confirm-paper) tv_confirm_paper "$@" ;;
     confirm-live|tv-confirm-live) tv_confirm_live "$@" ;;
+    alerts|tv-alerts) tv_alerts "$@" ;;
+    screener|tv-screener) tv_screener "$@" ;;
+    convergence|tv-convergence) tv_convergence "$@" ;;
     audit) tv_audit ;;
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac

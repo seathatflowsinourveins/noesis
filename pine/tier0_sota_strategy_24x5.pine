@@ -265,6 +265,7 @@ rvol       = not na(tv_past_vol) and tv_past_vol > 0 ? tv_cur_vol / tv_past_vol 
 vol_zscore = vol_std > 0 ? (vol_safe - vol_sma) / vol_std : 0.0
 vol_3      = ta.sma(vol_safe, 3)
 vol_buildup_ratio = vol_sma > 0 ? math.max(0.0, math.round(vol_3 / vol_sma, 3)) : 1.0
+dollar_vol = close * vol_safe
 
 ema_fast   = ta.ema(close, 9)
 ema_slow   = ta.ema(close, 21)
@@ -350,17 +351,21 @@ bar_chg   = close[1] > 0 ? (close - close[1]) / close[1] : 0.0
 
 string ltf_delta = timeframe.isseconds ? "1S" : timeframe.isintraday ? "1" : timeframe.isdaily ? "5" : "60"
 [_, _, _, tv_sess_cvd] = tvta.requestVolumeDelta(ltf_delta, "1D")
+var float day_dvol       = 0.0
 var float sess_open_px   = na
 var float prev_day_close = na
 var float fallback_cvd   = 0.0
 var float pre_open_px    = na
 var float pre_hi_px      = na
 if timeframe.change("D")
+    day_dvol       := 0.0
     prev_day_close := nz(close[1], open)
     sess_open_px   := open
     fallback_cvd   := 0.0
     pre_open_px    := is_pre ? open : na
     pre_hi_px      := is_pre ? high : na
+day_dvol += dollar_vol
+float day_dvol_m = day_dvol / 1000000.0
 if is_pre and not is_pre[1]
     pre_open_px := open
     pre_hi_px   := high
@@ -385,8 +390,13 @@ vcp_coil          = barstate.isconfirmed and not na(hi_20) and close >= hi_20 * 
 vcp_breakout      = barstate.isconfirmed and not na(hi_20) and stage2_ok and close > hi_20 and rvol >= rvol_min and clv >= 0.25 and (coil_ok[1] or vdu_ok[1])
 ep_momentum_burst = barstate.isconfirmed and bar_chg >= 0.015 and bar_range >= atr_val * 1.6 and rvol >= 2.5 and clv >= 0.55 and close > ema_fast
 pead_drift        = barstate.isconfirmed and gap_up_pct >= 0.020 and not na(vwap_val) and close > vwap_val and close > ema_fast and ema_fast > ema_slow and low <= ema_fast * 1.003 and close > open and rvol >= math.max(1.3, i_rvol_base * 0.9) and clv >= 0.35
-exhaustion_hammer = barstate.isconfirmed and not na(prev_lo5) and low < prev_lo5 and close > prev_lo5 and bar_range > 0 and (lower_wk / bar_range) >= 0.55 and clv >= 0.45 and rvol >= 1.3
-parabolic_top     = barstate.isconfirmed and not na(vwap_val) and ((close >= vwap_val * (1.0 + 2.0 * natr_out)) or (not na(vwap_u2) and high >= vwap_u2)) and rvol >= 2.5
+exhaustion_hammer      = barstate.isconfirmed and not na(prev_lo5) and low < prev_lo5 and close > prev_lo5 and bar_range > 0 and (lower_wk / bar_range) >= 0.55 and clv >= 0.45 and rvol >= 1.3
+parabolic_top          = barstate.isconfirmed and not na(vwap_val) and ((close >= vwap_val * (1.0 + 2.0 * natr_out)) or (not na(vwap_u2) and high >= vwap_u2)) and rvol >= 2.5
+first_hint_squeeze     = coil_ok or vdu_ok or (atr_val > 0 and bar_range < atr_val * 0.90)
+first_hint_liq_ok      = day_dvol_m >= 5.0 or dollar_vol >= 500000.0
+first_hint_vwap_ok     = not na(vwap_val) and close >= vwap_val and (close > open or clv >= 0.25)
+first_hint_non_para    = not parabolic_top and not na(vwap_val) and close <= vwap_val * (1.0 + 2.0 * math.max(natr_out, 0.01))
+first_hint_uv_ignition = barstate.isconfirmed and first_hint_squeeze and (rvol >= 2.0 or (vol_buildup_ratio >= 1.8 and rvol >= 1.5)) and first_hint_liq_ok and first_hint_vwap_ok and first_hint_non_para
 
 long_extreme_rev  = is_extreme[1] and close[1] < open[1] and low[1] <= lo_10 and close > open and close > ema_fast
 long_tight_scalp  = barstate.isconfirmed and not na(vwap_val) and close > vwap_val and close > ema_fast and ema_fast > ema_slow and low <= ema_fast and clv >= 0.50 and (rvol >= rvol_min or vol_buildup)
@@ -675,6 +685,16 @@ else if barstate.isconfirmed and is_24x5_open
                         alert(msg_s, alert.freq_once_per_bar_close)
         else if later_bar and pending_rev_dir != 0
             pending_rev_dir := 0
+            if i_emit_alert_fn and standard_minute and first_hint_uv_ignition
+                float fh_trig = math.round(close, 4)
+                float fh_stp  = hard_stop(fh_trig, 1, auto_init_cap)
+                if not na(fh_stp)
+                    alert(emit_alert_json("BUY", fh_trig, fh_stp), alert.freq_once_per_bar_close)
+        else if i_emit_alert_fn and standard_minute and first_hint_uv_ignition
+            float fh_trig = math.round(close, 4)
+            float fh_stp  = hard_stop(fh_trig, 1, auto_init_cap)
+            if not na(fh_stp)
+                alert(emit_alert_json("BUY", fh_trig, fh_stp), alert.freq_once_per_bar_close)
 
 // ── 11. Visual Overlays & Profit-Lock Rungs ─────────────────────────────────
 risk_r   = cur_pos_dir != 0 and not na(cur_entry) and not na(init_stop_px) ? math.abs(cur_entry - init_stop_px) : na
@@ -695,9 +715,13 @@ plot(i_show_rungs and cur_pos_dir != 0 ? rung_1r  : na, "+1R Target",   color=co
 plot(i_show_rungs and cur_pos_dir != 0 ? rung_2r  : na, "+2R Target",   color=color.new(color.lime, 55), style=plot.style_linebr, linewidth=1)
 plot(i_show_rungs and cur_pos_dir != 0 ? rung_3r  : na, "+3R Target",   color=color.new(color.rgb(16, 185, 129), 45), style=plot.style_linebr, linewidth=1)
 
-plotshape(flattened_rev,       title="Auto-Reverse Flatten",     style=shape.flag,      location=location.abovebar, color=color.orange, size=size.tiny)
-plotshape(premarket_ignition,  title="Premarket Early Ignition", style=shape.labelup,   location=location.belowbar, color=color.new(color.aqua, 10), text="PRE", textcolor=color.black, size=size.tiny)
-plotshape(peak_hit_exhaustion, title="Peak-Hit Climax Reverse",  style=shape.labeldown, location=location.abovebar, color=color.new(color.fuchsia, 10), text="PK", textcolor=color.white, size=size.tiny)
+plotshape(flattened_rev,          title="Auto-Reverse Flatten",     style=shape.flag,      location=location.abovebar, color=color.orange, size=size.tiny)
+plotshape(premarket_ignition,     title="Premarket Early Ignition", style=shape.labelup,   location=location.belowbar, color=color.new(color.aqua, 10), text="PRE", textcolor=color.black, size=size.tiny)
+plotshape(first_hint_uv_ignition, title="First-Hint UV Ignition",   style=shape.labelup,   location=location.belowbar, color=color.new(color.lime, 10), text="FH",  textcolor=color.black, size=size.tiny)
+plotshape(peak_hit_exhaustion,    title="Peak-Hit Climax Reverse",  style=shape.labeldown, location=location.abovebar, color=color.new(color.fuchsia, 10), text="PK", textcolor=color.white, size=size.tiny)
+plot(first_hint_uv_ignition ? 1.0 : 0.0, title="T0_PINE_SCREENER_FIRST_HINT", color=color.aqua, display=display.data_window)
+plot(hidden_vol_bull ? 1.0 : 0.0,        title="T0_PINE_SCREENER_DP_ABSORB",  color=color.lime, display=display.data_window)
+plot(peak_confirmed ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   color=color.fuchsia, display=display.data_window)
 bgcolor(i_show_bg ? (dd_tripped ? color.new(color.maroon, 82) : eff_regime == -1 ? color.new(color.red, 92) : vcp_coil ? color.new(color.aqua, 94) : na) : na, title="Regime / DD / VCP Tint")
 
 // ── 12. Strategy Telemetry HUD (Top-Right) & Order Preset HUD (Bottom-Right) ─
@@ -779,8 +803,8 @@ if barstate.islast and i_show_diag
     table.cell(shud, 1, 9,  "RVOL " + str.tostring(rvol, "0.0") + "x · VBR " + str.tostring(vol_buildup_ratio, "0.0") + "x · HVR " + str.tostring(hidden_vol_ratio, "0.##"), bgcolor=vol_buildup ? color.new(color.teal, 55) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
     table.cell(shud, 0, 10, "Webhook Guard",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(shud, 1, 10, (did_reverse ? "[FLIP] " : "") + "tier0.tv-alert.v1 · qty=1 · semi_auto=false", bgcolor=color.new(color.orange, 70), text_color=color.white, text_size=size.small)
-    table.cell(shud, 0, 11, "Early Ign / Cat", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
-    table.cell(shud, 1, 11, (premarket_ignition ? "PRE-IGNITION [LIVE] · " : is_pre ? "PRE-WATCH · " : "") + potential_category, bgcolor=premarket_ignition ? color.new(color.teal, 45) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
+    table.cell(shud, 0, 11, "Early Ign / FH", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(shud, 1, 11, (first_hint_uv_ignition ? "FIRST-HINT [LIVE] · " : premarket_ignition ? "PRE-IGNITION [LIVE] · " : is_pre ? "PRE-WATCH · " : "") + potential_category, bgcolor=(first_hint_uv_ignition or premarket_ignition) ? color.new(color.teal, 45) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
     table.cell(shud, 0, 12, "1000rpm Rapid",   bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(shud, 1, 12, str.tostring(vh.max_rpm, "0") + "rpm (" + str.tostring(vh.cadence_secs, "0.##") + "s) · Re=" + str.tostring(i_cooldown_sec, "0") + "s · PeakRev=" + (peak_confirmed or peak_hit_exhaustion ? "ARMED" : "READY"), bgcolor=peak_confirmed or peak_hit_exhaustion ? color.new(color.fuchsia, 55) : color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
 

@@ -1574,6 +1574,242 @@ def ingest_alerts_file(
     ]
 
 
+def _first_hint_rank_score(entry: Mapping[str, Any]) -> float:
+    """Rank First-Hint Unusual Volume candidates cleanly (pre-wall calibration aligned)."""
+    for key in ("first_hint_score", "score"):
+        raw = entry.get(key)
+        if (
+            isinstance(raw, (int, float))
+            and not isinstance(raw, bool)
+            and math.isfinite(float(raw))
+        ):
+            return float(raw)
+    rvol = max(0.0, float(entry.get("rvol_normalized") or entry.get("rvol") or 0.0))
+    vbr = max(0.0, float(entry.get("vol_buildup_ratio") or 1.0))
+    move = abs(float(entry.get("session_move_pct") or 0.0))
+    dvol_m = max(
+        0.0, float(entry.get("cum_dollar_volume_m") or entry.get("dollar_volume_m") or 0.0)
+    )
+    trf = max(0.0, min(1.0, float(entry.get("darkpool_trf_ratio") or 0.0)))
+    return (
+        14.0 * math.log1p(rvol)
+        + 3.0 * vbr
+        + 5.0 * move
+        + 4.0 * math.log1p(dvol_m / 10.0)
+        + 10.0 * trf
+    )
+
+
+def _extract_first_hint_candidates(movers_doc: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract and rank First-Hint unusual-volume candidates from movers manifest."""
+    explicit = movers_doc.get("first_hint_unusual_volume_movers")
+    if isinstance(explicit, list) and explicit:
+        raw_rows = [dict(r) for r in explicit if isinstance(r, Mapping)]
+    else:
+        entries = movers_doc.get("entries")
+        raw_rows = []
+        if isinstance(entries, list):
+            for r in entries:
+                if not isinstance(r, Mapping):
+                    continue
+                vbr = float(r.get("vol_buildup_ratio") or 0.0)
+                rvol = float(r.get("rvol_normalized") or r.get("rvol") or 0.0)
+                cat = str(r.get("potential_category") or "").strip().upper()
+                if (
+                    r.get("first_hint_uv_ignition") is True
+                    or r.get("unusual_volume_buildup") is True
+                    or cat == "FIRST_HINT_UV_IGNITION"
+                    or (vbr >= 1.8 and rvol >= 1.5)
+                ):
+                    raw_rows.append(dict(r))
+
+    best_by_sym: dict[str, tuple[float, dict[str, Any]]] = {}
+    for row in raw_rows:
+        raw_sym = str(row.get("symbol") or "").strip()
+        if not raw_sym:
+            continue
+        sym = TvAlertV1._clean_symbol(raw_sym)
+        rank_val = _first_hint_rank_score(row)
+        prev = best_by_sym.get(sym)
+        if prev is None or rank_val > prev[0]:
+            best_by_sym[sym] = (rank_val, row)
+
+    ordered = sorted(best_by_sym.values(), key=lambda pair: pair[0], reverse=True)
+    return [row for _, row in ordered]
+
+
+def stage_first_hint_top_candidates(
+    *,
+    top_n: int = 5,
+    staged_path: Path = DEFAULT_PACK_STAGED_PATH,
+    watchlist_path: Path = DEFAULT_MOVERS_PATH,
+    venue: str = "IBKR",
+    venue_profile: str | None = None,
+    live_intake: bool = False,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Stage top First-Hint unusual-volume movers through strict TvAlertV1 validation."""
+    if top_n < 1:
+        raise ValueError(f"top_n must be >= 1, got {top_n}")
+    vu = venue.strip().upper()
+    if vu not in {"IBKR", "ALPACA"}:
+        raise ValueError(f"TV preset venue must be IBKR or ALPACA, got {venue!r}")
+    if not watchlist_path.is_file():
+        raise ValueError(f"Missing watchlist/movers manifest: {watchlist_path}")
+
+    movers_doc = _load_watchlist_manifest(watchlist_path) or {}
+    candidates = _extract_first_hint_candidates(movers_doc)[:top_n]
+    resolved_vp = (
+        venue_profile.strip().upper() if venue_profile else _resolve_default_paper_venue_profile(vu)
+    )
+    fallback_dt = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    macro_doc = movers_doc.get("macro_regime")
+    manifest_regime: int | None = None
+    if isinstance(macro_doc, Mapping) and macro_doc.get("regime") in (-1, 0, 1):
+        manifest_regime = int(macro_doc["regime"])
+
+    staged: list[dict[str, Any]] = []
+    valid_archetypes = frozenset(get_args(_Archetype))
+    for row in candidates:
+        sym = TvAlertV1._clean_symbol(row["symbol"])
+        side_raw = str(row.get("side") or "BUY").strip().upper()
+        side_u: Literal["BUY", "SELL"] = "SELL" if side_raw == "SELL" else "BUY"
+        raw_px = row.get("trigger_price") or row.get("last_price") or row.get("close")
+        if raw_px is None or isinstance(raw_px, bool):
+            raise ValueError(f"First-Hint candidate {sym} missing numeric trigger/last price")
+        trig_px = float(raw_px)
+        if not math.isfinite(trig_px) or trig_px <= 0.0:
+            raise ValueError(f"First-Hint candidate {sym} has invalid price {raw_px!r}")
+
+        ts_raw = row.get("bar_close_utc") or movers_doc.get("generated_at_utc")
+        if isinstance(ts_raw, str) and ts_raw.strip():
+            bar_dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone(UTC)
+        else:
+            bar_dt = fallback_dt
+        bar_ms = (int(bar_dt.timestamp() * 1000) // 60_000) * 60_000
+        session = _eng.classify_us_equity_session_et(bar_ms * 1_000_000)
+        if session == "CLOSED":
+            raise ValueError(
+                f"Refused First-Hint staging for {sym} while XNYS 24/5 session is CLOSED"
+            )
+        if session == "OVERNIGHT":
+            _check_bar_start(bar_ms, session)
+
+        natr_raw = row.get("natr_pct")
+        natr_f = (
+            float(natr_raw)
+            if isinstance(natr_raw, (int, float))
+            and not isinstance(natr_raw, bool)
+            and float(natr_raw) > 0.0
+            else 0.015
+        )
+        natr_dec = max(Decimal("0.001"), min(Decimal("0.50"), Decimal(str(round(natr_f, 6)))))
+        sched_name, profiles = _eng.select_pooled_trailing_schedule(natr_dec)
+        prof = _eng.get_session_protection_profile(session, profiles)
+        route_side: _risk.Side = "LONG" if side_u == "BUY" else "SHORT"
+        stop_dec = _risk.compute_capped_stop_price(
+            Decimal(str(trig_px)), route_side, max_loss_pct=prof.initial_max_loss_pct
+        )
+
+        arch_cand = str(row.get("setup_archetype") or "").strip().upper()
+        arch = arch_cand if arch_cand in valid_archetypes else "EARLY_EP_MOMENTUM_BURST"
+        cal_cat = (
+            str(
+                row.get("calibrated_category")
+                or row.get("potential_category")
+                or "FIRST_HINT_UV_IGNITION"
+            )
+            .strip()
+            .upper()[:64]
+        )
+        data_source: _IntakeSource = "alpaca_boats" if session == "OVERNIGHT" else "alpaca_sip"
+
+        payload: dict[str, Any] = {
+            "schema_version": "tier0.tv-alert.v1",
+            "symbol": sym,
+            "ts_utc_ms": bar_ms,
+            "bar_confirmed": True,
+            "side": side_u,
+            "qty": 1,
+            "venue": vu,
+            "venue_profile": resolved_vp,
+            "session": session,
+            "order_type": prof.order_mode,
+            "trigger_price": round(trig_px, 4),
+            "stop_price": float(stop_dec),
+            "limit_collar_bps": float(prof.limit_collar_pct * 10_000),
+            "trailing_schedule": sched_name,
+            "natr_pct": float(natr_dec),
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 60,
+            "strategy_id": "SignalExecutionStrategy",
+            "semi_auto_confirmed": False,
+            "setup_archetype": arch,
+            "calibrated_category": cal_cat,
+            "unusual_volume_buildup": True,
+            "script_kind": "indicator",
+            "data_source": data_source,
+        }
+        rvol_raw = (
+            row.get("rvol_normalized")
+            if row.get("rvol_normalized") is not None
+            else row.get("rvol")
+        )
+        if (
+            isinstance(rvol_raw, (int, float))
+            and not isinstance(rvol_raw, bool)
+            and float(rvol_raw) >= 0.0
+        ):
+            payload["rvol"] = round(float(rvol_raw), 3)
+        vbr_raw = row.get("vol_buildup_ratio")
+        if (
+            isinstance(vbr_raw, (int, float))
+            and not isinstance(vbr_raw, bool)
+            and float(vbr_raw) >= 0.0
+        ):
+            payload["vol_buildup_ratio"] = round(float(vbr_raw), 3)
+        hvr_raw = row.get("hidden_volume_ratio")
+        if (
+            isinstance(hvr_raw, (int, float))
+            and not isinstance(hvr_raw, bool)
+            and float(hvr_raw) >= 0.0
+        ):
+            payload["hidden_volume_ratio"] = round(float(hvr_raw), 3)
+        trf_raw = row.get("darkpool_trf_ratio")
+        if (
+            isinstance(trf_raw, (int, float))
+            and not isinstance(trf_raw, bool)
+            and 0.0 <= float(trf_raw) <= 1.0
+        ):
+            payload["darkpool_trf_ratio"] = round(float(trf_raw), 4)
+        if manifest_regime is not None:
+            payload["macro_regime"] = manifest_regime
+        if row.get("pair_symbol"):
+            payload["pair_symbol"] = str(row["pair_symbol"]).strip().upper()
+
+        staged.append(
+            stage_tv_alert_preset(
+                payload,
+                staged_path=staged_path,
+                watchlist_path=watchlist_path,
+                venue=vu,
+                live_intake=live_intake,
+                expected_source=data_source,
+            )
+        )
+
+    return {
+        "ok": True,
+        "staged_count": len(staged),
+        "top_n": top_n,
+        "venue": vu,
+        "semi_auto_confirmed": False,
+        "paper_only": True,
+        "presets": staged,
+    }
+
+
 def main() -> None:
     """CLI entrypoint for validating, staging, live-quoting, and pruning TradingView alerts."""
     p = argparse.ArgumentParser(description="Tier-0 TradingView semi-auto alert bridge")
@@ -1600,6 +1836,18 @@ def main() -> None:
         metavar="SYMBOL_OR_ALERT_ID",
         help="Resolve active staged alert_id or stage a fresh BOATS/SIP preset for a symbol.",
     )
+    src.add_argument(
+        "--stage-first-hint-top",
+        nargs="?",
+        const=5,
+        default=None,
+        type=int,
+        metavar="N",
+        help=(
+            "Stage top N First-Hint unusual-volume movers "
+            "(paper_only=True, semi_auto_confirmed=False, qty=1)."
+        ),
+    )
     p.add_argument("--staged-path", type=Path, default=DEFAULT_PACK_STAGED_PATH)
     p.add_argument("--watchlist-path", type=Path, default=DEFAULT_MOVERS_PATH)
     p.add_argument("--manifest-dir", type=Path, default=None)
@@ -1610,6 +1858,17 @@ def main() -> None:
     p.add_argument("--print-alert-id", action="store_true")
     p.add_argument("--live-intake", action="store_true")
     a = p.parse_args()
+    if a.stage_first_hint_top is not None:
+        res = stage_first_hint_top_candidates(
+            top_n=a.stage_first_hint_top,
+            staged_path=a.staged_path,
+            watchlist_path=a.watchlist_path,
+            venue=a.venue,
+            venue_profile=a.venue_profile,
+            live_intake=a.live_intake,
+        )
+        print(json.dumps(res, indent=2))
+        return
     if a.prune_stale:
         res = prune_and_archive_staged_presets(
             staged_path=a.staged_path,

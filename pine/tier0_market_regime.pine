@@ -76,7 +76,16 @@ hline(75, "Risk-On Band",  color=color.new(color.green, 60), linestyle=hline.sty
 hline(50, "Midline",       color=color.new(color.gray, 60),  linestyle=hline.style_dotted)
 hline(25, "Crash Band",    color=color.new(color.red, 50),   linestyle=hline.style_dashed)
 
-var table mkt = table.new(position.top_right, 2, 9, border_width=1, border_color=color.new(color.gray, 55))
+int htf_sync_idx = barstate.isrealtime ? 1 : 0
+bool mtf_1m_up  = close > ta.ema(close, 21)
+bool mtf_5m_up  = request.security(syminfo.tickerid, "5",  close[htf_sync_idx] > ta.ema(close, 21)[htf_sync_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+bool mtf_15m_up = request.security(syminfo.tickerid, "15", close[htf_sync_idx] > ta.ema(close, 21)[htf_sync_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+bool mtf_1h_up  = request.security(syminfo.tickerid, "60", close[htf_sync_idx] > ta.ema(close, 21)[htf_sync_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+bool mtf_d_up   = request.security(syminfo.tickerid, "D",  close[htf_sync_idx] > ta.sma(close, 50)[htf_sync_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+int  mtf_bull_n = (mtf_1m_up ? 1 : 0) + (mtf_5m_up ? 1 : 0) + (mtf_15m_up ? 1 : 0) + (mtf_1h_up ? 1 : 0) + (mtf_d_up ? 1 : 0)
+string mtf_sync_txt = (mtf_1m_up ? "1m▲ " : "1m▼ ") + (mtf_5m_up ? "5m▲ " : "5m▼ ") + (mtf_15m_up ? "15m▲ " : "15m▼ ") + (mtf_1h_up ? "1h▲ " : "1h▼ ") + (mtf_d_up ? "1D▲" : "1D▼") + " (" + str.tostring(mtf_bull_n) + "/5)"
+
+var table mkt = table.new(position.top_right, 2, 10, border_width=1, border_color=color.new(color.gray, 55))
 ny_h    = hour(time_close, "America/New_York")
 ny_m    = minute(time_close, "America/New_York")
 ny_dow  = dayofweek(time_close, "America/New_York")
@@ -86,6 +95,7 @@ is_ext  = (ny_mins >= 240 and ny_mins < 570) or (ny_mins >= 960 and ny_mins < 12
 is_open = (ny_dow >= dayofweek.monday and ny_dow <= dayofweek.thursday) or (ny_dow == dayofweek.friday and ny_mins < 1200) or (ny_dow == dayofweek.sunday and ny_mins >= 1200)
 sess_ord_txt = not is_open ? "CLOSED · HOLD_GTC_STOP" : is_rth ? "RTH STOP_MARKET 0bp (Native Ratchet)" : is_ext ? "PRE/AH 35bp SYNTHETIC_COLLARED_LIMIT" : "OVERNIGHT 50bp SYNTHETIC_COLLARED_LIMIT"
 if barstate.islast
+    table.clear(mkt, 0, 0, 1, 9)
     int fresh_n = (spy_ok ? 1 : 0) + (qqq_ok ? 1 : 0) + (sox_ok ? 1 : 0)
     string disc_str = macro_regime == 1 ? "+1 RISK-ON" : macro_regime == -1 ? "-1 CRASH DEF" : "0 NEUTRAL"
     table.cell(mkt, 0, 0, "Regime Posture",   bgcolor=color.new(color.navy, 35), text_color=color.white, text_size=size.small)
@@ -106,6 +116,8 @@ if barstate.islast
     table.cell(mkt, 1, 7, ((not na(tlt_c) and not na(tlt_sma20) and tlt_c > tlt_sma20) ? "TLT BID" : "TLT NEUT") + " · TV " + str.replace_all(tv_mkt_status, "\n", " ") + " (" + str.tostring(tv_mkt_rating, "0.00") + ")", bgcolor=color.new(color.gray, 85), text_color=color.white, text_size=size.small)
     table.cell(mkt, 0, 8, "24/5 Order Mode",  bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(mkt, 1, 8, sess_ord_txt,       bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
+    table.cell(mkt, 0, 9, "MTF 1m/5m/15m/1h/1D", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+    table.cell(mkt, 1, 9, mtf_sync_txt,       bgcolor=mtf_bull_n >= 4 ? color.new(color.green, 65) : mtf_bull_n <= 1 ? color.new(color.red, 60) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
 
 // Non-Repainting Regime Shift Alert Conditions
 shift_crash = barstate.isconfirmed and macro_regime == -1 and nz(macro_regime[1], 0) != -1

@@ -299,6 +299,7 @@ vix_last         = request.security(i_vix_sym, "15", close[htf_idx], gaps=barmer
 
 mtf_5m_up  = request.security(syminfo.tickerid, "5",  close[htf_idx] > ta.ema(close, 21)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 mtf_15m_up = request.security(syminfo.tickerid, "15", close[htf_idx] > ta.ema(close, 21)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+mtf_1h_up  = request.security(syminfo.tickerid, "60", close[htf_idx] > ta.ema(close, 21)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 mtf_d_up   = request.security(syminfo.tickerid, "D",  close[htf_idx] > ta.sma(close, 50)[htf_idx], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 
 mkt_bull     = not na(mkt_c) and not na(mkt_sma) and not na(mkt_vwap) and mkt_c > mkt_sma and mkt_c > mkt_vwap and mkt_roc >= 0.002
@@ -330,17 +331,21 @@ bar_chg   = close[1] > 0 ? (close - close[1]) / close[1] : 0.0
 // Session Open / Gap Tracking for PEAD Drift & Official TradingView Intrabar Session CVD
 string ltf_delta = timeframe.isseconds ? "1S" : timeframe.isintraday ? "1" : timeframe.isdaily ? "5" : "60"
 [_, _, _, tv_sess_cvd] = tvta.requestVolumeDelta(ltf_delta, "1D")
+var float day_dvol       = 0.0
 var float sess_open_px   = na
 var float prev_day_close = na
 var float fallback_cvd   = 0.0
 var float pre_open_px    = na
 var float pre_hi_px      = na
 if timeframe.change("D")
+    day_dvol       := 0.0
     prev_day_close := nz(close[1], open)
     sess_open_px   := open
     fallback_cvd   := 0.0
     pre_open_px    := is_pre ? open : na
     pre_hi_px      := is_pre ? high : na
+day_dvol += dollar_vol
+float day_dvol_m = day_dvol / 1000000.0
 if is_pre and not is_pre[1]
     pre_open_px := open
     pre_hi_px   := high
@@ -366,8 +371,13 @@ vcp_coil          = barstate.isconfirmed and not na(hi_20) and close >= hi_20 * 
 vcp_breakout      = barstate.isconfirmed and not na(hi_20) and stage2_ok and close > hi_20 and rvol >= rvol_min and clv >= 0.25 and (coil_ok[1] or vdu_ok[1])
 ep_momentum_burst = barstate.isconfirmed and bar_chg >= 0.015 and bar_range >= atr_val * 1.6 and rvol >= 2.5 and clv >= 0.55 and close > ema_fast
 pead_drift        = barstate.isconfirmed and gap_up_pct >= 0.020 and not na(vwap_val) and close > vwap_val and close > ema_fast and ema_fast > ema_slow and low <= ema_fast * 1.003 and close > open and rvol >= math.max(1.3, i_rvol_base * 0.9) and clv >= 0.35
-exhaustion_hammer = barstate.isconfirmed and not na(prev_lo5) and low < prev_lo5 and close > prev_lo5 and bar_range > 0 and (lower_wk / bar_range) >= 0.55 and clv >= 0.45 and rvol >= 1.3
-parabolic_top     = barstate.isconfirmed and not na(vwap_val) and ((close >= vwap_val * (1.0 + 2.0 * natr_out)) or (not na(vwap_u2) and high >= vwap_u2)) and rvol >= 2.5
+exhaustion_hammer      = barstate.isconfirmed and not na(prev_lo5) and low < prev_lo5 and close > prev_lo5 and bar_range > 0 and (lower_wk / bar_range) >= 0.55 and clv >= 0.45 and rvol >= 1.3
+parabolic_top          = barstate.isconfirmed and not na(vwap_val) and ((close >= vwap_val * (1.0 + 2.0 * natr_out)) or (not na(vwap_u2) and high >= vwap_u2)) and rvol >= 2.5
+first_hint_squeeze     = coil_ok or vdu_ok or (atr_val > 0 and bar_range < atr_val * 0.90)
+first_hint_liq_ok      = day_dvol_m >= 5.0 or dollar_vol >= 500000.0
+first_hint_vwap_ok     = not na(vwap_val) and close >= vwap_val and (close > open or clv >= 0.25)
+first_hint_non_para    = not parabolic_top and not na(vwap_val) and close <= vwap_val * (1.0 + 2.0 * math.max(natr_out, 0.01))
+first_hint_uv_ignition = barstate.isconfirmed and first_hint_squeeze and (rvol >= 2.0 or (vol_buildup_ratio >= 1.8 and rvol >= 1.5)) and first_hint_liq_ok and first_hint_vwap_ok and first_hint_non_para
 
 long_extreme_rev  = is_extreme[1] and close[1] < open[1] and low[1] <= lo_10 and close > open and close > ema_fast
 long_tight_scalp  = barstate.isconfirmed and not na(vwap_val) and close > vwap_val and close > ema_fast and ema_fast > ema_slow and low <= ema_fast and clv >= 0.50 and (rvol >= rvol_min or vol_buildup)
@@ -652,7 +662,12 @@ plotshape(hidden_vol_bull, title="Hidden Vol Accum",     style=shape.circle,    
 plotshape(hidden_vol_bear, title="Hidden Vol Distrib",   style=shape.circle,       location=location.abovebar, color=color.new(color.maroon, 15), size=size.tiny)
 plotshape(parabolic_top,      title="Parabolic Top",             style=shape.xcross,       location=location.abovebar, color=color.yellow, size=size.tiny)
 plotshape(premarket_ignition, title="Premarket Early Ignition",  style=shape.labelup,      location=location.belowbar, color=color.new(color.aqua, 10), text="PRE", textcolor=color.black, size=size.tiny)
+plotshape(first_hint_uv_ignition and not entered_long, title="First-Hint UV Ignition", style=shape.labelup, location=location.belowbar, color=color.new(color.lime, 10), text="FH", textcolor=color.black, size=size.tiny)
 plotshape(peak_hit_exhaustion, title="Peak-Hit Climax Reverse",  style=shape.labeldown,    location=location.abovebar, color=color.new(color.fuchsia, 10), text="PK", textcolor=color.white, size=size.tiny)
+
+plot(first_hint_uv_ignition ? 1.0 : 0.0, title="T0_PINE_SCREENER_FIRST_HINT", color=color.aqua, display=display.data_window)
+plot(hidden_vol_bull ? 1.0 : 0.0,        title="T0_PINE_SCREENER_DP_ABSORB",  color=color.lime, display=display.data_window)
+plot(peak_confirmed ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   color=color.fuchsia, display=display.data_window)
 
 bgcolor(i_show_bg ? (eff_regime == -1 ? color.new(color.red, 92) : vcp_coil ? color.new(color.aqua, 94) : na) : na, title="Regime / VCP Tint")
 
@@ -680,7 +695,7 @@ if barstate.islast and i_show_diag
     vix_txt    = na(vix_last) ? "N/A" : str.tostring(vix_last, "0.00")
     br_txt     = breadth_weak ? "WEAK" : "OK"
     bfresh_txt = benchmark_ready ? "FRESH" : "STALE"
-    mtf_txt    = (close > ema_slow ? "1m▲ " : "1m▼ ") + (mtf_5m_up ? "5m▲ " : "5m▼ ") + (mtf_15m_up ? "15m▲ " : "15m▼ ") + (mtf_d_up ? "D▲" : "D▼")
+    mtf_txt    = (close > ema_slow ? "1m▲ " : "1m▼ ") + (mtf_5m_up ? "5m▲ " : "5m▼ ") + (mtf_15m_up ? "15m▲ " : "15m▼ ") + (mtf_1h_up ? "1h▲ " : "1h▼ ") + (mtf_d_up ? "1D▲" : "1D▼")
     tier_tag   = is_breathing ? (lock_tier >= 4 ? " [T4 +5R FAST-SELL]" : lock_tier == 3 ? " [T3 +3R LOCK]" : lock_tier == 2 ? " [T2 +1.5R LOCK]" : be_armed ? " [T1 BE+]" : " [HARD CAP]") : (lock_tier >= 4 ? " [T4 FAST-SELL]" : lock_tier == 3 ? " [T3 +2R LOCK]" : lock_tier == 2 ? " [T2 +1R LOCK]" : be_armed ? " [T1 BE+]" : " [HARD CAP]")
     stop_txt   = na(stop_px) ? "Flat (Cap " + str.tostring(sess_init_cap * 100.0, "0.00") + "%)" : str.tostring(stop_px, "0.####") + tier_tag
     sched_note = i_sched_ovr != "AUTO_NATR" ? " [OVR; Bridge=" + auto_sched + "]" : ""
@@ -704,6 +719,9 @@ if barstate.islast and i_show_diag
         table.cell(hud, 1, 5, active_schedule + " · " + stop_txt + " · NN " + str.tostring(min_non_noise_trail_pct * 100.0, "0.00") + "%", bgcolor=be_armed ? color.new(color.green, 65) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
         table.cell(hud, 0, 6, "Gate / 1000rpm", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(hud, 1, 6, str.tostring(vh.max_rpm, "0") + "rpm · Re=" + str.tostring(i_cooldown_sec, "0") + "s · " + rev_short_mode + " · qty=1", bgcolor=peak_confirmed ? color.new(color.fuchsia, 55) : color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
+        if i_show_mtf
+            table.cell(hud, 0, 7, "MTF 1m-1D Sync", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
+            table.cell(hud, 1, 7, mtf_txt + " · FH=" + str.tostring(first_hint_uv_ignition), bgcolor=first_hint_uv_ignition ? color.new(color.teal, 50) : color.new(color.gray, 85), text_color=color.white, text_size=size.small)
     else
         table.cell(hud, 0, 3,  "Market Status", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
         table.cell(hud, 1, 3,  reg_txt + " | VIX " + vix_txt, bgcolor=reg_bg, text_color=color.white, text_size=size.small)
@@ -842,21 +860,24 @@ emit_alert_json(string sig_side, float trig_px, float stp_px) =>
 
 if entered_long and standard_minute
     alert(emit_alert_json("BUY", entry_px, stop_px), alert.freq_once_per_bar_close)
+if first_hint_uv_ignition and not entered_long and standard_minute
+    alert(emit_alert_json("BUY", close, hard_stop(close, 1, auto_init_cap)), alert.freq_once_per_bar_close)
 if entered_short and standard_minute
     alert(emit_alert_json("SELL", entry_px, stop_px), alert.freq_once_per_bar_close)
 
 // ── 13. Non-Repainting Alert Conditions (Watchlist & Chart Visual Alerts) ───
-alertcondition(entered_long,      title="Tier-0 Long Entry / Re-Entry",      message="T0_OMNI_SOTA LONG confirmed on {{ticker}} @ {{close}}")
-alertcondition(entered_short,     title="Tier-0 Short Entry / Crash",        message="T0_OMNI_SOTA SHORT confirmed on {{ticker}} @ {{close}}")
-alertcondition(exited_rev,        title="Tier-0 Auto-Reverse Climax Flip",   message="T0_OMNI_SOTA AUTO-REVERSE flatten on {{ticker}} @ {{close}}")
-alertcondition(vol_buildup,       title="Tier-0 Unusual Volume Buildup",     message="T0_OMNI_SOTA UV RAMP confirmed on {{ticker}} @ {{close}}")
-alertcondition(hidden_vol_bull,   title="Tier-0 Darkpool Bull Absorption",   message="T0_OMNI_SOTA HIDDEN VOL BULL ABSORPTION on {{ticker}} @ {{close}}")
-alertcondition(hidden_vol_bear,   title="Tier-0 Darkpool Bear Distribution", message="T0_OMNI_SOTA HIDDEN VOL BEAR DISTRIBUTION on {{ticker}} @ {{close}}")
-alertcondition(vwap_pin_absorb,   title="Tier-0 VWAP-Pin Darkpool Proxy",    message="T0_OMNI_SOTA VWAP-PIN DARKPOOL PROXY on {{ticker}} @ {{close}}")
-alertcondition(vcp_breakout,      title="Tier-0 Minervini VCP Breakout",     message="T0_OMNI_SOTA VCP BREAKOUT confirmed on {{ticker}} @ {{close}}")
-alertcondition(pead_drift,        title="Tier-0 PEAD Gap-Up Drift",          message="T0_OMNI_SOTA PEAD DRIFT confirmed on {{ticker}} @ {{close}}")
-alertcondition(ep_momentum_burst, title="Tier-0 Stockbee EP Momentum Burst", message="T0_OMNI_SOTA EP MOMENTUM BURST confirmed on {{ticker}} @ {{close}}")
-alertcondition(exhaustion_hammer,   title="Tier-0 Stockbee Exhaustion Hammer",   message="T0_OMNI_SOTA EXHAUSTION HAMMER confirmed on {{ticker}} @ {{close}}")
-alertcondition(parabolic_top,       title="Tier-0 Parabolic Exhaustion Top",     message="T0_OMNI_SOTA PARABOLIC TOP detected on {{ticker}} @ {{close}}")
-alertcondition(premarket_ignition,  title="Tier-0 Premarket Early Ignition",     message="T0_OMNI_SOTA PREMARKET EARLY IGNITION confirmed on {{ticker}} @ {{close}}")
-alertcondition(peak_hit_exhaustion, title="Tier-0 Peak-Hit Climax Auto-Reverse", message="T0_OMNI_SOTA PEAK-HIT CLIMAX FLATTEN-FIRST AUTO-REVERSE on {{ticker}} @ {{close}}")
+alertcondition(entered_long,           title="Tier-0 Long Entry / Re-Entry",      message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"VCP_BREAKOUT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(entered_short,          title="Tier-0 Short Entry / Crash",        message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"CRASH_ALIGNMENT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(exited_rev,             title="Tier-0 Auto-Reverse Climax Flip",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(first_hint_uv_ignition, title="Tier-0 First-Hint UV Ignition",     message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"FIRST_HINT_UV_IGNITION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(vol_buildup,            title="Tier-0 Unusual Volume Buildup",     message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"SUDDEN_VOLUME_SURGE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(hidden_vol_bull,        title="Tier-0 Darkpool Bull Absorption",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DARKPOOL_ACCUMULATION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(hidden_vol_bear,        title="Tier-0 Darkpool Bear Distribution", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(vwap_pin_absorb,        title="Tier-0 VWAP-Pin Darkpool Proxy",    message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DARKPOOL_ACCUMULATION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(vcp_breakout,           title="Tier-0 Minervini VCP Breakout",     message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"VCP_BREAKOUT\",\"calibrated_category\":\"VCP_STAGE2_BREAKOUT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(pead_drift,             title="Tier-0 PEAD Gap-Up Drift",          message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"PEAD_DRIFT\",\"calibrated_category\":\"PEAD_DRIFT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(ep_momentum_burst,      title="Tier-0 Stockbee EP Momentum Burst", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"EP_MOMENTUM_BURST\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(exhaustion_hammer,      title="Tier-0 Stockbee Exhaustion Hammer", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EXHAUSTION_HAMMER\",\"calibrated_category\":\"EXHAUSTION_HAMMER\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(parabolic_top,          title="Tier-0 Parabolic Exhaustion Top",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PARABOLIC_TOP\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(premarket_ignition,     title="Tier-0 Premarket Early Ignition",   message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"PREMARKET_EARLY_IGNITION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(peak_hit_exhaustion,    title="Tier-0 Peak-Hit Climax Auto-Reverse", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"PARABOLIC_PEAK_REVERSAL\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
