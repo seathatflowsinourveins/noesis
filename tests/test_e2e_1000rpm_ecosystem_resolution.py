@@ -850,12 +850,15 @@ def _build_strict_post_resolution_fixture(
 # ================================================================================================
 
 
-def test_tier1_f1_resolve_alpaca_paper_default_200() -> None:
+def test_tier1_f1_resolve_alpaca_paper_default_1000() -> None:
     assert paper_farm.resolve_alpaca_paper_venue_profile(env={"TIER0_ALPACA_RPM": ""}) == (
-        "ALPACA_PAPER_200",
-        200,
+        "ALPACA_PAPER_1000",
+        1000,
     )
-    assert paper_farm.resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_200", 200)
+    assert paper_farm.resolve_alpaca_paper_venue_profile(env={}) == ("ALPACA_PAPER_1000", 1000)
+    assert paper_farm.resolve_alpaca_paper_venue_profile(
+        env={"TIER0_ALPACA_RPM": "ALPACA_PAPER_200"}
+    ) == ("ALPACA_PAPER_200", 200)
 
 
 def test_tier1_f1_resolve_alpaca_paper_bva_200_201_1000_profile() -> None:
