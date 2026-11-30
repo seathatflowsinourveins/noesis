@@ -85,6 +85,7 @@ def test_load_conviction_universe_file_roundtrip_and_fail_closed(
         {"unprotected_shares_count": 1},
         {"enforce_prewall": False},
         {"generated_at_ns": POSTWALL_NS},
+        {"risk_kernel_sha256": "0" * 64},
     ):
         bad = {**raw, **mut}
         bad_path = tmp_path / "bad.json"
