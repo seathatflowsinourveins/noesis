@@ -1226,6 +1226,7 @@
     "tests/test_multi_runtime_convergence.py",
     "tests/test_nonstop_compounding_loop.py",
     "tests/test_paper_lane_strategy_assignment.py",
+    "tests/test_performance_attribution.py",
     "tests/test_persymbol_e2e_manifest.py",
     "tests/test_phase_a_order_lifecycle.py",
     "tests/test_phase_b_order_lifecycle.py",

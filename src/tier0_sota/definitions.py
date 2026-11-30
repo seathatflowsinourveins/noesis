@@ -459,12 +459,14 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
         and liquid_ge10_order_mean_is_bps is not None
         and liquid_ge10_notional_weighted_is_bps is not None
     ):
+        # Negative IS is favorable price improvement; only excessive adverse cost (> +8 bps)
+        # or corrupt negative outliers (< -100 bps) fail closed.
         liquid_ge10_within_2x = (
-            abs(liquid_ge10_order_mean_is_bps) <= 8.0
-            and abs(liquid_ge10_notional_weighted_is_bps) <= 8.0
+            -100.0 <= liquid_ge10_order_mean_is_bps <= 8.0
+            and -100.0 <= liquid_ge10_notional_weighted_is_bps <= 8.0
         )
     else:
-        liquid_ge10_within_2x = abs(liquid_ge10_mean_is_bps) <= 8.0
+        liquid_ge10_within_2x = -100.0 <= liquid_ge10_mean_is_bps <= 8.0
 
     effective_cost_bps = (
         liquid_ge10_notional_weighted_is_bps
@@ -472,7 +474,7 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
         else realized_mean_is_bps
     )
     recommended_1x = (
-        round(max(_DEFAULT_SIM_COST_BPS_1X, abs(effective_cost_bps)), 2)
+        round(max(_DEFAULT_SIM_COST_BPS_1X, max(0.0, effective_cost_bps)), 2)
         if effective_cost_bps is not None
         else _DEFAULT_SIM_COST_BPS_1X
     )
@@ -512,7 +514,7 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
         "recommended_sim_cost_bps_1x": recommended_1x,
         "recommended_sim_cost_bps_2x": round(2.0 * recommended_1x, 2),
         "parity_within_2x_envelope": (
-            True if realized_mean_is_bps is None else abs(realized_mean_is_bps) <= 8.0
+            True if realized_mean_is_bps is None else -100.0 <= realized_mean_is_bps <= 8.0
         ),
     }
     out_path = manifests_dir / "tca_calibration_manifest.json"
