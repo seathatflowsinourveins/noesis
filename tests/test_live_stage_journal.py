@@ -481,3 +481,172 @@ def test_retained_lifecycle_exits_and_readopts_with_unique_ids(tmp_path, session
     assert any(cid.startswith("exit-scanner-parent") for cid in ids)
     assert any(cid.startswith("stop-scanner-parent-") for cid in ids)
     assert {c.outcome for c in sim.calls(kind=tiers.MUTATING)} == {"ok"}
+
+
+# Journal-carry probe. An open adopted_external row carries a stop on the profit side of a new
+# same-side position's entry (100); the new position is adopted, or cold-restored then adopted.
+# Each row asserts the outcome main (5526803) showed. "fresh" is main's re-adoption at the
+# harness's own stop; "raw" is main's cold restore of the row itself (an `adopted-` row). Prices
+# are for LONG; SHORT mirrors them about the entry. Without the feedback policy, main's own
+# re-adoption arms on the 0.8% rise and the giveback triggers: that is main's outcome too.
+_CARRY_ROWS = {
+    "scanner": ("scanner-parent", SCANNER, "OPERATOR_CONFIRMED"),
+    "alias": ("adopted-prior", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED"),
+}
+_FRESH = ("98.50", "98.50", 0, False)  # stop, initial stop, lock tier, fast-sell armed
+_RAW = ("100.02", "98", 1, True)
+_HELD = (False, 1, 0)  # triggered, shares held, exit orders sent
+_EXITED = (True, 0, 1)
+_MAIN_CARRY_OUTCOMES = {  # (built, after the rise: stop, tier, fast-sell, after the pullback)
+    ("fresh", "clear", False): (_FRESH, None, _HELD),
+    ("fresh", "clear", True): (_FRESH, None, _HELD),
+    ("fresh", "through", False): (_FRESH, None, _HELD),
+    ("fresh", "through", True): (_FRESH, None, _HELD),
+    ("fresh", "rise_then_giveback", False): (_FRESH, ("98.50", 1, True), (True, 1, 0)),
+    ("fresh", "rise_then_giveback", True): (_FRESH, ("98.50", 0, False), _HELD),
+    ("raw", "clear", False): (_RAW, None, _HELD),
+    ("raw", "clear", True): (_RAW, None, _HELD),
+    ("raw", "through", False): (_RAW, None, _EXITED),
+    ("raw", "through", True): (_RAW, None, _EXITED),
+    ("raw", "rise_then_giveback", False): (_RAW, ("100.48", 1, True), _EXITED),
+    ("raw", "rise_then_giveback", True): (_RAW, ("100.10", 1, True), _HELD),
+}
+
+
+def _mirror(side, price):
+    return Decimal(price) if side == "LONG" else Decimal(200) - Decimal(price)
+
+
+def _carry_setup(tmp_path, side, kind, policy, stop):
+    """A new 1-share position at entry 100 (price 100.10) and an open adopted_external row."""
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", _mirror(side, "100.10"))
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if policy:
+        # The compounding feedback policy raises the break-even trigger to 0.65 R.
+        (tmp_path / "compounding_feedback_policy_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.compounding-feedback-policy.v1",
+                    "be_activation_r_multiple": 0.65,
+                    "be_plus_fee_bps_by_session": {"RTH": 12.0},
+                    "symbol_rules": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+    cid, origin, authority = _CARRY_ROWS[kind]
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+            "entry_authority, decision_price, initial_stop, active_stop, natr_pct, session, "
+            "entry_qty, adopted_external, exit_triggered, decided_at) VALUES "
+            "(?, 'NVDA', ?, ?, ?, 95, ?, ?, 0.03, 'RTH', 1, true, false, '2026-11-01')",
+            [cid, side, origin, authority, _mirror(side, "98"), stop],
+        )
+    return sim, farm, cid
+
+
+@pytest.mark.parametrize("policy", [False, True], ids=["no_policy", "feedback_policy"])
+@pytest.mark.parametrize("dip", ["clear", "through", "rise_then_giveback"])
+@pytest.mark.parametrize("path", ["adopt", "cold_restore"])
+@pytest.mark.parametrize("kind", ["scanner", "alias"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_journal_carry_probe_matches_main(tmp_path, side, kind, path, dip, policy):
+    sim, farm, cid = _carry_setup(tmp_path, side, kind, policy, _mirror(side, "100.02"))
+    positions = tiers._broker_positions(sim)
+    if path == "adopt":
+        (guard,) = execution.adopt_unmanaged_broker_positions(
+            farm, {}, positions=positions, session="RTH"
+        )
+    else:
+        guards = execution.restore_guards(farm, positions)
+        execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
+        guard = guards["NVDA"]
+    # A cold restore rebuilds from the row only when it keeps the row's id; main's keeps the id
+    # of an `adopted-` row and adopts a scanner row afresh.
+    family = "raw" if path == "cold_restore" and guard.client_id == cid else "fresh"
+    built = (guard.stop, guard.initial, int(guard.lock_tier), bool(guard.fast_sell_armed))
+    risen = None
+    if dip == "rise_then_giveback":
+        rise = _mirror(side, "100.80")  # under the break-even trigger with the policy
+        sim.set_price("NVDA", rise)
+        for _ in range(2):
+            tiers._tick(guard, rise, "RTH")
+        risen = (guard.stop, int(guard.lock_tier), bool(guard.fast_sell_armed))
+    # "clear" stays clear of the carried stop, "through" goes just through it, and the giveback
+    # is more than the 0.45% fast-sell giveback while far clear of the carried stop.
+    pullback = _mirror(
+        side, {"clear": "100.03", "through": "100.01", "rise_then_giveback": "100.34"}[dip]
+    )
+    sim.set_price("NVDA", pullback)
+    for _ in range(2):
+        tiers._tick(guard, pullback, "RTH")
+    exits = [
+        c
+        for c in sim.calls("submit_order")
+        if str(c.payload.get("client_order_id", "")).startswith("exit-")
+    ]
+    after = (bool(guard.triggered), int(abs(tiers._position_qty(sim, "NVDA"))), len(exits))
+    observed = (built, risen, after)
+    print(
+        "PROBE", json.dumps([side, kind, path, dip, policy, guard.client_id, observed], default=str)
+    )
+    built_main, risen_main, after_main = _MAIN_CARRY_OUTCOMES[(family, dip, policy)]
+    expected = (
+        (_mirror(side, built_main[0]), _mirror(side, built_main[1]), *built_main[2:]),
+        None if risen_main is None else (_mirror(side, risen_main[0]), *risen_main[1:]),
+        after_main,
+    )
+    assert observed == expected
+
+
+@pytest.mark.parametrize("policy", [False, True], ids=["no_policy", "feedback_policy"])
+@pytest.mark.parametrize("placement", ["loss_side", "profit_side"])
+@pytest.mark.parametrize("placed_by", ["harness", "owner"])
+@pytest.mark.parametrize("kind", ["scanner", "alias"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_tighter_resting_stop_is_unchanged_by_adoption(
+    tmp_path, side, kind, placed_by, placement, policy
+):
+    """A stop tighter than the harness's own already rests when the new position is adopted.
+
+    "harness" is the stop of the dropped guard, its client id carrying the row's id; "owner" is
+    the owner's own stop for the whole position. Main leaves both resting as they are.
+    """
+    level = _mirror(side, "99.50" if placement == "loss_side" else "100.02")
+    sim, farm, cid = _carry_setup(tmp_path, side, kind, policy, level)
+    request = tiers._owner_stop("NVDA", side, level)
+    if placed_by == "harness":
+        request = request.model_copy(update={"client_order_id": f"stop-{cid}-0a1b2c3d"})
+    resting = sim.submit_order(request)
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, {}, positions=tiers._broker_positions(sim), session="RTH"
+    )
+    tiers._cover(farm, {"NVDA": guard}, "RTH")
+    for _ in range(2):
+        tiers._tick(guard, _mirror(side, "100.10"), "RTH")
+    stops = tiers._resting_stops(sim, "NVDA")
+    print(
+        "PROBE",
+        json.dumps(
+            [
+                side,
+                kind,
+                placed_by,
+                placement,
+                policy,
+                guard.client_id,
+                [
+                    (str(s.id) == str(resting.id), str(s.client_order_id), s.stop_price)
+                    for s in stops
+                ],
+                (guard.stop, int(guard.lock_tier), bool(guard.fast_sell_armed), guard.triggered),
+            ],
+            default=str,
+        ),
+    )
+    assert [(s.id, Decimal(str(s.stop_price))) for s in stops] == [(resting.id, level)]
+    assert not guard.triggered and abs(tiers._position_qty(sim, "NVDA")) == 1
