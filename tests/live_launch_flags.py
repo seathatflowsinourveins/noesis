@@ -1,89 +1,280 @@
-"""Parse the live supervisor's launch flags the way the shell applies them (shared test helper).
-
-Both launch paths end in `fnox exec ... -- env -u A -u B NAME=VALUE ... <python> ...`. The flags
-that reach the process are the `NAME=VALUE` words `env` consumes after that prefix. Comparing raw
-text is not enough: a quoted duplicate (`NAME="true"`) placed later would win at run time. So this
-helper tokenises with `shlex`, and separately requires each flag name to be assigned exactly once
-in the whole unit file and in the whole recipe body.
-"""
+"""The ADR-0045 stage contract and static readers for the two supervisor launch paths."""
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
+import subprocess
+import textwrap
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-UNIT_PATH = REPO_ROOT / "docker" / "systemd" / "tier0-live-supervisor.service"
+UNIT_PATH = REPO_ROOT / "docker/systemd/tier0-live-supervisor.service"
 JUSTFILE_PATH = REPO_ROOT / "justfile"
+MANIFEST_PATH = REPO_ROOT / "LIVE_E2E_STAGE_MANIFEST.json"
 
-FNOX_LIVE_EXEC = (
-    "fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY"
-)
-_FNOX_EXEC_RE = re.compile(r"\bfnox\s+exec\b")
-_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-_LIVE_FLAG_NAME_RE = re.compile(r"(?<![A-Za-z0-9_])(LIVE_EXECUTION_ENABLED|TIER0_LIVE_[A-Z0-9_]+)=")
-
-
-def is_live_flag(name: str) -> bool:
-    return name == "LIVE_EXECUTION_ENABLED" or name.startswith("TIER0_LIVE_")
+Stage = Literal["E2E", "AUTOMATIC_SIZING"]
+LIVE = "LIVE_EXECUTION_ENABLED"
+MICRO = "TIER0_LIVE_MICRO_1SHARE_ENABLED"
+DYNAMIC = "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED"
+LEVERAGE = "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED"
+CHECKLIST_IDS = ("record", "shared_sizer", "sim_e2e", "protection")
 
 
-def unit_text() -> str:
-    return UNIT_PATH.read_text(encoding="utf-8")
+@dataclass(frozen=True)
+class StageContract:
+    scanner_entry_max_qty: int | None
+    sizing: Literal["true", "false"]
+    requires_exit_checklist: bool
+
+    @property
+    def flags(self) -> dict[str, str]:
+        return {LIVE: "false", MICRO: "true", DYNAMIC: self.sizing, LEVERAGE: self.sizing}
 
 
-def live_up_unix_body(just_txt: str | None = None) -> str:
-    text = JUSTFILE_PATH.read_text(encoding="utf-8") if just_txt is None else just_txt
-    match = re.search(r"(?m)^\[unix\]\nlive-up[^\n:]*:\n((?:    [^\n]*\n?)+)", text)
-    if match is None:
-        raise AssertionError("justfile missing [unix] live-up")
-    return match.group(1)
+STAGES: dict[Stage, StageContract] = {
+    "E2E": StageContract(1, "false", False),
+    "AUTOMATIC_SIZING": StageContract(None, "true", True),
+}
 
 
-def env_assignments_after_fnox(text: str) -> list[tuple[str, str]]:
-    """Return the `NAME=VALUE` words `env` consumes after the single fnox live exec prefix."""
-    if len(_FNOX_EXEC_RE.findall(text)) != 1 or text.count(FNOX_LIVE_EXEC) != 1:
-        raise AssertionError("expected exactly one `fnox exec` with the live profile prefix")
-    tail = text.split(FNOX_LIVE_EXEC, 1)[1].replace("\\\n", " ")
-    lexer = shlex.shlex(tail, posix=True, punctuation_chars=False)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    pairs: list[tuple[str, str]] = []
-    try:
-        for token in lexer:
-            match = _ASSIGNMENT_RE.match(token)
-            if match is None:
-                break
-            pairs.append((match.group(1), match.group(2)))
-    except ValueError:
-        # The unit wraps the script in single quotes; the closing quote ends the tail.
-        pass
-    return pairs
+class Evidence(BaseModel):
+    """A hand-entered pointer for a later verifier to resolve."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["test", "artifact", "commit", "mlflow_run"]
+    ref: str = Field(min_length=3)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _artifact_needs_digest(self) -> Evidence:
+        if self.kind == "artifact" and self.sha256 is None:
+            raise ValueError("artifact evidence requires a sha256")
+        return self
 
 
-def live_flags_after_fnox(text: str) -> dict[str, str]:
-    """Return the effective live flags; a name assigned twice is an error, not last-wins."""
-    pairs = [
-        (name, value) for name, value in env_assignments_after_fnox(text) if is_live_flag(name)
-    ]
-    names = [name for name, _ in pairs]
-    if len(names) != len(set(names)):
-        raise AssertionError(f"live flag assigned more than once after fnox exec: {names}")
-    return dict(pairs)
+class ChecklistItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: Literal["record", "shared_sizer", "sim_e2e", "protection"]
+    requirement: str = Field(min_length=20)
+    passed: bool
+    evidence: list[Evidence]
+
+    @model_validator(mode="after")
+    def _passed_needs_evidence(self) -> ChecklistItem:
+        if self.passed and not self.evidence:
+            raise ValueError(f"checklist item {self.id!r} passed without evidence")
+        return self
 
 
-def live_flag_name_occurrences(text: str) -> dict[str, int]:
-    """Count every textual `NAME=` for a live flag, wherever it is and however it is quoted."""
-    counts: dict[str, int] = {}
-    for match in _LIVE_FLAG_NAME_RE.finditer(text):
-        counts[match.group(1)] = counts.get(match.group(1), 0) + 1
-    return counts
+class LiveE2EStageManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schema_version: Literal["tier0.live_e2e_stage.v1"]
+    adr: Literal["ADR-0045"]
+    stage: Stage
+    scanner_entry_max_qty: int | None
+    launch_flags: dict[str, Literal["true", "false"]]
+    exit_checklist: list[ChecklistItem]
+    exit_checklist_passed: bool
+
+    @model_validator(mode="after")
+    def _truth_table(self) -> LiveE2EStageManifest:
+        contract = STAGES[self.stage]
+        if self.launch_flags != contract.flags:
+            raise ValueError(f"launch_flags must match the four governed flags for {self.stage}")
+        if self.scanner_entry_max_qty != contract.scanner_entry_max_qty:
+            raise ValueError(f"invalid scanner entry quantity for {self.stage}")
+        if tuple(item.id for item in self.exit_checklist) != CHECKLIST_IDS:
+            raise ValueError(f"exit_checklist ids must be exactly {CHECKLIST_IDS}")
+        if self.exit_checklist_passed != all(item.passed for item in self.exit_checklist):
+            raise ValueError("exit_checklist_passed must equal the conjunction of the items")
+        if contract.requires_exit_checklist and not self.exit_checklist_passed:
+            raise ValueError(f"{self.stage} requires the completed exit checklist")
+        return self
 
 
-def unit_live_flags() -> dict[str, str]:
-    return live_flags_after_fnox(unit_text())
+def manifest() -> LiveE2EStageManifest:
+    return LiveE2EStageManifest.model_validate_json(MANIFEST_PATH.read_bytes())
 
 
-def live_up_live_flags() -> dict[str, str]:
-    return live_flags_after_fnox(live_up_unix_body())
+def manifest_fixture(stage: Stage) -> dict[str, Any]:
+    """Build a fresh pending E2E or completed promoted document independently of the checkout."""
+    contract = STAGES[stage]
+    passed = contract.requires_exit_checklist
+    return {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": stage,
+        "scanner_entry_max_qty": contract.scanner_entry_max_qty,
+        "launch_flags": contract.flags,
+        "exit_checklist": [
+            {
+                "id": item,
+                "requirement": f"Fixture requirement for {item}",
+                "passed": passed,
+                "evidence": [{"kind": "test", "ref": f"fixture::{item}"}] if passed else [],
+            }
+            for item in CHECKLIST_IDS
+        ],
+        "exit_checklist_passed": passed,
+    }
+
+
+def _read(argv: list[str], source: str | None = None) -> str:
+    result = subprocess.run(  # noqa: S603
+        argv, cwd=REPO_ROOT, input=source, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, f"{argv[0]} failed ({result.returncode}): {result.stderr}"
+    return result.stdout
+
+
+def live_up_unix_body(justfile: str | None = None) -> str:
+    """Ask Just for the complete recipe, including statements after unindented blank lines."""
+    path = str(JUSTFILE_PATH) if justfile is None else "-"
+    rendered = _read(["just", "--justfile", path, "--show", "live-up"], justfile)
+    header = re.search(r"(?m)^\[unix\]\nlive-up(?: [^:\n]+)?:\n", rendered)
+    assert header, "Just did not return the Unix live-up recipe"
+    body = textwrap.dedent(rendered[header.end() :])
+    assert body.startswith("#!/usr/bin/env bash\n"), "expected live-up to use Bash"
+    return body
+
+
+_FNOX = [
+    "fnox",
+    "exec",
+    "--profile",
+    "live",
+    "--no-defaults",
+    "--",
+    "env",
+    "-u",
+    "APCA_API_KEY_ID",
+    "-u",
+    "APCA_API_SECRET_KEY",
+]
+_SUPERVISOR = ["-P", "-B", "-m", "tier0_sota.live.runner", "--supervise-live"]
+_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+# The pinned ast-grep Bash grammar supplies actual command boundaries and standalone/export
+# assignments on either side of shell operators. Comments are separate nodes.
+_SHELL_NODES = """id: command
+language: Bash
+rule: {kind: command}
+---
+id: assignment
+language: Bash
+rule: {kind: variable_assignment}
+"""
+
+
+def _assignments(words: list[str], counts: Counter[str]) -> tuple[dict[str, str], list[str]]:
+    flags: dict[str, str] = {}
+    for index, word in enumerate(words):
+        match = _ASSIGNMENT.fullmatch(word)
+        if not match:
+            return flags, words[index:]
+        name, value = match.groups()
+        if name == LIVE or name.startswith("TIER0_LIVE_"):
+            counts[name] += 1
+            flags[name] = value
+    return flags, []
+
+
+def _env_command(argv: list[str], counts: Counter[str]) -> list[str]:
+    """Consume the env options used by the launchers, then its assignment operands."""
+    while argv[:1] == ["-u"]:
+        assert len(argv) >= 2, "missing env -u operand"
+        argv = argv[2:]
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    assert not argv or not argv[0].startswith("-"), "unexpected env options"
+    return _assignments(argv, counts)[1]
+
+
+def _shell_launches(body: str, counts: Counter[str]) -> list[dict[str, str]]:
+    _read(["bash", "--noprofile", "--norc", "-n"], body)
+    nodes = json.loads(
+        _read(
+            ["ast-grep", "scan", "--inline-rules", _SHELL_NODES, "--stdin", "--json=compact"], body
+        )
+    )
+    launches = []
+    for node in nodes:
+        words = shlex.split(node["text"].replace("\\\n", ""))
+        if node["ruleId"] == "assignment":
+            _assignments(words, counts)
+            continue
+        # Leading shell assignments have their own AST nodes. env assignments are argv words.
+        _, command = _assignments(words, Counter())
+        if command[:1] == ["exec"]:
+            command = command[1:]
+        if command and Path(command[0]).name == "env":
+            command = _env_command(command[1:], counts)
+        if command[:2] != ["fnox", "exec"]:
+            continue
+        assert command[: len(_FNOX)] == _FNOX, "unexpected fnox exec prefix"
+        flags, argv = _assignments(command[len(_FNOX) :], counts)
+        assert argv and Path(argv[0]).name == "python", "expected the supervisor Python interpreter"
+        assert argv[1 : 1 + len(_SUPERVISOR)] == _SUPERVISOR, "expected the live supervisor command"
+        assert argv[1 + len(_SUPERVISOR) :] in ([], ["{{", "args", "}}"]), (
+            "unexpected supervisor arguments"
+        )
+        launches.append(flags)
+    return launches
+
+
+def _checked(launches: list[dict[str, str]], counts: Counter[str]) -> dict[str, str]:
+    assert len(launches) == 1, "expected exactly one active fnox exec launch"
+    flags = launches[0]
+    assert counts == Counter(flags.keys()), (
+        "live flag assigned outside the launch or more than once"
+    )
+    return flags
+
+
+def recipe_live_flags(body: str) -> dict[str, str]:
+    counts: Counter[str] = Counter()
+    return _checked(_shell_launches(body, counts), counts)
+
+
+def unit_live_flags(text: str) -> dict[str, str]:
+    """Read active [Service] directives only. Never resolve environment files or run a unit."""
+    active = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(("#", ";"))
+    )
+    counts: Counter[str] = Counter()
+    launches = []
+    starts = 0
+    section = ""
+    for line in active.replace("\\\n", " ").splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            section = line
+        elif section == "[Service]" and line:
+            key, separator, value = line.partition("=")
+            assert separator, "malformed systemd directive"
+            key = key.strip()
+            if key == "Environment":
+                _assignments(shlex.split(value), counts)
+            elif key.startswith("Exec"):
+                argv = shlex.split(value)
+                if key == "ExecStart":
+                    starts += 1
+                    assert argv[:3] == [":/usr/bin/env", "bash", "-lc"] and len(argv) == 4, (
+                        "unexpected ExecStart"
+                    )
+                    launches.extend(_shell_launches(argv[3], counts))
+                elif argv:
+                    argv[0] = argv[0].lstrip(":-+!@")
+                    if Path(argv[0]).name == "env":
+                        argv = _env_command(argv[1:], counts)
+                    if argv and Path(argv[0]).name == "bash":
+                        assert len(argv) == 3 and argv[1] in {"-c", "-lc"}, "unexpected Bash argv"
+                        assert not _shell_launches(argv[2], counts), "fnox exec outside ExecStart"
+    assert starts == 1, "expected exactly one ExecStart"
+    return _checked(launches, counts)
