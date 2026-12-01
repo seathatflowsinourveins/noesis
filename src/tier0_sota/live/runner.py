@@ -1111,6 +1111,7 @@ def refresh_accounts(
     _ENTRY_GATES[farm] = gates
 
     shared_data = data_client
+    now_et = now.astimezone(NY)
     for lane, (account, positions, _orders) in zip(lanes_list, snapshots, strict=True):
         inventory[lane.account] = {p.symbol: p for p in positions}
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
@@ -1118,48 +1119,13 @@ def refresh_accounts(
         yesterday = _positive_decimal(account.last_equity)
         if equity is not None:
             lane.start_equity = equity
-        pnl: Decimal | None = None
-        if equity is not None and yesterday is not None:
-            pnl = equity - yesterday
-            lane.breaker = risk.DailyDrawdownBreaker(start_equity=yesterday)
-        else:
-            # Without both figures there is no day's PnL: the breaker stands on the last equity
-            # the lane knew, and the gate below holds entries.
-            lane.breaker = risk.DailyDrawdownBreaker(start_equity=lane.start_equity)
-        day_et = now.astimezone(NY).date()
-        day = day_et.isoformat()
         if record_fuse:
             with open_bounded_duckdb(lane.duckdb_path) as conn:
                 ensure_tca_table(conn)
                 ensure_wire_table(conn)
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS paper_daily_fuse "
-                    "(day DATE PRIMARY KEY, account_id UUID, tripped BOOLEAN)"
-                )
-                row = conn.execute(
-                    "SELECT account_id,tripped FROM paper_daily_fuse ORDER BY day DESC LIMIT 1"
-                ).fetchone()
-                if row and row[0] != account.id:
-                    raise PermissionError(f"{lane.account} broker identity changed")
-                if pnl is not None:
-                    lane.breaker.update(realized_pnl=pnl)
-                    tripped = conn.execute(
-                        "INSERT INTO paper_daily_fuse VALUES (?, ?, ?) ON CONFLICT(day) DO UPDATE "
-                        "SET tripped=paper_daily_fuse.tripped OR excluded.tripped "
-                        "RETURNING tripped",
-                        (day, account.id, lane.breaker.tripped),
-                    ).fetchone()
-                else:
-                    # No PnL to record: a fuse already tripped today still stands.
-                    tripped = conn.execute(
-                        "SELECT tripped FROM paper_daily_fuse WHERE day = ?", (day,)
-                    ).fetchone()
-                lane.breaker.tripped = bool(tripped and tripped[0])
+                lane._record_daily_fuse(conn, now_et, equity, yesterday, str(account.id))
         else:
-            if pnl is not None:
-                lane.breaker.update(realized_pnl=pnl)
-            if lane._persisted_daily_fuse_tripped(day_et):
-                lane.breaker.tripped = True
+            lane._refresh_readonly_daily_fuse(now_et, equity, yesterday)
         # The entries-only gate, after the fuse row is written and never through it: the fuse
         # latches for the day, an account restriction must not.
         if entries_gated:

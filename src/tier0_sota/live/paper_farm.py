@@ -108,6 +108,7 @@ __all__ = [
     "compute_short_borrow_accrual",
     "compute_symbol_min_trailing_pct",
     "compute_tca_record",
+    "daily_fuse_tripped",
     "default_live_manifest_dir",
     "default_manifest_dir",
     "duckdb_connect_config",
@@ -982,6 +983,32 @@ def open_bounded_duckdb(
                 delay = min(0.5, base_delay * (2**attempt)) + min(jitter, base_delay)
                 time.sleep(delay)
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+def daily_fuse_tripped(conn: duckdb.DuckDBPyConnection, day_et: date) -> bool:
+    """Read the latch for one ET calendar day from a legacy or migrated lane ledger."""
+    row = conn.execute(
+        "SELECT tripped FROM paper_daily_fuse WHERE day = ?", (day_et.isoformat(),)
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def _daily_fuse_rows(
+    conn: duckdb.DuckDBPyConnection | None, day: date
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Today's row and the latest earlier row, including whichever baseline columns exist."""
+    if conn is None:
+        return {}, {}
+    cursor = conn.execute(
+        "SELECT * FROM paper_daily_fuse WHERE day <= ? ORDER BY day DESC LIMIT 2",
+        (day.isoformat(),),
+    )
+    columns = [col[0] for col in cursor.description]
+    rows = (dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
+    latest = next(rows, {})
+    if str(latest.get("day")) == day.isoformat():
+        return latest, next(rows, {})
+    return {}, latest
 
 
 def ensure_wire_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -4800,6 +4827,14 @@ def resolve_effective_rpm_governor(
     }
 
 
+@dataclass(frozen=True)
+class _InterimEquity:
+    """First equity and corresponding broker close observed while settlement is pending."""
+
+    equity: Decimal
+    broker_close: Decimal
+
+
 @dataclass
 class AlpacaPaperLane:
     """Isolated Alpaca Paper lane with DuckDB ledger, TCA & Rule-612 stop protection."""
@@ -4816,6 +4851,9 @@ class AlpacaPaperLane:
     _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _batch_conn: duckdb.DuckDBPyConnection | None = field(default=None, init=False, repr=False)
     _breaker_day_et: date | None = field(default=None, init=False)
+    _interim: _InterimEquity | None = field(default=None, init=False)
+    # The public breaker may also hold entries for a temporary account restriction.
+    _drawdown_tripped: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
     counters: dict[str, int] = field(
         default_factory=lambda: {
@@ -6077,21 +6115,114 @@ class AlpacaPaperLane:
         except (OSError, duckdb.Error):
             return set()
 
-    def _persisted_daily_fuse_tripped(self, day_et: date) -> bool:
-        if not self.duckdb_path.is_file():
-            return False
-        try:
+    def _evaluate_daily_fuse(
+        self,
+        now_et: datetime,
+        equity: Decimal | None,
+        last_equity: Decimal | None,
+        conn: duckdb.DuckDBPyConnection | None,
+    ) -> None:
+        day = now_et.date()
+        previous_day = day - timedelta(days=1)
+        monday_overnight = now_et.hour < 4 and day.weekday() == 0
+        if self._breaker_day_et != day:
+            self._interim = None
+            if not (monday_overnight and self._breaker_day_et == previous_day):
+                self._drawdown_tripped = False
+            self._breaker_day_et = day
+
+        today, prior = _daily_fuse_rows(conn, day)
+        tripped = self._drawdown_tripped or bool(today.get("tripped"))
+        if monday_overnight and str(prior.get("day")) == previous_day.isoformat():
+            tripped = tripped or bool(prior.get("tripped"))
+
+        baseline = last_equity or self.start_equity
+        if (
+            now_et.hour < 4
+            and not monday_overnight
+            and equity is not None
+            and last_equity is not None
+        ):
+            prior_close = _opt_dec(prior.get("last_equity"))
+            if today.get("interim_start_equity") is not None:
+                self._interim = _InterimEquity(
+                    Decimal(today["interim_start_equity"]), Decimal(today["interim_last_equity"])
+                )
+            elif self._interim is None and equity > 0:
+                # Today's old four-column row can also establish the first observed broker close.
+                first_close = _opt_dec(today.get("last_equity")) or last_equity
+                self._interim = _InterimEquity(equity, first_close)
+            if (
+                self._interim is not None
+                and self._interim.broker_close == last_equity
+                and (prior_close is None or prior_close <= 0 or prior_close == last_equity)
+            ):
+                baseline = self._interim.equity
+        self.breaker = rk.DailyDrawdownBreaker(start_equity=baseline, tripped=tripped)
+        if equity is not None and last_equity is not None:
+            self.breaker.update(realized_pnl=equity - baseline)
+        self._drawdown_tripped = self.breaker.tripped
+
+    def _record_daily_fuse(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        now_et: datetime,
+        equity: Decimal | None,
+        last_equity: Decimal | None,
+        account_id: str,
+    ) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS paper_daily_fuse "
+            "(day DATE PRIMARY KEY, account_id UUID, tripped BOOLEAN, last_equity VARCHAR, "
+            "interim_start_equity VARCHAR, interim_last_equity VARCHAR)"
+        )
+        conn.begin()
+        owner = conn.execute(
+            "SELECT account_id FROM paper_daily_fuse ORDER BY day DESC LIMIT 1"
+        ).fetchone()
+        if owner and str(owner[0]) != account_id:
+            raise PermissionError(f"{self.account} broker identity changed")
+        conn.execute("ALTER TABLE paper_daily_fuse ADD COLUMN IF NOT EXISTS last_equity VARCHAR")
+        conn.execute(
+            "ALTER TABLE paper_daily_fuse ADD COLUMN IF NOT EXISTS interim_start_equity VARCHAR"
+        )
+        conn.execute(
+            "ALTER TABLE paper_daily_fuse ADD COLUMN IF NOT EXISTS interim_last_equity VARCHAR"
+        )
+        self._evaluate_daily_fuse(now_et, equity, last_equity, conn)
+        if equity is not None and last_equity is not None:
+            conn.execute(
+                "INSERT INTO paper_daily_fuse "
+                "(day, account_id, tripped, last_equity, "
+                "interim_start_equity, interim_last_equity) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET "
+                "tripped=paper_daily_fuse.tripped OR excluded.tripped, "
+                "last_equity=excluded.last_equity, "
+                "interim_start_equity=COALESCE(paper_daily_fuse.interim_start_equity, "
+                "excluded.interim_start_equity), "
+                "interim_last_equity=COALESCE(paper_daily_fuse.interim_last_equity, "
+                "excluded.interim_last_equity)",
+                (
+                    now_et.date().isoformat(),
+                    account_id,
+                    self.breaker.tripped,
+                    str(last_equity),
+                    str(self._interim.equity) if self._interim else None,
+                    str(self._interim.broker_close) if self._interim else None,
+                ),
+            )
+        conn.commit()
+
+    def _refresh_readonly_daily_fuse(
+        self, now_et: datetime, equity: Decimal | None, last_equity: Decimal | None
+    ) -> None:
+        if self.duckdb_path.is_file():
             with open_bounded_duckdb(self.duckdb_path, read_only=True) as conn:
                 tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
-                if "paper_daily_fuse" not in tables:
-                    return False
-                row = conn.execute(
-                    "SELECT tripped FROM paper_daily_fuse WHERE day = ? LIMIT 1",
-                    (day_et.isoformat(),),
-                ).fetchone()
-                return bool(row and row[0])
-        except (OSError, duckdb.Error):
-            return False
+                if "paper_daily_fuse" in tables:
+                    self._evaluate_daily_fuse(now_et, equity, last_equity, conn)
+                    return
+        self._evaluate_daily_fuse(now_et, equity, last_equity, None)
 
     def sync_broker_fills_and_status(
         self,
@@ -6105,25 +6236,14 @@ class AlpacaPaperLane:
         self.assert_integrity()
 
         acct_obj = self.trading_client.get_account()
-        live_equity = float(getattr(acct_obj, "equity", self.start_equity) or self.start_equity)
-        last_equity = float(getattr(acct_obj, "last_equity", live_equity) or live_equity)
-        if last_equity > 0.0:
-            today_et = datetime.now(_NY_TZ).date()
-            db_tripped = self._persisted_daily_fuse_tripped(today_et)
-            if self._breaker_day_et != today_et:
-                prior_tripped = (
-                    bool(self.breaker.tripped) if self._breaker_day_et is None else False
-                )
-                self.breaker = rk.DailyDrawdownBreaker(start_equity=Decimal(f"{last_equity:.2f}"))
-                if prior_tripped or db_tripped:
-                    self.breaker.tripped = True
-                self._breaker_day_et = today_et
-            elif db_tripped:
-                self.breaker.tripped = True
-            self.breaker.update(
-                realized_pnl=Decimal(f"{live_equity - last_equity:.2f}"),
-                unrealized_pnl=_DEC_ZERO,
-            )
+        equity = Decimal(str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity))
+        last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
+        live_equity = float(equity)
+        if last_equity > 0:
+            now_et = datetime.now(_NY_TZ)
+            held = self.breaker.tripped and self._breaker_day_et in (None, now_et.date())
+            self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
+            self.breaker.tripped |= held
 
         positions = list(self.trading_client.get_all_positions() or ())
         closed_orders = list(
