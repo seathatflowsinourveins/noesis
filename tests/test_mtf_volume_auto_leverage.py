@@ -1,4 +1,4 @@
-"""Tests for ADR-0040 / ADR-0041 MTF playback confidence, auto-leverage & climax reverse."""
+"""Tests for ADR-0040 / ADR-0044 MTF playback confidence, auto-leverage & climax reverse."""
 
 from __future__ import annotations
 

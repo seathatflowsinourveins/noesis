@@ -1542,6 +1542,187 @@ def _resolve_row_decisive_metrics(
     }
 
 
+_M4_PRIORITY_TIER_RANK: dict[str, int] = {
+    "MAX_AUTO_LEVERAGE_EXTREME_VOLUME": 3,
+    "STANDARD_CONVICTION": 2,
+    "SCARCE_OR_LOW_CONFIDENCE": 1,
+    "DISARMED": 0,
+}
+
+_M4_PRIORITY_DETECT_KEYS: tuple[str, ...] = (
+    "auto_leverage_tier",
+    "recommended_auto_leverage_tier",
+    "symbol_quality_score",
+    "confidence_score",
+    "opportunity_confidence",
+    "early_second_stage",
+)
+
+
+def _has_m4_priority_fields(row: Mapping[str, Any]) -> bool:
+    return any(row.get(k) is not None for k in _M4_PRIORITY_DETECT_KEYS)
+
+
+def _extract_m4_early_mover_fields(
+    row: Mapping[str, Any],
+    *,
+    fallback: Mapping[str, Any] | None = None,
+    dec_metrics: Mapping[str, Any] | None = None,
+    early_ignition_detected: bool = False,
+    sudden_volume_surge: bool = False,
+) -> dict[str, Any]:
+    fb = fallback if isinstance(fallback, Mapping) else {}
+    dm = dec_metrics if isinstance(dec_metrics, Mapping) else {}
+    raw_ed = row.get("early_detection") or fb.get("early_detection")
+    ed = raw_ed if isinstance(raw_ed, Mapping) else {}
+    raw_mtf = row.get("mtf_summary") or fb.get("mtf_summary")
+    mtf = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+
+    raw_stage = (
+        row.get("early_second_stage")
+        or fb.get("early_second_stage")
+        or ed.get("breaking_point_stage")
+        or (
+            "EARLY_IGNITION"
+            if (early_ignition_detected or row.get("early_ignition_detected") is True)
+            else (
+                "CRITICAL_BREAKOUT"
+                if (sudden_volume_surge or row.get("sudden_volume_surge") is True)
+                else "POST_CRITICAL_CONTINUATION"
+            )
+        )
+    )
+    early_second_stage = str(raw_stage).strip() or "POST_CRITICAL_CONTINUATION"
+
+    mtf_sync_val = _opt_float(
+        row.get("mtf_sync_score")
+        if row.get("mtf_sync_score") is not None
+        else (
+            fb.get("mtf_sync_score")
+            if fb.get("mtf_sync_score") is not None
+            else (
+                mtf.get("mtf_alignment_score")
+                if mtf.get("mtf_alignment_score") is not None
+                else dm.get("decisive_confidence_score")
+            )
+        ),
+        min_val=0.0,
+    )
+    mtf_sync_score = round(mtf_sync_val, 2) if mtf_sync_val is not None else 0.0
+
+    sym_qual_val = _opt_float(
+        row.get("symbol_quality_score")
+        if row.get("symbol_quality_score") is not None
+        else (
+            fb.get("symbol_quality_score")
+            if fb.get("symbol_quality_score") is not None
+            else dm.get("decisive_confidence_score")
+        ),
+        min_val=0.0,
+    )
+    symbol_quality_score = round(sym_qual_val, 2) if sym_qual_val is not None else 0.0
+
+    raw_conf = (
+        row.get("confidence_score")
+        if row.get("confidence_score") is not None
+        else (
+            row.get("opportunity_confidence")
+            if row.get("opportunity_confidence") is not None
+            else (
+                fb.get("confidence_score")
+                if fb.get("confidence_score") is not None
+                else fb.get("opportunity_confidence")
+            )
+        )
+    )
+    conf_val = _opt_float(raw_conf, min_val=0.0)
+    if conf_val is None:
+        dec_sc = _opt_float(dm.get("decisive_confidence_score"), min_val=0.0)
+        conf_val = (dec_sc / 100.0) if dec_sc is not None else 0.0
+    elif conf_val > 1.0:
+        conf_val = conf_val / 100.0
+    confidence_score = round(min(1.0, max(0.0, conf_val)), 4)
+
+    qual_tier = str(
+        dm.get("symbol_quality_tier")
+        or row.get("symbol_quality_tier")
+        or fb.get("symbol_quality_tier")
+        or ""
+    ).strip()
+    raw_lev_tier = (
+        row.get("auto_leverage_tier")
+        or row.get("recommended_auto_leverage_tier")
+        or fb.get("auto_leverage_tier")
+        or fb.get("recommended_auto_leverage_tier")
+    )
+    if raw_lev_tier:
+        auto_leverage_tier = str(raw_lev_tier).strip()
+    elif qual_tier == "TIER_1_LIQUID_LEADER":
+        auto_leverage_tier = "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+    elif qual_tier == "TIER_2_MID_CAP_OR_ETF":
+        auto_leverage_tier = "STANDARD_CONVICTION"
+    else:
+        auto_leverage_tier = "SCARCE_OR_LOW_CONFIDENCE"
+
+    max_lev_val = _opt_float(
+        row.get("max_permitted_leverage")
+        if row.get("max_permitted_leverage") is not None
+        else fb.get("max_permitted_leverage"),
+        min_val=0.0,
+    )
+    if max_lev_val is None:
+        if auto_leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+            max_lev_val = 4.0
+        elif auto_leverage_tier == "STANDARD_CONVICTION":
+            max_lev_val = 2.0
+        elif auto_leverage_tier == "SCARCE_OR_LOW_CONFIDENCE":
+            max_lev_val = 0.5
+        else:
+            max_lev_val = 0.0
+    max_permitted_leverage = round(max_lev_val, 4)
+
+    lossless_trailing_profile = (
+        str(
+            row.get("lossless_trailing_profile")
+            or fb.get("lossless_trailing_profile")
+            or "4_TIER_LOSSLESS_PROGRESSIVE"
+        ).strip()
+        or "4_TIER_LOSSLESS_PROGRESSIVE"
+    )
+    return {
+        "early_second_stage": early_second_stage,
+        "mtf_sync_score": mtf_sync_score,
+        "symbol_quality_score": symbol_quality_score,
+        "confidence_score": confidence_score,
+        "auto_leverage_tier": auto_leverage_tier,
+        "max_permitted_leverage": max_permitted_leverage,
+        "lossless_trailing_profile": lossless_trailing_profile,
+    }
+
+
+def _sort_by_m4_priority(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Prioritize MRNA-caliber extreme-volume leaders when M4 ranking metadata is present."""
+    items = list(rows)
+    if not items or not any(_has_m4_priority_fields(r) for r in items):
+        return items
+
+    def _key(idx_row: tuple[int, Mapping[str, Any]]) -> tuple[int, float, float, float, float, int]:
+        orig_idx, r = idx_row
+        m4 = _extract_m4_early_mover_fields(r)
+        tier_rk = _M4_PRIORITY_TIER_RANK.get(m4["auto_leverage_tier"], 0)
+        base_sc = _opt_float(r.get("score"), min_val=0.0) or 0.0
+        return (
+            tier_rk,
+            float(m4["confidence_score"]),
+            float(m4["symbol_quality_score"]),
+            float(m4["mtf_sync_score"]),
+            float(base_sc),
+            -orig_idx,
+        )
+
+    return [r for _, r in sorted(enumerate(items), key=_key, reverse=True)]
+
+
 def _build_order_level_row(
     e: Mapping[str, Any],
     *,
@@ -1982,7 +2163,15 @@ def _build_order_level_row(
         side=r_side,
         regime_int=regime_int,
     )
+    m4_fields = _extract_m4_early_mover_fields(
+        e,
+        fallback=b_row,
+        dec_metrics=dec_metrics,
+        early_ignition_detected=early_ignition_detected,
+        sudden_volume_surge=sudden_volume_surge,
+    )
     row |= {
+        **m4_fields,
         "potential_category": potential_category,
         "calibrated_category": cal_cat,
         "setup_signal": setup_signal,
@@ -2056,6 +2245,7 @@ def _build_order_level_row(
             "symbol_quality_tier": dec_metrics["symbol_quality_tier"],
             "recommended_cash_alloc_pct": dec_metrics["recommended_cash_alloc_pct"],
             "disarm_reasons": dec_metrics["disarm_reasons"],
+            **m4_fields,
         },
         "technical_alignment_score": tech_align_score,
         "early_ignition_detected": early_ignition_detected,
@@ -2327,7 +2517,12 @@ def build_half_auto_tickets(
     extreme = (
         []
         if active_sess == "CLOSED"
-        else filter_extreme_movers(movers.get("entries", []), regime_int=regime_int)
+        else [
+            dict(x)
+            for x in _sort_by_m4_priority(
+                filter_extreme_movers(movers.get("entries", []), regime_int=regime_int)
+            )
+        ]
     )
     tickets: list[dict[str, Any]] = []
     ticket_syms: set[str] = set()
@@ -3677,47 +3872,56 @@ def render_tv_movers_first_watchlist(
     )
     has_grand = bool(grand_top or grand_early or grand_rev or has_wave3_dual)
 
-    first_hint_rows = [
-        m
-        for m in (first_hint_movers or ())
-        if isinstance(m, Mapping)
-        and str(m.get("symbol", "")).strip()
-        and not _row_is_disarmed_or_wide_spread(m, disarmed_syms=disarmed_syms)
-    ]
+    first_hint_rows = _sort_by_m4_priority(
+        [
+            m
+            for m in (first_hint_movers or ())
+            if isinstance(m, Mapping)
+            and str(m.get("symbol", "")).strip()
+            and not _row_is_disarmed_or_wide_spread(m, disarmed_syms=disarmed_syms)
+        ]
+    )
 
-    live_ranked = [
-        e
-        for e in (ranked_entries or ())
-        if isinstance(e, Mapping)
-        and str(e.get("symbol", "")).strip()
-        and _opt_float(e.get("last_price"), min_val=0.0001) is not None
-        and not _row_is_disarmed_or_wide_spread(
-            e, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
-        )
-        and (
-            str(e.get("extreme_mover_hold_reason") or "").strip() not in LOW_EXTREME_HOLD_REASONS
-            or str(e.get("watch_tier") or "").strip().upper()
-            in {"UV_DARKPOOL_BUILDUP", "OVERNIGHT_ACTIVE"}
-        )
-    ]
-    full_mkt_rows = [
-        m
-        for m in (full_market_movers or ())
-        if isinstance(m, Mapping)
-        and str(m.get("symbol", "")).strip()
-        and not _row_is_disarmed_or_wide_spread(
-            m, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
-        )
-    ]
-    early_rows = [
-        m
-        for m in (early_stage_movers or ())
-        if isinstance(m, Mapping)
-        and str(m.get("symbol", "")).strip()
-        and not _row_is_disarmed_or_wide_spread(
-            m, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
-        )
-    ]
+    live_ranked = _sort_by_m4_priority(
+        [
+            e
+            for e in (ranked_entries or ())
+            if isinstance(e, Mapping)
+            and str(e.get("symbol", "")).strip()
+            and _opt_float(e.get("last_price"), min_val=0.0001) is not None
+            and not _row_is_disarmed_or_wide_spread(
+                e, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+            )
+            and (
+                str(e.get("extreme_mover_hold_reason") or "").strip()
+                not in LOW_EXTREME_HOLD_REASONS
+                or str(e.get("watch_tier") or "").strip().upper()
+                in {"UV_DARKPOOL_BUILDUP", "OVERNIGHT_ACTIVE"}
+            )
+        ]
+    )
+    full_mkt_rows = _sort_by_m4_priority(
+        [
+            m
+            for m in (full_market_movers or ())
+            if isinstance(m, Mapping)
+            and str(m.get("symbol", "")).strip()
+            and not _row_is_disarmed_or_wide_spread(
+                m, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+            )
+        ]
+    )
+    early_rows = _sort_by_m4_priority(
+        [
+            m
+            for m in (early_stage_movers or ())
+            if isinstance(m, Mapping)
+            and str(m.get("symbol", "")).strip()
+            and not _row_is_disarmed_or_wide_spread(
+                m, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+            )
+        ]
+    )
     staged_rows = [
         p
         for p in (staged_presets or ())
@@ -3732,6 +3936,7 @@ def render_tv_movers_first_watchlist(
             t, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
         )
     ]
+    sorted_tickets = _sort_by_m4_priority(safe_tickets)
 
     seen: set[str] = set()
 
@@ -3783,7 +3988,7 @@ def render_tv_movers_first_watchlist(
             seen.update(g_rev_syms)
 
     first_hint_syms = _dedup_add([tvs for row in first_hint_rows if (tvs := _fmt_row(row))])[:15]
-    combined_rows = (*full_mkt_rows, *safe_tickets, *live_ranked, *staged_rows)
+    combined_rows = (*full_mkt_rows, *sorted_tickets, *live_ranked, *staged_rows)
     movers = _dedup_add([tvs for row in combined_rows if (tvs := _fmt_row(row))])[:20]
 
     early_stage_syms = _dedup_add([tvs for row in early_rows if (tvs := _fmt_row(row))])[:15]
@@ -6815,16 +7020,20 @@ def build_tv_watchlist_sync_payload(
         else []
     )
 
-    tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping) and t.get("symbol")]
-    standby_list = [
-        s for s in doc.get("standby_presets", []) if isinstance(s, Mapping) and s.get("symbol")
-    ]
+    tickets_list = _sort_by_m4_priority(
+        [t for t in doc.get("tickets", []) if isinstance(t, Mapping) and t.get("symbol")]
+    )
+    standby_list = _sort_by_m4_priority(
+        [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping) and s.get("symbol")]
+    )
     staged_list = [p for p in manual_staged_presets if isinstance(p, Mapping) and p.get("symbol")]
-    movers_entries = [
-        e
-        for e in ((movers or {}).get("entries") or ())
-        if isinstance(e, Mapping) and e.get("symbol")
-    ]
+    movers_entries = _sort_by_m4_priority(
+        [
+            e
+            for e in ((movers or {}).get("entries") or ())
+            if isinstance(e, Mapping) and e.get("symbol")
+        ]
+    )
     active_sess = str(doc.get("active_session") or "CLOSED")
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
 
@@ -6888,10 +7097,12 @@ def build_tv_watchlist_sync_payload(
             raw_r_ed = r.get("early_detection")
             raw_r_sop = r.get("session_order_presets")
             conv_row = conviction_by_sym.get(sym)
+            m4_cat = _extract_m4_early_mover_fields(r)
             cat_entry: dict[str, Any] = {
                 "tier": tier_lbl,
                 "symbol": sym,
                 "tv_symbol": _tv_sym(r),
+                **m4_cat,
                 "potential_category": cat,
                 "calibrated_category": cal_cat,
                 "setup_signal": r.get("setup_signal") or cat,
@@ -6975,18 +7186,33 @@ def build_tv_watchlist_sync_payload(
 
     first_hint_movers = [
         dict(r)
-        for r in ((movers or {}).get("first_hint_unusual_volume_movers") or ())
-        if isinstance(r, Mapping)
+        for r in _sort_by_m4_priority(
+            [
+                r
+                for r in ((movers or {}).get("first_hint_unusual_volume_movers") or ())
+                if isinstance(r, Mapping)
+            ]
+        )
     ]
     full_market_movers = [
         dict(r)
-        for r in ((movers or {}).get("full_market_top_movers") or ())
-        if isinstance(r, Mapping)
+        for r in _sort_by_m4_priority(
+            [
+                r
+                for r in ((movers or {}).get("full_market_top_movers") or ())
+                if isinstance(r, Mapping)
+            ]
+        )
     ]
     early_stage_movers = [
         dict(r)
-        for r in ((movers or {}).get("early_stage_ignition_movers") or ())
-        if isinstance(r, Mapping)
+        for r in _sort_by_m4_priority(
+            [
+                r
+                for r in ((movers or {}).get("early_stage_ignition_movers") or ())
+                if isinstance(r, Mapping)
+            ]
+        )
     ]
     safe_first_hint = [
         r
@@ -7142,6 +7368,22 @@ def build_tv_watchlist_sync_payload(
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
         "qty": 1,
+        "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
+        "early_mover_rankings": [
+            {
+                "symbol": c["symbol"],
+                "tv_symbol": c["tv_symbol"],
+                "tier": c["tier"],
+                "early_second_stage": c["early_second_stage"],
+                "mtf_sync_score": c["mtf_sync_score"],
+                "symbol_quality_score": c["symbol_quality_score"],
+                "confidence_score": c["confidence_score"],
+                "auto_leverage_tier": c["auto_leverage_tier"],
+                "max_permitted_leverage": c["max_permitted_leverage"],
+                "lossless_trailing_profile": c["lossless_trailing_profile"],
+            }
+            for c in categorized
+        ],
         "mcp_server": "tradingview-sota-mcp_official",
         "mcp_url": "https://mcp.tradingview.com/mcp",
         "top10_membership_symbols": top10_syms,
@@ -7241,7 +7483,7 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
     except importlib_metadata.PackageNotFoundError:
         edgar_ver = "not_installed"
     nautilus_script = _REPO_PINE_DIR.parent / "scripts" / "nautilus_mcp_server.py"
-    nautilus_tools_n = 10
+    nautilus_tools_n = 12
     if nautilus_script.is_file():
         with contextlib.suppress(OSError):
             src = nautilus_script.read_text(encoding="utf-8")
@@ -7278,6 +7520,53 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
             "pit_safe": True,
             "status": "VERIFIED_PASS" if edgar_ver != "not_installed" else "UNAVAILABLE",
         },
+    }
+
+
+def _norm_tv_cloud_symbol(raw_symbol: Any) -> str:
+    """Normalize EXCHANGE:TICKER strictly for TradingView cloud watchlist delta checks."""
+    text = str(raw_symbol or "").strip().upper()
+    if not text:
+        return ""
+    if ":" in text:
+        prefix, ticker = text.split(":", 1)
+        if prefix in {"BATS", "BZX", "BYX", "EDGX", "EDGA"}:
+            return f"CBOE:{ticker}"
+        return f"{prefix}:{ticker}"
+    return text
+
+
+def _compute_tv_cloud_watchlist_delta(
+    watchlist_payload: Mapping[str, Any],
+    cloud_watchlist: Mapping[str, Any] | None,
+    existing_receipt: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute missing cloud watchlist symbols (CBOE/BATS alias normalized, zero fabrication)."""
+    wl_section = watchlist_payload.get("watchlists")
+    wl_map: Mapping[str, Any] = wl_section if isinstance(wl_section, Mapping) else {}
+    raw_active = wl_map.get("active")
+    active_wl: Mapping[str, Any] = raw_active if isinstance(raw_active, Mapping) else {}
+    desired_raw = active_wl.get("symbols") or ()
+    desired_symbols = [str(s).strip().upper() for s in desired_raw if str(s).strip()]
+
+    cloud_wl: Mapping[str, Any] = cloud_watchlist if isinstance(cloud_watchlist, Mapping) else {}
+    cloud_raw = cloud_wl.get("symbols")
+    if cloud_raw is None and isinstance(existing_receipt, Mapping):
+        fallback_payload = existing_receipt.get("watchlist_sync_payload")
+        if isinstance(fallback_payload, Mapping):
+            cloud_raw = fallback_payload.get("symbols")
+    cloud_symbols_list = [str(s).strip().upper() for s in (cloud_raw or ()) if str(s).strip()]
+    cloud_norm_set = {_norm_tv_cloud_symbol(s) for s in cloud_symbols_list if s}
+    pending = [s for s in desired_symbols if _norm_tv_cloud_symbol(s) not in cloud_norm_set]
+    return {
+        "desired_count": len(desired_symbols),
+        "cloud_synced_count": (
+            len(cloud_symbols_list)
+            if cloud_symbols_list
+            else int(cloud_wl.get("symbol_count") or cloud_wl.get("synced_symbol_count") or 0)
+        ),
+        "pending_append_symbols": pending,
+        "pending_append_symbols_count": len(pending),
     }
 
 
@@ -7336,6 +7625,17 @@ def refresh_tv_mcp_sync_receipt(
                 merged_off["status"] = cld_off["status"]
             if cld_off.get("verbatim_error"):
                 merged_off["verbatim_error"] = cld_off["verbatim_error"]
+        off_status_upper = str(merged_off.get("status") or "").upper()
+        off_err_upper = str(merged_off.get("verbatim_error") or "").upper()
+        off_quota_deferred = (
+            "QUOTA_EXCEEDED" in off_status_upper
+            or "QUOTA_EXHAUSTED" in off_status_upper
+            or "TOOL_QUOTA_EXCEEDED" in off_err_upper
+        )
+        if off_quota_deferred:
+            merged_off["quota_deferred"] = True
+            if off_status_upper in {"SYNCED", "SYNCED_LIVE_VERIFIED"}:
+                merged_off["status"] = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
         refreshed["official_tv_mcp"] = merged_off
 
     raw_rec_pine = existing_receipt.get("pinescript_reference_mcp")
@@ -7380,6 +7680,39 @@ def refresh_tv_mcp_sync_receipt(
     ):
         if carry_key not in refreshed and cloud_manifest.get(carry_key) is not None:
             refreshed[carry_key] = cloud_manifest[carry_key]
+
+    raw_cw = refreshed.get("cloud_watchlist")
+    cw_map: dict[str, Any] = dict(raw_cw) if isinstance(raw_cw, Mapping) else {}
+    raw_off_final = refreshed.get("official_tv_mcp")
+    off_final: Mapping[str, Any] = raw_off_final if isinstance(raw_off_final, Mapping) else {}
+    quota_deferred = bool(
+        off_final.get("quota_deferred")
+        or "QUOTA_EXCEEDED" in str(off_final.get("status") or "").upper()
+        or "QUOTA_EXHAUSTED" in str(off_final.get("status") or "").upper()
+        or "TOOL_QUOTA_EXCEEDED" in str(off_final.get("verbatim_error") or "").upper()
+        or "QUOTA_EXCEEDED" in str(cw_map.get("status") or "").upper()
+        or "TOOL_QUOTA_EXCEEDED" in str(cw_map.get("append_error_code") or "").upper()
+    )
+    if cw_map and (
+        "QUOTA_EXCEEDED" in str(cw_map.get("status") or "").upper()
+        or "TOOL_QUOTA_EXCEEDED" in str(cw_map.get("append_error_code") or "").upper()
+    ):
+        cw_map["quota_deferred"] = True
+        if str(cw_map.get("status") or "").upper() in {"SYNCED", "SYNCED_LIVE_VERIFIED"}:
+            cw_map["status"] = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
+        refreshed["cloud_watchlist"] = cw_map
+    refreshed["quota_deferred"] = quota_deferred
+    refreshed["watchlist_delta"] = _compute_tv_cloud_watchlist_delta(
+        watchlist_payload,
+        cw_map,
+        existing_receipt=refreshed,
+    )
+    refreshed["primary_signout_proof_cockpit"] = {
+        "finos_workspace": "http://127.0.0.1:1420",
+        "openbb_backend": "http://127.0.0.1:6900",
+        "chart_engine": "tradingview/lightweight-charts@5",
+        "tv_role": "secondary_overlay_and_screener_alerts",
+    }
 
     refreshed["local_mcp_parity"] = _detect_local_mcp_parity(merged_pine)
     wl_section = watchlist_payload.get("watchlists")
@@ -7951,7 +8284,7 @@ def build_tv_layout_blueprints(
         grand_ranking=grand_ranking,
     )
     local_mcp = _detect_local_mcp_parity({})
-    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 11)
+    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 12)
     recommended_layout = (
         "LAYOUT_B_CRASH_DEFENSIVE_6PANE"
         if regime_int == -1
@@ -8238,7 +8571,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     frontier = bp.get("starred_frontier_landscape_summary") or {}
     l15 = bp.get("l15_formal_audit_summary") or {}
     mcp_eco = bp.get("mcp_ecosystem") if isinstance(bp.get("mcp_ecosystem"), Mapping) else {}
-    naut_tools_n = int((mcp_eco or {}).get("nautilus_engine_tools_count") or 11)
+    naut_tools_n = int((mcp_eco or {}).get("nautilus_engine_tools_count") or 12)
     mcp_parity = str((mcp_eco or {}).get("runtime_configs_parity") or "6/6")
     recall_v = _opt_float(
         audit.get("recall_at_top15")

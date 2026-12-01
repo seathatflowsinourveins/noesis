@@ -1638,7 +1638,7 @@ def test_tier1_f8_ast_grep_scan_zero_violations() -> None:
     if sg is None:
         pytest.skip("ast-grep binary unavailable in PATH")
     proc = subprocess.run(
-        [sg, "scan", "--config", str(REPO_ROOT / "sgconfig.yml")],
+        [sg, "scan", "--config", str(REPO_ROOT / "sgconfig.yml"), "--threads", "4"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,

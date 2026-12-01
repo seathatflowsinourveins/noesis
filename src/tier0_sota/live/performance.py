@@ -483,9 +483,12 @@ def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]
         for row in tca_rows:
             is_d = _to_dec(_col(row, "implementation_shortfall_bps"))
             is_vals.append(is_d)
-            net_vals.append(_to_dec(_col(row, "total_net_cost_bps")))
-            borrow_sum += _to_dec(_col(row, "borrow_fee_usd"))
-            borrow_bps_vals.append(_to_dec(_col(row, "borrow_bps")))
+            net_v = _col(row, "total_net_cost_bps")
+            net_vals.append(_to_dec(net_v) if net_v is not None else is_d)
+            borrow_v = _col(row, "borrow_fee_usd")
+            borrow_sum += _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO
+            borrow_bps_v = _col(row, "borrow_bps")
+            borrow_bps_vals.append(_to_dec(borrow_bps_v) if borrow_bps_v is not None else _DEC_ZERO)
             mk60 = _col(row, "markout_60s_bps")
             if mk60 is not None:
                 mk60_vals.append(_to_dec(mk60))
@@ -494,7 +497,6 @@ def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]
             exec_v = _col(row, "execution_bps")
             delay_v = _col(row, "delay_bps")
             comm_v = _col(row, "commission_usd")
-            borrow_v = _col(row, "borrow_fee_usd")
             fill_details.append(
                 {
                     "ts_utc": str(_col(row, "ts_utc") or ""),
@@ -1394,6 +1396,54 @@ class PaperPerformanceAggregator:
         default_vp = "IBKR_PAPER_4002" if account == IBKR_PAPER_ACCOUNT else "ALPACA_PAPER_1000"
         default_rpm = 3000 if account == IBKR_PAPER_ACCOUNT else 1000
         default_res = 300 if account == IBKR_PAPER_ACCOUNT else 100
+        raw_equity = _opt_num_float(status.get("equity"))
+        equity_val = round(raw_equity, 2) if raw_equity is not None else None
+        acct_sub = status.get("account")
+        raw_cash = _opt_num_float(
+            status.get("cash")
+            if status.get("cash") is not None
+            else (acct_sub.get("cash") if isinstance(acct_sub, Mapping) else None)
+        )
+        if raw_cash is None and equity_val is not None:
+            pos_list = status.get("open_positions")
+            if not isinstance(pos_list, list):
+                exec_doc = _read_json_safe(self.manifest_dir / "paper_farm_execution_status.json")
+                raw_active = exec_doc.get("active_positions")
+                pos_list = (
+                    [
+                        p
+                        for p in raw_active
+                        if isinstance(p, Mapping)
+                        and str(p.get("account") or "").strip().upper() == account.upper()
+                    ]
+                    if isinstance(raw_active, list)
+                    else []
+                )
+            open_mv_sum = 0.0
+            for pos in pos_list:
+                if not isinstance(pos, Mapping):
+                    continue
+                mv = _opt_num_float(pos.get("market_value"))
+                if mv is None:
+                    q_v = _opt_num_float(pos.get("qty")) or 0.0
+                    px_v = (
+                        _opt_num_float(
+                            pos.get("current_price")
+                            or pos.get("last_price")
+                            or pos.get("entry_price")
+                        )
+                        or 0.0
+                    )
+                    mv = q_v * px_v
+                open_mv_sum += abs(mv)
+            cash_val: float | None = round(max(0.0, equity_val - open_mv_sum), 2)
+        else:
+            cash_val = round(raw_cash, 2) if raw_cash is not None else None
+        cash_util_pct = (
+            round(max(0.0, (equity_val - cash_val) / equity_val * 100.0), 2)
+            if (equity_val is not None and equity_val > 0.0 and cash_val is not None)
+            else None
+        )
         metrics = {
             "worker_fills": duck["worker_fills"],
             "account": account,
@@ -1403,9 +1453,9 @@ class PaperPerformanceAggregator:
             "exit_reserve_rpm": int(status.get("exit_reserve_rpm") or default_res),
             "paper_only": True,
             "live_execution_enabled": False,
-            "equity": round(float(status["equity"]), 2)
-            if status.get("equity") is not None
-            else None,
+            "equity": equity_val,
+            "cash": cash_val,
+            "cash_utilization_pct": cash_util_pct,
             "open_positions_count": int(status.get("open_positions_count") or 0),
             "drawdown_pct": dd_pct,
             "breaker_latched": breaker_latched,
@@ -2540,12 +2590,20 @@ def collect_workstation_resource_telemetry(*, probe_gpu: bool = True) -> dict[st
     except OSError:
         pass
 
-    wt_root = Path("/mnt/z/workspaces/noesis")
-    try:
-        if wt_root.is_dir():
-            stats["peer_worktrees_count"] = float(sum(1 for p in wt_root.iterdir() if p.is_dir()))
-    except OSError:
-        pass
+    wt_dirs: set[Path] = set()
+    for base, pattern in (
+        (Path("/mnt/z/workspaces/noesis"), "*"),
+        (Path("/mnt/z/workspaces"), "noesis-*"),
+        (Path("/mnt/z"), "noesis-wt-*"),
+    ):
+        try:
+            if base.is_dir():
+                for candidate in base.glob(pattern):
+                    if candidate.is_dir():
+                        wt_dirs.add(candidate.resolve())
+        except OSError:
+            pass
+    stats["peer_worktrees_count"] = float(len(wt_dirs))
 
     if probe_gpu:
         nvidia_smi = shutil.which("nvidia-smi")
@@ -3260,6 +3318,9 @@ def build_unified_performance_scoreboard(
     comp_doc = _read_json_safe(manifest_dir / "nonstop_compounding_loop_status.json")
     comp_tot = _as_mapping(comp_doc.get("compounding_totals"))
     tca_cal = _read_json_safe(manifest_dir / "tca_calibration_manifest.json")
+    fb_doc = _read_json_safe(manifest_dir / "compounding_feedback_policy_manifest.json")
+    fb_paper = _as_mapping(fb_doc.get("paper_counterfactual"))
+    fb_live = _as_mapping(fb_doc.get("live_counterfactual"))
     comp_sec = {
         "present": bool(comp_doc),
         "completed_at_utc": comp_doc.get("completed_at_utc"),
@@ -3272,6 +3333,18 @@ def build_unified_performance_scoreboard(
         "xerj_lessons_pushed": comp_tot.get("xerj_lessons_pushed"),
         "risk_kernel_sha256_ok": comp_doc.get("risk_kernel_sha256_ok"),
         "tca_calibration_generated_at_utc": tca_cal.get("generated_at_utc"),
+        "compounding_feedback": {
+            "present": bool(fb_doc),
+            "generated_at_utc": fb_doc.get("generated_at_utc"),
+            "quarantined_symbols_count": len(fb_doc.get("quarantined_symbols") or []),
+            "stepped_down_symbols_count": len(fb_doc.get("stepped_down_symbols") or []),
+            "promoted_symbols_count": len(fb_doc.get("promoted_symbols") or []),
+            "quarantined_lane_pairs_count": len(fb_doc.get("quarantined_lane_pairs") or []),
+            "paper_avoided_bleed_usd": fb_paper.get("avoided_bleed_usd"),
+            "paper_filtered_pf": fb_paper.get("filtered_pf"),
+            "live_avoided_bleed_usd": fb_live.get("avoided_bleed_usd"),
+            "live_filtered_pf": fb_live.get("filtered_pf"),
+        },
     }
     return {
         "live": live_sec,

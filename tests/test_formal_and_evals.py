@@ -100,6 +100,44 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     mean_metric = metrics.get("mean") or metrics.get("accuracy")
     assert mean_metric is not None and mean_metric.value == 1.0
 
+    # Standalone CLI invocation must resolve scripts.sync_manifest even with PYTHONPATH unset.
+    from inspect_ai.log import read_eval_log
+
+    inspect_cli = Path(sys.executable).with_name("inspect.exe" if os.name == "nt" else "inspect")
+    assert inspect_cli.is_file(), f"Missing inspect CLI next to {sys.executable}"
+    clean_env = os.environ.copy()
+    clean_env.pop("PYTHONPATH", None)
+    cli_log_dir = tmp_path / "cli_logs"
+    cli_proc = subprocess.run(  # noqa: S603
+        [
+            str(inspect_cli),
+            "eval",
+            str(REPO_ROOT / "evals" / "tier0_inspect_eval.py"),
+            "--model",
+            "mockllm/model",
+            "--no-log-realtime",
+            "--display",
+            "plain",
+            "--log-dir",
+            cli_log_dir.as_posix(),
+        ],
+        cwd=str(REPO_ROOT),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_proc.returncode == 0, cli_proc.stderr or cli_proc.stdout
+    eval_logs = sorted(cli_log_dir.glob("*.eval"))
+    assert len(eval_logs) == 1
+    cli_log = read_eval_log(eval_logs[0].as_posix())
+    assert cli_log.status == "success"
+    assert cli_log.results is not None
+    assert cli_log.results.total_samples == 7
+    cli_metrics = cli_log.results.scores[0].metrics
+    cli_mean = cli_metrics.get("mean") or cli_metrics.get("accuracy")
+    assert cli_mean is not None and cli_mean.value == 1.0
+
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:
     import dspy
@@ -274,6 +312,7 @@ def test_compounding_reflection_cross_leg_empirical_pbo_and_no_hardcoded_pbo(
 def test_dspy_gepa_quantitative_metric_and_live_offline_separation() -> None:
     import dspy
     from evals.dspy_self_reflect import (
+        _QUANT_KEYWORDS,
         build_gepa_reflection_optimizer,
         gepa_philosophy_feedback_metric,
         philosophy_convergence_metric,
@@ -281,11 +320,26 @@ def test_dspy_gepa_quantitative_metric_and_live_offline_separation() -> None:
         verify_dspy_reflection_module,
     )
 
+    for kw in (
+        "scarcity",
+        "utilization",
+        "leverage",
+        "mtf",
+        "foundation",
+        "liquidity",
+        "decisive",
+        "rpm",
+        "reversal",
+        "climax",
+    ):
+        assert kw in _QUANT_KEYWORDS
+
     rep = verify_dspy_reflection_module()
     assert rep["ok"] is True
     assert rep["mode"] == "offline_wiring_check"
     assert rep["gepa_optimizer"] == "GEPA"
     assert rep["metric_score"] == 1.0
+    assert rep["scarcity_blind_control_score"] < 1.0
     assert rep["ungrounded_control_score"] < 1.0
     assert rep["banned_control_score"] == 0.0
 
@@ -319,7 +373,36 @@ def test_dspy_gepa_quantitative_metric_and_live_offline_separation() -> None:
     assert w_score < g_score and "IMPROVE" in w_fb
     assert u_score == 0.0 and "REJECTED" in u_fb
 
-    gepa_pred = gepa_philosophy_feedback_metric(ex, good)
+    scarcity_ex = dspy.Example(
+        philosophy_charter=(
+            "Decision-Making Quality Under Scarcity (1,000 RPM + capital utilization): "
+            "24/5 top-potential extreme movers + TIER_1/TIER_2 liquidity foundation, MTF climax."
+        ),
+        optuna_trial_summary="decisive_score=91 mean_bps=24.0 dsr=0.98 pbo=0.11",
+        paper_farm_snapshot="rpm_budget=1000 exit_reserve_rpm=100 capital_utilization_pct=78.5",
+        philosophy_aligned=True,
+    ).with_inputs("philosophy_charter", "optuna_trial_summary", "paper_farm_snapshot")
+    scarcity_good = dspy.Prediction(
+        lesson_summary=(
+            "Under 1000 rpm scarcity, high liquidity foundation decisive_score=91 achieved "
+            "mean_bps=24.0 (dsr=0.98, pbo=0.11) at 78.5% capital utilization."
+        ),
+        recommended_action=(
+            "Keep MTF climax reversal gating and foundation-scaled leverage inside risk.py."
+        ),
+        philosophy_aligned=True,
+    )
+    scarcity_blind = dspy.Prediction(
+        lesson_summary="Observed mean_bps=24.0 with dsr=0.98 and pbo=0.11 on 24/5.",
+        recommended_action="Retain tight trailing lock with skfolio Clarabel sleeve allocation.",
+        philosophy_aligned=True,
+    )
+    sg_score, sg_fb = philosophy_convergence_metric(scarcity_ex, scarcity_good)
+    sb_score, sb_fb = philosophy_convergence_metric(scarcity_ex, scarcity_blind)
+    assert sg_score == 1.0 and "PASS" in sg_fb and "scarcity/utilization" in sg_fb
+    assert sb_score < sg_score and "IMPROVE" in sb_fb and "scarcity" in sb_fb
+
+    gepa_pred = gepa_philosophy_feedback_metric(scarcity_ex, scarcity_good)
     assert gepa_pred.score == 1.0 and isinstance(gepa_pred.feedback, str)
 
     gepa_opt = build_gepa_reflection_optimizer(max_metric_calls=4)
@@ -340,6 +423,56 @@ def test_dspy_gepa_quantitative_metric_and_live_offline_separation() -> None:
     assert gepa_skip["live_execution_enabled"] is False
     assert gepa_skip["trainset_size"] >= 1
     assert gepa_skip["valset_size"] >= 1
+
+
+def test_inspect_decision_quality_scarcity_manifest_validator() -> None:
+    from evals.tier0_inspect_eval import _validate_decision_quality_scarcity_manifest
+
+    assert (
+        _validate_decision_quality_scarcity_manifest({"core_trading_philosophy": {}})
+        == "FAIL:missing_decision_making_quality_under_scarcity"
+    )
+    valid_doc = {
+        "core_trading_philosophy": {
+            "decision_making_quality_under_scarcity": {
+                "co_equal_main_harness_rule": True,
+                "applied_to_all_future_sessions_and_peers": True,
+                "authoritative_adr": "ADR-0041",
+                "market_focus": "24x5_whole_market_top_potential_only",
+                "mtf_manifest_intervals": ["1m", "5m", "15m", "1h", "1D"],
+                "rpm_order_budget_scarcity": {
+                    "live_max_rpm": 1000,
+                    "active_entry_modify_rpm": 900,
+                    "protective_exit_reserve_rpm": 100,
+                },
+                "high_technical_liquidity_foundation_archetypes": {
+                    "foundation_tiers": {
+                        "TIER_1_MEGA_FLAGSHIP_LIQUID": {},
+                        "TIER_2_MID_INSTITUTIONAL_LIQUID": {},
+                        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD": {"live_hard_qty_cap": 1},
+                    }
+                },
+                "situation_and_foundation_scaled_leverage": {
+                    "finra_4210_and_immutable_risk_kernel_enforced": True,
+                    "leveraged_etf_margin_stacking_allowed": False,
+                },
+                "mtf_manifest_capabilities": {
+                    "decisive_confidence_tiers": {"DISARMED_FALSE_ALARM_below": 65}
+                },
+                "extreme_momentum_reaction_sla_secs": {"event_driven_admission_target_secs": 1.0},
+            }
+        }
+    }
+    assert _validate_decision_quality_scarcity_manifest(valid_doc) == "PASS"
+
+    bad_stacking = json.loads(json.dumps(valid_doc))
+    bad_stacking["core_trading_philosophy"]["decision_making_quality_under_scarcity"][
+        "situation_and_foundation_scaled_leverage"
+    ]["leveraged_etf_margin_stacking_allowed"] = True
+    assert (
+        _validate_decision_quality_scarcity_manifest(bad_stacking)
+        == "FAIL:decision_making_quality_leverage_invalid"
+    )
 
 
 def test_skfolio_clarabel_portfolio_optimization_and_causal_ml_discovery(tmp_path: Path) -> None:

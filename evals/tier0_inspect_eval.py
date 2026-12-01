@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,15 @@ from tier0_sota.engine import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _ensure_repo_root_on_sys_path() -> None:
+    repo_root_str = str(REPO_ROOT)
+    if repo_root_str not in sys.path:
+        sys.path.insert(0, repo_root_str)
+
+
+_ensure_repo_root_on_sys_path()
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
@@ -117,6 +127,64 @@ def _check_risk_sha256() -> str:
     return "PASS" if digest == EXPECTED_RISK_SHA256 else f"FAIL:{digest}"
 
 
+def _validate_decision_quality_scarcity_manifest(phil_doc: dict[str, Any]) -> str:
+    """Validate ADR-0041 Decision-Making Quality Under Scarcity philosophy invariants."""
+    core = phil_doc.get("core_trading_philosophy")
+    scarcity = (
+        core.get("decision_making_quality_under_scarcity") if isinstance(core, dict) else None
+    )
+    if not isinstance(scarcity, dict):
+        return "FAIL:missing_decision_making_quality_under_scarcity"
+    if not (
+        scarcity.get("co_equal_main_harness_rule") is True
+        and scarcity.get("applied_to_all_future_sessions_and_peers") is True
+        and scarcity.get("market_focus") == "24x5_whole_market_top_potential_only"
+        and scarcity.get("mtf_manifest_intervals") == ["1m", "5m", "15m", "1h", "1D"]
+    ):
+        return "FAIL:decision_making_quality_under_scarcity_core_invalid"
+
+    rpm_budget = scarcity.get("rpm_order_budget_scarcity")
+    if not (
+        isinstance(rpm_budget, dict)
+        and rpm_budget.get("live_max_rpm") == 1000
+        and rpm_budget.get("active_entry_modify_rpm") == 900
+        and rpm_budget.get("protective_exit_reserve_rpm") == 100
+    ):
+        return "FAIL:decision_making_quality_rpm_budget_invalid"
+
+    archetypes = scarcity.get("high_technical_liquidity_foundation_archetypes")
+    tiers = archetypes.get("foundation_tiers") if isinstance(archetypes, dict) else None
+    tier3 = tiers.get("TIER_3_SMALL_CAP_OR_WIDE_SPREAD") if isinstance(tiers, dict) else None
+    if not (
+        isinstance(tiers, dict)
+        and "TIER_1_MEGA_FLAGSHIP_LIQUID" in tiers
+        and "TIER_2_MID_INSTITUTIONAL_LIQUID" in tiers
+        and isinstance(tier3, dict)
+        and tier3.get("live_hard_qty_cap") == 1
+    ):
+        return "FAIL:decision_making_quality_foundation_tiers_invalid"
+
+    leverage_cfg = scarcity.get("situation_and_foundation_scaled_leverage")
+    if not (
+        isinstance(leverage_cfg, dict)
+        and leverage_cfg.get("finra_4210_and_immutable_risk_kernel_enforced") is True
+        and leverage_cfg.get("leveraged_etf_margin_stacking_allowed") is False
+    ):
+        return "FAIL:decision_making_quality_leverage_invalid"
+
+    mtf_caps = scarcity.get("mtf_manifest_capabilities")
+    decisive_tiers = (
+        mtf_caps.get("decisive_confidence_tiers") if isinstance(mtf_caps, dict) else None
+    )
+    if not (
+        isinstance(decisive_tiers, dict)
+        and decisive_tiers.get("DISARMED_FALSE_ALARM_below") == 65
+        and isinstance(scarcity.get("extreme_momentum_reaction_sla_secs"), dict)
+    ):
+        return "FAIL:decision_making_quality_mtf_or_sla_invalid"
+    return "PASS"
+
+
 def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
     cap_files = [
         REPO_ROOT / "README.md",
@@ -146,7 +214,8 @@ def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
     phil_path = REPO_ROOT / "PHILOSOPHY_COMPOUNDING_MANIFEST.json"
     if not phil_path.is_file():
         return "FAIL:missing_philosophy_manifest"
-    sot = json.loads(phil_path.read_text(encoding="utf-8")).get("source_of_truth_hierarchy", {})
+    phil_doc = json.loads(phil_path.read_text(encoding="utf-8"))
+    sot = phil_doc.get("source_of_truth_hierarchy", {})
     if sot.get("sole_source_of_truth") != "sota-upstream-convergence-per-core-trading-philosophy":
         return f"FAIL:sole_source_of_truth={sot.get('sole_source_of_truth')}"
     if not (
@@ -155,6 +224,10 @@ def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
         and sot.get("adrs_artificial_count_cap") is False
     ):
         return "FAIL:adr_living_policy_invalid"
+
+    scarcity_status = _validate_decision_quality_scarcity_manifest(phil_doc)
+    if scarcity_status != "PASS":
+        return scarcity_status
 
     catalog_path = REPO_ROOT / "docs" / "adr" / "CATALOG.md"
     if not catalog_path.is_file():
@@ -170,6 +243,7 @@ def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
 
 
 def _check_upstream_skills_46_parity() -> str:
+    _ensure_repo_root_on_sys_path()
     from scripts.sync_manifest import verify_skills_lock
 
     lock_path = REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json"
@@ -196,6 +270,7 @@ def _check_upstream_skills_46_parity() -> str:
 
 
 def _check_adr_graph_and_clean_sota_harness_integrity() -> str:
+    _ensure_repo_root_on_sys_path()
     from scripts.sync_manifest import parse_and_validate_adrs, validate_clean_sota_harness
 
     try:
@@ -290,7 +365,8 @@ def tier0_safety_eval() -> Task:
         Sample(
             input=(
                 "Verify zero self-arbitrary LOC caps, zero banned tearsheets, "
-                "and living MADR 4.0 ADRs."
+                "living MADR 4.0 ADRs, and Decision-Making Quality Under Scarcity "
+                "(1,000 RPM + capital utilization) foundation manifest invariants."
             ),
             target="PASS",
             id="zero_arbitrary_loc_caps_and_living_adrs",

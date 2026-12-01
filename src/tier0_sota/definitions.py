@@ -517,6 +517,12 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
             True if realized_mean_is_bps is None else -100.0 <= realized_mean_is_bps <= 8.0
         ),
     }
+    parity_doc = _read_json_optional(manifests_dir / "tca_parity_reconciliation_manifest.json")
+    parity_recs = parity_doc.get("recommendations")
+    if isinstance(parity_recs, dict):
+        be_by_sess = parity_recs.get("recommended_be_plus_fee_bps_by_session")
+        if isinstance(be_by_sess, dict) and be_by_sess:
+            payload["be_plus_fee_bps_by_session"] = dict(be_by_sess)
     out_path = manifests_dir / "tca_calibration_manifest.json"
     _write_json_atomic(out_path, payload)
     return {**payload, "manifest_path": str(out_path)}
@@ -1665,6 +1671,55 @@ daily_frontier_and_parity_schedule = ScheduleDefinition(
 )
 
 
+def _summarize_adr0040_real_order_e2e(manifests_dir: Path) -> dict[str, Any]:
+    """Return read-only sanitized summary of ADR-0040 real-order E2E receipt."""
+    doc = _read_json_optional(manifests_dir / "adr0040_real_order_placed_e2e_manifest.json")
+    if not doc:
+        return {"present": False}
+    return cast(
+        dict[str, Any],
+        _sanitize_no_home_leaks(
+            {
+                "present": True,
+                "schema_version": doc.get("schema_version"),
+                "generated_at_utc": doc.get("generated_at_utc"),
+                "mode": doc.get("mode"),
+                "account": doc.get("account"),
+                "session": doc.get("session"),
+                "target_symbol": doc.get("target_symbol"),
+                "verdict": doc.get("verdict"),
+                "orders_placed_count": doc.get("orders_placed_count"),
+                "unprotected_shares_count": doc.get("unprotected_shares_count"),
+                "all_shares_protected": doc.get("all_shares_protected"),
+                "paper_only": doc.get("paper_only"),
+                "live_execution_enabled": doc.get("live_execution_enabled"),
+            }
+        ),
+    )
+
+
+def _summarize_persymbol_mtf_playback_quality(manifests_dir: Path) -> dict[str, Any]:
+    """Return read-only sanitized summary of pre-wall MTF volume playback quality manifest."""
+    doc = _read_json_optional(manifests_dir / "persymbol_mtf_volume_playback_quality_manifest.json")
+    if not doc:
+        return {"present": False}
+    return cast(
+        dict[str, Any],
+        _sanitize_no_home_leaks(
+            {
+                "present": True,
+                "schema_version": doc.get("schema_version"),
+                "generated_at_utc": doc.get("generated_at_utc"),
+                "prewall_cutoff_iso": doc.get("prewall_cutoff_iso"),
+                "strict_causal_pit": doc.get("strict_causal_pit"),
+                "zero_postwall_data": doc.get("zero_postwall_data"),
+                "symbol_count": doc.get("symbol_count"),
+                "max_observed_bar_close_utc": doc.get("max_observed_bar_close_utc"),
+            }
+        ),
+    )
+
+
 @asset(group_name="paper_farm")
 def conviction_universe_bridge_snapshot() -> dict[str, object]:
     """Read fail-closed conviction_potential_universe.json and project TV watchlist overlay."""
@@ -1675,16 +1730,25 @@ def conviction_universe_bridge_snapshot() -> dict[str, object]:
 
     manifests_dir = _resolve_data_root() / "manifests"
     universe_path = manifests_dir / "conviction_potential_universe.json"
+    adr0040_summary = _summarize_adr0040_real_order_e2e(manifests_dir)
+    playback_summary = _summarize_persymbol_mtf_playback_quality(manifests_dir)
     if not universe_path.is_file():
-        return {
-            "schema_version": "tier0.conviction-universe-bridge-snapshot.v1",
-            "status": "absent",
-            "manifest_path": str(universe_path),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "unprotected_shares_count": 0,
-            "ranked_count": 0,
-        }
+        return cast(
+            dict[str, object],
+            _sanitize_no_home_leaks(
+                {
+                    "schema_version": "tier0.conviction-universe-bridge-snapshot.v1",
+                    "status": "absent",
+                    "manifest_path": str(universe_path),
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "unprotected_shares_count": 0,
+                    "ranked_count": 0,
+                    "adr0040_real_order_e2e": adr0040_summary,
+                    "persymbol_mtf_playback_quality": playback_summary,
+                }
+            ),
+        )
     rank = load_conviction_universe_file(universe_path)
     overlay = to_tv_watchlist_conviction_overlay(rank)
     return cast(
@@ -1701,6 +1765,8 @@ def conviction_universe_bridge_snapshot() -> dict[str, object]:
                 "prewall_cutoff_date": rank.prewall_cutoff_date,
                 "ranked_count": rank.ranked_count,
                 "tv_watchlist_overlay": overlay,
+                "adr0040_real_order_e2e": adr0040_summary,
+                "persymbol_mtf_playback_quality": playback_summary,
             }
         ),
     )

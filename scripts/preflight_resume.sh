@@ -860,8 +860,14 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 PEER_WORKTREES_COUNT=0
-if [[ -d /mnt/z/workspaces/noesis ]]; then
-  PEER_WORKTREES_COUNT="$(find /mnt/z/workspaces/noesis -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d '[:space:]')"
+PEER_WT_LIST=""
+for wt_cand in /mnt/z/workspaces/noesis/* /mnt/z/workspaces/noesis-* /mnt/z/noesis-wt-*; do
+  [[ -d "$wt_cand" ]] || continue
+  wt_real="$(readlink -f "$wt_cand" 2>/dev/null || printf '%s' "$wt_cand")"
+  PEER_WT_LIST+="${wt_real}"$'\n'
+done
+if [[ -n "$PEER_WT_LIST" ]]; then
+  PEER_WORKTREES_COUNT="$(printf '%s' "$PEER_WT_LIST" | sort -u | grep -c . || true)"
   [[ "$PEER_WORKTREES_COUNT" =~ ^[0-9]+$ ]] || PEER_WORKTREES_COUNT=0
 fi
 

@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Literal, Self
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -19,6 +19,9 @@ from nautilus_trader import model as nm
 from nautilus_trader.common import DataActor, DataActorConfig
 from nautilus_trader.indicators import SimpleMovingAverage, VolumeWeightedAveragePrice
 from nautilus_trader.persistence import BarDataWrangler
+
+if TYPE_CHECKING:
+    from tier0_sota.conviction import EarlySecondBreakingPointSignal
 
 MAX_PREWALL_DATE: date = date(2026, 10, 15)
 
@@ -150,12 +153,17 @@ def previous_xnys_session(day: date | str) -> date:
     return get_xnys_calendar().previous_session(assert_pre_wall_date(day)).date()
 
 
-def validate_causal_bars(df: pl.DataFrame, *, validate: bool = True) -> pl.DataFrame:
-    """Attach causal `t_close_ns = t_ns + 60s` and enforce pre-wall & OHLC invariants."""
+def validate_causal_bars(
+    df: pl.DataFrame, *, validate: bool = True, bar_duration_ns: int = BAR_DURATION_NS
+) -> pl.DataFrame:
+    """Attach causal `t_close_ns = t_ns + bar_duration_ns` and enforce pre-wall & OHLC checks."""
     c = pl.col
+    dur_ns = int(bar_duration_ns)
+    if dur_ns <= 0:
+        raise ValueError(f"bar_duration_ns must be > 0, got {bar_duration_ns}")
     if "t_ns" not in df.columns or df.height == 0:
         raise ValueError("bars DataFrame missing t_ns or empty")
-    out = df.with_columns((c("t_ns") + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns"))
+    out = df.with_columns((c("t_ns") + pl.lit(dur_ns, dtype=pl.Int64)).alias("t_close_ns"))
     if isinstance(mx := out.select(c("t_ns").max()).item(), int):
         assert_pre_wall_ns(mx)
     out = out.filter(c("t_close_ns") <= DISCOVERY_WALL_UTC_NS)
@@ -198,6 +206,8 @@ def df_to_equity_and_bars(
     usd: nm.Currency | None = None,
     *,
     enforce_prewall: bool = True,
+    bar_duration_ns: int = BAR_DURATION_NS,
+    bar_spec: str = "1-MINUTE-LAST-EXTERNAL",
 ) -> tuple[nm.Equity, nm.BarType, list[nm.Bar], int]:
     """Convert OHLCV Polars DataFrame to Nautilus Equity & Bars.
 
@@ -205,6 +215,9 @@ def df_to_equity_and_bars(
     Setting `enforce_prewall=False` is strictly reserved for observational-only post-wall
     shadow-replay (e.g. live/paper TCA parity reconciliation, zero parameter tuning).
     """
+    dur_ns = int(bar_duration_ns)
+    if dur_ns <= 0:
+        raise ValueError(f"bar_duration_ns must be > 0, got {bar_duration_ns}")
     if "t_ns" not in sym_df.columns or sym_df.height == 0:
         raise ValueError("bars DataFrame missing t_ns or empty")
     if not {"o", "h", "l", "c", "v"}.issubset(sym_df.columns):
@@ -229,7 +242,7 @@ def df_to_equity_and_bars(
         raise ValueError("bars DataFrame contains null or non-finite t_ns/OHLCV values")
     if enforce_prewall:
         assert_pre_wall_ns(int(tmax_v))
-        assert_pre_wall_ns(int(tmax_v) + BAR_DURATION_NS)
+        assert_pre_wall_ns(int(tmax_v) + dur_ns)
     if int(t0_v) < 0 or int(tu) != sym_df.height or float(mn) <= 0.0 or bool(inv):
         raise ValueError("bars DataFrame has negative, duplicate, or inverted OHLC values")
     prec = 4 if min(float(lo_v), float(cl_v)) < 1.03 else 2
@@ -244,12 +257,27 @@ def df_to_equity_and_bars(
         ts_event=t0,
         ts_init=t0,
     )
-    bt = nm.BarType.from_str(f"{sym}.XNAS-1-MINUTE-LAST-EXTERNAL")
+    bt = nm.BarType.from_str(f"{sym}.XNAS-{bar_spec}")
     buf, dec_t = io.BytesIO(), pl.Decimal(38, 16)
-    ts_e = c("t_ns").cast(pl.UInt64) + BAR_DURATION_NS
-    ohlc = [c(k).cast(dec_t).round(prec).alias(a) for k, a in ks]
+    ts_e = c("t_ns").cast(pl.UInt64) + dur_ns
+    if prec == 4:
+        ohlc = [
+            pl.when(c(k).cast(dec_t) >= 1.0)
+            .then(c(k).cast(dec_t).round(2))
+            .otherwise(c(k).cast(dec_t).round(4))
+            .alias(a)
+            for k, a in ks
+        ]
+    else:
+        ohlc = [c(k).cast(dec_t).round(prec).alias(a) for k, a in ks]
     vol = c("v").round(0).clip(lower_bound=1.0).cast(dec_t).round(0).alias("volume")
-    sym_df.select(*ohlc, vol, ts_e.alias("ts_event"), ts_e.alias("ts_init")).write_ipc_stream(buf)
+    q_df = sym_df.select(*ohlc, vol, ts_e.alias("ts_event"), ts_e.alias("ts_init"))
+    if prec == 4:
+        q_df = q_df.with_columns(
+            pl.max_horizontal("high", "open", "close").alias("high"),
+            pl.min_horizontal("low", "open", "close").alias("low"),
+        )
+    q_df.write_ipc_stream(buf)
     bars = BarDataWrangler(str(bt), prec, 0).process_record_batch_bytes(buf.getvalue())
     return inst, bt, bars, prec
 
@@ -4452,6 +4480,601 @@ def _simulate_causal_forward_mfe(
     return max(0.0, max_fav_r), survived
 
 
+_INTERVAL_BAR_SPEC_NS: dict[str, tuple[int, str]] = {
+    "1s": (1_000_000_000, "1-SECOND-LAST-EXTERNAL"),
+    "5s": (5_000_000_000, "5-SECOND-LAST-EXTERNAL"),
+    "15s": (15_000_000_000, "15-SECOND-LAST-EXTERNAL"),
+    "1m": (60_000_000_000, "1-MINUTE-LAST-EXTERNAL"),
+    "5m": (300_000_000_000, "5-MINUTE-LAST-EXTERNAL"),
+    "15m": (900_000_000_000, "15-MINUTE-LAST-EXTERNAL"),
+    "1h": (3_600_000_000_000, "1-HOUR-LAST-EXTERNAL"),
+}
+
+
+def interval_to_bar_spec_and_ns(interval: str) -> tuple[int, str]:
+    """Return `(bar_duration_ns, nautilus_bar_spec)` for a supported MTF interval."""
+    key = str(interval).strip()
+    if key not in _INTERVAL_BAR_SPEC_NS:
+        raise ValueError(
+            f"Unsupported interval {interval!r}; expected one of {tuple(_INTERVAL_BAR_SPEC_NS)}"
+        )
+    return _INTERVAL_BAR_SPEC_NS[key]
+
+
+def _classify_session_from_ns(ts_ns: int) -> str:
+    dt_et = datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC).astimezone(_NY_TZ)
+    hm = dt_et.hour * 60 + dt_et.minute
+    if 240 <= hm < 570:
+        return "PRE_MARKET"
+    if 570 <= hm < 960:
+        return "RTH"
+    if 960 <= hm < 1200:
+        return "AFTER_HOURS"
+    if hm >= 1200 or hm < 240:
+        return "OVERNIGHT"
+    return "CLOSED"
+
+
+def detect_early_second_breaking_points(
+    mtf_df: pl.DataFrame,
+    *,
+    symbol: str | None = None,
+    prior_20d_high: float | None = None,
+    as_of_ns: int | None = None,
+    enforce_prewall: bool = True,
+    min_impulse_ratio: float = 3.0,
+    min_move_pct: float = 0.5,
+    trigger_intervals: Sequence[str] = ("1s", "5s", "15s", "1m"),
+    fundamental_quality_by_symbol: Mapping[str, Any] | None = None,
+    liquidity_quality_by_symbol: Mapping[str, Any] | None = None,
+    macro_regime: int = 1,
+    crash_detected: bool = False,
+    stress_vix_level: float | None = None,
+    session_count_by_symbol: Mapping[str, int] | None = None,
+    prewall_cutoff_date: str = DISCOVERY_WALL_ISO,
+) -> list[EarlySecondBreakingPointSignal]:
+    """Detect causal multi-timeframe early-second breaking points without future leakage.
+
+    Consumes M1's 13-column `MTF_SYNC_SCHEMA` Polars frame across sub-minute (`1s`/`5s`/`15s`)
+    and `1m..1D` intervals, strictly enforces pre-wall PIT (`<= 2026-10-15`) and `t_close_ns <=
+    as_of_ns` BEFORE any rolling baseline computations, and emits validated
+    `EarlySecondBreakingPointSignal` contracts for `EARLY_IGNITION`, `CRITICAL_BREAKOUT`, and
+    `POST_CRITICAL_CONTINUATION`.
+    """
+    from decimal import ROUND_HALF_UP, Decimal
+
+    from tier0_sota.conviction import EarlySecondBreakingPointSignal
+
+    required_cols = {
+        "symbol",
+        "timestamp_ns",
+        "t_close_ns",
+        "interval",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    }
+    missing = required_cols - set(mtf_df.columns)
+    if missing:
+        raise ValueError(f"mtf_df missing required columns: {sorted(missing)}")
+    if enforce_prewall:
+        cutoff_d = assert_pre_wall_date(prewall_cutoff_date)
+        prewall_cutoff_ns = (
+            int(
+                datetime(
+                    cutoff_d.year,
+                    cutoff_d.month,
+                    cutoff_d.day,
+                    23,
+                    59,
+                    59,
+                    tzinfo=UTC,
+                ).timestamp()
+            )
+            * 1_000_000_000
+            + 999_999_999
+        )
+    else:
+        prewall_cutoff_ns = None
+    if mtf_df.height == 0:
+        return []
+
+    work = mtf_df.with_columns(
+        pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase().alias("_sym"),
+        pl.col("interval").cast(pl.String).str.strip_chars().alias("_iv"),
+        pl.col("timestamp_ns").cast(pl.Int64).alias("_ts_ns"),
+        pl.col("t_close_ns").cast(pl.Int64).alias("_tc_ns"),
+        pl.col("open").cast(pl.Float64).alias("_o"),
+        pl.col("high").cast(pl.Float64).alias("_h"),
+        pl.col("low").cast(pl.Float64).alias("_l"),
+        pl.col("close").cast(pl.Float64).alias("_c"),
+        pl.col("volume").cast(pl.Float64).alias("_v"),
+    )
+
+    if symbol is not None:
+        sym_req = str(symbol).strip().upper()
+        if not sym_req:
+            raise ValueError("symbol must be non-empty when provided")
+        work = work.filter(pl.col("_sym") == sym_req)
+        if work.height == 0:
+            return []
+
+    if enforce_prewall:
+        for col_name in ("_ts_ns", "_tc_ns"):
+            mx = work.select(pl.col(col_name).max()).item()
+            if isinstance(mx, int):
+                assert_pre_wall_ns(mx)
+                if prewall_cutoff_ns is not None and mx > prewall_cutoff_ns:
+                    raise PreWallViolationError(
+                        f"Refused post-cutoff timestamp {mx} > {prewall_cutoff_date}"
+                    )
+        if as_of_ns is not None:
+            assert_pre_wall_ns(int(as_of_ns))
+            if prewall_cutoff_ns is not None and int(as_of_ns) > prewall_cutoff_ns:
+                raise PreWallViolationError(
+                    f"Refused post-cutoff as_of_ns {as_of_ns} > {prewall_cutoff_date}"
+                )
+
+    if as_of_ns is not None:
+        cutoff_ns = int(as_of_ns)
+        work = work.filter(pl.col("_tc_ns") <= cutoff_ns)
+        if work.height == 0:
+            return []
+
+    work = work.filter(
+        pl.all_horizontal(
+            pl.col(k).is_finite().fill_null(False) for k in ("_o", "_h", "_l", "_c", "_v")
+        )
+        & (pl.col("_o") > 0.0)
+        & (pl.col("_h") > 0.0)
+        & (pl.col("_l") > 0.0)
+        & (pl.col("_c") > 0.0)
+        & (pl.col("_h") >= pl.col("_l"))
+        & (pl.col("_v") >= 0.0)
+    )
+    if work.height == 0:
+        return []
+
+    valid_trig = tuple(iv for iv in trigger_intervals if iv in ("1s", "5s", "15s", "1m"))
+    prior_20d_f = (
+        float(prior_20d_high)
+        if prior_20d_high is not None
+        and math.isfinite(float(prior_20d_high))
+        and prior_20d_high > 0
+        else None
+    )
+    eff_macro: Literal[-1, 0, 1] = (
+        -1 if int(macro_regime) < 0 else (1 if int(macro_regime) > 0 else 0)
+    )
+    q4 = Decimal("0.0001")
+
+    all_signals: list[EarlySecondBreakingPointSignal] = []
+    symbols_present = sorted(work["_sym"].unique().to_list())
+
+    for sym_u in symbols_present:
+        sym_df = work.filter(pl.col("_sym") == sym_u)
+        if sym_df.height == 0:
+            continue
+
+        # Build causal closed-bar lookup tables per context interval.
+        ctx_close_ts: dict[str, np.ndarray] = {}
+        ctx_open: dict[str, np.ndarray] = {}
+        ctx_close: dict[str, np.ndarray] = {}
+        for iv_name in ("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D"):
+            iv_sub = (
+                sym_df.filter(pl.col("_iv") == iv_name)
+                .sort(["_ts_ns", "_tc_ns"])
+                .unique(subset=["_ts_ns"], keep="last", maintain_order=True)
+            )
+            if iv_sub.height > 0:
+                iv_sorted = iv_sub.sort("_tc_ns")
+                ctx_close_ts[iv_name] = iv_sorted["_tc_ns"].to_numpy().astype(np.int64)
+                ctx_open[iv_name] = iv_sorted["_o"].to_numpy().astype(float)
+                ctx_close[iv_name] = iv_sorted["_c"].to_numpy().astype(float)
+
+        fund_prof = (
+            fundamental_quality_by_symbol.get(sym_u)
+            if fundamental_quality_by_symbol is not None
+            else None
+        )
+        liq_prof = (
+            liquidity_quality_by_symbol.get(sym_u)
+            if liquidity_quality_by_symbol is not None
+            else None
+        )
+        sess_cnt = (
+            session_count_by_symbol.get(sym_u) if session_count_by_symbol is not None else None
+        )
+
+        sym_signals: list[EarlySecondBreakingPointSignal] = []
+        for trig_iv in valid_trig:
+            if trig_iv not in ctx_close_ts:
+                continue
+            trig_df = (
+                sym_df.filter(pl.col("_iv") == trig_iv)
+                .sort(["_ts_ns", "_tc_ns"])
+                .unique(subset=["_ts_ns"], keep="last", maintain_order=True)
+            )
+            n = trig_df.height
+            if n < 4:
+                continue
+
+            ts_arr = trig_df["_ts_ns"].to_numpy().astype(np.int64)
+            tc_arr = trig_df["_tc_ns"].to_numpy().astype(np.int64)
+            opens = trig_df["_o"].to_numpy().astype(float)
+            highs = trig_df["_h"].to_numpy().astype(float)
+            lows = trig_df["_l"].to_numpy().astype(float)
+            closes = trig_df["_c"].to_numpy().astype(float)
+            vols = trig_df["_v"].to_numpy().astype(float)
+            has_sess = "session" in trig_df.columns
+            raw_sess = trig_df["session"].to_list() if has_sess else []
+
+            # Causal per-day state.
+            cur_day: date | None = None
+            session_open = float(opens[0])
+            cum_pv = 0.0
+            cum_v = 0.0
+            ema5 = float(closes[0])
+            ema13 = float(closes[0])
+            tr_hist: deque[float] = deque(maxlen=14)
+            quiet_base = 0.0
+            init_vols: list[float] = []
+
+            running_min_low = float("inf")
+            running_max_high = 0.0
+            prior_high = float(highs[0])
+            prior_low = float(lows[0])
+            pre_critical_high = float(highs[0])
+            pre_critical_low = float(lows[0])
+
+            early_fired = False
+            critical_fired = False
+            continuation_count = 0
+            last_sig_idx = -100
+            last_sig_close = 0.0
+
+            # Track causal completed forward-excursion outcomes for prior signals.
+            active_probes: list[dict[str, Any]] = []
+            completed_1r = 0
+            completed_2r = 0
+            completed_surv = 0
+            completed_total = 0
+            reconcile_events = 0
+            session_bars = 0
+
+            for i in range(n):
+                ti = int(ts_arr[i])
+                tci = int(tc_arr[i])
+                oi = float(opens[i])
+                hi = float(highs[i])
+                li = float(lows[i])
+                ci = float(closes[i])
+                vi = float(vols[i])
+                dt_et = datetime.fromtimestamp(ti / 1_000_000_000, tz=UTC).astimezone(_NY_TZ)
+                day_i = dt_et.date()
+
+                if cur_day != day_i:
+                    cur_day = day_i
+                    session_open = oi
+                    cum_pv = 0.0
+                    cum_v = 0.0
+                    session_bars = 0
+                    prior_high = hi
+                    prior_low = li
+                    pre_critical_high = hi
+                    pre_critical_low = li
+                session_bars += 1
+
+                # Update open outcome probes strictly up to bar i (causal).
+                still_open: list[dict[str, Any]] = []
+                for pr in active_probes:
+                    s_sign = int(pr["sign"])
+                    epx = float(pr["entry"])
+                    rk_px = max(1e-6, epx * 0.02)
+                    stop_px = float(pr["stop"])
+                    if (s_sign > 0 and li <= stop_px) or (s_sign < 0 and hi >= stop_px):
+                        completed_total += 1
+                        if pr["hit_1r"]:
+                            completed_1r += 1
+                        if pr["hit_2r"]:
+                            completed_2r += 1
+                        continue
+                    fav_r = ((hi - epx) / rk_px) if s_sign > 0 else ((epx - li) / rk_px)
+                    if fav_r >= 1.0:
+                        pr["hit_1r"] = True
+                    if fav_r >= 2.0:
+                        pr["hit_2r"] = True
+                    if (i - int(pr["idx"])) >= 12:
+                        completed_total += 1
+                        completed_surv += 1
+                        if pr["hit_1r"]:
+                            completed_1r += 1
+                        if pr["hit_2r"]:
+                            completed_2r += 1
+                        continue
+                    still_open.append(pr)
+                active_probes = still_open
+
+                tp = (hi + li + ci) / 3.0
+                cum_pv += tp * vi
+                cum_v += vi
+                vwap_i = (cum_pv / cum_v) if cum_v > 0.0 else ci
+
+                prev_c = float(closes[i - 1]) if i > 0 else oi
+                tr_i = max(hi - li, abs(hi - prev_c), abs(li - prev_c))
+                tr_hist.append(tr_i)
+                atr14_i = sum(tr_hist) / len(tr_hist)
+                natr_i = max(0.0005, min(0.45, atr14_i / max(1e-6, ci)))
+
+                if i == 0:
+                    ema5 = ci
+                    ema13 = ci
+                else:
+                    ema5 = (2.0 / 6.0) * ci + (1.0 - 2.0 / 6.0) * ema5
+                    ema13 = (2.0 / 14.0) * ci + (1.0 - 2.0 / 14.0) * ema13
+
+                running_min_low = min(running_min_low, li)
+                running_max_high = max(running_max_high, hi)
+                rule612_crossed_i = bool(running_min_low < 1.0 <= running_max_high)
+
+                if i < 3:
+                    init_vols.append(vi)
+                    if i == 2:
+                        pos_v = [x for x in init_vols if x > 0.0]
+                        quiet_base = float(np.median(pos_v)) if pos_v else 0.0
+                    prior_high = max(prior_high, hi)
+                    prior_low = min(prior_low, li)
+                    pre_critical_high = max(pre_critical_high, hi)
+                    pre_critical_low = min(pre_critical_low, li)
+                    continue
+
+                prior_win = vols[max(0, i - 20) : i]
+                prior_mean20 = float(np.mean(prior_win)) if prior_win.size > 0 else 0.0
+                prior_std20 = float(np.std(prior_win, ddof=1)) if prior_win.size >= 2 else 0.0
+                eff_quiet = quiet_base if quiet_base > 0.0 else prior_mean20
+
+                if eff_quiet <= 0.0 or vi <= 0.0:
+                    prior_high = max(prior_high, hi)
+                    prior_low = min(prior_low, li)
+                    continue
+
+                vol_impulse = vi / eff_quiet
+                eff_bvr_base = (
+                    min(prior_mean20, eff_quiet * 1.25) if prior_mean20 > 0.0 else eff_quiet
+                )
+                bar_vol_ratio_i = vi / max(1e-9, eff_bvr_base)
+                vol_buildup_i = float(np.mean(vols[max(0, i - 4) : i + 1])) / eff_quiet
+                if prior_std20 > 1e-6:
+                    vol_z_i = (vi - prior_mean20) / prior_std20
+                else:
+                    vol_z_i = max(0.0, (vol_impulse - 1.0) * 2.0)
+                if eff_bvr_base < prior_mean20 and vol_impulse >= float(min_impulse_ratio):
+                    vol_z_i = max(vol_z_i, min(12.0, vol_impulse * 0.75))
+
+                # Update clipped causal quiet baseline AFTER measuring impulse.
+                clipped_v = min(vi, 2.0 * eff_quiet)
+                quiet_base = 0.95 * eff_quiet + 0.05 * clipped_v
+
+                sess_move_pct = (ci / max(1e-6, session_open) - 1.0) * 100.0
+                local_move_3 = (ci / max(1e-6, float(closes[max(0, i - 3)])) - 1.0) * 100.0
+                local_move_1 = (ci / max(1e-6, prev_c) - 1.0) * 100.0
+                if abs(sess_move_pct) <= 12.0:
+                    eff_move_pct = sess_move_pct
+                elif 1.0 <= abs(local_move_3) <= 12.0:
+                    eff_move_pct = local_move_3
+                elif 1.0 <= abs(local_move_1) <= 12.0:
+                    eff_move_pct = local_move_1
+                else:
+                    cand_mv = local_move_3 if abs(local_move_3) >= 1.0 else sess_move_pct
+                    eff_move_pct = max(-12.0, min(12.0, cand_mv))
+
+                # Check causal higher-timeframe interval availability & directional agreement.
+                closed_iv_cnt = 0
+                higher_agree = 0
+                higher_avail = 0
+                is_long = sess_move_pct >= 0.0
+                for iv_name, tc_vec in ctx_close_ts.items():
+                    pos_iv = int(np.searchsorted(tc_vec, tci, side="right")) - 1
+                    if pos_iv >= 0:
+                        closed_iv_cnt += 1
+                        if iv_name != trig_iv:
+                            higher_avail += 1
+                            iv_o = float(ctx_open[iv_name][pos_iv])
+                            iv_c = float(ctx_close[iv_name][pos_iv])
+                            if (is_long and (iv_c >= iv_o or iv_c >= vwap_i)) or (
+                                not is_long and (iv_c <= iv_o or iv_c <= vwap_i)
+                            ):
+                                higher_agree += 1
+
+                intervals_avail_i = min(5, max(1, closed_iv_cnt))
+
+                # 5 causal MTF alignment layers (0..5 matching M3 le=5 contract).
+                layer1 = (
+                    ((ci >= oi or ci >= prev_c) and ci >= vwap_i)
+                    if is_long
+                    else ((ci <= oi or ci <= prev_c) and ci <= vwap_i)
+                ) and (vol_impulse >= float(min_impulse_ratio))
+                layer2 = (ema5 >= ema13) if is_long else (ema5 <= ema13)
+                if higher_avail > 0:
+                    layer3 = higher_agree >= max(1, (higher_avail + 1) // 2)
+                else:
+                    c_lag5 = float(closes[max(0, i - 5)])
+                    layer3 = (ci > c_lag5) if is_long else (ci < c_lag5)
+                layer4 = abs(sess_move_pct) >= float(min_move_pct) and (
+                    (ci >= session_open) if is_long else (ci <= session_open)
+                )
+                layer5 = (vol_impulse >= float(min_impulse_ratio)) and (
+                    (hi >= prior_high or ci >= prior_high or bar_vol_ratio_i >= 2.5)
+                    if is_long
+                    else (li <= prior_low or ci <= prior_low or bar_vol_ratio_i >= 2.5)
+                )
+                mtf_align_cnt = int(layer1) + int(layer2) + int(layer3) + int(layer4) + int(layer5)
+
+                # Track climax reconcile count causally (no future peek).
+                rng_i = hi - li
+                if rng_i > 0.0 and bar_vol_ratio_i >= 3.5:
+                    wick_u = (hi - max(oi, ci)) / rng_i
+                    wick_l = (min(oi, ci) - li) / rng_i
+                    ext_vw = abs(ci - vwap_i) / max(1e-6, vwap_i)
+                    if ext_vw >= 2.0 * natr_i and max(wick_u, wick_l) >= 0.35:
+                        reconcile_events += 1
+
+                qualifies = (
+                    vol_impulse >= float(min_impulse_ratio)
+                    and abs(sess_move_pct) >= float(min_move_pct)
+                    and abs(eff_move_pct) >= float(min_move_pct)
+                    and mtf_align_cnt >= 3
+                )
+                if not qualifies:
+                    prior_high = max(prior_high, hi)
+                    prior_low = min(prior_low, li)
+                    if not critical_fired:
+                        pre_critical_high = max(pre_critical_high, hi)
+                        pre_critical_low = min(pre_critical_low, li)
+                    continue
+
+                if prior_20d_f is not None:
+                    at_or_above_critical = (
+                        (hi >= prior_20d_f or ci >= prior_20d_f)
+                        if is_long
+                        else (li <= prior_20d_f or ci <= prior_20d_f)
+                    )
+                else:
+                    at_or_above_critical = early_fired and (
+                        (ci > pre_critical_high and abs(sess_move_pct) >= 12.0)
+                        if is_long
+                        else (ci < pre_critical_low and abs(sess_move_pct) >= 12.0)
+                    )
+
+                stage: (
+                    Literal["EARLY_IGNITION", "CRITICAL_BREAKOUT", "POST_CRITICAL_CONTINUATION"]
+                    | None
+                ) = None
+                if not early_fired and not at_or_above_critical:
+                    stage = "EARLY_IGNITION"
+                    early_fired = True
+                    pre_critical_high = max(pre_critical_high, hi)
+                    pre_critical_low = min(pre_critical_low, li)
+                elif not critical_fired and at_or_above_critical:
+                    stage = "CRITICAL_BREAKOUT"
+                    critical_fired = True
+                elif (
+                    critical_fired
+                    and continuation_count < 3
+                    and (i - last_sig_idx) >= 4
+                    and ((ci > last_sig_close) if is_long else (ci < last_sig_close))
+                ):
+                    stage = "POST_CRITICAL_CONTINUATION"
+                    continuation_count += 1
+
+                prior_high = max(prior_high, hi)
+                prior_low = min(prior_low, li)
+                if stage is None:
+                    continue
+
+                last_sig_idx = i
+                last_sig_close = ci
+
+                sess_raw = str(raw_sess[i]).strip().upper() if has_sess and raw_sess[i] else ""
+                if sess_raw not in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"):
+                    sess_raw = _classify_session_from_ns(ti)
+                sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = (
+                    "PRE_MARKET"
+                    if sess_raw == "PRE_MARKET"
+                    else (
+                        "RTH"
+                        if sess_raw == "RTH"
+                        else (
+                            "AFTER_HOURS"
+                            if sess_raw == "AFTER_HOURS"
+                            else ("OVERNIGHT" if sess_raw == "OVERNIGHT" else "CLOSED")
+                        )
+                    )
+                )
+
+                # Causal Empirical-Bayes rates from completed prior probes only.
+                if completed_total > 0:
+                    w_eb = completed_total / (completed_total + 15.0)
+                    h1_rate = w_eb * (completed_1r / completed_total) + (1.0 - w_eb) * 0.38
+                    h2_rate = w_eb * (completed_2r / completed_total) + (1.0 - w_eb) * 0.22
+                    surv_rate = w_eb * (completed_surv / completed_total) + (1.0 - w_eb) * 0.45
+                else:
+                    h1_rate, h2_rate, surv_rate = 0.38, 0.22, 0.45
+
+                n_ign_now = len(sym_signals) + 1
+                sess_rvol_i = cum_v / max(1e-9, eff_quiet * max(1, session_bars))
+                tod_rvol_i = min(100.0, max(sess_rvol_i, vol_impulse * 0.5))
+                trig_lit: Literal["1s", "5s", "15s", "1m"] = trig_iv  # type: ignore[assignment]
+                side_lit: Literal["LONG", "SHORT"] = "LONG" if is_long else "SHORT"
+                as_of_d_str = (
+                    datetime.fromtimestamp(tci / 1_000_000_000, tz=UTC)
+                    .astimezone(_NY_TZ)
+                    .date()
+                    .isoformat()
+                )
+                eff_iv_cov = intervals_avail_i
+                eff_mtf_cnt = mtf_align_cnt
+
+                sig = EarlySecondBreakingPointSignal(
+                    symbol=sym_u,
+                    side=side_lit,
+                    session=sess_lit,
+                    trigger_interval=trig_lit,
+                    breaking_point_stage=stage,
+                    volume_impulse_ratio=Decimal(f"{vol_impulse:.4f}").quantize(
+                        q4, rounding=ROUND_HALF_UP
+                    ),
+                    mtf_alignment_count=eff_mtf_cnt,
+                    intervals_available_count=eff_iv_cov,
+                    n_ignition_events=n_ign_now,
+                    n_reconcile_events=reconcile_events,
+                    hit_1r_rate=Decimal(f"{min(1.0, max(0.0, h1_rate)):.4f}"),
+                    hit_2r_rate=Decimal(f"{min(1.0, max(0.0, h2_rate)):.4f}"),
+                    stop_survival_rate=Decimal(f"{min(1.0, max(0.0, surv_rate)):.4f}"),
+                    rule612_boundary_crossed=rule612_crossed_i,
+                    fundamental_quality=fund_prof,
+                    liquidity_quality=liq_prof,
+                    natr_pct=Decimal(f"{natr_i:.6f}"),
+                    tod_rvol=Decimal(f"{tod_rvol_i:.4f}"),
+                    bar_vol_ratio=Decimal(f"{bar_vol_ratio_i:.4f}"),
+                    vol_buildup_ratio=Decimal(f"{max(0.0, vol_buildup_i):.4f}"),
+                    vol_zscore=Decimal(f"{vol_z_i:.4f}"),
+                    move_from_open_pct=Decimal(f"{eff_move_pct:.4f}"),
+                    session_count=sess_cnt,
+                    macro_regime=eff_macro,
+                    crash_detected=bool(crash_detected),
+                    stress_vix_level=(
+                        Decimal(f"{float(stress_vix_level):.4f}")
+                        if stress_vix_level is not None
+                        else None
+                    ),
+                    research_conviction_score=Decimal("75.00"),
+                    prewall_cutoff_date=prewall_cutoff_date,
+                    as_of_ns=tci,
+                    as_of_date=as_of_d_str,
+                    enforce_prewall=bool(enforce_prewall),
+                )
+                sym_signals.append(sig)
+                active_probes.append(
+                    {
+                        "idx": i,
+                        "sign": 1 if is_long else -1,
+                        "entry": ci,
+                        "stop": ci * (0.98 if is_long else 1.02),
+                        "hit_1r": False,
+                        "hit_2r": False,
+                    }
+                )
+
+            if sym_signals:
+                all_signals.extend(sym_signals)
+                break
+
+    return all_signals
+
+
 def evaluate_symbol_mtf_volume_playback(
     bars_1m: pl.DataFrame,
     *,
@@ -4466,6 +5089,10 @@ def evaluate_symbol_mtf_volume_playback(
     min_events_for_full_credibility: int = 8,
     fail_closed_postwall: bool = True,
     observational_only: bool = False,
+    mtf_sync_df: pl.DataFrame | None = None,
+    trades_df: pl.DataFrame | None = None,
+    emit_early_second_signals: bool = False,
+    prior_20d_high: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate causal Polars MTF (1m/5m/15m/1h/1D) ignition & climax-reconcile playback."""
     norm, cutoff_d = _normalize_mtf_playback_bars(
@@ -4659,7 +5286,7 @@ def evaluate_symbol_mtf_volume_playback(
         ),
     )
 
-    return {
+    res: dict[str, Any] = {
         "symbol": str(symbol).strip().upper(),
         "prewall_cutoff_date": cutoff_d.isoformat(),
         "observed_days": n_days,
@@ -4692,6 +5319,42 @@ def evaluate_symbol_mtf_volume_playback(
         "max_tod_rvol": round(float(np.max(tod_rvols)), 4) if n else 0.0,
         "scarcity_flag": scarcity_flag,
     }
+    if emit_early_second_signals or mtf_sync_df is not None or trades_df is not None:
+        if mtf_sync_df is not None:
+            es_src = mtf_sync_df
+        elif trades_df is not None:
+            from tier0_sota.live.scanner import build_mtf_sync_frame
+
+            es_src = build_mtf_sync_frame(
+                trades_df,
+                symbol=symbol,
+                intervals=("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D"),
+                enforce_prewall=fail_closed_postwall,
+                source_kind="trades",
+            )
+        else:
+            from tier0_sota.live.scanner import build_mtf_sync_frame
+
+            es_src = build_mtf_sync_frame(
+                bars_1m,
+                symbol=symbol,
+                intervals=("1m", "5m", "15m", "1h", "1D"),
+                enforce_prewall=fail_closed_postwall,
+                source_kind="bars",
+            )
+        es_sigs = detect_early_second_breaking_points(
+            es_src,
+            symbol=symbol,
+            prior_20d_high=prior_20d_high,
+            enforce_prewall=fail_closed_postwall,
+            prewall_cutoff_date=cutoff_d.isoformat(),
+        )
+        res["early_second_signals"] = es_sigs
+        res["n_early_second_signals"] = len(es_sigs)
+        res["breaking_point_stages"] = [s.breaking_point_stage for s in es_sigs]
+        res["trigger_interval"] = es_sigs[0].trigger_interval if es_sigs else None
+        res["rule612_boundary_crossed"] = any(s.rule612_boundary_crossed for s in es_sigs)
+    return res
 
 
 def _compute_upstream_reversal_indicators(
@@ -5213,6 +5876,7 @@ __all__ = [
     "compute_causal_session_rvol_frame",
     "compute_causal_technical_alignment",
     "compute_shapiq_interactions",
+    "detect_early_second_breaking_points",
     "detect_skchange_regime_anomalies",
     "df_to_equity_and_bars",
     "evaluate_causal_decisive_reversal_state",
@@ -5224,6 +5888,7 @@ __all__ = [
     "fit_causal_gbdt_ranker_with_shap",
     "generate_upstream_reversal_signals",
     "get_xnys_calendar",
+    "interval_to_bar_spec_and_ns",
     "join_causal_fred_asof",
     "list_prewall_bar_days",
     "load_causal_fred_vintages",

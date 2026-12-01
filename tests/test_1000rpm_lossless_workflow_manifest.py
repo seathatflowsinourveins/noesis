@@ -395,6 +395,12 @@ def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
     assert validated.feeds.delta_usd == 2.46
     assert validated.tiers.tier3_merit_gate["h119_regime_gate"]["verdict"] == "DISCARD"
     assert validated.tiers.tier3_merit_gate["h119_regime_gate"]["ready_for_tier3"] is False
+    assert validated.decision_quality_scarcity.live_active_slots_count == 1
+    assert validated.decision_quality_scarcity.paper_active_slots_count == 1
+    assert validated.decision_quality_scarcity.live_rpm_budget_max == 1000
+    assert validated.decision_quality_scarcity.live_rpm_headroom_per_active_slot == 845.0
+    assert validated.decision_quality_scarcity.mtf_manifest_present is False
+    assert validated.decision_quality_scarcity.mtf_intervals == ["1m", "5m", "15m", "1h", "1D"]
 
 
 def test_workflow_manifest_fail_closed_missing_stale_and_sha_mismatch(tmp_path: Path) -> None:
@@ -923,11 +929,14 @@ def test_wave10_cli_enriches_rpm_breakdown_and_mtf_with_graceful_fallback(
     assert out_present["multi_interval_sota_decisions"]["present"] is True
     assert out_present["multi_interval_sota_decisions"]["mtf_sync_state"] == "STRONG_LONG"
     persisted = json.loads((m_dir / WORKFLOW_MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    WorkflowManifestV1.model_validate(persisted)
+    validated_persisted = WorkflowManifestV1.model_validate(persisted)
     assert (
         persisted["compounding_status"]["multi_interval_sota_decisions"]["mtf_sync_state"]
         == "STRONG_LONG"
     )
+    assert validated_persisted.decision_quality_scarcity.mtf_manifest_present is True
+    assert validated_persisted.decision_quality_scarcity.mtf_sync_state == "STRONG_LONG"
+    assert validated_persisted.decision_quality_scarcity.mtf_symbols_evaluated_count == 1
 
 
 def test_wave3_grand_ranking_gain_protect_absent_defaults_ok(tmp_path: Path) -> None:

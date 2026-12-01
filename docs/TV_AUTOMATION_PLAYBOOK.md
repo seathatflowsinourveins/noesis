@@ -1,6 +1,6 @@
 # Tier-0 SOTA TradingView Automation Playbook
 
-Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), and [ADR-0029](adr/ADR-0029.md).
+Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), [ADR-0029](adr/ADR-0029.md), [ADR-0038](adr/ADR-0038.md), [ADR-0039](adr/ADR-0039.md), [ADR-0040](adr/ADR-0040.md), and [ADR-0041](adr/ADR-0041.md).
 
 ---
 
@@ -42,7 +42,7 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
 6. `finos_tv_cockpit.json` — Zero-import live cockpit export (`@finos-workspace/plotly-charts@2.5.0`, `openbb_rows`, `tradingview/lightweight-charts` v5 markers & rungs) consumed by FINOS (`http://localhost:1420/`) and OpenBB (`http://127.0.0.1:6900/widgets.json`).
 7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:3000`), Grafana (`:3001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
-8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 29-column DuckDB audit log (incl. `venue_profile`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
+8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
 9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — SHA-256 synced pack copies.
 
 ---
@@ -162,7 +162,7 @@ tv-e2e                                         # Run ruff, ty, and pytest tests/
 
 ### 7.2 Exact 1-Step OAuth Connector Setup (Preserving 4-Stdio-MCP Parity)
 
-> **Parity Guardrail (`5/5` Repo Configs + Preflight):** Never add `https://mcp.tradingview.com/mcp` to `.mcp.json`, `.claude/settings.json`, `.gemini/settings.json`, `opencode.json`, `.codex/config.toml`, or the WSL2 `~/.gemini/config/mcp_config.json` 4-stdio block. All 5 repository agent configs MUST preserve exact `4`-stdio-MCP parity (`codebase-memory`, `edgartools`, `nautilus-engine`, `xerj`), enforced mechanically by `tests/test_architecture_manifest.py` and `scripts/preflight_resume.sh`. Configure TradingView MCP strictly at the **user / IDE OAuth connector** layer:
+> **Parity Guardrail (`6/6` Repo Configs + Preflight):** Never add `https://mcp.tradingview.com/mcp` to `.mcp.json`, `.claude/settings.json`, `.gemini/settings.json`, `opencode.json`, `.codex/config.toml`, `.pi/mcp.json`, or the WSL2 `~/.gemini/config/mcp_config.json` 4-stdio block. All 6 repository agent configs MUST preserve exact `4`-stdio-MCP parity (`codebase-memory`, `edgartools`, `nautilus-engine`, `xerj`), enforced mechanically by `tests/test_architecture_manifest.py` and `scripts/preflight_resume.sh`. Configure TradingView MCP strictly at the **user / IDE OAuth connector** layer:
 
 1. **Antigravity (AGY):** Open **MCP Store / Connectors -> Manage MCP Servers -> Add Remote Server (Streamable HTTP)** -> enter URL `https://mcp.tradingview.com/mcp` (user-level OAuth connector; do not edit repo `.mcp.json` or `~/.gemini/config/mcp_config.json`) -> click **Connect** and approve TradingView OAuth 2.1 in your browser.
 2. **Claude (Claude.ai / Claude Desktop / Claude Code user scope):**
@@ -190,7 +190,7 @@ tv-e2e                                         # Run ruff, ty, and pytest tests/
 
 ### 7.3 Zero-CDP MIT Pine v6 Local Companion MCPs (On-Demand)
 
-For offline/local Pine v6 syntax and reference lookup without adding packages to `pyproject.toml` or modifying the 5 repo MCP configs:
+For offline/local Pine v6 syntax and reference lookup without adding packages to `pyproject.toml` or modifying the 6 repo MCP configs:
 
 | Companion MCP | License | On-Demand Invocation | Scope & SPDX Firewall Rule |
 |---|---|---|---|

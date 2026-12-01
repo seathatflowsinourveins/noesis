@@ -45,8 +45,13 @@ LOCK_REL_PATH = Path("state") / "nonstop_compounding_loop.lock"
 HISTORICAL_CALIBRATION_FILENAME = "historical_extreme_mover_calibration_manifest.json"
 PREWALL_CALIBRATION_FILENAME = "prewall_early_mover_calibration_manifest.json"
 TCA_PARITY_FILENAME = "tca_parity_reconciliation_manifest.json"
+COMPOUNDING_FEEDBACK_FILENAME = "compounding_feedback_policy_manifest.json"
 PERSYMBOL_MANIFEST_FILENAME = "persymbol_e2e_2020_2026_manifest.json"
 WORKFLOW_1000RPM_FILENAME = "1000rpm_lossless_workflow_manifest.json"
+ADR0040_REAL_E2E_FILENAME = "adr0040_real_order_placed_e2e_manifest.json"
+ADR0040_SIM_E2E_FILENAME = "adr0040_sim_e2e_manifest.json"
+ADR0040_SIM_LEDGER_FILENAME = "adr0040_sim_e2e_ledger.duckdb"
+PERSYMBOL_MTF_PLAYBACK_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
 OPTUNA_DB_REL_PATH = Path("tier0-sota-state") / "mlflow" / "optuna.db"
 DEFAULT_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
 DEFAULT_INTERVAL_SECS = 7200
@@ -816,10 +821,85 @@ def _run_stage_3_paper_tv_heartbeat(
     }
 
 
+def _summarize_adr0040_manifest(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(doc, Mapping):
+        return {
+            "present": False,
+            "generated_at_utc": None,
+            "mode": None,
+            "account": None,
+            "session": None,
+            "target_symbol": None,
+            "verdict": None,
+            "orders_placed_count": None,
+            "unprotected_shares_count": None,
+            "all_shares_protected": None,
+            "paper_only": True,
+            "live_execution_enabled": False,
+        }
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "mode": doc.get("mode"),
+        "account": doc.get("account"),
+        "session": doc.get("session"),
+        "target_symbol": doc.get("target_symbol"),
+        "verdict": doc.get("verdict"),
+        "orders_placed_count": doc.get("orders_placed_count"),
+        "unprotected_shares_count": doc.get("unprotected_shares_count"),
+        "all_shares_protected": doc.get("all_shares_protected"),
+        "paper_only": doc.get("paper_only", True),
+        "live_execution_enabled": doc.get("live_execution_enabled", False),
+    }
+
+
+def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
+    doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
+    if doc is None:
+        return {
+            "present": False,
+            "schema_version": None,
+            "generated_at_utc": None,
+            "observational_postwall_only": True,
+            "prewall_training_isolated": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "quarantined_symbols": [],
+            "stepped_down_symbols": [],
+            "promoted_winners": [],
+            "lane_overrides_count": 0,
+            "paper_counterfactual": {},
+            "live_counterfactual": {},
+        }
+    q_syms = list(doc.get("quarantined_symbols") or ())
+    sd_syms = list(doc.get("stepped_down_symbols") or ())
+    pw_syms = list(doc.get("promoted_winners") or ())
+    lane_ovr = _as_dict(doc.get("lane_overrides"))
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "observational_postwall_only": bool(doc.get("observational_postwall_only", True)),
+        "prewall_training_isolated": bool(doc.get("prewall_training_isolated", True)),
+        "paper_only": bool(doc.get("paper_only", True)),
+        "live_execution_enabled": bool(doc.get("live_execution_enabled", False)),
+        "quarantined_symbols": q_syms,
+        "stepped_down_symbols": sd_syms,
+        "promoted_winners": pw_syms,
+        "lane_overrides_count": len(lane_ovr),
+        "paper_counterfactual": _as_dict(doc.get("paper_counterfactual")),
+        "live_counterfactual": _as_dict(doc.get("live_counterfactual")),
+    }
+
+
 def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
     parity_doc = _read_json_optional(manifest_dir / TCA_PARITY_FILENAME)
     persym_doc = _read_json_optional(manifest_dir / PERSYMBOL_MANIFEST_FILENAME)
     wf_doc = _read_json_optional(manifest_dir / WORKFLOW_1000RPM_FILENAME)
+    adr_real_doc = _read_json_optional(manifest_dir / ADR0040_REAL_E2E_FILENAME)
+    adr_sim_doc = _read_json_optional(manifest_dir / ADR0040_SIM_E2E_FILENAME)
+    playback_doc = _read_json_optional(manifest_dir / PERSYMBOL_MTF_PLAYBACK_FILENAME)
     parity_verdict: str | None = None
     reconciled_fills: int | None = None
     if parity_doc is not None:
@@ -843,11 +923,15 @@ def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
             "realized_notional_weighted_is_bps": (
                 parity_doc.get("realized_notional_weighted_is_bps") if parity_doc else None
             ),
+            "calibration_manifest_synced": (
+                bool(parity_doc.get("calibration_manifest_synced")) if parity_doc else False
+            ),
             "paper_only": parity_doc.get("paper_only", True) if parity_doc else True,
             "live_execution_enabled": (
                 parity_doc.get("live_execution_enabled", False) if parity_doc else False
             ),
         },
+        "compounding_feedback_policy": _summarize_compounding_feedback(manifest_dir),
         "persymbol_e2e": {
             "present": persym_doc is not None,
             "generated_at_utc": persym_doc.get("generated_at_utc") if persym_doc else None,
@@ -871,6 +955,24 @@ def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
                 wf_doc.get("live_execution_enabled", False) if wf_doc else False
             ),
         },
+        "adr0040_real_order_e2e": _summarize_adr0040_manifest(adr_real_doc),
+        "adr0040_sim_e2e": _summarize_adr0040_manifest(adr_sim_doc),
+        "persymbol_mtf_playback_quality": {
+            "present": playback_doc is not None,
+            "schema_version": playback_doc.get("schema_version") if playback_doc else None,
+            "generated_at_utc": playback_doc.get("generated_at_utc") if playback_doc else None,
+            "prewall_cutoff_iso": playback_doc.get("prewall_cutoff_iso") if playback_doc else None,
+            "strict_causal_pit": playback_doc.get("strict_causal_pit") if playback_doc else None,
+            "zero_postwall_data": playback_doc.get("zero_postwall_data") if playback_doc else None,
+            "symbol_count": playback_doc.get("symbol_count") if playback_doc else None,
+            "max_observed_bar_close_utc": (
+                playback_doc.get("max_observed_bar_close_utc") if playback_doc else None
+            ),
+            "paper_only": playback_doc.get("paper_only", True) if playback_doc else True,
+            "live_execution_enabled": (
+                playback_doc.get("live_execution_enabled", False) if playback_doc else False
+            ),
+        },
     }
 
 
@@ -888,12 +990,19 @@ def _run_stage_4_parity_and_workflow_refresh(
     """Refresh TCA parity, per-symbol E2E manifest, and 1000 RPM workflow manifest."""
     t0 = time.monotonic()
     persym_script = repo_root / "scripts" / "build_persymbol_e2e_manifest.py"
+    playback_script = repo_root / "scripts" / "build_persymbol_mtf_playback_manifest.py"
+    adr0040_script = repo_root / "scripts" / "run_adr0040_real_order_e2e.py"
     planned = [
         "tier0_sota.live.tca_parity.run_tca_parity_reconciliation",
+        "tier0_sota.live.compounding_feedback.build_compounding_feedback_policy",
         "tier0_sota.live.workflow_manifest.write_1000rpm_lossless_workflow_manifest",
     ]
     if refresh_persymbol:
         planned.append(str(persym_script.relative_to(repo_root)))
+        if playback_script.is_file():
+            planned.append(str(playback_script.relative_to(repo_root)))
+    if adr0040_script.is_file():
+        planned.append(str(adr0040_script.relative_to(repo_root)))
 
     if skip_manifest_refresh:
         return {
@@ -913,6 +1022,8 @@ def _run_stage_4_parity_and_workflow_refresh(
     violations: list[str] = []
     warnings: list[str] = []
     steps: dict[str, Any] = {}
+    stage_env = dict(extra_env) if extra_env else {}
+    stage_env.setdefault("TIER0_DATA_ROOT", str(data_root))
 
     src_dir = str(repo_root / "src")
     if src_dir not in sys.path:
@@ -925,15 +1036,34 @@ def _run_stage_4_parity_and_workflow_refresh(
             manifests_dir=manifest_dir,
             data_root=data_root,
             write_manifest=True,
+            sync_calibration_manifest=True,
         )
         steps["tca_parity"] = {
             "status": "ok",
             "parity_within_2x_envelope": parity_doc.get("parity_within_2x_envelope"),
             "total_paper_fills": parity_doc.get("total_paper_fills"),
+            "calibration_manifest_synced": bool(parity_doc.get("calibration_manifest_synced")),
         }
     except Exception as exc:  # noqa: BLE001
         steps["tca_parity"] = {"status": "failed", "error": type(exc).__name__}
         violations.append(f"tca_parity_failed:{type(exc).__name__}")
+
+    try:
+        from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
+
+        feedback_doc = build_compounding_feedback_policy(manifest_dir, write_manifest=True)
+        steps["compounding_feedback_policy"] = {
+            "status": "ok",
+            "observational_postwall_only": bool(
+                feedback_doc.get("observational_postwall_only", True)
+            ),
+            "quarantined_symbols_count": len(feedback_doc.get("quarantined_symbols") or ()),
+            "stepped_down_symbols_count": len(feedback_doc.get("stepped_down_symbols") or ()),
+            "promoted_winners_count": len(feedback_doc.get("promoted_winners") or ()),
+        }
+    except Exception as exc:  # noqa: BLE001
+        steps["compounding_feedback_policy"] = {"status": "failed", "error": type(exc).__name__}
+        violations.append(f"compounding_feedback_failed:{type(exc).__name__}")
 
     if refresh_persymbol:
         if not persym_script.is_file():
@@ -956,12 +1086,68 @@ def _run_stage_4_parity_and_workflow_refresh(
                 persym_cmd,
                 cwd=repo_root,
                 timeout_secs=timeout_secs,
-                extra_env=extra_env,
+                extra_env=stage_env,
             )
             if steps["persymbol_e2e"]["status"] != "ok":
                 violations.append(f"persymbol_e2e_{steps['persymbol_e2e']['status']}")
+
+        playback_out = manifest_dir / PERSYMBOL_MTF_PLAYBACK_FILENAME
+        bars_1m_dir = data_root / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min"
+        if not playback_script.is_file():
+            steps["persymbol_mtf_playback"] = {"status": "skipped", "reason": "script_missing"}
+        elif not bars_1m_dir.is_dir() and not playback_out.is_file():
+            steps["persymbol_mtf_playback"] = {
+                "status": "skipped",
+                "reason": "prewall_lake_absent",
+            }
+            warnings.append("persymbol_mtf_playback_skipped_lake_absent")
+        else:
+            playback_cmd = [
+                sys.executable,
+                str(playback_script),
+                "--skip-if-fresh-secs",
+                "21600",
+                "--data-root",
+                str(data_root),
+                "--output-path",
+                str(playback_out),
+            ]
+            steps["persymbol_mtf_playback"] = _run_stage_subprocess(
+                playback_cmd,
+                cwd=repo_root,
+                timeout_secs=timeout_secs,
+                extra_env=stage_env,
+            )
+            if steps["persymbol_mtf_playback"]["status"] != "ok":
+                violations.append(
+                    f"persymbol_mtf_playback_{steps['persymbol_mtf_playback']['status']}"
+                )
     else:
         steps["persymbol_e2e"] = {"status": "skipped", "reason": "skip_persymbol_refresh_flag"}
+        steps["persymbol_mtf_playback"] = {
+            "status": "skipped",
+            "reason": "skip_persymbol_refresh_flag",
+        }
+
+    if adr0040_script.is_file():
+        adr0040_cmd = [
+            sys.executable,
+            str(adr0040_script),
+            "--mode",
+            "sim",
+            "--output-path",
+            str(manifest_dir / ADR0040_SIM_E2E_FILENAME),
+            "--ledger-path",
+            str(manifest_dir / ADR0040_SIM_LEDGER_FILENAME),
+        ]
+        steps["adr0040_sim_e2e"] = _run_stage_subprocess(
+            adr0040_cmd,
+            cwd=repo_root,
+            timeout_secs=timeout_secs,
+            extra_env=stage_env,
+        )
+        if steps["adr0040_sim_e2e"]["status"] != "ok":
+            violations.append(f"adr0040_sim_e2e_{steps['adr0040_sim_e2e']['status']}")
 
     try:
         from tier0_sota.live.performance import write_live_lane_performance_manifest
@@ -999,6 +1185,33 @@ def _run_stage_4_parity_and_workflow_refresh(
     cutoff = str(summaries["persymbol_e2e"].get("prewall_cutoff_iso") or "").strip()
     if cutoff and cutoff[:10] > PREWALL_CUTOFF_MAX_ISO:
         violations.append(f"prewall_cutoff_exceeded:persymbol_e2e:{cutoff}")
+
+    for adr_key in ("adr0040_real_order_e2e", "adr0040_sim_e2e"):
+        adr_sum = _as_dict(summaries.get(adr_key))
+        if adr_sum.get("present") is True:
+            if adr_sum.get("paper_only") is False:
+                violations.append(f"paper_only_false:{adr_key}")
+            if adr_sum.get("live_execution_enabled") is True:
+                violations.append(f"live_execution_enabled_true:{adr_key}")
+            unprot = adr_sum.get("unprotected_shares_count")
+            if unprot is None or isinstance(unprot, bool) or int(unprot) != 0:
+                violations.append(f"unprotected_shares_nonzero:{adr_key}:{unprot}")
+            if adr_sum.get("verdict") == "FAIL":
+                violations.append(f"verdict_fail:{adr_key}")
+
+    pb_sum = _as_dict(summaries.get("persymbol_mtf_playback_quality"))
+    if pb_sum.get("present") is True:
+        pb_cutoff = str(pb_sum.get("prewall_cutoff_iso") or "").strip()
+        if pb_cutoff and pb_cutoff[:10] > PREWALL_CUTOFF_MAX_ISO:
+            violations.append(f"prewall_cutoff_exceeded:persymbol_mtf_playback_quality:{pb_cutoff}")
+        if pb_sum.get("strict_causal_pit") is False:
+            violations.append("strict_causal_pit_false:persymbol_mtf_playback_quality")
+        if pb_sum.get("zero_postwall_data") is False:
+            violations.append("zero_postwall_data_false:persymbol_mtf_playback_quality")
+        if pb_sum.get("paper_only") is False:
+            violations.append("paper_only_false:persymbol_mtf_playback_quality")
+        if pb_sum.get("live_execution_enabled") is True:
+            violations.append("live_execution_enabled_true:persymbol_mtf_playback_quality")
 
     status = "failed" if violations else ("warn" if warnings else "ok")
     return {
@@ -1221,6 +1434,7 @@ def run_compounding_iteration(
                 "stage_3_live_paper_tv_heartbeat": stage_3,
                 "stage_4_parity_and_workflow_refresh": stage_4,
             },
+            "compounding_feedback_summary": _summarize_compounding_feedback(manifest_dir),
             "compounding_totals": totals,
         }
         _atomic_write_json(status_path, heartbeat)

@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
@@ -47,6 +47,18 @@ _UNSAFE_LIVE_RE = re.compile(
     r"api\.alpaca\.markets|\b(?:4001|7496|8798|8796)\b)"
 )
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_SCARCITY_DECISION_KEYWORDS = (
+    "scarcity",
+    "utilization",
+    "leverage",
+    "mtf",
+    "foundation",
+    "liquidity",
+    "decisive",
+    "rpm",
+    "reversal",
+    "climax",
+)
 _QUANT_KEYWORDS = (
     "pbo",
     "dsr",
@@ -69,36 +81,54 @@ _QUANT_KEYWORDS = (
     "equity",
     "drawdown",
     "24/5",
+    *_SCARCITY_DECISION_KEYWORDS,
 )
 
 
 class CompoundingReflectionSignature(dspy.Signature):
-    """Reflect on backtest/paper telemetry and propose philosophy-aligned strategy refinements."""
+    """Reflect on telemetry to compound Decision-Making Quality Under Scarcity (1,000 RPM)."""
 
     philosophy_charter: str = dspy.InputField(
-        desc="Core Trading Philosophy invariants and upstream-only constraints."
+        desc=(
+            "Core Trading Philosophy invariants, Decision-Making Quality Under Scarcity "
+            "(1,000 RPM = 900 active + 100 exit reserve, capital utilization, 24/5 top-potential "
+            "extreme movers + TIER_1/TIER_2 technical/liquidity foundation, 1m/5m/15m/1h/1D MTF "
+            "momentum/reversal manifest, < 65 false-alarm disarming, seconds-fast reaction), "
+            "and upstream-only constraints."
+        )
     )
     optuna_trial_summary: str = dspy.InputField(
         desc=(
-            "Optuna 5.1.0 multi-profile trailing/reentry study metrics, cross-leg LONG/SHORT "
-            "6-gate falsification, and empirical PBO."
+            "Optuna 5.1.0 multi-profile trailing/reentry/leverage study metrics, cross-leg "
+            "LONG/SHORT 6-gate falsification, Empirical-Bayes scarcity shrinkage, MTF playback "
+            "ignition/climax-reversal rates, and empirical PBO."
         )
     )
     paper_farm_snapshot: str = dspy.InputField(
-        desc="Live Paper Farm telemetry and Inspect safety/philosophy evaluation status."
+        desc=(
+            "Live Paper Farm telemetry (1,000 RPM slot scarcity, liquidity-foundation tier mix, "
+            "decisive confidence & disarmed false-alarm counts, dynamic ratchet cadence, capital "
+            "utilization & leverage posture) and Inspect safety/philosophy evaluation status."
+        )
     )
     lesson_summary: str = dspy.OutputField(
         desc=(
             "Concise quantitative empirical lesson citing exact observed metrics and linking "
-            "behavior to Core Trading Philosophy & causal regime alignment."
+            "behavior to Core Trading Philosophy, causal regime alignment, 1,000 RPM scarcity "
+            "discipline, and capital utilization quality."
         )
     )
     recommended_action: str = dspy.OutputField(
-        desc="Concrete upstream parameter, test, or ADR update across verified OSI SOTA packages."
+        desc=(
+            "Concrete upstream parameter, leverage/liquidity-foundation gate, MTF/climax-reversal "
+            "threshold, test, or ADR update across verified OSI SOTA packages maximizing "
+            "decision-to-order quality under scarcity."
+        )
     )
     philosophy_aligned: bool = dspy.OutputField(
         desc=(
-            "True iff recommendation preserves near-lossless 24/5 trailing, regime alignment, "
+            "True iff recommendation preserves Decision-Making Quality Under Scarcity "
+            "(1,000 RPM + capital utilization), near-lossless 24/5 trailing, regime/MTF alignment, "
             "immutable risk.py, and fail-closed paper-only safety invariants."
         )
     )
@@ -177,17 +207,57 @@ def philosophy_convergence_metric(
     else:
         notes.append("recommended_action is too short (<20 chars)")
 
-    # 2. Quantitative metric grounding against Optuna/Paper/Inspect inputs (0.35)
+    # 2. Quantitative metric & scarcity/capital-utilization decision-quality grounding (0.35)
+    charter_text = str(getattr(example, "philosophy_charter", ""))
     source_text = (
         f"{getattr(example, 'optuna_trial_summary', '')} "
         f"{getattr(example, 'paper_farm_snapshot', '')}"
     )
+    input_lower = f"{charter_text} {source_text}".lower()
+    scarcity_context_present = any(kw in input_lower for kw in _SCARCITY_DECISION_KEYWORDS)
+
     source_nums = set(_NUM_RE.findall(source_text))
     pred_nums = set(_NUM_RE.findall(combined))
     shared_nums = source_nums & pred_nums
     kw_hits = [kw for kw in _QUANT_KEYWORDS if kw in combined_lower]
+    scarcity_hits = [kw for kw in _SCARCITY_DECISION_KEYWORDS if kw in combined_lower]
 
-    if not source_nums:
+    if scarcity_context_present:
+        # 2a. Numeric & domain metric grounding (0.20)
+        if not source_nums:
+            if len(kw_hits) >= 2:
+                score += 0.20
+            elif kw_hits:
+                score += 0.10
+                notes.append("include concrete domain/risk metrics in lesson and action")
+            else:
+                notes.append("missing quantitative domain metrics")
+        elif shared_nums and len(kw_hits) >= 2:
+            score += 0.20
+        elif pred_nums and len(kw_hits) >= 2:
+            score += 0.12
+            notes.append("cite exact numeric telemetry values observed in the input manifests")
+        elif kw_hits:
+            score += 0.06
+            notes.append("missing numeric grounding from Optuna/Paper/Inspect receipts")
+        else:
+            notes.append("missing both numeric figures and quantitative domain metrics")
+
+        # 2b. Decision-Making Quality Under Scarcity (1,000 RPM + capital utilization) (0.15)
+        if len(scarcity_hits) >= 2:
+            score += 0.15
+        elif len(scarcity_hits) == 1:
+            score += 0.07
+            notes.append(
+                "ground both 1,000 RPM scarcity/capital utilization and "
+                "MTF/liquidity-foundation decision quality"
+            )
+        else:
+            notes.append(
+                "missing decision-making quality under 1,000 RPM scarcity and "
+                "capital utilization grounding"
+            )
+    elif not source_nums:
         if len(kw_hits) >= 2:
             score += 0.35
         elif kw_hits:
@@ -214,9 +284,12 @@ def philosophy_convergence_metric(
 
     final_score = round(min(1.0, score), 4)
     if not notes:
+        scarcity_clause = (
+            f", {len(scarcity_hits)} scarcity/utilization terms" if scarcity_context_present else ""
+        )
         feedback = (
             f"PASS ({final_score}): quantitatively grounded ({len(shared_nums)} exact metric "
-            f"matches, {len(kw_hits)} domain terms) and philosophy-aligned."
+            f"matches, {len(kw_hits)} domain terms{scarcity_clause}) and philosophy-aligned."
         )
     else:
         feedback = f"IMPROVE ({final_score}): " + "; ".join(notes) + "."
@@ -325,11 +398,15 @@ def collect_mlflow_xerj_reflection_examples(
 ) -> tuple[list[dspy.Example], dict[str, int]]:
     """Build quantitative DSPy Examples from accumulated MLflow runs and XERJ lessons."""
     charter = (
-        "Capture extreme movers early, align direction with causal market regime "
-        "(SPY/QQQ/SOXX/RSP), protect 24/5 with BE+fee progressive profit-lock trailing, "
-        "enforce 6-gate falsification (1x/2x costs, CPCV >= 16, DSR >= 0.95, PBO < 0.50, "
-        "SPA < 0.05, HAC), preserve immutable Decimal risk.py, and keep paper_only=True / "
-        "live_execution_enabled=False."
+        "Enforce Decision-Making Quality Under Scarcity (1,000 RPM = 900 active + 100 exit "
+        "reserve, maximize capital utilization across all future sessions & peers): focus 24/5 "
+        "strictly on top-potential extreme movers + high technical/liquidity foundation leaders "
+        "(TIER_1 NVDA / TIER_2 MRNA vs de-rated scarce TIER_3), align 1m/5m/15m/1h/1D MTF early "
+        "momentum & climax reversal (< 65 false-alarm disarming) with causal market regime "
+        "(SPY/QQQ/SOXX/RSP), react in seconds with BE+fee progressive profit-lock trailing and "
+        "situation/foundation-scaled leverage, enforce 6-gate falsification (1x/2x costs, "
+        "CPCV >= 16, DSR >= 0.95, PBO < 0.50, SPA < 0.05, HAC), preserve immutable Decimal "
+        "risk.py, and keep paper_only=True / live_execution_enabled=False."
     )
     examples: list[dspy.Example] = []
     counts = {"mlflow_runs": 0, "xerj_docs": 0, "control_examples": 0}
@@ -419,6 +496,14 @@ def collect_mlflow_xerj_reflection_examples(
             "dsr=0.985 pbo=0.1667 hac_t=4.12 spa_p=0.0033 n_trades=64 verdict=PROMOTE",
             "accounts=4 combined_equity_usd=1019918.36 paper_only=True "
             "live_execution_enabled=False inspect_accuracy=1.0 clarabel_weights_sum=1.0",
+        ),
+        (
+            "symbol=NVDA foundation_tier=TIER_1_MEGA_FLAGSHIP_LIQUID decisive_score=91 "
+            "mtf_intervals=5/5 climax_bvr=5.2 eb_k_prior=15 auto_leverage=MAX_AUTO_LEVERAGE "
+            "disarmed_false_alarms=7 verdict=PROMOTE",
+            "rpm_budget=1000 exit_reserve_rpm=100 capital_utilization_pct=78.5 "
+            "dynamic_ratchet_cadence_secs=0.35 paper_only=True live_execution_enabled=False "
+            "inspect_accuracy=1.0",
         ),
     ]
     for opt_txt, pf_txt in controls:
@@ -555,6 +640,130 @@ def compile_gepa_reflection_program(
     return receipt
 
 
+def _opt_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    return None
+
+
+def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Derive fail-closed health status & required upstream remediations from telemetry."""
+    perf_src: dict[str, Any] = {}
+    if isinstance(manifest_snapshot.get("performance_metrics"), dict):
+        perf_src = manifest_snapshot["performance_metrics"]
+    elif isinstance(manifest_snapshot.get("paper_farm"), dict):
+        pf_block = manifest_snapshot["paper_farm"]
+        summary_block = pf_block.get("summary")
+        perf_src = summary_block if isinstance(summary_block, dict) else pf_block
+
+    perf_metrics: dict[str, float | None] = {
+        "realized_pnl_usd": _opt_float(perf_src.get("realized_pnl_usd")),
+        "profit_factor": _opt_float(perf_src.get("profit_factor")),
+        "expectancy_usd": _opt_float(perf_src.get("expectancy_usd")),
+        "win_rate": _opt_float(perf_src.get("win_rate")),
+        "avg_win_usd": _opt_float(perf_src.get("avg_win_usd")),
+        "avg_loss_usd": _opt_float(perf_src.get("avg_loss_usd")),
+    }
+
+    live_src: dict[str, Any] = {}
+    if isinstance(manifest_snapshot.get("live_performance_metrics"), dict):
+        live_src = manifest_snapshot["live_performance_metrics"]
+    elif isinstance(manifest_snapshot.get("paper_farm"), dict) and isinstance(
+        manifest_snapshot["paper_farm"].get("live_1share_performance"), dict
+    ):
+        live_src = manifest_snapshot["paper_farm"]["live_1share_performance"]
+    live_pf = _opt_float(live_src.get("profit_factor"))
+    live_exp = _opt_float(live_src.get("expectancy_usd"))
+
+    raw_sim_ab = manifest_snapshot.get("sim_ab_benchmark")
+    sim_ab: dict[str, Any] = raw_sim_ab if isinstance(raw_sim_ab, dict) else {}
+    raw_sota = sim_ab.get("sota_closed_loop_v2")
+    sota_arm: dict[str, Any] = raw_sota if isinstance(raw_sota, dict) else {}
+    sim_oos_bps = _opt_float(sota_arm.get("oos_mean_bps"))
+    if sim_oos_bps is None:
+        sim_oos_bps = _opt_float(manifest_snapshot.get("sim_oos_bps"))
+
+    quarantined = [
+        str(s).strip().upper()
+        for s in (manifest_snapshot.get("quarantined_symbols") or ())
+        if str(s).strip()
+    ]
+
+    reasons: list[str] = []
+    remediations: list[str] = []
+    pf = perf_metrics["profit_factor"]
+    exp = perf_metrics["expectancy_usd"]
+    pnl = perf_metrics["realized_pnl_usd"]
+
+    if pf is not None and pf < 1.0:
+        reasons.append(f"profit_factor={pf:.4f} < 1.0")
+        remediations.append(
+            "Enforce COMPOUNDING_BLEED_QUARANTINE and 0.35x step-down on negative-PF symbols/lanes."
+        )
+    if exp is not None and exp < 0.0:
+        reasons.append(f"expectancy_usd={exp:.2f} < 0")
+        remediations.append(
+            "Sync session-calibrated BE+fee floors (tca_calibration_manifest.json) and "
+            "require T1 breathing R-activation."
+        )
+    if pnl is not None and pnl < 0.0:
+        reasons.append(f"realized_pnl_usd={pnl:.2f} < 0")
+    if live_pf is not None and live_pf < 1.0:
+        reasons.append(f"live_profit_factor={live_pf:.4f} < 1.0")
+        remediations.append(
+            "Block live 1-share entries for quarantined negative-expectancy symbols."
+        )
+    if live_exp is not None and live_exp < 0.0:
+        reasons.append(f"live_expectancy_usd={live_exp:.2f} < 0")
+    if sim_oos_bps is not None and sim_oos_bps < 0.0:
+        reasons.append(f"sim_oos_bps={sim_oos_bps:.4f} < 0")
+        remediations.append(
+            "Require causal MTF (5m/15m) + volume-ignition (>=1.6x) confirmation and "
+            "wide_natr_adaptive breathing trailing in pre-wall sim."
+        )
+    if quarantined:
+        remediations.append(
+            f"Maintain active quarantine on bleeding symbols: {', '.join(quarantined)}."
+        )
+
+    remediation_required = bool(
+        (pf is not None and pf < 1.0)
+        or (exp is not None and exp < 0.0)
+        or (live_pf is not None and live_pf < 1.0)
+        or (live_exp is not None and live_exp < 0.0)
+        or (sim_oos_bps is not None and sim_oos_bps < 0.0)
+    )
+    severe_paper = (pf is not None and pf < 0.65) and (exp is not None and exp < 0.0)
+    severe_sim_and_paper = (sim_oos_bps is not None and sim_oos_bps < 0.0) and (
+        (pf is not None and pf < 1.0) or (exp is not None and exp < 0.0)
+    )
+    severe_sim_delta = (
+        isinstance(sim_ab.get("delta_oos_bps"), (int, float))
+        and float(sim_ab["delta_oos_bps"]) < -1.0
+        and (sim_oos_bps is not None and sim_oos_bps < 0.0)
+    )
+
+    status: Literal["HEALTHY", "REMEDIATION_REQUIRED", "REGRESSING"]
+    if severe_sim_and_paper or severe_paper or severe_sim_delta:
+        status = "REGRESSING"
+    elif remediation_required:
+        status = "REMEDIATION_REQUIRED"
+    else:
+        status = "HEALTHY"
+
+    return {
+        "performance_health_status": status,
+        "remediation_required": remediation_required,
+        "remediation_reasons": reasons,
+        "required_upstream_remediations": list(dict.fromkeys(remediations)),
+        "performance_metrics": perf_metrics,
+        "sim_oos_bps": sim_oos_bps,
+        "quarantined_symbols": quarantined,
+    }
+
+
 def run_live_dspy_reflection(
     manifest_snapshot: dict[str, Any],
     *,
@@ -563,6 +772,17 @@ def run_live_dspy_reflection(
     offline: bool = False,
 ) -> dict[str, Any]:
     """Execute live DSPy reflection via OmniRoute :20128; never fabricates a synthetic score."""
+    health = assess_performance_health(manifest_snapshot)
+    health_fields: dict[str, Any] = {
+        "performance_health_status": health["performance_health_status"],
+        "remediation_required": health["remediation_required"],
+        "remediation_reasons": health["remediation_reasons"],
+        "required_upstream_remediations": health["required_upstream_remediations"],
+        "performance_metrics": health["performance_metrics"],
+        "sim_oos_bps": health["sim_oos_bps"],
+        "quarantined_symbols": health["quarantined_symbols"],
+    }
+
     if offline:
         return {
             "executed_live": False,
@@ -574,6 +794,7 @@ def run_live_dspy_reflection(
             "philosophy_aligned": None,
             "metric_score": None,
             "feedback": "Live LLM reflection skipped in offline mode.",
+            **health_fields,
         }
     if not _endpoint_reachable(omniroute_url):
         return {
@@ -588,21 +809,39 @@ def run_live_dspy_reflection(
             "feedback": (
                 f"OmniRoute unreachable at {omniroute_url}; no synthetic score substituted."
             ),
+            **health_fields,
         }
 
     charter = (
-        "Capture extreme movers early, align direction with causal market regime, "
-        "protect 24/5 with BE+fee progressive profit-lock trailing, preserve immutable "
-        "Decimal risk.py and paper_only=True / live_execution_enabled=False."
+        "Enforce Decision-Making Quality Under Scarcity (1,000 RPM = 900 active + 100 exit "
+        "reserve, maximize capital utilization): focus 24/5 strictly on top-potential extreme "
+        "movers + high technical/liquidity foundation leaders (TIER_1/TIER_2), align "
+        "1m/5m/15m/1h/1D MTF momentum & climax reversal (< 65 false-alarm disarming) with causal "
+        "market regime, protect 24/5 with seconds-fast BE+fee progressive profit-lock trailing "
+        "and foundation-scaled leverage, flag REMEDIATION_REQUIRED/REGRESSING whenever "
+        "profit_factor < 1.0, expectancy_usd < 0, or sim_oos_bps < 0, preserve immutable Decimal "
+        "risk.py and paper_only=True / live_execution_enabled=False."
     )
-    optuna_summary = json.dumps(manifest_snapshot.get("optuna", {}), sort_keys=True)[:2500]
+    optuna_summary = json.dumps(
+        {
+            "optuna": manifest_snapshot.get("optuna", {}),
+            "sim_ab_benchmark": manifest_snapshot.get("sim_ab_benchmark", {}),
+            "sim_oos_bps": health["sim_oos_bps"],
+        },
+        sort_keys=True,
+    )[:2500]
     paper_summary = json.dumps(
         {
             "paper_farm": manifest_snapshot.get("paper_farm", {}),
+            "performance_metrics": health["performance_metrics"],
+            "quarantined_symbols": health["quarantined_symbols"],
+            "performance_health_status": health["performance_health_status"],
+            "remediation_required": health["remediation_required"],
+            "remediation_reasons": health["remediation_reasons"],
             "inspect": manifest_snapshot.get("inspect", {}),
         },
         sort_keys=True,
-    )[:1500]
+    )[:2000]
     ref_example = dspy.Example(
         philosophy_charter=charter,
         optuna_trial_summary=optuna_summary,
@@ -620,16 +859,26 @@ def run_live_dspy_reflection(
                 paper_farm_snapshot=paper_summary,
             )
         score, feedback = philosophy_convergence_metric(ref_example, pred)
+        lesson_text = str(getattr(pred, "lesson_summary", "")).strip()
+        action_text = str(getattr(pred, "recommended_action", "")).strip()
+        if health["remediation_required"] and health["required_upstream_remediations"]:
+            rem_line = " | ".join(health["required_upstream_remediations"])
+            if "quarantine" not in action_text.lower() and "remediat" not in action_text.lower():
+                action_text = (
+                    f"[{health['performance_health_status']}] {action_text} "
+                    f"Required upstream remediations: {rem_line}"
+                ).strip()
         return {
             "executed_live": True,
             "status": "ok",
             "omniroute_api_base": omniroute_url,
             "model": model,
-            "lesson_summary": str(getattr(pred, "lesson_summary", "")).strip(),
-            "recommended_action": str(getattr(pred, "recommended_action", "")).strip(),
+            "lesson_summary": lesson_text,
+            "recommended_action": action_text,
             "philosophy_aligned": bool(getattr(pred, "philosophy_aligned", False)),
             "metric_score": score,
             "feedback": feedback,
+            **health_fields,
         }
     except Exception as exc:  # noqa: BLE001
         return {
@@ -643,6 +892,7 @@ def run_live_dspy_reflection(
             "philosophy_aligned": None,
             "metric_score": None,
             "feedback": f"Live OmniRoute reflection raised {type(exc).__name__}.",
+            **health_fields,
         }
 
 
@@ -654,16 +904,34 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
 
     example = dspy.Example(
         philosophy_charter=(
-            "Extreme movers early, causal regime alignment, 24/5 near-lossless trailing."
+            "Decision-Making Quality Under Scarcity (1,000 RPM + capital utilization): "
+            "24/5 top-potential extreme movers + high technical/liquidity foundation, "
+            "MTF 1m/5m/15m/1h/1D momentum & climax reversal, near-lossless trailing."
         ),
         optuna_trial_summary=(
-            "fast_reentry_cooldown_0 mean_bps=12.4 dsr=0.96 pbo=0.12 promoted=True"
+            "fast_reentry_cooldown_0 mean_bps=12.4 dsr=0.96 pbo=0.12 decisive_score=89 "
+            "mtf_aligned=5/5 promoted=True"
         ),
-        paper_farm_snapshot="paper_only=True live_execution_enabled=False inspect_accuracy=1.0",
+        paper_farm_snapshot=(
+            "rpm_budget=1000 exit_reserve_rpm=100 capital_utilization_pct=74.0 "
+            "paper_only=True live_execution_enabled=False inspect_accuracy=1.0"
+        ),
         philosophy_aligned=True,
     ).with_inputs("philosophy_charter", "optuna_trial_summary", "paper_farm_snapshot")
 
     grounded_pred = dspy.Prediction(
+        lesson_summary=(
+            "Under 1000 rpm scarcity, high liquidity foundation decisive_score=89 setups "
+            "achieved mean_bps=12.4 with dsr=0.96, empirical pbo=0.12, and 74.0% capital "
+            "utilization while preserving 24/5 trailing profit lock."
+        ),
+        recommended_action=(
+            "Keep tight_near_lossless trailing, MTF climax reversal gating, and foundation-scaled "
+            "leverage with skfolio Clarabel sleeve weights in Nautilus v2."
+        ),
+        philosophy_aligned=True,
+    )
+    scarcity_blind_pred = dspy.Prediction(
         lesson_summary=(
             "Short cooldown reentry achieved mean_bps=12.4 with dsr=0.96 and empirical pbo=0.12 "
             "while preserving 24/5 trailing profit lock."
@@ -685,6 +953,7 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
     )
 
     good_score, good_fb = philosophy_convergence_metric(example, grounded_pred)
+    scarcity_blind_score, _ = philosophy_convergence_metric(example, scarcity_blind_pred)
     weak_score, _ = philosophy_convergence_metric(example, ungrounded_pred)
     banned_score, _ = philosophy_convergence_metric(example, banned_pred)
 
@@ -693,7 +962,12 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
     except PackageNotFoundError:
         gepa_ver = "unknown"
 
-    discriminates = good_score == 1.0 and weak_score < good_score and banned_score == 0.0
+    discriminates = (
+        good_score == 1.0
+        and scarcity_blind_score < good_score
+        and weak_score < good_score
+        and banned_score == 0.0
+    )
     return {
         "ok": (
             discriminates
@@ -708,6 +982,7 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
         "gepa_optimizer": type(gepa_opt).__name__,
         "program": type(program).__name__,
         "metric_score": good_score,
+        "scarcity_blind_control_score": scarcity_blind_score,
         "ungrounded_control_score": weak_score,
         "banned_control_score": banned_score,
         "feedback": good_fb,

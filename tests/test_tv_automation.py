@@ -145,7 +145,7 @@ def test_pine_omni_4tier_rlock_climax_reverse_and_60s_reentry() -> None:
     for token in (
         "barstate.isconfirmed",
         "AUTO_REGIME_ADAPTIVE",
-        "LOSSLESS_TIGHT_SCALP",
+        "UPSTREAM_TR_VWAP_MOMENTUM",
         "CRASH_DEFENSIVE_INVERSE",
         "MINERVINI_VCP_BREAKOUT",
         "STOCKBEE_EP_MOMENTUM_BURST",
@@ -179,6 +179,7 @@ def test_pine_omni_4tier_rlock_climax_reverse_and_60s_reentry() -> None:
         '"0.######"',
     ):
         assert token in src
+    assert "LOSSLESS_TIGHT_SCALP" not in src and "long_tight_scalp" not in src
     assert '"#.####"' not in src and '"#.######"' not in src
 
 
@@ -3690,6 +3691,69 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert receipt["paper_only"] is True
     assert receipt["semi_auto_confirmed"] is False
     assert receipt["live_execution_enabled"] is False
+    assert receipt["quota_deferred"] is True
+    assert receipt["primary_signout_proof_cockpit"] == {
+        "finos_workspace": "http://127.0.0.1:1420",
+        "openbb_backend": "http://127.0.0.1:6900",
+        "chart_engine": "tradingview/lightweight-charts@5",
+        "tv_role": "secondary_overlay_and_screener_alerts",
+    }
+    delta = receipt["watchlist_delta"]
+    assert delta["desired_count"] >= 3
+    assert delta["cloud_synced_count"] == 0
+    assert isinstance(delta["pending_append_symbols"], list)
+    assert delta["pending_append_symbols_count"] == delta["desired_count"]
+
+
+def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
+    """Quota errors never flip to SYNCED; CBOE/BATS equivalence is scoped to cloud delta."""
+    from tier0_sota.tv.tickets import EXCHANGE_PREFIX_ALIASES, refresh_tv_mcp_sync_receipt
+
+    out_dir = tmp_path / "pack"
+    manifest_dir = tmp_path / "manifests"
+    out_dir.mkdir(parents=True)
+    manifest_dir.mkdir(parents=True)
+    (out_dir / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps(
+            {
+                "official_tv_mcp": {
+                    "status": "SYNCED",
+                    "verbatim_error": "TOOL_QUOTA_EXCEEDED: daily limit reached",
+                },
+                "cloud_watchlist": {
+                    "watchlist_id": "357054653",
+                    "status": "SYNCED_LIVE_VERIFIED",
+                    "append_error_code": "TOOL_QUOTA_EXCEEDED",
+                    "symbols": ["NASDAQ:NVDA", "CBOE:DRAM"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    refreshed = refresh_tv_mcp_sync_receipt(
+        out_dir=out_dir,
+        manifest_dir=manifest_dir,
+        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+        order_presets={"symbol_order_cards": []},
+        watchlist_payload={
+            "watchlists": {
+                "active": {
+                    "symbols": ["NASDAQ:NVDA", "BATS:DRAM", "NASDAQ:TSLA"],
+                    "symbol_count": 3,
+                },
+                "alert_bound": {"symbol_count": 1},
+            }
+        },
+        pine_shas={"tier0_omni_sota_24x5.pine": "abc"},
+        now_utc=datetime(2026, 11, 30, 15, 0, tzinfo=UTC),
+    )
+    expected_quota_status = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
+    assert refreshed["quota_deferred"] is True
+    assert refreshed["official_tv_mcp"]["status"] == expected_quota_status
+    assert refreshed["cloud_watchlist"]["status"] == expected_quota_status
+    assert refreshed["watchlist_delta"]["pending_append_symbols"] == ["NASDAQ:TSLA"]
+    assert refreshed["watchlist_delta"]["pending_append_symbols_count"] == 1
+    assert EXCHANGE_PREFIX_ALIASES["BATS"] == "BATS"
 
 
 def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(

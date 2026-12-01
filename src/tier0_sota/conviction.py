@@ -18,13 +18,16 @@ delegate directly to immutable ``src/tier0_sota/risk.py``.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
+import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tier0_sota import risk as _risk
@@ -173,49 +176,110 @@ VERIFIED_LEVERAGED_PROXY_MAP: dict[str, LeveragedProxySpec] = {
 }
 
 
+_NY_TZ = ZoneInfo("America/New_York")
+
+
+def _parse_iso_date_strict(value: str | date, field_name: str) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not _ISO_DATE_RE.match(value.strip()):
+        raise ValueError(f"Invalid {field_name} ISO format: {value!r}")
+    return date.fromisoformat(value.strip())
+
+
+def _end_of_utc_day_ns(d: date) -> int:
+    return (
+        int(datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=UTC).timestamp()) * 1_000_000_000
+        + 999_999_999
+    )
+
+
+def resolve_pit_as_of_ns(as_of_ns: int | None, as_of_date: str | date | None = None) -> int:
+    """Resolve PIT timestamp in ns: explicit as_of_ns, else end-of-day as_of_date, else prewall."""
+    if as_of_ns is not None:
+        return as_of_ns
+    if as_of_date is not None:
+        return _end_of_utc_day_ns(_parse_iso_date_strict(as_of_date, "as_of_date"))
+    return PREWALL_CUTOFF_UTC_NS
+
+
 def validate_pit_timestamps(
     *,
     as_of_ns: int,
     sec_accepted_ns: int | None = None,
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO,
     enforce_prewall: bool = True,
+    as_of_date: str | date | None = None,
+    known_from_date: str | date | None = None,
 ) -> None:
-    """Fail closed on SEC acceptance lookahead or post-wall (> 2026-10-15) timestamps."""
-    if not _ISO_DATE_RE.match(prewall_cutoff_date):
-        raise ValueError(f"Invalid prewall_cutoff_date ISO format: {prewall_cutoff_date!r}")
-    parsed_cutoff = date.fromisoformat(prewall_cutoff_date)
+    """Fail closed on SEC/known_from lookahead or post-wall (> 2026-10-15) timestamps."""
+    parsed_cutoff = _parse_iso_date_strict(prewall_cutoff_date, "prewall_cutoff_date")
+    parsed_as_of_date = (
+        _parse_iso_date_strict(as_of_date, "as_of_date") if as_of_date is not None else None
+    )
+    parsed_known_from = (
+        _parse_iso_date_strict(known_from_date, "known_from_date")
+        if known_from_date is not None
+        else None
+    )
     if enforce_prewall:
         if parsed_cutoff > PREWALL_CUTOFF_DATE:
             raise ValueError(
                 f"Post-wall prewall_cutoff_date refused: {parsed_cutoff} > {PREWALL_CUTOFF_ISO}"
             )
-        cutoff_ns = (
-            int(
-                datetime(
-                    parsed_cutoff.year,
-                    parsed_cutoff.month,
-                    parsed_cutoff.day,
-                    23,
-                    59,
-                    59,
-                    tzinfo=UTC,
-                ).timestamp()
-            )
-            * 1_000_000_000
-            + 999_999_999
-        )
+        cutoff_ns = _end_of_utc_day_ns(parsed_cutoff)
         if as_of_ns > cutoff_ns or as_of_ns > PREWALL_CUTOFF_UTC_NS:
             raise ValueError(
                 f"Post-wall as_of_ns refused: {as_of_ns} > {min(cutoff_ns, PREWALL_CUTOFF_UTC_NS)}"
+            )
+        effective_date_cap = min(parsed_cutoff, PREWALL_CUTOFF_DATE)
+        if parsed_as_of_date is not None and parsed_as_of_date > effective_date_cap:
+            raise ValueError(
+                f"Post-wall as_of_date refused: {parsed_as_of_date} > {effective_date_cap}"
+            )
+        if parsed_known_from is not None and parsed_known_from > effective_date_cap:
+            raise ValueError(
+                f"Post-wall known_from_date refused: {parsed_known_from} > {effective_date_cap}"
             )
     if sec_accepted_ns is not None:
         if sec_accepted_ns > as_of_ns:
             raise ValueError(
                 f"PIT lookahead violation: sec_accepted_ns={sec_accepted_ns} > as_of_ns={as_of_ns}"
             )
+        if parsed_as_of_date is not None and sec_accepted_ns > _end_of_utc_day_ns(
+            parsed_as_of_date
+        ):
+            sec_utc_date = datetime.fromtimestamp(sec_accepted_ns // 1_000_000_000, tz=UTC).date()
+            raise ValueError(
+                "PIT lookahead violation: "
+                f"sec_accepted_ns={sec_accepted_ns} ({sec_utc_date.isoformat()}) > "
+                f"as_of_date={parsed_as_of_date.isoformat()}"
+            )
         if enforce_prewall and sec_accepted_ns > PREWALL_CUTOFF_UTC_NS:
             raise ValueError(
                 f"Post-wall sec_accepted_ns refused: {sec_accepted_ns} > {PREWALL_CUTOFF_UTC_NS}"
+            )
+    if parsed_known_from is not None:
+        eff_as_of_date = (
+            parsed_as_of_date
+            if parsed_as_of_date is not None
+            else datetime.fromtimestamp(as_of_ns // 1_000_000_000, tz=UTC).date()
+        )
+        if parsed_known_from > eff_as_of_date:
+            raise ValueError(
+                "PIT lookahead violation: "
+                f"known_from_date={parsed_known_from.isoformat()} > "
+                f"as_of_date={eff_as_of_date.isoformat()}"
+            )
+    if parsed_as_of_date is not None:
+        as_of_utc_date = datetime.fromtimestamp(as_of_ns // 1_000_000_000, tz=UTC).date()
+        as_of_et_date = datetime.fromtimestamp(as_of_ns // 1_000_000_000, tz=_NY_TZ).date()
+        if parsed_as_of_date not in (as_of_utc_date, as_of_et_date):
+            raise ValueError(
+                "PIT lookahead violation: "
+                f"as_of_ns date ({as_of_utc_date.isoformat()} UTC / "
+                f"{as_of_et_date.isoformat()} ET) does not match "
+                f"as_of_date={parsed_as_of_date.isoformat()}"
             )
 
 
@@ -1936,7 +2000,7 @@ def plan_account_eod_regt_trims(
 
 
 # ---------------------------------------------------------------------------
-# ADR-0040 / ADR-0041: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
+# ADR-0040 / ADR-0044: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
 # and Extreme-Volume Climax Reconcile-Point Reversal Kernel (exact Decimal)
 # ---------------------------------------------------------------------------
 
@@ -1970,8 +2034,778 @@ def _session_stop_cap(session: str) -> Decimal:
     return _MAX_STOP_BY_SESSION.get(str(session).strip().upper(), Decimal("0.0150"))
 
 
+DILUTION_SEC_FORMS: frozenset[str] = frozenset(
+    {"S-1", "S-3", "S-3ASR", "F-1", "F-3", "F-3ASR", "424B3", "424B5", "EFFECT"}
+)
+ACTIVE_OFFERING_DILUTION_FORMS: frozenset[str] = frozenset(
+    {"S-1", "S-3", "F-1", "F-3", "424B3", "424B5", "EFFECT"}
+)
+DEFAULT_MIN_SESSIONS_FOR_MAX_LEVERAGE: int = 100
+
+
+def _to_clean_decimal(value: Any, field_name: str = "value") -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{field_name} must be a finite numeric value, got {value!r}")
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field_name} must be finite, got {value!r}")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{field_name} must be finite, got {value!r}")
+        return Decimal(str(value))
+    if isinstance(value, int):
+        return Decimal(value)
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"{field_name} must not be empty")
+    try:
+        dec = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Invalid numeric {field_name}: {value!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{field_name} must be finite, got {value!r}")
+    return dec
+
+
+def _to_clean_decimal_opt(value: Any, field_name: str = "value") -> Decimal | None:
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    return _to_clean_decimal(value, field_name)
+
+
+def _normalize_sec_form(raw_form: str) -> str:
+    txt = str(raw_form or "").strip().upper()
+    if txt.endswith("/A"):
+        txt = txt[:-2].strip()
+    return txt
+
+
+class FundamentalQualityProfile(BaseModel):
+    """Exact-Decimal PIT fundamental quality & dilution hygiene profile."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    float_shares: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    public_float_usd: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    shares_outstanding: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    market_cap_usd: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    short_interest_ratio: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    short_exempt_ratio: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    filer_category: str | None = None
+    entity_type: str | None = None
+    sec_pit_filings_count: int = Field(default=0, ge=0)
+    dilution_filings_count: int = Field(default=0, ge=0)
+    sec_accepted_ns: int | None = Field(default=None, gt=0)
+    known_from_date: str | None = None
+    dilution_risk_flag: bool = False
+    fundamental_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
+    as_of_ns: int | None = Field(default=None, gt=0)
+    as_of_date: str | None = None
+    enforce_prewall: bool = True
+
+    @model_validator(mode="after")
+    def _validate_pit(self) -> FundamentalQualityProfile:
+        ts_check = resolve_pit_as_of_ns(self.as_of_ns, self.as_of_date)
+        validate_pit_timestamps(
+            as_of_ns=ts_check,
+            sec_accepted_ns=self.sec_accepted_ns,
+            prewall_cutoff_date=self.prewall_cutoff_date,
+            enforce_prewall=self.enforce_prewall,
+            as_of_date=self.as_of_date,
+            known_from_date=self.known_from_date,
+        )
+        return self
+
+
+class LiquidityQualityProfile(BaseModel):
+    """Exact-Decimal liquidity, spread, and L1 depth quality profile."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    dollar_vol_20d_usd: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    spread_bps: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    l1_depth_usd: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    liquidity_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+
+
+def compute_fundamental_quality_profile(
+    *,
+    filer_category: str | None = None,
+    entity_type: str | None = None,
+    public_float_usd: Decimal | float | int | str | None = None,
+    float_shares: Decimal | float | int | str | None = None,
+    shares_outstanding: Decimal | float | int | str | None = None,
+    market_cap_usd: Decimal | float | int | str | None = None,
+    ref_price: Decimal | float | int | str | None = None,
+    short_interest_ratio: Decimal | float | int | str | None = None,
+    short_exempt_ratio: Decimal | float | int | str | None = None,
+    sec_pit_filings_count: int = 0,
+    recent_filing_forms: Sequence[str] | None = None,
+    dilution_filings_count: int | None = None,
+    dilution_risk_flag: bool | None = None,
+    sec_accepted_ns: int | None = None,
+    known_from_date: str | date | None = None,
+    as_of_ns: int | None = None,
+    as_of_date: str | date | None = None,
+    prewall_cutoff_date: str = PREWALL_CUTOFF_ISO,
+    enforce_prewall: bool = True,
+) -> FundamentalQualityProfile:
+    """Compute a PIT-validated FundamentalQualityProfile from SEC, float, and short metrics."""
+    pub_float_d = _to_clean_decimal_opt(public_float_usd, "public_float_usd")
+    if pub_float_d is not None and pub_float_d <= _ZERO:
+        pub_float_d = None
+    flt_shares_d = _to_clean_decimal_opt(float_shares, "float_shares")
+    if flt_shares_d is not None and flt_shares_d <= _ZERO:
+        flt_shares_d = None
+    shares_d = _to_clean_decimal_opt(shares_outstanding, "shares_outstanding")
+    if shares_d is not None and shares_d <= _ZERO:
+        shares_d = None
+    mcap_d = _to_clean_decimal_opt(market_cap_usd, "market_cap_usd")
+    if mcap_d is not None and mcap_d <= _ZERO:
+        mcap_d = None
+    ref_px_d = _to_clean_decimal_opt(ref_price, "ref_price")
+    if ref_px_d is not None and ref_px_d <= _ZERO:
+        ref_px_d = None
+    si_ratio_d = _to_clean_decimal_opt(short_interest_ratio, "short_interest_ratio")
+    se_ratio_d = _to_clean_decimal_opt(short_exempt_ratio, "short_exempt_ratio")
+
+    if mcap_d is None and shares_d is not None and ref_px_d is not None:
+        mcap_d = (shares_d * ref_px_d).quantize(_Q4, rounding=ROUND_HALF_UP)
+    if flt_shares_d is None and pub_float_d is not None and ref_px_d is not None:
+        flt_shares_d = (pub_float_d / ref_px_d).quantize(_Q4, rounding=ROUND_HALF_UP)
+    if pub_float_d is None and flt_shares_d is not None and ref_px_d is not None:
+        pub_float_d = (flt_shares_d * ref_px_d).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    norm_forms = [_normalize_sec_form(f) for f in (recent_filing_forms or ())]
+    matched_dilution = [f for f in norm_forms if f in DILUTION_SEC_FORMS]
+    active_offering = [f for f in norm_forms if f in ACTIVE_OFFERING_DILUTION_FORMS]
+    shelf_only_forms = [f for f in norm_forms if f in {"S-3ASR", "F-3ASR"}]
+    fpi_dilution = any(f in {"F-1", "F-3", "F-3ASR"} for f in norm_forms)
+    eff_dilution_count = (
+        max(0, int(dilution_filings_count))
+        if dilution_filings_count is not None
+        else len(matched_dilution)
+    )
+    eff_active_count = (
+        len(active_offering) if recent_filing_forms is not None else eff_dilution_count
+    )
+
+    cat_norm = str(filer_category or "").strip().lower()
+    ent_norm = str(entity_type or "").strip().lower()
+    is_large_accel = "large accelerated" in cat_norm
+    is_accel = (
+        ("accelerated" in cat_norm) and ("non-accelerated" not in cat_norm) and not is_large_accel
+    )
+    is_non_accel_or_small = (
+        "non-accelerated" in cat_norm
+        or "smaller reporting" in cat_norm
+        or "emerging growth" in cat_norm
+    )
+
+    if dilution_risk_flag is not None:
+        eff_dilution_flag = bool(dilution_risk_flag)
+    else:
+        mega_cap = mcap_d is not None and mcap_d >= Decimal("25000000000")
+        has_direct_resale_or_s1 = any(
+            f in {"S-1", "F-1", "F-3", "424B3", "EFFECT"} for f in active_offering
+        )
+        eff_dilution_flag = bool(
+            (fpi_dilution and eff_active_count >= 1)
+            or (has_direct_resale_or_s1 and (not mega_cap or eff_active_count >= 2))
+            or (eff_active_count >= 2 and not mega_cap)
+            or (
+                eff_active_count >= 1
+                and (
+                    is_non_accel_or_small or (mcap_d is not None and mcap_d < Decimal("1000000000"))
+                )
+            )
+        )
+
+    # 1. Filer tier & governance (0..25 pts)
+    if is_large_accel:
+        gov_pts = Decimal("25")
+    elif is_accel:
+        gov_pts = Decimal("18")
+    elif is_non_accel_or_small:
+        gov_pts = Decimal("6")
+    elif cat_norm:
+        gov_pts = Decimal("10")
+    else:
+        gov_pts = Decimal("10")
+    if ent_norm == "other":
+        gov_pts = max(_ZERO, gov_pts - Decimal("4"))
+
+    # 2. Market cap & public float USD (0..35 pts)
+    if mcap_d is None:
+        cap_pts = Decimal("6")
+    elif mcap_d >= Decimal("50000000000"):
+        cap_pts = Decimal("20")
+    elif mcap_d >= Decimal("10000000000"):
+        cap_pts = Decimal("17")
+    elif mcap_d >= Decimal("2000000000"):
+        cap_pts = Decimal("13")
+    elif mcap_d >= Decimal("500000000"):
+        cap_pts = Decimal("8")
+    elif mcap_d >= Decimal("200000000"):
+        cap_pts = Decimal("4")
+    else:
+        cap_pts = Decimal("1")
+
+    float_usd_eval = pub_float_d
+    if float_usd_eval is None and flt_shares_d is not None:
+        float_usd_eval = flt_shares_d * (ref_px_d if ref_px_d is not None else Decimal("20"))
+    if float_usd_eval is None:
+        float_pts = Decimal("1") if ent_norm == "other" or is_non_accel_or_small else Decimal("4")
+    elif float_usd_eval >= Decimal("5000000000"):
+        float_pts = Decimal("15")
+    elif float_usd_eval >= Decimal("1000000000"):
+        float_pts = Decimal("12")
+    elif float_usd_eval >= Decimal("250000000"):
+        float_pts = Decimal("8")
+    elif float_usd_eval >= Decimal("50000000"):
+        float_pts = Decimal("4")
+    else:
+        float_pts = Decimal("1")
+
+    # 3. SEC PIT filing depth (0..15 pts)
+    eff_filings_count = max(int(sec_pit_filings_count), len(norm_forms))
+    if eff_filings_count >= 25:
+        filing_pts = Decimal("15")
+    elif eff_filings_count >= 10:
+        filing_pts = Decimal("12")
+    elif eff_filings_count >= 3:
+        filing_pts = Decimal("8")
+    elif eff_filings_count >= 1:
+        filing_pts = Decimal("5")
+    else:
+        filing_pts = Decimal("2")
+
+    # 4. Dilution & short-structure hygiene (0..25 pts)
+    hygiene_pts = Decimal("25")
+    if eff_dilution_flag:
+        hygiene_pts -= Decimal("18") + min(Decimal("7"), Decimal(max(0, eff_active_count - 1)))
+    elif shelf_only_forms:
+        hygiene_pts -= Decimal("2")
+    if se_ratio_d is not None:
+        if se_ratio_d >= Decimal("0.015"):
+            hygiene_pts -= Decimal("5")
+        elif se_ratio_d >= Decimal("0.008"):
+            hygiene_pts -= Decimal("2")
+    if si_ratio_d is not None and si_ratio_d > Decimal("0.25"):
+        hygiene_pts -= Decimal("3")
+    hygiene_pts = max(_ZERO, hygiene_pts)
+
+    score = _clamp_decimal(
+        gov_pts + cap_pts + float_pts + filing_pts + hygiene_pts,
+        _ZERO,
+        Decimal("100"),
+    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    known_str = (
+        known_from_date.isoformat()
+        if isinstance(known_from_date, date) and not isinstance(known_from_date, datetime)
+        else (str(known_from_date).strip() if known_from_date is not None else None)
+    )
+    as_of_date_str = (
+        as_of_date.isoformat()
+        if isinstance(as_of_date, date) and not isinstance(as_of_date, datetime)
+        else (str(as_of_date).strip() if as_of_date is not None else None)
+    )
+
+    return FundamentalQualityProfile(
+        float_shares=flt_shares_d,
+        public_float_usd=pub_float_d,
+        shares_outstanding=shares_d,
+        market_cap_usd=mcap_d,
+        short_interest_ratio=si_ratio_d,
+        short_exempt_ratio=se_ratio_d,
+        filer_category=filer_category,
+        entity_type=entity_type,
+        sec_pit_filings_count=eff_filings_count,
+        dilution_filings_count=eff_dilution_count,
+        sec_accepted_ns=sec_accepted_ns,
+        known_from_date=known_str,
+        dilution_risk_flag=eff_dilution_flag,
+        fundamental_quality_score=score,
+        prewall_cutoff_date=prewall_cutoff_date,
+        as_of_ns=as_of_ns,
+        as_of_date=as_of_date_str,
+        enforce_prewall=enforce_prewall,
+    )
+
+
+def compute_liquidity_quality_profile(
+    *,
+    dollar_vol_20d_usd: Decimal | float | int | str,
+    spread_bps: Decimal | float | int | str,
+    l1_depth_usd: Decimal | float | int | str | None = None,
+    session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = "RTH",
+) -> LiquidityQualityProfile:
+    """Score 20d dollar volume (without $25M premature saturation), spread bps, and L1 depth."""
+    dvol = max(_ZERO, _to_clean_decimal(dollar_vol_20d_usd, "dollar_vol_20d_usd"))
+    spread = max(_ZERO, _to_clean_decimal(spread_bps, "spread_bps"))
+    l1_d = _to_clean_decimal_opt(l1_depth_usd, "l1_depth_usd")
+    if l1_d is not None:
+        l1_d = max(_ZERO, l1_d)
+
+    # 1. Progressive 20d dollar-volume curve up to $1B+ (0..45 pts)
+    if dvol >= Decimal("1000000000"):
+        dvol_pts = Decimal("45")
+    elif dvol >= Decimal("250000000"):
+        dvol_pts = Decimal("38") + Decimal("7") * (
+            (dvol - Decimal("250000000")) / Decimal("750000000")
+        )
+    elif dvol >= Decimal("50000000"):
+        dvol_pts = Decimal("28") + Decimal("10") * (
+            (dvol - Decimal("50000000")) / Decimal("200000000")
+        )
+    elif dvol >= Decimal("15000000"):
+        dvol_pts = Decimal("18") + Decimal("10") * (
+            (dvol - Decimal("15000000")) / Decimal("35000000")
+        )
+    elif dvol >= Decimal("5000000"):
+        dvol_pts = Decimal("10") + Decimal("8") * (
+            (dvol - Decimal("5000000")) / Decimal("10000000")
+        )
+    else:
+        dvol_pts = Decimal("10") * (dvol / Decimal("5000000"))
+
+    # 2. Spread bps (0..35 pts)
+    if spread <= Decimal("3"):
+        spread_pts = Decimal("35")
+    elif spread <= Decimal("8"):
+        spread_pts = Decimal("28") + Decimal("7") * ((Decimal("8") - spread) / Decimal("5"))
+    elif spread <= Decimal("18"):
+        spread_pts = Decimal("15") + Decimal("13") * ((Decimal("18") - spread) / Decimal("10"))
+    elif spread <= Decimal("35"):
+        spread_pts = Decimal("15") * ((Decimal("35") - spread) / Decimal("17"))
+    else:
+        spread_pts = _ZERO
+    if session != "PRE_MARKET" and spread > Decimal("15"):
+        spread_pts = spread_pts * Decimal("0.50")
+
+    # 3. L1 depth USD (0..20 pts)
+    if l1_d is not None:
+        if l1_d >= Decimal("500000"):
+            l1_pts = Decimal("20")
+        elif l1_d >= Decimal("100000"):
+            l1_pts = Decimal("15") + Decimal("5") * ((l1_d - Decimal("100000")) / Decimal("400000"))
+        elif l1_d >= Decimal("25000"):
+            l1_pts = Decimal("7") + Decimal("8") * ((l1_d - Decimal("25000")) / Decimal("75000"))
+        else:
+            l1_pts = Decimal("7") * (l1_d / Decimal("25000"))
+    else:
+        l1_pts = min(Decimal("16"), (dvol_pts / Decimal("45")) * Decimal("14") + Decimal("2"))
+
+    liq_score = _clamp_decimal(dvol_pts + spread_pts + l1_pts, _ZERO, Decimal("100")).quantize(
+        _Q4, rounding=ROUND_HALF_UP
+    )
+    return LiquidityQualityProfile(
+        dollar_vol_20d_usd=dvol.quantize(_Q4, rounding=ROUND_HALF_UP),
+        spread_bps=spread.quantize(_Q4, rounding=ROUND_HALF_UP),
+        l1_depth_usd=l1_d.quantize(_Q4, rounding=ROUND_HALF_UP) if l1_d is not None else None,
+        liquidity_quality_score=liq_score,
+    )
+
+
+class EarlySecondBreakingPointSignal(BaseModel):
+    """M2 -> M3 interface contract for early-second multi-timeframe breaking-point entries."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side = "LONG"
+    session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = "RTH"
+    trigger_interval: Literal["1s", "5s", "15s", "1m"] = "1s"
+    breaking_point_stage: Literal[
+        "EARLY_IGNITION", "CRITICAL_BREAKOUT", "POST_CRITICAL_CONTINUATION"
+    ] = "EARLY_IGNITION"
+    volume_impulse_ratio: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    mtf_alignment_count: int = Field(ge=0, le=5)
+    intervals_available_count: int = Field(default=5, ge=0, le=5)
+    n_ignition_events: int = Field(default=0, ge=0)
+    n_reconcile_events: int = Field(default=0, ge=0)
+    hit_1r_rate: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    hit_2r_rate: Decimal = Field(default=_ZERO, ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    stop_survival_rate: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    rule612_boundary_crossed: bool = False
+    fundamental_quality: FundamentalQualityProfile | None = None
+    liquidity_quality: LiquidityQualityProfile | None = None
+    natr_pct: Decimal = Field(
+        default=Decimal("0.015"), ge=_ZERO, le=Decimal("0.50"), allow_inf_nan=False
+    )
+    tod_rvol: Decimal = Field(default=Decimal("3.0"), ge=_ZERO, allow_inf_nan=False)
+    bar_vol_ratio: Decimal = Field(default=Decimal("3.5"), ge=_ZERO, allow_inf_nan=False)
+    vol_buildup_ratio: Decimal = Field(default=Decimal("2.0"), ge=_ZERO, allow_inf_nan=False)
+    vol_zscore: Decimal = Field(default=Decimal("3.0"), allow_inf_nan=False)
+    move_from_open_pct: Decimal = Field(default=Decimal("2.5"), allow_inf_nan=False)
+    session_count: int | None = Field(default=None, ge=0)
+    macro_regime: Literal[-1, 0, 1] = 1
+    crash_detected: bool = False
+    stress_vix_level: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    research_conviction_score: Decimal = Field(
+        default=Decimal("75.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
+    )
+    prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
+    as_of_ns: int | None = Field(default=None, gt=0)
+    as_of_date: str | None = None
+    enforce_prewall: bool = True
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return _normalize_symbol_str(value)
+
+    @field_validator(
+        "volume_impulse_ratio",
+        "hit_1r_rate",
+        "hit_2r_rate",
+        "stop_survival_rate",
+        "natr_pct",
+        "tod_rvol",
+        "bar_vol_ratio",
+        "vol_buildup_ratio",
+        "vol_zscore",
+        "move_from_open_pct",
+        "stress_vix_level",
+        "research_conviction_score",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_boundary_float(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _to_clean_decimal(value)
+
+    @model_validator(mode="after")
+    def _validate_pit(self) -> EarlySecondBreakingPointSignal:
+        ts_check = resolve_pit_as_of_ns(self.as_of_ns, self.as_of_date)
+        sec_ns = (
+            self.fundamental_quality.sec_accepted_ns
+            if self.fundamental_quality is not None
+            else None
+        )
+        known_from = (
+            self.fundamental_quality.known_from_date
+            if self.fundamental_quality is not None
+            else None
+        )
+        validate_pit_timestamps(
+            as_of_ns=ts_check,
+            sec_accepted_ns=sec_ns,
+            prewall_cutoff_date=self.prewall_cutoff_date,
+            enforce_prewall=self.enforce_prewall,
+            as_of_date=self.as_of_date,
+            known_from_date=known_from,
+        )
+        return self
+
+
+def early_second_signal_to_playback_input(
+    sig: EarlySecondBreakingPointSignal,
+) -> SymbolPlaybackQualityInput:
+    """Convert an EarlySecondBreakingPointSignal into exact-Decimal SymbolPlaybackQualityInput."""
+    denom = Decimal(max(1, min(int(sig.intervals_available_count), 5)))
+    mtf_score = _clamp_decimal(
+        (Decimal(sig.mtf_alignment_count) / denom) * Decimal("100"),
+        _ZERO,
+        Decimal("100"),
+    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+    dvol = (
+        sig.liquidity_quality.dollar_vol_20d_usd
+        if sig.liquidity_quality is not None
+        else Decimal("10000000")
+    )
+    spread = (
+        sig.liquidity_quality.spread_bps if sig.liquidity_quality is not None else Decimal("5.0")
+    )
+    return SymbolPlaybackQualityInput(
+        symbol=sig.symbol,
+        side=sig.side,
+        session=sig.session,
+        spread_bps=_to_clean_decimal(spread, "spread_bps"),
+        dollar_vol_usd=_to_clean_decimal(dvol, "dollar_vol_usd"),
+        natr_pct=_to_clean_decimal(sig.natr_pct, "natr_pct"),
+        mtf_alignment_score=mtf_score,
+        intervals_available_count=sig.intervals_available_count,
+        tod_rvol=_to_clean_decimal(sig.tod_rvol, "tod_rvol"),
+        bar_vol_ratio=_to_clean_decimal(sig.bar_vol_ratio, "bar_vol_ratio"),
+        vol_buildup_ratio=_to_clean_decimal(sig.vol_buildup_ratio, "vol_buildup_ratio"),
+        vol_zscore=_to_clean_decimal(sig.vol_zscore, "vol_zscore"),
+        move_from_open_pct=_to_clean_decimal(sig.move_from_open_pct, "move_from_open_pct"),
+        n_ignition_events=sig.n_ignition_events,
+        n_reconcile_events=sig.n_reconcile_events,
+        ignition_1r_hit_rate=_to_clean_decimal(sig.hit_1r_rate, "hit_1r_rate"),
+        ignition_stop_survival_rate=_to_clean_decimal(sig.stop_survival_rate, "stop_survival_rate"),
+        hit_2r_rate=_to_clean_decimal(sig.hit_2r_rate, "hit_2r_rate"),
+        macro_regime=sig.macro_regime,
+        crash_detected=sig.crash_detected,
+        stress_vix_level=_to_clean_decimal_opt(sig.stress_vix_level, "stress_vix_level"),
+        research_conviction_score=_to_clean_decimal(
+            sig.research_conviction_score, "research_conviction_score"
+        ),
+        trigger_interval=sig.trigger_interval,
+        breaking_point_stage=sig.breaking_point_stage,
+        volume_impulse_ratio=_to_clean_decimal(sig.volume_impulse_ratio, "volume_impulse_ratio"),
+        session_count=sig.session_count,
+        rule612_boundary_crossed=sig.rule612_boundary_crossed,
+        fundamental_quality=sig.fundamental_quality,
+        liquidity_quality=sig.liquidity_quality,
+        known_from_date=(
+            sig.fundamental_quality.known_from_date if sig.fundamental_quality is not None else None
+        ),
+        sec_accepted_ns=(
+            sig.fundamental_quality.sec_accepted_ns if sig.fundamental_quality is not None else None
+        ),
+        as_of_date=sig.as_of_date,
+        prewall_cutoff_date=sig.prewall_cutoff_date,
+        as_of_ns=sig.as_of_ns,
+        enforce_prewall=sig.enforce_prewall,
+    )
+
+
+def _parse_accepted_utc_ns(raw_val: Any) -> int | None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, int):
+        return raw_val
+    if isinstance(raw_val, datetime):
+        dt = raw_val if raw_val.tzinfo is not None else raw_val.replace(tzinfo=UTC)
+        return int(dt.timestamp() * 1_000_000_000)
+    txt = str(raw_val).strip()
+    if not txt:
+        return None
+    dt = datetime.fromisoformat(txt)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp() * 1_000_000_000)
+
+
+def build_pit_fundamental_and_liquidity_profiles_from_frames(
+    *,
+    symbol: str,
+    as_of_ns: int,
+    as_of_date: str | date | None = None,
+    enforce_prewall: bool = True,
+    prewall_cutoff_date: str = PREWALL_CUTOFF_ISO,
+    sec_symbols_df: pl.DataFrame | None = None,
+    sec_float_df: pl.DataFrame | None = None,
+    sec_shares_df: pl.DataFrame | None = None,
+    sec_filings_df: pl.DataFrame | None = None,
+    short_interest_df: pl.DataFrame | None = None,
+    short_volume_df: pl.DataFrame | None = None,
+    daily_baselines_df: pl.DataFrame | None = None,
+    ref_price: Decimal | float | int | str | None = None,
+    spread_bps: Decimal | float | int | str = Decimal("5.0"),
+    l1_depth_usd: Decimal | float | int | str | None = None,
+    session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = "RTH",
+    filings_lookback_days: int = 365,
+    short_vol_lookback_days: int = 20,
+) -> tuple[FundamentalQualityProfile, LiquidityQualityProfile | None]:
+    """Build PIT-filtered FundamentalQualityProfile & LiquidityQualityProfile from Polars frames."""
+    sym = _normalize_symbol_str(symbol)
+    as_of_dt = datetime.fromtimestamp(as_of_ns / 1_000_000_000, tz=UTC)
+    eff_as_of_date = (
+        _parse_iso_date_strict(as_of_date, "as_of_date")
+        if as_of_date is not None
+        else as_of_dt.date()
+    )
+    eff_as_of_iso = eff_as_of_date.isoformat()
+    validate_pit_timestamps(
+        as_of_ns=as_of_ns,
+        as_of_date=eff_as_of_iso,
+        prewall_cutoff_date=prewall_cutoff_date,
+        enforce_prewall=enforce_prewall,
+    )
+    eff_cutoff_iso = (
+        min(
+            _parse_iso_date_strict(prewall_cutoff_date, "prewall_cutoff_date"),
+            PREWALL_CUTOFF_DATE,
+        ).isoformat()
+        if enforce_prewall
+        else prewall_cutoff_date
+    )
+
+    cik: int | None = None
+    filer_category: str | None = None
+    entity_type: str | None = None
+    if sec_symbols_df is not None and sec_symbols_df.height > 0:
+        sym_rows = sec_symbols_df.filter(
+            pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase() == sym
+        ).unique(subset=["symbol"], keep="first")
+        if sym_rows.height > 0:
+            row0 = sym_rows.row(0, named=True)
+            if row0.get("cik") is not None:
+                cik = int(row0["cik"])
+            filer_category = str(row0["category"]) if row0.get("category") is not None else None
+            entity_type = str(row0["entity_type"]) if row0.get("entity_type") is not None else None
+
+    def _filter_entity(df: pl.DataFrame) -> pl.DataFrame:
+        if "cik" in df.columns and cik is not None:
+            return df.filter(pl.col("cik") == cik)
+        if "symbol" in df.columns:
+            return df.filter(
+                pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase() == sym
+            )
+        return df.head(0)
+
+    public_float_usd: Decimal | None = None
+    if sec_float_df is not None and sec_float_df.height > 0:
+        flt = _filter_entity(sec_float_df).filter(
+            (pl.col("value").cast(pl.Float64) > 0.0)
+            & (pl.col("filed").cast(pl.Utf8) < eff_as_of_iso)
+        )
+        if enforce_prewall:
+            flt = flt.filter(pl.col("filed").cast(pl.Utf8) <= eff_cutoff_iso)
+        if flt.height > 0:
+            flt_latest = flt.sort("filed", descending=True).row(0, named=True)
+            public_float_usd = _to_clean_decimal_opt(flt_latest.get("value"), "public_float_usd")
+
+    shares_outstanding: Decimal | None = None
+    if sec_shares_df is not None and sec_shares_df.height > 0:
+        sh = _filter_entity(sec_shares_df).filter(
+            (pl.col("value").cast(pl.Float64) > 0.0)
+            & (pl.col("filed").cast(pl.Utf8) < eff_as_of_iso)
+        )
+        if enforce_prewall:
+            sh = sh.filter(pl.col("filed").cast(pl.Utf8) <= eff_cutoff_iso)
+        if sh.height > 0:
+            sh_latest = sh.sort("filed", descending=True).row(0, named=True)
+            shares_outstanding = _to_clean_decimal_opt(sh_latest.get("value"), "shares_outstanding")
+
+    recent_forms: list[str] = []
+    max_accepted_ns: int | None = None
+    if sec_filings_df is not None and sec_filings_df.height > 0:
+        if (
+            "accepted" not in sec_filings_df.columns
+            and "sec_accepted_ns" not in sec_filings_df.columns
+        ):
+            raise ValueError(
+                "sec_filings_df requires 'accepted' or 'sec_accepted_ns' column for PIT safety"
+            )
+        fil_sub = _filter_entity(sec_filings_df)
+        lookback_ns = as_of_ns - max(1, filings_lookback_days) * 86_400 * 1_000_000_000
+        max_ns_allowed = min(as_of_ns, PREWALL_CUTOFF_UTC_NS) if enforce_prewall else as_of_ns
+        for frow in fil_sub.iter_rows(named=True):
+            acc_ns = (
+                _parse_accepted_utc_ns(frow.get("sec_accepted_ns"))
+                if "sec_accepted_ns" in fil_sub.columns
+                else _parse_accepted_utc_ns(frow.get("accepted"))
+            )
+            if acc_ns is None or acc_ns > max_ns_allowed:
+                continue
+            if acc_ns < lookback_ns:
+                continue
+            if max_accepted_ns is None or acc_ns > max_accepted_ns:
+                max_accepted_ns = acc_ns
+            if frow.get("form") is not None:
+                recent_forms.append(str(frow["form"]))
+
+    short_interest_ratio: Decimal | None = None
+    known_from_latest: str | None = None
+    if short_interest_df is not None and short_interest_df.height > 0:
+        si = short_interest_df.filter(
+            (pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase() == sym)
+            & (pl.col("known_from").cast(pl.Utf8) < eff_as_of_iso)
+        )
+        if "settlement" in si.columns:
+            si = si.filter(pl.col("known_from").cast(pl.Utf8) > pl.col("settlement").cast(pl.Utf8))
+        if enforce_prewall:
+            si = si.filter(pl.col("known_from").cast(pl.Utf8) <= eff_cutoff_iso)
+        if si.height > 0:
+            si_latest = si.sort("known_from", descending=True).row(0, named=True)
+            known_from_latest = str(si_latest["known_from"])
+            short_shares_d = _to_clean_decimal_opt(si_latest.get("short_shares"), "short_shares")
+            if (
+                short_shares_d is not None
+                and shares_outstanding is not None
+                and shares_outstanding > _ZERO
+            ):
+                short_interest_ratio = (short_shares_d / shares_outstanding).quantize(
+                    _Q6, rounding=ROUND_HALF_UP
+                )
+
+    short_exempt_ratio: Decimal | None = None
+    if short_volume_df is not None and short_volume_df.height > 0:
+        sv_lookback = max(1, short_vol_lookback_days) * 2
+        sv_start = (eff_as_of_date - timedelta(days=sv_lookback)).isoformat()
+        sv = short_volume_df.filter(
+            (pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase() == sym)
+            & (pl.col("day").cast(pl.Utf8) < eff_as_of_iso)
+            & (pl.col("day").cast(pl.Utf8) >= sv_start)
+        )
+        if enforce_prewall:
+            sv = sv.filter(pl.col("day").cast(pl.Utf8) <= eff_cutoff_iso)
+        if sv.height > 0:
+            sv_daily = (
+                sv.group_by(["day", "symbol"])
+                .agg(
+                    pl.col("short_exempt_volume").cast(pl.Float64).sum().alias("se_vol"),
+                    pl.col("total_volume").cast(pl.Float64).sum().alias("tot_vol"),
+                )
+                .sort("day", descending=True)
+                .head(max(1, short_vol_lookback_days))
+            )
+            se_sum = _to_clean_decimal(sv_daily["se_vol"].sum() or 0.0, "short_exempt_volume")
+            tot_sum = _to_clean_decimal(sv_daily["tot_vol"].sum() or 0.0, "total_volume")
+            if tot_sum > _ZERO:
+                short_exempt_ratio = (se_sum / tot_sum).quantize(_Q6, rounding=ROUND_HALF_UP)
+
+    eff_ref_price = _to_clean_decimal_opt(ref_price, "ref_price")
+    dvol_20d_d: Decimal | None = None
+    if daily_baselines_df is not None and daily_baselines_df.height > 0:
+        db = daily_baselines_df.filter(
+            (pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase() == sym)
+            & (pl.col("trade_date").cast(pl.Utf8) < eff_as_of_iso)
+        )
+        if enforce_prewall:
+            db = db.filter(pl.col("trade_date").cast(pl.Utf8) <= eff_cutoff_iso)
+        if db.height > 0:
+            db_latest = db.sort("trade_date", descending=True).row(0, named=True)
+            raw_dvol_val = db_latest.get("mean_20d_dvol")
+            if raw_dvol_val is None:
+                raw_dvol_val = db_latest.get("raw_dvol")
+            dvol_20d_d = _to_clean_decimal_opt(raw_dvol_val, "dollar_vol_20d_usd")
+            if eff_ref_price is None:
+                raw_px_val = db_latest.get("raw_close")
+                if raw_px_val is None:
+                    raw_px_val = db_latest.get("split_close")
+                eff_ref_price = _to_clean_decimal_opt(raw_px_val, "ref_price")
+
+    fund_profile = compute_fundamental_quality_profile(
+        filer_category=filer_category,
+        entity_type=entity_type,
+        public_float_usd=public_float_usd,
+        shares_outstanding=shares_outstanding,
+        ref_price=eff_ref_price,
+        short_interest_ratio=short_interest_ratio,
+        short_exempt_ratio=short_exempt_ratio,
+        sec_pit_filings_count=len(recent_forms),
+        recent_filing_forms=recent_forms,
+        sec_accepted_ns=max_accepted_ns,
+        known_from_date=known_from_latest,
+        as_of_ns=as_of_ns,
+        as_of_date=eff_as_of_iso,
+        prewall_cutoff_date=prewall_cutoff_date,
+        enforce_prewall=enforce_prewall,
+    )
+    liq_profile = (
+        compute_liquidity_quality_profile(
+            dollar_vol_20d_usd=dvol_20d_d,
+            spread_bps=spread_bps,
+            l1_depth_usd=l1_depth_usd,
+            session=session,
+        )
+        if dvol_20d_d is not None
+        else None
+    )
+    return fund_profile, liq_profile
+
+
 class SymbolPlaybackQualityInput(BaseModel):
-    """Exact-Decimal input for ADR-0040 / ADR-0041 opportunity quality & confidence."""
+    """Exact-Decimal input for ADR-0040 / ADR-0044 opportunity quality & confidence."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -2009,6 +2843,19 @@ class SymbolPlaybackQualityInput(BaseModel):
     research_conviction_score: Decimal = Field(
         default=Decimal("70.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
     )
+    trigger_interval: Literal["1s", "5s", "15s", "1m"] | None = None
+    breaking_point_stage: (
+        Literal["EARLY_IGNITION", "CRITICAL_BREAKOUT", "POST_CRITICAL_CONTINUATION"] | None
+    ) = None
+    volume_impulse_ratio: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    hit_2r_rate: Decimal | None = Field(default=None, ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    session_count: int | None = Field(default=None, ge=0)
+    rule612_boundary_crossed: bool = False
+    fundamental_quality: FundamentalQualityProfile | None = None
+    liquidity_quality: LiquidityQualityProfile | None = None
+    known_from_date: str | None = None
+    sec_accepted_ns: int | None = Field(default=None, gt=0)
+    as_of_date: str | None = None
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
     as_of_ns: int | None = Field(default=None, gt=0)
     enforce_prewall: bool = True
@@ -2022,11 +2869,20 @@ class SymbolPlaybackQualityInput(BaseModel):
 
     @model_validator(mode="after")
     def _validate_pit(self) -> SymbolPlaybackQualityInput:
-        ts_check = self.as_of_ns if self.as_of_ns is not None else PREWALL_CUTOFF_UTC_NS
+        ts_check = resolve_pit_as_of_ns(self.as_of_ns, self.as_of_date)
+        sec_ns = self.sec_accepted_ns
+        if sec_ns is None and self.fundamental_quality is not None:
+            sec_ns = self.fundamental_quality.sec_accepted_ns
+        known_from = self.known_from_date
+        if known_from is None and self.fundamental_quality is not None:
+            known_from = self.fundamental_quality.known_from_date
         validate_pit_timestamps(
             as_of_ns=ts_check,
+            sec_accepted_ns=sec_ns,
             prewall_cutoff_date=self.prewall_cutoff_date,
             enforce_prewall=self.enforce_prewall,
+            as_of_date=self.as_of_date,
+            known_from_date=known_from,
         )
         return self
 
@@ -2040,6 +2896,17 @@ class SymbolOpportunityConfidence(BaseModel):
     side: _risk.Side
     session: str
     symbol_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    fundamental_score: Decimal = Field(
+        default=Decimal("70.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
+    )
+    liquidity_score: Decimal = Field(
+        default=Decimal("70.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
+    )
+    technical_score: Decimal = Field(
+        default=Decimal("70.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
+    )
+    dilution_risk_flag: bool = False
+    disarmed: bool = False
     playback_edge_confidence: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
     early_extreme_volume_confirmed: bool
     opportunity_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
@@ -2068,6 +2935,12 @@ class MaxAutoLeverageDecision(BaseModel):
     side: _risk.Side
     effective_side: _risk.Side
     session: str
+    tier: Literal[
+        "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
+        "STANDARD_CONVICTION",
+        "SCARCE_OR_LOW_CONFIDENCE",
+        "DISARMED",
+    ]
     leverage_tier: Literal[
         "SCARCE_OR_LOW_CONFIDENCE",
         "STANDARD_CONVICTION",
@@ -2076,6 +2949,15 @@ class MaxAutoLeverageDecision(BaseModel):
     leverage_stage: Literal["STAGE1_ETF_PROXY", "STAGE2_VOL_MARGIN", "UNLEVERED_DELEVERED"]
     is_leveraged_or_inverse: bool
     leverage_factor: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    initial_tranche_leverage: Decimal = Field(ge=_ZERO, le=Decimal("1.00"), allow_inf_nan=False)
+    max_permitted_leverage: Decimal = Field(
+        ge=_ZERO, le=DEFAULT_RTH_INTRADAY_MAX_MULT, allow_inf_nan=False
+    )
+    confidence_score: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    symbol_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    fundamental_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    liquidity_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    technical_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
     risk_per_trade_pct: Decimal = Field(ge=_ZERO, le=Decimal("0.0150"), allow_inf_nan=False)
     single_tranche_notional_pct: Decimal = Field(ge=_ZERO, le=Decimal("1.00"), allow_inf_nan=False)
     target_cumulative_notional_mult: Decimal = Field(
@@ -2107,6 +2989,9 @@ class MaxAutoLeverageDecision(BaseModel):
     cost_model: CarryAndDecayCostModel
     base_resolution: AutoLeverageResolution
     reasons: tuple[str, ...]
+
+
+AutoLeverageDecision = MaxAutoLeverageDecision
 
 
 class ExtremeVolumeReconcileInput(BaseModel):
@@ -2211,6 +3096,21 @@ def evaluate_symbol_opportunity_confidence(
         _Q6, rounding=ROUND_HALF_UP
     )
 
+    calibrated_m3_mode = any(
+        (
+            inp.fundamental_quality is not None,
+            inp.liquidity_quality is not None,
+            inp.session_count is not None,
+            inp.breaking_point_stage is not None,
+            inp.trigger_interval is not None,
+            inp.volume_impulse_ratio is not None,
+            inp.hit_2r_rate is not None,
+            inp.rule612_boundary_crossed,
+            inp.known_from_date is not None,
+            inp.as_of_date is not None,
+        )
+    )
+
     shrunk_hit = (
         scarcity_weight * inp.ignition_1r_hit_rate
         + (_ONE - scarcity_weight) * _DEFAULT_PRIOR_HIT_RATE
@@ -2219,12 +3119,38 @@ def evaluate_symbol_opportunity_confidence(
         scarcity_weight * inp.ignition_stop_survival_rate
         + (_ONE - scarcity_weight) * _DEFAULT_PRIOR_SURVIVAL_RATE
     )
-    hit_score = _clamp_decimal((shrunk_hit - Decimal("0.25")) / Decimal("0.40"), _ZERO, _ONE)
-    surv_score = _clamp_decimal((shrunk_surv - Decimal("0.40")) / Decimal("0.50"), _ZERO, _ONE)
-    edge_base = Decimal("0.55") * hit_score + Decimal("0.45") * surv_score
-    playback_edge_confidence = _clamp_decimal(edge_base * interval_coverage, _ZERO, _ONE).quantize(
-        _Q6, rounding=ROUND_HALF_UP
+    if calibrated_m3_mode and inp.hit_2r_rate is not None:
+        shrunk_hit_2r = scarcity_weight * inp.hit_2r_rate + (_ONE - scarcity_weight) * Decimal(
+            "0.18"
+        )
+        hit_1r_comp = _clamp_decimal((shrunk_hit - Decimal("0.22")) / Decimal("0.28"), _ZERO, _ONE)
+        hit_2r_comp = _clamp_decimal(
+            (shrunk_hit_2r - Decimal("0.10")) / Decimal("0.18"), _ZERO, _ONE
+        )
+        surv_comp = _clamp_decimal((shrunk_surv - Decimal("0.12")) / Decimal("0.45"), _ZERO, _ONE)
+        edge_base = (
+            Decimal("0.40") * hit_1r_comp
+            + Decimal("0.35") * hit_2r_comp
+            + Decimal("0.25") * surv_comp
+        )
+    else:
+        hit_score = _clamp_decimal((shrunk_hit - Decimal("0.25")) / Decimal("0.40"), _ZERO, _ONE)
+        surv_score = _clamp_decimal((shrunk_surv - Decimal("0.40")) / Decimal("0.50"), _ZERO, _ONE)
+        edge_base = Decimal("0.55") * hit_score + Decimal("0.45") * surv_score
+
+    session_depth_weight = (
+        _clamp_decimal(Decimal(inp.session_count) / Decimal("250"), Decimal("0.20"), _ONE)
+        if inp.session_count is not None
+        else _ONE
     )
+    apply_depth_penalty = (
+        inp.session_count is not None and inp.session_count < DEFAULT_MIN_SESSIONS_FOR_MAX_LEVERAGE
+    )
+    playback_edge_confidence = _clamp_decimal(
+        edge_base * interval_coverage * (session_depth_weight if apply_depth_penalty else _ONE),
+        _ZERO,
+        _ONE,
+    ).quantize(_Q6, rounding=ROUND_HALF_UP)
 
     abs_move = abs(inp.move_from_open_pct)
     if inp.session == "PRE_MARKET":
@@ -2249,27 +3175,68 @@ def evaluate_symbol_opportunity_confidence(
     else:
         early_extreme_volume_confirmed = False
 
+    if calibrated_m3_mode:
+        if inp.volume_impulse_ratio is not None and inp.volume_impulse_ratio < Decimal("2.5"):
+            early_extreme_volume_confirmed = False
+        elif (
+            inp.session in ("PRE_MARKET", "RTH", "AFTER_HOURS")
+            and inp.breaking_point_stage in ("EARLY_IGNITION", "CRITICAL_BREAKOUT")
+            and inp.volume_impulse_ratio is not None
+            and inp.volume_impulse_ratio >= Decimal("2.5")
+            and inp.mtf_alignment_score >= Decimal("65.0")
+            and Decimal("0.5") <= abs_move <= Decimal("15.0")
+        ):
+            early_extreme_volume_confirmed = True
+
     if early_extreme_volume_confirmed:
         reasons.append("EARLY_EXTREME_VOLUME_CONFIRMED")
 
+    eff_dvol = (
+        inp.liquidity_quality.dollar_vol_20d_usd
+        if inp.liquidity_quality is not None
+        else inp.dollar_vol_usd
+    )
+    eff_spread = (
+        inp.liquidity_quality.spread_bps if inp.liquidity_quality is not None else inp.spread_bps
+    )
     max_spread = Decimal("35.0") if inp.session == "PRE_MARKET" else Decimal("15.0")
-    spread_ok = inp.spread_bps <= max_spread
-    liquidity_ok = inp.dollar_vol_usd >= Decimal("5000000")
+    spread_ok = eff_spread <= max_spread
+    liquidity_ok = eff_dvol >= Decimal("5000000")
     stress_ok = (not inp.crash_detected) and (
         inp.stress_vix_level is None or inp.stress_vix_level < Decimal("25")
     )
     macro_aligned = (inp.side == "LONG" and inp.macro_regime == 1) or (
         inp.side == "SHORT" and inp.macro_regime == -1
     )
+    scarce_sessions = (
+        inp.session_count is not None and inp.session_count < DEFAULT_MIN_SESSIONS_FOR_MAX_LEVERAGE
+    )
     scarcity_penalized = (
         inp.n_ignition_events < DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE
         or inp.intervals_available_count < 3
+        or scarce_sessions
+    )
+
+    dilution_risk_flag = (
+        inp.fundamental_quality.dilution_risk_flag if inp.fundamental_quality is not None else False
+    )
+    l1_depth_thin = (
+        inp.liquidity_quality is not None
+        and inp.liquidity_quality.l1_depth_usd is not None
+        and inp.liquidity_quality.l1_depth_usd < Decimal("25000")
+    )
+    low_playback_edge = (
+        calibrated_m3_mode
+        and inp.n_ignition_events >= DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE
+        and playback_edge_confidence < Decimal("0.15")
     )
 
     if inp.n_ignition_events < DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE:
         reasons.append("SCARCE_IGNITION_EVENTS")
     if inp.intervals_available_count < 3:
         reasons.append("LOW_INTERVAL_COVERAGE")
+    if scarce_sessions:
+        reasons.append("SCARCE_SESSION_COVERAGE")
     if not spread_ok:
         reasons.append("SPREAD_EXCEEDS_LIMIT")
     if not liquidity_ok:
@@ -2282,23 +3249,14 @@ def evaluate_symbol_opportunity_confidence(
         reasons.append("MACRO_REGIME_MISALIGNED")
     if inp.session == "CLOSED":
         reasons.append("SESSION_CLOSED")
-
-    dvol_score = _clamp_decimal(inp.dollar_vol_usd / Decimal("25000000"), _ZERO, _ONE)
-    spread_score = (
-        _clamp_decimal(_ONE - (inp.spread_bps / max_spread), _ZERO, _ONE) if spread_ok else _ZERO
-    )
-    liq_pts = Decimal("20.0") * (Decimal("0.60") * dvol_score + Decimal("0.40") * spread_score)
-    natr_pts = (
-        Decimal("10.0") if Decimal("0.004") <= inp.natr_pct <= Decimal("0.060") else Decimal("5.0")
-    )
-    symbol_quality_score = _clamp_decimal(
-        Decimal("0.35") * inp.research_conviction_score
-        + Decimal("35.0") * playback_edge_confidence
-        + liq_pts
-        + natr_pts,
-        _ZERO,
-        Decimal("100"),
-    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+    if dilution_risk_flag:
+        reasons.append("DILUTION_RISK_FLAGGED")
+    if inp.rule612_boundary_crossed:
+        reasons.append("RULE612_BOUNDARY_CROSSED")
+    if l1_depth_thin:
+        reasons.append("THIN_L1_DEPTH")
+    if low_playback_edge:
+        reasons.append("LOW_PLAYBACK_EDGE_CONFIDENCE")
 
     vol_tod_norm = _clamp_decimal(inp.tod_rvol / Decimal("2.5"), _ZERO, _ONE)
     vol_bvr_norm = _clamp_decimal(inp.bar_vol_ratio / Decimal("3.5"), _ZERO, _ONE)
@@ -2308,32 +3266,186 @@ def evaluate_symbol_opportunity_confidence(
         + Decimal("0.30") * vol_bvr_norm
         + Decimal("0.25") * vol_z_norm
     )
-    if Decimal("1.5") <= abs_move <= Decimal("8.0"):
-        move_pts = Decimal("10.0")
-    elif Decimal("1.0") <= abs_move <= Decimal("12.0"):
-        move_pts = Decimal("7.0")
+
+    if not calibrated_m3_mode:
+        dvol_score = _clamp_decimal(eff_dvol / Decimal("25000000"), _ZERO, _ONE)
+        spread_score = (
+            _clamp_decimal(_ONE - (eff_spread / max_spread), _ZERO, _ONE) if spread_ok else _ZERO
+        )
+        liq_pts = Decimal("20.0") * (Decimal("0.60") * dvol_score + Decimal("0.40") * spread_score)
+        natr_pts = (
+            Decimal("10.0")
+            if Decimal("0.004") <= inp.natr_pct <= Decimal("0.060")
+            else Decimal("5.0")
+        )
+        symbol_quality_score = _clamp_decimal(
+            Decimal("0.35") * inp.research_conviction_score
+            + Decimal("35.0") * playback_edge_confidence
+            + liq_pts
+            + natr_pts,
+            _ZERO,
+            Decimal("100"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+        if Decimal("1.5") <= abs_move <= Decimal("8.0"):
+            move_pts = Decimal("10.0")
+        elif Decimal("1.0") <= abs_move <= Decimal("12.0"):
+            move_pts = Decimal("7.0")
+        else:
+            move_pts = Decimal("2.0")
+
+        opportunity_quality_score = _clamp_decimal(
+            Decimal("0.45") * symbol_quality_score
+            + Decimal("0.25") * inp.mtf_alignment_score
+            + vol_pts
+            + move_pts,
+            _ZERO,
+            Decimal("100"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+        raw_conf = (
+            Decimal("0.40") * playback_edge_confidence
+            + Decimal("0.20") * interval_coverage
+            + Decimal("0.20") * (inp.mtf_alignment_score / Decimal("100"))
+            + Decimal("0.10") * (inp.research_conviction_score / Decimal("100"))
+            + Decimal("0.10")
+            * (Decimal("1.0") if early_extreme_volume_confirmed else Decimal("0.20"))
+        )
+        if (not liquidity_ok) or (not spread_ok) or (not stress_ok) or inp.session == "CLOSED":
+            raw_conf = min(raw_conf * Decimal("0.60"), Decimal("0.45"))
+        confidence_score = _clamp_decimal(raw_conf, _ZERO, _ONE).quantize(
+            _Q6, rounding=ROUND_HALF_UP
+        )
+
+        liquidity_score = _clamp_decimal(
+            (liq_pts / Decimal("20.0")) * Decimal("100"), _ZERO, Decimal("100")
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        fundamental_score = inp.research_conviction_score.quantize(_Q4, rounding=ROUND_HALF_UP)
+        technical_score = _clamp_decimal(
+            Decimal("0.45") * inp.mtf_alignment_score
+            + Decimal("30.0") * playback_edge_confidence
+            + vol_pts * Decimal("1.25"),
+            _ZERO,
+            Decimal("100"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
     else:
-        move_pts = Decimal("2.0")
+        liq_prof = (
+            inp.liquidity_quality
+            if inp.liquidity_quality is not None
+            else compute_liquidity_quality_profile(
+                dollar_vol_20d_usd=eff_dvol,
+                spread_bps=eff_spread,
+                l1_depth_usd=None,
+                session=inp.session,
+            )
+        )
+        liquidity_score = liq_prof.liquidity_quality_score
+        fundamental_score = (
+            inp.fundamental_quality.fundamental_quality_score
+            if inp.fundamental_quality is not None
+            else inp.research_conviction_score.quantize(_Q4, rounding=ROUND_HALF_UP)
+        )
+        eff_impulse = (
+            inp.volume_impulse_ratio if inp.volume_impulse_ratio is not None else inp.bar_vol_ratio
+        )
+        impulse_norm = _clamp_decimal(eff_impulse / Decimal("4.0"), _ZERO, _ONE)
+        vol_pts_30 = Decimal("30.0") * (
+            Decimal("0.30") * vol_tod_norm
+            + Decimal("0.25") * vol_bvr_norm
+            + Decimal("0.20") * vol_z_norm
+            + Decimal("0.25") * impulse_norm
+        )
+        if inp.breaking_point_stage in ("EARLY_IGNITION", "CRITICAL_BREAKOUT"):
+            stage_pts = Decimal("10.0")
+        else:
+            stage_pts = Decimal("6.0")
+        if inp.trigger_interval in ("1s", "5s"):
+            iv_pts = Decimal("5.0")
+        elif inp.trigger_interval == "15s":
+            iv_pts = Decimal("4.0")
+        else:
+            iv_pts = Decimal("3.0")
+        natr_bonus = (
+            Decimal("5.0")
+            if Decimal("0.0010") <= inp.natr_pct <= Decimal("0.060")
+            else Decimal("1.0")
+        )
+        technical_score = _clamp_decimal(
+            Decimal("0.35") * inp.mtf_alignment_score
+            + vol_pts_30
+            + stage_pts
+            + iv_pts
+            + Decimal("20.0") * playback_edge_confidence
+            + natr_bonus,
+            _ZERO,
+            Decimal("100"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
 
-    opportunity_quality_score = _clamp_decimal(
-        Decimal("0.45") * symbol_quality_score
-        + Decimal("0.25") * inp.mtf_alignment_score
-        + vol_pts
-        + move_pts,
-        _ZERO,
-        Decimal("100"),
-    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        dilution_mult = Decimal("0.65") if dilution_risk_flag else _ONE
+        r612_mult = Decimal("0.75") if inp.rule612_boundary_crossed else _ONE
+        raw_symbol_quality = (
+            Decimal("0.35") * fundamental_score
+            + Decimal("0.35") * liquidity_score
+            + Decimal("0.30") * technical_score
+        )
+        symbol_quality_score = _clamp_decimal(
+            raw_symbol_quality * dilution_mult * r612_mult,
+            _ZERO,
+            Decimal("100"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        opportunity_quality_score = _clamp_decimal(
+            Decimal("0.45") * symbol_quality_score
+            + Decimal("0.25") * technical_score
+            + Decimal("0.15") * liquidity_score
+            + Decimal("0.15") * fundamental_score,
+            _ZERO,
+            Decimal("100"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        raw_conf = (
+            Decimal("0.30") * (fundamental_score / Decimal("100"))
+            + Decimal("0.30") * (liquidity_score / Decimal("100"))
+            + Decimal("0.12") * (technical_score / Decimal("100"))
+            + Decimal("0.08") * playback_edge_confidence
+            + Decimal("0.10") * interval_coverage
+            + Decimal("0.10")
+            * (Decimal("1.0") if early_extreme_volume_confirmed else Decimal("0.20"))
+        )
+        if scarce_sessions:
+            raw_conf = min(raw_conf * session_depth_weight, Decimal("0.48"))
+        if (
+            (not liquidity_ok)
+            or (not spread_ok)
+            or (not stress_ok)
+            or inp.session == "CLOSED"
+            or dilution_risk_flag
+            or inp.rule612_boundary_crossed
+            or l1_depth_thin
+            or fundamental_score < Decimal("35")
+            or liquidity_score < Decimal("35")
+            or low_playback_edge
+        ):
+            raw_conf = min(raw_conf * Decimal("0.55"), Decimal("0.42"))
+        confidence_score = _clamp_decimal(raw_conf, _ZERO, _ONE).quantize(
+            _Q6, rounding=ROUND_HALF_UP
+        )
 
-    raw_conf = (
-        Decimal("0.40") * playback_edge_confidence
-        + Decimal("0.20") * interval_coverage
-        + Decimal("0.20") * (inp.mtf_alignment_score / Decimal("100"))
-        + Decimal("0.10") * (inp.research_conviction_score / Decimal("100"))
-        + Decimal("0.10") * (Decimal("1.0") if early_extreme_volume_confirmed else Decimal("0.20"))
+    low_quality_gate = calibrated_m3_mode and (
+        dilution_risk_flag
+        or inp.rule612_boundary_crossed
+        or l1_depth_thin
+        or fundamental_score < Decimal("35")
+        or liquidity_score < Decimal("35")
+        or low_playback_edge
     )
-    if (not liquidity_ok) or (not spread_ok) or (not stress_ok) or inp.session == "CLOSED":
-        raw_conf = min(raw_conf * Decimal("0.60"), Decimal("0.45"))
-    confidence_score = _clamp_decimal(raw_conf, _ZERO, _ONE).quantize(_Q6, rounding=ROUND_HALF_UP)
+    high_quality_gate = (not calibrated_m3_mode) or (
+        fundamental_score >= Decimal("70")
+        and liquidity_score >= Decimal("75")
+        and technical_score >= Decimal("75")
+        and playback_edge_confidence >= Decimal("0.35")
+        and not dilution_risk_flag
+        and not inp.rule612_boundary_crossed
+        and not l1_depth_thin
+    )
 
     if (
         scarcity_penalized
@@ -2341,6 +3453,7 @@ def evaluate_symbol_opportunity_confidence(
         or (not spread_ok)
         or (not stress_ok)
         or inp.session == "CLOSED"
+        or low_quality_gate
         or confidence_score < Decimal("0.50")
     ):
         leverage_tier: Literal[
@@ -2355,6 +3468,7 @@ def evaluate_symbol_opportunity_confidence(
         and (not scarcity_penalized)
         and confidence_score >= DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN
         and opportunity_quality_score >= DEFAULT_MAX_LEVERAGE_QUALITY_MIN
+        and high_quality_gate
         and macro_aligned
         and stress_ok
         and spread_ok
@@ -2366,11 +3480,18 @@ def evaluate_symbol_opportunity_confidence(
         leverage_tier = "STANDARD_CONVICTION"
         reasons.append("STANDARD_CONVICTION_TIER")
 
+    disarmed = (inp.session == "CLOSED") or inp.crash_detected
+
     return SymbolOpportunityConfidence(
         symbol=inp.symbol,
         side=inp.side,
         session=inp.session,
         symbol_quality_score=symbol_quality_score,
+        fundamental_score=fundamental_score,
+        liquidity_score=liquidity_score,
+        technical_score=technical_score,
+        dilution_risk_flag=dilution_risk_flag,
+        disarmed=disarmed,
         playback_edge_confidence=playback_edge_confidence,
         early_extreme_volume_confirmed=early_extreme_volume_confirmed,
         opportunity_quality_score=opportunity_quality_score,
@@ -2464,13 +3585,30 @@ def resolve_quality_confidence_auto_leverage(
         eff_risk_pct = (base_risk_per_trade_pct * Decimal("0.50")).quantize(
             _Q6, rounding=ROUND_HALF_UP
         )
-        eff_notional_pct = min(Decimal("1.00"), (base_max_notional_pct * Decimal("0.50"))).quantize(
-            _Q4, rounding=ROUND_HALF_UP
-        )
+        scarce_cap = _clamp_decimal(
+            Decimal("0.10")
+            + Decimal("0.40")
+            * (
+                Decimal("0.60") * opportunity.confidence_score
+                + Decimal("0.40") * (opportunity.symbol_quality_score / Decimal("100"))
+            ),
+            Decimal("0.10"),
+            Decimal("0.50"),
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        if opportunity.dilution_risk_flag or opportunity.fundamental_score < Decimal("35"):
+            eff_notional_pct = min(
+                Decimal("1.00"),
+                (base_max_notional_pct * Decimal("0.50")),
+                (scarce_cap * Decimal("0.35")).quantize(_Q4, rounding=ROUND_HALF_UP),
+            ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        else:
+            eff_notional_pct = min(
+                Decimal("1.00"), (base_max_notional_pct * Decimal("0.50"))
+            ).quantize(_Q4, rounding=ROUND_HALF_UP)
         arm_house_money_pyramid = False
         arm_rth_pyramid_on_open = False
-        rth_pyramid_target_mult = Decimal("1.00")
-        target_cumulative_notional_mult = Decimal("1.00")
+        rth_pyramid_target_mult = scarce_cap
+        target_cumulative_notional_mult = scarce_cap
         reasons.append("SCARCE_OR_LOW_CONFIDENCE_DERATE_0_5X")
     elif tier == "STANDARD_CONVICTION":
         eff_risk_pct = base_risk_per_trade_pct
@@ -2628,6 +3766,29 @@ def resolve_quality_confidence_auto_leverage(
             blocked_reason = "PROTECTIVE_EXIT_RATE_RESERVE_ONLY"
             sized_shares = 0
 
+    if not entry_allowed:
+        decision_tier: Literal[
+            "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
+            "STANDARD_CONVICTION",
+            "SCARCE_OR_LOW_CONFIDENCE",
+            "DISARMED",
+        ] = "DISARMED"
+        initial_tranche_leverage = Decimal("0.0000")
+        max_permitted_leverage = Decimal("0.0000")
+        arm_house_money_pyramid = False
+        arm_rth_pyramid_on_open = False
+    else:
+        decision_tier = tier
+        actual_notional_pct = (
+            (Decimal(sized_shares) * signal.entry_price / signal.equity_usd).quantize(
+                _Q4, rounding=ROUND_HALF_UP
+            )
+            if sized_shares > 0
+            else Decimal("0.0000")
+        )
+        initial_tranche_leverage = min(Decimal("1.00"), max(_ZERO, actual_notional_pct))
+        max_permitted_leverage = target_cumulative_notional_mult
+
     worst_case_loss_usd = Decimal(sized_shares) * (
         abs(signal.entry_price - stop_price) + signal.entry_price * DEFAULT_PYRAMID_SLIP_BUFFER_PCT
     )
@@ -2643,10 +3804,18 @@ def resolve_quality_confidence_auto_leverage(
         side=signal.side,
         effective_side=base_res.effective_side,
         session=session_norm,
+        tier=decision_tier,
         leverage_tier=tier,
         leverage_stage=base_res.leverage_stage,
         is_leveraged_or_inverse=is_lev,
         leverage_factor=base_res.leverage_factor,
+        initial_tranche_leverage=initial_tranche_leverage,
+        max_permitted_leverage=max_permitted_leverage,
+        confidence_score=opportunity.confidence_score,
+        symbol_quality_score=opportunity.symbol_quality_score,
+        fundamental_score=opportunity.fundamental_score,
+        liquidity_score=opportunity.liquidity_score,
+        technical_score=opportunity.technical_score,
         risk_per_trade_pct=eff_risk_pct,
         single_tranche_notional_pct=eff_notional_pct,
         target_cumulative_notional_mult=target_cumulative_notional_mult,
@@ -3002,6 +4171,7 @@ def evaluate_extreme_volume_reconcile_reverse(
 
 
 __all__ = [
+    "ACTIVE_OFFERING_DILUTION_FORMS",
     "CONVICTION_POTENTIAL_CATEGORIES",
     "DEFAULT_ANNUAL_MARGIN_RATE",
     "DEFAULT_ANNUAL_SHORT_BORROW_RATE",
@@ -3015,6 +4185,7 @@ __all__ = [
     "DEFAULT_MAX_LEVERAGE_QUALITY_MIN",
     "DEFAULT_MAX_MARGIN_LEVERAGE",
     "DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE",
+    "DEFAULT_MIN_SESSIONS_FOR_MAX_LEVERAGE",
     "DEFAULT_PYRAMID_FEE_BUFFER_PCT",
     "DEFAULT_PYRAMID_MAX_SPREAD_BPS",
     "DEFAULT_PYRAMID_SLIP_BUFFER_PCT",
@@ -3024,6 +4195,7 @@ __all__ = [
     "DEFAULT_SCARCITY_PRIOR_STRENGTH",
     "DEFAULT_STANDARD_LONG_MMR",
     "DEFAULT_STANDARD_SHORT_MMR",
+    "DILUTION_SEC_FORMS",
     "FINRA_LONG_MMR_PER_LEVERAGE",
     "FINRA_SHORT_MMR_PER_LEVERAGE",
     "MIN_PROXY_CONVICTION_SCORE",
@@ -3035,6 +4207,7 @@ __all__ = [
     "VERIFIED_LEVERAGED_PROXY_MAP",
     "AccountRegTPositionInput",
     "AssetMarginPolicy",
+    "AutoLeverageDecision",
     "AutoLeverageResolution",
     "BrokerMarginSnapshot",
     "CarryAndDecayCostModel",
@@ -3042,11 +4215,14 @@ __all__ = [
     "ConvictionSignalInput",
     "ConvictionUniverseRank",
     "ConvictionUniverseRankV1",
+    "EarlySecondBreakingPointSignal",
     "ExtremeVolumeReconcileDecision",
     "ExtremeVolumeReconcileInput",
+    "FundamentalQualityProfile",
     "HouseMoneyPyramidInput",
     "HouseMoneyPyramidPlan",
     "LeveragedProxySpec",
+    "LiquidityQualityProfile",
     "MarginAffordabilityDecision",
     "MaxAutoLeverageDecision",
     "RegTCloseTrimPlan",
@@ -3054,7 +4230,11 @@ __all__ = [
     "SymbolPlaybackQualityInput",
     "apply_leverage_costs_to_trade_returns",
     "blend_conviction_and_scanner_score",
+    "build_pit_fundamental_and_liquidity_profiles_from_frames",
     "compute_carry_and_decay_costs",
+    "compute_fundamental_quality_profile",
+    "compute_liquidity_quality_profile",
+    "early_second_signal_to_playback_input",
     "evaluate_broker_margin_affordability",
     "evaluate_extreme_volume_reconcile_reverse",
     "evaluate_house_money_pyramid_tranche",
@@ -3065,6 +4245,7 @@ __all__ = [
     "plan_account_eod_regt_trims",
     "plan_eod_regt_trim",
     "rank_conviction_universe",
+    "resolve_pit_as_of_ns",
     "resolve_quality_confidence_auto_leverage",
     "resolve_two_stage_auto_leverage",
     "to_tv_watchlist_conviction_overlay",

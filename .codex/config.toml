@@ -1,10 +1,12 @@
 # Project-level OpenAI Codex CLI configuration (noesis)
 model = "gpt-6.2-astra"
 model_reasoning_effort = "xhigh"
+service_tier = "ultrafast"
 sandbox_mode = "workspace-write"
 
 [features]
 fast_mode = true
+ultrafast_mode = true
 multi_agent_v2 = true
 memories = true
 goals = true

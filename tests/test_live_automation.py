@@ -3447,7 +3447,7 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
     assert refl["tv_half_auto"]["standby_presets_count"] == 4
     assert refl["tv_half_auto"]["semi_auto_confirmed"] is False
 
-    # FastMCP keeps exact 10 tools and exposes sibling TV sync + admits TV schemas.
+    # FastMCP keeps exact 12 tools and exposes sibling TV sync + admits TV schemas.
     wl_mov = mcp_srv.get_live_watchlist_manifest(
         str(manifests_dir / "live_whole_market_movers_manifest.json")
     )
@@ -3802,7 +3802,7 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
         "tier0.venue_order_handle.exit_reserve_rpm",
     } <= set(tel["otel_metric_names"])
 
-    # 6. FastMCP server: exact 10 tools + ALPACA_PAPER_1000 + coordination + fail-closed LIVE.
+    # 6. FastMCP server: exact 12 tools + ALPACA_PAPER_1000 + coordination + fail-closed LIVE.
     vp_info = mcp_srv.inspect_venue_profile("ALPACA_PAPER_1000", session="PRE_MARKET")
     assert vp_info["allowed"] is True and vp_info["max_rpm"] == 1000
     assert vp_info["order_handle_spec"]["limit_collar_bps"] == 35.0

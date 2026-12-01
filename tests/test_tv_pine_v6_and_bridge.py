@@ -113,6 +113,86 @@ def test_pine_v6_first_hint_screener_plots_and_invariants() -> None:
     assert "(not i_disarm_low_quality_alerts or reg_cooldown_ok)" in reg_src
 
 
+def test_pine_v6_zero_self_invention_upstream_entry_gates() -> None:
+    """Strategies & Omni purge LOSSLESS_TIGHT_SCALP and gate entries on TV upstreams + dec_gate."""
+    for p in sorted(PINE_DIR.glob("*.pine")):
+        txt = p.read_text(encoding="utf-8")
+        assert "LOSSLESS_TIGHT_SCALP" not in txt, p.name
+        assert "long_tight_scalp" not in txt, p.name
+        assert "short_tight_scalp" not in txt, p.name
+
+    strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
+    assert "UPSTREAM_TR_VWAP_MOMENTUM" in strat_src
+    assert "ta.supertrend(" in strat_src
+    assert "tvtr.calcRatingAll()" in strat_src
+    assert 'i_exec_mode        = input.string("OVERLAY_TELEMETRY_ONLY"' in strat_src
+    assert "i_min_rr_vwap_tp      = input.float(1.5," in strat_src
+    assert "OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]" in strat_src
+    assert "STRATEGY_RESEARCH [RESEARCH_NOT_PROMOTED]" in strat_src
+    # tv_rating_all & dec_gate_ok must mechanically gate strategy.entry(...), not just alert().
+    assert "tv_rating_long_ok  = tv_rating_all >= 0.1" in strat_src
+    assert "tv_rating_short_ok = tv_rating_all <= -0.1" in strat_src
+    assert "bool  tv_gate_long      = not i_req_tv_rating or tv_rating_long_ok" in strat_src
+    assert "bool  tv_gate_short     = not i_req_tv_rating or tv_rating_short_ok" in strat_src
+    assert "bool  strat_dec_gate_ok = not i_disarm_low_quality_alerts or dec_gate_ok" in strat_src
+    assert 'bool  strat_orders_enabled = i_exec_mode == "STRATEGY_RESEARCH_PAPER_ONLY"' in strat_src
+    assert (
+        "bool can_signal_long  = eff_signal == 1  and tv_gate_long  "
+        "and htf_long_ok  and strat_dec_gate_ok" in strat_src
+    )
+    assert (
+        "bool can_signal_short = eff_signal == -1 and can_direct_short "
+        "and tv_gate_short and htf_short_ok and strat_dec_gate_ok" in strat_src
+    )
+    assert "bool can_enter_long   = strat_orders_enabled and can_signal_long" in strat_src
+    assert "bool can_enter_short  = strat_orders_enabled and can_signal_short" in strat_src
+    assert re.search(r"if\s+can_enter_long\b[\s\S]{1,400}strategy\.entry\(\"T0_LONG\"", strat_src)
+    assert re.search(
+        r"else\s+if\s+can_enter_short\b[\s\S]{1,400}strategy\.entry\(\"T0_SHORT\"", strat_src
+    )
+    assert "cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf" in strat_src
+    assert 'comment="VWAP_RECONCILE_TP"' in strat_src
+    assert 'comment="RTH_EOD_RECONCILE_FLAT"' in strat_src
+
+    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    assert "UPSTREAM_TR_VWAP_MOMENTUM" in omni_src
+    assert "ta.supertrend(" in omni_src
+    assert "i_min_rr_vwap_tp      = input.float(1.5," in omni_src
+    assert "OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]" in omni_src
+    assert "tv_gate_long" in omni_src and "alert_disarm_ok" in omni_src
+    assert "vwap_reconcile_tp" in omni_src and "rth_eod_reconcile" in omni_src
+    assert "cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf" in omni_src
+
+
+def test_pine_v6_builtins_match_osi_pinescript_mcp_catalog() -> None:
+    """When TIER0_PINE_V6_FUNCTIONS_JSON is set (just pine-ci), validate every Pine builtin."""
+    catalog_env = os.environ.get("TIER0_PINE_V6_FUNCTIONS_JSON", "").strip()
+    if not catalog_env:
+        pytest.skip("TIER0_PINE_V6_FUNCTIONS_JSON unset (verified cleanly inside just pine-ci)")
+    catalog_path = Path(catalog_env)
+    assert catalog_path.is_file(), f"Missing MIT pinescript-mcp catalog: {catalog_path}"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    funcs = set(catalog["functions"])
+    namespaces = sorted((str(x) for x in catalog["namespaces"]), key=len, reverse=True)
+    ns_pat = "|".join(re.escape(ns) for ns in namespaces)
+    call_re = re.compile(rf"(?<![A-Za-z0-9_.])((?:{ns_pat})\.[A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+    missing_by_file: dict[str, list[str]] = {}
+    checked_total = 0
+    for pine_path in sorted(PINE_DIR.glob("*.pine")):
+        stripped = "\n".join(
+            line.split("//", 1)[0] for line in pine_path.read_text(encoding="utf-8").splitlines()
+        )
+        calls = sorted(set(call_re.findall(stripped)))
+        assert calls, f"No builtin calls extracted from {pine_path.name}"
+        checked_total += len(calls)
+        bad = [c for c in calls if c not in funcs]
+        if bad:
+            missing_by_file[pine_path.name] = bad
+    assert checked_total >= 50
+    assert missing_by_file == {}, f"Unknown Pine v6 builtins: {missing_by_file}"
+
+
 def test_pine_v6_mtf_1m_to_1d_sync_hud() -> None:
     """Both Omni and Market Regime scripts render causal 1m/5m/15m/1h/1D MTF sync HUD rows."""
     for name in ("tier0_omni_sota_24x5.pine", "tier0_market_regime.pine"):

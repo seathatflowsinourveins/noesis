@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""Tracked Pydantic v2 SOTA Multi-Runtime Tracking & GitHub Automation Manifest builder.
+
+Generates and validates `sota_multi_runtime_tracking_manifest.json`
+(`tier0.sota-multi-runtime-tracking.v1`), unifying:
+- Canonical SOTA frontier model & upstream framework policy across all 8 runtimes
+- Canonical repo manifest inventory (`ARCHITECTURE_MANIFEST`, `LLM_HARNESS_MANIFEST`, etc.)
+- GitHub Actions workflow & `protect-main` ruleset audit
+- Multi-runtime convergence & parity audit (`scripts/run_multi_runtime_convergence.py`)
+- Live/optional Orca fleet & tab manifest inspection (offline-safe & secret-redacted)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+import uuid
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.orca_account_failover import _resolve_orca_executable  # noqa: E402
+from scripts.run_multi_runtime_convergence import (  # noqa: E402
+    _build_cli_json_summary,
+    run_convergence_audit,
+)
+from scripts.sync_manifest import EXPECTED_RISK_SHA256  # noqa: E402
+
+SCHEMA_VERSION = "tier0.sota-multi-runtime-tracking.v1"
+_DEFAULT_DATA_ROOT = Path(
+    os.environ.get("TIER0_DATA_ROOT", "").strip()
+    or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
+)
+DEFAULT_OUTPUT_PATH = _DEFAULT_DATA_ROOT / "manifests" / "sota_multi_runtime_tracking_manifest.json"
+DEFAULT_TAB_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_sota_codex_tab_manifest.json"
+
+CANONICAL_REPO_MANIFESTS: tuple[str, ...] = (
+    "ARCHITECTURE_MANIFEST.json",
+    "LLM_HARNESS_MANIFEST.json",
+    "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
+    "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
+    "UPSTREAM_SKILLS_LOCK.json",
+)
+
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SECRET_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("age_secret_key", re.compile(r"AGE-SECRET-KEY-[A-Z0-9]+")),
+    ("api_sk_token", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    (
+        "github_pat_token",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
+    ("orca_pair_uri", re.compile(r"orca://pair\b", re.IGNORECASE)),
+    ("auth_token_field", re.compile(r'"authToken"\s*:|authToken=')),
+    ("alpaca_plaintext_key", re.compile(r"\b(?:PK|AK)[0-9A-Z]{16,28}\b")),
+    ("raw_email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+)
+
+
+class SotaModelPolicyEntryV1(BaseModel):
+    """Canonical frontier model, reasoning effort & upstream framework entry per runtime."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runtime: str
+    family: str
+    canonical_model: str
+    allowed_models: list[str] = Field(min_length=1)
+    reasoning_effort: Literal["low", "medium", "high", "xhigh"]
+    service_tier: str
+    framework: str
+    framework_version: str
+    zero_bypass_flags: Literal[True] = True
+
+
+class RepoManifestRecordV1(BaseModel):
+    """Inventory record for a tracked canonical repository JSON manifest."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    present: bool
+    valid_json: bool
+    schema_version: str | None = None
+    sha256: str | None = None
+    bytes: int = 0
+
+
+class WorkflowAuditRecordV1(BaseModel):
+    """Structural security & SHA-pinning audit summary for one GitHub Actions workflow."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file: str
+    name: str
+    triggers: list[str]
+    sha_pinned_actions_count: int
+    unpinned_actions: list[str]
+    top_level_permissions_empty: bool
+
+
+class OrcaTabRecordV1(BaseModel):
+    """Validated Orca SOTA tab execution record loaded from tab manifest when present."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str
+    terminal_handle: str
+    worktree: str
+    pr: int | None = None
+    framework: str
+    model: str = "gpt-6.2-astra"
+    sandbox: str
+    effort: str
+    bound_skills: list[str] = Field(default_factory=list)
+    output_artifact: str
+    status: str
+
+
+class SotaMultiRuntimeTrackingManifestV1(BaseModel):
+    """Top-level schema for `tier0.sota-multi-runtime-tracking.v1`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["tier0.sota-multi-runtime-tracking.v1"]
+    generated_at_utc: str
+    mode: Literal["offline", "live"]
+    repo_root: str
+    git_head_sha: str
+    risk_kernel_sha256: str
+    risk_kernel_ok: bool
+    live_execution_enabled: bool
+    sota_model_policy: dict[str, SotaModelPolicyEntryV1]
+    tracked_repo_manifests: list[RepoManifestRecordV1]
+    github_automation: dict[str, Any]
+    convergence_audit: dict[str, Any]
+    orca_fleet: dict[str, Any]
+    sota_policy_violations: list[str]
+    ok: bool
+
+
+def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
+    """Return canonical SOTA frontier model & upstream framework policy for all 8 runtimes."""
+    return {
+        "claude_code": SotaModelPolicyEntryV1(
+            runtime="claude_code",
+            family="anthropic",
+            canonical_model="claude-fable-5-2",
+            allowed_models=["claude-fable-5-2", "opus", "opusplan"],
+            reasoning_effort="xhigh",
+            service_tier="oauth-or-banked-sota",
+            framework="oh-my-claudecode",
+            framework_version="5.8.9",
+        ),
+        "codex": SotaModelPolicyEntryV1(
+            runtime="codex",
+            family="openai",
+            canonical_model="gpt-6.2-astra",
+            allowed_models=["gpt-6.2-astra"],
+            reasoning_effort="xhigh",
+            service_tier="ultrafast-or-priority",
+            framework="oh-my-codex",
+            framework_version="0.22.29",
+        ),
+        "antigravity": SotaModelPolicyEntryV1(
+            runtime="antigravity",
+            family="google",
+            canonical_model="gemini-sota",
+            allowed_models=["gemini-sota", "gemini-4-neon"],
+            reasoning_effort="xhigh",
+            service_tier="native-swarm",
+            framework="antigravity",
+            framework_version="1.5.20",
+        ),
+        "gemini_cli": SotaModelPolicyEntryV1(
+            runtime="gemini_cli",
+            family="google",
+            canonical_model="gemini-sota",
+            allowed_models=["gemini-sota"],
+            reasoning_effort="high",
+            service_tier="native-oauth",
+            framework="gemini-cli",
+            framework_version="0.71.1",
+        ),
+        "opencode": SotaModelPolicyEntryV1(
+            runtime="opencode",
+            family="multi-family-omniroute",
+            canonical_model="omniroute/auto/best-coding",
+            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            reasoning_effort="high",
+            service_tier="loopback-omniroute",
+            framework="opencode-v2",
+            framework_version="2.4.2",
+        ),
+        "omp": SotaModelPolicyEntryV1(
+            runtime="omp",
+            family="multi-family-omniroute",
+            canonical_model="omniroute/auto/best-coding",
+            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            reasoning_effort="xhigh",
+            service_tier="loopback-omniroute",
+            framework="oh-my-pi",
+            framework_version="19.3.0",
+        ),
+        "pi": SotaModelPolicyEntryV1(
+            runtime="pi",
+            family="multi-family-omniroute",
+            canonical_model="omniroute/auto/best-coding",
+            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            reasoning_effort="high",
+            service_tier="loopback-omniroute",
+            framework="pi",
+            framework_version="1.7.0",
+        ),
+        "orca": SotaModelPolicyEntryV1(
+            runtime="orca",
+            family="orchestration",
+            canonical_model="multi-runtime",
+            allowed_models=["multi-runtime"],
+            reasoning_effort="xhigh",
+            service_tier="wsl-serve-6768-plus-isolated-gui",
+            framework="orca",
+            framework_version="1.4.281",
+        ),
+    }
+
+
+def assert_no_secret_leaks(serialized_text: str) -> None:
+    """Fail closed if serialized output matches any secret, token, pair URI, or raw email."""
+    for label, pattern in _SECRET_LEAK_PATTERNS:
+        if pattern.search(serialized_text):
+            raise ValueError(f"Secret-redaction guard blocked potential leak pattern: {label}")
+
+
+def _resolve_git_head_sha(repo_root: Path) -> str:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return "unknown"
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [git_bin, "-c", f"safe.directory={repo_root.as_posix()}", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        sha = proc.stdout.strip()
+        return sha if proc.returncode == 0 and _FULL_SHA_RE.fullmatch(sha) else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _collect_repo_manifests(repo_root: Path) -> list[RepoManifestRecordV1]:
+    records: list[RepoManifestRecordV1] = []
+    for rel_path in CANONICAL_REPO_MANIFESTS:
+        path = repo_root / rel_path
+        if not path.is_file():
+            records.append(
+                RepoManifestRecordV1(
+                    path=rel_path,
+                    present=False,
+                    valid_json=False,
+                    schema_version=None,
+                    sha256=None,
+                    bytes=0,
+                )
+            )
+            continue
+        raw = path.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        valid_json = False
+        schema_ver: str | None = None
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            if isinstance(doc, Mapping):
+                valid_json = True
+                raw_sv = doc.get("schema_version")
+                schema_ver = str(raw_sv) if isinstance(raw_sv, str) else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        records.append(
+            RepoManifestRecordV1(
+                path=rel_path,
+                present=True,
+                valid_json=valid_json,
+                schema_version=schema_ver,
+                sha256=sha,
+                bytes=len(raw),
+            )
+        )
+    return records
+
+
+def _collect_workflow_uses(doc: Mapping[str, Any]) -> list[str]:
+    refs: list[str] = []
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return refs
+    for job in jobs.values():
+        if not isinstance(job, Mapping):
+            continue
+        if isinstance(job.get("uses"), str):
+            refs.append(job["uses"])
+        steps = job.get("steps")
+        if isinstance(steps, Sequence):
+            for step in steps:
+                if isinstance(step, Mapping) and isinstance(step.get("uses"), str):
+                    refs.append(step["uses"])
+    return refs
+
+
+def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
+    if isinstance(raw_on, str):
+        return [raw_on]
+    if isinstance(raw_on, Sequence) and not isinstance(raw_on, str):
+        return sorted(str(item) for item in raw_on)
+    if isinstance(raw_on, Mapping):
+        return sorted(str(k) for k in raw_on)
+    return []
+
+
+def _audit_github_automation(
+    repo_root: Path,
+    *,
+    offline: bool,
+) -> tuple[dict[str, Any], list[str]]:
+    workflows_dir = repo_root / ".github" / "workflows"
+    ruleset_path = repo_root / ".github" / "rulesets" / "protect-main.json"
+    violations: list[str] = []
+    records: list[WorkflowAuditRecordV1] = []
+    workflow_texts: dict[str, str] = {}
+
+    workflow_docs: dict[str, dict[str, Any]] = {}
+
+    if not workflows_dir.is_dir():
+        violations.append("missing_github_workflows_dir")
+    else:
+        for wf_path in sorted(workflows_dir.glob("*.y*ml")):
+            raw_text = wf_path.read_text(encoding="utf-8")
+            workflow_texts[wf_path.name] = raw_text
+            try:
+                loaded = yaml.safe_load(raw_text)
+            except yaml.YAMLError as exc:
+                violations.append(f"invalid_workflow_yaml:{wf_path.name}:{exc}")
+                continue
+            if not isinstance(loaded, dict):
+                violations.append(f"non_mapping_workflow:{wf_path.name}")
+                continue
+            raw_on = loaded.pop(True, loaded.get("on"))
+            loaded["on"] = raw_on
+            workflow_docs[wf_path.name] = loaded
+            triggers = _normalize_workflow_triggers(raw_on)
+            top_perms_empty = loaded.get("permissions") == {}
+            if not top_perms_empty:
+                violations.append(f"workflow_permissions_not_empty:{wf_path.name}")
+            pinned = 0
+            unpinned: list[str] = []
+            for ref in _collect_workflow_uses(loaded):
+                if ref.startswith("./"):
+                    continue
+                _action, _, rev = ref.partition("@")
+                if _FULL_SHA_RE.fullmatch(rev):
+                    pinned += 1
+                else:
+                    unpinned.append(ref)
+            if unpinned:
+                violations.append(f"workflow_unpinned_actions:{wf_path.name}:{unpinned}")
+            records.append(
+                WorkflowAuditRecordV1(
+                    file=wf_path.name,
+                    name=str(loaded.get("name") or wf_path.stem),
+                    triggers=triggers,
+                    sha_pinned_actions_count=pinned,
+                    unpinned_actions=unpinned,
+                    top_level_permissions_empty=top_perms_empty,
+                )
+            )
+
+    multi_model_txt = workflow_texts.get("multi-model-sota.yml", "")
+    multi_model_doc = workflow_docs.get("multi-model-sota.yml")
+    if not multi_model_txt or not isinstance(multi_model_doc, Mapping):
+        violations.append("missing_workflow:multi-model-sota.yml")
+    else:
+        if "GEMINI_API_KEY" in multi_model_txt:
+            violations.append("forbidden_secret_in_workflow:GEMINI_API_KEY")
+        mm_on = multi_model_doc.get("on")
+        dispatch = mm_on.get("workflow_dispatch") if isinstance(mm_on, Mapping) else None
+        mm_inputs = dispatch.get("inputs") if isinstance(dispatch, Mapping) else None
+        effort_cfg = mm_inputs.get("effort") if isinstance(mm_inputs, Mapping) else None
+        if not isinstance(effort_cfg, Mapping) or effort_cfg.get("default") != "xhigh":
+            violations.append("multi_model_workflow_missing_xhigh_effort_default")
+        mm_jobs = multi_model_doc.get("jobs")
+        codex_job = (
+            mm_jobs.get("codex-omniroute-or-openai") if isinstance(mm_jobs, Mapping) else None
+        )
+        codex_steps = codex_job.get("steps") if isinstance(codex_job, Mapping) else None
+        auth_run = ""
+        direct_model_expr = ""
+        omni_endpoint_expr = ""
+        if isinstance(codex_steps, Sequence):
+            for step in codex_steps:
+                if not isinstance(step, Mapping):
+                    continue
+                if step.get("id") == "auth-check":
+                    auth_run = str(step.get("run") or "")
+                uses_val = str(step.get("uses") or "")
+                with_map = step.get("with") if isinstance(step.get("with"), Mapping) else {}
+                step_name = str(step.get("name") or "")
+                if uses_val.startswith("openai/codex-action@") and "Direct OpenAI" in step_name:
+                    direct_model_expr = str(with_map.get("model") or "")
+                if uses_val.startswith("openai/codex-action@") and "OmniRoute" in step_name:
+                    omni_endpoint_expr = str(with_map.get("responses-api-endpoint") or "")
+        if "MODEL_INPUT:-gpt-6.2-astra" not in auth_run or (
+            "gpt-6.2-astra" not in direct_model_expr
+            and "steps.auth-check.outputs.codex_direct_model" not in direct_model_expr
+        ):
+            violations.append("multi_model_workflow_missing_sota_codex_default:gpt-6.2-astra")
+        if "secrets.OMNIROUTE_BASE_URL" not in omni_endpoint_expr:
+            violations.append("multi_model_workflow_missing_codex_responses_api_endpoint")
+
+    if "compounding-sota-audit.yml" not in workflow_texts:
+        violations.append("missing_workflow:compounding-sota-audit.yml")
+
+    ruleset_present = ruleset_path.is_file()
+    ruleset_active_ok = False
+    if not ruleset_present:
+        violations.append("missing_protect_main_ruleset_snapshot")
+    else:
+        try:
+            ruleset_doc = json.loads(ruleset_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            ruleset_doc = None
+            violations.append(f"invalid_protect_main_ruleset_json:{exc}")
+        if isinstance(ruleset_doc, Mapping):
+            rules_list = ruleset_doc.get("rules")
+            rule_map = (
+                {
+                    str(r.get("type")): r.get("parameters") or {}
+                    for r in rules_list
+                    if isinstance(r, Mapping) and r.get("type")
+                }
+                if isinstance(rules_list, list)
+                else {}
+            )
+            req_checks = rule_map.get("required_status_checks")
+            strict_policy = (
+                isinstance(req_checks, Mapping)
+                and req_checks.get("strict_required_status_checks_policy") is True
+            )
+            ruleset_active_ok = (
+                ruleset_doc.get("name") == "protect-main"
+                and ruleset_doc.get("target") == "branch"
+                and ruleset_doc.get("enforcement") == "active"
+                and ruleset_doc.get("bypass_actors") == []
+                and "pull_request" in rule_map
+                and strict_policy
+            )
+            if not ruleset_active_ok:
+                violations.append("protect_main_ruleset_not_active_or_strict")
+
+    open_prs: list[dict[str, Any]] = []
+    open_prs_probe: dict[str, Any]
+    if offline:
+        open_prs_probe = {"skipped": True, "ok": True, "open_prs": [], "error": None}
+    else:
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            open_prs_probe = {
+                "skipped": False,
+                "ok": False,
+                "open_prs": [],
+                "error": "gh_cli_missing",
+            }
+        else:
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    [
+                        gh_bin,
+                        "pr",
+                        "list",
+                        "--state",
+                        "open",
+                        "--json",
+                        "number,title,headRefName,mergeStateStatus",
+                    ],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=8,
+                )
+                if proc.returncode != 0:
+                    err_msg = (proc.stderr or proc.stdout or f"exit={proc.returncode}").strip()
+                    open_prs_probe = {
+                        "skipped": False,
+                        "ok": False,
+                        "open_prs": [],
+                        "error": err_msg[:200],
+                    }
+                else:
+                    parsed_prs = json.loads(proc.stdout or "[]")
+                    if not isinstance(parsed_prs, list):
+                        open_prs_probe = {
+                            "skipped": False,
+                            "ok": False,
+                            "open_prs": [],
+                            "error": "unexpected_gh_pr_list_payload",
+                        }
+                    else:
+                        for pr in parsed_prs:
+                            if isinstance(pr, Mapping) and "number" in pr:
+                                open_prs.append(
+                                    {
+                                        "number": int(pr["number"]),
+                                        "title": str(pr.get("title") or ""),
+                                        "headRefName": str(pr.get("headRefName") or ""),
+                                        "mergeStateStatus": str(pr.get("mergeStateStatus") or ""),
+                                    }
+                                )
+                        open_prs_probe = {
+                            "skipped": False,
+                            "ok": True,
+                            "open_prs": open_prs,
+                            "error": None,
+                        }
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError) as exc:
+                open_prs_probe = {
+                    "skipped": False,
+                    "ok": False,
+                    "open_prs": [],
+                    "error": str(exc),
+                }
+
+    return (
+        {
+            "workflows_count": len(records),
+            "workflows": [rec.model_dump() for rec in records],
+            "protect_main_ruleset_present": ruleset_present,
+            "protect_main_ruleset_active_ok": ruleset_active_ok,
+            "open_prs_probe": open_prs_probe,
+        },
+        violations,
+    )
+
+
+def _probe_orca_fleet(
+    *,
+    offline: bool,
+    tab_manifest_path: Path | None,
+) -> dict[str, Any]:
+    if offline:
+        return {"skipped": True}
+
+    status_info: dict[str, Any] = {"reachable": False}
+    worktrees_safe: list[dict[str, Any]] = []
+    try:
+        orca_bin = _resolve_orca_executable()
+    except FileNotFoundError as exc:
+        orca_bin = None
+        status_info = {"reachable": False, "error": str(exc)}
+
+    if orca_bin is not None:
+        try:
+            st_proc = subprocess.run(  # noqa: S603
+                [orca_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+            if st_proc.returncode == 0:
+                st_doc = json.loads(st_proc.stdout)
+                res = st_doc.get("result") if isinstance(st_doc, Mapping) else {}
+                if isinstance(res, Mapping):
+                    status_info = {
+                        "reachable": bool(st_doc.get("ok")),
+                        "appVersion": res.get("appVersion"),
+                        "desktopWindowStatus": res.get("desktopWindowStatus"),
+                        "runtimeId": res.get("runtimeId"),
+                        "capabilities": res.get("capabilities"),
+                    }
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            status_info = {"reachable": False, "error": str(exc)}
+
+        worktrees_probe_ok = False
+        worktrees_error: str | None = None
+        try:
+            wt_proc = subprocess.run(  # noqa: S603
+                [orca_bin, "worktree", "list", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=8,
+            )
+            if wt_proc.returncode != 0:
+                worktrees_error = f"exit={wt_proc.returncode}"
+            else:
+                wt_raw = json.loads(wt_proc.stdout)
+                items: Any = None
+                if isinstance(wt_raw, list):
+                    items = wt_raw
+                elif isinstance(wt_raw, Mapping):
+                    res_map = wt_raw.get("result")
+                    if isinstance(res_map, Mapping) and isinstance(res_map.get("worktrees"), list):
+                        items = res_map["worktrees"]
+                    elif isinstance(wt_raw.get("worktrees"), list):
+                        items = wt_raw["worktrees"]
+                if isinstance(items, list):
+                    worktrees_probe_ok = True
+                    for item in items:
+                        if not isinstance(item, Mapping):
+                            continue
+                        worktrees_safe.append(
+                            {
+                                "name": item.get("displayName") or item.get("name"),
+                                "branch": item.get("branch"),
+                                "status": item.get("status"),
+                                "path": item.get("path"),
+                            }
+                        )
+                else:
+                    worktrees_error = "unexpected_worktree_list_shape"
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            worktrees_error = str(exc)
+    else:
+        worktrees_probe_ok = False
+        worktrees_error = status_info.get("error") or "orca_binary_missing"
+
+    validated_tabs: list[dict[str, Any]] = []
+    tab_manifest_present = False
+    tab_manifest_ok = True
+    tab_errors: list[str] = []
+    if tab_manifest_path is not None and tab_manifest_path.is_file():
+        tab_manifest_present = True
+        try:
+            tab_doc = json.loads(tab_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            tab_manifest_ok = False
+            tab_errors.append(f"tab_manifest_json_error:{exc}")
+            tab_doc = None
+        if isinstance(tab_doc, Mapping):
+            raw_tabs = tab_doc.get("tabs")
+            if not isinstance(raw_tabs, list):
+                tab_manifest_ok = False
+                tab_errors.append("tab_manifest_missing_tabs_list")
+            else:
+                for idx, raw_tab in enumerate(raw_tabs):
+                    if not isinstance(raw_tab, Mapping):
+                        tab_manifest_ok = False
+                        tab_errors.append(f"tab[{idx}]:not_mapping")
+                        continue
+                    try:
+                        validated_tabs.append(OrcaTabRecordV1(**dict(raw_tab)).model_dump())
+                    except Exception as exc:  # noqa: BLE001
+                        tab_manifest_ok = False
+                        tab_errors.append(f"tab[{idx}]:{exc}")
+        elif tab_doc is not None:
+            tab_manifest_ok = False
+            tab_errors.append("tab_manifest_not_mapping")
+
+    return {
+        "skipped": False,
+        "status": status_info,
+        "worktrees_ok": worktrees_probe_ok,
+        "worktrees_error": worktrees_error,
+        "worktrees_count": len(worktrees_safe),
+        "worktrees": worktrees_safe,
+        "tab_manifest_present": tab_manifest_present,
+        "tab_manifest_ok": tab_manifest_ok,
+        "tab_errors": tab_errors,
+        "tabs_count": len(validated_tabs),
+        "tabs": validated_tabs,
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _inspect_live_execution_flags(repo_root: Path) -> tuple[bool, list[str]]:
+    """Inspect canonical manifests to confirm `live_execution_enabled` stays False."""
+    observed_any_true = False
+    flag_violations: list[str] = []
+
+    arch_path = repo_root / "ARCHITECTURE_MANIFEST.json"
+    if arch_path.is_file():
+        try:
+            arch_doc = json.loads(arch_path.read_text(encoding="utf-8"))
+            if isinstance(arch_doc, Mapping) and arch_doc.get("live_execution_enabled") is True:
+                observed_any_true = True
+                flag_violations.append("live_execution_enabled_true:ARCHITECTURE_MANIFEST.json")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    llm_path = repo_root / "LLM_HARNESS_MANIFEST.json"
+    if llm_path.is_file():
+        try:
+            llm_doc = json.loads(llm_path.read_text(encoding="utf-8"))
+            lanes = llm_doc.get("compounding_lanes") if isinstance(llm_doc, Mapping) else None
+            if isinstance(lanes, Mapping):
+                tv_lane = lanes.get("half-auto-tv")
+                if isinstance(tv_lane, Mapping) and tv_lane.get("live_execution_enabled") is True:
+                    observed_any_true = True
+                    flag_violations.append("live_execution_enabled_true:LLM_HARNESS_MANIFEST.tv")
+                live_lane = lanes.get("live")
+                adr_tiers = (
+                    live_lane.get("adr_0029_tiers") if isinstance(live_lane, Mapping) else None
+                )
+                if (
+                    isinstance(adr_tiers, Mapping)
+                    and adr_tiers.get("live_execution_enabled_default") is True
+                ):
+                    observed_any_true = True
+                    flag_violations.append("live_execution_enabled_true:LLM_HARNESS_MANIFEST.live")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return observed_any_true, flag_violations
+
+
+def build_sota_tracking_manifest(
+    *,
+    repo_root: Path = REPO_ROOT,
+    offline: bool = False,
+    output_path: Path | None = None,
+    tab_manifest_path: Path | None = DEFAULT_TAB_MANIFEST_PATH,
+) -> dict[str, Any]:
+    """Build, validate, redact-check, and optionally atomically write the tracking manifest."""
+    violations: list[str] = []
+
+    risk_path = repo_root / "src" / "tier0_sota" / "risk.py"
+    risk_sha = hashlib.sha256(risk_path.read_bytes()).hexdigest() if risk_path.is_file() else ""
+    risk_ok = risk_sha == EXPECTED_RISK_SHA256
+    if not risk_ok:
+        violations.append(f"risk_kernel_sha256_mismatch:{risk_sha}")
+
+    live_exec_enabled, live_flag_violations = _inspect_live_execution_flags(repo_root)
+    violations.extend(live_flag_violations)
+
+    repo_manifests = _collect_repo_manifests(repo_root)
+    for rec in repo_manifests:
+        if not rec.present:
+            violations.append(f"missing_repo_manifest:{rec.path}")
+        elif not rec.valid_json:
+            violations.append(f"invalid_repo_manifest_json:{rec.path}")
+
+    codex_cfg_path = repo_root / ".codex" / "config.toml"
+    if not codex_cfg_path.is_file():
+        violations.append("missing_codex_config")
+    else:
+        try:
+            codex_cfg = tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as exc:
+            codex_cfg = {}
+            violations.append(f"invalid_codex_config:{exc}")
+        if codex_cfg.get("model") != "gpt-6.2-astra":
+            violations.append(f"codex_model_not_sota:{codex_cfg.get('model')!r}")
+        if codex_cfg.get("model_reasoning_effort") != "xhigh":
+            violations.append(f"codex_effort_not_xhigh:{codex_cfg.get('model_reasoning_effort')!r}")
+        features = codex_cfg.get("features")
+        if not isinstance(features, Mapping) or not (
+            features.get("fast_mode") is True or features.get("ultrafast_mode") is True
+        ):
+            violations.append("codex_fast_or_ultrafast_mode_disabled")
+
+    gh_audit, gh_violations = _audit_github_automation(repo_root, offline=offline)
+    violations.extend(gh_violations)
+
+    conv_report = run_convergence_audit(repo_root=repo_root, offline=offline, output_path=None)
+    conv_summary = _build_cli_json_summary(conv_report, offline=offline)
+    if not conv_report.get("ok"):
+        violations.append(f"convergence_audit_failed:{conv_report.get('errors')}")
+    if not offline:
+        host_drift_items = (conv_report.get("host_probes") or {}).get("drift_items") or []
+        for drift_item in host_drift_items:
+            violations.append(f"convergence_host_drift:{drift_item}")
+
+    orca_fleet = _probe_orca_fleet(offline=offline, tab_manifest_path=tab_manifest_path)
+    if (
+        not offline
+        and orca_fleet.get("tab_manifest_present")
+        and not orca_fleet.get("tab_manifest_ok")
+    ):
+        for tab_err in orca_fleet.get("tab_errors") or []:
+            violations.append(f"orca_tab_manifest_error:{tab_err}")
+
+    model_policy = canonical_sota_model_policy()
+    manifest_model = SotaMultiRuntimeTrackingManifestV1(
+        schema_version=SCHEMA_VERSION,
+        generated_at_utc=datetime.now(UTC).isoformat(),
+        mode="offline" if offline else "live",
+        repo_root="." if offline else str(repo_root),
+        git_head_sha=_resolve_git_head_sha(repo_root),
+        risk_kernel_sha256=risk_sha,
+        risk_kernel_ok=risk_ok,
+        live_execution_enabled=live_exec_enabled,
+        sota_model_policy=model_policy,
+        tracked_repo_manifests=repo_manifests,
+        github_automation=gh_audit,
+        convergence_audit=conv_summary,
+        orca_fleet=orca_fleet,
+        sota_policy_violations=violations,
+        ok=len(violations) == 0,
+    )
+    payload = manifest_model.model_dump()
+    serialized = json.dumps(payload, indent=2) + "\n"
+    assert_no_secret_leaks(serialized)
+    if output_path is not None:
+        _atomic_write_text(output_path, serialized)
+    return payload
+
+
+def render_markdown_summary(manifest: Mapping[str, Any]) -> str:
+    """Render a clean GitHub-Flavored Markdown scorecard for CLI & `$GITHUB_STEP_SUMMARY`."""
+    conv = manifest.get("convergence_audit") or {}
+    hosts = conv.get("host_probes") or {}
+    gh_auto = manifest.get("github_automation") or {}
+    policy = manifest.get("sota_model_policy") or {}
+    lines = [
+        "### Tier-0 SOTA Multi-Runtime & GitHub Automation Scorecard",
+        "",
+        f"- **Schema:** `{manifest.get('schema_version')}`",
+        f"- **Mode:** `{manifest.get('mode')}` | **OK:** `{manifest.get('ok')}` | "
+        f"**Open Convergence Gaps:** `{conv.get('open_gaps_count')}` | "
+        f"**Host Drift:** `{hosts.get('drift_count', 0)}`",
+        f"- **Immutable `risk.py` SHA-256 OK:** `{manifest.get('risk_kernel_ok')}` | "
+        f"**`live_execution_enabled`:** `{manifest.get('live_execution_enabled')}`",
+        f"- **GitHub Workflows Audited:** `{gh_auto.get('workflows_count', 0)}` | "
+        f"**`protect-main` Snapshot Present:** `{gh_auto.get('protect_main_ruleset_present')}`",
+        "",
+        "| Runtime | Canonical Model | Effort | Framework | Version |",
+        "|---|---|---|---|---|",
+    ]
+    for name in sorted(policy):
+        entry = policy[name]
+        lines.append(
+            f"| `{entry['runtime']}` | `{entry['canonical_model']}` | "
+            f"`{entry['reasoning_effort']}` | `{entry['framework']}` | "
+            f"`{entry['framework_version']}` |"
+        )
+    violations = manifest.get("sota_policy_violations") or []
+    if violations:
+        lines.append("")
+        lines.append("**Policy Violations:**")
+        for item in violations:
+            lines.append(f"- `{item}`")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `just sota-tracking-manifest` and GitHub CI audits."""
+    parser = argparse.ArgumentParser(
+        description="Build and validate Tier-0 SOTA multi-runtime tracking manifest."
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=str(REPO_ROOT),
+        help="Repository root to inspect (default: current repository)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Deterministic offline mode (skips host Orca / gh PR probes)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero if any SOTA policy violation or convergence gap exists",
+    )
+    parser.add_argument(
+        "--output",
+        default=str(DEFAULT_OUTPUT_PATH),
+        help="Output JSON path (pass empty string or --no-output to skip writing)",
+    )
+    parser.add_argument(
+        "--no-output",
+        action="store_true",
+        help="Skip writing JSON manifest file to disk",
+    )
+    parser.add_argument(
+        "--tab-manifest",
+        default=str(DEFAULT_TAB_MANIFEST_PATH),
+        help="Optional Orca SOTA tab manifest JSON path",
+    )
+    parser.add_argument(
+        "--summary-md",
+        default="",
+        help="Optional output path for rendered Markdown scorecard",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print validated JSON payload to stdout",
+    )
+    args = parser.parse_args(argv)
+
+    out_path = None if args.no_output or not args.output else Path(args.output)
+    tab_path = Path(args.tab_manifest) if args.tab_manifest else None
+    manifest = build_sota_tracking_manifest(
+        repo_root=Path(args.repo_root),
+        offline=args.offline,
+        output_path=out_path,
+        tab_manifest_path=tab_path,
+    )
+    summary_md = render_markdown_summary(manifest)
+    if args.summary_md:
+        assert_no_secret_leaks(summary_md)
+        _atomic_write_text(Path(args.summary_md), summary_md)
+
+    if args.json:
+        print(json.dumps(manifest, indent=2))
+    else:
+        status_tag = "OK" if manifest["ok"] else "FAIL"
+        conv = manifest["convergence_audit"]
+        print(
+            f"SOTA_TRACKING_MANIFEST_{status_tag}=1 "
+            f"mode={manifest['mode']} "
+            f"open_gaps={conv.get('open_gaps_count', 0)} "
+            f"host_drift={conv.get('host_probes', {}).get('drift_count', 0)} "
+            f"violations={len(manifest['sota_policy_violations'])} "
+            f"workflows={manifest['github_automation'].get('workflows_count', 0)}"
+        )
+        for violation in manifest["sota_policy_violations"]:
+            print(f"  - {violation}", file=sys.stderr)
+
+    if args.strict and not manifest["ok"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

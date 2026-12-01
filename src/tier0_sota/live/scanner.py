@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import re
 import statistics
+import threading
 import time
+import weakref
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -33,6 +37,9 @@ from alpaca.data.enums import (
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.historical.news import NewsClient
 from alpaca.data.historical.option import OptionHistoricalDataClient
+from alpaca.data.models.bars import Bar
+from alpaca.data.models.corporate_actions import CorporateActionsSet
+from alpaca.data.models.trades import Trade
 from alpaca.data.requests import (
     CorporateActionsRequest,
     MarketMoversRequest,
@@ -53,6 +60,10 @@ from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.live.compounding_feedback import (
+    evaluate_symbol_feedback_gate,
+    resolve_session_be_plus_fee_bps,
+)
 
 _NY_TZ = ZoneInfo("America/New_York")
 VIX_PROXY_SYMBOL: str = "VIXY"
@@ -125,6 +136,10 @@ DEFAULT_PREWALL_CALIBRATION_MANIFEST = Path(
 DEFAULT_PERSYMBOL_SUMMARY_PARQUET = Path(
     "/mnt/z/sota-data/manifests/persymbol_unified_summary.parquet"
 )
+DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
+DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = Path(
+    f"/mnt/z/sota-data/manifests/{DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME}"
+)
 DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME = "multi_interval_sota_decision_manifest.json"
 DEFAULT_GRAND_MARKET_RANKING_FILENAME = "grand_market_ranking_manifest.json"
 DEFAULT_GRAND_REVERSAL_PLAYBACK_STUDY = Path(
@@ -139,6 +154,43 @@ MTF_INTERVALS: tuple[tuple[str, str, int], ...] = (
     ("1h", "1h", 25),
     ("1D", "1d", 30),
 )
+MTF_SYNC_INTERVALS: tuple[str, ...] = ("1s", "5s", "15s", "1m", "5m", "15m", "1h", "1D")
+MTF_SYNC_INTERVAL_POLARS: dict[str, str] = {
+    "1s": "1s",
+    "5s": "5s",
+    "15s": "15s",
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "1h": "1h",
+    "1D": "1d",
+}
+MTF_SYNC_INTERVAL_NS: dict[str, int] = {
+    "1s": 1_000_000_000,
+    "5s": 5_000_000_000,
+    "15s": 15_000_000_000,
+    "1m": 60_000_000_000,
+    "5m": 300_000_000_000,
+    "15m": 900_000_000_000,
+    "1h": 3_600_000_000_000,
+    "1D": 86_400_000_000_000,
+}
+MTF_SYNC_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8(),
+    "timestamp_ns": pl.Int64(),
+    "t_close_ns": pl.Int64(),
+    "interval": pl.Utf8(),
+    "open": pl.Float64(),
+    "high": pl.Float64(),
+    "low": pl.Float64(),
+    "close": pl.Float64(),
+    "volume": pl.Int64(),
+    "vwap": pl.Float64(),
+    "trade_count": pl.Int64(),
+    "session": pl.Utf8(),
+    "pit_split_adjusted": pl.Boolean(),
+}
+ALGO_TRADER_PLUS_LIMIT_RPM: int = 10_000
 DEFAULT_EARLY_MOVER_WEIGHTS: dict[str, float] = {
     "move_weight": 2.0,
     "rvol_weight": 10.0,
@@ -526,6 +578,936 @@ def resolve_alpaca_env_creds(account: str = "ALPACA_PA1") -> tuple[str, str]:
     if key.startswith("AK"):
         raise PermissionError(f"Refused potential Live AK key for {account}; Paper keys only.")
     return key, sec
+
+
+def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
+    """Resolve Alpaca market data feed (21:00 ET SIP 23x5 handoff on >= 2026-12-06)."""
+    sess = str(session or "").strip().upper()
+    if sess != "OVERNIGHT":
+        return DataFeed.SIP
+    dt_et = datetime.fromtimestamp(ts_utc_ns / 1_000_000_000, tz=UTC).astimezone(_NY_TZ)
+    if dt_et.date() < eng.SIP_23X5_CUTOVER_DATE:
+        return DataFeed.BOATS
+    if eng.is_sip_dark_boats_overnight_window_et(ts_utc_ns):
+        return DataFeed.BOATS
+    return DataFeed.SIP
+
+
+class AlgoTraderPlusBudgeter:
+    """Dedicated 10,000 rpm Market Data REST budgeter decoupled from ProtectiveExitRateBudget."""
+
+    def __init__(
+        self,
+        limit_rpm: int = ALGO_TRADER_PLUS_LIMIT_RPM,
+        *,
+        safety_floor: int = 25,
+        max_wait_cycles: int = 64,
+        mono_fn: Callable[[], float] | None = None,
+        wall_fn: Callable[[], float] | None = None,
+        wait_fn: Callable[[float], Any] | None = None,
+    ) -> None:
+        self._limit_rpm = max(1, int(limit_rpm))
+        self._remaining = self._limit_rpm
+        self._reset_epoch_s = 0.0
+        self._rate_limited_until_s = 0.0
+        self._safety_floor = max(0, int(safety_floor))
+        self._max_wait_cycles = max(1, int(max_wait_cycles))
+        self._lock = threading.Lock()
+        self._wait_event = threading.Event()
+        self._window: deque[tuple[float, int]] = deque()
+        self._mono_fn = mono_fn or time.monotonic
+        self._wall_fn = wall_fn or time.time
+        self._wait_fn = wait_fn or self._wait_event.wait
+        self._attached_clients: weakref.WeakSet[Any] = weakref.WeakSet()
+        self.headers_seen: int = 0
+        self.throttle_waits: int = 0
+        self.throttle_wait_secs: float = 0.0
+        self.rate_limit_429_count: int = 0
+
+    @property
+    def limit_rpm(self) -> int:
+        with self._lock:
+            return self._limit_rpm
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            return self._remaining
+
+    @property
+    def reset_epoch_s(self) -> float:
+        with self._lock:
+            return self._reset_epoch_s
+
+    def _prune_window(self, now_mono: float) -> int:
+        while self._window and (now_mono - self._window[0][0]) >= 60.0:
+            self._window.popleft()
+        return sum(cost for _, cost in self._window)
+
+    def update_from_headers(
+        self,
+        headers: Mapping[str, Any] | None,
+        *,
+        status_code: int | None = None,
+        now_wall_s: float | None = None,
+    ) -> None:
+        """Update quota & 429 reset epoch from Alpaca X-RateLimit-* response headers."""
+        wall_now = self._wall_fn() if now_wall_s is None else float(now_wall_s)
+        hdr_lower = (
+            {str(k).strip().lower(): v for k, v in headers.items()}
+            if isinstance(headers, Mapping)
+            else {}
+        )
+        raw_lim = hdr_lower.get("x-ratelimit-limit")
+        raw_rem = hdr_lower.get("x-ratelimit-remaining")
+        raw_rst = hdr_lower.get("x-ratelimit-reset")
+        raw_retry = hdr_lower.get("retry-after")
+
+        with self._lock:
+            if raw_lim is not None:
+                try:
+                    lim_val = int(float(str(raw_lim).strip()))
+                except (ValueError, TypeError):
+                    lim_val = 0
+                if lim_val > 0:
+                    self._limit_rpm = lim_val
+                    self.headers_seen += 1
+            if raw_rem is not None:
+                try:
+                    rem_val = int(float(str(raw_rem).strip()))
+                except (ValueError, TypeError):
+                    rem_val = -1
+                if rem_val >= 0:
+                    self._remaining = rem_val
+                    self.headers_seen += 1
+            if raw_rst is not None:
+                try:
+                    rst_val = float(str(raw_rst).strip())
+                except (ValueError, TypeError):
+                    rst_val = 0.0
+                if rst_val > 0.0:
+                    self._reset_epoch_s = rst_val
+                    self.headers_seen += 1
+            if status_code == 429:
+                self.rate_limit_429_count += 1
+                self._remaining = 0
+                retry_delay = 1.0
+                if raw_retry is not None:
+                    try:
+                        retry_delay = max(0.05, float(str(raw_retry).strip()))
+                    except (ValueError, TypeError):
+                        retry_delay = 1.0
+                until_s = max(wall_now + retry_delay, self._reset_epoch_s)
+                self._rate_limited_until_s = max(self._rate_limited_until_s, until_s)
+
+    def attach_to_client(self, client: Any) -> Any:
+        """Attach an Alpaca response hook via `_session.hooks['response']`."""
+        if client is None:
+            return client
+        session: Any = getattr(client, "_session", None)
+        if session is None:
+            return client
+        hooks = getattr(session, "hooks", None)
+        if not isinstance(hooks, Mapping):
+            return client
+        resp_hooks = hooks.get("response")
+        if not isinstance(resp_hooks, list):
+            return client
+        with self._lock:
+            try:
+                if client in self._attached_clients:
+                    return client
+                self._attached_clients.add(client)
+            except TypeError:
+                attached_map = getattr(session, "_tier0_budgeters", None)
+                if not isinstance(attached_map, weakref.WeakSet):
+                    attached_map = weakref.WeakSet()
+                    with contextlib.suppress(AttributeError, TypeError):
+                        session._tier0_budgeters = attached_map
+                if self in attached_map:
+                    return client
+                attached_map.add(self)
+        with contextlib.suppress(AttributeError, TypeError):
+            session._tier0_budgeter_attached = True
+
+        def _on_response(response: Any, *_args: Any, **_kwargs: Any) -> None:
+            headers = getattr(response, "headers", None)
+            status_code = getattr(response, "status_code", None)
+            self.update_from_headers(
+                headers if isinstance(headers, Mapping) else None,
+                status_code=int(status_code) if isinstance(status_code, int) else None,
+            )
+
+        resp_hooks.append(_on_response)
+        return client
+
+    def acquire(self, cost: int = 1, *, stop_event: threading.Event | None = None) -> float:
+        """Reserve market data REST capacity, waiting cleanly if quota/429 backoff is active."""
+        eff_cost = max(1, int(cost))
+        total_waited = 0.0
+        for _ in range(self._max_wait_cycles):
+            wait_secs = 0.0
+            with self._lock:
+                now_mono = self._mono_fn()
+                now_wall = self._wall_fn()
+                used = self._prune_window(now_mono)
+                eff_floor = min(self._safety_floor, max(0, self._limit_rpm // 10))
+                if now_wall < self._rate_limited_until_s:
+                    wait_secs = min(65.0, max(0.005, self._rate_limited_until_s - now_wall))
+                elif (
+                    self.headers_seen > 0
+                    and self._remaining <= eff_floor
+                    and self._reset_epoch_s > now_wall
+                ):
+                    wait_secs = min(65.0, max(0.005, self._reset_epoch_s - now_wall))
+                elif (used + eff_cost) > self._limit_rpm and self._window:
+                    oldest_mono = self._window[0][0]
+                    wait_secs = min(65.0, max(0.005, 60.0 - (now_mono - oldest_mono) + 0.001))
+                else:
+                    self._window.append((now_mono, eff_cost))
+                    if self._remaining > 0:
+                        self._remaining = max(0, self._remaining - eff_cost)
+                    return total_waited
+                self.throttle_waits += 1
+                self.throttle_wait_secs += wait_secs
+            if stop_event is not None and stop_event.is_set():
+                return total_waited
+            self._wait_fn(wait_secs)
+            total_waited += wait_secs
+        return total_waited
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            used = self._prune_window(self._mono_fn())
+            return {
+                "limit_rpm": self._limit_rpm,
+                "remaining": self._remaining,
+                "reset_epoch_s": self._reset_epoch_s,
+                "window_used": used,
+                "headers_seen": self.headers_seen,
+                "throttle_waits": self.throttle_waits,
+                "throttle_wait_secs": round(self.throttle_wait_secs, 4),
+                "rate_limit_429_count": self.rate_limit_429_count,
+                "decoupled_from_trading_budget": True,
+            }
+
+
+_DEFAULT_MARKET_DATA_BUDGETER = AlgoTraderPlusBudgeter()
+
+
+def _coerce_bar_obj(sym: str, item: Any) -> Any:
+    if not isinstance(item, Mapping):
+        if not _ga(item, "symbol"):
+            with contextlib.suppress(AttributeError):
+                item.symbol = sym
+        return item
+    if "t" in item and "o" in item and "c" in item:
+        return Bar(sym, dict(item))
+    payload = dict(item)
+    payload.setdefault("symbol", sym)
+    return Bar(sym, payload) if "t" in payload else _SimpleNamespaceObj(payload)
+
+
+def _coerce_trade_obj(sym: str, item: Any) -> Any:
+    if not isinstance(item, Mapping):
+        if not _ga(item, "symbol"):
+            with contextlib.suppress(AttributeError):
+                item.symbol = sym
+        return item
+    if "t" in item and "p" in item:
+        return Trade(sym, dict(item))
+    payload = dict(item)
+    payload.setdefault("symbol", sym)
+    return Trade(sym, payload) if "t" in payload else _SimpleNamespaceObj(payload)
+
+
+class _SimpleNamespaceObj:
+    """Lightweight attribute accessor for pre-mapped test double dict rows."""
+
+    def __init__(self, payload: Mapping[str, Any]) -> None:
+        for k, v in payload.items():
+            setattr(self, str(k), v)
+
+
+def fetch_stock_bars_paginated(
+    client: Any,
+    request: StockBarsRequest,
+    *,
+    budgeter: AlgoTraderPlusBudgeter | None = None,
+    page_limit: int = 10_000,
+    max_pages: int = 10_000,
+) -> dict[str, list[Any]]:
+    """Fetch all `StockBarsRequest` pages without truncating trailing symbols."""
+    if client is None:
+        return {}
+    eff_budgeter = budgeter or _DEFAULT_MARKET_DATA_BUDGETER
+    eff_budgeter.attach_to_client(client)
+    eff_page_limit = min(max(1, int(page_limit)), 10_000)
+
+    get_fn = getattr(client, "get", None)
+    if callable(get_fn):
+        base_params = request.to_request_fields()
+        out: dict[str, list[Any]] = {}
+        page_token: str | None = None
+        for _ in range(max_pages):
+            eff_budgeter.acquire()
+            page_params = dict(base_params)
+            page_params["limit"] = eff_page_limit
+            if page_token is not None:
+                page_params["page_token"] = page_token
+            else:
+                page_params.pop("page_token", None)
+            resp = get_fn("/stocks/bars", data=page_params)
+            if not isinstance(resp, Mapping):
+                break
+            raw_bars = resp.get("bars")
+            if isinstance(raw_bars, Mapping):
+                for raw_sym, items in raw_bars.items():
+                    sym = str(raw_sym or "").strip().upper()
+                    if not sym or not items:
+                        continue
+                    bucket = out.setdefault(sym, [])
+                    for item in items:
+                        bucket.append(_coerce_bar_obj(sym, item))
+            next_tok = resp.get("next_page_token")
+            if not next_tok:
+                break
+            page_token = str(next_tok)
+        return out
+
+    eff_budgeter.acquire()
+    res = client.get_stock_bars(request)
+    data_map = _ga(res, "data")
+    if not isinstance(data_map, Mapping):
+        data_map = res if isinstance(res, Mapping) else {}
+    return {
+        str(k).strip().upper(): list(v or ()) for k, v in data_map.items() if str(k or "").strip()
+    }
+
+
+def fetch_stock_trades_paginated(
+    client: Any,
+    request: StockTradesRequest,
+    *,
+    budgeter: AlgoTraderPlusBudgeter | None = None,
+    page_limit: int = 10_000,
+    max_pages: int = 10_000,
+    max_total_per_symbol: int | None = None,
+) -> dict[str, list[Any]]:
+    """Fetch `StockTradesRequest` pages with budgeter pacing and zero trailing truncation."""
+    if client is None:
+        return {}
+    eff_budgeter = budgeter or _DEFAULT_MARKET_DATA_BUDGETER
+    eff_budgeter.attach_to_client(client)
+    eff_page_limit = min(max(1, int(page_limit)), 10_000)
+
+    get_fn = getattr(client, "get", None)
+    if callable(get_fn):
+        base_params = request.to_request_fields()
+        raw_req_syms = getattr(request, "symbol_or_symbols", None)
+        if isinstance(raw_req_syms, str):
+            requested_syms = {raw_req_syms.strip().upper()} if raw_req_syms.strip() else set()
+        elif isinstance(raw_req_syms, Sequence):
+            requested_syms = {str(s).strip().upper() for s in raw_req_syms if str(s or "").strip()}
+        else:
+            requested_syms = set()
+        out: dict[str, list[Any]] = {}
+        page_token: str | None = None
+        for _ in range(max_pages):
+            eff_budgeter.acquire()
+            page_params = dict(base_params)
+            if max_total_per_symbol is not None and max_total_per_symbol > 0:
+                if requested_syms:
+                    page_params["limit"] = min(
+                        eff_page_limit, int(max_total_per_symbol) * len(requested_syms)
+                    )
+                else:
+                    page_params["limit"] = eff_page_limit
+            else:
+                page_params["limit"] = eff_page_limit
+            if page_token is not None:
+                page_params["page_token"] = page_token
+            else:
+                page_params.pop("page_token", None)
+            resp = get_fn("/stocks/trades", data=page_params)
+            if not isinstance(resp, Mapping):
+                break
+            raw_trades = resp.get("trades")
+            if isinstance(raw_trades, Mapping):
+                for raw_sym, items in raw_trades.items():
+                    sym = str(raw_sym or "").strip().upper()
+                    if not sym or not items:
+                        continue
+                    bucket = out.setdefault(sym, [])
+                    for item in items:
+                        if max_total_per_symbol is not None and len(bucket) >= max_total_per_symbol:
+                            break
+                        bucket.append(_coerce_trade_obj(sym, item))
+            if (
+                max_total_per_symbol is not None
+                and max_total_per_symbol > 0
+                and requested_syms
+                and all(len(out.get(sym, ())) >= max_total_per_symbol for sym in requested_syms)
+            ):
+                break
+            next_tok = resp.get("next_page_token")
+            if not next_tok:
+                break
+            page_token = str(next_tok)
+        return out
+
+    eff_budgeter.acquire()
+    res = client.get_stock_trades(request)
+    data_map = _ga(res, "data")
+    if not isinstance(data_map, Mapping):
+        data_map = res if isinstance(res, Mapping) else {}
+    return {
+        str(k).strip().upper(): (
+            list(v or ())[:max_total_per_symbol]
+            if max_total_per_symbol is not None and max_total_per_symbol > 0
+            else list(v or ())
+        )
+        for k, v in data_map.items()
+        if str(k or "").strip()
+    }
+
+
+def fetch_corporate_actions_paginated(
+    client: Any,
+    request: CorporateActionsRequest,
+    *,
+    budgeter: AlgoTraderPlusBudgeter | None = None,
+    page_limit: int = 1_000,
+    max_pages: int = 10_000,
+) -> dict[str, list[Any]]:
+    """Fetch all v1 `/corporate-actions` pages (`limit=None` pagination, no 1k truncation)."""
+    if client is None:
+        return {}
+    eff_budgeter = budgeter or _DEFAULT_MARKET_DATA_BUDGETER
+    eff_budgeter.attach_to_client(client)
+    eff_page_limit = min(max(1, int(page_limit)), 1_000)
+
+    get_fn = getattr(client, "get", None)
+    if callable(get_fn):
+        base_params = request.to_request_fields()
+        if request.symbols:
+            base_params["symbols"] = ",".join(str(s) for s in request.symbols)
+        if request.cusips:
+            base_params["cusips"] = ",".join(str(c) for c in request.cusips)
+        if request.types:
+            base_params["types"] = ",".join(
+                str(t.value if hasattr(t, "value") else t) for t in request.types
+            )
+        if request.ids:
+            base_params["ids"] = ",".join(str(i) for i in request.ids)
+        merged_raw: dict[str, list[Any]] = {}
+        merged_objs: dict[str, list[Any]] = {}
+        page_token: str | None = None
+        for _ in range(max_pages):
+            eff_budgeter.acquire()
+            page_params = dict(base_params)
+            page_params["limit"] = eff_page_limit
+            if page_token is not None:
+                page_params["page_token"] = page_token
+            else:
+                page_params.pop("page_token", None)
+            resp = get_fn("/corporate-actions", data=page_params)
+            if not isinstance(resp, Mapping):
+                break
+            raw_ca = resp.get("corporate_actions")
+            if isinstance(raw_ca, Mapping):
+                for bucket, items in raw_ca.items():
+                    if not items:
+                        continue
+                    for item in items:
+                        if isinstance(item, Mapping):
+                            merged_raw.setdefault(str(bucket), []).append(dict(item))
+                        else:
+                            merged_objs.setdefault(str(bucket), []).append(item)
+            next_tok = resp.get("next_page_token")
+            if not next_tok:
+                break
+            page_token = str(next_tok)
+        out: dict[str, list[Any]] = {}
+        if merged_raw:
+            parsed = CorporateActionsSet(merged_raw).data
+            for k, v in parsed.items():
+                out[str(k)] = list(v)
+        for k, v in merged_objs.items():
+            out.setdefault(str(k), []).extend(v)
+        return out
+
+    eff_req = request
+    if hasattr(request, "model_copy") and getattr(request, "limit", None) is not None:
+        eff_req = request.model_copy(update={"limit": None})
+    eff_budgeter.acquire()
+    res = client.get_corporate_actions(eff_req)
+    data_map = _ga(res, "data")
+    if not isinstance(data_map, Mapping):
+        data_map = res if isinstance(res, Mapping) else {}
+    return {str(k): list(v or ()) for k, v in data_map.items()}
+
+
+def _to_utc_ns(raw_ts: Any) -> int | None:
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    if isinstance(raw_ts, int):
+        return raw_ts
+    if isinstance(raw_ts, float):
+        return int(raw_ts) if math.isfinite(raw_ts) else None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts.astimezone(UTC)
+        return int(dt.timestamp() * 1_000_000_000)
+    if isinstance(raw_ts, str):
+        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        dt_utc = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return int(dt_utc.timestamp() * 1_000_000_000)
+    return None
+
+
+def _empty_mtf_sync_frame() -> pl.DataFrame:
+    return pl.DataFrame(schema=MTF_SYNC_SCHEMA)
+
+
+def build_mtf_sync_frame(
+    bars_or_trades: pl.DataFrame | Sequence[Any] | Mapping[str, Sequence[Any]],
+    *,
+    symbol: str | None = None,
+    intervals: Sequence[str] = MTF_SYNC_INTERVALS,
+    enforce_prewall: bool = True,
+    pit_split_adjusted: bool = False,
+    source_kind: Literal["auto", "bars", "trades"] = "auto",
+) -> pl.DataFrame:
+    """Build strictly causal 13-col Polars MTF frame (`1s..1D`, `t_close_ns <= DISCOVERY_WALL`)."""
+    req_intervals = [str(iv) for iv in intervals if str(iv) in MTF_SYNC_INTERVAL_POLARS]
+    if not req_intervals:
+        return _empty_mtf_sync_frame()
+
+    if isinstance(bars_or_trades, pl.DataFrame):
+        if bars_or_trades.height == 0:
+            return _empty_mtf_sync_frame()
+        raw_df = bars_or_trades
+    else:
+        rows_list: list[dict[str, Any]] = []
+        if isinstance(bars_or_trades, Mapping):
+            iter_items: list[tuple[str | None, Any]] = [
+                (str(k).strip().upper(), obj)
+                for k, seq in bars_or_trades.items()
+                for obj in (seq or ())
+            ]
+        else:
+            iter_items = [(symbol, obj) for obj in (bars_or_trades or ())]
+
+        for fallback_sym, obj in iter_items:
+            sym_val = str(_ga(obj, "symbol") or fallback_sym or "").strip().upper()
+            if not sym_val:
+                continue
+            ts_ns = _to_utc_ns(
+                _ga(obj, "timestamp_ns")
+                or _ga(obj, "t_ns")
+                or _ga(obj, "timestamp")
+                or _ga(obj, "t")
+            )
+            if ts_ns is None:
+                continue
+            px_val = _safe_finite(
+                _ga(obj, "price") if _ga(obj, "price") is not None else _ga(obj, "p")
+            )
+            close_val = _safe_finite(
+                _ga(obj, "close") if _ga(obj, "close") is not None else _ga(obj, "c")
+            )
+            if source_kind == "trades" or (
+                source_kind == "auto" and px_val is not None and close_val is None
+            ):
+                if px_val is None or px_val <= 0.0:
+                    continue
+                sz = max(
+                    0.0,
+                    _f(_ga(obj, "size") if _ga(obj, "size") is not None else _ga(obj, "s"), 0.0),
+                )
+                rows_list.append(
+                    {
+                        "symbol": sym_val,
+                        "timestamp_ns": ts_ns,
+                        "open": px_val,
+                        "high": px_val,
+                        "low": px_val,
+                        "close": px_val,
+                        "volume": sz,
+                        "vwap": px_val,
+                        "trade_count": 1,
+                        "_is_trade": True,
+                    }
+                )
+            else:
+                if close_val is None or close_val <= 0.0:
+                    continue
+                op_v = _f(
+                    _ga(obj, "open") if _ga(obj, "open") is not None else _ga(obj, "o"), close_val
+                )
+                hi_v = _f(
+                    _ga(obj, "high") if _ga(obj, "high") is not None else _ga(obj, "h"), close_val
+                )
+                lo_v = _f(
+                    _ga(obj, "low") if _ga(obj, "low") is not None else _ga(obj, "l"), close_val
+                )
+                vol_v = max(
+                    0.0,
+                    _f(
+                        _ga(obj, "volume") if _ga(obj, "volume") is not None else _ga(obj, "v"), 0.0
+                    ),
+                )
+                vw_v = _f(
+                    _ga(obj, "vwap") if _ga(obj, "vwap") is not None else _ga(obj, "vw"),
+                    close_val,
+                )
+                tc_v = int(
+                    max(
+                        1.0,
+                        _f(
+                            _ga(obj, "trade_count")
+                            if _ga(obj, "trade_count") is not None
+                            else _ga(obj, "n"),
+                            1.0,
+                        ),
+                    )
+                )
+                rows_list.append(
+                    {
+                        "symbol": sym_val,
+                        "timestamp_ns": ts_ns,
+                        "open": op_v,
+                        "high": max(hi_v, op_v, close_val),
+                        "low": min(lo_v, op_v, close_val),
+                        "close": close_val,
+                        "volume": vol_v,
+                        "vwap": vw_v if vw_v > 0.0 else close_val,
+                        "trade_count": tc_v,
+                        "_is_trade": False,
+                    }
+                )
+        if not rows_list:
+            return _empty_mtf_sync_frame()
+        raw_df = pl.DataFrame(rows_list)
+
+    # Normalize Polars input DataFrame columns across raw lake (`t_ns,o,h,l,c,v,n,vw`) & trades.
+    cols = set(raw_df.columns)
+    ts_col = (
+        "timestamp_ns" if "timestamp_ns" in cols else ("t_ns" if "t_ns" in cols else "timestamp")
+    )
+    if ts_col not in cols:
+        raise ValueError("Input DataFrame missing timestamp_ns / t_ns / timestamp column")
+
+    norm_exprs: list[pl.Expr] = []
+    if "symbol" in cols:
+        norm_exprs.append(
+            pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase().alias("symbol")
+        )
+    elif symbol:
+        norm_exprs.append(pl.lit(symbol.strip().upper(), dtype=pl.Utf8).alias("symbol"))
+    else:
+        raise ValueError("symbol must be provided when input lacks a symbol column")
+
+    if raw_df.schema[ts_col] == pl.Int64:
+        norm_exprs.append(pl.col(ts_col).cast(pl.Int64).alias("timestamp_ns"))
+    elif raw_df.schema[ts_col] == pl.Utf8:
+        norm_exprs.append(
+            pl.col(ts_col)
+            .str.to_datetime(time_unit="ns", time_zone="UTC")
+            .dt.epoch("ns")
+            .cast(pl.Int64)
+            .alias("timestamp_ns")
+        )
+    else:
+        norm_exprs.append(
+            pl.col(ts_col)
+            .cast(pl.Datetime(time_unit="ns", time_zone="UTC"))
+            .dt.epoch("ns")
+            .cast(pl.Int64)
+            .alias("timestamp_ns")
+        )
+
+    is_trades_df = source_kind == "trades" or (
+        source_kind == "auto"
+        and (
+            ("_is_trade" in cols and bool(raw_df["_is_trade"].all()))
+            or (
+                bool({"price", "p"} & cols)
+                and "close" not in cols
+                and ("c" not in cols or isinstance(raw_df.schema.get("c"), pl.List))
+            )
+        )
+    )
+    if is_trades_df and ({"price", "p"} & cols):
+        p_col = "price" if "price" in cols else "p"
+        s_col = "size" if "size" in cols else ("s" if "s" in cols else None)
+        norm_exprs.extend(
+            [
+                pl.col(p_col).cast(pl.Float64).alias("open"),
+                pl.col(p_col).cast(pl.Float64).alias("high"),
+                pl.col(p_col).cast(pl.Float64).alias("low"),
+                pl.col(p_col).cast(pl.Float64).alias("close"),
+                (
+                    pl.col(s_col).cast(pl.Float64).fill_null(0.0)
+                    if s_col is not None
+                    else pl.lit(0.0, dtype=pl.Float64)
+                ).alias("volume"),
+                pl.col(p_col).cast(pl.Float64).alias("vwap"),
+                pl.lit(1, dtype=pl.Int64).alias("trade_count"),
+            ]
+        )
+    else:
+        o_col = "open" if "open" in cols else "o"
+        h_col = "high" if "high" in cols else "h"
+        l_col = "low" if "low" in cols else "l"
+        c_col = "close" if "close" in cols else "c"
+        v_col = "volume" if "volume" in cols else ("v" if "v" in cols else None)
+        vw_col = "vwap" if "vwap" in cols else ("vw" if "vw" in cols else None)
+        tc_col = "trade_count" if "trade_count" in cols else ("n" if "n" in cols else None)
+        norm_exprs.extend(
+            [
+                pl.col(o_col).cast(pl.Float64).alias("open"),
+                pl.col(h_col).cast(pl.Float64).alias("high"),
+                pl.col(l_col).cast(pl.Float64).alias("low"),
+                pl.col(c_col).cast(pl.Float64).alias("close"),
+                (
+                    pl.col(v_col).cast(pl.Float64).fill_null(0.0)
+                    if v_col is not None
+                    else pl.lit(0.0, dtype=pl.Float64)
+                ).alias("volume"),
+                (
+                    pl.col(vw_col).cast(pl.Float64).fill_null(pl.col(c_col).cast(pl.Float64))
+                    if vw_col is not None
+                    else pl.col(c_col).cast(pl.Float64)
+                ).alias("vwap"),
+                (
+                    pl.col(tc_col).cast(pl.Int64).fill_null(1)
+                    if tc_col is not None
+                    else pl.lit(1, dtype=pl.Int64)
+                ).alias("trade_count"),
+            ]
+        )
+
+    base_df = (
+        raw_df.select(norm_exprs)
+        .filter(pl.col("close").is_finite() & (pl.col("close") > 0.0))
+        .sort(["symbol", "timestamp_ns"])
+    )
+    if base_df.height == 0:
+        return _empty_mtf_sync_frame()
+
+    max_input_ns = base_df.select(pl.col("timestamp_ns").max()).item()
+    if enforce_prewall and isinstance(max_input_ns, int):
+        disc.assert_pre_wall_ns(max_input_ns)
+
+    # Detect source granularity so 1m bars never fabricate fake sub-minute (1s/5s/15s) bars.
+    if is_trades_df:
+        min_source_ns = 1_000_000_000
+    else:
+        deltas = (
+            base_df.with_columns(
+                (pl.col("timestamp_ns") - pl.col("timestamp_ns").shift(1).over("symbol")).alias(
+                    "_dt"
+                )
+            )
+            .filter(pl.col("_dt") > 0)
+            .select(pl.col("_dt").min())
+            .item()
+        )
+        if isinstance(deltas, int) and deltas > 0:
+            if deltas < 5_000_000_000:
+                min_source_ns = 1_000_000_000
+            elif deltas < 15_000_000_000:
+                min_source_ns = 5_000_000_000
+            elif deltas < 60_000_000_000:
+                min_source_ns = 15_000_000_000
+            else:
+                min_source_ns = 60_000_000_000
+        else:
+            min_source_ns = 60_000_000_000
+
+    base_df = base_df.with_columns(
+        pl.from_epoch(pl.col("timestamp_ns"), time_unit="ns")
+        .dt.replace_time_zone("UTC")
+        .alias("timestamp_dt"),
+        (pl.col("vwap") * pl.col("volume")).alias("_pv"),
+    )
+
+    frames: list[pl.DataFrame] = []
+    for iv_label in req_intervals:
+        iv_ns = MTF_SYNC_INTERVAL_NS[iv_label]
+        if iv_ns < min_source_ns:
+            continue
+        every = MTF_SYNC_INTERVAL_POLARS[iv_label]
+        agg = (
+            base_df.group_by_dynamic(
+                "timestamp_dt",
+                every=every,
+                closed="left",
+                label="left",
+                group_by="symbol",
+            )
+            .agg(
+                [
+                    pl.col("open").first().alias("open"),
+                    pl.col("high").max().alias("high"),
+                    pl.col("low").min().alias("low"),
+                    pl.col("close").last().alias("close"),
+                    pl.col("volume").sum().alias("_vol_sum"),
+                    pl.col("_pv").sum().alias("_pv_sum"),
+                    pl.col("trade_count").sum().cast(pl.Int64).alias("trade_count"),
+                ]
+            )
+            .with_columns(
+                pl.col("timestamp_dt").dt.epoch("ns").cast(pl.Int64).alias("timestamp_ns"),
+                pl.when(pl.col("_vol_sum") > 0.0)
+                .then(pl.col("_pv_sum") / pl.col("_vol_sum"))
+                .otherwise(pl.col("close"))
+                .cast(pl.Float64)
+                .alias("vwap"),
+                pl.col("_vol_sum").round(0).cast(pl.Int64).alias("volume"),
+                pl.lit(iv_label, dtype=pl.Utf8).alias("interval"),
+                pl.lit(bool(pit_split_adjusted), dtype=pl.Boolean).alias("pit_split_adjusted"),
+            )
+        )
+        if enforce_prewall:
+            agg = agg.with_columns(
+                pl.min_horizontal(
+                    pl.col("timestamp_ns") + pl.lit(iv_ns, dtype=pl.Int64),
+                    pl.lit(disc.DISCOVERY_WALL_UTC_NS, dtype=pl.Int64),
+                ).alias("t_close_ns")
+            )
+        else:
+            agg = agg.with_columns(
+                (pl.col("timestamp_ns") + pl.lit(iv_ns, dtype=pl.Int64)).alias("t_close_ns")
+            )
+        if enforce_prewall and agg.height > 0:
+            max_close = agg.select(pl.col("t_close_ns").max()).item()
+            if isinstance(max_close, int):
+                disc.assert_pre_wall_ns(max_close)
+        agg = agg.with_columns(
+            pl.col("timestamp_ns")
+            .map_elements(eng.classify_us_equity_session_et, return_dtype=pl.Utf8)
+            .alias("session")
+        )
+        frames.append(agg.select(list(MTF_SYNC_SCHEMA)))
+
+    if not frames:
+        return _empty_mtf_sync_frame()
+    return pl.concat(frames, how="vertical").sort(["symbol", "interval", "timestamp_ns"])
+
+
+def _resolve_df10_baselines_path(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit if explicit.is_file() else None
+    candidates: list[Path] = []
+    if market_root := os.environ.get("TIER0_MARKET_DATA_ROOT", "").strip():
+        candidates.append(Path(market_root) / "derived" / "df10_daily_20d_baselines.parquet")
+    if data_root := os.environ.get("TIER0_DATA_ROOT", "").strip():
+        candidates.append(
+            Path(data_root) / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet"
+        )
+    candidates.append(
+        disc.DEFAULT_MARKET_DATA_ROOT / "derived" / "df10_daily_20d_baselines.parquet"
+    )
+    linux_fallback = Path("/mnt/z/sota-data/prewall-lake/derived/df10_daily_20d_baselines.parquet")
+    if linux_fallback not in candidates:
+        candidates.append(linux_fallback)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def load_df10_baseline_map(
+    syms: Sequence[str] | None = None,
+    *,
+    as_of_date: date | None = None,
+    parquet_path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load strictly PIT pre-wall 20d baselines from `df10_daily_20d_baselines.parquet`."""
+    eff_path = _resolve_df10_baselines_path(parquet_path)
+    if eff_path is None:
+        return {}
+    wall_date = (
+        min(as_of_date, disc.DISCOVERY_WALL_DATE) if as_of_date else disc.DISCOVERY_WALL_DATE
+    )
+    wall_iso = wall_date.isoformat()
+    try:
+        lf = pl.scan_parquet(str(eff_path))
+        schema_cols = set(lf.collect_schema().names())
+        if "symbol" not in schema_cols or "trade_date" not in schema_cols:
+            return {}
+        lf = lf.with_columns(
+            pl.col("symbol").cast(pl.Utf8).str.strip_chars().str.to_uppercase().alias("symbol"),
+            pl.col("trade_date").cast(pl.Utf8).str.slice(0, 10).alias("trade_date"),
+        ).filter(pl.col("trade_date") <= wall_iso)
+        if syms:
+            upper_syms = sorted({str(s).strip().upper() for s in syms if str(s or "").strip()})
+            if not upper_syms:
+                return {}
+            lf = lf.filter(pl.col("symbol").is_in(upper_syms))
+        keep_cols = [
+            col
+            for col in (
+                "symbol",
+                "trade_date",
+                "mean_20d_vol",
+                "mean_20d_dvol",
+                "prev_raw_close",
+                "raw_close",
+                "rvol_20d",
+            )
+            if col in schema_cols
+        ]
+        df = lf.select(keep_cols).sort(["symbol", "trade_date"]).group_by("symbol").last().collect()
+    except (OSError, ValueError, TypeError, pl.exceptions.PolarsError):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for row in df.to_dicts():
+        sym = str(row.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        out[sym] = {
+            "trade_date": str(row.get("trade_date") or ""),
+            "mean_20d_vol": _safe_finite(row.get("mean_20d_vol")),
+            "mean_20d_dvol": _safe_finite(row.get("mean_20d_dvol")),
+            "prev_raw_close": _safe_finite(row.get("prev_raw_close")),
+            "raw_close": _safe_finite(row.get("raw_close")),
+            "rvol_20d": _safe_finite(row.get("rvol_20d")),
+        }
+    return out
+
+
+def reconcile_adv20_with_df10(
+    adv20_map: Mapping[str, float],
+    syms: Sequence[str],
+    *,
+    as_of_date: date | None = None,
+    parquet_path: Path | None = None,
+) -> dict[str, float]:
+    """Reconcile REST ADV20 volumes with local `df10_daily_20d_baselines.parquet`."""
+    reconciled = {
+        str(k).strip().upper(): float(v)
+        for k, v in adv20_map.items()
+        if str(k or "").strip() and _f(v, 0.0) > 0.0
+    }
+    missing = [
+        str(s).strip().upper()
+        for s in syms
+        if str(s or "").strip() and str(s).strip().upper() not in reconciled
+    ]
+    if not missing:
+        return reconciled
+    df10_map = load_df10_baseline_map(missing, as_of_date=as_of_date, parquet_path=parquet_path)
+    for sym in missing:
+        rec = df10_map.get(sym)
+        if not rec:
+            continue
+        mean_v = _f(rec.get("mean_20d_vol"), 0.0)
+        if mean_v > 0.0:
+            reconciled[sym] = round(mean_v, 2)
+    return reconciled
 
 
 def normalize_tv_exchange(raw_exchange: Any) -> str | None:
@@ -1707,10 +2689,27 @@ def _paper_farm_early_helpers() -> tuple[Any, Any, Any]:
     )
 
 
-def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, float, bool]:
+def classify_symbol_liquidity_quality(
+    meta: Mapping[str, Any],
+    *,
+    manifest_dir: Path | None = None,
+    lane_account: str | None = None,
+) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
     eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
     sym = str(meta.get("symbol") or "").strip().upper()
+    raw_policy = meta.get("compounding_feedback_policy")
+    policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
+    eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
+    if manifest_dir is not None or policy_override is not None:
+        gate = evaluate_symbol_feedback_gate(
+            manifest_dir,
+            sym,
+            lane_account=eff_lane,
+            policy_override=policy_override,
+        )
+        if gate.get("policy_present") and not gate.get("allowed", True):
+            return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
     px = _safe_finite(
         next(
             (
@@ -1784,9 +2783,14 @@ def evaluate_decisive_moment_and_quality(
     *,
     mtf_sync: Mapping[str, Any] | None = None,
     side: str | None = None,
+    manifest_dir: Path | None = None,
+    lane_account: str | None = None,
 ) -> dict[str, Any]:
     """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons."""
     sym = str(meta.get("symbol") or "").strip().upper()
+    raw_policy = meta.get("compounding_feedback_policy")
+    policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
+    eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
     chg = _safe_finite(
         meta.get("daily_change_pct")
         if meta.get("daily_change_pct") is not None
@@ -1802,7 +2806,9 @@ def evaluate_decisive_moment_and_quality(
     else:
         eff_side = raw_side
 
-    quality_tier, _, _ = classify_symbol_liquidity_quality(meta)
+    quality_tier, _, _ = classify_symbol_liquidity_quality(
+        meta, manifest_dir=manifest_dir, lane_account=eff_lane
+    )
     dollar_vol = _safe_finite(meta.get("dollar_vol"))
     if dollar_vol is None:
         dvol_m = _safe_finite(meta.get("cum_dollar_volume_m") or meta.get("dollar_volume_m"))
@@ -1894,8 +2900,37 @@ def evaluate_decisive_moment_and_quality(
         or str(meta.get("setup_archetype") or "").upper()
         in {"PEAK_REVERSAL", "EXHAUSTION_HAMMER", "EXTREME_REVERSAL"}
     )
-    if is_climax_reverse or (chg is not None and 0.8 <= abs(chg) <= 8.0):
+    px = _safe_finite(
+        next(
+            (
+                meta.get(k)
+                for k in ("last_price", "price", "trigger_price", "entry_price", "entry_ref_price")
+                if meta.get(k) is not None
+            ),
+            None,
+        )
+    )
+    is_extreme_mover_capture = bool(
+        px is not None
+        and px >= 10.0
+        and dollar_vol is not None
+        and dollar_vol >= 25_000_000.0
+        and tod_rvol is not None
+        and tod_rvol >= 25.0
+        and (spread_bps is None or spread_bps <= 300.0)
+        and aligned_n is not None
+        and aligned_n >= 4
+        and hist_tier != "NEGATIVE_PREWALL_EDGE"
+    )
+
+    if (
+        is_climax_reverse
+        or is_extreme_mover_capture
+        or (chg is not None and 0.8 <= abs(chg) <= 8.0)
+    ):
         uv_pts += 3.0
+    if is_extreme_mover_capture:
+        uv_pts += 5.0
     uv_pts = min(25.0, uv_pts)
 
     # 3. Symbol Liquidity Quality + Technical Structure (0..25)
@@ -1973,7 +3008,12 @@ def evaluate_decisive_moment_and_quality(
     explosive_runner = bool(explosive_runner_fn(meta))
 
     disarm_reasons: list[str] = []
-    if spread_bps is not None and spread_bps > 35.0 and not explosive_runner:
+    if (
+        spread_bps is not None
+        and spread_bps > 35.0
+        and not explosive_runner
+        and not is_extreme_mover_capture
+    ):
         disarm_reasons.append(f"WIDE_SPREAD_NOISE({spread_bps:.1f}bps)")
     if dollar_vol is not None and dollar_vol < 5_000_000.0 and not explosive_runner:
         disarm_reasons.append(f"ILLIQUID_DOLLAR_VOL(${dollar_vol / 1_000_000.0:.2f}M)")
@@ -1989,6 +3029,14 @@ def evaluate_decisive_moment_and_quality(
         disarm_reasons.append(f"COUNTER_REGIME_NO_EDGE({eff_side}_VS_{sync_state})")
     if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse and not opening_spike:
         disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
+    feedback_gate = evaluate_symbol_feedback_gate(
+        manifest_dir,
+        sym,
+        lane_account=eff_lane,
+        policy_override=policy_override,
+    )
+    if feedback_gate.get("policy_present") and not feedback_gate.get("allowed", True):
+        disarm_reasons.append("COMPOUNDING_BLEED_QUARANTINE")
 
     hard_disarm = bool(disarm_reasons)
     if (
@@ -2022,6 +3070,12 @@ def evaluate_decisive_moment_and_quality(
                     if eff_side == "SELL"
                     else "MTF_DECISIVE_REVERSE_LONG"
                 )
+            elif is_extreme_mover_capture and spread_bps is not None and spread_bps > 35.0:
+                setup_mode = (
+                    "MTF_CRITICAL_EXTREME_SHORT"
+                    if eff_side == "SELL"
+                    else "MTF_CRITICAL_EXTREME_LONG"
+                )
             else:
                 setup_mode = (
                     "MTF_CONFIDENT_MOVER_SHORT"
@@ -2038,6 +3092,9 @@ def evaluate_decisive_moment_and_quality(
         "recommended_cash_alloc_pct": alloc_pct,
         "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "disarm_reasons": disarm_reasons,
+        "compounding_feedback_status": str(feedback_gate["status"]),
+        "compounding_notional_multiplier": float(feedback_gate["notional_multiplier"]),
+        "compounding_auto_leverage_allowed": bool(feedback_gate["auto_leverage_allowed"]),
     }
 
 
@@ -2327,6 +3384,112 @@ def _first_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
     return None
 
 
+def _load_persymbol_mtf_playback_lookup(
+    manifest_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed."""
+    if manifest_dir is not None:
+        path = Path(manifest_dir) / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+    else:
+        env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+        path = (
+            Path(env_root) / "manifests" / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+            if env_root
+            else DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST
+        )
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(doc, Mapping):
+        return {}
+    wall_raw = str(doc.get("prewall_cutoff_iso") or doc.get("prewall_cutoff_date") or "").strip()
+    if not (_ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE):
+        return {}
+    if doc.get("strict_causal_pit") is not True:
+        return {}
+    if doc.get("zero_postwall_data") is False:
+        return {}
+    max_obs = str(doc.get("max_observed_bar_close_utc") or "").strip()
+    if max_obs and max_obs[:10] > PREWALL_PIT_WALL_DATE:
+        return {}
+    raw_profiles = doc.get("per_symbol_profiles")
+    if not isinstance(raw_profiles, Mapping):
+        return {}
+
+    lookup: dict[str, dict[str, Any]] = {}
+    for raw_sym, raw_prof in raw_profiles.items():
+        if not isinstance(raw_prof, Mapping):
+            continue
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            continue
+        max_bar = str(raw_prof.get("max_bar_close_utc") or "").strip()
+        if max_bar and max_bar[:10] > PREWALL_PIT_WALL_DATE:
+            continue
+        prof = dict(raw_prof)
+        n_ign = _first_int(
+            prof, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
+        )
+        n_rec = _first_int(prof, "n_reconcile_events", "climax_reverse_events")
+        if prof.get("n_ignition_events") is None and n_ign is not None:
+            prof["n_ignition_events"] = max(0, n_ign)
+        if prof.get("n_reconcile_events") is None and n_rec is not None:
+            prof["n_reconcile_events"] = max(0, n_rec)
+        if prof.get("playback_event_count") is None and (n_ign is not None or n_rec is not None):
+            prof["playback_event_count"] = max(0, (n_ign or 0) + (n_rec or 0))
+        if (
+            prof.get("ignition_1r_hit_rate") is None
+            and prof.get("early_extreme_volume_win_1r") is not None
+        ):
+            prof["ignition_1r_hit_rate"] = prof["early_extreme_volume_win_1r"]
+        if (
+            prof.get("reconcile_reversal_hit_rate") is None
+            and prof.get("climax_reverse_win_1r") is not None
+        ):
+            prof["reconcile_reversal_hit_rate"] = prof["climax_reverse_win_1r"]
+        prof.setdefault("prewall_cutoff_iso", wall_raw)
+        prof.setdefault("prewall_cutoff_date", wall_raw)
+        lookup[sym] = prof
+    return lookup
+
+
+def _compute_auto_leverage_max_multiplier(
+    *,
+    sym: str,
+    side: str,
+    session: str,
+    leverage_tier: str,
+) -> float:
+    """Compute FINRA 4210 & session-bounded max notional multiplier for ADR-0040 telemetry."""
+    norm_side: rk.Side = "LONG" if str(side).strip().upper() in {"BUY", "LONG"} else "SHORT"
+    policy = conv.extract_asset_margin_policy(None, side=norm_side, symbol=sym)
+    if policy.is_leveraged_or_inverse or policy.cash_only:
+        return 1.0
+    sess_u = str(session).strip().upper()
+    if leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+        base_cap = (
+            float(conv.DEFAULT_RTH_INTRADAY_MAX_MULT)
+            if sess_u == "RTH"
+            else float(conv.DEFAULT_REGT_OVERNIGHT_MULT)
+        )
+        return round(max(1.0, min(base_cap, float(policy.max_asset_notional_mult))), 4)
+    if leverage_tier == "STANDARD_CONVICTION":
+        return round(
+            max(
+                1.0,
+                min(
+                    float(conv.DEFAULT_REGT_OVERNIGHT_MULT),
+                    float(policy.max_asset_notional_mult),
+                ),
+            ),
+            4,
+        )
+    return 1.0
+
+
 def _compute_first_hint_opportunity_enrichment(
     *,
     sym: str,
@@ -2360,24 +3523,42 @@ def _compute_first_hint_opportunity_enrichment(
     else:
         session_lit = "RTH"
 
-    n_ign = _first_int(playback_ctx, "n_ignition_events", "playback_event_count", "ignition_events")
+    n_ign = _first_int(
+        playback_ctx,
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "playback_event_count",
+        "ignition_events",
+    )
     if n_ign is None:
-        n_ign = _first_int(row, "n_ignition_events", "playback_event_count", "ignition_events")
+        n_ign = _first_int(
+            row,
+            "n_ignition_events",
+            "early_extreme_volume_events",
+            "playback_event_count",
+            "ignition_events",
+        )
     n_ign_val = max(0, n_ign or 0)
 
-    n_rec = _first_int(playback_ctx, "n_reconcile_events")
+    n_rec = _first_int(playback_ctx, "n_reconcile_events", "climax_reverse_events")
     if n_rec is None:
-        n_rec = _first_int(row, "n_reconcile_events")
+        n_rec = _first_int(row, "n_reconcile_events", "climax_reverse_events")
     n_rec_val = max(0, n_rec or 0)
 
     iv_count = _first_int(mtf_sum, "intervals_available_count")
     if iv_count is None:
         iv_count = _first_int(
-            row, "intervals_available_count", "intervals_available_session_median"
+            row,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
         )
     if iv_count is None:
         iv_count = _first_int(
-            playback_ctx, "intervals_available_count", "intervals_available_session_median"
+            playback_ctx,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
         )
     if iv_count is None:
         votes = mtf_sum.get("per_interval_votes")
@@ -2394,6 +3575,8 @@ def _compute_first_hint_opportunity_enrichment(
 
     hit_1r = _safe_finite(playback_ctx.get("ignition_1r_hit_rate"))
     if hit_1r is None:
+        hit_1r = _safe_finite(playback_ctx.get("early_extreme_volume_win_1r"))
+    if hit_1r is None:
         hit_1r = _safe_finite(row.get("ignition_1r_hit_rate"))
     if hit_1r is None:
         hist_wr = _safe_finite(playback_ctx.get("historical_win_rate"))
@@ -2407,6 +3590,8 @@ def _compute_first_hint_opportunity_enrichment(
     surv_val = min(1.0, max(0.0, surv)) if surv is not None else 0.55
 
     rec_hit = _safe_finite(playback_ctx.get("reconcile_reversal_hit_rate"))
+    if rec_hit is None:
+        rec_hit = _safe_finite(playback_ctx.get("climax_reverse_win_1r"))
     if rec_hit is None:
         rec_hit = _safe_finite(row.get("reconcile_reversal_hit_rate"))
     rec_hit_val = min(1.0, max(0.0, rec_hit)) if rec_hit is not None else 0.45
@@ -2509,13 +3694,33 @@ def _compute_first_hint_opportunity_enrichment(
         if explicit_pb is not None
         else int(opp_conf.n_ignition_events + opp_conf.n_reconcile_events)
     )
+    iv_session_raw = (
+        _safe_finite(playback_ctx.get("intervals_available_session"))
+        or _safe_finite(playback_ctx.get("intervals_available_session_median"))
+        or _safe_finite(row.get("intervals_available_session"))
+        or _safe_finite(row.get("intervals_available_session_median"))
+        or _safe_finite(mtf_sum.get("intervals_available_session"))
+    )
+    iv_session = (
+        round(min(5.0, max(0.0, iv_session_raw)), 4)
+        if iv_session_raw is not None
+        else float(iv_val)
+    )
+    max_mult = _compute_auto_leverage_max_multiplier(
+        sym=sym,
+        side=side,
+        session=session_lit,
+        leverage_tier=opp_conf.leverage_tier,
+    )
     return {
         "symbol_quality_score": round(float(opp_conf.symbol_quality_score), 4),
         "playback_event_count": pb_count,
+        "intervals_available_session": iv_session,
         "scarcity_penalized": bool(opp_conf.scarcity_penalized),
         "opportunity_confidence": round(float(opp_conf.confidence_score), 6),
         "early_extreme_volume_confirmed": bool(opp_conf.early_extreme_volume_confirmed),
         "recommended_auto_leverage_tier": opp_conf.leverage_tier,
+        "auto_leverage_max_multiplier": max_mult,
     }
 
 
@@ -2525,6 +3730,8 @@ def compute_first_hint_unusual_volume_movers(
     snap_meta: Mapping[str, Mapping[str, Any]] | None = None,
     historical_edge_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     market_indicator_mtf_sync: Mapping[str, Any] | None = None,
+    playback_manifest_dir: Path | None = None,
+    playback_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     min_abs_move_pct: float = FIRST_HINT_MIN_ABS_MOVE_PCT,
     max_abs_move_pct: float = FIRST_HINT_MAX_ABS_MOVE_PCT,
     min_price: float = FIRST_HINT_MIN_PRICE,
@@ -2538,6 +3745,11 @@ def compute_first_hint_unusual_volume_movers(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension."""
     merged = _merge_first_hint_rows(candidates, snap_meta)
+    pb_lookup: Mapping[str, Mapping[str, Any]] = (
+        playback_by_symbol
+        if playback_by_symbol is not None
+        else _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
+    )
     first_hint: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
     trigger_counts: dict[str, int] = {
@@ -2631,9 +3843,11 @@ def compute_first_hint_unusual_volume_movers(
             else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
         )
 
-        hist_edge_entry = dict((historical_edge_by_symbol or {}).get(sym) or {})
+        hist_edge_entry = dict(pb_lookup.get(sym) or {}) | dict(
+            (historical_edge_by_symbol or {}).get(sym) or {}
+        )
         hist_ctx = (
-            dict(raw_hc)
+            dict(pb_lookup.get(sym) or {}) | dict(raw_hc)
             if isinstance((raw_hc := row.get("historical_context")), Mapping)
             else dict(hist_edge_entry)
         )
@@ -2641,9 +3855,31 @@ def compute_first_hint_unusual_volume_movers(
         sec_score = _safe_finite(row.get("sec_catalyst_score")) or 0.0
         mtf_score = _safe_finite(mtf_sum.get("mtf_alignment_score"))
         hist_tier = str(
-            mtf_sum.get("historical_edge_tier")
+            row.get("historical_edge_tier")
+            or mtf_sum.get("historical_edge_tier")
             or hist_ctx.get("historical_edge_tier")
             or "UNMAPPED"
+        ).strip()
+        raw_side = str(row.get("side") or "").strip().upper()
+        side = raw_side if raw_side in {"BUY", "SELL"} else ("BUY" if chg >= 0.0 else "SELL")
+        eff_aligned = _first_int(
+            mtf_sum,
+            "intervals_aligned_long" if side == "BUY" else "intervals_aligned_short",
+        )
+        if eff_aligned is None:
+            eff_aligned = _first_int(
+                row,
+                "intervals_aligned_long" if side == "BUY" else "intervals_aligned_short",
+            )
+        critical_extreme_capture = bool(
+            px >= 10.0
+            and dollar_vol >= 25_000_000.0
+            and eff_rvol >= 25.0
+            and abs_chg >= min_abs_move_pct
+            and (spread_bps is None or spread_bps <= 300.0)
+            and eff_aligned is not None
+            and eff_aligned >= 4
+            and hist_tier != "NEGATIVE_PREWALL_EDGE"
         )
         vwap_dist = _safe_finite(row.get("vwap_dist_pct"))
         avwap_dist = _safe_finite(row.get("avwap_dist_pct"))
@@ -2655,8 +3891,6 @@ def compute_first_hint_unusual_volume_movers(
         tv_ex = _TV_EXCHANGE_MAP.get(ex_raw, "NASDAQ")
         raw_tv = str(row.get("tv_symbol") or "").strip().upper()
         tv_sym = raw_tv if ":" in raw_tv else f"{tv_ex}:{sym}"
-        raw_side = str(row.get("side") or "").strip().upper()
-        side = raw_side if raw_side in {"BUY", "SELL"} else ("BUY" if chg >= 0.0 else "SELL")
 
         # Option A pre-wall calibrated ranking formula + MTF/SEC/historical edge tie-breakers.
         uv_strength = (
@@ -2705,10 +3939,19 @@ def compute_first_hint_unusual_volume_movers(
             "tv_symbol": tv_sym,
             "exchange": tv_ex,
             "side": side,
-            "stage": fh_stage,
-            "anomaly_stage": fh_anom_stage,
+            "stage": (
+                "CRITICAL_EXTREME_VOLUME_CAPTURE"
+                if (critical_extreme_capture and not pre_parabolic)
+                else fh_stage
+            ),
+            "anomaly_stage": (
+                "CRITICAL_EXTREME_VOLUME_CAPTURE"
+                if (critical_extreme_capture and not pre_parabolic)
+                else fh_anom_stage
+            ),
             "pre_parabolic": pre_parabolic,
             "early_stage_opportunity": bool(pre_parabolic or scout_admitted),
+            "critical_extreme_capture": critical_extreme_capture,
             "session": row.get("session"),
             "last_price": round(px, 4),
             "prior_close": row.get("prior_close"),
@@ -2802,7 +4045,7 @@ def compute_first_hint_unusual_volume_movers(
         )
         record["early_momentum_rocket"] = is_rocket
         anomalies.append(record)
-        if pre_parabolic or scout_admitted:
+        if pre_parabolic or scout_admitted or critical_extreme_capture:
             first_hint.append(record)
             if tod_rvol is not None and tod_rvol >= min_tod_rvol:
                 trigger_counts["tod_rvol"] += 1
@@ -3645,19 +4888,33 @@ class ExtremeMoverScanner:
     persymbol_summary_parquet_path: Path | None = None
     multi_interval_manifest_path: Path | None = None
     grand_market_ranking_path: Path | None = None
+    market_data_budgeter: AlgoTraderPlusBudgeter | None = None
+    df10_baselines_path: Path | None = None
+
+    def _market_data_budgeter(self) -> AlgoTraderPlusBudgeter:
+        budgeter = self.market_data_budgeter or _DEFAULT_MARKET_DATA_BUDGETER
+        budgeter.attach_to_client(self.data_client)
+        budgeter.attach_to_client(self.corp_actions_client)
+        return budgeter
 
     @classmethod
     def from_env(cls, account: str = "ALPACA_PA1", **kw: Any) -> ExtremeMoverScanner:
         key, sec = resolve_alpaca_env_creds(account)
         if not (key and sec):
             raise RuntimeError(f"Missing Alpaca Paper credentials in env for {account}")
-        kw.setdefault("option_client", OptionHistoricalDataClient(key, sec))
-        kw.setdefault("news_client", NewsClient(key, sec))
-        kw.setdefault("corp_actions_client", CorporateActionsClient(key, sec))
+        budgeter = kw.setdefault("market_data_budgeter", AlgoTraderPlusBudgeter())
+        opt_cli = kw.setdefault("option_client", OptionHistoricalDataClient(key, sec))
+        news_cli = kw.setdefault("news_client", NewsClient(key, sec))
+        ca_cli = kw.setdefault("corp_actions_client", CorporateActionsClient(key, sec))
         kw.setdefault("calibration_manifest_path", None)
+        data_cli = ad.StockHistoricalDataClient(key, sec)
+        budgeter.attach_to_client(data_cli)
+        budgeter.attach_to_client(ca_cli)
+        budgeter.attach_to_client(opt_cli)
+        budgeter.attach_to_client(news_cli)
         return cls(
             screener_client=ad.ScreenerClient(key, sec),
-            data_client=ad.StockHistoricalDataClient(key, sec),
+            data_client=data_cli,
             trading_client=at.TradingClient(key, sec, paper=True),
             **kw,
         )
@@ -3802,6 +5059,8 @@ class ExtremeMoverScanner:
         if not unique_syms:
             return {}
 
+        budgeter = self._market_data_budgeter()
+
         def _query_one(sym: str) -> list[Any]:
             req_kw: dict[str, Any] = {
                 "symbol_or_symbols": sym,
@@ -3813,10 +5072,14 @@ class ExtremeMoverScanner:
             if sort is not None:
                 req_kw["sort"] = sort
             try:
-                trades_r = dc.get_stock_trades(StockTradesRequest(**req_kw))
+                data_map = fetch_stock_trades_paginated(
+                    dc,
+                    StockTradesRequest(**req_kw),
+                    budgeter=budgeter,
+                    max_total_per_symbol=limit,
+                )
             except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
                 return []
-            data_map = _ga(trades_r, "data") or {}
             t_list = data_map.get(sym) or ()
             out_trades: list[Any] = []
             for tr in t_list:
@@ -3878,6 +5141,8 @@ class ExtremeMoverScanner:
         # Alpaca timestamps minute bars at the start of the interval.
         end_utc = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
 
+        budgeter = self._market_data_budgeter()
+
         def _one_chunk(batch: list[str]) -> dict[str, list[Any]]:
             req = StockBarsRequest(
                 symbol_or_symbols=batch,
@@ -3886,7 +5151,7 @@ class ExtremeMoverScanner:
                 end=end_utc,
                 feed=feed,
             )
-            return dict(_ga(dc.get_stock_bars(req), "data") or {})
+            return fetch_stock_bars_paginated(dc, req, budgeter=budgeter)
 
         if len(req_syms) <= max(chunk_size, 40):
             return _one_chunk(req_syms)
@@ -3917,7 +5182,7 @@ class ExtremeMoverScanner:
                 end=end_utc,
                 feed=feed,
             )
-            return dict(_ga(dc.get_stock_bars(req), "data") or {})
+            return fetch_stock_bars_paginated(dc, req, budgeter=self._market_data_budgeter())
         except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
             return {}
 
@@ -4014,7 +5279,8 @@ class ExtremeMoverScanner:
             except (OSError, ValueError, TypeError):
                 pass
         try:
-            resp = cc.get_corporate_actions(
+            data = fetch_corporate_actions_paginated(
+                cc,
                 CorporateActionsRequest(
                     types=[
                         CorporateActionsType.REVERSE_SPLIT,
@@ -4022,14 +5288,12 @@ class ExtremeMoverScanner:
                     ],
                     start=ny_date - timedelta(days=3),
                     end=ny_date,
-                    limit=1000,
-                )
+                    limit=None,
+                ),
+                budgeter=self._market_data_budgeter(),
             )
         except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
             return {}
-        data = _ga(resp, "data")
-        if not isinstance(data, Mapping):
-            data = resp if isinstance(resp, Mapping) else {}
         out: dict[str, dict[str, Any]] = {}
         for bucket in ("reverse_splits", "forward_splits"):
             items = data.get(bucket) or ()
@@ -4097,6 +5361,7 @@ class ExtremeMoverScanner:
 
         missing = [s for s in unique_syms if s not in cached_map]
         dc = self.data_client
+        budgeter = self._market_data_budgeter()
         newly_fetched: dict[str, float] = {}
         if missing and dc is not None and hasattr(dc, "get_stock_bars"):
             start_utc = now_utc - timedelta(days=35)
@@ -4113,10 +5378,9 @@ class ExtremeMoverScanner:
                         feed=feed,
                         adjustment=Adjustment.SPLIT,
                     )
-                    res = dc.get_stock_bars(req)
+                    data_map = fetch_stock_bars_paginated(dc, req, budgeter=budgeter)
                 except (APIError, ValueError, TypeError, AttributeError, OSError, RuntimeError):
                     return {}
-                data_map = _ga(res, "data") or {}
                 if not isinstance(data_map, Mapping):
                     return {}
                 chunk_out: dict[str, float] = {}
@@ -4169,6 +5433,19 @@ class ExtremeMoverScanner:
                     except OSError:
                         pass
 
+        if self.df10_baselines_path is not None or self.universe_cache_path is None:
+            still_missing = [s for s in unique_syms if s not in cached_map]
+            if still_missing:
+                reconciled = reconcile_adv20_with_df10(
+                    cached_map,
+                    still_missing,
+                    as_of_date=ny_date,
+                    parquet_path=self.df10_baselines_path,
+                )
+                for s in still_missing:
+                    if s in reconciled and reconciled[s] > 0.0:
+                        cached_map[s] = reconciled[s]
+
         return {s: cached_map[s] for s in unique_syms if s in cached_map and cached_map[s] > 0.0}
 
     def _sweep_full_market_movers(
@@ -4216,9 +5493,12 @@ class ExtremeMoverScanner:
         is_early_close_day = _xnys_rth_close_hm(ny_date) < 960
         split_factors = self._load_recent_split_factors(now_utc)
         chunks = [syms[i : i + 1000] for i in range(0, len(syms), 1000)]
+        budgeter = self._market_data_budgeter()
+        budgeter.attach_to_client(dc)
 
         def _fetch_chunk(batch: list[str]) -> Mapping[str, Any]:
             try:
+                budgeter.acquire()
                 res = dc.get_stock_snapshot(
                     StockSnapshotRequest(symbol_or_symbols=batch, feed=feed)
                 )
@@ -4333,7 +5613,14 @@ class ExtremeMoverScanner:
                     and (spread_bps is None or float(spread_bps) <= FIRST_HINT_MAX_SPREAD_BPS)
                     and dvol >= 50_000.0
                 )
-                if is_qual or is_first_hint_probe:
+                is_extreme_rvol_probe = (
+                    px >= 10.0
+                    and dollar_vol >= 25_000_000.0
+                    and abs(daily_pct) >= 3.0
+                    and (spread_bps is None or float(spread_bps) <= 300.0)
+                    and dvol >= 50_000.0
+                )
+                if is_qual or is_first_hint_probe or is_extreme_rvol_probe:
                     adv_targets.add(sym)
                 parsed_all[sym] = {
                     "px": px,
@@ -4524,6 +5811,13 @@ class ExtremeMoverScanner:
                 and 3.0 <= abs(daily_pct) < 25.0
                 and dollar_vol >= self.early_mover_min_dollar_vol
             )
+            extreme_rvol_capture_ok = (
+                px >= 10.0
+                and dollar_vol >= 25_000_000.0
+                and tod_rvol >= 25.0
+                and abs(daily_pct) >= 3.0
+                and (spread_bps is None or float(spread_bps) <= 300.0)
+            )
             if (
                 (
                     early_move_ok
@@ -4533,7 +5827,7 @@ class ExtremeMoverScanner:
                 )
                 and vwap_aligned
                 and spread_ok_early
-            ):
+            ) or extreme_rvol_capture_ok:
                 open_expand = (
                     3.0
                     if intra_open_pct is not None
@@ -4554,7 +5848,11 @@ class ExtremeMoverScanner:
                 early_candidates.append(
                     row
                     | {
-                        "stage": "EARLY_STAGE_IGNITION",
+                        "stage": (
+                            "CRITICAL_EXTREME_CAPTURE"
+                            if (extreme_rvol_capture_ok and abs(daily_pct) >= 25.0)
+                            else "EARLY_STAGE_IGNITION"
+                        ),
                         "early_stage_score": round(early_score, 2),
                     }
                 )
@@ -4639,9 +5937,12 @@ class ExtremeMoverScanner:
             return {}
         unique = list(dict.fromkeys(s.strip().upper() for s in syms if s and s.strip()))
         out: dict[str, float] = {}
+        budgeter = self._market_data_budgeter()
+        budgeter.attach_to_client(dc)
         for i in range(0, len(unique), 50):
             chunk = unique[i : i + 50]
             try:
+                budgeter.acquire()
                 snaps = dc.get_stock_snapshot(
                     StockSnapshotRequest(symbol_or_symbols=chunk, feed=feed)
                 )
@@ -4672,6 +5973,9 @@ class ExtremeMoverScanner:
             and sess != "CLOSED"
         ):
             try:
+                budgeter = self._market_data_budgeter()
+                budgeter.attach_to_client(self.data_client)
+                budgeter.acquire()
                 v_snaps = self.data_client.get_stock_snapshot(
                     StockSnapshotRequest(symbol_or_symbols=[VIX_PROXY_SYMBOL], feed=feed)
                 )
@@ -4760,7 +6064,25 @@ class ExtremeMoverScanner:
         )
 
         now = now_utc or datetime.now(UTC)
-        sess = eng.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
+        now_ns = int(now.timestamp() * 1_000_000_000)
+        sess = eng.classify_us_equity_session_et(now_ns)
+        eff_manifest_dir = (
+            output_path.parent
+            if output_path is not None
+            else (
+                self.calibration_manifest_path.parent
+                if self.calibration_manifest_path is not None
+                else None
+            )
+        )
+        session_be_bps_map = (
+            {
+                s: resolve_session_be_plus_fee_bps(eff_manifest_dir, s, default_bps=Decimal("10"))
+                for s in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT")
+            }
+            if eff_manifest_dir is not None
+            else None
+        )
         weights, symbol_min_trails, weight_meta = load_extreme_mover_calibration(
             self.calibration_manifest_path
         )
@@ -4776,7 +6098,7 @@ class ExtremeMoverScanner:
             include_screener=(sess != "CLOSED"),
             extra_symbols=overnight_seeds,
         )
-        feed = DataFeed.BOATS if sess == "OVERNIGHT" else DataFeed.SIP
+        feed = resolve_session_market_feed(sess, now_ns)
         full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = (
             self._sweep_full_market_movers(now, sess, feed)
         )
@@ -5036,6 +6358,16 @@ class ExtremeMoverScanner:
             parquet_path=self.persymbol_summary_parquet_path,
             calibration_manifest_path=self.calibration_manifest_path,
         )
+        playback_dir = (
+            self.calibration_manifest_path.parent
+            if self.calibration_manifest_path is not None
+            else (
+                self.multi_interval_manifest_path.parent
+                if self.multi_interval_manifest_path is not None
+                else None
+            )
+        )
+        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir)
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -5458,6 +6790,7 @@ class ExtremeMoverScanner:
                     spread_bps=row_spread_bps,
                     calibrated_min_trailing_pct=symbol_min_trails.get(sym),
                     archetype=potential_category,
+                    be_plus_fee_bps_by_session=session_be_bps_map,
                 )
                 if ref_preset_px > 0.0
                 else {}
@@ -5724,7 +7057,8 @@ class ExtremeMoverScanner:
                 daily_change_pct=_safe_finite(enriched.get("daily_change_pct")),
                 prev_close=prev_closes.get(sym),
             )
-            hist_ctx = dict(hist_edge_by_sym.get(sym) or {})
+            pb_ctx = dict(playback_by_sym.get(sym) or {})
+            hist_ctx = pb_ctx | dict(hist_edge_by_sym.get(sym) or {})
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
             mtf_summary_entry["historical_edge_tier"] = str(
@@ -5733,9 +7067,30 @@ class ExtremeMoverScanner:
             enriched["mtf_summary"] = mtf_summary_entry
             enriched["historical_context"] = hist_ctx
             dec = evaluate_decisive_moment_and_quality(
-                enriched, mtf_sync=market_indicator_mtf_sync, side=str(enriched.get("side") or "")
+                enriched,
+                mtf_sync=market_indicator_mtf_sync,
+                side=str(enriched.get("side") or ""),
+                manifest_dir=eff_manifest_dir,
             )
             enriched.update(dec)
+            opp_enrich = _compute_first_hint_opportunity_enrichment(
+                sym=sym,
+                side=str(enriched.get("side") or "BUY"),
+                row=enriched,
+                hist_ctx=hist_ctx,
+                hist_edge_entry=pb_ctx,
+                mtf_sum=mtf_summary_entry,
+                market_indicator_mtf_sync=market_indicator_mtf_sync,
+                chg=daily_disp,
+                dollar_vol=max(0.0, _f(enriched.get("dollar_vol"), 0.0)),
+                spread_bps=_safe_finite(enriched.get("spread_bps")),
+                tod_rvol=_safe_finite(enriched.get("rvol_normalized")),
+                vol_buildup=_safe_finite(enriched.get("vol_buildup_ratio")),
+                mtf_score=_safe_finite(mtf_summary_entry.get("mtf_alignment_score")),
+                hist_tier=mtf_summary_entry["historical_edge_tier"],
+                sync_state=mtf_summary_entry["mtf_sync_state"],
+            )
+            enriched.update(opp_enrich)
             symbol_mtf_decisions[sym] = {
                 "symbol": sym,
                 "side": enriched.get("side"),
@@ -5756,6 +7111,7 @@ class ExtremeMoverScanner:
                 "mtf_summary": mtf_summary_entry,
                 "intervals": sym_per_iv,
                 "historical_context": hist_ctx or None,
+                **opp_enrich,
             }
             entries.append(enriched)
 
@@ -5801,6 +7157,7 @@ class ExtremeMoverScanner:
                 snap_meta=sweep_snap_meta,
                 historical_edge_by_symbol=hist_edge_by_sym,
                 market_indicator_mtf_sync=market_indicator_mtf_sync,
+                playback_by_symbol=playback_by_sym,
                 top_n=max(10, int(top_k)),
             )
         )
@@ -5886,6 +7243,8 @@ class ExtremeMoverScanner:
         manifest = {
             "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": now.isoformat(),
+            "market_data_feed": feed.value,
+            "market_data_budgeter": self._market_data_budgeter().snapshot(),
             "feed_sources": feed_sources,
             "early_weights_calibration": weight_meta,
             "sec_pit_catalysts": sec_meta,
@@ -6991,6 +8350,7 @@ def build_live_lane_preset_bundle(
     lanes: Mapping[str, Any] | None = None,
     output_path: Path | None = None,
     tca_allows_entry: bool = True,
+    playback_manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build deterministic `live_lane_order_preset_bundle.json` bridging Paper <-> TV <-> FINOS."""
     from tier0_sota.live.paper_farm import (
@@ -7007,6 +8367,33 @@ def build_live_lane_preset_bundle(
     lane_map: Mapping[str, Any] = ALPACA_LANE_PROFILES if lanes is None else lanes
     macro = dict(scan_doc.get("macro_regime") or {})
     macro_regime = int(macro.get("regime", 0))
+    mtf_sync_doc = (
+        dict(scan_doc["market_indicator_mtf_sync"])
+        if isinstance(scan_doc.get("market_indicator_mtf_sync"), Mapping)
+        else {}
+    )
+    eff_manifest_dir = playback_manifest_dir or (
+        output_path.parent if output_path is not None else None
+    )
+    bundle_be_bps_map = (
+        {
+            s: resolve_session_be_plus_fee_bps(eff_manifest_dir, s, default_bps=Decimal("10"))
+            for s in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT")
+        }
+        if eff_manifest_dir is not None
+        else None
+    )
+    if playback_manifest_dir is not None:
+        playback_lookup = _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
+    elif (
+        output_path is not None
+        and (output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).is_file()
+    ):
+        playback_lookup = _load_persymbol_mtf_playback_lookup(output_path.parent)
+    elif output_path is None:
+        playback_lookup = _load_persymbol_mtf_playback_lookup()
+    else:
+        playback_lookup = {}
     entries = [e for e in (scan_doc.get("entries") or ()) if isinstance(e, Mapping)]
     active_session = str(entries[0].get("session") if entries else "CLOSED").strip().upper()
     top_symbols: list[dict[str, Any]] = []
@@ -7105,7 +8492,11 @@ def build_live_lane_preset_bundle(
                 archetype=bundle_arch,
                 venue_profile=alpaca_venue_profile,
             )
-            be_mult = Decimal("1.0010") if routed_side == "LONG" else Decimal("0.9990")
+            be_bps = resolve_session_be_plus_fee_bps(
+                eff_manifest_dir, sess, default_bps=Decimal("10")
+            )
+            be_off = be_bps / Decimal("10000")
+            be_mult = (Decimal("1") + be_off) if routed_side == "LONG" else (Decimal("1") - be_off)
             be_plus_fee_px = float(
                 rk.quantize_rule_612(
                     max(rk.TICK_SUB_DOLLAR, px_d * be_mult), side=routed_side, is_stop=True
@@ -7124,7 +8515,47 @@ def build_live_lane_preset_bundle(
                 archetype=bundle_arch,
                 alpaca_venue_profile=alpaca_venue_profile,
                 alpaca_max_rpm=alpaca_max_rpm,
+                be_plus_fee_bps_by_session=bundle_be_bps_map,
             )
+
+        pb_row_ctx = dict(playback_lookup.get(sym) or {})
+        raw_hist_ctx = (
+            dict(row["historical_context"])
+            if isinstance(row.get("historical_context"), Mapping)
+            else {}
+        )
+        merged_hist_ctx = pb_row_ctx | raw_hist_ctx
+        raw_mtf_sum = (
+            dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
+        )
+        opp_fields = _compute_first_hint_opportunity_enrichment(
+            sym=sym,
+            side="BUY" if routed_side == "LONG" else "SELL",
+            row=row,
+            hist_ctx=merged_hist_ctx,
+            hist_edge_entry=pb_row_ctx,
+            mtf_sum=raw_mtf_sum,
+            market_indicator_mtf_sync=mtf_sync_doc,
+            chg=_f(row.get("daily_change_pct", row.get("session_move_pct")), 0.0),
+            dollar_vol=max(0.0, _f(row.get("dollar_vol"), 0.0)),
+            spread_bps=_safe_finite(row.get("spread_bps")),
+            tod_rvol=_safe_finite(
+                row.get("tod_rvol") if row.get("tod_rvol") is not None else rvol_raw
+            ),
+            vol_buildup=_safe_finite(row.get("vol_buildup_ratio")),
+            mtf_score=_safe_finite(raw_mtf_sum.get("mtf_alignment_score")),
+            hist_tier=str(
+                raw_mtf_sum.get("historical_edge_tier")
+                or merged_hist_ctx.get("historical_edge_tier")
+                or "UNMAPPED"
+            ),
+            sync_state=str(
+                raw_mtf_sum.get("mtf_sync_state") or mtf_sync_doc.get("mtf_sync_state") or "UNKNOWN"
+            ),
+        )
+        for opp_key in opp_fields:
+            if row.get(opp_key) is not None:
+                opp_fields[opp_key] = row[opp_key]
 
         top_symbols.append(
             {
@@ -7204,14 +8635,9 @@ def build_live_lane_preset_bundle(
                     if isinstance(row.get("multifeed_signals_summary"), Mapping)
                     else {}
                 ),
-                "mtf_summary": (
-                    dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
-                ),
-                "historical_context": (
-                    dict(row["historical_context"])
-                    if isinstance(row.get("historical_context"), Mapping)
-                    else {}
-                ),
+                "mtf_summary": raw_mtf_sum,
+                "historical_context": merged_hist_ctx,
+                **opp_fields,
                 "shortable": bool(row.get("shortable")),
                 "easy_to_borrow": bool(row.get("easy_to_borrow")),
                 "lossless_trailing": {

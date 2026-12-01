@@ -79,7 +79,7 @@ i_omni_preset = input.string(
     "Omni SOTA Preset Mode",
     options=[
         "AUTO_REGIME_ADAPTIVE",
-        "LOSSLESS_TIGHT_SCALP",
+        "UPSTREAM_TR_VWAP_MOMENTUM",
         "CRASH_DEFENSIVE_INVERSE",
         "MINERVINI_VCP_BREAKOUT",
         "STOCKBEE_EP_MOMENTUM_BURST",
@@ -111,6 +111,7 @@ i_qqq_sym          = input.string("NASDAQ:QQQ", "Growth / Nasdaq Regime Feed", g
 i_semi_sym         = input.string("NASDAQ:SOXX", "Semiconductor Regime Feed", group=grp_omni)
 i_rsp_sym          = input.string("AMEX:RSP", "Equal-Weight Breadth Feed", group=grp_omni)
 i_vix_sym          = input.string("TVC:VIX", "Volatility Regime Feed (VIX)", group=grp_omni)
+i_exec_mode        = input.string("OVERLAY_TELEMETRY_ONLY", "Execution Mode (Unpromoted 1m Default = Overlay Telemetry)", options=["OVERLAY_TELEMETRY_ONLY", "STRATEGY_RESEARCH_PAPER_ONLY"], group=grp_omni)
 
 // ── 2. Risk Kernel, Lossless Trailing, Auto-Reverse & Re-Entry ──────────────
 grp_fsm = "02 · Risk Kernel, 4-Tier R-Lock & Auto-Reverse"
@@ -128,16 +129,21 @@ i_fast_sell_rev = input.bool(true, "Enable Fast-Sell Climax + Auto-Reverse Short
 i_auto_reverse  = input.bool(true, "Enable Flatten-First Auto-Reverse", group=grp_fsm)
 i_auto_reentry  = input.bool(true, "Enable Seamless Auto Re-Entry", group=grp_fsm)
 i_cooldown_sec  = input.int(60, "Re-Entry Cooldown (sec)", minval=60, maxval=3600, step=60, group=grp_fsm)
+i_vwap_reconcile_exit = input.bool(true, "Exit Climax/Extended Reversals at VWAP Reconcile (Pre-Wall 94.7%)", group=grp_fsm)
+i_min_rr_vwap_tp      = input.float(1.5, "Min Positive-Skew R:R Before VWAP Reconcile TP", minval=1.5, maxval=5.0, step=0.25, group=grp_fsm)
+i_eod_rth_flat        = input.bool(true, "Flatten Non-Runner RTH Positions Before Close (Avoid -0.37R EOD Hold)", group=grp_fsm)
 i_emit_alert_fn = input.bool(false, "Also Fire alert() on Confirmed 1m Bar (Off = Order-Fills Webhook Only)", group=grp_fsm)
 
 // ── 3. Setup, Unusual Volume & Visual HUD ───────────────────────────────────
-grp_sig = "03 · Setup Sensitivity, UV/Darkpool & HUD"
+grp_sig = "03 · SOTA Setup, Unusual Volume & HUD"
 i_rvol_len      = input.int(20, "Relative Volume Lookback", minval=5, maxval=100, group=grp_sig)
 i_rvol_base     = input.float(1.5, "Base Min RVOL", minval=1.0, maxval=10.0, step=0.1, group=grp_sig)
 i_ext_mult      = input.float(2.0, "Extreme Move ATR Multiple", minval=1.0, maxval=5.0, step=0.25, group=grp_sig)
 i_uv_z_min      = input.float(2.0, "Unusual Volume Z-Score Min", minval=1.0, maxval=6.0, step=0.25, group=grp_sig)
 i_uv_vel_min    = input.float(1.8, "3-Bar Volume Velocity Min", minval=1.1, maxval=5.0, step=0.1, group=grp_sig)
 i_pre_ign_en    = input.bool(true, "Enable Premarket Early Ignition (04:00-09:30 ET)", group=grp_sig)
+i_req_tv_rating = input.bool(true, "Gate Entries on TradingView/TechnicalRating/3 Consensus", group=grp_sig)
+i_req_supertrend = input.bool(true, "Gate Entries on Official ta.supertrend(3.0, 10) + 3/5 HTF Sync", group=grp_sig)
 i_show_rungs    = input.bool(true, "Plot Lossless BE + 1R/2R/3R Profit Rungs", group=grp_sig)
 i_show_diag     = input.bool(true, "Show Strategy Telemetry HUD (Top-Right)", group=grp_sig)
 i_show_ord_hud  = input.bool(true, "Show Copy-Ready TV Order Preset HUD (Bottom-Right)", group=grp_sig)
@@ -277,9 +283,15 @@ ema_50     = ta.ema(close, 50)
 vwap_val    = _vwap_s
 vwap_dev_fb = ta.stdev(close - nz(vwap_val, close), 20)
 vwap_dev    = not na(_vwap_s) and not na(_vwap_u1_s) ? (_vwap_u1_s - _vwap_s) : vwap_dev_fb
-vwap_u2    = not na(vwap_val) and not na(vwap_dev) ? vwap_val + 2.0 * vwap_dev : na
+vwap_u1     = not na(vwap_val) and not na(vwap_dev) ? vwap_val + vwap_dev : na
+vwap_d1     = not na(vwap_val) and not na(vwap_dev) ? vwap_val - vwap_dev : na
+vwap_u2     = not na(vwap_val) and not na(vwap_dev) ? vwap_val + 2.0 * vwap_dev : na
+vwap_d2     = not na(vwap_val) and not na(vwap_dev) ? vwap_val - 2.0 * vwap_dev : na
+[st_val, st_dir] = ta.supertrend(3.0, 10)
 [tv_rating_all, tv_rating_osc, tv_rating_ma] = tvtr.calcRatingAll()
 tv_rating_lbl = str.replace_all(tvtr.ratingStatus(tv_rating_all), "\n", " ")
+bool tv_rating_long_ok  = tv_rating_all >= 0.1
+bool tv_rating_short_ok = tv_rating_all <= -0.1
 
 auto_sched   = natr_out <= 0.015 ? "tight_near_lossless" : natr_out <= 0.030 ? "baseline" : "wide_natr_adaptive"
 preset_sched = auto_sched
@@ -339,8 +351,8 @@ spy_weak     = not na(spy_c) and not na(spy_sma) and spy_c < spy_sma
 raw_regime = (mkt_crash or (vix_stressed and spy_weak)) ? -1 : mkt_bull ? 1 : 0
 eff_regime = not i_use_mkt_reg ? 0 : is_inverse_etf ? -raw_regime : raw_regime
 
-resolved_mode = i_omni_preset != "AUTO_REGIME_ADAPTIVE" ? i_omni_preset : (not is_rth and not is_ext ? "OVERNIGHT_24X5_IBKR" : raw_regime == -1 ? "CRASH_DEFENSIVE_INVERSE" : raw_regime == 1 ? "MINERVINI_VCP_BREAKOUT" : "LOSSLESS_TIGHT_SCALP")
-rvol_min = resolved_mode == "STOCKBEE_EP_MOMENTUM_BURST" ? math.max(i_rvol_base, 2.5) : resolved_mode == "CRASH_DEFENSIVE_INVERSE" ? math.max(i_rvol_base, 1.8) : resolved_mode == "LOSSLESS_TIGHT_SCALP" ? math.max(1.2, i_rvol_base * 0.9) : i_rvol_base
+resolved_mode = i_omni_preset != "AUTO_REGIME_ADAPTIVE" ? i_omni_preset : (not is_rth and not is_ext ? "OVERNIGHT_24X5_IBKR" : raw_regime == -1 ? "CRASH_DEFENSIVE_INVERSE" : raw_regime == 1 ? "MINERVINI_VCP_BREAKOUT" : "UPSTREAM_TR_VWAP_MOMENTUM")
+rvol_min = resolved_mode == "STOCKBEE_EP_MOMENTUM_BURST" ? math.max(i_rvol_base, 2.5) : resolved_mode == "CRASH_DEFENSIVE_INVERSE" ? math.max(i_rvol_base, 1.8) : resolved_mode == "UPSTREAM_TR_VWAP_MOMENTUM" ? math.max(i_rvol_base, is_pre ? 2.0 : 1.5) : i_rvol_base
 
 // ── 8. Converged 8-Setup Multi-Situation, UV & Darkpool Library ─────────────
 bar_range = high - low
@@ -405,14 +417,14 @@ first_hint_vwap_ok     = not na(vwap_val) and close >= vwap_val and (close > ope
 first_hint_non_para    = not parabolic_top and not na(vwap_val) and close <= vwap_val * (1.0 + 2.0 * math.max(natr_out, 0.01))
 first_hint_uv_ignition = barstate.isconfirmed and first_hint_squeeze and (rvol >= 2.0 or (vol_buildup_ratio >= 1.8 and rvol >= 1.5)) and first_hint_liq_ok and first_hint_vwap_ok and first_hint_non_para
 
-long_extreme_rev  = is_extreme[1] and close[1] < open[1] and low[1] <= lo_10 and close > open and close > ema_fast
-long_tight_scalp  = barstate.isconfirmed and not na(vwap_val) and close > vwap_val and close > ema_fast and ema_fast > ema_slow and low <= ema_fast and clv >= 0.50 and (rvol >= rvol_min or vol_buildup)
+long_extreme_rev  = is_extreme[1] and close[1] < open[1] and low[1] <= lo_10 and close > open and close > ema_fast and (not na(vwap_d2) and low[1] <= vwap_d2 or sess_cvd >= cvd_ema)
 long_vcp_ep       = premarket_ignition or vcp_breakout or ep_momentum_burst or pead_drift or ((hidden_vol_bull or cvd_bull_div) and not na(vwap_val) and close > vwap_val and close > ema_fast)
+long_upstream_mom = barstate.isconfirmed and not na(vwap_val) and close > vwap_val and st_dir < 0 and sess_cvd >= cvd_ema and (long_vcp_ep or long_extreme_rev)
 on_liq_ok         = vol_safe > 0 and atr_val > 0 and (rvol >= math.max(1.3, rvol_min) or vol_buildup)
 
-long_by_mode  = resolved_mode == "MINERVINI_VCP_BREAKOUT" ? (vcp_breakout or pead_drift or premarket_ignition) : resolved_mode == "STOCKBEE_EP_MOMENTUM_BURST" ? (premarket_ignition or ep_momentum_burst or pead_drift or hidden_vol_bull) : resolved_mode == "STOCKBEE_EXHAUSTION_HAMMER" ? (exhaustion_hammer or long_extreme_rev) : resolved_mode == "PARABOLIC_EXHAUSTION_SHORT" ? false : resolved_mode == "CRASH_DEFENSIVE_INVERSE" ? ((is_inverse_etf and (long_vcp_ep or long_extreme_rev)) or (ep_momentum_burst and rvol >= 4.0)) : resolved_mode == "LOSSLESS_TIGHT_SCALP" ? (long_tight_scalp or long_extreme_rev or long_vcp_ep) : resolved_mode == "OVERNIGHT_24X5_IBKR" ? (on_liq_ok and (long_extreme_rev or long_vcp_ep or exhaustion_hammer)) : (long_extreme_rev or long_vcp_ep or exhaustion_hammer)
+long_by_mode  = resolved_mode == "MINERVINI_VCP_BREAKOUT" ? (vcp_breakout or pead_drift or premarket_ignition) : resolved_mode == "STOCKBEE_EP_MOMENTUM_BURST" ? (premarket_ignition or ep_momentum_burst or pead_drift or hidden_vol_bull) : resolved_mode == "STOCKBEE_EXHAUSTION_HAMMER" ? (exhaustion_hammer or long_extreme_rev) : resolved_mode == "PARABOLIC_EXHAUSTION_SHORT" ? false : resolved_mode == "CRASH_DEFENSIVE_INVERSE" ? ((is_inverse_etf and (long_vcp_ep or long_extreme_rev)) or (ep_momentum_burst and rvol >= 4.0)) : resolved_mode == "UPSTREAM_TR_VWAP_MOMENTUM" ? long_upstream_mom : resolved_mode == "OVERNIGHT_24X5_IBKR" ? (on_liq_ok and (long_extreme_rev or long_vcp_ep or exhaustion_hammer)) : (long_extreme_rev or long_vcp_ep or exhaustion_hammer)
 
-short_crash_align = eff_regime == -1 and not na(vwap_val) and close < vwap_val and close < ema_fast and close < open and rvol >= rvol_min
+short_crash_align = eff_regime == -1 and st_dir > 0 and not na(vwap_val) and close < vwap_val and close < ema_fast and sess_cvd <= cvd_ema and close < open and rvol >= rvol_min
 short_peak_rev    = eff_regime != 1 and not na(vwap_val[1]) and (parabolic_top[1] or (is_extreme[1] and close[1] > open[1] and high[1] >= hi_10 and close[1] >= vwap_val[1] * (1.0 + natr_out))) and close < open and (close < low[1] or (not na(vwap_val) and close < vwap_val))
 short_by_mode     = resolved_mode == "PARABOLIC_EXHAUSTION_SHORT" ? short_peak_rev : (resolved_mode == "MINERVINI_VCP_BREAKOUT" or resolved_mode == "STOCKBEE_EXHAUSTION_HAMMER") ? short_peak_rev : resolved_mode == "OVERNIGHT_24X5_IBKR" ? (on_liq_ok and (short_crash_align or short_peak_rev)) : (short_crash_align or short_peak_rev)
 
@@ -535,6 +547,13 @@ bool  dec_short_mv      = barstate.isconfirmed and short_crash_align and not pea
 bool  dec_long_rev      = barstate.isconfirmed and (exhaustion_hammer or long_extreme_rev or hidden_vol_bull) and dec_gate_ok
 bool  dec_short_rev     = barstate.isconfirmed and (peak_confirmed or short_peak_rev) and dec_gate_ok
 int   decisive_signal   = dec_long_mv ? 2 : dec_short_mv ? -2 : dec_long_rev ? 1 : dec_short_rev ? -1 : 0
+bool  tv_gate_long      = not i_req_tv_rating or tv_rating_long_ok
+bool  tv_gate_short     = not i_req_tv_rating or tv_rating_short_ok
+bool  htf_long_ok       = eff_regime != -1 and strat_mtf_bull_n >= 3 and (not i_req_supertrend or st_dir < 0)
+bool  htf_short_ok      = eff_regime != 1  and strat_mtf_bear_n >= 3 and (not i_req_supertrend or st_dir > 0)
+bool  strat_dec_gate_ok = not i_disarm_low_quality_alerts or dec_gate_ok
+bool  strat_orders_enabled = i_exec_mode == "STRATEGY_RESEARCH_PAPER_ONLY"
+string strat_exec_badge = strat_orders_enabled ? "STRATEGY_RESEARCH [RESEARCH_NOT_PROMOTED]" : "OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]"
 
 // Grand Ranking Reversal Reconcile Point (VWAP / Half-VWAP / Anchor-AVWAP) & Early Extreme-Vol Ignition
 float strat_upper_wk         = high - math.max(open, close)
@@ -620,6 +639,7 @@ var int   pending_rev_dir = 0
 var int   last_exit_ts    = na
 var int   last_exit_dir   = 0
 var bool  did_reverse     = false
+var bool  entry_was_ext_rev = false
 
 if na(last_sess_day) or sess_day_key != last_sess_day
     last_sess_day := sess_day_key
@@ -643,6 +663,7 @@ if prev_pos_dir != 0 and cur_pos_dir == 0
     be_armed      := false
     lock_tier     := 0
     leg_schedule  := ""
+    entry_was_ext_rev := false
 
 if prev_pos_dir == 0 and cur_pos_dir != 0
     float init_s = hard_stop(cur_entry, cur_pos_dir, sess_init_cap)
@@ -652,6 +673,7 @@ if prev_pos_dir == 0 and cur_pos_dir != 0
     be_armed     := false
     lock_tier    := 0
     leg_schedule := sched_id
+    entry_was_ext_rev := did_reverse or (not na(vwap_val) and cur_entry > 0 and math.abs(cur_entry - vwap_val) >= cur_entry * 1.5 * natr_out)
 
 prev_pos_dir := cur_pos_dir
 
@@ -680,6 +702,9 @@ else if barstate.isconfirmed and is_24x5_open
         bool climax_exit = cur_pos_dir == 1 and (fast_sell_climax or peak_hit_exhaustion)
         bool climax_flip = climax_exit and can_direct_short
         bool opp_sig     = i_auto_reverse and (signal_dir == -cur_pos_dir or climax_flip)
+        float cur_fav_move = cur_pos_dir == 1 and cur_entry > 0 ? (close - cur_entry) / cur_entry : cur_pos_dir == -1 and cur_entry > 0 ? (cur_entry - close) / cur_entry : 0.0
+        bool vwap_reconcile_tp = i_vwap_reconcile_exit and entry_was_ext_rev and not na(vwap_val) and cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf and ((cur_pos_dir == 1 and close >= vwap_val) or (cur_pos_dir == -1 and close <= vwap_val))
+        bool rth_eod_reconcile = i_eod_rth_flat and is_rth and ny_mins >= rth_end_mins - 5 and cur_r_mult < 1.5
         if opp_sig
             // Flatten-first auto-reverse (never flips directly without closing first)
             strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment=peak_hit_exhaustion ? "PEAK_CLIMAX_FLATTEN" : "AUTO_REV_FLATTEN", disable_alert=true)
@@ -688,6 +713,10 @@ else if barstate.isconfirmed and is_24x5_open
         else if climax_exit
             strategy.close("T0_LONG", comment="PEAK_CLIMAX_FLATTEN_HEDGE", disable_alert=true)
             flattened_rev   := true
+        else if vwap_reconcile_tp
+            strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment="VWAP_RECONCILE_TP", disable_alert=true)
+        else if rth_eod_reconcile
+            strategy.close(cur_pos_dir == 1 ? "T0_LONG" : "T0_SHORT", comment="RTH_EOD_RECONCILE_FLAT", disable_alert=true)
         else
             best_px := cur_pos_dir == 1 ? math.max(nz(best_px, cur_entry), high) : math.min(nz(best_px, cur_entry), low)
             float hard = hard_stop(cur_entry, cur_pos_dir, sess_init_cap)
@@ -763,25 +792,35 @@ else if barstate.isconfirmed and is_24x5_open
         bool cooldown_ok = na(last_exit_ts) or time_close - last_exit_ts >= i_cooldown_sec * 1000
         int  eff_signal  = pending_rev_dir != 0 ? pending_rev_dir : signal_dir
         bool reentry_ok  = eff_signal != last_exit_dir or (i_auto_reentry and cooldown_ok) or pending_rev_dir != 0
+        bool can_signal_long  = eff_signal == 1  and tv_gate_long  and htf_long_ok  and strat_dec_gate_ok
+        bool can_signal_short = eff_signal == -1 and can_direct_short and tv_gate_short and htf_short_ok and strat_dec_gate_ok
+        bool can_enter_long   = strat_orders_enabled and can_signal_long
+        bool can_enter_short  = strat_orders_enabled and can_signal_short
         if eff_signal != 0 and later_bar and reentry_ok and not na(natr_out)
             pending_rev_dir := 0
             float trig = math.round(close, 4)
             float init_s = hard_stop(trig, eff_signal, sess_init_cap)
             if not na(init_s)
-                did_reverse := last_exit_dir != 0 and eff_signal == -last_exit_dir
-                float ent_lim = is_rth ? na : collared_entry_limit(trig, eff_signal, collar_bps)
-                if eff_signal == 1
+                if can_enter_long
+                    did_reverse := last_exit_dir != 0 and eff_signal == -last_exit_dir
+                    float ent_lim = is_rth ? na : collared_entry_limit(trig, 1, collar_bps)
                     string msg_l = emit_alert_json("BUY", trig, init_s)
                     strategy.entry("T0_LONG", strategy.long, qty=1, limit=ent_lim, comment=setup_archetype, alert_message=msg_l)
                     strategy.exit("T0_L_SL", from_entry="T0_LONG", stop=init_s, comment="R612_INIT", disable_alert=true)
-                    if i_emit_alert_fn and standard_minute and (not i_disarm_low_quality_alerts or dec_gate_ok)
+                    if i_emit_alert_fn and standard_minute and dec_gate_ok
                         alert(msg_l, alert.freq_once_per_bar_close)
-                else if can_direct_short
+                else if can_enter_short
+                    did_reverse := last_exit_dir != 0 and eff_signal == -last_exit_dir
+                    float ent_lim = is_rth ? na : collared_entry_limit(trig, -1, collar_bps)
                     string msg_s = emit_alert_json("SELL", trig, init_s)
                     strategy.entry("T0_SHORT", strategy.short, qty=1, limit=ent_lim, comment=setup_archetype, alert_message=msg_s)
                     strategy.exit("T0_S_SL", from_entry="T0_SHORT", stop=init_s, comment="R612_INIT", disable_alert=true)
-                    if i_emit_alert_fn and standard_minute and (not i_disarm_low_quality_alerts or dec_gate_ok)
+                    if i_emit_alert_fn and standard_minute and dec_gate_ok
                         alert(msg_s, alert.freq_once_per_bar_close)
+                else if not strat_orders_enabled and i_emit_alert_fn and standard_minute and dec_gate_ok and can_signal_long
+                    alert(emit_alert_json("BUY", trig, init_s), alert.freq_once_per_bar_close)
+                else if not strat_orders_enabled and i_emit_alert_fn and standard_minute and dec_gate_ok and can_signal_short
+                    alert(emit_alert_json("SELL", trig, init_s), alert.freq_once_per_bar_close)
         else if later_bar and pending_rev_dir != 0
             pending_rev_dir := 0
             if i_emit_alert_fn and standard_minute and first_hint_uv_ignition and (not i_disarm_low_quality_alerts or dec_gate_ok)
@@ -899,7 +938,7 @@ if barstate.islast and i_show_diag
     string dd_txt = "-" + str.tostring(sess_dd_pct, "0.00") + "% / -" + str.tostring(i_max_dd_pct, "0.00") + "% " + (dd_tripped ? "[LATCHED HALT]" : "[OK]")
 
     table.cell(shud, 0, 0,  "Strategy Mode",   bgcolor=color.new(color.navy, 35), text_color=color.white, text_size=size.small)
-    table.cell(shud, 1, 0,  resolved_mode + " [strategy]", bgcolor=color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
+    table.cell(shud, 1, 0,  resolved_mode + " · " + strat_exec_badge, bgcolor=strat_orders_enabled ? color.new(color.navy, 55) : color.new(color.orange, 60), text_color=color.aqua, text_size=size.small)
     table.cell(shud, 0, 1,  "Macro / TV Rate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(shud, 1, 1,  reg_txt + " | TV " + tv_rating_lbl + " (" + str.tostring(tv_rating_all, "0.00") + ")", bgcolor=raw_regime == -1 ? color.new(color.red, 55) : raw_regime == 1 ? color.new(color.green, 65) : color.new(color.gray, 80), text_color=color.white, text_size=size.small)
     table.cell(shud, 0, 2,  "24/5 Session",    bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)

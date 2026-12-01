@@ -11,4 +11,5 @@ skills: [ml4t-agent-state-memory, skillevaluator, trading-skills-navigator, tier
 
 Maintain canonical `AGENTS.md`, living MADR 4.0 ADRs (`docs/adr/ADR-*.md`, `CATALOG.md`) built with `zensical --clean --strict`, and compounding lessons indexed in `XERJ` (`:9200`).
 - Keep programmatic `scripts/sync_manifest.py` (`ARCHITECTURE_MANIFEST.json`), `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `UPSTREAM_SKILLS_LOCK.json` (`46` skills), and 6-config stdio MCP parity synchronized with zero arbitrary LOC caps and zero self-hallucination.
+- Propagate **Decision-Making Quality Under Scarcity (`1,000 RPM` + Capital Utilization)** as a permanent harness foundation across `AGENTS.md`, `PHILOSOPHY_COMPOUNDING_MANIFEST.json`, `ADR-0041`, `XERJ` (`:9200`), and generated multi-runtime worker configs so every future session and peer compounds 24/5 top-potential extreme-mover selection, `TIER_1`/`TIER_2` foundation leverage, `1m/5m/15m/1h/1D` MTF momentum/reversal discipline, and seconds-fast reaction.
 - Verify `uv run --no-sync zensical build --clean --strict`, `scripts/sync_manifest.py --check`, and `pytest -q tests/test_architecture_manifest.py`.

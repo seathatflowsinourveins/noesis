@@ -62,6 +62,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert out_file.is_file()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["ok"] is True
+    assert written["host_probes"]["omp_mcp_portability"] == {"skipped": True}
 
 
 def test_convergence_runner_detects_live_port_and_agent_drift(tmp_path: pathlib.Path) -> None:
@@ -377,3 +378,191 @@ def test_probe_xerj_version_parity_and_pi_project_trust(
     assert ok_pi["global_worktree_safe"] is True
     assert ok_pi["parity_ok"] is True
     assert ok_pi["drift"] is None
+
+    # Stub ~/.omp/agent/mcp.json portability checks (missing, hardcoded prod, portable uv).
+    missing_omp = conv_mod.probe_omp_mcp_portability(tmp_path / "missing_omp_mcp.json")
+    assert missing_omp["config_present"] is False
+    assert missing_omp["parity_ok"] is True
+    assert missing_omp["drift"] is None
+
+    bad_omp_mcp = tmp_path / "omp_mcp_bad.json"
+    home_posix = pathlib.Path.home().as_posix()
+    bad_omp_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "command": f"{home_posix}/noesis/.venv/bin/python",
+                        "args": ["/mnt/z/noesis/scripts/nautilus_mcp_server.py"],
+                        "cwd": "/mnt/z/noesis",
+                        "env": {
+                            "PYTHONPATH": "/mnt/z/noesis/src:/mnt/z/noesis",
+                            "UV_PROJECT_ENVIRONMENT": f"{home_posix}/noesis/.venv",
+                            "CUSTOM_ENV_DO_NOT_LEAK": "sentinel-value",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_omp = conv_mod.probe_omp_mcp_portability(bad_omp_mcp)
+    assert bad_omp["config_present"] is True
+    assert bad_omp["global_worktree_safe"] is False
+    assert bad_omp["parity_ok"] is False
+    assert bad_omp["drift"] == "omp_global_mcp_hardcodes_prod"
+    assert bad_omp["hardcoded_prod_fields"] == [
+        "PYTHONPATH",
+        "UV_PROJECT_ENVIRONMENT",
+        "args",
+        "command",
+        "cwd",
+    ]
+    assert "sentinel-value" not in json.dumps(bad_omp)
+    assert "CUSTOM_ENV_DO_NOT_LEAK" not in json.dumps(bad_omp)
+
+    clean_omp_mcp = tmp_path / "omp_mcp_ok.json"
+    clean_omp_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "nautilus-engine": {
+                        "command": "uv",
+                        "args": ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py"],
+                        "env": {},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_omp = conv_mod.probe_omp_mcp_portability(clean_omp_mcp)
+    assert ok_omp["config_present"] is True
+    assert ok_omp["global_worktree_safe"] is True
+    assert ok_omp["hardcoded_prod_fields"] == []
+    assert ok_omp["parity_ok"] is True
+    assert ok_omp["drift"] is None
+
+
+def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Offline check verifies ruleset, lifecycle recipes & orca.yaml and fails closed."""
+    report = conv_mod.run_convergence_audit(repo_root=REPO_ROOT, offline=True, output_path=None)
+    gov = report["checks"]["github_governance_and_cli_lifecycle"]
+    assert gov["ok"] is True
+    assert gov["ruleset_ok"] is True
+    assert gov["recipes_ok"] is True
+    assert gov["missing_recipes"] == []
+    assert gov["orca_yaml_ok"] is True
+    assert gov["codex_ultrafast_ok"] is True
+    assert gov["core_skills_ok"] is True
+    assert gov["missing_core_skills"] == []
+    assert report["host_probes"]["lifecycle_clis"] == {}
+    assert report["host_probes"]["user_scope_harnesses"] == {"skipped": True}
+
+    # Verify fail-closed on drifted ruleset & missing recipe in isolated tmp_path.
+    for rel_file in (
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".mcp.json",
+        "opencode.json",
+        "upstream-map.toml",
+        "justfile",
+        "orca.yaml",
+        ".github/rulesets/protect-main.json",
+        "src/tier0_sota/risk.py",
+        ".claude/settings.json",
+        ".claude/mcp-lanes/research-plugins.mcp.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".pi/mcp.json",
+    ):
+        dst = tmp_path / rel_file
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel_file, dst)
+    for rel_dir in (".claude/agents", ".claude/skills", ".codex/agents", ".omp/agents"):
+        shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
+
+    clean_audit = conv_mod.run_repo_parity_audit(tmp_path)
+    assert clean_audit["checks"]["github_governance_and_cli_lifecycle"]["ok"] is True
+
+    # Each failure mode must fail closed independently.
+    cdx_path = tmp_path / ".codex" / "config.toml"
+    cdx_orig = cdx_path.read_text(encoding="utf-8")
+    rs_path = tmp_path / ".github" / "rulesets" / "protect-main.json"
+    rs_orig = rs_path.read_text(encoding="utf-8")
+    jf_path = tmp_path / "justfile"
+    jf_orig = jf_path.read_text(encoding="utf-8")
+    orca_path = tmp_path / "orca.yaml"
+    orca_orig = orca_path.read_text(encoding="utf-8")
+
+    # 1a. service_tier drift alone fails closed.
+    cdx_path.write_text(
+        cdx_orig.replace('service_tier = "ultrafast"', 'service_tier = "default"'),
+        encoding="utf-8",
+    )
+    a1 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a1["ok"] is False
+    assert a1["checks"]["github_governance_and_cli_lifecycle"]["codex_ultrafast_ok"] is False
+    cdx_path.write_text(cdx_orig, encoding="utf-8")
+
+    # 1b. ultrafast_mode=false alone fails closed.
+    cdx_path.write_text(
+        cdx_orig.replace("ultrafast_mode = true", "ultrafast_mode = false"),
+        encoding="utf-8",
+    )
+    a2 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a2["ok"] is False
+    assert a2["checks"]["github_governance_and_cli_lifecycle"]["codex_ultrafast_ok"] is False
+    cdx_path.write_text(cdx_orig, encoding="utf-8")
+
+    # 2. Malformed rules array fails cleanly (no AttributeError) + target/pr checks.
+    bad_rules_doc = json.loads(rs_orig)
+    bad_rules_doc["rules"] = [[]]
+    rs_path.write_text(json.dumps(bad_rules_doc), encoding="utf-8")
+    a3 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a3["ok"] is False
+    assert (
+        "ruleset_invalid_rules_array"
+        in (a3["checks"]["github_governance_and_cli_lifecycle"]["ruleset_errors"])
+    )
+    bad_target_doc = json.loads(rs_orig)
+    bad_target_doc["target"] = "tag"
+    bad_target_doc["rules"] = [
+        r for r in bad_target_doc["rules"] if r.get("type") != "pull_request"
+    ]
+    rs_path.write_text(json.dumps(bad_target_doc), encoding="utf-8")
+    a4 = conv_mod.run_repo_parity_audit(tmp_path)
+    errs4 = a4["checks"]["github_governance_and_cli_lifecycle"]["ruleset_errors"]
+    assert "ruleset_target_not_branch" in errs4
+    assert "ruleset_missing_pull_request_rule" in errs4
+    rs_path.write_text(rs_orig, encoding="utf-8")
+
+    # 3. Replacing recipe with variable assignment `stack-sync := "disabled"` must be caught.
+    jf_path.write_text(
+        jf_orig.replace("stack-sync:", 'stack-sync := "disabled"\nremoved-stack-sync:'),
+        encoding="utf-8",
+    )
+    a5 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a5["ok"] is False
+    assert "stack-sync" in a5["checks"]["github_governance_and_cli_lifecycle"]["missing_recipes"]
+    jf_path.write_text(jf_orig, encoding="utf-8")
+
+    # 4. Missing core skill and drifted orca.yaml fail closed independently.
+    skill_md = tmp_path / ".claude" / "skills" / "orca-cli" / "SKILL.md"
+    skill_orig = skill_md.read_text(encoding="utf-8")
+    skill_md.unlink()
+    a6 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a6["ok"] is False
+    assert a6["checks"]["github_governance_and_cli_lifecycle"]["core_skills_ok"] is False
+    assert "orca-cli" in a6["checks"]["github_governance_and_cli_lifecycle"]["missing_core_skills"]
+    skill_md.write_text(skill_orig, encoding="utf-8")
+
+    orca_path.write_text(
+        orca_orig.replace("wait-for-setup", "start-immediately"),
+        encoding="utf-8",
+    )
+    a7 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a7["ok"] is False
+    assert a7["checks"]["github_governance_and_cli_lifecycle"]["orca_yaml_ok"] is False

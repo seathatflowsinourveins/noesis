@@ -94,7 +94,10 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py",
     ],
-    "L2": ["src/tier0_sota/discovery.py"],
+    "L2": [
+        "src/tier0_sota/discovery.py",
+        "scripts/build_persymbol_mtf_playback_manifest.py",
+    ],
     "L3": [
         "src/tier0_sota/engine.py",
         "src/tier0_sota/risk.py",
@@ -148,6 +151,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
         ".github/workflows/multi-model-sota.yml",
+        ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
         ".github/dependabot.yml",
@@ -177,8 +181,10 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_mtf_volume_auto_leverage.py",
+        "tests/test_adr0040_real_order_e2e.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
+        "scripts/run_adr0040_real_order_e2e.py",
     ],
     "L8": [
         "evals/__init__.py",
@@ -224,6 +230,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "scripts/nautilus_mcp_server.py",
         "scripts/orca_account_failover.py",
         "scripts/run_multi_runtime_convergence.py",
+        "scripts/build_sota_tracking_manifest.py",
         "docker/systemd/tier0-multi-runtime-convergence.service",
         "docker/systemd/tier0-multi-runtime-convergence.timer",
         "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
@@ -262,9 +269,13 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "generate_1000rpm_lossless_manifest": "scripts/generate_1000rpm_lossless_manifest.py",
     "orca_account_failover": "scripts/orca_account_failover.py",
     "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
+    "sota_tracking_manifest": "scripts/build_sota_tracking_manifest.py",
+    "compounding_sota_audit_workflow": ".github/workflows/compounding-sota-audit.yml",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
+    "adr0040_real_order_e2e": "scripts/run_adr0040_real_order_e2e.py",
+    "build_persymbol_mtf_playback_manifest": "scripts/build_persymbol_mtf_playback_manifest.py",
     "inspect_safety_eval": "evals/tier0_inspect_eval.py",
     "grand_reset_00": "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "grand_reset_01": "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
@@ -2047,17 +2058,24 @@ def _verify_mcp_config_parity(
 
 
 def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
-    """Verify ADR-0033 Step 1: sandbox_mode, omitted features.hooks, and MCP disabled_tools."""
+    """Verify ADR-0033 Step 1: sandbox_mode, ultrafast tier, omitted hooks, MCP disabled_tools."""
     if codex_cfg.get("sandbox_mode") != "workspace-write":
         raise ValueError(
             ".codex/config.toml must set top-level sandbox_mode='workspace-write' "
             f"(got {codex_cfg.get('sandbox_mode')!r})"
+        )
+    if codex_cfg.get("service_tier") != "ultrafast":
+        raise ValueError(
+            ".codex/config.toml must set top-level service_tier='ultrafast' "
+            f"(got {codex_cfg.get('service_tier')!r}, ADR-0033)"
         )
     features = codex_cfg.get("features")
     if isinstance(features, dict) and "hooks" in features:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
+    if not isinstance(features, dict) or features.get("ultrafast_mode") is not True:
+        raise ValueError(".codex/config.toml must set [features].ultrafast_mode=true (ADR-0033)")
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
@@ -2427,6 +2445,7 @@ def build_llm_harness_manifest(
                 "scripts/run_sim_backtest_tearsheet_suite.py",
                 "scripts/generate_ml4t_and_shap_tearsheets.py",
                 "scripts/build_persymbol_e2e_manifest.py",
+                "scripts/build_persymbol_mtf_playback_manifest.py",
                 "evals/formal_risk_z3.py",
             ],
             "manifest_artifacts": [
@@ -2657,6 +2676,8 @@ def build_llm_harness_manifest(
             "wsl_ext4_vhdx_path": "Z:\\WSL\\Noesis-SOTA\\ext4.vhdx",
             "wsl_orca_serve_endpoint": "127.0.0.1:6768",
             "windows_orca_desktop_port": 6770,
+            "wsl_orca_gui_profile": "~/.config/orca-wsl-gui",
+            "wsl_orca_gui_launch_command": "just open-orca-wsl",
             "browser_capability": "browser.headless.v1",
             "agent_permission_default": "auto",
             "worktree_base_path_command": (
@@ -2763,7 +2784,7 @@ def build_llm_harness_manifest(
             },
             "tier2_intra_family": {
                 "claude_code": {
-                    "version": "2.1.332",
+                    "version": "2.1.333",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
@@ -2884,6 +2905,55 @@ def build_llm_harness_manifest(
             },
             "github_actions_workflow": ".github/workflows/multi-model-sota.yml",
         },
+        "sota_model_and_framework_policy": {
+            "enforcement_principle": (
+                "Always route to canonical SOTA frontier models with upstream SOTA "
+                "frameworks (zero legacy downgrades, zero bypass flags, zero custom hooks)."
+            ),
+            "tracking_manifest_script": "scripts/build_sota_tracking_manifest.py",
+            "tracking_manifest_schema": "tier0.sota-multi-runtime-tracking.v1",
+            "github_automation_workflows": [
+                ".github/workflows/multi-model-sota.yml",
+                ".github/workflows/compounding-sota-audit.yml",
+            ],
+            "runtime_defaults": {
+                "claude_code": {
+                    "model": "claude-fable-5-2",
+                    "ci_banked_fallback": "opus",
+                    "effort": "xhigh",
+                    "framework": "oh-my-claudecode@5.8.9",
+                },
+                "codex": {
+                    "model": "gpt-6.2-astra",
+                    "effort": "xhigh",
+                    "service_tier": "priority/ultrafast",
+                    "framework": "oh-my-codex@0.22.29",
+                },
+                "opencode": {
+                    "model": "omniroute/auto/best-coding",
+                    "schema": "v2",
+                    "version": "2.4.2",
+                },
+                "omp": {
+                    "version": "19.3.0",
+                    "effort": "xhigh",
+                },
+                "pi": {
+                    "version": "1.7.0",
+                },
+                "gemini_cli": {
+                    "version": "0.71.1",
+                },
+                "antigravity": {
+                    "cli_version": "1.5.20",
+                    "desktop_version": "2.35.2",
+                },
+                "orca": {
+                    "version": "1.4.281",
+                    "wsl_gui_profile": "~/.config/orca-wsl-gui",
+                },
+            },
+        },
         "live_hosted_portals": all_portals,
         "live_hosted_portals_count": len(all_portals),
         "extended_portals": EXTENDED_PORTALS,
@@ -2896,6 +2966,10 @@ def build_llm_harness_manifest(
             "security_suite": "just security",
             "fnox_check": "just fnox-check",
             "orca_doctor": "just orca-doctor",
+            "orca_fleet_status": "just orca-fleet-status",
+            "pr_governance_audit": "just pr-governance-audit",
+            "sota_frameworks_audit": "just sota-frameworks-audit",
+            "sota_tracking_manifest": "just sota-tracking-manifest",
             "symbolic_crosshair": "just crosshair",
             "allure_test_report": "just test-report",
             "mutation_audit_risk": "just mutate-risk",

@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import statistics
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,8 +58,28 @@ _OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
     "staged_tv_presets",
     "whole_market_movers",
     "grand_market_ranking",
+    "multi_interval_sota_decision",
     "h119_prewall_dossier",
     "nonstop_compounding_loop",
+    "adr0040_real_order_e2e",
+)
+_DEFAULT_MTF_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "1h", "1D")
+_QUALITY_TIER_KEYS: tuple[str, ...] = (
+    "TIER_1_MEGA_FLAGSHIP_LIQUID",
+    "TIER_2_MID_INSTITUTIONAL_LIQUID",
+    "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    "UNCLASSIFIED",
+)
+_CONFIDENCE_TIER_KEYS: tuple[str, ...] = (
+    "DECISIVE_TIER_S",
+    "CONFIDENT_TIER_A",
+    "MICRO_WATCH",
+    "DISARMED_FALSE_ALARM",
+)
+_AUTO_LEVERAGE_TIER_KEYS: tuple[str, ...] = (
+    "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
+    "STANDARD_CONVICTION",
+    "SCARCE_OR_LOW_CONFIDENCE",
 )
 
 
@@ -305,6 +326,65 @@ class GrandRankingGainProtectV1(BaseModel):
     )
 
 
+class DecisionQualityScarcitySummaryV1(BaseModel):
+    """Typed fail-closed Decision-Making Quality Under Scarcity summary (ADR-0041)."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    live_active_slots_count: int = Field(default=0, ge=0)
+    paper_active_slots_count: int = Field(default=0, ge=0)
+    total_active_slots_count: int = Field(default=0, ge=0)
+    live_rpm_budget_max: int = Field(default=1000, ge=0)
+    live_rpm_entry_modify_budget: int = Field(default=900, ge=0)
+    live_rpm_exit_reserve: int = Field(default=100, ge=0)
+    live_rpm_used_60s: int | None = Field(default=None, ge=0)
+    live_rpm_utilization_pct: float | None = Field(default=None, ge=0.0)
+    live_rpm_headroom_per_active_slot: float | None = Field(default=None, ge=0.0)
+    paper_combined_rpm_budget_max: int = Field(default=0, ge=0)
+    paper_alpaca_rpm_used_60s: int | None = Field(default=None, ge=0)
+    live_rpm_governor_mode: str | None = None
+    entry_hold_active_lanes_count: int = Field(default=0, ge=0)
+    rotation_queue_depth: int = Field(default=0, ge=0)
+    liquidity_foundation_distribution: dict[str, int] = Field(
+        default_factory=lambda: {k: 0 for k in _QUALITY_TIER_KEYS}
+    )
+    active_positions_foundation_distribution: dict[str, int] = Field(
+        default_factory=lambda: {k: 0 for k in _QUALITY_TIER_KEYS}
+    )
+    decisive_confidence_tier_distribution: dict[str, int] = Field(
+        default_factory=lambda: {k: 0 for k in _CONFIDENCE_TIER_KEYS}
+    )
+    decisive_confidence_score_min: float | None = Field(default=None, ge=0.0, le=100.0)
+    decisive_confidence_score_median: float | None = Field(default=None, ge=0.0, le=100.0)
+    decisive_confidence_score_max: float | None = Field(default=None, ge=0.0, le=100.0)
+    disarmed_false_alarms_manifest_count: int = Field(default=0, ge=0)
+    disarmed_false_alarms_runtime_total: int = Field(default=0, ge=0)
+    mtf_manifest_present: bool = False
+    mtf_manifest_fresh: bool = False
+    mtf_intervals: list[str] = Field(default_factory=lambda: list(_DEFAULT_MTF_INTERVALS))
+    mtf_sync_state: str = "UNAVAILABLE"
+    mtf_long_bias_score: float | None = None
+    mtf_short_bias_score: float | None = None
+    mtf_symbols_evaluated_count: int = Field(default=0, ge=0)
+    mtf_decisive_candidates_count: int = Field(default=0, ge=0)
+    mtf_reversal_ready_count: int = Field(default=0, ge=0)
+    early_stage_ignition_ready_count: int = Field(default=0, ge=0)
+    dynamic_ratchet_cadence_secs: dict[str, float] = Field(default_factory=dict)
+    fastest_ratchet_cadence_secs: float | None = Field(default=None, gt=0.0)
+    subsecond_reaction_ready: bool = False
+    live_cash_utilization_pct: float | None = Field(default=None, ge=0.0)
+    paper_cash_utilization_pct: float | None = Field(default=None, ge=0.0)
+    live_dynamic_confidence_sizing_enabled: bool = False
+    live_auto_leverage_high_confidence_enabled: bool = False
+    pyramid_tranches_executed_total: int = Field(default=0, ge=0)
+    confidence_scaled_entries_total: int = Field(default=0, ge=0)
+    recommended_auto_leverage_tiers: dict[str, int] = Field(
+        default_factory=lambda: {k: 0 for k in _AUTO_LEVERAGE_TIER_KEYS}
+    )
+    scarcity_penalized_candidates_count: int = Field(default=0, ge=0)
+    active_lane_posture: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
 class WorkflowManifestV1(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -322,8 +402,12 @@ class WorkflowManifestV1(BaseModel):
     coverage: CoverageSectionV1
     feeds: FeedsTelemetryV1
     tiers: TiersStateV1
+    decision_quality_scarcity: DecisionQualityScarcitySummaryV1 = Field(
+        default_factory=DecisionQualityScarcitySummaryV1
+    )
     movers_summary: dict[str, Any] = Field(default_factory=dict)
     compounding_status: dict[str, Any] = Field(default_factory=dict)
+    adr0040_real_order_e2e: dict[str, Any] | None = None
     grand_ranking_gain_protect: GrandRankingGainProtectV1 = Field(
         default_factory=GrandRankingGainProtectV1
     )
@@ -1483,6 +1567,615 @@ def _summarize_grand_ranking_gain_protect(
     )
 
 
+def _summarize_adr0040_real_order_e2e(
+    e2e_doc: Mapping[str, Any] | None,
+    e2e_ref: SourceManifestRefV1 | None,
+    expected_risk_sha: str,
+) -> dict[str, Any]:
+    """Summarize ADR-0040 real-order E2E receipt without leaking workstation paths or secrets."""
+    if not isinstance(e2e_doc, Mapping):
+        return {"present": False}
+    risk_sha_ok = e2e_doc.get("risk_kernel_sha256_ok")
+    if risk_sha_ok is None and _opt_str(e2e_doc.get("risk_kernel_sha256")) is not None:
+        risk_sha_ok = e2e_doc.get("risk_kernel_sha256") == expected_risk_sha
+    raw_orders = e2e_doc.get("orders")
+    orders_default = len(raw_orders) if isinstance(raw_orders, list) else 0
+    raw_symbols = e2e_doc.get("symbols")
+    symbols = (
+        [str(s).strip().upper() for s in raw_symbols if isinstance(s, str) and s.strip()]
+        if isinstance(raw_symbols, list)
+        else []
+    )
+    raw_tiers = e2e_doc.get("auto_leverage_tiers")
+    return {
+        "present": True,
+        "fresh": bool(e2e_ref.fresh) if e2e_ref is not None else False,
+        "schema_version": _opt_str(e2e_doc.get("schema_version") or e2e_doc.get("schema")),
+        "generated_at_utc": _opt_str(
+            e2e_doc.get("generated_at_utc")
+            or e2e_doc.get("completed_at_utc")
+            or e2e_doc.get("updated_at_utc")
+        ),
+        "session": _opt_str(e2e_doc.get("session")),
+        "paper_only": (
+            bool(e2e_doc.get("paper_only")) if isinstance(e2e_doc.get("paper_only"), bool) else None
+        ),
+        "live_execution_enabled": (
+            bool(e2e_doc.get("live_execution_enabled"))
+            if isinstance(e2e_doc.get("live_execution_enabled"), bool)
+            else None
+        ),
+        "risk_kernel_sha256_ok": bool(risk_sha_ok) if isinstance(risk_sha_ok, bool) else None,
+        "unprotected_shares_count": _opt_int(e2e_doc.get("unprotected_shares_count")),
+        "orders_placed_count": _coalesce_int(
+            _opt_int(e2e_doc.get("orders_placed_count")),
+            _opt_int(e2e_doc.get("orders_submitted_count")),
+            default=orders_default,
+        ),
+        "symbols": symbols,
+        "verdict": _opt_str(
+            e2e_doc.get("verdict") or e2e_doc.get("overall_verdict") or e2e_doc.get("status")
+        ),
+        "auto_leverage_tiers": (
+            _sanitize_json_mapping(raw_tiers) if isinstance(raw_tiers, Mapping) else None
+        ),
+        "climax_reconcile_reverse_triggered": (
+            bool(e2e_doc.get("climax_reconcile_reverse_triggered"))
+            if isinstance(e2e_doc.get("climax_reconcile_reverse_triggered"), bool)
+            else None
+        ),
+    }
+
+
+def _normalize_quality_tier(raw: Any) -> str:
+    txt = (_opt_str(raw) or "").upper()
+    if txt in (
+        "TIER_1_MEGA_FLAGSHIP_LIQUID",
+        "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+    ):
+        return txt
+    if txt == "TIER_1":
+        return "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    if txt == "TIER_2":
+        return "TIER_2_MID_INSTITUTIONAL_LIQUID"
+    if txt == "TIER_3":
+        return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    return "UNCLASSIFIED"
+
+
+def _resolve_symbol_foundation_tier(
+    symbol: str,
+    row_meta: Mapping[str, Any] | None = None,
+    persymbol_profiles: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve liquidity foundation tier before falling back to `UNCLASSIFIED`."""
+    meta_in = row_meta if isinstance(row_meta, Mapping) else {}
+    explicit = _normalize_quality_tier(meta_in.get("symbol_quality_tier"))
+    if explicit != "UNCLASSIFIED":
+        return explicit
+
+    sym = (_opt_str(symbol) or "").upper()
+    if not sym:
+        return "UNCLASSIFIED"
+
+    from tier0_sota.live.scanner import (
+        FLAGSHIP_LIQUID_SYMBOLS,
+        classify_symbol_liquidity_quality,
+    )
+
+    meta: dict[str, Any] = {str(k): v for k, v in meta_in.items()}
+    meta["symbol"] = sym
+    ps_prof = (
+        persymbol_profiles.get(sym)
+        if isinstance(persymbol_profiles, Mapping)
+        and isinstance(persymbol_profiles.get(sym), Mapping)
+        else None
+    )
+    if ps_prof is not None:
+        if (
+            meta.get("dollar_vol") is None
+            and meta.get("cum_dollar_volume_m") is None
+            and meta.get("dollar_volume_m") is None
+            and ps_prof.get("dollar_vol_20d_usd") is not None
+        ):
+            meta["dollar_vol"] = ps_prof.get("dollar_vol_20d_usd")
+        if meta.get("spread_bps") is None and ps_prof.get("spread_bps_est") is not None:
+            meta["spread_bps"] = ps_prof.get("spread_bps_est")
+
+    adverse = bool(meta.get("adverse_selection_watch") or meta.get("adverse_selection_blocked"))
+    px = _opt_float(
+        meta.get("last_price")
+        or meta.get("price")
+        or meta.get("trigger_price")
+        or meta.get("entry_price")
+        or meta.get("entry_ref_price")
+    )
+    sp = _opt_float(meta.get("spread_bps"))
+    if sym in FLAGSHIP_LIQUID_SYMBOLS:
+        meta.setdefault("is_flagship_liquid", True)
+        if adverse or (sp is not None and sp > 18.0) or (px is not None and px < 10.0):
+            return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+        has_dvol = any(
+            meta.get(k) is not None
+            for k in ("dollar_vol", "cum_dollar_volume_m", "dollar_volume_m")
+        )
+        if not has_dvol:
+            if px is None or px >= 20.0:
+                return "TIER_1_MEGA_FLAGSHIP_LIQUID"
+            return "TIER_2_MID_INSTITUTIONAL_LIQUID"
+
+    if px is not None:
+        tier, _, _ = classify_symbol_liquidity_quality(meta)
+        return tier
+
+    if ps_prof is not None:
+        dv = _opt_float(ps_prof.get("dollar_vol_20d_usd"))
+        if not adverse and dv is not None and dv >= 100_000_000.0 and (sp is None or sp <= 8.0):
+            return "TIER_1_MEGA_FLAGSHIP_LIQUID"
+        if not adverse and dv is not None and dv >= 15_000_000.0 and (sp is None or sp <= 18.0):
+            return "TIER_2_MID_INSTITUTIONAL_LIQUID"
+        return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+    return "UNCLASSIFIED"
+
+
+def _merge_candidate_rows_for_scarcity(
+    movers_doc: Mapping[str, Any] | None,
+    mtf_doc: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    by_sym: dict[str, dict[str, Any]] = {}
+
+    def _absorb(row: Mapping[str, Any], fallback_sym: str | None = None) -> None:
+        sym = (_opt_str(row.get("symbol")) or _opt_str(fallback_sym) or "").upper()
+        if not sym:
+            return
+        cur = by_sym.setdefault(sym, {"symbol": sym})
+        for k, v in row.items():
+            if v is not None or k not in cur:
+                cur[str(k)] = v
+        cur["symbol"] = sym
+
+    if isinstance(movers_doc, Mapping):
+        for list_key in (
+            "full_market_top_movers",
+            "early_stage_ignition_movers",
+            "entries",
+            "first_hint_unusual_volume_movers",
+        ):
+            raw_list = movers_doc.get(list_key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if isinstance(item, Mapping):
+                        _absorb(item)
+
+    if isinstance(mtf_doc, Mapping):
+        raw_decs = mtf_doc.get("symbol_mtf_decisions")
+        if isinstance(raw_decs, Mapping):
+            for sym_k, item in raw_decs.items():
+                if isinstance(item, Mapping):
+                    _absorb(item, fallback_sym=str(sym_k))
+        elif isinstance(raw_decs, list):
+            for item in raw_decs:
+                if isinstance(item, Mapping):
+                    _absorb(item)
+
+    return by_sym
+
+
+def _sum_exec_counter(
+    docs: tuple[Mapping[str, Any] | None, ...],
+    top_key: str,
+    counter_keys: tuple[str, ...],
+) -> int:
+    total = 0
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        top_val = _opt_int(doc.get(top_key))
+        if top_val is not None:
+            total += max(0, top_val)
+            continue
+        rb = doc.get("rate_budget_live_rpm")
+        per_acct = rb.get("per_account") if isinstance(rb, Mapping) else None
+        if isinstance(per_acct, Mapping):
+            for info in per_acct.values():
+                if isinstance(info, Mapping) and isinstance(info.get("counters"), Mapping):
+                    for ck in counter_keys:
+                        total += max(0, _opt_int(info["counters"].get(ck)) or 0)
+    return total
+
+
+def _extract_dynamic_ratchet_cadences(
+    live_exec: Mapping[str, Any] | None,
+    paper_exec: Mapping[str, Any] | None,
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for doc in (live_exec, paper_exec):
+        if not isinstance(doc, Mapping):
+            continue
+        rb = doc.get("rate_budget_live_rpm")
+        per_acct = rb.get("per_account") if isinstance(rb, Mapping) else None
+        if isinstance(per_acct, Mapping):
+            for acct_k, info in per_acct.items():
+                if not isinstance(info, Mapping):
+                    continue
+                cad = _opt_float(info.get("dynamic_ratchet_cadence_secs"))
+                if cad is not None and cad > 0.0:
+                    out[str(acct_k)] = round(cad, 4)
+        top_cad = doc.get("dynamic_ratchet_cadence_secs")
+        if isinstance(top_cad, Mapping):
+            for acct_k, raw_v in top_cad.items():
+                cad = _opt_float(raw_v)
+                if cad is not None and cad > 0.0:
+                    out[str(acct_k)] = round(cad, 4)
+    return dict(sorted(out.items()))
+
+
+def _build_decision_quality_scarcity_summary(
+    *,
+    venues_summary: VenuesBudgetSummaryV1,
+    lossless_trailing: LosslessTrailingSummaryV1,
+    live_cov_snap: LaneCoverageSnapshotV1,
+    paper_cov_snap: LaneCoverageSnapshotV1,
+    live_exec: Mapping[str, Any] | None,
+    paper_exec: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    mtf_doc: Mapping[str, Any] | None,
+    mtf_ref: SourceManifestRefV1,
+    paper_perf: Mapping[str, Any] | None,
+    live_lane_perf_doc: Mapping[str, Any] | None,
+    live_perf_summary_out: Mapping[str, Any],
+    unified_scoreboard_out: Mapping[str, Any],
+    persymbol_profiles: Mapping[str, Any] | None = None,
+) -> DecisionQualityScarcitySummaryV1:
+    """Synthesize fail-closed Decision-Making Quality Under Scarcity telemetry (ADR-0041)."""
+    live_slots = sum(1 for p in lossless_trailing.protected_positions if p.environment == "LIVE")
+    paper_slots = sum(1 for p in lossless_trailing.protected_positions if p.environment == "PAPER")
+    total_slots = live_slots + paper_slots
+
+    live_acct = venues_summary.per_account["ALPACA_LIVE1"]
+    live_headroom_per_slot: float | None = None
+    if live_acct.used_rpm_60s is not None:
+        rem_entry = max(0, live_acct.entry_modify_rpm_budget - live_acct.used_rpm_60s)
+        live_headroom_per_slot = round(rem_entry / float(max(1, live_slots)), 2)
+
+    entry_hold_lanes = int(live_cov_snap.entry_hold.get("held") is True) + int(
+        paper_cov_snap.entry_hold.get("held") is True
+    )
+    rotation_depth = 0
+    for doc in (live_exec, paper_exec):
+        raw_q = (doc or {}).get("next_mover_rotation_queue")
+        if isinstance(raw_q, list):
+            rotation_depth += len(raw_q)
+
+    candidates = _merge_candidate_rows_for_scarcity(movers_doc, mtf_doc)
+    foundation_dist: dict[str, int] = {k: 0 for k in _QUALITY_TIER_KEYS}
+    conf_dist: dict[str, int] = {k: 0 for k in _CONFIDENCE_TIER_KEYS}
+    lev_dist: dict[str, int] = {k: 0 for k in _AUTO_LEVERAGE_TIER_KEYS}
+    scores: list[float] = []
+    disarmed_manifest_n = 0
+    mtf_reversal_ready_n = 0
+    early_ignition_ready_n = 0
+    scarcity_penalized_n = 0
+
+    for sym_k, row in candidates.items():
+        foundation_dist[
+            _resolve_symbol_foundation_tier(
+                str(row.get("symbol") or sym_k), row, persymbol_profiles
+            )
+        ] += 1
+
+        sc = _opt_float(row.get("decisive_confidence_score"))
+        if sc is not None:
+            sc = max(0.0, min(100.0, sc))
+            scores.append(sc)
+        raw_tier = (_opt_str(row.get("confidence_tier")) or "").upper()
+        raw_mode = (_opt_str(row.get("decisive_setup_mode")) or "").upper()
+        raw_disarm = row.get("disarm_reasons")
+        has_disarm_reasons = isinstance(raw_disarm, list) and len(raw_disarm) > 0
+        has_conf_meta = sc is not None or bool(raw_tier) or bool(raw_mode) or has_disarm_reasons
+
+        is_disarmed = False
+        if has_conf_meta:
+            if (
+                raw_tier == "DISARMED_FALSE_ALARM"
+                or raw_mode == "DISARMED_FALSE_ALARM"
+                or has_disarm_reasons
+                or (sc is not None and sc < 65.0)
+            ):
+                conf_dist["DISARMED_FALSE_ALARM"] += 1
+                disarmed_manifest_n += 1
+                is_disarmed = True
+            elif raw_tier in _CONFIDENCE_TIER_KEYS:
+                conf_dist[raw_tier] += 1
+            elif sc is not None:
+                if sc >= 85.0:
+                    conf_dist["DECISIVE_TIER_S"] += 1
+                elif sc >= 70.0:
+                    conf_dist["CONFIDENT_TIER_A"] += 1
+                else:
+                    conf_dist["MICRO_WATCH"] += 1
+
+        raw_lev = (
+            _opt_str(row.get("recommended_auto_leverage_tier"))
+            or _opt_str(row.get("leverage_tier"))
+            or ""
+        ).upper()
+        if raw_lev in _AUTO_LEVERAGE_TIER_KEYS:
+            lev_dist[raw_lev] += 1
+        if row.get("scarcity_penalized") is True:
+            scarcity_penalized_n += 1
+
+        if not is_disarmed:
+            cat_up = (
+                (_opt_str(row.get("potential_category")) or "")
+                + " "
+                + (_opt_str(row.get("setup_archetype")) or "")
+                + " "
+                + raw_mode
+            ).upper()
+            stage_up = (
+                (_opt_str(row.get("stage")) or "")
+                + " "
+                + (_opt_str(row.get("potential_category")) or "")
+            ).upper()
+            if (
+                row.get("peak_confirmed") is True
+                or row.get("oversold_climax_confirmed") is True
+                or "REVERSE" in raw_mode
+                or "REVERSAL" in cat_up
+            ):
+                mtf_reversal_ready_n += 1
+            if (
+                row.get("early_stage_opportunity") is True
+                or row.get("early_ignition_detected") is True
+                or row.get("early_extreme_volume_confirmed") is True
+                or "IGNITION" in stage_up
+                or "FIRST_HINT" in stage_up
+            ):
+                early_ignition_ready_n += 1
+
+    if sum(conf_dist.values()) == 0:
+        fh_sum = (movers_doc or {}).get("first_hint_summary")
+        fh_sum_m = fh_sum if isinstance(fh_sum, Mapping) else {}
+        explicit_dis = _coalesce_int(
+            _opt_int((mtf_doc or {}).get("disarmed_false_alarms_count")),
+            _opt_int(fh_sum_m.get("disarmed_false_alarms_count")),
+            default=0,
+        )
+        disarmed_manifest_n = max(0, explicit_dis)
+
+    raw_pos_by_key: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    for env_lbl, doc in (("LIVE", live_exec), ("PAPER", paper_exec)):
+        for pos in (doc or {}).get("active_positions") or ():
+            if not isinstance(pos, Mapping):
+                continue
+            sym = (_opt_str(pos.get("symbol")) or "").upper()
+            acct = _opt_str(pos.get("account")) or ("ALPACA_LIVE1" if env_lbl == "LIVE" else "")
+            if sym and acct:
+                raw_pos_by_key[(env_lbl, acct, sym)] = pos
+
+    active_pos_foundation_dist: dict[str, int] = {k: 0 for k in _QUALITY_TIER_KEYS}
+    for p in lossless_trailing.protected_positions:
+        raw_p = raw_pos_by_key.get((p.environment, p.account, p.symbol), {})
+        cand_p = candidates.get(p.symbol) or {}
+        merged_meta: dict[str, Any] = dict(cand_p)
+        merged_meta.update(raw_p)
+        if merged_meta.get("entry_price") is None and p.entry_price is not None:
+            merged_meta["entry_price"] = p.entry_price
+        active_pos_foundation_dist[
+            _resolve_symbol_foundation_tier(p.symbol, merged_meta, persymbol_profiles)
+        ] += 1
+
+    disarmed_runtime_total = _sum_exec_counter(
+        (live_exec, paper_exec),
+        "disarmed_false_alarms_total",
+        ("disarmed_false_alarms",),
+    )
+
+    mtf_present = mtf_doc is not None
+    mtf_fresh = bool(mtf_present and mtf_ref.fresh)
+    raw_ivs = (mtf_doc or {}).get("intervals")
+    if isinstance(raw_ivs, list):
+        parsed_ivs = [s for item in raw_ivs if (s := _opt_str(item))]
+        mtf_intervals = parsed_ivs if parsed_ivs else list(_DEFAULT_MTF_INTERVALS)
+    else:
+        mtf_intervals = list(_DEFAULT_MTF_INTERVALS)
+
+    sync_src = (mtf_doc or {}).get("market_indicator_mtf_sync")
+    if not isinstance(sync_src, Mapping):
+        sync_src = (movers_doc or {}).get("market_indicator_mtf_sync")
+    sync_map: Mapping[str, Any] = sync_src if isinstance(sync_src, Mapping) else {}
+    mtf_sync_state = _opt_str(sync_map.get("mtf_sync_state")) or "UNAVAILABLE"
+    mtf_long_bias = _opt_float(sync_map.get("long_bias_score"))
+    mtf_short_bias = _opt_float(sync_map.get("short_bias_score"))
+
+    raw_sym_decs = (mtf_doc or {}).get("symbol_mtf_decisions")
+    mtf_syms_eval = len(raw_sym_decs) if isinstance(raw_sym_decs, (Mapping, list)) else 0
+    if sum(conf_dist.values()) > 0:
+        mtf_decisive_n = (
+            conf_dist["DECISIVE_TIER_S"] + conf_dist["CONFIDENT_TIER_A"] + conf_dist["MICRO_WATCH"]
+        )
+    else:
+        mtf_decisive_n = max(0, _opt_int((mtf_doc or {}).get("decisive_candidates_count")) or 0)
+
+    dyn_cadences = _extract_dynamic_ratchet_cadences(live_exec, paper_exec)
+    fastest_cad = min(dyn_cadences.values()) if dyn_cadences else None
+    subsecond_ready = bool(fastest_cad is not None and fastest_cad < 1.0)
+
+    sb_live = unified_scoreboard_out.get("live")
+    sb_live_m: Mapping[str, Any] = sb_live if isinstance(sb_live, Mapping) else {}
+    sb_paper = unified_scoreboard_out.get("paper")
+    sb_paper_m: Mapping[str, Any] = sb_paper if isinstance(sb_paper, Mapping) else {}
+
+    raw_live_cu = (
+        _opt_float(live_perf_summary_out.get("cash_utilization_pct"))
+        if _opt_float(live_perf_summary_out.get("cash_utilization_pct")) is not None
+        else (
+            _opt_float(sb_live_m.get("cash_utilization_pct"))
+            if _opt_float(sb_live_m.get("cash_utilization_pct")) is not None
+            else _opt_float((live_lane_perf_doc or {}).get("cash_utilization_pct"))
+        )
+    )
+    live_cash_util = (
+        round(raw_live_cu, 2) if (raw_live_cu is not None and raw_live_cu >= 0.0) else None
+    )
+
+    raw_paper_cu = _opt_float(sb_paper_m.get("cash_utilization_pct"))
+    paper_lanes_m: Mapping[str, Any] = (
+        paper_perf["per_lane"]
+        if isinstance(paper_perf, Mapping) and isinstance(paper_perf.get("per_lane"), Mapping)
+        else {}
+    )
+    if raw_paper_cu is None and paper_lanes_m:
+        eq_sum = 0.0
+        cash_sum = 0.0
+        matched_lanes = 0
+        for acct_k, lane_v in paper_lanes_m.items():
+            if not isinstance(lane_v, Mapping):
+                continue
+            eq = _opt_float(lane_v.get("equity"))
+            if eq is None or eq <= 0.0:
+                continue
+            c = _opt_float(lane_v.get("cash"))
+            if c is None:
+                lane_mv = sum(
+                    abs(p.qty * (p.entry_price or 0.0))
+                    for p in lossless_trailing.protected_positions
+                    if p.environment == "PAPER" and p.account == str(acct_k)
+                )
+                c = max(0.0, eq - lane_mv)
+            eq_sum += eq
+            cash_sum += c
+            matched_lanes += 1
+        if eq_sum > 0.0 and matched_lanes > 0:
+            raw_paper_cu = max(0.0, (eq_sum - cash_sum) / eq_sum * 100.0)
+    paper_cash_util = (
+        round(raw_paper_cu, 2) if (raw_paper_cu is not None and raw_paper_cu >= 0.0) else None
+    )
+
+    live_dyn_sizing_on = bool(
+        (live_exec or {}).get("dynamic_confidence_sizing_enabled") is True
+        or live_perf_summary_out.get("dynamic_confidence_sizing_enabled") is True
+    )
+    live_auto_lev_on = bool(
+        (live_exec or {}).get("auto_leverage_high_confidence_enabled") is True
+        or live_perf_summary_out.get("auto_leverage_high_confidence_enabled") is True
+    )
+    pyramid_total = _sum_exec_counter(
+        (live_exec, paper_exec),
+        "pyramid_tranches_executed_total",
+        ("pyramid_tranches_executed",),
+    )
+    conf_scaled_total = _sum_exec_counter(
+        (live_exec, paper_exec),
+        "confidence_scaled_entries_total",
+        ("confidence_scaled_entries", "confidence_scaled_live_entries"),
+    )
+
+    exec_rb_by_acct: dict[str, Mapping[str, Any]] = {}
+    for doc in (live_exec, paper_exec):
+        rb = (doc or {}).get("rate_budget_live_rpm")
+        per_acct = rb.get("per_account") if isinstance(rb, Mapping) else None
+        if isinstance(per_acct, Mapping):
+            for acct_k, info in per_acct.items():
+                if isinstance(info, Mapping):
+                    exec_rb_by_acct[str(acct_k)] = info
+
+    active_lane_posture: dict[str, dict[str, Any]] = {}
+    for acct_name, acct_util in venues_summary.per_account.items():
+        lane_pos = [p for p in lossless_trailing.protected_positions if p.account == acct_name]
+        prof: Mapping[str, Any] = (
+            pf.ALPACA_LIVE_LANE_PROFILES.get(acct_name)
+            or pf.ALPACA_LANE_PROFILES.get(acct_name)
+            or {}
+        )
+        rb_info = exec_rb_by_acct.get(acct_name, {})
+        lane_cu: float | None = None
+        if acct_name == "ALPACA_LIVE1":
+            lane_cu = live_cash_util
+        elif isinstance(paper_lanes_m.get(acct_name), Mapping):
+            l_cu = _opt_float(paper_lanes_m[acct_name].get("cash_utilization_pct"))
+            if l_cu is not None and l_cu >= 0.0:
+                lane_cu = round(l_cu, 2)
+            else:
+                l_eq = _opt_float(paper_lanes_m[acct_name].get("equity"))
+                l_cash = _opt_float(paper_lanes_m[acct_name].get("cash"))
+                if l_eq is not None and l_eq > 0.0:
+                    if l_cash is None:
+                        lane_mv = sum(abs(p.qty * (p.entry_price or 0.0)) for p in lane_pos)
+                        l_cash = max(0.0, l_eq - lane_mv)
+                    lane_cu = round(max(0.0, (l_eq - l_cash) / l_eq * 100.0), 2)
+        active_lane_posture[acct_name] = _sanitize_json_mapping(
+            {
+                "environment": acct_util.environment,
+                "lane_id": acct_util.lane_id,
+                "ready": acct_util.ready,
+                "active_slots_count": len(lane_pos),
+                "max_rpm": acct_util.max_rpm,
+                "used_rpm_60s": acct_util.used_rpm_60s,
+                "rpm_utilization_pct": acct_util.utilization_pct,
+                "rpm_governor_mode": _opt_str(rb_info.get("rpm_governor_mode")),
+                "dynamic_ratchet_cadence_secs": dyn_cadences.get(acct_name),
+                "handbook_variant": _opt_str(prof.get("handbook_variant")),
+                "max_notional_pct": _opt_float(prof.get("max_notional_pct")),
+                "risk_per_trade_pct": _opt_float(prof.get("risk_per_trade_pct")),
+                "cash_utilization_pct": lane_cu,
+                "highest_lock_tier": max((p.lock_tier for p in lane_pos), default=None),
+            }
+        )
+
+    return DecisionQualityScarcitySummaryV1(
+        live_active_slots_count=live_slots,
+        paper_active_slots_count=paper_slots,
+        total_active_slots_count=total_slots,
+        live_rpm_budget_max=live_acct.max_rpm,
+        live_rpm_entry_modify_budget=live_acct.entry_modify_rpm_budget,
+        live_rpm_exit_reserve=live_acct.exit_reserve_rpm,
+        live_rpm_used_60s=live_acct.used_rpm_60s,
+        live_rpm_utilization_pct=live_acct.utilization_pct,
+        live_rpm_headroom_per_active_slot=live_headroom_per_slot,
+        paper_combined_rpm_budget_max=venues_summary.paper_combined_max_rpm,
+        paper_alpaca_rpm_used_60s=venues_summary.paper_alpaca_used_rpm_60s,
+        live_rpm_governor_mode=venues_summary.live_rpm_governor_mode,
+        entry_hold_active_lanes_count=entry_hold_lanes,
+        rotation_queue_depth=rotation_depth,
+        liquidity_foundation_distribution=foundation_dist,
+        active_positions_foundation_distribution=active_pos_foundation_dist,
+        decisive_confidence_tier_distribution=conf_dist,
+        decisive_confidence_score_min=round(min(scores), 2) if scores else None,
+        decisive_confidence_score_median=(
+            round(float(statistics.median(scores)), 2) if scores else None
+        ),
+        decisive_confidence_score_max=round(max(scores), 2) if scores else None,
+        disarmed_false_alarms_manifest_count=disarmed_manifest_n,
+        disarmed_false_alarms_runtime_total=disarmed_runtime_total,
+        mtf_manifest_present=mtf_present,
+        mtf_manifest_fresh=mtf_fresh,
+        mtf_intervals=mtf_intervals,
+        mtf_sync_state=mtf_sync_state,
+        mtf_long_bias_score=mtf_long_bias,
+        mtf_short_bias_score=mtf_short_bias,
+        mtf_symbols_evaluated_count=mtf_syms_eval,
+        mtf_decisive_candidates_count=mtf_decisive_n,
+        mtf_reversal_ready_count=mtf_reversal_ready_n,
+        early_stage_ignition_ready_count=early_ignition_ready_n,
+        dynamic_ratchet_cadence_secs=dyn_cadences,
+        fastest_ratchet_cadence_secs=fastest_cad,
+        subsecond_reaction_ready=subsecond_ready,
+        live_cash_utilization_pct=live_cash_util,
+        paper_cash_utilization_pct=paper_cash_util,
+        live_dynamic_confidence_sizing_enabled=live_dyn_sizing_on,
+        live_auto_leverage_high_confidence_enabled=live_auto_lev_on,
+        pyramid_tranches_executed_total=pyramid_total,
+        confidence_scaled_entries_total=conf_scaled_total,
+        recommended_auto_leverage_tiers=lev_dist,
+        scarcity_penalized_candidates_count=scarcity_penalized_n,
+        active_lane_posture=active_lane_posture,
+    )
+
+
 def build_1000rpm_lossless_workflow_manifest(
     *,
     data_root: Path | None = None,
@@ -1516,8 +2209,10 @@ def build_1000rpm_lossless_workflow_manifest(
         "staged_tv_presets": m_dir / "tv_sota_pack" / "staged_tv_presets.json",
         "whole_market_movers": m_dir / "live_whole_market_movers_manifest.json",
         "grand_market_ranking": m_dir / "grand_market_ranking_manifest.json",
+        "multi_interval_sota_decision": m_dir / "multi_interval_sota_decision_manifest.json",
         "h119_prewall_dossier": m_dir / "h119_prewall_dossier.json",
         "nonstop_compounding_loop": m_dir / "nonstop_compounding_loop_status.json",
+        "adr0040_real_order_e2e": m_dir / "adr0040_real_order_placed_e2e_manifest.json",
     }
 
     docs: dict[str, dict[str, Any] | None] = {}
@@ -1531,7 +2226,14 @@ def build_1000rpm_lossless_workflow_manifest(
         refs[key] = ref
         if err_kind in ("missing", "corrupt"):
             if not (
-                key in ("nonstop_compounding_loop", "grand_market_ranking", "live_lane_performance")
+                key
+                in {
+                    "nonstop_compounding_loop",
+                    "adr0040_real_order_e2e",
+                    "grand_market_ranking",
+                    "live_lane_performance",
+                    "multi_interval_sota_decision",
+                }
                 and err_kind == "missing"
             ):
                 degraded_reasons.append(f"{err_kind}:{key}")
@@ -1891,6 +2593,11 @@ def build_1000rpm_lossless_workflow_manifest(
         refs["nonstop_compounding_loop"],
         risk_sha,
     )
+    adr0040_real_order_e2e = _summarize_adr0040_real_order_e2e(
+        docs.get("adr0040_real_order_e2e"),
+        refs["adr0040_real_order_e2e"],
+        risk_sha,
+    )
     paper_exit_reserves = [
         v.exit_reserve_rpm for v in venues_summary.per_account.values() if v.environment == "PAPER"
     ]
@@ -2000,6 +2707,35 @@ def build_1000rpm_lossless_workflow_manifest(
                 live_lane_perf_doc["unified_performance_scoreboard"]
             )
 
+    persymbol_profiles: Mapping[str, Any] | None = None
+    ps_path = m_dir / "persymbol_mtf_volume_playback_quality_manifest.json"
+    if ps_path.is_file():
+        try:
+            ps_raw = json.loads(ps_path.read_text(encoding="utf-8"))
+            if isinstance(ps_raw, Mapping) and isinstance(
+                ps_raw.get("per_symbol_profiles"), Mapping
+            ):
+                persymbol_profiles = ps_raw["per_symbol_profiles"]
+        except (OSError, json.JSONDecodeError):
+            persymbol_profiles = None
+
+    decision_quality_scarcity = _build_decision_quality_scarcity_summary(
+        venues_summary=venues_summary,
+        lossless_trailing=lossless_trailing,
+        live_cov_snap=live_cov_snap,
+        paper_cov_snap=paper_cov_snap,
+        live_exec=live_exec,
+        paper_exec=paper_exec,
+        movers_doc=docs.get("whole_market_movers"),
+        mtf_doc=docs.get("multi_interval_sota_decision"),
+        mtf_ref=refs["multi_interval_sota_decision"],
+        paper_perf=paper_perf,
+        live_lane_perf_doc=live_lane_perf_doc,
+        live_perf_summary_out=live_perf_summary_out,
+        unified_scoreboard_out=unified_scoreboard_out,
+        persymbol_profiles=persymbol_profiles,
+    )
+
     model = WorkflowManifestV1(
         schema_version=WORKFLOW_MANIFEST_SCHEMA,
         generated_at_utc=now.isoformat(),
@@ -2019,8 +2755,10 @@ def build_1000rpm_lossless_workflow_manifest(
             tier2_tv_half_auto=tier2_state,
             tier3_merit_gate=tier3_state,
         ),
+        decision_quality_scarcity=decision_quality_scarcity,
         movers_summary=movers_summary,
         compounding_status=compounding_status,
+        adr0040_real_order_e2e=adr0040_real_order_e2e,
         grand_ranking_gain_protect=grand_ranking_gp,
         live_lane_performance=live_perf_summary_out,
         unified_performance_scoreboard=unified_scoreboard_out,
@@ -2065,6 +2803,7 @@ __all__ = [
     "AccountRateUtilizationV1",
     "AutoGainLockTiersV1",
     "CoverageSectionV1",
+    "DecisionQualityScarcitySummaryV1",
     "EXPECTED_RISK_SHA256",
     "FeedEndpointTelemetryV1",
     "FeedsTelemetryV1",
