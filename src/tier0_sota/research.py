@@ -7,7 +7,9 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
@@ -15,6 +17,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from statistics import NormalDist
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -33,6 +36,157 @@ CPCV_N_TEST_FOLDS: int = 3
 CPCV_PURGED_SIZE: int = 2
 CPCV_EMBARGO_SIZE: int = 2
 FEED_LATENCY_NS: int = 50_000
+
+
+class CorruptDuckDBEvidence(ValueError):
+    """An optional local evidence file is demonstrably malformed."""
+
+
+def is_corrupt_duckdb_error(path: Path, exc: BaseException) -> bool:
+    import duckdb
+
+    # Main-header checksum failures use the base Error, not IOException. Never
+    # classify a BinderException, ParserException, etc. by its user-controlled text.
+    if type(exc) is not duckdb.Error and not isinstance(exc, duckdb.IOException):
+        return False
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(16)
+            size = os.fstat(stream.fileno()).st_size
+    except OSError:
+        return False
+    reason = str(exc).replace(f'"{path}"', '""').lower()
+    if "not a valid duckdb database file" in reason:
+        return header[8:12] != b"DUCK"
+    if reason.removeprefix("io error: ").startswith(
+        ("corrupt database file:", "checksum mismatch")
+    ):
+        return True
+    # Match the exact local file, not a referenced WAL, spill or external file.
+    short = re.fullmatch(
+        r'IO Error: Could not read enough bytes from file "(.*)": '
+        r"attempted to read (\d+) bytes from location (\d+)",
+        str(exc),
+        re.DOTALL,
+    )
+    return bool(
+        isinstance(exc, duckdb.IOException)
+        and header
+        and short
+        and Path(short[1]) == path
+        and int(short[2]) + int(short[3]) > size
+    )
+
+
+@contextmanager
+def optional_duckdb_evidence(path: Path) -> Generator[None]:
+    """Classify open AND query errors; metadata-only queries may never touch the torn page."""
+    import duckdb
+
+    try:
+        yield
+        # All DuckDB file headers and storage blocks occupy whole 4 KiB sectors.
+        if path.stat().st_size % 4096:
+            raise CorruptDuckDBEvidence("incomplete DuckDB storage sector")
+    except duckdb.Error as exc:
+        if not is_corrupt_duckdb_error(path, exc):
+            raise
+        raise CorruptDuckDBEvidence(str(exc)) from exc
+
+
+def _validate_duckdb_spill_directory(temp_dir: Path) -> None:
+    try:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=temp_dir, prefix="duckdb-spill-probe-") as probe:
+            probe.write(b"\0")
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"Cannot use DuckDB spill directory: {exc.strerror}", str(temp_dir)
+        ) from exc
+
+
+def paper_lane_duckdb_config() -> dict[str, str]:
+    """Match open_bounded_duckdb defaults, including DuckDB's native spill path when unset."""
+    from tier0_sota.live.paper_farm import duckdb_connect_config
+
+    spill = os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip()
+    if spill:
+        _validate_duckdb_spill_directory(Path(spill))
+    return duckdb_connect_config(max_threads=4)
+
+
+def duckdb_runtime_config(
+    *,
+    default_threads: int = 4,
+    default_memory_limit: str = "2GB",
+    preserve_insertion_order: bool = False,
+) -> dict[str, str | int | bool]:
+    """Use bounded research settings and fail closed if the spill directory is unavailable."""
+    temp_dir = Path(
+        os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip() or Path.home() / ".cache" / "duckdb-tmp"
+    )
+    _validate_duckdb_spill_directory(temp_dir)
+    return {
+        "threads": disc._env_positive_int(
+            "TIER0_DUCKDB_THREADS", min(16, max(1, default_threads)), max_val=16
+        ),
+        "memory_limit": os.environ.get("TIER0_DUCKDB_MEMORY_LIMIT", "").strip()
+        or default_memory_limit,
+        "temp_directory": str(temp_dir),
+        "preserve_insertion_order": preserve_insertion_order,
+    }
+
+
+def study_thread_count(value: str | int | None) -> int:
+    """Interpret model/env settings without passing an all-core sentinel to a GBDT runtime."""
+    try:
+        count = int(value) if value is not None else 4
+    except ValueError:
+        return 4
+    return min(count, 16) if count > 0 else 4
+
+
+def lgbm_shap_contributions(model: Any, sample: np.ndarray, threads: int) -> np.ndarray:
+    """Native exact TreeSHAP for a regressor: one column per feature, then the base value."""
+    return np.asarray(model.booster_.predict(sample, pred_contrib=True, num_threads=threads))
+
+
+_WORKER_THREAD_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+    "RAYON_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "TOKIO_WORKER_THREADS",
+    "TIER0_DUCKDB_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def configure_worker_thread_limits(threads: int = 1) -> None:
+    """Override workstation defaults, including when invoked as a spawn pool initializer."""
+    limit = str(max(1, threads))
+    for key in _WORKER_THREAD_VARS:
+        os.environ[key] = limit
+
+
+@contextmanager
+def study_pool_environment() -> Generator[None]:
+    """Spawn imports NumPy before invoking the initializer; cap the inherited env as well."""
+    previous = {key: os.environ.get(key) for key in _WORKER_THREAD_VARS}
+    try:
+        configure_worker_thread_limits()
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 @lru_cache(maxsize=1)
@@ -1304,7 +1458,11 @@ def run_starred_frontier_landscape_benchmark(
     if sql_safe_res["ok"] and cal_db.is_file():
         import duckdb
 
-        with duckdb.connect(str(cal_db), read_only=True) as con:
+        with duckdb.connect(
+            str(cal_db),
+            read_only=True,
+            config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+        ) as con:
             duckdb_rows_scanned = len(con.execute(sql_safe_res["normalized_sql"]).fetchall())
 
     sqlglot_section: dict[str, Any] = {
@@ -2170,12 +2328,11 @@ def _open_bounded_research_duckdb(path: Path, *, max_threads: int = 2) -> Any:
     import duckdb
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    mem_limit = os.environ.get("TIER0_DUCKDB_MEMORY_LIMIT", "1GB").strip() or "1GB"
-    threads = max(1, min(int(max_threads), 4))
-    return duckdb.connect(
-        str(path),
-        config={"threads": str(threads), "memory_limit": mem_limit},
+    cfg = duckdb_runtime_config(
+        default_threads=max_threads, default_memory_limit="1GB", preserve_insertion_order=True
     )
+    cfg["threads"] = min(int(cfg["threads"]), max(1, min(max_threads, 4)))
+    return duckdb.connect(str(path), config=dict(cfg))
 
 
 def build_symbol_indicator_interval_profile(

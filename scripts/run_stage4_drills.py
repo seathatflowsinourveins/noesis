@@ -46,6 +46,7 @@ from tier0_sota.live.paper_farm import (
 from tier0_sota.live.paper_farm import (
     run_all_stage4_drills as run_paper_farm_stage4_drills,
 )
+from tier0_sota.research import duckdb_runtime_config
 
 SCHEMA_VERSION = "tier0.stage4-drills.v1"
 EXPECTED_RISK_PY_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -810,7 +811,11 @@ def load_duckdb_open_positions_readonly(manifest_dir: Path) -> dict[str, Any]:
             wal_src = src.with_name(f"{src.name}.wal")
             if wal_src.is_file():
                 shutil.copy2(wal_src, dst.with_name(f"{dst.name}.wal"))
-            with duckdb.connect(str(dst), read_only=True) as conn:
+            with duckdb.connect(
+                str(dst),
+                read_only=True,
+                config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+            ) as conn:
                 tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
                 tca_cnt = 0
                 if "paper_tca_fills" in tables:
