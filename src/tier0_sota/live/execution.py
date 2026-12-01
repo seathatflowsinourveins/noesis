@@ -273,6 +273,20 @@ def _normalize_guard_entry_authority(
     return default
 
 
+def _journal_guard_authority(authority: Any, origin: str, client_id: str) -> EntryAuthority:
+    owner = origin in {
+        _ADOPTED_EXTERNAL_ORIGIN,
+        "TV_HALF_AUTO_CONFIRMED",
+        "TV_HALF_AUTO_CONFIRMED_LIVE",
+    }
+    if not origin and client_id.startswith("adopted-"):
+        owner = True
+    return _normalize_guard_entry_authority(
+        authority,
+        default="OWNER_LINEAGE" if owner or client_id.startswith("noesis-tv-") else "AUTONOMOUS",
+    )
+
+
 def _format_micro_live_origin(origin: str) -> str:
     """Tag an entry/reverse/re-entry origin with the 1-share micro-live prefix."""
     raw = str(origin or "").strip().upper() or "AUTO_ENTRY"
@@ -6858,6 +6872,68 @@ def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str 
     return None
 
 
+def _adoption_entry_identity(
+    db: duckdb.DuckDBPyConnection, lane: AlpacaPaperLane, symbol: str, side: risk.Side
+) -> tuple[str, str, str | None]:
+    """Retain the matching open live journal lifecycle when the broker parent is unavailable."""
+    if lane.environment == "LIVE":
+        row = db.execute(
+            "SELECT client_order_id, origin, entry_authority "
+            "FROM paper_entry_decisions WHERE symbol=? AND side=? AND closed_at IS NULL "
+            "ORDER BY starts_with(client_order_id, 'adopted-'), decided_at DESC, "
+            "client_order_id LIMIT 1",
+            [symbol, side],
+        ).fetchone()
+        if row is not None:
+            return row[0], row[1] or "", row[2]
+    cid = f"adopted-{lane.account.lower()}-{symbol.lower()}-{uuid4().hex[:12]}"
+    return cid, _ADOPTED_EXTERNAL_ORIGIN, _OWNER_ADOPTED_AUTHORITY
+
+
+def _restore_adoption_row(row: tuple, alias: str | None, position: Any) -> tuple | None:
+    if alias is None:
+        return row
+    held = _position_identity(position)
+    if held is not None and held[1] == row[2] and row[0] != alias:
+        return None  # The existing adoption guard owns stop coverage for this broker leg.
+    return (*row[:-1], True)  # Close all paired rows on a confirmed flat or side flip.
+
+
+def _live_restore_decisions(
+    db: duckdb.DuckDBPyConnection, query: str, rows: list[tuple], positions: Mapping[str, Any]
+) -> list[tuple]:
+    """Older releases could journal a second, synthetic lifecycle after a parent lookup 404."""
+    if len({(symbol, side) for _, symbol, side, *_ in rows}) == len(rows):
+        return rows
+    pairs = db.execute(
+        "SELECT a.client_order_id, s.client_order_id, s.symbol, s.side, s.origin, "
+        "s.entry_authority, a.origin, a.entry_authority "
+        "FROM paper_entry_decisions a JOIN paper_entry_decisions s USING (symbol, side) "
+        "WHERE a.closed_at IS NULL AND s.closed_at IS NULL AND a.adopted_external "
+        "AND starts_with(a.client_order_id, 'adopted-') "
+        "AND NOT starts_with(s.client_order_id, 'adopted-') "
+        "QUALIFY row_number() OVER (PARTITION BY a.client_order_id "
+        "ORDER BY s.decided_at DESC, s.client_order_id) = 1 "
+        "ORDER BY a.decided_at DESC, a.client_order_id"
+    ).fetchall()
+    aliases = {}
+    for alias, source, symbol, side, origin, auth, old_origin, old_auth in pairs:
+        aliases.setdefault((symbol, side), alias)
+        authority = _journal_guard_authority(auth, origin, source)
+        if (old_origin, old_auth) != (origin, authority):
+            db.execute(
+                "UPDATE paper_entry_decisions SET origin=?, entry_authority=? "
+                "WHERE client_order_id=?",
+                [origin, authority, alias],
+            )
+    restored = []
+    for row in db.execute(query).fetchall():
+        decision = _restore_adoption_row(row, aliases.get((row[1], row[2])), positions.get(row[1]))
+        if decision is not None:
+            restored.append(decision)
+    return restored
+
+
 def adopt_unmanaged_broker_positions(
     farm: PaperFarmCoordinator,
     guards: dict[str, Guard],
@@ -7019,22 +7095,21 @@ def adopt_unmanaged_broker_positions(
             if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
                 peak_reverse_armed = True
 
-            # A new lifecycle per adoption: the id ends the adoption id and so is part of every
-            # stop and exit client order id of this guard. Nothing is recycled when the same
-            # symbol is held again later, even at the same average price.
-            lifecycle_id = uuid4().hex[:12]
-            cid = f"adopted-{acct.lower()}-{sym.lower()}-{lifecycle_id}"
-
             # The ledger row comes first: the anchor is on record before any order is sent.
             lane.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
             with open_bounded_duckdb(lane.duckdb_path) as db:
                 _ensure_entry_decisions_table(db)
+                db.begin()
+                cid, origin, authority = _adoption_entry_identity(db, lane, sym, side)
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                     "annual_rate,prior_close,initial_stop,natr_pct,active_stop,exit_triggered,"
                     "adopted_external,entry_authority,entry_qty,adoption_anchor_price) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (client_order_id) DO UPDATE SET adopted_external=true, "
+                    "active_stop=excluded.active_stop, "
+                    "adoption_anchor_price=excluded.adoption_anchor_price",
                     (
                         cid,
                         sym,
@@ -7042,7 +7117,7 @@ def adopt_unmanaged_broker_positions(
                         entry_px,
                         curr_px,
                         active_session,
-                        _ADOPTED_EXTERNAL_ORIGIN,
+                        origin,
                         Decimal("0"),
                         None,
                         initial_stop,
@@ -7050,11 +7125,12 @@ def adopt_unmanaged_broker_positions(
                         active_stop,
                         False,
                         True,
-                        _OWNER_ADOPTED_AUTHORITY,
+                        authority,
                         whole_qty,
                         anchor_px,
                     ),
                 )
+                db.commit()
             if active_session != "RTH":
                 stop_limit_px = engine.compute_collared_limit_price(
                     active_stop, side, trail_spec["limit_collar_pct"]
@@ -7117,10 +7193,11 @@ def adopt_unmanaged_broker_positions(
                 spread_bps=spread_d,
                 calibrated_min_trailing_pct=cal_trail,
                 _synthetic_parent=True,
-                lifecycle_id=lifecycle_id,
+                lifecycle_id=cid.rsplit("-", 1)[-1],
                 adoption_anchor_price=anchor_px,
                 fractional_remainder=abs_qty - whole_qty,
-                entry_authority="OWNER_LINEAGE",
+                entry_origin=origin if lane.environment == "LIVE" else "",
+                entry_authority=_journal_guard_authority(authority, origin, cid),
             )
             guards[sym] = guard
             adopted.append(guard)
@@ -7197,7 +7274,11 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.early_stage_opportunity = bool(
         guard.early_stage_opportunity or prev.early_stage_opportunity
     )
-    if guard.entry_authority == "AUTONOMOUS" and prev.entry_authority != "AUTONOMOUS":
+    if (
+        guard.lane.environment != "LIVE"
+        and guard.entry_authority == "AUTONOMOUS"
+        and prev.entry_authority != "AUTONOMOUS"
+    ):
         guard.entry_authority = prev.entry_authority
     if prev._synthetic_parent and not guard._synthetic_parent:
         guard._synthetic_parent = True
@@ -7373,13 +7454,16 @@ def restore_guards(
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
                 continue
             _ensure_entry_decisions_table(db)  # a ledger older than the tier columns gains them
-            rows = db.execute(
+            query = (
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
-                "strategy_assignment,entry_authority,macro_regime "
+                "strategy_assignment,entry_authority,macro_regime,adopted_external "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
-            ).fetchall()
+            )
+            rows = db.execute(query).fetchall()
+            if lane.environment == "LIVE":
+                rows = _live_restore_decisions(db, query, rows, positions.get(acct, {}))
         lane_open_orders: list[Any] | None = None
         for (
             cid,
@@ -7395,11 +7479,12 @@ def restore_guards(
             assignment,
             entry_auth,
             row_macro_regime,
+            adopted_external,
         ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
                 "adopted-"
             )
-            if is_synthetic_adopted:
+            if is_synthetic_adopted or (lane.environment == "LIVE" and adopted_external):
                 pos = positions.get(acct, {}).get(sym)
                 if pos is None:
                     _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
@@ -7463,9 +7548,8 @@ def restore_guards(
                     lifecycle_id=str(cid).rsplit("-", 1)[-1],
                     adoption_anchor_price=anchor_px,
                     fractional_remainder=abs_qty - whole_qty,
-                    entry_authority=_normalize_guard_entry_authority(
-                        entry_auth, default="OWNER_LINEAGE"
-                    ),
+                    entry_origin=(origin or "") if lane.environment == "LIVE" else "",
+                    entry_authority=_journal_guard_authority(entry_auth, origin, cid),
                     macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
                 )
                 if sym in guards:
@@ -7508,10 +7592,7 @@ def restore_guards(
                 adopted_external=is_tv_adopted,
                 strategy_assignment=entry_plan,
                 entry_origin=str(origin or ""),
-                entry_authority=_normalize_guard_entry_authority(
-                    entry_auth,
-                    default=("OWNER_LINEAGE" if is_tv_adopted else "AUTONOMOUS"),
-                ),
+                entry_authority=_journal_guard_authority(entry_auth, origin, cid),
                 macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
             )
             guard.fetch()
@@ -8347,7 +8428,9 @@ def admit_pending_reverse_on_tick(
 
     quote = data.get_stock_latest_quote(
         StockLatestQuoteRequest(symbol_or_symbols=eff_sym, feed=feed)
-    )[eff_sym]
+    ).get(eff_sym)
+    if quote is None:
+        return False, "QUOTE_MICROSTRUCTURE_REJECTED"
     quote_now = now_utc or datetime.now(UTC)
     bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
     if (
@@ -8579,7 +8662,9 @@ def admit_pending_reverse_on_tick(
             or rev_quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
         ):
             rev_max_qty = MICRO_LIVE_MAX_QTY
-        if (rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY) and eff_unprotected != 0:
+        if (
+            is_micro_live_rev or rev_max_qty is None or rev_max_qty > MICRO_LIVE_MAX_QTY
+        ) and eff_unprotected != 0:
             return False, "UNPROTECTED_SHARES_PRESENT"
 
     res = lane.submit_guarded_entry(
@@ -10846,7 +10931,7 @@ def run_execution(
         if entry_hold["held"] or clock_state["entries_blocked"]:
             return
         if sym in pending_reverses:
-            dispatched, _rev_reason = admit_pending_reverse_on_tick(
+            dispatched, rev_reason = admit_pending_reverse_on_tick(
                 farm=farm,
                 manifest_dir=evidence_dir,
                 data=data,
@@ -10859,7 +10944,10 @@ def run_execution(
                 unprotected_shares_count=int(coverage_summary.get("unprotected_shares_count", 0)),
             )
             if dispatched:
+                entry_holds.pop(sym, None)
                 report("ORDER_ACKNOWLEDGED")
+            else:
+                entry_holds[sym] = rev_reason
             return
         if sym not in candidates or sym in attempts:
             return
@@ -10971,7 +11059,10 @@ def run_execution(
             return
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
-        )[sym]
+        ).get(sym)
+        if quote is None:
+            entry_holds[sym] = "QUOTE_MICROSTRUCTURE_REJECTED"
+            return
         bid, ask = Decimal(str(quote.bid_price)), Decimal(str(quote.ask_price))
         if (
             not 0 < bid <= ask
@@ -11111,9 +11202,12 @@ def run_execution(
         submit_conf_risk_pct: Decimal | None = None
         submit_conf_notional_pct: Decimal | None = None
         submit_quality_tier: str | None = str(decisive.get("symbol_quality_tier") or "") or None
+        if (dyn_live_active or micro_live_active) and int(
+            coverage_summary.get("unprotected_shares_count", 0)
+        ) != 0:
+            entry_holds[sym] = "UNPROTECTED_SHARES_PRESENT"
+            return
         if dyn_live_active:
-            if int(coverage_summary.get("unprotected_shares_count", 0)) != 0:
-                return
             open_live_notional = _open_live_notional_usd(guards)
             dyn_res = resolve_dynamic_confidence_sizing(
                 decisive,

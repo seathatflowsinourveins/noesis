@@ -5061,7 +5061,7 @@ class AlpacaPaperLane:
             return None
         if entry_plan and entry_plan.auto_leverage and origin.startswith("INVERSE_HEDGE_"):
             annual_borrow_rate = entry_plan.auto_leverage.cost_model.annual_expense_rate
-        if origin.startswith("INVERSE_HEDGE_") and (
+        if raw_origin.removeprefix(MICRO_LIVE_ORIGIN_PREFIX).startswith("INVERSE_HEDGE_") and (
             annual_borrow_rate is None or prior_close is None
         ):
             return None

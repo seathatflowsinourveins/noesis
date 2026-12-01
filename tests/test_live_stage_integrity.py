@@ -1,0 +1,176 @@
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from tests import test_live_tiers as tiers
+
+from tier0_sota import conviction
+from tier0_sota.live import execution
+from tier0_sota.live import paper_farm as pf
+
+
+@pytest.fixture(autouse=True)
+def micro_stage(monkeypatch):
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "false")
+    monkeypatch.setenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", "false")
+
+
+def test_owner_and_journaled_scanner_adoption_keep_coverage_and_authority(tmp_path: Path):
+    origin = pf.MICRO_LIVE_ORIGIN_PREFIX + "TREND_ALIGNED_LONG"
+    for source in ("owner", "scanner"):
+        sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+        sim.set_price("NVDA", "103")
+        sim.open_position("NVDA", 1, "100")
+        (tmp_path / source).mkdir()
+        farm, lane = tiers._live_farm(tmp_path / source, sim)
+        lane.margin_snapshot = conviction.extract_broker_margin_snapshot(sim.get_account())
+        lane.equity_verified_at = sim.now.timestamp()
+        if source == "scanner":
+            with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+                pf._ensure_entry_decisions_table(db)
+                db.execute(
+                    "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, "
+                    "origin, entry_authority, initial_stop, natr_pct, session) "
+                    "VALUES ('scanner-parent', 'NVDA', 'LONG', ?, 'OPERATOR_CONFIRMED', "
+                    "98, 0.015, 'RTH')",
+                    [origin],
+                )
+        positions = tiers._broker_positions(sim)
+        guards = execution.restore_guards(farm, positions)
+        execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
+        execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+        assert tiers._stop_cover_qty(sim, "NVDA") == 1
+        guard = guards["NVDA"]
+        if source == "scanner":
+            assert sim.calls("get_order_by_client_id")
+            assert (guard.entry_origin, guard.entry_authority) == (origin, "OPERATOR_CONFIRMED")
+            assert guard.client_id == "scanner-parent"
+            restarted = execution.restore_guards(farm, positions)["NVDA"]
+            assert (restarted.entry_origin, restarted.entry_authority) == (
+                origin,
+                "OPERATOR_CONFIRMED",
+            )
+            # An earlier release could adopt this fill with multiple unresolved submissions.
+            with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+                db.execute(
+                    "UPDATE paper_entry_decisions SET adopted_external=false "
+                    "WHERE client_order_id='scanner-parent'"
+                )
+                db.execute(
+                    "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, "
+                    "origin, entry_authority, decided_at) VALUES ('older-parent', 'NVDA', "
+                    "'LONG', 'RAPID_REENTRY', 'AUTONOMOUS', '2020-01-01')"
+                )
+                db.execute(
+                    "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+                    "entry_authority, initial_stop, natr_pct, session, adopted_external) "
+                    "VALUES ('adopted-prior', 'NVDA', 'LONG', 'ADOPTED_EXTERNAL_POSITION', "
+                    "'OWNER_ADOPTED', 98, 0.015, 'RTH', true)"
+                )
+            guard = execution.restore_guards(farm, positions)["NVDA"]
+            assert guard.client_id == "adopted-prior"
+            assert (guard.entry_origin, guard.entry_authority) == (origin, "OPERATOR_CONFIRMED")
+            with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+                assert db.execute(
+                    "SELECT entry_authority FROM paper_entry_decisions "
+                    "WHERE client_order_id='older-parent'"
+                ).fetchone() == ("AUTONOMOUS",)
+        else:
+            assert guard.entry_authority == "OWNER_LINEAGE"
+        guard.lock_tier = 1
+        guard.stop = Decimal("100.20")
+        guard.last_stop_replace_mono = 0
+        result = execution.execute_house_money_pyramid_tranche(
+            lane,
+            guard,
+            session="RTH",
+            now_utc=sim.now,
+            quote_price=Decimal("103"),
+            spread_bps=Decimal("2"),
+            macro_regime=1,
+            conviction_score=Decimal("85"),
+            realized_vol_annual=Decimal("0.15"),
+            entry_authority=guard.entry_authority,
+        )
+        if source == "owner":
+            assert result["ok"], result["reason"]
+        else:
+            assert result["reason"] == "HOLD_LIVE_AUTO_LEVERAGE_DISABLED"
+            assert not sim.calls("cancel_order_by_id")
+            assert tiers._stop_cover_qty(sim, "NVDA") == 1
+            sim.close_all_positions(cancel_orders=True)
+            assert execution.restore_guards(farm, tiers._broker_positions(sim)) == {}
+            assert tiers._open_ledger_rows(lane) == 0
+            assert not execution._symbol_has_owner_lineage(lane, "NVDA")
+
+
+@pytest.mark.parametrize("path", ["scanner", "reentry", "reverse"])
+@pytest.mark.parametrize("reason", ["UNPROTECTED_SHARES_PRESENT", "QUOTE_MICROSTRUCTURE_REJECTED"])
+def test_stage_holds_are_visible_without_broker_entries(tmp_path, monkeypatch, path, reason):
+    if reason == "UNPROTECTED_SHARES_PRESENT":
+        sim = tiers._live_sim(session="OVERNIGHT")
+        sim.open_position("AMD", 1, "100")
+        sim.set_asset("AMD", tradable=False)
+        monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+        monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    else:
+        monkeypatch.setattr(tiers._FreshQuotes, "get_stock_latest_quote", lambda *_: {})
+    if path == "reverse":
+        reconcile = execution.reconcile_closed_guards_for_reverse_and_reentry
+
+        def queue_reverse(farm, **kwargs):
+            result = reconcile(farm, **kwargs)
+            stamp = kwargs["now_utc"].isoformat()
+            kwargs["pending_reverses"]["NVDA"] = execution.PendingReverseCandidate(
+                source_symbol="NVDA",
+                source_side="SHORT",
+                source_client_id="prior-scanner",
+                reverse_symbol="NVDA",
+                reverse_side="LONG",
+                reverse_origin=pf.MICRO_LIVE_ORIGIN_PREFIX + "DIRECT_LONG_REVERSAL",
+                fallback_inverse_symbol="NVDS",
+                session="OVERNIGHT",
+                natr_pct=Decimal("0.015"),
+                spread_bps=Decimal("2"),
+                trigger_px=Decimal("100"),
+                armed_at_utc=stamp,
+                enqueued_at_utc=stamp,
+                preferred_account=next(iter(farm.lanes)),
+                paper_only=False,
+                entry_authority="OPERATOR_CONFIRMED",
+            )
+            return result
+
+        monkeypatch.setattr(
+            execution, "reconcile_closed_guards_for_reverse_and_reentry", queue_reverse
+        )
+    run = tiers._drive_live_supervisor(
+        tmp_path,
+        opt_in=False,
+        session="OVERNIGHT",
+        candidate="REENTRY" if path == "reentry" else "FIRST",
+    )
+    if reason == "UNPROTECTED_SHARES_PRESENT":
+        assert run.status["lossless_coverage"]["unprotected_shares_count"] >= 1
+        assert tiers._position_qty(run.sim, run.symbol) == 0
+    assert run.status["entry_holds"].get(run.symbol) == reason
+    assert run.status["supervision_faults"]["process"] == 0
+    assert not run.sim.calls("submit_order")
+
+
+def test_micro_inverse_without_prior_close_holds(tmp_path):
+    sim = tiers._live_sim()
+    _, lane = tiers._live_farm(tmp_path, sim)
+    lane.equity_verified_at = sim.now.timestamp()
+    result = lane.submit_guarded_entry(
+        symbol="NVDS",
+        side="LONG",
+        ref_price=Decimal("100"),
+        origin=pf.MICRO_LIVE_ORIGIN_PREFIX + "INVERSE_HEDGE_NVDS",
+        entry_authority="OPERATOR_CONFIRMED",
+        annual_borrow_rate=Decimal("0.01"),
+    )
+    assert result is None
+    assert not sim.calls("submit_order")
