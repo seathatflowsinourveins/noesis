@@ -296,6 +296,11 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
             if str(ci.get("uses", "")).startswith(action)
         }
         assert ci_versions == {str(step["with"]["version"])}, (action, ci_versions)
+        # A released version, never `latest`, an empty value or a workflow expression.
+        assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(step["with"]["version"])), (
+            action,
+            step["with"]["version"],
+        )
     # The base policy passes its Rego tests and real-file tests before it judges the head.
     assert policy_test["run"] == (
         "set -euo pipefail\n"

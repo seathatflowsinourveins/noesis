@@ -172,7 +172,8 @@ def test_guard_requires_a_deny_set(rule: str, code: int, tmp_path: Path) -> None
 
 def test_checked_in_launch(tmp_path: Path) -> None:
     # The one case on the live checkout: its launch files must pass against themselves.
-    live = {key: (ROOT / path).read_text(encoding="utf-8") for key, path in LIVE_PATHS.items()}
+    # Raw bytes, as the evaluate step's `jq --rawfile` reads them: no newline translation.
+    live = {key: (ROOT / path).read_bytes().decode("utf-8") for key, path in LIVE_PATHS.items()}
     assert evaluate(tmp_path, live, live) == []
 
 
