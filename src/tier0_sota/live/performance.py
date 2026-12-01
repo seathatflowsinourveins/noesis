@@ -11,7 +11,7 @@ import tempfile
 import threading
 from collections import deque
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -32,9 +32,11 @@ from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 from tier0_sota import engine as eng
 from tier0_sota.live.compounding_feedback import atomic_write_text
 from tier0_sota.live.paper_farm import (
+    _NY_TZ,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     _duckdb_filename,
+    daily_fuse_tripped,
     default_manifest_dir,
     open_bounded_duckdb,
 )
@@ -429,7 +431,9 @@ def summarize_multi_interval_decision_manifest(manifest_dir: Path) -> dict[str, 
     }
 
 
-def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]) -> None:
+def _populate_duckdb_counts(
+    conn: duckdb.DuckDBPyConnection, out: dict[str, Any], today_et: date
+) -> None:
     tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
     if "paper_wire_orders" in tables:
         row = conn.execute("SELECT COUNT(*) FROM paper_wire_orders").fetchone()
@@ -533,13 +537,11 @@ def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]
         ).fetchone()
         out["ext_protected_db"] = int(sup_row[0]) if sup_row else 0
     if "paper_daily_fuse" in tables:
-        fuse_row = conn.execute(
-            "SELECT tripped FROM paper_daily_fuse ORDER BY day DESC LIMIT 1"
-        ).fetchone()
-        out["breaker_latched_db"] = bool(fuse_row[0]) if fuse_row else False
+        out["breaker_latched_db"] = daily_fuse_tripped(conn, today_et)
 
 
-def _read_duckdb_counts(duck_path: Path) -> dict[str, Any]:
+def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[str, Any]:
+    today_et = today_et or datetime.now(_NY_TZ).date()
     out: dict[str, Any] = {
         "duckdb_orders": 0,
         "duckdb_entries": 0,
@@ -562,7 +564,7 @@ def _read_duckdb_counts(duck_path: Path) -> dict[str, Any]:
         return out
     try:
         with open_bounded_duckdb(duck_path, read_only=True) as conn:
-            _populate_duckdb_counts(conn, out)
+            _populate_duckdb_counts(conn, out, today_et)
         return out
     except (OSError, duckdb.Error):
         pass
@@ -573,7 +575,7 @@ def _read_duckdb_counts(duck_path: Path) -> dict[str, Any]:
             tmp = Path(tf.name)
         shutil.copy2(duck_path, tmp)
         with open_bounded_duckdb(tmp, read_only=True) as conn:
-            _populate_duckdb_counts(conn, out)
+            _populate_duckdb_counts(conn, out, today_et)
     except (OSError, duckdb.Error):
         pass
     finally:
@@ -1334,7 +1336,8 @@ class PaperPerformanceAggregator:
     def _collect_lane_with_samples(self, account: str) -> tuple[dict[str, Any], dict[str, Any]]:
         slug = account.lower()
         status = _read_json_safe(self.manifest_dir / f"{slug}_live_automation_status.json")
-        duck = _read_duckdb_counts(self._resolve_duckdb_path(account))
+        today_et = datetime.now(_NY_TZ).date()
+        duck = _read_duckdb_counts(self._resolve_duckdb_path(account), today_et)
         default_lane = (
             ALPACA_LANE_PROFILES[account]["lane_id"]
             if account in ALPACA_LANE_PROFILES
@@ -1397,13 +1400,20 @@ class PaperPerformanceAggregator:
         )
 
         dd_pct = round(float(status.get("daily_drawdown_pct") or 0.0), 6)
-        breaker_latched = bool(
-            duck.get("breaker_latched_db")
-            or status.get("breaker_tripped")
+        status_latched = bool(
+            status.get("breaker_tripped")
             or status.get("daily_drawdown_breaker_latched")
             or dd_pct >= 0.015
             or dd_pct <= -0.015
         )
+        if status_latched and (generated_at := status.get("generated_at_utc")):
+            try:
+                observed = datetime.fromisoformat(generated_at)
+                if observed.utcoffset() is not None:
+                    status_latched = observed.astimezone(_NY_TZ).date() == today_et
+            except (ValueError, TypeError):
+                pass  # Undated legacy status retains its existing breaker fallback.
+        breaker_latched = bool(duck.get("breaker_latched_db") or status_latched)
         default_vp = "IBKR_PAPER_4002" if account == IBKR_PAPER_ACCOUNT else "ALPACA_PAPER_1000"
         default_rpm = 3000 if account == IBKR_PAPER_ACCOUNT else 1000
         default_res = 300 if account == IBKR_PAPER_ACCOUNT else 100

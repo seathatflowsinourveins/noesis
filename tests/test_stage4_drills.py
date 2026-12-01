@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 import duckdb
 import nautilus_trader.model as nm
@@ -202,10 +204,20 @@ def test_three_way_reconciliation_drill_parity_adoption_and_halted(tmp_path: Pat
         )
         conn.execute("INSERT INTO paper_tca_fills VALUES ('2026-11-27T04:58:00Z', 'TQQQ', 3.0)")
         conn.execute("CREATE TABLE paper_daily_fuse (day DATE, tripped BOOLEAN)")
-        conn.execute("INSERT INTO paper_daily_fuse VALUES ('2026-11-27', FALSE)")
+        conn.execute("INSERT INTO paper_daily_fuse VALUES ('2026-11-27', TRUE)")
 
     before_bytes = db_path.read_bytes()
-    snap = s4.load_duckdb_open_positions_readonly(tmp_path)
+    with mock.patch.object(s4, "datetime", wraps=datetime) as clock:
+        clock.now.side_effect = datetime(2026, 11, 28, 4, 59, tzinfo=UTC).astimezone
+        assert (
+            s4.load_duckdb_open_positions_readonly(tmp_path)["lanes"]["ALPACA_PA3"][
+                "latest_daily_fuse_tripped"
+            ]
+            is True
+        )
+        clock.now.side_effect = datetime(2026, 11, 28, 5, 0, tzinfo=UTC).astimezone
+        snap = s4.load_duckdb_open_positions_readonly(tmp_path)
+    assert snap["lanes"]["ALPACA_PA3"]["latest_daily_fuse_tripped"] is False
     assert snap["copied_readonly_via_tmp"] is True
     assert snap["normalized_ledger"] == {"TQQQ": {"side": "LONG", "qty": "3"}}
     assert db_path.read_bytes() == before_bytes  # zero mutation to source DuckDB!
