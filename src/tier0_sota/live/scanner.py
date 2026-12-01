@@ -64,6 +64,10 @@ from tier0_sota.live.compounding_feedback import (
     evaluate_symbol_feedback_gate,
     resolve_session_be_plus_fee_bps,
 )
+from tier0_sota.live.stage_manifest import (
+    SCAN_CODE_DIGEST_FIELD,
+    resolve_running_code_digest,
+)
 
 _NY_TZ = ZoneInfo("America/New_York")
 VIX_PROXY_SYMBOL: str = "VIXY"
@@ -5985,6 +5989,7 @@ class ExtremeMoverScanner:
         now = now_utc or datetime.now(UTC)
         now_ns = int(now.timestamp() * 1_000_000_000)
         scan_as_of_ns = now_ns
+        scan_code_digest = resolve_running_code_digest()
         eff_cat_factors_raw = (
             catalyst_factors if catalyst_factors is not None else self.catalyst_factors
         )
@@ -7117,6 +7122,7 @@ class ExtremeMoverScanner:
         entries.sort(key=lambda r: (-float(r["score"]), str(r["symbol"])))
         for idx_rank, entry_row in enumerate(entries, 1):
             entry_row["rank"] = idx_rank
+            entry_row[SCAN_CODE_DIGEST_FIELD] = scan_code_digest
 
         def _attach_sweep_reasons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             out_rows: list[dict[str, Any]] = []
@@ -7143,6 +7149,7 @@ class ExtremeMoverScanner:
                     | {
                         "market_feed_reason": regime_reason,
                         "ranking_reason": " | ".join(parts),
+                        SCAN_CODE_DIGEST_FIELD: scan_code_digest,
                     }
                 )
             return out_rows
@@ -7161,6 +7168,7 @@ class ExtremeMoverScanner:
             )
         )
         for fh_row in (*first_hint_movers, *unusual_vol_anomalies):
+            fh_row[SCAN_CODE_DIGEST_FIELD] = scan_code_digest
             if not fh_row.get("market_feed_reason"):
                 fh_row["market_feed_reason"] = regime_reason
             if not fh_row.get("ranking_reason"):
@@ -7196,6 +7204,7 @@ class ExtremeMoverScanner:
         multi_interval_decision_doc = {
             "schema_version": "tier0.multi-interval-sota-decision.v1",
             "generated_at_utc": now.isoformat(),
+            SCAN_CODE_DIGEST_FIELD: scan_code_digest,
             "session": sess,
             "paper_only": True,
             "live_execution_enabled": False,
@@ -7242,6 +7251,7 @@ class ExtremeMoverScanner:
         manifest = {
             "schema_version": "tier0.whole-market-movers.v2",
             "generated_at_utc": now.isoformat(),
+            SCAN_CODE_DIGEST_FIELD: scan_code_digest,
             "market_data_feed": feed.value,
             "market_data_budgeter": self._market_data_budgeter().snapshot(),
             "feed_sources": feed_sources,
