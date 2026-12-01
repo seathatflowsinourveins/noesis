@@ -2417,6 +2417,12 @@ def _verify_runtime_worker_parity(
                 "just review-gemini: gemini --approval-mode plan --sandbox "
                 "--allowed-mcp-server-names codebase-memory,nautilus-engine,xerj"
             ),
+            "antigravity": (
+                "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon "
+                '--settings \'{"orchestrator":{"planner":"gemini-4-neon-xhigh",'
+                '"executor":"gemini-4-hydrogen-high"}}\' '
+                '--output-format text -p="<prompt>"'
+            ),
         },
     }
 
@@ -2683,6 +2689,7 @@ def build_llm_harness_manifest(
             "claude_md_pointer": claude_md_text,
             "gemini_context_file_names": list(gemini_cfg.get("context", {}).get("fileName", [])),
             "opencode_agents_md_discovery": "native",
+            "agy_skills_config": ".agents/skills.json",
             "orca_config": "orca.yaml",
             "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
             "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
@@ -2788,6 +2795,13 @@ def build_llm_harness_manifest(
             "antigravity": {
                 "cli_version": "1.5.20",
                 "hooks_config": "~/.gemini/config/hooks.json",
+                "cli_settings_path": "~/.gemini/antigravity-cli/settings.json",
+                "default_model": "gemini-pro-orchestrator-neon",
+                "orchestrator_planner": "gemini-4-neon (xhigh)",
+                "orchestrator_executor": "gemini-4-hydrogen (high)",
+                "mcp_config_path": "~/.gemini/config/mcp_config.json",
+                "skills_config_path": "~/.gemini/config/skills.json",
+                "zero_copy_skills_config": ".agents/skills.json",
             },
         },
         "cross_session_messaging": {
@@ -2833,6 +2847,9 @@ def build_llm_harness_manifest(
                 "antigravity": {
                     "mechanism": "/swarm",
                     "conversations_rpc": "ConversationService/ListConversations",
+                    "default_model": "gemini-pro-orchestrator-neon",
+                    "acp_command": "agy acp --stdio --sandbox --process-per-session",
+                    "workflow_tool": "run_workflow",
                 },
                 "oh_my_pi": {
                     "version": "19.3.0",
@@ -2983,6 +3000,9 @@ def build_llm_harness_manifest(
                 "antigravity": {
                     "cli_version": "1.5.20",
                     "desktop_version": "2.35.2",
+                    "default_model": "gemini-pro-orchestrator-neon",
+                    "orchestrator_planner": "gemini-4-neon (xhigh)",
+                    "orchestrator_executor": "gemini-4-hydrogen (high)",
                 },
                 "orca": {
                     "version": "1.4.281",
@@ -3006,6 +3026,8 @@ def build_llm_harness_manifest(
             "pr_governance_audit": "just pr-governance-audit",
             "sota_frameworks_audit": "just sota-frameworks-audit",
             "sota_tracking_manifest": "just sota-tracking-manifest",
+            "agy_plugin_validate": "just agy-plugin-validate",
+            "pr_review_full": "just pr-review-full",
             "symbolic_crosshair": "just crosshair",
             "allure_test_report": "just test-report",
             "mutation_audit_risk": "just mutate-risk",
