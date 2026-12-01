@@ -21,6 +21,9 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$ManifestDir = $(if ($env:TIER0_DATA_ROOT) { Join-Path $env:TIER0_DATA_ROOT "manifests" } else { "Z:\sota-data\manifests" }),
+    [string]$WslDistro = $(if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { 'Noesis-SOTA' }),
+    [string]$WslUser = $(if ($env:TIER0_WSL_USER) { $env:TIER0_WSL_USER } else { 'sota' }),
+    [string]$VhdxPath = "Z:\WSL\$WslDistro\ext4.vhdx",
     [switch]$Json
 )
 
@@ -50,8 +53,19 @@ function Test-DiskZWslConfig([string]$Path) {
     $config = @{}
     $section = ''
     foreach ($line in Get-Content -LiteralPath $Path -ErrorAction Stop) {
-        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[#;].*)?$') { $section = $Matches[1].Trim() }
-        elseif ($line -match '^\s*([^#;=]+?)\s*=\s*([^#;]+)') { $config["$section.$($Matches[1])"] = $Matches[2].Trim() }
+        if ($line -match '^\s*\[([a-z][a-z0-9]*)\]\s*(?:#.*)?$') { $section = $Matches[1]; continue }
+        if ($line -match '^\s*\[') { return $false }
+        if ($section -notin @('wsl2', 'experimental') -or $line -notmatch '^\s*([a-z][a-z0-9]*)\s*=(.*)$') { continue }
+        $key, $raw = $Matches[1], $Matches[2]
+        $owner = switch ($key) {
+            { $_ -in @('processors', 'memory', 'swap', 'swapFile', 'dnsTunneling', 'localhostForwarding') } { 'wsl2' }
+            { $_ -in @('autoMemoryReclaim', 'sparseVhd') } { 'experimental' }
+        }
+        if (-not $owner) { continue }
+        # Require a single canonical spelling: no later value can repair WSL's first occurrence.
+        if ($section -ne $owner -or $config.ContainsKey("$owner.$key")) { return $false }
+        if ($raw -notmatch '^\s*(?:"(?<quoted>(?:[^"\\]|\\.)*)"|(?<bare>[^"#]*?))\s*(?:#.*)?$') { return $false }
+        $config["$owner.$key"] = if ($Matches.ContainsKey('quoted')) { $Matches['quoted'] } else { $Matches['bare'] }
     }
     return (
         $config['wsl2.processors'] -match '^[1-9]\d*$' -and $config['wsl2.memory'] -match '^[1-9]\d*GB$' -and
@@ -459,25 +473,25 @@ try {
 Record-Gate -Name "z3_formal_risk_and_inspect_evals" -Passed ($Z3Ok -and $InspectOk) `
     -Detail "z3_unsat=$Z3Ok inspect_eval=$InspectOk"
 
-# Advisory posture, separate from the 12 master gates. Never start a stopped distro.
-$posture = [ordered]@{ wslconfig = $false; disk_z_vhdx = $false; hot_ext4 = $false }
-try { $posture.wslconfig = Test-DiskZWslConfig (Join-Path $env:USERPROFILE '.wslconfig') }
-catch { Write-Verbose 'WSL configuration unavailable' }
-$posture.disk_z_vhdx = Test-Path -LiteralPath 'Z:\WSL\Noesis-SOTA\ext4.vhdx' -PathType Leaf -ErrorAction SilentlyContinue
-if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
-    $running = @(& wsl.exe --list --running --quiet 2>$null | ForEach-Object { $_.Replace("`0", '').Trim() })
-    if ('Noesis-SOTA' -in $running) {
-        $posture.hot_ext4 = $true
-        foreach ($path in 'workspaces', '.cache/noesis-hot-lake/derived') {
-            & wsl.exe -d Noesis-SOTA -u sota --cd '~' --exec test -d $path 2>$null
-            if ($LASTEXITCODE -ne 0) { $posture.hot_ext4 = $false; break }
-            $fs = & wsl.exe -d Noesis-SOTA -u sota --cd '~' --exec findmnt -n -o FSTYPE -T $path 2>$null
-            if ($LASTEXITCODE -ne 0 -or $fs -ne 'ext4') { $posture.hot_ext4 = $false; break }
-        }
+# The Windows host can check the selected VHDX, not the mount backing a live Linux
+# path. Leave the latter to preflight_resume.sh; even a list-then-exec probe can wake WSL.
+function Get-DiskZPosture([string]$Distro, [string]$User, [string]$Vhdx) {
+    $posture = [ordered]@{
+        distro = $Distro; user = $User; vhdx_path = $Vhdx; disk_z_vhdx = $false; wslconfig = $false
+        hot_ext4 = $null; posture_status = 'distro_not_running_or_unprobed'
     }
+    try { $posture.wslconfig = Test-DiskZWslConfig (Join-Path $env:USERPROFILE '.wslconfig') }
+    catch { Write-Verbose 'WSL configuration unavailable' }
+    try {
+        # Do not access UNC distro shares (including \\wsl.localhost) as a side effect.
+        if ($Vhdx -match '^Z:[\\/]') { $posture.disk_z_vhdx = Test-Path -LiteralPath $Vhdx -PathType Leaf -ErrorAction Stop }
+    } catch { Write-Verbose 'Disk-Z VHDX unavailable' }
+    return $posture
 }
+$posture = Get-DiskZPosture $WslDistro $WslUser $VhdxPath
 if (-not $Json) {
-    foreach ($key in $posture.Keys) {
+    Write-Host "WSL distro=$WslDistro user=$WslUser hot_ext4=$($posture.posture_status)"
+    foreach ($key in 'wslconfig', 'disk_z_vhdx') {
         if ($posture[$key]) { Write-Host "[OK] disk_z.$key" } else { Write-Warning "disk_z.$key not ready or unavailable" }
     }
 }

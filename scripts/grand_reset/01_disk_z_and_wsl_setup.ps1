@@ -15,7 +15,7 @@ param(
     [string]$CacheRoot = "Z:\sota-cache",
     [string]$ArchiveRoot = "Z:\archive",
     [string]$WslDistro = $(if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { "Noesis-SOTA" }),
-    [string]$WslUser = "sota",
+    [string]$WslUser = $(if ($env:TIER0_WSL_USER) { $env:TIER0_WSL_USER } else { 'sota' }),
     [ValidateRange(1, 65535)][int]$Processors,
     [ValidateRange(1, 65535)][int]$MemoryGB,
     [switch]$DryRun
@@ -71,9 +71,11 @@ function Merge-WslSettings([string[]]$Lines, $Settings) {
     # Keep comments, custom kernels, network settings and unrelated sections. Replace
     # only the keys we own, in their proper INI sections, without appending duplicates.
     $seen = @{}
+    $owned = @{}
+    foreach ($group in $Settings.Values) { foreach ($key in $group.Keys) { $owned[$key] = $true } }
     $section = ''
     foreach ($line in $Lines) {
-        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[#;].*)?$') {
+        if ($line -match '^\s*\[([a-z][a-z0-9]*)\]\s*(?:#.*)?$') {
             $section = $Matches[1].Trim()
             $line
             if ($Settings.Contains($section)) {
@@ -81,7 +83,12 @@ function Merge-WslSettings([string[]]$Lines, $Settings) {
                 $seen[$section] = $true
                 foreach ($kv in $Settings[$section].GetEnumerator()) { "$($kv.Key)=$($kv.Value)" }
             }
-        } elseif ($Settings.Contains($section) -and $line -match '^\s*([^=;#]+?)\s*=' -and $Settings[$section].Contains($Matches[1])) {
+        } elseif ($line -match '^\s*\[') {
+            throw 'Invalid section header in .wslconfig; resolve before applying.'
+        } elseif ($Settings.Contains($section) -and $line -match '^\s*([a-z][a-z0-9]*)\s*=' -and $owned.ContainsKey($Matches[1])) {
+            # WSL takes the first spelling it sees, including a moved experimental
+            # alias. Drop both spellings, keeping trailing # comments as own lines.
+            if ($line -match '^[^=]*=(?:[^"#\\]|\\.|"(?:[^"\\]|\\.)*")*(#.*)$') { $Matches[1] }
             continue
         } else { $line }
     }
@@ -94,14 +101,14 @@ function Merge-WslSettings([string[]]$Lines, $Settings) {
 }
 
 Write-Host "WSL2 plan: processors=$Processors memory=${MemoryGB}GB swap=32GB (applies at the next operator-controlled WSL start)."
-Write-Host @'
+Write-Host @"
 Two-tier storage, 100% on Disk Z:
-  Hot: native ext4 in Z:\WSL\Noesis-SOTA\ext4.vhdx (1,150 MiB/s; 0.011 ms/stat).
-       ~/workspaces (Orca, WSL user's home), ~/.cache/noesis-hot-lake/derived/ (SHA-256 verified on sync),
+  Hot: native ext4 (expected Z:\WSL\$WslDistro\ext4.vhdx; 1,150 MiB/s; 0.011 ms/stat).
+       ~/workspaces (Orca, $WslUser), ~/.cache/noesis-hot-lake/derived/ (SHA-256 verified on sync),
        ~/.cache/{uv,noesis-venvs,duckdb-tmp,polars-tmp,huggingface,torch,trivy,noesis}, ~/tier0-sota-state, /var/lib/docker.
   Cold/shared: Z:\ (/mnt/z) NTFS: Z:\WSL backing VHDs, Z:\sota-data\prewall-lake canonical archive,
        Z:\noesis Windows anchor, TradingView and PowerShell artifacts.
-'@
+"@
 
 $Dirs = @(
     $RepoRoot,

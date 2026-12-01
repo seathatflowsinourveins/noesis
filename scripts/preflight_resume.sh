@@ -4,18 +4,26 @@
 # Supports: --reconcile, --json, --manifest <path>
 
 # Filesystem helpers can be sourced for offline checks without probing services.
-is_ext4() { [[ "$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" == ext4 ]]; }
+filesystem_type() {
+  local fs
+  fs=$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null) || return 1
+  [[ -n $fs ]] || return 1
+  printf '%s\n' "$fs"
+}
 
 sync_hot_mirror() (
-  local src=$1 dst=$2 dir=${2%/*} ancestor staged source_hash staged_hash
+  local src=$1 dst=$2 dir=${2%/*} ancestor staged source_hash staged_hash fs src_stat dst_stat
   [[ -f "$src" && ! -L "$src" ]] || { echo source_missing; return; }
   # Refuse redirected paths, including symlinks to another filesystem or the archive.
   [[ "$(realpath -m -- "$dst")" == "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || { echo unsafe_destination; return; }
   ancestor=$dir
   while [[ ! -e "$ancestor" ]]; do ancestor=$(dirname -- "$ancestor"); done
-  is_ext4 "$ancestor" || { echo not_ext4; return; }
-  if [[ -f "$dst" && $(stat -c '%s:%y' -- "$src") == "$(stat -c '%s:%y' -- "$dst")" ]]; then
-    echo current; return
+  fs=$(filesystem_type "$ancestor") || { echo probe_error; return; }
+  [[ $fs == ext4 ]] || { echo not_ext4; return; }
+  if [[ -f "$dst" ]]; then
+    src_stat=$(stat -c '%s:%y' -- "$src") || { echo stat_error; return; }
+    dst_stat=$(stat -c '%s:%y' -- "$dst") || { echo stat_error; return; }
+    if [[ $src_stat == "$dst_stat" ]]; then echo current; return; fi
   fi
   [[ "$RECONCILE" == true ]] || { echo needs_sync; return; }
   # Publish only a complete verified file; readers may still have the old inode open.
@@ -29,25 +37,40 @@ sync_hot_mirror() (
   fi
 )
 
-prune_pytest_runs() {
-  local root=$1 dir pid rc mounts
-  [[ "$RECONCILE" == true && -d "$root" && ! -L "$root" && -O "$root" && $(stat -c %a -- "$root") == 700 ]] || return 0
-  # Some pytest retention policies create no .lock. If a session is running (or
-  # process inspection is unavailable), defer the entire cleanup until next time.
-  rc=0; pgrep -u "$EUID" -f '(^|[/[:space:]])(py\.test|pytest)([[:space:]]|$)' >/dev/null || rc=$?
-  [[ $rc == 1 ]] || return 0
-  mounts=$(findmnt -rn -o TARGET) || return 0
-  while IFS= read -r -d '' dir; do
-    [[ ${dir##*/} =~ ^pytest-[0-9]+$ && ! "$dir" -ef "$root/pytest-current" ]] || continue
-    # Never descend into a nested mount (including a bind mount on the same device).
-    case $'\n'$mounts$'\n' in *$'\n'"$dir"$'\n'*|*$'\n'"$dir/"*) continue ;; esac
-    if [[ -e "$dir/.lock" || -L "$dir/.lock" ]]; then
-      [[ -f "$dir/.lock" && ! -L "$dir/.lock" && -r "$dir/.lock" ]] || continue
-      pid=$(<"$dir/.lock")
-      [[ "$pid" =~ ^[1-9][0-9]*$ && ! -d "/proc/$pid" ]] || continue
-    fi
-    rm -rf --one-file-system -- "$dir" || return 1
-  done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -uid "$EUID" -name 'pytest-*' -mmin +30 -print0)
+# Prefer the active Orca base to a requested migration. Without a setting, prefer
+# the legacy bootstrap directory if present: an unused home directory proves no cutover.
+workspace_posture() {
+  local active=$1 legacy=$2 fs
+  WORKSPACE_BASE=${active:-${TIER0_WORKSPACES_DIR:-${NOESIS_WORKSPACES_ROOT:-}}}
+  if [[ -z $WORKSPACE_BASE ]]; then
+    if [[ -d $legacy ]]; then WORKSPACE_BASE=$legacy; else WORKSPACE_BASE=$HOME/workspaces; fi
+  fi
+  if [[ ! -d $WORKSPACE_BASE ]]; then WORKSPACE_STATUS=missing
+  elif ! fs=$(filesystem_type "$WORKSPACE_BASE"); then WORKSPACE_STATUS=probe_error
+  else
+    case $fs in
+      ext4) WORKSPACE_STATUS=native_ext4 ;;
+      9p|drvfs) WORKSPACE_STATUS=legacy_9p_migration_pending ;;
+      *) WORKSPACE_STATUS=unsupported_filesystem ;;
+    esac
+  fi
+}
+
+report_tmpfs_usage() {
+  local path=$1 fs used user
+  TMP_BYTES=null
+  if ! fs=$(filesystem_type "$path"); then log_line WARN "$path: findmnt probe_error"; return; fi
+  if [[ $fs != tmpfs ]]; then log_line WARN "$path is not tmpfs"; return; fi
+  if ! used=$(df -B1 --output=used "$path" 2>/dev/null) || [[ ! ${used#*$'\n'} =~ ^[[:space:]]*(0|[1-9][0-9]*)[[:space:]]*$ ]]; then
+    log_line WARN "$path: df probe_error"; return
+  fi
+  TMP_BYTES=${BASH_REMATCH[1]}
+  if (( TMP_BYTES > 2 * 1024 ** 3 )); then
+    # Embedded pytest sessions may have neither a .lock nor pytest in argv.
+    # Never prune their directories, even during reconcile: pytest owns retention.
+    user=$(id -un) || user=unknown
+    log_line WARN "$path tmpfs exceeds 2 GiB ($TMP_BYTES bytes); leaving $path/pytest-of-$user to pytest retention"
+  fi
 }
 
 runtime_profile_health() {
@@ -574,12 +597,8 @@ if [[ "${TIER0_DATA_ROOT:-}" != "/mnt/z/sota-data" || ! -d "/mnt/z/sota-data" ]]
   ENV_OK=false
   ENV_NOTES+=("TIER0_DATA_ROOT=${TIER0_DATA_ROOT:-unset}")
 fi
-if [[ ! -d "$HOME/workspaces" ]] || ! is_ext4 "$HOME/workspaces"; then
-  ENV_OK=false
-  ENV_NOTES+=("workspaces_dir=$HOME/workspaces:not_native_ext4")
-fi
 if [[ "$ENV_OK" == "true" ]]; then
-  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data workspaces_dir=$HOME/workspaces:ext4"
+  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data"
 else
   record_gate "disk_z_env" "false" "mismatches=${ENV_NOTES[*]}"
 fi
@@ -813,6 +832,7 @@ for cand in "${ORCA_CLI_COMMAND:-}" "${HOME}/.local/opt/orca-server/bin/orca-ide
   fi
 done
 ORCA_UNIT_FILE="${HOME}/.config/systemd/user/orca-serve.service"
+ORCA_NOESIS_WT_BASE=""
 if [[ -z "$ORCA_CLI_BIN" && ! -f "$ORCA_UNIT_FILE" ]]; then
   record_gate "orca_wsl_runtime_readiness" "true" "orca_not_installed_ci_skip"
 else
@@ -844,22 +864,28 @@ else
       ORCA_DEGRADATIONS_CLEAN=true
     fi
   fi
-  ORCA_NOESIS_WT_BASE="missing"
+  # Capture the active base once; do not infer a migration from mkdir alone.
   if [[ -n "$ORCA_SETUPS_JSON" ]] && jq -e '.ok == true' <<<"$ORCA_SETUPS_JSON" >/dev/null 2>&1; then
-    ORCA_NOESIS_WT_BASE="$(jq -r '([.result.setups[]? | select(.path == "/mnt/z/noesis" or .displayName == "noesis") | .worktreeBasePath][0]) // "missing"' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || echo "missing")"
+    ORCA_NOESIS_WT_BASE="$(jq -r '([.result.setups[]? | select(.path == "/mnt/z/noesis" or .displayName == "noesis") | .worktreeBasePath][0]) // empty' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
   fi
   if [[ "$ORCA_UNIT_STATE" == "active" \
       && "$ORCA_PORT_LOOPBACK" == "true" \
       && "$ORCA_PORT_WILDCARD" == "false" \
       && "$ORCA_RUNTIME_STATE" == "ready" \
       && "$ORCA_HEADLESS_OK" == "true" \
-      && "$ORCA_DEGRADATIONS_CLEAN" == "true" \
-      && ( "$ORCA_NOESIS_WT_BASE" == "$HOME/workspaces" || "$ORCA_NOESIS_WT_BASE" == "/mnt/z/workspaces" ) ]]; then
-    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true worktreeBasePath=$ORCA_NOESIS_WT_BASE"
+      && "$ORCA_DEGRADATIONS_CLEAN" == "true" && -n "$ORCA_NOESIS_WT_BASE" ]]; then
+    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true"
   else
     record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_6768=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
   fi
 fi
+workspace_posture "$ORCA_NOESIS_WT_BASE" /mnt/z/workspaces
+case $WORKSPACE_STATUS in
+  native_ext4) workspace_ok=true ;;
+  legacy_9p_migration_pending) workspace_ok=true; log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE" ;;
+  *) workspace_ok=false ;;
+esac
+record_gate workspace_storage "$workspace_ok" "base=$WORKSPACE_BASE status=$WORKSPACE_STATUS"
 
 # Atomically write workstation_preflight_resume_manifest.json
 FAIL_COUNT="$(jq 'length' <<<"$FAILURES_JSON")"
@@ -902,16 +928,7 @@ if command -v df >/dev/null 2>&1 && [[ -d /tmp ]]; then
   fi
 fi
 
-TMP_BYTES=null
-if [[ $(findmnt -n -o FSTYPE -T /tmp) == tmpfs ]]; then
-  TMP_BYTES=$(df -B1 --output=used /tmp | awk 'NR==2 {print $1}')
-  if (( TMP_BYTES > 2 * 1024 ** 3 )); then log_line WARN "/tmp tmpfs usage exceeds 2 GiB ($TMP_BYTES bytes)"; fi
-  if [[ "$RECONCILE" == true ]]; then
-    prune_pytest_runs /tmp/pytest-of-sota || record_action pytest_tmp_prune false cleanup_failed
-  fi
-else
-  log_line WARN '/tmp is not tmpfs; skipping pytest cleanup'
-fi
+report_tmpfs_usage /tmp
 
 OLLAMA_ACTIVE="false"
 OLLAMA_FA_JSON="null"

@@ -437,7 +437,11 @@ def test_workstation_wsl_config_round_trip(tmp_path: Path) -> None:
     pwsh = shutil.which("pwsh")
     if not pwsh:
         pytest.skip("PowerShell 7 unavailable")
-    (tmp_path / ".wslconfig").write_text("[wsl2]\nkernel=custom\nprocessors=48\n", "utf-8")
+    (tmp_path / ".wslconfig").write_text(
+        "[Experimental]\ndnsTunneling=false # migrated\n"
+        '[wsl2]\nkernel=custom\nswap="1GB" # sizing\n',
+        "utf-8",
+    )
     script = r"""
 $ErrorActionPreference = 'Stop'
 $env:USERPROFILE = (Get-Location).Path
@@ -459,20 +463,41 @@ $first = Get-Content .wslconfig -Raw
 if ((Get-Content .wslconfig -Raw) -cne $first) { throw 'not idempotent' }
 $tokens=$errors=$null
 $ast = [Management.Automation.Language.Parser]::ParseFile($verify, [ref]$tokens, [ref]$errors)
-$fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $node.Name -eq 'Test-DiskZWslConfig'}, $true)
-. ([scriptblock]::Create($fn.Extent.Text))
+foreach ($name in 'Test-DiskZWslConfig', 'Get-DiskZPosture') {
+    $fn = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
 if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'generated configuration rejected' }
-Set-Content .wslconfig ($first.Replace('[experimental]', '[other]'))
+foreach ($mode in $true, $false) {
+    $PSNativeCommandUseErrorActionPreference = $mode
+    function wsl.exe { throw 'Unexpected guest probe' }
+    $receipt = Get-DiskZPosture 'Test-Distro' 'tester' 'Z:\missing\custom.vhdx' |
+        ConvertTo-Json | ConvertFrom-Json
+    if ($receipt.posture_status -ne 'distro_not_running_or_unprobed' -or
+        $null -ne $receipt.hot_ext4 -or $receipt.distro -ne 'Test-Distro' -or
+        $receipt.user -ne 'tester' -or $receipt.disk_z_vhdx -or
+        $receipt.vhdx_path -ne 'Z:\missing\custom.vhdx') { throw 'Unexpected host-only receipt' }
+}
+Set-Content .wslconfig ($first.Replace('swap=32GB', 'swap="32GB" # sizing'))
+if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'quoted size rejected' }
+foreach ($bad in @(($first -replace '(?i)\[experimental\]', "[Experimental]`ndnsTunneling=false"),
+    $first.Replace('swap=32GB', "swap=1GB`nswap=32GB"),
+    $first.Replace('swap=32GB', 'swap=32GB ; sizing'))) {
+    Set-Content .wslconfig $bad
+    if (Test-DiskZWslConfig .wslconfig) { throw 'conflict or semicolon comment accepted' }
+}
+Set-Content .wslconfig ($first.Replace('[Experimental]', '[other]'))
 if (Test-DiskZWslConfig .wslconfig) { throw 'settings in wrong section accepted' }
 & $setup -Processors 12 -MemoryGB 24
 $overrides = Get-Content .wslconfig
 if ('processors=12' -notin $overrides -or 'memory=24GB' -notin $overrides) {
     throw 'explicit overrides ignored'
 }
-Write-Output $first
+Set-Content first.ini $first
 """
-    result = subprocess.run(
+    subprocess.run(
         [pwsh, "-NoProfile", "-Command", script],
         cwd=tmp_path,
         env={
@@ -486,7 +511,9 @@ Write-Output $first
         check=True,
     )
     config = configparser.ConfigParser(interpolation=None)
-    config.read_string("[wsl2]" + result.stdout.rsplit("[wsl2]", 1)[1])
+    first = (tmp_path / "first.ini").read_text("utf-8")
+    assert "# sizing" in first and "# migrated" in first
+    config.read_string(first)
     assert dict(config["wsl2"]) == {
         "kernel": "custom",
         "processors": "60",
@@ -496,7 +523,7 @@ Write-Output $first
         "dnstunneling": "true",
         "localhostforwarding": "true",
     }
-    assert dict(config["experimental"]) == {"automemoryreclaim": "gradual", "sparsevhd": "true"}
+    assert dict(config["Experimental"]) == {"automemoryreclaim": "gradual", "sparsevhd": "true"}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")
@@ -505,30 +532,45 @@ def test_preflight_storage_hygiene(tmp_path: Path) -> None:
     assert bash
     preflight = REPO_ROOT / "scripts/preflight_resume.sh"
     script = r"""
-set -eu
+set -euo pipefail
 source "$1"
 RECONCILE=false
 src=$PWD/archive; dst=$PWD/cache/baseline
-is_ext4() { true; }
+findmnt() { echo ext4; }
 echo first > "$src"
 [[ $(sync_hot_mirror "$src" "$dst") == needs_sync && ! -d cache ]]
 RECONCILE=true
 [[ $(sync_hot_mirror "$src" "$dst") == synced && $(cat "$dst") == first ]]
 [[ $(sync_hot_mirror "$src" "$dst") == current ]]
+stat() { return 1; }; [[ $(sync_hot_mirror "$src" "$dst") == stat_error ]]; unset -f stat
 echo later > "$src"; touch -d yesterday "$src"
 [[ $(sync_hot_mirror "$src" "$dst") == synced && $(cat "$dst") == later ]]
 echo changed > "$src"
 rsync() { return 1; }
 [[ $(sync_hot_mirror "$src" "$dst") == sync_failed && $(cat "$dst") == later ]]
-is_ext4() { false; }
+findmnt() { return 1; }; [[ $(sync_hot_mirror "$src" "$dst") == probe_error ]]
+findmnt() { echo 9p; }
 [[ $(sync_hot_mirror "$src" "$dst") == not_ext4 ]]
 ln -s "$src" link; [[ $(sync_hot_mirror "$src" "$PWD/link") == unsafe_destination ]]
-mkdir -m 700 runs; mkdir runs/pytest-{1,2,3,4}; ln -s pytest-1 runs/pytest-current
-echo $$ > runs/pytest-2/.lock; touch -d '31 minutes ago' runs/pytest-{1,2,3}
-pgrep() { return 0; }; prune_pytest_runs "$PWD/runs"; [[ -d runs/pytest-3 ]]
-pgrep() { return 1; }; RECONCILE=false; prune_pytest_runs "$PWD/runs"; [[ -d runs/pytest-3 ]]
-RECONCILE=true; prune_pytest_runs "$PWD/runs"
-[[ -d runs/pytest-current && -d runs/pytest-2 && ! -d runs/pytest-3 && -d runs/pytest-4 ]]
+HOME=$PWD/home; legacy=$PWD/legacy; mkdir -p "$HOME/workspaces" "$legacy"
+findmnt() { if [[ ${!#} == "$legacy" ]]; then echo 9p; else echo ext4; fi; }
+unset NOESIS_WORKSPACES_ROOT TIER0_WORKSPACES_DIR
+workspace_posture '' "$legacy"; [[ $WORKSPACE_STATUS == legacy_9p_migration_pending ]]
+TIER0_WORKSPACES_DIR=$HOME/workspaces
+workspace_posture "$legacy" "$legacy"; [[ $WORKSPACE_STATUS == legacy_9p_migration_pending ]]
+workspace_posture '' "$legacy"; [[ $WORKSPACE_STATUS == native_ext4 ]]
+findmnt() { return 1; }; workspace_posture "$legacy" "$legacy"
+[[ $WORKSPACE_STATUS == probe_error ]]
+log_line() { printf '%s\n' "$*" > note; }
+report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null && $(<note) == *'findmnt probe_error'* ]]
+findmnt() { echo tmpfs; }; df() { return 1; }
+report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null && $(<note) == *'df probe_error'* ]]
+df() { echo invalid; }; report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null ]]
+df() { printf ' Used\n 2147483649\n'; }
+root=$PWD/pytest-of-$(id -un); mkdir -p "$root"/pytest-{1,2}; ln -s pytest-2 "$root/pytest-current"
+echo active > "$root/pytest-1/fixture"; touch -d '31 minutes ago' "$root/pytest-1"
+RECONCILE=true; report_tmpfs_usage "$PWD"
+[[ $TMP_BYTES == 2147483649 && $(<note) == *"$root"* && $(<"$root/pytest-1/fixture") == active ]]
 echo 'TIER0_DUCKDB_THREADS="$(_tier0_clamp_int "${TIER0_DUCKDB_THREADS:-}" 4 8 16)"' > profile
 echo '# export UV_CACHE_DIR=/mnt/z/sota-cache/uv' >> profile
 [[ $(runtime_profile_health profile) == ok ]]
