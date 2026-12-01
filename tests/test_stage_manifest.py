@@ -130,7 +130,7 @@ def _write_valid_release_manifest(release_root: Path) -> tuple[str, list[str]]:
         (
             p
             for p in (release_root / "src").rglob("*")
-            if p.is_file() and not p.name.endswith(".pyc")
+            if p.is_file() and "__pycache__" not in p.parts and not p.name.endswith(".pyc")
         ),
         key=lambda p: os.fsencode(p.relative_to(release_root).as_posix()),
     )
@@ -148,6 +148,40 @@ def _write_valid_release_manifest(release_root: Path) -> tuple[str, list[str]]:
         "\n".join(manifest_lines) + "\n", encoding="utf-8"
     )
     return digest, body
+
+
+def _copy_clean_src_tree(src_root: Path, dst_release_root: Path) -> None:
+    """Copy src_root/src into dst_release_root/src excluding __pycache__ and *.pyc."""
+    shutil.copytree(
+        src_root / "src",
+        dst_release_root / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+
+def _strip_all_stamps(payload: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(payload)
+    out.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
+    for key in (*sm.SCAN_ROW_COLLECTION_KEYS, *sm.GRAND_RANKING_ROW_COLLECTION_KEYS):
+        if isinstance(out.get(key), list):
+            for row in out[key]:
+                if isinstance(row, dict):
+                    row.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
+    for dec_key in sm.SYMBOL_DECISION_COLLECTION_KEYS:
+        if isinstance(out.get(dec_key), dict):
+            for entry in out[dec_key].values():
+                if isinstance(entry, dict):
+                    entry.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
+    if isinstance(out.get("tracks"), dict):
+        for rows in out["tracks"].values():
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        row.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
+    for gr_key in sm.NESTED_GRAND_RANKING_KEYS:
+        if isinstance(out.get(gr_key), dict) and out[gr_key]:
+            out[gr_key] = _strip_all_stamps(out[gr_key])
+    return out
 
 
 def _re_stamp_payload(payload: dict[str, Any], digest: str) -> dict[str, Any]:
@@ -459,49 +493,92 @@ def test_frozen_release_receipt_and_nested_non_regular_fail_closed(tmp_path: Pat
 
 
 def test_envelope_and_every_populated_row_collection_required() -> None:
-    """P1-2: both top-level envelope and EVERY row in EVERY populated collection are required."""
+    """P1-2 & NB-1: partial/null-alongside-valid -> INCONSISTENT; zero valid -> MISSING."""
     base = json.loads((SCAN_RELEASE_FIXTURES_DIR / "scan_match.json").read_text("utf-8"))
     assert sm.extract_scan_code_digest(base) == RELEASE_FIXTURE_GOLDEN
 
-    # 1. Removing ONLY top-level stamp while rows remain stamped -> MISSING_SCAN_DIGEST.
+    # 1. Removing ONLY top-level stamp while rows remain stamped -> INCONSISTENT_SCAN_DIGEST.
     no_top = copy.deepcopy(base)
     no_top.pop(sm.SCAN_CODE_DIGEST_FIELD)
-    assert sm.extract_scan_code_digest(no_top) is None
+    with pytest.raises(sm.InconsistentScanDigestError):
+        sm.extract_scan_code_digest(no_top)
     cmp_no_top = sm.compare_scan_and_release_digests(
         no_top, release_root=FROZEN_RELEASE_FIXTURE_ROOT
     )
-    assert cmp_no_top.status == "MISSING_SCAN_DIGEST"
+    assert cmp_no_top.status == "INCONSISTENT_SCAN_DIGEST"
     assert cmp_no_top.ok is False
 
+    # 1b. Explicit null top-level alongside stamped rows -> INCONSISTENT_SCAN_DIGEST.
+    null_top = copy.deepcopy(base)
+    null_top[sm.SCAN_CODE_DIGEST_FIELD] = None
+    with pytest.raises(sm.InconsistentScanDigestError):
+        sm.extract_scan_code_digest(null_top)
+    cmp_null_top = sm.compare_scan_and_release_digests(
+        null_top, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_null_top.status == "INCONSISTENT_SCAN_DIGEST"
+    assert cmp_null_top.ok is False
+
     # 2. Removing ALL stamps from entries while top-level & other collections stay stamped ->
-    #    MISSING_SCAN_DIGEST.
+    #    INCONSISTENT_SCAN_DIGEST.
     no_entry_stamps = copy.deepcopy(base)
     for row in no_entry_stamps["entries"]:
         row.pop(sm.SCAN_CODE_DIGEST_FIELD)
-    assert sm.extract_scan_code_digest(no_entry_stamps) is None
+    with pytest.raises(sm.InconsistentScanDigestError):
+        sm.extract_scan_code_digest(no_entry_stamps)
     cmp_no_entries = sm.compare_scan_and_release_digests(
         no_entry_stamps, release_root=FROZEN_RELEASE_FIXTURE_ROOT
     )
-    assert cmp_no_entries.status == "MISSING_SCAN_DIGEST"
+    assert cmp_no_entries.status == "INCONSISTENT_SCAN_DIGEST"
     assert cmp_no_entries.ok is False
 
-    # 3. Removing a single stamp from one row in entries -> MISSING_SCAN_DIGEST.
+    # 3. Removing a single stamp or setting null on one row in entries -> INCONSISTENT_SCAN_DIGEST.
     one_row_missing = copy.deepcopy(base)
     one_row_missing["entries"][1].pop(sm.SCAN_CODE_DIGEST_FIELD)
     cmp_one_missing = sm.compare_scan_and_release_digests(
         one_row_missing, release_root=FROZEN_RELEASE_FIXTURE_ROOT
     )
-    assert cmp_one_missing.status == "MISSING_SCAN_DIGEST"
+    assert cmp_one_missing.status == "INCONSISTENT_SCAN_DIGEST"
     assert cmp_one_missing.ok is False
 
-    # 4. Removing stamp from another populated collection (early_stage_ignition_movers) -> MISSING.
+    one_row_null = copy.deepcopy(base)
+    one_row_null["entries"][1][sm.SCAN_CODE_DIGEST_FIELD] = None
+    with pytest.raises(sm.InconsistentScanDigestError):
+        sm.extract_scan_code_digest(one_row_null)
+    cmp_one_null = sm.compare_scan_and_release_digests(
+        one_row_null, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_one_null.status == "INCONSISTENT_SCAN_DIGEST"
+    assert cmp_one_null.ok is False
+
+    # 4. Removing stamp from another populated collection -> INCONSISTENT_SCAN_DIGEST.
     other_col_missing = copy.deepcopy(base)
     other_col_missing["early_stage_ignition_movers"][0].pop(sm.SCAN_CODE_DIGEST_FIELD)
     cmp_other_missing = sm.compare_scan_and_release_digests(
         other_col_missing, release_root=FROZEN_RELEASE_FIXTURE_ROOT
     )
-    assert cmp_other_missing.status == "MISSING_SCAN_DIGEST"
+    assert cmp_other_missing.status == "INCONSISTENT_SCAN_DIGEST"
     assert cmp_other_missing.ok is False
+
+    # 4b. Document with zero valid stamps (all absent or all null) -> MISSING_SCAN_DIGEST.
+    fully_unstamped = _strip_all_stamps(base)
+    assert sm.extract_scan_code_digest(fully_unstamped) is None
+    cmp_fully_unstamped = sm.compare_scan_and_release_digests(
+        fully_unstamped, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_fully_unstamped.status == "MISSING_SCAN_DIGEST"
+    assert cmp_fully_unstamped.ok is False
+
+    all_null = {
+        sm.SCAN_CODE_DIGEST_FIELD: None,
+        "entries": [{"symbol": "NVDA", sm.SCAN_CODE_DIGEST_FIELD: None}],
+    }
+    assert sm.extract_scan_code_digest(all_null) is None
+    cmp_all_null = sm.compare_scan_and_release_digests(
+        all_null, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_all_null.status == "MISSING_SCAN_DIGEST"
+    assert cmp_all_null.ok is False
 
     # 5. Empty collections ([] / {}) remain valid when envelope is stamped.
     empty_cols = {
@@ -549,7 +626,7 @@ def test_envelope_and_every_populated_row_collection_required() -> None:
         sm.compare_scan_and_release_digests(
             missing_alias_decision, release_root=FROZEN_RELEASE_FIXTURE_ROOT
         ).status
-        == "MISSING_SCAN_DIGEST"
+        == "INCONSISTENT_SCAN_DIGEST"
     )
 
     conflict_alias_gr = copy.deepcopy(with_aliases)
@@ -635,7 +712,7 @@ def test_scan_rows_and_derived_artifacts_carry_code_digest(tmp_path: Path) -> No
     mtf_missing = copy.deepcopy(mtf_doc)
     first_sym = next(iter(mtf_missing["symbol_mtf_decisions"]))
     mtf_missing["symbol_mtf_decisions"][first_sym].pop(sm.SCAN_CODE_DIGEST_FIELD)
-    assert sm.compare_scan_and_release_digests(mtf_missing).status == "MISSING_SCAN_DIGEST"
+    assert sm.compare_scan_and_release_digests(mtf_missing).status == "INCONSISTENT_SCAN_DIGEST"
 
     mtf_conflict = copy.deepcopy(mtf_doc)
     mtf_conflict["symbol_mtf_decisions"][first_sym][sm.SCAN_CODE_DIGEST_FIELD] = "b" * 64
@@ -644,7 +721,7 @@ def test_scan_rows_and_derived_artifacts_carry_code_digest(tmp_path: Path) -> No
     # Tampering embedded grand_market_ranking envelope or nested record fails closed.
     gr_env_missing = copy.deepcopy(doc)
     gr_env_missing["grand_market_ranking"].pop(sm.SCAN_CODE_DIGEST_FIELD)
-    assert sm.compare_scan_and_release_digests(gr_env_missing).status == "MISSING_SCAN_DIGEST"
+    assert sm.compare_scan_and_release_digests(gr_env_missing).status == "INCONSISTENT_SCAN_DIGEST"
 
     gr_rec_conflict = copy.deepcopy(doc)
     mutated = False
@@ -672,10 +749,9 @@ def test_scan_digest_write_read_roundtrip_match_missing_mismatch_and_utf8(tmp_pa
     assert intact.scan_code_digest == expected_digest
     assert intact.release_code_digest == expected_digest
 
-    # 2. Removing scan_code_digest from the written artifact fails closed as MISSING_SCAN_DIGEST.
+    # 2. Removing all scan_code_digest stamps from the written artifact -> MISSING_SCAN_DIGEST.
     persisted = json.loads(scan_path.read_text(encoding="utf-8"))
-    stripped = copy.deepcopy(persisted)
-    stripped.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
+    stripped = _strip_all_stamps(persisted)
     missing_path = tmp_path / "scan_missing.json"
     missing_path.write_text(json.dumps(stripped, indent=2) + "\n", encoding="utf-8")
     missing_cmp = sm.load_and_compare_scan_artifact(missing_path)
@@ -704,13 +780,13 @@ def test_scan_digest_write_read_roundtrip_match_missing_mismatch_and_utf8(tmp_pa
     assert other_release_cmp.scan_code_digest == expected_digest
     assert other_release_cmp.release_code_digest == RELEASE_FIXTURE_GOLDEN
 
-    # 5. Stripping one row in entries fails closed as MISSING_SCAN_DIGEST.
+    # 5. Partially stripping one row in entries detects INCONSISTENT_SCAN_DIGEST (Round-1 contract).
     partial = copy.deepcopy(persisted)
     partial["entries"][0].pop(sm.SCAN_CODE_DIGEST_FIELD)
     partial_path = tmp_path / "scan_partial.json"
     partial_path.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
     partial_cmp = sm.load_and_compare_scan_artifact(partial_path)
-    assert partial_cmp.status == "MISSING_SCAN_DIGEST"
+    assert partial_cmp.status == "INCONSISTENT_SCAN_DIGEST"
     assert partial_cmp.ok is False
 
     # 6. Corrupt JSON, invalid UTF-8 bytes (P2-6), and absent artifact path all fail closed.
@@ -736,7 +812,8 @@ def test_scan_digest_write_read_roundtrip_match_missing_mismatch_and_utf8(tmp_pa
 
 
 def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_path: Path) -> None:
-    """P1-3: built/installed wheel under site-packages/tier0_sota resolves digest and scans."""
+    """P1-2: installed wheel uses canonical #209 src/tier0_sota/... paths and matches release."""
+    checkout_digest = release_code_digest(REPO_ROOT)
     wheel_path = tmp_path / "noesis-0.1.0-py3-none-any.whl"
     pkg_src = REPO_ROOT / "src" / "tier0_sota"
     dist_info = "noesis-0.1.0.dist-info"
@@ -766,24 +843,35 @@ def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_pat
     assert (installed_pkg / "__init__.py").is_file()
     assert not (site_packages / "src").exists()
 
-    # Compute expected canonical digest directly from installed tier0_sota/... files.
-    pkg_files = sorted(
-        (
-            p
-            for p in installed_pkg.rglob("*")
-            if p.is_file() and "__pycache__" not in p.parts and not p.name.endswith(".pyc")
-        ),
-        key=lambda p: os.fsencode(p.relative_to(site_packages).as_posix()),
+    # Cross-layout equality: installed wheel digest MUST equal #209 release_code_digest(REPO_ROOT).
+    assert sm.resolve_running_code_digest(installed_pkg) == checkout_digest
+
+    # Bytecode caches under installed site-packages/tier0_sota remain ignored (matching #209).
+    wheel_pycache = installed_pkg / "__pycache__"
+    wheel_pycache.mkdir()
+    (wheel_pycache / "__init__.cpython-313.pyc").write_bytes(b"bytecode")
+    assert sm.resolve_running_code_digest(installed_pkg) == checkout_digest
+
+    # Cut a verified frozen release from the exact same checkout source tree.
+    verified_release = tmp_path / "tier0-live-releases" / f"20261201T140000Z-{checkout_digest[:12]}"
+    _copy_clean_src_tree(REPO_ROOT, verified_release)
+    rel_digest, _ = _write_valid_release_manifest(verified_release)
+    assert rel_digest == checkout_digest
+    assert sm.resolve_release_digest(verified_release) == checkout_digest
+
+    bash = shutil.which("bash")
+    assert bash is not None
+    verify_proc = subprocess.run(
+        [bash, str(REPO_ROOT / "scripts/live_release.sh"), "--verify", str(verified_release)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    expected_lines = [
-        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(site_packages).as_posix()}"
-        for p in pkg_files
-    ]
-    expected_wheel_digest = hashlib.sha256(
-        ("\n".join(expected_lines) + "\n").encode("utf-8")
-    ).hexdigest()
+    assert "LIVE_RELEASE_VERIFIED" in verify_proc.stdout
 
     # Execute isolated subprocess importing tier0_sota strictly from extracted wheel site-packages.
+    wheel_scan_path = tmp_path / "wheel_scan.json"
     runner_script = tmp_path / "wheel_probe.py"
     runner_script.write_text(
         "\n".join(
@@ -883,7 +971,7 @@ def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_pat
                 "    enable_sec_pit_catalysts=False,",
                 "    enable_full_market_sweep=True,",
                 ")",
-                f"out_path = Path({str(tmp_path / 'wheel_scan.json')!r})",
+                f"out_path = Path({str(wheel_scan_path)!r})",
                 "doc = scanner.scan(top_k=5, output_path=out_path, now_utc=now_utc)",
                 "cmp_res = sm.load_and_compare_scan_artifact(out_path)",
                 "assert cmp_res.status == 'MATCH' and cmp_res.ok is True, cmp_res",
@@ -912,9 +1000,18 @@ def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_pat
         check=True,
     )
     probe_out = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert probe_out["digest"] == expected_wheel_digest
-    assert probe_out["scan_digest"] == expected_wheel_digest
+    assert probe_out["digest"] == checkout_digest
+    assert probe_out["scan_digest"] == checkout_digest
     assert probe_out["entries"] >= 2
+
+    # Wheel-emitted scan compares as MATCH against the byte-identical verified frozen release.
+    cross_layout_cmp = sm.load_and_compare_scan_artifact(
+        wheel_scan_path, release_root=verified_release
+    )
+    assert cross_layout_cmp.status == "MATCH"
+    assert cross_layout_cmp.ok is True
+    assert cross_layout_cmp.scan_code_digest == checkout_digest
+    assert cross_layout_cmp.release_code_digest == checkout_digest
 
     # Symlink inside installed wheel package directory fails closed.
     bad_pkg_link = installed_pkg / "sneaky_link.py"
@@ -930,3 +1027,304 @@ def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_pat
     symlinked_pkg.symlink_to(installed_pkg)
     with pytest.raises(NotADirectoryError, match="not a real directory"):
         sm.resolve_running_code_digest(symlinked_pkg)
+
+
+def test_running_frozen_release_deleted_receipt_returns_unavailable(tmp_path: Path) -> None:
+    """P1-1: deleting RELEASE_MANIFEST.sha256 from running tier0-live-releases/current fails."""
+    checkout_digest = release_code_digest(REPO_ROOT)
+    releases_root = tmp_path / "tier0-live-releases"
+    release_dir = releases_root / f"20261201T150000Z-{checkout_digest[:12]}"
+    _copy_clean_src_tree(REPO_ROOT, release_dir)
+    rel_digest, _ = _write_valid_release_manifest(release_dir)
+    assert rel_digest == checkout_digest
+
+    current_link = releases_root / "current"
+    current_link.symlink_to(release_dir)
+
+    scan_doc = {
+        sm.SCAN_CODE_DIGEST_FIELD: checkout_digest,
+        "entries": [{"symbol": "NVDA", sm.SCAN_CODE_DIGEST_FIELD: checkout_digest}],
+    }
+    scan_path = tmp_path / "scan_match.json"
+    scan_path.write_text(json.dumps(scan_doc) + "\n", encoding="utf-8")
+
+    probe_script = tmp_path / "frozen_probe.py"
+    probe_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "from pathlib import Path",
+                "from tier0_sota.live import stage_manifest as sm",
+                f"res = sm.load_and_compare_scan_artifact(Path({str(scan_path)!r}))",
+                "print(json.dumps({",
+                "    'root': str(sm.resolve_running_code_root()),",
+                "    'status': res.status,",
+                "    'ok': res.ok,",
+                "    'scan_code_digest': res.scan_code_digest,",
+                "    'release_code_digest': res.release_code_digest,",
+                "}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(current_link / "src")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # 1. With intact RELEASE_MANIFEST.sha256, running from current/src compares as MATCH.
+    intact_proc = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    intact_out = json.loads(intact_proc.stdout.strip().splitlines()[-1])
+    assert intact_out["root"] == str(release_dir.resolve())
+    assert intact_out["status"] == "MATCH"
+    assert intact_out["ok"] is True
+
+    # 2. Delete RELEASE_MANIFEST.sha256 from running tier0-live-releases/current ->
+    #    MUST return RELEASE_DIGEST_UNAVAILABLE (never fall back to raw source hashing!).
+    (release_dir / sm.RELEASE_MANIFEST_FILENAME).unlink()
+    deleted_proc = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    deleted_out = json.loads(deleted_proc.stdout.strip().splitlines()[-1])
+    assert deleted_out["status"] == "RELEASE_DIGEST_UNAVAILABLE"
+    assert deleted_out["ok"] is False
+    assert deleted_out["scan_code_digest"] == checkout_digest
+    assert deleted_out["release_code_digest"] is None
+
+    # 3. In-process check with current_link AND a non-git frozen dir outside tier0-live-releases.
+    with patch.object(sm, "resolve_running_code_root", return_value=current_link):
+        cmp_current = sm.compare_scan_and_release_digests(scan_doc)
+        assert cmp_current.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert cmp_current.ok is False
+
+    arbitrary_frozen = tmp_path / "standalone_frozen_release"
+    shutil.copytree(RAW_RELEASE_FIXTURE_ROOT, arbitrary_frozen)
+    fixture_doc = json.loads((SCAN_RELEASE_FIXTURES_DIR / "scan_match.json").read_text("utf-8"))
+    with patch.object(sm, "resolve_running_code_root", return_value=arbitrary_frozen):
+        cmp_arbitrary = sm.compare_scan_and_release_digests(fixture_doc)
+        assert cmp_arbitrary.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert cmp_arbitrary.ok is False
+
+
+def test_tampered_receipt_header_allows_scan_but_fails_comparison(tmp_path: Path) -> None:
+    """P2-1: tampered receipt header does not break scan(), while comparison fails closed."""
+    releases_root = tmp_path / "tier0-live-releases"
+    release_dir = releases_root / f"20261201T151500Z-{RELEASE_FIXTURE_GOLDEN[:12]}"
+    shutil.copytree(RAW_RELEASE_FIXTURE_ROOT, release_dir)
+    _, body_lines = _write_valid_release_manifest(release_dir)
+
+    # Tamper ONLY the receipt header digest.
+    tampered_header_digest = "0" * 64
+    (release_dir / sm.RELEASE_MANIFEST_FILENAME).write_text(
+        f"# tier0-live-release v1\n# files_sha256={tampered_header_digest}\n"
+        + "\n".join(body_lines)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    scanner, now_utc = _make_stub_scanner()
+    scan_path = tmp_path / "tampered_receipt_scan.json"
+    with patch.object(sm, "resolve_running_code_root", return_value=release_dir):
+        # Producer succeeds cleanly and stamps the readable running-source digest.
+        doc = scanner.scan(top_k=5, output_path=scan_path, now_utc=now_utc)
+        assert doc[sm.SCAN_CODE_DIGEST_FIELD] == RELEASE_FIXTURE_GOLDEN
+        assert len(doc["entries"]) >= 2
+        for row in doc["entries"]:
+            assert row[sm.SCAN_CODE_DIGEST_FIELD] == RELEASE_FIXTURE_GOLDEN
+
+        # Comparison/verification enforces the receipt and returns RELEASE_DIGEST_UNAVAILABLE.
+        cmp_mem = sm.compare_scan_and_release_digests(doc)
+        assert cmp_mem.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert cmp_mem.ok is False
+        assert cmp_mem.scan_code_digest == RELEASE_FIXTURE_GOLDEN
+        assert cmp_mem.release_code_digest is None
+
+        cmp_disk = sm.load_and_compare_scan_artifact(scan_path)
+        assert cmp_disk.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert cmp_disk.ok is False
+        assert cmp_disk.scan_code_digest == RELEASE_FIXTURE_GOLDEN
+        assert cmp_disk.release_code_digest is None
+
+
+def test_frozen_release_rejects_unlisted_pyc_matching_live_release_verify(tmp_path: Path) -> None:
+    """P2-2: unlisted .pyc/__pycache__ in frozen release fails Python + live_release.sh --verify."""
+    # 1. Fixture frozen release with an unlisted .pyc directly under src/ and under __pycache__/.
+    frozen_fixture = tmp_path / "20261201T152000Z-c5f334493f94"
+    shutil.copytree(RAW_RELEASE_FIXTURE_ROOT, frozen_fixture)
+    digest, _ = _write_valid_release_manifest(frozen_fixture)
+    assert digest == RELEASE_FIXTURE_GOLDEN
+    assert sm.resolve_release_digest(frozen_fixture) == RELEASE_FIXTURE_GOLDEN
+
+    loose_pyc = frozen_fixture / "src" / "example" / "unlisted.pyc"
+    loose_pyc.write_bytes(b"stale-bytecode")
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(frozen_fixture)
+    cmp_loose = sm.load_and_compare_scan_artifact(
+        SCAN_RELEASE_FIXTURES_DIR / "scan_match.json",
+        release_root=frozen_fixture,
+    )
+    assert cmp_loose.status == "RELEASE_DIGEST_UNAVAILABLE"
+    assert cmp_loose.ok is False
+    loose_pyc.unlink()
+    assert sm.resolve_release_digest(frozen_fixture) == RELEASE_FIXTURE_GOLDEN
+
+    pycache_dir = frozen_fixture / "src" / "example" / "__pycache__"
+    pycache_dir.mkdir()
+    cached_pyc = pycache_dir / "example.cpython-313.pyc"
+    cached_pyc.write_bytes(b"stale-bytecode")
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(frozen_fixture)
+    cmp_pycache = sm.load_and_compare_scan_artifact(
+        SCAN_RELEASE_FIXTURES_DIR / "scan_match.json",
+        release_root=frozen_fixture,
+    )
+    assert cmp_pycache.status == "RELEASE_DIGEST_UNAVAILABLE"
+    assert cmp_pycache.ok is False
+    cached_pyc.unlink()
+    pycache_dir.rmdir()
+
+    # 2. Full checkout release parity with scripts/live_release.sh --verify.
+    checkout_digest = release_code_digest(REPO_ROOT)
+    real_frozen = tmp_path / "tier0-live-releases" / f"20261201T152500Z-{checkout_digest[:12]}"
+    _copy_clean_src_tree(REPO_ROOT, real_frozen)
+    _write_valid_release_manifest(real_frozen)
+    bash = shutil.which("bash")
+    assert bash is not None
+    ok_proc = subprocess.run(
+        [bash, str(REPO_ROOT / "scripts/live_release.sh"), "--verify", str(real_frozen)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0
+    assert sm.resolve_release_digest(real_frozen) == checkout_digest
+
+    extra_pyc = real_frozen / "src" / "tier0_sota" / "extra.pyc"
+    extra_pyc.write_bytes(b"unlisted-pyc")
+    fail_proc = subprocess.run(
+        [bash, str(REPO_ROOT / "scripts/live_release.sh"), "--verify", str(real_frozen)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_proc.returncode == 1
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(real_frozen)
+
+    # 3. Normal dev checkout hashing still preserves #209 bytecode exclusion.
+    dev_checkout = tmp_path / "dev_checkout"
+    shutil.copytree(RAW_RELEASE_FIXTURE_ROOT, dev_checkout)
+    (dev_checkout / ".git").mkdir()
+    (dev_checkout / "pyproject.toml").write_text("[project]\nname = 'test'\n", encoding="utf-8")
+    (dev_checkout / "src" / "example" / "dev_only.pyc").write_bytes(b"dev-pyc")
+    dev_cache = dev_checkout / "src" / "example" / "__pycache__"
+    dev_cache.mkdir()
+    (dev_cache / "mod.cpython-313.pyc").write_bytes(b"dev-pyc")
+    assert release_code_digest(dev_checkout) == RELEASE_FIXTURE_GOLDEN
+    assert sm.resolve_running_code_digest(dev_checkout) == RELEASE_FIXTURE_GOLDEN
+    fixture_doc = json.loads((SCAN_RELEASE_FIXTURES_DIR / "scan_match.json").read_text("utf-8"))
+    with patch.object(sm, "resolve_running_code_root", return_value=dev_checkout):
+        dev_cmp = sm.compare_scan_and_release_digests(fixture_doc)
+        assert dev_cmp.status == "MATCH"
+        assert dev_cmp.ok is True
+
+
+def test_build_grand_market_ranking_rejects_conflicting_input_stamps(tmp_path: Path) -> None:
+    """P2-3: direct build_grand_market_ranking fails closed on conflicting pre-stamped inputs."""
+    running_digest = release_code_digest(REPO_ROOT)
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+
+    def _row(sym: str, digest: Any = ...) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "symbol": sym,
+            "last_price": 140.0 if sym == "NVDA" else 500.0,
+            "daily_change_pct": 5.5 if sym == "NVDA" else 1.2,
+            "dollar_vol": 250_000_000.0,
+            "spread_bps": 4.0,
+            "side": "BUY",
+        }
+        if digest is not ...:
+            rec[sm.SCAN_CODE_DIGEST_FIELD] = digest
+        return rec
+
+    out_path = tmp_path / "should_not_exist.json"
+
+    # 1. NVDA stamped with digest A vs SPY stamped with digest B -> fails closed (no overwrite!).
+    with pytest.raises(sm.InconsistentScanDigestError, match="Conflicting"):
+        scanner_mod.build_grand_market_ranking(
+            [_row("NVDA", digest_a), _row("SPY", digest_b)],
+            output_path=out_path,
+        )
+    assert not out_path.exists()
+
+    # 2. Even when NVDA matches the current running digest, SPY with digest B fails closed.
+    with pytest.raises(sm.InconsistentScanDigestError, match="Conflicting"):
+        scanner_mod.build_grand_market_ranking(
+            [_row("NVDA", running_digest), _row("SPY", digest_b)],
+            output_path=out_path,
+        )
+    assert not out_path.exists()
+
+    # 3. Explicit scan_code_digest=digest_a still fails when SPY carries digest_b.
+    with pytest.raises(sm.InconsistentScanDigestError, match="Conflicting"):
+        scanner_mod.build_grand_market_ranking(
+            [_row("NVDA", digest_a), _row("SPY", digest_b)],
+            scan_code_digest=digest_a,
+            output_path=out_path,
+        )
+    assert not out_path.exists()
+
+    # 4. Single pre-stamped row disagreeing with resolved running digest fails closed.
+    with pytest.raises(sm.InconsistentScanDigestError, match="disagrees with target scan digest"):
+        scanner_mod.build_grand_market_ranking(
+            [_row("NVDA", digest_a)],
+            output_path=out_path,
+        )
+    assert not out_path.exists()
+
+    # 5. Conflicting snap_meta vs candidates stamp for same symbol caught BEFORE merging.
+    with pytest.raises(sm.InconsistentScanDigestError, match="Conflicting"):
+        scanner_mod.build_grand_market_ranking(
+            [_row("NVDA", running_digest)],
+            snap_meta={"NVDA": {"last_price": 140.0, sm.SCAN_CODE_DIGEST_FIELD: digest_b}},
+            output_path=out_path,
+        )
+    assert not out_path.exists()
+
+    # 6. Malformed or null pre-existing stamp on input row fails closed.
+    with pytest.raises(sm.InvalidScanDigestError, match="expected 64-char lowercase SHA-256 hex"):
+        scanner_mod.build_grand_market_ranking([_row("NVDA", "not-a-sha256")])
+
+    with pytest.raises(sm.InconsistentScanDigestError, match="Null"):
+        scanner_mod.build_grand_market_ranking([_row("NVDA", None)])
+
+    with pytest.raises(sm.InvalidScanDigestError, match="expected 64-char lowercase SHA-256 hex"):
+        scanner_mod.build_grand_market_ranking([_row("NVDA")], scan_code_digest="BAD")
+
+    # 7. Uniform pre-stamped rows matching running digest succeed and compare as MATCH.
+    ok_out = tmp_path / "grand_ranking_ok.json"
+    doc = scanner_mod.build_grand_market_ranking(
+        [_row("NVDA", running_digest), _row("SPY", running_digest)],
+        output_path=ok_out,
+    )
+    assert ok_out.is_file()
+    cmp_ok = sm.compare_scan_and_release_digests(doc)
+    assert cmp_ok.status == "MATCH"
+    assert cmp_ok.ok is True
+    assert cmp_ok.scan_code_digest == running_digest

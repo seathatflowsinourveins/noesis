@@ -66,6 +66,9 @@ from tier0_sota.live.compounding_feedback import (
 )
 from tier0_sota.live.stage_manifest import (
     SCAN_CODE_DIGEST_FIELD,
+    InconsistentScanDigestError,
+    InvalidScanDigestError,
+    is_valid_sha256_hex,
     resolve_running_code_digest,
 )
 
@@ -7910,6 +7913,59 @@ def _build_lossless_1000rpm_plan(
     }
 
 
+def _validate_grand_ranking_input_stamps(
+    *,
+    candidates: Sequence[Mapping[str, Any]],
+    snap_meta: Mapping[str, Mapping[str, Any]] | None,
+    target_digest: str,
+) -> None:
+    """Fail closed if any pre-stamped input row has a malformed or conflicting scan_code_digest."""
+    if not is_valid_sha256_hex(target_digest):
+        raise InvalidScanDigestError(
+            f"Invalid {SCAN_CODE_DIGEST_FIELD} passed to build_grand_market_ranking: "
+            "expected 64-char lowercase SHA-256 hex"
+        )
+    observed: list[tuple[str, str]] = []
+    sources: list[tuple[str, Mapping[str, Any]]] = [
+        (f"candidates[{idx}]", row)
+        for idx, row in enumerate(candidates)
+        if isinstance(row, Mapping)
+    ]
+    if snap_meta:
+        sources.extend(
+            (f"snap_meta[{sym!r}]", s_row)
+            for sym, s_row in snap_meta.items()
+            if isinstance(s_row, Mapping)
+        )
+    for loc, row in sources:
+        if SCAN_CODE_DIGEST_FIELD not in row:
+            continue
+        raw_val = row[SCAN_CODE_DIGEST_FIELD]
+        if raw_val is None:
+            raise InconsistentScanDigestError(
+                f"Null {SCAN_CODE_DIGEST_FIELD} at {loc} conflicts with target scan digest "
+                f"{target_digest}"
+            )
+        if not is_valid_sha256_hex(raw_val):
+            raise InvalidScanDigestError(
+                f"Invalid {SCAN_CODE_DIGEST_FIELD} at {loc}: expected 64-char lowercase SHA-256 hex"
+            )
+        observed.append((loc, raw_val))
+    distinct = list(dict.fromkeys(val for _, val in observed))
+    if len(distinct) > 1:
+        sample = ", ".join(f"{loc}={val[:12]}" for loc, val in observed[:4])
+        raise InconsistentScanDigestError(
+            f"Conflicting {SCAN_CODE_DIGEST_FIELD} values across build_grand_market_ranking "
+            f"inputs ({len(distinct)} distinct digests: {sample})"
+        )
+    if distinct and distinct[0] != target_digest:
+        first_loc, first_val = observed[0]
+        raise InconsistentScanDigestError(
+            f"Input row {first_loc} carries {SCAN_CODE_DIGEST_FIELD}={first_val} "
+            f"which disagrees with target scan digest {target_digest}"
+        )
+
+
 def build_grand_market_ranking(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -7931,6 +7987,11 @@ def build_grand_market_ranking(
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
     eff_scan_code_digest = (
         scan_code_digest if scan_code_digest is not None else resolve_running_code_digest()
+    )
+    _validate_grand_ranking_input_stamps(
+        candidates=candidates,
+        snap_meta=snap_meta,
+        target_digest=eff_scan_code_digest,
     )
     cal_thr = load_grand_reversal_playback_thresholds(calibration_study_path)
     merged = _merge_first_hint_rows(candidates, snap_meta)
