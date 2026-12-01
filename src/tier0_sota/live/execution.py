@@ -7253,14 +7253,28 @@ def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str 
 
 
 def _adoption_entry_identity(
-    db: duckdb.DuckDBPyConnection, lane: AlpacaPaperLane, symbol: str, side: risk.Side
+    db: duckdb.DuckDBPyConnection,
+    lane: AlpacaPaperLane,
+    symbol: str,
+    side: risk.Side,
+    client_id: str | None = None,
 ) -> tuple[str, str, str | None]:
     """Retain the open live identity after a parent 404: client id, origin and authority only.
 
-    No stop is read from the row: the guard starts at the stop adoption computes. A closed legacy
-    alias with no recorded source keeps the later position's owner attribution.
+    No stop is read from the row: the guard starts at the stop adoption computes. ``client_id``
+    is the row restore left to adoption in this pass; it is bound while it is still open on this
+    symbol and side. A closed legacy alias with no recorded source keeps the later position's
+    owner attribution.
     """
     if lane.environment == "LIVE":
+        if client_id is not None:
+            row = db.execute(
+                "SELECT client_order_id, origin, entry_authority FROM paper_entry_decisions "
+                "WHERE client_order_id=? AND symbol=? AND side=? AND closed_at IS NULL",
+                [client_id, symbol, side],
+            ).fetchone()
+            if row is not None:
+                return row[0], row[1] or "", row[2]
         row = db.execute(
             "SELECT client_order_id, origin, entry_authority "
             "FROM paper_entry_decisions s WHERE symbol=? AND side=? AND closed_at IS NULL "
@@ -7357,6 +7371,7 @@ def adopt_unmanaged_broker_positions(
     calibration_trails: Mapping[str, float | Decimal] | None = None,
     now_utc: datetime | None = None,
     skipped: dict[str, dict[str, Any]] | None = None,
+    readopt: Mapping[str, str] | None = None,
 ) -> list[Guard]:
     """Auto-adopt any unmanaged open position into 24/5 lossless trailing supervision.
 
@@ -7370,6 +7385,8 @@ def adopt_unmanaged_broker_positions(
 
     ``skipped`` receives ``"<account>:<symbol>" -> {"reason", "qty", "side"}`` for every
     position that is not eligible (not a US equity, no whole share, asset not tradable).
+    ``readopt`` maps ``"<account>:<symbol>"`` to the client id that ``restore_guards`` left to
+    adoption in the same pass; that row is bound.
     """
     now = now_utc or datetime.now(UTC)
     active_session = session or engine.classify_us_equity_session_et(
@@ -7513,7 +7530,9 @@ def adopt_unmanaged_broker_positions(
             with open_bounded_duckdb(lane.duckdb_path) as db:
                 _ensure_entry_decisions_table(db)
                 db.begin()
-                cid, origin, authority = _adoption_entry_identity(db, lane, sym, side)
+                cid, origin, authority = _adoption_entry_identity(
+                    db, lane, sym, side, (readopt or {}).get(f"{acct}:{sym}")
+                )
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
@@ -7862,7 +7881,13 @@ def restore_guards(
     positions: dict[str, dict[str, Any]],
     *,
     existing_guards: dict[str, Guard] | None = None,
+    readopt: dict[str, str] | None = None,
 ) -> dict[str, Guard]:
+    """Rebuild the guards of the open journal rows the broker positions still hold.
+
+    ``readopt`` receives ``"<account>:<symbol>" -> client id`` of each live adoption row that a
+    running supervisor (``existing_guards`` given) leaves to adoption in this pass.
+    """
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
 
@@ -7937,6 +7962,18 @@ def restore_guards(
                         child=prev_guard.child if prev_guard is not None else None,
                         open_orders=open_orders(acct),
                     )
+                    continue
+                prev_guard = prev_map.get(sym)
+                if (
+                    lane.environment == "LIVE"
+                    and existing_guards is not None
+                    and (prev_guard is None or prev_guard.client_id != cid)
+                ):
+                    # No guard of this row runs: its stored stop and trigger may be those of a
+                    # lifecycle that ended while the order list was unreadable. Adoption binds
+                    # the row in this pass and builds the guard from the position.
+                    if readopt is not None:
+                        readopt[f"{acct}:{sym}"] = cid
                     continue
                 exit_side_str = "sell" if side == "LONG" else "buy"
                 child = _find_open_broker_stop(
@@ -10281,7 +10318,8 @@ def run_execution(
             lock_retry_base_sec=0.1,
         ):
             positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
-            guards = restore_guards(farm, positions, existing_guards=guards)
+            readopt: dict[str, str] = {}
+            guards = restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
             adoption_skips.clear()
             adopt_unmanaged_broker_positions(
                 farm,
@@ -10292,6 +10330,7 @@ def run_execution(
                 calibration_trails=cal_trails,
                 now_utc=now_dt,
                 skipped=adoption_skips,
+                readopt=readopt,
             )
             # Every reconcile ends with the stop-coverage invariant (R1).
             stop_coverage_actions = ensure_native_protective_stops(
@@ -10481,7 +10520,8 @@ def run_execution(
                     }
                     for acct, lane in farm.lanes.items()
                 }
-                guards = restore_guards(farm, positions, existing_guards=guards)
+                readopt: dict[str, str] = {}
+                guards = restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
                 adoption_skips.clear()
                 adopt_unmanaged_broker_positions(
                     farm,
@@ -10496,6 +10536,7 @@ def run_execution(
                     calibration_trails=_get_calibration_trails(),
                     now_utc=now_dt,
                     skipped=adoption_skips,
+                    readopt=readopt,
                 )
                 actions = ensure_native_protective_stops(farm, guards, session=sess, now_utc=now_dt)
                 _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)

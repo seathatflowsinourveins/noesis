@@ -396,6 +396,134 @@ def test_failed_order_read_for_another_row_cannot_confirm_retained_row_flat(tmp_
     assert tiers._open_ledger_rows(lane) == 2
 
 
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize(
+    ("triggered", "stale_stop"), [(True, "99"), (False, "100.5")], ids=["triggered", "stale_stop"]
+)
+def test_row_held_open_across_a_real_flat_is_not_rebuilt_for_the_next_position(
+    tmp_path, monkeypatch, side, triggered, stale_stop
+):
+    sim, farm, lane = _holding(tmp_path, side=side)
+    _scanner_row(lane, side=side)
+    _adopt(sim, farm)
+    # The previous lifecycle's state: a trigger, or a stop the rebuy price is through.
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET exit_triggered=?, active_stop=?",
+            [triggered, _mirror(side, stale_stop)],
+        )
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    assert guards["NVDA"].client_id == "scanner-parent"
+    # A real flat, read while the order list is unreadable: the row is held open, no guard.
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim), existing_guards=guards)
+    assert guards == {} and tiers._open_ledger_rows(lane) == 1
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    # The owner buys the same side by hand before any other pass.
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+    positions = tiers._broker_positions(sim)
+    guards = execution.restore_guards(farm, positions, existing_guards=guards)
+    execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
+    guard = guards["NVDA"]
+    for _ in range(3):
+        tiers._tick(guard, "100", "RTH")
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    assert guard.client_id == "scanner-parent" and not guard.triggered
+    assert (Decimal(100) - guard.stop) * (1 if side == "LONG" else -1) > 0
+
+
+def test_held_repaired_pair_rebinds_its_alias_after_a_drop_without_a_reset_loop(
+    tmp_path, monkeypatch
+):
+    sim, farm, lane = _holding(tmp_path)
+    alias = _repaired_pair(sim, farm, lane)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards = execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": alias})
+    assert guards == {} and tiers._open_ledger_rows(lane) == 2
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    positions = tiers._broker_positions(sim)
+    sent = len(sim.calls("submit_order"))
+
+    def state(guard):
+        return (
+            guard.client_id,
+            guard.entry_origin,
+            guard.entry_authority,
+            guard.stop,
+            guard.initial,
+            guard.triggered,
+            guard.lock_tier,
+        )
+
+    passes = []
+    for _ in range(3):
+        readopt = {}
+        guards = execution.restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
+        adopted = execution.adopt_unmanaged_broker_positions(
+            farm, guards, positions=positions, session="RTH", readopt=readopt
+        )
+        tiers._cover(farm, guards, "RTH")
+        passes.append((readopt, [g.client_id for g in adopted], state(guards["NVDA"])))
+    key = f"{lane.account}:NVDA"
+    assert [(readopt, adopted) for readopt, adopted, _ in passes] == [
+        ({key: alias.client_id}, [alias.client_id]),
+        ({}, []),
+        ({}, []),
+    ]
+    assert [s for *_, s in passes] == [state(alias)] * 3
+    assert state(alias)[:3] == (alias.client_id, SCANNER, "OPERATOR_CONFIRMED")
+    assert tiers._open_ledger_rows(lane) == 2 and tiers._stop_cover_qty(sim, "NVDA") == 1
+    assert len(sim.calls("submit_order")) == sent
+
+
+def test_paper_warm_restore_without_a_guard_still_rebuilds_from_the_row(tmp_path):
+    sims = tiers._paper_sims()
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    lane = next(iter(farm.lanes.values()))
+    sims[lane.account].open_position("NVDA", 1, "100")
+    (adopted,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    positions = {
+        acct: {position.symbol: position for position in sim.get_all_positions()}
+        for acct, sim in sims.items()
+    }
+    readopt = {}
+    guards = execution.restore_guards(farm, positions, existing_guards={}, readopt=readopt)
+    assert readopt == {} and guards["NVDA"].client_id == adopted.client_id
+    assert execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions) == []
+    assert tiers._open_ledger_rows(lane) == 1
+
+
+@pytest.mark.parametrize("row", ["retained", "repaired_pair"])
+def test_warm_restore_keeps_a_same_id_guard_mid_exit(tmp_path, row):
+    sim, farm, lane = _holding(tmp_path)
+    if row == "retained":
+        _scanner_row(lane)
+        guard = _adopt(sim, farm)
+    else:
+        guard = _repaired_pair(sim, farm, lane)
+    guard.triggered = True
+    guard.save()
+    positions = tiers._broker_positions(sim)
+    readopt = {}
+    guards = execution.restore_guards(
+        farm, positions, existing_guards={"NVDA": guard}, readopt=readopt
+    )
+    adopted = execution.adopt_unmanaged_broker_positions(
+        farm, guards, positions=positions, session="RTH", readopt=readopt
+    )
+    assert (readopt, adopted) == ({}, [])
+    assert guards["NVDA"].client_id == guard.client_id and guards["NVDA"].triggered
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT exit_triggered FROM paper_entry_decisions WHERE client_order_id=?",
+            [guard.client_id],
+        ).fetchone() == (True,)
+
+
 @pytest.mark.parametrize(
     ("authority", "origin", "cid", "expected"),
     [
