@@ -29,11 +29,13 @@ Limit: the views are line level. Inside a multi-line string, a content line that
 
 ## Review regression inputs
 
-Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -q`. The policy-gate workflow runs both against the base checkout before it evaluates the head. `policy/tests` is outside `testpaths`, so the required pytest jobs, which have no OPA, never collect it. A missing jq or OPA fails the module; nothing is skipped. The real-file tests pass text through the workflow's jq filter and run the workflow's own guard and deny commands, read from its script. Each denied case asserts its complete denial list. The seven review cases use the supplied edits in `policy/testdata/review-launch-edits.json`. Each test requires its source anchor to occur exactly once.
+Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -q`. The policy-gate workflow runs both against the base checkout before it evaluates the head. `policy/tests` is outside `testpaths`, so the required pytest jobs, which have no OPA, never collect it. A missing jq or OPA fails the module; nothing is skipped. The real-file tests pass text through the workflow's jq filter and run the workflow's own guard and deny commands, read from its script. Each denied case asserts its complete denial list.
+
+Every case that edits launch text starts from `policy/testdata/launch/`, a byte-exact copy of the unit (`unit`), the justfile (`justfile`) and the stage manifest (`manifest`) at `b7ee85e`. Each case requires its source anchor to occur exactly once in that copy. The copy does not follow main, so an edit the gate accepts, such as new `Description=` wording, a changed comment or the promotion, cannot break the base self-test of later pull requests. Only `test_checked_in_launch` reads the live files: the base's own unit, justfile and manifest must pass against themselves. The seven review cases use the supplied edits in `policy/testdata/review-launch-edits.json`. In the table below, every fixture except `Live base` starts from the snapshot; `E2E` and `Promoted` name the stage it is in.
 
 | Fixture | Input | Decision | Committed pytest case |
 | --- | --- | --- | --- |
-| Checked in | Unchanged unit, recipe and manifest | Accepted | `test_checked_in_launch` |
+| Live base | Unchanged unit, recipe and manifest of the base checkout | Accepted | `test_checked_in_launch` |
 | Promoted | Both sizing switches on, null cap, new stage text, evidenced event base | Accepted | `test_evidenced_promotion` |
 | E2E | Stage-contract PR's protection requirement from `d0bb0ba` | Accepted | `test_stage_contract_head` |
 | E2E | A1 quoted unit launch | Denied | `test_review_inputs[A1-unit-quoted-decoy]` |
@@ -43,18 +45,18 @@ Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -
 | E2E | A5 duplicate Linux recipe and changed setting | Denied | `test_review_inputs[A5-recipe-duplicate-linux]` |
 | E2E | A6 new interpolation in the launch | Denied | `test_review_inputs[A6-recipe-just-interpolation]` |
 | E2E | A7 redefined interpreter variable | Denied | `test_review_inputs[A7-recipe-wsl_venv-redefined]` |
-| Checked in | `Description=` value changed | Accepted | `test_protected_text` |
-| Checked in | Operator comment, any other directive, `User=`, `BindReadOnlyPaths=` | Denied | `test_protected_text` |
-| Checked in | `template-1` (a) comment continuation, (b) double backslash, (c) lone CR, NUL, BOM | Denied | `test_protected_text` |
-| Checked in | `Description=` value with CR, NUL, tab, trailing backslash or a new line | Denied | `test_protected_text` |
-| Checked in | `template-2`: new `export BASH_ENV`, `export PATH`, `export TIER0_DATA_ROOT`, `unexport`, backtick or `shell()` assignment | Denied | `test_protected_text` |
-| Checked in | Added `import? 'x.just'`, `mod? m`, `import 'a:b.just'` or alias; changed setting or `shell(...)` continuation line | Denied | `test_protected_text` |
-| Checked in | Changed `[windows] live-up`, new attribute before a comment above `[unix] live-up`, indented line after the body | Denied | `test_protected_text` |
-| Checked in | New unrelated recipe, changed or added comment, added blank line | Accepted | `test_protected_text` |
-| Checked in | Unit sibling or drop-in path, including one with a new line | Denied | `test_live_unit_sibling` |
-| Checked in | Head manifest that is not JSON | Denied | `test_unparseable_head_manifest` |
-| Checked in | Unchanged head against a newer launcher or newer cap | Denied as stale | `test_event_base_moved`, `test_value_only_stale_branch` |
-| Checked in | Base hole missing, duplicated or ill-typed; base `Description=` missing, repeated, or continued directly or through a comment | Denied | `test_unusable_base_hole`, `test_unusable_base_stage_line` |
+| Snapshot | `Description=` value changed | Accepted | `test_protected_text` |
+| Snapshot | Operator comment, any other directive, `User=`, `BindReadOnlyPaths=` | Denied | `test_protected_text` |
+| Snapshot | `template-1` (a) comment continuation, (b) double backslash, (c) lone CR, NUL, BOM | Denied | `test_protected_text` |
+| Snapshot | `Description=` value with CR, NUL, tab, trailing backslash or a new line | Denied | `test_protected_text` |
+| Snapshot | `template-2`: new `export BASH_ENV`, `export PATH`, `export TIER0_DATA_ROOT`, `unexport`, backtick or `shell()` assignment | Denied | `test_protected_text` |
+| Snapshot | Added `import? 'x.just'`, `mod? m`, `import 'a:b.just'` or alias; changed setting or `shell(...)` continuation line | Denied | `test_protected_text` |
+| Snapshot | Changed `[windows] live-up`, new attribute before a comment above `[unix] live-up`, indented line after the body | Denied | `test_protected_text` |
+| Snapshot | New unrelated recipe, changed or added comment, added blank line | Accepted | `test_protected_text` |
+| Snapshot | Unit sibling or drop-in path, including one with a new line | Denied | `test_live_unit_sibling` |
+| Snapshot | Head manifest that is not JSON | Denied | `test_unparseable_head_manifest` |
+| Snapshot | Unchanged head against a newer launcher or newer cap | Denied as stale | `test_event_base_moved`, `test_value_only_stale_branch` |
+| Snapshot | Base hole missing, duplicated or ill-typed; base `Description=` missing, repeated, or continued directly or through a comment | Denied | `test_unusable_base_hole`, `test_unusable_base_stage_line` |
 
 ## Comparison with the Python stage contract
 

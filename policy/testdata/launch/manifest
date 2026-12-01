@@ -1,0 +1,39 @@
+{
+  "schema_version": "tier0.live_e2e_stage.v1",
+  "adr": "ADR-0045",
+  "stage": "E2E",
+  "scanner_entry_max_qty": 1,
+  "launch_flags": {
+    "LIVE_EXECUTION_ENABLED": "false",
+    "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+    "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+    "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+  },
+  "exit_checklist": [
+    {
+      "id": "record",
+      "requirement": "Each live entry stores a decision snapshot (tiers, score, sizer inputs, shadow size, session scale, scan and release digests), the regime and its true authority; results are reported by origin.",
+      "passed": false,
+      "evidence": []
+    },
+    {
+      "id": "shared_sizer",
+      "requirement": "Live, paper and sim call one sizing function with the session scale; the lane rate budget follows the broker's reported limit; the scan digest equals the release digest; calibration inputs are pre-wall only and pass loader acceptance.",
+      "passed": false,
+      "evidence": []
+    },
+    {
+      "id": "sim_e2e",
+      "requirement": "A replay of the production scan, admission and sizing functions on lake bars has run and is logged, and the lifecycle sim of the LIVE branch passes.",
+      "passed": false,
+      "evidence": []
+    },
+    {
+      "id": "protection",
+      "requirement": "Protection-gap history is recorded, supervisor restarts go through a drain switch, the known causes of long holds are fixed, and a recorded observation interval during the stage shows no scanner-originated protection gap over 60 s. This retrospective measure supplements the continuous unprotected_shares_count == 0 invariant.",
+      "passed": false,
+      "evidence": []
+    }
+  ],
+  "exit_checklist_passed": false
+}

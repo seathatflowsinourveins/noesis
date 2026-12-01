@@ -4,6 +4,11 @@ The policy-gate workflow runs this module explicitly. It lives outside `testpath
 required pytest jobs, which have no OPA, never collect it. It imports nothing from pytest
 (deptry reads pytest as a dev dependency outside `tests/`): `pytest_generate_tests` below
 parametrises the tests from PARAMETERS.
+
+Every case that edits launch text starts from `policy/testdata/launch/`, a byte-exact copy of
+the unit, the justfile and the stage manifest at b7ee85e. The workflow runs this module on the
+base checkout, so anchors in the live files would break on the next pull request after any edit
+the gate accepts. Only `test_checked_in_launch` reads the live files.
 """
 
 # ruff: noqa: S101, S603
@@ -22,9 +27,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 UNIT = "docker/systemd/tier0-live-supervisor.service"
 MANIFEST = "LIVE_E2E_STAGE_MANIFEST.json"
+LIVE_PATHS = {"unit": UNIT, "justfile": "justfile", "manifest": MANIFEST}
 FILES = {
-    key: (ROOT / path).read_text(encoding="utf-8")
-    for key, path in (("unit", UNIT), ("justfile", "justfile"), ("manifest", MANIFEST))
+    key: (ROOT / "policy/testdata/launch" / key).read_text(encoding="utf-8") for key in LIVE_PATHS
 }
 SIZING = (
     "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
@@ -162,7 +167,9 @@ def test_guard_requires_a_deny_set(rule: str, code: int, tmp_path: Path) -> None
 
 
 def test_checked_in_launch(tmp_path: Path) -> None:
-    assert evaluate(tmp_path, FILES, FILES) == []
+    # The one case on the live checkout: its launch files must pass against themselves.
+    live = {key: (ROOT / path).read_text(encoding="utf-8") for key, path in LIVE_PATHS.items()}
+    assert evaluate(tmp_path, live, live) == []
 
 
 def test_review_inputs(case: str, tmp_path: Path) -> None:
