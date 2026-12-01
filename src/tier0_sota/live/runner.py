@@ -17,9 +17,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
@@ -1577,15 +1578,48 @@ def reconcile_staged_tv_presets_for_engine(
     return coord_doc
 
 
+@contextlib.contextmanager
+def _observe_cycle_lock(
+    lock_path: Path,
+    *,
+    attempts: int = 30,
+    retry_base_sec: float = 0.1,
+) -> Generator[None]:
+    """Serialize overlapping --observe cycles without holding paper_farm_runner.duckdb."""
+    if sys.platform == "win32":
+        yield
+        return
+    import fcntl
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        for attempt in range(max(1, int(attempts))):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if attempt + 1 >= max(1, int(attempts)):
+                    raise
+                time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
+        yield
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
     verify_paper_environment()
     manifest_dir.mkdir(parents=True, exist_ok=True)
-    # DuckDB's exclusive writer lock serializes scheduler invocations and manual cycles.
-    with open_bounded_duckdb(
-        manifest_dir / "paper_farm_runner.duckdb",
-        lock_attempts=30,
-        lock_retry_base_sec=0.1,
-    ):
+    # Serialize concurrent --observe cycles via a dedicated POSIX flock while holding
+    # paper_farm_runner.duckdb ONLY around refresh_accounts() so execution reconciliation
+    # is never starved during whole-market scanning or performance aggregation.
+    with _observe_cycle_lock(manifest_dir / ".paper_farm_observe_cycle.lock"):
         farm = PaperFarmCoordinator(manifest_dir)
         now = datetime.now(UTC)
         session = engine.classify_us_equity_session_et(int(now.timestamp() * 1e9))
@@ -1594,7 +1628,12 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ibkr-health") as ibkr_pool:
             ibkr_future = ibkr_pool.submit(ibkr_health, farm.ibkr)
             scanner = ExtremeMoverScanner.from_env(pin_symbols=pins)
-            refresh_accounts(farm, now, session, data_client=scanner.data_client)
+            with open_bounded_duckdb(
+                manifest_dir / "paper_farm_runner.duckdb",
+                lock_attempts=30,
+                lock_retry_base_sec=0.1,
+            ):
+                refresh_accounts(farm, now, session, data_client=scanner.data_client)
             movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
             scan = scanner.scan(
                 top_k=top_k,
@@ -2114,6 +2153,7 @@ def run_live_tier3_status(
     *,
     shared_dir: Path,
     init_state: bool = False,
+    refresh_state: bool = False,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Read-only Tier 3 (Stage 5) Key A merit & Key B opt-in audit for ALPACA_LIVE_PRO_LINE_1000.
@@ -2121,7 +2161,10 @@ def run_live_tier3_status(
     Evaluates ``tier0_sota.live.merit`` against ``shared_dir`` + ``live_dir`` without placing any
     orders or contacting any broker. When ``init_state=True`` and ``live_promotion_state.json``
     does not yet exist, initializes an empty ``PAPER`` state via ``merit.initial_promotion_state``
-    (never overwrites an existing state or demotion latch).
+    (never overwrites an existing state or demotion latch). When ``refresh_state=True`` and a
+    valid prior state exists, advances and atomically persists ``live_promotion_state.json`` via
+    ``merit.next_promotion_state`` (strictly fail-closed: never promotes without verified live
+    evidence and never clears an existing demotion latch).
     """
     from tier0_sota.live import execution, merit
 
@@ -2138,6 +2181,22 @@ def run_live_tier3_status(
         live_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_json(state_path, merit.initial_promotion_state(now_utc=now))
         initialized = True
+
+    refreshed = False
+    if refresh_state and state_path.is_file():
+        prior_state = execution._read_optional_json_object(state_path)
+        if prior_state is not None:
+            live_ev = execution._read_optional_json_object(
+                live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
+            )
+            fresh_record = merit.compute_live_promotion_merit(
+                shared_dir, now_utc=now, prior_state=prior_state
+            )
+            next_state = merit.next_promotion_state(
+                prior_state, fresh_record, live_evidence=live_ev, now_utc=now
+            )
+            _atomic_write_json(state_path, next_state)
+            refreshed = True
 
     legs_summary: dict[str, Any] = {}
     last_state: dict[str, Any] | None = None
@@ -2166,12 +2225,13 @@ def run_live_tier3_status(
     return {
         "schema_version": LIVE_TIER3_STATUS_SCHEMA,
         "generated_at_utc": now.isoformat(),
-        "mode": "READ_ONLY",
+        "mode": "MERIT_REFRESH" if refreshed else "READ_ONLY",
         "venue_profile": engine.LIVE_TIERED_VENUE_ID,
         "live_execution_enabled": key_b_opt_in,
         "state_path": str(state_path),
         "state_exists": state_path.is_file(),
         "state_initialized_now": initialized,
+        "state_refreshed_now": refreshed,
         "record_inputs_hash": None if last_record is None else last_record.get("inputs_hash"),
         "record_sha256": None if last_record is None else last_record.get("record_sha256"),
         "legs": legs_summary,
@@ -2189,6 +2249,14 @@ def main() -> None:
         "--init-merit-state",
         action="store_true",
         help="With --live-tier3-status, initialize live_promotion_state.json if missing",
+    )
+    p.add_argument(
+        "--refresh-merit-state",
+        action="store_true",
+        help=(
+            "With --live-tier3-status, persist fail-closed merit evaluation "
+            "to live_promotion_state.json"
+        ),
     )
     p.add_argument(
         "--alpaca-rpm",
@@ -2250,7 +2318,10 @@ def main() -> None:
         live_dir = live_manifest_dir_for(shared_dir)
         if args.live_tier3_status:
             report = run_live_tier3_status(
-                live_dir, shared_dir=shared_dir, init_state=args.init_merit_state
+                live_dir,
+                shared_dir=shared_dir,
+                init_state=args.init_merit_state,
+                refresh_state=args.refresh_merit_state,
             )
             print(json.dumps(report, indent=2))
             return

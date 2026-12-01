@@ -7429,12 +7429,43 @@ def load_grand_reversal_playback_thresholds(
     return defaults
 
 
+def _derive_causal_bar_vol_stats(
+    bars_seq: Sequence[Any] | None,
+) -> tuple[float | None, float | None]:
+    """Derive strictly causal (prior-window) bar_vol_ratio and vol_zscore from live 1m bars."""
+    if not bars_seq or len(bars_seq) < 4:
+        return None, None
+    vols: list[float] = []
+    for bar in bars_seq:
+        raw_v = (
+            bar.get("volume")
+            if isinstance(bar, Mapping) and bar.get("volume") is not None
+            else (bar.get("v") if isinstance(bar, Mapping) else getattr(bar, "volume", None))
+        )
+        v_f = _safe_finite(raw_v)
+        if v_f is not None and v_f >= 0.0:
+            vols.append(v_f)
+    if len(vols) < 4:
+        return None, None
+    prior = vols[:-1]
+    latest = vols[-1]
+    mean_p = sum(prior) / len(prior)
+    if mean_p <= 0.0:
+        return None, None
+    bvr = latest / mean_p
+    var_p = sum((v - mean_p) ** 2 for v in prior) / len(prior)
+    std_p = math.sqrt(var_p)
+    vz = (latest - mean_p) / std_p if std_p > 1e-9 else None
+    return bvr, vz
+
+
 def _build_volume_breakpoint_payload(
     row: Mapping[str, Any],
     *,
     active_session: str,
     chg: float,
     thresholds: Mapping[str, float] | None = None,
+    bars_seq: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble volume_breakpoint metrics & early extreme-volume breakpoint flag."""
     tod_rvol = _safe_finite(
@@ -7448,6 +7479,12 @@ def _build_volume_breakpoint_payload(
     )
     bar_vol_ratio = _safe_finite(row.get("bar_vol_ratio"))
     vol_zscore = _safe_finite(row.get("vol_zscore"))
+    if (bar_vol_ratio is None or vol_zscore is None) and bars_seq:
+        derived_bvr, derived_vz = _derive_causal_bar_vol_stats(bars_seq)
+        if bar_vol_ratio is None and derived_bvr is not None:
+            bar_vol_ratio = derived_bvr
+        if vol_zscore is None and derived_vz is not None:
+            vol_zscore = derived_vz
     vol_buildup = _safe_finite(row.get("vol_buildup_ratio"))
     hidden_vol = _safe_finite(
         row.get("hidden_volume_ratio")
@@ -7898,6 +7935,9 @@ def _build_lossless_1000rpm_plan(
     }
 
 
+DEFAULT_MAX_DISARMED_CANDIDATES: int = 100
+
+
 def build_grand_market_ranking(
     candidates: Sequence[Mapping[str, Any]],
     *,
@@ -7914,15 +7954,22 @@ def build_grand_market_ranking(
     output_path: Path | None = None,
     calibration_study_path: Path | None = None,
     top_n: int = 25,
+    max_disarmed_candidates: int = DEFAULT_MAX_DISARMED_CANDIDATES,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
     cal_thr = load_grand_reversal_playback_thresholds(calibration_study_path)
     merged = _merge_first_hint_rows(candidates, snap_meta)
+    explicit_candidate_syms = {
+        str(r.get("symbol") or "").strip().upper()
+        for r in candidates
+        if isinstance(r, Mapping) and str(r.get("symbol") or "").strip()
+    }
     sync_state = str((market_indicator_mtf_sync or {}).get("mtf_sync_state") or "UNKNOWN").upper()
     sess_u = str(active_session or "RTH").strip().upper() or "RTH"
 
     ranked_pool: list[dict[str, Any]] = []
     disarmed_pool: list[dict[str, Any]] = []
+    disarmed_skipped_count = 0
 
     for sym, row in merged.items():
         px = _safe_finite(
@@ -7934,6 +7981,15 @@ def build_grand_market_ranking(
             if dvol_m is not None:
                 dollar_vol = dvol_m * 1_000_000.0
         spread_bps = _safe_finite(row.get("spread_bps"))
+        if sym not in explicit_candidate_syms and (
+            px is None
+            or px < 2.0
+            or dollar_vol is None
+            or dollar_vol < 2_000_000.0
+            or (spread_bps is not None and spread_bps > 35.0)
+        ):
+            disarmed_skipped_count += 1
+            continue
         chg = (
             _safe_finite(
                 row.get("daily_change_pct")
@@ -7997,7 +8053,11 @@ def build_grand_market_ranking(
             min_events=int(cal_thr["min_events"]),
         )
         vol_bp = _build_volume_breakpoint_payload(
-            row, active_session=sess_u, chg=chg, thresholds=cal_thr
+            row,
+            active_session=sess_u,
+            chg=chg,
+            thresholds=cal_thr,
+            bars_seq=(bars_map or {}).get(sym),
         )
         mtf_mega = _resolve_mtf_mega_trend(
             sym,
@@ -8258,7 +8318,16 @@ def build_grand_market_ranking(
     limit = max(1, int(top_n))
     top_candidates = [_clean(r, idx) for idx, r in enumerate(ranked_pool[:limit], 1)]
     all_ranked = [_clean(r, idx) for idx, r in enumerate(ranked_pool, 1)]
-    disarmed_candidates = [_clean(r, None) for r in disarmed_pool]
+    disarmed_cap = max(0, int(max_disarmed_candidates))
+    explicit_disarmed = [
+        r for r in disarmed_pool if str(r.get("symbol") or "") in explicit_candidate_syms
+    ]
+    other_disarmed = [
+        r for r in disarmed_pool if str(r.get("symbol") or "") not in explicit_candidate_syms
+    ]
+    selected_disarmed = [*explicit_disarmed, *other_disarmed[:disarmed_cap]]
+    disarmed_candidates = [_clean(r, None) for r in selected_disarmed]
+    total_disarmed_count = len(disarmed_pool) + disarmed_skipped_count
 
     mega_trend_unanimous = sorted(
         [r for r in all_ranked if bool(r["mtf_mega_trend"].get("aligned"))],
@@ -8327,7 +8396,7 @@ def build_grand_market_ranking(
             "extreme_vol_max_leverage_eligible_count": sum(
                 1 for r in all_ranked if bool(r["auto_leverage_plan"].get("max_leverage_eligible"))
             ),
-            "disarmed_count": len(disarmed_candidates),
+            "disarmed_count": total_disarmed_count,
             "primary_focus_symbol": top_candidates[0]["symbol"] if top_candidates else None,
         },
         "top_candidates": top_candidates,

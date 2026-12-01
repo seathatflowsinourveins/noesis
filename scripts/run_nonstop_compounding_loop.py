@@ -875,6 +875,22 @@ def _summarize_adr0040_manifest(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
+def _count_feedback_lane_overrides(doc: Mapping[str, Any]) -> int:
+    top_ovr = _as_dict(doc.get("lane_overrides"))
+    if top_ovr:
+        return len(top_ovr)
+    sym_rules = _as_dict(doc.get("symbol_rules"))
+    per_sym_count = sum(
+        len(_as_dict(rule.get("lane_overrides")))
+        for rule in sym_rules.values()
+        if isinstance(rule, Mapping)
+    )
+    if per_sym_count > 0:
+        return per_sym_count
+    q_pairs = doc.get("quarantined_lane_pairs")
+    return len(q_pairs) if isinstance(q_pairs, list) else 0
+
+
 def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
     doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
     if doc is None:
@@ -895,8 +911,8 @@ def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
         }
     q_syms = list(doc.get("quarantined_symbols") or ())
     sd_syms = list(doc.get("stepped_down_symbols") or ())
-    pw_syms = list(doc.get("promoted_winners") or ())
-    lane_ovr = _as_dict(doc.get("lane_overrides"))
+    pw_syms = list(doc.get("promoted_symbols") or doc.get("promoted_winners") or ())
+    lane_ovr_count = _count_feedback_lane_overrides(doc)
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
@@ -908,7 +924,7 @@ def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
         "quarantined_symbols": q_syms,
         "stepped_down_symbols": sd_syms,
         "promoted_winners": pw_syms,
-        "lane_overrides_count": len(lane_ovr),
+        "lane_overrides_count": lane_ovr_count,
         "paper_counterfactual": _as_dict(doc.get("paper_counterfactual")),
         "live_counterfactual": _as_dict(doc.get("live_counterfactual")),
     }
@@ -1088,7 +1104,10 @@ def _run_stage_4_parity_and_workflow_refresh(
             ),
             "quarantined_symbols_count": len(feedback_doc.get("quarantined_symbols") or ()),
             "stepped_down_symbols_count": len(feedback_doc.get("stepped_down_symbols") or ()),
-            "promoted_winners_count": len(feedback_doc.get("promoted_winners") or ()),
+            "promoted_winners_count": len(
+                feedback_doc.get("promoted_symbols") or feedback_doc.get("promoted_winners") or ()
+            ),
+            "lane_overrides_count": _count_feedback_lane_overrides(feedback_doc),
         }
     except Exception as exc:  # noqa: BLE001
         steps["compounding_feedback_policy"] = {"status": "failed", "error": type(exc).__name__}
@@ -1275,19 +1294,58 @@ def _compute_compounding_totals(
     refl_doc = _read_json_optional(manifest_dir / "compounding_self_reflection_manifest.json")
     hist_doc = _read_json_optional(manifest_dir / HISTORICAL_CALIBRATION_FILENAME)
     prewall_doc = _read_json_optional(manifest_dir / PREWALL_CALIBRATION_FILENAME)
+    early_tuning_doc = _read_json_optional(manifest_dir / "early_mover_tuning_manifest.json")
 
-    optuna_trials = 0
-    if isinstance(refl_doc, dict) and isinstance(refl_doc.get("optuna"), dict):
-        optuna_trials += int(refl_doc["optuna"].get("trials_total") or 0)
+    refl_optuna = _as_dict(refl_doc.get("optuna")) if isinstance(refl_doc, dict) else {}
+    refl_study_trials = int(refl_optuna.get("trials_total") or 0)
     primary_cal_doc = hist_doc if hist_doc is not None else prewall_doc
-    if isinstance(primary_cal_doc, dict) and isinstance(primary_cal_doc.get("optuna"), dict):
-        optuna_trials += int(
-            primary_cal_doc["optuna"].get("n_trials")
-            or primary_cal_doc["optuna"].get("trials_total")
-            or primary_cal_doc["optuna"].get("trials_completed")
-            or 0
-        )
-    optuna_trials = max(optuna_trials, int(prev_totals.get("optuna_trials_total") or 0))
+    cal_optuna = (
+        _as_dict(primary_cal_doc.get("optuna")) if isinstance(primary_cal_doc, dict) else {}
+    )
+    cal_trials = int(
+        cal_optuna.get("n_trials")
+        or cal_optuna.get("trials_total")
+        or cal_optuna.get("trials_completed")
+        or 0
+    )
+    snapshot_trials = refl_study_trials + cal_trials
+
+    prev_optuna = int(prev_totals.get("optuna_trials_total") or 0)
+    s1_ran_trials = (
+        int(stage_1.get("trials_completed") or cal_trials or 0)
+        if stage_1.get("status") == "ok" and stage_1.get("mode") != "dry_run"
+        else 0
+    )
+    s2_ran_trials = 0
+    if stage_2.get("status") == "ok" and stage_2.get("mode") != "dry_run":
+        prev_s2_study = prev_totals.get("stage_2_study_trials_total")
+        if isinstance(prev_s2_study, int) and refl_study_trials > prev_s2_study:
+            s2_ran_trials = refl_study_trials - prev_s2_study
+        else:
+            refl_profiles = _as_dict(refl_optuna.get("profiles"))
+            s2_ran_trials = (
+                len(refl_profiles) if refl_profiles else (3 if refl_study_trials > 0 else 0)
+            )
+    added_this_cycle = s1_ran_trials + s2_ran_trials
+    optuna_trials = max(
+        snapshot_trials,
+        (prev_optuna + added_this_cycle) if prev_optuna > 0 else snapshot_trials,
+    )
+
+    early_mover_optuna_trials = (
+        int(early_tuning_doc.get("trials_total") or 0)
+        if isinstance(early_tuning_doc, dict)
+        else None
+    )
+    prewall_ledger_k: int | None = None
+    if isinstance(early_tuning_doc, dict):
+        tl_doc = _as_dict(early_tuning_doc.get("trial_ledger"))
+        if isinstance(tl_doc.get("cumulative_trials_total"), int):
+            prewall_ledger_k = int(tl_doc["cumulative_trials_total"])
+    if prewall_ledger_k is None and isinstance(refl_doc, dict):
+        raw_k = refl_doc.get("n_trials_cumulative") or refl_doc.get("cumulative_trials_total")
+        if isinstance(raw_k, int):
+            prewall_ledger_k = raw_k
 
     mlflow_logged_now = stage_2.get("status") == "ok" and bool(stage_2.get("mlflow_logged"))
     mlflow_doc = _as_dict(refl_doc.get("mlflow")) if isinstance(refl_doc, dict) else {}
@@ -1325,6 +1383,9 @@ def _compute_compounding_totals(
     return {
         "cycles_completed": prev_cycles + 1,
         "optuna_trials_total": optuna_trials,
+        "stage_2_study_trials_total": refl_study_trials,
+        "early_mover_optuna_trials_total": early_mover_optuna_trials,
+        "prewall_ledger_cumulative_k": prewall_ledger_k,
         "optuna_storage_configured": bool(track.get("optuna_storage_configured")),
         "mlflow_runs_logged": mlflow_runs,
         "mlflow_tracking_uri_configured": bool(track.get("mlflow_tracking_uri_configured")),
