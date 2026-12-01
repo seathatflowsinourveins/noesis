@@ -3146,7 +3146,7 @@ automate: resume scan paper-farm reflect check
 open-agy:
     & (Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe') --new-window $PWD.Path
 
-# Launch a fresh Antigravity window attached to Z:\noesis (Windows-only helper)
+# Show the Windows launch instructions when called from WSL (e.g. /mnt/z/noesis)
 [unix]
 open-agy:
     @echo "open-agy is Windows-only; run 'just open-agy' from Windows pwsh."
