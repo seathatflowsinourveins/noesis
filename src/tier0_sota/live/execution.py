@@ -7664,6 +7664,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.native_stop_waiting_for_price = prev.native_stop_waiting_for_price
     guard.native_stop_crossed_price_backoff = prev.native_stop_crossed_price_backoff
     guard.last_stop_replace_mono = prev.last_stop_replace_mono
+    guard.own_replace_id = guard.own_replace_id or prev.own_replace_id
     # Data-plane and regime-flip state belongs to the lifecycle, not to one guard object.
     guard.last_trade_ts = prev.last_trade_ts
     guard.last_price_mono = prev.last_price_mono
