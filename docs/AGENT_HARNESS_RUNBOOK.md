@@ -68,12 +68,13 @@ just license-audit                             # trivy fs --license-full + trivy
 just preflight                                 # 13/13 workstation & 15/15 baseline (+3 extended = 18) portal preflight
 just reflect                                   # Dual-Flywheel Optuna/Inspect/DSPy/MLflow compounding reflection loop
 just convergence-audit                         # tracked multi-runtime parity & OmniRoute combo audit (replaces off-repo Bash loop)
+just prod-sync                                 # safe main ff-only sync + systemd/Compose reconcile (`docker compose ... rm -sf` on failed `--force-recreate` targets between WSL2 mirrored-mode retries)
 just pr-governance-audit                       # live GitHub protect-main ruleset & repo merge-settings parity check
 just pr-ship "<title>" ["<body>"]              # fail-closed gh CLI PR create/reuse + auto-merge + CI watch (links Orca worktree if active)
 just stack-sync                                # git-spice 0.33.0 repo sync (refuses prod Z:\noesis)
 just stack-restack                             # git-spice 0.33.0 branch restack (refuses prod Z:\noesis)
 just stack-submit                              # git-spice 0.33.0 stacked-PR submit (refuses prod Z:\noesis)
-just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest
+just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest (`tier0-multi-runtime-convergence.service` refreshes both `multi_runtime_convergence_manifest.json` & `sota_multi_runtime_tracking_manifest.json --strict` on its 2h timer)
 just omx-exec "<prompt>" high                  # non-bypass OMX Codex gpt-6.2-astra priority fast_mode execution
 just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
 just pr-review-full                            # 6-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog

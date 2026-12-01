@@ -890,6 +890,15 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         if [[ "$attempt" -ge "$max_attempts" ]]; then
           return 1
         fi
+        if [[ "${1:-}" == "--force-recreate" && "$#" -ge 2 ]]; then
+          TIER0_REPO_ROOT="$repo" \
+            TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+            TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+            TIER0_TAILSCALE_HOST="$ts_host" \
+            TIER0_TAILSCALE_SHORT="$ts_short" \
+            TIER0_TAILSCALE_IP="$ts_ip" \
+            docker compose -p docker -f "$repo/docker/compose.sota.yml" --profile alerting rm -sf "${@:2}" >/dev/null 2>&1 || true
+        fi
         echo "[RETRY] docker compose up attempt ${attempt}/${max_attempts} failed (e.g. WSL2 mirrored port release); retrying in ${retry_sleep}s..." >&2
         if [[ "$retry_sleep" -gt 0 ]]; then
           sleep "$retry_sleep"
