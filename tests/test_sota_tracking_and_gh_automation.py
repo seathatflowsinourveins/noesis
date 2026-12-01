@@ -57,6 +57,7 @@ def test_sota_tracking_manifest_offline_strict_passes(tmp_path: Path) -> None:
         rec["present"] and rec["valid_json"] and rec["sha256"]
         for rec in payload["tracked_repo_manifests"]
     )
+    assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
     assert set(payload["sota_model_policy"]) == {
         "claude_code",
         "codex",
@@ -284,8 +285,8 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     assert "sota-tracking-manifest *args:" in just_text
     assert "scripts/build_sota_tracking_manifest.py" in just_text
     assert 'model="gpt-6.2-astra"' in omx_exec_body
-    assert 'service_tier="priority"' in omx_exec_body
-    assert "features.fast_mode=true" in omx_exec_body
+    assert 'service_tier="default"' in omx_exec_body
+    assert "--disable fast_mode --disable ultrafast_mode" in omx_exec_body
 
     if os.name == "nt":
         return
@@ -332,6 +333,22 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     )
     assert dry_ok.returncode == 0, dry_ok.stderr
     assert "OPEN_ORCA_WSL_DRY_RUN_OK=1" in dry_ok.stdout
+
+    # A regular launch delegates the isolated profile to the desktop and returns its exit status.
+    stub_orca_ide.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$ORCA_USER_DATA_PATH" "$@"\nexit 7\n',
+        encoding="utf-8",
+    )
+    gui = subprocess.run(  # noqa: S603
+        [bash_exe, str(open_script)],
+        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    profile = str(fake_home / ".config/orca-wsl-gui")
+    assert gui.returncode == 7
+    assert gui.stdout.splitlines() == [profile, f"--user-data-dir={profile}"]
 
     # Sharing ~/.config/orca fails closed.
     bad_prof = subprocess.run(
@@ -402,3 +419,22 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
         )
         assert bad_mod.returncode == 2
         assert "cannot be overridden" in bad_mod.stderr
+
+
+def test_convergence_systemd_unit_allowlisted_and_refreshes_tracking_manifest() -> None:
+    """Convergence systemd unit stays in prod-sync allowlist and runs strict tracking manifest."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    prod_sync_body = _extract_just_unix_recipe(just_text, "prod-sync")
+    allowlist_match = re.search(
+        r"system_owned_units=\((?P<body>[^)]*)\)", prod_sync_body, re.DOTALL
+    )
+    assert allowlist_match is not None
+    allowlist_body = allowlist_match.group("body")
+    assert '"tier0-multi-runtime-convergence.service"' in allowlist_body
+    assert '"tier0-multi-runtime-convergence.timer"' in allowlist_body
+
+    svc_text = (
+        REPO_ROOT / "docker" / "systemd" / "tier0-multi-runtime-convergence.service"
+    ).read_text(encoding="utf-8")
+    assert "scripts/run_multi_runtime_convergence.py" in svc_text
+    assert "scripts/build_sota_tracking_manifest.py --strict" in svc_text

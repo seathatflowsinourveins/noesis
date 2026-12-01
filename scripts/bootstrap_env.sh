@@ -8,17 +8,14 @@ resolve_wsl_uv_project_env() {
   local shared_env="${home_dir%/}/noesis/.venv"
   local norm_current="${current_env%/}"
 
-  if [[ "$repo_dir" == "/mnt/z/noesis" ]]; then
-    if [[ -n "$current_env" ]]; then
-      printf '%s\n' "$current_env"
-    else
-      printf '%s\n' "$shared_env"
-    fi
+  # A child worktree can inherit its parent's managed cache path as well as the production venv.
+  local cache_root="${home_dir%/}/.cache/noesis-venvs"
+  if [[ -n "$norm_current" && "$norm_current" != "$shared_env" && "$norm_current" != "$cache_root/"* ]]; then
+    printf '%s\n' "$current_env"
     return 0
   fi
-
-  if [[ -n "$norm_current" && "$norm_current" != "$shared_env" ]]; then
-    printf '%s\n' "$current_env"
+  if [[ "$repo_dir" == "/mnt/z/noesis" ]]; then
+    printf '%s\n' "$shared_env"
     return 0
   fi
 

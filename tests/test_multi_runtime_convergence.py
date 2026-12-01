@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -149,7 +150,9 @@ def test_convergence_systemd_units_enforce_bounds_and_safety() -> None:
     assert "Type=oneshot" in svc_txt
     assert "CPUQuota=" in svc_txt
     assert "MemoryMax=" in svc_txt
+    assert "TimeoutStartSec=120" in svc_txt
     assert "scripts/run_multi_runtime_convergence.py" in svc_txt
+    assert "scripts/build_sota_tracking_manifest.py --strict" in svc_txt
     assert conv_mod.EXPECTED_RISK_SHA256 in svc_txt
     for port in ("4001", "7496", "8798", "8796"):
         assert port in svc_txt
@@ -157,6 +160,16 @@ def test_convergence_systemd_units_enforce_bounds_and_safety() -> None:
     tmr_txt = tmr_path.read_text(encoding="utf-8")
     assert "OnUnitActiveSec=2h" in tmr_txt
     assert "WantedBy=timers.target" in tmr_txt
+
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None:
+        sa = subprocess.run(  # noqa: S603
+            [sa_exe, "verify", "--man=no", str(svc_path), str(tmr_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
 
 
 def test_omniroute_health_probe_mocked_http_and_loopback_guard(
@@ -459,7 +472,7 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     assert gov["recipes_ok"] is True
     assert gov["missing_recipes"] == []
     assert gov["orca_yaml_ok"] is True
-    assert gov["codex_ultrafast_ok"] is True
+    assert gov["codex_normal_speed_ok"] is True
     assert gov["core_skills_ok"] is True
     assert gov["missing_core_skills"] == []
     assert report["host_probes"]["lifecycle_clis"] == {}
@@ -502,24 +515,18 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     orca_path = tmp_path / "orca.yaml"
     orca_orig = orca_path.read_text(encoding="utf-8")
 
-    # 1a. service_tier drift alone fails closed.
-    cdx_path.write_text(
-        cdx_orig.replace('service_tier = "ultrafast"', 'service_tier = "default"'),
-        encoding="utf-8",
-    )
-    a1 = conv_mod.run_repo_parity_audit(tmp_path)
-    assert a1["ok"] is False
-    assert a1["checks"]["github_governance_and_cli_lifecycle"]["codex_ultrafast_ok"] is False
-    cdx_path.write_text(cdx_orig, encoding="utf-8")
-
-    # 1b. ultrafast_mode=false alone fails closed.
-    cdx_path.write_text(
-        cdx_orig.replace("ultrafast_mode = true", "ultrafast_mode = false"),
-        encoding="utf-8",
-    )
-    a2 = conv_mod.run_repo_parity_audit(tmp_path)
-    assert a2["ok"] is False
-    assert a2["checks"]["github_governance_and_cli_lifecycle"]["codex_ultrafast_ok"] is False
+    for normal, accelerated in (
+        ('service_tier = "default"', 'service_tier = "priority"'),
+        ("\nfast_mode = false", "\nfast_mode = true"),
+        ("ultrafast_mode = false", "ultrafast_mode = true"),
+    ):
+        cdx_path.write_text(cdx_orig.replace(normal, accelerated), encoding="utf-8")
+        drifted = conv_mod.run_repo_parity_audit(tmp_path)
+        assert drifted["ok"] is False
+        assert (
+            drifted["checks"]["github_governance_and_cli_lifecycle"]["codex_normal_speed_ok"]
+            is False
+        )
     cdx_path.write_text(cdx_orig, encoding="utf-8")
 
     # 2. Malformed rules array fails cleanly (no AttributeError) + target/pr checks.
@@ -565,7 +572,8 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     skill_md.write_text(skill_orig, encoding="utf-8")
 
     orca_path.write_text(
-        orca_orig.replace("wait-for-setup", "start-immediately"),
+        orca_orig.replace("wait-for-setup", "start-immediately")
+        + "\n# setupAgentStartupPolicy: wait-for-setup\n",
         encoding="utf-8",
     )
     a7 = conv_mod.run_repo_parity_audit(tmp_path)

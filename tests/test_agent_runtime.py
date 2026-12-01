@@ -371,6 +371,9 @@ def test_bootstrap_env_isolates_non_prod_wsl_worker_venvs(tmp_path: pathlib.Path
     worker_mnt_unset = _resolve("/mnt/z/noesis-worker-a", "")
     assert worker_mnt_preset == worker_mnt_unset
     assert worker_mnt_preset != str(shared_venv)
+    child_venv = _resolve("/mnt/z/noesis-worker-b", worker_mnt_preset)
+    assert child_venv == _resolve("/mnt/z/noesis-worker-b", "")
+    assert child_venv != worker_mnt_preset
     expected_prefix = f"{fake_home.as_posix()}/.cache/noesis-venvs/noesis-worker-a-"
     assert worker_mnt_preset.startswith(expected_prefix)
 
@@ -684,23 +687,42 @@ def test_generated_runtime_agent_copies_match_claude_source(tmp_path: pathlib.Pa
 
 
 @pytest.mark.skipif(shutil.which("just") is None or os.name == "nt", reason="Unix just required")
-def test_justfile_uv_prefix_respects_preset_uv_project_environment(
+def test_justfile_selects_setup_uv_project_environment(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Worker hygiene: justfile uv_prefix must never clobber an explicit UV_PROJECT_ENVIRONMENT."""
+    """Recipes use the setup environment, including when a WSL shell exports the shared venv."""
     just_bin = shutil.which("just")
     assert just_bin is not None
     env = dict(os.environ)
     env["UV_PROJECT_ENVIRONMENT"] = (tmp_path / "custom-worker-isolated-venv").as_posix()
     proc = subprocess.run(  # noqa: S603
-        [just_bin, "--evaluate", "uv_prefix"],
+        [just_bin, "--evaluate", "UV_PROJECT_ENVIRONMENT"],
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
         text=True,
         check=True,
     )
-    assert proc.stdout.strip() == "", f"Expected empty uv_prefix override, got: {proc.stdout!r}"
+    assert proc.stdout.strip() == env["UV_PROJECT_ENVIRONMENT"]
+
+    if sys.platform == "linux":
+        env["UV_PROJECT_ENVIRONMENT"] = (pathlib.Path.home() / "noesis/.venv").as_posix()
+        env_from_just = subprocess.check_output(  # noqa: S603
+            [just_bin, "--evaluate", "UV_PROJECT_ENVIRONMENT"], cwd=REPO_ROOT, env=env, text=True
+        ).strip()
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+        expected = subprocess.check_output(  # noqa: S603
+            [
+                bash_bin,
+                "-c",
+                'source scripts/bootstrap_env.sh && resolve_wsl_uv_project_env "$PWD" ""',
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            text=True,
+        ).strip()
+        assert env_from_just == expected
 
 
 def test_orca_account_failover_handles_wsl_system_default_live_limits() -> None:
@@ -1368,7 +1390,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         }
 
 
-def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
+def test_normal_speed_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
     """Verify codex-worker, omx-team, omx-status, and omc-interop Unix/Windows just contracts."""
     import textwrap
 
@@ -1434,8 +1456,8 @@ def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
         cw = bodies[("codex-worker", os_name)]
         for level in ("low", "medium", "high", "xhigh"):
             assert level in cw, f"codex-worker [{os_name}] missing effort level {level}"
-        assert 'service_tier="priority"' in cw
-        assert "features.fast_mode=true" in cw
+        assert 'service_tier="default"' in cw
+        assert "--disable fast_mode --disable ultrafast_mode" in cw
         assert "model_reasoning_effort=" in cw
         assert "--dangerously-bypass-approvals-and-sandbox" in cw
 
@@ -1519,9 +1541,11 @@ def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
             "argv": [
                 "exec",
                 "-c",
-                'service_tier="priority"',
-                "-c",
-                "features.fast_mode=true",
+                'service_tier="default"',
+                "--disable",
+                "fast_mode",
+                "--disable",
+                "ultrafast_mode",
                 "-c",
                 'model_reasoning_effort="medium"',
                 "--sandbox",
@@ -1549,9 +1573,11 @@ def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
             "argv": [
                 "exec",
                 "-c",
-                'service_tier="priority"',
-                "-c",
-                "features.fast_mode=true",
+                'service_tier="default"',
+                "--disable",
+                "fast_mode",
+                "--disable",
+                "ultrafast_mode",
                 "-c",
                 'model_reasoning_effort="xhigh"',
                 "--sandbox",
@@ -1578,9 +1604,11 @@ def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
             "argv": [
                 "exec",
                 "-c",
-                'service_tier="priority"',
-                "-c",
-                "features.fast_mode=true",
+                'service_tier="default"',
+                "--disable",
+                "fast_mode",
+                "--disable",
+                "ultrafast_mode",
                 "-c",
                 'model_reasoning_effort="low"',
                 "-sread-only",
@@ -2218,7 +2246,7 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
         'if [[ "${1:-}" == "--version" ]]; then\n'
         '  echo "codex 0.172.0"\n'
         "else\n"
-        '  printf "ultrafast_mode true\\nfast_mode true\\n'
+        '  printf "ultrafast_mode false\\nfast_mode false\\n'
         'multi_agent_v2 true\\nmemories true\\ngoals true\\n"\n'
         "fi\n"
     )
@@ -2229,7 +2257,7 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
         'elif [[ "${1:-}" == "list" ]]; then\n'
         '  echo \'{"skills":[],"agents":[]}\'\n'
         "else\n"
-        '  echo "Results: ok"\n'
+        '  echo "Results: 5 passed, 0 warnings, 0 failed"\n'
         "fi\n"
     )
     omc_stub = (

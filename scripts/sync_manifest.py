@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
@@ -90,6 +91,8 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "scripts/remote/noesis_remote_doctor.sh",
     ],
     "L1": [
+        "src/tier0_sota/catalysts.py",
+        "src/tier0_sota/catalyst_feeds.py",
         "src/tier0_sota/discovery.py",
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py",
@@ -135,6 +138,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
         "docs/POST_RESTART_RESUME_PLAYBOOK.md",
         "docs/TV_AUTOMATION_PLAYBOOK.md",
+        "docs/catalyst_schedule.md",
         "docker/compose.sota.yml",
         "docker/otel-collector-config.yaml",
         "docker/prometheus.yml",
@@ -144,6 +148,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "docker/workspace.yaml",
         "docker/grafana/dashboards/tier0-workstation-telemetry.json",
         "docker/grafana/dashboards/tier0-order-presets-momentum.json",
+        "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
     ],
     "L7": [
         ".github/workflows/ci.yml",
@@ -154,6 +159,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
+        ".github/workflows/pr-auto-update.yml",
         ".github/dependabot.yml",
         ".github/CODEOWNERS",
         ".github/pull_request_template.md",
@@ -182,6 +188,11 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_mtf_volume_auto_leverage.py",
         "tests/test_adr0040_real_order_e2e.py",
+        "tests/test_catalyst_contracts.py",
+        "tests/test_catalyst_schedule.py",
+        "tests/test_catalyst_multi_model_rag.py",
+        "tests/test_catalyst_auto_leverage_coordination.py",
+        "tests/test_catalyst_dashboard_contracts.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
         "scripts/run_adr0040_real_order_e2e.py",
@@ -190,11 +201,14 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "evals/__init__.py",
         "evals/dspy_self_reflect.py",
         "evals/tier0_inspect_eval.py",
+        "evals/catalyst_research_eval.py",
+        "src/tier0_sota/catalyst_research.py",
         "pyproject.toml",
         "upstream-map.toml",
         "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     ],
     "L9": [
+        "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
         "LLM_HARNESS_MANIFEST.json",
@@ -271,6 +285,7 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
     "sota_tracking_manifest": "scripts/build_sota_tracking_manifest.py",
     "compounding_sota_audit_workflow": ".github/workflows/compounding-sota-audit.yml",
+    "pr_auto_update_workflow": ".github/workflows/pr-auto-update.yml",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -293,6 +308,7 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "compounding_reflection": "scripts/run_compounding_reflection.py",
     "compounding_reflection_doc": "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
     "dspy_self_reflect": "evals/dspy_self_reflect.py",
+    "catalyst_research_eval": "evals/catalyst_research_eval.py",
 }
 
 _UPSTREAM_QUALITY_EVAL_REPOS = frozenset(
@@ -1564,14 +1580,21 @@ def _parse_orca_yaml(repo_root: Path) -> dict[str, str]:
     orca_path = repo_root / "orca.yaml"
     if not orca_path.is_file():
         raise ValueError("Missing orca.yaml")
-    text = orca_path.read_text(encoding="utf-8")
-    policy_match = re.search(r"(?m)^setupAgentStartupPolicy:\s*(\S+)", text)
-    setup_match = re.search(r"(?m)^\s+setup:\s*(.+?)\s*$", text)
-    archive_match = re.search(r"(?m)^\s+archive:\s*(.+?)\s*$", text)
+    try:
+        config = yaml.safe_load(orca_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid orca.yaml: {exc}") from exc
+    if not isinstance(config, dict) or config.get("setupAgentStartupPolicy") != "wait-for-setup":
+        raise ValueError("orca.yaml must wait for setup before starting the agent")
+    scripts = config.get("scripts")
+    if not isinstance(scripts, dict) or scripts.get("setup") != "bash scripts/bootstrap_env.sh":
+        raise ValueError("orca.yaml scripts.setup must run the worktree bootstrap")
+    if scripts.get("archive") != "bash scripts/archive_worktree_env.sh":
+        raise ValueError("orca.yaml scripts.archive must run the worktree archive script")
     return {
-        "setup_agent_startup_policy": policy_match.group(1) if policy_match else "",
-        "setup_script": setup_match.group(1).strip() if setup_match else "",
-        "archive_script": archive_match.group(1).strip() if archive_match else "",
+        "setup_agent_startup_policy": config["setupAgentStartupPolicy"],
+        "setup_script": scripts["setup"],
+        "archive_script": scripts["archive"],
     }
 
 
@@ -2057,25 +2080,34 @@ def _verify_mcp_config_parity(
     return parity_names
 
 
+def codex_normal_speed_default(config: Mapping[str, Any]) -> bool:
+    """Both speed controls are independent and enabled by default upstream."""
+    features = config.get("features")
+    return (
+        config.get("service_tier") == "default"
+        and isinstance(features, Mapping)
+        and features.get("fast_mode") is False
+        and features.get("ultrafast_mode") is False
+    )
+
+
 def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
-    """Verify ADR-0033 Step 1: sandbox_mode, ultrafast tier, omitted hooks, MCP disabled_tools."""
+    """Verify ADR-0033 Step 1: sandbox_mode, standard tier, omitted hooks, MCP disabled_tools."""
     if codex_cfg.get("sandbox_mode") != "workspace-write":
         raise ValueError(
             ".codex/config.toml must set top-level sandbox_mode='workspace-write' "
             f"(got {codex_cfg.get('sandbox_mode')!r})"
         )
-    if codex_cfg.get("service_tier") != "ultrafast":
+    if not codex_normal_speed_default(codex_cfg):
         raise ValueError(
-            ".codex/config.toml must set top-level service_tier='ultrafast' "
-            f"(got {codex_cfg.get('service_tier')!r}, ADR-0033)"
+            ".codex/config.toml must use service_tier='default' with fast_mode=false "
+            "and ultrafast_mode=false (ADR-0033)"
         )
     features = codex_cfg.get("features")
     if isinstance(features, dict) and "hooks" in features:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
-    if not isinstance(features, dict) or features.get("ultrafast_mode") is not True:
-        raise ValueError(".codex/config.toml must set [features].ultrafast_mode=true (ADR-0033)")
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
@@ -2711,6 +2743,8 @@ def build_llm_harness_manifest(
                 "orca status --json",
                 "orca vm env doctor --json",
                 "orca skills list",
+                "orca agent installed --json",
+                "orca agent hooks status --json",
             ],
         },
         "agent_roles": agent_roles,
@@ -2800,6 +2834,7 @@ def build_llm_harness_manifest(
                 "claude_code": {
                     "version": "2.1.333",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
+                    "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
                     "omc_team_cli": "omc team",
@@ -2943,7 +2978,8 @@ def build_llm_harness_manifest(
                 "codex": {
                     "model": "gpt-6.2-astra",
                     "effort": "xhigh",
-                    "service_tier": "priority/ultrafast",
+                    "service_tier": codex_cfg["service_tier"],
+                    "speed_opt_in": "per invocation",
                     "framework": "oh-my-codex@0.22.29",
                 },
                 "opencode": {
