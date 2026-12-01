@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -938,6 +939,43 @@ def generate_h109_upstream_reports(
     return reports
 
 
+# ml4t 0.2.1 does not accept precomputed SHAP and coerces its input to ndarray.
+# Serialize the scoped adapter so two concurrent reports cannot restore it out of order.
+_CATBOOST_ML4T_LOCK = Lock()
+
+
+def _catboost_ml4t_importance(model, x, y, features, pool, threads):
+    from unittest.mock import patch
+
+    from catboost import Pool
+    from ml4t.diagnostic.api import analyze_ml_importance
+    from shap import TreeExplainer
+
+    with _CATBOOST_ML4T_LOCK:
+        shap_values = TreeExplainer.shap_values
+
+        def explain(explainer, X, *args, **kwargs):
+            if getattr(explainer.model, "original_model", None) is model and not isinstance(
+                X, Pool
+            ):
+                X = pool if X is x else Pool(X, thread_count=threads)
+            return shap_values(explainer, X, *args, **kwargs)
+
+        # SHAP accepts a Pool directly; its ndarray branch constructs one with -1.
+        # Every other model keeps its original behavior, including concurrent callers.
+        with patch.object(TreeExplainer, "shap_values", explain):
+            return analyze_ml_importance(
+                model,
+                x,
+                y,
+                feature_names=features,
+                scoring="r2",
+                methods=["mdi", "pfi", "shap"],
+                n_repeats=5,
+                random_state=42,
+            )
+
+
 def generate_prewall_attribution_reports(
     df: pl.DataFrame,
     *,
@@ -1021,8 +1059,9 @@ def generate_prewall_attribution_reports(
 
     # Exact TreeSHAP Explanations for both models, with additivity checked against predictions
     lgb_contrib = res.lgbm_shap_contributions(lgb_model, x_eval, n_threads)
+    eval_pool = Pool(x_eval, thread_count=cb_threads)
     cat_contrib = cat_model.get_feature_importance(
-        Pool(x_eval, thread_count=cb_threads), type="ShapValues", thread_count=cb_threads
+        eval_pool, type="ShapValues", thread_count=cb_threads
     )
     lgb_additivity_err = float(
         np.max(
@@ -1053,15 +1092,8 @@ def generate_prewall_attribution_reports(
         n_repeats=5,
         random_state=42,
     )
-    cat_imp_res = analyze_ml_importance(
-        cat_model,
-        x_eval,
-        y_eval,
-        feature_names=fnames,
-        scoring="r2",  # Same metric via bounded predict; CatBoost.score hardcodes thread_count=-1.
-        methods=["mdi", "pfi", "shap"],
-        n_repeats=5,
-        random_state=42,
+    cat_imp_res = _catboost_ml4t_importance(
+        cat_model, x_eval, y_eval, fnames, eval_pool, cb_threads
     )
     int_res = compute_shap_interactions(
         lgb_model,

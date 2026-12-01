@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import duckdb
@@ -772,8 +773,10 @@ def _deny_duckdb_open(fault: str, *paths: Path):
         yield
 
 
-@pytest.mark.parametrize("fault", ["invalid_memory", "connect_oserror", "mode000", "writer_lock"])
-def test_optional_readers_propagate_open_errors(
+@pytest.mark.parametrize(
+    "fault", ["invalid_memory", "connect_oserror", "mode000", "writer_lock", "binder", "spill"]
+)
+def test_negative_controls_mode000_lock_parser_binder_spill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     from scripts.run_h114_prewall_study import _read_disk_z_calibration_audit
@@ -784,9 +787,11 @@ def test_optional_readers_propagate_open_errors(
     cal = manifests / "historical_extreme_mover_calibration.duckdb"
     paths = (cal, audit, manifests / "paper_lane_pa1.duckdb")
     for path in paths:
-        with duckdb.connect(path) as db:
-            db.execute("CREATE TABLE fixture(i INTEGER)")
-    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+        with duckdb.connect(path, config={"threads": 1}) as db:
+            for table in ("per_symbol_min_trailing", "paper_tca_fills", "calibration_runs"):
+                db.execute(f"CREATE TABLE {table}(i INTEGER)")  # noqa: S608 - fixed names
+    spill = tmp_path / "spill"
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(spill))
     if fault == "invalid_memory":
         monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", "not-a-size")
         error = duckdb.ParserException
@@ -797,19 +802,40 @@ def test_optional_readers_propagate_open_errors(
 
         monkeypatch.setattr(duckdb, "connect", denied)
         error = OSError
+    elif fault == "binder":
+        error = duckdb.BinderException
+    elif fault == "spill":
+        error = PermissionError
     else:
         error = duckdb.IOException
     with ExitStack() as stack:
         if fault in ("mode000", "writer_lock"):
             stack.enter_context(_deny_duckdb_open(fault, *paths))
+        if fault == "spill":
+            spill.mkdir(mode=0o500)
+            stack.callback(spill.chmod, 0o700)
+            if os.access(spill, os.W_OK):
+                pytest.skip("effective user bypasses directory write permissions")
         for read_evidence in (
             lambda: e2e.load_per_symbol_trailing_and_catalog(tmp_path),
             lambda: e2e.load_postwall_paper_tca_by_symbol(tmp_path),
-            lambda: e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={}),
             lambda: _read_disk_z_calibration_audit(cal),
         ):
             with pytest.raises(error):
                 read_evidence()
+        if fault == "binder":
+            # SHOW TABLES has no user columns to misbind. Exercise a real failing
+            # catalog query on this connection instead of synthesizing the exception.
+            execute = duckdb.DuckDBPyConnection.execute
+
+            def missing_column(con, query, *args, **kwargs):
+                if query == "SHOW TABLES":
+                    query = "SELECT absent FROM calibration_runs"
+                return execute(con, query, *args, **kwargs)
+
+            monkeypatch.setattr(duckdb.DuckDBPyConnection, "execute", missing_column)
+        with pytest.raises(error):
+            e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
 
 
 def test_optional_paper_lane_incompatible_schema(paper_lane: Path, tmp_path: Path) -> None:
@@ -817,6 +843,40 @@ def test_optional_paper_lane_incompatible_schema(paper_lane: Path, tmp_path: Pat
         db.execute("CREATE TABLE paper_tca_fills AS SELECT 'NVDA' AS symbol")
     with pytest.raises(duckdb.BinderException, match="implementation_shortfall_bps"):
         e2e.load_postwall_paper_tca_by_symbol(tmp_path)
+
+
+def test_read2_malformed_replaces_clean_receipt_and_merit_fails(tmp_path: Path) -> None:
+    clients = {}
+    for lane, name in reconciliation.merit.PAPER_LEDGERS.items():
+        uid = uuid4()
+        with duckdb.connect(tmp_path / name, config={"threads": 1}) as db:
+            db.execute("CREATE TABLE paper_daily_fuse AS SELECT ?::UUID AS account_id", [uid])
+            db.execute("""CREATE TABLE paper_entry_decisions (
+                symbol VARCHAR, side VARCHAR, entry_qty INT, closed_at TIMESTAMP,
+                decided_at TIMESTAMP)""")
+        clients[lane] = SimpleNamespace(
+            get_account=lambda uid=uid: SimpleNamespace(id=uid), get_all_positions=list
+        )
+
+    receipt = tmp_path / reconciliation.merit.RECONCILIATION_FILE
+    reconciliation.generate_ledger_broker_reconciliation(tmp_path, clients)
+    assert json.loads(receipt.read_bytes())["all_reconciled"] is True
+    assert reconciliation.summarize_merit_blockers(tmp_path)["reconciliation"]["status"] == "pass"
+
+    def commit_invalid_position():
+        path = tmp_path / reconciliation.merit.PAPER_LEDGERS["ALPACA_PA1"]
+        with duckdb.connect(path, config={"threads": 1}) as db:
+            db.execute("INSERT INTO paper_entry_decisions VALUES ('NVDA', 'LONG', 0, NULL, now())")
+        return []
+
+    clients["ALPACA_PA1"].get_all_positions = commit_invalid_position
+    reconciliation.generate_ledger_broker_reconciliation(tmp_path, clients)
+    delta = json.loads(receipt.read_bytes())
+    assert delta["all_reconciled"] is False
+    lane_result = delta["accounts"]["ALPACA_PA1"]
+    assert lane_result["status"] == reconciliation.DELTA
+    assert lane_result["deltas"] == [{"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"}]
+    assert reconciliation.summarize_merit_blockers(tmp_path)["reconciliation"]["status"] == "fail"
 
 
 @pytest.mark.parametrize("read_number", [1, 2])
@@ -888,7 +948,7 @@ np.testing.assert_allclose(c.sum(axis=1), pred)
     )
 
 
-def test_attribution_consumers_under_ambient_two_threads(tmp_path: Path) -> None:
+def test_downstream_ml4t_catboost_zero_uncapped_pool_builds(tmp_path: Path) -> None:
     # Start a fresh OpenMP runtime; changing os.environ in the test runner is too late.
     subprocess.run(
         [
@@ -917,7 +977,7 @@ def _probe_attribution(tmp_path: Path) -> None:
     import ml4t.diagnostic.api as api
     import numpy as np
     import shap
-    from catboost import CatBoostRegressor
+    from catboost import CatBoostRegressor, Pool
     from lightgbm.basic import _LIB
     from scripts import generate_ml4t_and_shap_tearsheets as sheets
     from scripts import run_h119_prewall_study as h119
@@ -931,6 +991,16 @@ def _probe_attribution(tmp_path: Path) -> None:
     cat_fi = CatBoostRegressor.get_feature_importance
     cat_predict = CatBoostRegressor._base_predict
     analyze = api.analyze_ml_importance
+    init_pool = Pool._init_pool
+    shap_values = shap.TreeExplainer.shap_values
+    pool_threads = []
+    native_contrib = []
+
+    def record_pool(pool, *args, **kwargs):
+        # CatBoost 1.2.10 Pool._init passes thread_count last to its Cython boundary.
+        pool_threads.append(kwargs["thread_count"] if "thread_count" in kwargs else args[-1])
+        calls[phase, "pool"] += 1
+        return init_pool(pool, *args, **kwargs)
 
     def record_fit(model, *args, **kwargs):
         assert model.get_params()["n_jobs"] == 1
@@ -944,9 +1014,12 @@ def _probe_attribution(tmp_path: Path) -> None:
 
     def record_fi(model, *args, **kwargs):
         assert kwargs["thread_count"] == 1
+        values = cat_fi(model, *args, **kwargs)
         if "ShapValues" in (kwargs.get("type"), kwargs.get("fstr_type")):
             calls[phase, "cat_shap"] += 1
-        return cat_fi(model, *args, **kwargs)
+            if phase == "direct":
+                native_contrib.append(values)
+        return values
 
     def record_cat_predict(
         model, pool, prediction_type, ntree_start, ntree_end, thread_count, verbose, task_type
@@ -962,6 +1035,15 @@ def _probe_attribution(tmp_path: Path) -> None:
         phase = type(model).__name__
         result = analyze(model, *args, **kwargs)
         assert set(result["methods_run"]) == {"mdi", "pfi", "shap"}, result["methods_failed"]
+        if isinstance(model, CatBoostRegressor):
+            # Unmodified upstream TreeExplainer, with the supported bounded Pool input.
+            ref = shap.TreeExplainer(model)
+            expected = shap_values(ref, Pool(args[0], thread_count=1))
+            actual = result["method_results"]["shap"]
+            np.testing.assert_array_equal(actual["shap_values"], expected)
+            np.testing.assert_array_equal(native_contrib[0][:, :-1], expected)
+            np.testing.assert_array_equal(native_contrib[0][:, -1], ref.expected_value)
+            assert actual["base_value"] == ref.expected_value
         return result
 
     class AttributionRendered(Exception):
@@ -989,6 +1071,7 @@ def _probe_attribution(tmp_path: Path) -> None:
                 study.attribution()
             assert calls[phase, "shap"] > 0
         phase = "direct"
+        mp.setattr(Pool, "_init_pool", record_pool)
         mp.setattr(CatBoostRegressor, "get_feature_importance", record_fi)
         mp.setattr(CatBoostRegressor, "_base_predict", record_cat_predict)
         mp.setattr(api, "analyze_ml_importance", record_analysis)
@@ -998,17 +1081,22 @@ def _probe_attribution(tmp_path: Path) -> None:
         report = sheets.generate_prewall_attribution_reports(
             df, output_dir=tmp_path, max_eval_rows=12, shapiq_eval_rows=2
         )
+    assert shap.TreeExplainer.shap_values is shap_values
+    assert set(pool_threads) == {1}, pool_threads
     assert max(report[f"{name}_additivity_max_error"] for name in ("lgbm", "catboost")) < 1e-10
     for stage, methods in (
-        ("direct", ("shap", "cat_shap", "cat_predict")),
+        ("direct", ("shap", "cat_shap", "cat_predict", "pool")),
         ("LGBMRegressor", ("predict", "shap")),
-        ("CatBoostRegressor", ("cat_predict", "cat_shap")),
+        ("CatBoostRegressor", ("cat_predict", "cat_shap", "pool")),
     ):
         assert all(calls[stage, method] for method in methods), calls
 
 
-def test_optional_duckdb_corruption_warns_and_falls_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "damage", ["bad_magic", "empty", 16, 4096, 12288, "checksum", "half", "last"]
+)
+def test_truncation_16_4096_12288_checksum_and_last_byte_warn_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], damage
 ) -> None:
     from scripts.run_h114_prewall_study import _read_disk_z_calibration_audit
 
@@ -1017,8 +1105,30 @@ def test_optional_duckdb_corruption_warns_and_falls_back(
     audit.parent.mkdir(parents=True)
     cal = manifests / "historical_extreme_mover_calibration.duckdb"
     lane = manifests / "paper_lane_pa1.duckdb"
+    fixture = tmp_path / "healthy.duckdb"
+    with duckdb.connect(fixture, config={"threads": 1}) as db:
+        db.execute("""CREATE TABLE per_symbol_min_trailing AS SELECT 'NVDA' AS symbol,
+            md5(i::VARCHAR) AS category, 'B' AS archetype, 'LONG' AS preferred_side, 1 AS natr_pct,
+            2 AS rth_min_trailing_pct, 2 AS premarket_min_trailing_pct,
+            2 AS afterhours_min_trailing_pct, 2 AS overnight_min_trailing_pct
+            FROM range(50000) t(i)""")
+    data = bytearray(fixture.read_bytes())
+    if damage == "checksum":
+        data[0] ^= 1
+    elif damage == "bad_magic":
+        data = b"not a DuckDB database"
+    elif damage == "empty":
+        data = b""
+    else:
+        end = {"half": len(data) // 2, "last": -1}.get(damage, damage)
+        del data[end:]
     for path in (audit, cal, lane):
-        path.write_bytes(b"not a DuckDB database")
+        path.write_bytes(data)
+    if damage in ("half", "last"):
+        with duckdb.connect(cal, read_only=True, config={"threads": 1}) as db:
+            assert db.execute("SHOW TABLES").fetchall()
+            with pytest.raises(duckdb.IOException, match="Could not read enough bytes"):
+                db.execute("SELECT category FROM per_symbol_min_trailing").fetchall()
     monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
     (manifests / "historical_extreme_mover_calibration_manifest.json").write_text(
         json.dumps({"per_symbol_min_trailing_floor": [{"symbol": "NVDA", "natr_pct": 1.5}]}),

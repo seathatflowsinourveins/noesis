@@ -51,8 +51,9 @@ from tier0_sota.provenance import (  # noqa: E402
     read_trial_ledger_cumulative_k,
 )
 from tier0_sota.research import (  # noqa: E402
+    CorruptDuckDBEvidence,
     duckdb_runtime_config,
-    is_corrupt_duckdb_open_error,
+    optional_duckdb_evidence,
     paper_lane_duckdb_config,
 )
 
@@ -949,14 +950,10 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
     if cal_db.is_file():
         cfg = duckdb_runtime_config(preserve_insertion_order=True)
         try:
-            con = duckdb.connect(str(cal_db), read_only=True, config=dict(cfg))
-        except duckdb.IOException as exc:
-            if not is_corrupt_duckdb_open_error(cal_db, exc):
-                raise
-            print(f"[WARN] Skipping unreadable optional DuckDB {cal_db}: {exc}", file=sys.stderr)
-            q_rows, ind_rows = [], []
-        else:
-            with con:
+            with (
+                optional_duckdb_evidence(cal_db),
+                duckdb.connect(str(cal_db), read_only=True, config=dict(cfg)) as con,
+            ):
                 tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
                 mt_source = (
                     "latest_per_symbol_min_trailing"
@@ -992,6 +989,9 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
                         FROM {ind_source}
                         """  # noqa: S608 - fixed allowlisted view/table name
                     ).fetchall()
+        except CorruptDuckDBEvidence as exc:
+            print(f"[WARN] Skipping unreadable optional DuckDB {cal_db}: {exc}", file=sys.stderr)
+            q_rows, ind_rows = [], []
         for row in q_rows:
             sym = str(row[0] or "").strip().upper()
             if not sym or is_crypto_symbol(sym):
@@ -1122,61 +1122,63 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         if cfg is None:
             cfg = paper_lane_duckdb_config()
         try:
-            con = duckdb.connect(str(db_path), read_only=True, config=dict(cfg))
-        except duckdb.IOException as exc:
-            if not is_corrupt_duckdb_open_error(db_path, exc):
-                raise
+            with (
+                optional_duckdb_evidence(db_path),
+                duckdb.connect(str(db_path), read_only=True, config=dict(cfg)) as con,
+            ):
+                raw_fills = []
+                stop_rows = []
+                tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+                if "paper_tca_fills" in tables:
+                    cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
+                    acct_sel = "account" if "account" in cols else f"'{lane_num}' AS account"
+                    oid_sel = (
+                        "broker_order_id"
+                        if "broker_order_id" in cols
+                        else "CAST(rowid AS VARCHAR) AS broker_order_id"
+                    )
+                    qty_sel = "filled_qty" if "filled_qty" in cols else "1.0 AS filled_qty"
+                    px_sel = "fill_price" if "fill_price" in cols else "0.0 AS fill_price"
+                    exec_sel = (
+                        "execution_bps" if "execution_bps" in cols else "0.0 AS execution_bps"
+                    )
+                    delay_sel = "delay_bps" if "delay_bps" in cols else "0.0 AS delay_bps"
+                    raw_fills = con.execute(
+                        f"""
+                        SELECT upper(symbol) AS sym,
+                               {acct_sel},
+                               {oid_sel},
+                               {qty_sel},
+                               {px_sel},
+                               implementation_shortfall_bps,
+                               markout_60s_bps,
+                               total_net_cost_bps,
+                               COALESCE(commission_usd, 0.0) AS comm_usd,
+                               COALESCE(borrow_fee_usd, 0.0) AS borrow_usd,
+                               {exec_sel},
+                               {delay_sel},
+                               ts_utc
+                        FROM paper_tca_fills
+                        WHERE symbol IS NOT NULL AND trim(symbol) <> ''
+                        """  # noqa: S608 - fixed allowlisted column names
+                    ).fetchall()
+                if "paper_supervised_stops" in tables:
+                    stop_rows = con.execute(
+                        """
+                        SELECT upper(symbol) AS sym,
+                               broker_order_id,
+                               session,
+                               protective_stop_mode,
+                               collar_bps,
+                               max_loss_pct,
+                               status
+                        FROM paper_supervised_stops
+                        WHERE symbol IS NOT NULL AND trim(symbol) <> ''
+                        """
+                    ).fetchall()
+        except CorruptDuckDBEvidence as exc:
             print(f"[WARN] Skipping unreadable optional DuckDB {db_path}: {exc}", file=sys.stderr)
             continue
-        with con:
-            raw_fills = []
-            stop_rows = []
-            tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-            if "paper_tca_fills" in tables:
-                cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
-                acct_sel = "account" if "account" in cols else f"'{lane_num}' AS account"
-                oid_sel = (
-                    "broker_order_id"
-                    if "broker_order_id" in cols
-                    else "CAST(rowid AS VARCHAR) AS broker_order_id"
-                )
-                qty_sel = "filled_qty" if "filled_qty" in cols else "1.0 AS filled_qty"
-                px_sel = "fill_price" if "fill_price" in cols else "0.0 AS fill_price"
-                exec_sel = "execution_bps" if "execution_bps" in cols else "0.0 AS execution_bps"
-                delay_sel = "delay_bps" if "delay_bps" in cols else "0.0 AS delay_bps"
-                raw_fills = con.execute(
-                    f"""
-                    SELECT upper(symbol) AS sym,
-                           {acct_sel},
-                           {oid_sel},
-                           {qty_sel},
-                           {px_sel},
-                           implementation_shortfall_bps,
-                           markout_60s_bps,
-                           total_net_cost_bps,
-                           COALESCE(commission_usd, 0.0) AS comm_usd,
-                           COALESCE(borrow_fee_usd, 0.0) AS borrow_usd,
-                           {exec_sel},
-                           {delay_sel},
-                           ts_utc
-                    FROM paper_tca_fills
-                    WHERE symbol IS NOT NULL AND trim(symbol) <> ''
-                    """  # noqa: S608 - fixed allowlisted column names
-                ).fetchall()
-            if "paper_supervised_stops" in tables:
-                stop_rows = con.execute(
-                    """
-                    SELECT upper(symbol) AS sym,
-                           broker_order_id,
-                           session,
-                           protective_stop_mode,
-                           collar_bps,
-                           max_loss_pct,
-                           status
-                    FROM paper_supervised_stops
-                    WHERE symbol IS NOT NULL AND trim(symbol) <> ''
-                    """
-                ).fetchall()
 
         for row in raw_fills:
             sym = str(row[0] or "").strip().upper()
@@ -1755,16 +1757,16 @@ def discover_upstream_deep_links(
     if sim_audit_db.is_file():
         cfg = duckdb_runtime_config(preserve_insertion_order=True)
         try:
-            con = duckdb.connect(str(sim_audit_db), read_only=True, config=dict(cfg))
-        except duckdb.IOException as exc:
-            if not is_corrupt_duckdb_open_error(sim_audit_db, exc):
-                raise
+            with (
+                optional_duckdb_evidence(sim_audit_db),
+                duckdb.connect(str(sim_audit_db), read_only=True, config=dict(cfg)) as con,
+            ):
+                sim_audit_tables = sorted(str(r[0]) for r in con.execute("SHOW TABLES").fetchall())
+        except CorruptDuckDBEvidence as exc:
+            sim_audit_tables = []
             print(
                 f"[WARN] Skipping unreadable optional DuckDB {sim_audit_db}: {exc}", file=sys.stderr
             )
-        else:
-            with con:
-                sim_audit_tables = sorted(str(r[0]) for r in con.execute("SHOW TABLES").fetchall())
 
     return {
         "by_symbol": by_symbol,

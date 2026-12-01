@@ -147,22 +147,25 @@ def _snapshot(path):
     )
 
 
+def _validated_snapshot(path):
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return None
+    try:
+        return _snapshot(path)
+    except (duckdb.IOException, duckdb.ConnectionException, duckdb.ParserException):
+        raise
+    except (duckdb.Error, ValueError, ArithmeticError):
+        return None
+
+
 def _reconcile_lane(lane, path, clients):
     problems = []
     digest = None
     completed = False
     ledger_count = broker_count = None
-    try:
-        path.stat()
-    except FileNotFoundError:
-        local = None  # No ledger yet: still report the broker observation as unreconciled.
-    else:
-        try:
-            local = _snapshot(path)
-        except (duckdb.IOException, duckdb.ConnectionException, duckdb.ParserException):
-            raise
-        except (duckdb.Error, ValueError, ArithmeticError):
-            local = None
+    local = _validated_snapshot(path)
     if local is None:
         problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
         ledger_id, expected, ledger_problems = None, defaultdict(Decimal), []
@@ -195,7 +198,10 @@ def _reconcile_lane(lane, path, clients):
         problems.append({"kind": "BROKER_OR_COMPARISON_UNVERIFIABLE"})
     else:
         if client is not None and local is not None and not ledger_problems:
-            if local != _snapshot(path):
+            second = _validated_snapshot(path)
+            if second is None:
+                problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
+            elif local != second:
                 problems.append({"kind": "LEDGER_CHANGED_DURING_OBSERVATION"})
             else:
                 completed = True

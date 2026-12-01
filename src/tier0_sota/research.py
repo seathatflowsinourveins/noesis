@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -37,34 +38,62 @@ CPCV_EMBARGO_SIZE: int = 2
 FEED_LATENCY_NS: int = 50_000
 
 
-def is_corrupt_duckdb_open_error(path: Path, exc: BaseException) -> bool:
-    """Only readable, malformed evidence is optional; access and lock failures are not."""
+class CorruptDuckDBEvidence(ValueError):
+    """An optional local evidence file is demonstrably malformed."""
+
+
+def is_corrupt_duckdb_error(path: Path, exc: BaseException) -> bool:
     import duckdb
 
-    if not isinstance(exc, duckdb.IOException):
+    # Main-header checksum failures use the base Error, not IOException. Never
+    # classify a BinderException, ParserException, etc. by its user-controlled text.
+    if type(exc) is not duckdb.Error and not isinstance(exc, duckdb.IOException):
+        return False
+    if not path.is_file():
         return False
     try:
         with path.open("rb") as stream:
             header = stream.read(16)
+            size = os.fstat(stream.fileno()).st_size
     except OSError:
         return False
-    # DuckDB quotes the filename in diagnostics; its text is not a corruption signal.
-    reason = str(exc).replace(str(path), "").lower()
-    if any(
-        term in reason
-        for term in (
-            "could not set lock",
-            "conflicting lock",
-            "permission denied",
-            "cannot open file",
-        )
+    reason = str(exc).replace(f'"{path}"', '""').lower()
+    if "not a valid duckdb database file" in reason:
+        return header[8:12] != b"DUCK"
+    if reason.removeprefix("io error: ").startswith(
+        ("corrupt database file:", "checksum mismatch")
     ):
-        return False
-    return (
-        header[8:12] != b"DUCK"
-        or "not a valid duckdb database file" in reason
-        or "corrupt" in reason
+        return True
+    # Match the exact local file, not a referenced WAL, spill or external file.
+    short = re.fullmatch(
+        r'IO Error: Could not read enough bytes from file "(.*)": '
+        r"attempted to read (\d+) bytes from location (\d+)",
+        str(exc),
+        re.DOTALL,
     )
+    return bool(
+        isinstance(exc, duckdb.IOException)
+        and header
+        and short
+        and Path(short[1]) == path
+        and int(short[2]) + int(short[3]) > size
+    )
+
+
+@contextmanager
+def optional_duckdb_evidence(path: Path) -> Generator[None]:
+    """Classify open AND query errors; metadata-only queries may never touch the torn page."""
+    import duckdb
+
+    try:
+        yield
+        # All DuckDB file headers and storage blocks occupy whole 4 KiB sectors.
+        if path.stat().st_size % 4096:
+            raise CorruptDuckDBEvidence("incomplete DuckDB storage sector")
+    except duckdb.Error as exc:
+        if not is_corrupt_duckdb_error(path, exc):
+            raise
+        raise CorruptDuckDBEvidence(str(exc)) from exc
 
 
 def _validate_duckdb_spill_directory(temp_dir: Path) -> None:
