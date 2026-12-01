@@ -448,7 +448,7 @@
       "skill": "orca-cli",
       "origin": "ORCA_BUILTIN",
       "upstream_repo": "https://github.com/stablyai/orca",
-      "commit_sha": "9e9ceede7543f0cc0479a7b00508a9e4883b7f9b",
+      "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
       "source_rel_path": ".claude/skills/orca-cli/SKILL.md",
       "keywords": [
@@ -466,7 +466,7 @@
       "skill": "orca-per-workspace-env",
       "origin": "UPSTREAM_VERBATIM",
       "upstream_repo": "https://github.com/stablyai/orca",
-      "commit_sha": "9e9ceede7543f0cc0479a7b00508a9e4883b7f9b",
+      "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
       "source_rel_path": "skills/orca-per-workspace-env/SKILL.md",
       "keywords": [
@@ -483,7 +483,7 @@
       "skill": "orchestration",
       "origin": "ORCA_BUILTIN",
       "upstream_repo": "https://github.com/stablyai/orca",
-      "commit_sha": "9e9ceede7543f0cc0479a7b00508a9e4883b7f9b",
+      "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
       "source_rel_path": ".claude/skills/orchestration/SKILL.md",
       "keywords": [
@@ -823,5 +823,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "487043643c91209119cc63692bb7af4a088c91e5f689e3e29c6b9338254634fa"
+  "lock_sha256": "fb43cdd9c0e9a2e32f43f058049a7f6dc6487c255c8527405469d467533278fa"
 }
