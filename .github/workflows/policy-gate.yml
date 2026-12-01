@@ -85,12 +85,14 @@ jobs:
           done
           git diff --no-ext-diff --no-textconv --no-renames --name-only -z "$ancestor" "$HEAD_SHA" > "$tmp/paths"
           jq -n -f policy/input.jq \
+            --rawfile base_unit docker/systemd/tier0-live-supervisor.service --rawfile base_justfile justfile \
             --rawfile unit "$tmp/unit" --rawfile justfile "$tmp/justfile" \
             --rawfile base_manifest "$tmp/base-manifest" --rawfile head_manifest "$tmp/head-manifest" \
             --rawfile previous_unit "$tmp/previous-unit" --rawfile previous_justfile "$tmp/previous-justfile" \
             --rawfile previous_manifest "$tmp/previous-manifest" --rawfile paths "$tmp/paths" > "$tmp/input.json"
 
           echo '### Live surface policy' >> "$GITHUB_STEP_SUMMARY"
+          opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" 'is_set(data.live_surface.deny)' >/dev/null
           opa eval --strict-builtin-errors --fail-defined --format raw \
             --data policy/live_surface.rego --input "$tmp/input.json" 'data.live_surface.deny[_]' \
             | tee -a "$GITHUB_STEP_SUMMARY"

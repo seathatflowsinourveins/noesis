@@ -7,6 +7,7 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -20,7 +21,6 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -224,6 +224,7 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
         file
     }
     workflow = workflows[file]
+    assert set(workflow) == {"name", "on", "permissions", "concurrency", "jobs"}
     assert workflow["name"] == "Live Surface Policy (base-anchored)"
     assert _triggers(workflow) == {
         "pull_request_target": {
@@ -233,10 +234,17 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     }
     assert workflow["permissions"] == {}
     assert "secrets" not in json.dumps(workflow).lower()
-    (job,) = workflow["jobs"].values()
+    assert set(workflow["jobs"]) == {"policy"}
+    job = workflow["jobs"]["policy"]
+    assert set(job) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 10
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert job["name"] == workflow["name"] and job["name"] not in REQUIRED_CHECKS
     harden, checkout, setup, evaluate = job["steps"]
+    for step in (harden, checkout, setup):
+        assert set(step) == {"name", "uses", "with"}
+    assert set(evaluate) == {"name", "run", "env", "shell"} and evaluate["shell"] == "bash"
+    assert harden["with"] == {"egress-policy": "audit"}
     assert harden["uses"].startswith("step-security/harden-runner@")
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"] == {
@@ -247,7 +255,11 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     assert setup["uses"].startswith("jdx/mise-action@")
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
     assert lock["tools"]["opa"][0]["backend"] == "aqua:open-policy-agent/opa"
-    assert setup["with"]["install_args"] == "--locked opa" and setup["with"]["cache"] is False
+    assert setup["with"] == {
+        "version": "2026.11.14",
+        "install_args": "--locked opa",
+        "cache": False,
+    }
     assert evaluate["env"] == {
         "PR_NUMBER": "${{ github.event.number }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
@@ -266,15 +278,36 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     for text in ("git checkout", "git switch", "git merge ", "git restore", "uv sync", "just "):
         assert text not in script
     assert "jq -n -f policy/input.jq" in script
+    assert (REPO_ROOT / "policy/live_surface.rego").read_text().splitlines()[
+        0
+    ] == "package live_surface"
+    guard = (
+        'opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" '
+        "'is_set(data.live_surface.deny)' >/dev/null"
+    )
+    assert guard in script and script.index(guard) < script.index("'data.live_surface.deny[_]'")
+    assert (
+        "--rawfile base_unit docker/systemd/tier0-live-supervisor.service "
+        "--rawfile base_justfile justfile" in script
+    )
+    assert "|| true" not in script
+    assert 'if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then' in script
+    assert "git diff --no-ext-diff --no-textconv --no-renames --name-only -z" in script
+    # Pin the control flow around the individual trust-boundary assertions as well.
+    assert (
+        hashlib.sha256(script.encode()).hexdigest()
+        == "6039b91a7720b28eaa61f308e543bfae39ced9a1ba62ee07c3e34c0b5275577b"
+    )
     assert "opa eval --strict-builtin-errors --fail-defined" in script
     assert "--data policy/live_surface.rego" in script
     assert 'tee -a "$GITHUB_STEP_SUMMARY"' in script
 
 
-def test_policy_input_reads_the_complete_unix_recipe_and_fails_on_ambiguity() -> None:
+def test_policy_input_reads_the_complete_unix_recipe_and_nul_delimited_paths(
+    tmp_path: Path,
+) -> None:
     jq = shutil.which("jq")
-    if jq is None:
-        pytest.skip("the policy workflow runs jq on ubuntu-latest")
+    assert jq, "jq is required to test the live-surface workflow"
     header = "[unix]\nlive-up *args:\n"
     body = "    echo first\n\n    echo last"
     recipe = header + body + "\n"
@@ -283,21 +316,26 @@ def test_policy_input_reads_the_complete_unix_recipe_and_fails_on_ambiguity() ->
         "unit": "",
         "previous_unit": "",
         "previous_justfile": recipe,
+        "base_justfile": recipe,
+        "base_unit": "",
         "base_manifest": "invalid JSON",
         "previous_manifest": "null",
         "head_manifest": "{}",
-        "paths": "",
     }.items():
         args.extend(["--arg", name, value])
+    paths = tmp_path / "paths"
+    paths.write_bytes(b"justfile\x00name with spaces\x00line\nbreak\x00")
+    args.extend(["--rawfile", "paths", str(paths)])
     other = "[windows]\nlive-up *args:\n    echo Windows\n"
     ok = subprocess.run(
         [*args, "--arg", "justfile", recipe + other], capture_output=True, text=True, check=True
     )
     parsed = json.loads(ok.stdout)
-    assert parsed["live_up"] == body and parsed["base_manifest"] is None
+    assert parsed["changed_paths"] == ["justfile", "name with spaces", "line\nbreak"]
+    assert parsed["live_up"]["launch"].rstrip("\n") == body and parsed["base_manifest"] is None
     for invalid in (other, recipe + recipe):
         proc = subprocess.run([*args, "--arg", "justfile", invalid], capture_output=True, text=True)
-        assert proc.returncode != 0 and "expected one Unix live-up recipe" in proc.stderr
+        assert proc.returncode == 0 and json.loads(proc.stdout)["live_up"]["launch"] is None
 
 
 def test_scorecard_publishes_default_branch_results_and_uploads_sarif() -> None:

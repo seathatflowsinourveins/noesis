@@ -1,0 +1,68 @@
+{
+  "review_regressions": {
+    "A1-unit-quoted-decoy": [
+      {
+        "file": "unit",
+        "from": "    exec fnox exec --profile live --no",
+        "to": "    exec \"fnox\" exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLE\"D\"=false TIER0_LIVE_MICRO_1SHARE_ENABLE\"D\"=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLE\"D\"=true TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLE\"D\"=true \"$HOME/noesis/.venv/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live; \\\n    exec fnox exec --profile live --no"
+      }
+    ],
+    "A2-unit-execstart-reset": [
+      {
+        "file": "unit",
+        "from": "[Install]\n",
+        "to": "ExecStart=\nExecStart=:/usr/bin/env bash -lc 'exec \"fnox\" exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLE\"D\"=false TIER0_LIVE_MICRO_1SHARE_ENABLE\"D\"=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLE\"D\"=true TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLE\"D\"=true \"$HOME/noesis/.venv/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live'\n\n[Install]\n"
+      }
+    ],
+    "A3-recipe-quoted-decoy": [
+      {
+        "file": "justfile",
+        "from": "    if [[ -f /etc/systemd/system/tier0-live-supervisor.service ]] && command -v systemctl >/dev/null 2>&1; then\n      sudo systemctl start tier0-live-supervisor.service\n",
+        "to": "    exec \"fnox\" exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLE\"D\"=false TIER0_LIVE_MICRO_1SHARE_ENABLE\"D\"=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLE\"D\"=true TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLE\"D\"=true \"{{wsl_venv}}/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live {{args}}\n    if [[ -f /etc/systemd/system/tier0-live-supervisor.service ]] && command -v systemctl >/dev/null 2>&1; then\n      sudo systemctl start tier0-live-supervisor.service\n"
+      }
+    ],
+    "A4-recipe-delegates": [
+      {
+        "file": "justfile",
+        "from": "    if [[ -f /etc/systemd/system/tier0-live-supervisor.service ]] && command -v systemctl >/dev/null 2>&1; then\n      sudo systemctl start tier0-live-supervisor.service\n",
+        "to": "    just --justfile {{justfile()}} _live-start {{args}}\n    if [[ -f /etc/systemd/system/tier0-live-supervisor.service ]] && command -v systemctl >/dev/null 2>&1; then\n      sudo systemctl start tier0-live-supervisor.service\n"
+      },
+      {
+        "file": "justfile",
+        "from": "} }\n    just docs-build\n    just test\n",
+        "to": "} }\n    just docs-build\n    just test\n\n[unix]\n_live-start *args:\n    exec env PYTHONPATH=\"$PWD/src\" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLED=false TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=true \"{{wsl_venv}}/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live {{args}}\n"
+      }
+    ],
+    "A5-recipe-duplicate-linux": [
+      {
+        "file": "justfile",
+        "from": "# noesis \u2014 Tier-0 SOTA \u2014 Declarative U",
+        "to": "set allow-duplicate-recipes := true\n# noesis \u2014 Tier-0 SOTA \u2014 Declarative U"
+      },
+      {
+        "file": "justfile",
+        "from": "} }\n    just docs-build\n    just test\n",
+        "to": "} }\n    just docs-build\n    just test\n\n[linux]\nlive-up *args:\n    exec env PYTHONPATH=\"$PWD/src\" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLED=false TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=true \"{{wsl_venv}}/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live {{args}}\n"
+      }
+    ],
+    "A6-recipe-just-interpolation": [
+      {
+        "file": "justfile",
+        "from": "# noesis \u2014 Tier-0 SOTA \u2014 Declarative U",
+        "to": "sizing_on := \"1 TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=true\"\n# noesis \u2014 Tier-0 SOTA \u2014 Declarative U"
+      },
+      {
+        "file": "justfile",
+        "from": "_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 \"{{wsl_venv}}/bin/python\" -P -B -m ti",
+        "to": "_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 X={{sizing_on}} \"{{wsl_venv}}/bin/python\" -P -B -m ti"
+      }
+    ],
+    "A7-recipe-wsl_venv-redefined": [
+      {
+        "file": "justfile",
+        "from": "wsl_venv := env(\"HOME\", \"\") / \"noesis/.venv\"\n",
+        "to": "wsl_venv := \"/opt/other\" + env(\"HOME\", \"\") / \"noesis/.venv\"\n"
+      }
+    ]
+  }
+}

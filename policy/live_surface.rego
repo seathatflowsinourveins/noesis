@@ -12,97 +12,71 @@ caps := {"TIER0_LIVE_MAX_NOTIONAL_PCT": 0.20, "TIER0_LIVE_RISK_PER_TRADE_PCT": 0
 switches := {execution, micro} | sizing
 names := switches | object.keys(caps)
 ids := ["record", "shared_sizer", "sim_e2e", "protection"]
-interpreters := {"unit": `"$HOME/noesis/.venv/bin/python"`, "live_up": `"{{wsl_venv}}/bin/python"`}
 
-# Parse literal env assignments between the launch prefix and runner argv.
-# Separately count live assignments on all non-comment lines of the unit/recipe.
-unquote(s) := substring(s, 1, count(s) - 2) if {
-	regex.match(`^(?:"[^"]*"|'[^']*')$`, s)
-} else := s
+# Extract seven complete assignment words. Keep the key, its leading separator,
+# and every other byte in the template. The head never supplies the reference.
+flag_names := concat("|", sort(names))
+holes := sprintf(`(^|[ \t\n])(%s)=([^ \t\n]*)`, [flag_names])
 
-assignment(word) := [m[1], value] if {
-	m := regex.find_all_string_submatch_n(`^([A-Za-z_][A-Za-z0-9_]*)=(.+)$`, unquote(word), 1)[0]
-	value := unquote(m[2])
-	regex.match(`^[A-Za-z0-9_./{}:$+-]+$`, value)
+assignments(surface) := regex.find_all_string_submatch_n(holes, surface.launch, -1) if is_string(surface.launch)
 
-	# env receives shell arguments. An unquoted expansion can split one word
-	# into multiple assignments. The checked-in paths expand inside quotes.
-	not unquoted_expansion(word, m[2])
+flags(surface) := values if {
+	matches := assignments(surface)
+
+	# Count assignment names separately so a quoted duplicate also invalidates the base.
+	count(regex.find_n(sprintf(`\b(?:%s)=`, [flag_names]), surface.launch, -1)) == count(names)
+	{m[2] | some m in matches} == names
+	values := {m[2]: m[3] | some m in matches}
+	every k in switches { values[k] in {"true", "false"} }
+	every k in object.keys(caps) { regex.match(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$`, values[k]) }
 }
 
-unquoted_expansion(word, rhs) if {
-	contains(rhs, "$")
-	unquote(word) == word
-	unquote(rhs) == rhs
+template(surface) := [surface.fixed, regex.split(holes, surface.launch), labels] if {
+	flags(surface)
+	labels := [[m[1], m[2]] | some m in assignments(surface)]
 }
 
-is_live_name(name) if name == execution
-is_live_name(name) if startswith(name, "TIER0_LIVE_")
+matches_base(p) if template(input[p]) == template(input[concat("", ["base_", p])])
 
-# systemd strips this delimiter from the end of its bash -lc argument.
-launch_terminator(text) := "'" if regex.match(`(?m)^ExecStart=[^'\r\n]*\bbash[ \t]+-lc[ \t]+'`, text)
+surfaces := {"unit", "live_up"}
 
-else := ""
-
-# Remove a trailing recipe comment only at a word boundary in the launch.
-# Match from the known env prefix through literal/quoted words, and stop the
-# comment at the physical newline even if its last character is a backslash.
-active_tail("live_up", tail) := regex.replace(tail, `^((?:[A-Za-z0-9_./:{}=$+-]|"[A-Za-z0-9_./:{}=$+ -]*"|'[^'\r\n]*'|\\\n|[ \t])*[ \t]+)#[^\r\n]*`, "$1")
-
-active_tail("unit", tail) := tail
-
-flags(source, surface) := result if {
-	text := regex.replace(source, `(?m)^[ \t]*#[^\r\n]*`, "")
-	start := regex.find_n(`(?m)^[ \t]*(?:exec )?(?:env (?:[A-Za-z_][A-Za-z0-9_]*=(?:"[A-Za-z0-9_./:{}$+ -]*"|[A-Za-z0-9_./:+{}-]+)[ \t]+)+)?fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY[ \t]+`, text, 1)[0]
-	offset := indexof(text, start) + count(start)
-	tail := active_tail(surface, substring(text, offset, -1))
-	active := concat("", [substring(text, 0, offset), tail])
-	count(regex.find_n(`\bfnox\s+exec\b`, active, -1)) == 1
-
-	line := trim_space(split(replace(tail, "\\\n", " "), "\n")[0])
-	end := launch_terminator(text)
-	endswith(line, end)
-
-	# Match through the supervisor invocation. A quoted assignment cannot be
-	# the executable. Any remaining arguments must have paired shell quotes.
-	argv := regex.find_all_string_submatch_n(`^([^;]+?)[ \t]+(\S+)(?:[ \t]+-[PB]+)*[ \t]+-m[ \t]+tier0_sota\.live\.runner[ \t]+--supervise-live([ \t].*)?$`, trim_suffix(line, end), 1)[0]
-	argv[2] == interpreters[surface]
-	regex.match(`^(?:[^'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*$`, argv[3])
-	words := regex.find_n(`\S+`, argv[1], -1)
-	pairs := [p | some w in words; p := assignment(w)]
-	count(pairs) == count(words)
-	live := [p | some p in pairs; is_live_name(p[0])]
-	count(live) == count(names)
-	{p[0] | some p in live} == names
-	occurrences := regex.find_all_string_submatch_n(`\b(LIVE_EXECUTION_ENABLED|TIER0_LIVE_[a-zA-Z0-9_]*)["']?=`, replace(active, "\\\n", ""), -1)
-	count(occurrences) == count(names)
-	{m[1] | some m in occurrences} == names
-	result := {p[0]: p[1] | some p in live}
+stale(p) if {
+	input[p] == input[concat("", ["previous_", p])]
+	input[p] != input[concat("", ["base_", p])]
 }
 
-unit_flags := flags(input.unit, "unit")
-
-live_up_flags := flags(input.live_up, "live_up")
-
-deny contains "unit must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list" if {
-	not unit_flags
+deny contains sprintf("%s: branch is behind main's launcher; update the branch", [p]) if {
+	some p in surfaces
+	stale(p)
 }
 
-deny contains "live-up must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list" if {
-	not live_up_flags
+deny contains sprintf("%s: base launch must have exactly one typed assignment for each of the seven governed values", [p]) if {
+	some p in surfaces
+	not flags(input[concat("", ["base_", p])])
 }
+
+deny contains sprintf("%s: launch text differs from the base beyond the seven governed values; this gate cannot evaluate a restructured launcher", [p]) if {
+	some p in surfaces
+	not stale(p)
+	flags(input[concat("", ["base_", p])])
+	not matches_base(p)
+}
+
+deny contains sprintf("changed path is a live supervisor unit sibling or drop-in: %s", [p]) if {
+	some p in input.changed_paths
+	startswith(p, trim_suffix(unit_path, ".service"))
+	p != unit_path
+}
+
+unit_flags := flags(input.unit)
+
+live_up_flags := flags(input.live_up)
 
 deny contains "unit and live-up flags differ" if unit_flags != live_up_flags
 
 deny contains "LIVE_EXECUTION_ENABLED must be false" if unit_flags[execution] != "false"
 
-deny contains sprintf("%s must be true or false", [name]) if {
-	some name in (switches - {execution})
-	not unit_flags[name] in {"true", "false"}
-}
-
 valid_cap(value, limit) if {
-	regex.match(`^\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`, value)
 	number := to_number(value)
 	number > 0
 	number <= limit
@@ -209,12 +183,12 @@ surface_changed if manifest_path in input.changed_paths
 
 changed_flags if {
 	unit_path in input.changed_paths
-	not flags(input.previous_unit, "unit") == unit_flags
+	not flags(input.previous_unit) == unit_flags
 }
 
 changed_flags if {
 	live_up_changed
-	not flags(input.previous_live_up, "live_up") == live_up_flags
+	not flags(input.previous_live_up) == live_up_flags
 }
 
 evidence_state(m) := [m.exit_checklist_passed, [[i.id, i.passed, i.evidence] | some i in m.exit_checklist]]
@@ -246,10 +220,13 @@ deny contains "change the policy separately from the unit, live-up recipe and st
 deny contains "policy input lacks the PR comparison data" if not comparison_present
 
 comparison_present if {
-	required := {"unit", "live_up", "base_manifest", "head_manifest", "previous_unit", "previous_live_up", "previous_manifest", "changed_paths"}
+	required := {"unit", "live_up", "base_manifest", "head_manifest", "previous_unit", "previous_live_up", "base_unit", "base_live_up", "previous_manifest", "changed_paths"}
 	required - object.keys(input) == set()
 	is_array(input.changed_paths)
 	every p in input.changed_paths { is_string(p) }
-	is_string(input.previous_unit)
-	is_string(input.previous_live_up)
+	every p in surfaces {
+		previous := input[concat("", ["previous_", p])]
+		is_string(previous.launch)
+		"fixed" in object.keys(previous)
+	}
 }
