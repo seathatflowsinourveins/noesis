@@ -88,7 +88,7 @@ Once `workstation_preflight_resume_manifest.json` reports `verdict: "PASS"` and 
 
 ---
 
-## 2. Fresh LLM Session Grounding Protocol
+## 3. Fresh LLM Session Grounding Protocol
 
 Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`, `oh-my-pi`, `pi`) grounds immediately in four deterministic steps before editing any file:
 
@@ -104,7 +104,7 @@ Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` 
 
 ---
 
-## 3. All 15/15 Verified Local Portals
+## 4. All 15/15 Verified Local Portals
 
 | # | Portal | Loopback URL | Verification Check |
 |---|---|---|---|
@@ -135,8 +135,11 @@ Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` 
 ## Related Documentation
 
 - [Overview](index.md)
-- [Grand-Reset Disk-Z & WSL2 Runbook](GRAND_RESET_DISK_Z_WSL_RUNBOOK.md)
-- [Clean Ecosystem Manifest](CLEAN_ECOSYSTEM_MANIFEST.md)
+- [Agent Harness Runbook](AGENT_HARNESS_RUNBOOK.md)
 - [Architecture Layer Manifest (`L0..L10`)](ARCHITECTURE_LAYER_MANIFEST.md)
+- [Clean Ecosystem Manifest](CLEAN_ECOSYSTEM_MANIFEST.md)
+- [Compounding Self-Reflection Loop](COMPOUNDING_SELF_REFLECTION_LOOP.md)
+- [Extreme-Mover Early-Entry Architecture](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md)
+- [Grand-Reset Disk-Z & WSL2 Runbook](GRAND_RESET_DISK_Z_WSL_RUNBOOK.md)
 - [TradingView Automation Playbook](TV_AUTOMATION_PLAYBOOK.md)
-- [Living MADR 4.0 ADR Catalog (`ADR-0001..ADR-0041`)](adr/CATALOG.md)
+- [Living MADR 4.0 ADR Catalog (`ADR-0001+`)](adr/CATALOG.md)
