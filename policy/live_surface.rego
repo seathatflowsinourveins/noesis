@@ -12,6 +12,7 @@ caps := {"TIER0_LIVE_MAX_NOTIONAL_PCT": 0.20, "TIER0_LIVE_RISK_PER_TRADE_PCT": 0
 switches := {execution, micro} | sizing
 names := switches | object.keys(caps)
 ids := ["record", "shared_sizer", "sim_e2e", "protection"]
+interpreters := {"unit": `"$HOME/noesis/.venv/bin/python"`, "live_up": `"{{wsl_venv}}/bin/python"`}
 
 # Parse literal env assignments between the launch prefix and runner argv.
 # Separately count live assignments on all non-comment lines of the unit/recipe.
@@ -23,6 +24,16 @@ assignment(word) := [m[1], value] if {
 	m := regex.find_all_string_submatch_n(`^([A-Za-z_][A-Za-z0-9_]*)=(.+)$`, unquote(word), 1)[0]
 	value := unquote(m[2])
 	regex.match(`^[A-Za-z0-9_./{}:$+-]+$`, value)
+
+	# env receives shell arguments. An unquoted expansion can split one word
+	# into multiple assignments. The checked-in paths expand inside quotes.
+	not unquoted_expansion(word, m[2])
+}
+
+unquoted_expansion(word, rhs) if {
+	contains(rhs, "$")
+	unquote(word) == word
+	unquote(rhs) == rhs
 }
 
 is_live_name(name) if name == execution
@@ -33,35 +44,45 @@ launch_terminator(text) := "'" if regex.match(`(?m)^ExecStart=[^'\r\n]*\bbash[ \
 
 else := ""
 
-flags(source) := result if {
-	text := regex.replace(source, `(?m)^[ \t]*#[^\r\n]*`, "")
-	count(regex.find_n(`\bfnox\s+exec\b`, text, -1)) == 1
-	start := regex.find_n(`(?m)^[ \t]*(?:exec )?(?:env (?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\r\n]*"|[A-Za-z0-9_./:$+{}-]+)[ \t]+)+)?fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY[ \t]+`, text, 1)[0]
-	tail := replace(split(text, start)[1], "\\\n", " ")
+# Remove a trailing recipe comment only at a word boundary in the launch.
+# Match from the known env prefix through literal/quoted words, and stop the
+# comment at the physical newline even if its last character is a backslash.
+active_tail("live_up", tail) := regex.replace(tail, `^((?:[A-Za-z0-9_./:{}=$+-]|"[A-Za-z0-9_./:{}=$+ -]*"|'[^'\r\n]*'|\\\n|[ \t])*[ \t]+)#[^\r\n]*`, "$1")
 
-	line := trim_space(split(tail, "\n")[0])
+active_tail("unit", tail) := tail
+
+flags(source, surface) := result if {
+	text := regex.replace(source, `(?m)^[ \t]*#[^\r\n]*`, "")
+	start := regex.find_n(`(?m)^[ \t]*(?:exec )?(?:env (?:[A-Za-z_][A-Za-z0-9_]*=(?:"[A-Za-z0-9_./:{}$+ -]*"|[A-Za-z0-9_./:+{}-]+)[ \t]+)+)?fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY[ \t]+`, text, 1)[0]
+	offset := indexof(text, start) + count(start)
+	tail := active_tail(surface, substring(text, offset, -1))
+	active := concat("", [substring(text, 0, offset), tail])
+	count(regex.find_n(`\bfnox\s+exec\b`, active, -1)) == 1
+
+	line := trim_space(split(replace(tail, "\\\n", " "), "\n")[0])
 	end := launch_terminator(text)
 	endswith(line, end)
 
 	# Match through the supervisor invocation. A quoted assignment cannot be
 	# the executable. Any remaining arguments must have paired shell quotes.
-	argv := regex.find_all_string_submatch_n(`^([^;]+?)[ \t]+(?:"[^"=]+"|'[^'=]+'|[a-zA-Z_./][a-zA-Z0-9_.+/-]*)(?:[ \t]+-[PB]+)*[ \t]+-m[ \t]+tier0_sota\.live\.runner[ \t]+--supervise-live([ \t].*)?$`, trim_suffix(line, end), 1)[0]
-	regex.match(`^(?:[^'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*$`, argv[2])
+	argv := regex.find_all_string_submatch_n(`^([^;]+?)[ \t]+(\S+)(?:[ \t]+-[PB]+)*[ \t]+-m[ \t]+tier0_sota\.live\.runner[ \t]+--supervise-live([ \t].*)?$`, trim_suffix(line, end), 1)[0]
+	argv[2] == interpreters[surface]
+	regex.match(`^(?:[^'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*$`, argv[3])
 	words := regex.find_n(`\S+`, argv[1], -1)
 	pairs := [p | some w in words; p := assignment(w)]
 	count(pairs) == count(words)
 	live := [p | some p in pairs; is_live_name(p[0])]
 	count(live) == count(names)
 	{p[0] | some p in live} == names
-	occurrences := regex.find_all_string_submatch_n(`\b(LIVE_EXECUTION_ENABLED|TIER0_LIVE_[a-zA-Z0-9_]*)["']?=`, replace(text, "\\\n", ""), -1)
+	occurrences := regex.find_all_string_submatch_n(`\b(LIVE_EXECUTION_ENABLED|TIER0_LIVE_[a-zA-Z0-9_]*)["']?=`, replace(active, "\\\n", ""), -1)
 	count(occurrences) == count(names)
 	{m[1] | some m in occurrences} == names
 	result := {p[0]: p[1] | some p in live}
 }
 
-unit_flags := flags(input.unit)
+unit_flags := flags(input.unit, "unit")
 
-live_up_flags := flags(input.live_up)
+live_up_flags := flags(input.live_up, "live_up")
 
 deny contains "unit must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list" if {
 	not unit_flags
@@ -188,12 +209,12 @@ surface_changed if manifest_path in input.changed_paths
 
 changed_flags if {
 	unit_path in input.changed_paths
-	not flags(input.previous_unit) == unit_flags
+	not flags(input.previous_unit, "unit") == unit_flags
 }
 
 changed_flags if {
 	live_up_changed
-	not flags(input.previous_live_up) == live_up_flags
+	not flags(input.previous_live_up, "live_up") == live_up_flags
 }
 
 evidence_state(m) := [m.exit_checklist_passed, [[i.id, i.passed, i.evidence] | some i in m.exit_checklist]]

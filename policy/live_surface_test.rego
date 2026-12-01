@@ -12,7 +12,8 @@ risk := "TIER0_LIVE_RISK_PER_TRADE_PCT"
 portfolio := "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT"
 flags := {control: "false", micro: "true", dynamic: "false", leverage: "false", cap: "0.20", risk: "0.0050", portfolio: "0.60"}
 prefix := "exec fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "
-runner := " \"/example/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live"
+interpreters := {"unit": `"$HOME/noesis/.venv/bin/python"`, "live_up": `"{{wsl_venv}}/bin/python"`}
+runner := "-P -B -m tier0_sota.live.runner --supervise-live"
 evidence := [{"kind": "test", "ref": "tests/example.py"}]
 unit_error := "unit must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list"
 recipe_error := "live-up must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list"
@@ -22,14 +23,18 @@ evidence_error := "change checklist evidence and launch flags in separate pull r
 separation_error := "change the policy separately from the unit, live-up recipe and stage manifest"
 description_error := "stage, scanner_entry_max_qty and launch_flags may change only with the launch flags"
 
-launch(f) := concat("", [prefix, concat(" ", sort([sprintf("%s=%s", [k, v]) | some k, v in f])), runner])
+launchers(f) := {path: concat(" ", [trim_space(prefix), words, interpreter, runner]) |
+	some path, interpreter in interpreters
+	words := concat(" ", sort([sprintf("%s=%s", [k, v]) | some k, v in f]))
+}
+
 checklist(passed, refs) := [{"id": id, "requirement": "Evidence for this exit condition", "passed": passed, "evidence": refs} | some id in ["record", "shared_sizer", "sim_e2e", "protection"]]
 e2e := {"schema_version": "tier0.live_e2e_stage.v1", "adr": "ADR-0045", "stage": "E2E", "scanner_entry_max_qty": 1, "launch_flags": object.filter(flags, {control, micro, dynamic, leverage}), "exit_checklist": checklist(false, []), "exit_checklist_passed": false}
 ready := object.union(e2e, {"exit_checklist": checklist(true, evidence), "exit_checklist_passed": true})
 sized := object.union(flags, {dynamic: "true", leverage: "true"})
 automatic := object.union(ready, {"stage": "AUTOMATIC_SIZING", "scanner_entry_max_qty": null, "launch_flags": object.filter(sized, {control, micro, dynamic, leverage})})
-current := {"unit": launch(flags), "live_up": launch(flags), "base_manifest": e2e, "head_manifest": e2e, "previous_unit": launch(flags), "previous_live_up": launch(flags), "previous_manifest": e2e, "changed_paths": []}
-exit_pr := object.union(current, {"unit": launch(sized), "live_up": launch(sized), "head_manifest": automatic, "base_manifest": ready, "previous_manifest": ready, "changed_paths": [policy.unit_path, "justfile", policy.manifest_path]})
+current := {"unit": launchers(flags).unit, "live_up": launchers(flags).live_up, "base_manifest": e2e, "head_manifest": e2e, "previous_unit": launchers(flags).unit, "previous_live_up": launchers(flags).live_up, "previous_manifest": e2e, "changed_paths": []}
+exit_pr := object.union(current, {"unit": launchers(sized).unit, "live_up": launchers(sized).live_up, "head_manifest": automatic, "base_manifest": ready, "previous_manifest": ready, "changed_paths": [policy.unit_path, "justfile", policy.manifest_path]})
 
 violations(i) := result if result := policy.deny with input as i
 
@@ -58,18 +63,18 @@ test_stage_switches[fixture][mutation] if {
 		"micro false": {micro: "false"},
 	}
 	governed := object.union(pr.head_manifest.launch_flags, patch)
-	text := launch(object.union(flags, governed))
+	launches := launchers(object.union(flags, governed))
 	head := object.union(pr.head_manifest, {"launch_flags": governed})
-	violations(object.union(pr, {"unit": text, "live_up": text, "head_manifest": head})) == {manifest_error}
+	violations(object.union(pr, object.union(launches, {"head_manifest": head}))) == {manifest_error}
 }
 
 test_flags_for_the_other_stage[fixture] if {
 	some fixture, pr in fixtures
 	opposite := {"E2E": sized, "promoted": flags}[fixture]
 	governed := object.filter(opposite, object.keys(e2e.launch_flags))
-	text := launch(opposite)
+	launches := launchers(opposite)
 	head := object.union(pr.head_manifest, {"launch_flags": governed})
-	manifest_error in violations(object.union(pr, {"unit": text, "live_up": text, "head_manifest": head}))
+	manifest_error in violations(object.union(pr, object.union(launches, {"head_manifest": head})))
 }
 
 test_missing_launch_flag[fixture][name] if {
@@ -109,6 +114,94 @@ test_operator_comment_mentions_assignment[path] if {
 	violations(object.union(current, {path: text})) == set()
 }
 
+surface_errors := {"unit": unit_error, "live_up": recipe_error}
+
+test_different_executable[fixture][path][word] if {
+	some fixture, pr in fixtures
+	some path, err in surface_errors
+	some word in ({`"/bin/echo"`, interpreters.unit, interpreters.live_up} - {interpreters[path]})
+	text := replace(pr[path], interpreters[path], word)
+	err in violations(object.union(pr, {path: text}))
+}
+
+# Keep the legal launch intact. Either the extra fnox invocation or its
+# extra governed assignment must invalidate this surface, even after promotion.
+decoy_commands := {
+	"absolute fnox": "/usr/bin/fnox",
+	"nice": "nice -n 5 fnox",
+	"nohup": "nohup fnox",
+	"exec -a": "exec -a name fnox",
+	"command fnox": "command fnox",
+	"sh -c": "sh -c 'fnox",
+}
+
+test_decoy_launch[fixture][path][wrapper][position] if {
+	some fixture, pr in fixtures
+	some path, err in surface_errors
+	some wrapper, command in decoy_commands
+	args := trim_prefix(pr[path], "exec fnox")
+	enabled := replace(args, concat("", [dynamic, "=false"]), concat("", [dynamic, "=true"]))
+	line := concat("", [command, enabled, object.get({"sh -c": "'"}, wrapper, "")])
+	some position, lines in {"before": [line, pr[path]], "after": [pr[path], line]}
+	policy.deny[err] with input as object.union(pr, {path: concat("\n", lines)})
+}
+
+test_hidden_assignment[fixture][path][form] if {
+	some fixture, pr in fixtures
+	some path, err in surface_errors
+	some form, word in {
+		"IFS": concat("", ["X=${IFS}", dynamic, "=true"]),
+		"shell variable": "X=$extra",
+	}
+
+	# A shell variable can come from the caller. Its value must never become a
+	# second env argument, regardless of whether its definition is visible.
+	text := replace(pr[path], prefix, concat("", [prefix, word, " "]))
+	err in violations(object.union(pr, {path: text}))
+}
+
+test_hidden_assignment_through_local_variable[fixture][path] if {
+	some fixture, pr in fixtures
+	some path, err in surface_errors
+	definition := sprintf(`extra=${IFS}%s=true;`, [dynamic])
+	text := replace(pr[path], prefix, concat("", [prefix, "X=$extra "]))
+	err in violations(object.union(pr, {path: concat("\n", [definition, text])}))
+}
+
+test_systemd_escaped_space_assignment[fixture] if {
+	some fixture, pr in fixtures
+	word := sprintf(`X=\s%s=true`, [dynamic])
+	text := replace(pr.unit, prefix, concat("", [prefix, word, " "]))
+	unit_error in violations(object.union(pr, {"unit": text}))
+}
+
+test_env_before_fnox_cannot_split[fixture][path] if {
+	some fixture, pr in fixtures
+	some path, err in surface_errors
+	text := replace(pr[path], "exec fnox", "exec env X=$extra fnox")
+	err in violations(object.union(pr, {path: text}))
+}
+
+test_recipe_trailing_operator_comment[fixture] if {
+	some fixture, pr in fixtures
+	note := concat("", [" # operator note: ", dynamic, "=true and fnox exec"])
+	text := concat("", [pr.live_up, note])
+	violations(object.union(pr, {"live_up": text})) == set()
+}
+
+test_recipe_comment_boundaries[fixture] if {
+	some fixture, pr in fixtures
+	assignment := concat("", [dynamic, "=true"])
+
+	# A quoted hash is an argument. A comment ending in a backslash cannot
+	# absorb an active assignment on the next physical line.
+	quoted := sprintf(`%s " # %s"`, [pr.live_up, assignment])
+	following := sprintf("%s # operator note \\\nexport %s", [pr.live_up, assignment])
+	every text in [quoted, following] {
+		recipe_error in violations(object.union(pr, {"live_up": text}))
+	}
+}
+
 test_assignment_after_launch[path] if {
 	some path, err in {"unit": unit_error, "live_up": recipe_error}
 	text := concat("\n", [current[path], "    export TIER0_LIVE_MICRO_1SHARE_ENABLED=true"])
@@ -143,26 +236,26 @@ test_systemd_command_closing_quote if {
 	unit_error in violations(object.union(current, {"unit": command}))
 }
 
-test_one_assignment_after_single_prefix[case] if {
+test_one_assignment_after_single_prefix[path][case] if {
+	some path, err in {"unit": unit_error, "live_up": recipe_error}
 	target := concat("", [dynamic, "=false"])
 	some case, text in {
-		"quoted_value_duplicate": replace(current.unit, target, concat(" ", [target, concat("", [dynamic, "=\"true\""])])),
-		"quoted_word_duplicate": replace(current.unit, target, concat(" ", [target, concat("", ["'", dynamic, "=true'"])])),
-		"environment_directive": concat("\n", [concat("", ["Environment=", dynamic, "=true"]), current.unit]),
-		"earlier_assignment": concat("\n", [target, current.unit]),
-		"outside_only": concat("\n", [target, replace(current.unit, target, "")]),
-		"unlisted_after_prefix": replace(current.unit, target, concat(" ", [target, "TIER0_LIVE_EXTRA=true"])),
-		"unlisted_environment": concat("\n", ["Environment=TIER0_LIVE_EXTRA=false", current.unit]),
-		"missing_flag": replace(current.unit, target, ""),
-		"after_runner": concat("", [replace(current.unit, target, ""), " ", target]),
-		"second_fnox": concat("\n", [current.unit, "fnox  exec --profile live"]),
-		"different_profile": replace(current.unit, "--profile live", "--profile paper"),
-		"non_assignment_argv": replace(current.unit, target, concat(" ", ["/bin/env", target])),
-		"missing_runner": replace(current.unit, runner, ""),
-		"wrong_runner_module": replace(current.unit, "tier0_sota.live.runner", "other.module"),
+		"quoted_value_duplicate": replace(current[path], target, concat(" ", [target, concat("", [dynamic, "=\"true\""])])),
+		"quoted_word_duplicate": replace(current[path], target, concat(" ", [target, concat("", ["'", dynamic, "=true'"])])),
+		"environment_directive": concat("\n", [concat("", ["Environment=", dynamic, "=true"]), current[path]]),
+		"earlier_assignment": concat("\n", [target, current[path]]),
+		"outside_only": concat("\n", [target, replace(current[path], target, "")]),
+		"unlisted_after_prefix": replace(current[path], target, concat(" ", [target, "TIER0_LIVE_EXTRA=true"])),
+		"unlisted_environment": concat("\n", ["Environment=TIER0_LIVE_EXTRA=false", current[path]]),
+		"missing_flag": replace(current[path], target, ""),
+		"after_runner": concat("", [replace(current[path], target, ""), " ", target]),
+		"second_fnox": concat("\n", [current[path], "fnox  exec --profile live"]),
+		"different_profile": replace(current[path], "--profile live", "--profile paper"),
+		"non_assignment_argv": replace(current[path], target, concat(" ", ["/bin/env", target])),
+		"missing_runner": replace(current[path], runner, ""),
+		"wrong_runner_module": replace(current[path], "tier0_sota.live.runner", "other.module"),
 	}
-	unit_error in violations(object.union(current, {"unit": text}))
-	recipe_error in violations(object.union(current, {"live_up": text}))
+	err in violations(object.union(current, {path: text}))
 }
 
 test_quoted_literal_and_line_continuation if {
@@ -171,30 +264,30 @@ test_quoted_literal_and_line_continuation if {
 }
 
 test_launch_paths_must_agree if {
-	"unit and live-up flags differ" in violations(object.union(current, {"unit": launch(object.union(flags, {cap: "0.1"}))}))
+	"unit and live-up flags differ" in violations(object.union(current, {"unit": launchers(object.union(flags, {cap: "0.1"})).unit}))
 }
 
 test_disallowed_switches[name] if {
 	some name in {dynamic, leverage, micro}
-	text := launch(object.union(flags, {name: "maybe"}))
-	sprintf("%s must be true or false", [name]) in violations(object.union(current, {"unit": text, "live_up": text}))
+	launches := launchers(object.union(flags, {name: "maybe"}))
+	sprintf("%s must be true or false", [name]) in violations(object.union(current, launches))
 }
 
 test_live_execution_stays_off if {
-	text := launch(object.union(flags, {control: "true"}))
-	"LIVE_EXECUTION_ENABLED must be false" in violations(object.union(current, {"unit": text, "live_up": text}))
+	launches := launchers(object.union(flags, {control: "true"}))
+	"LIVE_EXECUTION_ENABLED must be false" in violations(object.union(current, launches))
 }
 
 test_caps[name][value] if {
 	some name, limit in {cap: 0.20, risk: 0.0050, portfolio: 0.60}
 	some value in ["0", "-0.01", sprintf("%v", [limit + 0.0001]), "bogus"]
-	text := launch(object.union(flags, {name: value}))
-	sprintf("%s must be positive and at most %v", [name, limit]) in violations(object.union(current, {"unit": text, "live_up": text}))
+	launches := launchers(object.union(flags, {name: value}))
+	sprintf("%s must be positive and at most %v", [name, limit]) in violations(object.union(current, launches))
 }
 
 test_smaller_caps_pass if {
-	text := launch(object.union(flags, {cap: ".01", risk: "1e-4", portfolio: "+0.10"}))
-	violations(object.union(current, {"unit": text, "live_up": text})) == set()
+	launches := launchers(object.union(flags, {cap: ".01", risk: "1e-4", portfolio: "+0.10"}))
+	violations(object.union(current, launches)) == set()
 }
 
 test_only_evidenced_base_authorizes_sizing[case] if {
