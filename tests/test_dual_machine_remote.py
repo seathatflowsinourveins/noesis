@@ -438,6 +438,7 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
     tmp_path: Path,
 ) -> None:
     """Workstation guard blocks mount traversal, retains numbered pytest dirs, prunes dangling."""
+    import json
     import stat
     import time
 
@@ -455,8 +456,9 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
     assert "-xdev" in pytest_line
     assert "-mmin +10" in pytest_line
     assert '[ -e "$$p/.lock" ] || [ -e "$$p.lock" ]' in pytest_line
-    assert 'realpath -m -- "$$p"' in pytest_line
-    assert "findmnt -rn -o TARGET" in pytest_line
+    assert "findmnt --json --list -o TARGET" in pytest_line
+    assert "findmnt -rn" not in pytest_line
+    assert "os.path.realpath" in pytest_line
     assert 'rm -rf --one-file-system -- "$$p"' in pytest_line
     numbered_part = pytest_line.split('name "pytest-[0-9]*"', 1)[1]
     assert "rm -rf" not in numbered_part
@@ -476,8 +478,9 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
     assert "-a" not in prune_lines[0]
     assert "--all" not in prune_lines[0]
 
-    # Behavioral regression: mounted subtree under garbage-* is never chmod'd or deleted,
-    # while aged unlocked garbage-* without mounts IS cleaned and fresh (<10m) is preserved.
+    # Behavioral regression: mounted candidates (including spaces in dir names, exact & descendant
+    # mounts) and inventory errors fail closed without chmod/delete, while aged unlocked unmounted
+    # garbage-* (including spaces) IS cleaned and fresh (<10m) / locked dirs are preserved.
     if os.name != "nt" and shutil.which("bash") is not None:
         m_cmd = re.search(r"/usr/bin/bash -c '(.*)'$", pytest_line)
         assert m_cmd is not None
@@ -492,22 +495,49 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
         sentinel.write_text("do-not-touch", encoding="utf-8")
         sentinel.chmod(0o444)
 
+        spaced_exact = scratch / "garbage-exact space"
+        spaced_exact.mkdir()
+        spaced_exact_sentinel = spaced_exact / "sentinel.txt"
+        spaced_exact_sentinel.write_text("exact-space-sentinel", encoding="utf-8")
+        spaced_exact_sentinel.chmod(0o444)
+
+        spaced_nested = scratch / "garbage-nested space"
+        spaced_nested_mnt = spaced_nested / "sub dir"
+        spaced_nested_mnt.mkdir(parents=True)
+        spaced_nested_sentinel = spaced_nested_mnt / "sentinel.txt"
+        spaced_nested_sentinel.write_text("nested-space-sentinel", encoding="utf-8")
+        spaced_nested_sentinel.chmod(0o444)
+
         clean_old = scratch / "garbage-clean"
         clean_old.mkdir()
+        clean_spaced = scratch / "garbage-clean space"
+        clean_spaced.mkdir()
         fresh_dir = scratch / "garbage-fresh"
         fresh_dir.mkdir()
         locked_dir = scratch / "garbage-locked"
         locked_dir.mkdir()
         (locked_dir / ".lock").write_text("locked", encoding="utf-8")
         old_ts = time.time() - 3 * 3600
-        for p in (mounted_dir, clean_old, locked_dir):
+        for p in (mounted_dir, spaced_exact, spaced_nested, clean_old, clean_spaced, locked_dir):
             os.utime(p, (old_ts, old_ts))
 
         fake_bin = tmp_path / "fake-bin"
         fake_bin.mkdir()
         fake_findmnt = fake_bin / "findmnt"
+        payload = json.dumps(
+            {
+                "filesystems": [
+                    {"target": "/"},
+                    {"target": str(nested_mnt.resolve())},
+                    {"target": str(spaced_exact.resolve())},
+                    {"target": str(spaced_nested_mnt.resolve())},
+                ]
+            }
+        )
+        payload_file = tmp_path / "findmnt-payload.json"
+        payload_file.write_text(payload, encoding="utf-8")
         fake_findmnt.write_text(
-            f"#!/usr/bin/env bash\nprintf '%s\\n' '{nested_mnt.resolve()}'\n",
+            f'#!/usr/bin/env bash\ncat "{payload_file}"\n',
             encoding="utf-8",
         )
         fake_findmnt.chmod(0o755)
@@ -520,15 +550,51 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
             text=True,
             check=True,
         )
-        assert "pytest_garbage_pruned=1" in res.stdout
-        assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "do-not-touch"
-        assert stat.S_IMODE(sentinel.stat().st_mode) == 0o444
+        assert "pytest_garbage_pruned=2" in res.stdout
+        for s_path, expected_text in (
+            (sentinel, "do-not-touch"),
+            (spaced_exact_sentinel, "exact-space-sentinel"),
+            (spaced_nested_sentinel, "nested-space-sentinel"),
+        ):
+            assert s_path.is_file() and s_path.read_text(encoding="utf-8") == expected_text
+            assert stat.S_IMODE(s_path.stat().st_mode) == 0o444
         assert not clean_old.exists()
+        assert not clean_spaced.exists()
         assert fresh_dir.is_dir()
         assert locked_dir.is_dir()
 
+        # Fail-closed regression: nonzero findmnt exit, invalid JSON, or missing filesystems
+        # list must never chmod or delete aged unmounted candidates.
+        failclosed_dir = scratch / "garbage-failclosed space"
+        failclosed_dir.mkdir()
+        failclosed_sentinel = failclosed_dir / "sentinel.txt"
+        failclosed_sentinel.write_text("retain-on-error", encoding="utf-8")
+        failclosed_sentinel.chmod(0o444)
+        os.utime(failclosed_dir, (old_ts, old_ts))
+
+        for shim_body in (
+            'printf \'{"filesystems":[{"target":"/"}]}\\n\'; exit 1',
+            "printf '{not-valid-json\\n'",
+            "printf '{\"not_filesystems\":[]}\\n'",
+            "printf '{\"filesystems\":[]}\\n'",
+        ):
+            fake_findmnt.write_text(f"#!/usr/bin/env bash\n{shim_body}\n", encoding="utf-8")
+            fake_findmnt.chmod(0o755)
+            fc_res = subprocess.run(
+                ["/usr/bin/bash", "-c", patched_cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "pytest_garbage_pruned=0" in fc_res.stdout
+            assert failclosed_sentinel.is_file()
+            assert failclosed_sentinel.read_text(encoding="utf-8") == "retain-on-error"
+            assert stat.S_IMODE(failclosed_sentinel.stat().st_mode) == 0o444
+
         # When unprivileged mount namespaces are enabled (WSL2 host / Linux CI), also verify
-        # against a real kernel tmpfs mount beneath garbage-* using real findmnt.
+        # against real kernel exact tmpfs, descendant tmpfs, and descendant bind mounts on
+        # candidate directories containing spaces using real findmnt --json.
         unshare_bin = shutil.which("unshare")
         if unshare_bin is not None:
             ns_probe = subprocess.run(
@@ -550,22 +616,47 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
             if ns_probe.returncode == 0:
                 real_root = tmp_path / "pytest-real-mount-probe"
                 real_root.mkdir()
+                bind_src = tmp_path / "pytest-bind-src"
+                bind_src.mkdir()
+                (bind_src / "sentinel.txt").write_text("bind-sentinel", encoding="utf-8")
+                (bind_src / "sentinel.txt").chmod(0o444)
                 real_cmd = guard_script.replace(
                     'd="/tmp/pytest-of-$(id -un)"',
                     f'd="{real_root}"',  # noqa: S108
                 )
                 ns_script = (
-                    f'set -euo pipefail; root="{real_root}"; '
-                    'mkdir -p "$root/garbage-mounted/mnt" "$root/garbage-clean"; '
-                    'mount -t tmpfs -o size=1m tmpfs "$root/garbage-mounted/mnt"; '
-                    'printf "mounted-sentinel" > "$root/garbage-mounted/mnt/sentinel.txt"; '
-                    'chmod 0444 "$root/garbage-mounted/mnt/sentinel.txt"; '
-                    'touch -d "3 hours ago" "$root/garbage-mounted" "$root/garbage-clean"; '
+                    f'set -euo pipefail; root="{real_root}"; bsrc="{bind_src}"; '
+                    'mkdir -p "$root/garbage-exact space" '
+                    '"$root/garbage-nested space/sub dir" '
+                    '"$root/garbage-bind space/bind dir" '
+                    '"$root/garbage-clean space" '
+                    '"$root/garbage-clean"; '
+                    'mount -t tmpfs -o size=1m tmpfs "$root/garbage-exact space"; '
+                    'printf "exact-tmpfs" > "$root/garbage-exact space/sentinel.txt"; '
+                    'chmod 0444 "$root/garbage-exact space/sentinel.txt"; '
+                    'mount -t tmpfs -o size=1m tmpfs "$root/garbage-nested space/sub dir"; '
+                    'printf "nested-tmpfs" > "$root/garbage-nested space/sub dir/sentinel.txt"; '
+                    'chmod 0444 "$root/garbage-nested space/sub dir/sentinel.txt"; '
+                    'mount --bind "$bsrc" "$root/garbage-bind space/bind dir"; '
+                    'touch -d "3 hours ago" "$root/garbage-exact space" '
+                    '"$root/garbage-nested space" "$root/garbage-bind space" '
+                    '"$root/garbage-clean space" "$root/garbage-clean"; '
                     f"{real_cmd}; "
-                    'test -f "$root/garbage-mounted/mnt/sentinel.txt"; '
-                    'test "$(stat -c %a "$root/garbage-mounted/mnt/sentinel.txt")" = "444"; '
+                    'test "$(cat "$root/garbage-exact space/sentinel.txt")" = "exact-tmpfs"; '
+                    'test "$(stat -c %a "$root/garbage-exact space/sentinel.txt")" = "444"; '
+                    'test "$(cat "$root/garbage-nested space/sub dir/sentinel.txt")" '
+                    '= "nested-tmpfs"; '
+                    'test "$(stat -c %a "$root/garbage-nested space/sub dir/sentinel.txt")" '
+                    '= "444"; '
+                    'test "$(cat "$root/garbage-bind space/bind dir/sentinel.txt")" '
+                    '= "bind-sentinel"; '
+                    'test "$(stat -c %a "$root/garbage-bind space/bind dir/sentinel.txt")" '
+                    '= "444"; '
+                    'test ! -e "$root/garbage-clean space"; '
                     'test ! -e "$root/garbage-clean"; '
-                    'umount "$root/garbage-mounted/mnt"'
+                    'umount "$root/garbage-bind space/bind dir"; '
+                    'umount "$root/garbage-nested space/sub dir"; '
+                    'umount "$root/garbage-exact space"'
                 )
                 ns_res = subprocess.run(
                     [
@@ -583,7 +674,7 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
                     text=True,
                     check=True,
                 )
-                assert "pytest_garbage_pruned=1" in ns_res.stdout
+                assert "pytest_garbage_pruned=2" in ns_res.stdout
 
 
 def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -> None:
@@ -783,12 +874,13 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
         ]
         == 1
     )
-    assert (
-        build_duckdb_config(
-            {"TIER0_DUCKDB_THREADS": "\uff13", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
-        )["threads"]
-        == 2
-    )
+    for bad_threads in ("\uff12", "\uff13", "0" * 4300 + "2"):
+        assert (
+            build_duckdb_config(
+                {"TIER0_DUCKDB_THREADS": bad_threads, "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
+            )["threads"]
+            == 2
+        ), bad_threads
 
     # Exercise the ACTUAL production query cell end-to-end with bounded & sentinel env overrides.
     tmp_live = tmp_path / "duckdb-tmp-live"
@@ -816,6 +908,18 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     assert row["e"] == [False]
     assert row["am"] == ["read_only"]
     assert row["lc"] == [True]
+
+    # Overlength ASCII thread string (4,301 digits) cleanly falls back to 2 threads in query cell.
+    monkeypatch.setenv("TIER0_DUCKDB_THREADS", "0" * 4300 + "2")
+    query_cell(
+        build_duckdb_config,
+        catalog_picker,
+        mod_duckdb,
+        mod_mo,
+        _FakeControl(settings_sql),
+        mod_ui_dir,
+    )
+    assert captured_tables[-1].to_pydict()["t"] == [2]
 
     # Standalone sentinel & full-width Unicode overrides (-1, 8GB, ６４MB) stay bounded at 512MB.
     for sentinel in ("-1", "8GB", "\uff16\uff14MB"):

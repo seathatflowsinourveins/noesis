@@ -50,7 +50,12 @@ def _():
         """Build bounded, read-only-safe DuckDB config from environment."""
         source = os.environ if env is None else env
         raw_threads = source.get("TIER0_DUCKDB_THREADS", "2").strip()
-        threads = int(raw_threads) if raw_threads.isascii() and raw_threads.isdigit() else 2
+        threads = 2
+        if raw_threads.isascii() and raw_threads.isdigit():
+            try:
+                threads = int(raw_threads)
+            except ValueError:
+                threads = 2
         threads = max(1, min(threads, 4))
         memory_limit = _sanitize_memory_limit(source.get("TIER0_DUCKDB_MEMORY_LIMIT", ""))
         raw_temp_dir = source.get("DUCKDB_TEMP_DIRECTORY", "").strip()
