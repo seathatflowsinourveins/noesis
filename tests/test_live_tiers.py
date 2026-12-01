@@ -4055,14 +4055,18 @@ def _own_replace_layout(
     """100 shares adopted at 100 in regular hours; the guard tracks a stop for part of them.
 
     ``harness_part``: an owner stop for 40 far behind, so the coverage pass attaches the
-    harness's own stop for the other 60. ``owner_part``: the ruling's scale-out, an owner stop
-    for 50 at 99.90 and a limit for 50, restored cold.
+    harness's own stop for the other 60. ``owner_added``: an owner stop for all 100 far behind;
+    the owner then buys 50 more, the coverage pass attaches the harness's stop for those, and
+    the guard tracks the owner's stop for 100 of 150. ``owner_part``: the ruling's scale-out, an
+    owner stop for 50 at 99.90 and a limit for 50, restored cold.
     """
     sim = _live_sim(session="RTH")
     sim.set_price("NVDA", "100")
     sim.open_position("NVDA", 100 if side == "LONG" else -100, "100")
     if layout == "harness_part":
         sim.submit_order(_owner_stop("NVDA", side, _mirrored("98.00", side), qty=40))
+    elif layout == "owner_added":
+        sim.submit_order(_owner_stop("NVDA", side, _mirrored("98.00", side), qty=100))
     else:
         sim.submit_order(_owner_stop("NVDA", side, _mirrored("99.90", side), qty=50))
         sim.submit_order(_owner_limit(side, 50))
@@ -4071,12 +4075,17 @@ def _own_replace_layout(
     if layout == "harness_part":
         _cover(farm, {"NVDA": guard}, "RTH")
         held = 60
+    elif layout == "owner_added":
+        sim.open_position("NVDA", 50 if side == "LONG" else -50, "100")
+        for _ in range(2):  # attach the harness's stop for 50, then link the largest stop
+            _cover(farm, {"NVDA": guard}, "RTH")
+        held = 100
     else:
         sim.set_price("NVDA", _mirrored("100.05", side))
         guard = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
         held = 50
     assert execution._is_harness_stop(guard.child) == (layout == "harness_part")
-    assert Decimal(str(guard.child.qty)) == held
+    assert Decimal(str(guard.child.qty)) == held < abs(_position_qty(sim, "NVDA"))
     return sim, farm, guard
 
 
@@ -4100,6 +4109,31 @@ def test_own_stop_replace_for_part_of_the_shares_is_sent_once(
         clock.print_at(sim, _mirrored("100.30", side), spacing, guard, twin)
     desired = twin.stop
     assert _replace_prices(sim) == [desired]
+    assert guard.stop == desired == Decimal(str(sim.inspect_order(guard.child.id).stop_price))
+    assert not guard.triggered
+    assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("layout", ["harness_part", "owner_added"])
+def test_coverage_pass_relinking_the_guard_own_replace_takes_its_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, side: str
+) -> None:
+    # Prints 2 s apart, as for a quiet symbol, with the coverage pass (every 2 s) between them.
+    # Once the broker confirms the guard's own replace, the pass links the successor before any
+    # print reads it. Its price is the guard's own, so the link takes it, as on main: each price
+    # is sent once, never looser, and the guard's stop ends at its own desired.
+    clock = _PrintClock(monkeypatch)
+    sim, farm, guard = _own_replace_layout(tmp_path, side, layout)
+    twin = _own_ratchet_twin(farm, _broker_positions(sim), monkeypatch)
+    sim.reset_call_log()
+    for raw in ("100.10", "100.20", *["100.30"] * 10):
+        clock.print_at(sim, _mirrored(raw, side), 1.0, guard, twin)
+        clock.advance(sim, 1.0)
+        _cover(farm, {"NVDA": guard}, "RTH")
+    desired = twin.stop
+    prices = _replace_prices(sim)
+    assert prices == sorted(set(prices), reverse=side == "SHORT") and prices[-1] == desired
     assert guard.stop == desired == Decimal(str(sim.inspect_order(guard.child.id).stop_price))
     assert not guard.triggered
     assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
