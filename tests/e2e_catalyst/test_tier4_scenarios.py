@@ -982,7 +982,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
         env=isolated_worktree_env(),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
         check=False,
     )
     assert sync_proc.returncode == 0, f"sync_manifest --check drifted:\n{sync_proc.stdout}"

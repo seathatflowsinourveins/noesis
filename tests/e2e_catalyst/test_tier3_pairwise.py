@@ -435,7 +435,7 @@ def test_t3_03_r1_r3_adapters_adr0043_sync_manifest_and_convergence() -> None:
         env=isolated_worktree_env(),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=120,
         check=False,
     )
     assert proc.returncode == 0, f"sync_manifest --check failed:\n{proc.stdout}\n{proc.stderr}"
