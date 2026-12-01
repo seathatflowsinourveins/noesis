@@ -357,11 +357,20 @@ def extract_rpm_activity_breakdown_60s(
     per_acct = rpm_map.get("per_account")
     exit_reserve_remaining = 0
     if isinstance(per_acct, Mapping) and per_acct:
-        for info in per_acct.values():
+        for account, info in per_acct.items():
             if not isinstance(info, Mapping):
                 continue
-            max_rpm = int(info.get("max_rpm") or 1000)
-            exit_res = int(info.get("exit_reserve_rpm") or (300 if max_rpm >= 3000 else 100))
+            live = account == "ALPACA_LIVE1"
+            profile = eng.EXECUTION_VENUE_PROFILES[eng.LIVE_TIERED_VENUE_ID]
+            max_rpm = int(info.get("max_rpm") or (profile.max_rpm if live else 1000))
+            exit_res = int(
+                info.get("exit_reserve_rpm")
+                or (
+                    math.ceil(max_rpm * profile.min_exit_reserve_fraction)
+                    if live
+                    else (300 if max_rpm >= 3000 else 100)
+                )
+            )
             used = int(info.get("used_rpm_60s") or 0)
             exit_reserve_remaining += min(exit_res, max(0, max_rpm - used))
     else:

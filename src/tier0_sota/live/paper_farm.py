@@ -17,11 +17,12 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -4755,6 +4756,33 @@ LIVE_ORDER_LIMIT_OF_RECORD = 200
 LIVE_ENTRY_REPEG_SECS = 3.0
 
 
+class LaneRateDeferred(OSError):
+    """No request was dispatched: the local rolling-window limit was reached."""
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveTradingReads:
+    """Read-only SDK view. Each hop, including helper lookups, pays on invocation."""
+
+    lane: AlpacaPaperLane
+    is_exit: bool
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name not in {
+            "get_clock",
+            "get_asset",
+            "get_account",
+            "get_all_positions",
+            "get_open_position",
+            "get_orders",
+            "get_order_by_id",
+            "get_order_by_client_id",
+        }:
+            raise AttributeError(name)
+        method = getattr(self.lane.trading_client, name)
+        return partial(self.lane.broker_read, method, is_exit=self.is_exit)
+
+
 @dataclass(frozen=True, slots=True)
 class _TradingResponse:
     method: str
@@ -4798,9 +4826,13 @@ def resolve_effective_rpm_governor(
         configured_max_rpm,
         LIVE_ORDER_LIMIT_OF_RECORD if live else (paper_limit or configured_max_rpm),
     )
-    exit_reserve_rpm = max(
-        int(math.ceil(effective_max_rpm * 0.10)),
-        20 if effective_max_rpm <= 200 else 100,
+    exit_reserve_rpm = (
+        rb.exit_reserve_rpm
+        if live
+        else max(
+            int(math.ceil(effective_max_rpm * 0.10)),
+            20 if effective_max_rpm <= 200 else 100,
+        )
     )
     remaining_total_rpm = max(0, effective_max_rpm - used_rpm_60s)
     remaining = obs_rem if live else paper_rem
@@ -4832,6 +4864,18 @@ def resolve_effective_rpm_governor(
         nbbo_poll_symbols = 12
         allow_subsec = False
     return {
+        **(
+            {
+                "producer_shares": dict(eng.LIVE_KEY_RPM_SHARES)
+                | {
+                    "total_allocated": sum(eng.LIVE_KEY_RPM_SHARES.values()),
+                    "headroom_margin": LIVE_ORDER_LIMIT_OF_RECORD
+                    - sum(eng.LIVE_KEY_RPM_SHARES.values()),
+                }
+            }
+            if live
+            else {}
+        ),
         "configured_max_rpm": configured_max_rpm,
         "observed_broker_ratelimit_limit": obs_limit,
         "observed_broker_ratelimit_remaining": obs_rem,
@@ -4874,7 +4918,7 @@ class AlpacaPaperLane:
     start_equity: Decimal = Decimal("100000")
     rate_budget: rk.ProtectiveExitRateBudget = field(default_factory=_default_alpaca_rate_budget)
     breaker: rk.DailyDrawdownBreaker = field(init=False)
-    _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _budget_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _batch_conn: duckdb.DuckDBPyConnection | None = field(default=None, init=False, repr=False)
     _breaker_day_et: date | None = field(default=None, init=False)
     _interim: _InterimEquity | None = field(default=None, init=False)
@@ -5045,6 +5089,43 @@ class AlpacaPaperLane:
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
         self._attach_ratelimit_header_hook()
 
+    def mutation_capacity(self, now_s: float, *, is_exit: bool) -> bool:
+        """Live: preview only; the mutation choke point pays after authorization.
+
+        Paper retains its historical call-site admissions. Callers already holding
+        the budget lock may also use this method (live accounting is reentrant).
+        """
+        if self.paper_only:
+            return self.rate_budget.try_consume(now_s, is_exit=is_exit)
+        return self.live_capacity(is_exit=is_exit)
+
+    def live_capacity(self, *, is_exit: bool, slots: int = 1) -> bool:
+        with self._budget_lock:
+            rb = self.rate_budget
+            cutoff = time.time() - 60
+            used = sum(ts > cutoff for ts in rb._timestamps)
+            limit = rb.max_rpm if is_exit else rb.max_rpm - rb.exit_reserve_rpm
+            return used + slots <= limit
+
+    def _admit_live_wire(self, *, is_exit: bool, read: bool = False) -> None:
+        if self.paper_only:
+            return
+        with self._budget_lock:
+            if self.rate_budget.try_consume(time.time(), is_exit=is_exit):
+                return
+            if read:
+                self.counters["reads_deferred_total"] = (
+                    self.counters.get("reads_deferred_total", 0) + 1
+                )
+        raise LaneRateDeferred("DEFERRED_RATE_BUDGET")
+
+    def trading_reads(self, *, is_exit: bool = False) -> Any:
+        return self.trading_client if self.paper_only else _LiveTradingReads(self, is_exit)
+
+    def broker_read(self, read: Callable[..., Any], *args: Any, is_exit: bool = False) -> Any:
+        self._admit_live_wire(is_exit=is_exit, read=True)
+        return read(*args)
+
     def _init_live_lane(self) -> None:
         """``paper_only=False`` path: live lane account, tiered venue and live client, or refuse.
 
@@ -5069,6 +5150,8 @@ class AlpacaPaperLane:
             eng.validate_venue_order_capability(
                 self.venue_profile, intent="PROTECTIVE", requested_rpm=self.rate_budget.max_rpm
             )
+        elif self.rate_budget.exit_reserve_fraction < prof.min_exit_reserve_fraction:
+            raise ValueError("Live rate budget below venue exit reserve fraction")
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
         self._attach_ratelimit_header_hook()
 
@@ -5334,10 +5417,13 @@ class AlpacaPaperLane:
             symbol_quality_tier=symbol_quality_tier,
         )
         try:
+            self._admit_live_wire(is_exit=intent == "PROTECTIVE")
             self.broker_mutation_attempts += 1
             return self.trading_client.submit_order(request)
-        except APIError as exc:
-            if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
+        except (APIError, LaneRateDeferred) as exc:
+            code = _entry_refusal_http(exc) if isinstance(exc, APIError) else None
+            deferred = isinstance(exc, LaneRateDeferred)
+            if journaled_entry and intent in _ENTRY_INTENTS and (deferred or code):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
                 with (
@@ -5350,13 +5436,18 @@ class AlpacaPaperLane:
                         "close_cause=? WHERE client_order_id=? AND symbol=? "
                         "AND closed_at IS NULL RETURNING symbol",
                         [
-                            f"{_ENTRY_REJECT_CAUSE_PREFIX}{code}",
+                            "ENTRY_DEFERRED_RATE_BUDGET"
+                            if deferred
+                            else f"{_ENTRY_REJECT_CAUSE_PREFIX}{code}",
                             request.client_order_id,
                             request.symbol,
                         ],
                     ).fetchone()
                 if closed:
                     self.symbol_lock.release(request.symbol, self.account)
+                    if deferred:
+                        self.counters["entry_holds"] = self.counters.get("entry_holds", 0) + 1
+                        raise
                     for key in ("entry_rejected_total", f"entry_rejected_http_{code}"):
                         self.counters[key] = self.counters.get(key, 0) + 1
                     logging.getLogger(__name__).warning(
@@ -5368,16 +5459,25 @@ class AlpacaPaperLane:
             raise
 
     def broker_replace(
-        self, order_id: Any, request: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
+        self,
+        order_id: Any,
+        request: Any,
+        *,
+        intent: eng.VenueOrderIntent = "PROTECTIVE",
+        is_exit: bool = True,
     ) -> Any:
         """Choke point: the only place this lane replaces a working order."""
         self._authorize_broker_mutation(intent)
+        self._admit_live_wire(is_exit=is_exit and intent == "PROTECTIVE")
         self.broker_mutation_attempts += 1
         return self.trading_client.replace_order_by_id(order_id, request)
 
-    def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
+    def broker_cancel(
+        self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE", is_exit: bool = True
+    ) -> Any:
         """Choke point: the only place this lane cancels one order."""
         self._authorize_broker_mutation(intent)
+        self._admit_live_wire(is_exit=is_exit and intent == "PROTECTIVE")
         self.broker_mutation_attempts += 1
         return self.trading_client.cancel_order_by_id(order_id)
 
@@ -5392,8 +5492,10 @@ class AlpacaPaperLane:
         self._authorize_broker_mutation(intent)
         self.broker_mutation_attempts += 1
         try:
+            self._admit_live_wire(is_exit=True)
             canceled = list(self.trading_client.cancel_orders() or ())
         finally:
+            self._admit_live_wire(is_exit=True)
             closed = list(self.trading_client.close_all_positions(cancel_orders=True) or ())
         return canceled, closed
 
@@ -5807,7 +5909,7 @@ class AlpacaPaperLane:
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
         with self._budget_lock:
-            allowed_rpm = self.rate_budget.try_consume(ts_s, is_exit=False)
+            allowed_rpm = self.mutation_capacity(ts_s, is_exit=False)
         if not allowed_rpm:
             self.symbol_lock.release(sym, self.account)
             return None
@@ -5985,14 +6087,16 @@ class AlpacaPaperLane:
         if sup is None or sup.status != "ARMED":
             return None
         self.assert_integrity()
-        parent = self.trading_client.get_order_by_id(broker_order_id)
-        filled = Decimal(str(parent.filled_qty or "0"))
-        if filled <= 0:
-            return None
         trig = _to_finite_decimal(trigger_px, "trigger_px")
         breached = (sup.side == "LONG" and trig <= sup.stop_price) or (
             sup.side == "SHORT" and trig >= sup.stop_price
         )
+        parent = self.broker_read(
+            self.trading_client.get_order_by_id, broker_order_id, is_exit=breached
+        )
+        filled = Decimal(str(parent.filled_qty or "0"))
+        if filled <= 0:
+            return None
         if not breached:
             entry = Decimal(str(parent.filled_avg_price))
             natr_d = max(_DEC_ZERO, _to_finite_decimal(natr_pct, "natr_pct"))
@@ -6042,7 +6146,7 @@ class AlpacaPaperLane:
             return None
         ts_s = now_s if now_s is not None else datetime.now(UTC).timestamp()
         with self._budget_lock:
-            exit_allowed = self.rate_budget.try_consume(ts_s, is_exit=True)
+            exit_allowed = self.mutation_capacity(ts_s, is_exit=True)
         if not exit_allowed:
             return None
         state = str(getattr(parent.status, "value", parent.status))
@@ -6050,7 +6154,7 @@ class AlpacaPaperLane:
             if state != "pending_cancel":
                 self.broker_cancel(broker_order_id, intent="PROTECTIVE")
             return None
-        position = self.trading_client.get_open_position(sup.symbol)
+        position = self.broker_read(self.trading_client.get_open_position, sup.symbol, is_exit=True)
         position_qty = Decimal(str(position.qty))
         if position_qty <= 0 if sup.side == "LONG" else position_qty >= 0:
             return None
@@ -6307,7 +6411,9 @@ class AlpacaPaperLane:
         """Idempotently sync account equity, positions, and SIP-quoted fill TCA."""
         self.assert_integrity()
 
-        acct_obj = self.trading_client.get_account()
+        if not self.paper_only and not self.live_capacity(is_exit=False, slots=3):
+            return {"status": "READ_DEFERRED"}
+        acct_obj = self.broker_read(self.trading_client.get_account)
         equity = Decimal(str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity))
         last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
         live_equity = float(equity)
@@ -6317,10 +6423,11 @@ class AlpacaPaperLane:
             self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
             self.breaker.tripped |= held
 
-        positions = list(self.trading_client.get_all_positions() or ())
+        positions = list(self.broker_read(self.trading_client.get_all_positions) or ())
         closed_orders = list(
-            self.trading_client.get_orders(
-                GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=limit)
+            self.broker_read(
+                self.trading_client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=limit),
             )
             or ()
         )

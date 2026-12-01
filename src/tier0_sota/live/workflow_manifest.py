@@ -326,6 +326,12 @@ class GrandRankingGainProtectV1(BaseModel):
     )
 
 
+_LIVE_PROFILE = eng.EXECUTION_VENUE_PROFILES[eng.LIVE_TIERED_VENUE_ID]
+_LIVE_RESERVE = rk.ProtectiveExitRateBudget(
+    _LIVE_PROFILE.max_rpm, _LIVE_PROFILE.min_exit_reserve_fraction
+).exit_reserve_rpm
+
+
 class DecisionQualityScarcitySummaryV1(BaseModel):
     """Typed fail-closed Decision-Making Quality Under Scarcity summary (ADR-0041)."""
 
@@ -334,9 +340,9 @@ class DecisionQualityScarcitySummaryV1(BaseModel):
     live_active_slots_count: int = Field(default=0, ge=0)
     paper_active_slots_count: int = Field(default=0, ge=0)
     total_active_slots_count: int = Field(default=0, ge=0)
-    live_rpm_budget_max: int = Field(default=1000, ge=0)
-    live_rpm_entry_modify_budget: int = Field(default=900, ge=0)
-    live_rpm_exit_reserve: int = Field(default=100, ge=0)
+    live_rpm_budget_max: int = Field(default=_LIVE_PROFILE.max_rpm, ge=0)
+    live_rpm_entry_modify_budget: int = Field(default=_LIVE_PROFILE.max_rpm - _LIVE_RESERVE, ge=0)
+    live_rpm_exit_reserve: int = Field(default=_LIVE_RESERVE, ge=0)
     live_rpm_used_60s: int | None = Field(default=None, ge=0)
     live_rpm_utilization_pct: float | None = Field(default=None, ge=0.0)
     live_rpm_headroom_per_active_slot: float | None = Field(default=None, ge=0.0)
@@ -800,7 +806,14 @@ def _extract_account_utilization(
         _opt_int(cov_m.get("exit_reserve_rpm")),
         _opt_int(exec_m.get("exit_reserve_rpm")),
         _opt_int(perf_m.get("exit_reserve_rpm")),
-        default=max(0, (max_rpm + 9) // 10) if max_rpm > 0 else 0,
+        default=rk.ProtectiveExitRateBudget(
+            max_rpm,
+            _LIVE_PROFILE.min_exit_reserve_fraction
+            if environment == "LIVE"
+            else rk.MIN_EXIT_RATE_RESERVE_FRACTION,
+        ).exit_reserve_rpm
+        if max_rpm
+        else 0,
     )
     if raw_exit_res < 0 and degraded_reasons is not None:
         degraded_reasons.append(corrupt_reason)

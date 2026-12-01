@@ -89,12 +89,13 @@
       "co_equal_main_harness_rule": true,
       "applied_to_all_future_sessions_and_peers": true,
       "authoritative_adr": "ADR-0041",
-      "primary_objective": "Maximize capital utilization under hard 1,000-RPM broker order scarcity by continuously compounding decision-to-order quality across all future sessions, worktrees, and peer agents.",
+      "primary_objective": "Maximize capital utilization under live 160-RPM lane scarcity by continuously compounding decision-to-order quality across all future sessions, worktrees, and peer agents.",
       "rpm_order_budget_scarcity": {
-        "live_max_rpm": 1000,
-        "active_entry_modify_rpm": 900,
-        "protective_exit_reserve_rpm": 100,
-        "exit_reserve_min_pct": 0.10,
+        "live_key_producer_shares": {"lane": 160, "telemetry": 5, "tv_probes": 5, "total_allocated": 170, "headroom_margin": 30},
+        "live_max_rpm": 160,
+        "active_entry_modify_rpm": 93,
+        "protective_exit_reserve_rpm": 67,
+        "exit_reserve_min_pct": 0.41875,
         "paper_combined_max_rpm": 6000,
         "paper_combined_exit_reserve_rpm": 600,
         "ibkr_paper_max_rpm": 3000
@@ -219,7 +220,7 @@
         "IBKR_PAPER_4002": {"max_rpm": 3000, "max_rps": 50, "exit_reserve_min_pct": 0.10, "paper_only": true},
         "ALPACA_PAPER_1000": {"max_rpm": 1000, "max_rps": 25, "exit_reserve_min_pct": 0.10, "paper_only": true},
         "ALPACA_PAPER_200": {"max_rpm": 200, "max_rps": 10, "exit_reserve_min_pct": 0.10, "paper_only": true},
-        "ALPACA_LIVE_PRO_LINE_1000": {"max_rpm": 1000, "max_rps": 25, "exit_reserve_min_pct": 0.10, "adr_0029_tiers": "tier1_tier2_standing_tier3_merit_and_opt_in_gated", "live_execution_enabled": false}
+        "ALPACA_LIVE_PRO_LINE_1000": {"max_rpm": 160, "max_rps": 25, "exit_reserve_min_pct": 0.41875, "adr_0029_tiers": "tier1_tier2_standing_tier3_merit_and_opt_in_gated", "live_execution_enabled": false}
       },
       "multi_situation_setups": [
         "EARLY_EP_MOMENTUM_BURST",

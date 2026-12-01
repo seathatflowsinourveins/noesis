@@ -992,9 +992,17 @@ def reconcile_fills(lane: AlpacaPaperLane, data: Any = None) -> int:
 
 def _fetch_lane_broker_snapshot(lane: AlpacaPaperLane) -> tuple[Any, list[Any], list[Any]]:
     broker = lane.trading_client
-    account = broker.get_account()
-    positions = broker.get_all_positions()
-    orders = broker.get_orders(GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
+    if (
+        getattr(lane, "environment", None) == "LIVE"
+        and getattr(lane, "rate_budget", None) is not None
+    ):
+        account = lane.broker_read(broker.get_account)
+        positions = lane.broker_read(broker.get_all_positions)
+        orders = lane.broker_read(broker.get_orders, GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
+    else:
+        account = broker.get_account()
+        positions = broker.get_all_positions()
+        orders = broker.get_orders(GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
     return account, positions, orders
 
 

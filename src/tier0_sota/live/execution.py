@@ -68,6 +68,7 @@ from tier0_sota.live.paper_farm import (
     AlpacaPaperLane,
     EntryAuthority,
     ExtendedHoursStopSupervision,
+    LaneRateDeferred,
     PaperFarmCoordinator,
     PaperLaneEntryPlan,
     RouteHold,
@@ -932,9 +933,11 @@ def reconcile_pending_entry_repeg(
             ):
                 repeg.completed = True
                 return "LIVE_QTY_CAP_REFUSED"
-    broker = repeg.lane.trading_client
+    broker = repeg.lane.trading_reads()
     try:
         order = broker.get_order_by_id(repeg.broker_order_id)
+    except LaneRateDeferred:
+        return "RATE_LIMITED"
     except APIError as exc:
         if exc.status_code in (404, 422):
             repeg.completed = True
@@ -969,7 +972,7 @@ def reconcile_pending_entry_repeg(
         PASSIVE_ENTRY_REPEG_MIN_HEADROOM_RPM
     ):
         return "LOW_HEADROOM"
-    if not repeg.lane.rate_budget.try_consume(now_epoch, is_exit=False):
+    if not repeg.lane.mutation_capacity(now_epoch, is_exit=False):
         return "RATE_LIMITED"
     next_step = repeg.repeg_count + 1
     target_limit = repeg.hard_limit_price
@@ -1009,7 +1012,9 @@ def reconcile_pending_entry_repeg(
         return "NOOP_UNCHANGED"
     try:
         replaced = repeg.lane.broker_replace(
-            repeg.broker_order_id, ReplaceOrderRequest(limit_price=float(target_limit))
+            repeg.broker_order_id,
+            ReplaceOrderRequest(limit_price=float(target_limit)),
+            is_exit=False,
         )
     except APIError as exc:
         if exc.status_code in (404, 422):
@@ -1891,7 +1896,7 @@ class Guard:
         decision = conviction.evaluate_extreme_volume_reconcile_reverse(
             req,
             drawdown_breaker=drawdown_breaker,
-            rate_budget=rate_budget,
+            rate_budget=rate_budget if self.lane.environment == "PAPER" else None,
             now_s=now_s,
         )
         if not (decision.should_reverse and decision.flatten_first):
@@ -2484,8 +2489,8 @@ class Guard:
         self.lane.supervised_stops[parent_id] = revised
         persist_supervised_stop_duckdb(self.lane.duckdb_path, revised)
 
-    def fetch(self) -> None:
-        broker = self.lane.trading_client
+    def fetch(self, *, is_exit: bool = False) -> None:
+        broker = self.lane.trading_reads(is_exit=is_exit)
         self.checked = time.monotonic()
         if self._synthetic_parent:
             try:
@@ -2627,7 +2632,8 @@ class Guard:
             # A status read never takes a slot of the exit reserve (R14).
             and _consume_read_slot(self.lane, time.time())
         ):
-            self.fetch()
+            with contextlib.suppress(LaneRateDeferred):
+                self.fetch()  # Keep supervising the working stop if an ordinary hop is deferred.
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
         self.trailing_schedule = sched_name
         profile = engine.get_session_protection_profile(session, schedule)
@@ -2806,7 +2812,12 @@ class Guard:
                     )
                 ):
                     return  # Per-lane stop-replace cadence; the next print retries.
-                if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                if not self.lane.mutation_capacity(
+                    time.time(), is_exit=self.lane.environment == "PAPER"
+                ):
+                    self.lane.counters["stop_replace_deferred_total"] = (
+                        self.lane.counters.get("stop_replace_deferred_total", 0) + 1
+                    )
                     return
                 self.last_stop_replace_mono = time.monotonic()
                 replacement = ReplaceOrderRequest(stop_price=float(desired))
@@ -2815,7 +2826,9 @@ class Guard:
                     # stop-coverage reconciler still knows it as its own and can resize it.
                     replacement.client_order_id = self._next_stop_client_id()
                 try:
-                    self.child = self.lane.broker_replace(self.child.id, replacement)
+                    self.child = self.lane.broker_replace(
+                        self.child.id, replacement, is_exit=self.lane.environment == "PAPER"
+                    )
                 except APIError as exc:
                     if exc.status_code not in (404, 422):
                         raise
@@ -2825,7 +2838,8 @@ class Guard:
                         self.child.id,
                         exc,
                     )
-                    self.fetch()
+                    with contextlib.suppress(LaneRateDeferred):
+                        self.fetch()
                     return
                 if self.child.status.value == "rejected":
                     raise RuntimeError("Broker rejected protective stop replacement")
@@ -2914,7 +2928,7 @@ class Guard:
             self.save()
         if time.monotonic() - self.last_exit_check < 1:
             return
-        if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+        if not self.lane.mutation_capacity(time.time(), is_exit=True):
             return
         self.last_exit_check = time.monotonic()
         try:
@@ -2967,7 +2981,7 @@ class Guard:
             return False
         released = False
         for order in _exit_side_orders(open_orders, self.symbol, target_side):
-            if not self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+            if not self.lane.mutation_capacity(time.time(), is_exit=True):
                 return True  # Out of budget this second: retry release on the next tick.
             try:
                 self.lane.broker_cancel(order.id)
@@ -3025,8 +3039,8 @@ class Guard:
         refused or spent exit climbs the ladder within the current session's order types.
         """
         long = self.side == "LONG"
-        self.fetch()
-        broker = self.lane.trading_client
+        self.fetch(is_exit=True)
+        broker = self.lane.trading_reads(is_exit=True)
         # Wait for the broker to release reserved shares and settle late partial fills.
         for order in (self.parent, self.child):
             if order and order.status.value not in TERMINAL:
@@ -3049,7 +3063,7 @@ class Guard:
                             order.id,
                             exc,
                         )
-                        self.fetch()
+                        self.fetch(is_exit=True)
                 return
         if Decimal(self.parent.filled_qty or "0") == 0:
             if self._synthetic_parent:
@@ -3103,7 +3117,7 @@ class Guard:
                         "EXIT_LADDER_EXHAUSTED",
                         f"last exit order {exit_client_id} is stale and no rung is left",
                     )
-                elif should_cancel and self.lane.rate_budget.try_consume(time.time(), is_exit=True):
+                elif should_cancel and self.lane.mutation_capacity(time.time(), is_exit=True):
                     try:
                         self.lane.broker_cancel(existing.id)
                     except APIError as exc:
@@ -3412,7 +3426,7 @@ def _consume_read_slot(lane: AlpacaPaperLane, now_s: float) -> bool:
     A read that finds only the exit reserve left is deferred and counted
     (``reads_deferred_total``); the caller skips it and tries again on its next cycle.
     """
-    if lane.rate_budget.try_consume(now_s, is_exit=False):
+    if lane.mutation_capacity(now_s, is_exit=False):
         return True
     lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
     return False
@@ -3862,14 +3876,16 @@ def _note_stop_fault(
     return "BLOCKED_BY_OPPOSITE_SIDE_ORDER" if opposite_side else f"FAULT_HTTP_{exc.status_code}"
 
 
-def _stop_mutation_gate(lane: AlpacaPaperLane, guard: Guard, now_utc: datetime) -> str | None:
+def _stop_mutation_gate(
+    lane: AlpacaPaperLane, guard: Guard, now_utc: datetime, *, is_exit: bool = True
+) -> str | None:
     """``None`` when a stop order may be sent for this guard now, else why not (an action tag).
 
     A rate-budget refusal is counted (``stop_attach_deferred_total``) and retried next tick.
     """
     if time.monotonic() < guard.next_stop_attach_mono:
         return "BACKOFF"
-    if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+    if not lane.mutation_capacity(now_utc.timestamp(), is_exit=is_exit):
         lane.counters["stop_attach_deferred_total"] = (
             lane.counters.get("stop_attach_deferred_total", 0) + 1
         )
@@ -3960,7 +3976,7 @@ def _ensure_guard_stop_coverage(
         # The list does not show the stop this guard already knows. Ask for it by id before
         # sending another: a just-accepted order can be missing from the list.
         try:
-            guard.fetch()
+            guard.fetch(is_exit=True)
         except (APIError, OSError) as exc:
             LOG.warning(
                 "Stop verification failed for %s on %s: %s", guard.symbol, lane.account, exc
@@ -3992,7 +4008,7 @@ def _ensure_guard_stop_coverage(
         if qty_available is not None
         else whole
     )
-    broker = lane.trading_client
+    broker = lane.trading_reads()
     stop_side = OrderSide.SELL if guard.side == "LONG" else OrderSide.BUY
 
     def link_child() -> None:
@@ -4140,7 +4156,8 @@ def _ensure_guard_stop_coverage(
         and runner._at_or_through(current_price, replace_price, long=guard.side == "LONG")
     ):
         return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
-    if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+    resize = new_qty != current_qty or lane.environment == "PAPER"
+    if (gate := _stop_mutation_gate(lane, guard, now_utc, is_exit=resize)) is not None:
         return [tag + gate]
     filled = Decimal(str(getattr(stop_order, "filled_qty", None) or "0"))
     try:
@@ -4152,6 +4169,7 @@ def _ensure_guard_stop_coverage(
                 # The replacement is a new order: it keeps the harness's own id form.
                 client_order_id=guard._next_stop_client_id(),
             ),
+            is_exit=resize,
         )
     except APIError as exc:
         return [
@@ -4205,13 +4223,18 @@ def ensure_native_protective_stops(
     heartbeat_mono = time.monotonic()
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
-        broker = lane.trading_client
+        broker = lane.trading_reads(is_exit=True)
         open_orders: list[Any] | None
         if snapshots is not None:
             if acct not in snapshots:
                 continue
             positions, open_orders = snapshots[acct]
         else:
+            if lane.environment == "LIVE":
+                if not _admit_coverage_pair(lane, time.time()):
+                    actions.append(f"{acct}:*:READ_DEFERRED")
+                    continue
+                broker = lane.trading_client  # both GETs prepaid, even if the first faults
             try:
                 positions = list(broker.get_all_positions() or ())
             except (APIError, OSError) as exc:
@@ -4280,7 +4303,7 @@ def ensure_native_protective_stops(
             standing = guards.get(orphan_sym)
             if standing is not None and standing.lane is lane and not standing.lifecycle_closed:
                 continue
-            if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+            if not lane.mutation_capacity(now_utc.timestamp(), is_exit=True):
                 lane.counters["stop_attach_deferred_total"] = (
                     lane.counters.get("stop_attach_deferred_total", 0) + 1
                 )
@@ -4312,6 +4335,18 @@ def _broker_mutation_attempts(farm: PaperFarmCoordinator) -> int:
     return sum(lane.broker_mutation_attempts for lane in farm.lanes.values())
 
 
+def _admit_coverage_pair(lane: AlpacaPaperLane, now_s: float) -> bool:
+    # Check both before spending either. A refusal cannot strand the last slot.
+    is_exit = lane.environment == "LIVE"
+    with lane._budget_lock:
+        if not _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=is_exit, slots=2):
+            lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
+            return False
+        for _ in range(2):
+            lane.rate_budget.try_consume(now_s, is_exit=is_exit)
+        return True
+
+
 def _read_broker_snapshots(
     farm: PaperFarmCoordinator, now_s: float, same_tick: _BrokerPairs | None = None
 ) -> tuple[dict[str, tuple[list[Any], list[Any]]], list[str]]:
@@ -4328,7 +4363,7 @@ def _read_broker_snapshots(
         if same_tick is not None and acct in same_tick:
             snapshots[acct] = same_tick[acct]
             continue
-        if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
+        if not _admit_coverage_pair(lane, now_s if lane.environment == "PAPER" else time.time()):
             faults.append(f"{acct}:*:READ_DEFERRED")
             continue
         try:
@@ -4394,7 +4429,7 @@ def _synthetic_coverage_gap(
         if not _consume_read_slot(guard.lane, time.time()):
             return "OVERNIGHT_ELIGIBILITY_UNVERIFIED"
         try:
-            asset = guard.lane.trading_client.get_asset(guard.symbol)
+            asset = guard.lane.trading_reads().get_asset(guard.symbol)
         except (APIError, OSError):
             return "OVERNIGHT_ELIGIBILITY_UNVERIFIED"
         attrs = getattr(asset, "attributes", None) or ()
@@ -4633,7 +4668,7 @@ def build_lossless_coverage_record(
         acct: (
             open_orders.get(acct)
             if open_orders is not None
-            else _read_open_orders(lane.trading_client)
+            else _read_open_orders(lane.trading_reads())
         )
         for acct, lane in farm.lanes.items()
     }
@@ -4774,7 +4809,7 @@ def close_fractional_remainder_rth(
             "qty": str(qty_d),
             "session": session,
         }
-    broker = lane.trading_client
+    broker = lane.trading_reads(is_exit=True)
     asset = broker.get_asset(sym)
     if not getattr(asset, "tradable", False) or not getattr(asset, "fractionable", False):
         return {
@@ -4785,7 +4820,7 @@ def close_fractional_remainder_rth(
             "qty": str(qty_d),
             "session": session,
         }
-    if not lane.rate_budget.try_consume(time.time(), is_exit=True):
+    if not lane.mutation_capacity(time.time(), is_exit=True):
         return {
             "ok": False,
             "submitted": False,
@@ -4872,6 +4907,24 @@ def _extract_valid_capital_step(detail: Any, leg: str | None) -> dict[str, Any] 
         "max_qty": max_qty_val,
         "risk_qty_fraction": frac_dec,
     }
+
+
+def _entry_borrow_etb(lane: AlpacaPaperLane, sym: str, asset: Any) -> bool:
+    # Reuse this pass's broker asset; retain the scanner's borrow-status enum semantics.
+    if lane.environment == "LIVE":
+        if _enum_text(getattr(asset, "symbol", "")).upper() != sym:
+            return False
+        status = getattr(asset, "borrow_status", None)
+        etb = (
+            _enum_text(status).endswith("easy_to_borrow")
+            if status is not None
+            else getattr(asset, "easy_to_borrow", False)
+        )
+        return bool(getattr(asset, "shortable", False) and etb)
+    return (
+        lookup_alpaca_paper_borrow([sym], lane.trading_client).get(sym, {}).get("easy_to_borrow")
+        is True
+    )
 
 
 def _get_or_fetch_asset_margin_policy(
@@ -5143,10 +5196,10 @@ def _has_active_regt_reserved_exit(guard: Guard, now_s: float) -> bool:
 
 
 def _reserve_regt_followup_exit(lane: AlpacaPaperLane, guard: Guard, now_s: float) -> None:
-    if _has_active_regt_reserved_exit(guard, now_s):
+    if lane.environment == "LIVE" or _has_active_regt_reserved_exit(guard, now_s):
         return
     with lane._budget_lock:
-        if lane.rate_budget.try_consume(now_s, is_exit=True):
+        if lane.mutation_capacity(now_s, is_exit=True):
             guard.regt_trim_reserved_exit_ts = now_s
         else:
             guard.regt_trim_reserved_exit_ts = None
@@ -5165,7 +5218,7 @@ def _consume_regt_stop_budget(
             lane.rate_budget, now_s, is_exit=True, slots=effective_slots
         )
         if has_budget:
-            has_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
+            has_budget = lane.mutation_capacity(now_s, is_exit=True)
     if not has_budget:
         lane.counters["stop_attach_deferred_total"] = (
             lane.counters.get("stop_attach_deferred_total", 0) + 1
@@ -5176,7 +5229,7 @@ def _consume_regt_stop_budget(
 
 def _consume_regt_additional_exit_slot(lane: AlpacaPaperLane, now_s: float) -> bool:
     with lane._budget_lock:
-        return lane.rate_budget.try_consume(now_s, is_exit=True)
+        return lane.mutation_capacity(now_s, is_exit=True)
 
 
 def _replace_fixed_stop_for_regt(
@@ -5420,7 +5473,7 @@ def _reconcile_regt_split_cover(
             _reserve_regt_followup_exit(lane, guard, now_utc.timestamp())
         return tag, (tag is None and single_desired == 0)
 
-    broker = lane.trading_client
+    broker = lane.trading_reads(is_exit=True)
     now_s = now_utc.timestamp()
 
     if other_trailing:
@@ -5761,7 +5814,7 @@ def reconcile_eod_regt_trims(
         ]
         if not lane_guards and snapshots is None:
             continue
-        broker = lane.trading_client
+        broker = lane.trading_reads(is_exit=True)
         open_orders: list[Any] | None
         if snapshots is not None:
             if acct not in snapshots:
@@ -5769,13 +5822,20 @@ def reconcile_eod_regt_trims(
             positions, open_orders = snapshots[acct]
         else:
             try:
-                raw_positions = broker.get_all_positions()
+                if lane.environment == "LIVE" and coverage_pairs is not None:
+                    if not _admit_coverage_pair(lane, time.time()):
+                        actions.append(f"{acct}:*:READ_DEFERRED")
+                        continue
+                    pair_client = lane.trading_client
+                else:
+                    pair_client = lane.trading_reads()
+                raw_positions = pair_client.get_all_positions()
                 positions = list(raw_positions or ())
             except (APIError, OSError) as exc:
                 LOG.warning("EOD Reg-T trim: positions of %s unreadable: %s", acct, exc)
                 actions.append(f"{acct}:*:READ_FAULT")
                 continue
-            open_orders, complete = _read_open_order_book(broker)
+            open_orders, complete = _read_open_order_book(pair_client)
             if open_orders is None:
                 LOG.warning("EOD Reg-T trim: open orders of %s unreadable", acct)
                 actions.append(f"{acct}:*:READ_FAULT")
@@ -5917,7 +5977,10 @@ def reconcile_eod_regt_trims(
 
             try:
                 asset_policy = _get_or_fetch_asset_margin_policy(
-                    broker, sym, side, asset_cache=asset_cache
+                    lane.trading_reads(is_exit=guard.regt_trim_target_qty is not None),
+                    sym,
+                    side,
+                    asset_cache=asset_cache,
                 )
             except (APIError, OSError) as exc:
                 LOG.warning("EOD Reg-T trim: get_asset(%s) failed: %s", sym, exc)
@@ -6021,7 +6084,11 @@ def reconcile_eod_regt_trims(
                     else Decimal(whole)
                 )
                 stops_to_cancel = working_exits if avail_whole < Decimal(whole) else []
-                needed_tokens = len(stops_to_cancel) + 1
+                needed_tokens = (
+                    len(stops_to_cancel)
+                    + 1
+                    + int(bool(stops_to_cancel) and lane.environment == "LIVE")
+                )
                 with lane._budget_lock:
                     has_budget = _rate_budget_has_capacity(
                         lane.rate_budget, now_utc.timestamp(), is_exit=True, slots=needed_tokens
@@ -6041,7 +6108,7 @@ def reconcile_eod_regt_trims(
                     cancel_failed = False
                     canceled_any = False
                     for ord_ in stops_to_cancel:
-                        if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+                        if not lane.mutation_capacity(now_utc.timestamp(), is_exit=True):
                             actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
                             cancel_failed = True
                             break
@@ -6080,7 +6147,7 @@ def reconcile_eod_regt_trims(
                 if avail_whole < Decimal(whole):
                     actions.append(f"{acct}:{sym}:REGT_TRIM_FULL_FLATTEN")
                     continue
-                if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+                if not lane.mutation_capacity(now_utc.timestamp(), is_exit=True):
                     guard.reverse_flatten = False
                     guard.triggered = False
                     guard.trigger_cause = ""
@@ -6318,7 +6385,7 @@ def reconcile_eod_regt_trims(
                             lane.rate_budget, now_s, is_exit=True, slots=attach_budget_slots
                         )
                         if has_attach_budget:
-                            has_attach_budget = lane.rate_budget.try_consume(now_s, is_exit=True)
+                            has_attach_budget = lane.mutation_capacity(now_s, is_exit=True)
                     if not has_attach_budget:
                         attach_err_tag = "REGT_TRIM_DEFERRED_RATE_BUDGET"
                     else:
@@ -6370,7 +6437,7 @@ def reconcile_eod_regt_trims(
                     can_submit_trim = True
                 else:
                     guard.regt_trim_reserved_exit_ts = None
-                    can_submit_trim = lane.rate_budget.try_consume(now_s, is_exit=True)
+                    can_submit_trim = lane.mutation_capacity(now_s, is_exit=True)
             if not can_submit_trim:
                 _clear_regt_trim_target(guard)
                 actions.append(f"{acct}:{sym}:REGT_TRIM_DEFERRED_RATE_BUDGET")
@@ -6742,7 +6809,7 @@ def execute_house_money_pyramid_tranche(
             if hold_reason is not None:
                 return _blocked(hold_reason)
 
-    broker = lane.trading_client
+    broker = lane.trading_reads()
     try:
         pos = broker.get_open_position(sym)
     except APIError as exc:
@@ -6874,18 +6941,22 @@ def execute_house_money_pyramid_tranche(
     with lane._budget_lock:
         if not _rate_budget_has_capacity(lane.rate_budget, now_utc.timestamp(), is_exit=False):
             return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_ONLY", plan=plan)
-        can_cancel_and_reattach = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True)
+        can_cancel_and_reattach = lane.mutation_capacity(
+            now_utc.timestamp(), is_exit=lane.environment == "PAPER"
+        )
     if not can_cancel_and_reattach:
         return _blocked("PROTECTIVE_EXIT_RATE_RESERVE_EXHAUSTED", plan=plan)
 
     stop_side = OrderSide.SELL if guard.side == "LONG" else OrderSide.BUY
     try:
-        lane.broker_cancel(stop_order.id)
+        lane.broker_cancel(stop_order.id, is_exit=lane.environment == "PAPER")
     except APIError as exc:
         if exc.status_code == 422:
             return _blocked("STOP_CANCEL_DEFERRED_422", plan=plan)
         return _blocked(f"STOP_CANCEL_HTTP_{exc.status_code}", plan=plan)
 
+    # Once the child is released these rechecks serve protection (including abort reattach).
+    broker = lane.trading_reads(is_exit=True)
     post_cancel_orders = _read_open_orders(broker)
     if post_cancel_orders is None:
         still_open = False
@@ -6917,7 +6988,7 @@ def execute_house_money_pyramid_tranche(
         return _blocked("STOP_CANCEL_DEFERRED", plan=plan)
 
     with lane._budget_lock:
-        can_submit_entry = lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=False)
+        can_submit_entry = lane.mutation_capacity(now_utc.timestamp(), is_exit=False)
     if not can_submit_entry:
         _restore_protective_stop_after_pyramid_abort(
             lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
@@ -6957,7 +7028,7 @@ def execute_house_money_pyramid_tranche(
 
     try:
         updated_pos = broker.get_open_position(sym)
-    except APIError:
+    except (APIError, LaneRateDeferred):
         _restore_protective_stop_after_pyramid_abort(
             lane, guard, sym=sym, qty=existing_qty, stop_side=stop_side, exit_side=exit_side
         )
@@ -7267,7 +7338,7 @@ def adopt_unmanaged_broker_positions(
 
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
-        broker = lane.trading_client
+        broker = lane.trading_reads()
         if positions is not None and acct in positions:
             open_positions = list(positions[acct].values())
         else:
@@ -7503,7 +7574,9 @@ def adopt_unmanaged_broker_positions(
                 # Native stop now: an existing resting stop is tracked and topped up, a missing
                 # one attached. A refusal is counted and leaves the guard tick-supervised.
                 if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(broker) or []
+                    lane_open_orders = _read_open_orders(lane.trading_reads(is_exit=True))
+                if lane_open_orders is None:
+                    continue  # An unreadable order book cannot justify a duplicate stop.
                 _ensure_guard_stop_coverage(
                     lane,
                     guard,
@@ -7787,7 +7860,11 @@ def restore_guards(
                     continue
                 _, pos_side, abs_qty, entry_px, curr_px = parsed
                 if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(lane.trading_client) or []
+                    lane_open_orders = _read_open_orders(lane.trading_reads(is_exit=True))
+                    if lane_open_orders is None:
+                        if lane.environment == "LIVE":
+                            raise OSError("Cannot restore protection from an unreadable order book")
+                        lane_open_orders = []
                 if pos_side != side:
                     prev_guard = prev_map.get(sym)
                     _close_flipped_lifecycle(
@@ -7801,7 +7878,7 @@ def restore_guards(
                     continue
                 exit_side_str = "sell" if side == "LONG" else "buy"
                 child = _find_open_broker_stop(
-                    lane.trading_client, sym, exit_side_str, open_orders=lane_open_orders
+                    lane.trading_reads(), sym, exit_side_str, open_orders=lane_open_orders
                 )
                 anchor_px = (
                     Decimal(str(anchor))
@@ -7864,8 +7941,9 @@ def restore_guards(
                     _retain_linked_stop(guard)
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 continue
+            held = positions.get(acct, {}).get(sym)
             try:
-                parent = lane.trading_client.get_order_by_client_id(cid)
+                parent = lane.trading_reads(is_exit=held is not None).get_order_by_client_id(cid)
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
@@ -7907,8 +7985,7 @@ def restore_guards(
                 macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
             )
             guard._apply_reconcile_state_payload(reconcile_state)
-            guard.fetch()
-            held = positions.get(acct, {}).get(sym)
+            guard.fetch(is_exit=held is not None)
             held_parsed = _parse_position_for_adoption(held) if held is not None else None
             if (
                 held_parsed is not None
@@ -7918,7 +7995,11 @@ def restore_guards(
                 # This entry filled, yet the broker holds the other side (an unfilled entry
                 # proves nothing and is left alone).
                 if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(lane.trading_client) or []
+                    lane_open_orders = _read_open_orders(lane.trading_reads(is_exit=True))
+                    if lane_open_orders is None:
+                        if lane.environment == "LIVE":
+                            raise OSError("Cannot restore protection from an unreadable order book")
+                        lane_open_orders = []
                 _close_flipped_lifecycle(
                     lane,
                     cid,
@@ -7956,10 +8037,14 @@ def restore_guards(
                 )
             ):
                 if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(lane.trading_client) or []
+                    lane_open_orders = _read_open_orders(lane.trading_reads(is_exit=True))
+                    if lane_open_orders is None:
+                        if lane.environment == "LIVE":
+                            raise OSError("Cannot restore protection from an unreadable order book")
+                        lane_open_orders = []
                 exit_side_str = "sell" if side == "LONG" else "buy"
                 pooled_child = _find_open_broker_stop(
-                    lane.trading_client, sym, exit_side_str, open_orders=lane_open_orders
+                    lane.trading_reads(), sym, exit_side_str, open_orders=lane_open_orders
                 )
                 abs_qty_pos = held_parsed[2]
                 entry_px_pos = held_parsed[3]
@@ -8019,7 +8104,7 @@ def restore_guards(
                 and guard.parent.submitted_at
                 and (datetime.now(UTC) - guard.parent.submitted_at).total_seconds() >= 60
             ):
-                lane.broker_cancel(guard.parent.id)
+                lane.broker_cancel(guard.parent.id, is_exit=False)
             if sym in guards:
                 raise PermissionError("Overlapping managed paper orders")
             guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
@@ -8058,6 +8143,7 @@ class PendingReverseCandidate:
     mtf_sync_score: Decimal | None = None
     lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
     auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
+    next_inventory_refresh_mono: float = 0.0  # Local debounce; not persisted.
     journal_account: str | None = None  # Immutable source ledger, even after route changes.
 
     def to_dict(self) -> dict[str, Any]:
@@ -8686,8 +8772,19 @@ def admit_pending_reverse_on_tick(
     ):
         return False, "IBKR_PAPER_PLAN_ONLY"
 
+    # A persistent post-refresh blocker must not turn each trade print into three GETs.
+    if is_live_farm:
+        mono = time.monotonic()
+        if mono < pending_rev.next_inventory_refresh_mono:
+            return False, "INVENTORY_REFRESH_COOLDOWN"
+        pending_rev = replace(pending_rev, next_inventory_refresh_mono=mono + 2.0)
+        pending_reverses[sym] = pending_rev
+
     # Re-verify live broker inventory immediately before admission.
-    positions = refresh_accounts(farm, now, session, publish=False) or {}
+    try:
+        positions = refresh_accounts(farm, now, session, publish=False) or {}
+    except LaneRateDeferred:
+        return False, "READ_DEFERRED"
     lock_snap_live = farm.symbol_lock.snapshot()
     if (
         not set(farm.required_accounts).issubset(positions)
@@ -8712,7 +8809,7 @@ def admit_pending_reverse_on_tick(
     )
     if (
         ibkr_ready
-        and lookup_alpaca_paper_borrow([src_sym], pref_lane.trading_client)
+        and lookup_alpaca_paper_borrow([src_sym], pref_lane.trading_reads())
         .get(src_sym, {})
         .get("easy_to_borrow")
         is True
@@ -8789,7 +8886,7 @@ def admit_pending_reverse_on_tick(
     if not cost_calibration_allows_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
 
-    broker = lane.trading_client
+    broker = lane.trading_reads()
     if session == "RTH" and not broker.get_clock().is_open:
         return False, "MARKET_CLOCK_CLOSED"
 
@@ -8802,9 +8899,7 @@ def admit_pending_reverse_on_tick(
     if eff_side == "SHORT" and not ibkr_ready:
         if session == "OVERNIGHT":
             return False, "OVERNIGHT_SHORT_REFUSED"
-        is_etb = (
-            lookup_alpaca_paper_borrow([eff_sym], broker).get(eff_sym, {}).get("easy_to_borrow")
-        )
+        is_etb = _entry_borrow_etb(lane, eff_sym, asset)
         if is_etb is not True:
             fb_sym, fb_side, fb_origin = resolve_reverse_candidate_for_session(
                 pending_rev.to_dict(),
@@ -9976,7 +10071,7 @@ def run_execution(
         lane = next(iter(farm.lanes.values()), None)
         if lane is None or not _consume_read_slot(lane, time.time()):
             return
-        skew = _measure_broker_clock_skew(lane.trading_client)
+        skew = _measure_broker_clock_skew(lane.trading_reads())
         if skew is None:
             # Unreadable: the last measurement stands. With none at all the entry path keeps
             # its own wall-clock gates on the print, the bar and the quote.
@@ -10329,9 +10424,8 @@ def run_execution(
         It needs neither a trade print nor the scanner file, and it reads positions itself, so
         it also runs when the account refresh is refused. A position without a guard, a side
         flip or a finished lifecycle rebuilds the guards (restore + adoption) at once. The one
-        pair per lane comes from Reg-T if still current, or from reads budgeted outside the exit
-        reserve (R14), and also feeds the audit. ``forced`` (a fill event on the trade-update
-        stream) rebuilds without waiting out the pause after an unresolved rebuild.
+        pair per lane comes from Reg-T if still current, or from reserve-eligible live reads
+        (ordinary on paper). A fill rebuilds without waiting out the unresolved-rebuild pause.
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
@@ -10360,7 +10454,7 @@ def run_execution(
                 positions = {
                     acct: {
                         str(pos.symbol): pos
-                        for pos in lane.trading_client.get_all_positions() or ()
+                        for pos in lane.trading_reads(is_exit=True).get_all_positions() or ()
                     }
                     for acct, lane in farm.lanes.items()
                 }
@@ -10501,6 +10595,7 @@ def run_execution(
                 "venue_profile": acct_lane.venue_profile,
                 "used_rpm_60s": used_60s,
                 "max_rpm": max_rpm_i,
+                **({"producer_shares": gov["producer_shares"]} if is_live else {}),
                 "effective_max_rpm": gov["effective_max_rpm"],
                 "observed_broker_ratelimit_limit": gov["observed_broker_ratelimit_limit"],
                 "observed_broker_ratelimit_remaining": gov["observed_broker_ratelimit_remaining"],
@@ -11634,7 +11729,7 @@ def run_execution(
             if fallback is None:
                 return
             lane = fallback
-        broker = lane.trading_client
+        broker = lane.trading_reads()
         if session == "RTH" and not broker.get_clock().is_open:
             return
         asset = broker.get_asset(sym)
@@ -11642,10 +11737,7 @@ def run_execution(
         overnight = "overnight_tradable" in attrs and "overnight_halted" not in attrs
         if not asset.tradable or (session == "OVERNIGHT" and not overnight):
             return
-        if side == "SHORT" and (
-            session == "OVERNIGHT"
-            or not lookup_alpaca_paper_borrow([sym], broker)[sym]["easy_to_borrow"]
-        ):
+        if side == "SHORT" and (session == "OVERNIGHT" or not _entry_borrow_etb(lane, sym, asset)):
             return
         quote = data.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=sym, feed=feed)
@@ -12497,14 +12589,15 @@ def run_execution(
                             check_clock()
                         # Stop coverage and adoption ride this loop's own tick: no trade print
                         # and no scanner file is needed, and a failure here is retried on the
-                        # next tick. A fill event on a trade-update stream runs it at once.
+                        # next tick. Only paper fills can force an additional pass.
                         forced = reconcile_requested.is_set()
-                        if (
-                            forced
-                            or time.monotonic() - last_stop_coverage >= STOP_COVERAGE_RECONCILE_SECS
-                        ):
+                        mono = time.monotonic()
+                        scheduled = mono - last_stop_coverage >= STOP_COVERAGE_RECONCILE_SECS
+                        # Coalesce live fills until the next 2 s check; keep the flag set so
+                        # new inventory bypasses the rebuild cooldown on that check.
+                        if scheduled or (forced and not is_live):
                             reconcile_requested.clear()
-                            last_stop_coverage = time.monotonic()
+                            last_stop_coverage = mono
                             reconcile_now = datetime.now(UTC)
                             reconcile_sess = current_session()
                             regt_pairs: _BrokerPairs = {}
@@ -12591,7 +12684,9 @@ def run_execution(
                                     rp_outcome = "ERROR"
                                 if repeg_item.completed:
                                     pending_entry_repegs.pop(rp_sym, None)
-                                if rp_outcome in ("REPEGGED", "FILLED") and rp_sym in guards:
+                                if rp_outcome not in ("REPEGGED", "FILLED") or rp_sym not in guards:
+                                    continue
+                                try:
                                     guard_obj = guards[rp_sym]
                                     guard_obj.fetch()
                                     if (
@@ -12599,12 +12694,14 @@ def run_execution(
                                         != repeg_item.broker_order_id
                                     ):
                                         guard_obj.parent = (
-                                            repeg_item.lane.trading_client.get_order_by_id(
+                                            repeg_item.lane.trading_reads().get_order_by_id(
                                                 repeg_item.broker_order_id,
                                                 GetOrderByIdRequest(nested=True),
                                             )
                                         )
                                         guard_obj.fetch()
+                                except LaneRateDeferred:
+                                    continue  # Regular guard/coverage checks will reconcile.
                         refresh_data_stale(tick_sess)
                         desired = (
                             base_watch
@@ -12938,7 +13035,7 @@ def submit_confirmed_tv_preset_paper(
         if tv_fb_gate.get("allowed") is not True:
             raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")
 
-        broker = lane.trading_client
+        broker = lane.trading_reads()
         if session == "RTH" and not broker.get_clock().is_open:
             raise ValueError("Broker reports RTH market clock is closed")
         asset = broker.get_asset(sym)
@@ -12948,9 +13045,7 @@ def submit_confirmed_tv_preset_paper(
             raise ValueError(f"Asset {sym} is not tradable on Alpaca Paper")
         if session == "OVERNIGHT" and not overnight:
             raise ValueError(f"Asset {sym} is not overnight_tradable on Alpaca BOATS")
-        if route_side == "SHORT" and (
-            lookup_alpaca_paper_borrow([sym], broker).get(sym, {}).get("easy_to_borrow") is not True
-        ):
+        if route_side == "SHORT" and (not _entry_borrow_etb(lane, sym, asset)):
             raise ValueError(f"Short refused for non-ETB symbol {sym}")
 
         data = ExtremeMoverScanner.from_env().data_client
@@ -13139,7 +13234,7 @@ def submit_confirmed_tv_preset_paper(
         if not farm.symbol_lock.try_claim(sym, lane.account):
             raise PermissionError(f"CrossLaneSymbolLock refused concurrent claim for {sym}")
         with lane._budget_lock:
-            allowed_rpm = lane.rate_budget.try_consume(now.timestamp(), is_exit=False)
+            allowed_rpm = lane.mutation_capacity(now.timestamp(), is_exit=False)
         if not allowed_rpm:
             farm.symbol_lock.release(sym, lane.account)
             raise PermissionError(
@@ -13367,7 +13462,7 @@ def submit_confirmed_tv_preset_live(
                 f"is still open on {opposing_conflict['opposing_owner']}; flatten-first required"
             )
 
-        broker = lane.trading_client
+        broker = lane.trading_reads()
         if session == "RTH" and not broker.get_clock().is_open:
             raise ValueError("Broker reports RTH market clock is closed")
         asset = broker.get_asset(sym)
@@ -13377,9 +13472,7 @@ def submit_confirmed_tv_preset_live(
             raise ValueError(f"Asset {sym} is not tradable on Alpaca Live")
         if session == "OVERNIGHT" and not overnight:
             raise ValueError(f"Asset {sym} is not overnight_tradable on Alpaca BOATS")
-        if route_side == "SHORT" and (
-            lookup_alpaca_paper_borrow([sym], broker).get(sym, {}).get("easy_to_borrow") is not True
-        ):
+        if route_side == "SHORT" and (not _entry_borrow_etb(lane, sym, asset)):
             raise ValueError(f"Short refused for non-ETB symbol {sym}")
 
         data = data_client if data_client is not None else getattr(active_farm, "data_client", None)
@@ -13595,7 +13688,7 @@ def submit_confirmed_tv_preset_live(
         if not active_farm.symbol_lock.try_claim(sym, lane.account):
             raise PermissionError(f"CrossLaneSymbolLock refused concurrent claim for {sym}")
         with lane._budget_lock:
-            allowed_rpm = lane.rate_budget.try_consume(now.timestamp(), is_exit=False)
+            allowed_rpm = lane.mutation_capacity(now.timestamp(), is_exit=False)
         if not allowed_rpm:
             active_farm.symbol_lock.release(sym, lane.account)
             raise PermissionError(

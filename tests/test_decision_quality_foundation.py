@@ -153,9 +153,9 @@ def _seed_base_runtime_manifests(root: pathlib.Path, now: datetime) -> None:
             "rate_budget": {
                 "ALPACA_LIVE1": {
                     "used_rpm_60s": 60,
-                    "max_rpm": 1000,
-                    "entry_modify_rpm_budget": 900,
-                    "exit_reserve_rpm": 100,
+                    "max_rpm": 160,
+                    "entry_modify_rpm_budget": 93,
+                    "exit_reserve_rpm": 67,
                 }
             },
             "entry_hold": {"held": False, "cause": None, "positions": [], "holds_total": 0},
@@ -194,11 +194,11 @@ def _seed_base_runtime_manifests(root: pathlib.Path, now: datetime) -> None:
                         "lane_id": "LV1_LOSSLESS_TRAIL",
                         "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
                         "used_rpm_60s": 60,
-                        "max_rpm": 1000,
-                        "entry_modify_budget_rpm": 900,
-                        "exit_reserve_rpm": 100,
-                        "utilization_pct": 6.0,
-                        "rpm_governor_mode": "HIGH_RPM_1000",
+                        "max_rpm": 160,
+                        "entry_modify_budget_rpm": 93,
+                        "exit_reserve_rpm": 67,
+                        "utilization_pct": 37.5,
+                        "rpm_governor_mode": "CONSERVATIVE_200",
                     }
                 }
             },
@@ -447,10 +447,10 @@ def test_philosophy_and_agents_encode_decision_quality_under_scarcity() -> None:
     assert any(tok in primary_obj for tok in ("1,000 rpm", "1000 rpm", "scarcity"))
 
     rpm = scarcity["rpm_order_budget_scarcity"]
-    assert rpm["live_max_rpm"] == 1000
-    assert rpm["active_entry_modify_rpm"] == 900
-    assert rpm["protective_exit_reserve_rpm"] == 100
-    assert rpm["exit_reserve_min_pct"] == pytest.approx(0.10)
+    assert rpm["live_max_rpm"] == 160
+    assert rpm["active_entry_modify_rpm"] == 93
+    assert rpm["protective_exit_reserve_rpm"] == 67
+    assert rpm["exit_reserve_min_pct"] == pytest.approx(0.41875)
     assert rpm["paper_combined_max_rpm"] == 6000
     assert rpm["paper_combined_exit_reserve_rpm"] == 600
     assert rpm["ibkr_paper_max_rpm"] == 3000
@@ -556,11 +556,11 @@ def test_workflow_manifest_emits_decision_quality_scarcity_summary(tmp_path: pat
     assert dqs_base.live_active_slots_count == 1
     assert dqs_base.paper_active_slots_count == 1
     assert dqs_base.total_active_slots_count == 2
-    assert dqs_base.live_rpm_budget_max == 1000
-    assert dqs_base.live_rpm_entry_modify_budget == 900
-    assert dqs_base.live_rpm_exit_reserve == 100
+    assert dqs_base.live_rpm_budget_max == 160
+    assert dqs_base.live_rpm_entry_modify_budget == 93
+    assert dqs_base.live_rpm_exit_reserve == 67
     assert dqs_base.live_rpm_used_60s == 60
-    assert dqs_base.live_rpm_headroom_per_active_slot == pytest.approx(840.0)
+    assert dqs_base.live_rpm_headroom_per_active_slot == pytest.approx(33.0)
     assert dqs_base.mtf_manifest_present is False
     assert dqs_base.mtf_manifest_fresh is False
     assert dqs_base.mtf_intervals == ["1m", "5m", "15m", "1h", "1D"]
@@ -590,7 +590,7 @@ def test_workflow_manifest_emits_decision_quality_scarcity_summary(tmp_path: pat
     live_exec["confidence_scaled_entries_total"] = 3
     live_exec["disarmed_false_alarms_total"] = 4
     live_exec["next_mover_rotation_queue"] = ["AMD", "MU"]
-    live_exec["dynamic_ratchet_cadence_secs"] = {"ALPACA_LIVE1": 0.40}
+    live_exec["dynamic_ratchet_cadence_secs"] = {"ALPACA_LIVE1": 1.50}
     _write_json(l_dir / "paper_farm_execution_status.json", live_exec)
 
     paper_exec = json.loads(
@@ -719,7 +719,7 @@ def test_workflow_manifest_emits_decision_quality_scarcity_summary(tmp_path: pat
     assert dqs.live_active_slots_count == 1
     assert dqs.paper_active_slots_count == 1
     assert dqs.total_active_slots_count == 2
-    assert dqs.live_rpm_governor_mode == "HIGH_RPM_1000"
+    assert dqs.live_rpm_governor_mode == "CONSERVATIVE_200"
     assert dqs.entry_hold_active_lanes_count == 0
     assert dqs.rotation_queue_depth == 3
     assert dqs.liquidity_foundation_distribution == {
@@ -750,7 +750,7 @@ def test_workflow_manifest_emits_decision_quality_scarcity_summary(tmp_path: pat
     assert dqs.mtf_reversal_ready_count == 1
     assert dqs.early_stage_ignition_ready_count == 2
     assert dqs.dynamic_ratchet_cadence_secs == {
-        "ALPACA_LIVE1": 0.4,
+        "ALPACA_LIVE1": 1.5,
         "ALPACA_PA1": 0.35,
         "ALPACA_PA2": 0.75,
         "ALPACA_PA3": 0.4,
@@ -769,7 +769,7 @@ def test_workflow_manifest_emits_decision_quality_scarcity_summary(tmp_path: pat
         "SCARCE_OR_LOW_CONFIDENCE": 1,
     }
     assert dqs.scarcity_penalized_candidates_count == 1
-    assert dqs.active_lane_posture["ALPACA_LIVE1"]["dynamic_ratchet_cadence_secs"] == 0.4
+    assert dqs.active_lane_posture["ALPACA_LIVE1"]["dynamic_ratchet_cadence_secs"] == 1.5
     assert dqs.active_lane_posture["ALPACA_LIVE1"]["cash_utilization_pct"] == 38.5
     assert dqs.active_lane_posture["ALPACA_LIVE1"]["highest_lock_tier"] == 2
     assert dqs.active_lane_posture["ALPACA_PA1"]["active_slots_count"] == 1

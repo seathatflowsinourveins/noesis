@@ -165,6 +165,7 @@ VenueOrderIntent = Literal[
 ]
 _VENUE_ORDER_INTENTS: tuple[VenueOrderIntent, ...] = get_args(VenueOrderIntent)
 LIVE_TIERED_VENUE_ID = "ALPACA_LIVE_PRO_LINE_1000"
+LIVE_KEY_RPM_SHARES = MappingProxyType({"lane": 160, "telemetry": 5, "tv_probes": 5})
 # Tiers 1-2 on the single tiered LIVE venue. AUTONOMOUS_ENTRY (tier 3) is never a standing
 # grant: it needs the owner opt-in and a per-leg paper-merit record on every call.
 LIVE_VENUE_INTENT_GRANTS: Mapping[str, frozenset[str]] = MappingProxyType(
@@ -227,7 +228,8 @@ _AP = replace(
     venue_id="ALPACA_LIVE_PRO_LINE_1000",
     environment="LIVE",
     routing_tier="ALPACA_PRO_LINE_HELD",
-    max_rpm=1000,
+    max_rpm=LIVE_KEY_RPM_SHARES["lane"],
+    min_exit_reserve_fraction=Decimal("0.41875"),
     max_rps=25,
     max_concurrent_trailed_positions=10,
 )

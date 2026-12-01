@@ -242,9 +242,9 @@ def _build_synthetic_ecosystem_root(root: Path, *, now_utc: datetime | None = No
             "rate_budget": {
                 "ALPACA_LIVE1": {
                     "used_rpm_60s": 50,
-                    "max_rpm": 1000,
-                    "entry_modify_rpm_budget": 900,
-                    "exit_reserve_rpm": 100,
+                    "max_rpm": 160,
+                    "entry_modify_rpm_budget": 93,
+                    "exit_reserve_rpm": 67,
                 }
             },
             "share_protection_table": [
@@ -649,8 +649,8 @@ def _validate_workflow_manifest_doc(
     assert isinstance(live_entry, Mapping), "Missing ALPACA_LIVE_PRO_LINE_1000 / ALPACA_LIVE1"
     if "ALPACA_LIVE_PRO_LINE_1000" not in venue_map:
         assert live_entry.get("venue_profile") == "ALPACA_LIVE_PRO_LINE_1000"
-    assert live_entry.get("max_rpm") == 1000
-    assert (live_entry.get("exit_reserve_rpm") or 0) >= 100
+    assert live_entry.get("max_rpm") == 160
+    assert (live_entry.get("exit_reserve_rpm") or 0) >= 67
 
     for pa_acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"):
         pa_entry = venue_map.get(pa_acct)
@@ -750,8 +750,8 @@ def _build_strict_post_resolution_fixture(
                 "per_account": {
                     "ALPACA_LIVE1": {
                         "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
-                        "max_rpm": 1000,
-                        "exit_reserve_rpm": 100,
+                        "max_rpm": 160,
+                        "exit_reserve_rpm": 67,
                     },
                     "ALPACA_PA1": {
                         "venue_profile": "ALPACA_PAPER_1000",
@@ -907,7 +907,7 @@ def test_tier1_f1_tickets_show_handles_cli_returns_1000_and_3000rpm_profiles() -
         ("IBKR_PAPER_4002", 3000, 300),
         ("ALPACA_PAPER_1000", 1000, 100),
         ("ALPACA_PAPER_200", 200, 20),
-        ("ALPACA_LIVE_PRO_LINE_1000", 1000, 100),
+        ("ALPACA_LIVE_PRO_LINE_1000", 160, 67),
     ):
         entry = handles[profile_id]
         assert entry["max_rpm"] == exp_rpm
@@ -920,7 +920,7 @@ def test_tier1_f1_paper_farm_live_lane_profiles_and_execution_venue_profiles() -
     assert Decimal("0") < live_prof["risk_per_trade_pct"] <= Decimal("0.0050")
     assert Decimal("0") < live_prof["max_notional_pct"] <= Decimal("0.20")
     assert engine.EXECUTION_VENUE_PROFILES["ALPACA_PAPER_1000"].max_rpm == 1000
-    assert engine.EXECUTION_VENUE_PROFILES["ALPACA_LIVE_PRO_LINE_1000"].max_rpm == 1000
+    assert engine.EXECUTION_VENUE_PROFILES["ALPACA_LIVE_PRO_LINE_1000"].max_rpm == 160
     assert engine.EXECUTION_VENUE_PROFILES["IBKR_PAPER_4002"].max_rpm == 3000
 
 
@@ -3145,8 +3145,8 @@ def test_live_ecosystem_f1_f3_paper_farm_1000rpm_and_coverage_manifests_consiste
     assert live_cov["schema_version"] == "tier0.lossless-coverage.v1"
     assert live_cov["environment"] == "LIVE"
     assert live_cov["live_execution_enabled"] is False
-    assert live_cov["rate_budget"]["ALPACA_LIVE1"]["max_rpm"] == 1000
-    assert live_cov["rate_budget"]["ALPACA_LIVE1"]["exit_reserve_rpm"] == 100
+    assert live_cov["rate_budget"]["ALPACA_LIVE1"]["max_rpm"] == 160
+    assert live_cov["rate_budget"]["ALPACA_LIVE1"]["exit_reserve_rpm"] == 67
 
 
 @pytest.mark.skipif(not _LIVE_ENABLED, reason="Requires TIER0_E2E_LIVE=1")

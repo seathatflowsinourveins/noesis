@@ -39,6 +39,7 @@ from tier0_sota.risk import (
     DAILY_DRAWDOWN_BREAKER_PCT,
     MAX_STOP_LOSS_PCT,
     MIN_EXIT_RATE_RESERVE_FRACTION,
+    ProtectiveExitRateBudget,
     compute_capped_stop_price,
     quantize_rule_612,
 )
@@ -390,7 +391,16 @@ def _extract_live_rate_budget_utilization(
     if exit_reserve_rpm is None:
         exit_reserve_rpm = _safe_nonneg_int(exec_m.get("exit_reserve_rpm"))
     if exit_reserve_rpm is None:
-        exit_reserve_rpm = max(0, (max_rpm + 9) // 10) if max_rpm > 0 else 0
+        exit_reserve_rpm = (
+            ProtectiveExitRateBudget(
+                max_rpm,
+                engine.EXECUTION_VENUE_PROFILES[
+                    engine.LIVE_TIERED_VENUE_ID
+                ].min_exit_reserve_fraction,
+            ).exit_reserve_rpm
+            if max_rpm
+            else 0
+        )
 
     entry_modify_rpm_budget = _safe_nonneg_int(cov_m.get("entry_modify_rpm_budget"))
     if entry_modify_rpm_budget is None:
