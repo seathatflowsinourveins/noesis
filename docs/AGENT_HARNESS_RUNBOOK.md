@@ -20,6 +20,12 @@ Every future session, worktree, and peer runtime operates on **five consolidated
 - **Zero Self-Invention Gates:** Arbitrary LOC caps, custom runtime hooks, inline-Python HTTP shims, hand-patched validators, and shelf-ware deps are permanently purged. Enforce mechanically via `ast-grep` (`27` dashboard and execution rules in `rules/zero_self_invention.yml`), PEP 735 `uv.lock` (`0` `yfinance`/`quantstats`, SPDX OSI firewall + `just license-audit`), zero duplicate winners (`scripts/sync_manifest.py`), `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `zizmor`, `trivy`, `syft`, `CodeQL`, `Dependabot`, `z3-solver` (`evals/formal_risk_z3.py`), `4`-runtime `9/9` generated workers + `6/6` stdio MCP parity (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, `.pi/mcp.json`; Codex `[features] hooks` left unset for Orca status hooks, zero `.omp/hooks*`), pinned `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), and the live tier gate (`live_execution_enabled = False` means tier 3 is off).
 - **Search-SOTA-First:** Query the 4 stdio MCPs (`codebase-memory`, `xerj` direct binaries; `nautilus-engine`, `edgartools` via `uv run --no-sync`) and `46` SHA-locked standalone skills in `.claude/skills/` (`UPSTREAM_SKILLS_LOCK.json`) before editing.
 
+### Model tiering (Claude Code)
+
+- In `.claude/settings.json`, `CLAUDE_CODE_SUBAGENT_MODEL=opus` defaults unassigned subagents, teammates and workflow agents to Opus 5.5. The user chooses the main session’s model. Codex, Antigravity and other runtimes use their own settings.
+- Leave `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` unset. Claude Code takes the first available model from the call’s `model`, the role definition’s `model`, `CLAUDE_CODE_SUBAGENT_MODEL`, then the main conversation (the parent for a nested agent). Built-in Explore and Plan retain their models.
+- Prefer role agents with explicit tiers. Use Opus 5.5 as the workhorse, Sonnet for routine or batched work, and Haiku for mechanical work. Set `model` to `fable` on the Agent or workflow `agent()` call only for stages requiring the highest quality.
+
 ---
 
 ## 2. Core Trading Philosophy, ADR-0035..0041 Convergence & Cross-Cutting Compounding Layer

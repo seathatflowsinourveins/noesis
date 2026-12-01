@@ -2799,6 +2799,7 @@ def build_llm_harness_manifest(
                 "claude_code": {
                     "version": "2.1.333",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
+                    "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
                     "omc_team_cli": "omc team",
