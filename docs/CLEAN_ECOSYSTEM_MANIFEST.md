@@ -1,6 +1,6 @@
 # Tier-0 Clean Ecosystem Manifest (`Z:\noesis`)
 
-- **Generated:** 2026-11-26
+- **Last Verified:** 2026-11-30 (programmatic SSOT: `ARCHITECTURE_MANIFEST.json` & `LLM_HARNESS_MANIFEST.json`)
 - **Target Standalone Repository:** `Z:\noesis` (`$env:TIER0_REPO_ROOT`, branch `main`, Python 3.13 via `uv` + `mise` + `just`)
 - **Immutable Risk Kernel SHA-256 (`src/tier0_sota/risk.py`):** `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`
 - **Live Execution Guard:** `live_execution_enabled = False`, `paper_only = True`, zero live broker ports (`:4001`, `:7496`, `:8798`, `:8796`)
@@ -13,53 +13,33 @@
 | Script / Config | Role | Notes |
 |---|---|---|
 | `justfile` | Cross-platform declarative task runner | Official upstream `just` wrapping `uv`, `adr-check`, `fnox-check`, `scan`, `paper-farm`, `ruff`, `ty`, `deptry`, `ast-grep`, `sync_manifest.py`, `pytest`, `zensical`, `prek`, `gitleaks`, `zizmor`, `trivy`, `preflight`, `resume`, `reflect`, `account-status`, `open-agy`, `open-agy-wsl`, and `docker compose` |
-| `mise.toml` | Declarative upstream CLI registry | Pins 13 official upstream CLIs (`python`, `node`, `uv`, `just`, `ruff`, `gitleaks`, `trivy`, `zizmor`, `syft`, `prek`, `ast-grep`, `fnox`, `age`) |
+| `mise.toml` | Declarative upstream CLI registry | Pins 16 official upstream CLIs (`python`, `node`, `uv`, `just`, `duckdb`, `ruff`, `gitleaks`, `trivy`, `zizmor`, `syft`, `prek`, `ast-grep`, `fnox`, `age`, `git-spice`, `reviewdog`) |
 | `fnox.toml` | Encrypted secret profiles (`jdx/fnox` + `age`) | Zero-plaintext `age` ciphertexts (`default`/`data`, `paper`, isolated dormant `live` per [ADR-0023](adr/ADR-0023.md)) with out-of-repo private key (`~/.config/fnox/age.txt`) |
-| `scripts/sync_manifest.py` | Programmatic SSOT manifest & ADR validator | Derives `ARCHITECTURE_MANIFEST.json` (`adr_graph`, `clean_sota_harness`) & `LLM_HARNESS_MANIFEST.json` deterministically from `upstream-map.toml`, living MADR 4.0 ADRs (`ADR-0001..ADR-0025+`), real repo files, and `risk.py` SHA-256 (`--write` / `--check`) |
+| `scripts/sync_manifest.py` | Programmatic SSOT manifest & ADR validator | Derives `ARCHITECTURE_MANIFEST.json` (`adr_graph`, `clean_sota_harness`) & `LLM_HARNESS_MANIFEST.json` deterministically from `upstream-map.toml`, living MADR 4.0 ADRs ([`CATALOG.md`](adr/CATALOG.md)), real repo files, and `risk.py` SHA-256 (`--write` / `--check`) |
 | `.pre-commit-config.yaml` | Upstream pre-commit hooks (`prek`) | Installed locally via `prek install` (`check-merge-conflict`, `check-toml`, `check-json`, `ruff-check`, `ruff-format`, `gitleaks`, `shellcheck`, `zizmor`, `ty`, `ast-grep`) |
-| `.github/workflows/{ci,security,docs,release,multi-model-sota}.yml` | Hardened upstream GitHub Actions suite | Full 40-char commit SHA pins, least-privilege `permissions`, `persist-credentials: false`, `zizmor --offline --persona=pedantic` (`0` findings), CycloneDX SBOM via `syft` on release, `trivy`, `gitleaks`, native `CodeQL`/`Dependabot`, and OmniRoute/Anthropic/OpenAI workflow |
+| `.github/workflows/*.yml` | Hardened upstream GitHub Actions suite (`8` workflows) | `ci`, `security`, `docs`, `release`, `multi-model-sota`, `compounding-sota-audit`, `dependabot-auto-merge`, `dependency-review` — full 40-char commit SHA pins, least-privilege `permissions`, `persist-credentials: false`, `zizmor --offline --persona=pedantic` (`0` findings), CycloneDX SBOM via `syft` on release, `trivy`, `gitleaks`, native `CodeQL`/`Dependabot` |
 | `.github/{dependabot.yml,CODEOWNERS,pull_request_template.md}` | Repo governance & dependency updates | Weekly `uv`, `github-actions`, and `docker` updates with 7-day cooldown; `@seathatflowsinourveins` code ownership on critical safety files |
-| `scripts/setup_clean_ecosystem.ps1` | Idempotent setup & health check | Verifies `.venv`, `risk.py` SHA-256, 4-runtime MCP parity, `15/15` hosted portals, Paper Farm readiness, and `0` live broker ports |
+| `scripts/setup_clean_ecosystem.ps1` | Idempotent setup & health check | Verifies `.venv`, `risk.py` SHA-256, `6/6` stdio MCP parity, `15/15` hosted portals, Paper Farm readiness, and `0` live broker ports |
 | `scripts/check.ps1` | One-command Windows CI gate | Runs `risk.py` SHA-256, PS1 AST parse, `UV_LOCK_YFINANCE_MATCHES=0`, `LEGACY_MATCHES=0`, `ruff`, `ty`, `deptry`, `ast-grep`, `formal_risk_z3.py`, `nautilus_mcp_server.py --smoke`, `pytest -q`, and `gitleaks` |
 | `scripts/check.sh` | One-command POSIX/WSL2 CI gate | Runs `risk.py` SHA-256, `bash -n`, `shellcheck`, `UV_LOCK_YFINANCE_MATCHES=0`, `LEGACY_MATCHES=0`, `ruff`, `ty`, `deptry`, `ast-grep`, `formal_risk_z3.py`, `nautilus_mcp_server.py --smoke`, `pytest -q`, and `gitleaks` |
 | `scripts/launch_clean_lanes.ps1` | Non-overlapping lane launcher | Supports `-DryRun`; orchestrates Pre-Wall Sim Lab (`<= 2026-10-15`), 3-Lane Paper Farm (`ALPACA_PA1..PA3` + `IBKR_DU_4002`), TV Half-Auto Cockpit, and Verifier Gate |
 | `scripts/run_live_paper_farm.ps1` | Paper Farm controller | Supports `preflight`, `scan`, `paper-farm` (requires `-ConfirmPaper`), and `performance` |
 | `scripts/tv_console.ps1` | TradingView Half-Auto console | Display-only Pine v6 + Pydantic v2 (`TvAlertV1`) staging (`qty=1`, `semi_auto_confirmed=false`, zero CDP `:9223`) |
-| `scripts/grand_reset/verify_grand_reset.ps1` | Grand-Reset Master Verifier | Enforces `12/12` gates (`ARCHITECTURE_MANIFEST.json`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `hooks_zero=True`, `.claude/mcp-lanes/`, dynamic executable MADR 4.0 ADRs `ADR-0001..ADR-0025+`, `zensical`, `risk.py`, MCP smoke, portals, TV, Paper Farm, `gitleaks`, `0` `yfinance` / standalone skills, Z3 + Inspect AI 7/7 evals, `0` live ports) |
-| [`docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md`](GRAND_RESET_DISK_Z_WSL_RUNBOOK.md) | Grand-Reset Operator Runbook | Step-by-step zero-hook Disk-Z + WSL2 + fresh AGY + TV + 4-Runtime + Orca reset guide |
+| `scripts/grand_reset/verify_grand_reset.ps1` | Grand-Reset Master Verifier | Enforces `12/12` gates (`ARCHITECTURE_MANIFEST.json`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `hooks_zero=True`, `.claude/mcp-lanes/`, dynamic executable MADR 4.0 ADRs `ADR-0001+`, `zensical`, `risk.py`, MCP smoke, portals, TV, Paper Farm, `gitleaks`, `0` `yfinance` / standalone skills, Z3 + Inspect AI 7/7 evals, `0` live ports) |
+| [`docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md`](GRAND_RESET_DISK_Z_WSL_RUNBOOK.md) | Grand-Reset Operator Runbook | Step-by-step zero-hook Disk-Z + WSL2 + fresh AGY + TV + Multi-Runtime + Orca reset guide |
 | [`docs/ARCHITECTURE_LAYER_MANIFEST.md`](ARCHITECTURE_LAYER_MANIFEST.md) | Architecture Layer Manifest | Complete `L0`–`L10` upstream stack map, Mermaid flow diagram, 7-repo SPDX firewall, and `L11`–`L15` earned-trigger frontier |
 
-### Upstream Infrastructure, Packaging & 4-Runtime MCP Parity
+### Upstream Infrastructure, Packaging & Multi-Runtime MCP Parity
 
 - **PEP 735 Dependency Groups (`pyproject.toml` + `uv.lock`):** Core runtime dependencies (including `pydantic>=2.10.0`, `skfolio`, `clarabel` `Clarabel.rs`) separated cleanly from `[dependency-groups]` (`dev`, `research`, `evals` incl. `dspy`/`gepa`/`inspect-ai`, `portals`, `observability` incl. `prometheus-client`/`opentelemetry-exporter-otlp`, plus optional `test-reports` for `allure-pytest` excluded from `default-groups`); `0` `yfinance`, `0` `quantstats`, `0` `pre-commit` in `uv.lock`; 7-repo SPDX OSI firewall; `deptry .` reports `0` issues (`0` `DEP003`, `0` `DEP002` ignores).
 - **Official Upstream Telemetry & Static Serving (Docker/WSL2):** Inline Python shims eliminated — `src/tier0_sota/live/performance.py` emits real `prometheus_client` and `opentelemetry-exporter-otlp` metrics to `otel/opentelemetry-collector-contrib:0.166.0` (`docker/otel-collector-config.yaml`, `:9464/metrics` & `:13133`), `prom/prometheus:v3.16.0`, `grafana/grafana:13.3.2`, and official upstream `caddy:2.11.9-alpine` serves tearsheets on `:8793` (zero `python -m http.server`).
-- **6/6 Stdio MCP Parity (`hooks_zero = True`, [ADR-0025](adr/ADR-0025.md), [ADR-0033](adr/ADR-0033.md)):** All 6 repo configs (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, V2 `opencode.json`, `.pi/mcp.json`) wire the exact 4 vetted stdio MCP servers (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) with scoped `.claude/mcp-lanes/{sim,paper,tv,gate}.mcp.json` (`--strict-mcp-config`) and `46/46` SHA-locked standalone skills in `.claude/skills/` (zero-copy AGY discovery via `.agents/skills.json` and `~/.gemini/config/skills.json` per [ADR-0022](adr/ADR-0022.md)).
+- **6/6 Stdio MCP Parity across 8 Runtimes (`hooks_zero = True`, [ADR-0025](adr/ADR-0025.md), [ADR-0033](adr/ADR-0033.md)):** All 6 repo configs (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, V2 `opencode.json`, `.pi/mcp.json`) wire the exact 4 vetted stdio MCP servers (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) with scoped `.claude/mcp-lanes/{sim,paper,tv,gate}.mcp.json` (`--strict-mcp-config`) and `46/46` SHA-locked standalone skills in `.claude/skills/` (zero-copy AGY discovery via `.agents/skills.json` and `~/.gemini/config/skills.json` per [ADR-0022](adr/ADR-0022.md)).
 
 ---
 
 ## 2. Hosted SOTA Portals & Paper Farm Readiness
 
-### 15 Hosted Local Portals (`127.0.0.1`, Gated by `local_portals_15`)
-
-| # | Portal | Loopback URL | Upstream Service |
-|---|---|---|---|
-| 1 | XERJ Memory/RAG | `http://127.0.0.1:9200/` | `tier0-sota-xerj:latest` |
-| 2 | Zensical Docs | `http://127.0.0.1:8010/` | `zensical` (`tier0-sota-research`) |
-| 3 | MLflow 3 | `http://127.0.0.1:5000/` | `mlflow` (`tier0-sota-research`) |
-| 4 | Dagster Webserver | `http://127.0.0.1:3000/` | `dagster-webserver` (`tier0_sota.definitions`, 13 assets) |
-| 5 | Optuna Dashboard | `http://127.0.0.1:8080/` | `optuna-dashboard` (`tier0-sota-research`) |
-| 6 | Inspect AI View | `http://127.0.0.1:7575/` | `inspect view` (`tier0-sota-research`, 7/7 checks) |
-| 7 | Prometheus | `http://127.0.0.1:9090/` | `prom/prometheus:v3.16.0` |
-| 8 | Grafana | `http://127.0.0.1:3001/` | `grafana/grafana:13.3.2` |
-| 9 | OTel Collector Metrics | `http://127.0.0.1:9464/metrics` | `otel/opentelemetry-collector-contrib:0.166.0` |
-| 10 | Official Tearsheets | `http://127.0.0.1:8793/` | `caddy:2.11.9-alpine` file-server |
-| 11 | FINOS Workspace | `http://127.0.0.1:1420/` | `workspace-local` |
-| 12 | FINOS API Health | `http://127.0.0.1:8000/health` | `workspace-local` |
-| 13 | OpenBB Backend | `http://127.0.0.1:6900/` | `tier0-openbb-backend` (WSL2 systemd) |
-| 14 | DuckDB SQL UI | `http://127.0.0.1:4213/` | `tier0-duckdb-ui` (WSL2 systemd) |
-| 15 | OTel Collector Health | `http://127.0.0.1:13133/` | `otel/opentelemetry-collector-contrib:0.166.0` |
-
-- **Companion Local LLM Gateway (`omniroute_local_router`, gate #12):** **OmniRoute** (`http://127.0.0.1:20128/api/health`, `/v1` OpenAI-compatible router) runs alongside the 15 portals via `OmniRoute.vbs` autostart and `Noesis Orca Mesh Keep-Up` for local headless automations, `DSPy`/`dspy.GEPA`, and routine CI fallback.
+- **Hosted Local Portals (`15/15` Baseline + `3` Extended = `18` Total, incl. OmniRoute `:20128`):** The single canonical portal table and health-check matrix lives in [`POST_RESTART_RESUME_PLAYBOOK.md`](POST_RESTART_RESUME_PLAYBOOK.md) (mirrored programmatically in `LLM_HARNESS_MANIFEST.json`, gated by `local_portals_15` + `omniroute_local_router` via `just preflight` / `just resume`).
 
 ### 4-Account Clean-Slate Practice Plane (`Z:\sota-data\manifests`)
 
@@ -73,7 +53,7 @@
 
 | Directory | Role | Handling |
 |---|---|---|
-| `Z:\noesis` (`$env:TIER0_REPO_ROOT`) | Standalone Tier-0 SOTA clean repository (`L0..L10`, `46/46` skills, `39` ADRs = `35` accepted + `4` superseded, `0` legacy refs, `0` `yfinance`) | **ACTIVE CANONICAL REPO** |
+| `Z:\noesis` (`$env:TIER0_REPO_ROOT`) | Standalone Tier-0 SOTA clean repository (`L0..L10`, `46/46` skills, living MADR 4.0 ADRs in [`CATALOG.md`](adr/CATALOG.md), `0` legacy refs, `0` `yfinance`) | **ACTIVE CANONICAL REPO** |
 | WSL2 `Noesis-SOTA` (`~/noesis/.venv`) | Isolated Linux `.venv` synced via `UV_PROJECT_ENVIRONMENT=~/noesis/.venv uv sync --frozen` | **ACTIVE WSL2 PARITY VENV** (`fnox` + `age` key at `~/.config/fnox/age.txt` with `chmod 600`; zero-copy `~/.gemini/config/skills.json`) |
 | `Z:\workspaces` (`orca project setup-update --worktree-base-path /mnt/z/workspaces`) | Clean Orca worktree root | **ACTIVE WORKSPACE ROOT** |
 | `Z:\sota-data\manifests` (`$env:TIER0_DATA_ROOT\manifests`) | Active Paper Farm & TV manifests/DuckDB ledgers | **PRESERVED SHARED DATA ROOT** (never delete) |
