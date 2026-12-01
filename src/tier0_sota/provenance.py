@@ -501,10 +501,9 @@ def append_trial_ledger_entry(
     else:
         overall_verdict = None
 
-    lock_path = ledger_path.with_name(f"{ledger_path.name}.lock")
-    with lock_path.open("a", encoding="utf-8") as lock_fh:
+    with ledger_path.open("a+", encoding="utf-8") as fh:
         if fcntl is not None:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try:
             current_k = read_trial_ledger_cumulative_k(ledger_path, floor_k=prior_int)
             effective_prior = max(prior_int, current_k)
@@ -533,13 +532,12 @@ def append_trial_ledger_entry(
             if extra:
                 for k, v in extra.items():
                     record.setdefault(str(k), v)
-            with ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         finally:
             if fcntl is not None:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return {"appended": True, "ledger_path": str(ledger_path), "record": record}
 
 

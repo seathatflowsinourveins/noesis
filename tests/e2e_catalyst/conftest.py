@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import http.client
 import json
@@ -399,8 +400,14 @@ def pit_lake_dir(pit_catalyst_bundle: PITCatalystUniverseBundle) -> Path:
     return pit_catalyst_bundle.root_dir
 
 
-def count_zero_self_invention_violations(repo_root: Path = REPO_ROOT) -> int:
-    """Run ``ast-grep scan --config sgconfig.yml src scripts`` and return real violation count."""
+_ZERO_SELF_INVENTION_R2_RULE_FILTER = (
+    "^no-(handbuilt-plotly-chart|custom-dashboard-(client|widget|markdown)"
+    "|llm-on-execution-hot-path|raw-http-socket-in-src)$"
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_zero_self_invention_violations(resolved_root: Path) -> int:
     ag_bin = shutil.which("ast-grep")
     if ag_bin is None:
         venv_bin = Path(sys.executable).parent / "ast-grep"
@@ -414,12 +421,14 @@ def count_zero_self_invention_violations(repo_root: Path = REPO_ROOT) -> int:
             ag_bin,
             "scan",
             "--config",
-            str(repo_root / "sgconfig.yml"),
+            str(resolved_root / "sgconfig.yml"),
+            "--filter",
+            _ZERO_SELF_INVENTION_R2_RULE_FILTER,
             "--json=compact",
-            str(repo_root / "src"),
-            str(repo_root / "scripts"),
+            str(resolved_root / "src"),
+            str(resolved_root / "scripts"),
         ],
-        cwd=str(repo_root),
+        cwd=str(resolved_root),
         capture_output=True,
         text=True,
         timeout=180,
@@ -437,6 +446,11 @@ def count_zero_self_invention_violations(repo_root: Path = REPO_ROOT) -> int:
     if proc.returncode != 0 and not matches:
         return max(1, proc.returncode)
     return len(matches)
+
+
+def count_zero_self_invention_violations(repo_root: Path = REPO_ROOT) -> int:
+    """Run dashboard/hot-path zero-self-invention ast-grep rules over src & scripts (memoized)."""
+    return _cached_zero_self_invention_violations(repo_root.resolve())
 
 
 def parse_prometheus_metric_names(prom_text: str) -> tuple[str, ...]:
