@@ -2572,6 +2572,15 @@ class Guard:
                 if behind(nn_stop, self.peak_favorable_px) and behind(nn_stop, price):
                     desired = better(desired, nn_stop)
             desired = better(self.stop, desired)
+            if native:
+                child_px = Decimal(str(self.child.stop_price))
+                if behind(desired, child_px):
+                    # Never replace a working stop with a looser one. Take its price only while
+                    # the print is clear of it, so the guard cannot breach on that price.
+                    if behind(child_px, price):
+                        self.stop = child_px
+                        self.save()
+                    return
             if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
                 return
             if native:
@@ -3417,13 +3426,23 @@ def _normalize_broker_stop_child(
 def _retain_linked_stop(guard: Guard) -> None:
     """Keep a confirmed child's tighter price across prints and cold starts."""
     child = guard.child
-    if child is None or _enum_text(child.status) not in {"new", "accepted", "partially_filled"}:
+    # A partly filled stop has already triggered: taking its price would exit the remainder.
+    if child is None or _enum_text(child.status) not in {"new", "accepted"}:
         return
     better = max if guard.side == "LONG" else min
     floor = better(guard.stop, Decimal(str(child.stop_price)))
     if floor != guard.stop:
         guard.stop = floor
-        guard.save()
+        try:
+            guard.save()
+        except (duckdb.Error, OSError) as exc:
+            # The coverage pass must go on for the other positions; memory keeps the stop.
+            LOG.warning(
+                "Linked stop journal write failed for %s on %s: %s",
+                guard.symbol,
+                guard.lane.account,
+                exc,
+            )
 
 
 def _read_open_orders(broker: Any) -> list[Any] | None:
@@ -7505,7 +7524,17 @@ def restore_guards(
                 )
                 if sym in guards:
                     raise PermissionError("Overlapping managed paper orders")
-                _retain_linked_stop(guard)
+                # Raise only to a stop clear of a price the broker states: one at or through
+                # the market would breach on the next off-hours print and exit the position.
+                stated_px = runner._positive_decimal(getattr(pos, "current_price", None))
+                if (
+                    child is not None
+                    and stated_px is not None
+                    and not runner._at_or_through(
+                        stated_px, Decimal(str(child.stop_price)), long=side == "LONG"
+                    )
+                ):
+                    _retain_linked_stop(guard)
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 continue
             try:
