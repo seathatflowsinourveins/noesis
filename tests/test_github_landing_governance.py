@@ -1320,6 +1320,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         env = {
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
         script = render_script(prod_repo, mode)
         return subprocess.run([bash_exe, str(script)], env=env, capture_output=True, text=True)
@@ -1343,7 +1344,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert res_a.returncode == 0, res_a.stdout + res_a.stderr
     assert "PROD_SYNC_OK=1" in res_a.stdout
     assert "skipping uv sync --frozen: active Python processes" in res_a.stdout
-    assert "[RETRY] docker compose up attempt 1/3 failed" in res_a.stderr
+    assert "[RETRY] docker compose up attempt 1/5 failed" in res_a.stderr
     calls_a = log_file.read_text(encoding="utf-8").splitlines()
     assert any(
         f"mise MISE_IGNORED={fake_home}/.config/mise -C {prod_repo} install --locked" in c
@@ -1407,7 +1408,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     calls_c = log_file.read_text(encoding="utf-8").splitlines()
     assert any(f"uv VENV={fake_home}/noesis/.venv sync --frozen" in c for c in calls_c), calls_c
 
-    # Scenario D: persistent Compose failure exhausts 3 attempts and fails closed.
+    # Scenario D: persistent Compose failure exhausts 5 attempts and fails closed.
     (seed / "docker" / "compose.sota.yml").write_text("services: {} # fail\n", encoding="utf-8")
     git(seed, "add", ".")
     git(seed, "commit", "-m", "compose fail")
@@ -1415,7 +1416,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
 
     res_d = run_sync("apply", pgrep_rc=0, docker_up_fails=5)
     assert res_d.returncode != 0
-    assert "[RETRY] docker compose up attempt 2/3 failed" in res_d.stderr
+    assert "[RETRY] docker compose up attempt 4/5 failed" in res_d.stderr
 
     # Scenario E: canonical checkout/origin guard, verified-commit systemd unit install,
     # fail-closed daemon-reload retry via NeedDaemonReload=yes, missing-destination recovery,
@@ -1481,6 +1482,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     env_e = {
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
     }
     fixture_script = render_systemd_fixture_script()
     res_e1 = subprocess.run(
