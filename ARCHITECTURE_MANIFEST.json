@@ -1303,6 +1303,7 @@
     "tests/test_paper_lane_strategy_assignment.py",
     "tests/test_performance_attribution.py",
     "tests/test_persymbol_e2e_manifest.py",
+    "tests/test_persymbol_mtf_playback_incremental.py",
     "tests/test_phase_a_order_lifecycle.py",
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_prewall_h109.py",

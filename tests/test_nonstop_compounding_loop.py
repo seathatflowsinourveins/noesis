@@ -428,3 +428,122 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
     assert loop_summary["historical_calibration_categories"] == 5
     assert loop_summary["paper_only"] is True
     assert loop_summary["live_execution_enabled"] is False
+
+
+def test_stage_subprocess_reports_partial_only_for_declared_returncodes() -> None:
+    mod = _load_loop_module()
+
+    def _run(code: int, partial: frozenset[int] = frozenset()) -> dict[str, Any]:
+        return mod._run_stage_subprocess(
+            [sys.executable, "-c", f"raise SystemExit({code})"],
+            cwd=REPO_ROOT,
+            timeout_secs=60,
+            partial_returncodes=partial,
+        )
+
+    declared = frozenset({mod.PLAYBACK_PARTIAL_RETURNCODE})
+    assert _run(0, declared)["status"] == "ok"
+    assert _run(mod.PLAYBACK_PARTIAL_RETURNCODE, declared)["status"] == "partial"
+    assert _run(1, declared)["status"] == "failed"
+    # The same exit code from a stage that never declared it is an ordinary failure.
+    plain = _run(mod.PLAYBACK_PARTIAL_RETURNCODE)
+    assert plain["status"] == "failed"
+    assert plain["returncode"] == mod.PLAYBACK_PARTIAL_RETURNCODE
+
+
+@pytest.mark.parametrize(
+    ("playback_outcome", "stage_status", "warning", "violation"),
+    [
+        ("ok", "ok", None, None),
+        ("partial", "warn", "persymbol_mtf_playback_partial", None),
+        ("failed", "failed", None, "persymbol_mtf_playback_failed"),
+        ("timeout", "failed", None, "persymbol_mtf_playback_timeout"),
+    ],
+)
+def test_playback_refresh_runs_on_its_own_budget_and_partial_progress_is_not_a_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    playback_outcome: str,
+    stage_status: str,
+    warning: str | None,
+    violation: str | None,
+) -> None:
+    mod = _load_loop_module()
+    import tier0_sota.live.compounding_feedback as cf_mod
+    import tier0_sota.live.performance as perf_mod
+    import tier0_sota.live.tca_parity as tca_mod
+    import tier0_sota.live.workflow_manifest as wf_mod
+
+    monkeypatch.setattr(
+        tca_mod, "run_tca_parity_reconciliation", lambda **_kw: {"parity_within_2x_envelope": True}
+    )
+    monkeypatch.setattr(cf_mod, "build_compounding_feedback_policy", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        perf_mod,
+        "write_live_lane_performance_manifest",
+        lambda mdir: (mdir / "live_lane_performance_manifest.json", {}),
+    )
+    monkeypatch.setattr(
+        wf_mod,
+        "write_1000rpm_lossless_workflow_manifest",
+        lambda **_kw: (tmp_path / mod.WORKFLOW_1000RPM_FILENAME, {"manifest_health": "OK"}),
+    )
+    (tmp_path / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min").mkdir(parents=True)
+    playback_calls: list[dict[str, Any]] = []
+
+    def _fake_subprocess(
+        cmd: list[str],
+        *,
+        cwd: Path,
+        timeout_secs: int,
+        extra_env: Any = None,
+        partial_returncodes: frozenset[int] = frozenset(),
+    ) -> dict[str, Any]:
+        if cmd[1].endswith("build_persymbol_mtf_playback_manifest.py"):
+            playback_calls.append(
+                {"cmd": cmd, "timeout_secs": timeout_secs, "partial": partial_returncodes}
+            )
+            return {"status": playback_outcome, "returncode": -1, "duration_secs": 0.01}
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.01}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _fake_subprocess)
+
+    def _stage4(timeout_secs: int) -> dict[str, Any]:
+        return mod._run_stage_4_parity_and_workflow_refresh(
+            repo_root=REPO_ROOT,
+            manifest_dir=tmp_path,
+            data_root=tmp_path,
+            skip_manifest_refresh=False,
+            refresh_persymbol=True,
+            dry_run=False,
+            timeout_secs=timeout_secs,
+        )
+
+    s4 = _stage4(mod.DEFAULT_SUBPROCESS_TIMEOUT_SECS)
+    (call,) = playback_calls
+    # The builder stops itself well inside the subprocess timeout that would kill it.
+    budget = int(call["cmd"][call["cmd"].index("--time-budget-secs") + 1])
+    assert budget == mod.DEFAULT_PLAYBACK_TIME_BUDGET_SECS == 1200
+    assert budget < call["timeout_secs"] == mod.DEFAULT_SUBPROCESS_TIMEOUT_SECS
+    assert call["partial"] == frozenset({mod.PLAYBACK_PARTIAL_RETURNCODE})
+
+    assert s4["steps"]["persymbol_mtf_playback"]["status"] == playback_outcome
+    assert s4["status"] == stage_status
+    assert [w for w in s4["warnings"] if "playback" in w] == ([warning] if warning else [])
+    assert [v for v in s4["violations"] if "playback" in v] == ([violation] if violation else [])
+
+    # A shorter subprocess timeout shrinks the budget with it: never the whole timeout.
+    _stage4(300)
+    short = playback_calls[-1]
+    assert int(short["cmd"][short["cmd"].index("--time-budget-secs") + 1]) == 200
+    assert 0 < mod._playback_time_budget_secs(1) < 1
+
+    _seed_paper_manifests(tmp_path)
+    monkeypatch.setattr(mod, "_run_stage_4_parity_and_workflow_refresh", lambda **_kw: s4)
+    mod.run_compounding_iteration(manifest_dir=tmp_path, dry_run=True, live_ports=(), env={})
+    heartbeat = json.loads((tmp_path / mod.STATUS_FILENAME).read_text(encoding="utf-8"))
+    assert (
+        heartbeat["overall_verdict"]
+        == {"ok": "PASS", "warn": "WARN", "failed": "FAIL"}[stage_status]
+    )
+    assert heartbeat["stages"]["stage_4_parity_and_workflow_refresh"] == s4
