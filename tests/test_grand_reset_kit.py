@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -1801,6 +1802,117 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
         assert ".gemini\\config\\config.json" not in text
         assert "config/config.json" not in text
         assert 'Join-Path $AgyConfigDir "config.json"' not in text
+
+    # Atomic unique-temp replacement and non-object JSON backup invariants in both scripts.
+    assert "tempfile.mkstemp(" in bootstrap
+    assert "os.chmod(tmp_path," in bootstrap
+    assert "stat.S_IMODE(" in bootstrap
+    assert "valid_agy_object" in bootstrap
+    assert "Guid]::NewGuid()" in ps1_02
+    assert "[System.IO.File]::Replace(" in ps1_02
+    assert "[System.IO.File]::Move(" in ps1_02
+    assert "PSCustomObject" in ps1_02
+    assert ".bak-invalid-" in ps1_02
+
+
+def test_wsl_bootstrap_settings_atomic_mode_preservation_and_non_object_backup(
+    tmp_path: Path,
+) -> None:
+    """Verify 01_wsl_bootstrap.sh preserves 0600 mode and backs up non-object JSON atomically."""
+    if os.name == "nt":
+        return
+    import stat as stat_mod
+
+    bootstrap = (REPO_ROOT / "scripts" / "grand_reset" / "01_wsl_bootstrap.sh").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"<<'PYEOF'\n(.*?)\nPYEOF", bootstrap, re.S)
+    assert match is not None, "Missing embedded Python block in 01_wsl_bootstrap.sh"
+    py_block = match.group(1)
+
+    # 1. Existing 0600 JSON object preserves user keys AND 0600 permissions under umask 022.
+    fake_home = tmp_path / "home_mode"
+    cli_dir = fake_home / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    settings_path = cli_dir / "settings.json"
+    settings_path.write_text(
+        json.dumps({"customUserKey": "preserve-me", "model": "old-model"}) + "\n",
+        encoding="utf-8",
+    )
+    settings_path.chmod(0o600)
+
+    env = dict(os.environ, HOME=fake_home.as_posix())
+    old_umask = os.umask(0o022)
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                py_block,
+                (tmp_path / "venv").as_posix(),
+                REPO_ROOT.as_posix(),
+                (tmp_path / "data").as_posix(),
+                (tmp_path / "state").as_posix(),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.umask(old_umask)
+    assert proc.returncode == 0, proc.stderr
+    updated = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated["customUserKey"] == "preserve-me"
+    assert updated["model"] == "gemini-pro-orchestrator-neon"
+    assert updated["enableTerminalSandbox"] is True
+    assert updated["allowNonWorkspaceAccess"] is False
+    assert updated["orchestrator"] == {
+        "planner": "gemini-4-neon-xhigh",
+        "executor": "gemini-4-hydrogen-high",
+    }
+    assert stat_mod.S_IMODE(settings_path.stat().st_mode) == 0o600
+    assert list(cli_dir.glob("*.tmp")) == []
+
+    # 2. Valid non-object JSON (array) is backed up to .bak-invalid-* instead of silently discarded,
+    # and permissions stay 0600.
+    fake_home_bad = tmp_path / "home_non_object"
+    cli_dir_bad = fake_home_bad / ".gemini" / "antigravity-cli"
+    cli_dir_bad.mkdir(parents=True)
+    bad_settings = cli_dir_bad / "settings.json"
+    bad_payload = '["not", "a", "json", "object"]\n'
+    bad_settings.write_text(bad_payload, encoding="utf-8")
+    bad_settings.chmod(0o600)
+
+    env_bad = dict(os.environ, HOME=fake_home_bad.as_posix())
+    old_umask = os.umask(0o022)
+    try:
+        proc_bad = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                py_block,
+                (tmp_path / "venv").as_posix(),
+                REPO_ROOT.as_posix(),
+                (tmp_path / "data").as_posix(),
+                (tmp_path / "state").as_posix(),
+            ],
+            env=env_bad,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.umask(old_umask)
+    assert proc_bad.returncode == 0, proc_bad.stderr
+    backups = list(cli_dir_bad.glob("settings.json.bak-invalid-*"))
+    assert len(backups) == 1, f"Expected 1 non-object backup file, found {backups}"
+    assert backups[0].read_text(encoding="utf-8") == bad_payload
+    recovered = json.loads(bad_settings.read_text(encoding="utf-8"))
+    assert isinstance(recovered, dict)
+    assert recovered["model"] == "gemini-pro-orchestrator-neon"
+    assert stat_mod.S_IMODE(bad_settings.stat().st_mode) == 0o600
+    assert list(cli_dir_bad.glob("*.tmp")) == []
 
 
 def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Path) -> None:

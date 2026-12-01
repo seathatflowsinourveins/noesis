@@ -649,7 +649,7 @@ def test_probe_agy_cli_parity(tmp_path: pathlib.Path) -> None:
     assert collapsed_res["dual_model_distinct"] is False
     assert "agy_orchestrator_planner_executor_not_distinct" in str(collapsed_res["drift"])
 
-    # 4. Valid Neon Orchestrator default
+    # 4. Absent CLI (installed=False) and non-zero probe exit MUST fail closed.
     home_ok = tmp_path / "home_ok"
     (home_ok / ".gemini" / "antigravity-cli").mkdir(parents=True)
     (home_ok / ".gemini" / "config").mkdir(parents=True)
@@ -672,11 +672,221 @@ def test_probe_agy_cli_parity(tmp_path: pathlib.Path) -> None:
         ),
         encoding="utf-8",
     )
+    not_installed = conv_mod.probe_agy_cli_parity(
+        home_dir=home_ok,
+        repo_root=repo_dir,
+        agy_probe={"installed": False, "path": None, "version": None},
+    )
+    assert not_installed["installed"] is False
+    assert not_installed["parity_ok"] is False
+    assert "agy_cli_not_installed" in str(not_installed["drift"])
+
+    broken_cli = conv_mod.probe_agy_cli_parity(
+        home_dir=home_ok,
+        repo_root=repo_dir,
+        agy_probe={
+            "installed": True,
+            "path": "/usr/local/bin/agy",
+            "version": None,
+            "returncode": 1,
+        },
+    )
+    assert broken_cli["cli_healthy"] is False
+    assert broken_cli["parity_ok"] is False
+    assert "agy_cli_probe_failed" in str(broken_cli["drift"])
+
+    # 5. Non-Neon planner/executor models (even when distinct) MUST fail closed.
+    home_non_neon_roles = tmp_path / "home_non_neon_roles"
+    (home_non_neon_roles / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_non_neon_roles / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "agentMode": "auto",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "orchestrator": {
+                    "planner": "gemini-4-carbon-high",
+                    "executor": "some-other-model",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    non_neon_roles = conv_mod.probe_agy_cli_parity(
+        home_dir=home_non_neon_roles, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert non_neon_roles["parity_ok"] is False
+    assert non_neon_roles["planner_model_ok"] is False
+    assert non_neon_roles["executor_model_ok"] is False
+    assert "agy_orchestrator_planner_drift:gemini-4-carbon-high" in str(non_neon_roles["drift"])
+    assert "agy_orchestrator_executor_drift:some-other-model" in str(non_neon_roles["drift"])
+
+    # 6. allowNonWorkspaceAccess=True MUST fail closed.
+    home_open_ws = tmp_path / "home_open_ws"
+    (home_open_ws / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_open_ws / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "agentMode": "auto",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": True,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-hydrogen-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    open_ws = conv_mod.probe_agy_cli_parity(
+        home_dir=home_open_ws, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert open_ws["parity_ok"] is False
+    assert open_ws["allow_non_workspace_ok"] is False
+    assert "agy_cli_allow_non_workspace_access_enabled" in str(open_ws["drift"])
+
+    # 7. Missing .agents/skills.json mapping MUST fail closed.
+    repo_no_skills = tmp_path / "repo_no_skills"
+    repo_no_skills.mkdir()
+    missing_skills = conv_mod.probe_agy_cli_parity(
+        home_dir=home_ok, repo_root=repo_no_skills, agy_probe=fake_agy
+    )
+    assert missing_skills["repo_agents_skills_ok"] is False
+    assert missing_skills["parity_ok"] is False
+    assert "agy_repo_skills_json_missing_or_invalid" in str(missing_skills["drift"])
+
+    # 8. Combined fixture with all 4 defects simultaneously MUST fail closed on all 4.
+    home_all_bad = tmp_path / "home_all_bad"
+    (home_all_bad / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_all_bad / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "agentMode": "auto",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": True,
+                "orchestrator": {
+                    "planner": "rogue-planner",
+                    "executor": "rogue-executor",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    all_bad = conv_mod.probe_agy_cli_parity(
+        home_dir=home_all_bad,
+        repo_root=repo_no_skills,
+        agy_probe={"installed": False, "path": None, "version": None},
+    )
+    assert all_bad["parity_ok"] is False
+    for expected_reason in (
+        "agy_cli_not_installed",
+        "agy_orchestrator_planner_drift:rogue-planner",
+        "agy_orchestrator_executor_drift:rogue-executor",
+        "agy_cli_allow_non_workspace_access_enabled",
+        "agy_repo_skills_json_missing_or_invalid",
+    ):
+        assert expected_reason in str(all_bad["drift"])
+
+    # 9. Valid Neon Orchestrator default passes cleanly.
     ok_res = conv_mod.probe_agy_cli_parity(home_dir=home_ok, repo_root=repo_dir, agy_probe=fake_agy)
     assert ok_res["parity_ok"] is True
     assert ok_res["drift"] is None
+    assert ok_res["cli_healthy"] is True
     assert ok_res["neon_model_ok"] is True
+    assert ok_res["planner_model_ok"] is True
+    assert ok_res["executor_model_ok"] is True
     assert ok_res["dual_model_distinct"] is True
     assert ok_res["sandbox_enabled"] is True
+    assert ok_res["allow_non_workspace_ok"] is True
     assert ok_res["user_skills_json_present"] is True
     assert ok_res["repo_agents_skills_ok"] is True
+
+
+def test_convergence_runner_distinguishes_offline_and_fails_on_live_host_drift(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline mode skips host probes (host_ok=None); live mode fails exit status on host drift."""
+    # Offline mode keeps repo_ok=True, host_ok=None, ok=True.
+    offline_rep = conv_mod.run_convergence_audit(repo_root=REPO_ROOT, offline=True)
+    assert offline_rep["offline"] is True
+    assert offline_rep["repo_ok"] is True
+    assert offline_rep["host_ok"] is None
+    assert offline_rep["ok"] is True
+    offline_summary = conv_mod._build_cli_json_summary(offline_rep, offline=True)
+    assert offline_summary["repo_ok"] is True
+    assert offline_summary["host_ok"] is None
+    assert offline_summary["ok"] is True
+
+    # Live mode with clean host probes passes with exit code 0.
+    monkeypatch.setattr(
+        conv_mod, "probe_xerj_version_parity", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
+    )
+    monkeypatch.setattr(
+        conv_mod, "probe_pi_project_trust", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
+    )
+    monkeypatch.setattr(
+        conv_mod, "probe_omp_mcp_portability", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
+    )
+    monkeypatch.setattr(
+        conv_mod, "_probe_orca_runtime", lambda: {"installed": True, "healthy": True, "error": None}
+    )
+    monkeypatch.setattr(
+        conv_mod,
+        "probe_omniroute_health",
+        lambda *_a, **_kw: {"reachable": True, "healthy": True, "combo_count": 10},
+    )
+    monkeypatch.setattr(
+        conv_mod,
+        "_probe_cli_version",
+        lambda name: {
+            "binary": name,
+            "installed": True,
+            "path": f"/usr/bin/{name}",
+            "version": "1.0.0",
+            "returncode": 0,
+        },
+    )
+    monkeypatch.setattr(conv_mod, "_probe_user_scope_harnesses", lambda **_kw: {"ok": True})
+    monkeypatch.setattr(
+        conv_mod,
+        "probe_agy_cli_parity",
+        lambda *_a, **_kw: {"parity_ok": True, "drift": None},
+    )
+
+    clean_out = tmp_path / "live_clean.json"
+    clean_rc = conv_mod.main(["--repo-root", str(REPO_ROOT), "--output", str(clean_out), "--json"])
+    assert clean_rc == 0
+    clean_written = json.loads(clean_out.read_text(encoding="utf-8"))
+    assert clean_written["repo_ok"] is True
+    assert clean_written["host_ok"] is True
+    assert clean_written["ok"] is True
+    assert clean_written["host_errors"] == []
+
+    # Live mode with AGY host drift surfaces host_ok=False, ok=False, and exit code 1.
+    monkeypatch.setattr(
+        conv_mod,
+        "probe_agy_cli_parity",
+        lambda *_a, **_kw: {
+            "parity_ok": False,
+            "drift": "agy_cli_not_installed;agy_cli_allow_non_workspace_access_enabled",
+        },
+    )
+    drifted_out = tmp_path / "live_drifted.json"
+    drifted_rc = conv_mod.main(
+        ["--repo-root", str(REPO_ROOT), "--output", str(drifted_out), "--json"]
+    )
+    assert drifted_rc == 1
+    drifted_written = json.loads(drifted_out.read_text(encoding="utf-8"))
+    assert drifted_written["repo_ok"] is True
+    assert drifted_written["host_ok"] is False
+    assert drifted_written["ok"] is False
+    assert drifted_written["open_gaps_count"] >= 1
+    assert any("agy_cli_not_installed" in err for err in drifted_written["errors"])
+    assert any(
+        "agy_cli_allow_non_workspace_access_enabled" in err
+        for err in drifted_written["host_errors"]
+    )

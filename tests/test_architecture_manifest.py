@@ -1086,7 +1086,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
-    """Enforce 85/85 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
+    """Enforce 84/84 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1127,8 +1127,26 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         ]
         is True
     )
-    assert len(frontier_cands) == 85, (
-        f"Expected exact 85 frontier candidates: {len(frontier_cands)}"
+    assert len(frontier_cands) == 84, (
+        f"Expected exact 84 verified OSI frontier candidates: {len(frontier_cands)}"
+    )
+    assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
+        "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
+        "in OSI-verified frontier candidates"
+    )
+    rejected_by_slug = {
+        str(entry["slug"]): entry for entry in sota.get("rejected_frontier_candidates", [])
+    }
+    assert "stablyai/orca-workflow-skills" in rejected_by_slug
+    orca_skills_entry = rejected_by_slug["stablyai/orca-workflow-skills"]
+    assert orca_skills_entry["spdx"] == "NOASSERTION"
+    assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
+    assert "change-handoff" in str(orca_skills_entry["reason"])
+    assert "repository-review" in str(orca_skills_entry["reason"])
+    assert "84/84" in str(
+        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
+            "frontier_candidates_spdx_backfilled"
+        ]
     )
     policy_violations: list[tuple[str, str, str]] = []
     for cand in frontier_cands:

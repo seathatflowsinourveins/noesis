@@ -214,6 +214,13 @@
       "layer": "L15",
       "decision": "rejected_unverified_spdx_provenance",
       "reason": "Third-party community AGY plugin aggregators lack first-party upstream SPDX provenance guarantees; restrict strictly to verified first-party OSI upstreams."
+    },
+    {
+      "slug": "stablyai/orca-workflow-skills",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "deferred_missing_first_party_license",
+      "reason": "Upstream v1.0.0 (0aa7562cc) ships orca-plugin.json plus change-handoff and repository-review skills (not issue-autopilot) with no license file or manifest license field (GitHub license API returns 404); excluded from OSI-verified frontier until a first-party OSI license grant is published."
     }
   ],
   "active_winners_by_layer": {
@@ -881,7 +888,6 @@
         "duckdb/duckdb-skills",
         "pydantic/skills",
         "dagster-io/skills",
-        "stablyai/orca-workflow-skills",
         "anthropics/claude-plugins-official",
         "openbb-mcp-server"
       ],
@@ -1121,12 +1127,6 @@
           "status": "earned_trigger_watch",
           "scope_boundary": "OSS dagster-expert skill ONLY; bundled commercial Dagster+ MCP server excluded",
           "trigger": "Official OSS dagster-expert skill for asset graphs, partitions, schedules, sensors, and dg CLI"
-        },
-        {
-          "slug": "stablyai/orca-workflow-skills",
-          "spdx": "MIT",
-          "status": "earned_trigger_watch",
-          "trigger": "Official Orca workflow skills (issue-autopilot, handoffs) complementing orca-cli and orchestration"
         },
         {
           "slug": "anthropics/claude-plugins-official",
@@ -2316,7 +2316,7 @@
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
       "accepted_adrs_verified_2026_11_28": "36/36 (100%)",
       "all_31_adrs_7col_evidence_saturated_2026_11_29": "40/40 (100%: 36 accepted + 4 superseded)",
-      "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 9 AGY/plugin OSI entries -> 85/85 (0 missing)",
+      "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,

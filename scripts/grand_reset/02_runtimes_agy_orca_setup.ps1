@@ -358,7 +358,27 @@ function Write-Utf8NoBom {
     if ($parent) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+    $leaf = Split-Path -Leaf $Path
+    $tmpName = ".{0}.{1}.{2}.tmp" -f $leaf, $PID, ([System.Guid]::NewGuid().ToString("N"))
+    $tmpPath = if ($parent) { Join-Path $parent $tmpName } else { $tmpName }
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $Content, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $Path) {
+            try {
+                $acl = Get-Acl -LiteralPath $Path
+                Set-Acl -LiteralPath $tmpPath -AclObject $acl
+            } catch {
+                # Best-effort ACL preservation where supported by the host filesystem
+            }
+            [System.IO.File]::Replace($tmpPath, $Path, $null, $true)
+        } else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # 1. Sync AGY (~/.gemini/settings.json preserving Orca hooks, ~/.gemini/config/mcp_config.json, & ~/.gemini/config/skills.json)
@@ -411,15 +431,27 @@ Write-Utf8NoBom -Path $AgySkillsConfigTarget -Content (($AgySkillsPayload | Conv
 New-Item -ItemType Directory -Path $AgyCliDir -Force | Out-Null
 $AgyCliObj = [ordered]@{}
 if (Test-Path -LiteralPath $AgyCliSettingsTarget) {
+    $ValidAgyCliObj = $false
     try {
         $ExistingCliObj = Get-Content -LiteralPath $AgyCliSettingsTarget -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -ne $ExistingCliObj) {
+        if ($ExistingCliObj -is [System.Management.Automation.PSCustomObject]) {
             foreach ($prop in $ExistingCliObj.PSObject.Properties) {
                 $AgyCliObj[$prop.Name] = $prop.Value
             }
+            $ValidAgyCliObj = $true
+        } elseif ($ExistingCliObj -is [System.Collections.IDictionary]) {
+            foreach ($k in $ExistingCliObj.Keys) {
+                $AgyCliObj[$k] = $ExistingCliObj[$k]
+            }
+            $ValidAgyCliObj = $true
         }
     } catch {
+        $ValidAgyCliObj = $false
+    }
+    if (-not $ValidAgyCliObj) {
         $AgyCliObj = [ordered]@{}
+        $InvalidBak = "$AgyCliSettingsTarget.bak-invalid-$Timestamp"
+        Copy-Item -LiteralPath $AgyCliSettingsTarget -Destination $InvalidBak -Force
     }
 }
 $ExistingOrch = [ordered]@{}

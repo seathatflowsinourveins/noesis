@@ -79,8 +79,8 @@ just pr-review-parallel                        # Codex, Claude, Pi & local revie
 just pr-review-full                            # 7-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini, Antigravity) + reviewdog
 just review-agy "<brief>"                      # read-only AGY Neon review (--mode plan --sandbox --model gemini-pro-orchestrator-neon -p=)
 just agy-neon "<prompt>"                       # headless AGY Orchestrator Neon worker (--mode auto --sandbox)
-just agy-parallel "<spec_dir>" 4 plan          # bounded 1..8 parallel headless AGY fan-out
-just agy-plugin-validate .                     # strict JSON plugin manifest validation (agy plugin validate --strict --json)
+just agy-parallel "<spec_dir>" high 4 plan     # bounded 1..8 parallel headless AGY fan-out (effort max_batch mode)
+just agy-plugin-validate <plugin_dir>          # strict JSON plugin manifest validation (e.g., ~/.gemini/config/plugins/astral)
 just agy-acp                                   # sandboxed AGY ACP stdio server (agy acp --stdio --sandbox --process-per-session)
 just orca-fleet-status                         # read-only Orca 1.4.281 fleet status (worktrees, runs, workers, automations, accounts)
 just orca-spawn <name> <agent> "<prompt>"      # spawn isolated Orca worktree + agent via orca.yaml (wait-for-setup, /mnt/z/workspaces)

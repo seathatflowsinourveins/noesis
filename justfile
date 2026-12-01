@@ -2476,57 +2476,165 @@ review-agy prompt *args:
     fi
     prompt="$1"
     shift 1
-    for arg in "$@"; do
+    output_format="text"
+    extra_args=()
+    while [[ "$#" -gt 0 ]]; do
+      arg="$1"
+      shift 1
       case "$arg" in
-        --dangerously-skip-permissions|--dangerously-skip-permissions=*|--mode|--mode=*|auto|accept-edits|--sandbox=false|--sandbox=0|--allow-non-workspace-access|--allow-non-workspace-access=*|--settings|--settings=*|-p|-p=*|--print|--print=*|--prompt|--prompt=*|-i|--prompt-interactive|--prompt-interactive=*)
-          echo "review-agy FAIL: refusing non-read-only or prompt-override arg '$arg' (ADR-0033)" >&2
+        --output-format)
+          if [[ "$#" -lt 1 ]]; then
+            echo "review-agy FAIL: --output-format requires a value (text|json|stream-json)" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "review-agy FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --output-format=*)
+          val="${arg#--output-format=}"
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "review-agy FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --print-timeout)
+          if [[ "$#" -lt 1 ]]; then
+            echo "review-agy FAIL: --print-timeout requires a duration value" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "review-agy FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --print-timeout=*)
+          val="${arg#--print-timeout=}"
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "review-agy FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --json-schema)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "review-agy FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$1")
+          shift 1
+          ;;
+        --json-schema=*)
+          val="${arg#--json-schema=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "review-agy FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$val")
+          ;;
+        --log-file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "review-agy FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$1")
+          shift 1
+          ;;
+        --log-file=*)
+          val="${arg#--log-file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "review-agy FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$val")
+          ;;
+        *)
+          echo "review-agy FAIL: refusing disallowed or non-read-only policy arg '$arg' (ADR-0033; allowed: --output-format, --print-timeout, --json-schema, --log-file)" >&2
           exit 2
           ;;
       esac
     done
-    exec agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}' --output-format text "-p=$prompt" "$@"
+    exec agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}' --output-format "$output_format" ${extra_args[@]+"${extra_args[@]}"} "-p=$prompt"
 
 # Run a mechanically read-only Antigravity (`agy` 1.5.20) Orchestrator (Neon) conformance review (`--mode plan --sandbox`, ADR-0033)
 [windows]
 [positional-arguments]
 [script("uv", "run", "--no-sync", "python")]
 review-agy prompt *args:
-    import pathlib, shutil, subprocess, sys
+    import pathlib, re, shutil, subprocess, sys
     exe = shutil.which("agy.exe") or shutil.which("agy")
     if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
         raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
     if len(sys.argv) < 2 or not sys.argv[1]:
         raise SystemExit("review-agy FAIL: prompt is required")
     prompt, *extra = sys.argv[1:]
-    forbidden_exact = {
-        "--dangerously-skip-permissions",
-        "--mode",
-        "auto",
-        "accept-edits",
-        "--sandbox=false",
-        "--sandbox=0",
-        "--allow-non-workspace-access",
-        "--settings",
-        "-p",
-        "--print",
-        "--prompt",
-        "-i",
-        "--prompt-interactive",
-    }
-    forbidden_prefixes = (
-        "--dangerously-skip-permissions=",
-        "--mode=",
-        "--allow-non-workspace-access=",
-        "--settings=",
-        "-p=",
-        "--print=",
-        "--prompt=",
-        "--prompt-interactive=",
-    )
-    for arg in extra:
-        if arg in forbidden_exact or arg.startswith(forbidden_prefixes):
+    output_format = "text"
+    allowed_formats = {"text", "json", "stream-json"}
+    duration_re = re.compile(r"^(?:0|(?:[0-9]+(?:ns|us|ms|s|m|h))+)$")
+    extra_args: list[str] = []
+    idx = 0
+    while idx < len(extra):
+        arg = extra[idx]
+        idx += 1
+        if arg == "--output-format" or arg.startswith("--output-format="):
+            if arg == "--output-format":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --output-format requires a value (text|json|stream-json)")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if val not in allowed_formats:
+                raise SystemExit(f"review-agy FAIL: invalid --output-format {val!r} (expected: text, json, stream-json)")
+            output_format = val
+        elif arg == "--print-timeout" or arg.startswith("--print-timeout="):
+            if arg == "--print-timeout":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --print-timeout requires a duration value")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if not duration_re.match(val):
+                raise SystemExit(f"review-agy FAIL: invalid --print-timeout {val!r}")
+            extra_args.extend(["--print-timeout", val])
+        elif arg == "--json-schema" or arg.startswith("--json-schema="):
+            if arg == "--json-schema":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --json-schema requires a non-option value")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if not val or val.startswith("-"):
+                raise SystemExit("review-agy FAIL: --json-schema requires a non-option value")
+            extra_args.extend(["--json-schema", val])
+        elif arg == "--log-file" or arg.startswith("--log-file="):
+            if arg == "--log-file":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --log-file requires a non-option path")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if not val or val.startswith("-"):
+                raise SystemExit("review-agy FAIL: --log-file requires a non-option path")
+            extra_args.extend(["--log-file", val])
+        else:
             raise SystemExit(
-                f"review-agy FAIL: refusing non-read-only or prompt-override arg {arg!r} (ADR-0033)"
+                f"review-agy FAIL: refusing disallowed or non-read-only policy arg {arg!r} (ADR-0033; allowed: --output-format, --print-timeout, --json-schema, --log-file)"
             )
     raise SystemExit(
         subprocess.run(
@@ -2540,9 +2648,9 @@ review-agy prompt *args:
                 "--settings",
                 '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
                 "--output-format",
-                "text",
+                output_format,
+                *extra_args,
                 f"-p={prompt}",
-                *extra,
             ],
             check=False,
         ).returncode
@@ -2747,7 +2855,8 @@ stack-submit:
 [unix]
 pr-review-full base="origin/main":
     target="$(git rev-parse --verify --end-of-options "$1^{commit}")"
-    base_sha="$(git merge-base HEAD "$target")"
+    head_sha="$(git rev-parse --verify HEAD)"
+    base_sha="$(git merge-base "$head_sha" "$target")"
     umask 077
     root="${TMPDIR:-/tmp}/pr-review-full"
     mkdir -p "$root"
@@ -2755,7 +2864,7 @@ pr-review-full base="origin/main":
     chmod 700 "$root"
     out="$(mktemp -d "$root/run.XXXXXXXX")"
     echo "Full review artifacts: $out"
-    changed_files="$(git diff --name-only "$base_sha" --)"
+    changed_files="$(git diff --name-only "$base_sha" "$head_sha" --)"
     set +e
     grep -Eq '(^|/)(\.env(\.|$)|\.envrc$|auth\.json$|(live-)?age\.txt$)|\.(pem|key)$' <<<"$changed_files"
     sec_rc=$?
@@ -2767,8 +2876,38 @@ pr-review-full base="origin/main":
       echo "pr-review-full FAIL: protected-path grep failed (rc=$sec_rc)" >&2
       exit 1
     fi
-    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
-    prompt="Review $out/changes.patch for defects, ADR/manifest parity, and missing tests. Report file and line; do not edit."
+    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" "$head_sha" -- . ':!uv.lock' ':!mise.lock'
+    dirty_status="$(git status --porcelain)"
+    excluded_lock_stat="$(git diff --stat "$base_sha" "$head_sha" -- uv.lock mise.lock)"
+    set +e
+    merge_tree_out="$(git merge-tree --write-tree "$target" "$head_sha" 2>&1)"
+    merge_tree_rc=$?
+    set -e
+    {
+      echo "base_ref=$1"
+      echo "target_sha=$target"
+      echo "merge_base_sha=$base_sha"
+      echo "head_sha=$head_sha"
+      echo ""
+      echo "=== committed_files ($base_sha..$head_sha) ==="
+      git diff --name-status "$base_sha" "$head_sha" --
+      echo ""
+      echo "=== excluded_from_patch (uv.lock, mise.lock; ARCHITECTURE_MANIFEST.json included in changes.patch) ==="
+      if [[ -n "$excluded_lock_stat" ]]; then
+        printf '%s\n' "$excluded_lock_stat"
+      else
+        echo "(none)"
+      fi
+      echo ""
+      echo "=== merge_tree_check ($target vs $head_sha, exit=$merge_tree_rc) ==="
+      printf '%s\n' "$merge_tree_out"
+      if [[ -n "$dirty_status" ]]; then
+        echo ""
+        echo "=== working_tree_uncommitted_notice (excluded from committed PR diff) ==="
+        printf '%s\n' "$dirty_status"
+      fi
+    } >"$out/review-inventory.txt"
+    prompt="Review $out/changes.patch and $out/review-inventory.txt (committed $base_sha..$head_sha) for defects, merge conflicts, excluded lockfile changes, ADR/manifest parity, and missing tests. Report file and line; do not edit."
     pids=()
     names=()
     launch() {
@@ -2784,7 +2923,7 @@ pr-review-full base="origin/main":
     launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
     launch gemini bash -c 'just review-gemini "$2" >"$1/gemini.md" 2>"$1/gemini.log"' _ "$out" "$prompt"
     launch agy bash -c 'just review-agy "$2" >"$1/agy.md" 2>"$1/agy.log"' _ "$out" "$prompt"
-    launch reviewdog bash -c 'ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "$1/ruff.rdjson" 2>"$1/ruff.log" && cat "$1/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff $2 --" >"$1/reviewdog.log" 2>&1' _ "$out" "$base_sha"
+    launch reviewdog bash -c 'ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "$1/ruff.rdjson" 2>"$1/ruff.log" && cat "$1/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff $2 $3 --" >"$1/reviewdog.log" 2>&1' _ "$out" "$base_sha" "$head_sha"
     rc=0
     for i in "${!pids[@]}"; do
       if ! wait "${pids[$i]}"; then
@@ -3293,10 +3432,92 @@ agy-neon prompt effort="xhigh" *args:
         ;;
     esac
     if [[ "$#" -ge 2 ]]; then shift 2; else shift 1; fi
-    for arg in "$@"; do
+    output_format="text"
+    extra_args=()
+    while [[ "$#" -gt 0 ]]; do
+      arg="$1"
+      shift 1
       case "$arg" in
-        --dangerously-skip-permissions|--dangerously-skip-permissions=*|--sandbox=false|--sandbox=0|--allow-non-workspace-access|--allow-non-workspace-access=*|-p|-p=*|--print|--print=*|--prompt|--prompt=*)
-          echo "agy-neon FAIL: refusing forbidden bypass/sandbox-disable/prompt-override arg '$arg' (ADR-0033)" >&2
+        --output-format)
+          if [[ "$#" -lt 1 ]]; then
+            echo "agy-neon FAIL: --output-format requires a value (text|json|stream-json)" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "agy-neon FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --output-format=*)
+          val="${arg#--output-format=}"
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "agy-neon FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --print-timeout)
+          if [[ "$#" -lt 1 ]]; then
+            echo "agy-neon FAIL: --print-timeout requires a duration value" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "agy-neon FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --print-timeout=*)
+          val="${arg#--print-timeout=}"
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "agy-neon FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --json-schema)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-neon FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$1")
+          shift 1
+          ;;
+        --json-schema=*)
+          val="${arg#--json-schema=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-neon FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$val")
+          ;;
+        --log-file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-neon FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$1")
+          shift 1
+          ;;
+        --log-file=*)
+          val="${arg#--log-file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-neon FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$val")
+          ;;
+        *)
+          echo "agy-neon FAIL: refusing forbidden or disallowed policy arg '$arg' (ADR-0033; allowed: --output-format, --print-timeout, --json-schema, --log-file)" >&2
           exit 2
           ;;
       esac
@@ -3326,7 +3547,7 @@ agy-neon prompt effort="xhigh" *args:
     fi
     export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
     orch_settings="{\"orchestrator\":{\"planner\":\"gemini-4-neon-${effort}\",\"executor\":\"gemini-4-hydrogen-high\"}}"
-    exec agy --mode auto --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format text "-p=$prompt" "$@"
+    exec agy --mode auto --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format "$output_format" ${extra_args[@]+"${extra_args[@]}"} "-p=$prompt"
 
 # Launch bounded 1..8 batch parallel Antigravity (`agy` 1.5.20) Orchestrator (Neon) workers over *.md specs (ADR-0033)
 [positional-arguments]
@@ -3364,6 +3585,24 @@ agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
       echo "agy-parallel FAIL: no *.md spec files found in $spec_dir" >&2
       exit 2
     fi
+    spec_names=()
+    spec_prompts=()
+    idx=0
+    for spec_file in "${specs[@]}"; do
+      if [[ ! -f "$spec_file" || ! -r "$spec_file" ]]; then
+        echo "agy-parallel FAIL: unreadable spec file $spec_file" >&2
+        exit 2
+      fi
+      spec_prompt="$(cat "$spec_file")"
+      if [[ -z "${spec_prompt//[[:space:]]/}" ]]; then
+        echo "agy-parallel FAIL: empty spec file $spec_file" >&2
+        exit 2
+      fi
+      base_name="$(basename "$spec_file" .md | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
+      spec_names+=("agy-${idx}-${base_name:-worker}")
+      spec_prompts+=("$spec_prompt")
+      idx=$((idx + 1))
+    done
     if ! command -v agy >/dev/null 2>&1; then
       echo "agy-parallel FAIL: agy CLI not found on PATH" >&2
       exit 127
@@ -3393,6 +3632,24 @@ agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
     out_dir="$(mktemp -d "${TMPDIR:-/tmp}/agy-parallel.XXXXXXXX")"
     chmod 700 "$out_dir"
     echo "AGY Neon parallel artifacts: $out_dir"
+    active_pids=()
+    cleanup_children() {
+      local pid
+      for pid in "${active_pids[@]:-}"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+          kill -TERM "$pid" 2>/dev/null || true
+        fi
+      done
+      for pid in "${active_pids[@]:-}"; do
+        if [[ -n "$pid" ]]; then
+          wait "$pid" 2>/dev/null || true
+        fi
+      done
+      active_pids=()
+    }
+    trap 'cleanup_children' EXIT
+    trap 'cleanup_children; exit 130' INT
+    trap 'cleanup_children; exit 143' TERM
     rc=0
     idx=0
     total="${#specs[@]}"
@@ -3402,17 +3659,13 @@ agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
       batch_end=$((idx + max_batch))
       if [[ "$batch_end" -gt "$total" ]]; then batch_end="$total"; fi
       while [[ "$idx" -lt "$batch_end" ]]; do
-        spec_file="${specs[$idx]}"
-        base_name="$(basename "$spec_file" .md | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
-        wname="agy-${idx}-${base_name:-worker}"
+        wname="${spec_names[$idx]}"
+        spec_prompt="${spec_prompts[$idx]}"
         names+=("$wname")
-        spec_prompt="$(cat "$spec_file")"
-        if [[ -z "$spec_prompt" ]]; then
-          echo "agy-parallel FAIL: empty spec file $spec_file" >&2
-          exit 2
-        fi
         agy --mode "$mode" --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format text "-p=$spec_prompt" >"$out_dir/${wname}.md" 2>"$out_dir/${wname}.log" &
-        pids+=("$!")
+        child_pid="$!"
+        pids+=("$child_pid")
+        active_pids+=("$child_pid")
         idx=$((idx + 1))
       done
       for i in "${!pids[@]}"; do
@@ -3429,6 +3682,7 @@ agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
           rc=1
         fi
       done
+      active_pids=()
     done
     exit "$rc"
 
@@ -3449,10 +3703,64 @@ agy-plugin-validate target=".":
 [script("bash", "-euo", "pipefail")]
 [unix]
 agy-acp *args:
-    for arg in "$@"; do
+    extra_args=()
+    while [[ "$#" -gt 0 ]]; do
+      arg="$1"
+      shift 1
       case "$arg" in
-        --dangerously-skip-permissions|--dangerously-skip-permissions=*|--sandbox=false|--sandbox=0)
-          echo "agy-acp FAIL: refusing forbidden bypass/sandbox-disable arg '$arg' (ADR-0033)" >&2
+        --add-dir)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-acp FAIL: --add-dir requires a non-option directory path" >&2
+            exit 2
+          fi
+          extra_args+=(--add-dir "$1")
+          shift 1
+          ;;
+        --add-dir=*)
+          val="${arg#--add-dir=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-acp FAIL: --add-dir requires a non-option directory path" >&2
+            exit 2
+          fi
+          extra_args+=(--add-dir "$val")
+          ;;
+        --log-file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-acp FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$1")
+          shift 1
+          ;;
+        --log-file=*)
+          val="${arg#--log-file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-acp FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$val")
+          ;;
+        --cli_log_file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-acp FAIL: --cli_log_file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--cli_log_file "$1")
+          shift 1
+          ;;
+        --cli_log_file=*)
+          val="${arg#--cli_log_file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-acp FAIL: --cli_log_file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--cli_log_file "$val")
+          ;;
+        --disable-telemetry)
+          extra_args+=(--disable-telemetry)
+          ;;
+        *)
+          echo "agy-acp FAIL: refusing forbidden or disallowed policy arg '$arg' (ADR-0033; allowed: --add-dir, --log-file, --cli_log_file, --disable-telemetry)" >&2
           exit 2
           ;;
       esac
@@ -3461,7 +3769,7 @@ agy-acp *args:
       echo "agy-acp FAIL: agy CLI not found on PATH" >&2
       exit 127
     fi
-    exec agy acp --stdio --sandbox --process-per-session "$@"
+    exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
 
 # Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex Ultrafast, OMX 0.22.29, OMC 5.8.9 & skill roots
 [script("bash", "-euo", "pipefail")]
@@ -3521,6 +3829,7 @@ sota-frameworks-audit:
         skill_counts[label] = len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
     omx_doc_rc = int(os.environ["OMX_DOC_RC"])
     omx_doc_match = re.search(r"Results:\s*([^\n]+)", os.environ["OMX_DOC_OUT"])
+    agy_ver_raw = os.environ.get("AGY_VER", "").strip()
     agy_ver_rc = int(os.environ["AGY_VER_RC"])
     agy_plugins_rc = int(os.environ["AGY_PLUGINS_RC"])
     agy_plugins_raw = os.environ.get("AGY_PLUGINS_JSON", "").strip()
@@ -3534,6 +3843,15 @@ sota-frameworks-audit:
                 agy_plugins_count = len(parsed_plugins["plugins"])
         except json.JSONDecodeError:
             agy_plugins_count = None
+    neon_model_aliases = {"gemini-pro-orchestrator-neon", "Orchestrator (Neon)"}
+    neon_planner_models = {
+        "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+        "Gemini 4 Neon (Low)", "Gemini 4 Neon (Medium)", "Gemini 4 Neon (High)", "Gemini 4 Neon (XHigh)",
+    }
+    neon_executor_models = {
+        "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+        "Gemini 4 Hydrogen (Low)", "Gemini 4 Hydrogen (Medium)", "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (XHigh)",
+    }
     agy_cli_settings_path = home / ".gemini/antigravity-cli/settings.json"
     agy_settings_present = agy_cli_settings_path.is_file()
     agy_settings_valid = False
@@ -3541,17 +3859,22 @@ sota-frameworks-audit:
     agy_planner_model = None
     agy_executor_model = None
     agy_distinct_dual_models = False
+    agy_sandbox_enabled = False
+    agy_allow_non_workspace_ok = False
     if agy_settings_present:
         try:
             agy_doc = json.loads(agy_cli_settings_path.read_text(encoding="utf-8"))
             if isinstance(agy_doc, dict):
                 agy_settings_valid = True
-                agy_model = agy_doc.get("model")
+                agy_model = str(agy_doc.get("model") or "").strip() or None
+                agy_sandbox_enabled = agy_doc.get("enableTerminalSandbox") is True
+                raw_non_ws = agy_doc.get("allowNonWorkspaceAccess")
+                agy_allow_non_workspace_ok = (raw_non_ws is None) or (raw_non_ws is False)
                 orch = agy_doc.get("orchestrator") if isinstance(agy_doc.get("orchestrator"), dict) else {}
                 raw_planner = orch.get("planner")
                 raw_executor = orch.get("executor")
-                agy_planner_model = raw_planner.get("model") if isinstance(raw_planner, dict) else raw_planner
-                agy_executor_model = raw_executor.get("model") if isinstance(raw_executor, dict) else raw_executor
+                agy_planner_model = str((raw_planner.get("model") if isinstance(raw_planner, dict) else raw_planner) or "").strip() or None
+                agy_executor_model = str((raw_executor.get("model") if isinstance(raw_executor, dict) else raw_executor) or "").strip() or None
                 p_norm = str(agy_planner_model or "").strip().lower()
                 e_norm = str(agy_executor_model or "").strip().lower()
                 agy_distinct_dual_models = bool(p_norm and e_norm and p_norm != e_norm)
@@ -3562,7 +3885,20 @@ sota-frameworks-audit:
         "mcp_config_json": (home / ".gemini/config/mcp_config.json").is_file(),
         "hooks_json": (home / ".gemini/config/hooks.json").is_file(),
     }
-    agy_repo_skills_present = pathlib.Path(".agents/skills.json").is_file()
+    agy_repo_skills_path = pathlib.Path(".agents/skills.json")
+    agy_repo_skills_ok = False
+    if agy_repo_skills_path.is_file():
+        try:
+            rs_doc = json.loads(agy_repo_skills_path.read_text(encoding="utf-8"))
+            rs_entries = rs_doc.get("entries") if isinstance(rs_doc, dict) else None
+            agy_repo_skills_ok = isinstance(rs_entries, list) and any(
+                isinstance(e, dict) and e.get("path") == ".claude/skills" for e in rs_entries
+            )
+        except (OSError, json.JSONDecodeError):
+            agy_repo_skills_ok = False
+    agy_model_is_neon = agy_model in neon_model_aliases
+    agy_planner_ok = agy_planner_model in neon_planner_models
+    agy_executor_ok = agy_executor_model in neon_executor_models
     errors = []
     if orca.get("runtime", {}).get("state") != "ready":
         errors.append("orca_runtime_not_ready")
@@ -3575,10 +3911,29 @@ sota-frameworks-audit:
         errors.append(f"omc_team_routing_missing:{missing_cli}")
     if skill_counts["repo_claude_skills"] == 0:
         errors.append("repo_claude_skills_empty")
-    if not agy_repo_skills_present:
-        errors.append("agy_repo_skills_json_missing")
-    if agy_settings_present and not agy_settings_valid:
+    if agy_ver_rc != 0 or not agy_ver_raw:
+        errors.append(f"agy_cli_version_failed:{agy_ver_rc}")
+    if agy_plugins_rc != 0 or agy_plugins_count is None:
+        errors.append(f"agy_plugin_list_failed:{agy_plugins_rc}")
+    if not agy_repo_skills_ok:
+        errors.append("agy_repo_skills_json_missing_or_invalid")
+    if not agy_settings_present:
+        errors.append("agy_cli_settings_missing")
+    elif not agy_settings_valid:
         errors.append("agy_cli_settings_invalid_json")
+    else:
+        if not agy_model_is_neon:
+            errors.append(f"agy_cli_model_drift:{agy_model}" if agy_model else "agy_cli_model_drift:unset")
+        if not agy_distinct_dual_models:
+            errors.append("agy_orchestrator_planner_executor_not_distinct")
+        if not agy_planner_ok:
+            errors.append(f"agy_orchestrator_planner_drift:{agy_planner_model}" if agy_planner_model else "agy_orchestrator_planner_drift:unset")
+        if not agy_executor_ok:
+            errors.append(f"agy_orchestrator_executor_drift:{agy_executor_model}" if agy_executor_model else "agy_orchestrator_executor_drift:unset")
+        if not agy_sandbox_enabled:
+            errors.append("agy_cli_sandbox_disabled")
+        if not agy_allow_non_workspace_ok:
+            errors.append("agy_cli_allow_non_workspace_access_enabled")
     out = {
         "ok": not errors,
         "orca": {"appVersion": orca.get("runtime", {}).get("appVersion"), "state": orca.get("runtime", {}).get("state")},
@@ -3592,17 +3947,21 @@ sota-frameworks-audit:
         },
         "omc": {"version": os.environ["OMC_VER"].strip(), "routing_missing": omc_route.get("missing", [])},
         "agy": {
-            "version": os.environ.get("AGY_VER", "").strip() if agy_ver_rc == 0 else None,
+            "version": agy_ver_raw if agy_ver_rc == 0 else None,
             "plugin_list_rc": agy_plugins_rc,
             "plugins_count": agy_plugins_count,
             "cli_settings_present": agy_settings_present,
             "model": agy_model,
-            "model_is_neon": agy_model in ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            "model_is_neon": agy_model_is_neon,
             "planner_model": agy_planner_model,
+            "planner_model_ok": agy_planner_ok,
             "executor_model": agy_executor_model,
+            "executor_model_ok": agy_executor_ok,
             "distinct_dual_models": agy_distinct_dual_models,
+            "sandbox_enabled": agy_sandbox_enabled,
+            "allow_non_workspace_ok": agy_allow_non_workspace_ok,
             "user_configs_present": agy_user_configs,
-            "repo_agents_skills_json_present": agy_repo_skills_present,
+            "repo_agents_skills_json_present": agy_repo_skills_ok,
         },
         "skills": skill_counts,
         "omx_plugin_cache_present": (home / ".codex/plugins/cache/oh-my-codex-local").is_dir(),

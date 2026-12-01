@@ -12,8 +12,10 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 
 import pytest
@@ -1131,10 +1133,8 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
                 "--settings",
                 '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
                 "--output-format",
-                "text",
-                f"-p={prompt}",
-                "--output-format",
                 "json",
+                f"-p={prompt}",
             ],
             "stdin": "",
         }
@@ -1163,23 +1163,45 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             "stdin": prompt,
         }
 
-    # Verify review-agy [windows] refuses non-read-only overrides.
-    for bad_arg in (
-        "--dangerously-skip-permissions",
-        "--mode",
-        "auto",
-        "accept-edits",
-        "--sandbox=false",
+    # Verify review-agy [windows] enforces typed allowlist & rejects policy/single-dash overrides.
+    for bad_args in (
+        ["--dangerously-skip-permissions"],
+        ["-dangerously-skip-permissions"],
+        ["--mode", "auto"],
+        ["--mode=auto"],
+        ["-mode=auto"],
+        ["auto"],
+        ["accept-edits"],
+        ["plan"],
+        ["--model", "gemini-4-carbon-high"],
+        ["--model=gemini-4-carbon-high"],
+        ["-model=gemini-4-carbon-high"],
+        ["-m", "gemini-4-carbon-high"],
+        ["--settings", "{}"],
+        ["-settings={}"],
+        ["-s", "{}"],
+        ["--sandbox=false"],
+        ["--sandbox=0"],
+        ["-sandbox=false"],
+        ["-sandbox=0"],
+        ["--no-sandbox"],
+        ["--yolo"],
+        ["--allow-non-workspace-access"],
+        ["-p=hijack"],
+        ["--output-format", "yaml"],
+        ["--output-format"],
+        ["--print-timeout", "notaduration"],
+        ["--log-file", "-evil"],
     ):
         win_refused = subprocess.run(  # noqa: S603
-            [sys.executable, "-c", win_bodies["review-agy"], "audit", bad_arg],
+            [sys.executable, "-c", win_bodies["review-agy"], "audit", *bad_args],
             env=win_isolated_env,
             check=False,
             capture_output=True,
             text=True,
         )
-        assert win_refused.returncode != 0
-        assert "refusing non-read-only" in win_refused.stderr
+        assert win_refused.returncode != 0, f"review-agy [windows] unexpectedly accepted {bad_args}"
+        assert "review-agy FAIL:" in win_refused.stderr
 
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
@@ -1301,10 +1323,8 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
                 "--settings",
                 '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
                 "--output-format",
-                "text",
-                f"-p={prompt}",
-                "--output-format",
                 "json",
+                f"-p={prompt}",
             ],
             "stdin": "",
         }
@@ -1883,24 +1903,51 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
         calls_file.unlink()
         return [json.loads(line) for line in lines if line.strip()]
 
-    # review-agy refuses unsafe overrides on Unix.
-    for bad_arg in ("--dangerously-skip-permissions", "--mode", "auto", "accept-edits"):
+    # review-agy enforces typed allowlist on Unix (rejects model/settings/mode/sandbox/short).
+    for bad_args in (
+        ["--dangerously-skip-permissions"],
+        ["-dangerously-skip-permissions"],
+        ["--mode", "auto"],
+        ["--mode=auto"],
+        ["-mode=auto"],
+        ["auto"],
+        ["accept-edits"],
+        ["--model", "gemini-4-carbon-high"],
+        ["--model=gemini-4-carbon-high"],
+        ["-model=gemini-4-carbon-high"],
+        ["-m", "gemini-4-carbon-high"],
+        ["--settings", "{}"],
+        ["-settings={}"],
+        ["-s", "{}"],
+        ["--sandbox=false"],
+        ["--sandbox=0"],
+        ["-sandbox=false"],
+        ["-sandbox=0"],
+        ["--no-sandbox"],
+        ["--yolo"],
+        ["--allow-non-workspace-access"],
+        ["--output-format", "xml"],
+        ["--output-format"],
+        ["--print-timeout", "bad"],
+        ["--log-file", "-evil"],
+    ):
         bad = subprocess.run(  # noqa: S603
-            [just_bin, "review-agy", "audit", bad_arg],
+            [just_bin, "review-agy", "audit", *bad_args],
             cwd=REPO_ROOT,
             env=env,
             check=False,
             capture_output=True,
             text=True,
         )
-        assert bad.returncode == 2
-        assert "refusing non-read-only" in bad.stderr
+        assert bad.returncode == 2, f"review-agy [unix] unexpectedly accepted {bad_args}"
+        assert "review-agy FAIL:" in bad.stderr
     assert _pop_agy_calls() == []
 
-    # agy-neon runs sandboxed Orchestrator (Neon) with effort mapped into planner settings.
+    # agy-neon runs sandboxed Orchestrator (Neon) with effort mapped into planner settings
+    # and strictly allowlisted optional flags.
     hostile = """Audit $HOME `id` ; --flag-like"""
     subprocess.run(  # noqa: S603
-        [just_bin, "agy-neon", hostile, "xhigh"],
+        [just_bin, "agy-neon", hostile, "xhigh", "--output-format=json", "--print-timeout", "45s"],
         cwd=REPO_ROOT,
         env=env,
         check=True,
@@ -1918,24 +1965,44 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
                 "--settings",
                 '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
                 "--output-format",
-                "text",
+                "json",
+                "--print-timeout",
+                "45s",
                 f"-p={hostile}",
             ],
             "maxprocs": "4",
         }
     ]
 
-    # agy-neon rejects bypass flags and live ports.
-    bad_neon = subprocess.run(  # noqa: S603
-        [just_bin, "agy-neon", "hello", "high", "--dangerously-skip-permissions"],
-        cwd=REPO_ROOT,
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert bad_neon.returncode == 2
-    assert "refusing forbidden" in bad_neon.stderr
+    # agy-neon rejects model/settings/mode/sandbox/single-dash overrides and live ports.
+    for bad_args in (
+        ["--dangerously-skip-permissions"],
+        ["--model", "gemini-4-carbon-high"],
+        ["-model=gemini-4-carbon-high"],
+        ["-m", "gemini-4-carbon-high"],
+        ["--settings", "{}"],
+        ["-s", "{}"],
+        ["--mode", "accept-edits"],
+        ["-mode=plan"],
+        ["--sandbox=false"],
+        ["--sandbox=0"],
+        ["-sandbox=false"],
+        ["--allow-non-workspace-access"],
+        ["--effort", "low"],
+        ["-p=override"],
+        ["--output-format", "bogus"],
+    ):
+        bad_neon = subprocess.run(  # noqa: S603
+            [just_bin, "agy-neon", "hello", "high", *bad_args],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_neon.returncode == 2, f"agy-neon unexpectedly accepted {bad_args}"
+        assert "agy-neon FAIL:" in bad_neon.stderr
+    assert _pop_agy_calls() == []
 
     fake_ss = tmp_path / "ss_live.txt"
     fake_ss.write_text("LISTEN 0 128 127.0.0.1:4001 0.0.0.0:*\n", encoding="utf-8")
@@ -1951,12 +2018,12 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
     assert blocked_neon.returncode == 1
     assert "4001/7496/8798/8796/9223" in blocked_neon.stderr
 
-    # agy-parallel fans out over *.md specs in bounded batches.
+    # agy-parallel fans out over *.md specs & lowercases slugs (ALPHA.md -> agy-*-alpha.md).
     specs_dir = tmp_path / "specs"
     specs_dir.mkdir()
-    (specs_dir / "01.md").write_text("- Check task 1", encoding="utf-8")
-    (specs_dir / "02.md").write_text("Check task 2", encoding="utf-8")
-    subprocess.run(  # noqa: S603
+    (specs_dir / "ALPHA.md").write_text("- Check task 1", encoding="utf-8")
+    (specs_dir / "02_beta.md").write_text("Check task 2", encoding="utf-8")
+    par_ok = subprocess.run(  # noqa: S603
         [just_bin, "agy-parallel", str(specs_dir), "high", "2", "plan"],
         cwd=REPO_ROOT,
         env=env,
@@ -1972,8 +2039,97 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
         assert isinstance(argv, list) and argv
         prompts.append(str(argv[-1]))
     assert sorted(prompts) == ["-p=- Check task 1", "-p=Check task 2"]
+    art_match = re.search(r"AGY Neon parallel artifacts:\s*(\S+)", par_ok.stdout)
+    assert art_match is not None, par_ok.stdout
+    art_dir = pathlib.Path(art_match.group(1))
+    assert (art_dir / "agy-1-alpha.md").is_file() or (art_dir / "agy-0-alpha.md").is_file()
+    assert not list(art_dir.glob("*-worker.md"))
 
-    # agy-plugin-validate and agy-acp pass exact upstream flags.
+    # agy-parallel validates ALL specs up front before spawning ANY child.
+    bad_empty_dir = tmp_path / "specs_empty"
+    bad_empty_dir.mkdir()
+    (bad_empty_dir / "01_valid.md").write_text("Valid task", encoding="utf-8")
+    (bad_empty_dir / "02_empty.md").write_text("   \n\t  ", encoding="utf-8")
+    empty_proc = subprocess.run(  # noqa: S603
+        [just_bin, "agy-parallel", str(bad_empty_dir), "high", "2", "plan"],
+        cwd=REPO_ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert empty_proc.returncode == 2
+    assert "empty spec file" in empty_proc.stderr
+    assert _pop_agy_calls() == [], (
+        "agy-parallel spawned a child before detecting mid-batch empty spec"
+    )
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        bad_unreadable_dir = tmp_path / "specs_unreadable"
+        bad_unreadable_dir.mkdir()
+        (bad_unreadable_dir / "01_valid.md").write_text("Valid task", encoding="utf-8")
+        unreadable_spec = bad_unreadable_dir / "02_unreadable.md"
+        unreadable_spec.write_text("Secret task", encoding="utf-8")
+        unreadable_spec.chmod(0o000)
+        try:
+            unreadable_proc = subprocess.run(  # noqa: S603
+                [just_bin, "agy-parallel", str(bad_unreadable_dir), "high", "2", "plan"],
+                cwd=REPO_ROOT,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert unreadable_proc.returncode == 2
+            assert "unreadable spec file" in unreadable_proc.stderr
+            assert _pop_agy_calls() == [], (
+                "agy-parallel spawned a child before detecting unreadable spec"
+            )
+        finally:
+            unreadable_spec.chmod(0o600)
+
+    # agy-parallel reaps spawned children cleanly on early SIGTERM (no orphan completing post-exit).
+    slow_stub_dir = tmp_path / "slow-agy-stubs"
+    slow_stub_dir.mkdir()
+    shutil.copy2(ss_stub, slow_stub_dir / "ss")
+    pid_file = tmp_path / "slow_child.pid"
+    leak_marker = tmp_path / "slow_child.leaked"
+    slow_agy = slow_stub_dir / "agy"
+    slow_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, time\n"
+        f"pathlib.Path({pid_file.as_posix()!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(15)\n"
+        f"pathlib.Path({leak_marker.as_posix()!r}).write_text('leaked', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    slow_agy.chmod(0o755)
+    slow_specs = tmp_path / "slow_specs"
+    slow_specs.mkdir()
+    (slow_specs / "01_slow.md").write_text("Long running task", encoding="utf-8")
+    slow_env = dict(env)
+    slow_env["PATH"] = f"{slow_stub_dir.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}"
+    par_proc = subprocess.Popen(  # noqa: S603
+        [just_bin, "agy-parallel", str(slow_specs), "high", "1", "plan"],
+        cwd=REPO_ROOT,
+        env=slow_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while not pid_file.is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid_file.is_file(), "Slow agy child did not start in time"
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    par_proc.send_signal(signal.SIGTERM)
+    par_proc.wait(timeout=10)
+    time.sleep(0.2)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+    assert not leak_marker.exists()
+
+    # agy-plugin-validate and agy-acp pass exact upstream flags; agy-acp enforces typed allowlist.
     subprocess.run(  # noqa: S603
         [just_bin, "agy-plugin-validate", str(specs_dir)],
         cwd=REPO_ROOT,
@@ -1987,7 +2143,7 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
     ]
 
     subprocess.run(  # noqa: S603
-        [just_bin, "agy-acp", "--add-dir", str(specs_dir)],
+        [just_bin, "agy-acp", "--add-dir", str(specs_dir), "--disable-telemetry"],
         cwd=REPO_ROOT,
         env=env,
         check=True,
@@ -2003,7 +2159,200 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
                 "--process-per-session",
                 "--add-dir",
                 str(specs_dir),
+                "--disable-telemetry",
             ],
             "maxprocs": None,
         }
     ]
+
+    for bad_acp_args in (
+        ["--process-per-session=false"],
+        ["-process-per-session=false"],
+        ["--process-per-session=0"],
+        ["--process-per-session"],
+        ["--sandbox=false"],
+        ["--sandbox=0"],
+        ["-sandbox=false"],
+        ["--dangerously-skip-permissions"],
+        ["--stdio=false"],
+        ["--worker"],
+        ["--add-dir", "-evil"],
+        ["--add-dir"],
+    ):
+        bad_acp = subprocess.run(  # noqa: S603
+            [just_bin, "agy-acp", *bad_acp_args],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert bad_acp.returncode == 2, f"agy-acp unexpectedly accepted {bad_acp_args}"
+        assert "agy-acp FAIL:" in bad_acp.stderr
+    assert _pop_agy_calls() == []
+
+    # pr-review-full binds strictly to committed base..HEAD, includes ARCHITECTURE_MANIFEST.json,
+    # and explicitly accounts for excluded lockfiles and merge-tree status.
+    assert 'head_sha="$(git rev-parse --verify HEAD)"' in just_text
+    assert 'changed_files="$(git diff --name-only "$base_sha" "$head_sha" --)"' in just_text
+    expected_diff_cmd = (
+        'git diff --no-ext-diff --no-textconv --output="$out/changes.patch" '
+        "\"$base_sha\" \"$head_sha\" -- . ':!uv.lock' ':!mise.lock'"
+    )
+    assert expected_diff_cmd in just_text
+    pr_review_block = just_text.split("pr-review-full base=")[1].split("orca-fleet-status:")[0]
+    assert ":!ARCHITECTURE_MANIFEST.json" not in pr_review_block
+    assert 'git merge-tree --write-tree "$target" "$head_sha"' in just_text
+    assert '"-diff=git diff --no-ext-diff $2 $3 --"' in just_text
+
+    # sota-frameworks-audit fails closed on missing settings, CLI/plugin errors, wrong models,
+    # and allowNonWorkspaceAccess=True.
+    audit_stubs = tmp_path / "audit-stubs"
+    audit_stubs.mkdir()
+    orca_stub = (
+        "#!/usr/bin/env bash\n"
+        'echo \'{"result":{"runtime":{"state":"ready","appVersion":"1.4.281"}}}\'\n'
+    )
+    codex_stub = (
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--version" ]]; then\n'
+        '  echo "codex 0.172.0"\n'
+        "else\n"
+        '  printf "ultrafast_mode true\\nfast_mode true\\n'
+        'multi_agent_v2 true\\nmemories true\\ngoals true\\n"\n'
+        "fi\n"
+    )
+    omx_stub = (
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--version" ]]; then\n'
+        '  echo "omx 0.22.29"\n'
+        'elif [[ "${1:-}" == "list" ]]; then\n'
+        '  echo \'{"skills":[],"agents":[]}\'\n'
+        "else\n"
+        '  echo "Results: ok"\n'
+        "fi\n"
+    )
+    omc_stub = (
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--version" ]]; then\n'
+        '  echo "omc 5.8.9"\n'
+        "else\n"
+        "  echo '{\"missing\":[]}'\n"
+        "fi\n"
+    )
+    agy_audit_stub = (
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "--version" ]]; then\n'
+        '  if [[ -n "${STUB_AGY_FAIL_VER:-}" ]]; then exit 1; fi\n'
+        '  echo "1.5.20"\n'
+        "else\n"
+        '  if [[ -n "${STUB_AGY_FAIL_PLUGINS:-}" ]]; then exit 1; fi\n'
+        '  echo \'[{"name":"astral"}]\'\n'
+        "fi\n"
+    )
+    for name, body in (
+        ("orca-ide", orca_stub),
+        ("codex", codex_stub),
+        ("omx", omx_stub),
+        ("omc", omc_stub),
+        ("agy", agy_audit_stub),
+    ):
+        p = audit_stubs / name
+        p.write_text(body, encoding="utf-8")
+        p.chmod(0o755)
+
+    audit_home = tmp_path / "audit_home"
+    audit_home.mkdir()
+    audit_env = dict(os.environ)
+    audit_env.pop("BASH_ENV", None)
+    audit_env.pop("ORCA_CLI_COMMAND", None)
+    audit_env["HOME"] = audit_home.as_posix()
+    audit_env["PATH"] = f"{audit_stubs.as_posix()}{os.pathsep}{os.environ.get('PATH', '')}"
+
+    # Case A: missing settings.json + failing agy CLI/plugin probes MUST fail with errors.
+    fail_probe_env = dict(audit_env, STUB_AGY_FAIL_VER="1", STUB_AGY_FAIL_PLUGINS="1")
+    audit_missing = subprocess.run(  # noqa: S603
+        [just_bin, "sota-frameworks-audit"],
+        cwd=REPO_ROOT,
+        env=fail_probe_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert audit_missing.returncode == 1, audit_missing.stdout + audit_missing.stderr
+    missing_doc = json.loads(audit_missing.stdout)
+    assert missing_doc["ok"] is False
+    assert "agy_cli_settings_missing" in missing_doc["errors"]
+    assert any(e.startswith("agy_cli_version_failed:") for e in missing_doc["errors"])
+    assert any(e.startswith("agy_plugin_list_failed:") for e in missing_doc["errors"])
+
+    # Case B: wrong model/planner/executor + open non-workspace access + sandbox disabled MUST fail.
+    cli_cfg_dir = audit_home / ".gemini" / "antigravity-cli"
+    cli_cfg_dir.mkdir(parents=True)
+    cli_cfg_path = cli_cfg_dir / "settings.json"
+    cli_cfg_path.write_text(
+        json.dumps(
+            {
+                "model": "gemini-4-carbon-high",
+                "enableTerminalSandbox": False,
+                "allowNonWorkspaceAccess": True,
+                "orchestrator": {"planner": "bad-planner", "executor": "bad-executor"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    audit_drifted = subprocess.run(  # noqa: S603
+        [just_bin, "sota-frameworks-audit"],
+        cwd=REPO_ROOT,
+        env=audit_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert audit_drifted.returncode == 1
+    drifted_doc = json.loads(audit_drifted.stdout)
+    assert drifted_doc["ok"] is False
+    for expected_err in (
+        "agy_cli_model_drift:gemini-4-carbon-high",
+        "agy_orchestrator_planner_drift:bad-planner",
+        "agy_orchestrator_executor_drift:bad-executor",
+        "agy_cli_sandbox_disabled",
+        "agy_cli_allow_non_workspace_access_enabled",
+    ):
+        assert expected_err in drifted_doc["errors"]
+
+    # Case C: valid Neon Orchestrator settings pass cleanly.
+    cli_cfg_path.write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-hydrogen-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    audit_ok = subprocess.run(  # noqa: S603
+        [just_bin, "sota-frameworks-audit"],
+        cwd=REPO_ROOT,
+        env=audit_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert audit_ok.returncode == 0, audit_ok.stdout + audit_ok.stderr
+    ok_doc = json.loads(audit_ok.stdout)
+    assert ok_doc["ok"] is True
+    assert ok_doc["errors"] == []
+
+    # Verify doc examples in RUNBOOK and ADR-0033 pass effort before max_batch and a plugin dir.
+    for doc_rel in ("docs/AGENT_HARNESS_RUNBOOK.md", "docs/adr/ADR-0033.md"):
+        doc_txt = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+        assert 'just agy-parallel "<spec_dir>" high 4 plan' in doc_txt, doc_rel
+        assert "just agy-plugin-validate <plugin_dir>" in doc_txt, doc_rel
+        assert 'just agy-parallel "<spec_dir>" 4 plan' not in doc_txt, doc_rel
+        assert "just agy-plugin-validate ." not in doc_txt, doc_rel

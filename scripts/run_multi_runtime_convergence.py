@@ -474,6 +474,30 @@ def probe_omp_mcp_portability(
 _NEON_ORCHESTRATOR_MODEL_ALIASES: frozenset[str] = frozenset(
     {"gemini-pro-orchestrator-neon", "Orchestrator (Neon)"}
 )
+_NEON_PLANNER_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "Gemini 4 Neon (Low)",
+        "Gemini 4 Neon (Medium)",
+        "Gemini 4 Neon (High)",
+        "Gemini 4 Neon (XHigh)",
+    }
+)
+_NEON_EXECUTOR_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+        "Gemini 4 Hydrogen (Low)",
+        "Gemini 4 Hydrogen (Medium)",
+        "Gemini 4 Hydrogen (High)",
+        "Gemini 4 Hydrogen (XHigh)",
+    }
+)
 
 
 def _extract_orchestrator_role_model(raw_role: Any) -> str:
@@ -502,14 +526,29 @@ def probe_agy_cli_parity(
     hooks_json_path = home / ".gemini" / "config" / "hooks.json"
     repo_skills_path = repo_root / ".agents" / "skills.json"
 
+    installed = bool(cli_probe.get("installed"))
+    cli_rc = cli_probe.get("returncode")
+    cli_error = cli_probe.get("error")
+    cli_version = str(cli_probe.get("version") or "").strip()
+    cli_healthy = bool(installed and not cli_error and cli_rc in (None, 0) and bool(cli_version))
+
     settings_present = settings_path.is_file()
     settings_valid = False
     model = ""
     agent_mode = ""
     enable_terminal_sandbox: bool | None = None
+    allow_non_workspace_access: bool | None = None
+    allow_non_workspace_ok = False
     planner_model = ""
     executor_model = ""
     drift_reasons: list[str] = []
+
+    if not installed:
+        drift_reasons.append("agy_cli_not_installed")
+    elif not cli_healthy:
+        drift_reasons.append(
+            f"agy_cli_probe_failed:rc={cli_rc},error={cli_error or 'missing_version'}"
+        )
 
     if not settings_present:
         drift_reasons.append("agy_cli_settings_missing")
@@ -526,6 +565,14 @@ def probe_agy_cli_parity(
             agent_mode = str(raw_doc.get("agentMode") or "").strip()
             raw_sandbox = raw_doc.get("enableTerminalSandbox")
             enable_terminal_sandbox = raw_sandbox if isinstance(raw_sandbox, bool) else None
+            raw_allow_non_ws = raw_doc.get("allowNonWorkspaceAccess")
+            if raw_allow_non_ws is None:
+                allow_non_workspace_access = False
+            elif isinstance(raw_allow_non_ws, bool):
+                allow_non_workspace_access = raw_allow_non_ws
+            else:
+                allow_non_workspace_access = None
+            allow_non_workspace_ok = allow_non_workspace_access is False
             orch = _as_mapping(raw_doc.get("orchestrator"))
             planner_model = _extract_orchestrator_role_model(orch.get("planner"))
             executor_model = _extract_orchestrator_role_model(orch.get("executor"))
@@ -537,8 +584,14 @@ def probe_agy_cli_parity(
             )
             if not dual_model_ok:
                 drift_reasons.append("agy_orchestrator_planner_executor_not_distinct")
+            if planner_model not in _NEON_PLANNER_MODELS:
+                drift_reasons.append(f"agy_orchestrator_planner_drift:{planner_model or 'unset'}")
+            if executor_model not in _NEON_EXECUTOR_MODELS:
+                drift_reasons.append(f"agy_orchestrator_executor_drift:{executor_model or 'unset'}")
             if enable_terminal_sandbox is not True:
                 drift_reasons.append("agy_cli_sandbox_disabled")
+            if not allow_non_workspace_ok:
+                drift_reasons.append("agy_cli_allow_non_workspace_access_enabled")
             if agent_mode not in ("", "auto", "plan", "accept-edits"):
                 drift_reasons.append(f"agy_cli_agent_mode_invalid:{agent_mode}")
 
@@ -554,23 +607,32 @@ def probe_agy_cli_parity(
             )
         except (OSError, json.JSONDecodeError):
             repo_skills_ok = False
+    if not repo_skills_ok:
+        drift_reasons.append("agy_repo_skills_json_missing_or_invalid")
 
     neon_model_ok = model in _NEON_ORCHESTRATOR_MODEL_ALIASES
+    planner_model_ok = planner_model in _NEON_PLANNER_MODELS
+    executor_model_ok = executor_model in _NEON_EXECUTOR_MODELS
     dual_model_distinct = bool(
         planner_model and executor_model and planner_model.lower() != executor_model.lower()
     )
     parity_ok = len(drift_reasons) == 0
     return {
-        "installed": bool(cli_probe.get("installed")),
-        "version": cli_probe.get("version"),
+        "installed": installed,
+        "cli_healthy": cli_healthy,
+        "version": cli_version or None,
         "settings_present": settings_present,
         "settings_valid": settings_valid,
         "model": model or None,
         "neon_model_ok": neon_model_ok,
         "planner_model": planner_model or None,
+        "planner_model_ok": planner_model_ok,
         "executor_model": executor_model or None,
+        "executor_model_ok": executor_model_ok,
         "dual_model_distinct": dual_model_distinct,
         "sandbox_enabled": enable_terminal_sandbox is True,
+        "allow_non_workspace_access": allow_non_workspace_access,
+        "allow_non_workspace_ok": allow_non_workspace_ok,
         "agent_mode": agent_mode or "default",
         "user_skills_json_present": user_skills_present,
         "user_hooks_json_present": user_hooks_present,
@@ -886,10 +948,14 @@ def run_convergence_audit(
     omniroute_base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
     output_path: Path | None = None,
     proc_net_paths: Sequence[Path] = DEFAULT_PROC_NET_PATHS,
+    home_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run full multi-runtime convergence audit and optionally write atomic JSON manifest."""
     repo_audit = run_repo_parity_audit(repo_root, proc_net_paths=proc_net_paths)
+    repo_ok = bool(repo_audit["ok"])
     host_probes: dict[str, Any]
+    host_ok: bool | None
+    host_errors: list[str]
     if offline:
         host_probes = {
             "mode": "offline",
@@ -904,11 +970,13 @@ def run_convergence_audit(
             "user_scope_harnesses": {"skipped": True},
             "drift_items": [],
         }
+        host_ok = None
+        host_errors = []
     else:
         xerj_parity = probe_xerj_version_parity(repo_root)
         pi_trust = probe_pi_project_trust(repo_root)
         omp_mcp = probe_omp_mcp_portability()
-        agy_cli_parity = probe_agy_cli_parity(repo_root=repo_root)
+        agy_cli_parity = probe_agy_cli_parity(home_dir=home_dir, repo_root=repo_root)
         drift_items: list[str] = []
         if xerj_parity.get("drift"):
             drift_items.append(str(xerj_parity["drift"]))
@@ -934,15 +1002,24 @@ def run_convergence_audit(
             "user_scope_harnesses": _probe_user_scope_harnesses(repo_root=repo_root),
             "drift_items": drift_items,
         }
+        host_errors = [f"host_drift:{item}" for item in drift_items]
+        host_ok = len(host_errors) == 0
 
+    repo_errors = list(repo_audit["errors"])
+    combined_errors = [*repo_errors, *host_errors]
+    overall_ok = repo_ok if offline else (repo_ok and bool(host_ok))
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "repo_root": str(repo_root),
         "offline": offline,
-        "ok": bool(repo_audit["ok"]),
-        "open_gaps_count": len(repo_audit["errors"]),
-        "errors": repo_audit["errors"],
+        "repo_ok": repo_ok,
+        "host_ok": host_ok,
+        "ok": overall_ok,
+        "open_gaps_count": len(combined_errors),
+        "repo_errors": repo_errors,
+        "host_errors": host_errors,
+        "errors": combined_errors,
         "checks": repo_audit["checks"],
         "host_probes": host_probes,
     }
@@ -1008,6 +1085,8 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "offline": bool(offline),
+        "repo_ok": bool(report.get("repo_ok", report.get("ok"))),
+        "host_ok": None if offline else bool(report.get("host_ok")),
         "ok": bool(report.get("ok")),
         "open_gaps_count": errors_count,
         "checks": checks_summary,
