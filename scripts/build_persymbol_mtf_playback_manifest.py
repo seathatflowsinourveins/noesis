@@ -413,7 +413,7 @@ def _discover_lake_symbols(day_dirs: Sequence[Path], max_symbols: int | None) ->
         syms = (
             pl.scan_parquet([str(f) for f in files])
             .select(pl.col("symbol").cast(pl.String).str.to_uppercase().unique())
-            .collect()["symbol"]
+            .collect(engine="streaming")["symbol"]
             .to_list()
         )
         for s in syms:
@@ -463,7 +463,7 @@ def _collect_symbol_frames(
         .filter(pl.col("symbol").is_in(sym_set) & (pl.col("t_close_ns") <= cutoff_ns))
         .sort(["symbol", "t_ns"])
     )
-    df_all = lf.collect()
+    df_all = lf.collect(engine="streaming")
     if df_all.height == 0:
         return {}
     max_close = df_all.select(pl.col("t_close_ns").max()).item()

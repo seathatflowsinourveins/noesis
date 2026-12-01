@@ -7058,7 +7058,9 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
         Path(__file__).resolve().parents[1] / "docker" / "systemd" / "tier0-live-supervisor.service"
     ).read_text(encoding="utf-8")
     assert "LIVE_EXECUTION_ENABLED=false" in unit
-    assert "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false" in unit
+    from tests import live_launch_flags as llf
+
+    assert f"{llf.DYNAMIC}={llf.STAGES[llf.manifest().stage].flags[llf.DYNAMIC]}" in unit
     assert "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60" in unit
 
 

@@ -1,8 +1,112 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 # Idempotent Tier-0 SOTA Ecosystem Preflight & Post-Restart Seamless Resume Kit (WSL2/Linux).
 # Supports: --reconcile, --json, --manifest <path>
+
+# Filesystem helpers can be sourced for offline checks without probing services.
+filesystem_type() {
+  local fs
+  fs=$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null) || return 1
+  [[ -n $fs ]] || return 1
+  printf '%s\n' "$fs"
+}
+
+sync_hot_mirror() (
+  local src=$1 dst=$2 dir=${2%/*} ancestor staged source_hash staged_hash fs src_stat dst_stat
+  [[ -f "$src" && ! -L "$src" ]] || { echo source_missing; return; }
+  # Refuse redirected paths, including symlinks to another filesystem or the archive.
+  [[ "$(realpath -m -- "$dst")" == "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || { echo unsafe_destination; return; }
+  ancestor=$dir
+  while [[ ! -e "$ancestor" ]]; do ancestor=$(dirname -- "$ancestor"); done
+  fs=$(filesystem_type "$ancestor") || { echo probe_error; return; }
+  [[ $fs == ext4 ]] || { echo not_ext4; return; }
+  if [[ -f "$dst" ]]; then
+    src_stat=$(stat -c '%s:%y' -- "$src") || { echo stat_error; return; }
+    dst_stat=$(stat -c '%s:%y' -- "$dst") || { echo stat_error; return; }
+    if [[ $src_stat == "$dst_stat" ]]; then echo current; return; fi
+  fi
+  [[ "$RECONCILE" == true ]] || { echo needs_sync; return; }
+  # Publish only a complete verified file; readers may still have the old inode open.
+  if ! mkdir -p -- "$dir" || ! staged=$(mktemp -- "$dir/.baseline.XXXXXXXX"); then echo sync_failed; return; fi
+  trap 'rm -f -- "$staged"' EXIT
+  if rsync -a --inplace -- "$src" "$staged" && source_hash=$(sha256sum <"$src") &&
+      staged_hash=$(sha256sum <"$staged") && [[ "$source_hash" == "$staged_hash" ]] && mv -T -- "$staged" "$dst"; then
+    echo synced
+  else
+    echo sync_failed
+  fi
+)
+
+# Prefer the active Orca base to a requested migration. Without a setting, prefer
+# the legacy bootstrap directory if present: an unused home directory proves no cutover.
+workspace_posture() {
+  local active=$1 legacy=$2 fs
+  WORKSPACE_BASE=${active:-${TIER0_WORKSPACES_DIR:-${NOESIS_WORKSPACES_ROOT:-}}}
+  if [[ -z $WORKSPACE_BASE ]]; then
+    if [[ ! -d $legacy ]]; then WORKSPACE_STATUS=unconfigured; return; fi
+    WORKSPACE_BASE=$legacy
+  fi
+  if [[ ! -d $WORKSPACE_BASE ]]; then WORKSPACE_STATUS=missing
+  elif ! fs=$(filesystem_type "$WORKSPACE_BASE"); then WORKSPACE_STATUS=probe_error
+  else
+    case $fs in
+      ext4) WORKSPACE_STATUS=native_ext4 ;;
+      9p|drvfs) WORKSPACE_STATUS=legacy_9p_migration_pending ;;
+      *) WORKSPACE_STATUS=unsupported_filesystem ;;
+    esac
+  fi
+}
+
+count_peer_worktrees() {
+  local base=$1 legacy=$2 wt path
+  local -A peers=()
+  for wt in "${base:-$legacy}"/noesis/* "${base:-$legacy}"/noesis-* "$legacy"/noesis/* "$legacy"/noesis-* "${legacy%/*}"/noesis-wt-*; do
+    [[ -d $wt ]] || continue
+    path=$(realpath -e -- "$wt") || continue
+    peers["$path"]=1
+  done
+  printf '%s\n' "${#peers[@]}"
+}
+
+report_tmpfs_usage() {
+  local path=$1 fs used user pct
+  TMP_USED_PCT=null; TMP_PCT_STATUS=df_probe_error
+  if pct=$(df --output=pcent "$path" 2>/dev/null) && [[ ${pct#*$'\n'} =~ ^[[:space:]]*(0|[1-9][0-9]*)%[[:space:]]*$ ]]; then
+    TMP_USED_PCT=${BASH_REMATCH[1]}; TMP_PCT_STATUS=ok
+  else log_line WARN "$path: percentage df probe_error"; fi
+  TMP_BYTES=null
+  if ! fs=$(filesystem_type "$path"); then TMP_BYTES_STATUS=findmnt_probe_error; log_line WARN "$path: findmnt probe_error"; return; fi
+  if [[ $fs != tmpfs ]]; then TMP_BYTES_STATUS=not_tmpfs; log_line WARN "$path is not tmpfs"; return; fi
+  if ! used=$(df -B1 --output=used "$path" 2>/dev/null) || [[ ! ${used#*$'\n'} =~ ^[[:space:]]*(0|[1-9][0-9]*)[[:space:]]*$ ]]; then
+    TMP_BYTES_STATUS=df_probe_error; log_line WARN "$path: byte df probe_error"; return
+  fi
+  TMP_BYTES=${BASH_REMATCH[1]}
+  TMP_BYTES_STATUS=ok
+  if (( TMP_BYTES > 2 * 1024 ** 3 )); then
+    # Embedded pytest sessions may have neither a .lock nor pytest in argv.
+    # Never prune their directories, even during reconcile: pytest owns retention.
+    user=$(id -un) || user=unknown
+    log_line WARN "$path tmpfs exceeds 2 GiB ($TMP_BYTES bytes); leaving $path/pytest-of-$user to pytest retention"
+  fi
+}
+
+runtime_profile_health() {
+  local profile=$1
+  [[ -r "$profile" ]] || { echo missing; return; }
+  # Inspect assignments only; never source host policy or print its contents.
+  awk '
+    { sub(/#.*/, "") }
+    /TIER0_DUCKDB_THREADS=.*_tier0_clamp_int.*[[:space:]]8[[:space:]]+[0-9]+[[:space:]]+([^)]*[[:space:]])?4[ )]/ { inflated=1 }
+    /TIER0_DUCKDB_THREADS.*==?[[:space:]]*"?4"?/ { checking_four=1 }
+    checking_four && /TIER0_DUCKDB_THREADS="?8([";[:space:]]|$)/ { inflated=1 }
+    /(^|[;[:space:]])fi([;[:space:]]|$)/ { checking_four=0 }
+    /^[[:space:]]*(export[[:space:]]+)?[[:alnum:]_]+=[^;]*\/mnt\/z\/sota-cache([/}"[:space:]]|$)/ { cold=1 }
+    END { if (inflated) print "duckdb_4_to_8"; if (cold) print "9p_cache_default"; if (!inflated && !cold) print "ok" }
+  ' "$profile"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -13,7 +117,7 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
 fi
 MANIFEST_PATH="${DATA_ROOT}/manifests/workstation_preflight_resume_manifest.json"
-EXPECTED_WSL_DISTRO="Noesis-SOTA"
+EXPECTED_WSL_DISTRO="${TIER0_WSL_DISTRO:-Noesis-SOTA}"
 EXPECTED_RISK_SHA="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 EXPECTED_CHARTER_SHA="06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2"
 EXPECTED_ORIGIN_SLUG="seathatflowsinourveins/noesis"
@@ -510,15 +614,22 @@ if [[ "${TIER0_DATA_ROOT:-}" != "/mnt/z/sota-data" || ! -d "/mnt/z/sota-data" ]]
   ENV_OK=false
   ENV_NOTES+=("TIER0_DATA_ROOT=${TIER0_DATA_ROOT:-unset}")
 fi
-if [[ ! -d "/mnt/z/workspaces" ]]; then
-  ENV_OK=false
-  ENV_NOTES+=("workspaces_dir=/mnt/z/workspaces:missing")
-fi
 if [[ "$ENV_OK" == "true" ]]; then
-  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data workspaces_dir=/mnt/z/workspaces"
+  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data"
 else
   record_gate "disk_z_env" "false" "mismatches=${ENV_NOTES[*]}"
 fi
+
+BASELINE=df10_daily_20d_baselines.parquet
+MIRROR_STATUS=$(sync_hot_mirror "$DATA_ROOT/prewall-lake/derived/$BASELINE" "$HOME/.cache/noesis-hot-lake/derived/$BASELINE")
+case $MIRROR_STATUS in
+  synced) record_action hot_parquet_sync true sha256_verified ;;
+  current) ;;
+  *) log_line WARN "hot_parquet_mirror: $MIRROR_STATUS"
+     if [[ "$MIRROR_STATUS" == sync_failed ]]; then record_action hot_parquet_sync false "$MIRROR_STATUS"; fi ;;
+esac
+PROFILE_STATUS=$(runtime_profile_health /etc/profile.d/99-tier0-sota-runtime.sh)
+[[ $PROFILE_STATUS == ok ]] || log_line WARN "runtime_profile: $PROFILE_STATUS"
 
 # 7. AGY native MCP config (WSL2 Linux ~/.gemini/config/mcp_config.json first; fallback to repo 6/6 stdio parity)
 MNT_C_MOUNTED=false
@@ -738,6 +849,7 @@ for cand in "${ORCA_CLI_COMMAND:-}" "${HOME}/.local/opt/orca-server/bin/orca-ide
   fi
 done
 ORCA_UNIT_FILE="${HOME}/.config/systemd/user/orca-serve.service"
+ORCA_NOESIS_WT_BASE=""
 if [[ -z "$ORCA_CLI_BIN" && ! -f "$ORCA_UNIT_FILE" ]]; then
   record_gate "orca_wsl_runtime_readiness" "true" "orca_not_installed_ci_skip"
 else
@@ -769,22 +881,28 @@ else
       ORCA_DEGRADATIONS_CLEAN=true
     fi
   fi
-  ORCA_NOESIS_WT_BASE="missing"
+  # Capture the active base once; do not infer a migration from mkdir alone.
   if [[ -n "$ORCA_SETUPS_JSON" ]] && jq -e '.ok == true' <<<"$ORCA_SETUPS_JSON" >/dev/null 2>&1; then
-    ORCA_NOESIS_WT_BASE="$(jq -r '([.result.setups[]? | select(.path == "/mnt/z/noesis" or .displayName == "noesis") | .worktreeBasePath][0]) // "missing"' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || echo "missing")"
+    ORCA_NOESIS_WT_BASE="$(jq -r '([.result.setups[]? | select(.path == "/mnt/z/noesis" or .displayName == "noesis") | .worktreeBasePath][0]) // empty' <<<"$ORCA_SETUPS_JSON" 2>/dev/null || true)"
   fi
   if [[ "$ORCA_UNIT_STATE" == "active" \
       && "$ORCA_PORT_LOOPBACK" == "true" \
       && "$ORCA_PORT_WILDCARD" == "false" \
       && "$ORCA_RUNTIME_STATE" == "ready" \
       && "$ORCA_HEADLESS_OK" == "true" \
-      && "$ORCA_DEGRADATIONS_CLEAN" == "true" \
-      && "$ORCA_NOESIS_WT_BASE" == "/mnt/z/workspaces" ]]; then
-    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true worktreeBasePath=/mnt/z/workspaces"
+      && "$ORCA_DEGRADATIONS_CLEAN" == "true" && -n "$ORCA_NOESIS_WT_BASE" ]]; then
+    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true"
   else
     record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_6768=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
   fi
 fi
+workspace_posture "$ORCA_NOESIS_WT_BASE" /mnt/z/workspaces
+case $WORKSPACE_STATUS in
+  native_ext4) workspace_ok=true ;;
+  legacy_9p_migration_pending) workspace_ok=true; log_line WARN "Orca workspace migration pending: $WORKSPACE_BASE" ;;
+  *) workspace_ok=false ;;
+esac
+record_gate workspace_storage "$workspace_ok" "base=$WORKSPACE_BASE status=$WORKSPACE_STATUS"
 
 # Atomically write workstation_preflight_resume_manifest.json
 FAIL_COUNT="$(jq 'length' <<<"$FAILURES_JSON")"
@@ -819,13 +937,7 @@ if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sd
   SWAP_SDC_ACTIVE="true"
 fi
 
-TMP_USED_PCT="null"
-if command -v df >/dev/null 2>&1 && [[ -d /tmp ]]; then
-  TMP_PCT_RAW="$(df -P /tmp 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}' || true)"
-  if [[ "$TMP_PCT_RAW" =~ ^[0-9]+$ ]]; then
-    TMP_USED_PCT="$TMP_PCT_RAW"
-  fi
-fi
+report_tmpfs_usage /tmp
 
 OLLAMA_ACTIVE="false"
 OLLAMA_FA_JSON="null"
@@ -859,17 +971,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   fi
 fi
 
-PEER_WORKTREES_COUNT=0
-PEER_WT_LIST=""
-for wt_cand in /mnt/z/workspaces/noesis/* /mnt/z/workspaces/noesis-* /mnt/z/noesis-wt-*; do
-  [[ -d "$wt_cand" ]] || continue
-  wt_real="$(readlink -f "$wt_cand" 2>/dev/null || printf '%s' "$wt_cand")"
-  PEER_WT_LIST+="${wt_real}"$'\n'
-done
-if [[ -n "$PEER_WT_LIST" ]]; then
-  PEER_WORKTREES_COUNT="$(printf '%s' "$PEER_WT_LIST" | sort -u | grep -c . || true)"
-  [[ "$PEER_WORKTREES_COUNT" =~ ^[0-9]+$ ]] || PEER_WORKTREES_COUNT=0
-fi
+PEER_WORKTREES_COUNT=$(count_peer_worktrees "$WORKSPACE_BASE" /mnt/z/workspaces)
 
 WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   --argjson system_slice "$CG_SYS_W" \
@@ -878,6 +980,10 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   --argjson paper_farm_execution "$CG_PAPER_W" \
   --argjson swap_sdc_active "$SWAP_SDC_ACTIVE" \
   --argjson tmp_used_pct "$TMP_USED_PCT" \
+  --argjson tmpfs_used_bytes "$TMP_BYTES" \
+  --arg tmp_pct_status "$TMP_PCT_STATUS" --arg tmp_bytes_status "$TMP_BYTES_STATUS" \
+  --arg mirror "$MIRROR_STATUS" \
+  --arg runtime_profile "$PROFILE_STATUS" \
   --argjson ollama_active "$OLLAMA_ACTIVE" \
   --argjson ollama_flash_attention "$OLLAMA_FA_JSON" \
   --argjson ollama_kv_cache_type "$OLLAMA_KV_JSON" \
@@ -895,6 +1001,11 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
     },
     swap_sdc_active: $swap_sdc_active,
     tmp_used_pct: $tmp_used_pct,
+    tmpfs_used_bytes: $tmpfs_used_bytes,
+    tmp_used_pct_status: $tmp_pct_status,
+    tmpfs_used_bytes_status: $tmp_bytes_status,
+    hot_parquet_mirror: $mirror,
+    runtime_profile: $runtime_profile,
     ollama_active: $ollama_active,
     ollama_flash_attention: $ollama_flash_attention,
     ollama_kv_cache_type: $ollama_kv_cache_type,

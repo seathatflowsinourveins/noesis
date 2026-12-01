@@ -646,9 +646,14 @@ def evaluate(workers: int):
             "prereg_sha256": digest,
         }
         save_once(STAGE / "admission.json", audit)
-        with ProcessPoolExecutor(
-            max_workers=min(workers, 8), mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
+        with (
+            research.study_pool_environment(),
+            ProcessPoolExecutor(
+                max_workers=min(workers, 8),
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=research.configure_worker_thread_limits,
+            ) as pool,
+        ):
             jobs = [
                 pool.submit(
                     _native_job,
@@ -746,12 +751,21 @@ def attribution():
         .sort(["day", "ts", "symbol"])
     )
     tr, te = df.filter(pl.col("day") < "2025-07-01"), df.filter(pl.col("day") >= "2025-07-01")
+    lgbm_threads = research.study_thread_count(os.environ.get("TIER0_LGBM_THREADS", "2"))
     model = lgb.LGBMRegressor(
-        n_estimators=32, max_depth=4, num_leaves=12, n_jobs=2, verbosity=-1, random_state=120
+        n_estimators=32,
+        max_depth=4,
+        num_leaves=12,
+        n_jobs=lgbm_threads,
+        verbosity=-1,
+        random_state=120,
     )
     model.fit(tr.select(FEATURES).to_numpy(), tr["target"].to_numpy())
     sample = te.gather_every(max(1, te.height // 180)).select(FEATURES).to_numpy()
-    sv = shap.TreeExplainer(model, feature_names=FEATURES)(sample)
+    contrib = research.lgbm_shap_contributions(model, sample, lgbm_threads)
+    sv = shap.Explanation(
+        values=contrib[:, :-1], base_values=contrib[:, -1], data=sample, feature_names=FEATURES
+    )
     SHEETS.mkdir(parents=True, exist_ok=True)
     shap.save_html(str(SHEETS / "shap_tuning_force.html"), shap.plots.force(sv[0]))
     for b in BOOKS:
