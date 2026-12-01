@@ -7545,7 +7545,7 @@ def adopt_unmanaged_broker_positions(
                     "session=excluded.session, entry_qty=excluded.entry_qty, "
                     "active_stop=excluded.active_stop, exit_triggered=excluded.exit_triggered, "
                     "adoption_anchor_price=excluded.adoption_anchor_price, "
-                    "reconcile_reverse_state=NULL, held_flat_at=NULL",
+                    "reconcile_reverse_state=NULL, reverse_queue_state=NULL, held_flat_at=NULL",
                     (
                         cid,
                         sym,

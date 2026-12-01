@@ -921,6 +921,60 @@ def test_rebound_held_row_keeps_its_trailed_stop_on_the_next_pass(tmp_path, monk
         assert adopted == [] and _guard_state(guards["NVDA"]) == trailed
 
 
+def test_rebind_drops_the_held_lifecycles_staged_reverse(tmp_path, monkeypatch):
+    """A reverse the ended lifecycle staged stays on the row the flat hold keeps open. Adoption's
+    rebind clears it with the reconcile state, so the new lifecycle's close cannot bring back the
+    old lifecycle's reverse: a staged order neither baseline sends."""
+    sim, farm, lane = _holding(tmp_path)
+    _open_row(lane, "scanner-parent")
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    staged = datetime.now(UTC).isoformat()
+    guards["NVDA"].save(
+        reverse_intent=execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="scanner-parent",
+            reverse_symbol="NVDS",
+            reverse_side="LONG",
+            reverse_origin=pf.MICRO_LIVE_ORIGIN_PREFIX + "INVERSE_HEDGE_NVDS",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.015"),
+            spread_bps=Decimal("2"),
+            trigger_px=Decimal("99"),
+            armed_at_utc=staged,
+            enqueued_at_utc=staged,
+            preferred_account=lane.account,
+            paper_only=False,
+            live_execution_enabled=lane.live_execution_enabled,
+            entry_authority="OPERATOR_CONFIRMED",
+            journal_account=lane.account,
+        )
+    )
+    # The exit fills: a real flat, read while the order list is unreadable. The row is held.
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    # The owner buys back by hand; adoption rebinds the held row to that position.
+    sim.open_position("NVDA", 1, "100")
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert adopted == ["scanner-parent"]
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        kept = db.execute(
+            "SELECT reverse_queue_state IS NOT NULL FROM paper_entry_decisions "
+            "WHERE client_order_id='scanner-parent'"
+        ).fetchone()
+    # The new lifecycle ends within the reverse's lifetime.
+    sim.close_all_positions(cancel_orders=True)
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert guards == {} and tiers._open_ledger_rows(lane) == 0
+    pending = {}
+    execution._restore_reverse_queue(farm, pending, now_utc=datetime.now(UTC))
+    assert (kept, pending) == ((False,), {})
+
+
 @pytest.mark.parametrize("held", [True, False], ids=["held_row", "no_row"])
 def test_held_row_refuses_a_fresh_same_side_candidate_at_the_open_row_gate(
     tmp_path, monkeypatch, held
