@@ -7545,7 +7545,7 @@ def adopt_unmanaged_broker_positions(
                     "session=excluded.session, entry_qty=excluded.entry_qty, "
                     "active_stop=excluded.active_stop, exit_triggered=excluded.exit_triggered, "
                     "adoption_anchor_price=excluded.adoption_anchor_price, "
-                    "reconcile_reverse_state=NULL",
+                    "reconcile_reverse_state=NULL, held_flat_at=NULL",
                     (
                         cid,
                         sym,
@@ -7877,6 +7877,21 @@ def _close_flat_entry_decision(
         )
 
 
+def _mark_held_flat(lane: AlpacaPaperLane, cid: str) -> None:
+    """Record, once, that a restore saw this row's position absent and held the row open.
+
+    The flat may have been real, so whatever position reappears under the row is handed to
+    adoption, warm or cold; adoption's upsert clears the mark when it binds the row. The caller
+    writes only when the row it read carries no mark, so a hold that lasts writes once.
+    """
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET held_flat_at=current_timestamp "
+            "WHERE client_order_id=? AND held_flat_at IS NULL",
+            [cid],
+        )
+
+
 def restore_guards(
     farm: PaperFarmCoordinator,
     positions: dict[str, dict[str, Any]],
@@ -7886,9 +7901,10 @@ def restore_guards(
 ) -> dict[str, Guard]:
     """Rebuild the guards of the open journal rows the broker positions still hold.
 
-    ``readopt`` receives ``"<account>:<symbol>" -> client id`` of each live adoption row that a
-    running supervisor (``existing_guards`` given) leaves to adoption in this pass. A second open
-    row for a symbol raises ``PermissionError`` whether either row is built or left to adoption.
+    ``readopt`` receives ``"<account>:<symbol>" -> client id`` of each live row this pass leaves
+    to adoption: a row held open across a flat (``held_flat_at`` set) whose position is present
+    again, on a cold start as on a running supervisor. A second open row for a symbol raises
+    ``PermissionError`` whether either row is built or left to adoption.
     """
     guards: dict[str, Guard] = {}
     handed: set[str] = set()  # symbols whose row is left to adoption in this pass
@@ -7911,7 +7927,7 @@ def restore_guards(
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
                 "strategy_assignment,reconcile_reverse_state,entry_authority,macro_regime,"
-                "attribution_source_client_id,adopted_external "
+                "attribution_source_client_id,held_flat_at,adopted_external "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             )
             rows = db.execute(query).fetchall()
@@ -7941,6 +7957,7 @@ def restore_guards(
             entry_auth,
             row_macro_regime,
             attribution_source_client_id,
+            held_flat_at,
             adopted_external,
         ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
@@ -7956,6 +7973,8 @@ def restore_guards(
                         if lane_open_orders is None or _has_working_exit_stop(
                             lane_open_orders, sym, side
                         ):
+                            if held_flat_at is None:
+                                _mark_held_flat(lane, cid)
                             continue
                     _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
                     continue
@@ -7974,21 +7993,20 @@ def restore_guards(
                         open_orders=open_orders(acct),
                     )
                     continue
-                prev_guard = prev_map.get(sym)
                 if (
                     lane.environment == "LIVE"
-                    and existing_guards is not None
+                    and held_flat_at is not None
                     and (not is_synthetic_adopted or attribution_source_client_id is not None)
-                    and (prev_guard is None or prev_guard.client_id != cid)
                     and _adoption_ineligible_reason(pos, lane.trading_client, abs_qty) is None
                 ):
-                    # No guard of this row runs, and the flat hold above may have kept it open
-                    # across a real flat: its stored stop and trigger may be those of a lifecycle
-                    # that ended while the order list was unreadable. Adoption binds the row in
-                    # this pass and builds the guard from the position. A plain adoption row
-                    # closes on a flat reading, so it keeps its stored state, as on main. A
-                    # position adoption declines is restored from the row, stale state included,
-                    # as on main: an unguarded position is the worse outcome.
+                    # The flat hold above kept this row open across a flat and marked it: its
+                    # stored stop and trigger may be those of a lifecycle that ended while the
+                    # order list was unreadable or a stop was still listed. Adoption binds the row
+                    # in this pass, on a cold start as on a running supervisor, builds the guard
+                    # from the position and clears the mark. An unmarked row never left a flat
+                    # behind, so it keeps its stored state, as main keeps its alias's. A position
+                    # adoption declines is restored from the row, stale state included, as on
+                    # main: an unguarded position is the worse outcome.
                     if sym in guards or sym in handed:
                         raise PermissionError("Overlapping managed paper orders")
                     handed.add(sym)
@@ -8237,12 +8255,13 @@ def _restore_and_adopt(
     calibration_trails: Mapping[str, float | Decimal] | None,
     now_utc: datetime,
 ) -> list[Guard]:
-    """One running-supervisor rebuild: the warm restore, then adoption in the same pass.
+    """One supervisor rebuild, at start-up or while running: restore, then adoption in one pass.
 
-    The restore names each live row it leaves to adoption; adoption binds exactly that row. The
-    hand-off lives only here, so a warm caller cannot drop it. ``bind`` receives the restored
-    guard map before adoption runs, so the caller holds it even if adoption raises; adoption
-    then adds to that map. ``skipped`` is cleared and refilled by adoption.
+    ``guards`` is the running guard map (empty at start-up). The restore names each live row it
+    leaves to adoption; adoption binds exactly that row. The hand-off lives only here, so no
+    caller can drop it. ``bind`` receives the restored guard map before adoption runs, so the
+    caller holds it even if adoption raises; adoption then adds to that map. ``skipped`` is
+    cleared and refilled by adoption.
     """
     readopt: dict[str, str] = {}
     restored = restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
@@ -12643,15 +12662,18 @@ def run_execution(
                 publish=False,
             )
             init_cal_trails = _get_calibration_trails()
-            guards = restore_guards(farm, positions)
-            adopt_unmanaged_broker_positions(
+            # The start-up rebuild is the running one's pass, so a row held open across a flat
+            # before the supervisor stopped is handed to adoption here too.
+            _restore_and_adopt(
                 farm,
-                guards,
-                positions=positions,
+                positions,
+                {},
+                bind=_bind_guards,
+                skipped=adoption_skips,
                 session=init_sess,
+                movers_by_symbol=None,
                 calibration_trails=init_cal_trails,
                 now_utc=init_now,
-                skipped=adoption_skips,
             )
             stop_coverage_actions = ensure_native_protective_stops(
                 farm, guards, session=init_sess, now_utc=init_now

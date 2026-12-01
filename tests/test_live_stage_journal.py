@@ -4,8 +4,10 @@ from copy import copy
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 from tests import test_live_tiers as tiers
@@ -46,8 +48,11 @@ def _open_row(
     source=None,
     triggered=False,
     decided_at="2026-11-01",
+    held=False,
 ):
-    """An open flagged NVDA row at entry 100: initial stop 98, stored stop 99 (SHORT mirrors)."""
+    """An open flagged NVDA row at entry 100: initial stop 98, stored stop 99 (SHORT mirrors).
+
+    ``held`` marks it as a row restore held open across a flat (``held_flat_at``)."""
     with pf.open_bounded_duckdb(lane.duckdb_path) as db:
         pf._ensure_entry_decisions_table(db)
         db.execute(
@@ -64,6 +69,12 @@ def _open_row(
                 "WHERE client_order_id=?",
                 [source, cid],
             )
+        if held:
+            db.execute(
+                "UPDATE paper_entry_decisions SET held_flat_at=current_timestamp "
+                "WHERE client_order_id=?",
+                [cid],
+            )
 
 
 def _adopt(sim, farm, session="RTH"):
@@ -74,6 +85,88 @@ def _adopt(sim, farm, session="RTH"):
     tiers._cover(farm, guards, session)
     assert tiers._stop_cover_qty(sim, "NVDA") == 1
     return guards["NVDA"]
+
+
+def _warm_pass(farm, guards, positions):
+    """One running-supervisor rebuild: restore, hand-off and adoption, then stop coverage."""
+    bound = []
+    adopted = execution._restore_and_adopt(
+        farm,
+        positions,
+        guards,
+        bind=bound.append,
+        skipped={},
+        session="RTH",
+        movers_by_symbol=None,
+        calibration_trails=None,
+        now_utc=datetime.now(UTC),
+    )
+    (guards,) = bound
+    tiers._cover(farm, guards, "RTH")
+    return guards, [guard.client_id for guard in adopted]
+
+
+def _guard_state(guard):
+    return (
+        guard.client_id,
+        guard.stop,
+        int(guard.lock_tier),
+        bool(guard.fast_sell_armed),
+        bool(guard.triggered),
+    )
+
+
+def _supervisor_start(monkeypatch, live_dir, sim, *, prints=0):
+    """Start the live supervisor itself (``run_execution``, RTH) on ``live_dir``'s journal.
+
+    Its start-up rebuild runs, then ``prints`` NVDA prints at 100 reach the guards, then it
+    stops. ``started`` is each guard's state right after the start-up stop-coverage pass.
+    """
+    drive = tiers._SupervisorDrive(DataFeed.SIP, ("NVDA",) * prints)
+    passes = []
+    cover = execution.ensure_native_protective_stops
+
+    def record_cover(farm, guards, **kwargs):
+        actions = cover(farm, guards, **kwargs)
+        passes.append((guards, {sym: _guard_state(guard) for sym, guard in guards.items()}))
+        return actions
+
+    def build_coordinator(manifest_dir, *, autonomous_opt_in):
+        return pf.AlpacaLiveVenueCoordinator(
+            manifest_dir,
+            trading_client=sim,
+            data_client=tiers._FreshQuotes(),
+            autonomous_opt_in=autonomous_opt_in,
+            market_streams=drive.streams,
+        )
+
+    def refresh_accounts(farm, now, _session, **_kwargs):
+        # Stand-in for runner.refresh_accounts, which still demands the three paper accounts.
+        inventory = {}
+        for acct, lane in farm.lanes.items():
+            lane.start_equity = Decimal(str(lane.trading_client.get_account().equity))
+            inventory[acct] = {p.symbol: p for p in lane.trading_client.get_all_positions()}
+        return inventory
+
+    for name, value in (
+        ("build_live_venue_coordinator", build_coordinator),
+        ("refresh_accounts", refresh_accounts),
+        ("wait", drive.wait),
+        ("ensure_native_protective_stops", record_cover),
+        ("_measure_broker_clock_skew", lambda _broker: None),
+    ):
+        monkeypatch.setattr(execution, name, value)
+    monkeypatch.setattr(
+        execution.engine, "classify_us_equity_session_et", tiers._session_classifier("RTH")
+    )
+    monkeypatch.setattr(execution.runner, "verify_live_environment", lambda: False, raising=False)
+    shared_dir = live_dir.parent / "shared"
+    shared_dir.mkdir(exist_ok=True)
+    execution.run_execution(
+        live_dir, venue_profile=tiers.LIVE_TIERED_VENUE_ID, shared_dir=shared_dir
+    )
+    monkeypatch.setattr(execution, "ensure_native_protective_stops", cover)
+    return SimpleNamespace(started=passes[0][1], guards=passes[-1][0])
 
 
 def test_repro_journal_1(tmp_path):
@@ -306,6 +399,7 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(
     exemptions = {
         "macro_regime",  # Restore reads scanner context. Adoption has no regime input.
         "attribution_source_client_id",  # Selects the flat-settlement path, never a Guard field.
+        "held_flat_at",  # Selects the hand-off of a row held across a flat, never a Guard field.
     }
 
     def journal_fields(guard):
@@ -411,8 +505,10 @@ def test_repaired_pair_survives_missing_reading_and_closes_together_when_flat(tm
     alias = _repaired_pair(sim, farm, lane)
     guards = execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": alias})
     assert guards == {} and tiers._open_ledger_rows(lane) == 2
-    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
-    assert execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH") == []
+    # The hold marked the pair: the next pass hands the alias to adoption, which rebinds it at
+    # its own stop with the source's attribution (main closed its alias and adopts afresh).
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert adopted == [alias.client_id]
     guard = guards["NVDA"]
     assert (guard.client_id, guard.entry_origin, guard.entry_authority) == (
         alias.client_id,
@@ -454,8 +550,10 @@ def test_retained_row_survives_missing_position_with_resting_stop(tmp_path):
     guard = _adopt(sim, farm)
     assert execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": guard}) == {}
     assert tiers._open_ledger_rows(lane) == 1
-    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
-    assert execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH") == []
+    # The hold marked the row: the next pass hands it to adoption, which rebinds it at its own
+    # stop (main closed its alias on that reading and adopts afresh).
+    guards, adopted = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    assert adopted == ["scanner-parent"]
     assert (guards["NVDA"].client_id, guards["NVDA"].entry_authority) == (
         "scanner-parent",
         "OPERATOR_CONFIRMED",
@@ -577,9 +675,288 @@ def test_held_repaired_pair_rebinds_its_alias_after_a_drop_without_a_reset_loop(
     assert len(sim.calls("submit_order")) == sent
 
 
-def test_warm_rebuilds_go_through_the_hand_off_helper():
-    """Both running-supervisor rebuilds call ``_restore_and_adopt``, which owns the hand-off
-    between the warm restore and adoption; no other code restores warm."""
+def _exit_orders(sim, since=0):
+    return [
+        str(call.payload.get("client_order_id"))
+        for call in sim.calls("submit_order")[since:]
+        if str(call.payload.get("client_order_id", "")).startswith("exit-")
+    ]
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("hold", ["unreadable", "stop_listed"])
+@pytest.mark.parametrize(
+    ("triggered", "stale_stop"), [(True, "99"), (False, "100.5")], ids=["trigger", "stop"]
+)
+@pytest.mark.parametrize("kind", ["flagged_scanner", "sourced_alias"])
+def test_supervisor_start_after_a_flat_hold_adopts_the_owners_rebuy_fresh(
+    tmp_path, monkeypatch, kind, triggered, stale_stop, hold, side
+):
+    """A row is held across a real flat; the supervisor is then down while the owner buys the same
+    side by hand. On these events main closed its alias at the flat and adopts the re-buy at its
+    own stop, restarted or not. The supervisor's own start does the same: no exit, a fresh stop,
+    the owner's shares held. The row keeps its id: the identity crossing is a follow-up."""
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    sim, farm, lane = _holding(live_dir, side=side)
+    cid = "scanner-parent" if kind == "flagged_scanner" else "adopted-prior"
+    _open_row(lane, cid, side=side, source=None if kind == "flagged_scanner" else "scanner-parent")
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    tiers._cover(farm, guards, "RTH")
+    listed = execution._read_open_orders(sim)
+    assert listed is not None and execution._has_working_exit_stop(listed, "NVDA", side)
+    # The lifecycle's last saved state: a trigger, or a trailed stop the re-buy price is through.
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET exit_triggered=?, active_stop=?",
+            [triggered, _mirror(side, stale_stop)],
+        )
+    # A real flat, read while the order list is unreadable or still lists the stop.
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(
+        execution, "_read_open_orders", lambda _broker: None if hold == "unreadable" else listed
+    )
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert guards == {} and tiers._open_ledger_rows(lane) == 1
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    # The supervisor is down while the owner opens the same side by hand.
+    owner_qty = 5 if side == "LONG" else -5
+    sim.open_position("NVDA", owner_qty, "100")
+    sent = len(sim.calls("submit_order"))
+    run = _supervisor_start(monkeypatch, live_dir, sim, prints=3)
+    fresh = _mirror(side, "98.50")
+    assert _exit_orders(sim, sent) == []
+    assert tiers._position_qty(sim, "NVDA") == owner_qty
+    assert run.started["NVDA"] == (cid, fresh, 0, False, False)
+    assert [Decimal(str(s.stop_price)) for s in tiers._resting_stops(sim, "NVDA")] == [fresh]
+    assert tiers._stop_cover_qty(sim, "NVDA") == 5
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT closed_at IS NULL, exit_triggered, active_stop FROM paper_entry_decisions "
+            "WHERE client_order_id=?",
+            [cid],
+        ).fetchone() == (True, False, fresh)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("journal", ["trail", "trigger"])
+def test_supervisor_start_rebuilds_an_unmarked_lifecycle_from_its_row(
+    tmp_path, monkeypatch, side, journal
+):
+    """The review's cold_journal_trail and cold_journal_trigger rows: when the supervisor starts,
+    only the journal carries the trailed stop or the trigger. The row was never held across a
+    flat, so it is not marked, and the start rebuilds it from the row as main rebuilds its alias:
+    stop 100.36 at lock tier 1 with fast-sell armed, and a saved trigger resumes the exit."""
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", _mirror(side, "100.10"))
+    sim.open_position("NVDA", 1 if side == "LONG" else -1, "100")
+    farm, lane = tiers._live_farm(live_dir, sim)
+    _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+    guard = _adopt(sim, farm)
+    guards = {"NVDA": guard}
+    for px in ("100.60", "101.00", "101.40", "101.80"):
+        price = _mirror(side, px)
+        sim.set_price("NVDA", price)
+        for _ in range(2):
+            tiers._tick(guard, price, "RTH")
+            sim.advance(2)
+        tiers._cover(farm, guards, "RTH")
+    trailed = _mirror(side, "100.36")
+    assert _guard_state(guard) == ("scanner-parent", trailed, 2, True, False)
+    guard.triggered = journal == "trigger"
+    guard.save()
+    for order in tiers._resting_stops(sim, "NVDA"):
+        sim.cancel_order_by_id(order.id)
+    sent = len(sim.calls("submit_order"))
+    run = _supervisor_start(monkeypatch, live_dir, sim, prints=3 if journal == "trigger" else 0)
+    assert run.started["NVDA"] == ("scanner-parent", trailed, 1, True, journal == "trigger")
+    if journal == "trigger":
+        assert _exit_orders(sim, sent) == ["exit-scanner-parent"]
+        assert tiers._position_qty(sim, "NVDA") == 0
+    else:
+        assert [Decimal(str(s.stop_price)) for s in tiers._resting_stops(sim, "NVDA")] == [trailed]
+
+
+@pytest.mark.parametrize("how", ["no_qty", "no_prices"])
+@pytest.mark.parametrize("state", ["trailed", "mid_exit"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("kind", ["flagged_scanner", "sourced_alias"])
+def test_position_unparsable_for_one_pass_keeps_its_lifecycle(tmp_path, kind, side, state, how):
+    """One warm pass reads a position the parser rejects, the next reads it again. Nothing was
+    flat, so the row is not marked and is rebuilt from its stored state, as main rebuilds its
+    alias: the trailed stop that rests and the trigger stay, and the same exits follow."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    if kind == "flagged_scanner":
+        _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+        guard = _adopt(sim, farm)  # binds and flags the 404 scanner row
+    else:
+        alias = _adopt(sim, farm)  # an older release's own alias, then its 404 source
+        _scanner_row(lane, side=side, initial=_mirror(side, "98"))
+        guard = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+        assert (guard.client_id, guard.entry_authority) == (alias.client_id, "OPERATOR_CONFIRMED")
+    cid, guards = guard.client_id, {"NVDA": guard}
+    if state == "trailed":
+        for px in ("100.60", "101.00", "101.40", "101.80"):
+            price = _mirror(side, px)
+            sim.set_price("NVDA", price)
+            for _ in range(2):
+                tiers._tick(guard, price, "RTH")
+                sim.advance(2)
+            tiers._cover(farm, guards, "RTH")
+        expected = (cid, _mirror(side, "100.36"), 0, False, False)
+    else:
+        # Mid-exit: the guard's own exit works, unfilled, and its trigger is saved.
+        for stop in tiers._resting_stops(sim, "NVDA"):
+            sim.external_cancel(stop.id)
+        sim.auto_fill = False
+        price = _mirror(side, "98.00")
+        sim.set_price("NVDA", price)
+        guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+        for _ in range(2):
+            tiers._tick(guards["NVDA"], price, "RTH")
+        assert _exit_orders(sim) == [f"exit-{cid}"]
+        expected = (cid, _mirror(side, "98.50"), 0, False, True)
+    (held,) = [p for p in sim.get_all_positions() if p.symbol == "NVDA"]
+    fields = ("symbol", "qty", "side", "avg_entry_price", "current_price", "asset_class")
+    unparsable = SimpleNamespace(**{name: getattr(held, name, None) for name in fields})
+    if how == "no_qty":
+        unparsable.qty = None
+    else:
+        unparsable.avg_entry_price = unparsable.current_price = None
+    guards, adopted = _warm_pass(farm, guards, {lane.account: {"NVDA": unparsable}})
+    assert (guards, adopted) == ({}, [])
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    guard = guards["NVDA"]
+    assert adopted == [] and _guard_state(guard) == expected
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT active_stop, exit_triggered FROM paper_entry_decisions WHERE client_order_id=?",
+            [cid],
+        ).fetchone() == (_mirror(side, "98.50"), state == "mid_exit")
+    if state == "trailed":
+        resting = [Decimal(str(s.stop_price)) for s in tiers._resting_stops(sim, "NVDA")]
+        assert resting == [expected[1]]
+        # A pullback to 101.00 gives back the gain: the guard exits, as main's does.
+        price = _mirror(side, "101.00")
+        sim.set_price("NVDA", price)
+        for _ in range(2):
+            tiers._tick(guard, price, "RTH")
+            sim.advance(2)
+        assert guard.triggered and _exit_orders(sim) == [f"exit-{cid}"]
+    else:
+        # The working exit fills and the lifecycle's own row closes, as main's alias row does.
+        sim.auto_fill = True
+        price = _mirror(side, "97.90")
+        sim.set_price("NVDA", price)
+        sim.advance(1)
+        for _ in range(2):
+            tiers._tick(guard, price, "RTH")
+        assert _exit_orders(sim) == [f"exit-{cid}"] and guard.lifecycle_closed
+        with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            assert db.execute(
+                "SELECT closed_at IS NOT NULL FROM paper_entry_decisions WHERE client_order_id=?",
+                [cid],
+            ).fetchone() == (True,)
+    assert tiers._position_qty(sim, "NVDA") == 0
+
+
+def test_flat_hold_marks_its_row_once_and_the_rebind_clears_it(tmp_path, monkeypatch):
+    sim, farm, lane = _holding(tmp_path)
+    _open_row(lane, "scanner-parent")
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+
+    def mark():
+        with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            row = db.execute(
+                "SELECT held_flat_at FROM paper_entry_decisions "
+                "WHERE client_order_id='scanner-parent'"
+            ).fetchone()
+        assert row is not None
+        return row[0]
+
+    assert mark() is None
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    marks = []
+    for _ in range(3):
+        guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+        marks.append(mark())
+    # Set once when the hold first fires; later holds of the same row write nothing.
+    assert guards == {} and marks[0] is not None and marks == [marks[0]] * 3
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    sim.open_position("NVDA", 1, "100")
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert adopted == ["scanner-parent"] and mark() is None
+
+
+def test_rebound_held_row_keeps_its_trailed_stop_on_the_next_pass(tmp_path, monkeypatch):
+    """Adoption's rebind clears the mark, so the next pass restores the running lifecycle from its
+    row and merges the guard; a second hand-off would reset the trailed stop on every pass."""
+    sim, farm, lane = _holding(tmp_path)
+    _open_row(lane, "scanner-parent")
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    sim.close_all_positions(cancel_orders=True)
+    read = execution._read_open_orders
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    monkeypatch.setattr(execution, "_read_open_orders", read)
+    sim.open_position("NVDA", 1, "100")
+    guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    assert adopted == ["scanner-parent"]
+    guard = guards["NVDA"]
+    for px in ("100.60", "101.00", "101.40", "101.80"):
+        sim.set_price("NVDA", px)
+        for _ in range(2):
+            tiers._tick(guard, px, "RTH")
+            sim.advance(2)
+        tiers._cover(farm, guards, "RTH")
+    trailed = _guard_state(guard)
+    assert trailed[1] > Decimal("98.50") and trailed[2] >= 1
+    for _ in range(2):
+        guards, adopted = _warm_pass(farm, guards, tiers._broker_positions(sim))
+        assert adopted == [] and _guard_state(guards["NVDA"]) == trailed
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held_row", "no_row"])
+def test_held_row_refuses_a_fresh_same_side_candidate_at_the_open_row_gate(
+    tmp_path, monkeypatch, held
+):
+    """The review's SCN-2 refutation through the real ``handle`` path: while a row is held across
+    a flat, a fresh scanner candidate for its symbol and side is refused by the entry journal's
+    open-row gate. It returns before the lane's second hold check and records no hold."""
+    live_dir = tmp_path / "live" / "manifests"
+    live_dir.mkdir(parents=True)
+    monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    if held:
+        seed = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+        seed.set_price("NVDA", "100")
+        seed.open_position("NVDA", 1, "100")
+        farm, lane = tiers._live_farm(live_dir, seed)
+        _open_row(lane, "scanner-parent")
+        guards = execution.restore_guards(farm, tiers._broker_positions(seed))
+        seed.close_all_positions(cancel_orders=True)
+        guards, _ = _warm_pass(farm, guards, tiers._broker_positions(seed))
+        assert guards == {} and tiers._open_ledger_rows(lane) == 1
+    run = tiers._drive_live_supervisor(
+        tmp_path, opt_in=True, grant_at_candidate_build=True, live_dir=live_dir
+    )
+    assert run.hold_site == "before submit" and not run.sim.calls("submit_order")
+    if held:
+        assert run.hold_checks == ["AUTONOMOUS_ENTRY"] and run.status["entry_holds"] == {}
+        assert tiers._open_ledger_rows(run.lane) == 1
+    else:
+        assert run.hold_checks == ["AUTONOMOUS_ENTRY", "AUTONOMOUS_ENTRY"]
+        assert run.status["entry_holds"] == {"NVDA": "HOLD_TIER_NOT_GRANTED"}
+
+
+def test_cold_and_warm_rebuilds_go_through_the_hand_off_helper():
+    """The supervisor's start-up rebuild and both of its running rebuilds call
+    ``_restore_and_adopt``, which owns the hand-off between restore and adoption; no other
+    supervisor code restores or adopts, and no other code restores warm."""
     tree = ast.parse(Path(execution.__file__).read_text(encoding="utf-8"))
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
 
@@ -596,7 +973,7 @@ def test_warm_rebuilds_go_through_the_hand_off_helper():
     by_owner = {}
     for caller, name, _ in calls:
         by_owner.setdefault(caller, set()).add(name)
-    for caller in ("_reconcile_live_guards", "_reconcile_stop_coverage"):
+    for caller in ("run_execution", "_reconcile_live_guards", "_reconcile_stop_coverage"):
         assert "_restore_and_adopt" in by_owner[caller]
         assert not by_owner[caller] & {"restore_guards", "adopt_unmanaged_broker_positions"}
     warm = {
@@ -688,8 +1065,9 @@ def test_warm_restore_keeps_a_hand_opened_adoptions_stored_state(tmp_path, side)
 @pytest.mark.parametrize("decline", ["fractional_only", "not_tradable"])
 @pytest.mark.parametrize("row", ["flagged_scanner", "sourced_alias"])
 def test_held_position_adoption_declines_keeps_a_restored_guard(tmp_path, row, decline):
-    """A held position that adoption declines is not handed to it: the row is restored from its
-    stored state, as main restores an adoption row. An unguarded position is the worse outcome."""
+    """A position adoption declines is not handed to it, even under a row held across a flat:
+    the row is restored from its stored state, as main restores an adoption row. An unguarded
+    position is the worse outcome."""
     sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
     sim.set_price("NVDA", "100")
     sim.open_position("NVDA", "0.5" if decline == "fractional_only" else 1, "100")
@@ -697,7 +1075,7 @@ def test_held_position_adoption_declines_keeps_a_restored_guard(tmp_path, row, d
         sim.set_asset("NVDA", tradable=False)
     farm, lane = tiers._live_farm(tmp_path, sim)
     cid = "scanner-parent" if row == "flagged_scanner" else "adopted-prior"
-    _open_row(lane, cid, source=None if row == "flagged_scanner" else "scanner-parent")
+    _open_row(lane, cid, source=None if row == "flagged_scanner" else "scanner-parent", held=True)
     positions = tiers._broker_positions(sim)
     readopt = {}
     guards = execution.restore_guards(farm, positions, existing_guards={}, readopt=readopt)
@@ -720,14 +1098,15 @@ def _restore_order(monkeypatch, first):
     )
 
 
-def _overlap_row(lane, kind, name):
-    """A row restore leaves to adoption: a flagged scanner row, or an alias with a source."""
+def _overlap_row(lane, kind, name, *, held=True):
+    """A flagged scanner row, or an alias with a source; ``held`` (marked held across a flat),
+    restore leaves it to adoption while its position is held."""
     if kind == "scanner":
         cid = f"scanner-{name}"
-        _open_row(lane, cid)
+        _open_row(lane, cid, held=held)
     else:
         cid = f"adopted-{name}"
-        _open_row(lane, cid, source=f"gone-{name}")
+        _open_row(lane, cid, source=f"gone-{name}", held=held)
     return cid
 
 
@@ -740,7 +1119,7 @@ def test_row_left_to_adoption_beside_a_guarded_row_still_overlaps(
     the branch's cold restore raises for both kinds. A row left to adoption does not hide that,
     whichever row restore reads first."""
     sim, farm, lane = _holding(tmp_path)
-    guarded = _overlap_row(lane, kind, "a")
+    guarded = _overlap_row(lane, kind, "a", held=False)
     positions = tiers._broker_positions(sim)
     running = execution.restore_guards(farm, positions)["NVDA"]
     assert running.client_id == guarded

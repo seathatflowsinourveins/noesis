@@ -1116,6 +1116,7 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS prior_entry_authority VARCHAR",
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS attribution_source_client_id VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS held_flat_at TIMESTAMPTZ",
 )
 
 
