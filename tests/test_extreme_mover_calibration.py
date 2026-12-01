@@ -694,6 +694,41 @@ def test_shared_duckdb_evidence_readers(tmp_path: Path, monkeypatch: pytest.Monk
         pytest.raises(duckdb.ConnectionException, match="different configuration"),
     ):
         e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
+    lane = manifests / "paper_lane_pa1.duckdb"
+    with duckdb.connect(lane, config=dict(cfg)) as db:
+        db.execute("CREATE TABLE evidence(i INT)")
+    with (
+        duckdb.connect(lane, read_only=True, config=dict(res.duckdb_runtime_config())),
+        pytest.raises(duckdb.ConnectionException, match="different configuration"),
+    ):
+        e2e.load_postwall_paper_tca_by_symbol(tmp_path)
+
+
+def test_optional_duckdb_corruption_warns_and_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from scripts.run_h114_prewall_study import _read_disk_z_calibration_audit
+
+    manifests = tmp_path / "manifests"
+    audit = manifests / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    audit.parent.mkdir(parents=True)
+    cal = manifests / "historical_extreme_mover_calibration.duckdb"
+    lane = manifests / "paper_lane_pa1.duckdb"
+    for path in (audit, cal, lane):
+        path.write_bytes(b"not a DuckDB database")
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+    (manifests / "historical_extreme_mover_calibration_manifest.json").write_text(
+        json.dumps({"per_symbol_min_trailing_floor": [{"symbol": "NVDA", "natr_pct": 1.5}]}),
+        encoding="utf-8",
+    )
+    assert e2e.load_per_symbol_trailing_and_catalog(tmp_path)["NVDA"]["natr_pct"] == 1.5
+    assert e2e.load_postwall_paper_tca_by_symbol(tmp_path) == {}
+    links = e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
+    assert links["sim_prewall_audit_duckdb"]["tables"] == []
+    assert _read_disk_z_calibration_audit(cal)["available"] is False
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "[WARN]" in line]
+    for path, count in ((audit, 1), (cal, 2), (lane, 1)):
+        assert sum(str(path) in line for line in warnings) == count
 
 
 def test_uncreatable_spill_directory_propagates(
@@ -709,6 +744,21 @@ def test_uncreatable_spill_directory_propagates(
     with pytest.raises(OSError) as exc:
         e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
     assert exc.value.filename == str(invalid)
+    # Even a broken optional database must not mask the independently invalid runtime config.
+    manifests = tmp_path / "manifests"
+    cal = manifests / "historical_extreme_mover_calibration.duckdb"
+    cal.touch()
+    (manifests / "paper_lane_pa1.duckdb").touch()
+    from scripts.run_h114_prewall_study import _read_disk_z_calibration_audit
+
+    for reader, path in (
+        (e2e.load_postwall_paper_tca_by_symbol, tmp_path),
+        (e2e.load_per_symbol_trailing_and_catalog, tmp_path),
+        (_read_disk_z_calibration_audit, cal),
+    ):
+        with pytest.raises(OSError) as exc:
+            reader(path)
+        assert exc.value.filename == str(invalid)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory permissions")
