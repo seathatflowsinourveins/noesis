@@ -358,6 +358,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "tests/test_agent_runtime.py",
         "tests/test_decision_quality_foundation.py",
         "tests/test_grand_reset_kit.py",
+        "tests/test_live_e2e_stage_manifest.py",
+        "test_t1_f6_03_madr4_adr0042_frontmatter_and_7col_evidence_table",
+        "test_t1_f6_04_manifest_catalog_zensical_upstream_map_parity",
+        "test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification",
+        "test_dspy_performance_health_gating_and_risk_invariants",
         "scripts/sync_manifest.py --check",
         "verify_inspect_safety_suite",
     ):
@@ -382,7 +387,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         # Exercise Python change-scope NUL-delimited detector across docs, renames & errors.
         (detect_step,) = [s for s in ci_jobs["change-scope"]["steps"] if s.get("id") == "detect"]
         detect_script = str(detect_step["run"])
-        assert "git" in detect_script and "--name-status" in detect_script
+        assert (
+            "git" in detect_script
+            and "--find-copies-harder" in detect_script
+            and "--name-status" in detect_script
+        )
         stub_dir = tmp_path / "git_scope_stub"
         stub_dir.mkdir()
         git_stub = stub_dir / "git"
@@ -405,6 +414,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 "true",
             ),
             ("pull_request", b"R100\x00docs/old.md\x00docs/new.md\x00", 0, "true"),
+            ("pull_request", b"C100\x00docs/orig.md\x00docs/copy.md\x00", 0, "true"),
+            ("pull_request", b"C100\x00src/note.md\x00docs/example.md\x00", 0, "false"),
             ("pull_request", b"R100\x00src/foo.py\x00docs/foo.md\x00", 0, "false"),
             ("pull_request", b"R100\x00docs/foo.md\x00src/foo.md\x00", 0, "false"),
             ("pull_request", b"M\x00.github/foo.md\x00", 0, "false"),
@@ -452,6 +463,82 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 fake_rc,
                 out_lines,
             )
+
+        # Exercise unchanged-source copy & rename detection against real Git trees.
+        real_git = shutil.which("git")
+        assert real_git is not None
+        real_repo = tmp_path / "real_copy_repo"
+        real_repo.mkdir()
+        git_env = {
+            "PATH": os.environ["PATH"],
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+        def _git(*args: str) -> str:
+            res = subprocess.run(
+                [real_git, *args],
+                cwd=real_repo,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res.stdout.strip()
+
+        _git("init", "-q", "-b", "main")
+        (real_repo / "src").mkdir()
+        (real_repo / "docs").mkdir()
+        (real_repo / "src" / "note.md").write_text("shared unchanged content\n", encoding="utf-8")
+        (real_repo / "docs" / "orig.md").write_text("doc unchanged content\n", encoding="utf-8")
+        _git("add", ".")
+        _git("commit", "-q", "-m", "base")
+        base_commit = _git("rev-parse", "HEAD")
+
+        # 1. Copying unchanged src/note.md into docs/example.md MUST fail closed (docs_only=false).
+        _git("checkout", "-q", "-b", "copy-from-src", base_commit)
+        shutil.copyfile(real_repo / "src" / "note.md", real_repo / "docs" / "example.md")
+        _git("add", ".")
+        _git("commit", "-q", "-m", "copy unchanged src/note.md to docs/example.md")
+        copy_src_head = _git("rev-parse", "HEAD")
+
+        # 2. Copying an unchanged docs/orig.md into docs/copy.md stays docs_only=true.
+        _git("checkout", "-q", "-b", "copy-within-docs", base_commit)
+        shutil.copyfile(real_repo / "docs" / "orig.md", real_repo / "docs" / "copy.md")
+        _git("add", ".")
+        _git("commit", "-q", "-m", "copy unchanged docs/orig.md to docs/copy.md")
+        copy_doc_head = _git("rev-parse", "HEAD")
+
+        for label, head_commit, expected in (
+            ("copy_from_src", copy_src_head, "false"),
+            ("copy_within_docs", copy_doc_head, "true"),
+        ):
+            gh_out = tmp_path / f"real_gh_out_{label}.txt"
+            gh_out.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                [bash, "-c", detect_script],
+                cwd=real_repo,
+                env={
+                    **git_env,
+                    "EVENT_NAME": "pull_request",
+                    "BASE_SHA": base_commit,
+                    "HEAD_SHA": head_commit,
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            out_lines = dict(
+                line.split("=", 1)
+                for line in gh_out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
         # Exercise the final unconditional aggregator gate fail-closed across result combinations.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
@@ -2661,30 +2748,58 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
     )
     assert calls_log.read_text(encoding="utf-8").splitlines() == [expected_put]
 
-    # 3. HTTP 422 head-race is tolerated cleanly.
-    race_res = _run_update(
-        put_out=(
+    # 3. Explicit HTTP 422 head-race and already-up-to-date responses are tolerated cleanly.
+    for ok_422 in (
+        (
             "HTTP/2.0 422 Unprocessable Entity\r\n\r\n"
-            '{"message":"expected head sha didn\'t match current head ref"}'
+            '{"message":"expected head sha didn\'t match current head ref."}'
         ),
-        put_rc=1,
-    )
-    assert race_res.returncode == 0, race_res.stdout + race_res.stderr
-    assert (
-        "PR_AUTO_UPDATE_OK=1 updated=0 failed=0 skipped_conflict=1 skipped_draft=1 "
-        "skipped_fork=1 skipped_race=1 skipped_other=1"
-    ) in race_res.stdout
+        'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"No merge needed"}',
+    ):
+        race_res = _run_update(put_out=ok_422, put_rc=1)
+        assert race_res.returncode == 0, (ok_422, race_res.stdout, race_res.stderr)
+        assert (
+            "PR_AUTO_UPDATE_OK=1 updated=0 failed=0 skipped_conflict=1 skipped_draft=1 "
+            "skipped_fork=1 skipped_race=1 skipped_other=1"
+        ) in race_res.stdout
 
-    # 4. HTTP 403, 503, and non-race 422 MUST fail non-zero.
+    # 4. HTTP 403/404/500/503 and non-race 422 validation errors MUST fail non-zero.
     for status_out in (
         'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}',
+        'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}',
+        'HTTP/2.0 500 Internal Server Error\r\n\r\n{"message":"Internal Server Error"}',
         'HTTP/2.0 503 Service Unavailable\r\n\r\n{"message":"Service Unavailable"}',
         'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Branch protection rule failed"}',
+        'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Invalid expected_head_sha format"}',
+        (
+            "HTTP/2.0 422 Unprocessable Entity\r\n\r\n"
+            '{"message":"Validation Failed",'
+            '"errors":[{"resource":"PullRequest","field":"expected_head_sha","code":"invalid"}]}'
+        ),
     ):
         err_res = _run_update(put_out=status_out, put_rc=1)
         assert err_res.returncode != 0, (status_out, err_res.stdout, err_res.stderr)
         assert "PR_AUTO_UPDATE_FAIL=1" in err_res.stderr
 
-    # 5. Malformed JSON from gh pr list fails closed (jq producer exit code never masked).
+    # 5. Malformed JSON and TSV/jq row-conversion errors fail closed before any PUT.
     bad_json = _run_update(prs_payload="not-json")
     assert bad_json.returncode != 0
+    assert calls_log.read_text(encoding="utf-8") == ""
+
+    # Valid JSON list that passes the first unknown_count jq check, but fails @tsv conversion.
+    bad_tsv_prs = json.dumps(
+        [
+            {
+                "number": 106,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": {"nested": "invalid-for-tsv"},
+                "headRefOid": "6" * 40,
+            }
+        ]
+    )
+    bad_tsv = _run_update(prs_payload=bad_tsv_prs)
+    assert bad_tsv.returncode != 0
+    assert calls_log.read_text(encoding="utf-8") == ""

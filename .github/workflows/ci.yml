@@ -95,7 +95,15 @@ jobs:
 
           if event_name == "pull_request" and base_sha:
               proc = subprocess.run(
-                  ["git", "diff", "--name-status", "-z", base_sha, head_sha],
+                  [
+                      "git",
+                      "diff",
+                      "--find-copies-harder",
+                      "--name-status",
+                      "-z",
+                      base_sha,
+                      head_sha,
+                  ],
                   capture_output=True,
                   check=False,
               )
@@ -335,6 +343,11 @@ jobs:
           tests/test_agent_runtime.py
           tests/test_decision_quality_foundation.py
           tests/test_grand_reset_kit.py
+          tests/test_live_e2e_stage_manifest.py
+          tests/e2e_extreme_mover/test_tier1_feature_coverage.py::test_t1_f6_03_madr4_adr0042_frontmatter_and_7col_evidence_table
+          tests/e2e_extreme_mover/test_tier1_feature_coverage.py::test_t1_f6_04_manifest_catalog_zensical_upstream_map_parity
+          tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py::test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification
+          tests/test_compounding_loop_convergence.py::test_dspy_performance_health_gating_and_risk_invariants
 
       - name: Post-pytest manifest & clean-tree check
         run: uv run --no-sync python scripts/sync_manifest.py --check

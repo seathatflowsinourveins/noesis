@@ -78,6 +78,9 @@ jobs:
           skipped_other=0
           skipped_race=0
 
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
           {
             echo "### Behind-Branch PR Auto-Update"
             echo ""
@@ -99,26 +102,30 @@ jobs:
               action="skipped (conflicting)"
             elif [[ "$mergeable" == "MERGEABLE" && "$state" == "BEHIND" ]]; then
               put_rc=0
-              put_out="$(gh api -i -X PUT "repos/${REPO}/pulls/${pr_num}/update-branch" \
-                -f "expected_head_sha=${head_sha}" 2>&1)" || put_rc=$?
-              http_status="$(printf '%s\n' "$put_out" | awk '
+              gh api -i -X PUT "repos/${REPO}/pulls/${pr_num}/update-branch" \
+                -f "expected_head_sha=${head_sha}" \
+                >"$tmp_dir/put.out" 2>"$tmp_dir/put.err" || put_rc=$?
+              http_status="$(awk '
                 /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/ { code = $2 }
                 END { if (code != "") print code }
-              ')"
+              ' "$tmp_dir/put.out")"
               if [[ -z "$http_status" ]]; then
-                http_status="$(printf '%s\n' "$put_out" | sed -nE 's/.*\(HTTP ([0-9]{3})\).*/\1/p' | tail -n 1)"
+                http_status="$(sed -nE 's/.*\(HTTP ([0-9]{3})\).*/\1/p' "$tmp_dir/put.err" | tail -n 1)"
               fi
+              put_body="$(awk 'body { print } /^\r?$/ { body = 1 }' "$tmp_dir/put.out")"
+              put_msg="$(jq -r 'if type == "object" and (.message | type == "string") then .message else "" end' <<< "$put_body" 2>/dev/null || true)"
 
               if [[ "$put_rc" -eq 0 && "$http_status" == "202" ]]; then
                 updated=$((updated + 1))
                 action="updated via native update-branch (HTTP 202)"
-              elif [[ "$http_status" == "422" ]] && grep -Eiq 'expected[_ ]head[_ ]sha|didn.?t match.*head|head.*changed|already up[- ]to[- ]date|no merge needed' <<< "$put_out"; then
+              elif [[ "$http_status" == "422" ]] && grep -Eiq '^expected[_ ]head[_ ]sha[[:space:]]+(didn.?t|did not|does not) match|expected[_ ]head[_ ]sha[[:space:]]+mismatch|already up[- ]to[- ]date|no merge needed' <<< "$put_msg"; then
                 skipped_race=$((skipped_race + 1))
-                echo "::notice::PR #${pr_num} (${head_ref}) update-branch skipped (HTTP 422 head race / up-to-date)"
+                echo "::notice::PR #${pr_num} (${head_ref}) update-branch skipped (HTTP 422 head race / up-to-date: ${put_msg})"
                 action="skipped (HTTP 422 head race)"
               else
                 failed=$((failed + 1))
-                echo "::error::PR #${pr_num} (${head_ref}) update-branch failed (HTTP ${http_status:-unknown}, rc=${put_rc}): ${put_out}"
+                err_detail="${put_msg:-$(cat "$tmp_dir/put.err" "$tmp_dir/put.out")}"
+                echo "::error::PR #${pr_num} (${head_ref}) update-branch failed (HTTP ${http_status:-unknown}, rc=${put_rc}): ${err_detail}"
                 action="FAILED (HTTP ${http_status:-unknown})"
               fi
             else
