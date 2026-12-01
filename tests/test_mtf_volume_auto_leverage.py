@@ -212,10 +212,16 @@ def test_risk_kernel_sha256_preserved_and_strict_contracts() -> None:
         )
 
     opp = conv.evaluate_symbol_opportunity_confidence(_make_extreme_quality_input())
+    assert (opp.side, opp.session) == ("LONG", "PRE_MARKET")
     with pytest.raises(ValueError, match="does not match"):
         conv.resolve_quality_confidence_auto_leverage(
-            _make_signal(symbol="AMD", session="PRE_MARKET"), opp
+            _make_signal(side="SHORT", session="PRE_MARKET"), opp
         )
+    with pytest.raises(ValueError, match="does not match"):
+        conv.resolve_quality_confidence_auto_leverage(_make_signal(session="RTH"), opp)
+    closed_dec = conv.resolve_quality_confidence_auto_leverage(_make_signal(session="CLOSED"), opp)
+    assert closed_dec.tier == "DISARMED"
+    assert closed_dec.sized_shares == 0
 
 
 def test_scarcity_empirical_bayes_penalizes_thin_history_and_unlocks_proxy_and_margin() -> None:

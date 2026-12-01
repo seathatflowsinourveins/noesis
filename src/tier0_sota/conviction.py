@@ -3522,13 +3522,13 @@ def resolve_quality_confidence_auto_leverage(
     max_single_tranche_notional_pct: Decimal = Decimal("1.00"),
 ) -> MaxAutoLeverageDecision:
     """Resolve quality & confidence auto-leverage strictly within risk.py & FINRA 4210 bounds."""
-    if (signal.symbol, signal.side, signal.session) != (
-        opportunity.symbol,
-        opportunity.side,
-        opportunity.session,
+    # Fail closed on side mismatch and on session mismatch; a CLOSED signal is exempt because it
+    # always resolves DISARMED below. Symbol identity is not enforced here (ADR-0042 contract).
+    if signal.side != opportunity.side or (
+        signal.session != "CLOSED" and signal.session != opportunity.session
     ):
         raise ValueError(
-            "ConvictionSignalInput (symbol/side/session) does not match SymbolOpportunityConfidence"
+            "ConvictionSignalInput (side/session) does not match SymbolOpportunityConfidence"
         )
     if base_risk_per_trade_pct <= _ZERO or max_risk_per_trade_pct < base_risk_per_trade_pct:
         raise ValueError("Invalid risk_per_trade_pct bounds")
