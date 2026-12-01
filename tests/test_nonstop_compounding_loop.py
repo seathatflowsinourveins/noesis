@@ -437,9 +437,10 @@ def test_workstation_wsl_config_round_trip(tmp_path: Path) -> None:
     pwsh = shutil.which("pwsh")
     if not pwsh:
         pytest.skip("PowerShell 7 unavailable")
+    continued = "kernelCommandLine=quiet \\\nmemory=reserve\nvmIdleTimeout=5000\n"
     (tmp_path / ".wslconfig").write_text(
         "[Experimental]\ndnsTunneling=false # migrated\n"
-        '[wsl2]\nkernel=custom\nswap="1GB" # sizing\n',
+        '[wsl2]\nkernel=custom\nswap="1GB" # sizing\n' + continued,
         "utf-8",
     )
     script = r"""
@@ -463,6 +464,7 @@ $first = Get-Content .wslconfig -Raw
 if ((Get-Content .wslconfig -Raw) -cne $first) { throw 'not idempotent' }
 $tokens=$errors=$null
 $ast = [Management.Automation.Language.Parser]::ParseFile($verify, [ref]$tokens, [ref]$errors)
+. $setup # import only the shared logical-record reader
 foreach ($name in 'Test-DiskZWslConfig', 'Get-DiskZPosture') {
     $fn = $ast.Find({param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -482,6 +484,10 @@ foreach ($mode in $true, $false) {
 }
 Set-Content .wslconfig ($first.Replace('swap=32GB', 'swap="32GB" # sizing'))
 if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'quoted size rejected' }
+Set-Content .wslconfig ($first.Replace('memory=108GB', 'memory=24"GB"'))
+if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'mixed quotes rejected' }
+Set-Content .wslconfig ($first.Replace('memory=108GB', "kernelCommandLine=quiet \`nmemory=24GB"))
+if (Test-DiskZWslConfig .wslconfig) { throw 'key inside continuation accepted' }
 foreach ($bad in @(($first -replace '(?i)\[experimental\]', "[Experimental]`ndnsTunneling=false"),
     $first.Replace('swap=32GB', "swap=1GB`nswap=32GB"),
     $first.Replace('swap=32GB', 'swap=32GB ; sizing'))) {
@@ -513,7 +519,8 @@ Set-Content first.ini $first
     config = configparser.ConfigParser(interpolation=None)
     first = (tmp_path / "first.ini").read_text("utf-8")
     assert "# sizing" in first and "# migrated" in first
-    config.read_string(first)
+    assert continued in first
+    config.read_string(first.replace(continued, ""))
     assert dict(config["wsl2"]) == {
         "kernel": "custom",
         "processors": "60",
@@ -524,6 +531,60 @@ Set-Content first.ini $first
         "localhostforwarding": "true",
     }
     assert dict(config["Experimental"]) == {"automemoryreclaim": "gradual", "sparsevhd": "true"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="portable PowerShell probe fixtures")
+@pytest.mark.parametrize("native_errors", ["false", "true"])
+def test_verifier_host_only_receipt(tmp_path: Path, native_errors: str) -> None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell 7 unavailable")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    farm = scripts / "run_live_paper_farm.ps1"
+    shutil.copyfile(REPO_ROOT / "scripts" / farm.name, farm)
+    (tmp_path / "zensical.toml").touch()
+    tools = tmp_path / ".venv/Scripts"
+    tools.mkdir(parents=True)
+    for tool, body in {
+        "zensical.exe": "exit 17",
+        "gitleaks": "exit 0",
+        "wsl.exe": 'echo "$1 $2" >> "$SENTINEL"; exit 23',
+    }.items():
+        exe = tools / tool
+        exe.write_text(f"#!/bin/sh\n{body}\n", "utf-8")
+        exe.chmod(0o700)
+    sentinel = tmp_path / "guest-calls"
+    env = {
+        **os.environ,
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "USERPROFILE": str(tmp_path),
+        "SENTINEL": str(sentinel),
+        "VERIFY": str(REPO_ROOT / "scripts/grand_reset/verify_grand_reset.ps1"),
+    }
+    cmd = (
+        f"$PSNativeCommandUseErrorActionPreference=${native_errors}; "
+        "function Get-NetTCPConnection { @() }; function Invoke-WebRequest { throw 'offline' }; "
+        "& $env:VERIFY -RepoRoot $PWD -ManifestDir $PWD -WslDistro Test-Guest -Json"
+    )
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", cmd], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert result.returncode != 0 and not sentinel.exists()
+    assert result.stdout.strip(), result.stderr
+    receipt = json.loads(result.stdout)
+    assert not receipt["passed"] and len(receipt["gates"]) == 12
+    assert "exit=17" in receipt["gates"]["adrs_and_zensical"]["detail"]
+    assert "exit=2 " in receipt["gates"]["paper_farm_readiness"]["detail"]
+    # Positive control: the same real child script reaches our recording guest only
+    # without -HostOnly, with the caller-selected distro (never the real binary).
+    guest = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(farm), "-ManifestDir", ".", "-WslDistro", "Alt"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+    )
+    assert guest.returncode == 23 and sentinel.read_text("utf-8").strip() == "-d Alt"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")
@@ -555,16 +616,20 @@ ln -s "$src" link; [[ $(sync_hot_mirror "$src" "$PWD/link") == unsafe_destinatio
 HOME=$PWD/home; legacy=$PWD/legacy; mkdir -p "$HOME/workspaces" "$legacy"
 findmnt() { if [[ ${!#} == "$legacy" ]]; then echo 9p; else echo ext4; fi; }
 unset NOESIS_WORKSPACES_ROOT TIER0_WORKSPACES_DIR
+workspace_posture '' "$PWD/absent"; [[ $WORKSPACE_STATUS == unconfigured ]]
 workspace_posture '' "$legacy"; [[ $WORKSPACE_STATUS == legacy_9p_migration_pending ]]
 TIER0_WORKSPACES_DIR=$HOME/workspaces
 workspace_posture "$legacy" "$legacy"; [[ $WORKSPACE_STATUS == legacy_9p_migration_pending ]]
 workspace_posture '' "$legacy"; [[ $WORKSPACE_STATUS == native_ext4 ]]
+mkdir -p "$WORKSPACE_BASE"/noesis/{one,two}; ln -s "$WORKSPACE_BASE/noesis/one" "$legacy/noesis-one"
+[[ $(count_peer_worktrees "$WORKSPACE_BASE" "$legacy") == 2 ]]
 findmnt() { return 1; }; workspace_posture "$legacy" "$legacy"
 [[ $WORKSPACE_STATUS == probe_error ]]
 log_line() { printf '%s\n' "$*" > note; }
 report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null && $(<note) == *'findmnt probe_error'* ]]
 findmnt() { echo tmpfs; }; df() { return 1; }
 report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null && $(<note) == *'df probe_error'* ]]
+[[ $TMP_PCT_STATUS == df_probe_error && $TMP_BYTES_STATUS == df_probe_error ]]
 df() { echo invalid; }; report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null ]]
 df() { printf ' Used\n 2147483649\n'; }
 root=$PWD/pytest-of-$(id -un); mkdir -p "$root"/pytest-{1,2}; ln -s pytest-2 "$root/pytest-current"

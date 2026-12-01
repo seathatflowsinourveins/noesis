@@ -21,6 +21,45 @@ param(
     [switch]$DryRun
 )
 
+# WSL configfile.cpp parses a logical value across escaped newlines. Keep the
+# original physical lines too: unrelated settings must survive a merge verbatim.
+function Read-WslConfigRecords([string[]]$Lines) {
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $first = $i
+        $key = $value = $comment = $null
+        if ($Lines[$i] -match '^[ \t]*([a-z][a-z0-9]*)[ \t]*=[ \t]*(.*)$') {
+            $key, $raw = $Matches[1], $Matches[2]
+            $decoded = [Text.StringBuilder]::new()
+            $length = 0
+            $quoted = $false
+            for ($j = 0; $j -lt $raw.Length; $j++) {
+                $ch = $raw[$j]
+                if ($ch -ceq '#' -and -not $quoted) { $comment = $raw.Substring($j); break }
+                if ($ch -ceq '"') { $quoted = -not $quoted }
+                elseif ($ch -ceq '\') {
+                    if (++$j -eq $raw.Length) {
+                        if (++$i -ge $Lines.Count) { throw "Unterminated continuation at line $($first + 1)" }
+                        $raw = $Lines[$i]; $j = -1
+                        continue
+                    }
+                    $escaped = switch -CaseSensitive ($raw[$j]) {
+                        '\' { '\' }; '"' { '"' }; 'n' { "`n" }; 't' { "`t" }; 'b' { "`b" }
+                        default { throw "Invalid WSL escape at line $($i + 1)" }
+                    }
+                    [void]$decoded.Append($escaped)
+                } else { [void]$decoded.Append($ch) }
+                if ($ch -notin ' ', "`t") { $length = $decoded.Length }
+            }
+            if ($quoted) { throw "Unclosed WSL quote at line $($first + 1)" }
+            $value = $decoded.ToString(0, $length)
+        }
+        [pscustomobject]@{ Lines = $Lines[$first..$i]; Key = $key; Value = $value; Comment = $comment }
+    }
+}
+
+# Dot-sourcing imports only the reader, never workstation setup.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -74,7 +113,8 @@ function Merge-WslSettings([string[]]$Lines, $Settings) {
     $owned = @{}
     foreach ($group in $Settings.Values) { foreach ($key in $group.Keys) { $owned[$key] = $true } }
     $section = ''
-    foreach ($line in $Lines) {
+    foreach ($record in Read-WslConfigRecords $Lines) {
+        $line = $record.Lines[0]
         if ($line -match '^\s*\[([a-z][a-z0-9]*)\]\s*(?:#.*)?$') {
             $section = $Matches[1].Trim()
             $line
@@ -85,12 +125,12 @@ function Merge-WslSettings([string[]]$Lines, $Settings) {
             }
         } elseif ($line -match '^\s*\[') {
             throw 'Invalid section header in .wslconfig; resolve before applying.'
-        } elseif ($Settings.Contains($section) -and $line -match '^\s*([a-z][a-z0-9]*)\s*=' -and $owned.ContainsKey($Matches[1])) {
+        } elseif ($Settings.Contains($section) -and $record.Key -and $owned.ContainsKey($record.Key)) {
             # WSL takes the first spelling it sees, including a moved experimental
             # alias. Drop both spellings, keeping trailing # comments as own lines.
-            if ($line -match '^[^=]*=(?:[^"#\\]|\\.|"(?:[^"\\]|\\.)*")*(#.*)$') { $Matches[1] }
+            if ($record.Comment) { $record.Comment }
             continue
-        } else { $line }
+        } else { $record.Lines }
     }
     foreach ($name in $Settings.Keys) {
         if (-not $seen.ContainsKey($name)) {

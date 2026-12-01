@@ -43,7 +43,8 @@ workspace_posture() {
   local active=$1 legacy=$2 fs
   WORKSPACE_BASE=${active:-${TIER0_WORKSPACES_DIR:-${NOESIS_WORKSPACES_ROOT:-}}}
   if [[ -z $WORKSPACE_BASE ]]; then
-    if [[ -d $legacy ]]; then WORKSPACE_BASE=$legacy; else WORKSPACE_BASE=$HOME/workspaces; fi
+    if [[ ! -d $legacy ]]; then WORKSPACE_STATUS=unconfigured; return; fi
+    WORKSPACE_BASE=$legacy
   fi
   if [[ ! -d $WORKSPACE_BASE ]]; then WORKSPACE_STATUS=missing
   elif ! fs=$(filesystem_type "$WORKSPACE_BASE"); then WORKSPACE_STATUS=probe_error
@@ -56,15 +57,31 @@ workspace_posture() {
   fi
 }
 
+count_peer_worktrees() {
+  local base=$1 legacy=$2 wt path
+  local -A peers=()
+  for wt in "${base:-$legacy}"/noesis/* "${base:-$legacy}"/noesis-* "$legacy"/noesis/* "$legacy"/noesis-* "${legacy%/*}"/noesis-wt-*; do
+    [[ -d $wt ]] || continue
+    path=$(realpath -e -- "$wt") || continue
+    peers["$path"]=1
+  done
+  printf '%s\n' "${#peers[@]}"
+}
+
 report_tmpfs_usage() {
-  local path=$1 fs used user
+  local path=$1 fs used user pct
+  TMP_USED_PCT=null; TMP_PCT_STATUS=df_probe_error
+  if pct=$(df --output=pcent "$path" 2>/dev/null) && [[ ${pct#*$'\n'} =~ ^[[:space:]]*(0|[1-9][0-9]*)%[[:space:]]*$ ]]; then
+    TMP_USED_PCT=${BASH_REMATCH[1]}; TMP_PCT_STATUS=ok
+  else log_line WARN "$path: percentage df probe_error"; fi
   TMP_BYTES=null
-  if ! fs=$(filesystem_type "$path"); then log_line WARN "$path: findmnt probe_error"; return; fi
-  if [[ $fs != tmpfs ]]; then log_line WARN "$path is not tmpfs"; return; fi
+  if ! fs=$(filesystem_type "$path"); then TMP_BYTES_STATUS=findmnt_probe_error; log_line WARN "$path: findmnt probe_error"; return; fi
+  if [[ $fs != tmpfs ]]; then TMP_BYTES_STATUS=not_tmpfs; log_line WARN "$path is not tmpfs"; return; fi
   if ! used=$(df -B1 --output=used "$path" 2>/dev/null) || [[ ! ${used#*$'\n'} =~ ^[[:space:]]*(0|[1-9][0-9]*)[[:space:]]*$ ]]; then
-    log_line WARN "$path: df probe_error"; return
+    TMP_BYTES_STATUS=df_probe_error; log_line WARN "$path: byte df probe_error"; return
   fi
   TMP_BYTES=${BASH_REMATCH[1]}
+  TMP_BYTES_STATUS=ok
   if (( TMP_BYTES > 2 * 1024 ** 3 )); then
     # Embedded pytest sessions may have neither a .lock nor pytest in argv.
     # Never prune their directories, even during reconcile: pytest owns retention.
@@ -100,7 +117,7 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
 fi
 MANIFEST_PATH="${DATA_ROOT}/manifests/workstation_preflight_resume_manifest.json"
-EXPECTED_WSL_DISTRO="Noesis-SOTA"
+EXPECTED_WSL_DISTRO="${TIER0_WSL_DISTRO:-Noesis-SOTA}"
 EXPECTED_RISK_SHA="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 EXPECTED_CHARTER_SHA="06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2"
 EXPECTED_ORIGIN_SLUG="seathatflowsinourveins/noesis"
@@ -920,14 +937,6 @@ if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sd
   SWAP_SDC_ACTIVE="true"
 fi
 
-TMP_USED_PCT="null"
-if command -v df >/dev/null 2>&1 && [[ -d /tmp ]]; then
-  TMP_PCT_RAW="$(df -P /tmp 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}' || true)"
-  if [[ "$TMP_PCT_RAW" =~ ^[0-9]+$ ]]; then
-    TMP_USED_PCT="$TMP_PCT_RAW"
-  fi
-fi
-
 report_tmpfs_usage /tmp
 
 OLLAMA_ACTIVE="false"
@@ -962,17 +971,7 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   fi
 fi
 
-PEER_WORKTREES_COUNT=0
-PEER_WT_LIST=""
-for wt_cand in "$HOME"/workspaces/noesis/* /mnt/z/workspaces/noesis/* /mnt/z/workspaces/noesis-* /mnt/z/noesis-wt-*; do
-  [[ -d "$wt_cand" ]] || continue
-  wt_real="$(readlink -f "$wt_cand" 2>/dev/null || printf '%s' "$wt_cand")"
-  PEER_WT_LIST+="${wt_real}"$'\n'
-done
-if [[ -n "$PEER_WT_LIST" ]]; then
-  PEER_WORKTREES_COUNT="$(printf '%s' "$PEER_WT_LIST" | sort -u | grep -c . || true)"
-  [[ "$PEER_WORKTREES_COUNT" =~ ^[0-9]+$ ]] || PEER_WORKTREES_COUNT=0
-fi
+PEER_WORKTREES_COUNT=$(count_peer_worktrees "$WORKSPACE_BASE" /mnt/z/workspaces)
 
 WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   --argjson system_slice "$CG_SYS_W" \
@@ -982,6 +981,7 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   --argjson swap_sdc_active "$SWAP_SDC_ACTIVE" \
   --argjson tmp_used_pct "$TMP_USED_PCT" \
   --argjson tmpfs_used_bytes "$TMP_BYTES" \
+  --arg tmp_pct_status "$TMP_PCT_STATUS" --arg tmp_bytes_status "$TMP_BYTES_STATUS" \
   --arg mirror "$MIRROR_STATUS" \
   --arg runtime_profile "$PROFILE_STATUS" \
   --argjson ollama_active "$OLLAMA_ACTIVE" \
@@ -1002,6 +1002,8 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
     swap_sdc_active: $swap_sdc_active,
     tmp_used_pct: $tmp_used_pct,
     tmpfs_used_bytes: $tmpfs_used_bytes,
+    tmp_used_pct_status: $tmp_pct_status,
+    tmpfs_used_bytes_status: $tmp_bytes_status,
     hot_parquet_mirror: $mirror,
     runtime_profile: $runtime_profile,
     ollama_active: $ollama_active,
