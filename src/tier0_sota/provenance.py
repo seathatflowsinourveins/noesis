@@ -28,6 +28,11 @@ import duckdb
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback without POSIX fcntl
+    fcntl = None  # type: ignore[assignment]
+
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 EXPECTED_RISK_SHA256: Final[str] = (
     "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -435,6 +440,7 @@ def read_trial_ledger_cumulative_k(ledger_path: Path, floor_k: int = 0) -> int:
     k_freeze = 0
     k_counted_sum = 0
     k_post_freeze = 0
+    k_max_after = 0
     for line in ledger_path.read_text(encoding="utf-8").splitlines():
         txt = line.strip()
         if not txt:
@@ -447,12 +453,14 @@ def read_trial_ledger_cumulative_k(ledger_path: Path, floor_k: int = 0) -> int:
             continue
         if rec.get("K_counted_at_freeze") is not None:
             k_freeze = max(k_freeze, int(rec["K_counted_at_freeze"]))
+        if rec.get("cumulative_K_after") is not None:
+            k_max_after = max(k_max_after, int(rec["cumulative_K_after"]))
         if rec.get("counted_in_K") is True:
             ev = int(rec.get("trials_evaluated") or rec.get("n_trials_added") or 0)
             k_counted_sum += ev
             if rec.get("is_trial") is True:
                 k_post_freeze += ev
-    return max(int(floor_k), k_counted_sum, k_freeze + k_post_freeze)
+    return max(int(floor_k), k_counted_sum, k_freeze + k_post_freeze, k_max_after)
 
 
 def append_trial_ledger_entry(
@@ -491,33 +499,45 @@ def append_trial_ledger_entry(
     else:
         overall_verdict = None
 
-    record: dict[str, Any] = {
-        "row_type": "TRIAL",
-        "study_id": study_id,
-        "hypothesis_id": hypothesis_id,
-        "compounding_run_id": compounding_run_id,
-        "is_trial": True,
-        "counted_in_K": True,
-        "registered_hypothesis": bool(registered_hypothesis),
-        "objective_kind": objective_kind,
-        "trials_evaluated": added,
-        "prior_cumulative_K": prior_int,
-        "cumulative_K_after": prior_int + added,
-        "headline_arm": headline_arm,
-        "prereg_path": str(prereg_path) if prereg_path is not None else None,
-        "prereg_sha256": prereg_sha256,
-        "risk_kernel_sha256": compute_risk_kernel_sha256(),
-        "prewall_cutoff_iso": prewall_cutoff_iso,
-        "mlflow_run_id": mlflow_run_id,
-        "verdict": overall_verdict,
-        "per_leg_verdict": per_leg,
-        "recorded_at_utc": datetime.now(UTC).isoformat(),
-    }
-    if extra:
-        for k, v in extra.items():
-            record.setdefault(str(k), v)
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+    lock_path = ledger_path.with_name(f"{ledger_path.name}.lock")
+    with lock_path.open("a", encoding="utf-8") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            current_k = read_trial_ledger_cumulative_k(ledger_path, floor_k=prior_int)
+            effective_prior = max(prior_int, current_k)
+            record: dict[str, Any] = {
+                "row_type": "TRIAL",
+                "study_id": study_id,
+                "hypothesis_id": hypothesis_id,
+                "compounding_run_id": compounding_run_id,
+                "is_trial": True,
+                "counted_in_K": True,
+                "registered_hypothesis": bool(registered_hypothesis),
+                "objective_kind": objective_kind,
+                "trials_evaluated": added,
+                "prior_cumulative_K": effective_prior,
+                "cumulative_K_after": effective_prior + added,
+                "headline_arm": headline_arm,
+                "prereg_path": str(prereg_path) if prereg_path is not None else None,
+                "prereg_sha256": prereg_sha256,
+                "risk_kernel_sha256": compute_risk_kernel_sha256(),
+                "prewall_cutoff_iso": prewall_cutoff_iso,
+                "mlflow_run_id": mlflow_run_id,
+                "verdict": overall_verdict,
+                "per_leg_verdict": per_leg,
+                "recorded_at_utc": datetime.now(UTC).isoformat(),
+            }
+            if extra:
+                for k, v in extra.items():
+                    record.setdefault(str(k), v)
+            with ledger_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     return {"appended": True, "ledger_path": str(ledger_path), "record": record}
 
 

@@ -436,12 +436,21 @@ def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]
     if "paper_wire_orders" in tables:
         row = conn.execute("SELECT COUNT(*) FROM paper_wire_orders").fetchone()
         out["duckdb_orders"] = int(row[0]) if row else 0
+        ent_row = conn.execute(
+            "SELECT COUNT(*) FROM paper_wire_orders "
+            "WHERE UPPER(COALESCE(order_type, '')) NOT LIKE '%EXIT%' "
+            "AND UPPER(COALESCE(order_type, '')) NOT LIKE '%STOP%'"
+        ).fetchone()
+        out["duckdb_entries"] = int(ent_row[0]) if ent_row else 0
         ext_row = conn.execute(
             "SELECT COUNT(*) FROM paper_wire_orders "
             "WHERE UPPER(session) IN ('PRE_MARKET', 'AFTER_HOURS', 'OVERNIGHT') "
             "AND order_type = 'LIMIT_EXTENDED'"
         ).fetchone()
         out["ext_orders_db"] = int(ext_row[0]) if ext_row else 0
+    elif "paper_entry_decisions" in tables:
+        ent_row = conn.execute("SELECT COUNT(*) FROM paper_entry_decisions").fetchone()
+        out["duckdb_entries"] = int(ent_row[0]) if ent_row else 0
     if "paper_roundtrips" in tables:
         sql = (
             "SELECT COUNT(*), "
@@ -535,6 +544,7 @@ def _populate_duckdb_counts(conn: duckdb.DuckDBPyConnection, out: dict[str, Any]
 def _read_duckdb_counts(duck_path: Path) -> dict[str, Any]:
     out: dict[str, Any] = {
         "duckdb_orders": 0,
+        "duckdb_entries": 0,
         "roundtrips": 0,
         "wins": 0,
         "realized_pnl_usd": 0.0,
@@ -1339,7 +1349,8 @@ class PaperPerformanceAggregator:
                 int(status.get("lossless_fast_sells") or 0) + int(status.get("fast_scratches") or 0)
             )
         )
-        entries = int(status.get("entries") or 0)
+        entries = max(int(status.get("entries") or 0), int(duck.get("duckdb_entries") or 0))
+        entries_60s = int(status.get("entries_60s") or 0)
         orders_submitted = max(int(status.get("orders_submitted") or 0), duck["duckdb_orders"])
         if "fills" in status:
             fills = max(int(status["fills"]), duck["tca_fills_count"])
@@ -1390,7 +1401,9 @@ class PaperPerformanceAggregator:
         dd_pct = round(float(status.get("daily_drawdown_pct") or 0.0), 6)
         breaker_latched = bool(
             duck.get("breaker_latched_db")
+            or status.get("breaker_tripped")
             or status.get("daily_drawdown_breaker_latched")
+            or dd_pct >= 0.015
             or dd_pct <= -0.015
         )
         default_vp = "IBKR_PAPER_4002" if account == IBKR_PAPER_ACCOUNT else "ALPACA_PAPER_1000"
@@ -1460,6 +1473,7 @@ class PaperPerformanceAggregator:
             "drawdown_pct": dd_pct,
             "breaker_latched": breaker_latched,
             "entries": entries,
+            "entries_60s": entries_60s,
             "orders_submitted": orders_submitted,
             "fills": fills,
             "tca_fills_count": duck["tca_fills_count"],
@@ -1507,6 +1521,7 @@ class PaperPerformanceAggregator:
             "expectancy_usd": lane_fifo["expectancy_usd"],
             "per_symbol_roundtrip_pnl": lane_fifo["per_symbol_roundtrip_pnl"],
             "duckdb_orders": duck["duckdb_orders"],
+            "duckdb_entries": duck["duckdb_entries"],
             "status_present": bool(status),
             "ready": bool(status.get("ready") is True) if account == IBKR_PAPER_ACCOUNT else None,
             "tcp_reachable": (
