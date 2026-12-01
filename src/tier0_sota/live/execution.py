@@ -2816,7 +2816,7 @@ class Guard:
                 if behind(desired, child_px) and _stop_covers_position(
                     self.child, filled.to_integral_value(rounding=ROUND_FLOOR)
                 ):
-                    # A working stop that covers the whole position is never replaced with a
+                    # A working stop that covers every whole share is never replaced with a
                     # looser one; its price is taken in memory only, and only while the print is
                     # clear of it. A stop for part of the shares is left to the code below: what
                     # the rest of the position should do when such a stop fills is not decided.

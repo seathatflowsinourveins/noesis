@@ -3382,9 +3382,10 @@ def _relinked_hand_stop(
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_fetch_relinked_tighter_hand_stop_is_never_replaced_looser(
+def test_fetch_relinked_whole_cover_hand_stop_is_never_replaced_looser(
     tmp_path: Path, side: str
 ) -> None:
+    # The hand stop holds every share of the position; a stop for part is left to main's code.
     sim, guard, hand, hand_px = _relinked_hand_stop(tmp_path, side)
     journal_before = _journal_stop(guard.lane)
     for _ in range(2):
@@ -3398,12 +3399,13 @@ def test_fetch_relinked_tighter_hand_stop_is_never_replaced_looser(
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("where", ["at", "through"])
-def test_working_stop_at_or_through_the_print_is_left_alone(
+def test_whole_cover_working_stop_at_or_through_the_print_is_left_alone(
     tmp_path: Path, side: str, where: str
 ) -> None:
     long = side == "LONG"
     sim, guard, hand, hand_px = _relinked_hand_stop(tmp_path, side)
-    # At or through the hand stop, clear of the guard stop; the simulator price stays at 100.
+    # The hand stop holds every share. At or through it, clear of the guard stop; the
+    # simulator price stays at 100.
     print_px = hand_px if where == "at" else Decimal("99.90" if long else "100.10")
     for _ in range(2):
         _tick(guard, print_px, "RTH")
@@ -3612,7 +3614,7 @@ def test_partial_cover_owner_stop_never_sets_the_whole_position_stop(
     assert restored.stop == journal_stop
     if path == "take":
         # Regular hours: whatever the existing code does with the partial stop, the guard's
-        # own stop stays behind it and the journal never holds its price.
+        # own stop stays behind that stop's original price and the journal never holds it.
         _partial_cover_clear_print(sim, restored, side)
         if long:
             assert journal_stop <= restored.stop < owner_px
@@ -3643,12 +3645,14 @@ def test_partial_cover_owner_stop_never_sets_the_whole_position_stop(
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
-def test_partial_cover_owner_stop_fill_does_not_exit_the_rest(
+def test_partial_cover_move_through_owner_price_does_not_exit_the_rest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
 ) -> None:
-    # The scale-out after a cold restore, then a regular-hours move through the partial stop's
-    # price, a coverage pass and two prints there. The guard must not sell the shares the
-    # owner's limit holds, nor cancel that limit.
+    # The scale-out after a cold restore and a clear regular-hours print, then a regular-hours
+    # move through the partial stop's original price, a coverage pass and two prints there.
+    # The guard must not sell the shares the owner's limit holds, nor cancel that limit. On
+    # main the clear print has replaced the partial stop at the guard's own price, so nothing
+    # fills; the assertions below hold as well if the owner's stop fills at its own trigger.
     long = side == "LONG"
     sim, farm, owner, limit, _journal_stop_px = _adopted_under_owner_cover(
         tmp_path, monkeypatch, side, partial=True
@@ -3664,7 +3668,11 @@ def test_partial_cover_owner_stop_fill_does_not_exit_the_rest(
         _tick(restored, through, "RTH")
     assert not restored.triggered
     assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
-    _scale_out_still_working(sim, limit, side)
+    assert not sim.calls("close_position") and not sim.calls("close_all_positions")
+    working = sim.inspect_order(limit.id)
+    assert working.status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+    assert Decimal(str(working.qty)) - Decimal(str(working.filled_qty)) == 50
+    assert abs(_position_qty(sim, "NVDA")) >= 50
 
 
 @pytest.mark.parametrize("path", ["restore", "take"])
