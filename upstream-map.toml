@@ -518,6 +518,13 @@ secondary_upstreams = ["skfolio", "shap", "shapiq", "lightgbm", "catboost", "pol
 feature = "Causal pre-wall skfolio CombinatorialPurgedCV (>=16 paths) artifacts, interactive reports written by the upstreams' own functions (ml4t-diagnostic generate_backtest_tearsheet / FeatureImportanceDashboard, skfolio plot_train_test_folds / Population.plot_distribution) + DuckDB sim audit snapshot (TreeSHAP and shapiq k-SII values)"
 why = "One upstream call per report file with run data only: no figure, page, section or table composed here, and no typed-in result numbers (missing inputs stay missing)"
 
+[files."scripts/backfill_extreme_mover_lake.py"]
+how = "integrate"
+upstream = "alpaca-py"
+secondary_upstreams = ["polars", "nautilus_trader"]
+feature = "Algo Trader Plus 10k RPM historical backfill, non-truncating next_page_token pagination, PIT CorporateActionsClient split adjustment & MTF sync frame / ParquetDataCatalog lake builder (<= 2026-10-15 pre-wall + segregated post-wall)"
+why = "Reuses pinned alpaca-py REST/corporate-actions clients, Polars causal joins, and NautilusTrader v2 ParquetDataCatalog instead of custom HTTP clients or unadjusted price stores"
+
 [files."docker/grafana/dashboards/tier0-sim-backtest-control-center.json"]
 how = "integrate"
 upstream = "grafana"

@@ -28,6 +28,7 @@ flowchart LR
 - [Architecture Layer Manifest (`L0..L10`)](ARCHITECTURE_LAYER_MANIFEST.md)
 - [Clean Ecosystem Manifest](CLEAN_ECOSYSTEM_MANIFEST.md)
 - [Compounding Self-Reflection Loop](COMPOUNDING_SELF_REFLECTION_LOOP.md)
+- [Extreme-Mover Early-Entry Architecture](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md)
 - [Grand-Reset Disk-Z & WSL2 Runbook](GRAND_RESET_DISK_Z_WSL_RUNBOOK.md)
 - [Post-Restart Seamless Resume Playbook](POST_RESTART_RESUME_PLAYBOOK.md)
 - [TradingView Automation Playbook](TV_AUTOMATION_PLAYBOOK.md)
