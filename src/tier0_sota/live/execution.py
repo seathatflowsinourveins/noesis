@@ -4041,7 +4041,9 @@ def _ensure_guard_stop_coverage(
                 != _enum_text(getattr(found, "status", ""))
             ):
                 guard.child = found
-                _retain_linked_stop(guard)
+                # A stop for part of the shares sets no exit for all of them.
+                if _stop_covers_position(found, whole):
+                    _retain_linked_stop(guard)
 
     if len(own) > 1:
         # One harness stop per guard: keep the largest, release the rest, size it next tick.
