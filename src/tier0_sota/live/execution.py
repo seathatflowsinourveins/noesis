@@ -2518,6 +2518,20 @@ class Guard:
         self.lane.supervised_stops[parent_id] = revised
         persist_supervised_stop_duckdb(self.lane.duckdb_path, revised)
 
+    def _may_take_stop_price(self, stop: Any, whole: Decimal) -> bool:
+        """Whether ``stop``'s price may become this guard's stop for all ``whole`` shares.
+
+        A stop that holds every whole share may (#214). So may one with the harness's id (a
+        Reg-T relabel included) and the order the guard's own replace returned: the harness sent
+        those prices, whatever share count they hold. An owner's stop for part of the shares
+        may not: when it fills, the rest stays at the guard's own stop (owner ruling, Item #75).
+        """
+        return (
+            _is_harness_stop(stop)
+            or str(getattr(stop, "id", "") or "") == self.own_replace_id
+            or _stop_covers_position(stop, whole)
+        )
+
     def fetch(self) -> None:
         broker = self.lane.trading_client
         self.checked = time.monotonic()
@@ -2563,15 +2577,9 @@ class Guard:
             if self.child and getattr(self.child, "stop_price", None):
                 child_status = _enum_text(getattr(self.child, "status", ""))
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
-                    # Only a stop that still holds every whole share of the position just
-                    # read sets the exit: one that filled, or holds part of the shares,
-                    # leaves the rest at the guard's own stop (owner ruling, Item #75). A stop
-                    # with the harness's id (a Reg-T relabel included), or the successor of the
-                    # guard's own replace, holds a price the harness sent: main's raise stands.
-                    own_price = _is_harness_stop(self.child) or (
-                        str(getattr(self.child, "id", "") or "") == self.own_replace_id
-                    )
-                    if own_price or _stop_covers_position(
+                    # Judged against the position just read: an owner's stop that filled, or
+                    # holds part of the shares, leaves the rest at the guard's own stop.
+                    if self._may_take_stop_price(
                         self.child, raw_qty.to_integral_value(rounding=ROUND_FLOOR)
                     ):
                         better = max if self.side == "LONG" else min
@@ -4050,8 +4058,8 @@ def _ensure_guard_stop_coverage(
                 != _enum_text(getattr(found, "status", ""))
             ):
                 guard.child = found
-                # A stop for part of the shares sets no exit for all of them.
-                if _stop_covers_position(found, whole):
+                # An owner's stop for part of the shares sets no exit for all of them.
+                if guard._may_take_stop_price(found, whole):
                     _retain_linked_stop(guard)
 
     if len(own) > 1:
