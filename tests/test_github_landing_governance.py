@@ -20,6 +20,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
@@ -216,6 +217,89 @@ def test_workflow_concurrency_preserves_non_pr_runs() -> None:
                 )
 
 
+def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
+    workflows = _load_workflows()
+    file = "policy-gate.yml"
+    assert {name for name, doc in workflows.items() if "pull_request_target" in _triggers(doc)} == {
+        file
+    }
+    workflow = workflows[file]
+    assert workflow["name"] == "Live Surface Policy (base-anchored)"
+    assert _triggers(workflow) == {
+        "pull_request_target": {
+            "branches": ["main"],
+            "types": ["opened", "synchronize", "reopened", "ready_for_review"],
+        },
+    }
+    assert workflow["permissions"] == {}
+    assert "secrets" not in json.dumps(workflow).lower()
+    (job,) = workflow["jobs"].values()
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert job["name"] == workflow["name"] and job["name"] not in REQUIRED_CHECKS
+    harden, checkout, setup, evaluate = job["steps"]
+    assert harden["uses"].startswith("step-security/harden-runner@")
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"] == {
+        "ref": "${{ github.event.pull_request.base.sha }}",
+        "fetch-depth": 0,
+        "persist-credentials": False,
+    }
+    assert setup["uses"].startswith("jdx/mise-action@")
+    lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
+    assert lock["tools"]["opa"][0]["backend"] == "aqua:open-policy-agent/opa"
+    assert setup["with"]["install_args"] == "--locked opa" and setup["with"]["cache"] is False
+    assert evaluate["env"] == {
+        "PR_NUMBER": "${{ github.event.number }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+    }
+    script = evaluate["run"]
+    assert "set -euo pipefail" in script and "${{" not in script
+    assert (
+        'git fetch --no-tags --no-recurse-submodules origin "refs/pull/$PR_NUMBER/head"' in script
+    )
+    assert script.index('[[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]]') < script.index(
+        'git show "$HEAD_SHA:'
+    )
+    for path in ("$unit", "justfile", "$manifest"):
+        assert f'git show "$HEAD_SHA:{path}"' in script
+    for text in ("git checkout", "git switch", "git merge ", "git restore", "uv sync", "just "):
+        assert text not in script
+    assert "jq -n -f policy/input.jq" in script
+    assert "opa eval --strict-builtin-errors --fail-defined" in script
+    assert "--data policy/live_surface.rego" in script
+    assert 'tee -a "$GITHUB_STEP_SUMMARY"' in script
+
+
+def test_policy_input_reads_the_complete_unix_recipe_and_fails_on_ambiguity() -> None:
+    jq = shutil.which("jq")
+    if jq is None:
+        pytest.skip("the policy workflow runs jq on ubuntu-latest")
+    header = "[unix]\nlive-up *args:\n"
+    body = "    echo first\n\n    echo last"
+    recipe = header + body + "\n"
+    args = [jq, "-n", "-f", str(REPO_ROOT / "policy/input.jq")]
+    for name, value in {
+        "unit": "",
+        "previous_unit": "",
+        "previous_justfile": recipe,
+        "base_manifest": "invalid JSON",
+        "previous_manifest": "null",
+        "head_manifest": "{}",
+        "paths": "",
+    }.items():
+        args.extend(["--arg", name, value])
+    other = "[windows]\nlive-up *args:\n    echo Windows\n"
+    ok = subprocess.run(
+        [*args, "--arg", "justfile", recipe + other], capture_output=True, text=True, check=True
+    )
+    parsed = json.loads(ok.stdout)
+    assert parsed["live_up"] == body and parsed["base_manifest"] is None
+    for invalid in (other, recipe + recipe):
+        proc = subprocess.run([*args, "--arg", "justfile", invalid], capture_output=True, text=True)
+        assert proc.returncode != 0 and "expected one Unix live-up recipe" in proc.stderr
+
+
 def test_scorecard_publishes_default_branch_results_and_uploads_sarif() -> None:
     workflow = _load_workflows()["scorecard.yml"]
     assert _triggers(workflow) == {
@@ -293,6 +377,9 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
         full = _extract_just_os_recipe(just, "check", platform)
         assert full.index("gitleaks") < full.index("just docs-build") < full.index("just test")
         assert full.index("actionlint") < full.index("just docs-build")
+        assert full.index("policy-test") < full.index("just docs-build")
+
+    assert "policy-test:\n    opa test policy -v\n" in just
 
     scripts = REPO_ROOT / "scripts"
     check_sh = (scripts / "check.sh").read_text(encoding="utf-8")

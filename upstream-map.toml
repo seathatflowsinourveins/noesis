@@ -158,7 +158,7 @@ rejected_overlaps = ["mkdocs", "mkdocs-material", "wandb", "clearml", "neptune",
 
 [layers.L7]
 name = "Static Quality, AST, Formal SMT, Fuzzing & Supply-Chain Security"
-winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "actionlint", "ossf/scorecard-action", "codeql", "dependabot", "snyk/agent-scan"]
+winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "actionlint", "ossf/scorecard-action", "open-policy-agent/opa", "codeql", "dependabot", "snyk/agent-scan"]
 rejected_overlaps = ["black", "isort", "flake8", "bandit", "mypy", "pyright", "osv-scanner", "pre-commit", "semgrep", "cosmic-ray"]
 
 [layers.L8]
@@ -197,6 +197,31 @@ upstream = "ossf/scorecard-action"
 secondary_upstreams = ["step-security/harden-runner", "github/codeql-action"]
 feature = "Publish OpenSSF Scorecard results and upload SARIF to GitHub code scanning"
 why = "Track supply-chain security checks on the default branch"
+
+[files."policy/live_surface.rego"]
+how = "integrate"
+upstream = "open-policy-agent/opa"
+feature = "ADR-0045 live launch and stage-exit rules in Rego"
+why = "Evaluate the head launch data against the base commit's exit evidence"
+
+[files."policy/live_surface_test.rego"]
+how = "integrate"
+upstream = "open-policy-agent/opa"
+feature = "OPA tests for the launch flags, limits, stage transitions and PR separation"
+why = "Exercise the policy against consistent states and individual violations"
+
+[files."policy/input.jq"]
+how = "integrate"
+upstream = "jqlang/jq"
+feature = "Extract the Unix live-up recipe and build a single JSON policy input from Git blobs"
+why = "Inspect proposed launch data without evaluating PR code"
+
+[files.".github/workflows/policy-gate.yml"]
+how = "integrate"
+upstream = "jdx/mise-action"
+secondary_upstreams = ["actions/checkout", "step-security/harden-runner", "open-policy-agent/opa"]
+feature = "Read-only advisory policy check on pull_request_target"
+why = "Keep policy and input extraction anchored to the base commit"
 
 [files."SECURITY.md"]
 how = "integrate"

@@ -1,0 +1,97 @@
+name: Live Surface Policy (base-anchored)
+
+on:
+  # Evaluate only the base checkout. The head contributes Git blobs and path names.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: live-surface-policy-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    name: Live Surface Policy (base-anchored)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # Read-only access to pull request metadata.
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Check out the trusted policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Open Policy Agent
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          version: 2026.11.14
+          install_args: --locked opa
+          cache: false
+
+      - name: Read PR blobs and evaluate the base policy
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" == "$(git rev-parse HEAD)" ]]
+          git fetch --no-tags --no-recurse-submodules origin "refs/pull/$PR_NUMBER/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]] || {
+            echo 'PR head moved since this event. Evaluate the new synchronize event.' >&2
+            exit 1
+          }
+          ancestor=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          unit=docker/systemd/tier0-live-supervisor.service
+          manifest=LIVE_E2E_STAGE_MANIFEST.json
+          for path in "$unit" justfile "$manifest"; do
+            mode=$(git ls-tree --format='%(objectmode)' "$HEAD_SHA" -- "$path")
+            if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then
+              echo "Expected a regular Git blob at $path." | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              exit 1
+            fi
+          done
+          git show "$HEAD_SHA:$unit" > "$tmp/unit"
+          git show "$HEAD_SHA:justfile" > "$tmp/justfile"
+          git show "$HEAD_SHA:$manifest" > "$tmp/head-manifest"
+          git show "$ancestor:$unit" > "$tmp/previous-unit"
+          git show "$ancestor:justfile" > "$tmp/previous-justfile"
+          for tree in base previous; do
+            rev="$BASE_SHA"
+            if [[ "$tree" == previous ]]; then rev="$ancestor"; fi
+            path=$(git ls-tree --name-only "$rev" -- "$manifest")
+            if [[ -n "$path" ]]; then
+              git show "$rev:$manifest" > "$tmp/$tree-manifest"
+            else
+              printf 'null\n' > "$tmp/$tree-manifest"
+            fi
+          done
+          git diff --no-ext-diff --no-textconv --no-renames --name-only -z "$ancestor" "$HEAD_SHA" > "$tmp/paths"
+          jq -n -f policy/input.jq \
+            --rawfile unit "$tmp/unit" --rawfile justfile "$tmp/justfile" \
+            --rawfile base_manifest "$tmp/base-manifest" --rawfile head_manifest "$tmp/head-manifest" \
+            --rawfile previous_unit "$tmp/previous-unit" --rawfile previous_justfile "$tmp/previous-justfile" \
+            --rawfile previous_manifest "$tmp/previous-manifest" --rawfile paths "$tmp/paths" > "$tmp/input.json"
+
+          echo '### Live surface policy' >> "$GITHUB_STEP_SUMMARY"
+          opa eval --strict-builtin-errors --fail-defined --format raw \
+            --data policy/live_surface.rego --input "$tmp/input.json" 'data.live_surface.deny[_]' \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'No violations.' >> "$GITHUB_STEP_SUMMARY"

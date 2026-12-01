@@ -409,6 +409,53 @@ url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-x64.tar.gz"
 checksum = "sha256:e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f"
 url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip"
 
+[[tools.opa]]
+version = "1.23.0"
+backend = "aqua:open-policy-agent/opa"
+specifiers = ["1.23"]
+
+[tools.opa."platforms.linux-arm64"]
+checksum = "sha256:488a597d39a09eb2909663f75d6ab918bcf38cd31a67c4475eb73313938fbd6b"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_arm64_static"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118247"
+
+[tools.opa."platforms.linux-arm64-musl"]
+checksum = "sha256:488a597d39a09eb2909663f75d6ab918bcf38cd31a67c4475eb73313938fbd6b"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_arm64_static"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118247"
+
+[tools.opa."platforms.linux-x64"]
+checksum = "sha256:5a3fe2aee94c370a5cdf59acca2101e2a48ae17d2cf911d45f0af6cdd3fe4e6a"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_amd64_static"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118114"
+
+[tools.opa."platforms.linux-x64-musl"]
+checksum = "sha256:5a3fe2aee94c370a5cdf59acca2101e2a48ae17d2cf911d45f0af6cdd3fe4e6a"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_linux_amd64_static"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118114"
+
+[tools.opa."platforms.macos-arm64"]
+checksum = "sha256:d20ed65d9aefffa419eb59a270f95f00104d98177649c292eb2761eaa1e03651"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_darwin_arm64_static"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797117966"
+
+[tools.opa."platforms.macos-x64"]
+checksum = "sha256:d62067007a9473aa9d7efc5936e901d7ef49afffdbcdadf23f5daa95045f9903"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_darwin_amd64"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797117959"
+
+[tools.opa."platforms.windows-x64"]
+checksum = "sha256:ceac79fc9f9ee73a27429e8f291f8841d6638768db2e93be2bab277f5fdfaf1c"
+checksum_source = "mise-versions"
+url = "https://github.com/open-policy-agent/opa/releases/download/v1.23.0/opa_windows_amd64.exe"
+url_api = "https://api.github.com/repos/open-policy-agent/opa/releases/assets/797118270"
+
 [[tools.prek]]
 version = "0.5.12"
 backend = "aqua:j178/prek"

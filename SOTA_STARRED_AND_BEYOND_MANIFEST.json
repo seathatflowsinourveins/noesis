@@ -325,6 +325,7 @@
         "zizmorcore/zizmor",
         "rhysd/actionlint",
         "ossf/scorecard-action",
+        "open-policy-agent/opa",
         "github/codeql",
         "dependabot/dependabot-core",
         "snyk/agent-scan (admitted offline CLI just agent-scan)"
@@ -802,7 +803,8 @@
         "alpacahq/alpaca-mcp-server",
         "paulieb89/pinescript-mcp",
         "tradingview/mcp-official",
-        "pytest-dev/pytest-xdist"
+        "pytest-dev/pytest-xdist",
+        "open-policy-agent/opa"
       ],
       "unadmitted_watch_candidates": [
         "schemathesis/schemathesis",
@@ -812,7 +814,6 @@
         "opengrep/opengrep",
         "sigstore/cosign",
         "slsa-framework/slsa-verifier",
-        "open-policy-agent/opa",
         "harbor-framework/harbor",
         "promptfoo/promptfoo",
         "OpenHands/OpenHands",
@@ -926,8 +927,10 @@
         {
           "slug": "open-policy-agent/opa",
           "spdx": "Apache-2.0",
-          "status": "earned_trigger_watch",
-          "trigger": "policy-as-code admission gates"
+          "status": "admitted_cli",
+          "recipe": "just policy-test",
+          "artifacts": ["policy/live_surface.rego", ".github/workflows/policy-gate.yml"],
+          "adr": "ADR-0045"
         },
         {
           "slug": "harbor-framework/harbor",
