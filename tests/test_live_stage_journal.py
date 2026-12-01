@@ -909,8 +909,9 @@ def test_retained_lifecycle_exits_and_readopts_with_unique_ids(tmp_path, session
 # equals the branch on all 12 rows. Here the parent lookup 404s, and main restarted adopts the
 # row fresh, as one warm reconcile pass of a running main does: all 12 rows differ at build, and
 # on the "through" rows the branch exits where main holds. On the giveback rows without the
-# policy both trigger, main by replacing its resting stop (the share stays held in the sim) and
-# the branch by an exit order.
+# policy both trigger: main sends nothing then, having moved its resting stop to 100.48 on the
+# rise (still pending in the sim, so the share stays held), and the branch, which has no resting
+# stop here, sends an exit order.
 _CARRY_ROWS = {
     "scanner": ("scanner-parent", SCANNER, "OPERATOR_CONFIRMED"),
     "alias": ("adopted-prior", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED"),
