@@ -2195,8 +2195,9 @@ DEFAULT_CLIMAX_EXTENSION_R_MIN: Decimal = Decimal("2.00")
 DEFAULT_CLIMAX_EXTENSION_NATR_MIN: Decimal = Decimal("2.00")
 DEFAULT_RECONCILE_CONFIDENCE_MIN: Decimal = Decimal("0.55")
 
-_DEFAULT_PRIOR_HIT_RATE: Decimal = Decimal("0.45")
-_DEFAULT_PRIOR_SURVIVAL_RATE: Decimal = Decimal("0.55")
+PLAYBACK_PRIOR_HIT_1R: Decimal = Decimal("0.4095")
+PLAYBACK_PRIOR_STOP_SURVIVAL: Decimal = Decimal("0.7358")
+PLAYBACK_PRIOR_RECONCILE: Decimal = Decimal("0.50")
 _MAX_STOP_BY_SESSION: dict[str, Decimal] = {
     "RTH": _risk.MAX_STOP_LOSS_PCT,
     "PRE_MARKET": Decimal("0.0150"),
@@ -3009,13 +3010,13 @@ class SymbolPlaybackQualityInput(BaseModel):
     n_ignition_events: int = Field(default=0, ge=0)
     n_reconcile_events: int = Field(default=0, ge=0)
     ignition_1r_hit_rate: Decimal = Field(
-        default=_DEFAULT_PRIOR_HIT_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+        default=PLAYBACK_PRIOR_HIT_1R, ge=_ZERO, le=_ONE, allow_inf_nan=False
     )
     ignition_stop_survival_rate: Decimal = Field(
-        default=_DEFAULT_PRIOR_SURVIVAL_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+        default=PLAYBACK_PRIOR_STOP_SURVIVAL, ge=_ZERO, le=_ONE, allow_inf_nan=False
     )
     reconcile_reversal_hit_rate: Decimal = Field(
-        default=_DEFAULT_PRIOR_HIT_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+        default=PLAYBACK_PRIOR_RECONCILE, ge=_ZERO, le=_ONE, allow_inf_nan=False
     )
     macro_regime: Literal[-1, 0, 1] = 1
     crash_detected: bool = False
@@ -3198,7 +3199,7 @@ class ExtremeVolumeReconcileInput(BaseModel):
     at_session_extreme: bool = False
     n_reconcile_events: int = Field(default=0, ge=0)
     reconcile_reversal_hit_rate: Decimal = Field(
-        default=_DEFAULT_PRIOR_HIT_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+        default=PLAYBACK_PRIOR_RECONCILE, ge=_ZERO, le=_ONE, allow_inf_nan=False
     )
     etb_available: bool = False
     equity_usd: Decimal = Field(default=Decimal("100000"), gt=_ZERO, allow_inf_nan=False)
@@ -3265,6 +3266,9 @@ class ExtremeVolumeReconcileDecision(BaseModel):
 
 def evaluate_symbol_opportunity_confidence(
     inp: SymbolPlaybackQualityInput,
+    *,
+    hit_1r_is_posterior: bool = False,
+    survival_is_posterior: bool = False,
 ) -> SymbolOpportunityConfidence:
     """Evaluate Empirical-Bayes playback confidence and early-extreme-volume tier."""
     reasons: list[str] = []
@@ -3291,13 +3295,14 @@ def evaluate_symbol_opportunity_confidence(
         )
     )
 
-    shrunk_hit = (
-        scarcity_weight * inp.ignition_1r_hit_rate
-        + (_ONE - scarcity_weight) * _DEFAULT_PRIOR_HIT_RATE
-    )
+    # Grand-ranking 1R and survival rates already include the pre-wall prior.
+    # Keep the original sample weight for scarcity and the raw 2R observation.
+    hit_weight = _ONE if hit_1r_is_posterior else scarcity_weight
+    survival_weight = _ONE if survival_is_posterior else scarcity_weight
+    shrunk_hit = hit_weight * inp.ignition_1r_hit_rate + (_ONE - hit_weight) * PLAYBACK_PRIOR_HIT_1R
     shrunk_surv = (
-        scarcity_weight * inp.ignition_stop_survival_rate
-        + (_ONE - scarcity_weight) * _DEFAULT_PRIOR_SURVIVAL_RATE
+        survival_weight * inp.ignition_stop_survival_rate
+        + (_ONE - survival_weight) * PLAYBACK_PRIOR_STOP_SURVIVAL
     )
     if calibrated_m3_mode and inp.hit_2r_rate is not None:
         shrunk_hit_2r = scarcity_weight * inp.hit_2r_rate + (_ONE - scarcity_weight) * Decimal(
@@ -4078,7 +4083,7 @@ def evaluate_extreme_volume_reconcile_reverse(
     n_rec = Decimal(req.n_reconcile_events)
     w_rec = n_rec / (n_rec + DEFAULT_SCARCITY_PRIOR_STRENGTH)
     shrunk_hit = (
-        w_rec * req.reconcile_reversal_hit_rate + (_ONE - w_rec) * _DEFAULT_PRIOR_HIT_RATE
+        w_rec * req.reconcile_reversal_hit_rate + (_ONE - w_rec) * PLAYBACK_PRIOR_RECONCILE
     ).quantize(_Q6, rounding=ROUND_HALF_UP)
 
     ext_ok = (req.favorable_r_multiple >= DEFAULT_CLIMAX_EXTENSION_R_MIN) or (
