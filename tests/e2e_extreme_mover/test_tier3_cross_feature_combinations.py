@@ -811,29 +811,17 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
     assert cov["all_shares_protected"] is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="ADR-0046 PR-D0 must refuse an NVDA signal paired with an MRNA opportunity",
-)
 def test_t3_05_mixed_identity_is_refused(prewall_extreme_mover_lake: Path) -> None:
-    try:
-        mrna_fund, mrna_liq, _, _, as_of_ns = _mrna_and_slgl_pit_inputs(prewall_extreme_mover_lake)
-        mrna_conf = _early_ignition_opportunity(
-            "MRNA", as_of_ns, fundamental_quality=mrna_fund, liquidity_quality=mrna_liq
-        )
-        decision = conv.resolve_quality_confidence_auto_leverage(
-            _nvda_conviction_signal(as_of_ns),
-            mrna_conf,
-            margin_snapshot=_make_account_snapshot(),
-            prefer_etf_proxy=True,
-        )
-    except AssertionError as exc:
-        pytest.fail(f"Unexpected assertion while evaluating the mixed pair: {exc}")
-
-    if not decision.entry_allowed and decision.blocked_reason != "HOLD_IDENTITY_MISMATCH":
-        pytest.fail(f"Mixed pair refused for an unexpected reason: {decision.blocked_reason}")
-    assert not decision.entry_allowed, "NVDA was admitted using MRNA's opportunity"
+    fund, liq, _, _, as_of_ns = _mrna_and_slgl_pit_inputs(prewall_extreme_mover_lake)
+    opportunity = _early_ignition_opportunity(
+        "MRNA", as_of_ns, fundamental_quality=fund, liquidity_quality=liq
+    )
+    decision = conv.resolve_quality_confidence_auto_leverage(
+        _nvda_conviction_signal(as_of_ns), opportunity, margin_snapshot=_make_account_snapshot()
+    )
+    assert not decision.entry_allowed and decision.sized_shares == 0
+    assert decision.blocked_reason == "HOLD_IDENTITY_MISMATCH"
+    assert not decision.arm_house_money_pyramid and not decision.arm_rth_pyramid_on_open
 
 
 # ---------------------------------------------------------------------------

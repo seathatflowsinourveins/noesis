@@ -3702,8 +3702,7 @@ def resolve_quality_confidence_auto_leverage(
     max_single_tranche_notional_pct: Decimal = Decimal("1.00"),
 ) -> MaxAutoLeverageDecision:
     """Resolve quality & confidence auto-leverage strictly within risk.py & FINRA 4210 bounds."""
-    # Fail closed on side mismatch and on session mismatch; a CLOSED signal is exempt because it
-    # always resolves DISARMED below. Symbol identity is not enforced here (ADR-0042 contract).
+    # A CLOSED signal always resolves DISARMED regardless of the opportunity's session.
     if signal.side != opportunity.side or (
         signal.session != "CLOSED" and signal.session != opportunity.session
     ):
@@ -3891,6 +3890,9 @@ def resolve_quality_confidence_auto_leverage(
     if session_norm == "CLOSED":
         entry_allowed = False
         blocked_reason = "SESSION_CLOSED"
+    if signal.symbol != opportunity.symbol:
+        entry_allowed = False
+        blocked_reason = "HOLD_IDENTITY_MISMATCH"
 
     if not entry_allowed:
         sized_shares = 0
