@@ -7,7 +7,9 @@ import configparser
 import importlib.util
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -428,3 +430,115 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
     assert loop_summary["historical_calibration_categories"] == 5
     assert loop_summary["paper_only"] is True
     assert loop_summary["live_execution_enabled"] is False
+
+
+def test_workstation_wsl_config_round_trip(tmp_path: Path) -> None:
+    """Exercise setup with an isolated drive/profile, then check the verifier rejects drift."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell 7 unavailable")
+    (tmp_path / ".wslconfig").write_text("[wsl2]\nkernel=custom\nprocessors=48\n", "utf-8")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$env:USERPROFILE = (Get-Location).Path
+if (-not (Get-PSDrive Z -ErrorAction SilentlyContinue)) {
+    New-PSDrive -Name Z -PSProvider FileSystem -Root $env:USERPROFILE | Out-Null
+}
+function New-Item { } # Do not create setup directories, even on a real Disk Z.
+function Get-NetTCPConnection { @() }
+function Get-CimInstance { @{ NumberOfLogicalProcessors=64; TotalPhysicalMemory=128GB } }
+function wsl { $global:LASTEXITCODE=0 }
+$setup = Join-Path $env:TEST_REPO 'scripts/grand_reset/01_disk_z_and_wsl_setup.ps1'
+$verify = Join-Path $env:TEST_REPO 'scripts/grand_reset/verify_grand_reset.ps1'
+$before = Get-Content .wslconfig -Raw
+& $setup -DryRun
+if ((Get-Content .wslconfig -Raw) -cne $before) { throw 'dry run changed the profile' }
+& $setup
+$first = Get-Content .wslconfig -Raw
+& $setup
+if ((Get-Content .wslconfig -Raw) -cne $first) { throw 'not idempotent' }
+$tokens=$errors=$null
+$ast = [Management.Automation.Language.Parser]::ParseFile($verify, [ref]$tokens, [ref]$errors)
+$fn = $ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Test-DiskZWslConfig'}, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'generated configuration rejected' }
+Set-Content .wslconfig ($first.Replace('[experimental]', '[other]'))
+if (Test-DiskZWslConfig .wslconfig) { throw 'settings in wrong section accepted' }
+& $setup -Processors 12 -MemoryGB 24
+$overrides = Get-Content .wslconfig
+if ('processors=12' -notin $overrides -or 'memory=24GB' -notin $overrides) {
+    throw 'explicit overrides ignored'
+}
+Write-Output $first
+"""
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "TEST_REPO": str(REPO_ROOT),
+            "TIER0_REPO_ROOT": "",
+            "TIER0_DATA_ROOT": "",
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    config = configparser.ConfigParser(interpolation=None)
+    config.read_string("[wsl2]" + result.stdout.rsplit("[wsl2]", 1)[1])
+    assert dict(config["wsl2"]) == {
+        "kernel": "custom",
+        "processors": "60",
+        "memory": "108GB",
+        "swap": "32GB",
+        "swapfile": r"Z:\\WSL\\swap\\swap.vhdx",
+        "dnstunneling": "true",
+        "localhostforwarding": "true",
+    }
+    assert dict(config["experimental"]) == {"automemoryreclaim": "gradual", "sparsevhd": "true"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")
+def test_preflight_storage_hygiene(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    preflight = REPO_ROOT / "scripts/preflight_resume.sh"
+    script = r"""
+set -eu
+source "$1"
+RECONCILE=false
+src=$PWD/archive; dst=$PWD/cache/baseline
+is_ext4() { true; }
+echo first > "$src"
+[[ $(sync_hot_mirror "$src" "$dst") == needs_sync && ! -d cache ]]
+RECONCILE=true
+[[ $(sync_hot_mirror "$src" "$dst") == synced && $(cat "$dst") == first ]]
+[[ $(sync_hot_mirror "$src" "$dst") == current ]]
+echo later > "$src"; touch -d yesterday "$src"
+[[ $(sync_hot_mirror "$src" "$dst") == synced && $(cat "$dst") == later ]]
+echo changed > "$src"
+rsync() { return 1; }
+[[ $(sync_hot_mirror "$src" "$dst") == sync_failed && $(cat "$dst") == later ]]
+is_ext4() { false; }
+[[ $(sync_hot_mirror "$src" "$dst") == not_ext4 ]]
+ln -s "$src" link; [[ $(sync_hot_mirror "$src" "$PWD/link") == unsafe_destination ]]
+mkdir -m 700 runs; mkdir runs/pytest-{1,2,3,4}; ln -s pytest-1 runs/pytest-current
+echo $$ > runs/pytest-2/.lock; touch -d '31 minutes ago' runs/pytest-{1,2,3}
+pgrep() { return 0; }; prune_pytest_runs "$PWD/runs"; [[ -d runs/pytest-3 ]]
+pgrep() { return 1; }; RECONCILE=false; prune_pytest_runs "$PWD/runs"; [[ -d runs/pytest-3 ]]
+RECONCILE=true; prune_pytest_runs "$PWD/runs"
+[[ -d runs/pytest-current && -d runs/pytest-2 && ! -d runs/pytest-3 && -d runs/pytest-4 ]]
+echo 'TIER0_DUCKDB_THREADS="$(_tier0_clamp_int "${TIER0_DUCKDB_THREADS:-}" 4 8 16)"' > profile
+echo '# export UV_CACHE_DIR=/mnt/z/sota-cache/uv' >> profile
+[[ $(runtime_profile_health profile) == ok ]]
+echo 'TIER0_DUCKDB_THREADS="$(_tier0_clamp_int "${TIER0_DUCKDB_THREADS:-}" 8 8 4)"' >> profile
+echo 'export UV_CACHE_DIR=${UV_CACHE_DIR:-/mnt/z/sota-cache/uv}' >> profile
+[[ $(runtime_profile_health profile) == $'duckdb_4_to_8\n9p_cache_default' ]]
+"""
+    subprocess.run(
+        [bash, "-c", script, "preflight-test", str(preflight)],
+        cwd=tmp_path,
+        env={**os.environ, "BASH_ENV": "/dev/null"},
+        check=True,
+    )

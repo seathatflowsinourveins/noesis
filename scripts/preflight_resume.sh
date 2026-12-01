@@ -1,8 +1,72 @@
 #!/usr/bin/env bash
-set -euo pipefail
 
 # Idempotent Tier-0 SOTA Ecosystem Preflight & Post-Restart Seamless Resume Kit (WSL2/Linux).
 # Supports: --reconcile, --json, --manifest <path>
+
+# Filesystem helpers can be sourced for offline checks without probing services.
+is_ext4() { [[ "$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null)" == ext4 ]]; }
+
+sync_hot_mirror() (
+  local src=$1 dst=$2 dir=${2%/*} ancestor staged source_hash staged_hash
+  [[ -f "$src" && ! -L "$src" ]] || { echo source_missing; return; }
+  # Refuse redirected paths, including symlinks to another filesystem or the archive.
+  [[ "$(realpath -m -- "$dst")" == "$dst" && ( ! -e "$dst" || -f "$dst" ) ]] || { echo unsafe_destination; return; }
+  ancestor=$dir
+  while [[ ! -e "$ancestor" ]]; do ancestor=$(dirname -- "$ancestor"); done
+  is_ext4 "$ancestor" || { echo not_ext4; return; }
+  if [[ -f "$dst" && $(stat -c '%s:%y' -- "$src") == "$(stat -c '%s:%y' -- "$dst")" ]]; then
+    echo current; return
+  fi
+  [[ "$RECONCILE" == true ]] || { echo needs_sync; return; }
+  # Publish only a complete verified file; readers may still have the old inode open.
+  if ! mkdir -p -- "$dir" || ! staged=$(mktemp -- "$dir/.baseline.XXXXXXXX"); then echo sync_failed; return; fi
+  trap 'rm -f -- "$staged"' EXIT
+  if rsync -a --inplace -- "$src" "$staged" && source_hash=$(sha256sum <"$src") &&
+      staged_hash=$(sha256sum <"$staged") && [[ "$source_hash" == "$staged_hash" ]] && mv -T -- "$staged" "$dst"; then
+    echo synced
+  else
+    echo sync_failed
+  fi
+)
+
+prune_pytest_runs() {
+  local root=$1 dir pid rc mounts
+  [[ "$RECONCILE" == true && -d "$root" && ! -L "$root" && -O "$root" && $(stat -c %a -- "$root") == 700 ]] || return 0
+  # Some pytest retention policies create no .lock. If a session is running (or
+  # process inspection is unavailable), defer the entire cleanup until next time.
+  rc=0; pgrep -u "$EUID" -f '(^|[/[:space:]])(py\.test|pytest)([[:space:]]|$)' >/dev/null || rc=$?
+  [[ $rc == 1 ]] || return 0
+  mounts=$(findmnt -rn -o TARGET) || return 0
+  while IFS= read -r -d '' dir; do
+    [[ ${dir##*/} =~ ^pytest-[0-9]+$ && ! "$dir" -ef "$root/pytest-current" ]] || continue
+    # Never descend into a nested mount (including a bind mount on the same device).
+    case $'\n'$mounts$'\n' in *$'\n'"$dir"$'\n'*|*$'\n'"$dir/"*) continue ;; esac
+    if [[ -e "$dir/.lock" || -L "$dir/.lock" ]]; then
+      [[ -f "$dir/.lock" && ! -L "$dir/.lock" && -r "$dir/.lock" ]] || continue
+      pid=$(<"$dir/.lock")
+      [[ "$pid" =~ ^[1-9][0-9]*$ && ! -d "/proc/$pid" ]] || continue
+    fi
+    rm -rf --one-file-system -- "$dir" || return 1
+  done < <(find "$root" -mindepth 1 -maxdepth 1 -type d -uid "$EUID" -name 'pytest-*' -mmin +30 -print0)
+}
+
+runtime_profile_health() {
+  local profile=$1
+  [[ -r "$profile" ]] || { echo missing; return; }
+  # Inspect assignments only; never source host policy or print its contents.
+  awk '
+    { sub(/#.*/, "") }
+    /TIER0_DUCKDB_THREADS=.*_tier0_clamp_int.*[[:space:]]8[[:space:]]+[0-9]+[[:space:]]+([^)]*[[:space:]])?4[ )]/ { inflated=1 }
+    /TIER0_DUCKDB_THREADS.*==?[[:space:]]*"?4"?/ { checking_four=1 }
+    checking_four && /TIER0_DUCKDB_THREADS="?8([";[:space:]]|$)/ { inflated=1 }
+    /(^|[;[:space:]])fi([;[:space:]]|$)/ { checking_four=0 }
+    /^[[:space:]]*(export[[:space:]]+)?[[:alnum:]_]+=[^;]*\/mnt\/z\/sota-cache([/}"[:space:]]|$)/ { cold=1 }
+    END { if (inflated) print "duckdb_4_to_8"; if (cold) print "9p_cache_default"; if (!inflated && !cold) print "ok" }
+  ' "$profile"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -510,15 +574,26 @@ if [[ "${TIER0_DATA_ROOT:-}" != "/mnt/z/sota-data" || ! -d "/mnt/z/sota-data" ]]
   ENV_OK=false
   ENV_NOTES+=("TIER0_DATA_ROOT=${TIER0_DATA_ROOT:-unset}")
 fi
-if [[ ! -d "/mnt/z/workspaces" ]]; then
+if [[ ! -d "$HOME/workspaces" ]] || ! is_ext4 "$HOME/workspaces"; then
   ENV_OK=false
-  ENV_NOTES+=("workspaces_dir=/mnt/z/workspaces:missing")
+  ENV_NOTES+=("workspaces_dir=$HOME/workspaces:not_native_ext4")
 fi
 if [[ "$ENV_OK" == "true" ]]; then
-  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data workspaces_dir=/mnt/z/workspaces"
+  record_gate "disk_z_env" "true" "TIER0_REPO_ROOT=/mnt/z/noesis TIER0_DATA_ROOT=/mnt/z/sota-data workspaces_dir=$HOME/workspaces:ext4"
 else
   record_gate "disk_z_env" "false" "mismatches=${ENV_NOTES[*]}"
 fi
+
+BASELINE=df10_daily_20d_baselines.parquet
+MIRROR_STATUS=$(sync_hot_mirror "$DATA_ROOT/prewall-lake/derived/$BASELINE" "$HOME/.cache/noesis-hot-lake/derived/$BASELINE")
+case $MIRROR_STATUS in
+  synced) record_action hot_parquet_sync true sha256_verified ;;
+  current) ;;
+  *) log_line WARN "hot_parquet_mirror: $MIRROR_STATUS"
+     if [[ "$MIRROR_STATUS" == sync_failed ]]; then record_action hot_parquet_sync false "$MIRROR_STATUS"; fi ;;
+esac
+PROFILE_STATUS=$(runtime_profile_health /etc/profile.d/99-tier0-sota-runtime.sh)
+[[ $PROFILE_STATUS == ok ]] || log_line WARN "runtime_profile: $PROFILE_STATUS"
 
 # 7. AGY native MCP config (WSL2 Linux ~/.gemini/config/mcp_config.json first; fallback to repo 6/6 stdio parity)
 MNT_C_MOUNTED=false
@@ -779,8 +854,8 @@ else
       && "$ORCA_RUNTIME_STATE" == "ready" \
       && "$ORCA_HEADLESS_OK" == "true" \
       && "$ORCA_DEGRADATIONS_CLEAN" == "true" \
-      && "$ORCA_NOESIS_WT_BASE" == "/mnt/z/workspaces" ]]; then
-    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true worktreeBasePath=/mnt/z/workspaces"
+      && ( "$ORCA_NOESIS_WT_BASE" == "$HOME/workspaces" || "$ORCA_NOESIS_WT_BASE" == "/mnt/z/workspaces" ) ]]; then
+    record_gate "orca_wsl_runtime_readiness" "true" "unit=active port=127.0.0.1:6768 runtime=ready browser.headless.v1=true degradations_clean=true worktreeBasePath=$ORCA_NOESIS_WT_BASE"
   else
     record_gate "orca_wsl_runtime_readiness" "false" "unit=${ORCA_UNIT_STATE} loopback_6768=${ORCA_PORT_LOOPBACK} wildcard=${ORCA_PORT_WILDCARD} runtime=${ORCA_RUNTIME_STATE} browser.headless.v1=${ORCA_HEADLESS_OK} degradations_clean=${ORCA_DEGRADATIONS_CLEAN} worktreeBasePath=${ORCA_NOESIS_WT_BASE}"
   fi
@@ -827,6 +902,17 @@ if command -v df >/dev/null 2>&1 && [[ -d /tmp ]]; then
   fi
 fi
 
+TMP_BYTES=null
+if [[ $(findmnt -n -o FSTYPE -T /tmp) == tmpfs ]]; then
+  TMP_BYTES=$(df -B1 --output=used /tmp | awk 'NR==2 {print $1}')
+  if (( TMP_BYTES > 2 * 1024 ** 3 )); then log_line WARN "/tmp tmpfs usage exceeds 2 GiB ($TMP_BYTES bytes)"; fi
+  if [[ "$RECONCILE" == true ]]; then
+    prune_pytest_runs /tmp/pytest-of-sota || record_action pytest_tmp_prune false cleanup_failed
+  fi
+else
+  log_line WARN '/tmp is not tmpfs; skipping pytest cleanup'
+fi
+
 OLLAMA_ACTIVE="false"
 OLLAMA_FA_JSON="null"
 OLLAMA_KV_JSON="null"
@@ -861,7 +947,7 @@ fi
 
 PEER_WORKTREES_COUNT=0
 PEER_WT_LIST=""
-for wt_cand in /mnt/z/workspaces/noesis/* /mnt/z/workspaces/noesis-* /mnt/z/noesis-wt-*; do
+for wt_cand in "$HOME"/workspaces/noesis/* /mnt/z/workspaces/noesis/* /mnt/z/workspaces/noesis-* /mnt/z/noesis-wt-*; do
   [[ -d "$wt_cand" ]] || continue
   wt_real="$(readlink -f "$wt_cand" 2>/dev/null || printf '%s' "$wt_cand")"
   PEER_WT_LIST+="${wt_real}"$'\n'
@@ -878,6 +964,9 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   --argjson paper_farm_execution "$CG_PAPER_W" \
   --argjson swap_sdc_active "$SWAP_SDC_ACTIVE" \
   --argjson tmp_used_pct "$TMP_USED_PCT" \
+  --argjson tmpfs_used_bytes "$TMP_BYTES" \
+  --arg mirror "$MIRROR_STATUS" \
+  --arg runtime_profile "$PROFILE_STATUS" \
   --argjson ollama_active "$OLLAMA_ACTIVE" \
   --argjson ollama_flash_attention "$OLLAMA_FA_JSON" \
   --argjson ollama_kv_cache_type "$OLLAMA_KV_JSON" \
@@ -895,6 +984,9 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
     },
     swap_sdc_active: $swap_sdc_active,
     tmp_used_pct: $tmp_used_pct,
+    tmpfs_used_bytes: $tmpfs_used_bytes,
+    hot_parquet_mirror: $mirror,
+    runtime_profile: $runtime_profile,
     ollama_active: $ollama_active,
     ollama_flash_attention: $ollama_flash_attention,
     ollama_kv_cache_type: $ollama_kv_cache_type,

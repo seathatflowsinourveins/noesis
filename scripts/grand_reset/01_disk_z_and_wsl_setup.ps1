@@ -6,6 +6,8 @@
     Initializes Z:\noesis, Z:\sota-data\{prewall-lake,manifests,mlflow,duckdb,logs},
     Z:\sota-cache, and Z:\archive without formatting/wiping disks or shutting down WSL.
     Bootstraps WSL2 distro via scripts/grand_reset/01_wsl_bootstrap.sh.
+    Both tiers are physically on Disk Z. Keep Orca worktrees and Linux caches on the distro's
+    native ext4; use the Windows mount for the canonical archive and cross-OS artifacts only.
 #>
 [CmdletBinding()]
 param(
@@ -14,6 +16,8 @@ param(
     [string]$ArchiveRoot = "Z:\archive",
     [string]$WslDistro = $(if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { "Noesis-SOTA" }),
     [string]$WslUser = "sota",
+    [ValidateRange(1, 65535)][int]$Processors,
+    [ValidateRange(1, 65535)][int]$MemoryGB,
     [switch]$DryRun
 )
 
@@ -36,8 +40,72 @@ if ($ListeningLive.Count -gt 0) {
     throw "Fail-closed: forbidden live broker port detected ($($ListeningLive.LocalPort -join ','))."
 }
 
+# Size from physical host capacity, not the previous WSL VM limits. On small hosts
+# cap the CPU floor at the available count and fall back to half RAM if the reserve won't fit.
+if (-not $Processors -or -not $MemoryGB) {
+    try {
+        $system = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        $threads = [int]$system.NumberOfLogicalProcessors
+        $totalGB = [int][math]::Floor($system.TotalPhysicalMemory / 1GB)
+        if ($threads -lt 1 -or $totalGB -lt 1) { throw 'Incomplete host capacity' }
+    } catch {
+        Write-Warning 'Host capacity unavailable; using conservative limits. Override with -Processors and -MemoryGB.'
+        $threads = [Environment]::ProcessorCount
+        $totalGB = 2
+    }
+    if (-not $Processors) { $Processors = [math]::Min($threads, [math]::Max(8, $threads - 4)) }
+    if (-not $MemoryGB) {
+        $MemoryGB = if ($totalGB -gt 20) {
+            [math]::Min($totalGB - 20, [math]::Floor($totalGB * 0.85))
+        } else { [math]::Max(1, [math]::Floor($totalGB / 2)) }
+    }
+}
+
+$settings = [ordered]@{
+    wsl2 = [ordered]@{ processors = $Processors; memory = "${MemoryGB}GB"; swap = '32GB';
+        swapFile = 'Z:\\WSL\\swap\\swap.vhdx'; dnsTunneling = 'true'; localhostForwarding = 'true' }
+    experimental = [ordered]@{ autoMemoryReclaim = 'gradual'; sparseVhd = 'true' }
+}
+
+function Merge-WslSettings([string[]]$Lines, $Settings) {
+    # Keep comments, custom kernels, network settings and unrelated sections. Replace
+    # only the keys we own, in their proper INI sections, without appending duplicates.
+    $seen = @{}
+    $section = ''
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[#;].*)?$') {
+            $section = $Matches[1].Trim()
+            $line
+            if ($Settings.Contains($section)) {
+                if ($seen.ContainsKey($section)) { throw "Duplicate [$section] in .wslconfig; resolve before applying." }
+                $seen[$section] = $true
+                foreach ($kv in $Settings[$section].GetEnumerator()) { "$($kv.Key)=$($kv.Value)" }
+            }
+        } elseif ($Settings.Contains($section) -and $line -match '^\s*([^=;#]+?)\s*=' -and $Settings[$section].Contains($Matches[1])) {
+            continue
+        } else { $line }
+    }
+    foreach ($name in $Settings.Keys) {
+        if (-not $seen.ContainsKey($name)) {
+            "[$name]"
+            foreach ($kv in $Settings[$name].GetEnumerator()) { "$($kv.Key)=$($kv.Value)" }
+        }
+    }
+}
+
+Write-Host "WSL2 plan: processors=$Processors memory=${MemoryGB}GB swap=32GB (applies at the next operator-controlled WSL start)."
+Write-Host @'
+Two-tier storage, 100% on Disk Z:
+  Hot: native ext4 in Z:\WSL\Noesis-SOTA\ext4.vhdx (1,150 MiB/s; 0.011 ms/stat).
+       ~/workspaces (Orca, WSL user's home), ~/.cache/noesis-hot-lake/derived/ (SHA-256 verified on sync),
+       ~/.cache/{uv,noesis-venvs,duckdb-tmp,polars-tmp,huggingface,torch,trivy,noesis}, ~/tier0-sota-state, /var/lib/docker.
+  Cold/shared: Z:\ (/mnt/z) NTFS: Z:\WSL backing VHDs, Z:\sota-data\prewall-lake canonical archive,
+       Z:\noesis Windows anchor, TradingView and PowerShell artifacts.
+'@
+
 $Dirs = @(
     $RepoRoot,
+    'Z:\WSL\swap',
     $DataRoot,
     (Join-Path $DataRoot "prewall-lake"),
     (Join-Path $DataRoot "manifests"),
@@ -67,6 +135,19 @@ if (-not (Test-Path -LiteralPath $BootstrapWin)) {
 }
 $RepoWsl = "/mnt/" + $RepoRoot.Substring(0, 1).ToLowerInvariant() + $RepoRoot.Substring(2).Replace("\", "/")
 $BootstrapWsl = "$RepoWsl/scripts/grand_reset/01_wsl_bootstrap.sh"
+
+$configPath = Join-Path $env:USERPROFILE '.wslconfig'
+$existing = @(if (Test-Path -LiteralPath $configPath) { Get-Content -LiteralPath $configPath })
+$updated = @(Merge-WslSettings $existing $settings)
+if (($existing -join "`n") -cne ($updated -join "`n")) {
+    if ($DryRun) { Write-Host "[DRY-RUN] Would update $configPath" } else {
+        $temp = "$configPath.$([guid]::NewGuid()).tmp"
+        try {
+            [IO.File]::WriteAllLines($temp, [string[]]$updated)
+            [IO.File]::Move($temp, $configPath, $true)
+        } finally { [IO.File]::Delete($temp) }
+    }
+}
 
 if ($DryRun) {
     Write-Host "[DRY-RUN] Would run: wsl -d $WslDistro -u $WslUser -- bash $BootstrapWsl $RepoWsl" -ForegroundColor Cyan

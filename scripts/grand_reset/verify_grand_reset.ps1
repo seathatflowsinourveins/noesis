@@ -46,6 +46,21 @@ function Record-Gate {
     }
 }
 
+function Test-DiskZWslConfig([string]$Path) {
+    $config = @{}
+    $section = ''
+    foreach ($line in Get-Content -LiteralPath $Path -ErrorAction Stop) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:[#;].*)?$') { $section = $Matches[1].Trim() }
+        elseif ($line -match '^\s*([^#;=]+?)\s*=\s*([^#;]+)') { $config["$section.$($Matches[1])"] = $Matches[2].Trim() }
+    }
+    return (
+        $config['wsl2.processors'] -match '^[1-9]\d*$' -and $config['wsl2.memory'] -match '^[1-9]\d*GB$' -and
+        $config['wsl2.swap'] -eq '32GB' -and $config['wsl2.swapFile'] -eq 'Z:\\WSL\\swap\\swap.vhdx' -and
+        $config['experimental.autoMemoryReclaim'] -eq 'gradual' -and $config['experimental.sparseVhd'] -eq 'true' -and
+        $config['wsl2.dnsTunneling'] -eq 'true' -and $config['wsl2.localhostForwarding'] -eq 'true'
+    )
+}
+
 # 1. Zero live broker ports (fail closed)
 $LiveListeners = @(
     Get-NetTCPConnection -ErrorAction SilentlyContinue |
@@ -444,6 +459,29 @@ try {
 Record-Gate -Name "z3_formal_risk_and_inspect_evals" -Passed ($Z3Ok -and $InspectOk) `
     -Detail "z3_unsat=$Z3Ok inspect_eval=$InspectOk"
 
+# Advisory posture, separate from the 12 master gates. Never start a stopped distro.
+$posture = [ordered]@{ wslconfig = $false; disk_z_vhdx = $false; hot_ext4 = $false }
+try { $posture.wslconfig = Test-DiskZWslConfig (Join-Path $env:USERPROFILE '.wslconfig') }
+catch { Write-Verbose 'WSL configuration unavailable' }
+$posture.disk_z_vhdx = Test-Path -LiteralPath 'Z:\WSL\Noesis-SOTA\ext4.vhdx' -PathType Leaf -ErrorAction SilentlyContinue
+if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+    $running = @(& wsl.exe --list --running --quiet 2>$null | ForEach-Object { $_.Replace("`0", '').Trim() })
+    if ('Noesis-SOTA' -in $running) {
+        $posture.hot_ext4 = $true
+        foreach ($path in 'workspaces', '.cache/noesis-hot-lake/derived') {
+            & wsl.exe -d Noesis-SOTA -u sota --cd '~' --exec test -d $path 2>$null
+            if ($LASTEXITCODE -ne 0) { $posture.hot_ext4 = $false; break }
+            $fs = & wsl.exe -d Noesis-SOTA -u sota --cd '~' --exec findmnt -n -o FSTYPE -T $path 2>$null
+            if ($LASTEXITCODE -ne 0 -or $fs -ne 'ext4') { $posture.hot_ext4 = $false; break }
+        }
+    }
+}
+if (-not $Json) {
+    foreach ($key in $posture.Keys) {
+        if ($posture[$key]) { Write-Host "[OK] disk_z.$key" } else { Write-Warning "disk_z.$key not ready or unavailable" }
+    }
+}
+
 if ($Json) {
     [ordered]@{
         schema_version = "tier0.grand-reset-verify.v3"
@@ -451,6 +489,7 @@ if ($Json) {
         passed         = ($Failures.Count -eq 0)
         failures       = @($Failures)
         gates          = $Results
+        disk_z_posture = $posture
     } | ConvertTo-Json -Depth 6
 }
 
