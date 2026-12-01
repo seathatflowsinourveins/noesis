@@ -262,13 +262,18 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
         assert set(step) == {"name", "uses", "with"}
     assert set(policy_test) == {"name", "run", "shell"} and policy_test["shell"] == "bash"
     assert set(evaluate) == {"name", "run", "env", "shell"} and evaluate["shell"] == "bash"
-    # Full references: an action bump updates this pin together with the workflow.
-    assert [step["uses"] for step in (harden, checkout, setup, uv)] == [
-        "step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c",
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "jdx/mise-action@3277a0f272901982804abc53abd93520db809be4",
-        "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d",
-    ]
+    # Each step keeps its owner/action at a full commit SHA, so a Dependabot bump stays green.
+    for step, action in zip(
+        (harden, checkout, setup, uv),
+        (
+            "step-security/harden-runner",
+            "actions/checkout",
+            "jdx/mise-action",
+            "astral-sh/setup-uv",
+        ),
+        strict=True,
+    ):
+        assert re.fullmatch(re.escape(action) + r"@[0-9a-f]{40}", step["uses"]), step["uses"]
     assert harden["with"] == {"egress-policy": "audit"}
     assert checkout["with"] == {
         "ref": "${{ github.event.pull_request.base.sha }}",
@@ -277,12 +282,20 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     }
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
     assert lock["tools"]["opa"][0]["backend"] == "aqua:open-policy-agent/opa"
-    assert setup["with"] == {
-        "version": "2026.11.14",
-        "install_args": "--locked opa",
-        "cache": False,
-    }
-    assert uv["with"] == {"version": "0.13.10", "enable-cache": False}
+    assert set(setup["with"]) == {"version", "install_args", "cache"}
+    assert setup["with"]["install_args"] == "--locked opa" and setup["with"]["cache"] is False
+    assert set(uv["with"]) == {"version", "enable-cache"} and uv["with"]["enable-cache"] is False
+    # The tool versions follow ci.yml's own setup steps, so a lockstep toolchain bump stays green.
+    ci_steps = [
+        step for ci_job in workflows["ci.yml"]["jobs"].values() for step in ci_job.get("steps", [])
+    ]
+    for step, action in ((setup, "jdx/mise-action@"), (uv, "astral-sh/setup-uv@")):
+        ci_versions = {
+            str(ci["with"]["version"])
+            for ci in ci_steps
+            if str(ci.get("uses", "")).startswith(action)
+        }
+        assert ci_versions == {str(step["with"]["version"])}, (action, ci_versions)
     # The base policy passes its Rego tests and real-file tests before it judges the head.
     assert policy_test["run"] == (
         "set -euo pipefail\n"
@@ -333,7 +346,7 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     assert 'tee -a "$GITHUB_STEP_SUMMARY"' in script
 
 
-def test_policy_input_reads_the_complete_unix_recipe_and_nul_delimited_paths(
+def test_policy_input_reads_top_level_lines_every_live_up_recipe_and_nul_delimited_paths(
     tmp_path: Path,
 ) -> None:
     jq = shutil.which("jq")
