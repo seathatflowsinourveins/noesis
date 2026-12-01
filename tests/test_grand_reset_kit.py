@@ -1907,9 +1907,15 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     assert parity["omp_agents"] == "9/9"
     assert parity["generated_from_claude_source"] is True
     assert parity["paper_gatekeeper_read_only_enforced"] is True
-    gk_keys = set(parity["paper_gatekeeper_enforcement"].keys())
-    expected_base_gk = {"claude", "codex", "opencode", "omp", "pi", "gemini"}
-    assert expected_base_gk <= gk_keys <= (expected_base_gk | {"antigravity"})
+    assert set(parity["paper_gatekeeper_enforcement"].keys()) == {
+        "claude",
+        "codex",
+        "opencode",
+        "omp",
+        "pi",
+        "gemini",
+        "antigravity",
+    }
 
     # Weakening OpenCode paper-gatekeeper (including adding bash=allow) must fail closed.
     weakened_oc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))

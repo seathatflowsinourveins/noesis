@@ -233,7 +233,7 @@
       "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,grep,glob` for zero-MCP read-only reviews)",
       "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and 16 MCP write/off-node tools",
       "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj",
-      "antigravity": "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --output-format text -p=\"<prompt>\" (planner/executor effort via CliSetting orchestrator)"
+      "antigravity": "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{\"orchestrator\":{\"planner\":\"gemini-4-neon-xhigh\",\"executor\":\"gemini-4-hydrogen-high\"}}' --output-format text -p=\"<prompt>\""
     }
   },
   "upstream_native_hooks": {

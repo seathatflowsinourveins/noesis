@@ -107,6 +107,8 @@ READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
         "--sandbox",
         "--model",
         "gemini-pro-orchestrator-neon",
+        "--settings",
+        '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
         "--output-format",
         "text",
     ),

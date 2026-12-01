@@ -2387,8 +2387,9 @@ def _verify_runtime_worker_parity(
             ),
             "antigravity": (
                 "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon "
-                '--output-format text -p="<prompt>" '
-                "(planner/executor effort via CliSetting orchestrator)"
+                '--settings \'{"orchestrator":{"planner":"gemini-4-neon-xhigh",'
+                '"executor":"gemini-4-hydrogen-high"}}\' '
+                '--output-format text -p="<prompt>"'
             ),
         },
     }
