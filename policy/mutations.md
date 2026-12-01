@@ -4,7 +4,7 @@ The event-base checkout supplies the reference text. Each surface must equal its
 
 ## Unit file
 
-The policy compares the whole unit file with the base, byte for byte outside the eight holes. Nothing splits the file into lines. A comment line ending in a backslash, a line ending in two backslashes, a lone CR, a NUL or a byte order mark therefore fails to match (review finding `template-1`). Every `[Service]` directive, `User=` and `BindReadOnlyPaths=` included, is compared (`template-3`). A drop-in or sibling of the unit is denied by path. A base without exactly one `Description=` line, or whose `Description=` line continues a previous line, is denied as unusable.
+The policy compares the whole unit file with the base, byte for byte outside the eight holes. Nothing splits the file into lines. A comment line ending in a backslash, a line ending in two backslashes, a lone CR, a NUL or a byte order mark therefore fails to match (review finding `template-1`). Every `[Service]` directive, `User=` and `BindReadOnlyPaths=` included, is compared (`template-3`). A drop-in or sibling of the unit is denied by path. A base without exactly one `Description=` line, or with a line ending in a backslash anywhere before it, is denied as unusable: systemd skips comment lines inside a continuation, so such a line could continue into `Description=`.
 
 Changes from the per-line comparison:
 
@@ -22,6 +22,8 @@ Changes from the per-line comparison:
 Every other recipe, comments and blank lines are free. A line is a recipe header only if it is not led by `set`, `import`, `mod`, `export`, `unexport` or `alias` and is not `NAME :=`, so an ambiguous line counts as J1. The denial reads `live_up: launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher`.
 
 J1 closes `template-2`: a new `export`, `unexport`, backtick or `shell()` assignment, or an exported `PATH` or `BASH_ENV`, changes the list. It also catches A5 (`set allow-duplicate-recipes`), A6 (a new variable) and A7 (`wsl_venv` redefined), and an added `import? 'x.just'` or `mod? m`. J2 catches A3, A4, A5's `[linux] live-up` and any change to `[windows] live-up`.
+
+The views split on LF only. `just` 1.59.0 keeps a lone CR inside its line: measured with `just --variables` on a synthetic file, an `export` after a CR in a comment or a recipe body defines no variable.
 
 Limit: the views are line level. Inside a multi-line string, a content line that looks like a comment, an attribute, a header or a blank line is treated as one. Adding such a string changes J1; the base justfile has no top-level multi-line string.
 
@@ -52,7 +54,7 @@ Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -
 | Checked in | Unit sibling or drop-in path, including one with a new line | Denied | `test_live_unit_sibling` |
 | Checked in | Head manifest that is not JSON | Denied | `test_unparseable_head_manifest` |
 | Checked in | Unchanged head against a newer launcher or newer cap | Denied as stale | `test_event_base_moved`, `test_value_only_stale_branch` |
-| Checked in | Base hole missing, duplicated or ill-typed; base `Description=` missing, repeated or continued | Denied | `test_unusable_base_hole`, `test_unusable_base_stage_line` |
+| Checked in | Base hole missing, duplicated or ill-typed; base `Description=` missing, repeated, or continued directly or through a comment | Denied | `test_unusable_base_hole`, `test_unusable_base_stage_line` |
 
 ## Comparison with the Python stage contract
 

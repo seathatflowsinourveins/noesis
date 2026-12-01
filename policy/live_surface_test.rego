@@ -159,6 +159,8 @@ test_base_stage_line_required[case] if {
 		"missing": replace(current.unit.launch, "Description=", "X-Description="),
 		"repeated": replace(current.unit.launch, "[Service]", "Description=second\n[Service]"),
 		"continues a line": replace(current.unit.launch, "[Unit]", "[Unit]\nX-Note=a \\"),
+		# systemd skips a comment line inside a continuation.
+		"continues through a comment": replace(current.unit.launch, "[Unit]", "[Unit]\nX-Note=a \\\n# note"),
 	}
 	violations(with_base("unit", text)) == {malformed("unit")}
 }

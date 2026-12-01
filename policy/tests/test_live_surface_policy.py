@@ -385,6 +385,8 @@ BASE_STAGE_LINES = [
     ("Description=", "X-Description="),
     ("[Service]", "Description=second\n[Service]"),
     ("[Unit]\n", "[Unit]\nX-Note=a \\\n"),
+    # systemd skips a comment line inside a continuation.
+    ("[Unit]\n", "[Unit]\nX-Note=a \\\n# note\n"),
 ]
 
 

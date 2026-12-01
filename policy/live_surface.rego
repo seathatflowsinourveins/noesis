@@ -45,12 +45,13 @@ template(surface) := [surface.fixed, regex.split(holes, masked(surface)), labels
 	labels := [[m[1], m[2]] | some m in assignments(surface)]
 }
 
-# A Description= line that continues a previous line would let the stage text
-# reach that line's directive.
+# A line ending in a backslash anywhere before Description= could continue into
+# it (systemd skips comment lines inside a continuation), so the stage text
+# would reach that line's directive.
 well_formed(p, surface) if {
 	template(surface)
 	count(regex.find_n(stage, surface.launch, -1)) == stage_lines[p]
-	not regex.match(`\\\r?\nDescription=`, surface.launch)
+	not regex.match(`(?ms)\\\r?\n.*^Description=`, surface.launch)
 }
 
 matches_base(p) if template(input[p]) == template(input[concat("", ["base_", p])])
