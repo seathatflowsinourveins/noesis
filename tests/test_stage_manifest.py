@@ -5,7 +5,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
+import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +28,8 @@ from tier0_sota.release_digest import release_code_digest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STAGE_FIXTURES_DIR = REPO_ROOT / "tests/fixtures/stage_manifest"
 SCAN_RELEASE_FIXTURES_DIR = STAGE_FIXTURES_DIR / "scan_release_fixtures"
-RELEASE_FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/release_digest"
+FROZEN_RELEASE_FIXTURE_ROOT = STAGE_FIXTURES_DIR / "release_fixture"
+RAW_RELEASE_FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/release_digest"
 RELEASE_FIXTURE_GOLDEN = "c5f334493f9445e32777d9a1a20c4ad21ef40f4316e90a68aebd1e506a76d4e6"
 
 
@@ -120,6 +125,56 @@ def _make_stub_scanner() -> tuple[ExtremeMoverScanner, datetime]:
     return scanner, now_utc
 
 
+def _write_valid_release_manifest(release_root: Path) -> tuple[str, list[str]]:
+    rel_files = sorted(
+        (
+            p
+            for p in (release_root / "src").rglob("*")
+            if p.is_file() and not p.name.endswith(".pyc")
+        ),
+        key=lambda p: os.fsencode(p.relative_to(release_root).as_posix()),
+    )
+    body = [
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(release_root).as_posix()}"
+        for p in rel_files
+    ]
+    digest = hashlib.sha256(("\n".join(body) + "\n").encode("utf-8")).hexdigest()
+    manifest_lines = [
+        "# tier0-live-release v1",
+        f"# files_sha256={digest}",
+        *body,
+    ]
+    (release_root / sm.RELEASE_MANIFEST_FILENAME).write_text(
+        "\n".join(manifest_lines) + "\n", encoding="utf-8"
+    )
+    return digest, body
+
+
+def _re_stamp_payload(payload: dict[str, Any], digest: str) -> dict[str, Any]:
+    out = copy.deepcopy(payload)
+    out[sm.SCAN_CODE_DIGEST_FIELD] = digest
+    for key in (*sm.SCAN_ROW_COLLECTION_KEYS, *sm.GRAND_RANKING_ROW_COLLECTION_KEYS):
+        if isinstance(out.get(key), list):
+            for row in out[key]:
+                if isinstance(row, dict):
+                    row[sm.SCAN_CODE_DIGEST_FIELD] = digest
+    for dec_key in sm.SYMBOL_DECISION_COLLECTION_KEYS:
+        if isinstance(out.get(dec_key), dict):
+            for entry in out[dec_key].values():
+                if isinstance(entry, dict):
+                    entry[sm.SCAN_CODE_DIGEST_FIELD] = digest
+    if isinstance(out.get("tracks"), dict):
+        for rows in out["tracks"].values():
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        row[sm.SCAN_CODE_DIGEST_FIELD] = digest
+    for gr_key in sm.NESTED_GRAND_RANKING_KEYS:
+        if isinstance(out.get(gr_key), dict) and out[gr_key]:
+            out[gr_key] = _re_stamp_payload(out[gr_key], digest)
+    return out
+
+
 def test_stage_model_schema_equals_frozen_fixture() -> None:
     frozen_schema = json.loads((STAGE_FIXTURES_DIR / "schema.v1.json").read_text(encoding="utf-8"))
     assert sm.LiveE2EStageManifest.model_json_schema() == frozen_schema
@@ -164,12 +219,13 @@ def test_tests_live_launch_flags_reexports_packaged_models() -> None:
 
 def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> None:
     assert sm.SCAN_CODE_DIGEST_FIELD == "scan_code_digest"
-    assert sm.resolve_release_digest(RELEASE_FIXTURE_ROOT) == RELEASE_FIXTURE_GOLDEN
-    assert release_code_digest(RELEASE_FIXTURE_ROOT) == RELEASE_FIXTURE_GOLDEN
+    assert sm.resolve_release_digest(FROZEN_RELEASE_FIXTURE_ROOT) == RELEASE_FIXTURE_GOLDEN
+    assert release_code_digest(FROZEN_RELEASE_FIXTURE_ROOT) == RELEASE_FIXTURE_GOLDEN
+    assert release_code_digest(RAW_RELEASE_FIXTURE_ROOT) == RELEASE_FIXTURE_GOLDEN
 
     match = sm.load_and_compare_scan_artifact(
         SCAN_RELEASE_FIXTURES_DIR / "scan_match.json",
-        release_root=RELEASE_FIXTURE_ROOT,
+        release_root=FROZEN_RELEASE_FIXTURE_ROOT,
     )
     assert match.status == "MATCH"
     assert match.ok is True
@@ -182,7 +238,7 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
     assert sm.extract_scan_code_digest(missing_payload) is None
     missing = sm.load_and_compare_scan_artifact(
         SCAN_RELEASE_FIXTURES_DIR / "scan_missing_digest.json",
-        release_root=RELEASE_FIXTURE_ROOT,
+        release_root=FROZEN_RELEASE_FIXTURE_ROOT,
     )
     assert missing.status == "MISSING_SCAN_DIGEST"
     assert missing.ok is False
@@ -196,7 +252,7 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
         sm.extract_scan_code_digest(malformed_payload)
     malformed = sm.load_and_compare_scan_artifact(
         SCAN_RELEASE_FIXTURES_DIR / "scan_malformed_digest.json",
-        release_root=RELEASE_FIXTURE_ROOT,
+        release_root=FROZEN_RELEASE_FIXTURE_ROOT,
     )
     assert malformed.status == "INVALID_SCAN_DIGEST"
     assert malformed.ok is False
@@ -205,7 +261,7 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
 
     mismatch = sm.load_and_compare_scan_artifact(
         SCAN_RELEASE_FIXTURES_DIR / "scan_mismatch_digest.json",
-        release_root=RELEASE_FIXTURE_ROOT,
+        release_root=FROZEN_RELEASE_FIXTURE_ROOT,
     )
     assert mismatch.status == "MISMATCH"
     assert mismatch.ok is False
@@ -219,7 +275,7 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
         sm.extract_scan_code_digest(conflict_payload)
     conflict = sm.load_and_compare_scan_artifact(
         SCAN_RELEASE_FIXTURES_DIR / "scan_row_conflict.json",
-        release_root=RELEASE_FIXTURE_ROOT,
+        release_root=FROZEN_RELEASE_FIXTURE_ROOT,
     )
     assert conflict.status == "INCONSISTENT_SCAN_DIGEST"
     assert conflict.ok is False
@@ -229,7 +285,7 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
     # Symlinked or regular-file src/ must fail closed (never hash as empty-tree).
     symlink_root = tmp_path / "symlink_release"
     symlink_root.mkdir()
-    (symlink_root / "src").symlink_to(RELEASE_FIXTURE_ROOT / "src")
+    (symlink_root / "src").symlink_to(FROZEN_RELEASE_FIXTURE_ROOT / "src")
     with pytest.raises(NotADirectoryError):
         sm.resolve_running_code_digest(symlink_root)
     with pytest.raises(NotADirectoryError):
@@ -249,27 +305,26 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
     with pytest.raises(NotADirectoryError):
         sm.resolve_release_digest(file_src_root)
 
-    # RELEASE_MANIFEST.sha256 agreement (including via a `current` symlink to the release dir)
-    # and fail-closed refusal when tampered.
-    frozen_release = tmp_path / "20261201T140000Z-c5f334493f94"
-    shutil.copytree(RELEASE_FIXTURE_ROOT, frozen_release)
-    rel_files = sorted(
-        (p for p in (frozen_release / "src").rglob("*") if p.is_file()),
-        key=lambda p: p.as_posix().encode("utf-8"),
+
+def test_frozen_release_receipt_and_nested_non_regular_fail_closed(tmp_path: Path) -> None:
+    """P1-1 & P2-4: enforce RELEASE_MANIFEST.sha256 receipt, file list, and regular src/ tree."""
+    # Missing RELEASE_MANIFEST.sha256 on an explicit release root fails closed,
+    # while editable checkout hashing in resolve_running_code_digest still works.
+    assert sm.resolve_running_code_digest(RAW_RELEASE_FIXTURE_ROOT) == RELEASE_FIXTURE_GOLDEN
+    with pytest.raises(FileNotFoundError, match=sm.RELEASE_MANIFEST_FILENAME):
+        sm.resolve_release_digest(RAW_RELEASE_FIXTURE_ROOT)
+    missing_receipt = sm.load_and_compare_scan_artifact(
+        SCAN_RELEASE_FIXTURES_DIR / "scan_match.json",
+        release_root=RAW_RELEASE_FIXTURE_ROOT,
     )
-    manifest_lines = [
-        "# tier0-live-release v1",
-        f"# files_sha256={RELEASE_FIXTURE_GOLDEN}",
-        *[
-            (
-                f"{hashlib.sha256(p.read_bytes()).hexdigest()}  "
-                f"{p.relative_to(frozen_release).as_posix()}"
-            )
-            for p in rel_files
-        ],
-    ]
-    manifest_file = frozen_release / sm.RELEASE_MANIFEST_FILENAME
-    manifest_file.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    assert missing_receipt.status == "RELEASE_DIGEST_UNAVAILABLE"
+    assert missing_receipt.ok is False
+
+    # Valid frozen release accessed directly AND via a top-level `current` symlink passes.
+    frozen_release = tmp_path / "20261201T140000Z-c5f334493f94"
+    shutil.copytree(RAW_RELEASE_FIXTURE_ROOT, frozen_release)
+    digest, body_lines = _write_valid_release_manifest(frozen_release)
+    assert digest == RELEASE_FIXTURE_GOLDEN
 
     current_link = tmp_path / "current"
     current_link.symlink_to(frozen_release)
@@ -280,34 +335,249 @@ def test_resolver_compares_actual_scan_and_release_fixtures(tmp_path: Path) -> N
     )
     assert via_current.status == "MATCH" and via_current.ok is True
 
-    # Tampered RELEASE_MANIFEST.sha256 header fails closed.
+    manifest_file = frozen_release / sm.RELEASE_MANIFEST_FILENAME
+
+    # Header-only receipt (valid matching digest, zero body lines) fails closed.
     manifest_file.write_text(
-        "# tier0-live-release v1\n" + f"# files_sha256={'0' * 64}\n",
+        f"# tier0-live-release v1\n# files_sha256={RELEASE_FIXTURE_GOLDEN}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing its file-checksum list"):
+        sm.resolve_release_digest(frozen_release)
+    header_only_cmp = sm.load_and_compare_scan_artifact(
+        SCAN_RELEASE_FIXTURES_DIR / "scan_match.json",
+        release_root=frozen_release,
+    )
+    assert header_only_cmp.status == "RELEASE_DIGEST_UNAVAILABLE"
+    assert header_only_cmp.ok is False
+
+    # Blank file list for a nonempty tree fails closed.
+    manifest_file.write_text(
+        f"# tier0-live-release v1\n# files_sha256={RELEASE_FIXTURE_GOLDEN}\n\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(frozen_release)
+
+    # Reordered entries fail closed.
+    manifest_file.write_text(
+        "# tier0-live-release v1\n"
+        + f"# files_sha256={RELEASE_FIXTURE_GOLDEN}\n"
+        + "\n".join(reversed(body_lines))
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(frozen_release)
+
+    # Missing entry fails closed.
+    manifest_file.write_text(
+        "# tier0-live-release v1\n"
+        + f"# files_sha256={RELEASE_FIXTURE_GOLDEN}\n"
+        + "\n".join(body_lines[:-1])
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(frozen_release)
+
+    # Extra entry fails closed.
+    manifest_file.write_text(
+        "# tier0-live-release v1\n"
+        + f"# files_sha256={RELEASE_FIXTURE_GOLDEN}\n"
+        + "\n".join([*body_lines, f"{'0' * 64}  src/extra.py"])
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="file-checksum list does not match"):
+        sm.resolve_release_digest(frozen_release)
+
+    # Tampered header digest fails closed.
+    manifest_file.write_text(
+        f"# tier0-live-release v1\n# files_sha256={'0' * 64}\n" + "\n".join(body_lines) + "\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="files_sha256 mismatch"):
         sm.resolve_release_digest(frozen_release)
-    tampered = sm.load_and_compare_scan_artifact(
+
+    # No-argument comparison against a running frozen release MUST validate its on-disk receipt.
+    match_doc = json.loads((SCAN_RELEASE_FIXTURES_DIR / "scan_match.json").read_text("utf-8"))
+    with patch.object(sm, "resolve_running_code_root", return_value=frozen_release):
+        running_tampered = sm.compare_scan_and_release_digests(match_doc)
+        assert running_tampered.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert running_tampered.ok is False
+
+        # Restore valid receipt -> running frozen release comparison now matches!
+        _write_valid_release_manifest(frozen_release)
+        running_valid = sm.compare_scan_and_release_digests(match_doc)
+        assert running_valid.status == "MATCH"
+        assert running_valid.ok is True
+
+    # P2-4: nested symlink inside release src/ fails closed even when manifest is otherwise valid!
+    nested_link = frozen_release / "src" / "example" / "nested_symlink.py"
+    nested_link.symlink_to(frozen_release / "src" / "example.py")
+    with pytest.raises(ValueError, match="Non-regular, non-directory entry"):
+        sm.resolve_release_digest(frozen_release)
+    symlink_in_src_cmp = sm.load_and_compare_scan_artifact(
         SCAN_RELEASE_FIXTURES_DIR / "scan_match.json",
         release_root=frozen_release,
     )
-    assert tampered.status == "RELEASE_DIGEST_UNAVAILABLE"
-    assert tampered.ok is False
+    assert symlink_in_src_cmp.status == "RELEASE_DIGEST_UNAVAILABLE"
+    assert symlink_in_src_cmp.ok is False
+    with patch.object(sm, "resolve_running_code_root", return_value=frozen_release):
+        running_nested_link = sm.compare_scan_and_release_digests(match_doc)
+        assert running_nested_link.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert running_nested_link.ok is False
+    nested_link.unlink()
+
+    # Broken nested symlink also fails closed.
+    broken_link = frozen_release / "src" / "example" / "dangling_link.py"
+    broken_link.symlink_to(frozen_release / "src" / "does_not_exist.py")
+    with pytest.raises(ValueError, match="Non-regular, non-directory entry"):
+        sm.resolve_release_digest(frozen_release)
+    broken_link.unlink()
+
+    # Nested FIFO under src/ also fails closed.
+    fifo_path = frozen_release / "src" / "example" / "pipe.fifo"
+    os.mkfifo(fifo_path)
+    try:
+        with pytest.raises(ValueError, match="Non-regular, non-directory entry"):
+            sm.resolve_release_digest(frozen_release)
+    finally:
+        fifo_path.unlink()
+
+    # Empty src/ tree fails closed as a frozen release.
+    empty_release = tmp_path / "empty_release"
+    (empty_release / "src").mkdir(parents=True)
+    empty_digest = release_code_digest(empty_release)
+    (empty_release / sm.RELEASE_MANIFEST_FILENAME).write_text(
+        f"# tier0-live-release v1\n# files_sha256={empty_digest}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="contains no source files"):
+        sm.resolve_release_digest(empty_release)
 
 
-def test_scan_rows_carry_code_digest() -> None:
+def test_envelope_and_every_populated_row_collection_required() -> None:
+    """P1-2: both top-level envelope and EVERY row in EVERY populated collection are required."""
+    base = json.loads((SCAN_RELEASE_FIXTURES_DIR / "scan_match.json").read_text("utf-8"))
+    assert sm.extract_scan_code_digest(base) == RELEASE_FIXTURE_GOLDEN
+
+    # 1. Removing ONLY top-level stamp while rows remain stamped -> MISSING_SCAN_DIGEST.
+    no_top = copy.deepcopy(base)
+    no_top.pop(sm.SCAN_CODE_DIGEST_FIELD)
+    assert sm.extract_scan_code_digest(no_top) is None
+    cmp_no_top = sm.compare_scan_and_release_digests(
+        no_top, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_no_top.status == "MISSING_SCAN_DIGEST"
+    assert cmp_no_top.ok is False
+
+    # 2. Removing ALL stamps from entries while top-level & other collections stay stamped ->
+    #    MISSING_SCAN_DIGEST.
+    no_entry_stamps = copy.deepcopy(base)
+    for row in no_entry_stamps["entries"]:
+        row.pop(sm.SCAN_CODE_DIGEST_FIELD)
+    assert sm.extract_scan_code_digest(no_entry_stamps) is None
+    cmp_no_entries = sm.compare_scan_and_release_digests(
+        no_entry_stamps, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_no_entries.status == "MISSING_SCAN_DIGEST"
+    assert cmp_no_entries.ok is False
+
+    # 3. Removing a single stamp from one row in entries -> MISSING_SCAN_DIGEST.
+    one_row_missing = copy.deepcopy(base)
+    one_row_missing["entries"][1].pop(sm.SCAN_CODE_DIGEST_FIELD)
+    cmp_one_missing = sm.compare_scan_and_release_digests(
+        one_row_missing, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_one_missing.status == "MISSING_SCAN_DIGEST"
+    assert cmp_one_missing.ok is False
+
+    # 4. Removing stamp from another populated collection (early_stage_ignition_movers) -> MISSING.
+    other_col_missing = copy.deepcopy(base)
+    other_col_missing["early_stage_ignition_movers"][0].pop(sm.SCAN_CODE_DIGEST_FIELD)
+    cmp_other_missing = sm.compare_scan_and_release_digests(
+        other_col_missing, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_other_missing.status == "MISSING_SCAN_DIGEST"
+    assert cmp_other_missing.ok is False
+
+    # 5. Empty collections ([] / {}) remain valid when envelope is stamped.
+    empty_cols = {
+        sm.SCAN_CODE_DIGEST_FIELD: RELEASE_FIXTURE_GOLDEN,
+        "entries": [],
+        "early_stage_ignition_movers": [],
+        "full_market_top_movers": [],
+        "first_hint_unusual_volume_movers": [],
+        "unusual_volume_anomalies": [],
+        "symbol_mtf_decisions": {},
+        "per_symbol_decisions": {},
+        "grand_market_ranking": {},
+        "grand_ranking": {},
+    }
+    cmp_empty = sm.compare_scan_and_release_digests(
+        empty_cols, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+    )
+    assert cmp_empty.status == "MATCH"
+    assert cmp_empty.ok is True
+
+    # 6. Populated per_symbol_decisions and grand_ranking nested aliases are also enforced.
+    with_aliases: dict[str, Any] = {
+        sm.SCAN_CODE_DIGEST_FIELD: RELEASE_FIXTURE_GOLDEN,
+        "entries": [],
+        "per_symbol_decisions": {
+            "NVDA": {"symbol": "NVDA", sm.SCAN_CODE_DIGEST_FIELD: RELEASE_FIXTURE_GOLDEN}
+        },
+        "grand_ranking": {
+            sm.SCAN_CODE_DIGEST_FIELD: RELEASE_FIXTURE_GOLDEN,
+            "top_candidates": [
+                {"symbol": "NVDA", sm.SCAN_CODE_DIGEST_FIELD: RELEASE_FIXTURE_GOLDEN}
+            ],
+        },
+    }
+    assert (
+        sm.compare_scan_and_release_digests(
+            with_aliases, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+        ).status
+        == "MATCH"
+    )
+
+    missing_alias_decision = copy.deepcopy(with_aliases)
+    missing_alias_decision["per_symbol_decisions"]["NVDA"].pop(sm.SCAN_CODE_DIGEST_FIELD)
+    assert (
+        sm.compare_scan_and_release_digests(
+            missing_alias_decision, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+        ).status
+        == "MISSING_SCAN_DIGEST"
+    )
+
+    conflict_alias_gr = copy.deepcopy(with_aliases)
+    conflict_alias_gr["grand_ranking"]["top_candidates"][0][sm.SCAN_CODE_DIGEST_FIELD] = "a" * 64
+    assert (
+        sm.compare_scan_and_release_digests(
+            conflict_alias_gr, release_root=FROZEN_RELEASE_FIXTURE_ROOT
+        ).status
+        == "INCONSISTENT_SCAN_DIGEST"
+    )
+
+
+def test_scan_rows_and_derived_artifacts_carry_code_digest(tmp_path: Path) -> None:
+    """P2-5: single digest call stamps entries, symbol_mtf_decisions, and grand_market_ranking."""
     expected_digest = release_code_digest(REPO_ROOT)
     assert sm.resolve_running_code_root() == REPO_ROOT
     assert sm.resolve_running_code_digest() == expected_digest
 
     scanner, now_utc = _make_stub_scanner()
+    scan_path = tmp_path / "whole_market_movers_manifest.json"
     with patch.object(
         scanner_mod,
         "resolve_running_code_digest",
         wraps=sm.resolve_running_code_digest,
     ) as digest_spy:
-        doc = scanner.scan(top_k=5, now_utc=now_utc)
+        doc = scanner.scan(top_k=5, output_path=scan_path, now_utc=now_utc)
 
+    # Computed strictly ONCE per scan() call even with derived artifacts built.
     assert digest_spy.call_count == 1
     assert doc[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
     assert len(doc["entries"]) >= 2
@@ -322,14 +592,73 @@ def test_scan_rows_carry_code_digest() -> None:
         for row in doc[key]:
             assert row[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
 
-    comparison = sm.compare_scan_and_release_digests(doc, release_root=REPO_ROOT)
+    # Embedded grand_market_ranking envelope and every record carry scan_code_digest.
+    embedded_gr = doc["grand_market_ranking"]
+    assert embedded_gr[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
+    gr_records_checked = 0
+    for key in sm.GRAND_RANKING_ROW_COLLECTION_KEYS:
+        for row in embedded_gr.get(key, []):
+            assert row[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
+            gr_records_checked += 1
+    for track_rows in embedded_gr.get("tracks", {}).values():
+        for row in track_rows:
+            assert row[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
+            gr_records_checked += 1
+    assert gr_records_checked >= 2
+
+    # Standalone grand_market_ranking_manifest.json is stamped and validates via loader.
+    gr_path = tmp_path / scanner_mod.DEFAULT_GRAND_MARKET_RANKING_FILENAME
+    assert gr_path.is_file()
+    gr_cmp = sm.load_and_compare_scan_artifact(gr_path)
+    assert gr_cmp.status == "MATCH" and gr_cmp.ok is True
+    assert gr_cmp.scan_code_digest == expected_digest
+
+    # Sibling multi_interval_sota_decision_manifest.json stamps every symbol_mtf_decisions entry.
+    mtf_path = tmp_path / scanner_mod.DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME
+    assert mtf_path.is_file()
+    mtf_doc = json.loads(mtf_path.read_text(encoding="utf-8"))
+    assert mtf_doc[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
+    assert len(mtf_doc["symbol_mtf_decisions"]) >= 2
+    for dec_entry in mtf_doc["symbol_mtf_decisions"].values():
+        assert dec_entry[sm.SCAN_CODE_DIGEST_FIELD] == expected_digest
+    mtf_cmp = sm.load_and_compare_scan_artifact(mtf_path)
+    assert mtf_cmp.status == "MATCH" and mtf_cmp.ok is True
+
+    # Whole scan comparison against running checkout succeeds.
+    comparison = sm.compare_scan_and_release_digests(doc)
     assert comparison.status == "MATCH"
     assert comparison.ok is True
     assert comparison.scan_code_digest == expected_digest
     assert comparison.release_code_digest == expected_digest
 
+    # Tampering nested symbol_mtf_decisions fails closed.
+    mtf_missing = copy.deepcopy(mtf_doc)
+    first_sym = next(iter(mtf_missing["symbol_mtf_decisions"]))
+    mtf_missing["symbol_mtf_decisions"][first_sym].pop(sm.SCAN_CODE_DIGEST_FIELD)
+    assert sm.compare_scan_and_release_digests(mtf_missing).status == "MISSING_SCAN_DIGEST"
 
-def test_scan_digest_write_read_roundtrip_match_missing_and_mismatch(tmp_path: Path) -> None:
+    mtf_conflict = copy.deepcopy(mtf_doc)
+    mtf_conflict["symbol_mtf_decisions"][first_sym][sm.SCAN_CODE_DIGEST_FIELD] = "b" * 64
+    assert sm.compare_scan_and_release_digests(mtf_conflict).status == "INCONSISTENT_SCAN_DIGEST"
+
+    # Tampering embedded grand_market_ranking envelope or nested record fails closed.
+    gr_env_missing = copy.deepcopy(doc)
+    gr_env_missing["grand_market_ranking"].pop(sm.SCAN_CODE_DIGEST_FIELD)
+    assert sm.compare_scan_and_release_digests(gr_env_missing).status == "MISSING_SCAN_DIGEST"
+
+    gr_rec_conflict = copy.deepcopy(doc)
+    mutated = False
+    for key in sm.GRAND_RANKING_ROW_COLLECTION_KEYS:
+        if gr_rec_conflict["grand_market_ranking"].get(key):
+            gr_rec_conflict["grand_market_ranking"][key][0][sm.SCAN_CODE_DIGEST_FIELD] = "c" * 64
+            mutated = True
+            break
+    assert mutated is True
+    assert sm.compare_scan_and_release_digests(gr_rec_conflict).status == "INCONSISTENT_SCAN_DIGEST"
+
+
+def test_scan_digest_write_read_roundtrip_match_missing_mismatch_and_utf8(tmp_path: Path) -> None:
+    """Roundtrip write->read verification including P2-6 invalid UTF-8 fail-closed handling."""
     expected_digest = release_code_digest(REPO_ROOT)
     scanner, now_utc = _make_stub_scanner()
     scan_path = tmp_path / "whole_market_movers_manifest.json"
@@ -337,79 +666,267 @@ def test_scan_digest_write_read_roundtrip_match_missing_and_mismatch(tmp_path: P
     assert scan_path.is_file()
 
     # 1. Intact write -> read roundtrip matches the running tree.
-    intact = sm.load_and_compare_scan_artifact(scan_path, release_root=REPO_ROOT)
+    intact = sm.load_and_compare_scan_artifact(scan_path)
     assert intact.status == "MATCH"
     assert intact.ok is True
     assert intact.scan_code_digest == expected_digest
     assert intact.release_code_digest == expected_digest
 
-    # Also verify the sibling multi-interval decision manifest carries scan_code_digest.
-    mtf_path = tmp_path / scanner_mod.DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME
-    assert mtf_path.is_file()
-    mtf_cmp = sm.load_and_compare_scan_artifact(mtf_path, release_root=REPO_ROOT)
-    assert mtf_cmp.status == "MATCH" and mtf_cmp.ok is True
-
     # 2. Removing scan_code_digest from the written artifact fails closed as MISSING_SCAN_DIGEST.
     persisted = json.loads(scan_path.read_text(encoding="utf-8"))
     stripped = copy.deepcopy(persisted)
     stripped.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
-    for key in sm.SCAN_ROW_COLLECTION_KEYS:
-        if isinstance(stripped.get(key), list):
-            for row in stripped[key]:
-                if isinstance(row, dict):
-                    row.pop(sm.SCAN_CODE_DIGEST_FIELD, None)
     missing_path = tmp_path / "scan_missing.json"
     missing_path.write_text(json.dumps(stripped, indent=2) + "\n", encoding="utf-8")
-    missing_cmp = sm.load_and_compare_scan_artifact(missing_path, release_root=REPO_ROOT)
+    missing_cmp = sm.load_and_compare_scan_artifact(missing_path)
     assert missing_cmp.status == "MISSING_SCAN_DIGEST"
     assert missing_cmp.ok is False
     assert missing_cmp.scan_code_digest is None
     assert missing_cmp.release_code_digest == expected_digest
 
-    # 3. Altering scan_code_digest fails closed as MISMATCH.
+    # 3. Altering scan_code_digest uniformly fails closed as MISMATCH.
     altered_digest = "0" * 64 if expected_digest != "0" * 64 else "1" * 64
-    altered = copy.deepcopy(persisted)
-    altered[sm.SCAN_CODE_DIGEST_FIELD] = altered_digest
-    for key in sm.SCAN_ROW_COLLECTION_KEYS:
-        if isinstance(altered.get(key), list):
-            for row in altered[key]:
-                if isinstance(row, dict) and sm.SCAN_CODE_DIGEST_FIELD in row:
-                    row[sm.SCAN_CODE_DIGEST_FIELD] = altered_digest
+    altered = _re_stamp_payload(persisted, altered_digest)
     altered_path = tmp_path / "scan_altered.json"
     altered_path.write_text(json.dumps(altered, indent=2) + "\n", encoding="utf-8")
-    altered_cmp = sm.load_and_compare_scan_artifact(altered_path, release_root=REPO_ROOT)
+    altered_cmp = sm.load_and_compare_scan_artifact(altered_path)
     assert altered_cmp.status == "MISMATCH"
     assert altered_cmp.ok is False
     assert altered_cmp.scan_code_digest == altered_digest
     assert altered_cmp.release_code_digest == expected_digest
 
-    # 4. Comparing the intact artifact against a different release tree also returns MISMATCH.
+    # 4. Comparing the intact artifact against a different frozen release returns MISMATCH.
     other_release_cmp = sm.load_and_compare_scan_artifact(
-        scan_path, release_root=RELEASE_FIXTURE_ROOT
+        scan_path, release_root=FROZEN_RELEASE_FIXTURE_ROOT
     )
     assert other_release_cmp.status == "MISMATCH"
     assert other_release_cmp.ok is False
     assert other_release_cmp.scan_code_digest == expected_digest
     assert other_release_cmp.release_code_digest == RELEASE_FIXTURE_GOLDEN
 
-    # 5. Partially stripping one row in entries detects INCONSISTENT_SCAN_DIGEST.
+    # 5. Stripping one row in entries fails closed as MISSING_SCAN_DIGEST.
     partial = copy.deepcopy(persisted)
     partial["entries"][0].pop(sm.SCAN_CODE_DIGEST_FIELD)
     partial_path = tmp_path / "scan_partial.json"
     partial_path.write_text(json.dumps(partial, indent=2) + "\n", encoding="utf-8")
-    partial_cmp = sm.load_and_compare_scan_artifact(partial_path, release_root=REPO_ROOT)
-    assert partial_cmp.status == "INCONSISTENT_SCAN_DIGEST"
+    partial_cmp = sm.load_and_compare_scan_artifact(partial_path)
+    assert partial_cmp.status == "MISSING_SCAN_DIGEST"
     assert partial_cmp.ok is False
 
-    # 6. Corrupt JSON and absent artifact path both fail closed.
+    # 6. Corrupt JSON, invalid UTF-8 bytes (P2-6), and absent artifact path all fail closed.
     corrupt_path = tmp_path / "scan_corrupt.json"
     corrupt_path.write_text("{not valid json", encoding="utf-8")
-    corrupt_cmp = sm.load_and_compare_scan_artifact(corrupt_path, release_root=REPO_ROOT)
+    corrupt_cmp = sm.load_and_compare_scan_artifact(corrupt_path)
     assert corrupt_cmp.status == "INVALID_SCAN_DIGEST"
     assert corrupt_cmp.ok is False
 
-    absent_cmp = sm.load_and_compare_scan_artifact(
-        tmp_path / "does_not_exist.json", release_root=REPO_ROOT
+    bad_utf8_path = tmp_path / "scan_bad_utf8.json"
+    bad_utf8_path.write_bytes(b"\xff\xfe\x80\x81\x00not-utf8")
+    bad_utf8_cmp = sm.load_and_compare_scan_artifact(
+        bad_utf8_path, release_root=FROZEN_RELEASE_FIXTURE_ROOT
     )
+    assert bad_utf8_cmp.status == "INVALID_SCAN_DIGEST"
+    assert bad_utf8_cmp.ok is False
+    assert bad_utf8_cmp.scan_code_digest is None
+    assert bad_utf8_cmp.release_code_digest == RELEASE_FIXTURE_GOLDEN
+
+    absent_cmp = sm.load_and_compare_scan_artifact(tmp_path / "does_not_exist.json")
     assert absent_cmp.status == "MISSING_SCAN_DIGEST"
     assert absent_cmp.ok is False
+
+
+def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_path: Path) -> None:
+    """P1-3: built/installed wheel under site-packages/tier0_sota resolves digest and scans."""
+    wheel_path = tmp_path / "noesis-0.1.0-py3-none-any.whl"
+    pkg_src = REPO_ROOT / "src" / "tier0_sota"
+    dist_info = "noesis-0.1.0.dist-info"
+    with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for file_path in sorted(pkg_src.rglob("*"), key=lambda p: p.as_posix()):
+            if not file_path.is_file():
+                continue
+            if "__pycache__" in file_path.parts or file_path.name.endswith(".pyc"):
+                continue
+            arcname = f"tier0_sota/{file_path.relative_to(pkg_src).as_posix()}"
+            zf.write(file_path, arcname=arcname)
+        zf.writestr(
+            f"{dist_info}/METADATA", "Metadata-Version: 2.1\nName: noesis\nVersion: 0.1.0\n"
+        )
+        zf.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        zf.writestr(f"{dist_info}/RECORD", "")
+
+    site_packages = tmp_path / "venv_site_packages"
+    site_packages.mkdir()
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        zf.extractall(site_packages)
+
+    installed_pkg = site_packages / "tier0_sota"
+    assert (installed_pkg / "__init__.py").is_file()
+    assert not (site_packages / "src").exists()
+
+    # Compute expected canonical digest directly from installed tier0_sota/... files.
+    pkg_files = sorted(
+        (
+            p
+            for p in installed_pkg.rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and not p.name.endswith(".pyc")
+        ),
+        key=lambda p: os.fsencode(p.relative_to(site_packages).as_posix()),
+    )
+    expected_lines = [
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(site_packages).as_posix()}"
+        for p in pkg_files
+    ]
+    expected_wheel_digest = hashlib.sha256(
+        ("\n".join(expected_lines) + "\n").encode("utf-8")
+    ).hexdigest()
+
+    # Execute isolated subprocess importing tier0_sota strictly from extracted wheel site-packages.
+    runner_script = tmp_path / "wheel_probe.py"
+    runner_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "from datetime import UTC, datetime, timedelta",
+                "from pathlib import Path",
+                "from types import SimpleNamespace",
+                "import tier0_sota",
+                "from tier0_sota.live import stage_manifest as sm",
+                "from tier0_sota.live.scanner import ExtremeMoverScanner",
+                "",
+                f"site_pkg = Path({str(site_packages)!r}).resolve()",
+                "pkg_file = Path(tier0_sota.__file__).resolve()",
+                "assert pkg_file.is_relative_to(site_pkg), f'wrong import: {pkg_file}'",
+                "assert 'src' not in pkg_file.relative_to(site_pkg).parts",
+                "root = sm.resolve_running_code_root()",
+                "digest = sm.resolve_running_code_digest()",
+                "assert root == site_pkg / 'tier0_sota', f'unexpected root: {root}'",
+                "assert sm.is_valid_sha256_hex(digest), f'invalid digest: {digest}'",
+                "",
+                "now_utc = datetime(2026, 10, 15, 14, 30, 15, tzinfo=UTC)",
+                "last_open = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)",
+                "start_ts = last_open - timedelta(minutes=19)",
+                "def _mk_bars(a, b, vol):",
+                "    return [",
+                "        SimpleNamespace(",
+                "            timestamp=start_ts + timedelta(minutes=i),",
+                "            open=(a + (b - a) * (i / 19.0)) * 0.999,",
+                "            high=(a + (b - a) * (i / 19.0)) * 1.002,",
+                "            low=(a + (b - a) * (i / 19.0)) * 0.998,",
+                "            close=a + (b - a) * (i / 19.0),",
+                "            volume=vol,",
+                "        )",
+                "        for i in range(20)",
+                "    ]",
+                "bars_map = {",
+                "    'SPY': _mk_bars(500.0, 502.5, 150000.0),",
+                "    'QQQ': _mk_bars(420.0, 424.0, 180000.0),",
+                "    'SOXX': _mk_bars(220.0, 224.0, 90000.0),",
+                "    'NVDA': _mk_bars(135.0, 144.0, 260000.0),",
+                "    'TQQQ': _mk_bars(70.0, 76.0, 250000.0),",
+                "}",
+                "prev_closes = {",
+                "    'SPY': 495.0, 'QQQ': 414.0, 'SOXX': 212.0,",
+                "    'VIXY': 32.0, 'NVDA': 133.5, 'TQQQ': 69.5,",
+                "}",
+                "snaps = {}",
+                "for sym, pc in prev_closes.items():",
+                "    px = 29.5 if sym == 'VIXY' else float(bars_map[sym][-1].close)",
+                "    dvol = (",
+                "        120000.0 if sym == 'VIXY'",
+                "        else sum(float(b.volume) for b in bars_map[sym])",
+                "    )",
+                "    snaps[sym] = SimpleNamespace(",
+                "        latest_trade=SimpleNamespace(price=px),",
+                "        latest_quote=SimpleNamespace(",
+                "            bid_price=px * 0.9995, ask_price=px * 1.0005",
+                "        ),",
+                "        daily_bar=SimpleNamespace(",
+                "            open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995",
+                "        ),",
+                "        previous_daily_bar=SimpleNamespace(close=pc, volume=1500000.0),",
+                "    )",
+                "class _Trading:",
+                "    def get_all_assets(self, _req):",
+                "        syms = ('NVDA', 'TQQQ', 'SPY', 'QQQ', 'SOXX', 'VIXY')",
+                "        return [",
+                "            SimpleNamespace(symbol=s, tradable=True, exchange='NASDAQ')",
+                "            for s in syms",
+                "        ]",
+                "    def get_asset(self, sym):",
+                "        return SimpleNamespace(",
+                "            symbol=sym, shortable=True,",
+                "            easy_to_borrow=True, exchange='NASDAQ',",
+                "        )",
+                "class _Data:",
+                "    def get_stock_snapshot(self, req):",
+                "        raw = req.symbol_or_symbols",
+                "        syms = [raw] if isinstance(raw, str) else list(raw)",
+                "        return {s: snaps[s] for s in syms if s in snaps}",
+                "    def get_stock_bars(self, req):",
+                "        raw = req.symbol_or_symbols",
+                "        syms = [raw] if isinstance(raw, str) else list(raw)",
+                "        if 'Day' in str(getattr(req, 'timeframe', '')):",
+                "            return SimpleNamespace(data={})",
+                "        return SimpleNamespace(",
+                "            data={s: bars_map[s] for s in syms if s in bars_map}",
+                "        )",
+                "    def get_stock_trades(self, _req):",
+                "        return SimpleNamespace(data={})",
+                "",
+                "scanner = ExtremeMoverScanner(",
+                "    data_client=_Data(),",
+                "    trading_client=_Trading(),",
+                "    pin_symbols=('NVDA', 'TQQQ'),",
+                "    enable_sec_pit_catalysts=False,",
+                "    enable_full_market_sweep=True,",
+                ")",
+                f"out_path = Path({str(tmp_path / 'wheel_scan.json')!r})",
+                "doc = scanner.scan(top_k=5, output_path=out_path, now_utc=now_utc)",
+                "cmp_res = sm.load_and_compare_scan_artifact(out_path)",
+                "assert cmp_res.status == 'MATCH' and cmp_res.ok is True, cmp_res",
+                "payload = {",
+                "    'root': str(root),",
+                "    'digest': digest,",
+                "    'scan_digest': doc['scan_code_digest'],",
+                "    'entries': len(doc['entries']),",
+                "}",
+                "print(json.dumps(payload))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(site_packages)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run(
+        [sys.executable, str(runner_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    probe_out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert probe_out["digest"] == expected_wheel_digest
+    assert probe_out["scan_digest"] == expected_wheel_digest
+    assert probe_out["entries"] >= 2
+
+    # Symlink inside installed wheel package directory fails closed.
+    bad_pkg_link = installed_pkg / "sneaky_link.py"
+    bad_pkg_link.symlink_to(installed_pkg / "__init__.py")
+    with pytest.raises(ValueError, match="Non-regular, non-directory entry"):
+        sm.resolve_running_code_digest(installed_pkg)
+    bad_pkg_link.unlink()
+
+    # Symlinked tier0_sota package directory itself fails closed.
+    symlinked_pkg_parent = tmp_path / "symlinked_site"
+    symlinked_pkg_parent.mkdir()
+    symlinked_pkg = symlinked_pkg_parent / "tier0_sota"
+    symlinked_pkg.symlink_to(installed_pkg)
+    with pytest.raises(NotADirectoryError, match="not a real directory"):
+        sm.resolve_running_code_digest(symlinked_pkg)

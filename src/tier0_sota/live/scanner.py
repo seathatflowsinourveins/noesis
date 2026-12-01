@@ -7097,6 +7097,7 @@ class ExtremeMoverScanner:
             enriched.update(opp_enrich)
             symbol_mtf_decisions[sym] = {
                 "symbol": sym,
+                SCAN_CODE_DIGEST_FIELD: scan_code_digest,
                 "side": enriched.get("side"),
                 "score": enriched.get("score"),
                 "mtf_alignment_score": mtf_summary_entry["mtf_alignment_score"],
@@ -7247,6 +7248,7 @@ class ExtremeMoverScanner:
             generated_at_utc=now.isoformat(),
             output_path=grand_ranking_out_path,
             top_n=max(15, int(top_k)),
+            scan_code_digest=scan_code_digest,
         )
         manifest = {
             "schema_version": "tier0.whole-market-movers.v2",
@@ -7924,8 +7926,12 @@ def build_grand_market_ranking(
     output_path: Path | None = None,
     calibration_study_path: Path | None = None,
     top_n: int = 25,
+    scan_code_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
+    eff_scan_code_digest = (
+        scan_code_digest if scan_code_digest is not None else resolve_running_code_digest()
+    )
     cal_thr = load_grand_reversal_playback_thresholds(calibration_study_path)
     merged = _merge_first_hint_rows(candidates, snap_meta)
     sync_state = str((market_indicator_mtf_sync or {}).get("mtf_sync_state") or "UNKNOWN").upper()
@@ -8263,6 +8269,7 @@ def build_grand_market_ranking(
     def _clean(rec: dict[str, Any], rank_idx: int | None) -> dict[str, Any]:
         out = {k: v for k, v in rec.items() if not k.startswith("_")}
         out["grand_rank"] = rank_idx
+        out[SCAN_CODE_DIGEST_FIELD] = eff_scan_code_digest
         return out
 
     limit = max(1, int(top_n))
@@ -8319,6 +8326,7 @@ def build_grand_market_ranking(
     doc: dict[str, Any] = {
         "schema_version": GRAND_MARKET_RANKING_SCHEMA_VERSION,
         "generated_at_utc": generated_at_utc or datetime.now(UTC).isoformat(),
+        SCAN_CODE_DIGEST_FIELD: eff_scan_code_digest,
         "active_session": sess_u,
         "macro_regime": int(macro_regime),
         "universe_scanned": max(int(universe_scanned), len(merged)),

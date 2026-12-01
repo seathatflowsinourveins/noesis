@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, TypeGuard
@@ -35,6 +36,20 @@ SCAN_ROW_COLLECTION_KEYS: Final[tuple[str, ...]] = (
     "full_market_top_movers",
     "first_hint_unusual_volume_movers",
     "unusual_volume_anomalies",
+)
+GRAND_RANKING_ROW_COLLECTION_KEYS: Final[tuple[str, ...]] = (
+    "top_candidates",
+    "landscape_extreme_movers",
+    "lossless_high_liq_mid_large_caps",
+    "disarmed_candidates",
+)
+SYMBOL_DECISION_COLLECTION_KEYS: Final[tuple[str, ...]] = (
+    "symbol_mtf_decisions",
+    "per_symbol_decisions",
+)
+NESTED_GRAND_RANKING_KEYS: Final[tuple[str, ...]] = (
+    "grand_market_ranking",
+    "grand_ranking",
 )
 _HEX_DIGITS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 
@@ -152,40 +167,172 @@ def _require_real_src_dir(root: Path) -> Path:
     return src_dir
 
 
+def _assert_only_regular_files_and_dirs(root_dir: Path, *, label: str) -> None:
+    """Fail closed if any descendant under root_dir is a symlink, FIFO, socket, or device."""
+    stack = [root_dir]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as it:
+            for entry in it:
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(Path(entry.path))
+                elif stat.S_ISREG(st.st_mode):
+                    continue
+                else:
+                    raise ValueError(
+                        f"Non-regular, non-directory entry under {label}: {entry.path}"
+                    )
+
+
+def _iter_canonical_source_files(path: Path) -> Iterator[Path]:
+    st = path.lstat()
+    if stat.S_ISDIR(st.st_mode) and path.name != "__pycache__":
+        for child in path.iterdir():
+            yield from _iter_canonical_source_files(child)
+    elif stat.S_ISREG(st.st_mode) and not path.name.endswith(".pyc"):
+        yield path
+
+
+def _canonical_source_manifest_lines(base_root: Path, subtree_dir: Path) -> list[bytes]:
+    """Compute canonical sha256sum lines matching release_digest.release_code_digest."""
+    lines: list[bytes] = []
+    source_files = sorted(
+        _iter_canonical_source_files(subtree_dir),
+        key=lambda p: os.fsencode(p.relative_to(base_root).as_posix()),
+    )
+    for path in source_files:
+        name = os.fsencode(path.relative_to(base_root).as_posix())
+        if b"\n" in name:
+            raise ValueError(f"newline in a release source path: {path!r}")
+        with path.open("rb") as source:
+            checksum = hashlib.file_digest(source, "sha256").hexdigest().encode("ascii")
+        escaped = name.replace(b"\\", b"\\\\").replace(b"\r", b"\\r")
+        prefix = b"\\" if escaped != name else b""
+        lines.append(prefix + checksum + b"  " + escaped)
+    return lines
+
+
+def _digest_manifest_lines(lines: list[bytes]) -> str:
+    return hashlib.sha256(b"\n".join(lines) + b"\n").hexdigest()
+
+
+def _installed_package_code_digest(pkg_dir: Path) -> str:
+    """Compute canonical provenance digest for an installed wheel site-packages/tier0_sota tree."""
+    pkg_stat = pkg_dir.lstat()
+    if not stat.S_ISDIR(pkg_stat.st_mode):
+        raise NotADirectoryError(f"Installed package path is not a real directory: {pkg_dir}")
+    if pkg_dir.name != "tier0_sota":
+        raise FileNotFoundError(f"Expected installed tier0_sota package directory, got: {pkg_dir}")
+    init_stat = (pkg_dir / "__init__.py").lstat()
+    if not stat.S_ISREG(init_stat.st_mode):
+        raise FileNotFoundError(f"Installed package missing regular __init__.py: {pkg_dir}")
+    _assert_only_regular_files_and_dirs(pkg_dir, label=f"installed package ({pkg_dir})")
+    lines = _canonical_source_manifest_lines(pkg_dir.parent, pkg_dir)
+    if not lines:
+        raise FileNotFoundError(f"Installed package contains no source files: {pkg_dir}")
+    return _digest_manifest_lines(lines)
+
+
+def _lstat_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def resolve_running_code_root() -> Path:
-    """Resolve the enclosing code root (editable checkout or frozen live release)."""
+    """Resolve the enclosing code root (editable checkout, frozen live release, or wheel pkg)."""
     abs_here = Path(__file__).absolute()
-    if len(abs_here.parents) < 4 or abs_here.parents[2].name != "src":
-        raise FileNotFoundError(
-            f"Running module path is not inside a src/tier0_sota tree: {abs_here}"
-        )
-    _require_real_src_dir(abs_here.parents[3])
     resolved_here = Path(__file__).resolve()
-    if len(resolved_here.parents) < 4 or resolved_here.parents[2].name != "src":
-        raise FileNotFoundError(
-            f"Resolved module path is not inside a src/tier0_sota tree: {resolved_here}"
-        )
-    resolved_root = resolved_here.parents[3]
-    _require_real_src_dir(resolved_root)
-    if not (resolved_root / "src" / "tier0_sota").is_dir():
-        raise FileNotFoundError(f"Resolved code root missing src/tier0_sota: {resolved_root}")
-    return resolved_root
+    if len(abs_here.parents) >= 4 and abs_here.parents[2].name == "src":
+        _require_real_src_dir(abs_here.parents[3])
+        if len(resolved_here.parents) < 4 or resolved_here.parents[2].name != "src":
+            raise FileNotFoundError(
+                f"Resolved module path is not inside a src/tier0_sota tree: {resolved_here}"
+            )
+        resolved_root = resolved_here.parents[3]
+        _require_real_src_dir(resolved_root)
+        if not (resolved_root / "src" / "tier0_sota").is_dir():
+            raise FileNotFoundError(f"Resolved code root missing src/tier0_sota: {resolved_root}")
+        return resolved_root
+
+    if (
+        len(abs_here.parents) >= 3
+        and abs_here.parents[0].name == "live"
+        and abs_here.parents[1].name == "tier0_sota"
+    ):
+        abs_pkg = abs_here.parents[1]
+        if not stat.S_ISDIR(abs_pkg.lstat().st_mode):
+            raise NotADirectoryError(f"Installed package path is not a real directory: {abs_pkg}")
+        if (
+            len(resolved_here.parents) < 3
+            or resolved_here.parents[0].name != "live"
+            or resolved_here.parents[1].name != "tier0_sota"
+        ):
+            raise FileNotFoundError(
+                f"Resolved module path is not inside tier0_sota/live: {resolved_here}"
+            )
+        resolved_pkg = resolved_here.parents[1]
+        if not stat.S_ISDIR(resolved_pkg.lstat().st_mode):
+            raise NotADirectoryError(
+                f"Resolved package path is not a real directory: {resolved_pkg}"
+            )
+        init_stat = (resolved_pkg / "__init__.py").lstat()
+        if not stat.S_ISREG(init_stat.st_mode):
+            raise FileNotFoundError(
+                f"Resolved installed package missing regular __init__.py: {resolved_pkg}"
+            )
+        return resolved_pkg
+
+    raise FileNotFoundError(
+        f"Running module path is neither inside src/tier0_sota nor an installed "
+        f"tier0_sota package: {abs_here}"
+    )
 
 
 def resolve_running_code_digest(root: Path | str | None = None) -> str:
-    """Compute the canonical release_code_digest for the running tree or explicit root."""
+    """Compute canonical code digest for the running tree, frozen release, or installed wheel."""
     code_root = resolve_running_code_root() if root is None else Path(root)
+    if _lstat_exists(code_root / "src"):
+        _require_real_src_dir(code_root)
+        if _lstat_exists(code_root / RELEASE_MANIFEST_FILENAME):
+            return resolve_release_digest(code_root)
+        return release_code_digest(code_root)
+    if code_root.name == "tier0_sota":
+        return _installed_package_code_digest(code_root)
     _require_real_src_dir(code_root)
     return release_code_digest(code_root)
 
 
-def _read_release_manifest_digest(manifest_path: Path) -> tuple[str, list[str]]:
-    lines = manifest_path.read_text(encoding="utf-8").splitlines()
-    headers = [
-        line.removeprefix("# files_sha256=").strip()
-        for line in lines
-        if line.startswith("# files_sha256=")
-    ]
+def _read_release_manifest_lines(manifest_path: Path) -> tuple[str, list[bytes]]:
+    raw_bytes = manifest_path.read_bytes()
+    try:
+        raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"{RELEASE_MANIFEST_FILENAME} is not valid UTF-8: {manifest_path}"
+        ) from exc
+    if not raw_bytes:
+        raise ValueError(f"{RELEASE_MANIFEST_FILENAME} is empty: {manifest_path}")
+    raw_lines = raw_bytes[:-1].split(b"\n") if raw_bytes.endswith(b"\n") else raw_bytes.split(b"\n")
+    headers: list[str] = []
+    body_lines: list[bytes] = []
+    seen_body = False
+    for line in raw_lines:
+        if line.startswith(b"#"):
+            if seen_body:
+                raise ValueError(
+                    f"{RELEASE_MANIFEST_FILENAME} contains comment line after file checksums: "
+                    f"{manifest_path}"
+                )
+            text_line = line.decode("utf-8")
+            if text_line.startswith("# files_sha256="):
+                headers.append(text_line.removeprefix("# files_sha256=").strip())
+        else:
+            seen_body = True
+            body_lines.append(line)
     if len(headers) != 1:
         raise ValueError(
             f"{RELEASE_MANIFEST_FILENAME} must contain exactly one '# files_sha256=' header "
@@ -196,40 +343,128 @@ def _read_release_manifest_digest(manifest_path: Path) -> tuple[str, list[str]]:
         raise ValueError(
             f"{RELEASE_MANIFEST_FILENAME} has invalid files_sha256 digest: {recorded!r}"
         )
-    body_lines = [line for line in lines if not line.startswith("#")]
-    if body_lines == [""]:
-        body_lines = []
+    if not body_lines:
+        raise ValueError(
+            f"{RELEASE_MANIFEST_FILENAME} is missing its file-checksum list: {manifest_path}"
+        )
     return recorded, body_lines
 
 
 def resolve_release_digest(release_root: Path | str) -> str:
-    """Compute release_code_digest and verify RELEASE_MANIFEST.sha256 agreement if present."""
+    """Verify a frozen release's src/ tree and RELEASE_MANIFEST.sha256 receipt fail-closed."""
     root = Path(release_root)
-    _require_real_src_dir(root)
+    src_dir = _require_real_src_dir(root)
+    _assert_only_regular_files_and_dirs(src_dir, label=f"release src ({src_dir})")
+    expected_lines = _canonical_source_manifest_lines(root, src_dir)
+    if not expected_lines:
+        raise ValueError(f"Release src tree contains no source files: {src_dir}")
     computed = release_code_digest(root)
+    if _digest_manifest_lines(expected_lines) != computed:
+        raise ValueError(f"Internal digest discrepancy while hashing release tree: {root}")
     manifest_path = root / RELEASE_MANIFEST_FILENAME
     try:
         manifest_stat = manifest_path.lstat()
-    except FileNotFoundError:
-        return computed
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Frozen release is missing required {RELEASE_MANIFEST_FILENAME}: {manifest_path}"
+        ) from exc
     if not stat.S_ISREG(manifest_stat.st_mode):
         raise ValueError(f"{RELEASE_MANIFEST_FILENAME} must be a regular file: {manifest_path}")
-    recorded, body_lines = _read_release_manifest_digest(manifest_path)
+    recorded, body_lines = _read_release_manifest_lines(manifest_path)
     if recorded != computed:
         raise ValueError(
             f"{RELEASE_MANIFEST_FILENAME} files_sha256 mismatch: "
             f"manifest={recorded} computed={computed}"
         )
-    if body_lines:
-        body_digest = hashlib.sha256(
-            b"\n".join(line.encode("utf-8") for line in body_lines) + b"\n"
-        ).hexdigest()
-        if body_digest != computed:
-            raise ValueError(
-                f"{RELEASE_MANIFEST_FILENAME} file-list digest mismatch: "
-                f"manifest_body={body_digest} computed={computed}"
-            )
+    if body_lines != expected_lines:
+        raise ValueError(
+            f"{RELEASE_MANIFEST_FILENAME} file-checksum list does not match release src/ "
+            f"(manifest_entries={len(body_lines)} expected_entries={len(expected_lines)})"
+        )
     return computed
+
+
+def _collect_digest_slots(
+    doc: Mapping[str, Any],
+    *,
+    prefix: str,
+    slots: list[tuple[str, bool, Any]],
+) -> str | None:
+    env_loc = (
+        f"{prefix}top-level" if not prefix else f"{prefix.rstrip('.')}.{SCAN_CODE_DIGEST_FIELD}"
+    )
+    if SCAN_CODE_DIGEST_FIELD in doc and doc[SCAN_CODE_DIGEST_FIELD] is not None:
+        slots.append((env_loc, True, doc[SCAN_CODE_DIGEST_FIELD]))
+    else:
+        slots.append((env_loc, False, None))
+
+    row_keys = (
+        (*SCAN_ROW_COLLECTION_KEYS, *GRAND_RANKING_ROW_COLLECTION_KEYS)
+        if not prefix
+        else (*GRAND_RANKING_ROW_COLLECTION_KEYS, *SCAN_ROW_COLLECTION_KEYS)
+    )
+    for key in row_keys:
+        if key not in doc or doc[key] is None:
+            continue
+        rows = doc[key]
+        if not isinstance(rows, (list, tuple)):
+            return f"{prefix}{key} must be a sequence of row mappings"
+        for idx, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                return f"{prefix}{key}[{idx}] must be a mapping"
+            loc = f"{prefix}{key}[{idx}]"
+            if SCAN_CODE_DIGEST_FIELD in row and row[SCAN_CODE_DIGEST_FIELD] is not None:
+                slots.append((loc, True, row[SCAN_CODE_DIGEST_FIELD]))
+            else:
+                slots.append((loc, False, None))
+
+    for dec_key in SYMBOL_DECISION_COLLECTION_KEYS:
+        if dec_key not in doc or doc[dec_key] is None:
+            continue
+        decisions = doc[dec_key]
+        if not isinstance(decisions, Mapping):
+            return f"{prefix}{dec_key} must be a mapping of symbol decisions"
+        for sym_key, decision in decisions.items():
+            if not isinstance(decision, Mapping):
+                return f"{prefix}{dec_key}[{sym_key!r}] must be a mapping"
+            loc = f"{prefix}{dec_key}[{sym_key!r}]"
+            if SCAN_CODE_DIGEST_FIELD in decision and decision[SCAN_CODE_DIGEST_FIELD] is not None:
+                slots.append((loc, True, decision[SCAN_CODE_DIGEST_FIELD]))
+            else:
+                slots.append((loc, False, None))
+
+    if "tracks" in doc and doc["tracks"] is not None:
+        tracks = doc["tracks"]
+        if not isinstance(tracks, Mapping):
+            return f"{prefix}tracks must be a mapping of track name to row sequence"
+        for track_name, track_rows in tracks.items():
+            if track_rows is None:
+                continue
+            if not isinstance(track_rows, (list, tuple)):
+                return f"{prefix}tracks[{track_name!r}] must be a sequence of row mappings"
+            for idx, row in enumerate(track_rows):
+                if not isinstance(row, Mapping):
+                    return f"{prefix}tracks[{track_name!r}][{idx}] must be a mapping"
+                loc = f"{prefix}tracks[{track_name!r}][{idx}]"
+                if SCAN_CODE_DIGEST_FIELD in row and row[SCAN_CODE_DIGEST_FIELD] is not None:
+                    slots.append((loc, True, row[SCAN_CODE_DIGEST_FIELD]))
+                else:
+                    slots.append((loc, False, None))
+
+    if not prefix:
+        for gr_key in NESTED_GRAND_RANKING_KEYS:
+            if gr_key not in doc or doc[gr_key] is None:
+                continue
+            gr_doc = doc[gr_key]
+            if not isinstance(gr_doc, Mapping):
+                return f"{gr_key} must be a mapping"
+            if not gr_doc:
+                continue
+            err = _collect_digest_slots(gr_doc, prefix=f"{gr_key}.", slots=slots)
+            if err is not None:
+                return err
+
+    return None
 
 
 def _inspect_scan_code_digest(
@@ -238,38 +473,13 @@ def _inspect_scan_code_digest(
     if not isinstance(scan_payload, Mapping):
         return "INVALID", None, "Scan payload must be a mapping"
 
-    observed: list[tuple[str, Any]] = []
-    partial_collections: list[str] = []
+    slots: list[tuple[str, bool, Any]] = []
+    shape_err = _collect_digest_slots(scan_payload, prefix="", slots=slots)
+    if shape_err is not None:
+        return "INVALID", None, shape_err
 
-    if SCAN_CODE_DIGEST_FIELD in scan_payload:
-        observed.append(("top-level", scan_payload[SCAN_CODE_DIGEST_FIELD]))
-
-    for key in SCAN_ROW_COLLECTION_KEYS:
-        if key not in scan_payload:
-            continue
-        rows = scan_payload[key]
-        if rows is None:
-            continue
-        if not isinstance(rows, (list, tuple)):
-            return "INVALID", None, f"{key} must be a sequence of row mappings"
-        stamped_in_collection = 0
-        unstamped_in_collection = 0
-        for idx, row in enumerate(rows):
-            if not isinstance(row, Mapping):
-                return "INVALID", None, f"{key}[{idx}] must be a mapping"
-            if SCAN_CODE_DIGEST_FIELD in row:
-                observed.append((f"{key}[{idx}]", row[SCAN_CODE_DIGEST_FIELD]))
-                stamped_in_collection += 1
-            else:
-                unstamped_in_collection += 1
-        if stamped_in_collection > 0 and unstamped_in_collection > 0:
-            partial_collections.append(key)
-
-    if not observed or all(val is None for _, val in observed):
-        return "MISSING", None, f"Missing {SCAN_CODE_DIGEST_FIELD} on scan payload and rows"
-
-    for loc, val in observed:
-        if val is not None and not is_valid_sha256_hex(val):
+    for loc, present, val in slots:
+        if present and not is_valid_sha256_hex(val):
             return (
                 "INVALID",
                 None,
@@ -277,26 +487,19 @@ def _inspect_scan_code_digest(
                 "expected 64-char lowercase SHA-256 hex",
             )
 
-    null_locs = [loc for loc, val in observed if val is None]
-    if null_locs:
+    missing_locs = [loc for loc, present, _ in slots if not present]
+    if missing_locs:
+        sample = ", ".join(missing_locs[:5])
+        suffix = f" (+{len(missing_locs) - 5} more)" if len(missing_locs) > 5 else ""
         return (
-            "INCONSISTENT",
+            "MISSING",
             None,
-            f"Inconsistent {SCAN_CODE_DIGEST_FIELD}: null at {', '.join(null_locs)} "
-            "alongside stamped values",
+            f"Missing {SCAN_CODE_DIGEST_FIELD} at {sample}{suffix}",
         )
 
-    if partial_collections:
-        return (
-            "INCONSISTENT",
-            None,
-            f"Inconsistent {SCAN_CODE_DIGEST_FIELD}: partially stamped row collection(s): "
-            f"{', '.join(partial_collections)}",
-        )
-
-    distinct = list(dict.fromkeys(str(val) for _, val in observed))
+    distinct = list(dict.fromkeys(str(val) for _, _, val in slots))
     if len(distinct) > 1:
-        sample = ", ".join(f"{loc}={str(val)[:12]}" for loc, val in observed[:4])
+        sample = ", ".join(f"{loc}={str(val)[:12]}" for loc, _, val in slots[:4])
         return (
             "INCONSISTENT",
             None,
@@ -433,6 +636,18 @@ def load_and_compare_scan_artifact(
             ok=False,
             detail=f"Failed to read scan artifact {path}: {exc}",
         )
+    except UnicodeDecodeError as exc:
+        release_digest, _ = _resolve_expected_release_digest(
+            release_root=release_root,
+            expected_digest=expected_digest,
+        )
+        return ScanDigestComparison(
+            status="INVALID_SCAN_DIGEST",
+            scan_code_digest=None,
+            release_code_digest=release_digest,
+            ok=False,
+            detail=f"Invalid UTF-8 in scan artifact {path}: {exc}",
+        )
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -469,13 +684,16 @@ def load_and_compare_scan_artifact(
 __all__ = [
     "CHECKLIST_IDS",
     "DYNAMIC",
+    "GRAND_RANKING_ROW_COLLECTION_KEYS",
     "LEVERAGE",
     "LIVE",
     "MICRO",
+    "NESTED_GRAND_RANKING_KEYS",
     "RELEASE_MANIFEST_FILENAME",
     "SCAN_CODE_DIGEST_FIELD",
     "SCAN_ROW_COLLECTION_KEYS",
     "STAGES",
+    "SYMBOL_DECISION_COLLECTION_KEYS",
     "ChecklistItem",
     "Evidence",
     "InconsistentScanDigestError",
