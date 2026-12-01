@@ -5,6 +5,7 @@
 #
 #   live_release.sh [TEST_PATH_OR_NODE_ID...]   run the gates, then cut a stamped release
 #   live_release.sh --verify [RELEASE_DIR]      verify a release (default: the current one)
+#   live_release.sh --print-files-sha256 ROOT   print the release digest of ROOT/src
 #
 # A release is $HOME/tier0-live-releases/<UTC stamp>-<manifest digest prefix>/ and holds exactly
 # src/ and RELEASE_MANIFEST.sha256: one `sha256sum` line per file (checked with `sha256sum -c`)
@@ -18,9 +19,6 @@ set -euo pipefail
 
 RISK_PY_SHA256="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 MANIFEST_NAME="RELEASE_MANIFEST.sha256"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-RELEASES_ROOT="$HOME/tier0-live-releases"
-STAGE=""
 
 fail() {
   echo "live-release: REFUSED: $*" >&2
@@ -43,6 +41,22 @@ list_source_files() {
 hash_source_files() {
   list_source_files | xargs -r -d '\n' sha256sum
 }
+
+files_sha256() {
+  printf '%s\n' "$1" | sha256sum | cut -d' ' -f1
+}
+
+if [[ "${1:-}" == "--print-files-sha256" ]]; then
+  [[ "$#" -eq 2 && -n "$2" ]] || fail "usage: live_release.sh --print-files-sha256 ROOT"
+  CDPATH='' cd -- "$2/."
+  hashes="$(hash_source_files)"
+  files_sha256 "$hashes"
+  exit 0
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+RELEASES_ROOT="$HOME/tier0-live-releases"
+STAGE=""
 
 # Fails unless the directory holds exactly src/ and a manifest that matches every file under src/,
 # with no file added, removed or changed, and the pinned risk kernel.
@@ -121,7 +135,7 @@ cut_release() {
   [[ "$staged" == "$before" ]] || fail "the copied files are not the gate-verified files"
 
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  digest="$(printf '%s\n' "$staged" | sha256sum | cut -d' ' -f1)"
+  digest="$(files_sha256 "$staged")"
   {
     echo "# tier0-live-release v1"
     echo "# created_utc=$stamp"
