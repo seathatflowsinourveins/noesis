@@ -220,3 +220,39 @@ groups:
         annotations:
           summary: "Tier-0 LIVE Tier-1 extended-hours protective stop coverage below 100% ({{ $value | humanizePercentage }})"
           description: "Open live Tier-1 positions exist while extended-hours protective stop share coverage ratio is below 100%."
+
+  - name: tier0_sota_catalyst_alerts
+    interval: 30s
+    rules:
+      - alert: Tier0CatalystFeedStale
+        expr: max by (feed) (tier0_catalyst_feed_staleness_seconds) > 3600
+        for: 5m
+        labels:
+          severity: warning
+          category: catalyst_intelligence
+          lane: paper
+        annotations:
+          summary: "Tier-0 catalyst feed {{ $labels.feed }} staleness exceeded 3600s ({{ $value }}s)"
+          description: "Point-in-time catalyst feed {{ $labels.feed }} has not refreshed within 1 hour; inspect Dagster catalyst_schedule_asset."
+
+      - alert: Tier0CatalystScheduleEmpty
+        expr: absent(tier0_catalyst_events_total) or sum(tier0_catalyst_events_total) == 0
+        for: 5m
+        labels:
+          severity: warning
+          category: catalyst_intelligence
+          lane: paper
+        annotations:
+          summary: "Tier-0 catalyst schedule event count is absent or zero"
+          description: "No PIT catalyst events emitted on tier0_catalyst_events_total across the 6 catalyst categories."
+
+      - alert: Tier0CatalystLeverageCapDelevered
+        expr: min by (symbol) (tier0_catalyst_incentive_leverage_cap) < 1.0
+        for: 1m
+        labels:
+          severity: info
+          category: catalyst_intelligence
+          lane: paper
+        annotations:
+          summary: "Tier-0 catalyst pre-binary de-levering active on {{ $labels.symbol }} ({{ $value }}x)"
+          description: "PrePlannedCatalystFactorV1 lowered auto-leverage cap below 1.00x on {{ $labels.symbol }} ahead of a binary catalyst window."
