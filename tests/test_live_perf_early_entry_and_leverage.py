@@ -992,6 +992,29 @@ def test_status_and_fill_sync_on_supervisor_tick(
         assert any(error.items() <= record.__dict__.items() for record in caplog.records)
 
 
+def test_order_lookup_action_counts_only_against_order_family(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sim = _live_sim()
+    _, lane = _live_farm(tmp_path, sim)
+    path = "/v2/orders:by_client_order_id"
+    _respond(sim, f"{path}?client_order_id=cid-1", limit=1000, remaining=39)
+    gov = pf.resolve_effective_rpm_governor(lane)
+    obs = gov["broker_ratelimit_observation"]
+    assert (obs["method"], obs["path"], obs["route_family"]) == ("GET", path, "order_family")
+    assert (obs["limit"], obs["remaining"]) == (1000, 39)
+    assert lane.order_remaining_low and gov["rate_limit_tier_mismatch"]
+    assert gov["last_order_limit_mismatch"] == obs
+    assert "order_limit_mismatch" in caplog.text
+
+    caplog.clear()
+    _respond(sim, "/v2/clock:anything", limit=1000, remaining=999)
+    gov = pf.resolve_effective_rpm_governor(lane)
+    assert gov["last_trading_response"]["route_family"] == "non_order"
+    assert gov["broker_ratelimit_observation"] == obs and lane.order_remaining_low
+    assert "order_limit_mismatch" not in caplog.text
+
+
 def test_atomic_partial_headers_and_bounded_errors(tmp_path: pathlib.Path) -> None:
     sim = _live_sim()
     _, lane = _live_farm(tmp_path, sim)

@@ -4914,7 +4914,7 @@ class AlpacaPaperLane:
         def _tier0_capture_ratelimit_hook(resp: Any, *_args: Any, **_kwargs: Any) -> None:
             headers = resp.headers  # requests' CaseInsensitiveDict
             path = urlsplit(resp.request.url).path
-            resource = "/".join(path.split("/", 3)[:3])
+            resource = "/".join(path.split("/", 3)[:3]).split(":", 1)[0]
             order = resource in {"/v2/orders", "/v2/positions", "/v2/account"}
             now = datetime.now(UTC)
             obs = _TradingResponse(
