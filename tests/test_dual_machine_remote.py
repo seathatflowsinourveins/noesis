@@ -434,8 +434,13 @@ def test_wsl_cache_reclaim_uses_level1_pagecache_and_memavailable_guard() -> Non
     assert not re.search(r"(?<!%)%s", text)
 
 
-def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune() -> None:
-    """Workstation guard retains numbered pytest dirs, avoids venv sweep, prunes dangling only."""
+def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune(
+    tmp_path: Path,
+) -> None:
+    """Workstation guard blocks mount traversal, retains numbered pytest dirs, prunes dangling."""
+    import stat
+    import time
+
     raw = (REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service").read_bytes()
     assert b"\r\n" not in raw
     text = raw.decode("utf-8")
@@ -448,7 +453,11 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
     )
     assert 'readlink -f "$$d/pytest-current"' in pytest_line
     assert "-xdev" in pytest_line
+    assert "-mmin +10" in pytest_line
     assert '[ -e "$$p/.lock" ] || [ -e "$$p.lock" ]' in pytest_line
+    assert 'realpath -m -- "$$p"' in pytest_line
+    assert "findmnt -rn -o TARGET" in pytest_line
+    assert 'rm -rf --one-file-system -- "$$p"' in pytest_line
     numbered_part = pytest_line.split('name "pytest-[0-9]*"', 1)[1]
     assert "rm -rf" not in numbered_part
     assert "pytest_numbered_retained=" in numbered_part
@@ -467,15 +476,123 @@ def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune
     assert "-a" not in prune_lines[0]
     assert "--all" not in prune_lines[0]
 
+    # Behavioral regression: mounted subtree under garbage-* is never chmod'd or deleted,
+    # while aged unlocked garbage-* without mounts IS cleaned and fresh (<10m) is preserved.
+    if os.name != "nt" and shutil.which("bash") is not None:
+        m_cmd = re.search(r"/usr/bin/bash -c '(.*)'$", pytest_line)
+        assert m_cmd is not None
+        guard_script = m_cmd.group(1).replace("$$", "$")
+
+        scratch = tmp_path / "pytest-guard-probe"
+        scratch.mkdir()
+        mounted_dir = scratch / "garbage-mounted"
+        nested_mnt = mounted_dir / "mnt"
+        nested_mnt.mkdir(parents=True)
+        sentinel = nested_mnt / "sentinel.txt"
+        sentinel.write_text("do-not-touch", encoding="utf-8")
+        sentinel.chmod(0o444)
+
+        clean_old = scratch / "garbage-clean"
+        clean_old.mkdir()
+        fresh_dir = scratch / "garbage-fresh"
+        fresh_dir.mkdir()
+        locked_dir = scratch / "garbage-locked"
+        locked_dir.mkdir()
+        (locked_dir / ".lock").write_text("locked", encoding="utf-8")
+        old_ts = time.time() - 3 * 3600
+        for p in (mounted_dir, clean_old, locked_dir):
+            os.utime(p, (old_ts, old_ts))
+
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        fake_findmnt = fake_bin / "findmnt"
+        fake_findmnt.write_text(
+            f"#!/usr/bin/env bash\nprintf '%s\\n' '{nested_mnt.resolve()}'\n",
+            encoding="utf-8",
+        )
+        fake_findmnt.chmod(0o755)
+        patched_cmd = guard_script.replace('d="/tmp/pytest-of-$(id -un)"', f'd="{scratch}"')  # noqa: S108
+        env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+        res = subprocess.run(
+            ["/usr/bin/bash", "-c", patched_cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "pytest_garbage_pruned=1" in res.stdout
+        assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "do-not-touch"
+        assert stat.S_IMODE(sentinel.stat().st_mode) == 0o444
+        assert not clean_old.exists()
+        assert fresh_dir.is_dir()
+        assert locked_dir.is_dir()
+
+        # When unprivileged mount namespaces are enabled (WSL2 host / Linux CI), also verify
+        # against a real kernel tmpfs mount beneath garbage-* using real findmnt.
+        unshare_bin = shutil.which("unshare")
+        if unshare_bin is not None:
+            ns_probe = subprocess.run(
+                [
+                    unshare_bin,
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--propagation",
+                    "private",
+                    "/usr/bin/bash",
+                    "-c",
+                    "true",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ns_probe.returncode == 0:
+                real_root = tmp_path / "pytest-real-mount-probe"
+                real_root.mkdir()
+                real_cmd = guard_script.replace(
+                    'd="/tmp/pytest-of-$(id -un)"',
+                    f'd="{real_root}"',  # noqa: S108
+                )
+                ns_script = (
+                    f'set -euo pipefail; root="{real_root}"; '
+                    'mkdir -p "$root/garbage-mounted/mnt" "$root/garbage-clean"; '
+                    'mount -t tmpfs -o size=1m tmpfs "$root/garbage-mounted/mnt"; '
+                    'printf "mounted-sentinel" > "$root/garbage-mounted/mnt/sentinel.txt"; '
+                    'chmod 0444 "$root/garbage-mounted/mnt/sentinel.txt"; '
+                    'touch -d "3 hours ago" "$root/garbage-mounted" "$root/garbage-clean"; '
+                    f"{real_cmd}; "
+                    'test -f "$root/garbage-mounted/mnt/sentinel.txt"; '
+                    'test "$(stat -c %a "$root/garbage-mounted/mnt/sentinel.txt")" = "444"; '
+                    'test ! -e "$root/garbage-clean"; '
+                    'umount "$root/garbage-mounted/mnt"'
+                )
+                ns_res = subprocess.run(
+                    [
+                        unshare_bin,
+                        "--user",
+                        "--map-root-user",
+                        "--mount",
+                        "--propagation",
+                        "private",
+                        "/usr/bin/bash",
+                        "-c",
+                        ns_script,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                assert "pytest_garbage_pruned=1" in ns_res.stdout
+
 
 def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -> None:
-    """Non-live compute/UI systemd units align thread/DuckDB env vars to their cgroup quotas."""
+    """Non-live Python-runtime systemd units align thread/DuckDB env vars to cgroup quotas."""
     systemd_dir = REPO_ROOT / "docker" / "systemd"
-    specs: dict[str, tuple[str, str | None, bool]] = {
+    python_runtime_specs: dict[str, tuple[str, str, bool]] = {
         "tier0-compounding-loop.service": ("4", "2GB", True),
         "tier0-paper-farm-execution.service": ("2", "1GB", True),
         "tier0-early-mover-compound.service": ("2", "512MB", True),
-        "tier0-duckdb-ui.service": ("2", None, True),
         "tier0-marimo-workbench.service": ("2", "512MB", False),
     }
     native_thread_keys = (
@@ -490,7 +607,7 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
         "TOKIO_WORKER_THREADS",
     )
 
-    for unit_name, (threads, mem_limit, is_system_unit) in specs.items():
+    for unit_name, (threads, mem_limit, is_system_unit) in python_runtime_specs.items():
         raw = (systemd_dir / unit_name).read_bytes()
         assert b"\r\n" not in raw, unit_name
         text = raw.decode("utf-8")
@@ -507,18 +624,11 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
                 f"{unit_name} ExecStart must re-export {key}={threads} after login profile"
             )
 
-        if mem_limit is not None:
-            assert env_map.get("TIER0_DUCKDB_THREADS") == threads, unit_name
-            assert f"TIER0_DUCKDB_THREADS={threads}" in exec_start, unit_name
-            assert env_map.get("TIER0_DUCKDB_MEMORY_LIMIT") == mem_limit, unit_name
-            assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_start
-            assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_start, unit_name
-        else:
-            # DuckDB UI launcher hard-codes DuckDB settings outside the repo; emit zero dead vars.
-            assert "TIER0_DUCKDB_THREADS" not in text, unit_name
-            assert "TIER0_DUCKDB_MEMORY_LIMIT" not in text, unit_name
-            assert "DUCKDB_TEMP_DIRECTORY" not in text, unit_name
-
+        assert env_map.get("TIER0_DUCKDB_THREADS") == threads, unit_name
+        assert f"TIER0_DUCKDB_THREADS={threads}" in exec_start, unit_name
+        assert env_map.get("TIER0_DUCKDB_MEMORY_LIMIT") == mem_limit, unit_name
+        assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_start
+        assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_start, unit_name
         assert "/root" not in text, f"{unit_name} must never reference /root"
         if is_system_unit:
             assert "User=sota" in text, unit_name
@@ -540,6 +650,21 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
                 assert f"{extra_key}={threads}" in exec_post, extra_key
             assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_post
             assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_post
+
+    # DuckDB UI launcher uses stdlib + standalone DuckDB CLI; must not export unused runtime vars.
+    duckdb_ui_text = (systemd_dir / "tier0-duckdb-ui.service").read_text(encoding="utf-8")
+    for unused_key in (
+        "NUMEXPR_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "RAYON_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "TOKIO_WORKER_THREADS",
+        "TIER0_DUCKDB_THREADS",
+        "TIER0_DUCKDB_MEMORY_LIMIT",
+        "DUCKDB_TEMP_DIRECTORY",
+    ):
+        assert unused_key not in duckdb_ui_text, unused_key
 
 
 def test_marimo_scratchpad_enforces_bounded_duckdb_config(
@@ -614,7 +739,7 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     assert callable(build_duckdb_config)
     assert callable(query_cell)
 
-    # Verify thread clamping (1..4, default 2) & memory_limit sanitization (-1, 0, 8GB -> 512MB).
+    # Verify thread clamping (1..4, default 2) & ASCII-only memory_limit sanitization.
     tmp_a = tmp_path / "duckdb-tmp-a"
     assert build_duckdb_config({"DUCKDB_TEMP_DIRECTORY": str(tmp_a)}) == {
         "enable_external_access": False,
@@ -624,7 +749,17 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     }
     assert tmp_a.is_dir()
 
-    for bad_limit in ("-1", "0", "0MB", "10MB", "8GB", "3GiB", "unlimited", "not-a-size"):
+    for bad_limit in (
+        "-1",
+        "0",
+        "0MB",
+        "10MB",
+        "8GB",
+        "3GiB",
+        "unlimited",
+        "not-a-size",
+        "\uff16\uff14MB",
+    ):
         sanitized = build_duckdb_config(
             {"TIER0_DUCKDB_MEMORY_LIMIT": bad_limit, "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
         )
@@ -648,6 +783,12 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
         ]
         == 1
     )
+    assert (
+        build_duckdb_config(
+            {"TIER0_DUCKDB_THREADS": "\uff13", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
+        )["threads"]
+        == 2
+    )
 
     # Exercise the ACTUAL production query cell end-to-end with bounded & sentinel env overrides.
     tmp_live = tmp_path / "duckdb-tmp-live"
@@ -656,7 +797,8 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_live))
     settings_sql = (
         "SELECT current_setting('threads') AS t, current_setting('memory_limit') AS m, "
-        "current_setting('temp_directory') AS d, current_setting('enable_external_access') AS e"
+        "current_setting('temp_directory') AS d, current_setting('enable_external_access') AS e, "
+        "current_setting('access_mode') AS am, current_setting('lock_configuration') AS lc"
     )
     query_cell(
         build_duckdb_config,
@@ -672,9 +814,11 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     assert "244" in row["m"][0] or "256" in row["m"][0]
     assert row["d"] == [str(tmp_live)]
     assert row["e"] == [False]
+    assert row["am"] == ["read_only"]
+    assert row["lc"] == [True]
 
-    # Standalone sentinel overrides (-1 and 8GB) stay bounded at 512MB (~488.2 MiB) in query cell.
-    for sentinel in ("-1", "8GB"):
+    # Standalone sentinel & full-width Unicode overrides (-1, 8GB, ６４MB) stay bounded at 512MB.
+    for sentinel in ("-1", "8GB", "\uff16\uff14MB"):
         monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", sentinel)
         query_cell(
             build_duckdb_config,
@@ -684,8 +828,11 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
             _FakeControl(settings_sql),
             mod_ui_dir,
         )
-        eff_mem = captured_tables[-1].to_pydict()["m"][0]
+        r = captured_tables[-1].to_pydict()
+        eff_mem = r["m"][0]
         assert "488" in eff_mem or "512" in eff_mem, (sentinel, eff_mem)
+        assert r["am"] == ["read_only"]
+        assert r["lc"] == [True]
 
     # Non-SELECT statement is blocked by the query cell guard.
     with pytest.raises(RuntimeError, match="Enter one SELECT or SHOW query"):

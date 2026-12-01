@@ -18,7 +18,10 @@ def _():
     import duckdb
     import marimo as mo  # ty: ignore[import-not-found]
 
-    _mem_re = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib)\s*$", re.IGNORECASE)
+    _mem_re = re.compile(
+        r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(b|kb|kib|mb|mib|gb|gib)\s*$",
+        re.IGNORECASE | re.ASCII,
+    )
     _unit_specs = {
         "b": (1, "B"),
         "kb": (1_000, "KB"),
@@ -35,21 +38,19 @@ def _():
         match = _mem_re.fullmatch(raw)
         if match is None:
             return "512MB"
-        amount = float(match.group(1))
+        num_str = match.group(1)
+        amount = float(num_str)
         scale, canonical_unit = _unit_specs[match.group(2).lower()]
         total_bytes = amount * scale
         if total_bytes < _min_mem_bytes or total_bytes > _max_mem_bytes:
             return "512MB"
-        return f"{match.group(1)}{canonical_unit}"
+        return f"{num_str}{canonical_unit}"
 
     def build_duckdb_config(env: Mapping[str, str] | None = None) -> dict[str, str | int | bool]:
         """Build bounded, read-only-safe DuckDB config from environment."""
         source = os.environ if env is None else env
         raw_threads = source.get("TIER0_DUCKDB_THREADS", "2").strip()
-        try:
-            threads = int(raw_threads)
-        except ValueError:
-            threads = 2
+        threads = int(raw_threads) if raw_threads.isascii() and raw_threads.isdigit() else 2
         threads = max(1, min(threads, 4))
         memory_limit = _sanitize_memory_limit(source.get("TIER0_DUCKDB_MEMORY_LIMIT", ""))
         raw_temp_dir = source.get("DUCKDB_TEMP_DIRECTORY", "").strip()
