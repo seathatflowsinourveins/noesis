@@ -636,6 +636,7 @@ def test_duckdb_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     for key in ("TIER0_DUCKDB_THREADS", "TIER0_DUCKDB_MEMORY_LIMIT", "DUCKDB_TEMP_DIRECTORY"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     spill = tmp_path / ".cache" / "duckdb-tmp"
     assert res.duckdb_runtime_config() == {
         "threads": 4,
@@ -644,10 +645,87 @@ def test_duckdb_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "preserve_insertion_order": False,
     }
     assert spill.is_dir()
+    assert res.duckdb_runtime_config(default_threads=99)["threads"] == 16
+    assert res.duckdb_runtime_config(default_threads=0)["threads"] == 1
     monkeypatch.setenv("TIER0_DUCKDB_THREADS", "-1")
     assert res.duckdb_runtime_config()["threads"] == 1
     monkeypatch.setenv("TIER0_DUCKDB_THREADS", "invalid")
     assert res.duckdb_runtime_config(default_threads=3)["threads"] == 3
+    assert res.duckdb_runtime_config(default_threads=99)["threads"] == 16
+
+
+@pytest.mark.parametrize("value, expected", [(None, 4), ("-1", 4), ("0", 4), ("2", 2), ("100", 16)])
+def test_study_thread_count(value: str | None, expected: int) -> None:
+    assert res.study_thread_count(value) == expected
+
+
+def test_shared_duckdb_evidence_readers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts.run_h114_prewall_study import _read_disk_z_calibration_audit
+
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+    cfg = res.duckdb_runtime_config(preserve_insertion_order=True)
+    manifests = tmp_path / "manifests"
+    audit = manifests / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    audit.parent.mkdir(parents=True)
+    cal = manifests / "historical_extreme_mover_calibration.duckdb"
+    with duckdb.connect(cal, config=dict(cfg)) as db:
+        db.execute("""CREATE TABLE per_symbol_min_trailing AS SELECT 'NVDA' AS symbol,
+            'A' AS category, 'B' AS archetype, 'LONG' AS preferred_side, 1 AS natr_pct,
+            2 AS rth_min_trailing_pct, 2 AS premarket_min_trailing_pct,
+            2 AS afterhours_min_trailing_pct, 2 AS overnight_min_trailing_pct""")
+    with duckdb.connect(audit, config=dict(cfg)) as db:
+        db.execute("CREATE TABLE evidence(i INT)")
+
+    with duckdb.connect(cal, read_only=True, config=dict(cfg)):
+        assert e2e.load_per_symbol_trailing_and_catalog(tmp_path)["NVDA"]["in_calibrated_27"]
+        assert _read_disk_z_calibration_audit(cal)["latest_per_symbol_min_trailing_rows"] == 1
+    with duckdb.connect(audit, read_only=True, config=dict(cfg)):
+        links = e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
+        assert links["sim_prewall_audit_duckdb"]["tables"] == ["evidence"]
+
+    # With an incompatible external reader the error must reach the caller, not become no evidence.
+    with duckdb.connect(cal, read_only=True, config=dict(res.duckdb_runtime_config())):
+        with pytest.raises(duckdb.ConnectionException, match="different configuration"):
+            _read_disk_z_calibration_audit(cal)
+        with pytest.raises(duckdb.ConnectionException, match="different configuration"):
+            e2e.load_per_symbol_trailing_and_catalog(tmp_path)
+    with (
+        duckdb.connect(audit, read_only=True, config=dict(res.duckdb_runtime_config())),
+        pytest.raises(duckdb.ConnectionException, match="different configuration"),
+    ):
+        e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
+
+
+def test_uncreatable_spill_directory_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audit = tmp_path / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    audit.parent.mkdir(parents=True)
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+    with duckdb.connect(audit, config=dict(res.duckdb_runtime_config())) as db:
+        db.execute("CREATE TABLE evidence(i INT)")
+    invalid = audit / "not-a-directory"
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(invalid))
+    with pytest.raises(OSError) as exc:
+        e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={})
+    assert exc.value.filename == str(invalid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX directory permissions")
+def test_existing_unwritable_spill_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spill = tmp_path / "spill"
+    spill.mkdir(mode=0o500)
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(spill))
+    try:
+        if os.access(spill, os.W_OK):
+            pytest.skip("effective user bypasses directory write permissions")
+        with pytest.raises(PermissionError) as exc:
+            res.duckdb_runtime_config()
+        assert exc.value.filename == str(spill)
+    finally:
+        spill.chmod(0o700)
 
 
 @pytest.mark.parametrize("read_only", [False, True])
@@ -734,22 +812,70 @@ PIPELINES = [
 )
 def test_compute_call_contract(path: str) -> None:
     tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    streaming_plans = {
+        "build_persymbol_e2e_manifest": 4,
+        "build_persymbol_mtf_playback_manifest": 2,
+    }
+    expected_collects = streaming_plans.get(Path(path).stem)
+    collects = 0
     for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
         name = ast.unparse(call.func)
         kwargs = {kw.arg: kw.value for kw in call.keywords}
         where = f"{path}:{call.lineno}"
         if name == "duckdb.connect":
-            assert "config" in kwargs and not isinstance(
-                kwargs["config"], (ast.Dict, ast.Constant)
+            config = kwargs["config"]
+            if isinstance(config, ast.Call) and ast.unparse(config.func) == "dict":
+                assert len(config.args) == 1 and not config.keywords, where
+                config = config.args[0]
+            if isinstance(config, ast.Name):
+                # The calibration writer narrows the threads in its local config before opening.
+                scope: ast.AST = call
+                while not isinstance(scope, ast.FunctionDef):
+                    scope = parents[scope]
+                assignments = [
+                    node.value
+                    for node in ast.walk(scope)
+                    if isinstance(node, ast.Assign)
+                    and node.lineno < call.lineno
+                    and any(isinstance(t, ast.Name) and t.id == config.id for t in node.targets)
+                ]
+                assert len(assignments) == 1, where
+                config = assignments[0]
+            assert isinstance(config, ast.Call) and ast.unparse(config.func) in (
+                "duckdb_runtime_config",
+                "res.duckdb_runtime_config",
             ), where
         elif name == "ProcessPoolExecutor":
             assert (
                 ast.unparse(kwargs["initializer"]) == "research.configure_worker_thread_limits"
             ), where
+            pool_item = parents[call]
+            assert isinstance(pool_item, ast.withitem), where
+            owner = parents[pool_item]
+            assert isinstance(owner, ast.With), where
+            before = owner.items[: owner.items.index(pool_item)]
+            assert any(
+                ast.unparse(item.context_expr) == "research.study_pool_environment()"
+                for item in before
+            ), where
+        elif (
+            expected_collects is not None
+            and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "collect"
+        ):
+            assert ast.literal_eval(kwargs["engine"]) == "streaming", where
+            collects += 1
         elif (
             name == "os.environ.get"
             and call.args
             and isinstance(call.args[0], ast.Constant)
             and call.args[0].value in ("TIER0_LGBM_THREADS", "TIER0_CATBOOST_THREAD_COUNT")
         ):
-            assert ast.literal_eval(call.args[1]) == "4", where
+            parent = parents[call]
+            assert (
+                isinstance(parent, ast.Call)
+                and ast.unparse(parent.func) == "res.study_thread_count"
+            ), where
+    if expected_collects is not None:
+        assert collects == expected_collects, path

@@ -584,55 +584,54 @@ def _read_disk_z_calibration_audit(db_path: Path = DEFAULT_CALIBRATION_DB_PATH) 
     """Read-only metadata check of Disk-Z calibration DuckDB (never used as pre-wall inputs)."""
     if not db_path.is_file():
         return {"available": False, "path": str(db_path)}
-    try:
-        with duckdb.connect(
-            str(db_path), read_only=True, config=dict(res.duckdb_runtime_config())
-        ) as con:
-            tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-            mt_tbl = (
-                "latest_per_symbol_min_trailing"
-                if "latest_per_symbol_min_trailing" in tables
-                else "per_symbol_min_trailing"
-            )
-            ind_tbl = (
-                "latest_per_symbol_indicator_profiles"
-                if "latest_per_symbol_indicator_profiles" in tables
-                else (
-                    "per_symbol_indicator_profiles"
-                    if "per_symbol_indicator_profiles" in tables
-                    else None
-                )
-            )
-            mt_row = (
-                con.execute(f"SELECT COUNT(*) FROM {mt_tbl}").fetchone()  # noqa: S608
-                if mt_tbl in tables
+    with duckdb.connect(
+        str(db_path),
+        read_only=True,
+        config=dict(res.duckdb_runtime_config(preserve_insertion_order=True)),
+    ) as con:
+        tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+        mt_tbl = (
+            "latest_per_symbol_min_trailing"
+            if "latest_per_symbol_min_trailing" in tables
+            else "per_symbol_min_trailing"
+        )
+        ind_tbl = (
+            "latest_per_symbol_indicator_profiles"
+            if "latest_per_symbol_indicator_profiles" in tables
+            else (
+                "per_symbol_indicator_profiles"
+                if "per_symbol_indicator_profiles" in tables
                 else None
             )
-            mt_cnt = int(mt_row[0]) if mt_row and mt_row[0] is not None else 0
-            ind_row = (
-                con.execute(f"SELECT COUNT(*) FROM {ind_tbl}").fetchone()  # noqa: S608
-                if ind_tbl is not None
-                else None
-            )
-            ind_cnt = int(ind_row[0]) if ind_row and ind_row[0] is not None else 0
-            snap_seq = None
-            if "calibration_runs" in tables:
-                row = con.execute("SELECT MAX(snapshot_seq) FROM calibration_runs").fetchone()
-                snap_seq = int(row[0]) if row and row[0] is not None else None
-        return {
-            "available": True,
-            "path": str(db_path),
-            "used_for_prewall_backtest": False,
-            "latest_snapshot_seq": snap_seq,
-            "latest_per_symbol_min_trailing_rows": mt_cnt,
-            "latest_per_symbol_indicator_profiles_rows": ind_cnt,
-            "has_append_only_latest_views": (
-                "latest_per_symbol_min_trailing" in tables
-                and "latest_per_symbol_indicator_profiles" in tables
-            ),
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {"available": False, "path": str(db_path), "error": f"{type(exc).__name__}: {exc}"}
+        )
+        mt_row = (
+            con.execute(f"SELECT COUNT(*) FROM {mt_tbl}").fetchone()  # noqa: S608
+            if mt_tbl in tables
+            else None
+        )
+        mt_cnt = int(mt_row[0]) if mt_row and mt_row[0] is not None else 0
+        ind_row = (
+            con.execute(f"SELECT COUNT(*) FROM {ind_tbl}").fetchone()  # noqa: S608
+            if ind_tbl is not None
+            else None
+        )
+        ind_cnt = int(ind_row[0]) if ind_row and ind_row[0] is not None else 0
+        snap_seq = None
+        if "calibration_runs" in tables:
+            row = con.execute("SELECT MAX(snapshot_seq) FROM calibration_runs").fetchone()
+            snap_seq = int(row[0]) if row and row[0] is not None else None
+    return {
+        "available": True,
+        "path": str(db_path),
+        "used_for_prewall_backtest": False,
+        "latest_snapshot_seq": snap_seq,
+        "latest_per_symbol_min_trailing_rows": mt_cnt,
+        "latest_per_symbol_indicator_profiles_rows": ind_cnt,
+        "has_append_only_latest_views": (
+            "latest_per_symbol_min_trailing" in tables
+            and "latest_per_symbol_indicator_profiles" in tables
+        ),
+    }
 
 
 def _extract_sim_modules_diagnostics(modules: Sequence[Any]) -> dict[str, Any]:

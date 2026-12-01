@@ -493,7 +493,8 @@ def calibrate_preholdout(tuning_df: pl.DataFrame, *, stage_dir: Path = STAGE) ->
     cb_tr.fit(x_all[:i_tr], y_ret[:i_tr])
 
     val_pred_lgb = np.asarray(lgb_tr.predict(x_all[i_cal:]), dtype=float)
-    val_pred_cb = np.asarray(cb_tr.predict(x_all[i_cal:]), dtype=float)
+    cb_threads = disc._env_positive_int("TIER0_CATBOOST_THREAD_COUNT", 2, max_val=2)
+    val_pred_cb = np.asarray(cb_tr.predict(x_all[i_cal:], thread_count=cb_threads), dtype=float)
     val_score = 0.5 * (val_pred_lgb + val_pred_cb)
     val_disagree = np.abs(val_pred_lgb - val_pred_cb)
     val_ret = y_ret[i_cal:]
@@ -677,8 +678,10 @@ def _score_candidates_with_frozen_meta(
     booster = lgb.Booster(model_file=str(lgb_path))
     cb_model = CatBoostRegressor()
     cb_model.load_model(str(cb_path))
-    p_lgb = np.asarray(booster.predict(x_mat), dtype=float).reshape(-1)
-    p_cb = np.asarray(cb_model.predict(x_mat), dtype=float).reshape(-1)
+    lgb_threads = disc._env_positive_int("TIER0_LGBM_THREADS", 2, max_val=2)
+    cb_threads = disc._env_positive_int("TIER0_CATBOOST_THREAD_COUNT", 2, max_val=2)
+    p_lgb = np.asarray(booster.predict(x_mat, num_threads=lgb_threads), dtype=float).reshape(-1)
+    p_cb = np.asarray(cb_model.predict(x_mat, thread_count=cb_threads), dtype=float).reshape(-1)
     return 0.5 * (p_lgb + p_cb), np.abs(p_lgb - p_cb)
 
 

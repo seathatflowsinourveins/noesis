@@ -220,8 +220,8 @@ def fit_h112_deconfounded_conformal_model(
     import shap
     from catboost import CatBoostRegressor
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
-    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "4"))
+    lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
+    cb_threads = res.study_thread_count(os.environ.get("TIER0_CATBOOST_THREAD_COUNT"))
 
     elig_col = "h112_long_eligible" if leg == "LONG" else "h112_short_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("resid3_bps").is_not_null()).sort(

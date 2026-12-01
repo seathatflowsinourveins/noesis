@@ -16,6 +16,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from statistics import NormalDist
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -46,16 +47,32 @@ def duckdb_runtime_config(
     temp_dir = Path(
         os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip() or Path.home() / ".cache" / "duckdb-tmp"
     )
-    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=temp_dir, prefix="duckdb-spill-probe-") as probe:
+            probe.write(b"\0")
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"Cannot use DuckDB spill directory: {exc.strerror}", str(temp_dir)
+        ) from exc
     return {
         "threads": disc._env_positive_int(
-            "TIER0_DUCKDB_THREADS", max(1, default_threads), max_val=16
+            "TIER0_DUCKDB_THREADS", min(16, max(1, default_threads)), max_val=16
         ),
         "memory_limit": os.environ.get("TIER0_DUCKDB_MEMORY_LIMIT", "").strip()
         or default_memory_limit,
         "temp_directory": str(temp_dir),
         "preserve_insertion_order": preserve_insertion_order,
     }
+
+
+def study_thread_count(value: str | int | None) -> int:
+    """Interpret model/env settings without passing an all-core sentinel to a GBDT runtime."""
+    try:
+        count = int(value) if value is not None else 4
+    except ValueError:
+        return 4
+    return min(count, 16) if count > 0 else 4
 
 
 _WORKER_THREAD_VARS = (
@@ -1364,7 +1381,9 @@ def run_starred_frontier_landscape_benchmark(
         import duckdb
 
         with duckdb.connect(
-            str(cal_db), read_only=True, config=dict(duckdb_runtime_config())
+            str(cal_db),
+            read_only=True,
+            config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
         ) as con:
             duckdb_rows_scanned = len(con.execute(sql_safe_res["normalized_sql"]).fetchall())
 

@@ -757,7 +757,8 @@ def decisions(
 
     x_mat = cands.select(META_FEATURES).to_numpy().astype(float)
     booster = lgb.Booster(model_file=str(stage_dir / "meta_lgbm.txt"))
-    scores = np.asarray(booster.predict(x_mat), dtype=float).reshape(-1)
+    lgb_threads = disc._env_positive_int("TIER0_LGBM_THREADS", 2, max_val=2)
+    scores = np.asarray(booster.predict(x_mat, num_threads=lgb_threads), dtype=float).reshape(-1)
     meta_thr = float(meta_cfg["meta_threshold"])
     mtf_min = float(meta_cfg["mtf_sync_min"])
     watch_syms = set(meta_cfg.get("adverse_selection_watch_symbols") or ())

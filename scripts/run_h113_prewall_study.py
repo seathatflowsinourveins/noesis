@@ -254,7 +254,7 @@ def run_chernozhukov_plr_dml(
     """
     import lightgbm as lgb
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
+    lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
     elig_col = "h112_long_eligible" if leg == "LONG" else "h112_short_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("fwd3_oc_bps").is_not_null()).sort(
         ["trade_date", "symbol"]
@@ -423,8 +423,8 @@ def fit_h113_dml_conformal_model(
     import shap
     from catboost import CatBoostRegressor
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
-    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "4"))
+    lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
+    cb_threads = res.study_thread_count(os.environ.get("TIER0_CATBOOST_THREAD_COUNT"))
 
     leg = str(dml_bundle["leg"])
     sub: pl.DataFrame = dml_bundle["tuning_eligible_with_dml"].sort(["trade_date", "symbol"])

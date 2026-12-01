@@ -943,84 +943,81 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
     cal_loaded = False
     cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
     if cal_db.is_file():
-        try:
-            with duckdb.connect(
-                str(cal_db),
-                read_only=True,
-                config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
-            ) as con:
-                tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
-                mt_source = (
-                    "latest_per_symbol_min_trailing"
-                    if "latest_per_symbol_min_trailing" in tables
-                    else "per_symbol_min_trailing"
+        with duckdb.connect(
+            str(cal_db),
+            read_only=True,
+            config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+        ) as con:
+            tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
+            mt_source = (
+                "latest_per_symbol_min_trailing"
+                if "latest_per_symbol_min_trailing" in tables
+                else "per_symbol_min_trailing"
+            )
+            q_rows = con.execute(
+                f"""
+                SELECT symbol, category, archetype, preferred_side, natr_pct,
+                       rth_min_trailing_pct, premarket_min_trailing_pct,
+                       afterhours_min_trailing_pct, overnight_min_trailing_pct
+                FROM {mt_source}
+                """  # noqa: S608 - fixed allowlisted view/table name
+            ).fetchall()
+            ind_rows: list[tuple[Any, ...]] = []
+            ind_source = (
+                "latest_per_symbol_indicator_profiles"
+                if "latest_per_symbol_indicator_profiles" in tables
+                else (
+                    "per_symbol_indicator_profiles"
+                    if "per_symbol_indicator_profiles" in tables
+                    else None
                 )
-                q_rows = con.execute(
+            )
+            if ind_source is not None:
+                ind_rows = con.execute(
                     f"""
-                    SELECT symbol, category, archetype, preferred_side, natr_pct,
-                           rth_min_trailing_pct, premarket_min_trailing_pct,
-                           afterhours_min_trailing_pct, overnight_min_trailing_pct
-                    FROM {mt_source}
+                    SELECT symbol, primary_bar_interval, confirmation_bar_interval,
+                           atr_period, rvol_window_bars, r_lock_preset,
+                           min_reentry_lock_tier, reentry_cooldown_secs,
+                           rth_min_trailing_pct, adaptive_breakeven_trigger_pct,
+                           fast_sell_non_noise_reversal_pct, spread_bps, ultra_liquid_tier
+                    FROM {ind_source}
                     """  # noqa: S608 - fixed allowlisted view/table name
                 ).fetchall()
-                ind_rows: list[tuple[Any, ...]] = []
-                ind_source = (
-                    "latest_per_symbol_indicator_profiles"
-                    if "latest_per_symbol_indicator_profiles" in tables
-                    else (
-                        "per_symbol_indicator_profiles"
-                        if "per_symbol_indicator_profiles" in tables
-                        else None
-                    )
-                )
-                if ind_source is not None:
-                    ind_rows = con.execute(
-                        f"""
-                        SELECT symbol, primary_bar_interval, confirmation_bar_interval,
-                               atr_period, rvol_window_bars, r_lock_preset,
-                               min_reentry_lock_tier, reentry_cooldown_secs,
-                               rth_min_trailing_pct, adaptive_breakeven_trigger_pct,
-                               fast_sell_non_noise_reversal_pct, spread_bps, ultra_liquid_tier
-                        FROM {ind_source}
-                        """  # noqa: S608 - fixed allowlisted view/table name
-                    ).fetchall()
-            for row in q_rows:
-                sym = str(row[0] or "").strip().upper()
-                if not sym or is_crypto_symbol(sym):
-                    continue
-                rec = _entry(sym)
-                rec["category"] = str(row[1]) if row[1] is not None else None
-                rec["archetype"] = str(row[2]) if row[2] is not None else None
-                rec["preferred_side"] = str(row[3]) if row[3] is not None else None
-                rec["raw_natr_pct"] = _clean_float(row[4], 12)
-                rec["natr_pct"] = _clean_float(row[4], 6)
-                rec["rth_min_trailing_pct"] = _clean_float(row[5], 6)
-                rec["premarket_min_trailing_pct"] = _clean_float(row[6], 6)
-                rec["afterhours_min_trailing_pct"] = _clean_float(row[7], 6)
-                rec["overnight_min_trailing_pct"] = _clean_float(row[8], 6)
-                rec["in_calibrated_27"] = True
-            for irow in ind_rows:
-                sym = str(irow[0] or "").strip().upper()
-                if not sym or is_crypto_symbol(sym):
-                    continue
-                rec = _entry(sym)
-                rec["indicator_interval_profile"] = {
-                    "primary_bar_interval": str(irow[1]) if irow[1] is not None else "1m",
-                    "confirmation_bar_interval": str(irow[2]) if irow[2] is not None else "5m",
-                    "atr_period": _clean_int(irow[3]),
-                    "rvol_window_bars": _clean_int(irow[4]),
-                    "r_lock_preset": str(irow[5]) if irow[5] is not None else None,
-                    "min_reentry_lock_tier": _clean_int(irow[6]),
-                    "reentry_cooldown_secs": _clean_int(irow[7]),
-                    "rth_min_trailing_pct": _clean_float(irow[8], 6),
-                    "adaptive_breakeven_trigger_pct": _clean_float(irow[9], 6),
-                    "fast_sell_non_noise_reversal_pct": _clean_float(irow[10], 6),
-                    "spread_bps": _clean_float(irow[11], 4),
-                    "ultra_liquid_tier": bool(irow[12]) if irow[12] is not None else False,
-                }
-            cal_loaded = len(q_rows) > 0
-        except Exception:  # noqa: BLE001
-            cal_loaded = False
+        for row in q_rows:
+            sym = str(row[0] or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            rec = _entry(sym)
+            rec["category"] = str(row[1]) if row[1] is not None else None
+            rec["archetype"] = str(row[2]) if row[2] is not None else None
+            rec["preferred_side"] = str(row[3]) if row[3] is not None else None
+            rec["raw_natr_pct"] = _clean_float(row[4], 12)
+            rec["natr_pct"] = _clean_float(row[4], 6)
+            rec["rth_min_trailing_pct"] = _clean_float(row[5], 6)
+            rec["premarket_min_trailing_pct"] = _clean_float(row[6], 6)
+            rec["afterhours_min_trailing_pct"] = _clean_float(row[7], 6)
+            rec["overnight_min_trailing_pct"] = _clean_float(row[8], 6)
+            rec["in_calibrated_27"] = True
+        for irow in ind_rows:
+            sym = str(irow[0] or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            rec = _entry(sym)
+            rec["indicator_interval_profile"] = {
+                "primary_bar_interval": str(irow[1]) if irow[1] is not None else "1m",
+                "confirmation_bar_interval": str(irow[2]) if irow[2] is not None else "5m",
+                "atr_period": _clean_int(irow[3]),
+                "rvol_window_bars": _clean_int(irow[4]),
+                "r_lock_preset": str(irow[5]) if irow[5] is not None else None,
+                "min_reentry_lock_tier": _clean_int(irow[6]),
+                "reentry_cooldown_secs": _clean_int(irow[7]),
+                "rth_min_trailing_pct": _clean_float(irow[8], 6),
+                "adaptive_breakeven_trigger_pct": _clean_float(irow[9], 6),
+                "fast_sell_non_noise_reversal_pct": _clean_float(irow[10], 6),
+                "spread_bps": _clean_float(irow[11], 4),
+                "ultra_liquid_tier": bool(irow[12]) if irow[12] is not None else False,
+            }
+        cal_loaded = len(q_rows) > 0
 
     if not cal_loaded:
         cal_json = _load_first_json(
@@ -1112,140 +1109,135 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         db_path = manifests / db_name
         if not db_path.is_file():
             continue
-        try:
-            with duckdb.connect(
-                str(db_path),
-                read_only=True,
-                config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
-            ) as con:
-                tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
-                if "paper_tca_fills" in tables:
-                    cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
-                    acct_sel = "account" if "account" in cols else f"'{lane_num}' AS account"
-                    oid_sel = (
-                        "broker_order_id"
-                        if "broker_order_id" in cols
-                        else "CAST(rowid AS VARCHAR) AS broker_order_id"
+        with duckdb.connect(
+            str(db_path),
+            read_only=True,
+            config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+        ) as con:
+            tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+            if "paper_tca_fills" in tables:
+                cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
+                acct_sel = "account" if "account" in cols else f"'{lane_num}' AS account"
+                oid_sel = (
+                    "broker_order_id"
+                    if "broker_order_id" in cols
+                    else "CAST(rowid AS VARCHAR) AS broker_order_id"
+                )
+                qty_sel = "filled_qty" if "filled_qty" in cols else "1.0 AS filled_qty"
+                px_sel = "fill_price" if "fill_price" in cols else "0.0 AS fill_price"
+                exec_sel = "execution_bps" if "execution_bps" in cols else "0.0 AS execution_bps"
+                delay_sel = "delay_bps" if "delay_bps" in cols else "0.0 AS delay_bps"
+                raw_fills = con.execute(
+                    f"""
+                    SELECT upper(symbol) AS sym,
+                           {acct_sel},
+                           {oid_sel},
+                           {qty_sel},
+                           {px_sel},
+                           implementation_shortfall_bps,
+                           markout_60s_bps,
+                           total_net_cost_bps,
+                           COALESCE(commission_usd, 0.0) AS comm_usd,
+                           COALESCE(borrow_fee_usd, 0.0) AS borrow_usd,
+                           {exec_sel},
+                           {delay_sel},
+                           ts_utc
+                    FROM paper_tca_fills
+                    WHERE symbol IS NOT NULL AND trim(symbol) <> ''
+                    """  # noqa: S608 - fixed allowlisted column names
+                ).fetchall()
+                for row in raw_fills:
+                    sym = str(row[0] or "").strip().upper()
+                    if not sym or is_crypto_symbol(sym):
+                        continue
+                    is_val = _clean_float(row[5], 6)
+                    if is_val is None:
+                        continue
+                    cur = agg.setdefault(
+                        sym,
+                        {
+                            "symbol": sym,
+                            "lanes": set(),
+                            "is_vals": [],
+                            "mk60_vals": [],
+                            "net_vals": [],
+                            "fill_details": [],
+                            "total_commission_usd": 0.0,
+                            "total_borrow_fee_usd": 0.0,
+                            "first_fill_utc": None,
+                            "last_fill_utc": None,
+                        },
                     )
-                    qty_sel = "filled_qty" if "filled_qty" in cols else "1.0 AS filled_qty"
-                    px_sel = "fill_price" if "fill_price" in cols else "0.0 AS fill_price"
-                    exec_sel = (
-                        "execution_bps" if "execution_bps" in cols else "0.0 AS execution_bps"
+                    cur["lanes"].add(lane_num)
+                    cur["is_vals"].append(is_val)
+                    mk_val = _clean_float(row[6], 6)
+                    if mk_val is not None:
+                        cur["mk60_vals"].append(mk_val)
+                    nc_val = _clean_float(row[7], 6)
+                    if nc_val is not None:
+                        cur["net_vals"].append(nc_val)
+                    cur["total_commission_usd"] += float(row[8] or 0.0)
+                    cur["total_borrow_fee_usd"] += float(row[9] or 0.0)
+                    first_s = str(row[12]) if row[12] is not None else None
+                    if first_s:
+                        if cur["first_fill_utc"] is None or first_s < cur["first_fill_utc"]:
+                            cur["first_fill_utc"] = first_s
+                        if cur["last_fill_utc"] is None or first_s > cur["last_fill_utc"]:
+                            cur["last_fill_utc"] = first_s
+                    cur["fill_details"].append(
+                        {
+                            "account": str(row[1] or lane_num),
+                            "broker_order_id": str(row[2] or ""),
+                            "filled_qty": _decimal_or_zero(row[3]) or Decimal("1"),
+                            "fill_price": _decimal_or_zero(row[4]),
+                            "execution_bps": _decimal_or_zero(row[10]),
+                            "delay_bps": _decimal_or_zero(row[11]),
+                            "is_bps": _decimal_or_zero(row[5]),
+                        }
                     )
-                    delay_sel = "delay_bps" if "delay_bps" in cols else "0.0 AS delay_bps"
-                    raw_fills = con.execute(
-                        f"""
-                        SELECT upper(symbol) AS sym,
-                               {acct_sel},
-                               {oid_sel},
-                               {qty_sel},
-                               {px_sel},
-                               implementation_shortfall_bps,
-                               markout_60s_bps,
-                               total_net_cost_bps,
-                               COALESCE(commission_usd, 0.0) AS comm_usd,
-                               COALESCE(borrow_fee_usd, 0.0) AS borrow_usd,
-                               {exec_sel},
-                               {delay_sel},
-                               ts_utc
-                        FROM paper_tca_fills
-                        WHERE symbol IS NOT NULL AND trim(symbol) <> ''
-                        """  # noqa: S608 - fixed allowlisted column names
-                    ).fetchall()
-                    for row in raw_fills:
-                        sym = str(row[0] or "").strip().upper()
-                        if not sym or is_crypto_symbol(sym):
-                            continue
-                        is_val = _clean_float(row[5], 6)
-                        if is_val is None:
-                            continue
-                        cur = agg.setdefault(
-                            sym,
-                            {
-                                "symbol": sym,
-                                "lanes": set(),
-                                "is_vals": [],
-                                "mk60_vals": [],
-                                "net_vals": [],
-                                "fill_details": [],
-                                "total_commission_usd": 0.0,
-                                "total_borrow_fee_usd": 0.0,
-                                "first_fill_utc": None,
-                                "last_fill_utc": None,
-                            },
-                        )
-                        cur["lanes"].add(lane_num)
-                        cur["is_vals"].append(is_val)
-                        mk_val = _clean_float(row[6], 6)
-                        if mk_val is not None:
-                            cur["mk60_vals"].append(mk_val)
-                        nc_val = _clean_float(row[7], 6)
-                        if nc_val is not None:
-                            cur["net_vals"].append(nc_val)
-                        cur["total_commission_usd"] += float(row[8] or 0.0)
-                        cur["total_borrow_fee_usd"] += float(row[9] or 0.0)
-                        first_s = str(row[12]) if row[12] is not None else None
-                        if first_s:
-                            if cur["first_fill_utc"] is None or first_s < cur["first_fill_utc"]:
-                                cur["first_fill_utc"] = first_s
-                            if cur["last_fill_utc"] is None or first_s > cur["last_fill_utc"]:
-                                cur["last_fill_utc"] = first_s
-                        cur["fill_details"].append(
-                            {
-                                "account": str(row[1] or lane_num),
-                                "broker_order_id": str(row[2] or ""),
-                                "filled_qty": _decimal_or_zero(row[3]) or Decimal("1"),
-                                "fill_price": _decimal_or_zero(row[4]),
-                                "execution_bps": _decimal_or_zero(row[10]),
-                                "delay_bps": _decimal_or_zero(row[11]),
-                                "is_bps": _decimal_or_zero(row[5]),
-                            }
-                        )
 
-                if "paper_supervised_stops" in tables:
-                    stop_rows = con.execute(
-                        """
-                        SELECT upper(symbol) AS sym,
-                               broker_order_id,
-                               session,
-                               protective_stop_mode,
-                               collar_bps,
-                               max_loss_pct,
-                               status
-                        FROM paper_supervised_stops
-                        WHERE symbol IS NOT NULL AND trim(symbol) <> ''
-                        """
-                    ).fetchall()
-                    for srow in stop_rows:
-                        sym = str(srow[0] or "").strip().upper()
-                        if not sym or is_crypto_symbol(sym):
-                            continue
-                        scur = stops_agg.setdefault(
-                            sym,
-                            {
-                                "stops_count": 0,
-                                "order_ids": set(),
-                                "sessions": set(),
-                                "collared_count": 0,
-                                "statuses": set(),
-                                "max_loss_pcts": [],
-                            },
-                        )
-                        scur["stops_count"] += 1
-                        if srow[1] is not None and str(srow[1]).strip():
-                            scur["order_ids"].add(str(srow[1]).strip())
-                        if srow[2] is not None and str(srow[2]).strip():
-                            scur["sessions"].add(str(srow[2]).strip().upper())
-                        mode = str(srow[3] or "").strip().upper()
-                        if "COLLARED" in mode or "STOP_LIMIT" in mode:
-                            scur["collared_count"] += 1
-                        ml_pct = _clean_float(srow[5], 6)
-                        if ml_pct is not None:
-                            scur["max_loss_pcts"].append(ml_pct)
-                        if srow[6] is not None and str(srow[6]).strip():
-                            scur["statuses"].add(str(srow[6]).strip().upper())
-        except (duckdb.Error, OSError) as exc:
-            sys.stderr.write(f"[WARN] skipping unreadable paper TCA db {db_path.name}: {exc}\n")
+            if "paper_supervised_stops" in tables:
+                stop_rows = con.execute(
+                    """
+                    SELECT upper(symbol) AS sym,
+                           broker_order_id,
+                           session,
+                           protective_stop_mode,
+                           collar_bps,
+                           max_loss_pct,
+                           status
+                    FROM paper_supervised_stops
+                    WHERE symbol IS NOT NULL AND trim(symbol) <> ''
+                    """
+                ).fetchall()
+                for srow in stop_rows:
+                    sym = str(srow[0] or "").strip().upper()
+                    if not sym or is_crypto_symbol(sym):
+                        continue
+                    scur = stops_agg.setdefault(
+                        sym,
+                        {
+                            "stops_count": 0,
+                            "order_ids": set(),
+                            "sessions": set(),
+                            "collared_count": 0,
+                            "statuses": set(),
+                            "max_loss_pcts": [],
+                        },
+                    )
+                    scur["stops_count"] += 1
+                    if srow[1] is not None and str(srow[1]).strip():
+                        scur["order_ids"].add(str(srow[1]).strip())
+                    if srow[2] is not None and str(srow[2]).strip():
+                        scur["sessions"].add(str(srow[2]).strip().upper())
+                    mode = str(srow[3] or "").strip().upper()
+                    if "COLLARED" in mode or "STOP_LIMIT" in mode:
+                        scur["collared_count"] += 1
+                    ml_pct = _clean_float(srow[5], 6)
+                    if ml_pct is not None:
+                        scur["max_loss_pcts"].append(ml_pct)
+                    if srow[6] is not None and str(srow[6]).strip():
+                        scur["statuses"].add(str(srow[6]).strip().upper())
 
     final: dict[str, dict[str, Any]] = {}
     for sym in sorted(set(agg) | set(stops_agg)):
@@ -1743,13 +1735,12 @@ def discover_upstream_deep_links(
     sim_audit_db = data_root / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
     sim_audit_tables: list[str] = []
     if sim_audit_db.is_file():
-        try:
-            with duckdb.connect(
-                str(sim_audit_db), read_only=True, config=dict(duckdb_runtime_config())
-            ) as con:
-                sim_audit_tables = sorted(str(r[0]) for r in con.execute("SHOW TABLES").fetchall())
-        except Exception:  # noqa: BLE001
-            sim_audit_tables = []
+        with duckdb.connect(
+            str(sim_audit_db),
+            read_only=True,
+            config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+        ) as con:
+            sim_audit_tables = sorted(str(r[0]) for r in con.execute("SHOW TABLES").fetchall())
 
     return {
         "by_symbol": by_symbol,
