@@ -35,6 +35,7 @@ from tests.e2e_catalyst.conftest import (
     EXPECTED_RISK_SHA256,
     PREWALL_CUTOFF_NS,
     REPO_ROOT,
+    build_repo_zensical_site,
     count_zero_self_invention_violations,
     extract_grafana_panel_metrics,
     find_headless_chrome,
@@ -988,22 +989,10 @@ def test_t3_11_r3_r2_adr0043_citations_zensical_build_and_headless_chrome_dom(
     adr_path = _require_repo_artifact("docs/adr/ADR-0043.md", reason="R3+R2 Zensical ADR-0043")
     _require_repo_artifact("docs/catalyst_schedule.md", reason="R3+R2 Zensical schedule page")
 
-    repo_ws = tmp_path / "repo_zensical_ws"
-    repo_ws.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
-    repo_cfg = repo_ws / "zensical.toml"
     base_toml = (REPO_ROOT / "zensical.toml").read_text(encoding="utf-8")
     assert "ADR-0043" in base_toml, "zensical.toml must list ADR-0043 in nav"
-    repo_cfg.write_text(base_toml, encoding="utf-8")
-    repo_build = subprocess.run(
-        [_find_zensical_bin(), "build", "-f", str(repo_cfg), "--clean", "--strict"],
-        cwd=repo_ws,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert repo_build.returncode == 0, f"Repo zensical build failed:\n{repo_build.stderr}"
+    repo_site = build_repo_zensical_site(REPO_ROOT)
+    assert (repo_site / "adr" / "ADR-0043" / "index.html").is_file()
     assert "ADR-0043" in adr_path.read_text(encoding="utf-8")
 
 
@@ -1056,21 +1045,8 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
     panel_metrics = extract_grafana_panel_metrics(grafana_path)
     assert panel_metrics, "Grafana catalyst dashboard must reference tier0_* metrics"
 
-    repo_ws = tmp_path / "repo_zensical_judge"
-    repo_ws.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
-    repo_cfg = repo_ws / "zensical.toml"
-    repo_cfg.write_text((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"), encoding="utf-8")
-    z_proc = subprocess.run(
-        [_find_zensical_bin(), "build", "-f", str(repo_cfg), "--clean", "--strict"],
-        cwd=repo_ws,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert z_proc.returncode == 0, f"Zensical strict build failed:\n{z_proc.stderr}"
-    adr_html_path = repo_ws / "site" / "adr" / "ADR-0043" / "index.html"
+    repo_site = build_repo_zensical_site(REPO_ROOT)
+    adr_html_path = repo_site / "adr" / "ADR-0043" / "index.html"
     assert adr_html_path.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
     chrome_res = probe_headless_chrome(
         adr_html_path.as_uri(),

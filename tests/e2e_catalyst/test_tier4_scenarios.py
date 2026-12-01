@@ -39,6 +39,7 @@ from tests.e2e_catalyst.conftest import (
     POSTWALL_NS,
     PREWALL_CUTOFF_NS,
     REPO_ROOT,
+    build_repo_zensical_site,
     count_zero_self_invention_violations,
     extract_grafana_panel_metrics,
     find_headless_chrome,
@@ -947,23 +948,9 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     categories = {row["category"] for row in payload.get("openbb_rows", [])}
     assert categories >= REQUIRED_CATALYST_CATEGORIES
 
-    # Build real repo Zensical site into tmp_path and probe ADR-0043 via headless Chrome
+    # Build real repo Zensical site (memoized per process) and probe ADR-0043 via headless Chrome
     assert find_headless_chrome() is not None
-    repo_ws = tmp_path / "repo_zensical_ws"
-    repo_ws.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
-    repo_site = repo_ws / "site"
-    repo_cfg = repo_ws / "zensical.toml"
-    repo_cfg.write_text((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"), encoding="utf-8")
-    z_proc = subprocess.run(
-        [_find_bin("zensical"), "build", "-f", str(repo_cfg), "--clean", "--strict"],
-        cwd=repo_ws,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert z_proc.returncode == 0, f"Zensical strict build failed:\n{z_proc.stderr}"
+    repo_site = build_repo_zensical_site(REPO_ROOT)
     adr_html = repo_site / "adr" / "ADR-0043" / "index.html"
     assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
     chrome_res = probe_headless_chrome(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import functools
 import hashlib
@@ -198,21 +199,42 @@ def _connect_loopback_cdp_ws(ws_url: str, timeout_s: float) -> socket.socket:
     return sock
 
 
+_CHROME_ISOLATION_FLAGS: tuple[str, ...] = (
+    "--headless=new",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--metrics-recording-only",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1",
+)
+_CDP_MERMAID_STUB_B64 = base64.b64encode(
+    b"window.mermaid={initialize:function(){},"
+    b"run:function(){return Promise.resolve();},"
+    b"render:function(){return Promise.resolve({svg:''});}};"
+).decode("ascii")
+_CDP_DOM_EXPR = "document.documentElement ? document.documentElement.outerHTML : ''"
+
+
 def _run_cdp_telemetry_capture(
     *,
     chrome_bin: str,
     url: str,
     profile_dir: Path,
     timeout_s: float,
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    capture_dom: bool = True,
+) -> tuple[int, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], str]:
     cdp_dir = profile_dir / "cdp_profile"
     cdp_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [
             chrome_bin,
-            "--headless=new",
-            "--disable-gpu",
-            "--no-sandbox",
+            *_CHROME_ISOLATION_FLAGS,
             "--remote-debugging-port=0",
             f"--user-data-dir={cdp_dir}",
             "about:blank",
@@ -226,11 +248,19 @@ def _run_cdp_telemetry_capture(
     console_errors: list[str] = []
     runtime_exceptions: list[str] = []
     http_5xx_urls: list[str] = []
+    dom_html = ""
+    returncode = 0
+    stderr_text = ""
 
     try:
         active_port_file = cdp_dir / "DevToolsActivePort"
         deadline = time.monotonic() + min(8.0, timeout_s)
         while not active_port_file.exists():
+            if proc.poll() is not None:
+                returncode = proc.returncode if proc.returncode is not None else 1
+                if proc.stderr is not None:
+                    stderr_text = proc.stderr.read()
+                return returncode, "", (), (), (), stderr_text[:500]
             if time.monotonic() >= deadline:
                 raise TimeoutError("Timed out waiting for Chrome DevToolsActivePort")
             time.sleep(0.05)
@@ -265,16 +295,31 @@ def _run_cdp_telemetry_capture(
             _ws_send_text(ws_sock, json.dumps({"id": 3, "method": "Page.enable"}))
             _ws_send_text(
                 ws_sock,
-                json.dumps({"id": 4, "method": "Page.navigate", "params": {"url": url}}),
+                json.dumps(
+                    {
+                        "id": 4,
+                        "method": "Fetch.enable",
+                        "params": {
+                            "patterns": [{"urlPattern": "http://*"}, {"urlPattern": "https://*"}]
+                        },
+                    }
+                ),
+            )
+            _ws_send_text(
+                ws_sock,
+                json.dumps({"id": 5, "method": "Page.navigate", "params": {"url": url}}),
             )
             load_deadline = time.monotonic() + timeout_s
             loaded = False
-            ws_sock.settimeout(0.5)
+            dom_requested = False
+            next_cdp_id = 10
+            dom_eval_id = 6
+            ws_sock.settimeout(0.25)
             while time.monotonic() < load_deadline:
                 try:
                     opcode, payload = _ws_recv_frame(ws_sock)
                 except TimeoutError:
-                    if loaded:
+                    if loaded and (not capture_dom or dom_html):
                         break
                     continue
                 except EOFError:
@@ -284,9 +329,53 @@ def _run_cdp_telemetry_capture(
                 if opcode != 0x1:
                     continue
                 event = json.loads(payload.decode("utf-8"))
+                if event.get("id") == dom_eval_id:
+                    val = event.get("result", {}).get("result", {}).get("value")
+                    if isinstance(val, str):
+                        dom_html = val
+                    if loaded:
+                        break
+                    continue
                 method = event.get("method")
                 params = event.get("params", {})
-                if method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+                if method == "Fetch.requestPaused":
+                    req_id = params.get("requestId")
+                    req_url = str((params.get("request") or {}).get("url") or "")
+                    req_host = (urlparse(req_url).hostname or "").lower()
+                    next_cdp_id += 1
+                    if req_host in {"127.0.0.1", "localhost", "::1"}:
+                        _ws_send_text(
+                            ws_sock,
+                            json.dumps(
+                                {
+                                    "id": next_cdp_id,
+                                    "method": "Fetch.continueRequest",
+                                    "params": {"requestId": req_id},
+                                }
+                            ),
+                        )
+                    else:
+                        is_js = "mermaid" in req_url.lower() or req_url.lower().endswith(".js")
+                        body_b64 = _CDP_MERMAID_STUB_B64 if "mermaid" in req_url.lower() else ""
+                        ctype = "application/javascript" if is_js else "text/css"
+                        _ws_send_text(
+                            ws_sock,
+                            json.dumps(
+                                {
+                                    "id": next_cdp_id,
+                                    "method": "Fetch.fulfillRequest",
+                                    "params": {
+                                        "requestId": req_id,
+                                        "responseCode": 200,
+                                        "responseHeaders": [
+                                            {"name": "Content-Type", "value": ctype}
+                                        ],
+                                        "body": body_b64,
+                                    },
+                                }
+                            ),
+                        )
+                elif method == "Runtime.consoleAPICalled" and params.get("type") == "error":
                     raw_args = params.get("args", [])
                     args = [str(a.get("value", a.get("description", ""))) for a in raw_args]
                     console_errors.append(" ".join(args).strip() or "console.error")
@@ -300,7 +389,24 @@ def _run_cdp_telemetry_capture(
                         http_5xx_urls.append(f"{status} {response.get('url', '')}")
                 elif method == "Page.loadEventFired":
                     loaded = True
-                    load_deadline = min(load_deadline, time.monotonic() + 0.4)
+                    if capture_dom and not dom_requested:
+                        dom_requested = True
+                        _ws_send_text(
+                            ws_sock,
+                            json.dumps(
+                                {
+                                    "id": dom_eval_id,
+                                    "method": "Runtime.evaluate",
+                                    "params": {
+                                        "expression": _CDP_DOM_EXPR,
+                                        "returnByValue": True,
+                                    },
+                                }
+                            ),
+                        )
+                        load_deadline = min(load_deadline, time.monotonic() + 2.0)
+                    else:
+                        load_deadline = min(load_deadline, time.monotonic() + 0.15)
         finally:
             ws_sock.close()
     finally:
@@ -311,9 +417,18 @@ def _run_cdp_telemetry_capture(
             proc.kill()
             proc.wait(timeout=2.0)
         if proc.stderr is not None:
+            if not proc.stderr.closed:
+                stderr_text = proc.stderr.read()
             proc.stderr.close()
 
-    return tuple(console_errors), tuple(runtime_exceptions), tuple(http_5xx_urls)
+    return (
+        returncode,
+        dom_html,
+        tuple(console_errors),
+        tuple(runtime_exceptions),
+        tuple(http_5xx_urls),
+        stderr_text[:500],
+    )
 
 
 def probe_headless_chrome(
@@ -323,21 +438,45 @@ def probe_headless_chrome(
     timeout_s: float = 20.0,
     capture_cdp: bool = True,
 ) -> HeadlessChromeProbeResult:
-    """Render ``url`` in headless Chrome and collect DOM plus optional CDP error telemetry."""
+    """Render ``url`` in a single offline-isolated headless Chrome process (DOM + CDP telemetry)."""
     chrome_bin = find_headless_chrome()
     if chrome_bin is None:
         raise FileNotFoundError("google-chrome/chromium binary not found on PATH")
 
     with tempfile.TemporaryDirectory(prefix="tier0_chrome_") as temp_dir_str:
         profile_root = user_data_dir if user_data_dir is not None else Path(temp_dir_str)
+        if capture_cdp:
+            (
+                returncode,
+                dom_html,
+                console_errors,
+                runtime_exceptions,
+                http_5xx_urls,
+                stderr_excerpt,
+            ) = _run_cdp_telemetry_capture(
+                chrome_bin=chrome_bin,
+                url=url,
+                profile_dir=profile_root,
+                timeout_s=timeout_s,
+                capture_dom=True,
+            )
+            return HeadlessChromeProbeResult(
+                url=url,
+                chrome_binary=chrome_bin,
+                returncode=returncode,
+                dom_html=dom_html,
+                console_errors=console_errors,
+                runtime_exceptions=runtime_exceptions,
+                http_5xx_urls=http_5xx_urls,
+                stderr_excerpt=stderr_excerpt,
+            )
+
         dom_dir = profile_root / "dom_profile"
         dom_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
             [
                 chrome_bin,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
+                *_CHROME_ISOLATION_FLAGS,
                 "--virtual-time-budget=2000",
                 f"--user-data-dir={dom_dir}",
                 "--dump-dom",
@@ -350,27 +489,49 @@ def probe_headless_chrome(
             timeout=timeout_s,
             check=False,
         )
-        console_errors: tuple[str, ...] = ()
-        runtime_exceptions: tuple[str, ...] = ()
-        http_5xx_urls: tuple[str, ...] = ()
-        if capture_cdp and proc.returncode == 0:
-            console_errors, runtime_exceptions, http_5xx_urls = _run_cdp_telemetry_capture(
-                chrome_bin=chrome_bin,
-                url=url,
-                profile_dir=profile_root,
-                timeout_s=timeout_s,
-            )
 
     return HeadlessChromeProbeResult(
         url=url,
         chrome_binary=chrome_bin,
         returncode=proc.returncode,
         dom_html=proc.stdout,
-        console_errors=console_errors,
-        runtime_exceptions=runtime_exceptions,
-        http_5xx_urls=http_5xx_urls,
+        console_errors=(),
+        runtime_exceptions=(),
+        http_5xx_urls=(),
         stderr_excerpt=proc.stderr[:500],
     )
+
+
+@functools.lru_cache(maxsize=1)
+def build_repo_zensical_site(repo_root: Path = REPO_ROOT) -> Path:
+    """Build the repository's Zensical site once per process in a cleaned temp directory."""
+    zensical_bin = shutil.which("zensical")
+    if zensical_bin is None:
+        venv_z = Path(sys.executable).parent / "zensical"
+        if venv_z.is_file():
+            zensical_bin = str(venv_z)
+    if zensical_bin is None:
+        raise FileNotFoundError("zensical CLI must be installed in environment")
+
+    work_dir = Path(tempfile.mkdtemp(prefix="tier0_zensical_repo_"))
+    atexit.register(shutil.rmtree, work_dir, True)
+    shutil.copytree(repo_root / "docs", work_dir / "docs")
+    shutil.copy2(repo_root / "zensical.toml", work_dir / "zensical.toml")
+
+    proc = subprocess.run(
+        [zensical_bin, "build", "-f", "zensical.toml", "--clean", "--strict"],
+        cwd=str(work_dir),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"zensical build failed: {proc.stderr}\n{proc.stdout}")
+    site_path = work_dir / "site"
+    if not (site_path / "index.html").is_file():
+        raise AssertionError(f"Built Zensical site missing index.html in {site_path}")
+    return site_path
 
 
 @pytest.fixture(autouse=True)

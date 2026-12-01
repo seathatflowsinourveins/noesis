@@ -7,7 +7,6 @@ import http.client
 import inspect
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -42,6 +41,7 @@ from tests.e2e_catalyst.conftest import (
     PREWALL_CUTOFF_DATE_ISO,
     PREWALL_CUTOFF_NS,
     REPO_ROOT,
+    build_repo_zensical_site,
     count_zero_self_invention_violations,
     extract_grafana_panel_metrics,
     find_headless_chrome,
@@ -111,30 +111,8 @@ def _risk_file_sha256() -> str:
 
 
 def _validate_zensical_build(tmp_path: Path) -> Path:
-    zensical_bin = shutil.which("zensical")
-    if zensical_bin is None:
-        venv_z = Path(sys.executable).parent / "zensical"
-        if venv_z.is_file():
-            zensical_bin = str(venv_z)
-    assert zensical_bin is not None, "zensical CLI must be installed in environment"
-
-    work_dir = tmp_path / "zensical_work"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(REPO_ROOT / "docs", work_dir / "docs")
-    shutil.copy2(REPO_ROOT / "zensical.toml", work_dir / "zensical.toml")
-
-    proc = subprocess.run(
-        [zensical_bin, "build", "-f", "zensical.toml", "--clean", "--strict"],
-        cwd=str(work_dir),
-        capture_output=True,
-        text=True,
-        timeout=90,
-        check=False,
-    )
-    assert proc.returncode == 0, f"zensical build failed: {proc.stderr}\n{proc.stdout}"
-    site_path = work_dir / "site"
-    assert (site_path / "index.html").is_file()
-    return site_path
+    del tmp_path
+    return build_repo_zensical_site(REPO_ROOT)
 
 
 # ---------------------------------------------------------------------------
