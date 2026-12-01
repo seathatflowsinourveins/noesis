@@ -1,0 +1,17 @@
+{
+  "schema_version": "tier0.whole-market-movers.v2",
+  "generated_at_utc": "2026-10-15T13:35:00+00:00",
+  "scan_code_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "market_data_feed": "sip",
+  "ranked_count": 1,
+  "entries": [
+    {
+      "rank": 1,
+      "symbol": "NVDA",
+      "score": 88.5,
+      "side": "BUY",
+      "session": "RTH",
+      "scan_code_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    }
+  ]
+}

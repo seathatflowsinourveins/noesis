@@ -203,6 +203,13 @@ upstream = "decimal"
 feature = "Pure fixed-trigger entry sizing and typed admission decisions"
 why = "Compose the immutable risk kernel under an explicit Decimal context without order-path imports"
 
+[files."src/tier0_sota/calibration.py"]
+how = "integrate"
+upstream = "decimal"
+secondary_upstreams = ["hashlib", "exchange_calendars", "pandas_market_calendars"]
+feature = "Pre-wall empirical adverse-excursion sizing evidence and in-process admission"
+why = "Recompute canonical sample proofs against the engine's exchange clock and pinned holdout"
+
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"
@@ -279,6 +286,19 @@ secondary_upstreams = ["nautilus_trader", "polars", "duckdb"]
 feature = "Live Paper Farm package entrypoint (paper_only=True)"
 why = "Exposes fail-closed Paper Farm, extreme-mover scanner, and performance adapters"
 
+[files."src/tier0_sota/live/node_data.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+secondary_upstreams = ["polars", "exchange_calendars"]
+feature = "Pinned offline AAPL bar feed and exchange session date for the sandbox pilot"
+why = "Publish repo-built Equity and Bar records through InstrumentProvider and MarketDataClient using the recorded close times"
+
+[files."src/tier0_sota/live/node_pilot.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+feature = "Offline sandbox session and atomic receipt of reference fills, stop transitions and position intervals"
+why = "Compare BacktestEngine with LiveNode using native sandbox execution and the repo venue settings"
+
 [files."src/tier0_sota/live/scanner.py"]
 how = "integrate"
 upstream = "alpaca-py"
@@ -334,6 +354,13 @@ upstream = "duckdb"
 secondary_upstreams = ["pydantic", "exchange_calendars"]
 feature = "Tier-3 Key A per-leg (LONG/SHORT) paper-merit record, latched demotion and capital ladder from read-only DuckDB ledger snapshots, the pre-wall dossier and drill/reconciliation receipts (wired to execution.py::evaluate_live_tier3_leg_merit and runner.py::run_live_tier3_status / just live-tier3)"
 why = "Reads each paper ledger once into a private read-only DuckDB snapshot (SHA-256 of the evaluated bytes) and validates the record with Pydantic v2 models; XNYS session days from exchange_calendars; no broker call, no network"
+
+[files."src/tier0_sota/live/stage_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["hashlib"]
+feature = "Packaged ADR-0045 stage manifest contract (LiveE2EStageManifest, StageContract, STAGES) and fail-closed ADR-0046 scan_code_digest provenance resolver built on release_digest.release_code_digest"
+why = "Packages the strict Pydantic v2 stage contract and release/scan SHA-256 resolver inside src/ for both editable checkouts and frozen live releases"
 
 [files."src/tier0_sota/live/workflow_manifest.py"]
 how = "integrate"
