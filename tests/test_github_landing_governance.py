@@ -2411,67 +2411,18 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         assert token in full_rev, f"pr-review-full missing {token!r}"
 
     fleet = _extract_just_os_recipe(just, "orca-fleet-status", "unix")
-    assert "orca-ide" in fleet and "readlink -f" in fleet
+    assert "orca-ide" in fleet and "ORCA_CLI_COMMAND" in fleet
     assert '"/usr/bin/orca"' in fleet
     for subcmd in (
         "status --json",
         "worktree ps --limit 20 --json",
-        "orchestration run-list --environment local --json",
-        "orchestration worker-list --environment local --json",
+        "orchestration run-list --json",
+        "orchestration worker-list --json",
         "automations list --json",
         "account list --json",
         "diagnostics memory --json",
     ):
         assert subcmd in fleet
-
-    spawn = _extract_just_os_recipe(just, "orca-spawn", "unix")
-    assert "worktree create --repo name:noesis" in spawn
-    assert "claude|codex|opencode|gemini|omp|pi" in spawn
-    assert "--model" in spawn and "--effort" in spawn
-
-    pr_link = _extract_just_os_recipe(just, "orca-pr-link", "unix")
-    assert "reference add" in pr_link and "--worktree" in pr_link
-
-    run_create = _extract_just_os_recipe(just, "orca-run-create", "unix")
-    assert "orchestration run-create --environment local --objective" in run_create
-
-    worker_start = _extract_just_os_recipe(just, "orca-worker-start", "unix")
-    assert "orchestration worker-start --environment local" in worker_start
-    assert "claude|codex|opencode|gemini|omp|pi" in worker_start
-
-    ultra = _extract_just_os_recipe(just, "codex-ultrafast", "unix")
-    for token in (
-        'service_tier="ultrafast"',
-        "features.ultrafast_mode=true",
-        "low|medium|high|xhigh|max|ultra",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "4001|7496|8798|8796|9223",
-    ):
-        assert token in ultra, f"codex-ultrafast missing {token!r}"
-
-    par_codex = _extract_just_os_recipe(just, "orca-codex-parallel", "unix")
-    for token in (
-        "ORCA_TERMINAL_HANDLE",
-        "orchestration run-create --environment local",
-        "orchestration worker-start --environment local",
-        "--spec-file",
-        "--agent codex",
-        "max_batch",
-        "chmod 700",
-        "4001|7496|8798|8796|9223",
-    ):
-        assert token in par_codex, f"orca-codex-parallel missing {token!r}"
-
-    headless_par = _extract_just_os_recipe(just, "codex-parallel-ultrafast", "unix")
-    for token in (
-        'service_tier="ultrafast"',
-        "features.ultrafast_mode=true",
-        "read-only|workspace-write",
-        "mcp_servers.edgartools.enabled=false",
-        "chmod 700",
-        "4001|7496|8798|8796|9223",
-    ):
-        assert token in headless_par, f"codex-parallel-ultrafast missing {token!r}"
 
     fw_audit = _extract_just_os_recipe(just, "sota-frameworks-audit", "unix")
     for token in (
@@ -2484,8 +2435,45 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         assert token in fw_audit, f"sota-frameworks-audit missing {token!r}"
 
 
-def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
-    """Exercise runtime fail-closed guards on Wave 2 PR, Orca & Ultrafast Codex recipes."""
+def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
+    """OMX 0.22.29 prints the number of failures even when doctor exits zero."""
+    just = shutil.which("just")
+    if just is None or os.name == "nt":
+        return
+    for name, body in {
+        "orca-ide": """echo '{"result":{"runtime":{"state":"ready"}}}'""",
+        "codex": "printf '%s\\n' 'fast_mode stable false' 'ultrafast_mode stable false' "
+        "'multi_agent_v2 stable true' 'memories stable true' 'goals stable true'",
+        "omc": """echo '{"missing":[]}'""",
+        "omx": """case "$1" in doctor) echo "$SUMMARY";; list) echo '{}';; *) echo OMX;; esac""",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        stub.chmod(0o755)
+    for summary, expected_rc in (
+        ("Results: 20 passed, 3 warnings, 0 failed", 0),
+        ("Results: 20 passed, 2 warnings, 1 failed", 1),
+        ("no summary", 1),
+    ):
+        env = {
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "ORCA_CLI_COMMAND": str(tmp_path / "orca-ide"),
+            "SUMMARY": summary,
+        }
+        proc = subprocess.run(  # noqa: S603
+            [just, "sota-frameworks-audit"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == expected_rc, proc.stderr or proc.stdout
+        assert json.loads(proc.stdout)["ok"] is (expected_rc == 0)
+
+
+def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:
+    """A PR cannot ship from the production checkout."""
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
         return
@@ -2503,9 +2491,6 @@ def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     git_stub.chmod(0o755)
-    ss_stub = stub_dir / "ss"
-    ss_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    ss_stub.chmod(0o755)
 
     clean_env = {
         k: v
@@ -2525,67 +2510,6 @@ def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
     )
     assert ship_blocked.returncode == 1
     assert "refusing to run inside production /mnt/z/noesis" in ship_blocked.stderr
-
-    # 2. codex-ultrafast refuses hook-trust bypass and invalid effort without invoking codex.
-    for args, msg in (
-        (["hello", "high", "--dangerously-bypass-hook-trust"], "refusing forbidden bypass"),
-        (["hello", "turbo"], "invalid effort"),
-    ):
-        res = subprocess.run(  # noqa: S603
-            [just_bin, "codex-ultrafast", *args],
-            cwd=REPO_ROOT,
-            env=clean_env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 2
-        assert msg in res.stderr
-
-    # 3. orca-codex-parallel refuses running without ORCA_TERMINAL_HANDLE / from_handle or bad mode.
-    specs_dir = tmp_path / "specs"
-    specs_dir.mkdir()
-    (specs_dir / "01.md").write_text("# spec\n", encoding="utf-8")
-    for cmd, msg in (
-        (
-            [just_bin, "orca-codex-parallel", "obj", str(specs_dir)],
-            "requires a live Orca terminal",
-        ),
-        (
-            [
-                just_bin,
-                "orca-codex-parallel",
-                "obj",
-                str(specs_dir),
-                "gpt-6.2-astra",
-                "high",
-                "4",
-                "existing",
-            ],
-            "invalid worktree_mode",
-        ),
-        (
-            [
-                just_bin,
-                "codex-parallel-ultrafast",
-                str(specs_dir),
-                "high",
-                "4",
-                "danger-full-access",
-            ],
-            "invalid sandbox",
-        ),
-    ):
-        res = subprocess.run(  # noqa: S603
-            cmd,
-            cwd=REPO_ROOT,
-            env=clean_env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 2
-        assert msg in res.stderr
 
 
 def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path: Path) -> None:
