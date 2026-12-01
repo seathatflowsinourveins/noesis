@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 from alpaca.data.enums import DataFeed
-from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 from tests.test_execution_auto_reverse_reentry import _make_farm
 
 from tier0_sota import catalysts as cat
@@ -1238,6 +1238,7 @@ def test_route_situations_inverse_proxy_non_signal_and_stale_rank_fresh_catalyst
     )
     market_rows_inv = {
         "QQQ": {
+            **MOVER_ADMISSION_EVIDENCE,
             "symbol": "QQQ",
             "side": "SELL",
             "shortable": True,
@@ -1262,7 +1263,7 @@ def test_route_situations_inverse_proxy_non_signal_and_stale_rank_fresh_catalyst
         session="RTH",
         now_s=100.0,
     )
-    assert inv_plan is not None
+    assert isinstance(inv_plan, paper_farm.PaperLaneEntryPlan)
     assert inv_plan.source_symbol == "QQQ"
     assert inv_plan.symbol == "SOXS"
     assert inv_plan.side == "LONG"
@@ -1288,6 +1289,7 @@ def test_route_situations_inverse_proxy_non_signal_and_stale_rank_fresh_catalyst
         "macro_regime": {"regime": 1, "vix_available": True, "stress_vix_level": "16.0"},
         "entries": [
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "AAPL",
                 "side": "BUY",
                 "last_price": 220.0,
@@ -1311,7 +1313,7 @@ def test_route_situations_inverse_proxy_non_signal_and_stale_rank_fresh_catalyst
         session="RTH",
         now_s=100.0,
     )
-    assert stale_plan is not None
+    assert isinstance(stale_plan, paper_farm.PaperLaneEntryPlan)
     assert stale_plan.symbol == "AAPL"
     assert stale_plan.catalyst_factor_applied is False
 

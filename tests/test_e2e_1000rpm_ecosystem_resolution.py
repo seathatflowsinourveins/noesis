@@ -48,7 +48,7 @@ from scripts import build_persymbol_e2e_manifest as persymbol_mod
 from scripts import nautilus_mcp_server as mcp_mod
 from scripts import refresh_live_tier1_telemetry as telemetry_mod
 from scripts import run_multi_runtime_convergence as convergence_mod
-from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 
 from tier0_sota import engine, risk
 from tier0_sota.live import execution, merit, paper_farm, performance
@@ -2570,6 +2570,7 @@ def test_tier3_f2_f7_live_execution_disabled_blocks_historical_owner_adopted_sca
             "macro_regime": {"regime": 1},
             "entries": [
                 {
+                    **MOVER_ADMISSION_EVIDENCE,
                     "symbol": "SOXL",
                     "extreme_mover_eligible": True,
                     "side": "BUY",
