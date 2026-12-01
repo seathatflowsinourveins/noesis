@@ -19,12 +19,13 @@ import time
 from collections import deque
 from collections.abc import Collection, Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -4722,49 +4723,77 @@ def resolve_lane_entry_plan(
     )
 
 
+LIVE_ORDER_LIMIT_OF_RECORD = 200
+LIVE_ENTRY_REPEG_SECS = 3.0
+
+
+@dataclass(frozen=True, slots=True)
+class _TradingResponse:
+    method: str
+    path: str
+    route_family: str
+    http_status: int
+    request_id: str | None
+    observed_at_utc: str
+    limit: int | None
+    remaining: int | None
+    reset: int | None
+
+
+def _header_int(raw: str | None) -> int | None:
+    try:
+        value = int(raw) if raw is not None else -1
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
 def resolve_effective_rpm_governor(
     lane: AlpacaPaperLane, *, now_s: float | None = None
 ) -> dict[str, Any]:
-    """Compute effective broker-aware RPM governor and cadences without extra API calls."""
+    """Report route-labelled observations separately from the configured pacer."""
     now = time.time() if now_s is None else now_s
     rb = lane.rate_budget
     configured_max_rpm = int(rb.max_rpm)
-    obs_limit = getattr(lane, "observed_broker_ratelimit_limit", None)
-    obs_rem = getattr(lane, "observed_broker_ratelimit_remaining", None)
-    effective_max_rpm = (
-        min(configured_max_rpm, int(obs_limit))
-        if isinstance(obs_limit, int) and not isinstance(obs_limit, bool) and obs_limit > 0
-        else configured_max_rpm
+    live = lane.environment == "LIVE"
+    with lane._budget_lock:
+        last = lane._last_response
+        obs = lane._order_response if live else last
+        alarm = lane._last_limit_mismatch
+        errors = list(lane._trading_errors)
+        paper_limit, paper_rem = lane._paper_pacing_headers
+        low_order_remaining = lane.order_remaining_low
+        used_rpm_60s = sum(ts > now - 60 for ts in rb._timestamps)
+    obs_limit = obs.limit if obs else None
+    obs_rem = obs.remaining if obs else None
+    effective_max_rpm = min(
+        configured_max_rpm,
+        LIVE_ORDER_LIMIT_OF_RECORD if live else (paper_limit or configured_max_rpm),
     )
     exit_reserve_rpm = max(
         int(math.ceil(effective_max_rpm * 0.10)),
         20 if effective_max_rpm <= 200 else 100,
     )
-    cutoff = now - 60.0
-    with lane._budget_lock:
-        used_rpm_60s = sum(1 for ts in rb._timestamps if ts > cutoff)
     remaining_total_rpm = max(0, effective_max_rpm - used_rpm_60s)
-    if isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem >= 0:
-        remaining_total_rpm = min(remaining_total_rpm, int(obs_rem))
+    remaining = obs_rem if live else paper_rem
+    if remaining is not None:
+        remaining_total_rpm = min(remaining_total_rpm, remaining)
     entry_modify_budget_rpm = max(0, effective_max_rpm - exit_reserve_rpm)
-    remaining_entry_rpm = max(0, entry_modify_budget_rpm - used_rpm_60s)
-    if isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem >= 0:
-        remaining_entry_rpm = min(remaining_entry_rpm, max(0, int(obs_rem) - exit_reserve_rpm))
     mismatch = (
-        isinstance(obs_limit, int)
-        and not isinstance(obs_limit, bool)
-        and 0 < int(obs_limit) < configured_max_rpm
+        obs_limit not in (None, LIVE_ORDER_LIMIT_OF_RECORD)
+        if live
+        else paper_limit is not None and paper_limit < configured_max_rpm
     )
-    low_rem = isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and int(obs_rem) < 40
-    if effective_max_rpm <= 250 or low_rem:
+    low_rem = low_order_remaining if live else paper_rem is not None and paper_rem < 40
+    if live or effective_max_rpm <= 250 or low_rem:
         mode = "CONSERVATIVE_200"
         ratchet_cadence = 2.0 if low_rem else 1.5
-        repeg_interval = 3.0
+        repeg_interval = LIVE_ENTRY_REPEG_SECS if live else 3.0
         nbbo_poll_symbols = 8
         allow_subsec = False
     elif effective_max_rpm >= 800 and remaining_total_rpm >= 400:
         mode = "HIGH_RPM_1000"
-        ratchet_cadence = 0.40 if lane.environment == "LIVE" else 0.35
+        ratchet_cadence = 0.35
         repeg_interval = 1.5
         nbbo_poll_symbols = 25
         allow_subsec = True
@@ -4778,12 +4807,15 @@ def resolve_effective_rpm_governor(
         "configured_max_rpm": configured_max_rpm,
         "observed_broker_ratelimit_limit": obs_limit,
         "observed_broker_ratelimit_remaining": obs_rem,
+        "broker_ratelimit_observation": asdict(obs) if obs else None,
+        "last_trading_response": asdict(last) if last else None,
+        "last_order_limit_mismatch": asdict(alarm) if alarm else None,
+        "recent_trading_errors": errors,
         "effective_max_rpm": effective_max_rpm,
         "exit_reserve_rpm": exit_reserve_rpm,
         "entry_modify_budget_rpm": entry_modify_budget_rpm,
         "used_rpm_60s": used_rpm_60s,
         "remaining_total_rpm": remaining_total_rpm,
-        "remaining_entry_rpm": remaining_entry_rpm,
         "rate_limit_tier_mismatch": mismatch,
         "rpm_governor_mode": mode,
         "ratchet_cadence_secs": ratchet_cadence,
@@ -4856,12 +4888,19 @@ class AlpacaPaperLane:
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
-    observed_broker_ratelimit_limit: int | None = None
-    observed_broker_ratelimit_remaining: int | None = None
-    observed_broker_ratelimit_updated_mono: float = 0.0
+    _last_response: _TradingResponse | None = field(default=None, init=False)
+    _order_response: _TradingResponse | None = field(default=None, init=False)
+    _last_limit_mismatch: _TradingResponse | None = field(default=None, init=False)
+    _trading_errors: deque[dict[str, Any]] = field(
+        default_factory=lambda: deque(maxlen=32), init=False, repr=False
+    )
+    # A response without a usable Remaining is not evidence that the order bucket refilled.
+    order_remaining_low: bool = field(default=False, init=False)
+    # PAPER-only legacy pacing inputs (not observations; never published as a response).
+    _paper_pacing_headers: tuple[int | None, int | None] = field(default=(None, None), init=False)
 
     def _attach_ratelimit_header_hook(self) -> None:
-        """Capture X-Ratelimit-Limit/Remaining from alpaca-py HTTP responses (no extra calls)."""
+        """ADR-0046 S5: pinned private alpaca-py 0.45.0 Session until U1 exposes headers."""
         sess_obj = getattr(self.trading_client, "_session", None)
         hooks = getattr(sess_obj, "hooks", None)
         if not isinstance(hooks, dict):
@@ -4873,30 +4912,64 @@ class AlpacaPaperLane:
             return
 
         def _tier0_capture_ratelimit_hook(resp: Any, *_args: Any, **_kwargs: Any) -> None:
-            hdrs = getattr(resp, "headers", None)
-            if not hdrs:
-                return
-            raw_lim = hdrs.get("X-Ratelimit-Limit") or hdrs.get("x-ratelimit-limit")
-            raw_rem = hdrs.get("X-Ratelimit-Remaining") or hdrs.get("x-ratelimit-remaining")
-            updated = False
-            if raw_lim is not None:
-                try:
-                    lim_i = int(str(raw_lim).strip())
-                    if lim_i > 0:
-                        self.observed_broker_ratelimit_limit = lim_i
-                        updated = True
-                except (TypeError, ValueError):
-                    pass
-            if raw_rem is not None:
-                try:
-                    rem_i = int(str(raw_rem).strip())
-                    if rem_i >= 0:
-                        self.observed_broker_ratelimit_remaining = rem_i
-                        updated = True
-                except (TypeError, ValueError):
-                    pass
-            if updated:
-                self.observed_broker_ratelimit_updated_mono = time.monotonic()
+            headers = resp.headers  # requests' CaseInsensitiveDict
+            path = urlsplit(resp.request.url).path
+            resource = "/".join(path.split("/", 3)[:3])
+            order = resource in {"/v2/orders", "/v2/positions", "/v2/account"}
+            now = datetime.now(UTC)
+            obs = _TradingResponse(
+                method=resp.request.method,
+                path=path,
+                route_family="order_family" if order else "non_order",
+                http_status=resp.status_code,
+                request_id=headers.get("X-Request-ID"),
+                observed_at_utc=now.isoformat(),
+                limit=_header_int(headers.get("X-Ratelimit-Limit")),
+                remaining=_header_int(headers.get("X-Ratelimit-Remaining")),
+                reset=_header_int(headers.get("X-Ratelimit-Reset")),
+            )
+            mismatch = (
+                not self.paper_only
+                and order
+                and obs.limit not in (None, LIVE_ORDER_LIMIT_OF_RECORD)
+            )
+            error = None
+            with self._budget_lock:
+                self._last_response = obs
+                if order:
+                    self._order_response = obs
+                    if obs.remaining is not None:
+                        self.order_remaining_low = obs.remaining < 40
+                if mismatch:
+                    self._last_limit_mismatch = obs
+                if self.paper_only:
+                    limit, remaining = self._paper_pacing_headers
+                    self._paper_pacing_headers = (
+                        obs.limit or limit,
+                        remaining if obs.remaining is None else obs.remaining,
+                    )
+                if not 200 <= obs.http_status < 300:
+                    cutoff = now.timestamp() - 60
+                    error = {
+                        "method": obs.method,
+                        "path": path,
+                        "status": obs.http_status,
+                        "request_id": obs.request_id,
+                        "observed_at_utc": obs.observed_at_utc,
+                        "lane_counted_use_60s": sum(
+                            ts > cutoff for ts in self.rate_budget._timestamps
+                        ),
+                    }
+                    self._trading_errors.append(error)
+            if error is not None:
+                logging.getLogger(__name__).warning(
+                    "trading_http_error %s", json.dumps(error), extra=error
+                )
+            if mismatch:
+                details = asdict(obs) | {"limit_of_record": LIVE_ORDER_LIMIT_OF_RECORD}
+                logging.getLogger(__name__).warning(
+                    "order_limit_mismatch %s", json.dumps(details), extra=details
+                )
 
         resp_hooks.append(_tier0_capture_ratelimit_hook)
 

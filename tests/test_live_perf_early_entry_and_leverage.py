@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import pathlib
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from importlib.metadata import version
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 from alpaca.data.enums import DataFeed
+from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, TimeInForce
+from requests import Request, Response, Session
 from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.test_live_tiers import _cover, _live_farm, _live_sim, _run_p3_supervisor
 
 from tier0_sota import conviction as conv
 from tier0_sota.live import execution, performance, scanner
@@ -21,6 +28,8 @@ from tier0_sota.live.workflow_manifest import (
     WorkflowManifestV1,
     build_1000rpm_lossless_workflow_manifest,
 )
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
 
 class _QuoteDataClient:
@@ -720,10 +729,10 @@ def test_live_tca_fill_sync_no_status_file_close_cause_and_scoreboard(
     assert validated.unified_performance_scoreboard["sim"]["early_mover_best_trial"] == 389
 
 
-def test_adaptive_rpm_governor_clamps_200_vs_1000_and_preserves_legacy_none(
+def test_live_governor_reports_headers_without_learning_a_faster_mode(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Response hook captures broker headers; governor clamps 200 RPM & unlocks 1000 RPM."""
+    """Order-family observations are reported, not authority to promote this key."""
     monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
     sim = FaultInjectingAlpacaSim(paper=False)
     farm = pf.AlpacaLiveVenueCoordinator(
@@ -731,39 +740,346 @@ def test_adaptive_rpm_governor_clamps_200_vs_1000_and_preserves_legacy_none(
     )
     lane = farm.lanes["ALPACA_LIVE1"]
 
-    # Legacy behavior untouched when observed headers are None.
+    # No headers and either level of local headroom: same LIVE cadence.
     assert execution._lane_trailing_modify_cadence_secs(
         lane, qty=1, fast_sell_armed=True, remaining_rpm=700
-    ) == pytest.approx(0.40)
+    ) == pytest.approx(1.5)
     assert execution._lane_trailing_modify_cadence_secs(
         lane, qty=1, fast_sell_armed=True, remaining_rpm=399
-    ) == pytest.approx(1.0)
+    ) == pytest.approx(1.5)
 
-    # Simulate requests.Session hook capturing X-Ratelimit-Limit: 200 / Remaining: 190.
-    class _HookSess:
-        def __init__(self) -> None:
-            self.hooks: dict[str, list[Any]] = {"response": []}
-
-    lane.trading_client._session = _HookSess()  # type: ignore[attr-defined]
-    lane._attach_ratelimit_header_hook()
-    hook_fn = lane.trading_client._session.hooks["response"][0]  # type: ignore[attr-defined]
-    hook_fn(SimpleNamespace(headers={"X-Ratelimit-Limit": "200", "X-Ratelimit-Remaining": "190"}))
-    assert lane.observed_broker_ratelimit_limit == 200
-    assert lane.observed_broker_ratelimit_remaining == 190
+    _respond(sim, "/v2/orders", limit=200, remaining=190)
 
     gov_200 = pf.resolve_effective_rpm_governor(lane)
+    assert gov_200["observed_broker_ratelimit_limit"] == 200
+    assert gov_200["observed_broker_ratelimit_remaining"] == 190
     assert gov_200["rpm_governor_mode"] == "CONSERVATIVE_200"
     assert gov_200["effective_max_rpm"] == 200
-    assert gov_200["rate_limit_tier_mismatch"] is True
+    assert gov_200["rate_limit_tier_mismatch"] is False
     assert gov_200["ratchet_cadence_secs"] == pytest.approx(1.5)
     assert execution._lane_trailing_modify_cadence_secs(
         lane, qty=1, fast_sell_armed=True, remaining_rpm=700
     ) == pytest.approx(1.5)
 
-    # Upgrade to 1000 RPM header -> unlocks sub-second HIGH_RPM_1000 mode.
-    hook_fn(SimpleNamespace(headers={"X-Ratelimit-Limit": "1000", "X-Ratelimit-Remaining": "850"}))
+    _respond(sim, "/v2/orders", limit=1000, remaining=850)
     gov_1000 = pf.resolve_effective_rpm_governor(lane)
-    assert gov_1000["rpm_governor_mode"] == "HIGH_RPM_1000"
-    assert gov_1000["effective_max_rpm"] == 1000
-    assert gov_1000["rate_limit_tier_mismatch"] is False
-    assert gov_1000["ratchet_cadence_secs"] == pytest.approx(0.40)
+    assert gov_1000["rpm_governor_mode"] == "CONSERVATIVE_200"
+    assert gov_1000["effective_max_rpm"] == 200
+    assert gov_1000["rate_limit_tier_mismatch"] is True
+    assert gov_1000["ratchet_cadence_secs"] == pytest.approx(1.5)
+    assert gov_1000["last_order_limit_mismatch"]["limit"] == 1000
+
+
+def _respond(
+    client: TradingClient,
+    path: str,
+    *,
+    method: str = "GET",
+    status: int = 200,
+    limit: int | None = None,
+    remaining: int | None = None,
+    request_id: str = "req-1",
+) -> None:
+    response = Response()
+    response.request = Request(method, "https://offline.invalid" + path).prepare()
+    response.status_code = status
+    response.headers.update({"x-request-id": request_id, "x-ratelimit-reset": "123456"})
+    if limit is not None:
+        response.headers["x-ratelimit-limit"] = str(limit)
+    if remaining is not None:
+        response.headers["x-ratelimit-remaining"] = str(remaining)
+    (hook,) = client._session.hooks["response"]
+    hook(response)
+
+
+def _repeg(lane: pf.AlpacaPaperLane) -> execution.PendingEntryRepeg:
+    return execution.PendingEntryRepeg(
+        lane, "NVDA", "LONG", "cid", "oid", "RTH", Decimal("99"), Decimal("99"), Decimal("100")
+    )
+
+
+@pytest.mark.parametrize(
+    ("limit", "remaining", "expected"),
+    [(None, None, 1.5), (200, None, 1.5), (None, 39, 2.0), (200, 40, 1.5), (1000, 999, 1.5)],
+)
+def test_live_stop_and_repeg_boundaries(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int | None,
+    remaining: int | None,
+    expected: float,
+) -> None:
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+    sim = _live_sim()
+    _, lane = _live_farm(tmp_path, sim)
+    _respond(sim, "/v2/orders", limit=limit, remaining=remaining)
+    for headroom in (399, 400):
+        for qty in (1, 10):
+            for armed in (False, True):
+                assert (
+                    execution._lane_trailing_modify_cadence_secs(
+                        lane, qty=qty, fast_sell_armed=armed, remaining_rpm=headroom
+                    )
+                    == expected
+                )
+    gov = pf.resolve_effective_rpm_governor(lane)
+    assert gov["ratchet_cadence_secs"] == expected
+    assert gov["entry_repeg_interval_secs"] == _repeg(lane).cadence_secs == 3.0
+
+
+@pytest.mark.parametrize("high", [False, True], ids=["absent", "1000-999"])
+def test_live_ratchet_and_coverage_wire_floor(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, high: bool
+) -> None:
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    sim = _live_sim(session="RTH")
+    sim.open_position("NVDA", 1, "100.00")
+    farm, lane = _live_farm(tmp_path, sim)
+    if high:
+        _respond(sim, "/v2/orders", limit=1000, remaining=999)
+    assert _repeg(lane).cadence_secs == 3.0
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    assert guard.child is not None  # first stop was placed immediately
+    sim.set_price("NVDA", "104.00")
+    with patch.object(execution.time, "monotonic", return_value=100.0):
+        guard.last_stop_replace_mono = 98.51
+        guard.on_price(Decimal("104.00"), "RTH")
+        assert not sim.calls("replace_order_by_id")
+        guard.last_stop_replace_mono = 98.5
+        guard.on_price(Decimal("104.00"), "RTH")
+        assert len(sim.calls("replace_order_by_id")) == 1
+        sim.complete_replace()
+        guard.fetch()
+        guard.stop += Decimal("0.01")
+        guard.last_stop_replace_mono = 98.51
+        assert _cover(farm, guards, "RTH") == []
+        assert len(sim.calls("replace_order_by_id")) == 1
+        guard.last_stop_replace_mono = 98.5
+        assert _cover(farm, guards, "RTH") == ["ALPACA_LIVE1:NVDA:STOP_REPRICED"]
+        assert len(sim.calls("replace_order_by_id")) == 2
+        sim.complete_replace()
+        sim.open_position("NVDA", 1, "104.00")
+        _respond(sim, "/v2/orders", remaining=39)
+        guard.last_stop_replace_mono = 98.01
+        assert _cover(farm, guards, "RTH") == ["ALPACA_LIVE1:NVDA:REPLACE_THROTTLED"]
+        assert len(sim.calls("replace_order_by_id")) == 2
+        guard.last_stop_replace_mono = 98.0
+        assert _cover(farm, guards, "RTH") == ["ALPACA_LIVE1:NVDA:STOP_RESIZED"]
+        assert len(sim.calls("replace_order_by_id")) == 3
+        assert sim.calls("replace_order_by_id")[-1].payload["qty"] == 2
+
+
+def test_low_order_remaining_does_not_delay_initial_stop_or_emergency_exit(
+    tmp_path: pathlib.Path,
+) -> None:
+    sim = _live_sim(session="OVERNIGHT")
+    sim.set_asset("AMD", attributes=["overnight_tradable"])
+    sim.open_position("AMD", 1, "100.00")
+    farm, _ = _live_farm(tmp_path, sim)
+    _respond(sim, "/v2/orders", limit=200, remaining=0)
+    guards: dict[str, execution.Guard] = {}
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, guards, session="OVERNIGHT")
+    guard.last_stop_replace_mono = time.monotonic()
+    assert _cover(farm, guards, "OVERNIGHT") == ["ALPACA_LIVE1:AMD:STOP_ATTACHED"]
+    sim.set_price("AMD", "97.00")
+    guard.last_stop_replace_mono = time.monotonic()
+    guard.on_price(Decimal("97.00"), "OVERNIGHT")
+    # First emergency tick releases shares reserved by the native stop. On the next
+    # exit-ladder tick, the LIVE modify floor still hasn't elapsed.
+    assert sim.calls("cancel_order_by_id")
+    guard.last_exit_check -= 1.0
+    guard.on_price(Decimal("97.00"), "OVERNIGHT")
+    assert sim.inspect_position("AMD") is None
+    assert sim.calls("submit_order")[-1].payload["extended_hours"] is True
+
+
+@pytest.mark.parametrize("remaining", [None, 999, 30, 14, 40])
+def test_status_and_fill_sync_on_supervisor_tick(
+    tmp_path: pathlib.Path, remaining: int | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    sim = _live_sim(session="RTH")
+    shared = tmp_path / "manifests"
+    shared.mkdir()
+    telemetry = {"broker_ratelimit_limit": 1000, "broker_ratelimit_remaining": 1}
+    (shared / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps({"generated_at_utc": datetime.now(UTC).isoformat(), "rate_budget": telemetry})
+    )
+
+    def inject(ctx: SimpleNamespace) -> None:
+        if remaining is not None:
+            limit = 1000 if remaining == 999 else 200
+            _respond(sim, "/v2/orders?limit=500", limit=limit, remaining=remaining)
+        if remaining == 14:
+            _respond(sim, "/v2/clock", limit=1000, remaining=999)
+        if remaining == 30:
+            lane = ctx.farm.lanes["ALPACA_LIVE1"]
+            assert lane.rate_budget.try_consume(time.time(), is_exit=False)
+            _respond(
+                sim,
+                "/v2/orders?client_order_id=private",
+                method="POST",
+                status=429,
+                remaining=30,
+                request_id="req-refused",
+            )
+
+    with patch.object(pf.AlpacaPaperLane, "sync_broker_fills_and_status", autospec=True) as sync:
+        run = _run_p3_supervisor(
+            tmp_path,
+            sim,
+            session="RTH",
+            ticks=2,
+            script={1: inject},
+            constants={"LIVE_TCA_SYNC_INTERVAL_SECS": 0.0},
+        )
+    low = remaining in (14, 30)
+    assert sync.called is not low
+    status = run.status["rate_budget_live_rpm"]["per_account"]["ALPACA_LIVE1"]
+    assert status["dynamic_ratchet_cadence_secs"] == (2.0 if low else 1.5)
+    assert status["entry_repeg_interval_secs"] == 3.0
+    assert status["rpm_governor_mode"] == "CONSERVATIVE_200"
+    assert (status["entry_modify_budget_rpm"], status["max_rpm"]) == (900, 1000)
+    assert status["remaining_entry_rpm"] == 900 - status["used_rpm_60s"]
+    assert "remaining_entry_rpm" not in pf.resolve_effective_rpm_governor(
+        run.ctx.farm.lanes["ALPACA_LIVE1"]
+    )
+    observation = status["broker_ratelimit_observation"]
+    assert status["observed_broker_ratelimit_remaining"] == remaining
+    if remaining is None:
+        assert observation is None
+        fallback = status["tier1_ratelimit_report_only"]
+        assert (fallback["source"], fallback["limit"], fallback["remaining"]) == (
+            "live_account_tier1_telemetry_manifest.json",
+            1000,
+            1,
+        )
+    else:
+        assert status["tier1_ratelimit_report_only"] is None
+        assert (observation["path"], observation["route_family"], observation["reset"]) == (
+            "/v2/orders",
+            "order_family",
+            123456,
+        )
+    alarm = status["last_order_limit_mismatch"]
+    assert status["rate_limit_tier_mismatch"] is (remaining == 999)
+    if remaining == 999:
+        assert (alarm["limit"], alarm["path"]) == (1000, "/v2/orders")
+        assert any(record.__dict__.get("limit_of_record") == 200 for record in caplog.records)
+    else:
+        assert alarm is None
+        assert "order_limit_mismatch" not in caplog.text
+    if remaining == 14:
+        assert status["observed_broker_ratelimit_limit"] == 200
+        last = status["last_trading_response"]
+        assert (last["path"], last["route_family"], last["limit"], last["remaining"]) == (
+            "/v2/clock",
+            "non_order",
+            1000,
+            999,
+        )
+    if remaining == 30:
+        assert observation["limit"] is None  # do not reuse the preceding response's limit
+        (error,) = status["recent_trading_errors"]
+        assert (error["method"], error["path"], error["status"], error["request_id"]) == (
+            "POST",
+            "/v2/orders",
+            429,
+            "req-refused",
+        )
+        assert error["lane_counted_use_60s"] >= 1
+        assert datetime.fromisoformat(error["observed_at_utc"]).tzinfo == UTC
+        assert any(error.items() <= record.__dict__.items() for record in caplog.records)
+
+
+def test_atomic_partial_headers_and_bounded_errors(tmp_path: pathlib.Path) -> None:
+    sim = _live_sim()
+    _, lane = _live_farm(tmp_path, sim)
+    _respond(sim, "/v2/positions/NVDA", remaining=0)
+    _respond(sim, "/v2/account/configurations", limit=200)
+    assert execution._lane_trailing_modify_cadence_secs(lane) == 2.0
+    for index in range(40):
+        _respond(sim, "/v2/assets", status=403 if index % 2 else 503, request_id=str(index))
+    gov = pf.resolve_effective_rpm_governor(lane)
+    assert gov["observed_broker_ratelimit_remaining"] is None
+    assert gov["broker_ratelimit_observation"]["path"] == "/v2/account/configurations"
+    assert [e["request_id"] for e in gov["recent_trading_errors"]] == [str(i) for i in range(8, 40)]
+    _respond(sim, "/v2/positions", remaining=40)
+    assert execution._lane_trailing_modify_cadence_secs(lane) == 1.5
+
+
+def test_paper_retains_header_and_headroom_pacing(tmp_path: pathlib.Path) -> None:
+    sim = FaultInjectingAlpacaSim()
+    lane = pf.AlpacaPaperLane("ALPACA_PA1", tmp_path, sim, pf.CrossLaneSymbolLock())
+    _respond(sim, "/v2/orders", limit=200, remaining=30)
+    assert execution._lane_trailing_modify_cadence_secs(lane) == 2.0
+    _respond(sim, "/v2/clock", limit=1000, remaining=999)
+    assert (
+        execution._lane_trailing_modify_cadence_secs(lane, fast_sell_armed=True, remaining_rpm=999)
+        == 0.35
+    )
+    assert (
+        execution._lane_trailing_modify_cadence_secs(lane, fast_sell_armed=True, remaining_rpm=399)
+        == 1.0
+    )
+    assert pf.resolve_effective_rpm_governor(lane)["entry_repeg_interval_secs"] == 1.5
+
+
+def test_sdk_private_hook_divergence_until_u1(tmp_path: pathlib.Path) -> None:
+    assert version("alpaca-py") == "0.45.0"
+    client = TradingClient("offline", "offline", paper=True)
+    assert isinstance(client._session, Session)
+    lane = pf.AlpacaPaperLane("ALPACA_PA1", tmp_path, client, pf.CrossLaneSymbolLock())
+    lane._attach_ratelimit_header_hook()  # idempotent on the actual SDK attribute
+    _respond(client, "/v2/account", limit=200, remaining=35)
+    assert pf.resolve_effective_rpm_governor(lane)["observed_broker_ratelimit_remaining"] == 35
+
+
+def test_observation_control_consumer_inventory() -> None:
+    """New readers of header state must be audited, including string-keyed status consumers."""
+    audit = (
+        "observed_broker_ratelimit_",
+        "rpm_governor_mode",
+        "_order_response",
+        "_last_response",
+        "order_remaining_low",
+        "broker_ratelimit_observation",
+        "last_trading_response",
+    )
+    sites: set[tuple[str, str]] = set()
+    for file in (pathlib.Path(__file__).resolve().parents[1] / "src").rglob("*.py"):
+        source = file.read_text(encoding="utf-8")
+        if not any(name in source for name in audit):
+            continue
+        tree = ast.parse(source)
+        parents = {c: node for node in ast.walk(tree) for c in ast.iter_child_nodes(node)}
+        for node in ast.walk(tree):
+            name = (
+                node.value
+                if isinstance(node, ast.Constant)
+                else node.attr
+                if isinstance(node, ast.Attribute)
+                else node.id
+                if isinstance(node, ast.Name)
+                else None
+            )
+            if isinstance(name, str) and name.startswith(audit):
+                owner = node
+                while owner in parents and not isinstance(owner, (ast.FunctionDef, ast.ClassDef)):
+                    owner = parents[owner]
+                assert isinstance(owner, (ast.FunctionDef, ast.ClassDef))
+                sites.add((file.name, owner.name))
+                if owner.name in {"run_execution", "_lane_trailing_modify_cadence_secs"}:
+                    assert name == "order_remaining_low"
+    assert sites == {
+        ("execution.py", "run_execution"),
+        ("execution.py", "_lane_trailing_modify_cadence_secs"),
+        ("execution.py", "report"),
+        ("paper_farm.py", "resolve_effective_rpm_governor"),
+        ("paper_farm.py", "AlpacaPaperLane"),
+        ("paper_farm.py", "_tier0_capture_ratelimit_hook"),
+        ("performance.py", "build_unified_performance_scoreboard"),
+        ("performance.py", "build_live_lane_performance_manifest"),
+        ("workflow_manifest.py", "_build_decision_quality_scarcity_summary"),
+        ("workflow_manifest.py", "build_1000rpm_lossless_workflow_manifest"),
+    }

@@ -2633,7 +2633,7 @@ def test_stop_resized_when_position_grows(tmp_path: Path) -> None:
     assert lane.counters["stop_resizes"] == 1 and _cover(farm, guards, "RTH") == []
 
     # It follows the position down as well: a stop must never sell more than is held. The
-    # resize above was a replace a moment ago, so this one waits out the one-second replace
+    # resize above was a replace a moment ago, so this one waits out the LIVE replace
     # throttle (R14) and goes out on a later reconcile. Passing the reduced position snapshot
     # tests shrink-resize without violating Alpaca's resting-stop share reservation check.
     shrunk_snapshots = {
@@ -2654,7 +2654,7 @@ def test_stop_resized_when_position_grows(tmp_path: Path) -> None:
     assert execution.ensure_native_protective_stops(
         farm, guards, session="RTH", now_utc=now_utc, snapshots=shrunk_snapshots
     ) == [f"{_LIVE_ACCOUNT}:NVDA:REPLACE_THROTTLED"]
-    guard.last_stop_replace_mono -= execution.STOP_REPLACE_MIN_INTERVAL_SECS
+    guard.last_stop_replace_mono -= 1.5
     assert execution.ensure_native_protective_stops(
         farm, guards, session="RTH", now_utc=now_utc, snapshots=shrunk_snapshots
     ) == [f"{_LIVE_ACCOUNT}:NVDA:STOP_RESIZED"]
@@ -5652,7 +5652,7 @@ def test_stop_replaces_are_throttled_and_reads_spare_the_exit_reserve(tmp_path: 
     sim.set_price("NVDA", "108.00")
     guard.on_price(Decimal("108.00"), "RTH")  # inside the same second: nothing is sent
     assert guard.stop == first and len(sim.calls("replace_order_by_id")) == 1
-    guard.last_stop_replace_mono -= execution.STOP_REPLACE_MIN_INTERVAL_SECS
+    guard.last_stop_replace_mono -= 1.5
     guard.on_price(Decimal("108.00"), "RTH")
     sim.complete_replace()
     guard.fetch()
@@ -6657,7 +6657,7 @@ def test_wave9_nbbo_quote_keepalive_and_synthetic_coverage_gap(tmp_path: Path) -
 def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ALPACA_LIVE1 keeps 60.0s cooldown, 1.0s replace cadence, and qty==1 micro cap."""
+    """ALPACA_LIVE1 keeps 60s cooldown and micro cap; S1a floors actual cadence at 1.5s."""
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
     live_prof = pf.ALPACA_LIVE_LANE_PROFILES[_LIVE_ACCOUNT]
@@ -6671,7 +6671,7 @@ def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(
     lane.start_equity = Decimal("100000")
     lane.equity_verified_at = sim.now.timestamp()
     assert execution._lane_reentry_cooldown_secs(lane) == 60.0
-    assert execution._lane_trailing_modify_cadence_secs(lane) == 1.0
+    assert execution._lane_trailing_modify_cadence_secs(lane) == 1.5
     spec = lane.order_handle_spec(session="RTH")
     assert spec["reentry_cooldown_secs"] == 60.0
     assert spec["trailing_modify_cadence_secs"] == 1.0
@@ -6717,7 +6717,7 @@ def test_wave9_live1_preserves_60s_cooldown_and_1share_cap(
 def test_wave10_asymmetric_winner_loser_cooldowns_and_live1_micro_cadence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Asymmetric winner-fast vs loser cooldowns & sub-second trailing for paper + 1-share live."""
+    """Asymmetric cooldowns with sub-second PAPER trailing and pinned LIVE trailing."""
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
 
@@ -6809,21 +6809,20 @@ def test_wave10_asymmetric_winner_loser_cooldowns_and_live1_micro_cadence(
         assert loss_cd_map["AMD"].is_ready(now + timedelta(seconds=loss_cd - 1)) is False
         assert loss_cd_map["AMD"].is_ready(now + timedelta(seconds=loss_cd)) is True
 
-    # 2. ALPACA_LIVE1: qty==1 winner -> 15s & 0.50s cadence when micro enabled;
-    #    loser/qty!=1/disabled -> strict 60s & 1.0s cadence, 100 RPM exit reserve intact.
+    # Micro sizing changes winner cooldown but never accelerates LIVE stop modifications.
     live_sim = _live_sim(session="RTH")
     live_farm, live_lane = _live_farm(tmp_path / "asym_live", live_sim)
     assert (live_lane.rate_budget.max_rpm, live_lane.rate_budget.exit_reserve_rpm) == (1000, 100)
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 15.0
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=False, qty=1) == 60.0
     assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=10) == 60.0
-    assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 0.50
-    assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=10) == 1.0
+    assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 1.5
+    assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=10) == 1.5
 
     with monkeypatch.context() as m_off:
         m_off.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "false")
         assert execution._lane_reentry_cooldown_secs(live_lane, exit_in_profit=True, qty=1) == 60.0
-        assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 1.0
+        assert execution._lane_trailing_modify_cadence_secs(live_lane, qty=1) == 1.5
 
 
 def test_wave10_passive_entry_repegger_and_rpm_activity_breakdown(
@@ -7435,8 +7434,7 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
             == 1.0
         )
 
-    # 3. LIVE1: micro 1-share AND dynamic confidence sizing qty>1 get 8s fast-sell & 0.40s ratchet;
-    #    losers strictly keep 60s; remaining_rpm < 400 steps back to 1.0s.
+    # LIVE1: micro and dynamic sizing keep their fast-sell cooldown but not a faster ratchet.
     live_sim = _live_sim(session="RTH")
     _, live_lane = _live_farm(tmp_path / "w12e_live", live_sim)
     live_spec = live_lane.order_handle_spec(session="RTH")
@@ -7458,13 +7456,13 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
         execution._lane_trailing_modify_cadence_secs(
             live_lane, qty=1, fast_sell_armed=True, remaining_rpm=700
         )
-        == 0.40
+        == 1.5
     )
     assert (
         execution._lane_trailing_modify_cadence_secs(
             live_lane, qty=1, fast_sell_armed=True, remaining_rpm=350
         )
-        == 1.0
+        == 1.5
     )
 
     with monkeypatch.context() as m_dyn:
@@ -7491,13 +7489,13 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
             execution._lane_trailing_modify_cadence_secs(
                 live_lane, qty=10, fast_sell_armed=True, remaining_rpm=700
             )
-            == 0.40
+            == 1.5
         )
         assert (
             execution._lane_trailing_modify_cadence_secs(
                 live_lane, qty=10, fast_sell_armed=True, remaining_rpm=399
             )
-            == 1.0
+            == 1.5
         )
 
 
