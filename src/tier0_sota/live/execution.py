@@ -2577,8 +2577,11 @@ class Guard:
                 if behind(desired, child_px):
                     # Never replace a working stop with a looser one. Take its price in memory
                     # only, and only while the print is clear of it, so the guard cannot breach
-                    # on that price; the journal keeps the harness's own stop.
-                    if behind(child_px, price):
+                    # on that price, and only when it covers every whole share, so a stop for
+                    # part never sets the exit of all; the journal keeps the harness's own stop.
+                    if behind(child_px, price) and _stop_covers_position(
+                        self.child, filled.to_integral_value(rounding=ROUND_FLOOR)
+                    ):
                         self.stop = child_px
                     return
             if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
@@ -3435,6 +3438,19 @@ def _retain_linked_stop(guard: Guard) -> None:
         return
     better = max if guard.side == "LONG" else min
     guard.stop = better(guard.stop, Decimal(str(child.stop_price)))
+
+
+def _stop_covers_position(child: Any, whole: Decimal) -> bool:
+    """True when the stop's unfilled quantity covers ``whole`` shares (at least one).
+
+    The coverage pass links, and raises to, a stop only once the position is fully covered: a
+    stop for part of the shares must not set the exit level for all of them.
+    """
+    if whole < 1:
+        return False
+    remaining = _order_remaining_qty(child)
+    # A stop that states no quantity is taken to cover the whole position.
+    return remaining is None or remaining >= whole
 
 
 def _read_open_orders(broker: Any) -> list[Any] | None:
@@ -7518,6 +7534,7 @@ def restore_guards(
                     raise PermissionError("Overlapping managed paper orders")
                 # Raise only to a stop clear of a price the broker states: one at or through
                 # the market would breach on the next off-hours print and exit the position.
+                # Only a stop for every whole share: one for part must not set the exit of all.
                 stated_px = runner._positive_decimal(getattr(pos, "current_price", None))
                 if (
                     child is not None
@@ -7525,6 +7542,7 @@ def restore_guards(
                     and not runner._at_or_through(
                         stated_px, Decimal(str(child.stop_price)), long=side == "LONG"
                     )
+                    and _stop_covers_position(child, whole_qty)
                 ):
                     _retain_linked_stop(guard)
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
