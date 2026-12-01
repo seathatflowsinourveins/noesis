@@ -848,7 +848,7 @@ def evaluate_symbol_feedback_gate(
                 "auto_leverage_allowed": False,
                 "disarm_reason": "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
                 "reasons": ["POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA"],
-                "policy_present": False,
+                "policy_present": True,
             }
         return {
             "allowed": True,

@@ -1839,7 +1839,7 @@ def classify_symbol_liquidity_quality(
             lane_account=eff_lane,
             policy_override=policy_override,
         )
-        if gate.get("policy_present") and not gate.get("allowed", True):
+        if gate.get("allowed") is not True:
             quarantined = True
             reasons.append("COMPOUNDING_BLEED_QUARANTINE")
 
@@ -2019,7 +2019,7 @@ def evaluate_mtf_decisive_entry(
         lane_account=eff_lane,
         policy_override=policy_override,
     )
-    fb_blocked = bool(fb_gate.get("policy_present") and not fb_gate.get("allowed", True))
+    fb_blocked = bool(fb_gate.get("allowed") is not True)
     fb_meta: dict[str, Any] = {
         "symbol": sym,
         "compounding_feedback_status": str(fb_gate["status"]),
@@ -2356,6 +2356,12 @@ def evaluate_mtf_decisive_entry(
     }
 
 
+def _feedback_notional(cap: Decimal, multiplier: Decimal) -> Decimal:
+    if multiplier >= _DEC_ONE:
+        return cap
+    return (cap * multiplier).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR)
+
+
 def resolve_dynamic_confidence_sizing(
     decision: Mapping[str, Any],
     *,
@@ -2403,7 +2409,9 @@ def resolve_dynamic_confidence_sizing(
     else:
         fb_present = False
         fb_status = str(decision.get("compounding_feedback_status") or "NEUTRAL").strip().upper()
-        fb_mult = _opt_dec(decision.get("compounding_notional_multiplier")) or _DEC_ONE
+        fb_mult = _to_finite_decimal(
+            decision.get("compounding_notional_multiplier", _DEC_ONE), "notional_multiplier"
+        )
         fb_auto_lev = bool(decision.get("compounding_auto_leverage_allowed", True))
         fb_allowed = fb_status != "QUARANTINED"
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
@@ -2420,10 +2428,7 @@ def resolve_dynamic_confidence_sizing(
         and score_d >= Decimal("65")
     )
 
-    if not admitted:
-        disarm_list = list(decision.get("disarm_reasons") or ["SCORE_BELOW_65"])
-        if not fb_allowed and "COMPOUNDING_BLEED_QUARANTINE" not in disarm_list:
-            disarm_list.append("COMPOUNDING_BLEED_QUARANTINE")
+    def hold(disarm_list: list[str]) -> dict[str, Any]:
         return {
             "admitted": False,
             "qty_cap": 0,
@@ -2438,6 +2443,14 @@ def resolve_dynamic_confidence_sizing(
             "compounding_notional_multiplier": fb_mult,
             "compounding_feedback_reasons": fb_reasons,
         }
+
+    if not admitted:
+        reasons = list(decision.get("disarm_reasons") or ["SCORE_BELOW_65"])
+        if not fb_allowed and "COMPOUNDING_BLEED_QUARANTINE" not in reasons:
+            reasons.append("COMPOUNDING_BLEED_QUARANTINE")
+        return hold(reasons)
+    if fb_mult <= _DEC_ZERO:
+        return hold(["FEEDBACK_NOTIONAL_ZERO"])
 
     if env_u == "PAPER":
         risk_pct, notional_pct = _PAPER_CONFIDENCE_SCALE_TABLE.get(
@@ -2466,10 +2479,9 @@ def resolve_dynamic_confidence_sizing(
             notional_pct = min(notional_pct, Decimal("0.40"))
             risk_pct = min(risk_pct, Decimal("0.0060"))
         if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
-            notional_pct = max(
-                Decimal("0.0100"),
-                (notional_pct * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
-            )
+            notional_pct = _feedback_notional(notional_pct, fb_mult)
+            if notional_pct <= _DEC_ZERO:
+                return hold(["FEEDBACK_NOTIONAL_ZERO"])
             fb_auto_lev = False
         return {
             "admitted": True,
@@ -2489,39 +2501,11 @@ def resolve_dynamic_confidence_sizing(
     # LIVE environment: strictly fail-closed opt-in + hard equity & portfolio bounds
     live_max_notional_bound, live_risk_bound, live_port_bound = resolve_live_confidence_bounds(env)
     remaining_port_usd = max(_DEC_ZERO, eq_d * live_port_bound - open_d)
-    if remaining_port_usd <= _DEC_ZERO:
-        return {
-            "admitted": False,
-            "qty_cap": 0,
-            "force_qty_one": False,
-            "risk_per_trade_pct": _DEC_ZERO,
-            "max_notional_pct": _DEC_ZERO,
-            "recommended_cash_alloc_pct": _DEC_ZERO,
-            "origin_prefix": None,
-            "disarm_reasons": ["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"],
-            "auto_leverage_allowed": False,
-            "compounding_feedback_status": fb_status,
-            "compounding_notional_multiplier": fb_mult,
-            "compounding_feedback_reasons": fb_reasons,
-        }
     remaining_port_pct = (remaining_port_usd / eq_d).quantize(
         Decimal("0.0001"), rounding=ROUND_FLOOR
     )
     if remaining_port_pct <= _DEC_ZERO:
-        return {
-            "admitted": False,
-            "qty_cap": 0,
-            "force_qty_one": False,
-            "risk_per_trade_pct": _DEC_ZERO,
-            "max_notional_pct": _DEC_ZERO,
-            "recommended_cash_alloc_pct": _DEC_ZERO,
-            "origin_prefix": None,
-            "disarm_reasons": ["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"],
-            "auto_leverage_allowed": False,
-            "compounding_feedback_status": fb_status,
-            "compounding_notional_multiplier": fb_mult,
-            "compounding_feedback_reasons": fb_reasons,
-        }
+        return hold(["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"])
 
     if not is_live_dynamic_confidence_sizing_enabled(env=env):
         # Default fail-closed: preserve 1-share micro-live cap when micro-live is opted in.
@@ -2531,14 +2515,13 @@ def resolve_dynamic_confidence_sizing(
                 lane_profile.get("max_notional_pct", live_max_notional_bound), "notional"
             ),
             live_max_notional_bound,
-            remaining_port_pct,
         )
         if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
-            base_notional = max(
-                Decimal("0.0100"),
-                (base_notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
-            )
+            base_notional = _feedback_notional(base_notional, fb_mult)
+            if base_notional <= _DEC_ZERO:
+                return hold(["FEEDBACK_NOTIONAL_ZERO"])
             fb_auto_lev = False
+        base_notional = min(base_notional, remaining_port_pct)
         return {
             "admitted": micro_on,
             "qty_cap": MICRO_LIVE_MAX_QTY if micro_on else 0,
@@ -2579,7 +2562,7 @@ def resolve_dynamic_confidence_sizing(
             target_notional = Decimal("0.10")
             target_risk = min(Decimal("0.0045"), live_risk_bound)
 
-    edge_label = str(decision.get("historical_edge_tier") or "").strip().upper()
+    edge_label = str(decision.get("historical_edge_tier") or "").strip().upper() or "UNMAPPED"
     if (
         not force_qty_one
         and qual_tier != _QUALITY_TIER_1
@@ -2589,13 +2572,13 @@ def resolve_dynamic_confidence_sizing(
         target_notional = min(target_notional, Decimal("0.06"))
         target_risk = min(target_risk, Decimal("0.0030"))
 
-    eff_notional = min(target_notional, live_max_notional_bound, remaining_port_pct)
+    eff_notional = min(target_notional, live_max_notional_bound)
     if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
-        eff_notional = max(
-            Decimal("0.0100"),
-            (eff_notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
-        )
+        eff_notional = _feedback_notional(eff_notional, fb_mult)
+        if eff_notional <= _DEC_ZERO:
+            return hold(["FEEDBACK_NOTIONAL_ZERO"])
         fb_auto_lev = False
+    eff_notional = min(eff_notional, remaining_port_pct)
     return {
         "admitted": True,
         "qty_cap": MICRO_LIVE_MAX_QTY if force_qty_one else None,
@@ -3169,6 +3152,11 @@ def select_situation_lane(
         ),
         None,
     )
+
+
+@dataclass(frozen=True)
+class RouteHold:
+    reason: Literal["HOLD_INVALID_ROW", "HOLD_ROW_PERMISSION_DENIED"]
 
 
 class PaperLaneEntryPlan(BaseModel):
@@ -4471,7 +4459,7 @@ def resolve_lane_entry_plan(
         lane_account=account,
         policy_override=fb_policy_ovr,
     )
-    if fb_gate.get("policy_present") and not fb_gate.get("allowed", True):
+    if fb_gate.get("allowed") is not True:
         return None
     fb_auto_lev_ok = bool(fb_gate.get("auto_leverage_allowed", True))
     fb_mult = _to_finite_decimal(
@@ -4527,10 +4515,9 @@ def resolve_lane_entry_plan(
         notional = min(notional, Decimal("0.10"))
     notional = min(_DEC_ONE, notional * prof.max_notional_scale)
     if not dyn_applied and (fb_gate.get("policy_present") and fb_mult < _DEC_ONE):
-        notional = max(
-            Decimal("0.0100"),
-            (notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
-        )
+        notional = _feedback_notional(notional, fb_mult)
+        if notional <= _DEC_ZERO:
+            return None
         dec_notional_pct = notional
         fb_auto_lev_ok = False
     if (eff_signal is None or eff_signal.catalyst_factor is None) and eff_cf is not None:
@@ -5582,7 +5569,7 @@ class AlpacaPaperLane:
             )
         sym = symbol.strip().upper()
         fb_gate = evaluate_symbol_feedback_gate(self.manifest_dir, sym, lane_account=self.account)
-        if fb_gate.get("policy_present") and not fb_gate.get("allowed", True):
+        if fb_gate.get("allowed") is not True:
             self.counters["compounding_bleed_quarantine_blocks"] = (
                 self.counters.get("compounding_bleed_quarantine_blocks", 0) + 1
             )
@@ -5679,10 +5666,9 @@ class AlpacaPaperLane:
                 fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
             )
             if fb_mult < _DEC_ONE:
-                notional = max(
-                    Decimal("0.0100"),
-                    (notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
-                )
+                notional = _feedback_notional(notional, fb_mult)
+                if notional <= _DEC_ZERO:
+                    return None
         qty = rk.size_position_by_risk(
             equity=self.start_equity,
             entry_price=lim_d,
@@ -7015,10 +7001,42 @@ class PaperFarmCoordinator:
         adverse_watch_symbols: Mapping[str, Mapping[str, Any]] | Collection[str] | None = None,
         market_indicator_mtf_sync: Mapping[str, Any] | None = None,
         entry_collar_override: Decimal | None = None,
-    ) -> PaperLaneEntryPlan | None:
-        """Resolve a scanner row and its tradable quote before selecting an account."""
+    ) -> PaperLaneEntryPlan | RouteHold | None:
+        """Isolate malformed scanner evidence to its row, not the whole tick."""
         if self.environment != "PAPER" or self.autonomous_opt_in:
             raise PermissionError(_NON_PAPER_REFUSAL)
+        try:
+            return self._plan_situation(
+                item,
+                market_rows,
+                macro_regime=macro_regime,
+                session=session,
+                fallback_index=fallback_index,
+                ibkr_ready=ibkr_ready,
+                now_s=now_s,
+                adverse_watch_symbols=adverse_watch_symbols,
+                market_indicator_mtf_sync=market_indicator_mtf_sync,
+                entry_collar_override=entry_collar_override,
+            )
+        except ValueError:  # Includes Pydantic ValidationError.
+            return RouteHold("HOLD_INVALID_ROW")
+        except PermissionError:
+            return RouteHold("HOLD_ROW_PERMISSION_DENIED")
+
+    def _plan_situation(
+        self,
+        item: Mapping[str, Any],
+        market_rows: Mapping[str, Mapping[str, Any]],
+        *,
+        macro_regime: int,
+        session: str,
+        fallback_index: int | None,
+        ibkr_ready: bool,
+        now_s: float | None,
+        adverse_watch_symbols: Mapping[str, Mapping[str, Any]] | Collection[str] | None,
+        market_indicator_mtf_sync: Mapping[str, Any] | None,
+        entry_collar_override: Decimal | None,
+    ) -> PaperLaneEntryPlan | None:
         source = str(item.get("symbol") or "").strip().upper()
         if not source or item.get("extreme_mover_eligible") is False:
             return None
@@ -7294,7 +7312,7 @@ class PaperFarmCoordinator:
                 fallback_index=idx,
                 ibkr_ready=ibkr_ready,
             )
-            if plan is None:
+            if not isinstance(plan, PaperLaneEntryPlan):
                 continue
             target = rows[plan.symbol]
             if plan.account == IBKR_PAPER_ACCOUNT:
