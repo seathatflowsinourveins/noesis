@@ -671,3 +671,54 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
     assert isinstance(cal_rep, dict)
     assert "be_plus_fee_bps_by_session" in cal_rep
     assert set(cal_rep["be_plus_fee_bps_by_session"].keys()) == {"PRE", "RTH", "AFTER", "OVN"}
+
+
+def test_compounding_feedback_policy_corrupt_and_schema_mismatch_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """Absent policy stays NEUTRAL, whereas corrupt JSON or wrong schema_version fails closed."""
+    absent_dir = tmp_path / "absent"
+    absent_dir.mkdir(parents=True)
+    assert load_compounding_feedback_policy(absent_dir) is None
+    assert evaluate_symbol_feedback_gate(absent_dir, "TQQQ", lane_account="ALPACA_PA1") == {
+        "allowed": True,
+        "status": "NEUTRAL",
+        "notional_multiplier": Decimal("1"),
+        "auto_leverage_allowed": True,
+        "disarm_reason": None,
+        "reasons": [],
+        "policy_present": False,
+    }
+
+    expected_fail_closed = {
+        "allowed": False,
+        "status": "POLICY_CORRUPT_FAIL_CLOSED",
+        "notional_multiplier": Decimal("0"),
+        "auto_leverage_allowed": False,
+        "disarm_reason": "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
+        "reasons": ["POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA"],
+        "policy_present": False,
+    }
+
+    corrupt_dir = tmp_path / "corrupt_json"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+        "{corrupt-json", encoding="utf-8"
+    )
+    assert load_compounding_feedback_policy(corrupt_dir) is None
+    assert (
+        evaluate_symbol_feedback_gate(corrupt_dir, "TQQQ", lane_account="ALPACA_PA1")
+        == expected_fail_closed
+    )
+
+    bad_schema_dir = tmp_path / "bad_schema"
+    bad_schema_dir.mkdir(parents=True)
+    (bad_schema_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).write_text(
+        json.dumps({"schema_version": "tier0.compounding-feedback-policy.v999"}),
+        encoding="utf-8",
+    )
+    assert load_compounding_feedback_policy(bad_schema_dir) is None
+    assert (
+        evaluate_symbol_feedback_gate(bad_schema_dir, "TQQQ", lane_account="ALPACA_PA1")
+        == expected_fail_closed
+    )
