@@ -16,17 +16,23 @@ Every future session, worktree, and peer runtime operates on **five consolidated
 - **Decision-Making Quality Under Scarcity (`1,000 RPM` + Capital Utilization, [ADR-0041](adr/ADR-0041.md)):** Co-equal main harness rule applied to **all future sessions and peer agents**. Because live broker capacity is hard-bounded at `1,000 RPM` (`900` active entry/modify + `100` reserved `is_exit=True` protective exits; `6,000 RPM` / `600` reserve combined paper), never waste scarce order slots or capital on flat, wide-spread, or low-conviction noise. Focus 24/5 strictly on whole-market top-potential extreme movers plus high technical/liquidity foundation leaders (`NVDA` pre-market extreme-volume flagship, `MRNA` catalyst-volume liquid leader; `TIER_1_MEGA_FLAGSHIP_LIQUID` / `TIER_2_MID_INSTITUTIONAL_LIQUID` vs `TIER_3` `qty == 1` cap), execute from causal `1m/5m/15m/1h/1D` MTF early-momentum, market-indicator directional sync (`SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`), and climax/reversal manifests (`< 65` false-alarm disarming), maintain seconds-fast event-driven reaction (`0.35s` high-RPM adaptive ratchet, `5s` winner rapid re-entry), scale leverage by situation and verified foundation (`ADR-0035..0040`, Empirical-Bayes `k_prior = 15`, FINRA 4210 `<= 4.00x` RTH house-money pyramiding & `15:50 ET` Reg-T trim), and continuously compound decision-to-order quality across every session.
 - **Three Live Tiers (`ALPACA_LIVE_PRO_LINE_1000`, `fnox --profile live`, [ADR-0029](adr/ADR-0029.md)):** **Tier 1** (unattended) — read-only telemetry (`just live-telemetry`), 24/5 lossless protective trailing/exits (`unprotected_shares_count == 0`), flatten-first auto-reverse + `60s` re-entry on owner-opened lineage (`just live-up`). **Tier 2** — operator-confirmed half-auto tickets (`just tv-confirm-live <alert_id>`) and owner-directed opt-in 1-share micro-live (`MICRO_LIVE_MAX_QTY == 1`, [ADR-0037](adr/ADR-0037.md)). **Tier 3** — scanner auto-entry wired to `src/tier0_sota/live/merit.py` (`just live-tier3`), held in `paper` until paper merit proves edge and owner enables `LIVE_EXECUTION_ENABLED`; merit decay demotes to `paper`. `IBKR_LIVE_3000`, `ALPACA_LIVE_ELITE_SMART_ROUTER`, and IBKR live ports (`4001`/`7496`/`8798`/`8796`) are unwired.
 - **One Pipeline, Three Lanes:** Discovery (extreme-mover scanner, TradingView watchlist sync) and per-symbol trailing tables are shared across `sim-backtest`, `paper`, and `live`; `sim` calibrates, `paper` proves, `live` protects and enters on merit.
-- **Sole Source of Truth & Living ADRs:** SOTA upstream convergence directed by `PHILOSOPHY_COMPOUNDING_MANIFEST.json` is the only SSOT; live directly inside pinned OSI upstreams (`pyproject.toml`, `uv.lock`, `mise.toml`, `justfile`, `.pre-commit-config.yaml`). `docs/adr/ADR-*.md` are executable living MADR 4.0 contracts (`tier0.adr.v1`, `35` accepted / `4` superseded, `39/39` total, never frozen dogma or count-capped; see [ADR-0024](adr/ADR-0024.md)). Keep durable memory (`XERJ` `tier0-adrs`, `codebase-memory` `manage_adr`) aligned with current convergence and purge superseded memories.
+- **Sole Source of Truth & Living ADRs:** SOTA upstream convergence directed by `PHILOSOPHY_COMPOUNDING_MANIFEST.json` is the only SSOT; live directly inside pinned OSI upstreams (`pyproject.toml`, `uv.lock`, `mise.toml`, `justfile`, `.pre-commit-config.yaml`). `docs/adr/ADR-*.md` are executable living MADR 4.0 contracts (`tier0.adr.v1`, open-ended `ADR-0001+` cataloged in [CATALOG.md](adr/CATALOG.md), never frozen dogma or count-capped; see [ADR-0024](adr/ADR-0024.md)). Keep durable memory (`XERJ` `tier0-adrs`, `codebase-memory` `manage_adr`) aligned with current convergence and purge superseded memories.
 - **Zero Self-Invention Gates:** Arbitrary LOC caps, custom runtime hooks, inline-Python HTTP shims, hand-patched validators, and shelf-ware deps are permanently purged. Enforce mechanically via `ast-grep` (`27` dashboard and execution rules in `rules/zero_self_invention.yml`), PEP 735 `uv.lock` (`0` `yfinance`/`quantstats`, SPDX OSI firewall + `just license-audit`), zero duplicate winners (`scripts/sync_manifest.py`), `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `zizmor`, `trivy`, `syft`, `CodeQL`, `Dependabot`, `z3-solver` (`evals/formal_risk_z3.py`), `4`-runtime `9/9` generated workers + `6/6` stdio MCP parity (`.mcp.json`, `.claude/settings.json`, `.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, `.pi/mcp.json`; Codex `[features] hooks` left unset for Orca status hooks, zero `.omp/hooks*`), pinned `src/tier0_sota/risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), and the live tier gate (`live_execution_enabled = False` means tier 3 is off).
 - **Search-SOTA-First:** Query the 4 stdio MCPs (`codebase-memory`, `xerj` direct binaries; `nautilus-engine`, `edgartools` via `uv run --no-sync`) and `46` SHA-locked standalone skills in `.claude/skills/` (`UPSTREAM_SKILLS_LOCK.json`) before editing.
 
+### Model tiering (Claude Code)
+
+- In `.claude/settings.json`, `CLAUDE_CODE_SUBAGENT_MODEL=opus` defaults unassigned subagents, teammates and workflow agents to Opus 5.5. The user chooses the main session’s model. Codex, Antigravity and other runtimes use their own settings.
+- Leave `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` unset. Claude Code takes the first available model from the call’s `model`, the role definition’s `model`, `CLAUDE_CODE_SUBAGENT_MODEL`, then the main conversation (the parent for a nested agent). Built-in Explore and Plan retain their models.
+- Prefer role agents with explicit tiers. Use Opus 5.5 as the workhorse, Sonnet for routine or batched work, and Haiku for mechanical work. Set `model` to `fable` on the Agent or workflow `agent()` call only for stages requiring the highest quality.
+
 ---
 
-## 2. Core Trading Philosophy, ADR-0035..0041 Convergence & Cross-Cutting Compounding Layer
+## 2. Core Trading Philosophy, ADR-0035..0042 Convergence & Cross-Cutting Compounding Layer
 
 - **Trading Philosophy & Decision-Quality Discipline:** Focus scarce `1,000 RPM` order capacity and capital strictly on 24/5 whole-market top-potential extreme movers and high technical/liquidity foundation leaders (`NVDA`/`MRNA` archetypes, `TIER_1`/`TIER_2`); align direction with causal multi-feed `1m/5m/15m/1h/1D` regime (`SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`) — short crashes (`regime == -1`) and verified climax reversal peaks (`DIRECT_SHORT_ETB` or `SOXS`/`SQQQ`/`NVDS`); disarm `< 65` false alarms; protect every order 24/5 (`RTH` `STOP_MARKET` vs collared `outside_rth` `STOP_LIMIT`) with monotonic `BE+fee` + 4-tier progressive profit-lock & dynamic gain-protect trailing (`+1R`/`+2R`/`+3R`, `0.35s` high-RPM ratchet), early below-entry adverse cut, flatten-first climax auto-reverse, and rapid winner re-entry bounded by exact `Decimal` Rule-612 stops (`<= 2.00%`), `>= 10%` exit reserve, and `-1.50%` latched fuse — realized exclusively via `NautilusTrader v2` + Rust `hftbacktest` + `ml4t` + `skfolio` + `alpaca-py` + `pydantic` v2.
-- **Recent Foundation Convergence (`ADR-0035`..`ADR-0041`):** [ADR-0035](adr/ADR-0035.md) active conviction ranking & two-stage auto-leverage (`conviction.py`); [ADR-0036](adr/ADR-0036.md) broker-aware FINRA 4210 margin affordability, RTH house-money pyramiding (`<= 4.00x`) & `15:50 ET` Reg-T trim; [ADR-0037](adr/ADR-0037.md) owner-directed 1-share opt-in micro-live Tier-2 & causal early below-entry adverse cut; [ADR-0038](adr/ADR-0038.md) TradingView First-Hint UV, Pine v6 Screener MTF, zero-CDP MCPs (`12` `nautilus-engine` tools) & `24`-widget OpenBB `:6900`; [ADR-0039](adr/ADR-0039.md) `1m/5m/15m/1h/1D` decisive engine (`>= 85` Tier-S .. `< 65` false-alarm disarming), `TIER_1`/`TIER_2`/`TIER_3` quality-scaled `Decimal` cash sizing & `0.35s` dynamic profit-lock; [ADR-0040](adr/ADR-0040.md) `9.20M`-bar pre-wall MTF playback, Empirical-Bayes (`k_prior = 15`) scarcity-gated `MAX_AUTO_LEVERAGE_EXTREME_VOLUME` & climax volume reconcile auto-reverse (`bvr >= 3.50`/`>= 5.00`); [ADR-0041](adr/ADR-0041.md) 5-pillar foundation consolidation & Decision-Making Quality Under `1,000 RPM` Scarcity across all future sessions and peer runtimes (`DecisionQualityScarcitySummaryV1`, `9/9` worker prompts, `Inspect AI` `7/7`, `DSPy`/`dspy.GEPA`).
-- **Compounding Layer:** Every run feeds deterministic manifests and E2E verification across `MLflow` (`:5000`), per-account `DuckDB` (`Z:\sota-data\manifests`), `XERJ` (`:9200`, `tier0-adrs` `39/39`), `Inspect AI` (`7/7`) + `DSPy`/`dspy.GEPA` (`evals/`), `13` active `Dagster` assets (`9` compounding-job in `definitions.py`), and `scripts/sync_manifest.py`.
+- **Recent Foundation Convergence (`ADR-0035`..`ADR-0042`):** [ADR-0035](adr/ADR-0035.md) active conviction ranking & two-stage auto-leverage (`conviction.py`); [ADR-0036](adr/ADR-0036.md) broker-aware FINRA 4210 margin affordability, RTH house-money pyramiding (`<= 4.00x`) & `15:50 ET` Reg-T trim; [ADR-0037](adr/ADR-0037.md) owner-directed 1-share opt-in micro-live Tier-2 & causal early below-entry adverse cut; [ADR-0038](adr/ADR-0038.md) TradingView First-Hint UV, Pine v6 Screener MTF, zero-CDP MCPs (`12` `nautilus-engine` tools) & `24`-widget OpenBB `:6900`; [ADR-0039](adr/ADR-0039.md) `1m/5m/15m/1h/1D` decisive engine (`>= 85` Tier-S .. `< 65` false-alarm disarming), `TIER_1`/`TIER_2`/`TIER_3` quality-scaled `Decimal` cash sizing & `0.35s` dynamic profit-lock; [ADR-0040](adr/ADR-0040.md) `9.20M`-bar pre-wall MTF playback, Empirical-Bayes (`k_prior = 15`) scarcity-gated `MAX_AUTO_LEVERAGE_EXTREME_VOLUME` & climax volume reconcile auto-reverse (`bvr >= 3.50`/`>= 5.00`); [ADR-0041](adr/ADR-0041.md) 5-pillar foundation consolidation & Decision-Making Quality Under `1,000 RPM` Scarcity across all future sessions and peer runtimes (`DecisionQualityScarcitySummaryV1`, `9/9` worker prompts, `Inspect AI` `7/7`, `DSPy`/`dspy.GEPA`); [ADR-0042](adr/ADR-0042.md) `1s..1D` early-second breaking-point detection, Algo Trader Plus `10k` RPM sync, PIT quality/confidence auto-leverage, lossless trailing & movers-first TV watchlist ranking ([EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md)).
+- **Compounding Layer:** Every run feeds deterministic manifests and E2E verification across `MLflow` (`:5000`), per-account `DuckDB` (`Z:\sota-data\manifests`), `XERJ` (`:9200`, `tier0-adrs` synced to [CATALOG.md](adr/CATALOG.md)), `Inspect AI` (`7/7`) + `DSPy`/`dspy.GEPA` (`evals/`), `13` active `Dagster` assets (`9` compounding-job in `definitions.py`), and `scripts/sync_manifest.py`.
 
 ---
 
@@ -50,6 +56,36 @@ Every future session, worktree, and peer runtime operates on **five consolidated
 | **L11–L15** | Earned-trigger frontier watches (incl. `DuckLake` MIT) + 4 mechanized Dagster `upstream_watch_triggers` + optional `allure-pytest` group (full catalog in `SOTA_STARRED_AND_BEYOND_MANIFEST.json`) | `SOTA_STARRED_AND_BEYOND_MANIFEST.json`, `src/tier0_sota/definitions.py` (`frontier_trigger_telemetry`) |
 
 ---
+
+## Native worker launch on Noesis WSL
+
+In an Orca shell, use the CLI supplied for that session. On a standalone WSL terminal use `orca-ide`. First check which agent IDs the execution host offers. The Noesis WSL host currently exposes `antigravity`, `claude`, `claude-agent-teams`, `codex`, `omp`, `opencode`, and `pi`. Gemini CLI also runs directly through `just review-gemini`.
+
+```bash
+"$ORCA_CLI_COMMAND" agent installed --json
+"$ORCA_CLI_COMMAND" agent hooks status --json
+"$ORCA_CLI_COMMAND" skills get orchestration
+"$ORCA_CLI_COMMAND" orchestration worker-start --spec-file task.md --agent codex --worktree new-child --setup run --json
+```
+
+Run the last command from the coordinator's Orca session. Use the agent ID for the intended runtime and let it select its configured model. Orca owns worktree creation, setup readiness and task delivery. Use `--task <id>` to start a previously created task or `--spec-file` to create one. For parallel tasks follow the installed orchestration guide's `references/parallel-start.md`. For a one-way handoff use `worktree create --agent <id> --prompt <text>`. Use `reference add <url> --worktree <selector>` to attach a PR.
+
+With `wait-for-setup`, Orca waits for the locked uv installation and import checks in `orca.yaml` before delivering the task. On WSL, `just` selects the same isolated environment for its recipes and their children. A new child worktree gets its own environment even if it inherits the parent’s managed cache path. Use `just --command` to run a native CLI with the worktree environment.
+
+```bash
+just --command uv run --no-sync python -c 'import sys, tier0_sota; print(sys.prefix, tier0_sota.__file__)'
+```
+
+### Codex speed and OMC/OMX
+
+Trusted worktrees default to **Standard** speed for Codex and its generated agents. Model choice and reasoning effort are independent of speed. Use `omx exec` for a single OMX task, `omx team` for an OMX team in tmux, and `omc interop` for the Claude Code and Codex split-pane session. Check routing with `omc doctor --team-routing --json` and installation health with `omx doctor`.
+
+When a task explicitly calls for lower latency and the selected model and account support the tier, enable the matching control for that invocation only. Each command below runs a separate read-only task. [Codex configuration reference](https://developers.openai.com/codex/config-reference/) · [Speed and availability](https://learn.chatgpt.com/docs/agent-configuration/speed)
+
+```bash
+codex exec --enable fast_mode -c 'service_tier="fast"' --sandbox read-only -- "<time-sensitive task>"
+codex exec --enable ultrafast_mode -c 'service_tier="ultrafast"' --sandbox read-only -- "<time-sensitive task>"
+```
 
 ## 5. Upstream Verification Commands
 
@@ -75,25 +111,18 @@ just stack-sync                                # git-spice 0.33.0 repo sync (ref
 just stack-restack                             # git-spice 0.33.0 branch restack (refuses prod Z:\noesis)
 just stack-submit                              # git-spice 0.33.0 stacked-PR submit (refuses prod Z:\noesis)
 just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest (`tier0-multi-runtime-convergence.service` refreshes both `multi_runtime_convergence_manifest.json` & `sota_multi_runtime_tracking_manifest.json --strict` on its 2h timer)
-just omx-exec "<prompt>" high                  # non-bypass OMX Codex gpt-6.2-astra priority fast_mode execution
+just omx-exec "<prompt>" high                  # OMX runs gpt-6.2-astra at normal speed
 just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
 just pr-review-full                            # 6-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
 just orca-fleet-status                         # read-only Orca 1.4.281 fleet status (worktrees, runs, workers, automations, accounts)
-just orca-spawn <name> <agent> "<prompt>"      # spawn isolated Orca worktree + agent via orca.yaml (wait-for-setup, /mnt/z/workspaces)
-just orca-pr-link <url> [worktree]             # attach PR/issue URL to an Orca worktree (`orca reference add`)
-just orca-run-create "<objective>"              # create a local Orca orchestration Run (`--environment local`)
-just orca-worker-start <run> <task> <agent> "<spec>"  # start a supervised Orca worker inside a Run & Task
-just codex-ultrafast "<prompt>" xhigh             # native service_tier="ultrafast" + features.ultrafast_mode=true on gpt-6.2-astra
-just codex-parallel-ultrafast "<spec_dir>" high 4 read-only  # headless Linux/WSL Bash max-parallel Ultrafast Codex fan-out
-just orca-codex-parallel "<objective>" "<spec_dir>" gpt-6.2-astra xhigh 4 new-top-level  # Orca-hosted max-parallel Codex fan-out (requires ORCA_TERMINAL_HANDLE or explicit from_handle; OMX plugin + 46 repo skills)
 just omx-team 4:executor "<task>"              # OMX 0.22.29 parallel team launcher (tmux)
 just omc-interop                               # OMC 5.8.9 + OMX split-pane tmux interop
-just sota-frameworks-audit                     # Orca, Codex Ultrafast, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
+just sota-frameworks-audit                     # Orca, Codex speed defaults, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
 just review-codex /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
-just open-agy-wsl                              # launch WSL2 Linux AGY Desktop alongside Windows `just open-agy`
-just open-orca-wsl                             # launch isolated WSLg Orca IDE GUI (~/.config/orca-wsl-gui) paired to :6768
+just open-agy-wsl                              # open the current worktree in WSLg Antigravity Desktop
+just open-orca-wsl                             # run the WSLg client in this terminal using its isolated profile
 prek run --all-files                           # upstream pre-commit hooks
 uv run --no-sync python scripts/sync_manifest.py --check
 pwsh -NoProfile -File scripts/check.ps1        # WSL2: bash scripts/check.sh
