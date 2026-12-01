@@ -1,6 +1,6 @@
 # Tier-0 SOTA TradingView Automation Playbook
 
-Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), [ADR-0029](adr/ADR-0029.md), [ADR-0038](adr/ADR-0038.md), [ADR-0039](adr/ADR-0039.md), [ADR-0040](adr/ADR-0040.md), and [ADR-0041](adr/ADR-0041.md).
+Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), [ADR-0029](adr/ADR-0029.md), [ADR-0038](adr/ADR-0038.md), [ADR-0039](adr/ADR-0039.md), [ADR-0040](adr/ADR-0040.md), [ADR-0041](adr/ADR-0041.md), and [ADR-0042](adr/ADR-0042.md) ([EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md)).
 
 ---
 

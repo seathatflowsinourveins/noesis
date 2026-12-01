@@ -6,7 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -348,6 +348,68 @@ def test_get_live_tier_status_manifest_read_only(
     assert obs_res["micro_live_1share"]["gain_protect_exits_total"] == 3
     assert obs_res["micro_live_1share"]["fast_sell_reentries_total"] == 2
     assert obs_res["micro_live_1share"]["dynamic_ratchet_cadence_secs"] == pytest.approx(0.4)
+
+
+def test_workflow_manifest_summary_surfaces_exact_degraded_predicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP telemetry states why the workflow manifest is DEGRADED, not only that it is."""
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+    (tmp_path / "live" / "manifests").mkdir(parents=True)
+    wf_path = manifests / "1000rpm_lossless_workflow_manifest.json"
+
+    assert mcp_srv.get_live_tier_status_manifest()["workflow_manifest_summary"] is None
+
+    generated = datetime.now(UTC) - timedelta(seconds=40)
+    wf_doc: dict[str, Any] = {
+        "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+        "generated_at_utc": generated.isoformat(),
+        "manifest_health": "DEGRADED",
+        # Order, duplicates and junk entries of the source file must not reach the operator.
+        "degraded_reasons": [
+            "stale:paper_execution_status",
+            "paper_reconcile_failing:PermissionError",
+            "stale:paper_execution_status",
+            7,
+            "",
+        ],
+        "micro_live_1share_enabled": True,
+        "tiers": {"tier1_protective": {"unprotected_shares_count": 0}},
+    }
+    wf_path.write_text(json.dumps(wf_doc), encoding="utf-8")
+    summary = mcp_srv.get_live_tier_status_manifest()["workflow_manifest_summary"]
+    assert summary["manifest_health"] == "DEGRADED"
+    assert summary["degraded_reasons"] == [
+        "paper_reconcile_failing:PermissionError",
+        "stale:paper_execution_status",
+    ]
+    assert summary["generated_at_utc"] == generated.isoformat()
+    assert 40 <= summary["manifest_age_secs"] < 160
+    assert summary["micro_live_1share_enabled"] is True
+    assert summary["tier1_protective"] == {"unprotected_shares_count": 0}
+
+    # A healthy manifest reports an empty list, and a malformed field never raises.
+    for raw_reasons in ([], None, "stale:paper_execution_status", {"a": 1}):
+        wf_path.write_text(
+            json.dumps(wf_doc | {"manifest_health": "OK", "degraded_reasons": raw_reasons}),
+            encoding="utf-8",
+        )
+        ok_summary = mcp_srv.get_live_tier_status_manifest()["workflow_manifest_summary"]
+        assert ok_summary["manifest_health"] == "OK"
+        assert ok_summary["degraded_reasons"] == []
+
+    # The performance tool reads the same manifest and reports the same predicates.
+    wf_path.write_text(json.dumps(wf_doc), encoding="utf-8")
+    perf_path = manifests / "paper_farm_live_performance_manifest.json"
+    perf_path.write_text(
+        json.dumps({"schema_version": "tier0.paper-farm-live-performance.v1"}), encoding="utf-8"
+    )
+    perf = mcp_srv.get_live_performance_manifest(str(perf_path))
+    assert perf["ok"] is True
+    assert perf["workflow_1000rpm"]["manifest_health"] == "DEGRADED"
+    assert perf["workflow_1000rpm"]["degraded_reasons"] == summary["degraded_reasons"]
 
 
 def test_manifest_tools_refuse_secret_and_out_of_root_paths(

@@ -42,11 +42,13 @@ from alpaca.trading.requests import (
 )
 
 from tier0_sota import conviction, discovery, engine, risk
+from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner
 from tier0_sota.live.compounding_feedback import (
     evaluate_symbol_feedback_gate,
     load_compounding_feedback_policy,
+    read_json_retry,
     resolve_be_activation_r_multiple,
     resolve_session_be_plus_fee_bps,
 )
@@ -86,6 +88,7 @@ from tier0_sota.live.paper_farm import (
     is_live_dynamic_confidence_sizing_enabled,
     is_live_micro_1share_enabled,
     is_micro_live_origin,
+    is_prewall_paper_only_signal,
     load_adverse_selection_tca_map,
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
@@ -672,8 +675,27 @@ RAPID_REENTRY_COOLDOWN_SECS = 60.0
 # Stop coverage (R1): the supervisor loop reconciles resting stops against broker positions on
 # this cadence, independent of trade prints and of the scanner file. A refused attach backs off.
 STOP_COVERAGE_RECONCILE_SECS = 2.0
+# Scanner reconcile (the refresh pass that builds entry candidates). A pass that raises builds
+# nothing and is retried: on the next loop tick when it failed before claiming its scan
+# generation, on the next generation when it failed after. Its health turns FAILING once this
+# many generations in a row have failed, or once this long has passed since the first failure
+# with no pass completing (a missing scan file or a locked ledger never reaches a generation).
+# One lost race with a writer on the manifest mount is neither.
+RECONCILE_FAILING_AFTER_GENERATIONS = 2
+RECONCILE_FAILING_AFTER_SECS = 120.0
+RECONCILE_ERROR_TEXT_MAX_CHARS = 240
+# The loop writes the status at least this often, so a status file older than that means the
+# supervisor is stopped or blocked, never that its reconcile is failing quietly.
+STATUS_HEARTBEAT_SECS = 15.0
 STOP_ATTACH_BACKOFF_BASE_SECS = 2.0
 STOP_ATTACH_BACKOFF_MAX_SECS = 60.0
+# Off-hours, a native stop the broker refuses as at-or-through its validation price (HTTP 422)
+# leaves the position tick-supervised until the retry. That retry becomes due at
+# ``Guard.next_stop_attach_mono`` and is sent by the stop-coverage reconcile, which audits
+# coverage first and attaches after: for one cadence the retry is due and not yet sent. The
+# coverage audit excuses the missing stop for this long past the due time, so that window does
+# not hold entries for one cycle on every retry. A retry later than that is overdue and holds.
+CROSSED_STOP_RETRY_GRACE_SECS = 2.0 * STOP_COVERAGE_RECONCILE_SECS
 REBUILD_RETRY_HOLD_SECS = 60.0
 # Exit ladder (R4): the collar widens one rung per EXIT_LADDER_ATTEMPTS_PER_RUNG spent exit
 # orders and per rejected or refused exit, up to EXIT_LADDER_MAX_COLLAR_MULT times the session
@@ -1419,6 +1441,9 @@ class Guard:
     entry_authority: EntryAuthority = "AUTONOMOUS"
     early_stage_opportunity: bool = False
     mtf_sync_state: str | None = None
+    catalyst_trailing_mult: Decimal | None = None
+    catalyst_event_ids: tuple[str, ...] = ()
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None
     lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
     early_second_stage: str | None = None
     mtf_sync_score: Decimal | None = None
@@ -1429,6 +1454,25 @@ class Guard:
             if self.lane.environment != "PAPER":
                 raise PermissionError("Refused paper assignment on a live guard")
             self.archetype = self.strategy_assignment.archetype or self.archetype
+            if (
+                self.catalyst_factor is None
+                and self.strategy_assignment.catalyst_factor is not None
+            ):
+                self.catalyst_factor = self.strategy_assignment.catalyst_factor
+            if self.catalyst_trailing_mult is None:
+                self.catalyst_trailing_mult = (
+                    self.strategy_assignment.catalyst_trailing_mult
+                    if self.strategy_assignment.catalyst_trailing_mult is not None
+                    else (
+                        self.catalyst_factor.trailing_tightness_mult
+                        if self.catalyst_factor is not None
+                        else None
+                    )
+                )
+            if not self.catalyst_event_ids:
+                self.catalyst_event_ids = self.strategy_assignment.catalyst_event_ids or (
+                    self.catalyst_factor.active_event_ids if self.catalyst_factor else ()
+                )
             if (
                 self.auto_leverage_decision is None
                 and self.strategy_assignment.opportunity_leverage is not None
@@ -1590,6 +1634,7 @@ class Guard:
             spread_bps=self.spread_bps,
             archetype=self.archetype,
             venue_profile=self.lane.venue_profile,
+            catalyst_trailing_mult=self.catalyst_trailing_mult,
         )
 
     def _effective_non_noise_min_trail_pct(
@@ -2306,6 +2351,23 @@ class Guard:
                 else None
             ),
             "early_stage_opportunity": bool(self.early_stage_opportunity),
+            "catalyst_factor_applied": bool(
+                (self.strategy_assignment and self.strategy_assignment.catalyst_factor_applied)
+                or self.catalyst_trailing_mult is not None
+                or bool(self.catalyst_event_ids)
+            ),
+            "catalyst_event_ids": list(self.catalyst_event_ids),
+            "catalyst_leverage_cap": (
+                float(self.strategy_assignment.catalyst_leverage_cap)
+                if self.strategy_assignment
+                and self.strategy_assignment.catalyst_leverage_cap is not None
+                else None
+            ),
+            "catalyst_trailing_mult": (
+                float(self.catalyst_trailing_mult)
+                if self.catalyst_trailing_mult is not None
+                else None
+            ),
             "adverse_below_entry_cut": bool(self.adverse_below_entry_cut),
             "adverse_below_entry_ticks": int(self.adverse_below_entry_ticks),
             "adverse_cut_trigger_px": (
@@ -2643,6 +2705,7 @@ class Guard:
                 natr_pct=self.natr,
                 profile=profile,
                 breakeven_trigger_override=eff_be_trigger,
+                catalyst_trailing_mult=self.catalyst_trailing_mult,
             )
             desired = self.stop
             if behind(prog_stop, price):
@@ -3410,6 +3473,10 @@ def drive_guard_price(
         and not runner._at_or_through(price, guard.stop, long=guard.side == "LONG")
     ):
         guard.native_stop_waiting_for_price = False
+        if guard.native_stop_crossed_price_backoff and guard.next_stop_attach_mono == 0.0:
+            # The first eligible print makes the retry due immediately. Anchor the coverage
+            # grace here so later prints cannot extend it if the reconcile misses the retry.
+            guard.next_stop_attach_mono = now_mono
     return True
 
 
@@ -3667,7 +3734,7 @@ def _note_stop_fault(
                 STOP_ATTACH_BACKOFF_BASE_SECS
                 * float(2 ** min(guard.stop_attach_fault_count - 2, 6)),
             )
-            guard.next_stop_attach_mono = time.monotonic() + delay
+        guard.next_stop_attach_mono = time.monotonic() + delay if delay else 0.0
         LOG.warning(
             "Native stop crossed broker validation price for %s on %s (HTTP 422, refusal %d); "
             "awaiting a fresh print, backoff %.0f s; tick supervision remains active",
@@ -4389,7 +4456,7 @@ def _coverage_rows(
                     guard.native_stop_waiting_for_price
                     or (
                         guard.native_stop_crossed_price_backoff
-                        and guard.next_stop_attach_mono > now_mono
+                        and now_mono <= guard.next_stop_attach_mono + CROSSED_STOP_RETRY_GRACE_SECS
                     )
                 )
             )
@@ -4908,6 +4975,37 @@ def _sync_guard_pyramid_metadata(
             }
         )
         guard.reconcile_context = prev_ctx
+    row_cf = getattr(sig, "catalyst_factor", None) if sig is not None else None
+    if row_cf is None:
+        row_cf = row_meta.get("catalyst_factor")
+    if row_cf is not None:
+        if isinstance(row_cf, Mapping):
+            row_cf = PrePlannedCatalystFactorV1.model_validate(row_cf)
+        if not isinstance(row_cf, PrePlannedCatalystFactorV1):
+            raise TypeError(
+                "Expected PrePlannedCatalystFactorV1 for catalyst_factor, "
+                f"got {type(row_cf).__name__}"
+            )
+        allowed_symbols = {guard.symbol.strip().upper(), "*"}
+        if guard.strategy_assignment is not None and guard.strategy_assignment.source_symbol:
+            allowed_symbols.add(guard.strategy_assignment.source_symbol.strip().upper())
+        if row_cf.symbol not in allowed_symbols:
+            raise ValueError(
+                f"Catalyst factor symbol {row_cf.symbol!r} does not match guard symbol "
+                f"{guard.symbol!r}"
+            )
+        if not row_cf.prewall_enforced:
+            raise ValueError(f"Catalyst factor for {guard.symbol!r} requires prewall_enforced=True")
+        assert_catalyst_pit_safe(
+            known_at_ns=row_cf.known_at_ns,
+            as_of_ns=row_cf.as_of_ns,
+            prewall_enforced=row_cf.prewall_enforced,
+            context=f"_sync_guard_pyramid_metadata:{guard.symbol}",
+        )
+        guard.catalyst_factor = row_cf
+        guard.catalyst_trailing_mult = row_cf.trailing_tightness_mult
+        if row_cf.active_event_ids and not guard.catalyst_event_ids:
+            guard.catalyst_event_ids = row_cf.active_event_ids
 
 
 def _macro_stress_vix(macro_doc: Mapping[str, Any] | None) -> Decimal | None:
@@ -5764,10 +5862,27 @@ def reconcile_eod_regt_trims(
         if not pos_contexts:
             continue
 
+        cat_factors_by_sym: dict[str, PrePlannedCatalystFactorV1] = {}
+        for ctx in pos_contexts:
+            g = ctx["guard"]
+            g_sym = str(ctx["sym"]).strip().upper()
+            g_cf = getattr(g, "catalyst_factor", None)
+            if g_cf is None and getattr(g, "strategy_assignment", None) is not None:
+                g_cf = getattr(g.strategy_assignment, "catalyst_factor", None)
+            if isinstance(g_cf, PrePlannedCatalystFactorV1):
+                if g_cf.symbol in (g_sym, "*"):
+                    cat_factors_by_sym[g_sym] = g_cf
+                elif (
+                    getattr(g, "strategy_assignment", None) is not None
+                    and g.strategy_assignment.source_symbol
+                    and g_cf.symbol == g.strategy_assignment.source_symbol.strip().upper()
+                ):
+                    cat_factors_by_sym[g_sym] = g_cf.model_copy(update={"symbol": g_sym})
         trim_plans = conviction.plan_account_eod_regt_trims(
             positions=account_inputs,
             snapshot=lane.margin_snapshot,
             minute_of_day_et=et_minute,
+            catalyst_factors=cat_factors_by_sym or None,
         )
 
         for ctx in pos_contexts:
@@ -6567,6 +6682,15 @@ def execute_house_money_pyramid_tranche(
         except (APIError, OSError) as exc:
             return _blocked(f"ASSET_UNREADABLE_HTTP_{getattr(exc, 'status_code', 'IO')}")
 
+    sa = guard.strategy_assignment
+    g_cf = guard.catalyst_factor
+    if g_cf is None and sa is not None:
+        g_cf = sa.catalyst_factor
+    if isinstance(g_cf, PrePlannedCatalystFactorV1) and g_cf.symbol not in (sym, "*"):
+        if sa is not None and sa.source_symbol and g_cf.symbol == sa.source_symbol.strip().upper():
+            g_cf = g_cf.model_copy(update={"symbol": sym})
+        else:
+            g_cf = None
     fuse_start_eq = getattr(lane.breaker, "start_equity", None) or lane.start_equity
     pyramid_req = conviction.HouseMoneyPyramidInput(
         symbol=sym,
@@ -6591,6 +6715,7 @@ def execute_house_money_pyramid_tranche(
         spread_bps=eff_spread,
         minute_of_day_et=minute_et,
         is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
+        catalyst_factor=g_cf,
     )
     plan = conviction.evaluate_house_money_pyramid_tranche(
         pyramid_req,
@@ -7377,6 +7502,20 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.target_vol_annual = prev.target_vol_annual
     if prev.spread_bps != Decimal("5") and guard.spread_bps == Decimal("5"):
         guard.spread_bps = prev.spread_bps
+    if guard.catalyst_factor is None and prev.catalyst_factor is not None:
+        guard.catalyst_factor = prev.catalyst_factor
+    if guard.catalyst_trailing_mult is None and prev.catalyst_trailing_mult is not None:
+        guard.catalyst_trailing_mult = prev.catalyst_trailing_mult
+        if guard.strategy_assignment is None:
+            ref_px = guard._reference_entry_price() or guard.initial
+            if ref_px > Decimal("0"):
+                guard.non_noise_min_trail_pct = guard._effective_non_noise_min_trail_pct(
+                    guard.entered_session,
+                    ref_px,
+                    guard._trail_spec(guard.entered_session, ref_px),
+                )
+    if not guard.catalyst_event_ids and prev.catalyst_event_ids:
+        guard.catalyst_event_ids = prev.catalyst_event_ids
     guard.protection_fault_code = prev.protection_fault_code
     guard.protection_fault_count = int(prev.protection_fault_count)
     guard.exit_refusal_count = int(prev.exit_refusal_count)
@@ -9537,7 +9676,32 @@ def run_execution(
         "last_cleared_utc": None,
     }
     entry_rejections: dict[str, int] = {}
-    supervision_faults = {"process": 0, "reconcile": 0, "coverage_audit": 0, "rest_poll": 0}
+    supervision_faults = {
+        "process": 0,
+        "reconcile": 0,
+        "coverage_audit": 0,
+        "rest_poll": 0,
+        "report": 0,
+    }
+    # Scanner reconcile health (OK, RETRYING or FAILING), published with every status. A pass
+    # that raises builds no candidates and used to write no status either: the file went stale
+    # and the cause stayed in the log.
+    reconcile_health: dict[str, Any] = {
+        "status": "OK",
+        "consecutive_failures": 0,
+        "failed_generations": 0,
+        "failures_total": 0,
+        "first_failure_utc": None,
+        "last_failure_utc": None,
+        "last_error_type": None,
+        "last_error": None,
+        "last_completed_pass_utc": None,
+    }
+    reconcile_failed_generations: set[str] = set()
+    reconcile_first_failure_mono: float | None = None
+    reported_reconcile_status = "OK"
+    # The scan generation whose reconcile pass ran to its end; scan_generation is claimed first.
+    completed_generation = ""
     last_fault_log = 0.0
     # Data plane (R2).
     clock_state: dict[str, Any] = {
@@ -9973,6 +10137,7 @@ def run_execution(
 
     def report(status: str, *, force: bool = False) -> None:
         nonlocal base_status, previous_status, previous_transition_sig, last_report
+        nonlocal reported_reconcile_status
         if status != "STOPPED":
             if status != "ENTRY_HELD":
                 base_status = status
@@ -9995,13 +10160,15 @@ def run_execution(
             transition_sig=transition_sig,
             previous_transition_sig=previous_transition_sig,
             elapsed_secs=now_mono - last_report,
-            steady_state_interval_secs=STEADY_STATE_REPORT_INTERVAL_SECS,
-            force=force or (status != previous_status),
+            steady_state_interval_secs=min(
+                STEADY_STATE_REPORT_INTERVAL_SECS, STATUS_HEARTBEAT_SECS
+            ),
+            force=force
+            or status != previous_status
+            or reconcile_health["status"] != reported_reconcile_status,
         )
         if not should_flush:
             return
-        previous_status = status
-        previous_transition_sig, last_report = transition_sig, now_mono
         now_report = datetime.now(UTC)
         curr_sess = current_session()
         active_positions = [guards[s].to_position_snapshot(curr_sess) for s in sorted(guards)]
@@ -10223,6 +10390,7 @@ def run_execution(
             "entry_hold": dict(entry_hold),
             "entry_rejected_total": dict(sorted(entry_rejections.items())),
             "supervision_faults": dict(supervision_faults),
+            "reconcile_health": dict(reconcile_health),
             "protection_faults": {
                 sym: {
                     "code": guard.protection_fault_code,
@@ -10254,7 +10422,59 @@ def run_execution(
             },
         } | ({"entry_holds": dict(sorted(entry_holds.items()))} if is_live else {})
         _atomic_write_json(state_path, payload)
+        previous_status = status
+        reported_reconcile_status = reconcile_health["status"]
+        previous_transition_sig, last_report = transition_sig, now_mono
         valkey_pub.publish(build_valkey_execution_payload(payload))
+
+    def abandon_reconcile_pass(exc: BaseException) -> None:
+        """Drop what a refresh pass that raised had built and record the failure.
+
+        The half-built candidates, holds and rotation queue are not published; the loop's
+        heartbeat publishes the health.
+        """
+        nonlocal reconcile_first_failure_mono
+        candidates.clear()
+        paper_candidates.clear()
+        entry_holds.clear()
+        hold_reason_detail.clear()
+        next_mover_rotation_queue.clear()
+        now_mono = time.monotonic()
+        failed_at = datetime.now(UTC).isoformat()
+        if reconcile_first_failure_mono is None:
+            reconcile_first_failure_mono = now_mono
+            reconcile_health["first_failure_utc"] = failed_at
+        if scan_generation and scan_generation != completed_generation:
+            reconcile_failed_generations.add(scan_generation)
+        reconcile_health["consecutive_failures"] += 1
+        reconcile_health["failures_total"] += 1
+        reconcile_health["failed_generations"] = len(reconcile_failed_generations)
+        reconcile_health["last_failure_utc"] = failed_at
+        reconcile_health["last_error_type"] = type(exc).__name__
+        reconcile_health["last_error"] = " ".join(str(exc).split())[:RECONCILE_ERROR_TEXT_MAX_CHARS]
+        reconcile_health["status"] = (
+            "FAILING"
+            if len(reconcile_failed_generations) >= RECONCILE_FAILING_AFTER_GENERATIONS
+            or now_mono - reconcile_first_failure_mono >= RECONCILE_FAILING_AFTER_SECS
+            else "RETRYING"
+        )
+
+    def note_reconcile_recovered() -> None:
+        """Nothing is owed any more: a pass completed, or the failed tick was not a pass."""
+        nonlocal reconcile_first_failure_mono
+        reconcile_first_failure_mono = None
+        reconcile_failed_generations.clear()
+        reconcile_health["consecutive_failures"] = 0
+        reconcile_health["failed_generations"] = 0
+        reconcile_health["first_failure_utc"] = None
+        reconcile_health["status"] = "OK"
+
+    def note_reconcile_pass_completed() -> None:
+        """A refresh pass ran to its end. Called just before the status that pass reports."""
+        nonlocal completed_generation
+        completed_generation = scan_generation
+        reconcile_health["last_completed_pass_utc"] = datetime.now(UTC).isoformat()
+        note_reconcile_recovered()
 
     def refresh() -> None:
         nonlocal cached_scan_doc, cached_scan_sig, cached_scan_ts
@@ -10268,7 +10488,7 @@ def run_execution(
             raise
         scan_sig = (scan_st.st_mtime_ns, scan_st.st_size, scan_st.st_ino)
         if scan_sig != cached_scan_sig or cached_scan_doc is None or cached_scan_ts is None:
-            doc = json.loads(scan_path.read_text("utf-8"))
+            doc = read_json_retry(scan_path)
             scan_ts = datetime.fromisoformat(doc["generated_at_utc"])
             cached_scan_sig = scan_sig
             cached_scan_doc = doc
@@ -10289,6 +10509,8 @@ def run_execution(
             entry_holds.clear()
             hold_reason_detail.clear()
             next_mover_rotation_queue.clear()
+            # A stale scan is a state, not a failure: there is no generation left to reconcile.
+            note_reconcile_recovered()
             report("STALE_SCAN")
             return
         tca_file_sig = _file_stat_sig(tca_path)
@@ -10313,6 +10535,11 @@ def run_execution(
                 candidates.clear()
                 paper_candidates.clear()
                 report("TCA_RECALIBRATION_REQUIRED")
+            if completed_generation == scan_generation:
+                # This generation's pass is done, so a tick that failed since (a lost race on
+                # the scan file, a locked ledger) owes nothing. A generation whose own pass
+                # raised stays failed until a later pass completes.
+                note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total
         session = current_session()
@@ -10378,6 +10605,7 @@ def run_execution(
                     now_utc=now,
                 )
         if not calibration_ok:
+            note_reconcile_pass_completed()
             report("TCA_RECALIBRATION_REQUIRED")
             return
         open_sides_refresh = _collect_open_symbol_sides(farm, guards=guards)
@@ -10429,16 +10657,24 @@ def run_execution(
                     continue
                 m_opp = m_bundle["opportunity"]
                 m_dec = m_bundle["decision"]
+                paper_conviction = (
+                    m_bundle["conviction_signal"]
+                    if not is_live and is_prewall_paper_only_signal(m_bundle["conviction_signal"])
+                    else None
+                )
                 if cur_r.get("early_second_signal") is None:
                     cur_r["early_second_signal"] = m_sig
                 if (
                     cur_r.get("opportunity") is None
+                    # Confidence has no provenance: it only travels with the signal behind it.
+                    and cur_r["early_second_signal"] is m_sig
                     and m_opp.symbol == m_sym
                     and m_opp.side == row_side
                 ):
                     cur_r["opportunity"] = m_opp
                 if (
                     cur_r.get("auto_leverage_decision") is None
+                    and (is_live or paper_conviction is not None)
                     and isinstance(m_dec, conviction.MaxAutoLeverageDecision)
                     and m_dec.symbol == m_sym
                     and m_dec.side == row_side
@@ -10450,8 +10686,10 @@ def run_execution(
                     cur_r["mtf_sync_score"] = float(m_bundle["mtf_sync_score"])
                 if cur_r.get("lossless_trailing_profile") is None:
                     cur_r["lossless_trailing_profile"] = m_bundle["lossless_trailing_profile"]
-                if not is_live and cur_r.get("conviction_signal") is None:
-                    cur_r["conviction_signal"] = m_bundle["conviction_signal"]
+                if paper_conviction is not None and cur_r.get("conviction_signal") is None:
+                    # Paper leverage is authorized by pre-wall evidence only. The live buffer
+                    # is post-wall and observational: its conviction signal stays off the row.
+                    cur_r["conviction_signal"] = paper_conviction
                 rows[m_sym] = cur_r
         adverse_watch_map = _get_adverse_watch_map()
         adverse_watch_symbols.clear()
@@ -10878,6 +11116,7 @@ def run_execution(
                     )
         active_feed = resolve_session_market_feed(session, time.time_ns() + clock_offset_ns)
         last = last_feed_trade.get(active_feed)
+        note_reconcile_pass_completed()
         report(
             "CLOSED"
             if session == "CLOSED"
@@ -11401,8 +11640,15 @@ def run_execution(
                     row_upd["early_second_signal"] = m_sig
                     if m_opp.symbol == sym and m_opp.side == side:
                         row_upd["opportunity"] = m_opp
+                    paper_conviction = (
+                        m_bundle["conviction_signal"]
+                        if not is_live
+                        and is_prewall_paper_only_signal(m_bundle["conviction_signal"])
+                        else None
+                    )
                     if (
                         isinstance(m_dec, conviction.MaxAutoLeverageDecision)
+                        and (is_live or paper_conviction is not None)
                         and m_dec.symbol == sym
                         and m_dec.side == side
                     ):
@@ -11410,16 +11656,23 @@ def run_execution(
                     row_upd["early_second_stage"] = m_bundle["early_second_stage"]
                     row_upd["mtf_sync_score"] = float(m_bundle["mtf_sync_score"])
                     row_upd["lossless_trailing_profile"] = m_bundle["lossless_trailing_profile"]
-                    if not is_live and row_upd.get("conviction_signal") is None:
-                        row_upd["conviction_signal"] = m_bundle["conviction_signal"]
+                    if paper_conviction is not None and row_upd.get("conviction_signal") is None:
+                        row_upd["conviction_signal"] = paper_conviction
                     raw_src_row = row_upd.get("_source_row")
                     if isinstance(raw_src_row, Mapping):
                         src_upd: dict[str, Any] = dict(raw_src_row)
                         src_upd.setdefault("early_second_signal", m_sig)
-                        if m_opp.symbol == sym and m_opp.side == side:
+                        if (
+                            src_upd["early_second_signal"] is m_sig
+                            and m_opp.symbol == sym
+                            and m_opp.side == side
+                        ):
                             src_upd.setdefault("opportunity", m_opp)
-                        if not is_live and src_upd.get("conviction_signal") is None:
-                            src_upd["conviction_signal"] = m_bundle["conviction_signal"]
+                        if (
+                            paper_conviction is not None
+                            and src_upd.get("conviction_signal") is None
+                        ):
+                            src_upd["conviction_signal"] = paper_conviction
                         row_upd["_source_row"] = src_upd
                     row = row_upd
         if not is_live:
@@ -11963,16 +12216,27 @@ def run_execution(
                     with lock:
                         try:
                             refresh()
-                        except (FileNotFoundError, duckdb.IOException):
-                            candidates.clear()
-                            paper_candidates.clear()
-                        except Exception:
-                            # R13: a failed reconcile builds no candidates and is retried on
-                            # the next tick. It does not hold entries beyond that.
-                            candidates.clear()
-                            paper_candidates.clear()
+                        except (FileNotFoundError, duckdb.IOException) as exc:
+                            # The scanner file is missing or a ledger is locked: expected now
+                            # and then, so not a counted fault, but recorded all the same.
+                            abandon_reconcile_pass(exc)
+                        except Exception as exc:
+                            # R13: a failed reconcile builds no candidates and does not hold
+                            # entries. reconcile_health says how long it has been failing.
                             supervision_faults["reconcile"] += 1
                             LOG.exception("Paper reconciliation failed")
+                            abandon_reconcile_pass(exc)
+                        if (
+                            reconcile_health["status"] != reported_reconcile_status
+                            or time.monotonic() - last_report >= STATUS_HEARTBEAT_SECS
+                        ):
+                            # Whatever refresh did or failed to do, the status stays current
+                            # and carries the reconcile health. Writing it must not end the loop.
+                            try:
+                                report(base_status)
+                            except Exception:
+                                supervision_faults["report"] += 1
+                                LOG.exception("Execution status heartbeat failed")
                         if time.monotonic() - last_clock_check >= CLOCK_SKEW_CHECK_SECS:
                             check_clock()
                         # Stop coverage and adoption ride this loop's own tick: no trade print

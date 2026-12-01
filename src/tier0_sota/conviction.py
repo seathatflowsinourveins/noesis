@@ -18,19 +18,21 @@ delegate directly to immutable ``src/tier0_sota/risk.py``.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 from zoneinfo import ZoneInfo
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tier0_sota import risk as _risk
+from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
 
 SCHEMA_VERSION: str = "tier0.conviction-universe-rank.v1"
 PREWALL_CUTOFF_DATE: date = date(2026, 10, 15)
@@ -317,6 +319,7 @@ class ConvictionSignalInput(BaseModel):
     hold_days_estimate: Annotated[int, Field(strict=True, ge=1, le=365)] = 5
     daily_scanner_score: Decimal | None = Field(default=None, ge=_ZERO)
     archetype: str = "LONG_TERM_CONVICTION_LEADER"
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None
     unprotected_shares_count: Annotated[int, Field(strict=True, ge=0)] = 0
     live_execution_enabled: bool = False
     paper_only: bool = True
@@ -337,6 +340,22 @@ class ConvictionSignalInput(BaseModel):
             prewall_cutoff_date=self.prewall_cutoff_date,
             enforce_prewall=self.enforce_prewall,
         )
+        if self.catalyst_factor is not None:
+            if self.catalyst_factor.symbol not in (self.symbol, "*"):
+                raise ValueError(
+                    f"Catalyst factor symbol {self.catalyst_factor.symbol!r} does not match "
+                    f"signal symbol {self.symbol!r}"
+                )
+            if self.enforce_prewall and not self.catalyst_factor.prewall_enforced:
+                raise ValueError(
+                    "Fail-closed PIT bridge refuses catalyst_factor with prewall_enforced=False"
+                )
+            assert_catalyst_pit_safe(
+                known_at_ns=self.catalyst_factor.known_at_ns,
+                as_of_ns=self.as_of_ns,
+                prewall_enforced=self.enforce_prewall,
+                context=f"ConvictionSignalInput:{self.symbol}",
+            )
         if self.unprotected_shares_count != 0:
             raise ValueError(
                 "Lossless invariant violation: unprotected_shares_count must equal 0, "
@@ -349,6 +368,21 @@ class ConvictionSignalInput(BaseModel):
         if not self.paper_only:
             raise ValueError("Fail-closed Tier-0 conviction bridge requires paper_only=True")
         return self
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        if update is not None and not isinstance(update, Mapping):
+            raise TypeError(f"update must be a Mapping, got {type(update).__name__}")
+        if update is None and not deep:
+            return super().model_copy(update=None, deep=False)
+        payload = copy.deepcopy(self.model_dump()) if deep else self.model_dump()
+        if update is not None:
+            payload.update(update)
+        return type(self).model_validate(payload)
 
 
 class CarryAndDecayCostModel(BaseModel):
@@ -640,17 +674,54 @@ def resolve_two_stage_auto_leverage(
     annual_short_borrow_rate: Decimal = DEFAULT_ANNUAL_SHORT_BORROW_RATE,
     proxy_registry: Mapping[str, LeveragedProxySpec] | None = None,
     base_trail_pct: Decimal | None = None,
+    min_trail_floor_pct: Decimal | None = None,
     risk_per_trade_pct: Decimal = Decimal("0.0050"),
     max_notional_pct: Decimal = Decimal("0.20"),
 ) -> AutoLeverageResolution:
     """Resolve Two-Stage Lossless Auto-Leverage strictly inside immutable risk.py bounds."""
     registry = VERIFIED_LEVERAGED_PROXY_MAP if proxy_registry is None else proxy_registry
     proxy_spec = registry.get(signal.symbol)
+    cf = signal.catalyst_factor
     base_trail = (
         min(_risk.MAX_STOP_LOSS_PCT, max(Decimal("0.0010"), base_trail_pct))
         if base_trail_pct is not None
         else _compute_base_trailing_pct(signal.natr_pct)
     )
+    if cf is not None:
+        base_trail = min(
+            _risk.MAX_STOP_LOSS_PCT,
+            max(
+                Decimal("0.0010"),
+                (base_trail / cf.trailing_tightness_mult).quantize(_Q6, rounding=ROUND_HALF_UP),
+            ),
+        )
+
+    eff_conviction = signal.research_conviction_score
+    cat_cap = DEFAULT_MAX_MARGIN_LEVERAGE
+    cat_blackout = False
+    cat_haircut_scale = _ONE
+    if cf is not None:
+        side_incentive = (
+            cf.long_incentive_score if signal.side == "LONG" else cf.short_incentive_score
+        )
+        bias_aligned = (
+            (cf.net_directional_bias >= _ZERO)
+            if signal.side == "LONG"
+            else (cf.net_directional_bias <= _ZERO)
+        )
+        if bias_aligned and side_incentive > _ZERO:
+            eff_conviction = min(
+                Decimal("100"),
+                signal.research_conviction_score + side_incentive * Decimal("0.15"),
+            )
+        elif abs(cf.net_directional_bias) >= Decimal("0.50") and not bias_aligned:
+            eff_conviction = max(_ZERO, signal.research_conviction_score - Decimal("25"))
+        cat_cap = cf.auto_leverage_multiplier_cap
+        cat_blackout = cf.event_blackout_active
+        cat_haircut_scale = max(
+            Decimal("0.25"),
+            _ONE - cf.binary_event_haircut * Decimal("0.50"),
+        )
 
     stress_high = signal.stress_vix_level is not None and signal.stress_vix_level >= Decimal("30")
     stress_elevated = signal.stress_vix_level is not None and signal.stress_vix_level >= Decimal(
@@ -676,11 +747,18 @@ def resolve_two_stage_auto_leverage(
             if crash_or_bear:
                 delevered = True
                 delever_reason = "CRASH_OR_BEAR_REGIME_LONG_DELEVER"
+            elif cf is not None and (
+                cat_blackout or cat_cap < _ONE or cf.binary_event_haircut >= Decimal("0.50")
+            ):
+                if cat_blackout or cat_cap < _ONE:
+                    delevered = True
+                    delever_reason = "CATALYST_EVENT_BLACKOUT_OR_HAIRCUT_LONG_DELEVER"
             elif (
                 proxy_spec.long_proxy is not None
                 and signal.macro_regime == 1
                 and not stress_elevated
-                and signal.research_conviction_score >= MIN_PROXY_CONVICTION_SCORE
+                and eff_conviction >= MIN_PROXY_CONVICTION_SCORE
+                and (cf is None or proxy_spec.long_leverage <= cat_cap)
             ):
                 resolved_symbol = proxy_spec.long_proxy
                 resolved_exchange = proxy_spec.verified_exchange
@@ -695,9 +773,19 @@ def resolve_two_stage_auto_leverage(
                 not signal.etb_available
                 or signal.session == "OVERNIGHT"
                 or crash_or_bear
-                or signal.research_conviction_score >= MIN_PROXY_CONVICTION_SCORE
+                or eff_conviction >= MIN_PROXY_CONVICTION_SCORE
             )
-            if proxy_spec.short_proxy is not None and short_needs_proxy:
+            direct_etb_viable = signal.etb_available and signal.session != "OVERNIGHT"
+            catalyst_prefers_direct_short = (
+                cf is not None
+                and direct_etb_viable
+                and (cat_blackout or cat_cap < proxy_spec.short_leverage)
+            )
+            if (
+                proxy_spec.short_proxy is not None
+                and short_needs_proxy
+                and not catalyst_prefers_direct_short
+            ):
                 resolved_symbol = proxy_spec.short_proxy
                 resolved_exchange = proxy_spec.verified_exchange
                 effective_side = "LONG"
@@ -707,36 +795,55 @@ def resolve_two_stage_auto_leverage(
                 leverage_factor = proxy_spec.short_leverage
                 annual_expense_rate = proxy_spec.short_annual_expense_rate
                 stage1_selected = True
+                if cf is not None and cat_blackout:
+                    delevered = True
+                    delever_reason = "CATALYST_EVENT_BLACKOUT_PROXY_SCALED"
 
     # Stage 2: Vol-Targeted Margin Multiplier with Automatic Crash/Regime De-Levering <= 1.0x
     if not stage1_selected:
         raw_vol_mult = signal.target_vol_annual / signal.realized_vol_annual
-        conviction_scalar = Decimal("0.50") + (
-            signal.research_conviction_score / Decimal("100")
-        ) * Decimal("0.50")
-        scaled_mult = raw_vol_mult * conviction_scalar
+        conviction_scalar = Decimal("0.50") + (eff_conviction / Decimal("100")) * Decimal("0.50")
+        scaled_mult = raw_vol_mult * conviction_scalar * cat_haircut_scale
 
         if crash_or_bear:
             delevered = True
             delever_reason = delever_reason or "CRASH_OR_BEAR_REGIME_DELEVER_LE_1X"
-            leverage_factor = min(Decimal("0.50"), raw_vol_mult).quantize(
-                _Q4, rounding=ROUND_HALF_UP
+            cap_bound = (
+                min(Decimal("0.50"), raw_vol_mult, cat_cap)
+                if cf is not None
+                else min(Decimal("0.50"), raw_vol_mult)
             )
+            leverage_factor = cap_bound.quantize(_Q4, rounding=ROUND_HALF_UP)
+            leverage_factor = max(Decimal("0.25"), min(_ONE, leverage_factor))
+            leverage_stage = "UNLEVERED_DELEVERED"
+        elif cf is not None and cat_blackout:
+            delevered = True
+            delever_reason = delever_reason or "CATALYST_EVENT_BLACKOUT_DELEVER_LE_1X"
+            blackout_cap = min(_ONE, cat_cap)
+            leverage_factor = min(blackout_cap, scaled_mult).quantize(_Q4, rounding=ROUND_HALF_UP)
             leverage_factor = max(Decimal("0.25"), min(_ONE, leverage_factor))
             leverage_stage = "UNLEVERED_DELEVERED"
         elif signal.macro_regime == 0 or stress_elevated:
             delevered = True
-            delever_reason = "NEUTRAL_OR_ELEVATED_STRESS_CAP_1X"
-            leverage_factor = min(_ONE, scaled_mult).quantize(_Q4, rounding=ROUND_HALF_UP)
-            leverage_factor = max(Decimal("0.25"), leverage_factor)
+            delever_reason = delever_reason or "NEUTRAL_OR_ELEVATED_STRESS_CAP_1X"
+            regime_cap = min(_ONE, cat_cap) if cf is not None else _ONE
+            leverage_factor = min(regime_cap, scaled_mult).quantize(_Q4, rounding=ROUND_HALF_UP)
+            leverage_factor = max(Decimal("0.25"), min(_ONE, leverage_factor))
             leverage_stage = "UNLEVERED_DELEVERED"
         else:
             capped_max = max(_ONE, min(max_margin_leverage, DEFAULT_MAX_MARGIN_LEVERAGE))
+            if cf is not None:
+                capped_max = max(Decimal("0.25"), min(capped_max, cat_cap))
             leverage_factor = max(Decimal("0.25"), min(capped_max, scaled_mult)).quantize(
                 _Q4, rounding=ROUND_HALF_UP
             )
             if leverage_factor <= _ONE:
                 leverage_stage = "UNLEVERED_DELEVERED"
+                if cf is not None and (
+                    cat_cap < _ONE or cf.binary_event_haircut >= Decimal("0.50")
+                ):
+                    delevered = True
+                    delever_reason = delever_reason or "CATALYST_CAP_OR_HAIRCUT_DELEVER"
             else:
                 leverage_stage = "STAGE2_VOL_MARGIN"
 
@@ -745,6 +852,18 @@ def resolve_two_stage_auto_leverage(
     beta_scaled_trailing = min(_risk.MAX_STOP_LOSS_PCT, base_trail * beta_scale).quantize(
         _Q6, rounding=ROUND_HALF_UP
     )
+    if min_trail_floor_pct is not None:
+        if isinstance(min_trail_floor_pct, bool):
+            raise ValueError(f"min_trail_floor_pct must be numeric, got {min_trail_floor_pct!r}")
+        floor_pct = Decimal(str(min_trail_floor_pct))
+        if not floor_pct.is_finite() or floor_pct <= _ZERO:
+            raise ValueError(
+                f"min_trail_floor_pct must be finite and > 0, got {min_trail_floor_pct!r}"
+            )
+        beta_scaled_trailing = min(
+            _risk.MAX_STOP_LOSS_PCT,
+            max(floor_pct, beta_scaled_trailing),
+        ).quantize(_Q6, rounding=ROUND_HALF_UP)
 
     # Compute desired stop from beta-scaled trail and enforce Rule-612 via risk.py
     if signal.desired_stop_price is not None and not is_leveraged_or_inverse:
@@ -785,11 +904,19 @@ def resolve_two_stage_auto_leverage(
     if not entry_allowed:
         sized_shares = 0
     else:
-        effective_notional_pct = (
-            min(_ONE, max_notional_pct * leverage_factor)
-            if leverage_stage == "STAGE2_VOL_MARGIN"
-            else max_notional_pct
-        )
+        if leverage_stage == "STAGE2_VOL_MARGIN":
+            effective_notional_pct = min(_ONE, max_notional_pct * leverage_factor)
+        elif (
+            leverage_stage == "STAGE1_ETF_PROXY"
+            and cf is not None
+            and (cat_blackout or cat_cap < leverage_factor)
+        ):
+            notional_scale = min(_ONE, cat_cap / leverage_factor)
+            if cat_blackout:
+                notional_scale = min(notional_scale, Decimal("0.50"))
+            effective_notional_pct = max_notional_pct * notional_scale
+        else:
+            effective_notional_pct = max_notional_pct
         base_shares = _risk.size_position_by_risk(
             equity=signal.equity_usd,
             entry_price=signal.entry_price,
@@ -882,8 +1009,21 @@ def rank_conviction_universe(
                 else Decimal("0")
             )
         )
+        eff_research = sig.research_conviction_score
+        if sig.catalyst_factor is not None:
+            cf = sig.catalyst_factor
+            side_inc = cf.long_incentive_score if sig.side == "LONG" else cf.short_incentive_score
+            aligned = (
+                (cf.net_directional_bias >= _ZERO)
+                if sig.side == "LONG"
+                else (cf.net_directional_bias <= _ZERO)
+            )
+            if aligned and side_inc > _ZERO:
+                eff_research = min(Decimal("100"), eff_research + side_inc * Decimal("0.10"))
+            elif abs(cf.net_directional_bias) >= Decimal("0.50") and not aligned:
+                eff_research = max(_ZERO, eff_research - Decimal("15"))
         blended = blend_conviction_and_scanner_score(
-            sig.research_conviction_score,
+            eff_research,
             raw_scan_score,
             research_weight=research_weight,
             scanner_weight=scanner_weight,
@@ -1167,6 +1307,7 @@ class HouseMoneyPyramidInput(BaseModel):
     fee_buffer_pct: Decimal = Field(
         default=DEFAULT_PYRAMID_FEE_BUFFER_PCT, ge=_ZERO, lt=_ONE, allow_inf_nan=False
     )
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
 
@@ -1620,8 +1761,30 @@ def evaluate_house_money_pyramid_tranche(
     ):
         return _blocked_pyramid_plan(req, "DAILY_DRAWDOWN_FUSE_TRIPPED")
 
+    # 8b. Catalyst blackout / binary-event veto
+    if req.catalyst_factor is not None:
+        if req.catalyst_factor.symbol not in (req.symbol, "*"):
+            return _blocked_pyramid_plan(req, "CATALYST_SYMBOL_MISMATCH")
+        if (
+            req.catalyst_factor.event_blackout_active
+            or req.catalyst_factor.binary_event_haircut >= Decimal("0.30")
+        ):
+            return _blocked_pyramid_plan(req, "CATALYST_EVENT_BLACKOUT_OR_BINARY_VETO")
+        if req.catalyst_factor.auto_leverage_multiplier_cap < _ONE:
+            return _blocked_pyramid_plan(req, "CATALYST_LEVERAGE_CAP_BELOW_1X")
+
     # 9. Sizing & Pooled Netting Fuse Proof (delegating stops & sizing to immutable risk.py)
     trail_pct = _compute_base_trailing_pct(req.natr_pct)
+    if req.catalyst_factor is not None:
+        trail_pct = min(
+            _risk.MAX_STOP_LOSS_PCT,
+            max(
+                Decimal("0.0010"),
+                (trail_pct / req.catalyst_factor.trailing_tightness_mult).quantize(
+                    _Q6, rounding=ROUND_HALF_UP
+                ),
+            ),
+        )
     desired_tranche_stop = (
         req.current_price * (_ONE - trail_pct)
         if req.side == "LONG"
@@ -1772,6 +1935,7 @@ def plan_eod_regt_trim(
     minute_of_day_et: int,
     trim_start_minute_et: int = DEFAULT_EOD_REGT_TRIM_MINUTE_ET,
     regt_overnight_mult: Decimal = DEFAULT_REGT_OVERNIGHT_MULT,
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None,
 ) -> RegTCloseTrimPlan:
     """Plan the 15:50 ET Reg-T overnight trim using ROUND_CEILING share precision."""
     sym = _normalize_symbol_str(symbol)
@@ -1784,6 +1948,10 @@ def plan_eod_regt_trim(
         raise ValueError(f"minute_of_day_et must be >= 0, got {minute_of_day_et!r}")
     if isinstance(trim_start_minute_et, bool) or trim_start_minute_et < 0:
         raise ValueError(f"trim_start_minute_et must be >= 0, got {trim_start_minute_et!r}")
+    if catalyst_factor is not None and catalyst_factor.symbol not in (sym, "*"):
+        raise ValueError(
+            f"Catalyst factor symbol {catalyst_factor.symbol!r} does not match position {sym!r}"
+        )
     overnight_mult = _effective_account_regt_overnight_mult(
         snapshot, _risk._validate_positive_decimal(regt_overnight_mult, "regt_overnight_mult")
     )
@@ -1795,6 +1963,15 @@ def plan_eod_regt_trim(
         eff_overnight_mult = min(overnight_mult, asset_policy.max_asset_notional_mult)
         if asset_policy.is_leveraged_or_inverse:
             eff_overnight_mult = min(eff_overnight_mult, _ONE)
+    if catalyst_factor is not None:
+        if catalyst_factor.event_blackout_active:
+            eff_overnight_mult = min(
+                eff_overnight_mult, _ONE, catalyst_factor.auto_leverage_multiplier_cap
+            )
+        elif catalyst_factor.auto_leverage_multiplier_cap < eff_overnight_mult:
+            eff_overnight_mult = min(
+                eff_overnight_mult, catalyst_factor.auto_leverage_multiplier_cap
+            )
     cap = (snapshot.equity_usd * eff_overnight_mult).quantize(_Q4, rounding=ROUND_FLOOR)
 
     if minute_of_day_et < trim_start_minute_et:
@@ -1842,6 +2019,7 @@ def plan_account_eod_regt_trims(
     minute_of_day_et: int,
     trim_start_minute_et: int = DEFAULT_EOD_REGT_TRIM_MINUTE_ET,
     regt_overnight_mult: Decimal = DEFAULT_REGT_OVERNIGHT_MULT,
+    catalyst_factors: Mapping[str, PrePlannedCatalystFactorV1] | None = None,
 ) -> dict[str, RegTCloseTrimPlan]:
     """Plan account-level 15:50 ET Reg-T trims so aggregate overnight notional <= Reg-T cap."""
     if isinstance(minute_of_day_et, bool) or minute_of_day_et < 0:
@@ -1862,6 +2040,7 @@ def plan_account_eod_regt_trims(
         if item.trimmable:
             if item.asset_policy is None:
                 raise ValueError(f"asset_policy is required for trimmable position {item.symbol}")
+            item_cf = catalyst_factors.get(item.symbol) if catalyst_factors is not None else None
             sym_plans[item.symbol] = plan_eod_regt_trim(
                 symbol=item.symbol,
                 side=item.side,
@@ -1872,6 +2051,7 @@ def plan_account_eod_regt_trims(
                 minute_of_day_et=minute_of_day_et,
                 trim_start_minute_et=trim_start_minute_et,
                 regt_overnight_mult=overnight_mult,
+                catalyst_factor=item_cf,
             )
         else:
             cur_notional = (Decimal(item.current_qty) * item.mark_price).quantize(

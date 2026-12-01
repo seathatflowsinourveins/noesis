@@ -9,7 +9,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -973,6 +973,7 @@ def compute_progressive_trailing_stop(
     enable_half_r_micro_lock: bool = True,
     min_trail_floor_mult: Decimal = _ONE,
     non_noise_min_trail_pct: Decimal | None = None,
+    catalyst_trailing_mult: Decimal | int | float | str | None = None,
 ) -> tuple[Decimal, int, Decimal]:
     """4-tier progressive lossless trailing bounded strictly by immutable risk.py cap."""
     prof = profile or (get_session_protection_profile(session) if session is not None else None)
@@ -984,6 +985,13 @@ def compute_progressive_trailing_stop(
     floor_mult = max(_ONE, Decimal(str(min_trail_floor_mult)))
     if not all(v.is_finite() and v > _ZERO for v in (entry, fav, cur)):
         raise ValueError("entry_price, favorable_extreme, current_stop must be > 0")
+    cat_mult = (
+        _dec_nonneg(catalyst_trailing_mult, "catalyst_trailing_mult", strict_pos=True)
+        if catalyst_trailing_mult is not None
+        else None
+    )
+    if cat_mult is not None and (cat_mult < Decimal("0.50") or cat_mult > Decimal("1.50")):
+        raise ValueError(f"catalyst_trailing_mult must be within [0.50, 1.50], got {cat_mult!r}")
     cap, hard = _hard_stop(entry, side, prof)
     nn_trail = (
         min(cap, _dec_nonneg(non_noise_min_trail_pct, "non_noise_min_trail_pct", strict_pos=True))
@@ -995,6 +1003,14 @@ def compute_progressive_trailing_stop(
     q_stop = lambda p: _rk.quantize_rule_612(p, side=side, is_stop=True)  # noqa: E731
     fav_, cand = better(entry, fav), better(hard, q_stop(cur))
     base_trail = min(cap, max(prof.min_trail_pct * floor_mult, natr * prof.natr_trail_mult))
+    if cat_mult is not None:
+        base_trail = min(
+            cap,
+            max(
+                prof.min_trail_pct * floor_mult,
+                (base_trail / cat_mult).quantize(_PCT_Q6, rounding=ROUND_HALF_UP),
+            ),
+        )
     if nn_trail is not None and not enable_half_r_micro_lock:
         base_trail = min(cap, max(base_trail, nn_trail))
     eff_trail, tier = base_trail, 0
@@ -1080,6 +1096,9 @@ _ARCHETYPE_TRAIL_MULTS: dict[str, Decimal] = {
     "PEAD_DRIFT": Decimal("0.35"),
     "LONG_TERM_CONVICTION_LEADER": Decimal("0.35"),
     "CONVICTION_LEVERAGED_ENTRY": Decimal("0.25"),
+    "FDA_EP": Decimal("0.25"),
+    "CATALYST_BINARY_EVENT": Decimal("0.22"),
+    "IPO_DEBUT_MOMENTUM": Decimal("0.28"),
 }
 _SESSION_NOISE_BPS: dict[SessionOrClosed, Decimal] = {
     "RTH": Decimal("0"),
@@ -1122,6 +1141,7 @@ def compute_non_noise_min_trail_spec(
     cost_bps_per_side: Decimal | int | float | str = Decimal("4.0"),
     profile_override: SessionProtectionProfile | None = None,
     calibrated_min_trailing_pct: Decimal | int | float | str | None = None,
+    catalyst_trailing_mult: Decimal | int | float | str | None = None,
 ) -> dict[str, Any]:
     """Compute exact Decimal per-symbol, per-situation 24/5 non-noise lossless trailing spec."""
     sym = str(symbol).strip().upper()
@@ -1138,6 +1158,13 @@ def compute_non_noise_min_trail_spec(
         if calibrated_min_trailing_pct is not None
         else None
     )
+    cat_mult_d = (
+        _dec_nonneg(catalyst_trailing_mult, "catalyst_trailing_mult", strict_pos=True)
+        if catalyst_trailing_mult is not None
+        else None
+    )
+    if cat_mult_d is not None and (cat_mult_d < Decimal("0.50") or cat_mult_d > Decimal("1.50")):
+        raise ValueError(f"catalyst_trailing_mult must be within [0.50, 1.50], got {cat_mult_d!r}")
 
     sched_key, sp_map = select_pooled_trailing_schedule(natr_d)
     prof = (
@@ -1165,10 +1192,20 @@ def compute_non_noise_min_trail_spec(
     ).quantize(_PCT_Q6, rounding=ROUND_CEILING)
     arch_key = str(archetype).strip().upper() or "EARLY_EP_MOMENTUM_BURST"
     situation_mult = _ARCHETYPE_TRAIL_MULTS.get(arch_key, Decimal("0.30"))
-    raw_trail = max(fee_and_spread_noise_floor, situation_mult * natr_d, two_tick_pct)
+    eff_situation_mult = (
+        (situation_mult / cat_mult_d).quantize(_PCT_Q6, rounding=ROUND_HALF_UP)
+        if cat_mult_d is not None
+        else situation_mult
+    )
+    raw_trail = max(fee_and_spread_noise_floor, eff_situation_mult * natr_d, two_tick_pct)
     if cal_d is not None:
         spread_floor = (spread_d * Decimal("1.5")) / _BPS_DIV
-        cal_clamped = min(cap, max(cal_d, two_tick_pct, spread_floor))
+        eff_cal_d = (
+            (cal_d / cat_mult_d).quantize(_PCT_Q6, rounding=ROUND_HALF_UP)
+            if cat_mult_d is not None
+            else cal_d
+        )
+        cal_clamped = min(cap, max(eff_cal_d, two_tick_pct, spread_floor))
         non_noise_min_trail_pct = min(cap, cal_clamped.quantize(_PCT_Q6, rounding=ROUND_CEILING))
     else:
         non_noise_min_trail_pct = min(cap, raw_trail.quantize(_PCT_Q6, rounding=ROUND_CEILING))
@@ -1226,7 +1263,9 @@ def compute_non_noise_min_trail_spec(
         "initial_risk_pct": initial_risk_pct,
         "fee_and_spread_noise_floor": fee_and_spread_noise_floor,
         "rule612_tick_pct": rule612_tick_pct,
+        "two_tick_pct": two_tick_pct.quantize(_PCT_Q6, rounding=ROUND_CEILING),
         "situation_mult": situation_mult,
+        "catalyst_trailing_mult": cat_mult_d,
         "non_noise_min_trail_pct": non_noise_min_trail_pct,
         "calibrated_min_trailing_pct_applied": cal_d is not None,
         "fast_sell_non_noise_reversal_pct": fast_sell_non_noise_reversal_pct,

@@ -14,6 +14,7 @@ nav = [
   { "Grand-Reset Disk-Z & WSL2 Runbook" = "GRAND_RESET_DISK_Z_WSL_RUNBOOK.md" },
   { "Post-Restart Resume Playbook" = "POST_RESTART_RESUME_PLAYBOOK.md" },
   { "TradingView Automation Playbook" = "TV_AUTOMATION_PLAYBOOK.md" },
+  { "Catalyst Schedule & Event Intelligence" = "catalyst_schedule.md" },
   { "ADR Catalog (Living MADR 4.0)" = "adr/CATALOG.md" },
   { "ADR-0001: Architecture Layers & AST Zero-Self-Invention" = "adr/ADR-0001.md" },
   { "ADR-0002: Dual-Flywheel Compounding Learning Harness" = "adr/ADR-0002.md" },
@@ -55,6 +56,7 @@ nav = [
   { "ADR-0040: MTF Playback Confidence, Max Auto-Leverage & Climax Reverse" = "adr/ADR-0040.md" },
   { "ADR-0041: Harness Foundation Consolidation & 1,000-RPM Decision Quality" = "adr/ADR-0041.md" },
   { "ADR-0042: Early-Second Entry, Quality Auto-Leverage & Watchlist Ranking" = "adr/ADR-0042.md" },
+  { "ADR-0043: Tier-0 SOTA Catalyst Schedule & Event-Intelligence System" = "adr/ADR-0043.md" },
   { "ADR-0044: Grand Market Ranking, Reversal Convergence & Auto-Leverage" = "adr/ADR-0044.md" },
   { "ADR-0045: Live E2E Stage, Automatic Live Sizing & Mechanical Stage Exit" = "adr/ADR-0045.md" },
 ]

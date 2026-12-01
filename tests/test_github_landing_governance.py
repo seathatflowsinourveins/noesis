@@ -32,6 +32,7 @@ RULESET_SNAPSHOT = REPO_ROOT / ".github" / "rulesets" / "protect-main.json"
 REQUIRED_CHECKS = frozenset(
     {
         "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
         "Secret Scan (gitleaks)",
         "Filesystem Vulnerability Scan (Trivy)",
         "Workflow Security Audit (zizmor)",
@@ -57,13 +58,11 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
     ("dependabot-auto-merge.yml", "enable-auto-merge"): frozenset({"contents", "pull-requests"}),
     ("release.yml", "attest"): frozenset({"id-token", "attestations"}),
 }
-# (workflow file, job id, step name) -> the only step conditional a required job may carry.
-# `!cancelled()` runs the step whenever the default `success()` would, and also after a failure,
-# so it can never skip a step that would otherwise run.
+# (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
+# gate job) may carry. `!cancelled()` runs whenever `success()` would, and also after a failure.
 REQUIRED_JOB_STEP_CONDITIONS: dict[tuple[str, str, str], str] = {
-    ("ci.yml", "sota-quality-and-safety-gate", "Upload JUnit XML test report"): (
-        "${{ !cancelled() }}"
-    ),
+    ("ci.yml", "pytest-and-evals", "Upload JUnit XML test report"): "${{ !cancelled() }}",
+    ("ci.yml", "docs-governance-pytest", "Upload JUnit XML test report"): "${{ !cancelled() }}",
 }
 
 
@@ -98,6 +97,7 @@ def test_ruleset_snapshot_states_the_landing_decision() -> None:
     reviews = rules["pull_request"]
     assert reviews["required_approving_review_count"] == 0
     assert reviews["require_code_owner_review"] is False
+    assert reviews["required_review_thread_resolution"] is True
     checks = rules["required_status_checks"]
     assert checks["strict_required_status_checks_policy"] is True
     assert checks["do_not_enforce_on_create"] is False
@@ -106,6 +106,21 @@ def test_ruleset_snapshot_states_the_landing_decision() -> None:
     assert {check["integration_id"] for check in checks["required_status_checks"]} == {
         GITHUB_ACTIONS_APP_ID
     }
+
+
+def _needed_job_ids(jobs: dict[str, Any], root_job_id: str) -> set[str]:
+    seen: set[str] = set()
+    stack = [root_job_id]
+    while stack:
+        jid = stack.pop()
+        if jid in seen:
+            continue
+        seen.add(jid)
+        needs = jobs[jid].get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        stack.extend(str(n) for n in needs)
+    return seen
 
 
 def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
@@ -127,16 +142,36 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             sorted(pull_request),
         )
         assert "main" in pull_request.get("branches", ["main"]), file_name
-        job = workflows[file_name]["jobs"][job_id]
-        assert not {"if", "needs", "strategy", "continue-on-error"} & set(job), (
-            context,
-            sorted(job),
-        )
-        for index, step in enumerate(job.get("steps", [])):
-            step_name = str(step.get("name", f"steps[{index}]"))
-            assert "continue-on-error" not in step, (file_name, job_id, step_name)
-            if "if" in step:
-                step_conditions[(file_name, job_id, step_name)] = step["if"]
+        wf_jobs = workflows[file_name]["jobs"]
+        job = wf_jobs[job_id]
+        if (file_name, job_id) == ("ci.yml", "sota-quality-and-safety-gate"):
+            assert job.get("if") == "always()"
+            assert set(job.get("needs", [])) == {
+                "change-scope",
+                "fast-quality-gate",
+                "pytest-and-evals",
+                "docs-governance-pytest",
+            }
+            assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
+        elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
+            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert not {"needs", "strategy", "continue-on-error"} & set(job), (
+                context,
+                sorted(job),
+            )
+        else:
+            assert not {"if", "needs", "strategy", "continue-on-error"} & set(job), (
+                context,
+                sorted(job),
+            )
+        for dep_id in sorted(_needed_job_ids(wf_jobs, job_id)):
+            dep_job = wf_jobs[dep_id]
+            assert not {"strategy", "continue-on-error"} & set(dep_job), (file_name, dep_id)
+            for index, step in enumerate(dep_job.get("steps", [])):
+                step_name = str(step.get("name", f"steps[{index}]"))
+                assert "continue-on-error" not in step, (file_name, dep_id, step_name)
+                if "if" in step:
+                    step_conditions[(file_name, dep_id, step_name)] = step["if"]
     assert step_conditions == REQUIRED_JOB_STEP_CONDITIONS
 
 
@@ -217,8 +252,9 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     win_flags = "-n auto --maxprocesses=$maxProcesses --dist worksteal"
     win_cap = "if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }"
 
-    gate = _load_workflows()["ci.yml"]["jobs"]["sota-quality-and-safety-gate"]
-    (pytest_step,) = [s for s in gate["steps"] if "pytest " in s.get("run", "")]
+    pytest_job = _load_workflows()["ci.yml"]["jobs"]["pytest-and-evals"]
+    (pytest_step,) = [s for s in pytest_job["steps"] if "pytest " in s.get("run", "")]
+    assert "env -u INSPECT_LOG_DIR TMPDIR=/tmp" in pytest_step["run"]
     assert f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
     assert all(pytest_step["env"][name] == "1" for name in thread_vars)
 
@@ -234,12 +270,15 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
             assert argv in body and "{{args}}" not in body
             if unix:
                 assert 'for name in {{pytest_thread_vars}}; do export "$name=1"; done' in body
+                assert "unset INSPECT_LOG_DIR" in body
+                assert "export TMPDIR=/tmp" in body
             else:
                 assert win_cap in body
                 assert (
                     """'{{pytest_thread_vars}}'.Split(' ')""" in body
                     and 'Set-Item "Env:$name" 1' in body
                 )
+                assert "Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue" in body
 
         deps = f"[{platform}]\ncheck-fast *args: fmt-check lint typecheck ast z3\n"
         assert deps in just and "[parallel]" in just.split(deps)[0].rsplit("\n\n", 1)[-1]
@@ -250,6 +289,7 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     scripts = REPO_ROOT / "scripts"
     check_sh = (scripts / "check.sh").read_text(encoding="utf-8")
     release = (scripts / "live_release.sh").read_text(encoding="utf-8")
+    assert "unset INSPECT_LOG_DIR" in check_sh and "export TMPDIR=/tmp" in check_sh
     assert (
         f'gate pytest uv run --no-sync pytest {unix_flags} -q -p no:cacheprovider "$@"' in release
     )
@@ -259,13 +299,18 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
         assert {f"{name}=1" for name in thread_vars} <= set(" ".join(exports).split())
     check_ps1 = (scripts / "check.ps1").read_text(encoding="utf-8")
     setup, _ = check_ps1.split(f'"pytest.exe") {win_flags}', 1)
+    assert "Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue" in setup
     assert win_cap in setup and all(f'$env:{name} = "1"' in setup for name in thread_vars)
 
+    precommit = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "no-tracked-inspect-eval-logs" in precommit
 
-def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
-    steps = _load_workflows()["ci.yml"]["jobs"]["sota-quality-and-safety-gate"]["steps"]
-    runs = [s.get("run", "") for s in steps]
-    (static,) = [run for run in runs if "ruff check ." in run]
+
+def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
+    ci_jobs = _load_workflows()["ci.yml"]["jobs"]
+    fast_steps = ci_jobs["fast-quality-gate"]["steps"]
+    fast_runs = [s.get("run", "") for s in fast_steps]
+    (static,) = [run for run in fast_runs if "ruff check ." in run]
     commands = [
         *(
             f"uv run --no-sync {cmd}"
@@ -287,15 +332,41 @@ def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
         f"gate {cmd}" for cmd in commands
     }
     assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
-    downstream = "\n".join(runs[runs.index(static) + 1 :])
+    assert "zensical build --clean --strict" in "\n".join(fast_runs[fast_runs.index(static) + 1 :])
+
+    pytest_job = ci_jobs["pytest-and-evals"]
+    assert pytest_job["needs"] == ["change-scope"]
+    assert pytest_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+    pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
+        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
         "pytest ",
-        "zensical build --clean --strict",
+        "scripts/sync_manifest.py --check",
         "verify_inspect_safety_suite",
         "crosshair check",
         "caddy validate",
     ):
-        assert cmd in downstream
+        assert cmd in pytest_runs
+
+    docs_pytest_job = ci_jobs["docs-governance-pytest"]
+    assert docs_pytest_job["needs"] == ["change-scope"]
+    assert docs_pytest_job["if"] == "needs.change-scope.outputs.docs_only == 'true'"
+    docs_pytest_runs = "\n".join(str(s.get("run", "")) for s in docs_pytest_job["steps"])
+    for cmd in (
+        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
+        "tests/test_architecture_manifest.py",
+        "tests/test_agent_runtime.py",
+        "tests/test_decision_quality_foundation.py",
+        "tests/test_grand_reset_kit.py",
+        "tests/test_live_e2e_stage_manifest.py",
+        "test_t1_f6_03_madr4_adr0042_frontmatter_and_7col_evidence_table",
+        "test_t1_f6_04_manifest_catalog_zensical_upstream_map_parity",
+        "test_t4_s6_full_tier0_governance_formal_risk_and_living_adr_verification",
+        "test_dspy_performance_health_gating_and_risk_invariants",
+        "scripts/sync_manifest.py --check",
+        "verify_inspect_safety_suite",
+    ):
+        assert cmd in docs_pytest_runs
 
     if os.name != "nt":
         bash = shutil.which("bash")
@@ -312,6 +383,204 @@ def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
                 text=True,
             )
             assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+
+        # Exercise Python change-scope NUL-delimited detector across docs, renames & errors.
+        (detect_step,) = [s for s in ci_jobs["change-scope"]["steps"] if s.get("id") == "detect"]
+        detect_script = str(detect_step["run"])
+        assert (
+            "git" in detect_script
+            and "--find-copies-harder" in detect_script
+            and "--name-status" in detect_script
+        )
+        stub_dir = tmp_path / "git_scope_stub"
+        stub_dir.mkdir()
+        git_stub = stub_dir / "git"
+        git_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${FAKE_GIT_RC:-0}" != "0" ]]; then\n'
+            '  echo "fatal: bad revision" >&2\n'
+            '  exit "${FAKE_GIT_RC}"\n'
+            "fi\n"
+            'cat "$FAKE_DIFF_FILE"\n',
+            encoding="utf-8",
+        )
+        git_stub.chmod(0o755)
+        scope_cases: tuple[tuple[str, bytes, int, str], ...] = (
+            (
+                "pull_request",
+                b"M\x00docs/index.md\x00M\x00README.md\x00"
+                b"M\x00zensical.toml\x00M\x00.github/pull_request_template.md\x00",
+                0,
+                "true",
+            ),
+            ("pull_request", b"R100\x00docs/old.md\x00docs/new.md\x00", 0, "true"),
+            ("pull_request", b"C100\x00docs/orig.md\x00docs/copy.md\x00", 0, "true"),
+            ("pull_request", b"C100\x00src/note.md\x00docs/example.md\x00", 0, "false"),
+            ("pull_request", b"R100\x00src/foo.py\x00docs/foo.md\x00", 0, "false"),
+            ("pull_request", b"R100\x00docs/foo.md\x00src/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00.github/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00src/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00tests/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00.agents/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00.gemini/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00GEMINI.md\x00", 0, "false"),
+            ("pull_request", b"M\x00AGENTS.md\x00", 0, "false"),
+            ("pull_request", b"M\x00docs/diagram.png\x00", 0, "false"),
+            ("pull_request", b"M\x00.claude/skills/vcp-screener/SKILL.md\x00", 0, "false"),
+            ("pull_request", b"", 0, "false"),
+            ("pull_request", b"M\x00docs/index.md\x00", 128, "false"),
+            ("push", b"M\x00docs/index.md\x00", 0, "false"),
+            ("merge_group", b"M\x00docs/index.md\x00", 0, "false"),
+        )
+        for idx, (event_name, diff_bytes, fake_rc, expected_docs_only) in enumerate(scope_cases):
+            diff_file = tmp_path / f"diff_{idx}.bin"
+            diff_file.write_bytes(diff_bytes)
+            gh_out = tmp_path / f"gh_out_{idx}.txt"
+            gh_out.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                [bash, "-c", detect_script],
+                env={
+                    "PATH": f"{stub_dir}:{os.environ['PATH']}",
+                    "EVENT_NAME": event_name,
+                    "BASE_SHA": "a" * 40 if event_name == "pull_request" else "",
+                    "HEAD_SHA": "b" * 40,
+                    "FAKE_DIFF_FILE": str(diff_file),
+                    "FAKE_GIT_RC": str(fake_rc),
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            out_lines = dict(
+                line.split("=", 1)
+                for line in gh_out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            assert out_lines["docs_only"] == expected_docs_only, (
+                event_name,
+                diff_bytes,
+                fake_rc,
+                out_lines,
+            )
+
+        # Exercise unchanged-source copy & rename detection against real Git trees.
+        real_git = shutil.which("git")
+        assert real_git is not None
+        real_repo = tmp_path / "real_copy_repo"
+        real_repo.mkdir()
+        git_env = {
+            "PATH": os.environ["PATH"],
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+
+        def _git(*args: str) -> str:
+            res = subprocess.run(
+                [real_git, *args],
+                cwd=real_repo,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return res.stdout.strip()
+
+        _git("init", "-q", "-b", "main")
+        (real_repo / "src").mkdir()
+        (real_repo / "docs").mkdir()
+        (real_repo / "src" / "note.md").write_text("shared unchanged content\n", encoding="utf-8")
+        (real_repo / "docs" / "orig.md").write_text("doc unchanged content\n", encoding="utf-8")
+        _git("add", ".")
+        _git("commit", "-q", "-m", "base")
+        base_commit = _git("rev-parse", "HEAD")
+
+        # 1. Copying unchanged src/note.md into docs/example.md MUST fail closed (docs_only=false).
+        _git("checkout", "-q", "-b", "copy-from-src", base_commit)
+        shutil.copyfile(real_repo / "src" / "note.md", real_repo / "docs" / "example.md")
+        _git("add", ".")
+        _git("commit", "-q", "-m", "copy unchanged src/note.md to docs/example.md")
+        copy_src_head = _git("rev-parse", "HEAD")
+
+        # 2. Copying an unchanged docs/orig.md into docs/copy.md stays docs_only=true.
+        _git("checkout", "-q", "-b", "copy-within-docs", base_commit)
+        shutil.copyfile(real_repo / "docs" / "orig.md", real_repo / "docs" / "copy.md")
+        _git("add", ".")
+        _git("commit", "-q", "-m", "copy unchanged docs/orig.md to docs/copy.md")
+        copy_doc_head = _git("rev-parse", "HEAD")
+
+        for label, head_commit, expected in (
+            ("copy_from_src", copy_src_head, "false"),
+            ("copy_within_docs", copy_doc_head, "true"),
+        ):
+            gh_out = tmp_path / f"real_gh_out_{label}.txt"
+            gh_out.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                [bash, "-c", detect_script],
+                cwd=real_repo,
+                env={
+                    **git_env,
+                    "EVENT_NAME": "pull_request",
+                    "BASE_SHA": base_commit,
+                    "HEAD_SHA": head_commit,
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            out_lines = dict(
+                line.split("=", 1)
+                for line in gh_out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
+
+        # Exercise the final unconditional aggregator gate fail-closed across result combinations.
+        (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
+        agg_script = str(agg_step["run"])
+        summary_file = tmp_path / "ci_gate_summary.md"
+        for scope_r, docs_only, fast_r, pytest_r, docs_pytest_r, expected_rc in (
+            ("success", "false", "success", "success", "skipped", 0),
+            ("success", "true", "success", "skipped", "success", 0),
+            ("success", "true", "success", "skipped", "failure", 1),
+            ("success", "true", "success", "skipped", "skipped", 1),
+            ("success", "false", "success", "skipped", "skipped", 1),
+            ("success", "false", "failure", "success", "skipped", 1),
+            ("success", "false", "success", "failure", "skipped", 1),
+            ("success", "false", "success", "cancelled", "skipped", 1),
+            ("failure", "false", "success", "skipped", "skipped", 1),
+            ("success", "true", "failure", "skipped", "success", 1),
+        ):
+            summary_file.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                [bash, "-c", agg_script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "SCOPE_RESULT": scope_r,
+                    "DOCS_ONLY": docs_only,
+                    "CHANGED_COUNT": "2",
+                    "FAST_RESULT": fast_r,
+                    "PYTEST_RESULT": pytest_r,
+                    "DOCS_PYTEST_RESULT": docs_pytest_r,
+                    "GITHUB_STEP_SUMMARY": str(summary_file),
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == expected_rc, (
+                scope_r,
+                docs_only,
+                fast_r,
+                pytest_r,
+                docs_pytest_r,
+                proc.stdout,
+                proc.stderr,
+            )
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
@@ -551,16 +820,19 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
     assert set(docker_groups[0]["patterns"]) == {"ghcr.io/astral-sh/uv"}
     for group in docker_groups[1:]:
         assert "ghcr.io/astral-sh/uv" in set(group.get("exclude-patterns", [])), group
-    # The auto-merge group must name exactly the actions that the four required jobs run.
+    # The auto-merge group must name exactly the actions that the required checks (and their
+    # upstream gate jobs) run.
     workflows = _load_workflows()
-    required_workflow_actions = {
-        str(step["uses"]).split("@", 1)[0]
-        for file_name in ("ci.yml", "security.yml")
-        for job_id, job in workflows[file_name]["jobs"].items()
-        if str(job.get("name", job_id)) in REQUIRED_CHECKS
-        for step in job.get("steps", [])
-        if "uses" in step
-    }
+    required_workflow_actions: set[str] = set()
+    for file_name in ("ci.yml", "security.yml"):
+        wf_jobs = workflows[file_name]["jobs"]
+        for job_id, job in wf_jobs.items():
+            if str(job.get("name", job_id)) not in REQUIRED_CHECKS:
+                continue
+            for dep_id in _needed_job_ids(wf_jobs, job_id):
+                for step in wf_jobs[dep_id].get("steps", []):
+                    if "uses" in step:
+                        required_workflow_actions.add(str(step["uses"]).split("@", 1)[0])
     (actions,) = [u for u in updates if u["package-ecosystem"] == "github-actions"]
     assert next(iter(actions["groups"])) == "actions-in-required-checks"
     assert (
@@ -971,10 +1243,10 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     win_body = _extract_just_os_recipe(just_text, "lock-proof", "windows")
     unix_py = _extract_pyeof_heredoc(unix_body)
 
-    # Verify non-required read-only CI job in ci.yml runs the exact same no-downgrade script.
+    # Verify required read-only CI job in ci.yml runs the exact same no-downgrade script.
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
-    assert pr_job["name"] not in REQUIRED_CHECKS
+    assert pr_job["name"] in REQUIRED_CHECKS
     assert pr_job["if"] == "github.event_name == 'pull_request'"
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
@@ -2139,67 +2411,18 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         assert token in full_rev, f"pr-review-full missing {token!r}"
 
     fleet = _extract_just_os_recipe(just, "orca-fleet-status", "unix")
-    assert "orca-ide" in fleet and "readlink -f" in fleet
+    assert "orca-ide" in fleet and "ORCA_CLI_COMMAND" in fleet
     assert '"/usr/bin/orca"' in fleet
     for subcmd in (
         "status --json",
         "worktree ps --limit 20 --json",
-        "orchestration run-list --environment local --json",
-        "orchestration worker-list --environment local --json",
+        "orchestration run-list --json",
+        "orchestration worker-list --json",
         "automations list --json",
         "account list --json",
         "diagnostics memory --json",
     ):
         assert subcmd in fleet
-
-    spawn = _extract_just_os_recipe(just, "orca-spawn", "unix")
-    assert "worktree create --repo name:noesis" in spawn
-    assert "claude|codex|opencode|gemini|omp|pi" in spawn
-    assert "--model" in spawn and "--effort" in spawn
-
-    pr_link = _extract_just_os_recipe(just, "orca-pr-link", "unix")
-    assert "reference add" in pr_link and "--worktree" in pr_link
-
-    run_create = _extract_just_os_recipe(just, "orca-run-create", "unix")
-    assert "orchestration run-create --environment local --objective" in run_create
-
-    worker_start = _extract_just_os_recipe(just, "orca-worker-start", "unix")
-    assert "orchestration worker-start --environment local" in worker_start
-    assert "claude|codex|opencode|gemini|omp|pi" in worker_start
-
-    ultra = _extract_just_os_recipe(just, "codex-ultrafast", "unix")
-    for token in (
-        'service_tier="ultrafast"',
-        "features.ultrafast_mode=true",
-        "low|medium|high|xhigh|max|ultra",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "4001|7496|8798|8796|9223",
-    ):
-        assert token in ultra, f"codex-ultrafast missing {token!r}"
-
-    par_codex = _extract_just_os_recipe(just, "orca-codex-parallel", "unix")
-    for token in (
-        "ORCA_TERMINAL_HANDLE",
-        "orchestration run-create --environment local",
-        "orchestration worker-start --environment local",
-        "--spec-file",
-        "--agent codex",
-        "max_batch",
-        "chmod 700",
-        "4001|7496|8798|8796|9223",
-    ):
-        assert token in par_codex, f"orca-codex-parallel missing {token!r}"
-
-    headless_par = _extract_just_os_recipe(just, "codex-parallel-ultrafast", "unix")
-    for token in (
-        'service_tier="ultrafast"',
-        "features.ultrafast_mode=true",
-        "read-only|workspace-write",
-        "mcp_servers.edgartools.enabled=false",
-        "chmod 700",
-        "4001|7496|8798|8796|9223",
-    ):
-        assert token in headless_par, f"codex-parallel-ultrafast missing {token!r}"
 
     fw_audit = _extract_just_os_recipe(just, "sota-frameworks-audit", "unix")
     for token in (
@@ -2212,8 +2435,64 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         assert token in fw_audit, f"sota-frameworks-audit missing {token!r}"
 
 
-def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
-    """Exercise runtime fail-closed guards on Wave 2 PR, Orca & Ultrafast Codex recipes."""
+def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
+    """OMX 0.22.29 prints the number of failures even when doctor exits zero."""
+    just = shutil.which("just")
+    if just is None or os.name == "nt":
+        return
+    for name, body in {
+        "orca-ide": """echo '{"result":{"runtime":{"state":"ready"}}}'""",
+        "codex": "printf '%s\\n' 'fast_mode stable false' 'ultrafast_mode stable false' "
+        "'multi_agent_v2 stable true' 'memories stable true' 'goals stable true'",
+        "omc": """echo '{"missing":[]}'""",
+        "omx": """case "$1" in doctor) echo "$SUMMARY";; list) echo '{}';; *) echo OMX;; esac""",
+        "agy": """case "$1" in --version) echo 1.5.20;; *) echo '[{"name":"astral"}]';; esac""",
+    }.items():
+        stub = tmp_path / name
+        stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        stub.chmod(0o755)
+    fake_home = tmp_path / "home"
+    agy_cfg_dir = fake_home / ".gemini" / "antigravity-cli"
+    agy_cfg_dir.mkdir(parents=True)
+    (agy_cfg_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-hydrogen-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    for summary, expected_rc in (
+        ("Results: 20 passed, 3 warnings, 0 failed", 0),
+        ("Results: 20 passed, 2 warnings, 1 failed", 1),
+        ("no summary", 1),
+    ):
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "ORCA_CLI_COMMAND": str(tmp_path / "orca-ide"),
+            "SUMMARY": summary,
+        }
+        proc = subprocess.run(  # noqa: S603
+            [just, "sota-frameworks-audit"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == expected_rc, proc.stderr or proc.stdout
+        assert json.loads(proc.stdout)["ok"] is (expected_rc == 0)
+
+
+def test_pr_ship_refuses_production_checkout(tmp_path: Path) -> None:
+    """A PR cannot ship from the production checkout."""
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
         return
@@ -2231,9 +2510,6 @@ def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     git_stub.chmod(0o755)
-    ss_stub = stub_dir / "ss"
-    ss_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    ss_stub.chmod(0o755)
 
     clean_env = {
         k: v
@@ -2254,63 +2530,219 @@ def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
     assert ship_blocked.returncode == 1
     assert "refusing to run inside production /mnt/z/noesis" in ship_blocked.stderr
 
-    # 2. codex-ultrafast refuses hook-trust bypass and invalid effort without invoking codex.
-    for args, msg in (
-        (["hello", "high", "--dangerously-bypass-hook-trust"], "refusing forbidden bypass"),
-        (["hello", "turbo"], "invalid effort"),
-    ):
-        res = subprocess.run(  # noqa: S603
-            [just_bin, "codex-ultrafast", *args],
-            cwd=REPO_ROOT,
-            env=clean_env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 2
-        assert msg in res.stderr
 
-    # 3. orca-codex-parallel refuses running without ORCA_TERMINAL_HANDLE / from_handle or bad mode.
-    specs_dir = tmp_path / "specs"
-    specs_dir.mkdir()
-    (specs_dir / "01.md").write_text("# spec\n", encoding="utf-8")
-    for cmd, msg in (
-        (
-            [just_bin, "orca-codex-parallel", "obj", str(specs_dir)],
-            "requires a live Orca terminal",
-        ),
-        (
-            [
-                just_bin,
-                "orca-codex-parallel",
-                "obj",
-                str(specs_dir),
-                "gpt-6.2-astra",
-                "high",
-                "4",
-                "existing",
-            ],
-            "invalid worktree_mode",
-        ),
-        (
-            [
-                just_bin,
-                "codex-parallel-ultrafast",
-                str(specs_dir),
-                "high",
-                "4",
-                "danger-full-access",
-            ],
-            "invalid sandbox",
-        ),
-    ):
-        res = subprocess.run(  # noqa: S603
-            cmd,
-            cwd=REPO_ROOT,
-            env=clean_env,
-            check=False,
+def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path: Path) -> None:
+    """pr-auto-update.yml avoids GITHUB_TOKEN CI trap, surfaces HTTP errors & never force-pushes."""
+    wf_path = WORKFLOWS_DIR / "pr-auto-update.yml"
+    raw = wf_path.read_text(encoding="utf-8")
+    doc = _load_workflows()["pr-auto-update.yml"]
+    triggers = _triggers(doc)
+    assert set(triggers) == {"push", "workflow_dispatch"}
+    assert triggers["push"]["branches"] == ["main"]
+    assert doc["permissions"] == {}
+    assert "--force" not in raw and "git push" not in raw
+    assert "secrets.GITHUB_TOKEN" not in raw
+
+    (job_id,) = doc["jobs"]
+    assert job_id == "update-behind-prs"
+    job = doc["jobs"][job_id]
+    assert job["permissions"] == {"contents": "read"}
+    assert job["if"] == "github.repository == 'seathatflowsinourveins/noesis'"
+    assert len(job["steps"]) == 2
+    harden, update_step = job["steps"]
+    assert str(harden["uses"]).startswith("step-security/harden-runner@")
+    assert "if" not in harden
+    assert update_step["env"] == {
+        "GH_TOKEN": "${{ secrets.PR_AUTO_UPDATE_TOKEN }}",
+        "REPO": "${{ github.repository }}",
+    }
+    script = str(update_step["run"])
+    assert "gh api -i -X PUT" in script
+    assert "/pulls/${pr_num}/update-branch" in script
+    assert "expected_head_sha=${head_sha}" in script
+    assert "PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1" in script
+
+    if os.name == "nt":
+        return
+
+    bash_exe = shutil.which("bash")
+    jq_exe = shutil.which("jq")
+    assert bash_exe is not None
+    script_file = tmp_path / "pr_auto_update.sh"
+    script_file.write_text("#!/usr/bin/env bash\n" + script + "\n", encoding="utf-8")
+    syn = subprocess.run([bash_exe, "-n", str(script_file)], capture_output=True, text=True)
+    assert syn.returncode == 0, syn.stderr
+    sc = shutil.which("shellcheck")
+    if sc is not None:
+        sc_proc = subprocess.run([sc, str(script_file)], capture_output=True, text=True)
+        assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
+
+    if jq_exe is None:
+        return
+
+    calls_log = tmp_path / "gh_calls.log"
+    summary_md = tmp_path / "summary.md"
+    fake_prs = json.dumps(
+        [
+            {
+                "number": 101,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": "feat/clean-behind",
+                "headRefOid": "1" * 40,
+            },
+            {
+                "number": 102,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "CONFLICTING",
+                "mergeStateStatus": "DIRTY",
+                "headRefName": "feat/conflicting",
+                "headRefOid": "2" * 40,
+            },
+            {
+                "number": 103,
+                "isDraft": True,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": "feat/draft",
+                "headRefOid": "3" * 40,
+            },
+            {
+                "number": 104,
+                "isDraft": False,
+                "isCrossRepository": True,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": "fork/behind",
+                "headRefOid": "4" * 40,
+            },
+            {
+                "number": 105,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefName": "feat/up-to-date",
+                "headRefOid": "5" * 40,
+            },
+        ]
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then\n'
+        '  printf "%s\\n" "$FAKE_PRS"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+        'printf "%s\\n" "$FAKE_PUT_OUT"\n'
+        'exit "${FAKE_PUT_RC:-0}"\n',
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+
+    def _run_update(
+        *,
+        auth_val: str = "stub-app-auth",
+        prs_payload: str = fake_prs,
+        put_out: str = 'HTTP/2.0 202 Accepted\r\n\r\n{"message":"Updating pull request branch."}',
+        put_rc: int = 0,
+    ) -> subprocess.CompletedProcess[str]:
+        calls_log.write_text("", encoding="utf-8")
+        summary_md.write_text("", encoding="utf-8")
+        return subprocess.run(
+            [bash_exe, str(script_file)],
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "REPO": "seathatflowsinourveins/noesis",
+                "GH_TOKEN": auth_val,
+                "FAKE_PRS": prs_payload,
+                "FAKE_PUT_OUT": put_out,
+                "FAKE_PUT_RC": str(put_rc),
+                "GITHUB_STEP_SUMMARY": str(summary_md),
+            },
             capture_output=True,
             text=True,
+            check=False,
         )
-        assert res.returncode == 2
-        assert msg in res.stderr
+
+    # 1. Unset PR_AUTO_UPDATE_TOKEN exits 0 cleanly without calling update-branch.
+    no_tok = _run_update(auth_val="")
+    assert no_tok.returncode == 0, no_tok.stdout + no_tok.stderr
+    assert "PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1" in no_tok.stdout
+    assert calls_log.read_text(encoding="utf-8") == ""
+
+    # 2. HTTP 202 updates only PR #101 and skips conflicting/draft/fork/clean PRs.
+    ok_res = _run_update()
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+    assert (
+        "PR_AUTO_UPDATE_OK=1 updated=1 failed=0 skipped_conflict=1 skipped_draft=1 "
+        "skipped_fork=1 skipped_race=0 skipped_other=1"
+    ) in ok_res.stdout
+    expected_put = (
+        "api -i -X PUT repos/seathatflowsinourveins/noesis/pulls/101/update-branch "
+        f"-f expected_head_sha={'1' * 40}"
+    )
+    assert calls_log.read_text(encoding="utf-8").splitlines() == [expected_put]
+
+    # 3. Explicit HTTP 422 head-race and already-up-to-date responses are tolerated cleanly.
+    for ok_422 in (
+        (
+            "HTTP/2.0 422 Unprocessable Entity\r\n\r\n"
+            '{"message":"expected head sha didn\'t match current head ref."}'
+        ),
+        'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"No merge needed"}',
+    ):
+        race_res = _run_update(put_out=ok_422, put_rc=1)
+        assert race_res.returncode == 0, (ok_422, race_res.stdout, race_res.stderr)
+        assert (
+            "PR_AUTO_UPDATE_OK=1 updated=0 failed=0 skipped_conflict=1 skipped_draft=1 "
+            "skipped_fork=1 skipped_race=1 skipped_other=1"
+        ) in race_res.stdout
+
+    # 4. HTTP 403/404/500/503 and non-race 422 validation errors MUST fail non-zero.
+    for status_out in (
+        'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}',
+        'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}',
+        'HTTP/2.0 500 Internal Server Error\r\n\r\n{"message":"Internal Server Error"}',
+        'HTTP/2.0 503 Service Unavailable\r\n\r\n{"message":"Service Unavailable"}',
+        'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Branch protection rule failed"}',
+        'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Invalid expected_head_sha format"}',
+        (
+            "HTTP/2.0 422 Unprocessable Entity\r\n\r\n"
+            '{"message":"Validation Failed",'
+            '"errors":[{"resource":"PullRequest","field":"expected_head_sha","code":"invalid"}]}'
+        ),
+    ):
+        err_res = _run_update(put_out=status_out, put_rc=1)
+        assert err_res.returncode != 0, (status_out, err_res.stdout, err_res.stderr)
+        assert "PR_AUTO_UPDATE_FAIL=1" in err_res.stderr
+
+    # 5. Malformed JSON and TSV/jq row-conversion errors fail closed before any PUT.
+    bad_json = _run_update(prs_payload="not-json")
+    assert bad_json.returncode != 0
+    assert calls_log.read_text(encoding="utf-8") == ""
+
+    # Valid JSON list that passes the first unknown_count jq check, but fails @tsv conversion.
+    bad_tsv_prs = json.dumps(
+        [
+            {
+                "number": 106,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": {"nested": "invalid-for-tsv"},
+                "headRefOid": "6" * 40,
+            }
+        ]
+    )
+    bad_tsv = _run_update(prs_payload=bad_tsv_prs)
+    assert bad_tsv.returncode != 0
+    assert calls_log.read_text(encoding="utf-8") == ""

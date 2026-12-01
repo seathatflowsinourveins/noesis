@@ -7,7 +7,9 @@ import configparser
 import importlib.util
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -428,3 +430,476 @@ def test_dagster_nonstop_compounding_loop_job_and_manifest_summary(
     assert loop_summary["historical_calibration_categories"] == 5
     assert loop_summary["paper_only"] is True
     assert loop_summary["live_execution_enabled"] is False
+
+
+def test_workstation_wsl_config_round_trip(tmp_path: Path) -> None:
+    """Exercise setup with an isolated drive/profile, then check the verifier rejects drift."""
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell 7 unavailable")
+    continued = "kernelCommandLine=quiet \\\nmemory=reserve\nvmIdleTimeout=5000\n"
+    (tmp_path / ".wslconfig").write_text(
+        "[Experimental]\ndnsTunneling=false # migrated\n"
+        '[wsl2]\nkernel=custom\nswap="1GB" # sizing\n' + continued,
+        "utf-8",
+    )
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$env:USERPROFILE = (Get-Location).Path
+if (-not (Get-PSDrive Z -ErrorAction SilentlyContinue)) {
+    New-PSDrive -Name Z -PSProvider FileSystem -Root $env:USERPROFILE | Out-Null
+}
+function New-Item { } # Do not create setup directories, even on a real Disk Z.
+function Get-NetTCPConnection { @() }
+function Get-CimInstance { @{ NumberOfLogicalProcessors=64; TotalPhysicalMemory=128GB } }
+function wsl { $global:LASTEXITCODE=0 }
+$setup = Join-Path $env:TEST_REPO 'scripts/grand_reset/01_disk_z_and_wsl_setup.ps1'
+$verify = Join-Path $env:TEST_REPO 'scripts/grand_reset/verify_grand_reset.ps1'
+$before = Get-Content .wslconfig -Raw
+& $setup -DryRun
+if ((Get-Content .wslconfig -Raw) -cne $before) { throw 'dry run changed the profile' }
+& $setup
+$first = Get-Content .wslconfig -Raw
+& $setup
+if ((Get-Content .wslconfig -Raw) -cne $first) { throw 'not idempotent' }
+$tokens=$errors=$null
+$ast = [Management.Automation.Language.Parser]::ParseFile($verify, [ref]$tokens, [ref]$errors)
+. $setup # import only the shared logical-record reader
+foreach ($name in 'Test-DiskZWslConfig', 'Get-DiskZPosture') {
+    $fn = $ast.Find({param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'generated configuration rejected' }
+foreach ($mode in $true, $false) {
+    $PSNativeCommandUseErrorActionPreference = $mode
+    function wsl.exe { throw 'Unexpected guest probe' }
+    $receipt = Get-DiskZPosture 'Test-Distro' 'tester' 'Z:\missing\custom.vhdx' |
+        ConvertTo-Json | ConvertFrom-Json
+    if ($receipt.posture_status -ne 'distro_not_running_or_unprobed' -or
+        $null -ne $receipt.hot_ext4 -or $receipt.distro -ne 'Test-Distro' -or
+        $receipt.user -ne 'tester' -or $receipt.disk_z_vhdx -or
+        $receipt.vhdx_path -ne 'Z:\missing\custom.vhdx') { throw 'Unexpected host-only receipt' }
+}
+Set-Content .wslconfig ($first.Replace('swap=32GB', 'swap="32GB" # sizing'))
+if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'quoted size rejected' }
+Set-Content .wslconfig ($first.Replace('memory=108GB', 'memory=24"GB"'))
+if (-not (Test-DiskZWslConfig .wslconfig)) { throw 'mixed quotes rejected' }
+Set-Content .wslconfig ($first.Replace('memory=108GB', "kernelCommandLine=quiet \`nmemory=24GB"))
+if (Test-DiskZWslConfig .wslconfig) { throw 'key inside continuation accepted' }
+foreach ($bad in @(($first -replace '(?i)\[experimental\]', "[Experimental]`ndnsTunneling=false"),
+    $first.Replace('swap=32GB', "swap=1GB`nswap=32GB"),
+    $first.Replace('swap=32GB', 'swap=32GB ; sizing'))) {
+    Set-Content .wslconfig $bad
+    if (Test-DiskZWslConfig .wslconfig) { throw 'conflict or semicolon comment accepted' }
+}
+Set-Content .wslconfig ($first.Replace('[Experimental]', '[other]'))
+if (Test-DiskZWslConfig .wslconfig) { throw 'settings in wrong section accepted' }
+& $setup -Processors 12 -MemoryGB 24
+$overrides = Get-Content .wslconfig
+if ('processors=12' -notin $overrides -or 'memory=24GB' -notin $overrides) {
+    throw 'explicit overrides ignored'
+}
+Set-Content first.ini $first
+"""
+    subprocess.run(
+        [pwsh, "-NoProfile", "-Command", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "TEST_REPO": str(REPO_ROOT),
+            "TIER0_REPO_ROOT": "",
+            "TIER0_DATA_ROOT": "",
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    config = configparser.ConfigParser(interpolation=None)
+    first = (tmp_path / "first.ini").read_text("utf-8")
+    assert "# sizing" in first and "# migrated" in first
+    assert continued in first
+    config.read_string(first.replace(continued, ""))
+    assert dict(config["wsl2"]) == {
+        "kernel": "custom",
+        "processors": "60",
+        "memory": "108GB",
+        "swap": "32GB",
+        "swapfile": r"Z:\\WSL\\swap\\swap.vhdx",
+        "dnstunneling": "true",
+        "localhostforwarding": "true",
+    }
+    assert dict(config["Experimental"]) == {"automemoryreclaim": "gradual", "sparsevhd": "true"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="portable PowerShell probe fixtures")
+@pytest.mark.parametrize("native_errors", ["false", "true"])
+@pytest.mark.parametrize(
+    ("original", "replacement", "valid"),
+    [
+        pytest.param(b"24GB", b"24GB", True, id="canonical-sizes"),
+        pytest.param(b"24GB", b'24"GB"', True, id="mixed-quotes"),
+        pytest.param(b"24GB", b"2\\\n4GB", True, id="continued-size"),
+        pytest.param(
+            b"memory=24GB",
+            b"kernelCommandLine=quiet \\\nmemory=24GB\nvmIdleTimeout=5000",
+            False,
+            id="shadowed-memory",
+        ),
+        pytest.param(b"24GB", b"24GB \\\n# operator comment", False, id="continued-space"),
+        pytest.param(b"24GB", b"24gb", False, id="lowercase-memory"),
+        pytest.param(b"32GB", b"32gb", False, id="lowercase-swap"),
+        pytest.param(b"quiet", b"quiet\\\n", True, id="lf-eof"),
+        pytest.param(b"quiet", b"quiet\\\r\n", True, id="crlf-eof"),
+        pytest.param(b"quiet", b"quiet\\", None, id="bare-backslash-eof"),
+        pytest.param(b"[wsl2]", "\u00a0[wsl2]".encode(), None, id="nbsp-header"),
+        pytest.param(b"[wsl2]", b"\f[wsl2]", None, id="form-feed-header"),
+        pytest.param(b"[wsl2]", b"[wsl2]\v", None, id="vertical-tab-after-header"),
+        pytest.param(b"[wsl2]", b" \t[WSL2]\t # header", True, id="ascii-header"),
+        pytest.param(b"memory=", b" MeMoRy\t=\t", True, id="ascii-key"),
+        pytest.param(b"32GB", "32G\u00adB".encode(), False, id="soft-hyphen-swap"),
+        pytest.param(b"24GB", "24G\u00adB".encode(), False, id="soft-hyphen-memory"),
+        pytest.param(b"gradual", "grad\u200bual".encode(), False, id="zwsp-reclaim"),
+        pytest.param(b"sparseVhd=true", "sparseVhd=tr\ufeffue".encode(), False, id="bom-bool"),
+        pytest.param(b"swap.vhdx", "swap.vh\u00addx".encode(), False, id="soft-hyphen-path"),
+        pytest.param(b"swap=", b"vmIdleTimeout=5000\rswap=0GB\nswap=", None, id="bare-cr"),
+        pytest.param(b"kernelCommandLine=quiet", b"# end\r", None, id="bare-cr-eof"),
+        pytest.param(b"kernelCommandLine=quiet", b"# end\x00", None, id="nul-in-comment"),
+        pytest.param(b"[wsl2]", b"[wsl2]\n[Wsl2]", None, id="duplicate-wsl2"),
+        pytest.param(
+            b"[experimental]", b"[experimental]\n[EXPERIMENTAL]", None, id="duplicate-exp"
+        ),
+        pytest.param(b"24GB", b"17179869184GB", False, id="memory-wrap"),
+        pytest.param(b"24GB", b"0GB", False, id="memory-zero"),
+        pytest.param(b"24GB", b"65536GB", False, id="memory-over-limit"),
+        pytest.param(b"24GB", b"65535GB", True, id="memory-max"),
+        pytest.param(b"24GB", b"1GB", True, id="memory-min"),
+        pytest.param(b"24GB", b"24gB", False, id="mixed-case-memory"),
+        pytest.param(b"32GB", b"32Gb", False, id="mixed-case-swap"),
+        pytest.param(b"12", b"0", False, id="processors-zero"),
+        pytest.param(b"12", b"1025", False, id="processors-over-limit"),
+        pytest.param(b"12", b"4294967296", False, id="processors-overflow"),
+        pytest.param(b"12", "1\uff12".encode(), False, id="processors-fullwidth-digit"),
+        pytest.param(b"12", b"1024", True, id="processors-max"),
+        pytest.param(b"12", b"1", True, id="processors-min"),
+    ],
+)
+def test_wslconfig_parser_parity(
+    tmp_path: Path, native_errors: str, original: bytes, replacement: bytes, valid: bool | None
+) -> None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell 7 unavailable")
+    canonical = (
+        b"[experimental]\nautoMemoryReclaim=gradual\nsparseVhd=true\n"
+        b"[wsl2]\nprocessors=12\nmemory=24GB\nswap=32GB\n"
+        rb"swapFile=Z:\\WSL\\swap\\swap.vhdx"
+        b"\ndnsTunneling=true\nlocalhostForwarding=true\n"
+        b"kernelCommandLine=quiet"
+    )
+    config = tmp_path / ".wslconfig"
+    before = canonical.replace(original, replacement)
+    config.write_bytes(before)
+    (tmp_path / "pyproject.toml").touch()  # The public verifier needs a repository scan target.
+    env = {
+        **os.environ,
+        "USERPROFILE": str(tmp_path),
+        "TEST_SCRIPTS": str(REPO_ROOT / "scripts/grand_reset"),
+        "TIER0_DATA_ROOT": str(tmp_path),
+        "TIER0_REPO_ROOT": "",
+    }
+    caller = (
+        f"$PSNativeCommandUseErrorActionPreference=${native_errors}; "
+        "function Get-NetTCPConnection { @() }; function Invoke-WebRequest { throw 'offline' }; "
+        "function gitleaks { $global:LASTEXITCODE=0 }; "
+    )
+    verify = '& "$env:TEST_SCRIPTS/verify_grand_reset.ps1" -RepoRoot $PWD -ManifestDir $PWD -Json'
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", caller + verify],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    # The fixture repo fails other gates; the public posture field is the config verdict.
+    assert result.returncode != 0 and result.stdout.strip(), result.stderr
+    # True: accepted; False: managed drift which setup repairs; None: unsafe to merge.
+    assert json.loads(result.stdout)["disk_z_posture"]["wslconfig"] is (valid is True)
+    if original == b"quiet":
+        setup = (
+            "New-PSDrive -Name Z -PSProvider FileSystem -Root $PWD | Out-Null; "
+            '& "$env:TEST_SCRIPTS/01_disk_z_and_wsl_setup.ps1" -DryRun -Processors 12 -MemoryGB 24'
+        )
+        result = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", caller + setup],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if valid:
+            assert result.returncode == 0 and "DRY-RUN-OK" in result.stdout, result.stderr
+        else:
+            assert result.returncode != 0 and "Unterminated continuation" in result.stderr
+    if valid is not True:
+        apply = (
+            "New-PSDrive -Name Z -PSProvider FileSystem -Root $PWD | Out-Null; "
+            "function New-Item { }; function wsl { $global:LASTEXITCODE=0 }; "
+            '& "$env:TEST_SCRIPTS/01_disk_z_and_wsl_setup.ps1" -Processors 12 -MemoryGB 24'
+        )
+        result = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", caller + apply],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+        )
+        if valid is None:
+            reasons = (b"Invalid .wslconfig", b"Bare CR or NUL", b"Duplicate [", b"Unterminated")
+            assert any(reason in result.stderr for reason in reasons), result.stderr
+            assert result.returncode != 0 and config.read_bytes() == before, result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+            repaired = config.read_bytes()
+            if original == b"memory=24GB" or replacement.endswith(b"# operator comment"):
+                # Preserve the unrelated logical record or trailing comment.
+                assert b"\nmemory=24GB\n" in repaired and repaired != before
+            else:
+                assert repaired == canonical + b"\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="portable PowerShell probe fixtures")
+@pytest.mark.parametrize("native_errors", ["false", "true"])
+def test_verifier_host_only_receipt(tmp_path: Path, native_errors: str) -> None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell 7 unavailable")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    farm = scripts / "run_live_paper_farm.ps1"
+    shutil.copyfile(REPO_ROOT / "scripts" / farm.name, farm)
+    (tmp_path / "zensical.toml").touch()
+    tools = tmp_path / ".venv/Scripts"
+    tools.mkdir(parents=True)
+    for tool, body in {
+        "zensical.exe": "exit 17",
+        "gitleaks": "exit 0",
+        "wsl.exe": 'echo "$1 $2" >> "$SENTINEL"; exit 23',
+    }.items():
+        exe = tools / tool
+        exe.write_text(f"#!/bin/sh\n{body}\n", "utf-8")
+        exe.chmod(0o700)
+    sentinel = tmp_path / "guest-calls"
+    env = {
+        **os.environ,
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "USERPROFILE": str(tmp_path),
+        "SENTINEL": str(sentinel),
+        "VERIFY": str(REPO_ROOT / "scripts/grand_reset/verify_grand_reset.ps1"),
+    }
+    cmd = (
+        f"$PSNativeCommandUseErrorActionPreference=${native_errors}; "
+        "function Get-NetTCPConnection { @() }; function Invoke-WebRequest { throw 'offline' }; "
+        "& $env:VERIFY -RepoRoot $PWD -ManifestDir $PWD -WslDistro Test-Guest -Json"
+    )
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", cmd], cwd=tmp_path, env=env, capture_output=True, text=True
+    )
+    assert result.returncode != 0 and not sentinel.exists()
+    assert result.stdout.strip(), result.stderr
+    receipt = json.loads(result.stdout)
+    assert not receipt["passed"] and len(receipt["gates"]) == 12
+    assert "exit=17" in receipt["gates"]["adrs_and_zensical"]["detail"]
+    assert "exit=2 " in receipt["gates"]["paper_farm_readiness"]["detail"]
+    # Positive control: the same real child script reaches our recording guest only
+    # without -HostOnly, with the caller-selected distro (never the real binary).
+    guest = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(farm), "-ManifestDir", ".", "-WslDistro", "Alt"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+    )
+    assert guest.returncode == 23 and sentinel.read_text("utf-8").strip() == "-d Alt"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL2/Linux filesystem contract")
+def test_preflight_storage_hygiene(tmp_path: Path) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    preflight = REPO_ROOT / "scripts/preflight_resume.sh"
+    script = r"""
+set -euo pipefail
+source "$1"
+RECONCILE=false
+src=$PWD/archive; dst=$PWD/cache/baseline
+findmnt() { echo ext4; }
+echo first > "$src"
+[[ $(sync_hot_mirror "$src" "$dst") == needs_sync && ! -d cache ]]
+RECONCILE=true
+[[ $(sync_hot_mirror "$src" "$dst") == synced && $(cat "$dst") == first ]]
+[[ $(sync_hot_mirror "$src" "$dst") == current ]]
+stat() { return 1; }; [[ $(sync_hot_mirror "$src" "$dst") == stat_error ]]; unset -f stat
+echo later > "$src"; touch -d yesterday "$src"
+[[ $(sync_hot_mirror "$src" "$dst") == synced && $(cat "$dst") == later ]]
+echo changed > "$src"
+rsync() { return 1; }
+[[ $(sync_hot_mirror "$src" "$dst") == sync_failed && $(cat "$dst") == later ]]
+findmnt() { return 1; }; [[ $(sync_hot_mirror "$src" "$dst") == probe_error ]]
+findmnt() { echo 9p; }
+[[ $(sync_hot_mirror "$src" "$dst") == not_ext4 ]]
+ln -s "$src" link; [[ $(sync_hot_mirror "$src" "$PWD/link") == unsafe_destination ]]
+HOME=$PWD/home; legacy=$PWD/legacy; mkdir -p "$HOME/workspaces" "$legacy"
+findmnt() { if [[ ${!#} == "$legacy" ]]; then echo 9p; else echo ext4; fi; }
+unset NOESIS_WORKSPACES_ROOT TIER0_WORKSPACES_DIR
+workspace_posture '' "$PWD/absent"; [[ $WORKSPACE_STATUS == unconfigured ]]
+workspace_posture '' "$legacy"; [[ $WORKSPACE_STATUS == legacy_9p_migration_pending ]]
+TIER0_WORKSPACES_DIR=$HOME/workspaces
+workspace_posture "$legacy" "$legacy"; [[ $WORKSPACE_STATUS == legacy_9p_migration_pending ]]
+workspace_posture '' "$legacy"; [[ $WORKSPACE_STATUS == native_ext4 ]]
+mkdir -p "$WORKSPACE_BASE"/noesis/{one,two}; ln -s "$WORKSPACE_BASE/noesis/one" "$legacy/noesis-one"
+[[ $(count_peer_worktrees "$WORKSPACE_BASE" "$legacy") == 2 ]]
+findmnt() { return 1; }; workspace_posture "$legacy" "$legacy"
+[[ $WORKSPACE_STATUS == probe_error ]]
+log_line() { printf '%s\n' "$*" > note; }
+report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null && $(<note) == *'findmnt probe_error'* ]]
+findmnt() { echo tmpfs; }; df() { return 1; }
+report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null && $(<note) == *'df probe_error'* ]]
+[[ $TMP_PCT_STATUS == df_probe_error && $TMP_BYTES_STATUS == df_probe_error ]]
+df() { echo invalid; }; report_tmpfs_usage "$PWD"; [[ $TMP_BYTES == null ]]
+df() { printf ' Used\n 2147483649\n'; }
+root=$PWD/pytest-of-$(id -un); mkdir -p "$root"/pytest-{1,2}; ln -s pytest-2 "$root/pytest-current"
+echo active > "$root/pytest-1/fixture"; touch -d '31 minutes ago' "$root/pytest-1"
+RECONCILE=true; report_tmpfs_usage "$PWD"
+[[ $TMP_BYTES == 2147483649 && $(<note) == *"$root"* && $(<"$root/pytest-1/fixture") == active ]]
+echo 'TIER0_DUCKDB_THREADS="$(_tier0_clamp_int "${TIER0_DUCKDB_THREADS:-}" 4 8 16)"' > profile
+echo '# export UV_CACHE_DIR=/mnt/z/sota-cache/uv' >> profile
+[[ $(runtime_profile_health profile) == ok ]]
+echo 'TIER0_DUCKDB_THREADS="$(_tier0_clamp_int "${TIER0_DUCKDB_THREADS:-}" 8 8 4)"' >> profile
+echo 'export UV_CACHE_DIR=${UV_CACHE_DIR:-/mnt/z/sota-cache/uv}' >> profile
+[[ $(runtime_profile_health profile) == $'duckdb_4_to_8\n9p_cache_default' ]]
+"""
+    subprocess.run(
+        [bash, "-c", script, "preflight-test", str(preflight)],
+        cwd=tmp_path,
+        env={**os.environ, "BASH_ENV": "/dev/null"},
+        check=True,
+    )
+
+
+def test_stage_subprocess_reports_partial_only_for_declared_returncodes() -> None:
+    mod = _load_loop_module()
+
+    def _run(code: int, partial: frozenset[int] = frozenset()) -> dict[str, Any]:
+        return mod._run_stage_subprocess(
+            [sys.executable, "-c", f"raise SystemExit({code})"],
+            cwd=REPO_ROOT,
+            timeout_secs=60,
+            partial_returncodes=partial,
+        )
+
+    declared = frozenset({mod.PLAYBACK_PARTIAL_RETURNCODE})
+    assert _run(0, declared)["status"] == "ok"
+    assert _run(mod.PLAYBACK_PARTIAL_RETURNCODE, declared)["status"] == "partial"
+    assert _run(1, declared)["status"] == "failed"
+    # The same exit code from a stage that never declared it is an ordinary failure.
+    plain = _run(mod.PLAYBACK_PARTIAL_RETURNCODE)
+    assert plain["status"] == "failed"
+    assert plain["returncode"] == mod.PLAYBACK_PARTIAL_RETURNCODE
+
+
+@pytest.mark.parametrize(
+    ("playback_outcome", "stage_status", "warning", "violation"),
+    [
+        ("ok", "ok", None, None),
+        ("partial", "warn", "persymbol_mtf_playback_partial", None),
+        ("failed", "failed", None, "persymbol_mtf_playback_failed"),
+        ("timeout", "failed", None, "persymbol_mtf_playback_timeout"),
+    ],
+)
+def test_playback_refresh_runs_on_its_own_budget_and_partial_progress_is_not_a_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    playback_outcome: str,
+    stage_status: str,
+    warning: str | None,
+    violation: str | None,
+) -> None:
+    mod = _load_loop_module()
+    import tier0_sota.live.compounding_feedback as cf_mod
+    import tier0_sota.live.performance as perf_mod
+    import tier0_sota.live.tca_parity as tca_mod
+    import tier0_sota.live.workflow_manifest as wf_mod
+
+    monkeypatch.setattr(
+        tca_mod, "run_tca_parity_reconciliation", lambda **_kw: {"parity_within_2x_envelope": True}
+    )
+    monkeypatch.setattr(cf_mod, "build_compounding_feedback_policy", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        perf_mod,
+        "write_live_lane_performance_manifest",
+        lambda mdir: (mdir / "live_lane_performance_manifest.json", {}),
+    )
+    monkeypatch.setattr(
+        wf_mod,
+        "write_1000rpm_lossless_workflow_manifest",
+        lambda **_kw: (tmp_path / mod.WORKFLOW_1000RPM_FILENAME, {"manifest_health": "OK"}),
+    )
+    (tmp_path / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min").mkdir(parents=True)
+    playback_calls: list[dict[str, Any]] = []
+
+    def _fake_subprocess(
+        cmd: list[str],
+        *,
+        cwd: Path,
+        timeout_secs: int,
+        extra_env: Any = None,
+        partial_returncodes: frozenset[int] = frozenset(),
+    ) -> dict[str, Any]:
+        if cmd[1].endswith("build_persymbol_mtf_playback_manifest.py"):
+            playback_calls.append(
+                {"cmd": cmd, "timeout_secs": timeout_secs, "partial": partial_returncodes}
+            )
+            return {"status": playback_outcome, "returncode": -1, "duration_secs": 0.01}
+        return {"status": "ok", "returncode": 0, "duration_secs": 0.01}
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _fake_subprocess)
+
+    def _stage4(timeout_secs: int) -> dict[str, Any]:
+        return mod._run_stage_4_parity_and_workflow_refresh(
+            repo_root=REPO_ROOT,
+            manifest_dir=tmp_path,
+            data_root=tmp_path,
+            skip_manifest_refresh=False,
+            refresh_persymbol=True,
+            dry_run=False,
+            timeout_secs=timeout_secs,
+        )
+
+    s4 = _stage4(mod.DEFAULT_SUBPROCESS_TIMEOUT_SECS)
+    (call,) = playback_calls
+    # The builder stops itself well inside the subprocess timeout that would kill it.
+    budget = int(call["cmd"][call["cmd"].index("--time-budget-secs") + 1])
+    assert budget == mod.DEFAULT_PLAYBACK_TIME_BUDGET_SECS == 1200
+    assert budget < call["timeout_secs"] == mod.DEFAULT_SUBPROCESS_TIMEOUT_SECS
+    assert call["partial"] == frozenset({mod.PLAYBACK_PARTIAL_RETURNCODE})
+
+    assert s4["steps"]["persymbol_mtf_playback"]["status"] == playback_outcome
+    assert s4["status"] == stage_status
+    assert [w for w in s4["warnings"] if "playback" in w] == ([warning] if warning else [])
+    assert [v for v in s4["violations"] if "playback" in v] == ([violation] if violation else [])
+
+    # A shorter subprocess timeout shrinks the budget with it: never the whole timeout.
+    _stage4(300)
+    short = playback_calls[-1]
+    assert int(short["cmd"][short["cmd"].index("--time-budget-secs") + 1]) == 200
+    assert 0 < mod._playback_time_budget_secs(1) < 1
+
+    _seed_paper_manifests(tmp_path)
+    monkeypatch.setattr(mod, "_run_stage_4_parity_and_workflow_refresh", lambda **_kw: s4)
+    mod.run_compounding_iteration(manifest_dir=tmp_path, dry_run=True, live_ports=(), env={})
+    heartbeat = json.loads((tmp_path / mod.STATUS_FILENAME).read_text(encoding="utf-8"))
+    assert (
+        heartbeat["overall_verdict"]
+        == {"ok": "PASS", "warn": "WARN", "failed": "FAIL"}[stage_status]
+    )
+    assert heartbeat["stages"]["stage_4_parity_and_workflow_refresh"] == s4

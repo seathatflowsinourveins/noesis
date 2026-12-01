@@ -78,6 +78,10 @@ from tier0_sota.engine import (  # noqa: E402
     select_pooled_trailing_schedule,
     validate_venue_order_capability,
 )
+from tier0_sota.live.compounding_feedback import (  # noqa: E402
+    read_json_dict_retry,
+    read_json_retry,
+)
 from tier0_sota.live.paper_farm import (  # noqa: E402
     build_symbol_24x5_session_presets,
     resolve_alpaca_paper_venue_profile,
@@ -375,13 +379,13 @@ def _resolve_confined_manifest_path(
 
 
 def _read_optional_json_dict(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except (OSError, json.JSONDecodeError):
-        return None
+    """An optional manifest as a dict; ``None`` when missing, corrupt or not a JSON object.
+
+    The supervisors rewrite their manifests every few seconds, and on the manifest mount a file
+    being replaced is absent or empty for a few milliseconds: the read is retried before a
+    manifest that exists is reported as missing.
+    """
+    return read_json_dict_retry(path)
 
 
 def _summarize_movers_by_side(movers_doc: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -557,11 +561,11 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
         )
     except PermissionError as exc:
         return {"ok": False, "error": str(exc)}
-    if not target.is_file():
-        return {"ok": False, "error": f"Watchlist manifest not found: {target}"}
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = read_json_retry(target)
+    except FileNotFoundError:
+        return {"ok": False, "error": f"Watchlist manifest not found: {target}"}
+    except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"Invalid watchlist manifest JSON: {exc}"}
     if not isinstance(data, dict):
         return {"ok": False, "error": "Invalid watchlist manifest JSON: expected object"}
@@ -701,11 +705,11 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
         )
     except PermissionError as exc:
         return {"ok": False, "error": str(exc)}
-    if not target.is_file():
-        return {"ok": False, "error": f"Performance manifest not found: {target}"}
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = read_json_retry(target)
+    except FileNotFoundError:
+        return {"ok": False, "error": f"Performance manifest not found: {target}"}
+    except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"Invalid performance manifest JSON: {exc}"}
     if not isinstance(data, dict):
         return {"ok": False, "error": "Invalid performance manifest JSON: expected object"}
@@ -727,7 +731,7 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     wf = _read_optional_json_dict(target.parent / "1000rpm_lossless_workflow_manifest.json")
     if wf is not None:
         res["workflow_1000rpm"] = {
-            "manifest_health": wf.get("manifest_health"),
+            **_summarize_workflow_health(wf),
             "micro_live_1share_enabled": bool(wf.get("micro_live_1share_enabled", False)),
             "micro_live_max_qty": int(wf.get("micro_live_max_qty") or 1),
             "venues": wf.get("venues"),
@@ -765,6 +769,32 @@ def _parse_utc_age_secs(
         return None
     ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
     return (ref_now - ts.astimezone(UTC)).total_seconds()
+
+
+def _summarize_workflow_health(
+    wf_doc: Mapping[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Health verdict of the 1000 RPM workflow manifest with the predicates that set it.
+
+    ``degraded_reasons`` are the exact predicates behind ``DEGRADED`` / ``INCOMPLETE`` (for
+    example ``stale:paper_execution_status``). ``manifest_age_secs`` says how old that verdict
+    is, so an operator can tell a current reason from one a stalled writer left behind.
+    """
+    raw_reasons = wf_doc.get("degraded_reasons")
+    reasons = (
+        sorted({r for r in raw_reasons if isinstance(r, str) and r})
+        if isinstance(raw_reasons, (list, tuple))
+        else []
+    )
+    age = _parse_utc_age_secs(wf_doc.get("generated_at_utc"), now_utc=now_utc)
+    return {
+        "manifest_health": wf_doc.get("manifest_health"),
+        "degraded_reasons": reasons,
+        "generated_at_utc": wf_doc.get("generated_at_utc"),
+        "manifest_age_secs": round(age, 3) if age is not None else None,
+    }
 
 
 def _is_fresh_complete_coverage(
@@ -1159,8 +1189,7 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
     )
     wf_summary = (
         {
-            "manifest_health": wf_doc.get("manifest_health"),
-            "generated_at_utc": wf_doc.get("generated_at_utc"),
+            **_summarize_workflow_health(wf_doc, now_utc=ref_now),
             "micro_live_1share_enabled": bool(wf_doc.get("micro_live_1share_enabled", False)),
             "tier1_protective": wf_t1,
         }

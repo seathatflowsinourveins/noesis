@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from datetime import UTC, datetime
@@ -17,9 +18,11 @@ from tier0_sota.live.compounding_feedback import (
     COMPOUNDING_FEEDBACK_MANIFEST_FILENAME,
     COMPOUNDING_FEEDBACK_SCHEMA,
     CompoundingFeedbackPolicyV1,
+    atomic_write_json,
     build_compounding_feedback_policy,
     evaluate_symbol_feedback_gate,
     load_compounding_feedback_policy,
+    read_json_retry,
     resolve_be_activation_r_multiple,
     resolve_session_be_plus_fee_bps,
     simulate_paper_counterfactual_policy,
@@ -34,6 +37,46 @@ from tier0_sota.live.workflow_manifest import (
     WorkflowManifestV1,
     build_1000rpm_lossless_workflow_manifest,
 )
+
+
+def test_transient_manifest_replace_and_read_preserve_the_last_complete_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "status.json"
+    atomic_write_json(path, {"generation": 1})
+    replace = os.replace
+    attempts = 0
+
+    def locked_once(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        assert json.loads(dst.read_text()) == {"generation": 1}
+        if attempts == 1:
+            raise PermissionError(errno.EACCES, "sharing violation")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", locked_once)
+    atomic_write_json(path, {"generation": 2})
+    assert attempts == 2
+    assert list(tmp_path.iterdir()) == [path]
+
+    read = Path.read_text
+    reads = 0
+
+    def replacing_file(target: Path, *, encoding: str) -> str:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise FileNotFoundError(target)
+        if reads == 2:
+            return ""
+        return read(target, encoding=encoding)
+
+    monkeypatch.setattr(Path, "read_text", replacing_file)
+    assert read_json_retry(path, attempts=3, retry_secs=0) == {"generation": 2}
+    path.write_text("{")
+    with pytest.raises(json.JSONDecodeError):
+        read_json_retry(path, attempts=2, retry_secs=0)
 
 
 def _seed_full_tca_duckdb(db_path: Path, rows: list[tuple[Any, ...]]) -> None:
@@ -664,8 +707,9 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
     assert dqs.active_positions_foundation_distribution["TIER_1_MEGA_FLAGSHIP_LIQUID"] == 1
     assert dqs.active_positions_foundation_distribution["TIER_2_MID_INSTITUTIONAL_LIQUID"] == 1
 
-    # Definitions keeps exact 13 assets and includes be_plus_fee_bps_by_session
-    assert len(list(defs.resolve_asset_graph().get_all_asset_keys())) == 13
+    # Definitions keeps exact 14 assets (13 baseline + ADR-0043 catalyst_schedule_asset)
+    # and includes be_plus_fee_bps_by_session
+    assert len(list(defs.resolve_asset_graph().get_all_asset_keys())) == 14
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     cal_rep = sim_vs_paper_parity_reconciliation()
     assert isinstance(cal_rep, dict)

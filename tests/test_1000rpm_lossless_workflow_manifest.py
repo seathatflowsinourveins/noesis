@@ -403,6 +403,30 @@ def test_workflow_manifest_happy_path_and_wave7_fields(tmp_path: Path) -> None:
     assert validated.decision_quality_scarcity.mtf_intervals == ["1m", "5m", "15m", "1h", "1D"]
 
 
+def test_fresh_execution_status_reports_persistent_reconcile_failure(tmp_path: Path) -> None:
+    now = datetime(2026, 11, 30, 3, 25, tzinfo=UTC)
+    _seed_full_disk_z_fixture(tmp_path, now)
+    path = tmp_path / "manifests" / "paper_farm_execution_status.json"
+    status = json.loads(path.read_text(encoding="utf-8"))
+    for reconcile_status in ("RETRYING", "FAILING", "OK"):
+        status["reconcile_health"] = {
+            "status": reconcile_status,
+            "last_error_type": "PermissionError",
+        }
+        _write_json(path, status)
+        doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+        if reconcile_status == "FAILING":
+            assert doc["manifest_health"] == "DEGRADED"
+            assert doc["degraded_reasons"] == ["paper_reconcile_failing:PermissionError"]
+        else:
+            assert doc["manifest_health"] == "OK"
+            assert doc["degraded_reasons"] == []
+
+    path.write_text("null", encoding="utf-8")
+    doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    assert "corrupt:paper_execution_status" in doc["degraded_reasons"]
+
+
 def test_workflow_manifest_fail_closed_missing_stale_and_sha_mismatch(tmp_path: Path) -> None:
     now = datetime(2026, 11, 30, 3, 25, 0, tzinfo=UTC)
 

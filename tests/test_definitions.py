@@ -147,9 +147,10 @@ def test_active_dagster_compounding_assets_and_frontier_telemetry(
     asset_names = sorted(
         a.key.to_user_string() for a in (defs.assets or []) if isinstance(a, AssetsDefinition)
     )
-    assert len(asset_names) == 13
+    assert len(asset_names) == 14
     assert {
         "adr_governance_and_graph_sync",
+        "catalyst_schedule_asset",
         "conviction_universe_bridge_snapshot",
         "sim_vs_paper_parity_reconciliation",
         "shadow_replay_tca_parity_reconciliation",
