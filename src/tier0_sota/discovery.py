@@ -5183,6 +5183,12 @@ def evaluate_symbol_mtf_volume_playback(
     prior_20d_high: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate causal Polars MTF (1m/5m/15m/1h/1D) ignition & climax-reconcile playback."""
+    from tier0_sota.conviction import (
+        PLAYBACK_PRIOR_HIT_1R,
+        PLAYBACK_PRIOR_RECONCILE,
+        PLAYBACK_PRIOR_STOP_SURVIVAL,
+    )
+
     norm, cutoff_d = _normalize_mtf_playback_bars(
         bars_1m,
         symbol=symbol,
@@ -5340,9 +5346,9 @@ def evaluate_symbol_mtf_volume_playback(
     k_eff = max(1.0, float(k_prior))
     w_ign = n_ign / (n_ign + k_eff)
     w_rec = n_rec / (n_rec + k_eff)
-    shrunk_hit_1r = w_ign * raw_hit_1r + (1.0 - w_ign) * 0.4095
-    shrunk_surv = w_ign * raw_surv + (1.0 - w_ign) * 0.7358
-    shrunk_rec = w_rec * raw_rec_hit + (1.0 - w_rec) * 0.50
+    shrunk_hit_1r = w_ign * raw_hit_1r + (1.0 - w_ign) * float(PLAYBACK_PRIOR_HIT_1R)
+    shrunk_surv = w_ign * raw_surv + (1.0 - w_ign) * float(PLAYBACK_PRIOR_STOP_SURVIVAL)
+    shrunk_rec = w_rec * raw_rec_hit + (1.0 - w_rec) * float(PLAYBACK_PRIOR_RECONCILE)
 
     playback_events_n = n_ign + n_rec
     mtf_cov = min(1.0, max(0.0, intervals_available_count / 5.0))

@@ -182,6 +182,10 @@ def test_risk_kernel_sha256_preserved_and_strict_contracts() -> None:
     assert Decimal("0.80") == conv.DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN
     assert Decimal("82.00") == conv.DEFAULT_MAX_LEVERAGE_QUALITY_MIN
     assert conv.DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE == 8
+    prior = conv.SymbolPlaybackQualityInput(symbol="NVDA")
+    assert prior.ignition_1r_hit_rate == Decimal("0.4095")
+    assert prior.ignition_stop_survival_rate == Decimal("0.7358")
+    assert prior.reconcile_reversal_hit_rate == Decimal("0.50")
     assert Decimal("3.50") == conv.DEFAULT_CLIMAX_VOL_RATIO_MIN
     assert Decimal("5.00") == conv.DEFAULT_CLIMAX_HIGH_CONVICTION_VOL_RATIO
     assert Decimal("0.35") == conv.DEFAULT_CLIMAX_WICK_REJECTION_MIN
@@ -568,6 +572,15 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     assert plan.lossless_protection["session_order_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
     assert plan.lossless_protection["unprotected_shares_count"] == 0
     assert plan.lossless_protection["be_plus_fee_px"] > plan.lossless_protection["entry_px"]
+    # A legacy null must not mask a measured count or an exact total/other-leg split.
+    for key in ("n_ignition_events", "reconcile_events_n"):
+        ranked = dict(rows["NVDA"])
+        ranked["playback_scarcity"] = dict(ranked["playback_scarcity"], **{key: None})
+        recovered = farm.route_situations(
+            ranked, {"NVDA": ranked}, macro_regime=1, session="PRE_MARKET"
+        )
+        assert isinstance(recovered, pf.PaperLaneEntryPlan)
+        assert recovered.opportunity_leverage == plan.opportunity_leverage
     incomplete = dict(rows["NVDA"])
     del incomplete["dollar_volume"]
     assert (
@@ -583,6 +596,51 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     bad_doc["grand_market_ranking"]["live_execution_enabled"] = True
     with pytest.raises(PermissionError, match="grand_market_ranking"):
         pf._paper_scanner_rows(bad_doc, {})
+
+
+def test_grand_rank_posteriors_are_used_once_and_missing_counts_fail_closed() -> None:
+    row = _make_extreme_quality_input().model_dump()
+    playback: dict[str, Any] = {
+        "shrunk_hit_1r_rate": "0.64",
+        "shrunk_rule612_survival_rate": "0.88",
+        "n_ignition_events": None,
+        "reconcile_events_n": None,
+    }
+    row["playback_scarcity"] = playback
+
+    def extract() -> conv.SymbolOpportunityConfidence | None:
+        return pf._extract_opportunity_confidence_from_row(
+            row, source="NVDA", side="LONG", session="PRE_MARKET", macro_regime=1
+        )
+
+    result = extract()
+    assert result is not None
+    assert result.n_ignition_events == 145
+    # 0.55 * ((.64-.25)/.40) + 0.45 * ((.88-.40)/.50) with full coverage.
+    assert result.playback_edge_confidence == Decimal("0.968250")
+    # Older ranks can publish one posterior while the other rate is a raw observation.
+    del playback["shrunk_rule612_survival_rate"], row["ignition_1r_hit_rate"]
+    row["ignition_stop_survival_rate"] = Decimal("0.88")
+    mixed = extract()
+    assert mixed is not None
+    assert mixed.playback_edge_confidence == Decimal("0.956083")
+    del row["n_ignition_events"], row["n_reconcile_events"]
+    playback["playback_events_n"] = 157
+    assert extract() is None
+    playback["reconcile_events_n"] = 158
+    assert extract() is None
+    playback.update(
+        playback_events_n=0,
+        reconcile_events_n=None,
+        mtf_intervals_available=0,
+        shrunk_hit_1r_rate="0.4095",
+        shrunk_rule612_survival_rate="0.7358",
+        playback_confidence=0.0795,
+    )
+    scarce = extract()
+    assert scarce is not None and scarce.scarcity_penalized and scarce.n_ignition_events == 0
+    assert scarce.interval_coverage == 0 and scarce.playback_edge_confidence == 0
+    assert scarce.leverage_tier == "SCARCE_OR_LOW_CONFIDENCE"
 
 
 def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(

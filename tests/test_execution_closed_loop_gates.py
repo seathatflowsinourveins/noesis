@@ -15,7 +15,12 @@ from typing import Any
 import pytest
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_live_runner_modes import _paper_farm
-from tests.test_live_tiers import _live_farm, _live_sim, _scan_with_one_mover
+from tests.test_live_tiers import (
+    _drive_live_supervisor,
+    _live_farm,
+    _live_sim,
+    _scan_with_one_mover,
+)
 
 from tier0_sota import engine
 from tier0_sota.live import execution, paper_farm, runner, scanner
@@ -784,7 +789,12 @@ def test_corrupt_policy_holds_micro_entry(tmp_path: Path, monkeypatch: pytest.Mo
     assert sim.mutating_call_count == 0
 
 
-def test_corrupt_policy_holds_pyramid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    "shared_quarantine", [False, True], ids=["unusable-policy", "shared-policy"]
+)
+def test_corrupt_policy_holds_pyramid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_quarantine: bool
+):
     farm, sims = _paper_farm(tmp_path)
     now = datetime(2026, 11, 30, 15, 30, tzinfo=UTC)
     runner.refresh_accounts(farm, now, "RTH", publish=False)
@@ -808,12 +818,18 @@ def test_corrupt_policy_holds_pyramid(tmp_path: Path, monkeypatch: pytest.Monkey
             legs=[],
         ),
     )
-    # Refusal remains authoritative even if a producer reports no usable policy.
-    monkeypatch.setattr(
-        execution,
-        "evaluate_symbol_feedback_gate",
-        lambda *args, **kwargs: {"allowed": False, "policy_present": False},
-    )
+    shared = tmp_path / "shared"
+    if shared_quarantine:
+        policy = _sample_policy_payload()
+        policy["symbol_rules"]["NVDA"] = policy["symbol_rules"]["ANDD"]
+        _write_policy_manifest(shared, policy)
+    else:
+        # Refusal remains authoritative even if a producer reports no usable policy.
+        monkeypatch.setattr(
+            execution,
+            "evaluate_symbol_feedback_gate",
+            lambda *args, **kwargs: {"allowed": False, "policy_present": False},
+        )
     result = execution.execute_house_money_pyramid_tranche(
         lane,
         guard,
@@ -824,6 +840,8 @@ def test_corrupt_policy_holds_pyramid(tmp_path: Path, monkeypatch: pytest.Monkey
         conviction_score=Decimal("80"),
         realized_vol_annual=Decimal("0.20"),
         target_vol_annual=Decimal("0.30"),
+        manifest_dir=tmp_path,
+        evidence_dir=shared if shared_quarantine else None,
     )
     assert not result["allowed"] and result["reason"] == "COMPOUNDING_BLEED_QUARANTINE"
     assert sims[lane.account].mutating_call_count == 0
@@ -836,6 +854,34 @@ def test_sparse_row_is_not_admitted(tmp_path: Path):
     assert not decision["admitted"] and decision["disarm_reasons"] == ["HOLD_SPARSE_EVIDENCE"]
     assert farm.dispatch_movers([row], macro_regime=1, session="RTH") == []
     assert all(sim.mutating_call_count == 0 for sim in sims.values())
+
+
+@pytest.mark.parametrize("quarantine_at", ["rotation", "submit"])
+def test_live_supervisor_honors_shared_lane_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quarantine_at: str
+) -> None:
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    shared = tmp_path / "manifests"
+    policy = _sample_policy_payload()
+    policy["symbol_rules"]["NVDA"]["lane_overrides"] = {"ALPACA_LIVE1": "QUARANTINED"}
+    if quarantine_at == "rotation":
+        _write_policy_manifest(shared, policy)
+    seen: list[tuple[Path, bool]] = []
+
+    def feedback(directory: Path, symbol: str, **kwargs: Any) -> dict[str, Any]:
+        result = evaluate_symbol_feedback_gate(directory, symbol, **kwargs)
+        if symbol == "NVDA" and kwargs.get("lane_account") == "ALPACA_LIVE1":
+            seen.append((directory, result["allowed"]))
+            if quarantine_at == "submit" and len(seen) == 1:
+                _write_policy_manifest(shared, policy)
+        return result
+
+    monkeypatch.setattr(execution, "evaluate_symbol_feedback_gate", feedback)
+    run = _drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT")
+    assert not (run.live_dir / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
+    assert (shared, False) in seen
+    assert run.sim.mutating_call_count == 0
+    assert run.status["micro_live_1share_entries_total"] == 0
 
 
 def test_dangling_policy_link_denies_entry(tmp_path: Path):
