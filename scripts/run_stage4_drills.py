@@ -41,7 +41,9 @@ from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.discovery import df_to_equity_and_bars
 from tier0_sota.live.paper_farm import (
+    _NY_TZ,
     PAPER_ALPACA_ENDPOINT,
+    daily_fuse_tripped,
 )
 from tier0_sota.live.paper_farm import (
     run_all_stage4_drills as run_paper_farm_stage4_drills,
@@ -793,6 +795,7 @@ def reconcile_three_way_positions(
 def load_duckdb_open_positions_readonly(manifest_dir: Path) -> dict[str, Any]:
     """Read-only inspection of `paper_lane_pa{1,2,3}.duckdb` via `/tmp` copies (zero live locks)."""
     lanes_report: dict[str, Any] = {}
+    today_et = datetime.now(_NY_TZ).date()
     open_positions: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="tier0_stage4_duckdb_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -823,10 +826,7 @@ def load_duckdb_open_positions_readonly(manifest_dir: Path) -> dict[str, Any]:
                     tca_cnt = int(cnt_row[0]) if cnt_row is not None else 0
                 fuse_tripped = False
                 if "paper_daily_fuse" in tables:
-                    f_row = conn.execute(
-                        "SELECT tripped FROM paper_daily_fuse ORDER BY day DESC LIMIT 1"
-                    ).fetchone()
-                    fuse_tripped = bool(f_row and f_row[0])
+                    fuse_tripped = daily_fuse_tripped(conn, today_et)
                 open_entries: list[dict[str, Any]] = []
                 if "paper_entry_decisions" in tables:
                     rows = conn.execute(

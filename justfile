@@ -88,6 +88,32 @@ crosshair:
 crosshair:
     $env:PYTHONPATH = Join-Path $PWD 'src'; uvx --from crosshair-tool==0.0.114 crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py; exit $LASTEXITCODE
 
+# Sample Tier-3 promotion and entry-hold invariants and replay their scenarios (ADR-0047).
+[script("bash", "-euo", "pipefail")]
+spec:
+    cores=$(python -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count())')
+    echo "Quint gate on $cores logical CPUs"
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    export QUINT_HOME="${QUINT_HOME:-$scratch}"
+    pids=()
+    sample() {
+        local args=("evals/$1.qnt" --main "$2" --backend typescript --seed 0x2a)
+        quint test "${args[@]}" --max-samples 1 &
+        pids+=("$!")
+        quint run "${args[@]}" --max-samples 500 --max-steps "$3" --verbosity 1 &
+        pids+=("$!")
+    }
+    sample live_promotion promotion_as_wired 20
+    sample entry_hold entry_hold_pr200 40
+    if (( cores > 2 )); then
+        sample live_promotion promotion_pure 1
+        sample entry_hold entry_hold_pr200_slow 40
+    fi
+    status=0
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    exit "$status"
+
 # Generate reproducible L15 formal & supply-chain audit manifest (Z3, CrossHair, Inspect 7/7, 46 skills, Alertmanager :9093)
 l15-audit *args:
     {{uv_run}} python scripts/generate_l15_audit.py {{args}}

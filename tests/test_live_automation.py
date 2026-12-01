@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 from uuid import uuid4
 
 import duckdb
@@ -33,8 +34,10 @@ from tier0_sota.live import (
     aggregate_finra_trf_ratios,
     aggregate_paper_farm_performance,
     execution,
+    performance,
     select_short_or_inverse_fallback,
 )
+from tier0_sota.live import paper_farm as pf
 from tier0_sota.live.execution import Guard
 from tier0_sota.live.paper_farm import (
     IBKR_PAPER_MAX_RPM,
@@ -1378,7 +1381,12 @@ def test_hidden_launcher_detects_remote_forbidden_ports() -> None:
 
 def test_paper_lane_preserves_intraday_drawdown_latch_and_rejects_non_paper_client(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clock = mock.Mock(wraps=datetime)
+    clock.now.side_effect = datetime(2026, 12, 1, 15, tzinfo=UTC).astimezone
+    monkeypatch.setattr(pf, "datetime", clock)
+
     class _EquityClient(_FakeTradingClient):
         def __init__(self) -> None:
             super().__init__()
@@ -3198,7 +3206,12 @@ def test_scanner_trf_block_separation_exchange_and_overnight_core3_regime() -> N
     assert b_by_sym["AMD"]["entry_hold_reason"] == "UV_DARKPOOL_EARLY_BUILDUP"
 
 
-def test_performance_grafana_breaker_and_tv_darkpool_prometheus_otel(tmp_path: Path) -> None:
+def test_performance_grafana_breaker_and_tv_darkpool_prometheus_otel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = mock.Mock(wraps=datetime)
+    clock.now.side_effect = datetime(2026, 11, 26, 15, tzinfo=UTC).astimezone
+    monkeypatch.setattr(performance, "datetime", clock)
     clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
     coord = PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
     pa1 = coord.lanes["ALPACA_PA1"]
