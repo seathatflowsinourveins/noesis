@@ -1,0 +1,14 @@
+[Unit]
+Description=Tier-0 offline Nautilus sandbox pilot receipt
+
+[Service]
+Type=oneshot
+User=sota
+WorkingDirectory=/mnt/z/noesis
+Environment=UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+Environment=POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=1
+PrivateNetwork=yes
+Nice=10
+TimeoutStartSec=60
+ExecStart=/bin/bash -c 'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" && exec just node-pilot-session'

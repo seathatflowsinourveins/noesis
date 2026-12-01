@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekday offline Nautilus sandbox fixture replay
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:10:00 America/New_York
+Unit=tier0-node-pilot-sandbox.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target
