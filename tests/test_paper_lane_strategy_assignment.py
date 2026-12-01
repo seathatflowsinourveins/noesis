@@ -927,11 +927,15 @@ def test_live_scanner_never_bypasses_tier3_via_historical_owner_adopted_lineage(
     assert status["live_execution_enabled"] is False
 
 
-def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_lanes(tmp_path):
+def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_lanes(
+    tmp_path, monkeypatch
+):
     from tests.test_live_tiers import FaultInjectingAlpacaSim, _crossed_native_stop_error
 
     from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
 
+    mono = 5_000.0
+    monkeypatch.setattr(execution.time, "monotonic", lambda: mono)
     sims = {acct: FaultInjectingAlpacaSim(session="OVERNIGHT") for acct in ALPACA_LANE_PROFILES}
     sim = sims["ALPACA_PA1"]
     sim.set_asset("SNDK", attributes=["overnight_tradable"])
@@ -946,28 +950,44 @@ def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_la
     guard.stop = D("89.94")
     assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
 
-    err = _crossed_native_stop_error()
-    # Refusal 1 + Refusal 2: sets native_stop_waiting_for_price & native_stop_crossed_price_backoff
-    for _ in range(2):
-        guard.native_stop_waiting_for_price = False
-        sim.fail_next("submit_order", err)
+    def refuse_attach(at_utc):
+        sim.fail_next("submit_order", _crossed_native_stop_error())
         assert execution.ensure_native_protective_stops(
-            farm, guards, session="OVERNIGHT", now_utc=now
+            farm, guards, session="OVERNIGHT", now_utc=at_utc
         ) == ["ALPACA_PA1:SNDK:STOP_AT_OR_THROUGH_BROKER_PRICE"]
-    assert guard.native_stop_waiting_for_price and guard.native_stop_crossed_price_backoff
 
-    def _audit(sess: str, at_utc: datetime = now):
+    def _audit(sess: str, at_utc: datetime):
         pos = {a: {p.symbol: p for p in s.get_all_positions()} for a, s in sims.items()}
         return execution.build_lossless_coverage_record(
             farm, guards, pos, session=sess, now_utc=at_utc, last_feed_trade={}
         )
 
-    rec_wait = _audit("OVERNIGHT")
+    refuse_attach(now)
+    assert guard.next_stop_attach_mono == 0.0
+    # The first eligible print makes the retry due even if a full grace period has elapsed.
+    grace = execution.CROSSED_STOP_RETRY_GRACE_SECS
+    mono += 2 * grace
+    now += timedelta(seconds=2 * grace)
+    assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
+    first_retry_due = mono
+    assert guard.next_stop_attach_mono == first_retry_due
+    assert _audit("OVERNIGHT", now)["entry_hold_positions"] == []
+    # Another fresh print cannot extend the grace for a missed retry.
+    mono += grace + 0.5
+    now += timedelta(seconds=grace + 0.5)
+    assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
+    assert guard.next_stop_attach_mono == first_retry_due
+    assert _audit("OVERNIGHT", now)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
+
+    refuse_attach(now)
+    assert guard.native_stop_waiting_for_price and guard.native_stop_crossed_price_backoff
+    rec_wait = _audit("OVERNIGHT", now)
     assert rec_wait["all_shares_protected"] is True
     assert rec_wait["unprotected_shares_count"] == 0
     assert rec_wait["entry_hold_positions"] == []
 
     # Live print clears native_stop_waiting_for_price while backoff holds off retry -> still no gap
+    mono += 1
     t1 = now + timedelta(seconds=1)
     assert execution.drive_guard_price(guard, D("90.25"), "OVERNIGHT", trade_ts=t1, now_utc=t1)
     assert not guard.native_stop_waiting_for_price

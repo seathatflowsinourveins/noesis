@@ -3301,6 +3301,10 @@ def drive_guard_price(
         and not runner._at_or_through(price, guard.stop, long=guard.side == "LONG")
     ):
         guard.native_stop_waiting_for_price = False
+        if guard.native_stop_crossed_price_backoff and guard.next_stop_attach_mono == 0.0:
+            # The first eligible print makes the retry due immediately. Anchor the coverage
+            # grace here so later prints cannot extend it if the reconcile misses the retry.
+            guard.next_stop_attach_mono = now_mono
     return True
 
 
@@ -3558,9 +3562,7 @@ def _note_stop_fault(
                 STOP_ATTACH_BACKOFF_BASE_SECS
                 * float(2 ** min(guard.stop_attach_fault_count - 2, 6)),
             )
-        # Always state when the retry is due, the first refusal included (due now): the
-        # coverage audit measures an overdue retry from this time.
-        guard.next_stop_attach_mono = time.monotonic() + delay
+        guard.next_stop_attach_mono = time.monotonic() + delay if delay else 0.0
         LOG.warning(
             "Native stop crossed broker validation price for %s on %s (HTTP 422, refusal %d); "
             "awaiting a fresh print, backoff %.0f s; tick supervision remains active",
