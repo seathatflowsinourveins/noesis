@@ -646,6 +646,31 @@ def test_warm_restore_keeps_a_hand_opened_adoptions_stored_state(tmp_path, side)
         ).fetchone() == (_mirror(side, "99"), True)
 
 
+@pytest.mark.parametrize("decline", ["fractional_only", "not_tradable"])
+@pytest.mark.parametrize("row", ["flagged_scanner", "sourced_alias"])
+def test_held_position_adoption_declines_keeps_a_restored_guard(tmp_path, row, decline):
+    """A held position that adoption declines is not handed to it: the row is restored from its
+    stored state, as main restores an adoption row. An unguarded position is the worse outcome."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", "0.5" if decline == "fractional_only" else 1, "100")
+    if decline == "not_tradable":
+        sim.set_asset("NVDA", tradable=False)
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    cid = "scanner-parent" if row == "flagged_scanner" else "adopted-prior"
+    _open_row(lane, cid, source=None if row == "flagged_scanner" else "scanner-parent")
+    positions = tiers._broker_positions(sim)
+    readopt = {}
+    guards = execution.restore_guards(farm, positions, existing_guards={}, readopt=readopt)
+    adopted = execution.adopt_unmanaged_broker_positions(
+        farm, guards, positions=positions, session="RTH", readopt=readopt
+    )
+    assert (readopt, adopted, sorted(guards)) == ({}, [], ["NVDA"])
+    guard = guards["NVDA"]
+    assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (cid, False, 99, 98)
+    assert (guard.entry_origin, guard.entry_authority) == (SCANNER, "OPERATOR_CONFIRMED")
+
+
 @pytest.mark.parametrize(
     ("authority", "origin", "cid", "expected"),
     [

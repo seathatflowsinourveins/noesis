@@ -7977,12 +7977,15 @@ def restore_guards(
                     and existing_guards is not None
                     and (not is_synthetic_adopted or attribution_source_client_id is not None)
                     and (prev_guard is None or prev_guard.client_id != cid)
+                    and _adoption_ineligible_reason(pos, lane.trading_client, abs_qty) is None
                 ):
                     # No guard of this row runs, and the flat hold above may have kept it open
                     # across a real flat: its stored stop and trigger may be those of a lifecycle
                     # that ended while the order list was unreadable. Adoption binds the row in
                     # this pass and builds the guard from the position. A plain adoption row
-                    # closes on a flat reading, so it keeps its stored state, as on main.
+                    # closes on a flat reading, so it keeps its stored state, as on main. A
+                    # position adoption declines is restored from the row, stale state included,
+                    # as on main: an unguarded position is the worse outcome.
                     if readopt is not None:
                         readopt[f"{acct}:{sym}"] = cid
                     continue
