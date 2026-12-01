@@ -3522,7 +3522,7 @@ live-up *args:
       sudo systemctl start tier0-live-supervisor.service
       systemctl is-active tier0-live-supervisor.service
     else
-      exec env FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --supervise-live {{args}}
+      exec env FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLED=false TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=false TIER0_LIVE_MAX_NOTIONAL_PCT=0.20 TIER0_LIVE_RISK_PER_TRADE_PCT=0.0050 TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --supervise-live {{args}}
     fi
 
 # Start the live Tier-1 supervisor from the current frozen release
