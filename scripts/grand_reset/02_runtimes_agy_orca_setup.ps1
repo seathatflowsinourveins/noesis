@@ -108,6 +108,8 @@ $AgyConfigDir = Join-Path $AgyDir "config"
 $AgySettingsTarget = Join-Path $AgyDir "settings.json"
 $AgyMcpTarget = Join-Path $AgyConfigDir "mcp_config.json"
 $AgySkillsConfigTarget = Join-Path $AgyConfigDir "skills.json"
+$AgyCliDir = Join-Path $AgyDir "antigravity-cli"
+$AgyCliSettingsTarget = Join-Path $AgyCliDir "settings.json"
 $RepoRootSlash = ($RepoRoot.Replace('\', '/').TrimEnd('/'))
 $SkillsSourceSlash = ($SkillsSourceDir.Replace('\', '/').TrimEnd('/'))
 
@@ -329,7 +331,7 @@ if ($DryRun) {
     Write-Host "  Hooks Zero      : $HooksZero (no .codex/hooks.json, no custom repo runtime hooks)" -ForegroundColor Cyan
     Write-Host "  Claude Hooks    : legacy=$($ClaudeHookAudit.LegacyFound) orca_preserved=$($ClaudeHookAudit.OrcaPreserved) ($ClaudeSettingsTarget)" -ForegroundColor Cyan
     Write-Host "  Locked Skills   : $($LockedSkills.Count) skill(s) in UPSTREAM_SKILLS_LOCK.json (source=$SkillsSourceDir)" -ForegroundColor Cyan
-    Write-Host "  AGY Targets     : $AgySettingsTarget, $AgyMcpTarget, $AgySkillsConfigTarget" -ForegroundColor Cyan
+    Write-Host "  AGY Targets     : $AgySettingsTarget, $AgyMcpTarget, $AgySkillsConfigTarget, $AgyCliSettingsTarget" -ForegroundColor Cyan
     Write-Host "  Claude Targets  : $RepoRoot\.claude\, $($SkillTargets[0])" -ForegroundColor Cyan
     Write-Host "  Codex Targets   : $RepoRoot\.codex\, $($SkillTargets[1])" -ForegroundColor Cyan
     Write-Host "  OpenCode Target : $RepoRoot\opencode.json (workspace-scoped; global $OpenCodeConfigDir\opencode.json preserved)" -ForegroundColor Cyan
@@ -356,7 +358,27 @@ function Write-Utf8NoBom {
     if ($parent) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+    $leaf = Split-Path -Leaf $Path
+    $tmpName = ".{0}.{1}.{2}.tmp" -f $leaf, $PID, ([System.Guid]::NewGuid().ToString("N"))
+    $tmpPath = if ($parent) { Join-Path $parent $tmpName } else { $tmpName }
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $Content, [System.Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $Path) {
+            try {
+                $acl = Get-Acl -LiteralPath $Path
+                Set-Acl -LiteralPath $tmpPath -AclObject $acl
+            } catch {
+                # Best-effort ACL preservation where supported by the host filesystem
+            }
+            [System.IO.File]::Replace($tmpPath, $Path, $null, $true)
+        } else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # 1. Sync AGY (~/.gemini/settings.json preserving Orca hooks, ~/.gemini/config/mcp_config.json, & ~/.gemini/config/skills.json)
@@ -404,6 +426,56 @@ $AgySkillsPayload = [ordered]@{
 }
 Save-BackupIfExists -TargetPath $AgySkillsConfigTarget
 Write-Utf8NoBom -Path $AgySkillsConfigTarget -Content (($AgySkillsPayload | ConvertTo-Json -Depth 5) + "`n")
+
+# 1a. Idempotently provision ~/.gemini/antigravity-cli/settings.json with Orchestrator (Neon) defaults (preserve user keys; never touch AGY Desktop config store)
+New-Item -ItemType Directory -Path $AgyCliDir -Force | Out-Null
+$AgyCliObj = [ordered]@{}
+if (Test-Path -LiteralPath $AgyCliSettingsTarget) {
+    $ValidAgyCliObj = $false
+    try {
+        $ExistingCliObj = Get-Content -LiteralPath $AgyCliSettingsTarget -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($ExistingCliObj -is [System.Management.Automation.PSCustomObject]) {
+            foreach ($prop in $ExistingCliObj.PSObject.Properties) {
+                $AgyCliObj[$prop.Name] = $prop.Value
+            }
+            $ValidAgyCliObj = $true
+        } elseif ($ExistingCliObj -is [System.Collections.IDictionary]) {
+            foreach ($k in $ExistingCliObj.Keys) {
+                $AgyCliObj[$k] = $ExistingCliObj[$k]
+            }
+            $ValidAgyCliObj = $true
+        }
+    } catch {
+        $ValidAgyCliObj = $false
+    }
+    if (-not $ValidAgyCliObj) {
+        $AgyCliObj = [ordered]@{}
+        $InvalidBak = "$AgyCliSettingsTarget.bak-invalid-$Timestamp"
+        Copy-Item -LiteralPath $AgyCliSettingsTarget -Destination $InvalidBak -Force
+    }
+}
+$ExistingOrch = [ordered]@{}
+if ($AgyCliObj.Contains("orchestrator") -and $null -ne $AgyCliObj["orchestrator"]) {
+    $rawOrch = $AgyCliObj["orchestrator"]
+    if ($rawOrch -is [System.Collections.IDictionary]) {
+        foreach ($k in $rawOrch.Keys) {
+            $ExistingOrch[$k] = $rawOrch[$k]
+        }
+    } elseif ($null -ne $rawOrch.PSObject) {
+        foreach ($prop in $rawOrch.PSObject.Properties) {
+            $ExistingOrch[$prop.Name] = $prop.Value
+        }
+    }
+}
+$ExistingOrch["planner"] = "gemini-4-neon-xhigh"
+$ExistingOrch["executor"] = "gemini-4-hydrogen-high"
+$AgyCliObj["model"] = "gemini-pro-orchestrator-neon"
+$AgyCliObj["agentMode"] = "auto"
+$AgyCliObj["enableTerminalSandbox"] = $true
+$AgyCliObj["allowNonWorkspaceAccess"] = $false
+$AgyCliObj["orchestrator"] = $ExistingOrch
+Save-BackupIfExists -TargetPath $AgyCliSettingsTarget
+Write-Utf8NoBom -Path $AgyCliSettingsTarget -Content (($AgyCliObj | ConvertTo-Json -Depth 10) + "`n")
 
 # 2. Preserve global OpenCode user config (do not overwrite ~/.config/opencode/opencode.json with workspace-relative repo paths)
 New-Item -ItemType Directory -Path $OpenCodeConfigDir -Force | Out-Null

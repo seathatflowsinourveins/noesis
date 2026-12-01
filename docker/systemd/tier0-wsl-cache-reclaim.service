@@ -1,8 +1,8 @@
 [Unit]
-Description=Tier-0 SOTA WSL2 Page-Cache High-Water (>24 GiB) & Orphan /tmp/tier0 Trim
+Description=Tier-0 SOTA WSL2 Memory-Pressure-Gated Level-1 Page-Cache Reclaim (MemAvailable <12 GiB)
 
 [Service]
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-ExecStart=/bin/sh -c 'for d in /tmp/tier0-gate-* /tmp/tier0-iter-*; do [ -d "$d" ] || continue; ps -eo args= | grep -Fq "$d" && continue; busy=0; for c in /proc/[0-9]*/cwd; do t=$(readlink "$c" 2>/dev/null || true); case "$t" in "$d"|"$d"/*) busy=1; break ;; esac; done; [ "$busy" -eq 1 ] && continue; find "$d" -mmin -45 -print -quit 2>/dev/null | grep -q . && continue; rm -rf "$d"; done; kb=0; avail=0; while read -r k v _; do case "$k" in Cached:|SReclaimable:) kb=$((kb + v)) ;; MemAvailable:) avail=$v ;; esac; done < /proc/meminfo; if [ "$kb" -gt 25165824 ]; then sync; echo 3 > /proc/sys/vm/drop_caches; if [ "$avail" -gt 0 ] && [ "$avail" -lt 16777216 ]; then echo 1 > /proc/sys/vm/compact_memory; fi; fi'
+ExecStart=/bin/sh -c 'kb=0; avail=0; while read -r k v _; do case "$k" in Cached:|SReclaimable:) kb=$((kb + v)) ;; MemAvailable:) avail=$v ;; esac; done < /proc/meminfo; if [ "$kb" -gt 25165824 ] && [ "$avail" -gt 0 ] && [ "$avail" -lt 12582912 ]; then sync && printf "1\n" > /proc/sys/vm/drop_caches; fi'
