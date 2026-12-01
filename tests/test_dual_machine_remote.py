@@ -297,14 +297,27 @@ def _parse_service_env(text: str) -> dict[str, str]:
     return env_map
 
 
+def _parse_service_directives(text: str, key: str) -> list[str]:
+    """Extract all values for a repeated systemd directive (e.g. ExecStart, ExecStartPost)."""
+    prefix = f"{key}="
+    return [
+        line.strip().removeprefix(prefix)
+        for line in text.splitlines()
+        if line.strip().startswith(prefix)
+    ]
+
+
 def test_dockerfile_research_eliminates_post_uv_sync_chown_copy_up() -> None:
     """Dockerfile.research creates user 1000 before uv sync with zero post-sync chown copy-up."""
     df_text = (REPO_ROOT / "docker" / "Dockerfile.research").read_text(encoding="utf-8")
     instructions = _parse_dockerfile_instructions(df_text)
 
-    first_uv_sync_idx = next(
+    uv_sync_indices = [
         idx for idx, (kw, body) in enumerate(instructions) if kw == "RUN" and "uv sync" in body
-    )
+    ]
+    assert len(uv_sync_indices) == 2
+    first_uv_sync_idx, second_uv_sync_idx = uv_sync_indices
+
     user_create_idx = next(
         idx
         for idx, (kw, body) in enumerate(instructions)
@@ -316,6 +329,11 @@ def test_dockerfile_research_eliminates_post_uv_sync_chown_copy_up() -> None:
     assert "mkdir -p /opt/venv /workspace" in instructions[user_create_idx][1]
     assert "chown 1000:1000 /opt/venv /workspace" in instructions[user_create_idx][1]
 
+    # First uv sync layer must perform chown -R 1000:1000 /opt/venv in the exact same RUN layer.
+    first_sync_body = instructions[first_uv_sync_idx][1]
+    assert "--no-install-project" in first_sync_body
+    assert "chown -R 1000:1000 /opt/venv" in first_sync_body
+
     # No RUN instruction after the first uv sync may chown -R /opt/venv across layers.
     for idx, (kw, body) in enumerate(instructions):
         if idx > first_uv_sync_idx and kw == "RUN":
@@ -323,12 +341,10 @@ def test_dockerfile_research_eliminates_post_uv_sync_chown_copy_up() -> None:
                 f"post-uv-sync chown -R copy-up layer detected at instruction {idx}: {body}"
             )
 
-    # Second uv sync (project install) runs under USER sota, preserving non-root runtime user.
-    uv_sync_indices = [
-        idx for idx, (kw, body) in enumerate(instructions) if kw == "RUN" and "uv sync" in body
-    ]
-    assert len(uv_sync_indices) == 2
-    second_uv_sync_idx = uv_sync_indices[1]
+    # Second uv sync (project install) runs under USER sota with uid/gid=1000 cache mount.
+    second_sync_body = instructions[second_uv_sync_idx][1]
+    assert "uid=1000,gid=1000" in second_sync_body
+    assert "UV_CACHE_DIR=/tmp/uv-cache" in second_sync_body
     user_sota_indices = [
         idx
         for idx, (kw, body) in enumerate(instructions)
@@ -370,6 +386,8 @@ def test_compose_files_enforce_log_rotation_and_bounded_workers() -> None:
         "OMP_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
         "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "BLIS_NUM_THREADS",
         "POLARS_MAX_THREADS",
         "RAYON_NUM_THREADS",
         "NUMBA_NUM_THREADS",
@@ -393,7 +411,7 @@ def test_compose_files_enforce_log_rotation_and_bounded_workers() -> None:
 
 
 def test_wsl_cache_reclaim_uses_level1_pagecache_and_memavailable_guard() -> None:
-    """WSL cache reclaim drops pagecache only (level 1), preserves 9p dentries, and cleans /tmp."""
+    """WSL cache reclaim drops pagecache only (level 1), preserves 9p dentries, avoids /tmp/rw*."""
     raw = (REPO_ROOT / "docker" / "systemd" / "tier0-wsl-cache-reclaim.service").read_bytes()
     assert b"\r\n" not in raw
     text = raw.decode("utf-8")
@@ -402,29 +420,38 @@ def test_wsl_cache_reclaim_uses_level1_pagecache_and_memavailable_guard() -> Non
     assert "echo 3 > /proc/sys/vm/drop_caches" not in text
     assert "MemAvailable:" in text
     assert "12582912" in text
-    assert "/tmp/tier0-merit-*" in text  # noqa: S108
-    assert "/tmp/rw*" in text  # noqa: S108
-    assert "-mmin -60" in text
-    assert "fuser -s" in text
+    assert "/tmp/tier0-gate-*" in text  # noqa: S108
+    assert "/tmp/tier0-iter-*" in text  # noqa: S108
+    assert '[ ! -L "$d" ]' in text
+    assert "-mmin -45" in text
+
+    # Never sweep shared /tmp/rw* or /tmp/tier0-merit-* or invoke parent-dir fuser as root.
+    assert "/tmp/rw*" not in text  # noqa: S108
+    assert "/tmp/tier0-merit-*" not in text  # noqa: S108
+    assert "fuser" not in text
+    assert not re.search(r"(?<!%)%s", text)
 
 
-def test_workstation_guard_enforces_30m_pytest_orphan_venv_gc_and_168h_docker_prune() -> None:
-    """Workstation guard tightens pytest pruning, collects orphan venvs safely, and caps images."""
+def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune() -> None:
+    """Workstation guard protects active pytest, avoids custom venv sweep, prunes dangling only."""
     raw = (REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service").read_bytes()
     assert b"\r\n" not in raw
     text = raw.decode("utf-8")
 
-    assert '-name "pytest-[0-9]*" -mmin +30' in text
-    assert '-name "pytest-[0-9]*" -mmin +120' not in text
+    # Conservative >=120m pytest retention + skip numbered cleanup when any pytest is active.
+    assert '-name "pytest-[0-9]*" -mmin +120' in text
+    assert '-name "pytest-[0-9]*" -mmin +30' not in text
     assert 'readlink -f "$$d/pytest-current"' in text
+    assert '! pgrep -f "(^|/| )[p]ytest($$| )"' in text
 
-    assert 'vroot="$$HOME/.cache/noesis-venvs"' in text
-    assert "[0-9a-f]{12}" in text
-    assert "/mnt/z/workspaces/noesis/" in text
-    assert "-mmin -60" in text
-    assert 'readlink -f "$$p/exe"' in text
+    # No custom orphan-venv timer sweep and no unescaped %s systemd specifier bug.
+    assert "noesis-venvs" not in text
+    assert not re.search(r"(?<!%)%s", text)
 
-    assert 'docker image prune -af --filter "until=168h"' in text
+    # Dangling-only Docker image prune (never -a / -af which breaks pull_policy: never images).
+    assert 'docker image prune -f --filter "until=168h"' in text
+    assert "docker image prune -af" not in text
+    assert "docker image prune -a" not in text
 
 
 def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -> None:
@@ -454,18 +481,22 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
         raw = (systemd_dir / unit_name).read_bytes()
         assert b"\r\n" not in raw, unit_name
         text = raw.decode("utf-8")
+        assert not re.search(r"(?<!%)%s", text), f"{unit_name} contains unescaped %s specifier"
         env_map = _parse_service_env(text)
-        exec_part = text.split("ExecStart=", 1)[1]
+        exec_starts = _parse_service_directives(text, "ExecStart")
+        exec_posts = _parse_service_directives(text, "ExecStartPost")
+        assert len(exec_starts) == 1, unit_name
+        exec_start = exec_starts[0]
 
         for key in thread_keys:
             assert env_map.get(key) == threads, f"{unit_name} Environment {key} != {threads}"
-            assert f"{key}={threads}" in exec_part, (
+            assert f"{key}={threads}" in exec_start, (
                 f"{unit_name} ExecStart must re-export {key}={threads} after login profile"
             )
 
         assert env_map.get("TIER0_DUCKDB_MEMORY_LIMIT") == mem_limit, unit_name
-        assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_part
-        assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_part, unit_name
+        assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_start
+        assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_start, unit_name
         assert "/root" not in text, f"{unit_name} must never reference /root"
         if is_system_unit:
             assert "User=sota" in text, unit_name
@@ -473,3 +504,130 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
         else:
             assert "User=" not in text, unit_name
             assert env_map.get("DUCKDB_TEMP_DIRECTORY") == "%h/.cache/duckdb-tmp", unit_name
+
+        if unit_name == "tier0-compounding-loop.service":
+            assert len(exec_posts) == 1
+            exec_post = exec_posts[0]
+            for extra_key in (
+                *thread_keys,
+                "TIER0_LGBM_THREADS",
+                "TIER0_CATBOOST_THREAD_COUNT",
+            ):
+                assert f"{extra_key}={threads}" in exec_start, extra_key
+                assert f"{extra_key}={threads}" in exec_post, extra_key
+            assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_post
+            assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_post
+
+
+def test_marimo_scratchpad_enforces_bounded_duckdb_config(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    """docker/marimo/scratchpad.py applies bounded DuckDB config on live read-only connections."""
+    import importlib.util
+    import sys
+    import types
+    from collections.abc import Callable
+    from typing import Any
+
+    import duckdb
+    import pytest
+
+    assert isinstance(monkeypatch, pytest.MonkeyPatch)
+    cells: list[Callable[..., Any]] = []
+
+    class _FakeDropdown:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    class _FakeUI:
+        @staticmethod
+        def dropdown(**kwargs: object) -> _FakeDropdown:
+            return _FakeDropdown(**kwargs)
+
+    class _FakeApp:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def cell(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+            cells.append(fn)
+            return fn
+
+    class _FakeMarimo(types.ModuleType):
+        App = _FakeApp
+        ui = _FakeUI()
+
+    fake_marimo = _FakeMarimo("marimo")
+
+    scratchpad_path = REPO_ROOT / "docker" / "marimo" / "scratchpad.py"
+    spec = importlib.util.spec_from_file_location("tier0_marimo_scratchpad_test", scratchpad_path)
+    assert spec is not None and spec.loader is not None
+
+    monkeypatch.setitem(sys.modules, "marimo", fake_marimo)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert len(cells) >= 3
+    build_duckdb_config = cells[0]()[0]
+    assert callable(build_duckdb_config)
+
+    # Verify thread clamping (1..4, default 2), memory_limit default, and temp_directory mkdir.
+    tmp_a = tmp_path / "duckdb-tmp-a"
+    cfg_default = build_duckdb_config({"DUCKDB_TEMP_DIRECTORY": str(tmp_a)})
+    assert cfg_default == {
+        "enable_external_access": False,
+        "threads": 2,
+        "memory_limit": "512MB",
+        "temp_directory": str(tmp_a),
+    }
+    assert tmp_a.is_dir()
+
+    assert (
+        build_duckdb_config({"TIER0_DUCKDB_THREADS": "16", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)})[
+            "threads"
+        ]
+        == 4
+    )
+    assert (
+        build_duckdb_config({"TIER0_DUCKDB_THREADS": "0", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)})[
+            "threads"
+        ]
+        == 1
+    )
+    assert (
+        build_duckdb_config(
+            {"TIER0_DUCKDB_THREADS": "invalid", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
+        )["threads"]
+        == 2
+    )
+
+    # Verify effective DuckDB settings and config locking on a live read-only connection.
+    catalog = tmp_path / "audit.duckdb"
+    with duckdb.connect(str(catalog)) as writer:
+        writer.execute("CREATE TABLE probe AS SELECT 42 AS answer")
+
+    tmp_live = tmp_path / "duckdb-tmp-live"
+    live_cfg = build_duckdb_config(
+        {
+            "TIER0_DUCKDB_THREADS": "3",
+            "TIER0_DUCKDB_MEMORY_LIMIT": "256MB",
+            "DUCKDB_TEMP_DIRECTORY": str(tmp_live),
+        }
+    )
+    assert tmp_live.is_dir()
+    with duckdb.connect(str(catalog), read_only=True, config=live_cfg) as conn:
+        conn.execute("SET python_enable_replacements = false")
+        conn.execute("SET lock_configuration = true")
+        rows = conn.execute(
+            "SELECT current_setting('threads'), current_setting('memory_limit'), "
+            "current_setting('temp_directory'), current_setting('enable_external_access')"
+        ).fetchall()
+        assert len(rows) == 1
+        eff_threads, eff_mem, eff_tmp, eff_ext = rows[0]
+        assert int(eff_threads) == 3
+        assert "244" in str(eff_mem) or "256" in str(eff_mem)
+        assert str(eff_tmp) == str(tmp_live)
+        assert eff_ext is False
+        assert conn.sql("SELECT answer FROM probe").to_arrow_table().to_pydict() == {"answer": [42]}
+        with pytest.raises(duckdb.InvalidInputException):
+            conn.execute("SET threads = 4")

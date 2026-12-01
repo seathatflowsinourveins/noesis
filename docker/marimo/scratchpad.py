@@ -11,10 +11,31 @@ app = marimo.App(app_title="Pre-wall & Per-Symbol DuckDB SQL")
 @app.cell
 def _():
     import os
+    from collections.abc import Mapping
     from pathlib import Path
 
     import duckdb
     import marimo as mo  # ty: ignore[import-not-found]
+
+    def build_duckdb_config(env: Mapping[str, str] | None = None) -> dict[str, str | int | bool]:
+        """Build bounded, read-only-safe DuckDB config from environment."""
+        source = os.environ if env is None else env
+        raw_threads = source.get("TIER0_DUCKDB_THREADS", "2").strip()
+        try:
+            threads = int(raw_threads)
+        except ValueError:
+            threads = 2
+        threads = max(1, min(threads, 4))
+        memory_limit = source.get("TIER0_DUCKDB_MEMORY_LIMIT", "").strip() or "512MB"
+        raw_temp_dir = source.get("DUCKDB_TEMP_DIRECTORY", "").strip()
+        temp_dir = Path(raw_temp_dir) if raw_temp_dir else Path.home() / ".cache" / "duckdb-tmp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        return {
+            "enable_external_access": False,
+            "threads": threads,
+            "memory_limit": memory_limit,
+            "temp_directory": str(temp_dir),
+        }
 
     ui_dir = Path(os.environ["TIER0_DATA_ROOT"]) / "manifests/paper_farm_ui"
     candidates = [
@@ -29,7 +50,7 @@ def _():
         value=candidates[0],
         label="Read-only DuckDB catalog",
     )
-    return catalog_picker, duckdb, mo, ui_dir
+    return build_duckdb_config, catalog_picker, duckdb, mo, ui_dir
 
 
 @app.cell
@@ -42,12 +63,10 @@ def _(catalog_picker, mo):
 
 
 @app.cell
-def _(catalog_picker, duckdb, mo, query, ui_dir):
+def _(build_duckdb_config, catalog_picker, duckdb, mo, query, ui_dir):
     mo.stop(query.value is None)
     catalog = ui_dir / str(catalog_picker.value)
-    with duckdb.connect(
-        str(catalog), read_only=True, config={"enable_external_access": False}
-    ) as _conn:
+    with duckdb.connect(str(catalog), read_only=True, config=build_duckdb_config()) as _conn:
         _conn.execute("SET python_enable_replacements = false")
         _conn.execute("SET lock_configuration = true")
         _statements = _conn.extract_statements(query.value)
