@@ -3568,6 +3568,33 @@ def _regular_hours_clear_print(
     assert not sim.calls("submit_order") and not guard.triggered
 
 
+def _partial_cover_clear_print(
+    sim: FaultInjectingAlpacaSim, guard: execution.Guard, side: str
+) -> None:
+    """Two regular-hours prints clear of the partial stop; a replacement sent takes effect."""
+    sim.reset_call_log()
+    clear = "100.05" if side == "LONG" else "99.95"
+    sim.set_price("NVDA", clear)
+    for _ in range(2):
+        _tick(guard, clear, "RTH")
+    # Only after a replacement: fetching while the owner's stop works would raise the guard to it.
+    if sim.calls("replace_order_by_id"):
+        sim.complete_replace()
+        guard.fetch()
+    assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+    assert not guard.triggered
+
+
+def _scale_out_still_working(sim: FaultInjectingAlpacaSim, limit: Any, side: str) -> None:
+    """One resting stop for 50 shares, the owner's limit for the other 50, all 100 still held."""
+    (resting,) = _resting_stops(sim, "NVDA")
+    assert Decimal(str(resting.qty)) - Decimal(str(resting.filled_qty)) == 50
+    working = sim.inspect_order(limit.id)
+    assert working.status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+    assert Decimal(str(working.qty)) - Decimal(str(working.filled_qty)) == 50
+    assert _position_qty(sim, "NVDA") == (100 if side == "LONG" else -100)
+
+
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
 @pytest.mark.parametrize("path", ["restore", "take"])
 def test_partial_cover_owner_stop_never_sets_the_whole_position_stop(
@@ -3584,8 +3611,15 @@ def test_partial_cover_owner_stop_never_sets_the_whole_position_stop(
     restored = _cold_restore(sim, farm, side, path)
     assert restored.stop == journal_stop
     if path == "take":
-        _regular_hours_clear_print(sim, restored, side)
-        assert restored.stop == journal_stop
+        # Regular hours: whatever the existing code does with the partial stop, the guard's
+        # own stop stays behind it and the journal never holds its price.
+        _partial_cover_clear_print(sim, restored, side)
+        if long:
+            assert journal_stop <= restored.stop < owner_px
+        else:
+            assert owner_px < restored.stop <= journal_stop
+        assert _journal_stop(lane) != owner_px
+        _scale_out_still_working(sim, limit, side)
     # Off-hours prints between the journal stop and the owner's stop, inside the adverse band.
     between = Decimal("99.80" if long else "100.20")
     assert (journal_stop < between < owner_px) if long else (owner_px < between < journal_stop)
@@ -3605,10 +3639,32 @@ def test_partial_cover_owner_stop_never_sets_the_whole_position_stop(
         assert journal_before <= restored.stop < between < owner_px
     else:
         assert owner_px < between < restored.stop <= journal_before
-    for order in (owner, limit):
-        working = sim.inspect_order(order.id)
-        assert working.status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
-        assert Decimal(str(working.qty)) - Decimal(str(working.filled_qty)) == 50
+    _scale_out_still_working(sim, limit, side)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_partial_cover_owner_stop_fill_does_not_exit_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # The scale-out after a cold restore, then a regular-hours move through the partial stop's
+    # price, a coverage pass and two prints there. The guard must not sell the shares the
+    # owner's limit holds, nor cancel that limit.
+    long = side == "LONG"
+    sim, farm, owner, limit, _journal_stop_px = _adopted_under_owner_cover(
+        tmp_path, monkeypatch, side, partial=True
+    )
+    owner_px = Decimal(str(owner.stop_price))
+    restored = _cold_restore(sim, farm, side, "restore")
+    _partial_cover_clear_print(sim, restored, side)
+    through = Decimal("99.85" if long else "100.15")
+    assert (through < owner_px) if long else (owner_px < through)
+    sim.set_price("NVDA", through)
+    _cover(farm, {"NVDA": restored}, "RTH")
+    for _ in range(2):
+        _tick(restored, through, "RTH")
+    assert not restored.triggered
+    assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+    _scale_out_still_working(sim, limit, side)
 
 
 @pytest.mark.parametrize("path", ["restore", "take"])

@@ -2813,14 +2813,14 @@ class Guard:
             desired = better(self.stop, desired)
             if native:
                 child_px = Decimal(str(self.child.stop_price))
-                if behind(desired, child_px):
-                    # Never replace a working stop with a looser one. Take its price in memory
-                    # only, and only while the print is clear of it, so the guard cannot breach
-                    # on that price, and only when it covers every whole share, so a stop for
-                    # part never sets the exit of all; the journal keeps the harness's own stop.
-                    if behind(child_px, price) and _stop_covers_position(
-                        self.child, filled.to_integral_value(rounding=ROUND_FLOOR)
-                    ):
+                if behind(desired, child_px) and _stop_covers_position(
+                    self.child, filled.to_integral_value(rounding=ROUND_FLOOR)
+                ):
+                    # A working stop that covers the whole position is never replaced with a
+                    # looser one; its price is taken in memory only, and only while the print is
+                    # clear of it. A stop for part of the shares is left to the code below: what
+                    # the rest of the position should do when such a stop fills is not decided.
+                    if behind(child_px, price):
                         self.stop = child_px
                     return
             if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
