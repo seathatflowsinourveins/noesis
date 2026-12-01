@@ -736,8 +736,9 @@ def _overlap_row(lane, kind, name):
 def test_row_left_to_adoption_beside_a_guarded_row_still_overlaps(
     tmp_path, monkeypatch, kind, first
 ):
-    """Two open rows for one held symbol: main builds both and the second raises. A row left to
-    adoption does not hide that, whichever row restore reads first."""
+    """Two open rows for one held symbol: main builds two alias rows and the second raises, and
+    the branch's cold restore raises for both kinds. A row left to adoption does not hide that,
+    whichever row restore reads first."""
     sim, farm, lane = _holding(tmp_path)
     guarded = _overlap_row(lane, kind, "a")
     positions = tiers._broker_positions(sim)
@@ -903,6 +904,10 @@ def test_retained_lifecycle_exits_and_readopts_with_unique_ids(tmp_path, session
 # harness's own stop; "raw" is main's cold restore of the row itself (an `adopted-` row). Prices
 # are for LONG; SHORT mirrors them about the entry. Without the feedback policy, main's own
 # re-adoption arms on the 0.8% rise and the giveback triggers: that is main's outcome too.
+# The 12 scanner cold-restore rows are keyed "raw" against main NEVER RESTARTED on the same row:
+# the guard main itself builds from the resolvable `scanner-parent` parent at the row's stop,
+# kept in memory through the same prints with no restore. Main restarted adopts that row fresh
+# instead (its parent lookup 404s), and so does one warm reconcile pass of a running main.
 _CARRY_ROWS = {
     "scanner": ("scanner-parent", SCANNER, "OPERATOR_CONFIRMED"),
     "alias": ("adopted-prior", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED"),
@@ -980,7 +985,9 @@ def test_journal_carry_probe_matches_main(tmp_path, side, kind, path, dip, polic
         execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
         guard = guards["NVDA"]
     # A cold restore rebuilds from the row only when it keeps the row's id; main's keeps the id
-    # of an `adopted-` row and adopts a scanner row afresh.
+    # of an `adopted-` row and adopts a scanner row afresh. The branch keeps a scanner row's id:
+    # its yardstick is main never restarted (the guard main builds from that row, kept in memory
+    # through the same prints), which measured "raw" on all 12 rows; see the block above.
     family = "raw" if path == "cold_restore" and guard.client_id == cid else "fresh"
     built = (guard.stop, guard.initial, int(guard.lock_tier), bool(guard.fast_sell_armed))
     risen = None
