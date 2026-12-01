@@ -128,6 +128,9 @@ just review-pi "<brief>"                       # read-only Pi JSON review (--exc
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
 just open-agy-wsl                              # open the current worktree in WSLg Antigravity Desktop
 just open-orca-wsl                             # run the WSLg client in this terminal using its isolated profile
+just open-orca-wsl --dry-run --scale 1.75      # preview the X11 scale override used by the WSLg service
+just premarket-wsl                             # inspect the production checkout, portals and paper/live coverage receipts
+just eod-audit-wsl                             # run serial checks on one CPU and scan the last 24 hours of commits
 prek run --all-files                           # upstream pre-commit hooks
 uv run --no-sync python scripts/sync_manifest.py --check
 pwsh -NoProfile -File scripts/check.ps1        # WSL2: bash scripts/check.sh

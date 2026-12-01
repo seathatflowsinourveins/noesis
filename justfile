@@ -23,7 +23,7 @@ pytest_cache_flag := if os_family() == "windows" {
 } else {
     "-o cache_dir=" + cache_root + "/pytest"
 }
-# Scope these limits to pytest, not research or other recipes.
+# Thread caps for pytest and the read-only workstation audits.
 pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
 ast_threads := env("TIER0_AST_THREADS", env("RAYON_NUM_THREADS", "6"))
 uv_run := cache_prefix + "uv run --no-sync"
@@ -90,23 +90,30 @@ crosshair:
 
 # Sample Tier-3 promotion and entry-hold invariants and replay their scenarios (ADR-0047).
 [script("bash", "-euo", "pipefail")]
-spec:
+[arg("serial", long, value="true")]
+spec $serial="false":
     cores=$(python -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count())')
     echo "Quint gate on $cores logical CPUs"
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     export QUINT_HOME="${QUINT_HOME:-$scratch}"
     pids=()
+    run_quint() {
+        if [[ $serial == true ]]; then
+            quint "$@"
+        else
+            quint "$@" &
+            pids+=("$!")
+        fi
+    }
     sample() {
         local args=("evals/$1.qnt" --main "$2" --backend typescript --seed 0x2a)
-        quint test "${args[@]}" --max-samples 1 &
-        pids+=("$!")
-        quint run "${args[@]}" --max-samples 500 --max-steps "$3" --verbosity 1 &
-        pids+=("$!")
+        run_quint test "${args[@]}" --max-samples 1
+        run_quint run "${args[@]}" --max-samples 500 --max-steps "$3" --verbosity 1
     }
     sample live_promotion promotion_as_wired 20
     sample entry_hold entry_hold_pr200 40
-    if (( cores > 2 )); then
+    if [[ $serial == true ]] || (( cores > 2 )); then
         sample live_promotion promotion_pure 1
         sample entry_hold entry_hold_pr200_slow 40
     fi
@@ -1238,6 +1245,59 @@ upstream-watch:
 # Run read-only workstation & ecosystem preflight (writes workstation_preflight_resume_manifest.json)
 preflight *args:
     {{ if os_family() == "windows" { "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/preflight_resume.ps1" } else { "bash scripts/preflight_resume.sh" } }} {{args}}
+
+# Read deployed git state, WSL TCP sockets, portal health and both supervisor receipts.
+[linux]
+[script("bash", "-euo", "pipefail")]
+premarket-wsl:
+    source scripts/preflight_resume.sh
+    repo="${TIER0_PROD_REPO:-/mnt/z/noesis}"
+    data="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    check_wsl_audit_safety "$repo"
+    status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal)
+    [[ -z $status ]] || { echo "FAIL dirty production checkout: $repo" >&2; exit 1; }
+    echo "clean_git=$repo"
+    probe_all_portals
+    echo "healthy_portals=$PORTALS_HEALTHY/15 ${PORTALS_DOWN[*]}"
+    [[ $PORTALS_HEALTHY == 15 ]]
+    probe_omniroute || { echo "FAIL OmniRoute :20128" >&2; exit 1; }
+    echo "omniroute=ok"
+    paper_farm_preflight "$UV_PROJECT_ENVIRONMENT/bin/python" "$repo" "$data/manifests"
+    for lane in PAPER LIVE; do
+        dir="$data/manifests"
+        if [[ $lane == LIVE ]]; then dir="$data/live/manifests"; fi
+        jq -ers --arg lane "$lane" '
+            if length == 1 and (.[0] |
+                .schema_version == "tier0.lossless-coverage.v1" and .environment == $lane and
+                .live_execution_enabled == false and .complete == true and
+                .all_shares_protected == true and .unprotected_shares_count == 0)
+            then "\($lane) unprotected_shares_count=0 generated_at_utc=\(.[0].generated_at_utc)"
+            else error("invalid or unsafe \($lane) lossless coverage") end
+        ' "$dir/lossless_coverage_manifest.json"
+    done
+
+# Run serial EOD checks on one allowed CPU; the documentation build lives in /tmp.
+[linux]
+[script("bash", "-euo", "pipefail")]
+eod-audit-wsl:
+    source scripts/preflight_resume.sh
+    check_wsl_audit_safety "$PWD"
+    live_receipt="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests/lossless_coverage_manifest.json"
+    jq -es 'length == 1 and (.[0] | .schema_version == "tier0.lossless-coverage.v1" and .environment == "LIVE" and .live_execution_enabled == false)' "$live_receipt" >/dev/null || { echo "FAIL live receipt execution flag" >&2; exit 1; }
+    echo "live_receipt_execution_enabled=false"
+    for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    export TIER0_AST_THREADS=1 GOMAXPROCS=1 TOKIO_WORKER_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+    export PYTHONPATH="$PWD/src:$PWD"
+    taskset -pc "$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')" "$$" >/dev/null
+    just lint typecheck ast manifest-check z3
+    just spec --serial
+    scratch=$(mktemp -d /tmp/noesis-eod.XXXXXXXX)
+    trap 'rm -rf -- "$scratch"' EXIT
+    cp -R -- zensical.toml docs "$scratch/"
+    (cd "$scratch" && "$UV_PROJECT_ENVIRONMENT/bin/zensical" build --strict)
+    gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
+    zizmor --offline --persona=pedantic .github/workflows
 
 # Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
 [unix]
@@ -3905,14 +3965,24 @@ open-orca-wsl *args:
 [unix]
 open-orca-wsl *args:
     dry_run=0
-    for arg in "$@"; do
-      case "$arg" in
+    gui_args=()
+    while (( $# )); do
+      case "$1" in
         --dry-run) dry_run=1 ;;
+        --scale)
+          if [[ ! ${2:-} =~ ^[0-9]+([.][0-9]+)?$ || ! ${2:-} =~ [1-9] || ${#gui_args[@]} != 0 ]]; then
+            echo "open-orca-wsl FAIL: --scale requires one positive decimal factor" >&2
+            exit 2
+          fi
+          gui_args=(--ozone-platform=x11 "--force-device-scale-factor=$2")
+          shift
+          ;;
         *)
-          echo "open-orca-wsl FAIL: unknown argument '$arg' (expected: --dry-run)" >&2
+          echo "open-orca-wsl FAIL: unknown argument '$1' (expected: --dry-run or --scale FACTOR)" >&2
           exit 2
           ;;
       esac
+      shift
     done
     gui_profile="${ORCA_WSL_GUI_PROFILE:-$HOME/.config/orca-wsl-gui}"
     serve_profile="$HOME/.config/orca"
@@ -3931,14 +4001,14 @@ open-orca-wsl *args:
       exit 1
     fi
     if [[ "$dry_run" -eq 1 ]]; then
-      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768"
+      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768${gui_args[*]:+ ${gui_args[*]}}"
       exit 0
     fi
     if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
       echo "open-orca-wsl FAIL: DISPLAY and WAYLAND_DISPLAY are unset; WSLg display required" >&2
       exit 1
     fi
-    exec env ORCA_USER_DATA_PATH="$gui_profile" "$orca_gui_bin" --user-data-dir="$gui_profile"
+    exec env ORCA_USER_DATA_PATH="$gui_profile" "$orca_gui_bin" "${gui_args[@]}" --user-data-dir="$gui_profile"
 
 
 # Run the five fast gates in parallel, then the selected tests.

@@ -105,6 +105,153 @@ runtime_profile_health() {
   ' "$profile"
 }
 
+EXPECTED_RISK_SHA="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796)
+
+wsl_tcp_sockets_on_ports() {
+  local filter="" port
+  for port in "$@"; do
+    filter+="${filter:+ or }sport = :$port or dport = :$port"
+  done
+  ss -Htan "( $filter )"
+}
+
+# Audit the selected checkout and passive WSL TCP state without opening a broker socket.
+check_wsl_audit_safety() {
+  local repo=$1 hits
+  (cd "$repo" && printf '%s  %s\n' "$EXPECTED_RISK_SHA" src/tier0_sota/risk.py | sha256sum --check) || return 1
+  jq -es 'length == 1 and .[0].safety_invariants.live_execution_enabled == false' \
+    "$repo/ARCHITECTURE_MANIFEST.json" >/dev/null || { echo "FAIL live_execution_enabled" >&2; return 1; }
+  hits=$(wsl_tcp_sockets_on_ports "${FORBIDDEN_LIVE_PORTS[@]}" 9223) || { echo "FAIL WSL TCP socket inspection" >&2; return 1; }
+  [[ -z $hits ]] || { printf 'FAIL forbidden WSL TCP sockets\n%s\n' "$hits" >&2; return 1; }
+  echo "live_execution_enabled=false forbidden_wsl_tcp_sockets=0"
+}
+
+probe_omniroute() {
+  curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:20128/api/health |
+    jq -es 'length == 1 and .[0].status == "ok"' >/dev/null
+}
+
+paper_farm_preflight() {
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$2/src" "$1" -c '
+from pathlib import Path
+import sys
+from tier0_sota import engine, risk
+from tier0_sota.live import ALPACA_LANE_PROFILES, PAPER_ALPACA_ENDPOINT, IbkrPaperAdapter
+ibkr = IbkrPaperAdapter(Path(sys.argv[1]))
+if PAPER_ALPACA_ENDPOINT != "https://paper-api.alpaca.markets" or ibkr.connection_spec["port"] != 4002:
+    raise SystemExit("unexpected paper endpoint or IBKR port")
+print("PREFLIGHT_OK", list(ALPACA_LANE_PROFILES), ibkr.connection_spec["port"], risk.MAX_STOP_LOSS_PCT)
+' "$3"
+}
+
+probe_all_portals() {
+  local -a PORTAL_SPECS=(
+    "xerj|http://127.0.0.1:9200/"
+    "zensical|http://127.0.0.1:8010/"
+    "mlflow|http://127.0.0.1:5000/"
+    "dagster|http://127.0.0.1:3000/"
+    "optuna-dashboard|http://127.0.0.1:8080/"
+    "inspect-view|http://127.0.0.1:7575/"
+    "prometheus|http://127.0.0.1:9090/"
+    "grafana|http://127.0.0.1:3001/"
+    "otel-telemetry|http://127.0.0.1:9464/metrics"
+    "tearsheets|http://127.0.0.1:8793/"
+    "finos-workspace|http://127.0.0.1:1420/"
+    "finos-api|http://127.0.0.1:8000/health"
+    "openbb-backend|http://127.0.0.1:6900/"
+    "duckdb-ui|http://127.0.0.1:4213/"
+    "otel-health|http://127.0.0.1:13133/"
+  )
+  PORTALS_JSON="[]"
+  PORTALS_HEALTHY=0
+  PORTALS_DOWN=()
+  OTEL_NOTE=""
+  CADDY_NOTE=""
+
+  local hdr_tmp body_tmp spec
+  hdr_tmp="$(mktemp)"
+  body_tmp="$(mktemp)"
+  # shellcheck disable=SC2064
+  trap "rm -f '$hdr_tmp' '$body_tmp'" RETURN
+
+  for spec in "${PORTAL_SPECS[@]}"; do
+    local pname="${spec%%|*}"
+    local purl="${spec#*|}"
+    local code="000"
+    local pok="false"
+    local pnote=""
+
+    : >"$hdr_tmp"
+    : >"$body_tmp"
+    if ! code="$(curl --noproxy '*' -sS -m 3 -D "$hdr_tmp" -o "$body_tmp" -w '%{http_code}' "$purl" 2>/dev/null)"; then code=000; fi
+    if [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+      pok="true"
+      case "$pname" in
+        otel-telemetry)
+          local otel_lines
+          otel_lines="$(grep -Ec '^otelcol_[A-Za-z0-9_]+' "$body_tmp" || true)"
+          if [[ "$otel_lines" -le 0 ]]; then
+            pok="false"
+          fi
+          pnote="otelcol_lines=${otel_lines}"
+          OTEL_NOTE="$pnote"
+          ;;
+        tearsheets)
+          local srv_hdr
+          srv_hdr="$(grep -i '^Server:' "$hdr_tmp" | head -n 1 | tr -d '\r' | sed 's/^[Ss]erver:[[:space:]]*//')"
+          if ! grep -qi 'caddy' <<<"$srv_hdr"; then
+            pok="false"
+          fi
+          pnote="server=${srv_hdr}"
+          CADDY_NOTE="$pnote"
+          ;;
+        zensical)
+          if ! grep -q 'noesis' "$body_tmp"; then
+            pok="false"
+            pnote="canonical_title=false"
+          else
+            pnote="canonical_title=true"
+          fi
+          ;;
+        finos-api)
+          if ! grep -Eq '"success"[[:space:]]*:[[:space:]]*true' "$body_tmp"; then
+            pok="false"
+            pnote="health_ok=false"
+          else
+            pnote="health_ok=true"
+          fi
+          ;;
+        openbb-backend)
+          local obb_widgets
+          obb_widgets="$(curl --noproxy '*' -sS -m 3 http://127.0.0.1:6900/widgets.json 2>/dev/null | jq -r 'if type=="object" then length else 0 end' 2>/dev/null || echo "0")"
+          if [[ ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
+            pok="false"
+          fi
+          pnote="widgets=${obb_widgets}"
+          ;;
+      esac
+    else
+      pnote="http_code=${code}"
+    fi
+
+    if [[ "$pok" == "true" ]]; then
+      PORTALS_HEALTHY=$((PORTALS_HEALTHY + 1))
+    else
+      PORTALS_DOWN+=("${pname}(${code}:${pnote})")
+    fi
+
+    PORTALS_JSON="$(jq \
+      --arg name "$pname" \
+      --arg url "$purl" \
+      --argjson status_code "$((10#${code:-0}))" \
+      --argjson ok "$pok" \
+      --arg note "$pnote" \
+      '. + [{name: $name, url: $url, status_code: $status_code, ok: $ok, note: $note}]' \
+      <<<"$PORTALS_JSON")"
+  done
+}
+
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
@@ -118,10 +265,8 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
 fi
 MANIFEST_PATH="${DATA_ROOT}/manifests/workstation_preflight_resume_manifest.json"
 EXPECTED_WSL_DISTRO="${TIER0_WSL_DISTRO:-Noesis-SOTA}"
-EXPECTED_RISK_SHA="ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 EXPECTED_CHARTER_SHA="06106453f5f67890c4fa342869add2897f20b7bade06283ee411823261b0a2c2"
 EXPECTED_ORIGIN_SLUG="seathatflowsinourveins/noesis"
-FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796)
 SYSTEMD_UNITS=(
   "tier0-duckdb-ui"
   "tier0-openbb-backend"
@@ -236,19 +381,12 @@ read_profile_var() {
 }
 
 # 1. Fail-closed zero live broker ports (:4001/:7496/:8798/:8796)
-LIVE_HITS=()
-if command -v ss >/dev/null 2>&1; then
-  SS_OUT="$(ss -lntH 2>/dev/null || true)"
-  for port in "${FORBIDDEN_LIVE_PORTS[@]}"; do
-    if grep -Eq "[:.]${port}[[:space:]]" <<<"$SS_OUT"; then
-      LIVE_HITS+=("$port")
-    fi
-  done
-fi
-if [[ "${#LIVE_HITS[@]}" -eq 0 ]]; then
+if ! LIVE_HITS=$(wsl_tcp_sockets_on_ports "${FORBIDDEN_LIVE_PORTS[@]}"); then
+  record_gate "live_broker_ports_zero" "false" "WSL TCP socket inspection failed"
+elif [[ -z $LIVE_HITS ]]; then
   record_gate "live_broker_ports_zero" "true" "listeners=0 forbidden=4001,7496,8798,8796"
 else
-  record_gate "live_broker_ports_zero" "false" "open_ports=${LIVE_HITS[*]}"
+  record_gate "live_broker_ports_zero" "false" "forbidden_sockets=$LIVE_HITS"
 fi
 
 # 2. WSL2 distro check == Noesis-SOTA
@@ -445,113 +583,6 @@ else
 fi
 
 # 5. Probe all 15/15 local portals
-PORTAL_SPECS=(
-  "xerj|http://127.0.0.1:9200/"
-  "zensical|http://127.0.0.1:8010/"
-  "mlflow|http://127.0.0.1:5000/"
-  "dagster|http://127.0.0.1:3000/"
-  "optuna-dashboard|http://127.0.0.1:8080/"
-  "inspect-view|http://127.0.0.1:7575/"
-  "prometheus|http://127.0.0.1:9090/"
-  "grafana|http://127.0.0.1:3001/"
-  "otel-telemetry|http://127.0.0.1:9464/metrics"
-  "tearsheets|http://127.0.0.1:8793/"
-  "finos-workspace|http://127.0.0.1:1420/"
-  "finos-api|http://127.0.0.1:8000/health"
-  "openbb-backend|http://127.0.0.1:6900/"
-  "duckdb-ui|http://127.0.0.1:4213/"
-  "otel-health|http://127.0.0.1:13133/"
-)
-
-probe_all_portals() {
-  PORTALS_JSON="[]"
-  PORTALS_HEALTHY=0
-  PORTALS_DOWN=()
-  OTEL_NOTE=""
-  CADDY_NOTE=""
-
-  local hdr_tmp body_tmp
-  hdr_tmp="$(mktemp)"
-  body_tmp="$(mktemp)"
-  # shellcheck disable=SC2064
-  trap "rm -f '$hdr_tmp' '$body_tmp'" RETURN
-
-  for spec in "${PORTAL_SPECS[@]}"; do
-    local pname="${spec%%|*}"
-    local purl="${spec#*|}"
-    local code="000"
-    local pok="false"
-    local pnote=""
-
-    : >"$hdr_tmp"
-    : >"$body_tmp"
-    code="$(curl -sS -m 3 -D "$hdr_tmp" -o "$body_tmp" -w '%{http_code}' "$purl" 2>/dev/null || echo "000")"
-    if [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
-      pok="true"
-      case "$pname" in
-        otel-telemetry)
-          local otel_lines
-          otel_lines="$(grep -Ec '^otelcol_[A-Za-z0-9_]+' "$body_tmp" || true)"
-          if [[ "$otel_lines" -le 0 ]]; then
-            pok="false"
-          fi
-          pnote="otelcol_lines=${otel_lines}"
-          OTEL_NOTE="$pnote"
-          ;;
-        tearsheets)
-          local srv_hdr
-          srv_hdr="$(grep -i '^Server:' "$hdr_tmp" | head -n 1 | tr -d '\r' | sed 's/^[Ss]erver:[[:space:]]*//')"
-          if ! grep -qi 'caddy' <<<"$srv_hdr"; then
-            pok="false"
-          fi
-          pnote="server=${srv_hdr}"
-          CADDY_NOTE="$pnote"
-          ;;
-        zensical)
-          if ! grep -q 'noesis' "$body_tmp"; then
-            pok="false"
-            pnote="canonical_title=false"
-          else
-            pnote="canonical_title=true"
-          fi
-          ;;
-        finos-api)
-          if ! grep -Eq '"success"[[:space:]]*:[[:space:]]*true' "$body_tmp"; then
-            pok="false"
-            pnote="health_ok=false"
-          else
-            pnote="health_ok=true"
-          fi
-          ;;
-        openbb-backend)
-          local obb_widgets
-          obb_widgets="$(curl -sS -m 3 http://127.0.0.1:6900/widgets.json 2>/dev/null | jq -r 'if type=="object" then length else 0 end' 2>/dev/null || echo "0")"
-          if [[ ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
-            pok="false"
-          fi
-          pnote="widgets=${obb_widgets}"
-          ;;
-      esac
-    else
-      pnote="http_code=${code}"
-    fi
-
-    if [[ "$pok" == "true" ]]; then
-      PORTALS_HEALTHY=$((PORTALS_HEALTHY + 1))
-    else
-      PORTALS_DOWN+=("${pname}(${code}:${pnote})")
-    fi
-
-    PORTALS_JSON="$(jq \
-      --arg name "$pname" \
-      --arg url "$purl" \
-      --argjson status_code "$((10#${code:-0}))" \
-      --argjson ok "$pok" \
-      --arg note "$pnote" \
-      '. + [{name: $name, url: $url, status_code: $status_code, ok: $ok, note: $note}]' \
-      <<<"$PORTALS_JSON")"
-  done
-}
 
 probe_all_portals
 if [[ "$RECONCILE" == "true" && "$PORTALS_HEALTHY" -lt 15 ]]; then
@@ -789,15 +820,7 @@ PF_OUT="python_venv_missing"
 PERF_MANIFEST="${DATA_ROOT}/manifests/paper_farm_live_performance_manifest.json"
 PERF_OK=false
 if [[ -n "$PY_BIN" ]]; then
-  PF_OUT="$(PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${REPO_ROOT}/src" "$PY_BIN" -c "
-from pathlib import Path
-from tier0_sota import engine, risk
-from tier0_sota.live import ALPACA_LANE_PROFILES, PAPER_ALPACA_ENDPOINT, IbkrPaperAdapter
-ibkr = IbkrPaperAdapter(Path('${DATA_ROOT}/manifests'))
-assert PAPER_ALPACA_ENDPOINT == 'https://paper-api.alpaca.markets'
-print('PREFLIGHT_OK', list(ALPACA_LANE_PROFILES.keys()), ibkr.connection_spec['port'], risk.MAX_STOP_LOSS_PCT)
-" 2>&1 || true)"
-  if grep -q 'PREFLIGHT_OK' <<<"$PF_OUT"; then
+  if PF_OUT=$(paper_farm_preflight "$PY_BIN" "$REPO_ROOT" "$DATA_ROOT/manifests" 2>&1); then
     PF_OK=true
   fi
 fi
@@ -815,8 +838,7 @@ fi
 # 12. OmniRoute local router (:20128)
 OMNI_OK=false
 OMNI_DETAIL="http://127.0.0.1:20128/api/health unreachable"
-OMNI_BODY="$(curl -sS -m 3 http://127.0.0.1:20128/api/health 2>/dev/null || true)"
-if jq -e '.status == "ok"' <<<"$OMNI_BODY" >/dev/null 2>&1; then
+if probe_omniroute; then
   OMNI_OK=true
   OMNI_DETAIL="health=ok url=http://127.0.0.1:20128/api/health"
 fi
