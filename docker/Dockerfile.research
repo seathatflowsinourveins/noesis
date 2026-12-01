@@ -7,7 +7,11 @@ LABEL org.opencontainers.image.title="tier0-sota-research" \
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl git libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
-    && git config --system --add safe.directory /workspace
+    && git config --system --add safe.directory /workspace \
+    && groupadd --gid 1000 sota \
+    && useradd --create-home --uid 1000 --gid 1000 sota \
+    && mkdir -p /opt/venv /workspace \
+    && chown 1000:1000 /opt/venv /workspace
 COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /usr/local/bin/uv
 
 WORKDIR /workspace
@@ -16,16 +20,15 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/workspace/src:/workspace"
 
-COPY pyproject.toml uv.lock ./
+COPY --chown=1000:1000 pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-group dev --no-install-project
+    uv sync --frozen --no-group dev --no-install-project \
+    && chown -R 1000:1000 /opt/venv
 
-COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-group dev \
-    && groupadd --gid 1000 sota \
-    && useradd --create-home --uid 1000 --gid 1000 sota \
-    && chown -R 1000:1000 /opt/venv /workspace
+USER sota
+COPY --chown=1000:1000 src ./src
+RUN --mount=type=cache,target=/tmp/uv-cache,uid=1000,gid=1000 \
+    UV_CACHE_DIR=/tmp/uv-cache uv sync --frozen --no-group dev
 
 ENV OMP_NUM_THREADS=4 \
     OPENBLAS_NUM_THREADS=4 \
@@ -38,5 +41,3 @@ ENV OMP_NUM_THREADS=4 \
     MLFLOW_DISABLE_AGENT_HINT=1
 
 HEALTHCHECK --interval=60s --timeout=5s --retries=3 CMD test -x /opt/venv/bin/python || exit 1
-
-USER sota

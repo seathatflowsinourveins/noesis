@@ -262,3 +262,214 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
                 check=False,
             )
             assert sc.returncode == 0, f"shellcheck failed:\n{sc.stdout}\n{sc.stderr}"
+
+
+def _parse_dockerfile_instructions(text: str) -> list[tuple[str, str]]:
+    """Collapse backslash continuations into (KEYWORD, body) Dockerfile instructions."""
+    instructions: list[tuple[str, str]] = []
+    buf: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not buf and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1].rstrip())
+            continue
+        buf.append(stripped)
+        joined = " ".join(part for part in buf if part)
+        buf.clear()
+        parts = joined.split(None, 1)
+        if parts:
+            instructions.append((parts[0].upper(), parts[1] if len(parts) > 1 else ""))
+    return instructions
+
+
+def _parse_service_env(text: str) -> dict[str, str]:
+    """Extract Environment=KEY=VALUE assignments from a systemd unit file."""
+    env_map: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Environment="):
+            assignment = stripped.removeprefix("Environment=").strip().strip('"')
+            if "=" in assignment:
+                key, val = assignment.split("=", 1)
+                env_map[key] = val
+    return env_map
+
+
+def test_dockerfile_research_eliminates_post_uv_sync_chown_copy_up() -> None:
+    """Dockerfile.research creates user 1000 before uv sync with zero post-sync chown copy-up."""
+    df_text = (REPO_ROOT / "docker" / "Dockerfile.research").read_text(encoding="utf-8")
+    instructions = _parse_dockerfile_instructions(df_text)
+
+    first_uv_sync_idx = next(
+        idx for idx, (kw, body) in enumerate(instructions) if kw == "RUN" and "uv sync" in body
+    )
+    user_create_idx = next(
+        idx
+        for idx, (kw, body) in enumerate(instructions)
+        if kw == "RUN" and "groupadd --gid 1000 sota" in body and "useradd" in body
+    )
+    assert user_create_idx < first_uv_sync_idx, (
+        "non-root user 1000:1000 must be created before the first uv sync layer"
+    )
+    assert "mkdir -p /opt/venv /workspace" in instructions[user_create_idx][1]
+    assert "chown 1000:1000 /opt/venv /workspace" in instructions[user_create_idx][1]
+
+    # No RUN instruction after the first uv sync may chown -R /opt/venv across layers.
+    for idx, (kw, body) in enumerate(instructions):
+        if idx > first_uv_sync_idx and kw == "RUN":
+            assert not re.search(r"\bchown\s+-R\b[^\n]*/opt/venv", body), (
+                f"post-uv-sync chown -R copy-up layer detected at instruction {idx}: {body}"
+            )
+
+    # Second uv sync (project install) runs under USER sota, preserving non-root runtime user.
+    uv_sync_indices = [
+        idx for idx, (kw, body) in enumerate(instructions) if kw == "RUN" and "uv sync" in body
+    ]
+    assert len(uv_sync_indices) == 2
+    second_uv_sync_idx = uv_sync_indices[1]
+    user_sota_indices = [
+        idx
+        for idx, (kw, body) in enumerate(instructions)
+        if kw == "USER" and body.strip() == "sota"
+    ]
+    assert user_sota_indices and user_sota_indices[0] < second_uv_sync_idx
+    assert all(
+        kw != "USER" or body.strip() == "sota" for kw, body in instructions[user_sota_indices[0] :]
+    )
+    assert 'PATH="/opt/venv/bin:$PATH"' in df_text
+    assert "UV_PROJECT_ENVIRONMENT=/opt/venv" in df_text
+    assert "HEALTHCHECK" in df_text
+
+
+def test_compose_files_enforce_log_rotation_and_bounded_workers() -> None:
+    """Compose stacks enforce json-file log rotation, bounded dagster threads, and shm_size."""
+    docker_dir = REPO_ROOT / "docker"
+    sota_raw = (docker_dir / "compose.sota.yml").read_text(encoding="utf-8")
+    sota_doc = yaml.safe_load(sota_raw)
+    services = sota_doc["services"]
+
+    for svc_name, svc in services.items():
+        logging_cfg = svc.get("logging")
+        assert isinstance(logging_cfg, dict), f"{svc_name} missing logging config"
+        assert logging_cfg.get("driver") == "json-file", svc_name
+        opts = logging_cfg.get("options", {})
+        assert opts.get("max-size") == "10m", svc_name
+        assert opts.get("max-file") == "3", svc_name
+
+    dagster = services["dagster-code-server"]
+    assert dagster["cpus"] == "2.0"
+    assert dagster.get("shm_size") == "512m"
+    cmd = [str(item) for item in dagster["command"]]
+    mw_idx = cmd.index("--max-workers")
+    assert cmd[mw_idx + 1] == "2"
+
+    dagster_env = dagster["environment"]
+    for key in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "RAYON_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "TOKIO_WORKER_THREADS",
+        "TIER0_DUCKDB_THREADS",
+    ):
+        assert str(dagster_env.get(key)) == "2", f"dagster-code-server {key} must be 2"
+
+    assert services["aideml-sandbox"].get("shm_size") == "512m"
+
+    # zensical mounts nested ext4 volumes under /workspace/site and /workspace/.cache;
+    # keep /workspace RW with explicit rationale so fresh clones do not fail mountpoint mkdir.
+    assert "${TIER0_REPO_ROOT:-..}:/workspace" in services["zensical"]["volumes"]
+    assert "Keep /workspace RW" in sota_raw
+
+    ibkr_doc = yaml.safe_load((docker_dir / "compose.ibkr-paper.yml").read_text(encoding="utf-8"))
+    ibkr_logging = ibkr_doc["services"]["ibkr-paper"].get("logging", {})
+    assert ibkr_logging.get("driver") == "json-file"
+    assert ibkr_logging.get("options", {}).get("max-size") == "10m"
+    assert ibkr_logging.get("options", {}).get("max-file") == "3"
+
+
+def test_wsl_cache_reclaim_uses_level1_pagecache_and_memavailable_guard() -> None:
+    """WSL cache reclaim drops pagecache only (level 1), preserves 9p dentries, and cleans /tmp."""
+    raw = (REPO_ROOT / "docker" / "systemd" / "tier0-wsl-cache-reclaim.service").read_bytes()
+    assert b"\r\n" not in raw
+    text = raw.decode("utf-8")
+
+    assert "echo 1 > /proc/sys/vm/drop_caches" in text
+    assert "echo 3 > /proc/sys/vm/drop_caches" not in text
+    assert "MemAvailable:" in text
+    assert "12582912" in text
+    assert "/tmp/tier0-merit-*" in text  # noqa: S108
+    assert "/tmp/rw*" in text  # noqa: S108
+    assert "-mmin -60" in text
+    assert "fuser -s" in text
+
+
+def test_workstation_guard_enforces_30m_pytest_orphan_venv_gc_and_168h_docker_prune() -> None:
+    """Workstation guard tightens pytest pruning, collects orphan venvs safely, and caps images."""
+    raw = (REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service").read_bytes()
+    assert b"\r\n" not in raw
+    text = raw.decode("utf-8")
+
+    assert '-name "pytest-[0-9]*" -mmin +30' in text
+    assert '-name "pytest-[0-9]*" -mmin +120' not in text
+    assert 'readlink -f "$$d/pytest-current"' in text
+
+    assert 'vroot="$$HOME/.cache/noesis-venvs"' in text
+    assert "[0-9a-f]{12}" in text
+    assert "/mnt/z/workspaces/noesis/" in text
+    assert "-mmin -60" in text
+    assert 'readlink -f "$$p/exe"' in text
+
+    assert 'docker image prune -af --filter "until=168h"' in text
+
+
+def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -> None:
+    """Non-live compute/UI systemd units align thread/DuckDB env vars to their cgroup quotas."""
+    systemd_dir = REPO_ROOT / "docker" / "systemd"
+    specs = {
+        "tier0-compounding-loop.service": ("4", "2GB", True),
+        "tier0-paper-farm-execution.service": ("2", "1GB", True),
+        "tier0-early-mover-compound.service": ("2", "512MB", True),
+        "tier0-duckdb-ui.service": ("2", "320MB", True),
+        "tier0-marimo-workbench.service": ("2", "512MB", False),
+    }
+    thread_keys = (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "RAYON_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "TOKIO_WORKER_THREADS",
+        "TIER0_DUCKDB_THREADS",
+    )
+
+    for unit_name, (threads, mem_limit, is_system_unit) in specs.items():
+        raw = (systemd_dir / unit_name).read_bytes()
+        assert b"\r\n" not in raw, unit_name
+        text = raw.decode("utf-8")
+        env_map = _parse_service_env(text)
+        exec_part = text.split("ExecStart=", 1)[1]
+
+        for key in thread_keys:
+            assert env_map.get(key) == threads, f"{unit_name} Environment {key} != {threads}"
+            assert f"{key}={threads}" in exec_part, (
+                f"{unit_name} ExecStart must re-export {key}={threads} after login profile"
+            )
+
+        assert env_map.get("TIER0_DUCKDB_MEMORY_LIMIT") == mem_limit, unit_name
+        assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_part
+        assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_part, unit_name
+        assert "/root" not in text, f"{unit_name} must never reference /root"
+        if is_system_unit:
+            assert "User=sota" in text, unit_name
+            assert "%h" not in text, f"system unit {unit_name} must not use %h (resolves to /root)"
+        else:
+            assert "User=" not in text, unit_name
+            assert env_map.get("DUCKDB_TEMP_DIRECTORY") == "%h/.cache/duckdb-tmp", unit_name
