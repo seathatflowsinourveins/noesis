@@ -134,6 +134,27 @@ tv_mcp_status() {
   printf '[PORTALS-OPENBB] '
   curl -fsS --max-time 3 http://127.0.0.1:6900/health 2>/dev/null || printf 'offline'
   printf '\n'
+  printf '[PORTALS-COCKPIT] FINOS=http://127.0.0.1:1420 OpenBB=http://127.0.0.1:6900 Chart=lightweight-charts@5 Role=signout-proof-primary\n'
+  local receipt_file="${TIER0_PACK_DIR}/tv_mcp_sync_receipt.json"
+  if [[ -f "$receipt_file" ]]; then
+    "$py" - "$receipt_file" <<'PY' || true
+import json, pathlib, sys
+d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+delta = d.get("watchlist_delta") or {}
+print(
+    f"[TV-MCP-RECEIPT] quota_deferred={bool(d.get('quota_deferred'))} "
+    f"pending_append={delta.get('pending_append_symbols_count', 'n/a')} "
+    f"cloud_synced={delta.get('cloud_synced_count', 'n/a')}/{delta.get('desired_count', 'n/a')}"
+)
+PY
+  fi
+}
+
+tv_pine_ci() {
+  (
+    cd "${TIER0_REPO_ROOT}"
+    just pine-ci
+  )
 }
 
 tv_watchlist_payload() {
@@ -1004,6 +1025,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     layout|tv-layout) tv_layout "$@" ;;
     watchlist-payload|tv-watchlist-payload) tv_watchlist_payload "$@" ;;
     mcp-status|tv-mcp-status) tv_mcp_status ;;
+    pine-ci|tv-pine-ci) tv_pine_ci ;;
     handles|tv-handles) tv_handles "$@" ;;
     sync-pine) tv_sync_pine "$@" ;;
     copy-omni) tv_copy_omni ;;
@@ -1026,7 +1048,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac

@@ -161,3 +161,30 @@ def test_h123_parity_script_and_manifest_lessons_compliant() -> None:
     anti_patterns = {item["anti_pattern"] for item in lessons if isinstance(item, dict)}
     assert "cosmetic_upstream_pine_imports_and_ad_hoc_scalp_triggers" in anti_patterns
     assert "custom_html_js_css_dashboards_outside_upstream_portals" in anti_patterns
+
+
+def test_spdx_license_firewall_excludes_pineforge_codegen() -> None:
+    """pineforge-codegen (PineForge Source License 1.2) stays firewalled & uninstalled."""
+    upstream = _load_upstream_map()
+    rules = upstream["rules"]
+    assert isinstance(rules, dict)
+    tv_fw = {
+        e["repo"]: e.get("license")
+        for e in rules.get("tv_ecosystem_firewall", [])
+        if isinstance(e, dict) and "repo" in e
+    }
+    assert tv_fw.get("pineforge-4pass/pineforge-codegen-oss") == "PineForge-Source-License-1.2"
+
+    sota_manifest = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    mf_rej = {
+        e["slug"]: e.get("decision")
+        for e in sota_manifest.get("rejected_frontier_candidates", [])
+        if isinstance(e, dict) and "slug" in e
+    }
+    assert mf_rej.get("pineforge-4pass/pineforge-codegen-oss") == "excluded_spdx_firewall"
+
+    for dep_file in ("pyproject.toml", "uv.lock"):
+        text = (REPO_ROOT / dep_file).read_text(encoding="utf-8").lower()
+        assert "pineforge-codegen" not in text, f"Non-OSI pineforge-codegen leaked into {dep_file}"

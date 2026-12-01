@@ -6483,6 +6483,53 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _norm_tv_cloud_symbol(raw_symbol: Any) -> str:
+    """Normalize EXCHANGE:TICKER strictly for TradingView cloud watchlist delta checks."""
+    text = str(raw_symbol or "").strip().upper()
+    if not text:
+        return ""
+    if ":" in text:
+        prefix, ticker = text.split(":", 1)
+        if prefix in {"BATS", "BZX", "BYX", "EDGX", "EDGA"}:
+            return f"CBOE:{ticker}"
+        return f"{prefix}:{ticker}"
+    return text
+
+
+def _compute_tv_cloud_watchlist_delta(
+    watchlist_payload: Mapping[str, Any],
+    cloud_watchlist: Mapping[str, Any] | None,
+    existing_receipt: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute missing cloud watchlist symbols (CBOE/BATS alias normalized, zero fabrication)."""
+    wl_section = watchlist_payload.get("watchlists")
+    wl_map: Mapping[str, Any] = wl_section if isinstance(wl_section, Mapping) else {}
+    raw_active = wl_map.get("active")
+    active_wl: Mapping[str, Any] = raw_active if isinstance(raw_active, Mapping) else {}
+    desired_raw = active_wl.get("symbols") or ()
+    desired_symbols = [str(s).strip().upper() for s in desired_raw if str(s).strip()]
+
+    cloud_wl: Mapping[str, Any] = cloud_watchlist if isinstance(cloud_watchlist, Mapping) else {}
+    cloud_raw = cloud_wl.get("symbols")
+    if cloud_raw is None and isinstance(existing_receipt, Mapping):
+        fallback_payload = existing_receipt.get("watchlist_sync_payload")
+        if isinstance(fallback_payload, Mapping):
+            cloud_raw = fallback_payload.get("symbols")
+    cloud_symbols_list = [str(s).strip().upper() for s in (cloud_raw or ()) if str(s).strip()]
+    cloud_norm_set = {_norm_tv_cloud_symbol(s) for s in cloud_symbols_list if s}
+    pending = [s for s in desired_symbols if _norm_tv_cloud_symbol(s) not in cloud_norm_set]
+    return {
+        "desired_count": len(desired_symbols),
+        "cloud_synced_count": (
+            len(cloud_symbols_list)
+            if cloud_symbols_list
+            else int(cloud_wl.get("symbol_count") or cloud_wl.get("synced_symbol_count") or 0)
+        ),
+        "pending_append_symbols": pending,
+        "pending_append_symbols_count": len(pending),
+    }
+
+
 def refresh_tv_mcp_sync_receipt(
     *,
     out_dir: Path,
@@ -6538,6 +6585,17 @@ def refresh_tv_mcp_sync_receipt(
                 merged_off["status"] = cld_off["status"]
             if cld_off.get("verbatim_error"):
                 merged_off["verbatim_error"] = cld_off["verbatim_error"]
+        off_status_upper = str(merged_off.get("status") or "").upper()
+        off_err_upper = str(merged_off.get("verbatim_error") or "").upper()
+        off_quota_deferred = (
+            "QUOTA_EXCEEDED" in off_status_upper
+            or "QUOTA_EXHAUSTED" in off_status_upper
+            or "TOOL_QUOTA_EXCEEDED" in off_err_upper
+        )
+        if off_quota_deferred:
+            merged_off["quota_deferred"] = True
+            if off_status_upper in {"SYNCED", "SYNCED_LIVE_VERIFIED"}:
+                merged_off["status"] = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
         refreshed["official_tv_mcp"] = merged_off
 
     raw_rec_pine = existing_receipt.get("pinescript_reference_mcp")
@@ -6582,6 +6640,39 @@ def refresh_tv_mcp_sync_receipt(
     ):
         if carry_key not in refreshed and cloud_manifest.get(carry_key) is not None:
             refreshed[carry_key] = cloud_manifest[carry_key]
+
+    raw_cw = refreshed.get("cloud_watchlist")
+    cw_map: dict[str, Any] = dict(raw_cw) if isinstance(raw_cw, Mapping) else {}
+    raw_off_final = refreshed.get("official_tv_mcp")
+    off_final: Mapping[str, Any] = raw_off_final if isinstance(raw_off_final, Mapping) else {}
+    quota_deferred = bool(
+        off_final.get("quota_deferred")
+        or "QUOTA_EXCEEDED" in str(off_final.get("status") or "").upper()
+        or "QUOTA_EXHAUSTED" in str(off_final.get("status") or "").upper()
+        or "TOOL_QUOTA_EXCEEDED" in str(off_final.get("verbatim_error") or "").upper()
+        or "QUOTA_EXCEEDED" in str(cw_map.get("status") or "").upper()
+        or "TOOL_QUOTA_EXCEEDED" in str(cw_map.get("append_error_code") or "").upper()
+    )
+    if cw_map and (
+        "QUOTA_EXCEEDED" in str(cw_map.get("status") or "").upper()
+        or "TOOL_QUOTA_EXCEEDED" in str(cw_map.get("append_error_code") or "").upper()
+    ):
+        cw_map["quota_deferred"] = True
+        if str(cw_map.get("status") or "").upper() in {"SYNCED", "SYNCED_LIVE_VERIFIED"}:
+            cw_map["status"] = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
+        refreshed["cloud_watchlist"] = cw_map
+    refreshed["quota_deferred"] = quota_deferred
+    refreshed["watchlist_delta"] = _compute_tv_cloud_watchlist_delta(
+        watchlist_payload,
+        cw_map,
+        existing_receipt=refreshed,
+    )
+    refreshed["primary_signout_proof_cockpit"] = {
+        "finos_workspace": "http://127.0.0.1:1420",
+        "openbb_backend": "http://127.0.0.1:6900",
+        "chart_engine": "tradingview/lightweight-charts@5",
+        "tv_role": "secondary_overlay_and_screener_alerts",
+    }
 
     refreshed["local_mcp_parity"] = _detect_local_mcp_parity(merged_pine)
     wl_section = watchlist_payload.get("watchlists")

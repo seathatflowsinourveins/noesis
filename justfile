@@ -249,6 +249,21 @@ tv-e2e:
     {{uv_run}} ty check src/tier0_sota/tv tests/test_tv_automation.py
     {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_automation.py
 
+# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference (offline-first, online uvx fallback for GitHub CI) + zero-self-invention pytest gates. pineforge-codegen (PineForge Source License 1.2, non-OSI) is firewalled and never installed.
+[unix]
+pine-ci:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    resolver='import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'
+    fn_json="$(uvx --offline --from pinescript-mcp==0.7.7 python -c "$resolver" 2>/dev/null || uvx --from pinescript-mcp==0.7.7 python -c "$resolver")"
+    test -f "$fn_json"
+    TIER0_PINE_V6_FUNCTIONS_JSON="$fn_json" {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py
+
+# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference + zero-self-invention pytest gates (pineforge-codegen firewalled: non-OSI PineForge Source License 1.2)
+[windows]
+pine-ci:
+    $resolver = 'import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'; $fnJson = (uvx --offline --from pinescript-mcp==0.7.7 python -c $resolver 2>$null); if ($LASTEXITCODE -ne 0 -or -not $fnJson) { $fnJson = (uvx --from pinescript-mcp==0.7.7 python -c $resolver) }; if (-not (Test-Path -LiteralPath $fnJson)) { throw 'pinescript-mcp==0.7.7 pine_v6_functions.json not found' }; $env:TIER0_PINE_V6_FUNCTIONS_JSON = $fnJson; {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py; exit $LASTEXITCODE
+
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [positional-arguments]
 [unix]

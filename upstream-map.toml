@@ -68,6 +68,11 @@ spdx_license_firewall = [
 ]
 tv_ecosystem_firewall = [
   { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Proprietary TradingView Advanced Charts license (non-OSI; examples repo MIT glue only); use tradingview/lightweight-charts Apache-2.0" },
+  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use; use MIT paulieb89/pinescript-mcp==0.7.7 + official https://mcp.tradingview.com/mcp" },
+  { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo with undocumented TradingView scraping" },
+  { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo using banned CDP browser control" },
+  { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "AGPL-3.0 network-viral runtime overlapping NautilusTrader v2 and lightweight-charts" },
+  { repo = "TreborNamor/TradingView-Machine-Learning-GUI", license = "MIT", reason = "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer" },
   { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate; use official https://mcp.tradingview.com/mcp, strict MIT paulieb89/pinescript-mcp, or reference-only trugurpala/pinescriptv6" },
   { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm; use official https://mcp.tradingview.com/mcp or strict MIT paulieb89/pinescript-mcp" },
   { repo = "tradingview-pine-seeds/docs", license = "Platform-ToU-Deprecated", reason = "Suspended by TradingView for new repos and EOD daily-only; unsuitable for 24/5 intraday extreme movers" },
@@ -541,7 +546,8 @@ nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0
 nautechsystems_watches = ["nautechsystems/nautilus_agents (LGPL-3.0, off hot path)", "nautechsystems/nautilus_engineering (LGPL-3.0)"]
 nautechsystems_excluded = ["nautechsystems/nautilus_ibapi (archived)", "nautechsystems/nautilus_experiments (archived)"]
 tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/TechnicalRating/3", "STD;VWAP"]
-pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0)"]
+pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0, optional isolated dev only)"]
+tradingview_study_references = ["longsurf-ai/openchart (MIT, lightweight-charts v5 architecture reference)", "TradingSignalBot/tradingview-strategies (MIT, modular Pine v6 library pattern)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
 off_repo_paper_plugins = ["tradingview-sota-mcp", "alpaca-sota-mcp"]
 repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 6 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json)"
