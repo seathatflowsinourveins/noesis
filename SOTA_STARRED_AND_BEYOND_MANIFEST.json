@@ -323,6 +323,8 @@
         "anchore/syft",
         "koalaman/shellcheck",
         "zizmorcore/zizmor",
+        "rhysd/actionlint",
+        "ossf/scorecard-action",
         "github/codeql",
         "dependabot/dependabot-core",
         "snyk/agent-scan (admitted offline CLI just agent-scan)"
@@ -330,6 +332,7 @@
       "duplicate_winner_prohibition": "Enforced mechanically in scripts/sync_manifest.py::validate_clean_sota_harness() across ALL [layers.L0..L10] (intra_layer_duplicate_winners == [] and cross_layer_duplicate_winners == [])",
       "artifacts": [
         ".github/workflows/",
+        "SECURITY.md",
         "justfile",
         ".pre-commit-config.yaml",
         "sgconfig.yml",
@@ -1842,6 +1845,8 @@
         "prek (10/10)",
         "gitleaks",
         "zizmor",
+        "actionlint",
+        "OpenSSF Scorecard",
         "trivy (vuln/secret/misconfig + just license-audit fs/rootfs SPDX wired into just security over installed venv wheels)",
         "syft",
         "shellcheck",

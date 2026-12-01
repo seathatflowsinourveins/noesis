@@ -314,6 +314,10 @@ prek-run:
 gitleaks:
     gitleaks detect --no-git --source . --config .gitleaks.toml --no-banner
 
+# Lint every GitHub Actions workflow.
+actionlint:
+    actionlint
+
 # Audit the GitHub Actions setup with zizmor (offline, pedantic): workflows, dependabot.yml, hooks
 zizmor:
     zizmor --offline --persona=pedantic .
@@ -3700,21 +3704,21 @@ open-orca-wsl *args:
     fi
     echo "OPEN_ORCA_WSL_OK=1 pid=${gui_pid} profile=${gui_profile} serve=127.0.0.1:6768"
 
-# Run the five fast gates in parallel, then the selected tests.
+# Run the six fast gates in parallel, then the selected tests.
 [parallel]
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
-check-fast *args: fmt-check lint typecheck ast z3
+check-fast *args: fmt-check lint typecheck ast z3 actionlint
     just test "$@"
 
-# Run the five fast gates in parallel, then the selected tests.
+# Run the six fast gates in parallel, then the selected tests.
 [parallel]
 [positional-arguments]
 [script("pwsh", "-NoProfile", "-File")]
 [extension(".ps1")]
 [windows]
-check-fast *args: fmt-check lint typecheck ast z3
+check-fast *args: fmt-check lint typecheck ast z3 actionlint
     just test @args
     exit $LASTEXITCODE
 
@@ -3725,7 +3729,7 @@ check:
     set -euo pipefail
     tmp_dir="$(mktemp -d)"
     trap 'rm -rf "$tmp_dir"' EXIT
-    gates=(fmt-check lint typecheck deptry ast manifest-check z3 mcp-smoke gitleaks)
+    gates=(fmt-check lint typecheck deptry ast manifest-check z3 mcp-smoke gitleaks actionlint)
     pids=()
     for g in "${gates[@]}"; do
       just "$g" >"$tmp_dir/$g.log" 2>&1 &
@@ -3750,6 +3754,6 @@ check:
 # Run complete local SOTA verification suite (parallel read-only gates -> docs-build -> single full pytest)
 [windows]
 check:
-    $ErrorActionPreference = 'Stop'; $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('noesis-just-check-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null; try { $gates = @('fmt-check', 'lint', 'typecheck', 'deptry', 'ast', 'manifest-check', 'z3', 'mcp-smoke', 'gitleaks'); $procs = @(foreach ($g in $gates) { $outF = Join-Path $tmpDir ($g + '.out.log'); $errF = Join-Path $tmpDir ($g + '.err.log'); $p = Start-Process -FilePath 'just' -ArgumentList @($g) -NoNewWindow -PassThru -RedirectStandardOutput $outF -RedirectStandardError $errF; $null = $p.Handle; [pscustomobject]@{ Name = $g; Proc = $p; Out = $outF; Err = $errF } }); $failed = $false; foreach ($item in $procs) { $item.Proc.WaitForExit(); if ($item.Proc.ExitCode -ne 0) { Write-Error ('=== FAILED GATE: ' + $item.Name + ' ===') -ErrorAction Continue; if (Test-Path -LiteralPath $item.Out) { Get-Content -LiteralPath $item.Out }; if (Test-Path -LiteralPath $item.Err) { Get-Content -LiteralPath $item.Err }; $failed = $true } }; if ($failed) { exit 1 }; Write-Host ('[OK] parallel static/security/smoke gates (' + $gates.Count + '/' + $gates.Count + ')') } finally { if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } }
+    $ErrorActionPreference = 'Stop'; $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('noesis-just-check-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null; try { $gates = @('fmt-check', 'lint', 'typecheck', 'deptry', 'ast', 'manifest-check', 'z3', 'mcp-smoke', 'gitleaks', 'actionlint'); $procs = @(foreach ($g in $gates) { $outF = Join-Path $tmpDir ($g + '.out.log'); $errF = Join-Path $tmpDir ($g + '.err.log'); $p = Start-Process -FilePath 'just' -ArgumentList @($g) -NoNewWindow -PassThru -RedirectStandardOutput $outF -RedirectStandardError $errF; $null = $p.Handle; [pscustomobject]@{ Name = $g; Proc = $p; Out = $outF; Err = $errF } }); $failed = $false; foreach ($item in $procs) { $item.Proc.WaitForExit(); if ($item.Proc.ExitCode -ne 0) { Write-Error ('=== FAILED GATE: ' + $item.Name + ' ===') -ErrorAction Continue; if (Test-Path -LiteralPath $item.Out) { Get-Content -LiteralPath $item.Out }; if (Test-Path -LiteralPath $item.Err) { Get-Content -LiteralPath $item.Err }; $failed = $true } }; if ($failed) { exit 1 }; Write-Host ('[OK] parallel static/security/smoke gates (' + $gates.Count + '/' + $gates.Count + ')') } finally { if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } }
     just docs-build
     just test

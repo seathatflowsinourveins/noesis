@@ -16,8 +16,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: noesis-ci-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: noesis-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
 
@@ -26,6 +26,33 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
+  actionlint:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint from mise.lock
+        uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        with:
+          version: 2026.11.14
+          install_args: --locked actionlint
+          cache: false
+
+      - name: Lint all GitHub Actions workflows
+        run: actionlint
+
   sota-quality-and-safety-gate:
     name: Quality, AST, Formal Risk & Manifest Gate
     runs-on: ubuntu-latest

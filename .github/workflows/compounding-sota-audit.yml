@@ -62,8 +62,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: noesis-compounding-sota-audit-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  group: noesis-compounding-sota-audit-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
 

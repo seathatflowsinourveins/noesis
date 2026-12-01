@@ -158,7 +158,7 @@ rejected_overlaps = ["mkdocs", "mkdocs-material", "wandb", "clearml", "neptune",
 
 [layers.L7]
 name = "Static Quality, AST, Formal SMT, Fuzzing & Supply-Chain Security"
-winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "codeql", "dependabot", "snyk/agent-scan"]
+winners = ["ruff", "ty", "ast-grep", "gitleaks", "hypothesis", "pytest", "pytest-xdist", "reviewdog", "prek", "z3-solver", "crosshair", "mutmut", "deptry", "trivy", "syft", "shellcheck", "zizmor", "actionlint", "ossf/scorecard-action", "codeql", "dependabot", "snyk/agent-scan"]
 rejected_overlaps = ["black", "isort", "flake8", "bandit", "mypy", "pyright", "osv-scanner", "pre-commit", "semgrep", "cosmic-ray"]
 
 [layers.L8]
@@ -190,6 +190,19 @@ how = "install"
 upstream = "nautilus_trader"
 feature = "Package entrypoint"
 why = "Expose clean-room package metadata"
+
+[files.".github/workflows/scorecard.yml"]
+how = "integrate"
+upstream = "ossf/scorecard-action"
+secondary_upstreams = ["step-security/harden-runner", "github/codeql-action"]
+feature = "Publish OpenSSF Scorecard results and upload SARIF to GitHub code scanning"
+why = "Track supply-chain security checks on the default branch"
+
+[files."SECURITY.md"]
+how = "integrate"
+upstream = "github/docs"
+feature = "GitHub private vulnerability reporting"
+why = "Give researchers a private reporting channel and define the scope of the repository's security policy"
 
 [files."src/tier0_sota/risk.py"]
 how = "own-logic"
