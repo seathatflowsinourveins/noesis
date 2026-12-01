@@ -396,7 +396,7 @@ why = "Replaces ad-hoc Python infinite sleep loops with native OS systemd timer 
 how = "integrate"
 upstream = "systemd"
 secondary_upstreams = ["fnox", "alpaca-py"]
-feature = "Manually installed Tier-1 live supervisor launched from the verified frozen release with autonomous entries disabled"
+feature = "Manually installed live supervisor launched from the verified frozen release; launch flags pin the live E2E stage (1-share scanner entries, tier-3 autonomous entries off)"
 why = "Uses native systemd restart and cgroup limits; production sync does not install live execution units"
 
 [files."docker/systemd/tier0-paper-farm-execution.service"]

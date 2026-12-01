@@ -1360,6 +1360,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert len(up_calls) == 2, calls_a
     for c in up_calls:
         assert "HOST=demo.example.ts.net SHORT=demo IP=100.64.0.9" in c, c
+    assert not any(" rm -sf " in c for c in calls_a), calls_a
     assert any("--force-recreate tearsheets" in c for c in calls_a), calls_a
     assert not any("dagster-code-server" in c for c in calls_a), calls_a
     assert "systemctl restart tier0-paper-farm-execution.service" in calls_a
@@ -1759,6 +1760,41 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert res_e8_settled.returncode == 0, res_e8_settled.stdout + res_e8_settled.stderr
     calls_e8_settled = log_file.read_text(encoding="utf-8").splitlines()
     assert "systemctl restart tier0-duckdb-ui.service" not in calls_e8_settled, calls_e8_settled
+
+    # Scenario F: docker/Caddyfile change triggers `compose_up_wait --force-recreate tearsheets`;
+    # when attempt 1 fails, `docker compose ... rm -sf tearsheets` runs before attempt 2 succeeds.
+    (seed / "docker" / "Caddyfile").write_text("# v3\n", encoding="utf-8")
+    git(seed, "add", ".")
+    git(seed, "commit", "-m", "caddyfile force-recreate rm -sf retry")
+    git(seed, "push", "origin", "main")
+
+    log_file.write_text("", encoding="utf-8")
+    fail_count_file.write_text("1\n", encoding="utf-8")
+    need_reload_file.write_text("no\n", encoding="utf-8")
+    show_rc_file.write_text("0\n", encoding="utf-8")
+    restart_fail_file.write_text("0\n", encoding="utf-8")
+    res_f = subprocess.run(
+        [bash_exe, str(fixture_script)],
+        env=env_e,
+        capture_output=True,
+        text=True,
+    )
+    assert res_f.returncode == 0, res_f.stdout + res_f.stderr
+    assert "PROD_SYNC_OK=1" in res_f.stdout
+    assert "[RETRY] docker compose up attempt 1/5 failed" in res_f.stderr
+    calls_f = log_file.read_text(encoding="utf-8").splitlines()
+    tearsheets_up_indices = [
+        idx
+        for idx, c in enumerate(calls_f)
+        if "--profile alerting up -d --wait --wait-timeout 90 --force-recreate tearsheets" in c
+    ]
+    tearsheets_rm_indices = [
+        idx for idx, c in enumerate(calls_f) if "--profile alerting rm -sf tearsheets" in c
+    ]
+    assert len(tearsheets_up_indices) == 2, calls_f
+    assert len(tearsheets_rm_indices) == 1, calls_f
+    assert tearsheets_up_indices[0] < tearsheets_rm_indices[0] < tearsheets_up_indices[1], calls_f
+    assert "HOST=demo.example.ts.net SHORT=demo IP=100.64.0.9" in calls_f[tearsheets_rm_indices[0]]
 
 
 def test_guard_exec_mode_systemd_verify_and_cockpit_automation(tmp_path: Path) -> None:
