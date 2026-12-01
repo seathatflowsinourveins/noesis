@@ -521,7 +521,7 @@ def test_philosophy_and_agents_encode_decision_quality_under_scarcity() -> None:
         "docs/adr/ADR-*.md",
         EXPECTED_RISK_SHA256,
         "live_execution_enabled=False",
-        "paper_only=True",
+        "live E2E stage: scanner entries 1 share, sizing flags off",
         "unprotected_shares_count == 0",
         "just check",
         "prek run --all-files",

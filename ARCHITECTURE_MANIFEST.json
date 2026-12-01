@@ -1294,6 +1294,7 @@
     "tests/test_live_runner_modes.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
+    "tests/test_live_unit_flags.py",
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
