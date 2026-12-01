@@ -100,6 +100,16 @@ READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
         "--allowed-mcp-server-names",
         "codebase-memory,nautilus-engine,xerj",
     ),
+    "agy_review": (
+        "agy",
+        "--mode",
+        "plan",
+        "--sandbox",
+        "--model",
+        "gemini-pro-orchestrator-neon",
+        "--output-format",
+        "text",
+    ),
     "orca_status": ("orca-ide", "status", "--json"),
 }
 REQUIRED_PROTECT_MAIN_CONTEXTS: tuple[str, ...] = (
@@ -123,6 +133,11 @@ REQUIRED_LIFECYCLE_RECIPES: tuple[str, ...] = (
     "codex-ultrafast",
     "codex-parallel-ultrafast",
     "orca-codex-parallel",
+    "review-agy",
+    "agy-neon",
+    "agy-parallel",
+    "agy-plugin-validate",
+    "agy-acp",
     "sota-frameworks-audit",
 )
 REQUIRED_CORE_SKILLS: tuple[str, ...] = (
@@ -176,6 +191,11 @@ def _probe_user_scope_harnesses(
                 home / ".pi" / "agent" / "extensions" / "orca-agent-status.ts"
             ).is_file(),
             "agy_hooks_json": (home / ".gemini" / "config" / "hooks.json").is_file(),
+            "agy_cli_settings_json": (
+                home / ".gemini" / "antigravity-cli" / "settings.json"
+            ).is_file(),
+            "agy_skills_json": (home / ".gemini" / "config" / "skills.json").is_file(),
+            "agy_mcp_config_json": (home / ".gemini" / "config" / "mcp_config.json").is_file(),
         },
     }
 
@@ -449,6 +469,115 @@ def probe_omp_mcp_portability(
     }
 
 
+_NEON_ORCHESTRATOR_MODEL_ALIASES: frozenset[str] = frozenset(
+    {"gemini-pro-orchestrator-neon", "Orchestrator (Neon)"}
+)
+
+
+def _extract_orchestrator_role_model(raw_role: Any) -> str:
+    """Extract normalized model name from AGY CLI `orchestrator.{planner,executor}`."""
+    if isinstance(raw_role, str):
+        return raw_role.strip()
+    if isinstance(raw_role, Mapping):
+        return str(raw_role.get("model") or "").strip()
+    return ""
+
+
+def probe_agy_cli_parity(
+    home_dir: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+    *,
+    agy_probe: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inspect non-secret AGY CLI Neon Orchestrator settings, skills, hooks & CLI version.
+
+    Never reads `~/.gemini/config/config.json` or any credential/OAuth store.
+    """
+    home = home_dir or Path.home()
+    cli_probe = dict(agy_probe) if agy_probe is not None else _probe_cli_version("agy")
+    settings_path = home / ".gemini" / "antigravity-cli" / "settings.json"
+    skills_json_path = home / ".gemini" / "config" / "skills.json"
+    hooks_json_path = home / ".gemini" / "config" / "hooks.json"
+    repo_skills_path = repo_root / ".agents" / "skills.json"
+
+    settings_present = settings_path.is_file()
+    settings_valid = False
+    model = ""
+    agent_mode = ""
+    enable_terminal_sandbox: bool | None = None
+    planner_model = ""
+    executor_model = ""
+    drift_reasons: list[str] = []
+
+    if not settings_present:
+        drift_reasons.append("agy_cli_settings_missing")
+    else:
+        try:
+            raw_doc = json.loads(settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw_doc = None
+        if not isinstance(raw_doc, Mapping):
+            drift_reasons.append("agy_cli_settings_invalid_json")
+        else:
+            settings_valid = True
+            model = str(raw_doc.get("model") or "").strip()
+            agent_mode = str(raw_doc.get("agentMode") or "").strip()
+            raw_sandbox = raw_doc.get("enableTerminalSandbox")
+            enable_terminal_sandbox = raw_sandbox if isinstance(raw_sandbox, bool) else None
+            orch = _as_mapping(raw_doc.get("orchestrator"))
+            planner_model = _extract_orchestrator_role_model(orch.get("planner"))
+            executor_model = _extract_orchestrator_role_model(orch.get("executor"))
+
+            if model not in _NEON_ORCHESTRATOR_MODEL_ALIASES:
+                drift_reasons.append(f"agy_cli_model_drift:{model or 'unset'}")
+            dual_model_ok = bool(
+                planner_model and executor_model and planner_model.lower() != executor_model.lower()
+            )
+            if not dual_model_ok:
+                drift_reasons.append("agy_orchestrator_planner_executor_not_distinct")
+            if enable_terminal_sandbox is not True:
+                drift_reasons.append("agy_cli_sandbox_disabled")
+            if agent_mode not in ("", "auto", "plan", "accept-edits"):
+                drift_reasons.append(f"agy_cli_agent_mode_invalid:{agent_mode}")
+
+    user_skills_present = skills_json_path.is_file()
+    user_hooks_present = hooks_json_path.is_file()
+    repo_skills_ok = False
+    if repo_skills_path.is_file():
+        try:
+            rdoc = json.loads(repo_skills_path.read_text(encoding="utf-8"))
+            entries = rdoc.get("entries") if isinstance(rdoc, Mapping) else None
+            repo_skills_ok = isinstance(entries, list) and any(
+                isinstance(e, Mapping) and e.get("path") == ".claude/skills" for e in entries
+            )
+        except (OSError, json.JSONDecodeError):
+            repo_skills_ok = False
+
+    neon_model_ok = model in _NEON_ORCHESTRATOR_MODEL_ALIASES
+    dual_model_distinct = bool(
+        planner_model and executor_model and planner_model.lower() != executor_model.lower()
+    )
+    parity_ok = len(drift_reasons) == 0
+    return {
+        "installed": bool(cli_probe.get("installed")),
+        "version": cli_probe.get("version"),
+        "settings_present": settings_present,
+        "settings_valid": settings_valid,
+        "model": model or None,
+        "neon_model_ok": neon_model_ok,
+        "planner_model": planner_model or None,
+        "executor_model": executor_model or None,
+        "dual_model_distinct": dual_model_distinct,
+        "sandbox_enabled": enable_terminal_sandbox is True,
+        "agent_mode": agent_mode or "default",
+        "user_skills_json_present": user_skills_present,
+        "user_hooks_json_present": user_hooks_present,
+        "repo_agents_skills_ok": repo_skills_ok,
+        "parity_ok": parity_ok,
+        "drift": ";".join(drift_reasons) if drift_reasons else None,
+    }
+
+
 def run_repo_parity_audit(
     repo_root: Path = REPO_ROOT,
     *,
@@ -586,8 +715,22 @@ def run_repo_parity_audit(
         checks["generated_runtime_copies"] = {"ok": False, "error": str(exc)}
         errors.append(f"generated_agent_error:{exc}")
 
-    # 7. Research opt-in MCP profile & read-only review recipes present (Codex, Pi, Gemini, Claude)
+    # 7. Research opt-in MCP profile & read-only review recipes (Codex, Pi, Gemini, AGY, Claude)
     research_mcp_path = repo_root / ".claude" / "mcp-lanes" / "research-plugins.mcp.json"
+    agy_skills_path = repo_root / ".agents" / "skills.json"
+    agy_skills_config_ok = False
+    if agy_skills_path.is_file():
+        try:
+            agy_skills_doc = json.loads(agy_skills_path.read_text(encoding="utf-8"))
+            agy_entries = (
+                agy_skills_doc.get("entries") if isinstance(agy_skills_doc, Mapping) else None
+            )
+            agy_skills_config_ok = isinstance(agy_entries, list) and any(
+                isinstance(entry, Mapping) and entry.get("path") == ".claude/skills"
+                for entry in agy_entries
+            )
+        except (OSError, json.JSONDecodeError):
+            agy_skills_config_ok = False
     justfile_path = repo_root / "justfile"
     just_txt = justfile_path.read_text(encoding="utf-8") if justfile_path.is_file() else ""
     codex_surface_ok = (
@@ -601,19 +744,28 @@ def run_repo_parity_audit(
         and "--approval-mode plan" in just_txt
         and "--allowed-mcp-server-names" in just_txt
     )
+    agy_surface_ok = (
+        "review-agy" in just_txt
+        and "--mode plan --sandbox" in just_txt
+        and "gemini-pro-orchestrator-neon" in just_txt
+    )
     surface_ok = (
         research_mcp_path.is_file()
+        and agy_skills_config_ok
         and codex_surface_ok
         and pi_surface_ok
         and gemini_surface_ok
+        and agy_surface_ok
         and "claude-lane-research" in just_txt
     )
     checks["cross_runtime_surfaces"] = {
         "ok": surface_ok,
         "research_plugins_mcp_present": research_mcp_path.is_file(),
+        "agy_skills_config_ok": agy_skills_config_ok,
         "codex_review_surface_ok": codex_surface_ok,
         "pi_review_surface_ok": pi_surface_ok,
         "gemini_review_surface_ok": gemini_surface_ok,
+        "agy_review_surface_ok": agy_surface_ok,
         "read_only_command_profiles": {
             key: list(cmd) for key, cmd in READ_ONLY_COMMAND_PROFILES.items()
         },
@@ -744,6 +896,7 @@ def run_convergence_audit(
             "xerj_parity": {"skipped": True},
             "pi_project_trust": {"skipped": True},
             "omp_mcp_portability": {"skipped": True},
+            "agy_cli_parity": {"skipped": True},
             "runtimes": {},
             "lifecycle_clis": {},
             "user_scope_harnesses": {"skipped": True},
@@ -753,6 +906,7 @@ def run_convergence_audit(
         xerj_parity = probe_xerj_version_parity(repo_root)
         pi_trust = probe_pi_project_trust(repo_root)
         omp_mcp = probe_omp_mcp_portability()
+        agy_cli_parity = probe_agy_cli_parity(repo_root=repo_root)
         drift_items: list[str] = []
         if xerj_parity.get("drift"):
             drift_items.append(str(xerj_parity["drift"]))
@@ -760,6 +914,8 @@ def run_convergence_audit(
             drift_items.append(str(pi_trust["drift"]))
         if omp_mcp.get("drift"):
             drift_items.append(str(omp_mcp["drift"]))
+        if agy_cli_parity.get("drift"):
+            drift_items.append(str(agy_cli_parity["drift"]))
         host_probes = {
             "mode": "live",
             "orca": _probe_orca_runtime(),
@@ -767,6 +923,7 @@ def run_convergence_audit(
             "xerj_parity": xerj_parity,
             "pi_project_trust": pi_trust,
             "omp_mcp_portability": omp_mcp,
+            "agy_cli_parity": agy_cli_parity,
             "runtimes": {
                 name: _probe_cli_version(name)
                 for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy", "xerj")
@@ -832,6 +989,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
     xerj = _as_mapping(raw_hosts.get("xerj_parity"))
     pi_trust = _as_mapping(raw_hosts.get("pi_project_trust"))
     omp_mcp = _as_mapping(raw_hosts.get("omp_mcp_portability"))
+    agy_parity = _as_mapping(raw_hosts.get("agy_cli_parity"))
     drift_items = raw_hosts.get("drift_items")
     drift_count = (
         len(drift_items)
@@ -859,6 +1017,7 @@ def _build_cli_json_summary(report: Mapping[str, Any], *, offline: bool) -> dict
             "xerj_parity_ok": bool(xerj.get("parity_ok")) if not offline else None,
             "pi_parity_ok": bool(pi_trust.get("parity_ok")) if not offline else None,
             "omp_parity_ok": bool(omp_mcp.get("parity_ok")) if not offline else None,
+            "agy_parity_ok": bool(agy_parity.get("parity_ok")) if not offline else None,
         },
     }
 

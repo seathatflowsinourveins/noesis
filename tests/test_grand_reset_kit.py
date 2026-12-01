@@ -1787,6 +1787,21 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
     for name in spine:
         assert (REPO_ROOT / ".claude" / "skills" / name / "SKILL.md").is_file(), name
 
+    # Both 01_wsl_bootstrap.sh and 02_runtimes_agy_orca_setup.ps1 provision
+    # ~/.gemini/antigravity-cli/settings.json with Orchestrator (Neon) defaults
+    # without ever touching the AGY Desktop config store.
+    ps1_02 = (reset_dir / "02_runtimes_agy_orca_setup.ps1").read_text(encoding="utf-8")
+    for text in (bootstrap, ps1_02):
+        assert "antigravity-cli" in text
+        assert "settings.json" in text
+        assert "gemini-pro-orchestrator-neon" in text
+        assert "gemini-4-neon" in text
+        assert "gemini-4-hydrogen" in text
+        assert ".gemini/config/config.json" not in text
+        assert ".gemini\\config\\config.json" not in text
+        assert "config/config.json" not in text
+        assert 'Join-Path $AgyConfigDir "config.json"' not in text
+
 
 def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Path) -> None:
     """Verify 9/9 multi-runtime worker parity (historical test name preserved for ADR bindings)."""
@@ -1892,14 +1907,9 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
     assert parity["omp_agents"] == "9/9"
     assert parity["generated_from_claude_source"] is True
     assert parity["paper_gatekeeper_read_only_enforced"] is True
-    assert set(parity["paper_gatekeeper_enforcement"].keys()) == {
-        "claude",
-        "codex",
-        "opencode",
-        "omp",
-        "pi",
-        "gemini",
-    }
+    gk_keys = set(parity["paper_gatekeeper_enforcement"].keys())
+    expected_base_gk = {"claude", "codex", "opencode", "omp", "pi", "gemini"}
+    assert expected_base_gk <= gk_keys <= (expected_base_gk | {"antigravity"})
 
     # Weakening OpenCode paper-gatekeeper (including adding bash=allow) must fail closed.
     weakened_oc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))

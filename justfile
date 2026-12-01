@@ -2465,6 +2465,89 @@ review-gemini prompt *args:
         ).returncode
     )
 
+# Run a mechanically read-only Antigravity (`agy` 1.5.20) Orchestrator (Neon) conformance review (`--mode plan --sandbox`, ADR-0033)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+review-agy prompt *args:
+    if [[ "$#" -lt 1 || -z "$1" ]]; then
+      echo "review-agy FAIL: prompt is required" >&2
+      exit 2
+    fi
+    prompt="$1"
+    shift 1
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-skip-permissions|--dangerously-skip-permissions=*|--mode|--mode=*|auto|accept-edits|--sandbox=false|--sandbox=0|--allow-non-workspace-access|--allow-non-workspace-access=*|--settings|--settings=*|-p|-p=*|--print|--print=*|--prompt|--prompt=*|-i|--prompt-interactive|--prompt-interactive=*)
+          echo "review-agy FAIL: refusing non-read-only or prompt-override arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    exec agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}' --output-format text "-p=$prompt" "$@"
+
+# Run a mechanically read-only Antigravity (`agy` 1.5.20) Orchestrator (Neon) conformance review (`--mode plan --sandbox`, ADR-0033)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+review-agy prompt *args:
+    import pathlib, shutil, subprocess, sys
+    exe = shutil.which("agy.exe") or shutil.which("agy")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    if len(sys.argv) < 2 or not sys.argv[1]:
+        raise SystemExit("review-agy FAIL: prompt is required")
+    prompt, *extra = sys.argv[1:]
+    forbidden_exact = {
+        "--dangerously-skip-permissions",
+        "--mode",
+        "auto",
+        "accept-edits",
+        "--sandbox=false",
+        "--sandbox=0",
+        "--allow-non-workspace-access",
+        "--settings",
+        "-p",
+        "--print",
+        "--prompt",
+        "-i",
+        "--prompt-interactive",
+    }
+    forbidden_prefixes = (
+        "--dangerously-skip-permissions=",
+        "--mode=",
+        "--allow-non-workspace-access=",
+        "--settings=",
+        "-p=",
+        "--print=",
+        "--prompt=",
+        "--prompt-interactive=",
+    )
+    for arg in extra:
+        if arg in forbidden_exact or arg.startswith(forbidden_prefixes):
+            raise SystemExit(
+                f"review-agy FAIL: refusing non-read-only or prompt-override arg {arg!r} (ADR-0033)"
+            )
+    raise SystemExit(
+        subprocess.run(
+            [
+                exe,
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--model",
+                "gemini-pro-orchestrator-neon",
+                "--settings",
+                '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
+                "--output-format",
+                "text",
+                f"-p={prompt}",
+                *extra,
+            ],
+            check=False,
+        ).returncode
+    )
+
 # Run a named canonical OpenCode V2 worker role (`opencode run --agent`, ADR-0033)
 [unix]
 [positional-arguments]
@@ -2658,7 +2741,7 @@ stack-submit:
     fi
     exec git-spice stack submit --fill
 
-# Run full 6-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
+# Run full 7-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini, Antigravity) + reviewdog
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -2700,6 +2783,7 @@ pr-review-full base="origin/main":
     launch opencode bash -c 'just opencode-agent paper-gatekeeper "$2" >"$1/opencode.md" 2>"$1/opencode.log"' _ "$out" "$prompt"
     launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
     launch gemini bash -c 'just review-gemini "$2" >"$1/gemini.md" 2>"$1/gemini.log"' _ "$out" "$prompt"
+    launch agy bash -c 'just review-agy "$2" >"$1/agy.md" 2>"$1/agy.log"' _ "$out" "$prompt"
     launch reviewdog bash -c 'ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "$1/ruff.rdjson" 2>"$1/ruff.log" && cat "$1/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff $2 --" >"$1/reviewdog.log" 2>&1' _ "$out" "$base_sha"
     rc=0
     for i in "${!pids[@]}"; do
@@ -3190,6 +3274,195 @@ codex-parallel-ultrafast spec_dir effort="high" max_batch="4" sandbox="read-only
     done
     exit "$rc"
 
+# Launch headless Antigravity (`agy` 1.5.20) Orchestrator (Neon) sandboxed worker (`gemini-pro-orchestrator-neon`, ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+agy-neon prompt effort="xhigh" *args:
+    if [[ "$#" -lt 1 || -z "$1" ]]; then
+      echo "agy-neon FAIL: prompt is required" >&2
+      exit 2
+    fi
+    prompt="$1"
+    effort="${2:-xhigh}"
+    case "$effort" in
+      low|medium|high|xhigh) ;;
+      *)
+        echo "agy-neon FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
+        exit 2
+        ;;
+    esac
+    if [[ "$#" -ge 2 ]]; then shift 2; else shift 1; fi
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-skip-permissions|--dangerously-skip-permissions=*|--sandbox=false|--sandbox=0|--allow-non-workspace-access|--allow-non-workspace-access=*|-p|-p=*|--print|--print=*|--prompt|--prompt=*)
+          echo "agy-neon FAIL: refusing forbidden bypass/sandbox-disable/prompt-override arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-neon FAIL: agy CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "agy-neon FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "agy-neon FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    set +e
+    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
+    port_rc=$?
+    set -e
+    if [[ "$port_rc" -eq 0 ]]; then
+      echo "agy-neon FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    elif [[ "$port_rc" -gt 1 ]]; then
+      echo "agy-neon FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    orch_settings="{\"orchestrator\":{\"planner\":\"gemini-4-neon-${effort}\",\"executor\":\"gemini-4-hydrogen-high\"}}"
+    exec agy --mode auto --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format text "-p=$prompt" "$@"
+
+# Launch bounded 1..8 batch parallel Antigravity (`agy` 1.5.20) Orchestrator (Neon) workers over *.md specs (ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
+    if [[ "$#" -lt 1 || -z "$1" ]]; then
+      echo "agy-parallel FAIL: spec_dir is required" >&2
+      exit 2
+    fi
+    spec_dir="$1"
+    effort="${2:-high}"
+    max_batch="${3:-4}"
+    mode="${4:-plan}"
+    case "$effort" in
+      low|medium|high|xhigh) ;;
+      *) echo "agy-parallel FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2; exit 2 ;;
+    esac
+    if [[ ! "$max_batch" =~ ^[1-8]$ ]]; then
+      echo "agy-parallel FAIL: max_batch must be 1..8 (got '$max_batch')" >&2
+      exit 2
+    fi
+    case "$mode" in
+      plan|auto|accept-edits) ;;
+      *) echo "agy-parallel FAIL: invalid mode '$mode' (expected plan|auto|accept-edits)" >&2; exit 2 ;;
+    esac
+    if [[ ! -d "$spec_dir" ]]; then
+      echo "agy-parallel FAIL: spec_dir not found: $spec_dir" >&2
+      exit 2
+    fi
+    shopt -s nullglob
+    specs=("$spec_dir"/*.md)
+    shopt -u nullglob
+    if [[ "${#specs[@]}" -eq 0 ]]; then
+      echo "agy-parallel FAIL: no *.md spec files found in $spec_dir" >&2
+      exit 2
+    fi
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-parallel FAIL: agy CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "agy-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "agy-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    set +e
+    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
+    port_rc=$?
+    set -e
+    if [[ "$port_rc" -eq 0 ]]; then
+      echo "agy-parallel FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    elif [[ "$port_rc" -gt 1 ]]; then
+      echo "agy-parallel FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    orch_settings="{\"orchestrator\":{\"planner\":\"gemini-4-neon-${effort}\",\"executor\":\"gemini-4-hydrogen-high\"}}"
+    umask 077
+    out_dir="$(mktemp -d "${TMPDIR:-/tmp}/agy-parallel.XXXXXXXX")"
+    chmod 700 "$out_dir"
+    echo "AGY Neon parallel artifacts: $out_dir"
+    rc=0
+    idx=0
+    total="${#specs[@]}"
+    while [[ "$idx" -lt "$total" ]]; do
+      pids=()
+      names=()
+      batch_end=$((idx + max_batch))
+      if [[ "$batch_end" -gt "$total" ]]; then batch_end="$total"; fi
+      while [[ "$idx" -lt "$batch_end" ]]; do
+        spec_file="${specs[$idx]}"
+        base_name="$(basename "$spec_file" .md | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
+        wname="agy-${idx}-${base_name:-worker}"
+        names+=("$wname")
+        spec_prompt="$(cat "$spec_file")"
+        if [[ -z "$spec_prompt" ]]; then
+          echo "agy-parallel FAIL: empty spec file $spec_file" >&2
+          exit 2
+        fi
+        agy --mode "$mode" --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format text "-p=$spec_prompt" >"$out_dir/${wname}.md" 2>"$out_dir/${wname}.log" &
+        pids+=("$!")
+        idx=$((idx + 1))
+      done
+      for i in "${!pids[@]}"; do
+        wname="${names[$i]}"
+        s=0
+        wait "${pids[$i]}" || s=$?
+        echo "=== ${wname} exit=${s} ==="
+        if [[ -s "$out_dir/${wname}.md" ]]; then
+          cat "$out_dir/${wname}.md"
+        else
+          tail -n 30 "$out_dir/${wname}.log" 2>/dev/null || true
+        fi
+        if [[ "$s" -ne 0 ]]; then
+          rc=1
+        fi
+      done
+    done
+    exit "$rc"
+
+# Strictly validate an Antigravity (`agy` 1.5.20) plugin directory/manifest/marketplace JSON
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+agy-plugin-validate target=".":
+    target="${1:-.}"
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-plugin-validate FAIL: agy CLI not found on PATH" >&2
+      exit 127
+    fi
+    exec agy plugin validate "$target" --strict --json
+
+# Start sandboxed per-session Antigravity (`agy` 1.5.20) ACP stdio JSON-RPC server
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+agy-acp *args:
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-skip-permissions|--dangerously-skip-permissions=*|--sandbox=false|--sandbox=0)
+          echo "agy-acp FAIL: refusing forbidden bypass/sandbox-disable arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-acp FAIL: agy CLI not found on PATH" >&2
+      exit 127
+    fi
+    exec agy acp --stdio --sandbox --process-per-session "$@"
+
 # Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex Ultrafast, OMX 0.22.29, OMC 5.8.9 & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -3219,7 +3492,13 @@ sota-frameworks-audit:
     set -e
     omc_ver="$(omc --version)"
     omc_routing_json="$(omc doctor --team-routing --json)"
-    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" {{uv_run}} python -c '
+    set +e
+    agy_ver="$(agy --version 2>/dev/null)"
+    agy_ver_rc=$?
+    agy_plugins_json="$(agy plugin list --json 2>/dev/null)"
+    agy_plugins_rc=$?
+    set -e
+    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" AGY_VER="$agy_ver" AGY_VER_RC="$agy_ver_rc" AGY_PLUGINS_JSON="$agy_plugins_json" AGY_PLUGINS_RC="$agy_plugins_rc" {{uv_run}} python -c '
     import json, os, pathlib, re, sys
     home = pathlib.Path.home()
     orca = json.loads(os.environ["ORCA_STATUS_JSON"]).get("result", {})
@@ -3242,6 +3521,48 @@ sota-frameworks-audit:
         skill_counts[label] = len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
     omx_doc_rc = int(os.environ["OMX_DOC_RC"])
     omx_doc_match = re.search(r"Results:\s*([^\n]+)", os.environ["OMX_DOC_OUT"])
+    agy_ver_rc = int(os.environ["AGY_VER_RC"])
+    agy_plugins_rc = int(os.environ["AGY_PLUGINS_RC"])
+    agy_plugins_raw = os.environ.get("AGY_PLUGINS_JSON", "").strip()
+    agy_plugins_count = None
+    if agy_plugins_rc == 0 and agy_plugins_raw:
+        try:
+            parsed_plugins = json.loads(agy_plugins_raw)
+            if isinstance(parsed_plugins, list):
+                agy_plugins_count = len(parsed_plugins)
+            elif isinstance(parsed_plugins, dict) and isinstance(parsed_plugins.get("plugins"), list):
+                agy_plugins_count = len(parsed_plugins["plugins"])
+        except json.JSONDecodeError:
+            agy_plugins_count = None
+    agy_cli_settings_path = home / ".gemini/antigravity-cli/settings.json"
+    agy_settings_present = agy_cli_settings_path.is_file()
+    agy_settings_valid = False
+    agy_model = None
+    agy_planner_model = None
+    agy_executor_model = None
+    agy_distinct_dual_models = False
+    if agy_settings_present:
+        try:
+            agy_doc = json.loads(agy_cli_settings_path.read_text(encoding="utf-8"))
+            if isinstance(agy_doc, dict):
+                agy_settings_valid = True
+                agy_model = agy_doc.get("model")
+                orch = agy_doc.get("orchestrator") if isinstance(agy_doc.get("orchestrator"), dict) else {}
+                raw_planner = orch.get("planner")
+                raw_executor = orch.get("executor")
+                agy_planner_model = raw_planner.get("model") if isinstance(raw_planner, dict) else raw_planner
+                agy_executor_model = raw_executor.get("model") if isinstance(raw_executor, dict) else raw_executor
+                p_norm = str(agy_planner_model or "").strip().lower()
+                e_norm = str(agy_executor_model or "").strip().lower()
+                agy_distinct_dual_models = bool(p_norm and e_norm and p_norm != e_norm)
+        except (OSError, json.JSONDecodeError):
+            agy_settings_valid = False
+    agy_user_configs = {
+        "skills_json": (home / ".gemini/config/skills.json").is_file(),
+        "mcp_config_json": (home / ".gemini/config/mcp_config.json").is_file(),
+        "hooks_json": (home / ".gemini/config/hooks.json").is_file(),
+    }
+    agy_repo_skills_present = pathlib.Path(".agents/skills.json").is_file()
     errors = []
     if orca.get("runtime", {}).get("state") != "ready":
         errors.append("orca_runtime_not_ready")
@@ -3254,6 +3575,10 @@ sota-frameworks-audit:
         errors.append(f"omc_team_routing_missing:{missing_cli}")
     if skill_counts["repo_claude_skills"] == 0:
         errors.append("repo_claude_skills_empty")
+    if not agy_repo_skills_present:
+        errors.append("agy_repo_skills_json_missing")
+    if agy_settings_present and not agy_settings_valid:
+        errors.append("agy_cli_settings_invalid_json")
     out = {
         "ok": not errors,
         "orca": {"appVersion": orca.get("runtime", {}).get("appVersion"), "state": orca.get("runtime", {}).get("state")},
@@ -3266,6 +3591,19 @@ sota-frameworks-audit:
             "agents_total": len(omx_list.get("agents", [])),
         },
         "omc": {"version": os.environ["OMC_VER"].strip(), "routing_missing": omc_route.get("missing", [])},
+        "agy": {
+            "version": os.environ.get("AGY_VER", "").strip() if agy_ver_rc == 0 else None,
+            "plugin_list_rc": agy_plugins_rc,
+            "plugins_count": agy_plugins_count,
+            "cli_settings_present": agy_settings_present,
+            "model": agy_model,
+            "model_is_neon": agy_model in ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            "planner_model": agy_planner_model,
+            "executor_model": agy_executor_model,
+            "distinct_dual_models": agy_distinct_dual_models,
+            "user_configs_present": agy_user_configs,
+            "repo_agents_skills_json_present": agy_repo_skills_present,
+        },
         "skills": skill_counts,
         "omx_plugin_cache_present": (home / ".codex/plugins/cache/oh-my-codex-local").is_dir(),
         "errors": errors,

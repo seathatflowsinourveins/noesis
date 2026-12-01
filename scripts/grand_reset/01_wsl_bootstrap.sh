@@ -17,7 +17,7 @@ for port in 4001 7496 8798 8796; do
 done
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory (/mnt/z/noesis, /mnt/z/workspaces/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, provision ~/.pi/agent/mcp.json from $REPO_ROOT/.pi/mcp.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
+  echo "[DRY-RUN] Would ensure $HOME/.config/fnox (chmod 700), retire legacy lane env wrapper, ensure ${WORKSPACES_ROOT} + git safe.directory (/mnt/z/noesis, /mnt/z/workspaces/*), write ext4 ~/.config/environment.d/99-tier0-sota-runtime.conf, migrate V1 ~/.config/opencode/opencode.json to V2, sync zero-copy WSL2 ~/.gemini/config/skills.json, provision ~/.gemini/antigravity-cli/settings.json (Orchestrator Neon, preserving user keys), provision ~/.pi/agent/mcp.json from $REPO_ROOT/.pi/mcp.json, align canonical PATH order, and sync uv Python 3.13 venv at ${UV_PROJECT_ENVIRONMENT:-$HOME/noesis/.venv} from $REPO_ROOT"
   exit 0
 fi
 
@@ -166,6 +166,36 @@ if oc_path.is_file():
             tmp_oc = oc_path.with_name(f"{oc_path.name}.tmp")
             tmp_oc.write_text(json.dumps(v2_doc, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp_oc, oc_path)
+
+# Idempotently provision ~/.gemini/antigravity-cli/settings.json with Orchestrator (Neon) defaults
+# while preserving existing user keys (never touching AGY Desktop config store).
+agy_cli_dir = home / ".gemini" / "antigravity-cli"
+agy_cli_dir.mkdir(parents=True, exist_ok=True)
+agy_cli_settings_path = agy_cli_dir / "settings.json"
+agy_cli_doc: dict[str, object] = {}
+if agy_cli_settings_path.is_file():
+    try:
+        loaded_agy = json.loads(agy_cli_settings_path.read_text(encoding="utf-8"))
+        if isinstance(loaded_agy, dict):
+            agy_cli_doc = loaded_agy
+    except (OSError, json.JSONDecodeError):
+        ts = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+        shutil.copy2(
+            agy_cli_settings_path,
+            agy_cli_settings_path.with_name(f"{agy_cli_settings_path.name}.bak-invalid-{ts}"),
+        )
+agy_cli_doc["model"] = "gemini-pro-orchestrator-neon"
+agy_cli_doc["agentMode"] = "auto"
+agy_cli_doc["enableTerminalSandbox"] = True
+agy_cli_doc["allowNonWorkspaceAccess"] = False
+existing_orch = agy_cli_doc.get("orchestrator")
+orch_doc: dict[str, object] = dict(existing_orch) if isinstance(existing_orch, dict) else {}
+orch_doc["planner"] = "gemini-4-neon-xhigh"
+orch_doc["executor"] = "gemini-4-hydrogen-high"
+agy_cli_doc["orchestrator"] = orch_doc
+tmp_agy = agy_cli_settings_path.with_name(f"{agy_cli_settings_path.name}.tmp")
+tmp_agy.write_text(json.dumps(agy_cli_doc, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp_agy, agy_cli_settings_path)
 
 start_marker = "# >>> noesis env >>>"
 end_marker = "# <<< noesis env <<<"

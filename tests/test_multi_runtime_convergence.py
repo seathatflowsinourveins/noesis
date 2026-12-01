@@ -59,10 +59,13 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert report["checks"]["cross_runtime_surfaces"]["codex_review_surface_ok"] is True
     assert report["checks"]["cross_runtime_surfaces"]["pi_review_surface_ok"] is True
     assert report["checks"]["cross_runtime_surfaces"]["gemini_review_surface_ok"] is True
+    assert report["checks"]["cross_runtime_surfaces"]["agy_review_surface_ok"] is True
+    assert report["checks"]["cross_runtime_surfaces"]["agy_skills_config_ok"] is True
     assert out_file.is_file()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["ok"] is True
     assert written["host_probes"]["omp_mcp_portability"] == {"skipped": True}
+    assert written["host_probes"]["agy_cli_parity"] == {"skipped": True}
 
 
 def test_convergence_runner_detects_live_port_and_agent_drift(tmp_path: pathlib.Path) -> None:
@@ -86,6 +89,7 @@ def test_convergence_runner_detects_live_port_and_agent_drift(tmp_path: pathlib.
         "src/tier0_sota/risk.py",
         ".claude/settings.json",
         ".claude/mcp-lanes/research-plugins.mcp.json",
+        ".agents/skills.json",
         ".codex/config.toml",
         ".gemini/settings.json",
         ".pi/mcp.json",
@@ -474,6 +478,7 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
         "src/tier0_sota/risk.py",
         ".claude/settings.json",
         ".claude/mcp-lanes/research-plugins.mcp.json",
+        ".agents/skills.json",
         ".codex/config.toml",
         ".gemini/settings.json",
         ".pi/mcp.json",
@@ -566,3 +571,112 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     a7 = conv_mod.run_repo_parity_audit(tmp_path)
     assert a7["ok"] is False
     assert a7["checks"]["github_governance_and_cli_lifecycle"]["orca_yaml_ok"] is False
+    orca_path.write_text(orca_orig, encoding="utf-8")
+
+    # 5. Missing review-agy surface fails closed.
+    jf_path.write_text(jf_orig.replace("review-agy", "review-removed"), encoding="utf-8")
+    a8 = conv_mod.run_repo_parity_audit(tmp_path)
+    assert a8["ok"] is False
+    assert a8["checks"]["cross_runtime_surfaces"]["agy_review_surface_ok"] is False
+    assert "review-agy" in a8["checks"]["github_governance_and_cli_lifecycle"]["missing_recipes"]
+
+
+def test_probe_agy_cli_parity(tmp_path: pathlib.Path) -> None:
+    """Verify non-secret AGY CLI parity probe across missing/drifted/collapsed/Neon states."""
+    repo_dir = tmp_path / "repo"
+    (repo_dir / ".agents").mkdir(parents=True)
+    (repo_dir / ".agents" / "skills.json").write_text(
+        json.dumps({"entries": [{"path": ".claude/skills"}]}),
+        encoding="utf-8",
+    )
+    fake_agy = {"installed": True, "path": "/usr/local/bin/agy", "version": "1.5.20"}
+
+    # 1. Missing settings.json
+    home_missing = tmp_path / "home_missing"
+    home_missing.mkdir()
+    missing_res = conv_mod.probe_agy_cli_parity(
+        home_dir=home_missing, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert missing_res["settings_present"] is False
+    assert missing_res["parity_ok"] is False
+    assert missing_res["drift"] == "agy_cli_settings_missing"
+
+    # 2. Wrong model
+    home_wrong = tmp_path / "home_wrong"
+    (home_wrong / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_wrong / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-4-carbon-high",
+                "agentMode": "auto",
+                "enableTerminalSandbox": True,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-hydrogen-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    wrong_res = conv_mod.probe_agy_cli_parity(
+        home_dir=home_wrong, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert wrong_res["parity_ok"] is False
+    assert wrong_res["neon_model_ok"] is False
+    assert "agy_cli_model_drift:gemini-4-carbon-high" in str(wrong_res["drift"])
+
+    # 3. Collapsed planner == executor
+    home_collapsed = tmp_path / "home_collapsed"
+    (home_collapsed / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_collapsed / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "agentMode": "auto",
+                "enableTerminalSandbox": True,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-neon-xhigh",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    collapsed_res = conv_mod.probe_agy_cli_parity(
+        home_dir=home_collapsed, repo_root=repo_dir, agy_probe=fake_agy
+    )
+    assert collapsed_res["parity_ok"] is False
+    assert collapsed_res["dual_model_distinct"] is False
+    assert "agy_orchestrator_planner_executor_not_distinct" in str(collapsed_res["drift"])
+
+    # 4. Valid Neon Orchestrator default
+    home_ok = tmp_path / "home_ok"
+    (home_ok / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    (home_ok / ".gemini" / "config").mkdir(parents=True)
+    (home_ok / ".gemini" / "config" / "skills.json").write_text(
+        json.dumps({"entries": [{"path": "/mnt/z/noesis/.claude/skills"}]}),
+        encoding="utf-8",
+    )
+    (home_ok / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "agentMode": "auto",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-hydrogen-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_res = conv_mod.probe_agy_cli_parity(home_dir=home_ok, repo_root=repo_dir, agy_probe=fake_agy)
+    assert ok_res["parity_ok"] is True
+    assert ok_res["drift"] is None
+    assert ok_res["neon_model_ok"] is True
+    assert ok_res["dual_model_distinct"] is True
+    assert ok_res["sandbox_enabled"] is True
+    assert ok_res["user_skills_json_present"] is True
+    assert ok_res["repo_agents_skills_ok"] is True

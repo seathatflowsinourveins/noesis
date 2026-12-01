@@ -936,6 +936,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         "codex-review out prompt *args:",
         "review-pi prompt *args:",
         "review-gemini prompt *args:",
+        "review-agy prompt *args:",
         "opencode-agent role prompt *args:",
         "omp-review prompt *args:",
     ):
@@ -943,13 +944,13 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     assert "alias review-codex := codex-review" in just_text
     assert '[script("uv", "run", "--no-sync", "python")]' in just_text
     assert '[script("bash", "-euo", "pipefail")]' in just_text
-    # Ensure zero shell string interpolation of user parameters in the 10 cross-runtime recipes.
+    # Ensure zero shell string interpolation of user parameters in the 12 cross-runtime recipes.
     section_start = just_text.index(
         "# Run a read-only cross-family OpenAI Codex conformance review"
     )
     section_end = just_text.index("# Run Dual-Flywheel compounding self-reflection")
     recipes_block = just_text[section_start:section_end]
-    assert recipes_block.count("[positional-arguments]") == 10
+    assert recipes_block.count("[positional-arguments]") == 12
     for forbidden_interp in ("{{out}}", "{{prompt}}", "{{role}}", "{{args}}"):
         assert forbidden_interp not in recipes_block, (
             f"Forbidden string interpolation {forbidden_interp} in cross-runtime just recipes"
@@ -971,7 +972,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         'pathlib.Path(os.environ["TIER0_STUB_OUT"]).write_text('
         'json.dumps({"argv": sys.argv[1:], "stdin": stdin_data, **extra}), encoding="utf-8")\n'
     )
-    for cli_name in ("codex", "opencode", "omp", "pi", "gemini", "claude"):
+    for cli_name in ("codex", "opencode", "omp", "pi", "gemini", "agy", "claude"):
         stub_path = stub_dir / cli_name
         stub_path.write_text(stub_code, encoding="utf-8")
         stub_path.chmod(0o755)
@@ -990,12 +991,13 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     win_isolated_env["PATH"] = stub_dir.as_posix()
     win_isolated_env["TIER0_STUB_OUT"] = capture_file.as_posix()
 
-    # Extract all 5 [windows] Python recipe bodies directly from justfile.
+    # Extract all 6 [windows] Python recipe bodies directly from justfile.
     win_bodies: dict[str, str] = {}
     for sig, key in (
         ("codex-review out prompt *args:", "codex-review"),
         ("review-pi prompt *args:", "review-pi"),
         ("review-gemini prompt *args:", "review-gemini"),
+        ("review-agy prompt *args:", "review-agy"),
         ("opencode-agent role prompt *args:", "opencode-agent"),
         ("omp-review prompt *args:", "omp-review"),
     ):
@@ -1009,11 +1011,12 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         assert m is not None, f"Missing [windows] Python recipe body for {key}"
         win_bodies[key] = textwrap.dedent(m.group(1))
 
-    # Verify fail-closed refusal of .cmd/.bat shims on all 5 [windows] recipes (zero host PATH).
+    # Verify fail-closed refusal of .cmd/.bat shims on all 6 [windows] recipes (zero host PATH).
     for recipe_key, cli_name, sample_args in (
         ("codex-review", "codex", [out_path, "--help"]),
         ("review-pi", "pi", ["--help"]),
         ("review-gemini", "gemini", ["--help"]),
+        ("review-agy", "agy", ["--help"]),
         ("opencode-agent", "opencode", ["paper-gatekeeper", "--help"]),
         ("omp-review", "omp", ["--help"]),
     ):
@@ -1117,6 +1120,24 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             ],
             "stdin": prompt,
         }
+        win_agy = _run_win_recipe("review-agy", "agy", [prompt, "--output-format", "json"])
+        assert win_agy == {
+            "argv": [
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--model",
+                "gemini-pro-orchestrator-neon",
+                "--settings",
+                '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
+                "--output-format",
+                "text",
+                f"-p={prompt}",
+                "--output-format",
+                "json",
+            ],
+            "stdin": "",
+        }
         win_oc = _run_win_recipe("opencode-agent", "opencode", ["paper-gatekeeper", prompt])
         assert win_oc["argv"] == [
             "run",
@@ -1141,6 +1162,24 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
             ],
             "stdin": prompt,
         }
+
+    # Verify review-agy [windows] refuses non-read-only overrides.
+    for bad_arg in (
+        "--dangerously-skip-permissions",
+        "--mode",
+        "auto",
+        "accept-edits",
+        "--sandbox=false",
+    ):
+        win_refused = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", win_bodies["review-agy"], "audit", bad_arg],
+            env=win_isolated_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert win_refused.returncode != 0
+        assert "refusing non-read-only" in win_refused.stderr
 
     just_bin = shutil.which("just")
     if just_bin is None or os.name == "nt":
@@ -1242,6 +1281,32 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
                 "gemini-3-pro",
             ],
             "stdin": prompt,
+        }
+
+        subprocess.run(  # noqa: S603
+            [just_bin, "review-agy", prompt, "--output-format", "json"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert json.loads(capture_file.read_text(encoding="utf-8")) == {
+            "argv": [
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--model",
+                "gemini-pro-orchestrator-neon",
+                "--settings",
+                '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
+                "--output-format",
+                "text",
+                f"-p={prompt}",
+                "--output-format",
+                "json",
+            ],
+            "stdin": "",
         }
 
         subprocess.run(  # noqa: S603
@@ -1758,3 +1823,183 @@ def test_ultrafast_runtime_worker_just_recipes(tmp_path: pathlib.Path) -> None:
     )
     assert omc_missing_peer.returncode == 127
     assert "claude CLI not found on PATH" in omc_missing_peer.stderr
+
+
+def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
+    """Verify agy-neon, agy-parallel, agy-plugin-validate, agy-acp, pr-review-full & audit."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    for sig in (
+        'agy-neon prompt effort="xhigh" *args:',
+        'agy-parallel spec_dir effort="high" max_batch="4" mode="plan":',
+        'agy-plugin-validate target=".":',
+        "agy-acp *args:",
+    ):
+        assert sig in just_text, f"Missing recipe signature {sig}"
+
+    assert "just review-agy" in just_text
+    assert "agy plugin list --json" in just_text
+    assert "antigravity-cli/settings.json" in just_text
+    assert ".agents/skills.json" in just_text
+
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    stub_dir = tmp_path / "agy-stubs"
+    stub_dir.mkdir()
+    calls_file = tmp_path / "agy_calls.jsonl"
+    agy_stub = stub_dir / "agy"
+    agy_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        'rec = {"argv": sys.argv[1:], "maxprocs": os.environ.get("TIER0_PYTEST_MAXPROCESSES")}\n'
+        'with pathlib.Path(os.environ["TIER0_AGY_LOG"]).open("a", encoding="utf-8") as fh:\n'
+        '    fh.write(json.dumps(rec) + "\\n")\n',
+        encoding="utf-8",
+    )
+    agy_stub.chmod(0o755)
+
+    ss_stub = stub_dir / "ss"
+    ss_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ -n "${TIER0_FAKE_SS_FILE:-}" ]]; then cat "$TIER0_FAKE_SS_FILE"; fi\n',
+        encoding="utf-8",
+    )
+    ss_stub.chmod(0o755)
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TIER0_PYTEST_MAXPROCESSES", "BASH_ENV", "TIER0_FAKE_SS_FILE"}
+    }
+    env["PATH"] = f"{stub_dir.as_posix()}{os.pathsep}{env.get('PATH', '')}"
+    env["TIER0_AGY_LOG"] = calls_file.as_posix()
+
+    def _pop_agy_calls() -> list[dict[str, object]]:
+        if not calls_file.exists():
+            return []
+        lines = calls_file.read_text(encoding="utf-8").splitlines()
+        calls_file.unlink()
+        return [json.loads(line) for line in lines if line.strip()]
+
+    # review-agy refuses unsafe overrides on Unix.
+    for bad_arg in ("--dangerously-skip-permissions", "--mode", "auto", "accept-edits"):
+        bad = subprocess.run(  # noqa: S603
+            [just_bin, "review-agy", "audit", bad_arg],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode == 2
+        assert "refusing non-read-only" in bad.stderr
+    assert _pop_agy_calls() == []
+
+    # agy-neon runs sandboxed Orchestrator (Neon) with effort mapped into planner settings.
+    hostile = """Audit $HOME `id` ; --flag-like"""
+    subprocess.run(  # noqa: S603
+        [just_bin, "agy-neon", hostile, "xhigh"],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_agy_calls() == [
+        {
+            "argv": [
+                "--mode",
+                "auto",
+                "--sandbox",
+                "--model",
+                "gemini-pro-orchestrator-neon",
+                "--settings",
+                '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
+                "--output-format",
+                "text",
+                f"-p={hostile}",
+            ],
+            "maxprocs": "4",
+        }
+    ]
+
+    # agy-neon rejects bypass flags and live ports.
+    bad_neon = subprocess.run(  # noqa: S603
+        [just_bin, "agy-neon", "hello", "high", "--dangerously-skip-permissions"],
+        cwd=REPO_ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_neon.returncode == 2
+    assert "refusing forbidden" in bad_neon.stderr
+
+    fake_ss = tmp_path / "ss_live.txt"
+    fake_ss.write_text("LISTEN 0 128 127.0.0.1:4001 0.0.0.0:*\n", encoding="utf-8")
+    live_env = dict(env, TIER0_FAKE_SS_FILE=fake_ss.as_posix())
+    blocked_neon = subprocess.run(  # noqa: S603
+        [just_bin, "agy-neon", "hello"],
+        cwd=REPO_ROOT,
+        env=live_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert blocked_neon.returncode == 1
+    assert "4001/7496/8798/8796/9223" in blocked_neon.stderr
+
+    # agy-parallel fans out over *.md specs in bounded batches.
+    specs_dir = tmp_path / "specs"
+    specs_dir.mkdir()
+    (specs_dir / "01.md").write_text("- Check task 1", encoding="utf-8")
+    (specs_dir / "02.md").write_text("Check task 2", encoding="utf-8")
+    subprocess.run(  # noqa: S603
+        [just_bin, "agy-parallel", str(specs_dir), "high", "2", "plan"],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    par_calls = _pop_agy_calls()
+    assert len(par_calls) == 2
+    prompts = sorted(str(c["argv"][-1]) for c in par_calls)  # type: ignore[index]
+    assert prompts == ["-p=- Check task 1", "-p=Check task 2"]
+
+    # agy-plugin-validate and agy-acp pass exact upstream flags.
+    subprocess.run(  # noqa: S603
+        [just_bin, "agy-plugin-validate", str(specs_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_agy_calls() == [
+        {"argv": ["plugin", "validate", str(specs_dir), "--strict", "--json"], "maxprocs": None}
+    ]
+
+    subprocess.run(  # noqa: S603
+        [just_bin, "agy-acp", "--add-dir", str(specs_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _pop_agy_calls() == [
+        {
+            "argv": [
+                "acp",
+                "--stdio",
+                "--sandbox",
+                "--process-per-session",
+                "--add-dir",
+                str(specs_dir),
+            ],
+            "maxprocs": None,
+        }
+    ]
