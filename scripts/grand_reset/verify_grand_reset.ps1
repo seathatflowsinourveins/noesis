@@ -62,7 +62,7 @@ function Invoke-GateTool([string]$Tool, [string[]]$Arguments, [switch]$Capture) 
 function Test-DiskZWslConfig([string]$Path) {
     $config = @{}
     $section = ''
-    foreach ($record in Read-WslConfigRecords @(Get-Content -LiteralPath $Path -ErrorAction Stop)) {
+    foreach ($record in Read-WslConfigRecords @(Read-WslConfigLines $Path)) {
         $line = $record.Lines[0]
         if ($line -match '^\s*\[([a-z][a-z0-9]*)\]\s*(?:#.*)?$') { $section = $Matches[1]; continue }
         if ($line -match '^\s*\[') { return $false }
@@ -78,8 +78,8 @@ function Test-DiskZWslConfig([string]$Path) {
         $config["$owner.$key"] = $record.Value
     }
     return (
-        $config['wsl2.processors'] -match '^[1-9]\d*$' -and $config['wsl2.memory'] -match '^[1-9]\d*GB$' -and
-        $config['wsl2.swap'] -eq '32GB' -and $config['wsl2.swapFile'] -eq 'Z:\WSL\swap\swap.vhdx' -and
+        $config['wsl2.processors'] -match '^[1-9][0-9]*\z' -and $config['wsl2.memory'] -cmatch '^[1-9][0-9]*GB\z' -and
+        $config['wsl2.swap'] -ceq '32GB' -and $config['wsl2.swapFile'] -eq 'Z:\WSL\swap\swap.vhdx' -and
         $config['experimental.autoMemoryReclaim'] -eq 'gradual' -and $config['experimental.sparseVhd'] -eq 'true' -and
         $config['wsl2.dnsTunneling'] -eq 'true' -and $config['wsl2.localhostForwarding'] -eq 'true'
     )

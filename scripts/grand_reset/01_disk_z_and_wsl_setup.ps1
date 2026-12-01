@@ -23,6 +23,12 @@ param(
 
 # WSL configfile.cpp parses a logical value across escaped newlines. Keep the
 # original physical lines too: unrelated settings must survive a merge verbatim.
+function Read-WslConfigLines([string]$Path) {
+    $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    # Keep the empty field after a terminal newline: a final backslash can consume it.
+    if ($text) { $text -split '\r?\n' }
+}
+
 function Read-WslConfigRecords([string[]]$Lines) {
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         $first = $i
@@ -38,6 +44,7 @@ function Read-WslConfigRecords([string[]]$Lines) {
                 if ($ch -ceq '"') { $quoted = -not $quoted }
                 elseif ($ch -ceq '\') {
                     if (++$j -eq $raw.Length) {
+                        $length = $decoded.Length # The backslash makes preceding whitespace significant.
                         if (++$i -ge $Lines.Count) { throw "Unterminated continuation at line $($first + 1)" }
                         $raw = $Lines[$i]; $j = -1
                         continue
@@ -184,13 +191,15 @@ $RepoWsl = "/mnt/" + $RepoRoot.Substring(0, 1).ToLowerInvariant() + $RepoRoot.Su
 $BootstrapWsl = "$RepoWsl/scripts/grand_reset/01_wsl_bootstrap.sh"
 
 $configPath = Join-Path $env:USERPROFILE '.wslconfig'
-$existing = @(if (Test-Path -LiteralPath $configPath) { Get-Content -LiteralPath $configPath })
+$existing = @(if (Test-Path -LiteralPath $configPath) { Read-WslConfigLines $configPath })
 $updated = @(Merge-WslSettings $existing $settings)
 if (($existing -join "`n") -cne ($updated -join "`n")) {
     if ($DryRun) { Write-Host "[DRY-RUN] Would update $configPath" } else {
         $temp = "$configPath.$([guid]::NewGuid()).tmp"
         try {
-            [IO.File]::WriteAllLines($temp, [string[]]$updated)
+            $text = $updated -join [Environment]::NewLine
+            if ($updated[-1] -cne '') { $text += [Environment]::NewLine }
+            [IO.File]::WriteAllText($temp, $text)
             [IO.File]::Move($temp, $configPath, $true)
         } finally { [IO.File]::Delete($temp) }
     }

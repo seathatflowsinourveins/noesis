@@ -535,6 +535,85 @@ Set-Content first.ini $first
 
 @pytest.mark.skipif(sys.platform != "linux", reason="portable PowerShell probe fixtures")
 @pytest.mark.parametrize("native_errors", ["false", "true"])
+@pytest.mark.parametrize(
+    ("original", "replacement", "valid"),
+    [
+        pytest.param(b"24GB", b"24GB", True, id="canonical-sizes"),
+        pytest.param(b"24GB", b'24"GB"', True, id="mixed-quotes"),
+        pytest.param(b"24GB", b"2\\\n4GB", True, id="continued-size"),
+        pytest.param(
+            b"memory=24GB",
+            b"kernelCommandLine=quiet \\\nmemory=24GB\nvmIdleTimeout=5000",
+            False,
+            id="shadowed-memory",
+        ),
+        pytest.param(b"24GB", b"24GB \\\n# operator comment", False, id="continued-space"),
+        pytest.param(b"24GB", b"24gb", False, id="lowercase-memory"),
+        pytest.param(b"32GB", b"32gb", False, id="lowercase-swap"),
+        pytest.param(b"quiet", b"quiet\\\n", True, id="lf-eof"),
+        pytest.param(b"quiet", b"quiet\\\r\n", True, id="crlf-eof"),
+        pytest.param(b"quiet", b"quiet\\", False, id="bare-backslash-eof"),
+    ],
+)
+def test_wslconfig_parser_parity(
+    tmp_path: Path, native_errors: str, original: bytes, replacement: bytes, valid: bool
+) -> None:
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell 7 unavailable")
+    canonical = (
+        b"[experimental]\nautoMemoryReclaim=gradual\nsparseVhd=true\n"
+        b"[wsl2]\nprocessors=12\nmemory=24GB\nswap=32GB\n"
+        rb"swapFile=Z:\\WSL\\swap\\swap.vhdx"
+        b"\ndnsTunneling=true\nlocalhostForwarding=true\n"
+        b"kernelCommandLine=quiet"
+    )
+    config = tmp_path / ".wslconfig"
+    config.write_bytes(canonical.replace(original, replacement))
+    (tmp_path / "pyproject.toml").touch()  # The public verifier needs a repository scan target.
+    env = {
+        **os.environ,
+        "USERPROFILE": str(tmp_path),
+        "TEST_SCRIPTS": str(REPO_ROOT / "scripts/grand_reset"),
+        "TIER0_DATA_ROOT": str(tmp_path),
+        "TIER0_REPO_ROOT": "",
+    }
+    caller = (
+        f"$PSNativeCommandUseErrorActionPreference=${native_errors}; "
+        "function Get-NetTCPConnection { @() }; function Invoke-WebRequest { throw 'offline' }; "
+        "function gitleaks { $global:LASTEXITCODE=0 }; "
+    )
+    verify = '& "$env:TEST_SCRIPTS/verify_grand_reset.ps1" -RepoRoot $PWD -ManifestDir $PWD -Json'
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", caller + verify],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    # The fixture repo fails other gates; the public posture field is the config verdict.
+    assert result.returncode != 0 and result.stdout.strip(), result.stderr
+    assert json.loads(result.stdout)["disk_z_posture"]["wslconfig"] is valid
+    if original == b"quiet":
+        setup = (
+            "New-PSDrive -Name Z -PSProvider FileSystem -Root $PWD | Out-Null; "
+            '& "$env:TEST_SCRIPTS/01_disk_z_and_wsl_setup.ps1" -DryRun -Processors 12 -MemoryGB 24'
+        )
+        result = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", caller + setup],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if valid:
+            assert result.returncode == 0 and "DRY-RUN-OK" in result.stdout, result.stderr
+        else:
+            assert result.returncode != 0 and "Unterminated continuation" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="portable PowerShell probe fixtures")
+@pytest.mark.parametrize("native_errors", ["false", "true"])
 def test_verifier_host_only_receipt(tmp_path: Path, native_errors: str) -> None:
     pwsh = shutil.which("pwsh")
     if not pwsh:
