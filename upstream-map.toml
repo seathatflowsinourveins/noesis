@@ -228,6 +228,13 @@ upstream = "decimal"
 feature = "Pure fixed-trigger entry sizing and typed admission decisions"
 why = "Compose the immutable risk kernel under an explicit Decimal context without order-path imports"
 
+[files."src/tier0_sota/calibration.py"]
+how = "integrate"
+upstream = "decimal"
+secondary_upstreams = ["hashlib", "exchange_calendars", "pandas_market_calendars"]
+feature = "Pre-wall empirical adverse-excursion sizing evidence and in-process admission"
+why = "Recompute canonical sample proofs against the engine's exchange clock and pinned holdout"
+
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"
