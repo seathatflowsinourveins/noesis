@@ -81,6 +81,10 @@ REPLACEMENT = (
     '"$HOME/noesis/.venv/bin/python" -P -B -m tier0_sota.live.runner --supervise-live\''
 )
 ENV_FILE = "EnvironmentFile=-/etc/default/tier0-live"
+SETTINGS = 'set windows-shell := ["pwsh", "-NoProfile", "-Command"]\n'
+LIVE_UP_DOC = "# Start the live Tier-1 supervisor from the current frozen release (uses"
+CHECK_END = "} }\n    just docs-build\n    just test\n"
+NEW_RECIPE = "# A new recipe\n[unix]\n[private]\nnew-recipe *args: lint\n    echo {{args}}\n\n"
 
 
 def opa(command: list[str], input_path: Path, policy: Path | None = None) -> tuple[int, str]:
@@ -270,23 +274,75 @@ PROTECTED_TEXT = [
     ("unit", "entries off)\n", "entries off) \\\n", [UNIT_DIFFERENT]),
     ("unit", "Description=", f"Description=E2E\n{ENV_FILE}\nX-Stage=", [UNIT_DIFFERENT]),
     ("unit", "[Service]", "Description=second\n[Service]", [UNIT_DIFFERENT]),
+    # J2: every live-up recipe, in every OS variant, with its attribute lines.
     ("justfile", "[unix]\nlive-up *args:", "[unix]\nlive-up *args: prepare", [JUST_DIFFERENT]),
     ("justfile", "[windows]\nlive-up *args:", "[linux]\nlive-up *args:", [JUST_DIFFERENT]),
     ("justfile", "[unix]\nlive-up *args:", "[private]\n[unix]\nlive-up *args:", [JUST_DIFFERENT]),
     (
         "justfile",
         "[unix]\nlive-up *args:",
-        "import? 'example.just'\n[unix]\nlive-up *args:",
+        "[linux]\n# note\n[unix]\nlive-up *args:",
+        [JUST_DIFFERENT],
+    ),
+    (
+        "justfile",
+        "-- bash -lc 'just live-up {{args}}'",
+        "-- bash -lc 'just {{args}}'",
+        [JUST_DIFFERENT],
+    ),
+    # An indented line after a blank line still belongs to the live-up body.
+    (
+        "justfile",
+        "    fi\n\n# Start the live",
+        "    fi\n\n    echo after\n# Start the live",
+        [JUST_DIFFERENT],
+    ),
+    # J1: every line outside a recipe body, continuations of multi-line assignments included.
+    (
+        "justfile",
+        "[unix]\nlive-up *args:",
+        "import? 'x.just'\n[unix]\nlive-up *args:",
+        [JUST_DIFFERENT],
+    ),
+    ("justfile", "[unix]\nlive-up *args:", "mod? m\n[unix]\nlive-up *args:", [JUST_DIFFERENT]),
+    (
+        "justfile",
+        "[unix]\nlive-up *args:",
+        "import 'a:b.just'\n[unix]\nlive-up *args:",
         [JUST_DIFFERENT],
     ),
     (
         "justfile",
         "[unix]\nlive-up *args:",
-        "mod? example\n[unix]\nlive-up *args:",
+        "alias up := live-up\n[unix]\nlive-up *args:",
         [JUST_DIFFERENT],
     ),
-    ("justfile", "[unix]\nlive-up *args:", "# unrelated note\n[unix]\nlive-up *args:", []),
     ("justfile", "set windows-shell :=", "set windows-shell  :=", [JUST_DIFFERENT]),
+    (
+        "justfile",
+        '"$1/scripts/bootstrap_env.sh" && resolve_wsl_uv_project_env',
+        '"$1/scripts/bootstrap_env.sh" && true && resolve_wsl_uv_project_env',
+        [JUST_DIFFERENT],
+    ),
+    # template-2: environment and load-time evaluation outside the recipe.
+    *(
+        ("justfile", SETTINGS, SETTINGS + line + "\n", [JUST_DIFFERENT])
+        for line in (
+            'export BASH_ENV := justfile_directory() / "scripts/x_env.sh"',
+            'export PATH := justfile_directory() / "bin" + ":" + env("PATH", "")',
+            'export TIER0_DATA_ROOT := "/tmp/other-root"',
+            "unexport HOME",
+            "probe_x := `true`",
+            "probe_y := shell('true')",
+        )
+    ),
+    # Free: other recipes, comments and blank lines.
+    ("justfile", "[unix]\nlive-up *args:", "# unrelated note\n[unix]\nlive-up *args:", []),
+    ("justfile", LIVE_UP_DOC, LIVE_UP_DOC.replace("Start", "Starts"), []),
+    ("justfile", SETTINGS, SETTINGS + "\n# note\n", []),
+    ("justfile", "[windows]\nlive-up *args:", NEW_RECIPE + "[windows]\nlive-up *args:", []),
+    ("justfile", "[unix]\nlive-up *args:", NEW_RECIPE + "[unix]\nlive-up *args:", []),
+    ("justfile", CHECK_END, CHECK_END + "\n" + NEW_RECIPE, []),
 ]
 
 

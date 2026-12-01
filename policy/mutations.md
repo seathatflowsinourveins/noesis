@@ -12,6 +12,19 @@ Changes from the per-line comparison:
 - An edit to any line other than an `Exec*` or `Environment*` line is denied, except the `Description=` value.
 - The denial reads `unit: launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher`.
 
+## Justfile
+
+`policy/input.jq` reads the justfile line by line and does not call `just`. `just --dump` would hide an optional `import?` or `mod?` whose file is absent and drops the recipes of other platforms. Two views must equal the base:
+
+- J1 (`live_up.fixed`): the ordered list of every line outside a recipe body that is not blank, a comment, an attribute line or a recipe header. This covers `set`, `import` and `mod` with or without `?`, `export`, `unexport`, `alias` and every assignment. An indented line belongs to the unindented line before it, so the continuation of a multi-line assignment, such as the `shell(...)` line of the exported `UV_PROJECT_ENVIRONMENT`, is compared too.
+- J2 (`live_up.launch`): every recipe named `live-up`, in every OS variant, with its attribute lines (collected across comments and blank lines), header and body. The seven flags are typed holes in it.
+
+Every other recipe, comments and blank lines are free. A line is a recipe header only if it is not led by `set`, `import`, `mod`, `export`, `unexport` or `alias` and is not `NAME :=`, so an ambiguous line counts as J1. The denial reads `live_up: launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher`.
+
+J1 closes `template-2`: a new `export`, `unexport`, backtick or `shell()` assignment, or an exported `PATH` or `BASH_ENV`, changes the list. It also catches A5 (`set allow-duplicate-recipes`), A6 (a new variable) and A7 (`wsl_venv` redefined), and an added `import? 'x.just'` or `mod? m`. J2 catches A3, A4, A5's `[linux] live-up` and any change to `[windows] live-up`.
+
+Limit: the views are line level. Inside a multi-line string, a content line that looks like a comment, an attribute, a header or a blank line is treated as one. Adding such a string changes J1; the base justfile has no top-level multi-line string.
+
 ## Review regression inputs
 
 Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -q`. The policy-gate workflow runs both against the base checkout before it evaluates the head. `policy/tests` is outside `testpaths`, so the required pytest jobs, which have no OPA, never collect it. A missing jq or OPA fails the module; nothing is skipped. The real-file tests pass text through the workflow's jq filter and run the workflow's own guard and deny commands, read from its script. Each denied case asserts its complete denial list. The seven review cases use the supplied edits in `policy/testdata/review-launch-edits.json`. Each test requires its source anchor to occur exactly once.
@@ -32,6 +45,10 @@ Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -
 | Checked in | Operator comment, any other directive, `User=`, `BindReadOnlyPaths=` | Denied | `test_protected_text` |
 | Checked in | `template-1` (a) comment continuation, (b) double backslash, (c) lone CR, NUL, BOM | Denied | `test_protected_text` |
 | Checked in | `Description=` value with CR, NUL, tab, trailing backslash or a new line | Denied | `test_protected_text` |
+| Checked in | `template-2`: new `export BASH_ENV`, `export PATH`, `export TIER0_DATA_ROOT`, `unexport`, backtick or `shell()` assignment | Denied | `test_protected_text` |
+| Checked in | Added `import? 'x.just'`, `mod? m`, `import 'a:b.just'` or alias; changed setting or `shell(...)` continuation line | Denied | `test_protected_text` |
+| Checked in | Changed `[windows] live-up`, new attribute before a comment above `[unix] live-up`, indented line after the body | Denied | `test_protected_text` |
+| Checked in | New unrelated recipe, changed or added comment, added blank line | Accepted | `test_protected_text` |
 | Checked in | Unit sibling or drop-in path, including one with a new line | Denied | `test_live_unit_sibling` |
 | Checked in | Head manifest that is not JSON | Denied | `test_unparseable_head_manifest` |
 | Checked in | Unchanged head against a newer launcher or newer cap | Denied as stale | `test_event_base_moved`, `test_value_only_stale_branch` |
@@ -69,6 +86,7 @@ The Python unit `operator comment` row places a comment before the service secti
 - Verify the producer, base and exact head or merge SHA on GitHub for fork PRs, synchronized heads and benign and violating edits. A dedicated GitHub App or organization-required workflow can distinguish the trusted producer from a same-named PR job.
 - Cover retargeting. The current trigger omits `edited`, so changing the base branch can leave the target without a fresh result. Include merge-group evaluation if the repository uses a merge queue.
 - Enforcing this comparison would create a standing approval step for legitimate launcher restructures. The owner decides whether to adopt that process and how to authorize a new template.
+- J1 widens that step to every top-level justfile line. Of the last 20 merged PRs that touched the justfile, 3 changed a top-level line (measured for this round, outside the repository). A branch behind such a change on main shows the stale message until it is updated.
 - Coordinate any required producer with the ruleset snapshot and offline governance pins. The current check is advisory.
 - The workflow tests the base checkout's policy only. A PR that edits `policy/` is tested by its own run only after it merges, or locally.
 - The runner's jq is the image's package (1.7.1 on ubuntu-24.04), not a pinned tool. Pin jq before the result is required.

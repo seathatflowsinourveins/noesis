@@ -142,6 +142,12 @@ with_base(path, text) := object.union(current, {
 	concat("_", ["previous", path]): object.union(current[path], {"launch": text}),
 })
 
+# J1: justfile lines outside recipe bodies travel in live_up.fixed and must equal the base.
+test_top_level_lines_compared if {
+	head := object.union(current.live_up, {"fixed": ["export BASH_ENV := \"x\""]})
+	violations(object.union(current, {"live_up": head, "changed_paths": ["justfile"]})) == {live_up_error}
+}
+
 test_every_base_hole_required[path][name] if {
 	some path in ["unit", "live_up"]
 	some name in object.keys(flags)

@@ -357,15 +357,16 @@ def test_policy_input_reads_the_complete_unix_recipe_and_nul_delimited_paths(
     paths.write_bytes(b"justfile\x00name with spaces\x00line\nbreak\x00")
     args.extend(["--rawfile", "paths", str(paths)])
     other = "[windows]\nlive-up *args:\n    echo Windows\n"
+    justfile = "x := 'a'\n" + recipe + "\n# note\n" + other
     ok = subprocess.run(
-        [*args, "--arg", "justfile", recipe + other], capture_output=True, text=True, check=True
+        [*args, "--arg", "justfile", justfile], capture_output=True, text=True, check=True
     )
     parsed = json.loads(ok.stdout)
     assert parsed["changed_paths"] == ["justfile", "name with spaces", "line\nbreak"]
-    assert parsed["live_up"]["launch"].rstrip("\n") == body and parsed["base_manifest"] is None
-    for invalid in (other, recipe + recipe):
-        proc = subprocess.run([*args, "--arg", "justfile", invalid], capture_output=True, text=True)
-        assert proc.returncode == 0 and json.loads(proc.stdout)["live_up"]["launch"] is None
+    # Lines outside recipe bodies, and every live-up recipe with its attribute lines.
+    launch = header + body + "\n" + other.rstrip("\n")
+    assert parsed["live_up"] == {"launch": launch, "fixed": ["x := 'a'"]}
+    assert parsed["unit"] == {"launch": "", "fixed": []} and parsed["base_manifest"] is None
 
 
 def test_pr_automation_tool_pins_and_parallel_gates() -> None:
