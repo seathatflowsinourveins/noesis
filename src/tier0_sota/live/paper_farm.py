@@ -21,7 +21,7 @@ from collections.abc import Collection, Generator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -48,6 +48,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tier0_sota import conviction
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.live.compounding_feedback import evaluate_symbol_feedback_gate
 
 __all__ = [
     "ALPACA_LANE_PROFILES",
@@ -1690,13 +1691,25 @@ def is_early_stage_explosive_runner(meta: Mapping[str, Any] | None) -> bool:
     )
 
 
-def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[str, Any]:
+def classify_symbol_liquidity_quality(
+    meta: Mapping[str, Any] | None,
+    *,
+    manifest_dir: Path | None = None,
+    lane_account: str | None = None,
+) -> dict[str, Any]:
     """Classify liquidity & fundamental quality into TIER_1/2/3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
-    last_px = _opt_dec(row.get("last_price") or row.get("price") or row.get("close"))
+    sym = str(row.get("symbol") or "").strip().upper()
+    last_px = _opt_dec(
+        row.get("last_price")
+        or row.get("price")
+        or row.get("close")
+        or row.get("trigger_price")
+        or row.get("entry_price")
+        or row.get("entry_ref_price")
+    )
     dollar_vol = _effective_liquidity_dollar_vol(row)
     spread_bps = _opt_dec(row.get("spread_bps"))
-
     fund_raw = row.get("fundamental_quality")
     fund_score: Decimal | None = _opt_dec(row.get("fundamental_quality_score"))
     fund_dilution: bool = row.get("dilution_risk_flag") is True
@@ -1736,7 +1749,9 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         if liq_score is None:
             liq_score = _opt_dec(liq_raw.get("liquidity_quality_score"))
 
-    adverse = row.get("adverse_selection_watch") is True
+    adverse = (
+        row.get("adverse_selection_watch") is True or row.get("adverse_selection_blocked") is True
+    )
     edge_label = _resolve_historical_edge_label(row)
     neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
     opening_spike = is_large_cap_opening_spike(row)
@@ -1766,7 +1781,26 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
 
     demoted_by_quality = fund_dilution or r612_crossed or thin_l1 or low_fund or micro_cap
 
-    if (
+    raw_policy = row.get("compounding_feedback_policy")
+    policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
+    eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
+    quarantined = False
+    if manifest_dir is not None or policy_override is not None:
+        gate = evaluate_symbol_feedback_gate(
+            manifest_dir,
+            sym,
+            lane_account=eff_lane,
+            policy_override=policy_override,
+        )
+        if gate.get("policy_present") and not gate.get("allowed", True):
+            quarantined = True
+            reasons.append("COMPOUNDING_BLEED_QUARANTINE")
+
+    if quarantined:
+        tier = _QUALITY_TIER_3
+        scale = Decimal("0.15")
+        cap_one = True
+    elif (
         not adverse
         and not neg_edge
         and not demoted_by_quality
@@ -1855,12 +1889,32 @@ def evaluate_mtf_decisive_entry(
     mtf_sync: Mapping[str, Any] | None = None,
     market_rows: Mapping[str, Mapping[str, Any]] | None = None,
     side: rk.Side | None = None,
+    manifest_dir: Path | None = None,
+    lane_account: str | None = None,
 ) -> dict[str, Any]:
     """Score 1m/5m/15m/1h/1D decisive-moment quality (0..100) and disarm weak false alarms."""
     row: Mapping[str, Any] = meta or {}
+    sym = str(row.get("symbol") or "").strip().upper()
+    raw_policy = row.get("compounding_feedback_policy")
+    policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
+    eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
+    fb_gate = evaluate_symbol_feedback_gate(
+        manifest_dir,
+        sym,
+        lane_account=eff_lane,
+        policy_override=policy_override,
+    )
+    fb_blocked = bool(fb_gate.get("policy_present") and not fb_gate.get("allowed", True))
+    fb_meta: dict[str, Any] = {
+        "symbol": sym,
+        "compounding_feedback_status": str(fb_gate["status"]),
+        "compounding_notional_multiplier": fb_gate["notional_multiplier"],
+        "compounding_auto_leverage_allowed": bool(fb_gate["auto_leverage_allowed"]),
+        "compounding_feedback_reasons": list(fb_gate.get("reasons") or ()),
+    }
     raw_side = str(side or row.get("side") or "BUY").strip().upper()
     eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
-    qual = classify_symbol_liquidity_quality(row)
+    qual = classify_symbol_liquidity_quality(row, manifest_dir=manifest_dir, lane_account=eff_lane)
     quality_tier = str(qual["symbol_quality_tier"])
 
     raw_upstream_disarm = row.get("disarm_reasons")
@@ -1869,11 +1923,14 @@ def evaluate_mtf_decisive_entry(
         for r in (raw_upstream_disarm if isinstance(raw_upstream_disarm, (list, tuple)) else ())
         if str(r).strip()
     ]
+    if fb_blocked and "COMPOUNDING_BLEED_QUARANTINE" not in upstream_disarm:
+        upstream_disarm.append("COMPOUNDING_BLEED_QUARANTINE")
     upstream_mode = str(row.get("decisive_setup_mode") or "").strip().upper()
     upstream_conf_tier = str(row.get("confidence_tier") or "").strip().upper()
     upstream_score = _opt_dec(row.get("decisive_confidence_score"))
     upstream_disarmed = (
-        upstream_mode == "DISARMED_FALSE_ALARM"
+        fb_blocked
+        or upstream_mode == "DISARMED_FALSE_ALARM"
         or upstream_conf_tier == "DISARMED_FALSE_ALARM"
         or bool(upstream_disarm)
         or (upstream_score is not None and upstream_score < Decimal("65"))
@@ -1909,6 +1966,7 @@ def evaluate_mtf_decisive_entry(
                 "symbol_quality_tier": quality_tier,
                 "disarm_reasons": fail_reasons,
                 "side": eff_side,
+                **fb_meta,
             }
         fallback_mode = (
             "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
@@ -1923,6 +1981,7 @@ def evaluate_mtf_decisive_entry(
             "symbol_quality_tier": quality_tier,
             "disarm_reasons": [],
             "side": eff_side,
+            **fb_meta,
         }
 
     disarm_reasons: list[str] = list(dict.fromkeys(upstream_disarm))
@@ -2157,6 +2216,7 @@ def evaluate_mtf_decisive_entry(
         "max_leverage_cap": qual["max_leverage_cap"],
         "disarm_reasons": disarm_reasons,
         "side": eff_side,
+        **fb_meta,
         "breakdown": {
             "mtf_confluence_pts": mtf_pts,
             "volume_dp_pts": vol_pts,
@@ -2174,6 +2234,10 @@ def resolve_dynamic_confidence_sizing(
     equity: Decimal,
     current_open_notional_usd: Decimal = Decimal("0"),
     env: Mapping[str, str] | None = None,
+    manifest_dir: Path | None = None,
+    symbol: str | None = None,
+    lane_account: str | None = None,
+    policy_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute exact-Decimal dynamic cash utilization and risk bounds per tier x quality."""
     env_u = str(environment).strip().upper()
@@ -2186,18 +2250,50 @@ def resolve_dynamic_confidence_sizing(
         _DEC_ZERO, _to_finite_decimal(current_open_notional_usd, "current_open_notional_usd")
     )
 
+    eff_sym = str(symbol or decision.get("symbol") or "").strip().upper()
+    eff_lane = lane_account or (str(lane_profile.get("account") or "").strip() or None)
+    eff_policy = policy_override or (
+        decision.get("compounding_feedback_policy")
+        if isinstance(decision.get("compounding_feedback_policy"), Mapping)
+        else None
+    )
+    if (manifest_dir is not None or eff_policy is not None) and eff_sym:
+        fb_gate = evaluate_symbol_feedback_gate(
+            manifest_dir,
+            eff_sym,
+            lane_account=eff_lane,
+            policy_override=eff_policy,
+        )
+        fb_present = bool(fb_gate.get("policy_present"))
+        fb_status = str(fb_gate["status"])
+        fb_mult = _to_finite_decimal(fb_gate["notional_multiplier"], "notional_multiplier")
+        fb_auto_lev = bool(fb_gate["auto_leverage_allowed"])
+        fb_allowed = bool(fb_gate["allowed"])
+        fb_reasons = list(fb_gate.get("reasons") or ())
+    else:
+        fb_present = False
+        fb_status = str(decision.get("compounding_feedback_status") or "NEUTRAL").strip().upper()
+        fb_mult = _opt_dec(decision.get("compounding_notional_multiplier")) or _DEC_ONE
+        fb_auto_lev = bool(decision.get("compounding_auto_leverage_allowed", True))
+        fb_allowed = fb_status != "QUARANTINED"
+        fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
+
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
     qual_tier = str(decision.get("symbol_quality_tier") or _QUALITY_TIER_3).strip().upper()
     score_d = _to_finite_decimal(
         decision.get("decisive_confidence_score", "0"), "decisive_confidence_score"
     )
     admitted = (
-        bool(decision.get("admitted", False))
+        fb_allowed
+        and bool(decision.get("admitted", False))
         and conf_tier != "DISARMED_FALSE_ALARM"
         and score_d >= Decimal("65")
     )
 
     if not admitted:
+        disarm_list = list(decision.get("disarm_reasons") or ["SCORE_BELOW_65"])
+        if not fb_allowed and "COMPOUNDING_BLEED_QUARANTINE" not in disarm_list:
+            disarm_list.append("COMPOUNDING_BLEED_QUARANTINE")
         return {
             "admitted": False,
             "qty_cap": 0,
@@ -2206,7 +2302,11 @@ def resolve_dynamic_confidence_sizing(
             "max_notional_pct": _DEC_ZERO,
             "recommended_cash_alloc_pct": _DEC_ZERO,
             "origin_prefix": None,
-            "disarm_reasons": list(decision.get("disarm_reasons") or ["SCORE_BELOW_65"]),
+            "disarm_reasons": disarm_list,
+            "auto_leverage_allowed": False,
+            "compounding_feedback_status": fb_status,
+            "compounding_notional_multiplier": fb_mult,
+            "compounding_feedback_reasons": fb_reasons,
         }
 
     if env_u == "PAPER":
@@ -2228,6 +2328,19 @@ def resolve_dynamic_confidence_sizing(
             notional_pct = min(notional_pct, Decimal("0.10"))
         risk_pct = max(Decimal("0.0040"), min(Decimal("0.0100"), risk_pct))
         notional_pct = max(Decimal("0.10"), min(Decimal("0.95"), notional_pct))
+        if (
+            fb_present
+            and (eff_lane == "ALPACA_PA1" or lane_id == "L1_ORB_BURST")
+            and fb_status != "PROMOTED_WINNER"
+        ):
+            notional_pct = min(notional_pct, Decimal("0.40"))
+            risk_pct = min(risk_pct, Decimal("0.0060"))
+        if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
+            notional_pct = max(
+                Decimal("0.0100"),
+                (notional_pct * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
+            )
+            fb_auto_lev = False
         return {
             "admitted": True,
             "qty_cap": None,
@@ -2237,6 +2350,10 @@ def resolve_dynamic_confidence_sizing(
             "recommended_cash_alloc_pct": notional_pct,
             "origin_prefix": None,
             "disarm_reasons": [],
+            "auto_leverage_allowed": fb_auto_lev,
+            "compounding_feedback_status": fb_status,
+            "compounding_notional_multiplier": fb_mult,
+            "compounding_feedback_reasons": fb_reasons,
         }
 
     # LIVE environment: strictly fail-closed opt-in + hard equity & portfolio bounds
@@ -2252,6 +2369,10 @@ def resolve_dynamic_confidence_sizing(
             "recommended_cash_alloc_pct": _DEC_ZERO,
             "origin_prefix": None,
             "disarm_reasons": ["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"],
+            "auto_leverage_allowed": False,
+            "compounding_feedback_status": fb_status,
+            "compounding_notional_multiplier": fb_mult,
+            "compounding_feedback_reasons": fb_reasons,
         }
     remaining_port_pct = (remaining_port_usd / eq_d).quantize(
         Decimal("0.0001"), rounding=ROUND_FLOOR
@@ -2266,11 +2387,28 @@ def resolve_dynamic_confidence_sizing(
             "recommended_cash_alloc_pct": _DEC_ZERO,
             "origin_prefix": None,
             "disarm_reasons": ["LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED"],
+            "auto_leverage_allowed": False,
+            "compounding_feedback_status": fb_status,
+            "compounding_notional_multiplier": fb_mult,
+            "compounding_feedback_reasons": fb_reasons,
         }
 
     if not is_live_dynamic_confidence_sizing_enabled(env=env):
         # Default fail-closed: preserve 1-share micro-live cap when micro-live is opted in.
         micro_on = is_live_micro_1share_enabled(env=env)
+        base_notional = min(
+            _to_finite_decimal(
+                lane_profile.get("max_notional_pct", live_max_notional_bound), "notional"
+            ),
+            live_max_notional_bound,
+            remaining_port_pct,
+        )
+        if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
+            base_notional = max(
+                Decimal("0.0100"),
+                (base_notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
+            )
+            fb_auto_lev = False
         return {
             "admitted": micro_on,
             "qty_cap": MICRO_LIVE_MAX_QTY if micro_on else 0,
@@ -2279,16 +2417,16 @@ def resolve_dynamic_confidence_sizing(
                 _to_finite_decimal(lane_profile.get("risk_per_trade_pct", live_risk_bound), "risk"),
                 live_risk_bound,
             ),
-            "max_notional_pct": min(
-                _to_finite_decimal(
-                    lane_profile.get("max_notional_pct", live_max_notional_bound), "notional"
-                ),
-                live_max_notional_bound,
-                remaining_port_pct,
+            "max_notional_pct": base_notional,
+            "recommended_cash_alloc_pct": min(
+                live_max_notional_bound, remaining_port_pct, base_notional
             ),
-            "recommended_cash_alloc_pct": min(live_max_notional_bound, remaining_port_pct),
             "origin_prefix": MICRO_LIVE_ORIGIN_PREFIX if micro_on else None,
             "disarm_reasons": [] if micro_on else ["LIVE_CONFIDENCE_SIZING_DISABLED"],
+            "auto_leverage_allowed": fb_auto_lev if micro_on else False,
+            "compounding_feedback_status": fb_status,
+            "compounding_notional_multiplier": fb_mult,
+            "compounding_feedback_reasons": fb_reasons,
         }
 
     force_qty_one = False
@@ -2322,6 +2460,12 @@ def resolve_dynamic_confidence_sizing(
         target_risk = min(target_risk, Decimal("0.0030"))
 
     eff_notional = min(target_notional, live_max_notional_bound, remaining_port_pct)
+    if fb_status == "STEPPED_DOWN" or fb_mult < _DEC_ONE:
+        eff_notional = max(
+            Decimal("0.0100"),
+            (eff_notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
+        )
+        fb_auto_lev = False
     return {
         "admitted": True,
         "qty_cap": MICRO_LIVE_MAX_QTY if force_qty_one else None,
@@ -2332,6 +2476,10 @@ def resolve_dynamic_confidence_sizing(
         "max_portfolio_notional_pct": live_port_bound,
         "origin_prefix": CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
         "disarm_reasons": [],
+        "auto_leverage_allowed": fb_auto_lev,
+        "compounding_feedback_status": fb_status,
+        "compounding_notional_multiplier": fb_mult,
+        "compounding_feedback_reasons": fb_reasons,
     }
 
 
@@ -2579,6 +2727,7 @@ def build_symbol_24x5_session_presets(
     alpaca_venue_profile: str | None = None,
     alpaca_max_rpm: int | None = None,
     inverse_hedge_symbol: str | None = None,
+    be_plus_fee_bps_by_session: Mapping[str, float | Decimal] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build deterministic 4-session 24/5 lossless trailing order presets for a symbol."""
     sym = symbol.strip().upper()
@@ -2612,9 +2761,6 @@ def build_symbol_24x5_session_presets(
     )
     sign = _DEC_ONE if side == "LONG" else -_DEC_ONE
     be_mult = Decimal("1.0010") if side == "LONG" else Decimal("0.9990")
-
-    def _q_stop(val: Decimal) -> float:
-        return float(rk.quantize_rule_612(max(rk.TICK_SUB_DOLLAR, val), side=side, is_stop=True))
 
     out: dict[str, dict[str, Any]] = {}
     for sess in SESSIONS_24X5:
@@ -2662,6 +2808,53 @@ def build_symbol_24x5_session_presets(
                 else "LIMIT_EXTENDED_HOURS_COLLARED"
             )
         )
+        sess_be_mult = be_mult
+        if be_plus_fee_bps_by_session is not None:
+            raw_sess_bps = be_plus_fee_bps_by_session.get(
+                sess, be_plus_fee_bps_by_session.get(sess.upper())
+            )
+            if raw_sess_bps is not None:
+                eff_bps = max(
+                    Decimal("10"),
+                    min(Decimal("35"), _to_finite_decimal(raw_sess_bps, "be_plus_fee_bps")),
+                )
+                be_off = eff_bps / Decimal("10000")
+                sess_be_mult = (_DEC_ONE + be_off) if side == "LONG" else (_DEC_ONE - be_off)
+        be_px_d = rk.quantize_rule_612(
+            max(rk.TICK_SUB_DOLLAR, entry_lim * sess_be_mult), side=side, is_stop=True
+        )
+        tick_d = rk.tick_size_for(entry_lim)
+        lock1_d = rk.quantize_rule_612(
+            max(rk.TICK_SUB_DOLLAR, entry_lim + sign * Decimal("0.45") * risk_r),
+            side=side,
+            is_stop=True,
+        )
+        if (side == "LONG" and lock1_d <= be_px_d) or (side == "SHORT" and lock1_d >= be_px_d):
+            step_d = max(
+                tick_d,
+                (Decimal("0.10") * risk_r).quantize(
+                    tick_d, rounding=ROUND_CEILING if side == "LONG" else ROUND_FLOOR
+                ),
+            )
+            lock1_d = rk.quantize_rule_612(
+                max(rk.TICK_SUB_DOLLAR, be_px_d + sign * step_d), side=side, is_stop=True
+            )
+            if (side == "LONG" and lock1_d <= be_px_d) or (side == "SHORT" and lock1_d >= be_px_d):
+                lock1_d = max(rk.TICK_SUB_DOLLAR, be_px_d + sign * tick_d)
+        lock2_d = rk.quantize_rule_612(
+            max(rk.TICK_SUB_DOLLAR, entry_lim + sign * Decimal("1.35") * risk_r),
+            side=side,
+            is_stop=True,
+        )
+        if (side == "LONG" and lock2_d <= lock1_d) or (side == "SHORT" and lock2_d >= lock1_d):
+            lock2_d = max(rk.TICK_SUB_DOLLAR, lock1_d + sign * tick_d)
+        lock3_d = rk.quantize_rule_612(
+            max(rk.TICK_SUB_DOLLAR, entry_lim + sign * Decimal("2.35") * risk_r),
+            side=side,
+            is_stop=True,
+        )
+        if (side == "LONG" and lock3_d <= lock2_d) or (side == "SHORT" and lock3_d >= lock2_d):
+            lock3_d = max(rk.TICK_SUB_DOLLAR, lock2_d + sign * tick_d)
         out[sess] = {
             "session": sess,
             "trailing_schedule": sched_name,
@@ -2693,10 +2886,10 @@ def build_symbol_24x5_session_presets(
             "entry_limit_price": float(entry_lim),
             "initial_stop_price": float(stop_d),
             "stop_limit_price": float(stop_lim) if stop_lim is not None else None,
-            "be_plus_fee_price": _q_stop(entry_lim * be_mult),
-            "lock_at_1r": _q_stop(entry_lim + sign * Decimal("0.45") * risk_r),
-            "lock_at_2r": _q_stop(entry_lim + sign * Decimal("1.35") * risk_r),
-            "lock_at_3r": _q_stop(entry_lim + sign * Decimal("2.35") * risk_r),
+            "be_plus_fee_price": float(be_px_d),
+            "lock_at_1r": float(lock1_d),
+            "lock_at_2r": float(lock2_d),
+            "lock_at_3r": float(lock3_d),
             "fast_sell_non_noise_reverse_trigger": float(fast_rev),
             "alpaca_venue_profile": alp_vp,
             "alpaca_max_rpm": alp_rpm,
@@ -3540,6 +3733,7 @@ def resolve_lane_entry_plan(
     now_s: float | None = None,
     entry_collar_override: Decimal | None = None,
     decisive_decision: Mapping[str, Any] | None = None,
+    manifest_dir: Path | None = None,
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> PaperLaneEntryPlan | None:
@@ -3736,6 +3930,21 @@ def resolve_lane_entry_plan(
         calibrated_min_trailing_pct=row.get("min_trailing_pct"),
     )
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
+    raw_fb_policy = row.get("compounding_feedback_policy")
+    fb_policy_ovr = raw_fb_policy if isinstance(raw_fb_policy, Mapping) else None
+    fb_gate = evaluate_symbol_feedback_gate(
+        manifest_dir,
+        target,
+        lane_account=account,
+        policy_override=fb_policy_ovr,
+    )
+    if fb_gate.get("policy_present") and not fb_gate.get("allowed", True):
+        return None
+    fb_auto_lev_ok = bool(fb_gate.get("auto_leverage_allowed", True))
+    fb_mult = _to_finite_decimal(
+        fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
+    )
+
     leverage = None
     opp_leverage: conviction.MaxAutoLeverageDecision | None = None
     dec_score: Decimal | None = None
@@ -3745,6 +3954,7 @@ def resolve_lane_entry_plan(
     dec_alloc_pct: Decimal | None = None
     dec_risk_pct: Decimal | None = None
     dec_notional_pct: Decimal | None = None
+    dyn_applied = False
     if decisive_decision is not None and not use_ibkr and selected_lane is not None:
         if not bool(decisive_decision.get("admitted", True)):
             return None
@@ -3758,6 +3968,10 @@ def resolve_lane_entry_plan(
                 environment="PAPER",
                 lane_profile=selected_lane.profile,
                 equity=equity,
+                manifest_dir=manifest_dir,
+                symbol=target,
+                lane_account=account,
+                policy_override=fb_policy_ovr,
             )
             if not dyn["admitted"]:
                 return None
@@ -3766,8 +3980,17 @@ def resolve_lane_entry_plan(
             dec_alloc_pct = dyn["recommended_cash_alloc_pct"]
             dec_risk_pct = risk_pct
             dec_notional_pct = notional
+            fb_auto_lev_ok = fb_auto_lev_ok and bool(dyn.get("auto_leverage_allowed", True))
+            dyn_applied = True
     notional = min(_DEC_ONE, notional * prof.max_notional_scale)
-    if eff_signal is not None:
+    if not dyn_applied and (fb_gate.get("policy_present") and fb_mult < _DEC_ONE):
+        notional = max(
+            Decimal("0.0100"),
+            (notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
+        )
+        dec_notional_pct = notional
+        fb_auto_lev_ok = False
+    if eff_signal is not None and fb_auto_lev_ok:
         leverage = conviction.resolve_two_stage_auto_leverage(
             eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
@@ -3782,7 +4005,7 @@ def resolve_lane_entry_plan(
             return None
         trail = leverage.beta_scaled_trailing_pct
 
-    if opportunity is not None and eff_signal is not None:
+    if opportunity is not None and eff_signal is not None and fb_auto_lev_ok:
         raw_policy = row.get("asset_margin_policy")
         asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
         opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
@@ -4757,6 +4980,12 @@ class AlpacaPaperLane:
                 f"rth_entry_collar_pct out of [0, {MAX_RTH_ENTRY_COLLAR_PCT}]: {rth_collar}"
             )
         sym = symbol.strip().upper()
+        fb_gate = evaluate_symbol_feedback_gate(self.manifest_dir, sym, lane_account=self.account)
+        if fb_gate.get("policy_present") and not fb_gate.get("allowed", True):
+            self.counters["compounding_bleed_quarantine_blocks"] = (
+                self.counters.get("compounding_bleed_quarantine_blocks", 0) + 1
+            )
+            return None
         _, sp_map = eng.select_pooled_trailing_schedule(natr_pct)
         prof = eng.get_session_protection_profile(session, sp_map)
         is_ext = session != "RTH"
@@ -4835,6 +5064,19 @@ class AlpacaPaperLane:
                 if confidence_risk_pct is not None
                 else live_risk_bound,
             )
+        if fb_gate.get("policy_present") and entry_plan is None and confidence_notional_pct is None:
+            fb_status_entry = str(fb_gate.get("status") or "NEUTRAL").strip().upper()
+            if self.account == "ALPACA_PA1" and fb_status_entry != "PROMOTED_WINNER":
+                notional = min(notional, Decimal("0.40"))
+                risk_per_trade_pct = min(risk_per_trade_pct, Decimal("0.0060"))
+            fb_mult = _to_finite_decimal(
+                fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
+            )
+            if fb_mult < _DEC_ONE:
+                notional = max(
+                    Decimal("0.0100"),
+                    (notional * fb_mult).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
+                )
         qty = rk.size_position_by_risk(
             equity=self.start_equity,
             entry_price=lim_d,
@@ -6203,6 +6445,7 @@ class PaperFarmCoordinator:
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
             side=side,
+            manifest_dir=self.manifest_dir,
         )
         if not decisive["admitted"]:
             return None
@@ -6252,6 +6495,7 @@ class PaperFarmCoordinator:
             now_s=now_s,
             entry_collar_override=eff_collar_override,
             decisive_decision=decisive,
+            manifest_dir=self.manifest_dir,
         )
 
         return (

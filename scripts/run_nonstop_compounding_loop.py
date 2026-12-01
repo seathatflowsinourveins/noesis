@@ -45,6 +45,7 @@ LOCK_REL_PATH = Path("state") / "nonstop_compounding_loop.lock"
 HISTORICAL_CALIBRATION_FILENAME = "historical_extreme_mover_calibration_manifest.json"
 PREWALL_CALIBRATION_FILENAME = "prewall_early_mover_calibration_manifest.json"
 TCA_PARITY_FILENAME = "tca_parity_reconciliation_manifest.json"
+COMPOUNDING_FEEDBACK_FILENAME = "compounding_feedback_policy_manifest.json"
 PERSYMBOL_MANIFEST_FILENAME = "persymbol_e2e_2020_2026_manifest.json"
 WORKFLOW_1000RPM_FILENAME = "1000rpm_lossless_workflow_manifest.json"
 ADR0040_REAL_E2E_FILENAME = "adr0040_real_order_placed_e2e_manifest.json"
@@ -853,6 +854,45 @@ def _summarize_adr0040_manifest(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
+def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
+    doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
+    if doc is None:
+        return {
+            "present": False,
+            "schema_version": None,
+            "generated_at_utc": None,
+            "observational_postwall_only": True,
+            "prewall_training_isolated": True,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "quarantined_symbols": [],
+            "stepped_down_symbols": [],
+            "promoted_winners": [],
+            "lane_overrides_count": 0,
+            "paper_counterfactual": {},
+            "live_counterfactual": {},
+        }
+    q_syms = list(doc.get("quarantined_symbols") or ())
+    sd_syms = list(doc.get("stepped_down_symbols") or ())
+    pw_syms = list(doc.get("promoted_winners") or ())
+    lane_ovr = _as_dict(doc.get("lane_overrides"))
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "observational_postwall_only": bool(doc.get("observational_postwall_only", True)),
+        "prewall_training_isolated": bool(doc.get("prewall_training_isolated", True)),
+        "paper_only": bool(doc.get("paper_only", True)),
+        "live_execution_enabled": bool(doc.get("live_execution_enabled", False)),
+        "quarantined_symbols": q_syms,
+        "stepped_down_symbols": sd_syms,
+        "promoted_winners": pw_syms,
+        "lane_overrides_count": len(lane_ovr),
+        "paper_counterfactual": _as_dict(doc.get("paper_counterfactual")),
+        "live_counterfactual": _as_dict(doc.get("live_counterfactual")),
+    }
+
+
 def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
     parity_doc = _read_json_optional(manifest_dir / TCA_PARITY_FILENAME)
     persym_doc = _read_json_optional(manifest_dir / PERSYMBOL_MANIFEST_FILENAME)
@@ -883,11 +923,15 @@ def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
             "realized_notional_weighted_is_bps": (
                 parity_doc.get("realized_notional_weighted_is_bps") if parity_doc else None
             ),
+            "calibration_manifest_synced": (
+                bool(parity_doc.get("calibration_manifest_synced")) if parity_doc else False
+            ),
             "paper_only": parity_doc.get("paper_only", True) if parity_doc else True,
             "live_execution_enabled": (
                 parity_doc.get("live_execution_enabled", False) if parity_doc else False
             ),
         },
+        "compounding_feedback_policy": _summarize_compounding_feedback(manifest_dir),
         "persymbol_e2e": {
             "present": persym_doc is not None,
             "generated_at_utc": persym_doc.get("generated_at_utc") if persym_doc else None,
@@ -950,6 +994,7 @@ def _run_stage_4_parity_and_workflow_refresh(
     adr0040_script = repo_root / "scripts" / "run_adr0040_real_order_e2e.py"
     planned = [
         "tier0_sota.live.tca_parity.run_tca_parity_reconciliation",
+        "tier0_sota.live.compounding_feedback.build_compounding_feedback_policy",
         "tier0_sota.live.workflow_manifest.write_1000rpm_lossless_workflow_manifest",
     ]
     if refresh_persymbol:
@@ -991,15 +1036,34 @@ def _run_stage_4_parity_and_workflow_refresh(
             manifests_dir=manifest_dir,
             data_root=data_root,
             write_manifest=True,
+            sync_calibration_manifest=True,
         )
         steps["tca_parity"] = {
             "status": "ok",
             "parity_within_2x_envelope": parity_doc.get("parity_within_2x_envelope"),
             "total_paper_fills": parity_doc.get("total_paper_fills"),
+            "calibration_manifest_synced": bool(parity_doc.get("calibration_manifest_synced")),
         }
     except Exception as exc:  # noqa: BLE001
         steps["tca_parity"] = {"status": "failed", "error": type(exc).__name__}
         violations.append(f"tca_parity_failed:{type(exc).__name__}")
+
+    try:
+        from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
+
+        feedback_doc = build_compounding_feedback_policy(manifest_dir, write_manifest=True)
+        steps["compounding_feedback_policy"] = {
+            "status": "ok",
+            "observational_postwall_only": bool(
+                feedback_doc.get("observational_postwall_only", True)
+            ),
+            "quarantined_symbols_count": len(feedback_doc.get("quarantined_symbols") or ()),
+            "stepped_down_symbols_count": len(feedback_doc.get("stepped_down_symbols") or ()),
+            "promoted_winners_count": len(feedback_doc.get("promoted_winners") or ()),
+        }
+    except Exception as exc:  # noqa: BLE001
+        steps["compounding_feedback_policy"] = {"status": "failed", "error": type(exc).__name__}
+        violations.append(f"compounding_feedback_failed:{type(exc).__name__}")
 
     if refresh_persymbol:
         if not persym_script.is_file():
@@ -1370,6 +1434,7 @@ def run_compounding_iteration(
                 "stage_3_live_paper_tv_heartbeat": stage_3,
                 "stage_4_parity_and_workflow_refresh": stage_4,
             },
+            "compounding_feedback_summary": _summarize_compounding_feedback(manifest_dir),
             "compounding_totals": totals,
         }
         _atomic_write_json(status_path, heartbeat)

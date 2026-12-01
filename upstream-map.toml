@@ -288,6 +288,13 @@ secondary_upstreams = ["duckdb", "polars", "pydantic"]
 feature = "Shadow-replay live/paper-vs-backtest TCA parity reconciliation replaying Paper Farm fills & tape through NautilusTrader v2 BacktestNode/BacktestEngine -> stratified tca_parity_reconciliation_manifest.json (symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT]) & closed-loop FillModel/BE+fee recommendations"
 why = "Closes the live/paper-to-simulation execution calibration loop directly inside NautilusTrader v2 and read-only per-lane DuckDB ledgers"
 
+[files."src/tier0_sota/live/compounding_feedback.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["duckdb"]
+feature = "Closed-loop operational bleed-quarantine, session-calibrated BE+fee floor resolver & counterfactual policy engine (tier0.compounding-feedback-policy.v1) synthesizing read-only Paper/Live performance & TCA ledgers strictly as post-wall observational execution controls"
+why = "Delegates strict policy schema validation to Pydantic v2 and reads per-lane DuckDB execution stats fail-closed while keeping pre-wall backtest training strictly isolated"
+
 [files."src/tier0_sota/live/merit.py"]
 how = "integrate"
 upstream = "duckdb"

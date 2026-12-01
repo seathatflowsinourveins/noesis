@@ -60,6 +60,10 @@ from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.live.compounding_feedback import (
+    evaluate_symbol_feedback_gate,
+    resolve_session_be_plus_fee_bps,
+)
 
 _NY_TZ = ZoneInfo("America/New_York")
 VIX_PROXY_SYMBOL: str = "VIXY"
@@ -2679,10 +2683,27 @@ def _paper_farm_early_helpers() -> tuple[Any, Any, Any]:
     )
 
 
-def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, float, bool]:
+def classify_symbol_liquidity_quality(
+    meta: Mapping[str, Any],
+    *,
+    manifest_dir: Path | None = None,
+    lane_account: str | None = None,
+) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
     eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
     sym = str(meta.get("symbol") or "").strip().upper()
+    raw_policy = meta.get("compounding_feedback_policy")
+    policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
+    eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
+    if manifest_dir is not None or policy_override is not None:
+        gate = evaluate_symbol_feedback_gate(
+            manifest_dir,
+            sym,
+            lane_account=eff_lane,
+            policy_override=policy_override,
+        )
+        if gate.get("policy_present") and not gate.get("allowed", True):
+            return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
     px = _safe_finite(
         next(
             (
@@ -2756,9 +2777,14 @@ def evaluate_decisive_moment_and_quality(
     *,
     mtf_sync: Mapping[str, Any] | None = None,
     side: str | None = None,
+    manifest_dir: Path | None = None,
+    lane_account: str | None = None,
 ) -> dict[str, Any]:
     """Compute canonical Wave 12 decisive confidence score, mode, quality tier, & disarm reasons."""
     sym = str(meta.get("symbol") or "").strip().upper()
+    raw_policy = meta.get("compounding_feedback_policy")
+    policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
+    eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
     chg = _safe_finite(
         meta.get("daily_change_pct")
         if meta.get("daily_change_pct") is not None
@@ -2774,7 +2800,9 @@ def evaluate_decisive_moment_and_quality(
     else:
         eff_side = raw_side
 
-    quality_tier, _, _ = classify_symbol_liquidity_quality(meta)
+    quality_tier, _, _ = classify_symbol_liquidity_quality(
+        meta, manifest_dir=manifest_dir, lane_account=eff_lane
+    )
     dollar_vol = _safe_finite(meta.get("dollar_vol"))
     if dollar_vol is None:
         dvol_m = _safe_finite(meta.get("cum_dollar_volume_m") or meta.get("dollar_volume_m"))
@@ -2995,6 +3023,14 @@ def evaluate_decisive_moment_and_quality(
         disarm_reasons.append(f"COUNTER_REGIME_NO_EDGE({eff_side}_VS_{sync_state})")
     if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse and not opening_spike:
         disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
+    feedback_gate = evaluate_symbol_feedback_gate(
+        manifest_dir,
+        sym,
+        lane_account=eff_lane,
+        policy_override=policy_override,
+    )
+    if feedback_gate.get("policy_present") and not feedback_gate.get("allowed", True):
+        disarm_reasons.append("COMPOUNDING_BLEED_QUARANTINE")
 
     hard_disarm = bool(disarm_reasons)
     if (
@@ -3050,6 +3086,9 @@ def evaluate_decisive_moment_and_quality(
         "recommended_cash_alloc_pct": alloc_pct,
         "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "disarm_reasons": disarm_reasons,
+        "compounding_feedback_status": str(feedback_gate["status"]),
+        "compounding_notional_multiplier": float(feedback_gate["notional_multiplier"]),
+        "compounding_auto_leverage_allowed": bool(feedback_gate["auto_leverage_allowed"]),
     }
 
 
@@ -5732,6 +5771,23 @@ class ExtremeMoverScanner:
         now = now_utc or datetime.now(UTC)
         now_ns = int(now.timestamp() * 1_000_000_000)
         sess = eng.classify_us_equity_session_et(now_ns)
+        eff_manifest_dir = (
+            output_path.parent
+            if output_path is not None
+            else (
+                self.calibration_manifest_path.parent
+                if self.calibration_manifest_path is not None
+                else None
+            )
+        )
+        session_be_bps_map = (
+            {
+                s: resolve_session_be_plus_fee_bps(eff_manifest_dir, s, default_bps=Decimal("10"))
+                for s in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT")
+            }
+            if eff_manifest_dir is not None
+            else None
+        )
         weights, symbol_min_trails, weight_meta = load_extreme_mover_calibration(
             self.calibration_manifest_path
         )
@@ -6426,6 +6482,7 @@ class ExtremeMoverScanner:
                     spread_bps=row_spread_bps,
                     calibrated_min_trailing_pct=symbol_min_trails.get(sym),
                     archetype=potential_category,
+                    be_plus_fee_bps_by_session=session_be_bps_map,
                 )
                 if ref_preset_px > 0.0
                 else {}
@@ -6702,7 +6759,10 @@ class ExtremeMoverScanner:
             enriched["mtf_summary"] = mtf_summary_entry
             enriched["historical_context"] = hist_ctx
             dec = evaluate_decisive_moment_and_quality(
-                enriched, mtf_sync=market_indicator_mtf_sync, side=str(enriched.get("side") or "")
+                enriched,
+                mtf_sync=market_indicator_mtf_sync,
+                side=str(enriched.get("side") or ""),
+                manifest_dir=eff_manifest_dir,
             )
             enriched.update(dec)
             opp_enrich = _compute_first_hint_opportunity_enrichment(
@@ -6953,6 +7013,17 @@ def build_live_lane_preset_bundle(
         if isinstance(scan_doc.get("market_indicator_mtf_sync"), Mapping)
         else {}
     )
+    eff_manifest_dir = playback_manifest_dir or (
+        output_path.parent if output_path is not None else None
+    )
+    bundle_be_bps_map = (
+        {
+            s: resolve_session_be_plus_fee_bps(eff_manifest_dir, s, default_bps=Decimal("10"))
+            for s in ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT")
+        }
+        if eff_manifest_dir is not None
+        else None
+    )
     if playback_manifest_dir is not None:
         playback_lookup = _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
     elif (
@@ -7062,7 +7133,11 @@ def build_live_lane_preset_bundle(
                 archetype=bundle_arch,
                 venue_profile=alpaca_venue_profile,
             )
-            be_mult = Decimal("1.0010") if routed_side == "LONG" else Decimal("0.9990")
+            be_bps = resolve_session_be_plus_fee_bps(
+                eff_manifest_dir, sess, default_bps=Decimal("10")
+            )
+            be_off = be_bps / Decimal("10000")
+            be_mult = (Decimal("1") + be_off) if routed_side == "LONG" else (Decimal("1") - be_off)
             be_plus_fee_px = float(
                 rk.quantize_rule_612(
                     max(rk.TICK_SUB_DOLLAR, px_d * be_mult), side=routed_side, is_stop=True
@@ -7081,6 +7156,7 @@ def build_live_lane_preset_bundle(
                 archetype=bundle_arch,
                 alpaca_venue_profile=alpaca_venue_profile,
                 alpaca_max_rpm=alpaca_max_rpm,
+                be_plus_fee_bps_by_session=bundle_be_bps_map,
             )
 
         pb_row_ctx = dict(playback_lookup.get(sym) or {})

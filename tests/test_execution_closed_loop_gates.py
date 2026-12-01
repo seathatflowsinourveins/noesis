@@ -1,0 +1,626 @@
+"""Tests for closed-loop compounding bleed quarantine, BE+fee floors, and sizing discipline."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from tests.alpaca_sim import FaultInjectingAlpacaSim
+
+from tier0_sota import engine
+from tier0_sota.live import execution, paper_farm, scanner
+
+
+def _write_policy_manifest(manifest_dir: Path, payload: dict[str, Any]) -> Path:
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    path = manifest_dir / "compounding_feedback_policy_manifest.json"
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
+def _sample_policy_payload() -> dict[str, Any]:
+    return {
+        "schema_version": "tier0.compounding-feedback-policy.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "be_activation_r_multiple": 0.65,
+        "be_plus_fee_bps_by_session": {
+            "PRE": 24.0,
+            "RTH": 12.0,
+            "AFTER": 30.0,
+            "OVN": 28.0,
+        },
+        "symbol_rules": {
+            "ANDD": {
+                "status": "QUARANTINED",
+                "notional_multiplier": 0.0,
+                "auto_leverage_allowed": False,
+                "reasons": ["ZERO_WIN_RATE_BLEED"],
+                "lane_overrides": {},
+            },
+            "SOXL": {
+                "status": "STEPPED_DOWN",
+                "notional_multiplier": 0.35,
+                "auto_leverage_allowed": False,
+                "reasons": ["NEGATIVE_EXPECTANCY_STEPDOWN"],
+                "lane_overrides": {
+                    "ALPACA_PA1": "QUARANTINED",
+                    "ALPACA_PA2": "PROMOTED_WINNER",
+                },
+            },
+            "CRWV": {
+                "status": "STEPPED_DOWN",
+                "notional_multiplier": 0.35,
+                "auto_leverage_allowed": False,
+                "reasons": ["ADVERSE_MARKOUT_60S"],
+                "lane_overrides": {},
+            },
+            "NVDA": {
+                "status": "PROMOTED_WINNER",
+                "notional_multiplier": 1.0,
+                "auto_leverage_allowed": True,
+                "reasons": ["STRONG_POSITIVE_EXPECTANCY"],
+                "lane_overrides": {},
+            },
+        },
+    }
+
+
+def _strong_row(symbol: str, *, price: float = 150.0) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "side": "BUY",
+        "session": "RTH",
+        "last_price": price,
+        "daily_change_pct": 4.2,
+        "tod_rvol": 4.8,
+        "rvol_normalized": 4.8,
+        "vol_buildup_ratio": 2.4,
+        "hidden_volume_ratio": 2.2,
+        "darkpool_trf_ratio": 0.50,
+        "dollar_vol": 450_000_000.0,
+        "spread_bps": 4.0,
+        "vwap_dist_pct": 1.2,
+        "technical_alignment_score": 85.0,
+        "natr_pct": "0.015",
+        "extreme_mover_eligible": True,
+        "is_flagship_liquid": symbol in {"NVDA", "MSFT", "AAPL", "AMD"},
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "mtf_summary": {
+            "intervals_aligned_long": 5,
+            "intervals_aligned_short": 0,
+            "mtf_alignment_score": 92.0,
+            "mtf_sync_state": "STRONG_LONG",
+            "per_interval_votes": {
+                "1m": "UP",
+                "5m": "UP",
+                "15m": "UP",
+                "1h": "UP",
+                "1D": "UP",
+            },
+        },
+    }
+
+
+def test_execution_ast_has_no_paper_only_attribute_or_literal_stamps() -> None:
+    src_path = Path(inspect.getfile(execution))
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    bad_attrs = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "paper_only"
+    ]
+    assert bad_attrs == [], (
+        f"Forbidden .paper_only attribute access in execution.py lines {bad_attrs}"
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value in (
+                    "paper_only",
+                    "live_execution_enabled",
+                ):
+                    assert not isinstance(value, ast.Constant), (
+                        f"Literal {key.value} at line {value.lineno}"
+                    )
+    run_exec_names = {
+        node.id
+        for fn in ast.walk(tree)
+        if isinstance(fn, ast.FunctionDef) and fn.name == "run_execution"
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Name)
+    }
+    assert "ALPACA_LANE_PROFILES" not in run_exec_names
+
+
+def test_scanner_quarantine_and_flagship_quiet_tier_fallback(tmp_path: Path) -> None:
+    _write_policy_manifest(tmp_path, _sample_policy_payload())
+
+    # 1. Neutral / promoted winner keeps high tier & neutral/promoted metadata.
+    nvda_dec = scanner.evaluate_decisive_moment_and_quality(
+        _strong_row("NVDA"), manifest_dir=tmp_path, side="BUY"
+    )
+    assert nvda_dec["confidence_tier"] == "DECISIVE_TIER_S"
+    assert nvda_dec["compounding_feedback_status"] == "PROMOTED_WINNER"
+    assert nvda_dec["compounding_notional_multiplier"] == 1.0
+    assert nvda_dec["compounding_auto_leverage_allowed"] is True
+
+    # 2. Quarantined symbol disarms cleanly even with strong technicals.
+    andd_row = _strong_row("ANDD", price=25.0)
+    andd_dec = scanner.evaluate_decisive_moment_and_quality(
+        andd_row, manifest_dir=tmp_path, side="BUY"
+    )
+    assert andd_dec["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert andd_dec["recommended_cash_alloc_pct"] == 0.0
+    assert "COMPOUNDING_BLEED_QUARANTINE" in andd_dec["disarm_reasons"]
+    assert andd_dec["compounding_feedback_status"] == "QUARANTINED"
+    assert andd_dec["compounding_auto_leverage_allowed"] is False
+
+    # 3. Stepped-down symbol attaches 0.35x multiplier and disables auto-leverage.
+    crwv_dec = scanner.evaluate_decisive_moment_and_quality(
+        _strong_row("CRWV", price=80.0), manifest_dir=tmp_path, side="BUY"
+    )
+    assert crwv_dec["compounding_feedback_status"] == "STEPPED_DOWN"
+    assert crwv_dec["compounding_notional_multiplier"] == 0.35
+    assert crwv_dec["compounding_auto_leverage_allowed"] is False
+
+    # 4. Fail-closed liquidity tiering: missing or thin dollar volume never upgrades a flagship
+    #    symbol (Opus audit BLOCKING #2); measured deep liquidity still reaches TIER_1.
+    tier_none_dvol, scale_none, cap_none = scanner.classify_symbol_liquidity_quality(
+        {"symbol": "NVDA", "last_price": 150.0, "is_flagship_liquid": True}
+    )
+    assert tier_none_dvol == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    assert scale_none == 0.15 and cap_none is True
+    tier_thin_ext, _, _ = scanner.classify_symbol_liquidity_quality(
+        {
+            "symbol": "NVDA",
+            "session": "AFTER_HOURS",
+            "last_price": 150.0,
+            "dollar_vol": 2_000_000.0,
+            "prior_day_dollar_vol": 300_000_000.0,
+            "spread_bps": 6.0,
+            "is_flagship_liquid": True,
+        }
+    )
+    assert tier_thin_ext == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    pf_none = paper_farm.classify_symbol_liquidity_quality(
+        {"symbol": "NVDA", "last_price": 150.0, "is_flagship_liquid": True}
+    )
+    assert pf_none["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    assert pf_none["live_qty_cap_one"] is True
+    tier_deep, _, _ = scanner.classify_symbol_liquidity_quality(
+        {"symbol": "NVDA", "last_price": 150.0, "dollar_vol": 450_000_000.0, "spread_bps": 4.0}
+    )
+    assert tier_deep == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+
+    # 5. Preset bundle resolves session-calibrated be_plus_fee_bps.
+    scan_doc = {
+        "entries": [
+            {
+                "symbol": "NVDA",
+                "side": "BUY",
+                "session": "AFTER_HOURS",
+                "last_price": 100.0,
+                "natr_pct": 0.015,
+                "spread_bps": 5.0,
+                "extreme_mover_eligible": True,
+                "potential_category": "EARLY_EP_MOMENTUM_BURST",
+            }
+        ],
+        "macro_regime": {"regime": 1},
+    }
+    bundle = scanner.build_live_lane_preset_bundle(
+        scan_doc,
+        output_path=tmp_path / "live_lane_order_preset_bundle.json",
+        playback_manifest_dir=tmp_path,
+    )
+    sym_entry = bundle["top_potential_symbols"][0]
+    # AFTER_HOURS is 30 bps => 100.0 * 1.0030 = 100.30
+    assert sym_entry["lossless_trailing"]["be_plus_fee_price"] == 100.30
+
+
+def test_paper_farm_pa1_sizing_and_feedback_gates(tmp_path: Path) -> None:
+    _write_policy_manifest(tmp_path, _sample_policy_payload())
+
+    # 1. ALPACA_PA1 static profile preserves 0.75/0.0090 when no feedback policy is active,
+    #    while active compounding policy dynamically caps non-promoted PA1 to 0.40/0.0060.
+    pa1_prof = paper_farm.ALPACA_LANE_PROFILES["ALPACA_PA1"]
+    assert pa1_prof["max_notional_pct"] == Decimal("0.75")
+    assert pa1_prof["risk_per_trade_pct"] == Decimal("0.0090")
+    pa1_capped = paper_farm.resolve_dynamic_confidence_sizing(
+        _strong_row("META", price=120.0)
+        | {
+            "admitted": True,
+            "decisive_confidence_score": 90.0,
+            "confidence_tier": "DECISIVE_TIER_S",
+            "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+        },
+        environment="PAPER",
+        lane_profile=pa1_prof,
+        equity=Decimal("100000"),
+        manifest_dir=tmp_path,
+        symbol="META",
+        lane_account="ALPACA_PA1",
+    )
+    assert pa1_capped["admitted"] is True
+    assert pa1_capped["max_notional_pct"] <= Decimal("0.40")
+    assert pa1_capped["risk_per_trade_pct"] <= Decimal("0.0060")
+
+    # 2. Lane-scoped feedback: SOXL quarantined on ALPACA_PA1, allowed on ALPACA_PA2.
+    soxl_pa1_dec = paper_farm.evaluate_mtf_decisive_entry(
+        _strong_row("SOXL", price=30.0),
+        side="LONG",
+        manifest_dir=tmp_path,
+        lane_account="ALPACA_PA1",
+    )
+    assert soxl_pa1_dec["admitted"] is False
+    assert soxl_pa1_dec["confidence_tier"] == "DISARMED_FALSE_ALARM"
+    assert "COMPOUNDING_BLEED_QUARANTINE" in soxl_pa1_dec["disarm_reasons"]
+
+    soxl_pa2_dec = paper_farm.evaluate_mtf_decisive_entry(
+        _strong_row("SOXL", price=30.0),
+        side="LONG",
+        manifest_dir=tmp_path,
+        lane_account="ALPACA_PA2",
+    )
+    assert soxl_pa2_dec["admitted"] is True
+    assert soxl_pa2_dec["compounding_feedback_status"] == "PROMOTED_WINNER"
+
+    # 3. STEPPED_DOWN multiplies notional cap by 0.35x and disables auto_leverage_allowed.
+    crwv_dec = paper_farm.evaluate_mtf_decisive_entry(
+        _strong_row("CRWV", price=80.0),
+        side="LONG",
+        manifest_dir=tmp_path,
+        lane_account="ALPACA_PA2",
+    )
+    assert crwv_dec["admitted"] is True
+    assert crwv_dec["compounding_feedback_status"] == "STEPPED_DOWN"
+
+    nvda_dec = paper_farm.evaluate_mtf_decisive_entry(
+        _strong_row("NVDA", price=150.0),
+        side="LONG",
+        manifest_dir=tmp_path,
+        lane_account="ALPACA_PA2",
+    )
+    base_sz = paper_farm.resolve_dynamic_confidence_sizing(
+        nvda_dec,
+        environment="PAPER",
+        lane_profile=paper_farm.ALPACA_LANE_PROFILES["ALPACA_PA2"],
+        equity=Decimal("100000"),
+        manifest_dir=tmp_path,
+        symbol="NVDA",
+        lane_account="ALPACA_PA2",
+    )
+    step_sz = paper_farm.resolve_dynamic_confidence_sizing(
+        crwv_dec,
+        environment="PAPER",
+        lane_profile=paper_farm.ALPACA_LANE_PROFILES["ALPACA_PA2"],
+        equity=Decimal("100000"),
+        manifest_dir=tmp_path,
+        symbol="CRWV",
+        lane_account="ALPACA_PA2",
+    )
+    assert base_sz["admitted"] is True
+    assert base_sz["auto_leverage_allowed"] is True
+    assert step_sz["admitted"] is True
+    assert step_sz["auto_leverage_allowed"] is False
+    assert step_sz["max_notional_pct"] < base_sz["max_notional_pct"]
+    assert step_sz["max_notional_pct"] == (base_sz["max_notional_pct"] * Decimal("0.35")).quantize(
+        Decimal("0.0001")
+    )
+
+    # 4. build_symbol_24x5_session_presets preserves default when None and honors session bps.
+    presets_default = paper_farm.build_symbol_24x5_session_presets(
+        symbol="NVDA", side="LONG", ref_price=Decimal("100.00"), natr_pct=Decimal("0.015")
+    )
+    # Rule-612 stop quantization rounds LONG stops up by at most one sub-dollar tick.
+    rth_def = presets_default["RTH"]
+    assert 0.0 <= rth_def["be_plus_fee_price"] - rth_def["entry_limit_price"] * 1.0010 <= 0.01
+
+    presets_cal = paper_farm.build_symbol_24x5_session_presets(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.00"),
+        natr_pct=Decimal("0.015"),
+        be_plus_fee_bps_by_session={"AFTER_HOURS": 35, "RTH": 12},
+    )
+    ah = presets_cal["AFTER_HOURS"]
+    assert ah["be_plus_fee_price"] < ah["lock_at_1r"] < ah["lock_at_2r"] < ah["lock_at_3r"]
+
+
+def pytest_approx_round(val: float) -> float:
+    return round(val, 2)
+
+
+# Fixed 10:30 ET RTH instant so pyramid gates never hit the wall-clock EOD RegT trim window.
+_FIXED_RTH_UTC = datetime(2026, 11, 30, 15, 30, tzinfo=UTC)
+
+
+def test_execution_r_lock_ordering_and_t1_breathing_activation(tmp_path: Path) -> None:
+    # 1. Default _compute_r_lock_levels preserves 1.0010 / 0.9990.
+    long_def = execution._compute_r_lock_levels(Decimal("100.00"), Decimal("98.00"), "LONG")
+    assert long_def["be_plus_fee"] == 100.10
+    assert (
+        long_def["be_plus_fee"]
+        < long_def["lock_at_1r"]
+        < long_def["lock_at_2r"]
+        < long_def["lock_at_3r"]
+    )
+
+    short_def = execution._compute_r_lock_levels(Decimal("100.00"), Decimal("102.00"), "SHORT")
+    assert short_def["be_plus_fee"] == 99.90
+    assert (
+        short_def["be_plus_fee"]
+        > short_def["lock_at_1r"]
+        > short_def["lock_at_2r"]
+        > short_def["lock_at_3r"]
+    )
+
+    # 2. High session bps (35 bps) with tight risk_r (0.50 -> 0.45*risk_r = 0.225 < 0.35)
+    #    must still guarantee strict ordering!
+    long_tight = execution._compute_r_lock_levels(
+        Decimal("100.00"),
+        Decimal("99.50"),
+        "LONG",
+        be_plus_fee_bps=Decimal("35"),
+    )
+    assert long_tight["be_plus_fee"] == 100.35
+    assert (
+        long_tight["be_plus_fee"]
+        < long_tight["lock_at_1r"]
+        < long_tight["lock_at_2r"]
+        < long_tight["lock_at_3r"]
+    )
+
+    short_tight = execution._compute_r_lock_levels(
+        Decimal("100.00"),
+        Decimal("100.50"),
+        "SHORT",
+        be_plus_fee_bps=Decimal("35"),
+    )
+    assert short_tight["be_plus_fee"] == 99.65
+    assert (
+        short_tight["be_plus_fee"]
+        > short_tight["lock_at_1r"]
+        > short_tight["lock_at_2r"]
+        > short_tight["lock_at_3r"]
+    )
+
+    # 3. T1 BE promotion helper leaves synthetic unit-test behavior unchanged when manifest absent.
+    _, schedule = engine.select_pooled_trailing_schedule(Decimal("0.015"))
+    spec = engine.compute_non_noise_min_trail_spec(
+        symbol="NVDA",
+        entry_price=Decimal("100.00"),
+        side="LONG",
+        session="AFTER_HOURS",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("6"),
+        archetype="EARLY_EP_MOMENTUM_BURST",
+        venue_profile="ALPACA_PAPER_1000",
+    )
+    default_trig = spec["adaptive_breakeven_trigger_pct"]
+    trig_absent, floor_absent, active_absent = execution._resolve_be_activation_excursion_and_floor(
+        tmp_path,
+        entry_px=Decimal("100.00"),
+        initial_stop=Decimal("98.00"),
+        side="LONG",
+        session="AFTER_HOURS",
+        default_be_trigger_pct=default_trig,
+    )
+    assert active_absent is False
+    assert floor_absent is None
+    assert trig_absent == default_trig
+
+    # 4. When compounding_feedback_policy_manifest.json IS active, requires
+    #    max(0.65 * risk_r, 2.2 * be_pct * entry_price) and sets session BE+fee floor.
+    _write_policy_manifest(tmp_path, _sample_policy_payload())
+    trig_active, floor_active, active_flag = execution._resolve_be_activation_excursion_and_floor(
+        tmp_path,
+        entry_px=Decimal("100.00"),
+        initial_stop=Decimal("98.00"),
+        side="LONG",
+        session="AFTER_HOURS",
+        default_be_trigger_pct=default_trig,
+    )
+    assert active_flag is True
+    # risk_r = 2.00 => 0.65 * 2.00 = 1.30 (1.30%); 2.2 * 0.0030 * 100 = 0.66 => req = 1.30%
+    assert trig_active >= Decimal("0.0130")
+    assert floor_active == Decimal("100.30")
+
+
+def test_live_and_paper_entry_admission_pyramid_and_guard_on_price(tmp_path: Path) -> None:
+    _write_policy_manifest(tmp_path, _sample_policy_payload())
+
+    # 1. LIVE dynamic confidence sizing scales STEPPED_DOWN by 0.35x & blocks QUARANTINED.
+    nvda_dec = _strong_row("NVDA", price=150.0) | {
+        "admitted": True,
+        "decisive_confidence_score": 90.0,
+        "confidence_tier": "DECISIVE_TIER_S",
+        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+    }
+    crwv_dec = _strong_row("CRWV", price=80.0) | {
+        "admitted": True,
+        "decisive_confidence_score": 90.0,
+        "confidence_tier": "DECISIVE_TIER_S",
+        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+    }
+    live_prof = paper_farm.ALPACA_LIVE_LANE_PROFILES["ALPACA_LIVE1"]
+    live_env = {"TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "true"}
+    live_nvda = paper_farm.resolve_dynamic_confidence_sizing(
+        nvda_dec,
+        environment="LIVE",
+        lane_profile=live_prof,
+        equity=Decimal("200000"),
+        env=live_env,
+        manifest_dir=tmp_path,
+        symbol="NVDA",
+        lane_account="ALPACA_LIVE1",
+    )
+    live_crwv = paper_farm.resolve_dynamic_confidence_sizing(
+        crwv_dec,
+        environment="LIVE",
+        lane_profile=live_prof,
+        equity=Decimal("200000"),
+        env=live_env,
+        manifest_dir=tmp_path,
+        symbol="CRWV",
+        lane_account="ALPACA_LIVE1",
+    )
+    live_andd = paper_farm.resolve_dynamic_confidence_sizing(
+        nvda_dec | {"symbol": "ANDD"},
+        environment="LIVE",
+        lane_profile=live_prof,
+        equity=Decimal("200000"),
+        env=live_env,
+        manifest_dir=tmp_path,
+        symbol="ANDD",
+        lane_account="ALPACA_LIVE1",
+    )
+    assert live_nvda["admitted"] is True
+    assert live_nvda["auto_leverage_allowed"] is True
+    assert live_crwv["admitted"] is True
+    assert live_crwv["auto_leverage_allowed"] is False
+    assert live_crwv["max_notional_pct"] == (
+        live_nvda["max_notional_pct"] * Decimal("0.35")
+    ).quantize(Decimal("0.0001"))
+    assert live_andd["admitted"] is False
+    assert "COMPOUNDING_BLEED_QUARANTINE" in live_andd["disarm_reasons"]
+
+    # 2. PaperFarmCoordinator.route_situations + AlpacaPaperLane.submit_guarded_entry
+    clients = {
+        acct: FaultInjectingAlpacaSim(session="RTH") for acct in paper_farm.ALPACA_LANE_PROFILES
+    }
+    coord = paper_farm.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    andd_row = _strong_row("ANDD", price=25.0)
+    crwv_row = _strong_row("CRWV", price=80.0)
+    rows = {"ANDD": andd_row, "CRWV": crwv_row}
+    assert coord.route_situations(andd_row, rows, macro_regime=1, session="RTH") is None
+    crwv_plan = coord.route_situations(crwv_row, rows, macro_regime=1, session="RTH")
+    assert crwv_plan is not None
+    assert crwv_plan.auto_leverage is None
+    assert crwv_plan.opportunity_leverage is None
+
+    # Direct lane submit_guarded_entry blocks QUARANTINED fail-closed.
+    pa1_lane = coord.lanes["ALPACA_PA1"]
+    blocked_res = pa1_lane.submit_guarded_entry(
+        symbol="ANDD",
+        side="LONG",
+        ref_price=Decimal("25.00"),
+        session="RTH",
+        origin="EXTREME_MOVER_LONG",
+        natr_pct=Decimal("0.015"),
+    )
+    assert blocked_res is None
+    assert pa1_lane.counters.get("compounding_bleed_quarantine_blocks", 0) >= 1
+
+    # 3. Guard.on_price holds T1 BE promotion below breathing threshold when policy active,
+    #    and promotes to >= session BE+fee floor once reached.
+    sim = FaultInjectingAlpacaSim(session="AFTER_HOURS")
+    sim.set_price("NVDA", "100.00")
+    sim.open_position("NVDA", 10, "100.00")
+    lane = paper_farm.AlpacaPaperLane("ALPACA_PA2", tmp_path, sim, paper_farm.CrossLaneSymbolLock())
+    guard = execution.Guard(
+        lane=lane,
+        client_id="closed-loop-t1-test",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("98.00"),
+        stop=Decimal("98.00"),
+        natr=Decimal("0.015"),
+        entered_session="AFTER_HOURS",
+        triggered=False,
+        parent=SimpleNamespace(
+            id="parent-t1-1",
+            status=SimpleNamespace(value="filled"),
+            filled_qty="10",
+            filled_avg_price="100.00",
+            legs=[],
+        ),
+    )
+    # Small excursion (+0.50% < 1.30% required) must NOT promote to T1 BE yet.
+    guard.on_price(Decimal("100.50"), "AFTER_HOURS")
+    assert guard.fast_sell_armed is False
+    assert guard.stop == Decimal("98.00")
+
+    # Excursion >= 1.30% (101.40) arms T1 BE and locks >= session_be_floor (100.30).
+    guard.on_price(Decimal("101.40"), "AFTER_HOURS")
+    assert guard.fast_sell_armed is True
+    assert guard.lock_tier >= 1
+    assert guard.stop >= Decimal("100.30")
+
+    # 4. execute_house_money_pyramid_tranche blocks QUARANTINED and STEPPED_DOWN.
+    lane.margin_snapshot = SimpleNamespace(buying_power_usd=Decimal("100000"))
+    q_guard = execution.Guard(
+        lane=lane,
+        client_id="pyr-q",
+        symbol="ANDD",
+        side="LONG",
+        initial=Decimal("24.00"),
+        stop=Decimal("25.50"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        lock_tier=1,
+        parent=SimpleNamespace(
+            id="pyr-q-p",
+            status=SimpleNamespace(value="filled"),
+            filled_qty="10",
+            filled_avg_price="25.00",
+            legs=[],
+        ),
+    )
+    q_pyr = execution.execute_house_money_pyramid_tranche(
+        lane,
+        q_guard,
+        session="RTH",
+        now_utc=_FIXED_RTH_UTC,
+        quote_price=Decimal("26.00"),
+        macro_regime=1,
+        conviction_score=Decimal("80"),
+        realized_vol_annual=Decimal("0.20"),
+        target_vol_annual=Decimal("0.30"),
+        already_realized_pnl_usd=Decimal("0"),
+        manifest_dir=tmp_path,
+    )
+    assert q_pyr["allowed"] is False
+    assert q_pyr["reason"] == "COMPOUNDING_BLEED_QUARANTINE"
+
+    s_guard = execution.Guard(
+        lane=lane,
+        client_id="pyr-s",
+        symbol="CRWV",
+        side="LONG",
+        initial=Decimal("78.00"),
+        stop=Decimal("80.50"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        lock_tier=1,
+        parent=SimpleNamespace(
+            id="pyr-s-p",
+            status=SimpleNamespace(value="filled"),
+            filled_qty="10",
+            filled_avg_price="80.00",
+            legs=[],
+        ),
+    )
+    s_pyr = execution.execute_house_money_pyramid_tranche(
+        lane,
+        s_guard,
+        session="RTH",
+        now_utc=_FIXED_RTH_UTC,
+        quote_price=Decimal("82.00"),
+        macro_regime=1,
+        conviction_score=Decimal("80"),
+        realized_vol_annual=Decimal("0.20"),
+        target_vol_annual=Decimal("0.30"),
+        already_realized_pnl_usd=Decimal("0"),
+        manifest_dir=tmp_path,
+    )
+    assert s_pyr["allowed"] is False
+    assert s_pyr["reason"] == "COMPOUNDING_FEEDBACK_AUTO_LEVERAGE_DISABLED"
