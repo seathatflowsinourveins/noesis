@@ -2826,10 +2826,18 @@ class Guard:
                 ):
                     # A working stop that covers every whole share is never replaced with a
                     # looser one; its price is taken in memory only, and only while the print is
-                    # clear of it. A stop for part of the shares is left to the code below: what
-                    # the rest of the position should do when such a stop fills is not decided.
+                    # clear of it.
                     if behind(child_px, price):
                         self.stop = child_px
+                    return
+                if behind(desired, child_px) and not _is_harness_stop(self.child):
+                    # An owner's stop for part of the shares is never replaced and its price
+                    # never taken: the rest stays at the guard's own stop when it fills (owner
+                    # ruling, Item #75). The guard's own ratchet still moves.
+                    if desired != self.stop:
+                        self.lane.record_rpm_activity("stop_ratchets")
+                        self.stop = desired
+                        self.save()
                     return
             if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
                 return
