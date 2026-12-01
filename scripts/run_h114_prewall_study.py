@@ -584,8 +584,12 @@ def _read_disk_z_calibration_audit(db_path: Path = DEFAULT_CALIBRATION_DB_PATH) 
     """Read-only metadata check of Disk-Z calibration DuckDB (never used as pre-wall inputs)."""
     if not db_path.is_file():
         return {"available": False, "path": str(db_path)}
+    cfg = res.duckdb_runtime_config(preserve_insertion_order=True)
     try:
-        with duckdb.connect(str(db_path), read_only=True) as con:
+        with (
+            res.optional_duckdb_evidence(db_path),
+            duckdb.connect(str(db_path), read_only=True, config=dict(cfg)) as con,
+        ):
             tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
             mt_tbl = (
                 "latest_per_symbol_min_trailing"
@@ -617,20 +621,21 @@ def _read_disk_z_calibration_audit(db_path: Path = DEFAULT_CALIBRATION_DB_PATH) 
             if "calibration_runs" in tables:
                 row = con.execute("SELECT MAX(snapshot_seq) FROM calibration_runs").fetchone()
                 snap_seq = int(row[0]) if row and row[0] is not None else None
-        return {
-            "available": True,
-            "path": str(db_path),
-            "used_for_prewall_backtest": False,
-            "latest_snapshot_seq": snap_seq,
-            "latest_per_symbol_min_trailing_rows": mt_cnt,
-            "latest_per_symbol_indicator_profiles_rows": ind_cnt,
-            "has_append_only_latest_views": (
-                "latest_per_symbol_min_trailing" in tables
-                and "latest_per_symbol_indicator_profiles" in tables
-            ),
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {"available": False, "path": str(db_path), "error": f"{type(exc).__name__}: {exc}"}
+    except res.CorruptDuckDBEvidence as exc:
+        print(f"[WARN] Skipping unreadable optional DuckDB {db_path}: {exc}", file=sys.stderr)
+        return {"available": False, "path": str(db_path), "error": str(exc)}
+    return {
+        "available": True,
+        "path": str(db_path),
+        "used_for_prewall_backtest": False,
+        "latest_snapshot_seq": snap_seq,
+        "latest_per_symbol_min_trailing_rows": mt_cnt,
+        "latest_per_symbol_indicator_profiles_rows": ind_cnt,
+        "has_append_only_latest_views": (
+            "latest_per_symbol_min_trailing" in tables
+            and "latest_per_symbol_indicator_profiles" in tables
+        ),
+    }
 
 
 def _extract_sim_modules_diagnostics(modules: Sequence[Any]) -> dict[str, Any]:

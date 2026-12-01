@@ -179,6 +179,48 @@
       "layer": "L4",
       "decision": "rejected_raw_unfiltered_in_repo",
       "reason": "Explicitly rejected as raw unfiltered broker MCP inside repo L4 at upstream-map.toml:141 so immutable src/tier0_sota/risk.py, repo 4-stdio-MCP parity, and live_execution_enabled=False are never bypassed; in-repo broker operations stay mediated via alpacahq/alpaca-py + local nautilus-engine FastMCP (any first-party alpacahq/alpaca-mcp-server usage is strictly isolated off-repo with fail-closed ALPACA_PAPER_TRADE=True guards)."
+    },
+    {
+      "slug": "gemini-cli-extensions/security",
+      "spdx": "Apache-2.0",
+      "layer": "L15",
+      "decision": "rejected_banned_tool",
+      "reason": "security/gemini-extension.json invokes experimental osv-scanner MCP, which is explicitly listed in upstream-map.toml banned_packages; standardized on aquasecurity/trivy + gitleaks + ast-grep + cloudflare/security-audit-skill."
+    },
+    {
+      "slug": "anthropics/claude-plugins-official/plugins/pyright-lsp",
+      "spdx": "Apache-2.0",
+      "layer": "L15",
+      "decision": "rejected_banned_tool_and_l7_overlap",
+      "reason": "pyright is explicitly listed in upstream-map.toml banned_packages and overlaps Astral ty (L7 active winner; use user-scope astral-sh/agent-plugins for ty LSP)."
+    },
+    {
+      "slug": "anthropics/claude-plugins-official/plugins/hookify",
+      "spdx": "Apache-2.0",
+      "layer": "L15",
+      "decision": "rejected_zero_repo_hook_policy",
+      "reason": "Generates custom lifecycle hooks conflicting with zero_self_invented_hooks=true; keep repo hook-free and admit only selective hook-free plugin-dev/pr-review-toolkit."
+    },
+    {
+      "slug": "openai/skills",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "rejected_deprecated_mixed_spdx",
+      "reason": "Deprecated upstream in favor of openai/plugins with mixed per-skill LICENSE.txt terms; fails single-license OSI governance."
+    },
+    {
+      "slug": "third-party-community-agy-plugin-aggregators",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "rejected_unverified_spdx_provenance",
+      "reason": "Third-party community AGY plugin aggregators lack first-party upstream SPDX provenance guarantees; restrict strictly to verified first-party OSI upstreams."
+    },
+    {
+      "slug": "stablyai/orca-workflow-skills",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "deferred_missing_first_party_license",
+      "reason": "Upstream v1.0.0 (0aa7562cc) ships orca-plugin.json plus change-handoff and repository-review skills (not issue-autopilot) with no license file or manifest license field (GitHub license API returns 404); excluded from OSI-verified frontier until a first-party OSI license grant is published."
     }
   ],
   "active_winners_by_layer": {
@@ -398,9 +440,10 @@
           "opencode": "V2 agents.paper-gatekeeper (steps=25) default-deny (* -> deny) + explicit zero-wildcard read-only allowlist (6 built-ins with .env, **/.config/fnox/**, & **/.config/tier0/** denied + 32 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools); non-orchestrator roles deny subagent and non-sim roles deny edgartools_*",
           "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; built-ins only — use just omp-review with --no-tools --tools read,find,grep,glob,ast_grep for strict read-only session enforcement per ADR-0033)",
           "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and all 16 MCP write/off-node tools",
-          "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj"
+          "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj",
+          "antigravity": "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{\"orchestrator\":{\"planner\":\"gemini-4-neon-xhigh\",\"executor\":\"gemini-4-hydrogen-high\"}}' --output-format text -p=\"<prompt>\""
         },
-        "clean_host_reset_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9 oh-my-claudecode@omc, OMX oh-my-codex@0.22.29 oh-my-codex@oh-my-codex-local, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json) while keeping superpowers disabled and zero custom repo hooks/overrides (.codex/hooks.json, .claude/CLAUDE.md, .claude/rules, .omp/hooks* banned); Codex [features] hooks left at upstream default true; omp 19.3.0 + pi 1.7.0 + gemini 0.71.1 via OmniRoute :20128"
+        "clean_host_reset_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9 oh-my-claudecode@omc, OMX oh-my-codex@0.22.29 oh-my-codex@oh-my-codex-local, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json + ~/.gemini/antigravity-cli/settings.json Neon Orchestrator defaults) while keeping superpowers disabled and zero custom repo hooks/overrides (.codex/hooks.json, .claude/CLAUDE.md, .claude/rules, .omp/hooks* banned); Codex [features] hooks left at upstream default true; omp 19.3.0 + pi 1.7.0 + gemini 0.71.1 via OmniRoute :20128"
       },
       "artifacts": [
         "AGENTS.md",
@@ -838,7 +881,15 @@
         "trugurpala/pinescriptv6",
         "TradersPost/pine-mcp",
         "optuna/optuna-mcp",
-        "mlflow/mlflow-mcp"
+        "mlflow/mlflow-mcp",
+        "google-antigravity/antigravity-sdk-python",
+        "agentclientprotocol/python-sdk",
+        "astral-sh/agent-plugins",
+        "duckdb/duckdb-skills",
+        "pydantic/skills",
+        "dagster-io/skills",
+        "anthropics/claude-plugins-official",
+        "openbb-mcp-server"
       ],
       "candidates": [
         {
@@ -1025,7 +1076,73 @@
           "alias": "ACP",
           "spdx": "Apache-2.0",
           "status": "earned_trigger_watch",
-          "trigger": "client/editor agent protocol"
+          "agy_acp_pairing": "agy acp --stdio --sandbox --process-per-session",
+          "trigger": "client/editor agent protocol pairing with agy acp stdio server"
+        },
+        {
+          "slug": "agentclientprotocol/python-sdk",
+          "pypi": "agent-client-protocol",
+          "spdx": "Apache-2.0",
+          "status": "earned_trigger_watch",
+          "agy_acp_pairing": "agy acp --stdio --sandbox --process-per-session",
+          "trigger": "Official JSON-RPC 2.0 ACP Python SDK (acp.schema Pydantic models) pairing directly with agy acp"
+        },
+        {
+          "slug": "google-antigravity/antigravity-sdk-python",
+          "pypi": "google-antigravity",
+          "spdx": "Apache-2.0",
+          "status": "earned_trigger_watch",
+          "trigger": "Official first-party AGY Python SDK (LocalAgentConfig, ModelTarget, CapabilitiesConfig) for programmatic AGY runs and evals"
+        },
+        {
+          "slug": "astral-sh/agent-plugins",
+          "spdx": "MIT OR Apache-2.0",
+          "status": "earned_trigger_watch",
+          "user_scope_plugin_only": true,
+          "agy_plugin_validate_strict": "PASS (plugins/astral: 3 skills [ruff, ty, uv], 0 hooks, 0 mcpServers; installed at ~/.gemini/config/plugins/astral)",
+          "repo_mcp_parity_impact": "none (user-scope ~/.gemini/config/plugins/astral; preserves 6/6 stdio MCP parity and zero repo hooks)",
+          "trigger": "Official Astral skills (uv, ruff, ty) validated via agy plugin validate --strict at user scope"
+        },
+        {
+          "slug": "duckdb/duckdb-skills",
+          "spdx": "MIT",
+          "status": "earned_trigger_watch",
+          "zero_mcp": true,
+          "zero_hooks": true,
+          "user_scope_plugin_only": true,
+          "agy_plugin_layout_note": "Uses Claude Code plugin layout (.claude-plugin/plugin.json); raw agy plugin validate --strict fails until converted via agy plugin import claude or skill-locked",
+          "trigger": "CLI-native zero-MCP/zero-hook DuckDB skill bundle (attach-db, query, read-file, duckdb-docs) pairing with pinned duckdb"
+        },
+        {
+          "slug": "pydantic/skills",
+          "spdx": "MIT",
+          "status": "earned_trigger_watch",
+          "zero_mcp": true,
+          "zero_hooks": true,
+          "trigger": "Official Pydantic v2 strict modeling/validator skill (cherry-pick pydantic skill only; defer pydantic-ai/logfire)"
+        },
+        {
+          "slug": "dagster-io/skills",
+          "spdx": "Apache-2.0",
+          "status": "earned_trigger_watch",
+          "scope_boundary": "OSS dagster-expert skill ONLY; bundled commercial Dagster+ MCP server excluded",
+          "trigger": "Official OSS dagster-expert skill for asset graphs, partitions, schedules, sensors, and dg CLI"
+        },
+        {
+          "slug": "anthropics/claude-plugins-official",
+          "spdx": "Apache-2.0",
+          "status": "earned_trigger_watch",
+          "scope_boundary": "Selective hook-free plugin-dev and pr-review-toolkit ONLY (requires agy plugin import claude for AGY format); pyright-lsp, hookify, and security-guidance rejected",
+          "trigger": "Selective hook-free plugin-dev and pr-review-toolkit bundles (Claude Code plugin layout; import via agy plugin import claude)"
+        },
+        {
+          "slug": "openbb-mcp-server",
+          "pypi": "openbb-mcp-server",
+          "spdx": "Apache-2.0",
+          "status": "earned_trigger_watch",
+          "user_scope_plugin_only": true,
+          "repo_mcp_parity_impact": "none (user-scope plugin only; preserves 6/6 repo stdio MCP parity)",
+          "trigger": "Official Apache-2.0 OpenBB MCP server for user-scope AGY plugin wiring alongside OpenBB :6900"
         },
         {
           "slug": "ag-ui-protocol/ag-ui",
@@ -1049,7 +1166,9 @@
           "slug": "upstash/context7",
           "spdx": "MIT",
           "status": "earned_trigger_watch",
-          "trigger": "live versioned library docs MCP"
+          "user_scope_plugin_only": true,
+          "repo_mcp_parity_impact": "none (user-scope plugin only; preserves 6/6 repo stdio MCP parity)",
+          "trigger": "live versioned library docs MCP (user-scope AGY plugin candidate)"
         },
         {
           "slug": "vectorize-io/hindsight",
@@ -2158,7 +2277,7 @@
       "source_manifest": "/mnt/z/sota-data/manifests/swarm_sota_runtimes_convergence_audit.json",
       "candidates_audited_total": 48,
       "active_8_runtimes_plus_router": [
-        "Antigravity (1.5.20 CLI / 2.35.2 Desktop; 9 live MCP endpoints / 238 live cached tools)",
+        "Antigravity (1.5.20 CLI / 2.35.2 Desktop; gemini-pro-orchestrator-neon default via ~/.gemini/antigravity-cli/settings.json, Planner gemini-4-neon xhigh + Executor gemini-4-hydrogen high, agy acp + run_workflow + .agents/skills.json; 9 live MCP endpoints / 238 live cached tools)",
         "anthropics/claude-code (157,342★, 2.1.332)",
         "openai/codex (136,659★, Apache-2.0, Rust 0.172.0)",
         "google-gemini/gemini-cli (109,256★, Apache-2.0, 0.71.1)",
@@ -2195,9 +2314,9 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "38/38 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "42/42 (100%: 38 accepted + 4 superseded)",
-      "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
+      "accepted_adrs_verified_2026_11_28": "40/40 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "44/44 (100%: 40 accepted + 4 superseded)",
+      "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,
@@ -2397,5 +2516,63 @@
     "zero_custom_html_js_in_noesis": true,
     "paper_only": true,
     "live_execution_enabled": false
+  },
+  "grand_market_ranking_reversal_tv_sync_wave13": {
+    "verified_date": "2026-11-30",
+    "authoritative_adr": "ADR-0044",
+    "grand_market_ranking_schema": "tier0.grand-market-ranking.v1",
+    "tv_grand_rank_alerts_schema": "tier0.tv-grand-rank-alerts.v1",
+    "prewall_playback_study": {
+      "cutoff_iso": "2026-10-15",
+      "causal_bar_lag_secs": 60,
+      "primary_bars": 14716449,
+      "primary_sessions": 700,
+      "primary_symbols": 61,
+      "bear_bars": 2848674,
+      "bear_sessions": 501,
+      "bear_symbols": 8,
+      "scarcity_eb": {
+        "k_prior": 15,
+        "prior_hit_1r": 0.4095,
+        "prior_surv_60m": 0.7358,
+        "min_events": 8,
+        "min_intervals": 3,
+        "max_lev_conf_min": 0.8,
+        "max_lev_qual_min": 82.0
+      },
+      "six_gate_cpcv_verdict_standalone_climax_entries": "DISCARD",
+      "at_decisive_reversal_policy": "flatten_first_protective_exit_profit_lock_and_regime_aligned_reconcile_auto_reverse",
+      "nvda_postwall_diagnostic": {
+        "observational_only": true,
+        "excluded_from_calibration": true,
+        "zero_parameter_feedback": true
+      }
+    },
+    "nautilus_engine_mcp_tools_count": 12,
+    "pinescript_mcp_pypi_pin": "pinescript-mcp==0.7.7",
+    "wave3_mega_trend_and_dual_lists": {
+      "mega_trend_tiers": [
+        "UNANIMOUS_5_OF_5_MEGA_TREND",
+        "STRONG_4_OF_5_MEGA_TREND",
+        "MIXED_MTF"
+      ],
+      "dual_tv_watchlists": [
+        "tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "tier0_sota_tv_high_liq_mid_large_caps_live.txt"
+      ],
+      "reto_early_rocket_thin_adv20_tier3_cap": true,
+      "landscape_rocket_cadence_secs": 0.6,
+      "mid_large_cap_cadence_secs": 0.75,
+      "workflow_manifest_gain_protect_model": "GrandRankingGainProtectV1",
+      "exit_reserve_rpm_min": 100
+    },
+    "paper_only": true,
+    "live_execution_enabled": false,
+    "semi_auto_confirmed": false,
+    "qty": 1,
+    "unprotected_shares_count": 0,
+    "zero_cdp_9223": true,
+    "zero_tou_scrapers": true,
+    "zero_custom_html_js": true
   }
 }

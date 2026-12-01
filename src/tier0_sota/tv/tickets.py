@@ -3068,34 +3068,581 @@ def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
     )
 
 
+def _resolve_grand_market_ranking(
+    movers: Mapping[str, Any] | None = None,
+    *,
+    grand_ranking: Mapping[str, Any] | None = None,
+    manifest_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve tier0.grand-market-ranking.v1 from explicit arg, movers embed, or manifest dir."""
+    if isinstance(grand_ranking, Mapping) and grand_ranking:
+        return dict(grand_ranking)
+    if isinstance(movers, Mapping):
+        embedded = movers.get("grand_market_ranking")
+        if isinstance(embedded, Mapping) and embedded:
+            return dict(embedded)
+    if manifest_dir is not None:
+        disk_doc = _read_json_optional(manifest_dir / "grand_market_ranking_manifest.json")
+        if disk_doc:
+            return disk_doc
+    return {}
+
+
+def _row_spread_bps(row: Mapping[str, Any]) -> float | None:
+    vb = row.get("volume_breakpoint")
+    raw = row.get("spread_bps")
+    if raw is None and isinstance(vb, Mapping):
+        raw = vb.get("spread_bps")
+    return _opt_float(raw, min_val=0.0)
+
+
+def _row_has_negative_edge(row: Mapping[str, Any]) -> bool:
+    if row.get("negative_edge") is True or row.get("edge_negative") is True:
+        return True
+    for edge_key in ("expected_edge_bps", "shrunk_edge_bps", "net_edge_bps", "edge_bps"):
+        raw = row.get(edge_key)
+        if (
+            isinstance(raw, (int, float))
+            and not isinstance(raw, bool)
+            and math.isfinite(float(raw))
+            and float(raw) < 0.0
+        ):
+            return True
+    return False
+
+
+def _row_is_disarmed_or_wide_spread(
+    row: Mapping[str, Any],
+    *,
+    disarmed_syms: set[str] | None = None,
+    max_spread_bps: float = 35.0,
+    include_lazy_disarm: bool = True,
+) -> bool:
+    sym = str(row.get("symbol") or "").strip().upper()
+    if disarmed_syms and sym and sym in disarmed_syms:
+        return True
+    if row.get("disarmed") is True:
+        return True
+    if str(row.get("opportunity_track") or "").strip().upper() == "DISARMED":
+        return True
+    if str(row.get("status") or "").strip().upper() == "DISARMED":
+        return True
+    if include_lazy_disarm:
+        for key in ("confidence_tier", "decisive_setup_mode"):
+            if str(row.get(key) or "").strip().upper() == "DISARMED_FALSE_ALARM":
+                return True
+        reasons = row.get("disarm_reasons")
+        if (
+            isinstance(reasons, Sequence)
+            and not isinstance(reasons, (str, bytes))
+            and len(reasons) > 0
+        ):
+            return True
+    spr = _row_spread_bps(row)
+    if spr is not None and spr > max_spread_bps:
+        return True
+    return _row_has_negative_edge(row)
+
+
+def _extract_grand_disarmed_symbols(
+    movers: Mapping[str, Any] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
+    extra_pools: Sequence[Sequence[Mapping[str, Any]]] = (),
+) -> set[str]:
+    disarmed: set[str] = set()
+    if isinstance(grand_ranking, Mapping):
+        for item in grand_ranking.get("disarmed_candidates") or ():
+            if isinstance(item, Mapping):
+                sym = str(item.get("symbol") or "").strip().upper()
+                if sym:
+                    disarmed.add(sym)
+            elif isinstance(item, str) and item.strip():
+                disarmed.add(item.strip().upper())
+    pools: list[tuple[Any, bool]] = [(p, False) for p in extra_pools]
+    if isinstance(movers, Mapping):
+        for k in (
+            "first_hint_unusual_volume_movers",
+            "early_stage_ignition_movers",
+            "full_market_top_movers",
+            "entries",
+        ):
+            val = movers.get(k)
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                pools.append((val, k == "first_hint_unusual_volume_movers"))
+    if isinstance(grand_ranking, Mapping):
+        for k in ("top_candidates",):
+            val = grand_ranking.get(k)
+            if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                pools.append((val, True))
+        tracks = grand_ranking.get("tracks")
+        if isinstance(tracks, Mapping):
+            for val in tracks.values():
+                if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                    pools.append((val, True))
+    for pool, check_lazy in pools:
+        for row in pool:
+            if not isinstance(row, Mapping):
+                continue
+            sym = str(row.get("symbol") or "").strip().upper()
+            if sym and _row_is_disarmed_or_wide_spread(row, include_lazy_disarm=check_lazy):
+                disarmed.add(sym)
+    return disarmed
+
+
+def _format_tv_row_symbol(row: Mapping[str, Any], *, exchange_map: Mapping[str, str]) -> str:
+    raw_tv = str(row.get("tv_symbol") or "").strip().upper()
+    if raw_tv and ":" in raw_tv:
+        return raw_tv
+    sym = str(row.get("symbol") or "").strip().upper()
+    if not sym:
+        return ""
+    return resolve_tv_exchange_symbol(
+        sym,
+        exchange=row.get("exchange") or row.get("tv_exchange"),
+        exchange_map=exchange_map,
+    )
+
+
+def _extract_grand_ranking_buckets(
+    grand_ranking: Mapping[str, Any] | None,
+    *,
+    disarmed_syms: set[str],
+    exchange_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return eligible (top_decisive, early_momentum_ignition, decisive_reversal_watch) rows."""
+    if not isinstance(grand_ranking, Mapping) or not grand_ranking:
+        return [], [], []
+    raw_top = [r for r in (grand_ranking.get("top_candidates") or ()) if isinstance(r, Mapping)]
+    tracks = grand_ranking.get("tracks")
+    tracks_map: Mapping[str, Any] = tracks if isinstance(tracks, Mapping) else {}
+    raw_early = [
+        r for r in (tracks_map.get("early_momentum_ignition") or ()) if isinstance(r, Mapping)
+    ]
+    raw_at_rev = [
+        r for r in (tracks_map.get("at_decisive_reversal") or ()) if isinstance(r, Mapping)
+    ]
+    raw_app_rev = [
+        r for r in (tracks_map.get("approaching_reversal_point") or ()) if isinstance(r, Mapping)
+    ]
+    for bucket in (raw_top, raw_early, raw_at_rev, raw_app_rev):
+        _extract_exchange_entries(bucket, exchange_map)
+
+    if not raw_early:
+        raw_early = [
+            r
+            for r in raw_top
+            if str(r.get("opportunity_track") or "").strip().upper() == "EARLY_MOMENTUM_IGNITION"
+        ]
+    if not raw_at_rev and not raw_app_rev:
+        raw_at_rev = [
+            r
+            for r in raw_top
+            if str(r.get("opportunity_track") or "").strip().upper() == "AT_DECISIVE_REVERSAL"
+        ]
+        raw_app_rev = [
+            r
+            for r in raw_top
+            if str(r.get("opportunity_track") or "").strip().upper() == "APPROACHING_REVERSAL_POINT"
+        ]
+
+    def _keep(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            dict(r)
+            for r in rows
+            if str(r.get("symbol") or "").strip()
+            and not _row_is_disarmed_or_wide_spread(r, disarmed_syms=disarmed_syms)
+        ]
+
+    return _keep(raw_top), _keep(raw_early), _keep([*raw_at_rev, *raw_app_rev])
+
+
+def _extract_grand_wave3_buckets(
+    grand_ranking: Mapping[str, Any] | None,
+    *,
+    disarmed_syms: set[str],
+    exchange_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Return eligible (mega_trend_mtf_unanimous, landscape, mid_large, has_wave3)."""
+    if not isinstance(grand_ranking, Mapping) or not grand_ranking:
+        return [], [], [], False
+    raw_top = [r for r in (grand_ranking.get("top_candidates") or ()) if isinstance(r, Mapping)]
+    tracks = grand_ranking.get("tracks")
+    tracks_map: Mapping[str, Any] = tracks if isinstance(tracks, Mapping) else {}
+    raw_mega = [
+        r for r in (tracks_map.get("mega_trend_mtf_unanimous") or ()) if isinstance(r, Mapping)
+    ]
+    raw_landscape = [
+        r for r in (grand_ranking.get("landscape_extreme_movers") or ()) if isinstance(r, Mapping)
+    ]
+    raw_mid_large = [
+        r
+        for r in (grand_ranking.get("lossless_high_liq_mid_large_caps") or ())
+        if isinstance(r, Mapping)
+    ]
+    has_wave3 = bool(
+        raw_mega
+        or raw_landscape
+        or raw_mid_large
+        or "mega_trend_mtf_unanimous" in tracks_map
+        or "landscape_extreme_movers" in grand_ranking
+        or "lossless_high_liq_mid_large_caps" in grand_ranking
+        or any(
+            isinstance(r.get("mtf_mega_trend"), Mapping)
+            or isinstance(r.get("lossless_1000rpm_plan"), Mapping)
+            or "list_memberships" in r
+            or r.get("early_momentum_rocket") is True
+            for r in raw_top
+        )
+    )
+    if not has_wave3:
+        return [], [], [], False
+
+    for bucket in (raw_top, raw_mega, raw_landscape, raw_mid_large):
+        _extract_exchange_entries(bucket, exchange_map)
+
+    if not raw_mega:
+        raw_mega = [
+            r
+            for r in raw_top
+            if (
+                isinstance(r.get("mtf_mega_trend"), Mapping)
+                and r["mtf_mega_trend"].get("aligned") is True
+            )
+            or "MEGA_TREND_MTF_UNANIMOUS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+        ]
+    if not raw_landscape:
+        raw_landscape = [
+            r
+            for r in raw_top
+            if r.get("early_momentum_rocket") is True
+            or "LANDSCAPE_EXTREME_MOVERS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+        ]
+    if not raw_mid_large:
+        raw_mid_large = [
+            r
+            for r in raw_top
+            if "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+            or str(r.get("symbol_quality_tier") or "").strip().upper()
+            in {"MID_LARGE_LIQUID", "LARGE_CAP_LIQUID"}
+        ]
+
+    def _keep(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            sym = str(r.get("symbol") or "").strip().upper()
+            if not sym or sym in seen:
+                continue
+            if _row_is_disarmed_or_wide_spread(r, disarmed_syms=disarmed_syms):
+                continue
+            seen.add(sym)
+            out.append(dict(r))
+        return out
+
+    return _keep(raw_mega), _keep(raw_landscape), _keep(raw_mid_large), True
+
+
+def _build_wave3_dual_tv_lists(
+    *,
+    grand_top: Sequence[Mapping[str, Any]],
+    grand_mega: Sequence[Mapping[str, Any]],
+    grand_landscape: Sequence[Mapping[str, Any]],
+    grand_mid_large: Sequence[Mapping[str, Any]],
+    grand_rev: Sequence[Mapping[str, Any]],
+    tickets: Sequence[Mapping[str, Any]] = (),
+    ranked_entries: Sequence[Mapping[str, Any]] = (),
+    first_hint_movers: Sequence[Mapping[str, Any]] = (),
+    early_stage_movers: Sequence[Mapping[str, Any]] = (),
+    full_market_movers: Sequence[Mapping[str, Any]] = (),
+    disarmed_syms: set[str],
+    exchange_map: Mapping[str, str],
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """Return TV symbol lists (mega_top, landscape, mid_large, rev, landscape_mega)."""
+
+    def _fmt_list(rows: Sequence[Mapping[str, Any]], *, limit: int = 20) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            if _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms):
+                continue
+            tvs = _format_tv_row_symbol(row, exchange_map=exchange_map)
+            if tvs and tvs not in seen:
+                seen.add(tvs)
+                out.append(tvs)
+                if len(out) >= limit:
+                    break
+        return out
+
+    mega_top = _fmt_list([*grand_mega, *grand_top], limit=15)
+    landscape_pool = list(grand_landscape)
+    if not landscape_pool:
+        landscape_pool = [
+            r
+            for r in (*first_hint_movers, *early_stage_movers, *full_market_movers)
+            if isinstance(r, Mapping) and str(r.get("symbol") or "").strip()
+        ]
+    landscape_syms = _fmt_list(landscape_pool, limit=25)
+
+    def _is_high_liq_mid_large(row: Mapping[str, Any]) -> bool:
+        tier_u = str(row.get("symbol_quality_tier") or "").strip().upper()
+        if tier_u in {"MID_LARGE_LIQUID", "LARGE_CAP_LIQUID"}:
+            return True
+        if "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS" in {
+            str(m).strip().upper() for m in (row.get("list_memberships") or ())
+        }:
+            return True
+        lp_raw = row.get("last_price") or row.get("price")
+        if lp_raw is None and isinstance(row.get("lossless_protection"), Mapping):
+            lp_raw = row["lossless_protection"].get("entry_px")
+        px = _opt_float(lp_raw, min_val=0.0)
+        dvol = _opt_float(row.get("dollar_vol"), min_val=0.0)
+        spr = _row_spread_bps(row)
+        return (
+            (px is not None and px >= 10.0)
+            and (dvol is not None and dvol >= 25_000_000.0)
+            and (spr is None or spr <= 15.0)
+        )
+
+    mid_large_pool = list(grand_mid_large)
+    if not mid_large_pool:
+        mid_large_pool = [
+            r
+            for r in (*grand_top, *tickets, *ranked_entries)
+            if isinstance(r, Mapping) and _is_high_liq_mid_large(r)
+        ]
+    mid_large_syms = _fmt_list(mid_large_pool, limit=25)
+    rev_syms = _fmt_list(grand_rev, limit=15)
+
+    landscape_mega = _fmt_list(
+        [
+            r
+            for r in landscape_pool
+            if (
+                isinstance(r.get("mtf_mega_trend"), Mapping)
+                and r["mtf_mega_trend"].get("aligned") is True
+            )
+            or "MEGA_TREND_MTF_UNANIMOUS"
+            in {str(m).strip().upper() for m in (r.get("list_memberships") or ())}
+        ],
+        limit=15,
+    )
+    return mega_top, landscape_syms, mid_large_syms, rev_syms, landscape_mega
+
+
+def render_tv_landscape_extreme_movers_watchlist(
+    tickets: Sequence[Mapping[str, Any]],
+    *,
+    exchange_map: Mapping[str, str] | None = None,
+    ranked_entries: Sequence[Mapping[str, Any]] | None = None,
+    first_hint_movers: Sequence[Mapping[str, Any]] | None = None,
+    early_stage_movers: Sequence[Mapping[str, Any]] | None = None,
+    full_market_movers: Sequence[Mapping[str, Any]] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
+) -> str:
+    """Render standalone TV-importable List 1: Landscape Extreme Movers / Early Rockets."""
+    merged_ex: dict[str, str] = dict(exchange_map or {})
+    for pool in (
+        first_hint_movers or (),
+        early_stage_movers or (),
+        full_market_movers or (),
+        ranked_entries or (),
+        tickets,
+    ):
+        _extract_exchange_entries(pool, merged_ex)
+    grand = dict(grand_ranking) if isinstance(grand_ranking, Mapping) and grand_ranking else {}
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        grand_ranking=grand,
+        extra_pools=(
+            first_hint_movers or (),
+            early_stage_movers or (),
+            full_market_movers or (),
+            ranked_entries or (),
+            tickets,
+        ),
+    )
+    grand_top, _, grand_rev = _extract_grand_ranking_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    grand_mega, grand_landscape, grand_mid_large, _ = _extract_grand_wave3_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    _, landscape_syms, _, _, landscape_mega = _build_wave3_dual_tv_lists(
+        grand_top=grand_top,
+        grand_mega=grand_mega,
+        grand_landscape=grand_landscape,
+        grand_mid_large=grand_mid_large,
+        grand_rev=grand_rev,
+        tickets=tickets,
+        ranked_entries=ranked_entries or (),
+        first_hint_movers=first_hint_movers or (),
+        early_stage_movers=early_stage_movers or (),
+        full_market_movers=full_market_movers or (),
+        disarmed_syms=disarmed_syms,
+        exchange_map=merged_ex,
+    )
+    sections: list[str] = ["###00_LANDSCAPE_EXTREME_MOVERS_24X5", *landscape_syms]
+    if landscape_mega:
+        sections.extend(["###01_LANDSCAPE_MEGA_TREND_ROCKETS", *landscape_mega])
+    return "\n".join(sections) + "\n"
+
+
+def render_tv_high_liq_mid_large_caps_watchlist(
+    tickets: Sequence[Mapping[str, Any]],
+    *,
+    exchange_map: Mapping[str, str] | None = None,
+    ranked_entries: Sequence[Mapping[str, Any]] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
+) -> str:
+    """Render standalone TV-importable List 2: 1000-RPM Lossless High-Liq Mid/Large Caps."""
+    merged_ex: dict[str, str] = dict(exchange_map or {})
+    _extract_exchange_entries(ranked_entries, merged_ex)
+    _extract_exchange_entries(tickets, merged_ex)
+    grand = dict(grand_ranking) if isinstance(grand_ranking, Mapping) and grand_ranking else {}
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        grand_ranking=grand,
+        extra_pools=(ranked_entries or (), tickets),
+    )
+    grand_top, _, grand_rev = _extract_grand_ranking_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    grand_mega, grand_landscape, grand_mid_large, _ = _extract_grand_wave3_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    _, _, mid_large_syms, _, _ = _build_wave3_dual_tv_lists(
+        grand_top=grand_top,
+        grand_mega=grand_mega,
+        grand_landscape=grand_landscape,
+        grand_mid_large=grand_mid_large,
+        grand_rev=grand_rev,
+        tickets=tickets,
+        ranked_entries=ranked_entries or (),
+        disarmed_syms=disarmed_syms,
+        exchange_map=merged_ex,
+    )
+    mid_set = set(mid_large_syms)
+    mega_mid = [
+        tvs
+        for r in grand_mega
+        if not _row_is_disarmed_or_wide_spread(r, disarmed_syms=disarmed_syms)
+        and (tvs := _format_tv_row_symbol(r, exchange_map=merged_ex))
+        and tvs in mid_set
+    ]
+    rev_mid = [
+        tvs
+        for r in grand_rev
+        if not _row_is_disarmed_or_wide_spread(r, disarmed_syms=disarmed_syms)
+        and (tvs := _format_tv_row_symbol(r, exchange_map=merged_ex))
+        and tvs in mid_set
+    ]
+    sections: list[str] = ["###00_HIGH_LIQ_MID_LARGE_CAPS", *mid_large_syms]
+    if mega_mid:
+        sections.extend(["###01_MID_LARGE_MEGA_TREND_TOP", *list(dict.fromkeys(mega_mid))])
+    if rev_mid:
+        sections.extend(["###02_DECISIVE_REVERSAL_WATCH", *list(dict.fromkeys(rev_mid))])
+    return "\n".join(sections) + "\n"
+
+
+def _partition_grand_watchlist_sections(
+    top_rows: Sequence[Mapping[str, Any]],
+    early_rows: Sequence[Mapping[str, Any]],
+    rev_rows: Sequence[Mapping[str, Any]],
+    *,
+    exchange_map: Mapping[str, str],
+    deduplicate: bool,
+) -> tuple[list[str], list[str], list[str]]:
+    """Select Grand Ranking ###00 top decisive, ###01 early ignition, and ###02 reversal watch."""
+    early_tv = list(
+        dict.fromkeys(
+            tvs for r in early_rows if (tvs := _format_tv_row_symbol(r, exchange_map=exchange_map))
+        )
+    )
+    rev_tv = list(
+        dict.fromkeys(
+            tvs for r in rev_rows if (tvs := _format_tv_row_symbol(r, exchange_map=exchange_map))
+        )
+    )
+    early_set = set(early_tv)
+    rev_set = set(rev_tv)
+    top_candidates = [
+        r
+        for r in top_rows
+        if str(r.get("confidence_tier") or "").strip().upper()
+        in {"DECISIVE_TIER_S", "CONFIDENT_TIER_A", ""}
+    ]
+    if not top_candidates:
+        top_candidates = list(top_rows)
+
+    if not deduplicate:
+        top_syms = list(
+            dict.fromkeys(
+                tvs
+                for r in top_candidates
+                if (tvs := _format_tv_row_symbol(r, exchange_map=exchange_map))
+            )
+        )[:15]
+        return top_syms, early_tv[:15], rev_tv[:15]
+
+    rem_early = set(early_set)
+    rem_rev = set(rev_set)
+    top_syms: list[str] = []
+    seen_top: set[str] = set()
+    for r in top_candidates:
+        if len(top_syms) >= 10:
+            break
+        tvs = _format_tv_row_symbol(r, exchange_map=exchange_map)
+        if not tvs or tvs in seen_top:
+            continue
+        # Reserve the last distinct candidate of a track once top section already has >= 1 leader.
+        if top_syms and tvs in rem_early and len(rem_early) == 1:
+            continue
+        if top_syms and tvs in rem_rev and len(rem_rev) == 1:
+            continue
+        seen_top.add(tvs)
+        top_syms.append(tvs)
+        rem_early.discard(tvs)
+        rem_rev.discard(tvs)
+
+    early_out = [s for s in early_tv if s not in seen_top][:15]
+    seen_early = seen_top | set(early_out)
+    rev_out = [s for s in rev_tv if s not in seen_early][:15]
+    return top_syms, early_out, rev_out
+
+
 def render_tv_watchlist(
     tickets: Sequence[Mapping[str, Any]],
     *,
     exchange_map: Mapping[str, str] | None = None,
     ranked_entries: Sequence[Mapping[str, Any]] | None = None,
     staged_presets: Sequence[Mapping[str, Any]] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render grouped TV watchlist (`###01..###06` + `###07` manual staged) with EXCHANGE:SYMBOL."""
+    """Render grouped TV watchlist (`###00..###02` Grand Rank when present + `###01..###07`)."""
     merged_ex: dict[str, str] = dict(exchange_map or {})
     _extract_exchange_entries(ranked_entries, merged_ex)
     _extract_exchange_entries(tickets, merged_ex)
     _extract_exchange_entries(staged_presets, merged_ex)
 
     def _fmt_row(row: Mapping[str, Any]) -> str:
-        raw_tv = str(row.get("tv_symbol") or "").strip().upper()
-        if raw_tv and ":" in raw_tv:
-            return raw_tv
-        sym = str(row.get("symbol") or "").strip().upper()
-        if not sym:
-            return ""
-        return resolve_tv_exchange_symbol(
-            sym,
-            exchange=row.get("exchange") or row.get("tv_exchange"),
-            exchange_map=merged_ex,
-        )
+        return _format_tv_row_symbol(row, exchange_map=merged_ex)
 
     def _fmt_sym(sym: str) -> str:
         return resolve_tv_exchange_symbol(sym, exchange_map=merged_ex)
+
+    grand = dict(grand_ranking) if isinstance(grand_ranking, Mapping) and grand_ranking else {}
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        grand_ranking=grand,
+        extra_pools=(tickets, ranked_entries or (), staged_presets or ()),
+    )
+    grand_top, grand_early, grand_rev = _extract_grand_ranking_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    grand_mega, grand_landscape, grand_mid_large, has_wave3_dual = _extract_grand_wave3_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    has_grand = bool(grand_top or grand_early or grand_rev or has_wave3_dual)
 
     live_ranked = [
         e
@@ -3103,6 +3650,9 @@ def render_tv_watchlist(
         if isinstance(e, Mapping)
         and str(e.get("symbol", "")).strip()
         and _opt_float(e.get("last_price"), min_val=0.0001) is not None
+        and not _row_is_disarmed_or_wide_spread(
+            e, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
         and (
             str(e.get("extreme_mover_hold_reason") or "").strip() not in LOW_EXTREME_HOLD_REASONS
             or str(e.get("watch_tier") or "").strip().upper()
@@ -3114,7 +3664,16 @@ def render_tv_watchlist(
         for p in (staged_presets or ())
         if isinstance(p, Mapping) and str(p.get("symbol", "")).strip()
     ]
-    combined_rows = (*tickets, *live_ranked, *staged_rows)
+    safe_tickets = [
+        t
+        for t in tickets
+        if isinstance(t, Mapping)
+        and str(t.get("symbol", "")).strip()
+        and not _row_is_disarmed_or_wide_spread(
+            t, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+    combined_rows = (*safe_tickets, *live_ranked, *staged_rows)
 
     movers = list(dict.fromkeys(tvs for row in combined_rows if (tvs := _fmt_row(row))))[:15]
     manual_staged_syms = list(dict.fromkeys(tvs for row in staged_rows if (tvs := _fmt_row(row))))
@@ -3141,6 +3700,103 @@ def render_tv_watchlist(
             )
         )
     )
+    if has_grand:
+        g_top_syms, g_early_syms, g_rev_syms = _partition_grand_watchlist_sections(
+            grand_top,
+            grand_early,
+            grand_rev,
+            exchange_map=merged_ex,
+            deduplicate=False,
+        )
+        if has_wave3_dual:
+            g_mega_syms = list(
+                dict.fromkeys(tvs for r in (*grand_mega, *grand_top) if (tvs := _fmt_row(r)))
+            )[:15]
+            g_land_syms = list(dict.fromkeys(tvs for r in grand_landscape if (tvs := _fmt_row(r))))[
+                :15
+            ]
+            g_mid_syms = list(dict.fromkeys(tvs for r in grand_mid_large if (tvs := _fmt_row(r))))[
+                :15
+            ]
+            sections = [
+                "###00_GRAND_RANK_MEGA_TREND_TOP",
+                *g_mega_syms,
+                "###01_LANDSCAPE_EXTREME_MOVERS",
+                *g_land_syms,
+                "###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS",
+                *g_mid_syms,
+                "###03_DECISIVE_REVERSAL_WATCH",
+                *g_rev_syms,
+                "###04_EARLY_MOMENTUM_IGNITION",
+                *g_early_syms,
+                "###05_LIVE_MOVERS_TOP15",
+                *movers,
+                "###06_DARKPOOL_UNUSUAL_VOL",
+                *darkpool_uv,
+                "###07_BIDIRECTIONAL_PAIRS",
+                "AMEX:SOXL",
+                "AMEX:SOXS",
+                "NASDAQ:TQQQ",
+                "NASDAQ:SQQQ",
+                "AMEX:UPRO",
+                "AMEX:SPXS",
+                "###08_OVERNIGHT_24X5_LEADERS",
+                *(_fmt_sym(s) for s in OVERNIGHT_24X5_LEADERS),
+                "###09_MACRO_REGIME_BREADTH",
+                "AMEX:SPY",
+                "NASDAQ:QQQ",
+                "AMEX:IWM",
+                "AMEX:RSP",
+                "NASDAQ:SOXX",
+                "CBOE:VIX",
+                "NASDAQ:TLT",
+                "###10_CRASH_DEFENSIVE_HEDGES",
+                "AMEX:SOXS",
+                "NASDAQ:SQQQ",
+                "AMEX:SPXS",
+                "AMEX:SDOW",
+            ]
+            if manual_staged_syms:
+                sections.extend(["###11_MANUAL_STAGED_PRESETS", *manual_staged_syms])
+            return "\n".join(sections) + "\n"
+        sections = [
+            "###00_GRAND_RANK_TOP_DECISIVE",
+            *g_top_syms,
+            "###01_EARLY_MOMENTUM_IGNITION",
+            *g_early_syms,
+            "###02_DECISIVE_REVERSAL_WATCH",
+            *g_rev_syms,
+            "###03_LIVE_MOVERS_TOP15",
+            *movers,
+            "###04_DARKPOOL_UNUSUAL_VOL",
+            *darkpool_uv,
+            "###05_BIDIRECTIONAL_PAIRS",
+            "AMEX:SOXL",
+            "AMEX:SOXS",
+            "NASDAQ:TQQQ",
+            "NASDAQ:SQQQ",
+            "AMEX:UPRO",
+            "AMEX:SPXS",
+            "###06_OVERNIGHT_24X5_LEADERS",
+            *(_fmt_sym(s) for s in OVERNIGHT_24X5_LEADERS),
+            "###07_MACRO_REGIME_BREADTH",
+            "AMEX:SPY",
+            "NASDAQ:QQQ",
+            "AMEX:IWM",
+            "AMEX:RSP",
+            "NASDAQ:SOXX",
+            "CBOE:VIX",
+            "NASDAQ:TLT",
+            "###08_CRASH_DEFENSIVE_HEDGES",
+            "AMEX:SOXS",
+            "NASDAQ:SQQQ",
+            "AMEX:SPXS",
+            "AMEX:SDOW",
+        ]
+        if manual_staged_syms:
+            sections.extend(["###09_MANUAL_STAGED_PRESETS", *manual_staged_syms])
+        return "\n".join(sections) + "\n"
+
     sections = [
         "###01_MACRO_REGIME_BREADTH",
         "AMEX:SPY",
@@ -3183,8 +3839,9 @@ def render_tv_movers_first_watchlist(
     first_hint_movers: Sequence[Mapping[str, Any]] | None = None,
     early_stage_movers: Sequence[Mapping[str, Any]] | None = None,
     full_market_movers: Sequence[Mapping[str, Any]] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
 ) -> str:
-    """Render movers-first TV watchlist (`###00_FIRST_HINT_UNUSUAL_VOL` + `###01..###06`)."""
+    """Render movers-first TV watchlist (Grand Rank ###00..###02 when present, else First-Hint)."""
     merged_ex: dict[str, str] = dict(exchange_map or {})
     _extract_exchange_entries(first_hint_movers, merged_ex)
     _extract_exchange_entries(full_market_movers, merged_ex)
@@ -3194,28 +3851,36 @@ def render_tv_movers_first_watchlist(
     _extract_exchange_entries(staged_presets, merged_ex)
 
     def _fmt_row(row: Mapping[str, Any]) -> str:
-        raw_tv = str(row.get("tv_symbol") or "").strip().upper()
-        if raw_tv and ":" in raw_tv:
-            return raw_tv
-        sym = str(row.get("symbol") or "").strip().upper()
-        if not sym:
-            return ""
-        return resolve_tv_exchange_symbol(
-            sym,
-            exchange=row.get("exchange") or row.get("tv_exchange"),
-            exchange_map=merged_ex,
-        )
+        return _format_tv_row_symbol(row, exchange_map=merged_ex)
+
+    grand = dict(grand_ranking) if isinstance(grand_ranking, Mapping) and grand_ranking else {}
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        grand_ranking=grand,
+        extra_pools=(
+            first_hint_movers or (),
+            full_market_movers or (),
+            early_stage_movers or (),
+            ranked_entries or (),
+            tickets,
+        ),
+    )
+    grand_top, grand_early, grand_rev = _extract_grand_ranking_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    grand_mega, grand_landscape, grand_mid_large, has_wave3_dual = _extract_grand_wave3_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    has_grand = bool(grand_top or grand_early or grand_rev or has_wave3_dual)
 
     first_hint_rows = _sort_by_m4_priority(
         [
             m
             for m in (first_hint_movers or ())
-            if isinstance(m, Mapping) and str(m.get("symbol", "")).strip()
+            if isinstance(m, Mapping)
+            and str(m.get("symbol", "")).strip()
+            and not _row_is_disarmed_or_wide_spread(m, disarmed_syms=disarmed_syms)
         ]
     )
-    first_hint_syms = list(dict.fromkeys(tvs for row in first_hint_rows if (tvs := _fmt_row(row))))[
-        :15
-    ]
 
     live_ranked = _sort_by_m4_priority(
         [
@@ -3224,6 +3889,9 @@ def render_tv_movers_first_watchlist(
             if isinstance(e, Mapping)
             and str(e.get("symbol", "")).strip()
             and _opt_float(e.get("last_price"), min_val=0.0001) is not None
+            and not _row_is_disarmed_or_wide_spread(
+                e, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+            )
             and (
                 str(e.get("extreme_mover_hold_reason") or "").strip()
                 not in LOW_EXTREME_HOLD_REASONS
@@ -3236,14 +3904,22 @@ def render_tv_movers_first_watchlist(
         [
             m
             for m in (full_market_movers or ())
-            if isinstance(m, Mapping) and str(m.get("symbol", "")).strip()
+            if isinstance(m, Mapping)
+            and str(m.get("symbol", "")).strip()
+            and not _row_is_disarmed_or_wide_spread(
+                m, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+            )
         ]
     )
     early_rows = _sort_by_m4_priority(
         [
             m
             for m in (early_stage_movers or ())
-            if isinstance(m, Mapping) and str(m.get("symbol", "")).strip()
+            if isinstance(m, Mapping)
+            and str(m.get("symbol", "")).strip()
+            and not _row_is_disarmed_or_wide_spread(
+                m, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+            )
         ]
     )
     staged_rows = [
@@ -3251,9 +3927,18 @@ def render_tv_movers_first_watchlist(
         for p in (staged_presets or ())
         if isinstance(p, Mapping) and str(p.get("symbol", "")).strip()
     ]
-    sorted_tickets = _sort_by_m4_priority(list(tickets))
-    combined_rows = (*full_mkt_rows, *sorted_tickets, *live_ranked, *staged_rows)
-    seen: set[str] = set(first_hint_syms)
+    safe_tickets = [
+        t
+        for t in tickets
+        if isinstance(t, Mapping)
+        and str(t.get("symbol", "")).strip()
+        and not _row_is_disarmed_or_wide_spread(
+            t, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+    sorted_tickets = _sort_by_m4_priority(safe_tickets)
+
+    seen: set[str] = set()
 
     def _dedup_add(items: Sequence[str]) -> list[str]:
         out: list[str] = []
@@ -3263,13 +3948,54 @@ def render_tv_movers_first_watchlist(
                 out.append(s)
         return out
 
+    g_top_syms: list[str] = []
+    g_early_syms: list[str] = []
+    g_rev_syms: list[str] = []
+    g_mega_syms: list[str] = []
+    g_land_syms: list[str] = []
+    g_mid_syms: list[str] = []
+    if has_grand:
+        g_top_syms, g_early_syms, g_rev_syms = _partition_grand_watchlist_sections(
+            grand_top,
+            grand_early,
+            grand_rev,
+            exchange_map=merged_ex,
+            deduplicate=True,
+        )
+        if has_wave3_dual:
+            g_mega_syms, g_land_syms, g_mid_syms, g_rev_wave3, _ = _build_wave3_dual_tv_lists(
+                grand_top=grand_top,
+                grand_mega=grand_mega,
+                grand_landscape=grand_landscape,
+                grand_mid_large=grand_mid_large,
+                grand_rev=grand_rev,
+                tickets=safe_tickets,
+                ranked_entries=live_ranked,
+                first_hint_movers=first_hint_rows,
+                early_stage_movers=early_rows,
+                full_market_movers=full_mkt_rows,
+                disarmed_syms=disarmed_syms,
+                exchange_map=merged_ex,
+            )
+            g_rev_syms = g_rev_wave3 or g_rev_syms
+            seen.update(g_mega_syms)
+            seen.update(g_land_syms)
+            seen.update(g_mid_syms)
+            seen.update(g_rev_syms)
+        else:
+            seen.update(g_top_syms)
+            seen.update(g_early_syms)
+            seen.update(g_rev_syms)
+
+    first_hint_syms = _dedup_add([tvs for row in first_hint_rows if (tvs := _fmt_row(row))])[:15]
+    combined_rows = (*full_mkt_rows, *sorted_tickets, *live_ranked, *staged_rows)
     movers = _dedup_add([tvs for row in combined_rows if (tvs := _fmt_row(row))])[:20]
 
     early_stage_syms = _dedup_add([tvs for row in early_rows if (tvs := _fmt_row(row))])[:15]
     darkpool_uv = _dedup_add(
         [
             tvs
-            for row in (*tickets, *live_ranked, *staged_rows)
+            for row in (*safe_tickets, *live_ranked, *staged_rows)
             if (tvs := _fmt_row(row))
             and (
                 (_opt_float(row.get("darkpool_trf_ratio"), min_val=0.0) or 0.0) >= 0.35
@@ -3294,6 +4020,44 @@ def render_tv_movers_first_watchlist(
     manual_syms = _dedup_add([tvs for row in staged_rows if (tvs := _fmt_row(row))])
 
     sections: list[str] = []
+    if has_grand:
+        if has_wave3_dual:
+            sections.extend(["###00_GRAND_RANK_MEGA_TREND_TOP", *g_mega_syms])
+            sections.extend(["###01_LANDSCAPE_EXTREME_MOVERS", *g_land_syms])
+            sections.extend(["###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS", *g_mid_syms])
+            sections.extend(["###03_DECISIVE_REVERSAL_WATCH", *g_rev_syms])
+            if first_hint_syms:
+                sections.extend(["###04_FIRST_HINT_UNUSUAL_VOL", *first_hint_syms])
+            sections.extend(["###05_LIVE_EXTREME_MOVERS_TOP", *movers])
+            if early_stage_syms:
+                sections.extend(["###06_EARLY_STAGE_IGNITION_TOP", *early_stage_syms])
+            if darkpool_uv:
+                sections.extend(["###07_DARKPOOL_UNUSUAL_VOL", *darkpool_uv])
+            if hedges:
+                sections.extend(["###08_CRASH_DEFENSIVE_HEDGES", *hedges])
+            if macro_syms:
+                sections.extend(["###09_MACRO_REGIME_BREADTH", *macro_syms])
+            if manual_syms:
+                sections.extend(["###10_MANUAL_STAGED_PRESETS", *manual_syms])
+            return "\n".join(sections) + "\n"
+        sections.extend(["###00_GRAND_RANK_TOP_DECISIVE", *g_top_syms])
+        sections.extend(["###01_EARLY_MOMENTUM_IGNITION", *g_early_syms])
+        sections.extend(["###02_DECISIVE_REVERSAL_WATCH", *g_rev_syms])
+        if first_hint_syms:
+            sections.extend(["###03_FIRST_HINT_UNUSUAL_VOL", *first_hint_syms])
+        sections.extend(["###04_LIVE_EXTREME_MOVERS_TOP", *movers])
+        if early_stage_syms:
+            sections.extend(["###05_EARLY_STAGE_IGNITION_TOP", *early_stage_syms])
+        if darkpool_uv:
+            sections.extend(["###06_DARKPOOL_UNUSUAL_VOL", *darkpool_uv])
+        if hedges:
+            sections.extend(["###07_CRASH_DEFENSIVE_HEDGES", *hedges])
+        if macro_syms:
+            sections.extend(["###08_MACRO_REGIME_BREADTH", *macro_syms])
+        if manual_syms:
+            sections.extend(["###09_MANUAL_STAGED_PRESETS", *manual_syms])
+        return "\n".join(sections) + "\n"
+
     if first_hint_syms:
         sections.extend(["###00_FIRST_HINT_UNUSUAL_VOL", *first_hint_syms])
     sections.extend(["###01_LIVE_EXTREME_MOVERS_TOP", *movers])
@@ -6116,6 +6880,115 @@ def build_tv_compounding_manifest(
     }
 
 
+def _summarize_wave3_candidate_row(
+    row: Mapping[str, Any], *, exchange_map: Mapping[str, str]
+) -> dict[str, Any]:
+    sym = str(row.get("symbol") or "").strip().upper()
+    mtf = row.get("mtf_mega_trend")
+    rpm = row.get("lossless_1000rpm_plan")
+    return {
+        "symbol": sym,
+        "tv_symbol": _format_tv_row_symbol(row, exchange_map=exchange_map),
+        "side": str(row.get("side") or "BUY").strip().upper(),
+        "grand_rank": _opt_int(row.get("grand_rank"), min_val=1),
+        "grand_rank_score": _opt_float(row.get("grand_rank_score"), min_val=0.0),
+        "confidence_score": _opt_float(row.get("confidence_score"), min_val=0.0),
+        "confidence_tier": str(row.get("confidence_tier") or ""),
+        "symbol_quality_tier": str(row.get("symbol_quality_tier") or ""),
+        "early_momentum_rocket": bool(row.get("early_momentum_rocket") is True),
+        "list_memberships": [str(m) for m in (row.get("list_memberships") or ()) if str(m).strip()],
+        "mtf_mega_trend": dict(mtf) if isinstance(mtf, Mapping) else {},
+        "lossless_1000rpm_plan": dict(rpm) if isinstance(rpm, Mapping) else {},
+    }
+
+
+def _build_1000rpm_gain_protect_summary(
+    *,
+    grand_ranking: Mapping[str, Any],
+    workflow_manifest: Mapping[str, Any] | None,
+    mega_rows: Sequence[Mapping[str, Any]],
+    landscape_rows: Sequence[Mapping[str, Any]],
+    mid_large_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    wf_map = workflow_manifest if isinstance(workflow_manifest, Mapping) else {}
+    wf_gp = (
+        dict(wf_map.get("grand_ranking_gain_protect") or {})
+        if isinstance(wf_map.get("grand_ranking_gain_protect"), Mapping)
+        else {}
+    )
+    rate_budgets = (
+        dict(wf_map.get("rate_budgets") or {})
+        if isinstance(wf_map.get("rate_budgets"), Mapping)
+        else {}
+    )
+    cadence = (
+        dict(wf_map.get("cadence") or {}) if isinstance(wf_map.get("cadence"), Mapping) else {}
+    )
+    grand_sum = (
+        dict(grand_ranking.get("summary") or {})
+        if isinstance(grand_ranking.get("summary"), Mapping)
+        else {}
+    )
+    return {
+        "available": bool(wf_gp.get("available") or grand_ranking or mega_rows),
+        "venue_profile": str(wf_map.get("venue_profile") or "ALPACA_PAPER_1000"),
+        "max_rpm": int(rate_budgets.get("total_rpm_budget") or 1000),
+        "exit_reserve_rpm": max(
+            100, int(wf_gp.get("exit_reserve_rpm") or rate_budgets.get("exit_reserve_rpm") or 100)
+        ),
+        "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+        "landscape_rocket_cadence_secs": float(
+            wf_gp.get("landscape_rocket_cadence_secs")
+            or cadence.get("fast_gain_lock_cadence_secs")
+            or 0.60
+        ),
+        "mid_large_cap_cadence_secs": float(
+            wf_gp.get("mid_large_cap_cadence_secs")
+            or cadence.get("trailing_ratchet_cadence_secs")
+            or 0.75
+        ),
+        "mega_trend_unanimous_count": int(
+            wf_gp.get("mega_trend_unanimous_count")
+            or grand_sum.get("mega_trend_unanimous_count")
+            or len(mega_rows)
+        ),
+        "landscape_extreme_movers_count": int(
+            wf_gp.get("landscape_extreme_movers_count")
+            or grand_sum.get("landscape_extreme_movers_count")
+            or len(landscape_rows)
+        ),
+        "lossless_high_liq_mid_large_caps_count": int(
+            wf_gp.get("lossless_high_liq_mid_large_caps_count")
+            or grand_sum.get("lossless_high_liq_mid_large_caps_count")
+            or len(mid_large_rows)
+        ),
+        "top_mega_trend_symbols": [
+            str(s)
+            for s in (
+                wf_gp.get("top_mega_trend_symbols")
+                or [r.get("symbol") for r in mega_rows if r.get("symbol")]
+            )
+        ][:10],
+        "top_landscape_extreme_symbols": [
+            str(s)
+            for s in (
+                wf_gp.get("top_landscape_extreme_symbols")
+                or [r.get("symbol") for r in landscape_rows if r.get("symbol")]
+            )
+        ][:10],
+        "top_high_liq_mid_large_symbols": [
+            str(s)
+            for s in (
+                wf_gp.get("top_high_liq_mid_large_symbols")
+                or [r.get("symbol") for r in mid_large_rows if r.get("symbol")]
+            )
+        ][:10],
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "unprotected_shares_count": 0,
+    }
+
+
 def build_tv_watchlist_sync_payload(
     doc: Mapping[str, Any],
     *,
@@ -6124,6 +6997,8 @@ def build_tv_watchlist_sync_payload(
     sync_receipt: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
     conviction_rank: Any | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
+    workflow_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build deterministic Official TradingView MCP watchlist sync payload (zero CDP)."""
     from tier0_sota.conviction import (
@@ -6305,6 +7180,22 @@ def build_tv_watchlist_sync_payload(
     raw_cal = (movers or {}).get("early_weights_calibration")
     raw_disc = (movers or {}).get("discovery_summary")
     raw_sweep = (movers or {}).get("full_market_sweep_summary")
+    grand = _resolve_grand_market_ranking(movers, grand_ranking=grand_ranking)
+    if not grand and isinstance(doc.get("grand_market_ranking"), Mapping):
+        grand = dict(doc["grand_market_ranking"])
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        movers,
+        grand,
+        extra_pools=(tickets_list, standby_list, movers_entries),
+    )
+    grand_top, grand_early, grand_rev = _extract_grand_ranking_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    grand_mega, grand_landscape, grand_mid_large, has_wave3_dual = _extract_grand_wave3_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=merged_ex
+    )
+    has_grand = bool(grand_top or grand_early or grand_rev or has_wave3_dual)
+
     first_hint_movers = [
         dict(r)
         for r in _sort_by_m4_priority(
@@ -6335,18 +7226,124 @@ def build_tv_watchlist_sync_payload(
             ]
         )
     ]
+    safe_first_hint = [
+        r
+        for r in first_hint_movers
+        if not _row_is_disarmed_or_wide_spread(r, disarmed_syms=disarmed_syms)
+    ]
+    safe_full_market = [
+        r
+        for r in full_market_movers
+        if not _row_is_disarmed_or_wide_spread(
+            r, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+    safe_early_stage = [
+        r
+        for r in early_stage_movers
+        if not _row_is_disarmed_or_wide_spread(
+            r, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+    safe_tickets = [
+        r
+        for r in tickets_list
+        if not _row_is_disarmed_or_wide_spread(
+            r, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+    safe_standby = [
+        r
+        for r in standby_list
+        if not _row_is_disarmed_or_wide_spread(
+            r, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+    safe_movers_entries = [
+        r
+        for r in movers_entries
+        if not _row_is_disarmed_or_wide_spread(
+            r, disarmed_syms=disarmed_syms, include_lazy_disarm=has_grand
+        )
+    ]
+
+    grand_sections: dict[str, list[str]] = {}
+    grand_priority_tv: list[str] = []
+    w3_mega_tv, w3_land_tv, w3_mid_tv, w3_rev_tv, _ = _build_wave3_dual_tv_lists(
+        grand_top=grand_top,
+        grand_mega=grand_mega,
+        grand_landscape=grand_landscape,
+        grand_mid_large=grand_mid_large,
+        grand_rev=grand_rev,
+        tickets=safe_tickets,
+        ranked_entries=safe_movers_entries,
+        first_hint_movers=safe_first_hint,
+        early_stage_movers=safe_early_stage,
+        full_market_movers=safe_full_market,
+        disarmed_syms=disarmed_syms,
+        exchange_map=merged_ex,
+    )
+    landscape_tv_syms = _qualified_symbols(w3_land_tv)
+    mid_large_tv_syms = _qualified_symbols(w3_mid_tv)
+    mega_trend_tv_syms = _qualified_symbols(w3_mega_tv)
+    if has_grand:
+        g0, g1, g2 = _partition_grand_watchlist_sections(
+            grand_top,
+            grand_early,
+            grand_rev,
+            exchange_map=merged_ex,
+            deduplicate=True,
+        )
+        if has_wave3_dual:
+            grand_sections = {
+                "###00_GRAND_RANK_MEGA_TREND_TOP": mega_trend_tv_syms or _qualified_symbols(g0),
+                "###01_LANDSCAPE_EXTREME_MOVERS": landscape_tv_syms,
+                "###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS": mid_large_tv_syms,
+                "###03_DECISIVE_REVERSAL_WATCH": _qualified_symbols(w3_rev_tv or g2),
+            }
+            grand_priority_tv = [
+                *grand_sections["###00_GRAND_RANK_MEGA_TREND_TOP"],
+                *grand_sections["###01_LANDSCAPE_EXTREME_MOVERS"],
+                *grand_sections["###02_LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"],
+                *grand_sections["###03_DECISIVE_REVERSAL_WATCH"],
+            ]
+        else:
+            grand_sections = {
+                "###00_GRAND_RANK_TOP_DECISIVE": _qualified_symbols(g0),
+                "###01_EARLY_MOMENTUM_IGNITION": _qualified_symbols(g1),
+                "###02_DECISIVE_REVERSAL_WATCH": _qualified_symbols(g2),
+            }
+            grand_priority_tv = [
+                *grand_sections["###00_GRAND_RANK_TOP_DECISIVE"],
+                *grand_sections["###01_EARLY_MOMENTUM_IGNITION"],
+                *grand_sections["###02_DECISIVE_REVERSAL_WATCH"],
+            ]
+
     active_syms = _qualified_symbols(
         [
-            *(_tv_sym(r) for r in first_hint_movers[:15]),
-            *(_tv_sym(r) for r in full_market_movers[:15]),
-            *(_tv_sym(r) for r in early_stage_movers[:10]),
+            *grand_priority_tv,
+            *(_tv_sym(r) for r in safe_first_hint[:15]),
+            *(_tv_sym(r) for r in safe_full_market[:15]),
+            *(_tv_sym(r) for r in safe_early_stage[:10]),
             *conviction_tv_syms,
             *macro_core,
-            *(_tv_sym(r) for r in tickets_list),
-            *(_tv_sym(r) for r in standby_list),
-            *(_tv_sym(r) for r in movers_entries[:15]),
+            *(_tv_sym(r) for r in safe_tickets),
+            *(_tv_sym(r) for r in safe_standby),
+            *(_tv_sym(r) for r in safe_movers_entries[:15]),
             *pins,
         ]
+    )
+    if has_grand and grand_priority_tv:
+        lead_alert_key = (
+            "###00_GRAND_RANK_MEGA_TREND_TOP" if has_wave3_dual else "###00_GRAND_RANK_TOP_DECISIVE"
+        )
+        alert_syms = _qualified_symbols([*grand_sections[lead_alert_key], *alert_syms])
+    gain_protect_1000rpm = _build_1000rpm_gain_protect_summary(
+        grand_ranking=grand,
+        workflow_manifest=workflow_manifest,
+        mega_rows=grand_mega,
+        landscape_rows=grand_landscape,
+        mid_large_rows=grand_mid_large,
     )
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
@@ -6405,6 +7402,12 @@ def build_tv_watchlist_sync_payload(
         "top10_membership_sha256": top10_membership_sha256,
         "min_cloud_sync_interval_secs": 900,
         "sync_policy": "delta_gated_15m_max_96_per_day",
+        "sync_file_urls": {
+            "movers_first": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
+            "watchlists": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_watchlists_live.txt",
+            "landscape_extreme_movers": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_landscape_extreme_movers_live.txt",
+            "high_liq_mid_large_caps": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_high_liq_mid_large_caps_live.txt",
+        },
         "watchlists": {
             "active": {
                 "watchlist_id": TV_CLOUD_WATCHLIST_IDS["active"],
@@ -6422,7 +7425,44 @@ def build_tv_watchlist_sync_payload(
                 "symbols": alert_syms,
                 "symbol_count": len(alert_syms),
             },
+            **(
+                {
+                    "landscape_extreme_movers": {
+                        "name": "tier0_sota_tv_landscape_extreme_movers_live",
+                        "file": "tier0_sota_tv_landscape_extreme_movers_live.txt",
+                        "symbols": landscape_tv_syms,
+                        "symbol_count": len(landscape_tv_syms),
+                    },
+                    "lossless_high_liq_mid_large_caps": {
+                        "name": "tier0_sota_tv_high_liq_mid_large_caps_live",
+                        "file": "tier0_sota_tv_high_liq_mid_large_caps_live.txt",
+                        "symbols": mid_large_tv_syms,
+                        "symbol_count": len(mid_large_tv_syms),
+                    },
+                }
+                if has_wave3_dual
+                else {}
+            ),
         },
+        "mega_trend_mtf_unanimous": [
+            _summarize_wave3_candidate_row(r, exchange_map=merged_ex) for r in grand_mega
+        ],
+        "landscape_extreme_movers": [
+            _summarize_wave3_candidate_row(r, exchange_map=merged_ex) for r in grand_landscape
+        ],
+        "lossless_high_liq_mid_large_caps": [
+            _summarize_wave3_candidate_row(r, exchange_map=merged_ex) for r in grand_mid_large
+        ],
+        "1000rpm_gain_protect": gain_protect_1000rpm,
+        "quarantined_disarmed_symbols": sorted(disarmed_syms),
+        **(
+            {
+                "watchlist_sections": grand_sections,
+                "grand_market_ranking_summary": dict(grand.get("summary") or {}),
+            }
+            if has_grand
+            else {}
+        ),
         "full_market_sweep_summary": dict(raw_sweep) if isinstance(raw_sweep, Mapping) else {},
         "first_hint_summary": (
             dict(raw_fh_sum)
@@ -6862,6 +7902,10 @@ def refresh_tickets_from_paths(
     pine_shas = sync_pine_scripts_to_pack(out_dir)
     audit_summary = load_tv_audit_summary(audit_db_path)
     ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
+    grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
+    workflow_manifest = _read_json_optional(
+        manifest_dir / "1000rpm_lossless_workflow_manifest.json"
+    )
 
     order_presets = build_tv_order_presets(
         doc,
@@ -6889,6 +7933,7 @@ def refresh_tickets_from_paths(
             exchange_map=ex_map,
             ranked_entries=movers.get("entries"),
             staged_presets=manual_staged,
+            grand_ranking=grand_ranking or None,
         ),
     )
     _atomic_write_text(
@@ -6901,6 +7946,28 @@ def refresh_tickets_from_paths(
             first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
             early_stage_movers=movers.get("early_stage_ignition_movers"),
             full_market_movers=movers.get("full_market_top_movers"),
+            grand_ranking=grand_ranking or None,
+        ),
+    )
+    _atomic_write_text(
+        out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt",
+        render_tv_landscape_extreme_movers_watchlist(
+            doc["tickets"],
+            exchange_map=ex_map,
+            ranked_entries=movers.get("entries"),
+            first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
+            early_stage_movers=movers.get("early_stage_ignition_movers"),
+            full_market_movers=movers.get("full_market_top_movers"),
+            grand_ranking=grand_ranking or None,
+        ),
+    )
+    _atomic_write_text(
+        out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt",
+        render_tv_high_liq_mid_large_caps_watchlist(
+            doc["tickets"],
+            exchange_map=ex_map,
+            ranked_entries=movers.get("entries"),
+            grand_ranking=grand_ranking or None,
         ),
     )
     watchlist_payload = build_tv_watchlist_sync_payload(
@@ -6909,6 +7976,8 @@ def refresh_tickets_from_paths(
         manual_staged_presets=manual_staged,
         sync_receipt=tv_cloud_sync or None,
         exchange_map=ex_map,
+        grand_ranking=grand_ranking or None,
+        workflow_manifest=workflow_manifest,
     )
     refreshed_receipt = refresh_tv_mcp_sync_receipt(
         out_dir=out_dir,
@@ -6928,6 +7997,8 @@ def refresh_tickets_from_paths(
             manual_staged_presets=manual_staged,
             sync_receipt=tv_cloud_sync,
             exchange_map=ex_map,
+            grand_ranking=grand_ranking or None,
+            workflow_manifest=workflow_manifest,
         )
     _atomic_write_text(
         out_dir / "tv_watchlist_sync_payload.json", json.dumps(watchlist_payload, indent=2) + "\n"
@@ -6941,10 +8012,13 @@ def refresh_tickets_from_paths(
         "layout_blueprints_json": "tv_layout_blueprints.json",
         "layout_quickstart_md": "TV_LAYOUT_AND_PRESET_QUICKSTART.md",
         "alert_and_screener_blueprints_json": "tv_alert_and_screener_blueprints.json",
+        "grand_rank_alerts_json": "tv_grand_rank_alerts.json",
         "alerts_and_screener_playbook_md": "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
         "upstream_convergence_manifest_json": "tv_upstream_sota_convergence_manifest.json",
         "watchlist_txt": "tier0_sota_tv_watchlists_live.txt",
         "watchlist_movers_first_txt": "tier0_sota_tv_movers_first_live.txt",
+        "landscape_extreme_movers_watchlist_txt": "tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "high_liq_mid_large_caps_watchlist_txt": "tier0_sota_tv_high_liq_mid_large_caps_live.txt",
         "watchlist_sync_payload_json": "tv_watchlist_sync_payload.json",
         "finos_cockpit_json": "finos_tv_cockpit.json",
         "staged_scan_json": "staged_scan_presets.json",
@@ -6972,6 +8046,7 @@ def refresh_tickets_from_paths(
         l15_formal_audit=l15_formal_audit,
         movers=movers,
         exchange_map=ex_map,
+        grand_ranking=grand_ranking or None,
     )
     _atomic_write_text(
         out_dir / "tv_layout_blueprints.json", json.dumps(layout_bp, indent=2) + "\n"
@@ -6987,10 +8062,18 @@ def refresh_tickets_from_paths(
         watchlist_payload=watchlist_payload,
         exchange_map=ex_map,
         now_utc=now_utc,
+        grand_ranking=grand_ranking or None,
     )
     _atomic_write_text(
         out_dir / "tv_alert_and_screener_blueprints.json",
         json.dumps(alert_screener_bp, indent=2) + "\n",
+    )
+    grand_alerts_doc = build_tv_grand_rank_alerts_document(
+        alert_screener_bp, grand_ranking=grand_ranking or None
+    )
+    _atomic_write_text(
+        out_dir / "tv_grand_rank_alerts.json",
+        json.dumps(grand_alerts_doc, indent=2) + "\n",
     )
     _atomic_write_text(
         out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md",
@@ -7005,6 +8088,7 @@ def refresh_tickets_from_paths(
         pine_shas=pine_shas,
         tv_cloud_sync=tv_cloud_sync,
         now_utc=now_utc,
+        grand_ranking=grand_ranking or None,
     )
     _atomic_write_text(
         out_dir / "tv_upstream_sota_convergence_manifest.json",
@@ -7049,8 +8133,9 @@ def _select_primary_focus_symbol(
     *,
     movers: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
 ) -> str:
-    """Pick tight-spread liquid First-Hint / Early-Stage symbol over wide parabolic microcaps."""
+    """Pick non-disarmed Grand Ranking / liquid First-Hint leader over disarmed or wide junk."""
     merged_ex: dict[str, str] = dict(exchange_map or {})
     first_hint = [
         r
@@ -7062,23 +8147,61 @@ def _select_primary_focus_symbol(
         for r in ((movers or {}).get("early_stage_ignition_movers") or ())
         if isinstance(r, Mapping)
     ]
+    grand = _resolve_grand_market_ranking(movers, grand_ranking=grand_ranking)
+    grand_top = [
+        r
+        for r in (grand.get("top_candidates") or ())
+        if isinstance(r, Mapping) and str(r.get("symbol") or "").strip()
+    ]
+    _extract_exchange_entries(grand_top, merged_ex)
     _extract_exchange_entries(first_hint, merged_ex)
     _extract_exchange_entries(early_stage, merged_ex)
     _extract_exchange_entries(tickets_list, merged_ex)
     _extract_exchange_entries(standby_list, merged_ex)
 
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        movers,
+        grand,
+        extra_pools=(tickets_list, standby_list),
+    )
+
     def _tv_sym(row: Mapping[str, Any]) -> str:
-        raw_tv = str(row.get("tv_symbol") or "").strip().upper()
-        if raw_tv and ":" in raw_tv:
-            return raw_tv
-        sym = str(row.get("symbol") or "").strip().upper()
-        if not sym:
-            return ""
-        return resolve_tv_exchange_symbol(
-            sym,
-            exchange=row.get("exchange") or row.get("tv_exchange"),
-            exchange_map=merged_ex,
+        return _format_tv_row_symbol(row, exchange_map=merged_ex)
+
+    def _is_grand_leader_eligible(row: Mapping[str, Any]) -> bool:
+        if _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms):
+            return False
+        lp_raw = row.get("last_price") or row.get("price")
+        if lp_raw is None and isinstance(row.get("lossless_protection"), Mapping):
+            lp_raw = row["lossless_protection"].get("entry_px")
+        px = _opt_float(lp_raw, min_val=0.0)
+        return px is None or px >= 10.0
+
+    # Tier 0: Non-disarmed DECISIVE_TIER_S / CONFIDENT_TIER_A Grand Market Ranking leaders.
+    if grand_top:
+        grand_sa = [
+            c
+            for c in grand_top
+            if _is_grand_leader_eligible(c)
+            and str(c.get("confidence_tier") or "").strip().upper()
+            in {"DECISIVE_TIER_S", "CONFIDENT_TIER_A"}
+        ]
+        summary_focus = (
+            str((grand.get("summary") or {}).get("primary_focus_symbol") or "").strip().upper()
         )
+        summary_base = summary_focus.split(":", 1)[-1].strip().upper() if summary_focus else ""
+        if summary_base and summary_base not in disarmed_syms:
+            for cand in grand_sa:
+                if str(cand.get("symbol") or "").strip().upper() == summary_base and (
+                    tv := _tv_sym(cand)
+                ):
+                    return tv
+        for target_tier in ("DECISIVE_TIER_S", "CONFIDENT_TIER_A"):
+            for cand in grand_sa:
+                if str(cand.get("confidence_tier") or "").strip().upper() == target_tier and (
+                    tv := _tv_sym(cand)
+                ):
+                    return tv
 
     def _is_liquid_tight(
         row: Mapping[str, Any],
@@ -7087,9 +8210,12 @@ def _select_primary_focus_symbol(
         min_dollar_vol: float,
         max_abs_move: float,
     ) -> bool:
+        if _row_is_disarmed_or_wide_spread(
+            row, disarmed_syms=disarmed_syms, max_spread_bps=max_spread
+        ):
+            return False
         px = _opt_float(row.get("last_price") or row.get("price"), min_val=0.0)
         dvol = _opt_float(row.get("dollar_vol"), min_val=0.0)
-        spr = _opt_float(row.get("spread_bps"), min_val=0.0)
         chg = (
             row.get("daily_change_pct")
             if row.get("daily_change_pct") is not None
@@ -7100,18 +8226,16 @@ def _select_primary_focus_symbol(
         )
         if px is None or px < 10.0 or dvol is None or dvol < min_dollar_vol:
             return False
-        if spr is not None and spr > max_spread:
-            return False
         return chg_abs <= max_abs_move
 
-    # Tier 1: tight-spread (<=25 bps) liquid (>= $10, >= $10M) First-Hint UV leader.
+    # Tier 1: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-disarmed First-Hint UV leader.
     for row in first_hint:
         if _is_liquid_tight(
             row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=12.0
         ) and (tv := _tv_sym(row)):
             return tv
 
-    # Tier 2: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-parabolic leader.
+    # Tier 2: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-disarmed leader.
     for pool in (early_stage, tickets_list, standby_list):
         for row in pool:
             if _is_liquid_tight(
@@ -7119,7 +8243,7 @@ def _select_primary_focus_symbol(
             ) and (tv := _tv_sym(row)):
                 return tv
 
-    # Tier 3: relaxed First-Hint/Early-Stage/Ticket threshold (<=35 bps, >= $5M, >= $10).
+    # Tier 3: relaxed non-disarmed threshold (<=35 bps, >= $5M, >= $10).
     for pool in (first_hint, early_stage, tickets_list, standby_list):
         for row in pool:
             if _is_liquid_tight(
@@ -7127,7 +8251,18 @@ def _select_primary_focus_symbol(
             ) and (tv := _tv_sym(row)):
                 return tv
 
-    # Tier 4 fallback: legacy minimal fixture compatibility.
+    # Tier 3b: remaining non-disarmed Grand Ranking candidate (e.g. APPROACHING_WATCH).
+    for cand in grand_top:
+        if _is_grand_leader_eligible(cand) and (tv := _tv_sym(cand)):
+            return tv
+
+    # Tier 4 fallback: legacy minimal fixture compatibility (prefer non-disarmed rows first).
+    for pool in (tickets_list, standby_list, first_hint):
+        for row in pool:
+            if not _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms) and (
+                tv := _tv_sym(row)
+            ):
+                return tv
     primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
     return _tv_sym(primary_row) or str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ")
 
@@ -7144,6 +8279,7 @@ def build_tv_layout_blueprints(
     l15_formal_audit: Mapping[str, Any] | None = None,
     movers: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build declarative TradingView Multi-Pane Layout, Native Order-Preset & MCP Blueprint."""
     active_sess = str(doc.get("active_session") or "CLOSED")
@@ -7157,6 +8293,7 @@ def build_tv_layout_blueprints(
         standby_list,
         movers=movers,
         exchange_map=exchange_map,
+        grand_ranking=grand_ranking,
     )
     local_mcp = _detect_local_mcp_parity({})
     naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 12)
@@ -7717,6 +8854,349 @@ def _build_validated_alert_template(
     }
 
 
+def _classify_grand_alert_spec(
+    cand: Mapping[str, Any], *, force_alert_type: str | None = None
+) -> tuple[str, str, str, str]:
+    """Map Grand Ranking candidate to alert type, archetype, preset ID, and Pine flag."""
+    if force_alert_type == "MEGA_TREND_MTF_UNANIMOUS":
+        return (
+            "MEGA_TREND_MTF_UNANIMOUS",
+            "EARLY_EP_MOMENTUM_BURST",
+            "GRAND_MEGA_TREND_MTF_UNANIMOUS",
+            "T0_PINE_SCREENER_MEGA_TREND",
+        )
+    track = str(cand.get("opportunity_track") or "").strip().upper()
+    rev_conv = cand.get("reversal_convergence")
+    rev_map: Mapping[str, Any] = rev_conv if isinstance(rev_conv, Mapping) else {}
+    rev_stage = str(rev_map.get("reversal_stage") or "").strip().upper()
+    side_u = str(cand.get("side") or "BUY").strip().upper()
+    if track == "AT_DECISIVE_REVERSAL" or rev_stage == "AT_DECISIVE_REVERSAL":
+        return (
+            "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+            "PEAK_REVERSAL" if side_u == "SELL" else "EXHAUSTION_HAMMER",
+            "GRAND_DECISIVE_REV_RECONCILE",
+            "T0_PINE_SCREENER_RECONCILE_REV",
+        )
+    if track == "APPROACHING_REVERSAL_POINT" or rev_stage == "APPROACHING_REVERSAL_POINT":
+        return (
+            "APPROACHING_REVERSAL_EARLY_WARN",
+            "PEAK_REVERSAL" if side_u == "SELL" else "EXTREME_REVERSAL",
+            "GRAND_APPROACHING_REV_WARN",
+            "T0_PINE_SCREENER_APPROACHING_REV",
+        )
+    return (
+        "EARLY_EXTREME_VOL_BREAKPOINT",
+        "EARLY_EP_MOMENTUM_BURST",
+        "GRAND_EARLY_EXTREME_VOL",
+        "T0_PINE_SCREENER_EXTREME_VOL_IGN",
+    )
+
+
+def _build_grand_rank_candidate_alert(
+    cand: Mapping[str, Any],
+    *,
+    active_sess: str,
+    vu: str,
+    vp: str,
+    macro_int: int,
+    ts_utc: datetime,
+    exchange_map: Mapping[str, str] | None,
+    force_alert_type: str | None = None,
+) -> dict[str, Any]:
+    """Build and validate a per-candidate TvAlertV1 entry for tv_grand_rank_alerts.json."""
+    sym = str(cand.get("symbol") or "").strip().upper()
+    tv_sym = _format_tv_row_symbol(cand, exchange_map=exchange_map or {})
+    side_u = "SELL" if str(cand.get("side") or "BUY").strip().upper() == "SELL" else "BUY"
+    alert_type, setup_archetype, order_preset_id, pine_flag = _classify_grand_alert_spec(
+        cand, force_alert_type=force_alert_type
+    )
+
+    lp_raw = cand.get("lossless_protection")
+    lp: Mapping[str, Any] = lp_raw if isinstance(lp_raw, Mapping) else {}
+    pb_raw = cand.get("playback_scarcity")
+    pb: Mapping[str, Any] = pb_raw if isinstance(pb_raw, Mapping) else {}
+    vb_raw = cand.get("volume_breakpoint")
+    vb: Mapping[str, Any] = vb_raw if isinstance(vb_raw, Mapping) else {}
+    rev_raw = cand.get("reversal_convergence")
+    rev: Mapping[str, Any] = rev_raw if isinstance(rev_raw, Mapping) else {}
+    lev_raw = cand.get("auto_leverage_plan")
+    lev: Mapping[str, Any] = lev_raw if isinstance(lev_raw, Mapping) else {}
+
+    entry_f = next(
+        (
+            val
+            for val in (
+                _opt_float(lp.get("entry_px"), min_val=0.0001),
+                _opt_float(cand.get("last_price"), min_val=0.0001),
+                _opt_float(cand.get("entry_price"), min_val=0.0001),
+            )
+            if val is not None
+        ),
+        100.0,
+    )
+    trig_dec = Decimal(str(round(entry_f, 4)))
+    eff_venue = vu
+    eff_vp = vp
+    if active_sess == "OVERNIGHT" and eff_venue == "ALPACA" and side_u == "SELL":
+        eff_venue = "IBKR"
+        eff_vp = "IBKR_PAPER_4002"
+    route_side: _risk.Side = "LONG" if side_u == "BUY" else "SHORT"
+    natr_f = _opt_float(cand.get("natr_pct"), min_val=0.0001) or 0.015
+    natr_dec = max(Decimal("0.0001"), min(Decimal("0.50"), Decimal(str(round(natr_f, 6)))))
+    expected_sched, profiles = _eng.select_pooled_trailing_schedule(natr_dec)
+    prof = _eng.get_session_protection_profile(active_sess, profiles)
+    raw_init_stop = _opt_float(lp.get("initial_stop_px"), min_val=0.0001)
+    capped_stop = _risk.compute_capped_stop_price(
+        trig_dec, route_side, max_loss_pct=prof.initial_max_loss_pct
+    )
+    if raw_init_stop is not None:
+        cand_stop = _risk.quantize_rule_612(
+            Decimal(str(round(raw_init_stop, 4))), side=route_side, is_stop=True
+        )
+        if (side_u == "BUY" and capped_stop <= cand_stop < trig_dec) or (
+            side_u == "SELL" and trig_dec < cand_stop <= capped_stop
+        ):
+            q_stop = cand_stop
+        else:
+            q_stop = capped_stop
+    else:
+        q_stop = capped_stop
+    stop_dist = round(float(abs(trig_dec - q_stop) / trig_dec), 6)
+
+    reconcile_target_px = _opt_float(rev.get("reconcile_level_px"), min_val=0.0001)
+    if reconcile_target_px is None:
+        reconcile_target_px = round(entry_f, 4)
+    scarcity_tier = str(pb.get("scarcity_tier") or "UNKNOWN").strip().upper()
+    leverage_stage = str(lev.get("leverage_stage") or "BASE_1X").strip().upper()
+    resolved_sym = str(lev.get("resolved_symbol") or sym).strip().upper()
+    target_lev = _opt_float(lev.get("target_leverage_factor"), min_val=0.0) or 1.0
+    nn_min_trail = _opt_float(lp.get("non_noise_min_trail_pct"), min_val=0.0001)
+    if nn_min_trail is not None:
+        nn_min_trail = min(0.20, round(nn_min_trail, 6))
+
+    lossless_stops = {
+        "entry_px": float(trig_dec),
+        "initial_stop_px": float(q_stop),
+        "stop_pct": round(stop_dist, 6),
+        "non_noise_min_trail_pct": nn_min_trail or round(float(prof.min_trail_pct), 6),
+        "be_plus_fee_px": _opt_float(lp.get("be_plus_fee_px"), min_val=0.0001),
+        "lock_1r_px": _opt_float(lp.get("lock_1r_px"), min_val=0.0001),
+        "lock_2r_px": _opt_float(lp.get("lock_2r_px"), min_val=0.0001),
+        "lock_3r_px": _opt_float(lp.get("lock_3r_px"), min_val=0.0001),
+        "session_order_mode": str(lp.get("session_order_mode") or prof.order_mode),
+        "unprotected_shares_count": 0,
+    }
+    pair_sym = BIDIRECTIONAL_PAIRS.get(sym)
+    if pair_sym is None and resolved_sym != sym and resolved_sym:
+        pair_sym = resolved_sym
+
+    raw_mtf_mega = cand.get("mtf_mega_trend")
+    mtf_mega: dict[str, Any] = dict(raw_mtf_mega) if isinstance(raw_mtf_mega, Mapping) else {}
+    raw_rpm_plan = cand.get("lossless_1000rpm_plan")
+    rpm_plan: dict[str, Any] = dict(raw_rpm_plan) if isinstance(raw_rpm_plan, Mapping) else {}
+    list_memberships = [str(m) for m in (cand.get("list_memberships") or ()) if str(m).strip()]
+    early_rocket = bool(cand.get("early_momentum_rocket") is True)
+
+    trigger_reason = {
+        "alert_type": alert_type,
+        "pine_screener_flag": pine_flag,
+        "opportunity_track": str(cand.get("opportunity_track") or ""),
+        "grand_rank": _opt_int(cand.get("grand_rank"), min_val=1),
+        "grand_rank_score": _opt_float(cand.get("grand_rank_score"), min_val=0.0),
+        "confidence_score": _opt_float(cand.get("confidence_score"), min_val=0.0),
+        "confidence_tier": str(cand.get("confidence_tier") or ""),
+        "opportunity_quality_score": _opt_float(cand.get("opportunity_quality_score"), min_val=0.0),
+        "symbol_quality_tier": str(cand.get("symbol_quality_tier") or ""),
+        "reconcile_target_price": reconcile_target_px,
+        "reconcile_distance_pct": rev.get("reconcile_distance_pct"),
+        "reconcile_confidence": rev.get("reconcile_confidence"),
+        "reversal_stage": str(rev.get("reversal_stage") or "NONE"),
+        "reversal_proximity_score": rev.get("reversal_proximity_score"),
+        "vwap_dist_natr": rev.get("vwap_dist_natr"),
+        "scarcity_tier": scarcity_tier,
+        "playback_events_n": _opt_int(pb.get("playback_events_n"), min_val=0),
+        "playback_confidence": pb.get("playback_confidence"),
+        "auto_leverage_stage": leverage_stage,
+        "max_leverage_eligible": bool(lev.get("max_leverage_eligible") is True),
+        "resolved_symbol": resolved_sym,
+        "target_leverage_factor": target_lev,
+        "mtf_mega_trend": mtf_mega,
+        "list_memberships": list_memberships,
+        "early_momentum_rocket": early_rocket,
+        "lossless_1000rpm_plan": rpm_plan,
+        "lossless_trailing_stops": lossless_stops,
+        "unprotected_shares_count": 0,
+    }
+    r_lock_levels = {
+        k: v
+        for k, v in {
+            "initial_stop_px": float(q_stop),
+            "be_plus_fee_px": lossless_stops["be_plus_fee_px"],
+            "lock_1r_px": lossless_stops["lock_1r_px"],
+            "lock_2r_px": lossless_stops["lock_2r_px"],
+            "lock_3r_px": lossless_stops["lock_3r_px"],
+            "non_noise_min_trail_pct": lossless_stops["non_noise_min_trail_pct"],
+            "unprotected_shares_count": 0,
+        }.items()
+        if v is not None
+    }
+    extra_fields: dict[str, Any] = {
+        "calibrated_category": alert_type,
+        "r_lock_levels": r_lock_levels,
+        "momentum_trigger_reason": trigger_reason,
+    }
+    if nn_min_trail is not None:
+        extra_fields["min_trailing_pct"] = nn_min_trail
+    if pair_sym:
+        extra_fields["pair_symbol"] = pair_sym
+    if (
+        rvol_v := _opt_float(
+            vb.get("tod_rvol") or cand.get("tod_rvol") or cand.get("rvol"), min_val=0.0
+        )
+    ) is not None:
+        extra_fields["rvol"] = round(rvol_v, 4)
+    if (
+        vbr_v := _opt_float(
+            vb.get("vol_buildup_ratio") or cand.get("vol_buildup_ratio"), min_val=0.0
+        )
+    ) is not None:
+        extra_fields["vol_buildup_ratio"] = round(vbr_v, 4)
+    if (
+        hvr_v := _opt_float(
+            vb.get("hidden_volume_ratio") or cand.get("hidden_volume_ratio"), min_val=0.0
+        )
+    ) is not None:
+        extra_fields["hidden_volume_ratio"] = round(hvr_v, 4)
+    if (
+        trf_v := _opt_float(
+            vb.get("darkpool_trf_ratio") or cand.get("darkpool_trf_ratio"), min_val=0.0
+        )
+    ) is not None:
+        extra_fields["darkpool_trf_ratio"] = min(1.0, round(trf_v, 4))
+    if vb.get("extreme_early_vol_breakpoint") is True:
+        extra_fields["unusual_volume_buildup"] = True
+    if alert_type == "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE":
+        extra_fields["peak_confirmed"] = True
+        extra_fields["auto_reverse_policy"] = "FLATTEN_FIRST_RECONCILE_AUTO_REVERSE"
+
+    alert_seed = f"{alert_type}:{sym}:{active_sess}:{side_u}:{int(ts_utc.timestamp())}"
+    alert_id = hashlib.sha256(alert_seed.encode("utf-8")).hexdigest()[:16]
+    raw_payload: dict[str, Any] = {
+        "schema_version": "tier0.tv-alert.v1",
+        "alert_id": alert_id,
+        "symbol": sym,
+        "ts_utc_ms": int(ts_utc.timestamp() * 1000),
+        "bar_confirmed": True,
+        "side": side_u,
+        "qty": 1,
+        "venue": eff_venue,
+        "venue_profile": eff_vp,
+        "session": active_sess,
+        "order_type": prof.order_mode,
+        "trigger_price": float(trig_dec),
+        "stop_price": float(q_stop),
+        "stop_distance_pct": min(0.02, max(0.0001, stop_dist)),
+        "limit_collar_bps": float(prof.limit_collar_pct * 10_000),
+        "trailing_schedule": expected_sched,
+        "natr_pct": float(natr_dec),
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "strategy_id": f"tier0_{alert_type.lower()}",
+        "semi_auto_confirmed": False,
+        "setup_archetype": setup_archetype,
+        "macro_regime": macro_int if macro_int in (-1, 0, 1) else 0,
+        "script_kind": "strategy"
+        if alert_type == "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE"
+        else "indicator",
+        "order_preset_id": order_preset_id,
+        "data_source": "tradingview_pine_v6",
+        **extra_fields,
+    }
+    if side_u == "SELL":
+        raw_payload["shortable"] = True
+        raw_payload["easy_to_borrow"] = True
+    validated = validate_tv_alert_payload(raw_payload, venue=eff_venue, live_intake=False)
+    TvAlertV1.model_validate(validated)
+    return {
+        "alert_type": alert_type,
+        "symbol": sym,
+        "tv_symbol": tv_sym,
+        "side": side_u,
+        "grand_rank": _opt_int(cand.get("grand_rank"), min_val=1),
+        "opportunity_track": str(cand.get("opportunity_track") or ""),
+        "confidence_tier": str(cand.get("confidence_tier") or ""),
+        "reconcile_target_price": reconcile_target_px,
+        "scarcity_tier": scarcity_tier,
+        "auto_leverage_stage": leverage_stage,
+        "resolved_symbol": resolved_sym,
+        "target_leverage_factor": target_lev,
+        "mtf_mega_trend": mtf_mega,
+        "list_memberships": list_memberships,
+        "early_momentum_rocket": early_rocket,
+        "lossless_1000rpm_plan": rpm_plan,
+        "lossless_trailing_stops": lossless_stops,
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "live_execution_enabled": False,
+        "qty": 1,
+        "unprotected_shares_count": 0,
+        "validated_by_bridge": True,
+        "payload": validated,
+    }
+
+
+def build_tv_grand_rank_alerts_document(
+    alert_screener_bp: Mapping[str, Any],
+    *,
+    grand_ranking: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build standalone `tv_grand_rank_alerts.json` document from blueprint outputs."""
+    alerts = [
+        dict(a)
+        for a in (alert_screener_bp.get("grand_rank_alerts") or ())
+        if isinstance(a, Mapping)
+    ]
+    counts = dict(alert_screener_bp.get("grand_rank_alerts_by_type") or {})
+    for key in (
+        "EARLY_EXTREME_VOL_BREAKPOINT",
+        "APPROACHING_REVERSAL_EARLY_WARN",
+        "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+    ):
+        counts.setdefault(key, sum(1 for a in alerts if a.get("alert_type") == key))
+    mega_cnt = sum(1 for a in alerts if a.get("alert_type") == "MEGA_TREND_MTF_UNANIMOUS")
+    if mega_cnt > 0 or (
+        isinstance(grand_ranking, Mapping)
+        and isinstance(grand_ranking.get("tracks"), Mapping)
+        and "mega_trend_mtf_unanimous" in grand_ranking["tracks"]
+    ):
+        counts.setdefault("MEGA_TREND_MTF_UNANIMOUS", mega_cnt)
+    disarmed_list = (
+        list(grand_ranking.get("disarmed_candidates") or ())
+        if isinstance(grand_ranking, Mapping)
+        else []
+    )
+    return {
+        "schema_version": "tier0.tv-grand-rank-alerts.v1",
+        "generated_at_et": alert_screener_bp.get("generated_at_et"),
+        "generated_at_utc": alert_screener_bp.get("generated_at_utc"),
+        "active_session": alert_screener_bp.get("active_session"),
+        "venue": alert_screener_bp.get("venue"),
+        "venue_profile": alert_screener_bp.get("venue_profile"),
+        "primary_focus_symbol": alert_screener_bp.get("primary_focus_symbol"),
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "live_execution_enabled": False,
+        "qty": 1,
+        "zero_cdp": True,
+        "unprotected_shares_count": 0,
+        "alerts_count": len(alerts),
+        "counts_by_alert_type": counts,
+        "disarmed_quarantined_count": len(disarmed_list),
+        "alerts": alerts,
+    }
+
+
 def build_tv_alert_and_screener_blueprints(
     doc: Mapping[str, Any],
     *,
@@ -7725,6 +9205,7 @@ def build_tv_alert_and_screener_blueprints(
     watchlist_payload: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
     now_utc: datetime | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated TvAlertV1 templates, Native Screener 2.0 & Pine Screener pack."""
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
@@ -7737,10 +9218,11 @@ def build_tv_alert_and_screener_blueprints(
     macro_int = int(macro.get("regime", 0))
     tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
     standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
+    grand = _resolve_grand_market_ranking(movers, grand_ranking=grand_ranking)
     primary_tv_sym = str(
         (layout_bp or {}).get("primary_focus_symbol") or ""
     ) or _select_primary_focus_symbol(
-        tickets_list, standby_list, movers=movers, exchange_map=exchange_map
+        tickets_list, standby_list, movers=movers, exchange_map=exchange_map, grand_ranking=grand
     )
     focus_sym = primary_tv_sym.split(":", 1)[-1].strip().upper() or "NVDA"
     focus_px = _compute_focus_px(primary_tv_sym, movers, tickets_list)
@@ -7864,10 +9346,96 @@ def build_tv_alert_and_screener_blueprints(
         if isinstance(layout_bp, Mapping)
         else build_tv_layout_blueprints(doc, movers=movers, exchange_map=exchange_map)
     )
+    disarmed_syms = _extract_grand_disarmed_symbols(
+        movers,
+        grand,
+        extra_pools=(tickets_list, standby_list),
+    )
+    grand_top, grand_early, grand_rev = _extract_grand_ranking_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=dict(exchange_map or {})
+    )
+    grand_mega, grand_landscape, grand_mid_large, has_wave3_dual = _extract_grand_wave3_buckets(
+        grand, disarmed_syms=disarmed_syms, exchange_map=dict(exchange_map or {})
+    )
+    mega_syms = {str(r.get("symbol") or "").strip().upper() for r in grand_mega}
+    grand_alert_cands: list[dict[str, Any]] = []
+    seen_grand_alert_keys: set[tuple[str, str]] = set()
+    for cand in (
+        *grand_top,
+        *grand_mega,
+        *grand_landscape,
+        *grand_mid_large,
+        *grand_early,
+        *grand_rev,
+    ):
+        csym = str(cand.get("symbol") or "").strip().upper()
+        if not csym or _row_is_disarmed_or_wide_spread(cand, disarmed_syms=disarmed_syms):
+            continue
+        alert_type, _, _, _ = _classify_grand_alert_spec(cand)
+        key = (csym, alert_type)
+        if key not in seen_grand_alert_keys:
+            seen_grand_alert_keys.add(key)
+            grand_alert_cands.append(
+                _build_grand_rank_candidate_alert(
+                    cand,
+                    active_sess=active_sess,
+                    vu=vu,
+                    vp=vp,
+                    macro_int=macro_int,
+                    ts_utc=ts_utc,
+                    exchange_map=exchange_map,
+                )
+            )
+        raw_mtf = cand.get("mtf_mega_trend")
+        is_mega_unanimous = (
+            csym in mega_syms
+            or (isinstance(raw_mtf, Mapping) and raw_mtf.get("aligned") is True)
+            or "MEGA_TREND_MTF_UNANIMOUS"
+            in {str(m).strip().upper() for m in (cand.get("list_memberships") or ())}
+        )
+        if is_mega_unanimous and (csym, "MEGA_TREND_MTF_UNANIMOUS") not in seen_grand_alert_keys:
+            seen_grand_alert_keys.add((csym, "MEGA_TREND_MTF_UNANIMOUS"))
+            grand_alert_cands.append(
+                _build_grand_rank_candidate_alert(
+                    cand,
+                    active_sess=active_sess,
+                    vu=vu,
+                    vp=vp,
+                    macro_int=macro_int,
+                    ts_utc=ts_utc,
+                    exchange_map=exchange_map,
+                    force_alert_type="MEGA_TREND_MTF_UNANIMOUS",
+                )
+            )
+    grand_alerts_by_type = {
+        "EARLY_EXTREME_VOL_BREAKPOINT": sum(
+            1 for a in grand_alert_cands if a["alert_type"] == "EARLY_EXTREME_VOL_BREAKPOINT"
+        ),
+        "APPROACHING_REVERSAL_EARLY_WARN": sum(
+            1 for a in grand_alert_cands if a["alert_type"] == "APPROACHING_REVERSAL_EARLY_WARN"
+        ),
+        "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE": sum(
+            1
+            for a in grand_alert_cands
+            if a["alert_type"] == "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE"
+        ),
+        **(
+            {
+                "MEGA_TREND_MTF_UNANIMOUS": sum(
+                    1 for a in grand_alert_cands if a["alert_type"] == "MEGA_TREND_MTF_UNANIMOUS"
+                )
+            }
+            if has_wave3_dual
+            or any(a["alert_type"] == "MEGA_TREND_MTF_UNANIMOUS" for a in grand_alert_cands)
+            else {}
+        ),
+    }
+
     wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
     raw_pool: list[Mapping[str, Any]] = [
         r
         for r in (
+            *grand_top,
             *((movers or {}).get("first_hint_unusual_volume_movers") or ()),
             *tickets_list,
             *((movers or {}).get("entries") or ()),
@@ -7898,12 +9466,16 @@ def build_tv_alert_and_screener_blueprints(
             side="SELL" if cside == "SELL" else "BUY",
             regime_int=macro_int,
         )
-        cspr = _opt_float(cand.get("spread_bps"), min_val=0.0)
+        cspr = _row_spread_bps(cand)
         reasons = list(cdec["disarm_reasons"])
         if cspr is not None and cspr > 35.0:
             tok = f"WIDE_SPREAD_NOISE({cspr:.1f}bps)"
             if tok not in reasons:
                 reasons.append(tok)
+        if _row_has_negative_edge(cand) and "NEGATIVE_EDGE_DISARMED" not in reasons:
+            reasons.append("NEGATIVE_EDGE_DISARMED")
+        if csym in disarmed_syms and not reasons:
+            reasons.append("GRAND_RANK_DISARMED")
         if (
             float(cdec["decisive_confidence_score"]) < 70.0
             or reasons
@@ -7948,10 +9520,21 @@ def build_tv_alert_and_screener_blueprints(
         "disarm_reasons": disarmed_bp_reasons,
         "first_hint_summary": fh_sum,
         "tv_alert_v1_templates": templates,
+        "grand_rank_alerts_count": len(grand_alert_cands),
+        "grand_rank_alerts_by_type": grand_alerts_by_type,
+        "grand_rank_alerts": grand_alert_cands,
         "native_stock_screener_2_0": {
             "mode": "TradingView Native Stock Screener 2.0 (Zero CDP)",
             "auto_refresh_secs": 10,
-            "watchlist_import_section": "###00_FIRST_HINT_UNUSUAL_VOL",
+            "watchlist_import_section": (
+                "###00_GRAND_RANK_MEGA_TREND_TOP"
+                if has_wave3_dual
+                else (
+                    "###00_GRAND_RANK_TOP_DECISIVE"
+                    if (grand_top or grand_early or grand_rev)
+                    else "###00_FIRST_HINT_UNUSUAL_VOL"
+                )
+            ),
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
             "active_cloud_watchlist_id": wl_active.get(
                 "watchlist_id", TV_CLOUD_WATCHLIST_IDS["active"]
@@ -8016,6 +9599,46 @@ def build_tv_alert_and_screener_blueprints(
                 "condition": "!= 0 (+2/-2 mover, +1/-1 reverse, 0 disarmed)",
                 "signal_meaning": "Decisive-Moment Direction Signal (False Alarms Disarmed at 0)",
             },
+            {
+                "plot_title": "T0_PINE_SCREENER_APPROACHING_REV",
+                "display_mode": "display.data_window",
+                "pine_scripts": [
+                    "pine/tier0_omni_sota_24x5.pine",
+                    "pine/tier0_darkpool_uv_buildup.pine",
+                    "pine/tier0_sota_strategy_24x5.pine",
+                ],
+                "condition": "!= 0 (+1 bull approaching, -1 bear approaching)",
+                "signal_meaning": "Approaching Decisive Reversal Reconcile Point Early Warning",
+            },
+            {
+                "plot_title": "T0_PINE_SCREENER_RECONCILE_REV",
+                "display_mode": "display.data_window",
+                "pine_scripts": [
+                    "pine/tier0_omni_sota_24x5.pine",
+                    "pine/tier0_darkpool_uv_buildup.pine",
+                    "pine/tier0_sota_strategy_24x5.pine",
+                ],
+                "condition": "!= 0 (+1 bull reconcile, -1 bear reconcile)",
+                "signal_meaning": "Confirmed Decisive Reversal Reconcile / Auto-Reverse Trigger",
+            },
+            {
+                "plot_title": "T0_PINE_SCREENER_EXTREME_VOL_IGN",
+                "display_mode": "display.data_window",
+                "pine_scripts": [
+                    "pine/tier0_omni_sota_24x5.pine",
+                    "pine/tier0_darkpool_uv_buildup.pine",
+                    "pine/tier0_sota_strategy_24x5.pine",
+                ],
+                "condition": "== 1",
+                "signal_meaning": "Early-Stage Extreme Volume Breakpoint Ignition",
+            },
+            {
+                "plot_title": "T0_PINE_SCREENER_MEGA_TREND",
+                "display_mode": "display.data_window",
+                "pine_scripts": ["pine/tier0_omni_sota_24x5.pine"],
+                "condition": "!= 0 (+1 5/5 bull mega-trend, -1 5/5 bear mega-trend)",
+                "signal_meaning": "Unanimous 5/5 MTF (1m/5m/15m/1h/1D) Mega-Trend Agreement",
+            },
         ],
         "tradingview_layouts": list(eff_layout.get("tradingview_layouts") or []),
         "native_tv_order_panel_presets": list(
@@ -8079,6 +9702,7 @@ def build_tv_upstream_sota_convergence_manifest(
     pine_shas: Mapping[str, str] | None = None,
     tv_cloud_sync: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate fresh deterministic `tv_upstream_sota_convergence_manifest.json` dynamically."""
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
@@ -8110,11 +9734,54 @@ def build_tv_upstream_sota_convergence_manifest(
     )
 
     cloud_doc = dict(tv_cloud_sync or {})
-    local_mcp = _detect_local_mcp_parity(cloud_doc.get("pinescript_mcp_ref") or {})
-    cloud_compiles = cloud_doc.get("cloud_pine_compiles") or cloud_doc.get("pine_compiles") or {}
-    cloud_auth = bool(cloud_doc.get("authenticated") or cloud_compiles)
+    raw_pine_ref = cloud_doc.get("pinescript_reference_mcp") or cloud_doc.get("pinescript_mcp_ref")
+    pine_ref_src: dict[str, Any] = dict(raw_pine_ref) if isinstance(raw_pine_ref, Mapping) else {}
+    local_mcp = _detect_local_mcp_parity(pine_ref_src)
+    raw_official = cloud_doc.get("official_tv_mcp")
+    official_mcp: Mapping[str, Any] = raw_official if isinstance(raw_official, Mapping) else {}
+    raw_compiles = (
+        cloud_doc.get("pine_cloud_validations")
+        or cloud_doc.get("cloud_pine_compiles")
+        or cloud_doc.get("pine_compiles")
+        or cloud_doc.get("scripts")
+        or {}
+    )
+    cloud_compiles: dict[str, Any] = {}
+    cloud_sha_matches = 0
+    cloud_sha_mismatches: list[str] = []
+    if isinstance(raw_compiles, Mapping):
+        for k, v in raw_compiles.items():
+            if isinstance(v, Mapping):
+                entry = dict(v)
+                fname = Path(str(k)).name
+                local_sha = shas_map.get(fname) or repo_shas.get(fname)
+                if local_sha:
+                    entry["local_sha256"] = local_sha
+                    if entry.get("sha256"):
+                        matches = str(entry["sha256"]) == local_sha
+                        entry["sha256_matches_cloud"] = matches
+                        if matches:
+                            cloud_sha_matches += 1
+                        else:
+                            cloud_sha_mismatches.append(fname)
+                elif entry.get("sha256_matches_cloud") is True:
+                    cloud_sha_matches += 1
+                elif entry.get("sha256_matches_cloud") is False:
+                    cloud_sha_mismatches.append(fname)
+                cloud_compiles[str(k)] = entry
+            else:
+                cloud_compiles[str(k)] = v
+
+    raw_auth = official_mcp.get("authenticated")
+    if not isinstance(raw_auth, bool):
+        raw_auth = cloud_doc.get("authenticated")
+    if isinstance(raw_auth, bool):
+        cloud_auth = raw_auth
+    else:
+        cloud_auth = bool(cloud_compiles and not official_mcp.get("verbatim_error"))
     cloud_status = str(
-        cloud_doc.get("status")
+        official_mcp.get("status")
+        or cloud_doc.get("status")
         or ("VERIFIED_OAUTH_CONNECTED" if cloud_auth else "AWAITING_OAUTH_CLOUD_RECEIPT")
     )
 
@@ -8123,6 +9790,15 @@ def build_tv_upstream_sota_convergence_manifest(
     cards_n = len((order_presets or {}).get("symbol_order_cards") or ())
     fh_sum = dict((movers or {}).get("first_hint_summary") or {})
     sweep_sum = dict((movers or {}).get("full_market_sweep_summary") or {})
+    grand = _resolve_grand_market_ranking(movers, grand_ranking=grand_ranking)
+    grand_summary = dict(grand.get("summary") or {}) if grand else {}
+    import_hint_sections = (
+        "###00_GRAND_RANK_TOP_DECISIVE + ###01_EARLY_MOMENTUM_IGNITION "
+        "+ ###02_DECISIVE_REVERSAL_WATCH"
+        if grand
+        else "###00_FIRST_HINT_UNUSUAL_VOL + ###01_LIVE_EXTREME_MOVERS_TOP "
+        "+ ###02_EARLY_STAGE_IGNITION_TOP"
+    )
 
     return {
         "schema_version": "tier0.tv-upstream-sota-convergence.v1",
@@ -8143,13 +9819,21 @@ def build_tv_upstream_sota_convergence_manifest(
         },
         "official_tradingview_upstreams": {
             "tradingview_official_mcp": {
-                "server_name": "tradingview-sota-mcp_official",
-                "endpoint": "https://mcp.tradingview.com/mcp",
-                "transport": "streamable_http_oauth_2_1",
+                "server_name": str(
+                    official_mcp.get("server_name") or "tradingview-sota-mcp_official"
+                ),
+                "endpoint": str(official_mcp.get("endpoint") or "https://mcp.tradingview.com/mcp"),
+                "transport": str(official_mcp.get("transport") or "streamable_http_oauth_2_1"),
                 "authenticated": cloud_auth,
                 "status": cloud_status,
+                "checked_at_utc": official_mcp.get("checked_at_utc"),
+                "verbatim_error": official_mcp.get("verbatim_error"),
+                "cloud_compiler_status": official_mcp.get("cloud_compiler_status"),
                 "verified_cloud_watchlists": TV_CLOUD_WATCHLIST_IDS,
                 "cloud_pine_compiles": cloud_compiles,
+                "cloud_pine_sha256_matches_count": cloud_sha_matches,
+                "cloud_pine_sha256_mismatches": cloud_sha_mismatches,
+                "cloud_pine_all_sha256_matched": bool(cloud_compiles and not cloud_sha_mismatches),
                 "execution_boundary": (
                     "Display/watchlists/alerts/Pine compile & deep backtesting only — "
                     "zero direct broker order execution via TradingView MCP."
@@ -8174,8 +9858,7 @@ def build_tv_upstream_sota_convergence_manifest(
             "native_tradingview_stock_screener_pairing": {
                 "auto_refresh_interval_secs": 10,
                 "zero_cdp_import_workflow": (
-                    "Import tier0_sota_tv_movers_first_live.txt (###00_FIRST_HINT_UNUSUAL_VOL "
-                    "+ ###01_LIVE_EXTREME_MOVERS_TOP + ###02_EARLY_STAGE_IGNITION_TOP) via "
+                    f"Import tier0_sota_tv_movers_first_live.txt ({import_hint_sections}) via "
                     "TradingView Watchlist menu -> Import list paired with Stock Screener 2.0."
                 ),
                 "caddy_url": "http://127.0.0.1:8793/tv_sota_pack/tier0_sota_tv_movers_first_live.txt",
@@ -8203,6 +9886,7 @@ def build_tv_upstream_sota_convergence_manifest(
             "watchlist_alert_bound_symbol_count": int(wl_alert.get("symbol_count") or 0),
             "first_hint_summary": fh_sum,
             "full_market_sweep_summary": sweep_sum,
+            **({"grand_market_ranking_summary": grand_summary} if grand_summary else {}),
         },
         "firewall_exclusions": list(_TV_FIREWALL_EXCLUSIONS),
     }

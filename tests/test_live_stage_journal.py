@@ -1,3 +1,4 @@
+import json
 from copy import copy
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -187,12 +188,34 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(tmp_path, m
     sim, farm, lane = _holding(tmp_path, price="150")
     sim.set_price("NVDA", "145")
     _scanner_row(lane)
+    # The previous lifecycle's reverse state: restore applies it to the guard built from the row.
+    stale_reverse = json.dumps(
+        {
+            "reconcile_reverse_decision": {"reverse_route": "DIRECT_SHORT_ETB"},
+            "reverse_candidate": {"reverse_symbol": "NVDA", "reverse_side": "SHORT"},
+            "reverse_flatten": True,
+            "peak_reverse_armed": True,
+            "reconcile_context": {"reconcile_level_px": 160.0},
+        }
+    )
     with pf.open_bounded_duckdb(lane.duckdb_path) as db:
         db.execute(
             "UPDATE paper_entry_decisions SET exit_triggered=true, adoption_anchor_price=90, "
-            "macro_regime=-1"
+            "macro_regime=-1, reconcile_reverse_state=?",
+            [stale_reverse],
         )
-    adopted = _adopt(sim, farm)
+    positions = tiers._broker_positions(sim)
+    guards = execution.restore_guards(farm, positions)
+    assert not guards
+    execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
+    adopted = guards["NVDA"]
+    # Read before any guard save can rewrite the column.
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT reconcile_reverse_state FROM paper_entry_decisions"
+        ).fetchone() == (None,)
+    tiers._cover(farm, guards, "RTH")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
     decide = execution._live_restore_decisions
     columns = []
 
@@ -218,6 +241,13 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(tmp_path, m
         "entry_authority": ("entry_authority",),
         "adopted_external": ("adopted_external", "_synthetic_parent"),
         "strategy_assignment": ("strategy_assignment",),  # Paper-only. Both live guards have None.
+        "reconcile_reverse_state": (
+            "reconcile_reverse_decision",
+            "reverse_candidate",
+            "reconcile_context",
+            "reverse_flatten",
+            "peak_reverse_armed",
+        ),
     }
     exemptions = {
         "macro_regime",  # Restore reads scanner context. Adoption has no regime input.

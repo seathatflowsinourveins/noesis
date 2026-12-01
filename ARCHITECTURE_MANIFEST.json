@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 42,
+    "total_adrs": 44,
     "counts_by_status": {
-      "accepted": 38,
+      "accepted": 40,
       "superseded": 4
     },
     "supersession_edges": [
@@ -235,7 +235,8 @@
         "ADR-0028",
         "ADR-0035",
         "ADR-0042",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0044"
       ],
       "L10": [
         "ADR-0001",
@@ -252,6 +253,7 @@
         "ADR-0039",
         "ADR-0042",
         "ADR-0043",
+        "ADR-0044",
         "ADR-0045"
       ],
       "L11": [
@@ -291,7 +293,8 @@
         "ADR-0027",
         "ADR-0028",
         "ADR-0038",
-        "ADR-0039"
+        "ADR-0039",
+        "ADR-0047"
       ],
       "L2": [
         "ADR-0001",
@@ -303,7 +306,8 @@
         "ADR-0028",
         "ADR-0040",
         "ADR-0041",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0044"
       ],
       "L3": [
         "ADR-0001",
@@ -343,7 +347,9 @@
         "ADR-0041",
         "ADR-0042",
         "ADR-0043",
-        "ADR-0045"
+        "ADR-0044",
+        "ADR-0045",
+        "ADR-0047"
       ],
       "L5": [
         "ADR-0001",
@@ -365,6 +371,7 @@
         "ADR-0041",
         "ADR-0042",
         "ADR-0043",
+        "ADR-0044",
         "ADR-0045"
       ],
       "L6": [
@@ -401,7 +408,8 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0044"
       ],
       "L8": [
         "ADR-0001",
@@ -428,12 +436,13 @@
         "ADR-0033",
         "ADR-0034",
         "ADR-0041",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0044"
       ]
     },
-    "fitness_bound_accepted_ratio": "38/38",
+    "fitness_bound_accepted_ratio": "40/40",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "3fd5bef399396006873cd1e48a9a6faa30930a5f950c0c88e3d265c8e44bfa9b"
+    "corpus_sha256": "5c4fddef9822e4d113bca6f9dc6c97284303b9984acbe82478ea5c65f1c6dc91"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -443,7 +452,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "25/25",
+    "src_files_mapped_ratio": "26/26",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -735,7 +744,9 @@
         "docs/adr/ADR-0041.md",
         "docs/adr/ADR-0042.md",
         "docs/adr/ADR-0043.md",
-        "docs/adr/ADR-0045.md"
+        "docs/adr/ADR-0044.md",
+        "docs/adr/ADR-0045.md",
+        "docs/adr/ADR-0047.md"
       ]
     },
     "L7": {
@@ -783,6 +794,7 @@
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
+        ".github/workflows/pr-auto-update.yml",
         ".github/dependabot.yml",
         ".github/CODEOWNERS",
         ".github/pull_request_template.md",
@@ -966,6 +978,7 @@
     "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
     "sota_tracking_manifest": "scripts/build_sota_tracking_manifest.py",
     "compounding_sota_audit_workflow": ".github/workflows/compounding-sota-audit.yml",
+    "pr_auto_update_workflow": ".github/workflows/pr-auto-update.yml",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -1039,6 +1052,7 @@
     ".github/workflows/dependency-review.yml",
     ".github/workflows/docs.yml",
     ".github/workflows/multi-model-sota.yml",
+    ".github/workflows/pr-auto-update.yml",
     ".github/workflows/release.yml",
     ".github/workflows/security.yml",
     ".gitignore",
@@ -1161,14 +1175,22 @@
     "docs/adr/ADR-0041.md",
     "docs/adr/ADR-0042.md",
     "docs/adr/ADR-0043.md",
+    "docs/adr/ADR-0044.md",
     "docs/adr/ADR-0045.md",
+    "docs/adr/ADR-0047.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/index.md",
     "evals/__init__.py",
     "evals/catalyst_research_eval.py",
     "evals/dspy_self_reflect.py",
+    "evals/entry_hold.qnt",
     "evals/formal_risk_z3.py",
+    "evals/live_promotion.qnt",
+    "evals/mutants/gen_entry_hold.py",
+    "evals/mutants/gen_live_promotion.py",
+    "evals/mutants/run_entry_hold.sh",
+    "evals/mutants/run_live_promotion.sh",
     "evals/prewall_h109_multifeed_prereg.json",
     "evals/prewall_h110_payoff_parity_prereg.json",
     "evals/prewall_h111_prereg.json",
@@ -1268,6 +1290,7 @@
     "src/tier0_sota/live/tca_parity.py",
     "src/tier0_sota/live/workflow_manifest.py",
     "src/tier0_sota/provenance.py",
+    "src/tier0_sota/release_digest.py",
     "src/tier0_sota/research.py",
     "src/tier0_sota/risk.py",
     "src/tier0_sota/sim_modules.py",
@@ -1293,6 +1316,9 @@
     "tests/e2e_extreme_mover/test_tier2_boundary_corner_cases.py",
     "tests/e2e_extreme_mover/test_tier3_cross_feature_combinations.py",
     "tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py",
+    "tests/fixtures/release_digest/src/example.py",
+    "tests/fixtures/release_digest/src/example/UPPER.txt",
+    "tests/fixtures/release_digest/src/example/inner/data.txt",
     "tests/live_launch_flags.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
@@ -1307,6 +1333,7 @@
     "tests/test_catalyst_dashboard_contracts.py",
     "tests/test_catalyst_multi_model_rag.py",
     "tests/test_catalyst_schedule.py",
+    "tests/test_claude_model_tiering.py",
     "tests/test_closed_loop_compounding_feedback.py",
     "tests/test_compounding_loop_convergence.py",
     "tests/test_conviction_leverage.py",
@@ -1325,6 +1352,7 @@
     "tests/test_extreme_mover_calibration.py",
     "tests/test_formal_and_evals.py",
     "tests/test_github_landing_governance.py",
+    "tests/test_grand_market_ranking.py",
     "tests/test_grand_reset_kit.py",
     "tests/test_h111_pit_panel.py",
     "tests/test_h112_study.py",
@@ -1358,11 +1386,14 @@
     "tests/test_paper_lane_strategy_assignment.py",
     "tests/test_performance_attribution.py",
     "tests/test_persymbol_e2e_manifest.py",
+    "tests/test_persymbol_mtf_playback_incremental.py",
     "tests/test_phase_a_order_lifecycle.py",
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_prewall_h109.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
+    "tests/test_quint_spec_parity.py",
+    "tests/test_release_digest.py",
     "tests/test_scanner_regime_feeds.py",
     "tests/test_scoreboard_and_ledger_hardening.py",
     "tests/test_session_calendar.py",

@@ -11,6 +11,7 @@
       "GEMINI.md"
     ],
     "opencode_agents_md_discovery": "native",
+    "agy_skills_config": ".agents/skills.json",
     "orca_config": "orca.yaml",
     "philosophy_manifest": "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "architecture_manifest": "ARCHITECTURE_MANIFEST.json",
@@ -99,7 +100,9 @@
     "cli_verification_commands": [
       "orca status --json",
       "orca vm env doctor --json",
-      "orca skills list"
+      "orca skills list",
+      "orca agent installed --json",
+      "orca agent hooks status --json"
     ]
   },
   "agent_roles": [
@@ -231,7 +234,8 @@
       "opencode": "V2 agents.paper-gatekeeper.permissions default-deny (* -> deny) + explicit zero-wildcard read-only inspection allowlist (6 built-ins with .env, **/.config/fnox/**, and **/.config/tier0/** denied + 32 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools) + steps=25",
       "omp": "isReadOnlyAgent=true (tools=read,find,grep,glob,ast_grep subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` `--no-tools --tools read,grep,glob` for zero-MCP read-only reviews)",
       "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and 16 MCP write/off-node tools",
-      "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj"
+      "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj",
+      "antigravity": "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{\"orchestrator\":{\"planner\":\"gemini-4-neon-xhigh\",\"executor\":\"gemini-4-hydrogen-high\"}}' --output-format text -p=\"<prompt>\""
     }
   },
   "upstream_native_hooks": {
@@ -286,7 +290,14 @@
     },
     "antigravity": {
       "cli_version": "1.5.20",
-      "hooks_config": "~/.gemini/config/hooks.json"
+      "hooks_config": "~/.gemini/config/hooks.json",
+      "cli_settings_path": "~/.gemini/antigravity-cli/settings.json",
+      "default_model": "gemini-pro-orchestrator-neon",
+      "orchestrator_planner": "gemini-4-neon (xhigh)",
+      "orchestrator_executor": "gemini-4-hydrogen (high)",
+      "mcp_config_path": "~/.gemini/config/mcp_config.json",
+      "skills_config_path": "~/.gemini/config/skills.json",
+      "zero_copy_skills_config": ".agents/skills.json"
     }
   },
   "cross_session_messaging": {
@@ -319,6 +330,7 @@
       "claude_code": {
         "version": "2.1.333",
         "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
+        "subagent_model": "opus",
         "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
         "teams_dir": "~/.claude/teams",
         "omc_team_cli": "omc team"
@@ -330,7 +342,10 @@
       },
       "antigravity": {
         "mechanism": "/swarm",
-        "conversations_rpc": "ConversationService/ListConversations"
+        "conversations_rpc": "ConversationService/ListConversations",
+        "default_model": "gemini-pro-orchestrator-neon",
+        "acp_command": "agy acp --stdio --sandbox --process-per-session",
+        "workflow_tool": "run_workflow"
       },
       "oh_my_pi": {
         "version": "19.3.0",
@@ -842,7 +857,8 @@
       "codex": {
         "model": "gpt-6.2-astra",
         "effort": "xhigh",
-        "service_tier": "priority/ultrafast",
+        "service_tier": "default",
+        "speed_opt_in": "per invocation",
         "framework": "oh-my-codex@0.22.29"
       },
       "opencode": {
@@ -862,7 +878,10 @@
       },
       "antigravity": {
         "cli_version": "1.5.20",
-        "desktop_version": "2.35.2"
+        "desktop_version": "2.35.2",
+        "default_model": "gemini-pro-orchestrator-neon",
+        "orchestrator_planner": "gemini-4-neon (xhigh)",
+        "orchestrator_executor": "gemini-4-hydrogen (high)"
       },
       "orca": {
         "version": "1.4.281",
@@ -963,6 +982,8 @@
     "pr_governance_audit": "just pr-governance-audit",
     "sota_frameworks_audit": "just sota-frameworks-audit",
     "sota_tracking_manifest": "just sota-tracking-manifest",
+    "agy_plugin_validate": "just agy-plugin-validate",
+    "pr_review_full": "just pr-review-full",
     "symbolic_crosshair": "just crosshair",
     "allure_test_report": "just test-report",
     "mutation_audit_risk": "just mutate-risk",

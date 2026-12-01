@@ -108,8 +108,9 @@ class BlendedGbdtEstimator:
         return self
 
     def predict(self, X: np.ndarray) -> np.ndarray:  # noqa: N803
-        p1 = np.asarray(self.lgbm_model.predict(X), dtype=float)
-        threads = self.catboost_model.get_params().get("thread_count", -1)
+        lgb_threads = res.study_thread_count(self.lgbm_model.get_params().get("n_jobs"))
+        p1 = np.asarray(self.lgbm_model.predict(X, num_threads=lgb_threads), dtype=float)
+        threads = res.study_thread_count(self.catboost_model.get_params().get("thread_count"))
         p2 = np.asarray(self.catboost_model.predict(X, thread_count=threads), dtype=float)
         return 0.5 * (p1 + p2)
 
@@ -317,11 +318,10 @@ def fit_pruned_conformal_leg_model(
 ) -> dict[str, Any]:
     """Train GPU CatBoost + CPU LightGBM on Tuning Train, prune via SHAP/shapiq, prep Cal split."""
     import lightgbm as lgb
-    import shap
     from catboost import CatBoostRegressor
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "-1"))
-    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+    lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
+    cb_threads = res.study_thread_count(os.environ.get("TIER0_CATBOOST_THREAD_COUNT"))
 
     elig_col = "long_setup_eligible" if leg == "LONG" else "short_setup_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("fwd3_oc_bps").is_not_null()).sort(
@@ -375,10 +375,7 @@ def fit_pruned_conformal_leg_model(
     lgb_full.fit(x_tr_full, y_tr)
 
     shap_n = min(400, x_ca_full.shape[0])
-    explainer = shap.TreeExplainer(lgb_full)
-    shap_vals = np.asarray(explainer.shap_values(x_ca_full[:shap_n]), dtype=float)
-    if shap_vals.ndim == 3:
-        shap_vals = shap_vals[0]
+    shap_vals = res.lgbm_shap_contributions(lgb_full, x_ca_full[:shap_n], lgbm_threads)[:, :-1]
     shap_imp = np.mean(np.abs(shap_vals), axis=0)
 
     shapiq_rep: dict[str, Any] = {}

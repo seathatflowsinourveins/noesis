@@ -21,11 +21,17 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$ManifestDir = $(if ($env:TIER0_DATA_ROOT) { Join-Path $env:TIER0_DATA_ROOT "manifests" } else { "Z:\sota-data\manifests" }),
+    [string]$WslDistro = $(if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { 'Noesis-SOTA' }),
+    [string]$WslUser = $(if ($env:TIER0_WSL_USER) { $env:TIER0_WSL_USER } else { 'sota' }),
+    [string]$VhdxPath = "Z:\WSL\$WslDistro\ext4.vhdx",
     [switch]$Json
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Gate results, not the caller's native-error preference, determine the final exit.
+$PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot '01_disk_z_and_wsl_setup.ps1') -WslDistro $WslDistro -WslUser $WslUser
 
 $ExpectedRiskSha = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 $ExpectedMcps = @("codebase-memory", "xerj", "nautilus-engine", "edgartools")
@@ -44,6 +50,42 @@ function Record-Gate {
         $color = if ($Passed) { "Green" } else { "Red" }
         Write-Host ("[{0}] {1}: {2}" -f $tag, $Name, $Detail) -ForegroundColor $color
     }
+}
+
+function Invoke-GateTool([string]$Tool, [string[]]$Arguments, [switch]$Capture) {
+    try {
+        $output = if ($Capture) { & $Tool @Arguments 2>$null } else { & $Tool @Arguments *> $null }
+        return @{ Exit = $LASTEXITCODE; Output = $output }
+    } catch { return @{ Exit = 'launch_error'; Output = $null } }
+}
+
+function Test-DiskZWslConfig([string]$Path) {
+    # Identifiers have already passed the shared reader's ASCII grammar.
+    $config = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $owners = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($key in 'processors','memory','swap','swapFile','dnsTunneling','localhostForwarding') { $owners[$key] = 'wsl2' }
+    foreach ($key in 'autoMemoryReclaim','sparseVhd') { $owners[$key] = 'experimental' }
+    $section = ''
+    foreach ($record in Read-WslConfigRecords @(Read-WslConfigLines $Path)) {
+        if ($record.Header) { $section = $record.Header; continue }
+        if (-not $record.Key -or -not $owners.ContainsKey($record.Key)) { continue }
+        if (-not ([string]::Equals($section, 'wsl2', [StringComparison]::Ordinal) -or
+                  [string]::Equals($section, 'experimental', [StringComparison]::Ordinal))) { continue }
+        # WSL takes the first occurrence, even when it uses a moved experimental alias.
+        $key = $record.Key
+        if (-not [string]::Equals($section, $owners[$key], [StringComparison]::Ordinal) -or $config.ContainsKey($key)) { return $false }
+        $config[$key] = $record.Value
+    }
+    return (
+        (Test-WslConfigNumber $config['processors'] '\A([1-9][0-9]*)\z' 1024) -and
+        (Test-WslConfigNumber $config['memory'] '\A([1-9][0-9]*)GB\z' 65535) -and
+        [string]::Equals($config['swap'], '32GB', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['swapFile'], 'Z:\WSL\swap\swap.vhdx', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['autoMemoryReclaim'], 'gradual', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['sparseVhd'], 'true', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['dnsTunneling'], 'true', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['localhostForwarding'], 'true', [StringComparison]::Ordinal)
+    )
 }
 
 # 1. Zero live broker ports (fail closed)
@@ -111,17 +153,18 @@ $IndexOk = Test-Path -LiteralPath (Join-Path $RepoRoot "docs\index.md")
 $ZensicalTomlOk = Test-Path -LiteralPath (Join-Path $RepoRoot "zensical.toml")
 $ZensicalExe = Join-Path $RepoRoot ".venv\Scripts\zensical.exe"
 $ZensicalBuildOk = $false
+$zensical = @{ Exit = 'missing' }
 if ($ZensicalTomlOk -and (Test-Path -LiteralPath $ZensicalExe)) {
     Push-Location $RepoRoot
     try {
-        & $ZensicalExe build --clean --strict *> $null
-        $ZensicalBuildOk = ($LASTEXITCODE -eq 0)
+        $zensical = Invoke-GateTool $ZensicalExe @('build', '--clean', '--strict')
+        $ZensicalBuildOk = ($zensical.Exit -eq 0)
     } finally {
         Pop-Location
     }
 }
 Record-Gate -Name "adrs_and_zensical" -Passed ($AdrsFound -ge 1 -and $AllCataloged -and $CatalogOk -and $IndexOk -and $ZensicalTomlOk -and $ZensicalBuildOk) `
-    -Detail "adrs=$AdrsFound(living) cataloged=$AllCataloged catalog=$CatalogOk index=$IndexOk toml=$ZensicalTomlOk build=$ZensicalBuildOk"
+    -Detail "adrs=$AdrsFound(living) cataloged=$AllCataloged catalog=$CatalogOk index=$IndexOk toml=$ZensicalTomlOk build=$ZensicalBuildOk exit=$($zensical.Exit)"
 
 # 5. 6/6 stdio MCP parity + zero bash -c wrappers + nautilus_mcp_server.py --smoke
 $McpOk = $true
@@ -159,11 +202,12 @@ $VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 $McpSmokeScript = Join-Path $RepoRoot "scripts\nautilus_mcp_server.py"
 $McpSmokeOk = $false
 $McpToolsCount = 0
+$smoke = @{ Exit = 'missing' }
 if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $McpSmokeScript)) {
-    $smokeRaw = & $VenvPy $McpSmokeScript --smoke 2>&1
-    if ($LASTEXITCODE -eq 0) {
+    $smoke = Invoke-GateTool $VenvPy @($McpSmokeScript, '--smoke') -Capture
+    if ($smoke.Exit -eq 0) {
         try {
-            $smokeJson = ($smokeRaw -join "`n") | ConvertFrom-Json
+            $smokeJson = ($smoke.Output -join "`n") | ConvertFrom-Json
             $McpSmokeOk = ($smokeJson.ok -eq $true -and $smokeJson.tools_count -eq 12 -and $smokeJson.live_execution_enabled -eq $false)
             $McpToolsCount = [int]$smokeJson.tools_count
         } catch {
@@ -172,7 +216,7 @@ if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $McpSmokeScrip
     }
 }
 Record-Gate -Name "mcp_parity_and_smoke" -Passed ($McpOk -and $StdioMcpOk -and $McpSmokeOk) `
-    -Detail "parity=$McpOk stdio=$StdioMcpOk smoke=$McpSmokeOk tools=$McpToolsCount/12"
+    -Detail "parity=$McpOk stdio=$StdioMcpOk smoke=$McpSmokeOk tools=$McpToolsCount/12 exit=$($smoke.Exit)"
 
 # 6. 15/15 hosted portals HTTP 200
 $PortalUrls = @(
@@ -247,9 +291,10 @@ Record-Gate -Name "tradingview_pine_and_schema" -Passed ($PineOk -and $SchemaOk)
 # 8. Paper Farm preflight + performance manifest
 $PfScript = Join-Path $RepoRoot "scripts\run_live_paper_farm.ps1"
 $PfPreflightOk = $false
+$paper = @{ Exit = 'missing' }
 if (Test-Path -LiteralPath $PfScript) {
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File $PfScript -Mode preflight -ManifestDir $ManifestDir *> $null
-    $PfPreflightOk = ($LASTEXITCODE -eq 0)
+    $paper = Invoke-GateTool pwsh @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PfScript, '-Mode', 'preflight', '-ManifestDir', $ManifestDir, '-HostOnly', '-WslDistro', $WslDistro)
+    $PfPreflightOk = ($paper.Exit -eq 0)
 }
 $PerfManifest = Join-Path $ManifestDir "paper_farm_live_performance_manifest.json"
 $PerfManifestOk = $false
@@ -257,7 +302,7 @@ if (Test-Path -LiteralPath $PerfManifest) {
     $pm = Get-Content -LiteralPath $PerfManifest -Raw -Encoding UTF8 | ConvertFrom-Json
     $PerfManifestOk = ($pm.paper_only -eq $true -and $pm.live_execution_enabled -eq $false)
 }
-Record-Gate -Name "paper_farm_readiness" -Passed ($PfPreflightOk -and $PerfManifestOk) -Detail "preflight=$PfPreflightOk manifest=$PerfManifestOk"
+Record-Gate -Name "paper_farm_readiness" -Passed ($PfPreflightOk -and $PerfManifestOk) -Detail "preflight=$PfPreflightOk manifest=$PerfManifestOk exit=$($paper.Exit) (host-only; 2=Windows dependency unavailable)"
 
 # 9. Zero-Hook Runtimes, Scoped MCP Lanes, Starred Manifest & Skills Lock
 $LockPath = Join-Path $RepoRoot "UPSTREAM_SKILLS_LOCK.json"
@@ -367,11 +412,12 @@ Record-Gate -Name "zero_hook_runtimes_and_manifests" -Passed $RuntimeMetaOk `
 # 10. Gitleaks = 0 leaks
 $GitleaksCfg = Join-Path $RepoRoot ".gitleaks.toml"
 $GitleaksOk = $false
+$leaks = @{ Exit = 'missing' }
 if (Get-Command gitleaks -ErrorAction SilentlyContinue) {
-    & gitleaks detect --no-git --source $RepoRoot --config $GitleaksCfg --no-banner *> $null
-    $GitleaksOk = ($LASTEXITCODE -eq 0)
+    $leaks = Invoke-GateTool gitleaks @('detect', '--no-git', '--source', $RepoRoot, '--config', $GitleaksCfg, '--no-banner')
+    $GitleaksOk = ($leaks.Exit -eq 0)
 }
-Record-Gate -Name "gitleaks_zero_leaks" -Passed $GitleaksOk -Detail "exit_zero=$GitleaksOk"
+Record-Gate -Name "gitleaks_zero_leaks" -Passed $GitleaksOk -Detail "exit=$($leaks.Exit)"
 
 # 11. Zero transitive yfinance in uv.lock, 46/46 standalone .claude/skills/, and 0 legacy refs
 $UvLockPath = Join-Path $RepoRoot "uv.lock"
@@ -396,7 +442,7 @@ if (Test-Path -LiteralPath $LockPath) {
 
 $LegacyRegex = [string]::Join("|", @(
     ("tier0" + "-quant(?!-falsification)"),
-    ("CLEAN" + " LIVE"),
+    ("(?-i:" + "CLEAN" + " LIVE)"),
     ("sota-live-tv" + "-harness"),
     ("sota_compounding_1000rpm" + "_harness")
 ))
@@ -422,18 +468,19 @@ $Z3Script = Join-Path $RepoRoot "evals\formal_risk_z3.py"
 $InspectScript = Join-Path $RepoRoot "evals\tier0_inspect_eval.py"
 $Z3Ok = $false
 $InspectOk = $false
+$z3 = $inspect = @{ Exit = 'missing' }
 Push-Location $RepoRoot
 try {
     $prevPyPath = $env:PYTHONPATH
     $env:PYTHONPATH = "$RepoRoot;$(Join-Path $RepoRoot 'src')"
     try {
         if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $Z3Script)) {
-            $z3Out = (& $VenvPy $Z3Script 2>&1) -join "`n"
-            $Z3Ok = ($LASTEXITCODE -eq 0 -and $z3Out -match 'Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1')
+            $z3 = Invoke-GateTool $VenvPy @($Z3Script) -Capture
+            $Z3Ok = ($z3.Exit -eq 0 -and ($z3.Output -join "`n") -match 'Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1')
         }
         if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $InspectScript)) {
-            & $VenvPy -c "from evals.tier0_inspect_eval import verify_inspect_safety_suite; r = verify_inspect_safety_suite(); assert (r.get('ok', True) if isinstance(r, dict) else bool(r))" *> $null
-            $InspectOk = ($LASTEXITCODE -eq 0)
+            $inspect = Invoke-GateTool $VenvPy @('-c', "from evals.tier0_inspect_eval import verify_inspect_safety_suite; r = verify_inspect_safety_suite(); assert (r.get('ok', True) if isinstance(r, dict) else bool(r))")
+            $InspectOk = ($inspect.Exit -eq 0)
         }
     } finally {
         $env:PYTHONPATH = $prevPyPath
@@ -442,7 +489,30 @@ try {
     Pop-Location
 }
 Record-Gate -Name "z3_formal_risk_and_inspect_evals" -Passed ($Z3Ok -and $InspectOk) `
-    -Detail "z3_unsat=$Z3Ok inspect_eval=$InspectOk"
+    -Detail "z3_unsat=$Z3Ok inspect_eval=$InspectOk z3_exit=$($z3.Exit) inspect_exit=$($inspect.Exit)"
+
+# The Windows host can check the selected VHDX, not the mount backing a live Linux
+# path. Leave the latter to preflight_resume.sh; even a list-then-exec probe can wake WSL.
+function Get-DiskZPosture([string]$Distro, [string]$User, [string]$Vhdx) {
+    $posture = [ordered]@{
+        distro = $Distro; user = $User; vhdx_path = $Vhdx; disk_z_vhdx = $false; wslconfig = $false
+        hot_ext4 = $null; posture_status = 'distro_not_running_or_unprobed'
+    }
+    try { $posture.wslconfig = Test-DiskZWslConfig (Join-Path $env:USERPROFILE '.wslconfig') }
+    catch { Write-Verbose 'WSL configuration unavailable' }
+    try {
+        # Do not access UNC distro shares (including \\wsl.localhost) as a side effect.
+        if ($Vhdx -match '^Z:[\\/]') { $posture.disk_z_vhdx = Test-Path -LiteralPath $Vhdx -PathType Leaf -ErrorAction Stop }
+    } catch { Write-Verbose 'Disk-Z VHDX unavailable' }
+    return $posture
+}
+$posture = Get-DiskZPosture $WslDistro $WslUser $VhdxPath
+if (-not $Json) {
+    Write-Host "WSL distro=$WslDistro user=$WslUser hot_ext4=$($posture.posture_status)"
+    foreach ($key in 'wslconfig', 'disk_z_vhdx') {
+        if ($posture[$key]) { Write-Host "[OK] disk_z.$key" } else { Write-Warning "disk_z.$key not ready or unavailable" }
+    }
+}
 
 if ($Json) {
     [ordered]@{
@@ -451,6 +521,7 @@ if ($Json) {
         passed         = ($Failures.Count -eq 0)
         failures       = @($Failures)
         gates          = $Results
+        disk_z_posture = $posture
     } | ConvertTo-Json -Depth 6
 }
 

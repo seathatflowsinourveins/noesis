@@ -16,6 +16,9 @@ param(
 
   [switch]$Observe,
 
+  [switch]$HostOnly,
+  [string]$WslDistro = $(if ($env:TIER0_WSL_DISTRO) { $env:TIER0_WSL_DISTRO } else { 'Noesis-SOTA' }),
+
   [switch]$ConfirmPaper
 )
 
@@ -33,6 +36,10 @@ $WinVenvHasNautilus = (Test-Path -LiteralPath $PyExe -PathType Leaf) -and (
   (@(Get-ChildItem -LiteralPath $WinSitePackages -Filter "nautilus_trader*.pyd" -ErrorAction SilentlyContinue).Count -gt 0)
 )
 $UseWslFallback = ($Mode -ne "start-loop") -and (-not $WinVenvHasNautilus)
+if ($HostOnly -and $UseWslFallback) {
+  [Console]::Error.WriteLine('Windows worktree Python/Nautilus unavailable; host-only mode forbids WSL fallback.')
+  exit 2
+}
 if (-not $UseWslFallback -and $Mode -ne "start-loop" -and -not (Test-Path -LiteralPath $PyExe -PathType Leaf)) {
   throw "Missing worktree virtual environment at $PyExe"
 }
@@ -82,7 +89,7 @@ function Invoke-WslTier0 {
   }
   $wslScript = ($prefix -join "`n") + "`n"
   $wslScriptB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($wslScript))
-  & wsl.exe -d Noesis-SOTA --exec bash -lc "printf '%s' '$wslScriptB64' | base64 -d | bash"
+  & wsl.exe -d $WslDistro --exec bash -lc "printf '%s' '$wslScriptB64' | base64 -d | bash"
 }
 
 $CleanPins = @(

@@ -50,6 +50,12 @@ from tier0_sota.provenance import (  # noqa: E402
     build_provenance_bundle,
     read_trial_ledger_cumulative_k,
 )
+from tier0_sota.research import (  # noqa: E402
+    CorruptDuckDBEvidence,
+    duckdb_runtime_config,
+    optional_duckdb_evidence,
+    paper_lane_duckdb_config,
+)
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 SCHEMA_VERSION = "tier0.persymbol-e2e-2020-2026-manifest.v1"
@@ -473,7 +479,11 @@ def _scan_parquet_dates_and_symbols_by_year(
         ).filter(pl.col("_d").is_not_null())
 
         post_cnt = int(
-            base.filter(pl.col("_d") > pl.lit(cutoff_date)).select(pl.len()).collect().item() or 0
+            base.filter(pl.col("_d") > pl.lit(cutoff_date))
+            .select(pl.len())
+            .collect(engine="streaming")
+            .item()
+            or 0
         )
         pre = base.filter(pl.col("_d") <= pl.lit(cutoff_date)).with_columns(
             pl.col("_d").dt.year().alias("_yr")
@@ -481,7 +491,7 @@ def _scan_parquet_dates_and_symbols_by_year(
         aggs = [pl.col("_d").n_unique().alias("days")]
         if symbol_col and symbol_col in schema.names():
             aggs.append(pl.col("_sym").n_unique().alias("syms"))
-        agg_df = pre.group_by("_yr").agg(aggs).collect()
+        agg_df = pre.group_by("_yr").agg(aggs).collect(engine="streaming")
         days_map = dict(empty)
         syms_map = dict(empty)
         for row in agg_df.iter_rows(named=True):
@@ -776,7 +786,7 @@ def aggregate_s5_paper_rule_replay_rows(
     )
 
     # Strict PIT fail-closed check on actual row dates.
-    max_day_val = base.select(pl.col("day").max()).collect().item()
+    max_day_val = base.select(pl.col("day").max()).collect(engine="streaming").item()
     if isinstance(max_day_val, date) and max_day_val > cutoff_date:
         raise disc.PreWallViolationError(
             f"S5 paper-rule-replay contains post-wall trade date {max_day_val} > {cutoff_date}"
@@ -821,7 +831,7 @@ def aggregate_s5_paper_rule_replay_rows(
             ]
         )
         .sort(["symbol", "arm_key", "year", "leg"])
-        .collect()
+        .collect(engine="streaming")
     )
 
     out_rows: list[dict[str, Any]] = []
@@ -938,8 +948,12 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
     cal_loaded = False
     cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
     if cal_db.is_file():
+        cfg = duckdb_runtime_config(preserve_insertion_order=True)
         try:
-            with duckdb.connect(str(cal_db), read_only=True) as con:
+            with (
+                optional_duckdb_evidence(cal_db),
+                duckdb.connect(str(cal_db), read_only=True, config=dict(cfg)) as con,
+            ):
                 tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
                 mt_source = (
                     "latest_per_symbol_min_trailing"
@@ -975,43 +989,44 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
                         FROM {ind_source}
                         """  # noqa: S608 - fixed allowlisted view/table name
                     ).fetchall()
-            for row in q_rows:
-                sym = str(row[0] or "").strip().upper()
-                if not sym or is_crypto_symbol(sym):
-                    continue
-                rec = _entry(sym)
-                rec["category"] = str(row[1]) if row[1] is not None else None
-                rec["archetype"] = str(row[2]) if row[2] is not None else None
-                rec["preferred_side"] = str(row[3]) if row[3] is not None else None
-                rec["raw_natr_pct"] = _clean_float(row[4], 12)
-                rec["natr_pct"] = _clean_float(row[4], 6)
-                rec["rth_min_trailing_pct"] = _clean_float(row[5], 6)
-                rec["premarket_min_trailing_pct"] = _clean_float(row[6], 6)
-                rec["afterhours_min_trailing_pct"] = _clean_float(row[7], 6)
-                rec["overnight_min_trailing_pct"] = _clean_float(row[8], 6)
-                rec["in_calibrated_27"] = True
-            for irow in ind_rows:
-                sym = str(irow[0] or "").strip().upper()
-                if not sym or is_crypto_symbol(sym):
-                    continue
-                rec = _entry(sym)
-                rec["indicator_interval_profile"] = {
-                    "primary_bar_interval": str(irow[1]) if irow[1] is not None else "1m",
-                    "confirmation_bar_interval": str(irow[2]) if irow[2] is not None else "5m",
-                    "atr_period": _clean_int(irow[3]),
-                    "rvol_window_bars": _clean_int(irow[4]),
-                    "r_lock_preset": str(irow[5]) if irow[5] is not None else None,
-                    "min_reentry_lock_tier": _clean_int(irow[6]),
-                    "reentry_cooldown_secs": _clean_int(irow[7]),
-                    "rth_min_trailing_pct": _clean_float(irow[8], 6),
-                    "adaptive_breakeven_trigger_pct": _clean_float(irow[9], 6),
-                    "fast_sell_non_noise_reversal_pct": _clean_float(irow[10], 6),
-                    "spread_bps": _clean_float(irow[11], 4),
-                    "ultra_liquid_tier": bool(irow[12]) if irow[12] is not None else False,
-                }
-            cal_loaded = len(q_rows) > 0
-        except Exception:  # noqa: BLE001
-            cal_loaded = False
+        except CorruptDuckDBEvidence as exc:
+            print(f"[WARN] Skipping unreadable optional DuckDB {cal_db}: {exc}", file=sys.stderr)
+            q_rows, ind_rows = [], []
+        for row in q_rows:
+            sym = str(row[0] or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            rec = _entry(sym)
+            rec["category"] = str(row[1]) if row[1] is not None else None
+            rec["archetype"] = str(row[2]) if row[2] is not None else None
+            rec["preferred_side"] = str(row[3]) if row[3] is not None else None
+            rec["raw_natr_pct"] = _clean_float(row[4], 12)
+            rec["natr_pct"] = _clean_float(row[4], 6)
+            rec["rth_min_trailing_pct"] = _clean_float(row[5], 6)
+            rec["premarket_min_trailing_pct"] = _clean_float(row[6], 6)
+            rec["afterhours_min_trailing_pct"] = _clean_float(row[7], 6)
+            rec["overnight_min_trailing_pct"] = _clean_float(row[8], 6)
+            rec["in_calibrated_27"] = True
+        for irow in ind_rows:
+            sym = str(irow[0] or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            rec = _entry(sym)
+            rec["indicator_interval_profile"] = {
+                "primary_bar_interval": str(irow[1]) if irow[1] is not None else "1m",
+                "confirmation_bar_interval": str(irow[2]) if irow[2] is not None else "5m",
+                "atr_period": _clean_int(irow[3]),
+                "rvol_window_bars": _clean_int(irow[4]),
+                "r_lock_preset": str(irow[5]) if irow[5] is not None else None,
+                "min_reentry_lock_tier": _clean_int(irow[6]),
+                "reentry_cooldown_secs": _clean_int(irow[7]),
+                "rth_min_trailing_pct": _clean_float(irow[8], 6),
+                "adaptive_breakeven_trigger_pct": _clean_float(irow[9], 6),
+                "fast_sell_non_noise_reversal_pct": _clean_float(irow[10], 6),
+                "spread_bps": _clean_float(irow[11], 4),
+                "ultra_liquid_tier": bool(irow[12]) if irow[12] is not None else False,
+            }
+        cal_loaded = len(q_rows) > 0
 
     if not cal_loaded:
         cal_json = _load_first_json(
@@ -1095,6 +1110,7 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
     agg: dict[str, dict[str, Any]] = {}
     stops_agg: dict[str, dict[str, Any]] = {}
 
+    cfg: dict[str, str] | None = None
     for lane_num, db_name in (
         ("PA1", "paper_lane_pa1.duckdb"),
         ("PA2", "paper_lane_pa2.duckdb"),
@@ -1103,8 +1119,15 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         db_path = manifests / db_name
         if not db_path.is_file():
             continue
+        if cfg is None:
+            cfg = paper_lane_duckdb_config()
         try:
-            with duckdb.connect(str(db_path), read_only=True) as con:
+            with (
+                optional_duckdb_evidence(db_path),
+                duckdb.connect(str(db_path), read_only=True, config=dict(cfg)) as con,
+            ):
+                raw_fills = []
+                stop_rows = []
                 tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
                 if "paper_tca_fills" in tables:
                     cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
@@ -1139,56 +1162,6 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
                         WHERE symbol IS NOT NULL AND trim(symbol) <> ''
                         """  # noqa: S608 - fixed allowlisted column names
                     ).fetchall()
-                    for row in raw_fills:
-                        sym = str(row[0] or "").strip().upper()
-                        if not sym or is_crypto_symbol(sym):
-                            continue
-                        is_val = _clean_float(row[5], 6)
-                        if is_val is None:
-                            continue
-                        cur = agg.setdefault(
-                            sym,
-                            {
-                                "symbol": sym,
-                                "lanes": set(),
-                                "is_vals": [],
-                                "mk60_vals": [],
-                                "net_vals": [],
-                                "fill_details": [],
-                                "total_commission_usd": 0.0,
-                                "total_borrow_fee_usd": 0.0,
-                                "first_fill_utc": None,
-                                "last_fill_utc": None,
-                            },
-                        )
-                        cur["lanes"].add(lane_num)
-                        cur["is_vals"].append(is_val)
-                        mk_val = _clean_float(row[6], 6)
-                        if mk_val is not None:
-                            cur["mk60_vals"].append(mk_val)
-                        nc_val = _clean_float(row[7], 6)
-                        if nc_val is not None:
-                            cur["net_vals"].append(nc_val)
-                        cur["total_commission_usd"] += float(row[8] or 0.0)
-                        cur["total_borrow_fee_usd"] += float(row[9] or 0.0)
-                        first_s = str(row[12]) if row[12] is not None else None
-                        if first_s:
-                            if cur["first_fill_utc"] is None or first_s < cur["first_fill_utc"]:
-                                cur["first_fill_utc"] = first_s
-                            if cur["last_fill_utc"] is None or first_s > cur["last_fill_utc"]:
-                                cur["last_fill_utc"] = first_s
-                        cur["fill_details"].append(
-                            {
-                                "account": str(row[1] or lane_num),
-                                "broker_order_id": str(row[2] or ""),
-                                "filled_qty": _decimal_or_zero(row[3]) or Decimal("1"),
-                                "fill_price": _decimal_or_zero(row[4]),
-                                "execution_bps": _decimal_or_zero(row[10]),
-                                "delay_bps": _decimal_or_zero(row[11]),
-                                "is_bps": _decimal_or_zero(row[5]),
-                            }
-                        )
-
                 if "paper_supervised_stops" in tables:
                     stop_rows = con.execute(
                         """
@@ -1203,36 +1176,88 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
                         WHERE symbol IS NOT NULL AND trim(symbol) <> ''
                         """
                     ).fetchall()
-                    for srow in stop_rows:
-                        sym = str(srow[0] or "").strip().upper()
-                        if not sym or is_crypto_symbol(sym):
-                            continue
-                        scur = stops_agg.setdefault(
-                            sym,
-                            {
-                                "stops_count": 0,
-                                "order_ids": set(),
-                                "sessions": set(),
-                                "collared_count": 0,
-                                "statuses": set(),
-                                "max_loss_pcts": [],
-                            },
-                        )
-                        scur["stops_count"] += 1
-                        if srow[1] is not None and str(srow[1]).strip():
-                            scur["order_ids"].add(str(srow[1]).strip())
-                        if srow[2] is not None and str(srow[2]).strip():
-                            scur["sessions"].add(str(srow[2]).strip().upper())
-                        mode = str(srow[3] or "").strip().upper()
-                        if "COLLARED" in mode or "STOP_LIMIT" in mode:
-                            scur["collared_count"] += 1
-                        ml_pct = _clean_float(srow[5], 6)
-                        if ml_pct is not None:
-                            scur["max_loss_pcts"].append(ml_pct)
-                        if srow[6] is not None and str(srow[6]).strip():
-                            scur["statuses"].add(str(srow[6]).strip().upper())
-        except (duckdb.Error, OSError) as exc:
-            sys.stderr.write(f"[WARN] skipping unreadable paper TCA db {db_path.name}: {exc}\n")
+        except CorruptDuckDBEvidence as exc:
+            print(f"[WARN] Skipping unreadable optional DuckDB {db_path}: {exc}", file=sys.stderr)
+            continue
+
+        for row in raw_fills:
+            sym = str(row[0] or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            is_val = _clean_float(row[5], 6)
+            if is_val is None:
+                continue
+            cur = agg.setdefault(
+                sym,
+                {
+                    "symbol": sym,
+                    "lanes": set(),
+                    "is_vals": [],
+                    "mk60_vals": [],
+                    "net_vals": [],
+                    "fill_details": [],
+                    "total_commission_usd": 0.0,
+                    "total_borrow_fee_usd": 0.0,
+                    "first_fill_utc": None,
+                    "last_fill_utc": None,
+                },
+            )
+            cur["lanes"].add(lane_num)
+            cur["is_vals"].append(is_val)
+            mk_val = _clean_float(row[6], 6)
+            if mk_val is not None:
+                cur["mk60_vals"].append(mk_val)
+            nc_val = _clean_float(row[7], 6)
+            if nc_val is not None:
+                cur["net_vals"].append(nc_val)
+            cur["total_commission_usd"] += float(row[8] or 0.0)
+            cur["total_borrow_fee_usd"] += float(row[9] or 0.0)
+            first_s = str(row[12]) if row[12] is not None else None
+            if first_s:
+                if cur["first_fill_utc"] is None or first_s < cur["first_fill_utc"]:
+                    cur["first_fill_utc"] = first_s
+                if cur["last_fill_utc"] is None or first_s > cur["last_fill_utc"]:
+                    cur["last_fill_utc"] = first_s
+            cur["fill_details"].append(
+                {
+                    "account": str(row[1] or lane_num),
+                    "broker_order_id": str(row[2] or ""),
+                    "filled_qty": _decimal_or_zero(row[3]) or Decimal("1"),
+                    "fill_price": _decimal_or_zero(row[4]),
+                    "execution_bps": _decimal_or_zero(row[10]),
+                    "delay_bps": _decimal_or_zero(row[11]),
+                    "is_bps": _decimal_or_zero(row[5]),
+                }
+            )
+
+        for srow in stop_rows:
+            sym = str(srow[0] or "").strip().upper()
+            if not sym or is_crypto_symbol(sym):
+                continue
+            scur = stops_agg.setdefault(
+                sym,
+                {
+                    "stops_count": 0,
+                    "order_ids": set(),
+                    "sessions": set(),
+                    "collared_count": 0,
+                    "statuses": set(),
+                    "max_loss_pcts": [],
+                },
+            )
+            scur["stops_count"] += 1
+            if srow[1] is not None and str(srow[1]).strip():
+                scur["order_ids"].add(str(srow[1]).strip())
+            if srow[2] is not None and str(srow[2]).strip():
+                scur["sessions"].add(str(srow[2]).strip().upper())
+            mode = str(srow[3] or "").strip().upper()
+            if "COLLARED" in mode or "STOP_LIMIT" in mode:
+                scur["collared_count"] += 1
+            ml_pct = _clean_float(srow[5], 6)
+            if ml_pct is not None:
+                scur["max_loss_pcts"].append(ml_pct)
+            if srow[6] is not None and str(srow[6]).strip():
+                scur["statuses"].add(str(srow[6]).strip().upper())
 
     final: dict[str, dict[str, Any]] = {}
     for sym in sorted(set(agg) | set(stops_agg)):
@@ -1730,11 +1755,18 @@ def discover_upstream_deep_links(
     sim_audit_db = data_root / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
     sim_audit_tables: list[str] = []
     if sim_audit_db.is_file():
+        cfg = duckdb_runtime_config(preserve_insertion_order=True)
         try:
-            with duckdb.connect(str(sim_audit_db), read_only=True) as con:
+            with (
+                optional_duckdb_evidence(sim_audit_db),
+                duckdb.connect(str(sim_audit_db), read_only=True, config=dict(cfg)) as con,
+            ):
                 sim_audit_tables = sorted(str(r[0]) for r in con.execute("SHOW TABLES").fetchall())
-        except Exception:  # noqa: BLE001
+        except CorruptDuckDBEvidence as exc:
             sim_audit_tables = []
+            print(
+                f"[WARN] Skipping unreadable optional DuckDB {sim_audit_db}: {exc}", file=sys.stderr
+            )
 
     return {
         "by_symbol": by_symbol,

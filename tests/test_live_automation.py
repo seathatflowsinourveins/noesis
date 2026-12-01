@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 from uuid import uuid4
 
 import duckdb
@@ -33,8 +34,10 @@ from tier0_sota.live import (
     aggregate_finra_trf_ratios,
     aggregate_paper_farm_performance,
     execution,
+    performance,
     select_short_or_inverse_fallback,
 )
+from tier0_sota.live import paper_farm as pf
 from tier0_sota.live.execution import Guard
 from tier0_sota.live.paper_farm import (
     IBKR_PAPER_MAX_RPM,
@@ -1378,7 +1381,12 @@ def test_hidden_launcher_detects_remote_forbidden_ports() -> None:
 
 def test_paper_lane_preserves_intraday_drawdown_latch_and_rejects_non_paper_client(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clock = mock.Mock(wraps=datetime)
+    clock.now.side_effect = datetime(2026, 12, 1, 15, tzinfo=UTC).astimezone
+    monkeypatch.setattr(pf, "datetime", clock)
+
     class _EquityClient(_FakeTradingClient):
         def __init__(self) -> None:
             super().__init__()
@@ -3198,7 +3206,12 @@ def test_scanner_trf_block_separation_exchange_and_overnight_core3_regime() -> N
     assert b_by_sym["AMD"]["entry_hold_reason"] == "UV_DARKPOOL_EARLY_BUILDUP"
 
 
-def test_performance_grafana_breaker_and_tv_darkpool_prometheus_otel(tmp_path: Path) -> None:
+def test_performance_grafana_breaker_and_tv_darkpool_prometheus_otel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = mock.Mock(wraps=datetime)
+    clock.now.side_effect = datetime(2026, 11, 26, 15, tzinfo=UTC).astimezone
+    monkeypatch.setattr(performance, "datetime", clock)
     clients = {acct: _FakeTradingClient() for acct in ALPACA_LANE_PROFILES}
     coord = PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
     pa1 = coord.lanes["ALPACA_PA1"]
@@ -10451,7 +10464,7 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
 ) -> None:
     """Runner gain protection locks >=82% at climax, triggers FAST_SELL_GAIN_PROTECT & 5s CD."""
     import time as _time
-    from datetime import timedelta
+    from datetime import timedelta, tzinfo
 
     from alpaca.trading.enums import OrderSide as _OrderSide
 
@@ -10697,7 +10710,7 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
                 limit_price=str(getattr(req, "limit_price", "106.52")),
                 stop_price=None,
                 legs=[],
-                submitted_at=datetime.now(UTC),
+                submitted_at=tick_time,
             )
             self.confirmed[rec.id] = rec
             return rec
@@ -10750,7 +10763,18 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
     )
     re_pa1 = re_farm.lanes["ALPACA_PA1"]
     re_pa1.counters["gain_protect_exits"] = 1
-    now_r = datetime.now(UTC)
+    tick_time = datetime.now(UTC)
+
+    class _ClockMeta(type):
+        def __instancecheck__(cls, obj: object) -> bool:
+            return isinstance(obj, datetime)  # DuckDB returns ordinary datetime instances.
+
+    class _TickClock(datetime, metaclass=_ClockMeta):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> _TickClock:
+            return cls.fromtimestamp(tick_time.timestamp(), tz)
+
+    monkeypatch.setattr(execution, "datetime", _TickClock)
     with open_bounded_duckdb(re_pa1.duckdb_path) as db_r:
         execution._ensure_entry_decisions_table(db_r)
         db_r.execute(
@@ -10760,20 +10784,20 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
             "close_cause, entry_qty"
             ") VALUES ("
             "'cid-prev-mu', 'MU', 'LONG', 100.00, 100.00, 'RTH', 'SCANNER_MOMENTUM', "
-            "98.50, 0.035, current_timestamp - INTERVAL '3 seconds', 105.58, TRUE, "
-            "current_timestamp - INTERVAL '15 seconds', 'FAST_SELL_GAIN_PROTECT', 5)"
+            "98.50, 0.035, ?, 105.58, TRUE, ?, 'FAST_SELL_GAIN_PROTECT', 5)",
+            [tick_time - timedelta(seconds=3), tick_time - timedelta(seconds=15)],
         )
     (re_dir / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
-                "generated_at_utc": now_r.isoformat(),
+                "generated_at_utc": tick_time.isoformat(),
                 "macro_regime": {"regime": 1},
                 "entries": [
                     {
                         "symbol": "MU",
                         "side": "BUY",
                         "session": "RTH",
-                        "bar_close_utc": now_r.isoformat(),
+                        "bar_close_utc": tick_time.isoformat(),
                         "last_price": 106.50,
                         "prior_close": 100.00,
                         "natr_pct": 0.035,
@@ -10819,27 +10843,19 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
             return None
 
         def run(self) -> None:
+            nonlocal tick_time
             if self.feed == DataFeed.SIP:
                 try:
                     assert sub_ev.wait(5), "MU was never subscribed on SIP"
                     # At 3s (< 5.0s PA1 fast-sell cooldown): blocked.
                     asyncio.run(
-                        self.cb(
-                            SimpleNamespace(symbol="MU", price=106.50, timestamp=datetime.now(UTC))
-                        )
+                        self.cb(SimpleNamespace(symbol="MU", price=106.50, timestamp=tick_time))
                     )
                     assert re_pa1.counters.get("reentry_cooldown_blocks", 0) == 1
-                    # Advance past 5.0s -> re-entry succeeds and increments fast_sell_reentries!
-                    with open_bounded_duckdb(re_pa1.duckdb_path) as db_u:
-                        db_u.execute(
-                            "UPDATE paper_entry_decisions "
-                            "SET closed_at = current_timestamp - INTERVAL '6 seconds' "
-                            "WHERE client_order_id = 'cid-prev-mu'"
-                        )
+                    # At 6s the same ledger close permits re-entry.
+                    tick_time += timedelta(seconds=3)
                     asyncio.run(
-                        self.cb(
-                            SimpleNamespace(symbol="MU", price=106.50, timestamp=datetime.now(UTC))
-                        )
+                        self.cb(SimpleNamespace(symbol="MU", price=106.50, timestamp=tick_time))
                     )
                 finally:
                     stop_ev.set()
@@ -10855,7 +10871,7 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
                 "MU": SimpleNamespace(
                     bid_price=106.48,
                     ask_price=106.52,
-                    timestamp=datetime.now(UTC),
+                    timestamp=tick_time,
                 )
             }
 
@@ -10874,6 +10890,7 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
 
     status_doc = json.loads((re_dir / "paper_farm_execution_status.json").read_text("utf-8"))
     assert status_doc["gain_protect_exits_total"] == 1
+    assert status_doc["reentry_cooldown_blocks_total"] == 1
     assert status_doc["fast_sell_reentries_total"] == 1
     assert status_doc["dynamic_ratchet_cadence_secs"]["ALPACA_PA1"] in (0.35, 0.5)
     assert (

@@ -57,7 +57,9 @@ nav = [
   { "ADR-0041: Harness Foundation Consolidation & 1,000-RPM Decision Quality" = "adr/ADR-0041.md" },
   { "ADR-0042: Early-Second Entry, Quality Auto-Leverage & Watchlist Ranking" = "adr/ADR-0042.md" },
   { "ADR-0043: Tier-0 SOTA Catalyst Schedule & Event-Intelligence System" = "adr/ADR-0043.md" },
+  { "ADR-0044: Grand Market Ranking, Reversal Convergence & Auto-Leverage" = "adr/ADR-0044.md" },
   { "ADR-0045: Live E2E Stage, Automatic Live Sizing & Mechanical Stage Exit" = "adr/ADR-0045.md" },
+  { "ADR-0047: Bounded Quint Checks for Tier-3 Promotion and Entry Hold" = "adr/ADR-0047.md" },
 ]
 
 [project.theme]
