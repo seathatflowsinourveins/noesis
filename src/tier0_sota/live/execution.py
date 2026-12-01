@@ -74,6 +74,7 @@ from tier0_sota.live.paper_farm import (
     _duckdb_filename,
     _ensure_entry_decisions_table,
     _entry_refusal_http,
+    _feedback_notional,
     _lane_exit_reserve_intact,
     _paper_scanner_rows,
     build_live_venue_coordinator,
@@ -8960,12 +8961,11 @@ def admit_pending_reverse_on_tick(
         if not rev_fb_gate.get("auto_leverage_allowed", True):
             plan = plan.model_copy(update={"auto_leverage": None, "opportunity_leverage": None})
         if rev_fb_mult < Decimal("1") and plan.confidence_notional_pct is None:
-            rev_conf_notional_pct = max(
-                Decimal("0.0100"),
-                (lane.profile["max_notional_pct"] * rev_fb_mult).quantize(
-                    Decimal("0.0001"), rounding=ROUND_FLOOR
-                ),
+            rev_conf_notional_pct = _feedback_notional(
+                lane.profile["max_notional_pct"], rev_fb_mult
             )
+            if rev_conf_notional_pct <= 0:
+                return False, "FEEDBACK_NOTIONAL_ZERO"
     rev_dec: dict[str, Any] | None = None
     rev_mtf_sync: dict[str, Any] | None = None
     rev_macro_regime: int | None = None
@@ -11763,23 +11763,7 @@ def run_execution(
         micro_live_active = is_live and not dyn_live_active and is_live_micro_1share_enabled()
         submit_conf_risk_pct: Decimal | None = None
         submit_conf_notional_pct: Decimal | None = None
-        has_explicit_qual = bool(
-            row.get("symbol_quality_tier")
-            or row.get("thin_prior_adv20") is True
-            or row.get("early_momentum_rocket") is True
-            or row.get("dollar_volume") is not None
-            or row.get("dollar_vol") is not None
-            or row.get("spread_bps") is not None
-        )
-        submit_quality_tier: str | None = (
-            str(decisive.get("symbol_quality_tier") or "") or None
-            if (
-                not bool(decisive.get("legacy_fallback", False))
-                or has_explicit_qual
-                or dyn_live_active
-            )
-            else None
-        )
+        submit_quality_tier = str(decisive.get("symbol_quality_tier") or "") or None
         if dyn_live_active:
             if int(coverage_summary.get("unprotected_shares_count", 0)) != 0:
                 return
@@ -11968,12 +11952,11 @@ def run_execution(
                     and entry_plan.confidence_notional_pct is None
                     and submit_conf_notional_pct is None
                 ):
-                    submit_conf_notional_pct = max(
-                        Decimal("0.0100"),
-                        (lane.profile["max_notional_pct"] * fb_mult).quantize(
-                            Decimal("0.0001"), rounding=ROUND_FLOOR
-                        ),
+                    submit_conf_notional_pct = _feedback_notional(
+                        lane.profile["max_notional_pct"], fb_mult
                     )
+                    if submit_conf_notional_pct <= 0:
+                        return
         try:
             res = lane.submit_guarded_entry(
                 symbol=sym,

@@ -929,7 +929,7 @@ def evaluate_symbol_feedback_gate(
         raw_mult = _safe_opt_float(rule.get("notional_multiplier"))
         mult = Decimal(str(raw_mult if raw_mult is not None else "0.35"))
         return {
-            "allowed": True,
+            "allowed": mult > 0,
             "status": "STEPPED_DOWN",
             "notional_multiplier": mult,
             "auto_leverage_allowed": False,
@@ -941,7 +941,7 @@ def evaluate_symbol_feedback_gate(
     raw_mult = _safe_opt_float(rule.get("notional_multiplier"))
     mult = Decimal(str(raw_mult if raw_mult is not None else "1"))
     return {
-        "allowed": True,
+        "allowed": mult > 0,
         "status": status,
         "notional_multiplier": mult,
         "auto_leverage_allowed": bool(rule.get("auto_leverage_allowed", True)),

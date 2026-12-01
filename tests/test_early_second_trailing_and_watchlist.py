@@ -20,6 +20,7 @@ import polars as pl
 import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -1234,8 +1235,8 @@ def test_run_execution_and_guard_side_parity_prevents_cross_wiring(
 
     def _route_no_opp(*args: Any, **kwargs: Any) -> Any:
         plan = orig_route(*args, **kwargs)
-        if plan is None:
-            return None
+        if not isinstance(plan, paper_farm.PaperLaneEntryPlan):
+            return plan
         return plan.model_copy(update={"opportunity_leverage": None})
 
     monkeypatch.setattr(farm, "route_situations", _route_no_opp)
@@ -1264,6 +1265,7 @@ def test_run_execution_and_guard_side_parity_prevents_cross_wiring(
                     "macro_regime": {"regime": -1},
                     "entries": [
                         {
+                            **MOVER_ADMISSION_EVIDENCE,
                             "symbol": "MRNA",
                             "extreme_mover_eligible": True,
                             "side": "SELL",
@@ -1651,6 +1653,7 @@ def _postwall_live_bundle(
 
 def _paper_mover_rows(side: Any, *, enriched: bool) -> dict[str, dict[str, Any]]:
     row: dict[str, Any] = {
+        **MOVER_ADMISSION_EVIDENCE,
         "symbol": "NVDA",
         "side": "BUY" if side == "LONG" else "SELL",
         "session": "RTH",
@@ -1692,13 +1695,15 @@ def _attach_bundle_unfiltered(rows: dict[str, dict[str, Any]], bundle: dict[str,
 def _route_paper_row(
     farm: paper_farm.PaperFarmCoordinator, rows: dict[str, dict[str, Any]], side: Any
 ) -> paper_farm.PaperLaneEntryPlan | None:
-    return farm.route_situations(
+    plan = farm.route_situations(
         rows["NVDA"],
         rows,
         session="RTH",
         macro_regime=1 if side == "LONG" else -1,
         now_s=_PAPER_ROUTE_NOW_S,
     )
+    assert not isinstance(plan, paper_farm.RouteHold)
+    return plan
 
 
 @pytest.mark.parametrize("strong", [False, True], ids=["detector-bundle", "strong-bundle"])
@@ -1917,6 +1922,7 @@ class _PaperSupervisorHarness:
                         {
                             "symbol": "MRNA",
                             "extreme_mover_eligible": True,
+                            **MOVER_ADMISSION_EVIDENCE,
                             "side": "SELL",
                             "session": "RTH",
                             "bar_close_utc": datetime.now(UTC).isoformat(),

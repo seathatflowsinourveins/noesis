@@ -39,7 +39,12 @@ from alpaca.trading.requests import (
 )
 from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
-from tests.alpaca_sim import MUTATING, SIM_SESSIONS, FaultInjectingAlpacaSim
+from tests.alpaca_sim import (
+    MOVER_ADMISSION_EVIDENCE,
+    MUTATING,
+    SIM_SESSIONS,
+    FaultInjectingAlpacaSim,
+)
 
 from tier0_sota import risk
 from tier0_sota.engine import (
@@ -1556,11 +1561,7 @@ def _scan_with_one_mover(session: str, side: str) -> tuple[dict[str, Any], str, 
         "bar_close_utc": now_iso,
         "natr_pct": 0.012,
         "last_price": 100,
-        "mtf_aligned_count": 5,
-        "rvol": 3.0,
-        "vol_buildup_ratio": 2.0,
-        "spread_bps": 4,
-        "dollar_vol": 500_000_000,
+        **MOVER_ADMISSION_EVIDENCE,
         "shortable": True,
         "easy_to_borrow": True,
         "borrow_source": "alpaca_paper_asset",

@@ -1589,7 +1589,7 @@ def _resolve_historical_edge_label(meta: Mapping[str, Any]) -> str:
             txt = str(src.get(key) or "").strip().upper()
             if txt:
                 return txt
-    return ""
+    return "UNMAPPED"
 
 
 def _effective_liquidity_dollar_vol(meta: Mapping[str, Any]) -> Decimal | None:
@@ -2056,45 +2056,31 @@ def evaluate_mtf_decisive_entry(
         and any(k in row and row[k] is not None for k in _SCANNER_UV_KEYS)
     )
     if not rich_keys_present:
-        if upstream_disarmed:
-            fail_reasons = list(dict.fromkeys(upstream_disarm))
-            if (
-                upstream_score is not None
-                and upstream_score < Decimal("65")
-                and "SCORE_BELOW_65" not in fail_reasons
-            ):
-                fail_reasons.append("SCORE_BELOW_65")
-            if not fail_reasons:
-                fail_reasons.append("UPSTREAM_SCANNER_DISARMED")
-            fail_score = (
-                min(Decimal("100"), max(_DEC_ZERO, upstream_score))
-                if upstream_score is not None
-                else _DEC_ZERO
+        fail_reasons = list(dict.fromkeys(upstream_disarm))
+        if (
+            upstream_score is not None
+            and upstream_score < Decimal("65")
+            and "SCORE_BELOW_65" not in fail_reasons
+        ):
+            fail_reasons.append("SCORE_BELOW_65")
+        if not fail_reasons:
+            fail_reasons.append(
+                "UPSTREAM_SCANNER_DISARMED" if upstream_disarmed else "HOLD_SPARSE_EVIDENCE"
             )
-            return {
-                "admitted": False,
-                "legacy_fallback": False,
-                "mtf_data_available": False,
-                "decisive_confidence_score": fail_score,
-                "decisive_setup_mode": "DISARMED_FALSE_ALARM",
-                "confidence_tier": "DISARMED_FALSE_ALARM",
-                "symbol_quality_tier": quality_tier,
-                "disarm_reasons": fail_reasons,
-                "side": eff_side,
-                **fb_meta,
-            }
-        fallback_mode = (
-            "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
+        fail_score = (
+            min(Decimal("100"), max(_DEC_ZERO, upstream_score))
+            if upstream_score is not None
+            else _DEC_ZERO
         )
         return {
-            "admitted": True,
-            "legacy_fallback": True,
+            "admitted": False,
+            "legacy_fallback": False,
             "mtf_data_available": False,
-            "decisive_confidence_score": Decimal("75"),
-            "decisive_setup_mode": fallback_mode,
-            "confidence_tier": "CONFIDENT_TIER_A",
+            "decisive_confidence_score": fail_score,
+            "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+            "confidence_tier": "DISARMED_FALSE_ALARM",
             "symbol_quality_tier": quality_tier,
-            "disarm_reasons": [],
+            "disarm_reasons": fail_reasons,
             "side": eff_side,
             **fb_meta,
         }
@@ -2337,7 +2323,7 @@ def evaluate_mtf_decisive_entry(
         "decisive_setup_mode": setup_mode,
         "confidence_tier": conf_tier,
         "symbol_quality_tier": quality_tier,
-        "historical_edge_tier": edge_label or "UNMAPPED",
+        "historical_edge_tier": edge_label,
         "is_flagship_liquid": bool(row.get("is_flagship_liquid")),
         "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "fundamental_quality_score": qual["fundamental_quality_score"],
@@ -4283,18 +4269,12 @@ def resolve_lane_entry_plan(
     src_row = market_rows.get(source, {})
     wave3_ctx = _resolve_wave3_mega_trend_context(src_row, decisive_decision=decisive_decision)
     eff_qual_tier = str(wave3_ctx["symbol_quality_tier"])
-    is_legacy_fallback = isinstance(decisive_decision, Mapping) and bool(
-        decisive_decision.get("legacy_fallback", False)
-    )
-    has_explicit_qual_evidence = bool(
-        wave3_ctx["thin_prior_adv20"]
-        or wave3_ctx["early_momentum_rocket"]
-        or src_row.get("symbol_quality_tier")
-        or _extract_dollar_vol_decimal(src_row) is not None
-        or _opt_dec(src_row.get("spread_bps")) is not None
-    )
+    if decisive_decision is not None and (
+        decisive_decision.get("legacy_fallback") or decisive_decision.get("admitted") is not True
+    ):
+        return None
     is_tier3_capped = eff_qual_tier == _QUALITY_TIER_3 and (
-        (decisive_decision is not None and (not is_legacy_fallback or has_explicit_qual_evidence))
+        decisive_decision is not None
         or bool(wave3_ctx["thin_prior_adv20"])
         or bool(wave3_ctx["early_momentum_rocket"])
     )
@@ -4477,33 +4457,29 @@ def resolve_lane_entry_plan(
     dec_notional_pct: Decimal | None = None
     dyn_applied = False
     if decisive_decision is not None and not use_ibkr and selected_lane is not None:
-        if not bool(decisive_decision.get("admitted", True)):
-            return None
         dec_score = _opt_dec(decisive_decision.get("decisive_confidence_score"))
         dec_mode = str(decisive_decision.get("decisive_setup_mode") or "") or None
         dec_conf_tier = str(decisive_decision.get("confidence_tier") or "") or None
-        if not bool(decisive_decision.get("legacy_fallback", False)) or has_explicit_qual_evidence:
-            dec_qual_tier = str(decisive_decision.get("symbol_quality_tier") or "") or None
-        if not bool(decisive_decision.get("legacy_fallback", False)):
-            dyn = resolve_dynamic_confidence_sizing(
-                decisive_decision,
-                environment="PAPER",
-                lane_profile=selected_lane.profile,
-                equity=equity,
-                manifest_dir=manifest_dir,
-                symbol=target,
-                lane_account=account,
-                policy_override=fb_policy_ovr,
-            )
-            if not dyn["admitted"]:
-                return None
-            risk_pct = dyn["risk_per_trade_pct"]
-            notional = dyn["max_notional_pct"]
-            dec_alloc_pct = dyn["recommended_cash_alloc_pct"]
-            dec_risk_pct = risk_pct
-            dec_notional_pct = notional
-            fb_auto_lev_ok = fb_auto_lev_ok and bool(dyn.get("auto_leverage_allowed", True))
-            dyn_applied = True
+        dec_qual_tier = str(decisive_decision.get("symbol_quality_tier") or "") or None
+        dyn = resolve_dynamic_confidence_sizing(
+            decisive_decision,
+            environment="PAPER",
+            lane_profile=selected_lane.profile,
+            equity=equity,
+            manifest_dir=manifest_dir,
+            symbol=target,
+            lane_account=account,
+            policy_override=fb_policy_ovr,
+        )
+        if not dyn["admitted"]:
+            return None
+        risk_pct = dyn["risk_per_trade_pct"]
+        notional = dyn["max_notional_pct"]
+        dec_alloc_pct = dyn["recommended_cash_alloc_pct"]
+        dec_risk_pct = risk_pct
+        dec_notional_pct = notional
+        fb_auto_lev_ok = fb_auto_lev_ok and bool(dyn.get("auto_leverage_allowed", True))
+        dyn_applied = True
     if not dec_qual_tier and (
         wave3_ctx["early_momentum_rocket"]
         or wave3_ctx["mtf_mega_trend_5_of_5"]

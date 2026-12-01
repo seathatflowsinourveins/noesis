@@ -24,7 +24,13 @@ from alpaca.common.enums import BaseURL
 from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, StopOrderRequest, TrailingStopOrderRequest
-from tests.alpaca_sim import MUTATING, SIM_SESSIONS, FaultInjectingAlpacaSim, SimSession
+from tests.alpaca_sim import (
+    MOVER_ADMISSION_EVIDENCE,
+    MUTATING,
+    SIM_SESSIONS,
+    FaultInjectingAlpacaSim,
+    SimSession,
+)
 
 from tier0_sota.engine import FORBIDDEN_LIVE_IBKR_PORTS, LIVE_TIERED_VENUE_ID
 from tier0_sota.live import execution, merit, performance, runner
@@ -1132,11 +1138,7 @@ def _scan_with_one_mover() -> tuple[dict[str, Any], str]:
         "session": "RTH",
         "bar_close_utc": now_iso,
         "natr_pct": 0.012,
-        "mtf_aligned_count": 5,
-        "rvol": 3.0,
-        "vol_buildup_ratio": 2.0,
-        "spread_bps": 4,
-        "dollar_vol": 500_000_000,
+        **MOVER_ADMISSION_EVIDENCE,
         "last_price": 100,
         "shortable": True,
         "easy_to_borrow": True,
