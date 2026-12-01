@@ -2565,9 +2565,12 @@ class Guard:
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
                     # Only a stop that still holds every whole share of the position just
                     # read sets the exit: one that filled, or holds part of the shares,
-                    # leaves the rest at the guard's own stop (owner ruling, Item #75). The
-                    # successor of the guard's own replace holds the guard's own price.
-                    own_price = str(getattr(self.child, "id", "") or "") == self.own_replace_id
+                    # leaves the rest at the guard's own stop (owner ruling, Item #75). A stop
+                    # with the harness's id (a Reg-T relabel included), or the successor of the
+                    # guard's own replace, holds a price the harness sent: main's raise stands.
+                    own_price = _is_harness_stop(self.child) or (
+                        str(getattr(self.child, "id", "") or "") == self.own_replace_id
+                    )
                     if own_price or _stop_covers_position(
                         self.child, raw_qty.to_integral_value(rounding=ROUND_FLOOR)
                     ):
