@@ -6894,14 +6894,19 @@ def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str 
 def _adoption_entry_identity(
     db: duckdb.DuckDBPyConnection, lane: AlpacaPaperLane, symbol: str, side: risk.Side
 ) -> tuple[str, str, str | None, Decimal | None]:
-    """Retain the matching open live journal lifecycle when the broker parent is unavailable."""
+    """Retain the open live identity after a parent 404.
+
+    A closed legacy alias with no recorded source keeps the later position's owner attribution.
+    """
     if lane.environment == "LIVE":
         row = db.execute(
-            "SELECT client_order_id, origin, entry_authority, coalesce(active_stop, initial_stop) "
+            "SELECT client_order_id, origin, entry_authority, "
+            "CASE WHEN adopted_external THEN coalesce(active_stop, initial_stop) END "
             "FROM paper_entry_decisions s WHERE symbol=? AND side=? AND closed_at IS NULL "
             "AND (starts_with(client_order_id, 'adopted-') OR NOT EXISTS ("
             "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
             "AND c.closed_at IS NOT NULL AND c.decided_at > s.decided_at "
+            "AND c.attribution_source_client_id IS DISTINCT FROM s.client_order_id "
             "AND NOT starts_with(coalesce(c.close_cause, ''), ?))) "
             "ORDER BY starts_with(client_order_id, 'adopted-'), decided_at DESC, "
             "client_order_id LIMIT 1",
@@ -6925,7 +6930,10 @@ def _restore_adoption_row(row: tuple, alias: str | None, position: Any) -> tuple
 def _live_restore_decisions(
     db: duckdb.DuckDBPyConnection, query: str, rows: list[tuple], positions: Mapping[str, Any]
 ) -> list[tuple]:
-    """Older releases could journal a second, synthetic lifecycle after a parent lookup 404."""
+    """Repair the synthetic alias older releases could journal after a parent lookup 404.
+
+    A closed legacy alias with no recorded source keeps the later position's owner attribution.
+    """
     if len({(symbol, side) for _, symbol, side, *_ in rows}) == len(rows):
         return rows
     pairs = db.execute(
@@ -6933,6 +6941,7 @@ def _live_restore_decisions(
         "s.entry_authority, a.origin, a.entry_authority, EXISTS ("
         "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
         "AND c.closed_at IS NOT NULL AND c.decided_at > s.decided_at "
+        "AND c.attribution_source_client_id IS DISTINCT FROM s.client_order_id "
         "AND NOT starts_with(coalesce(c.close_cause, ''), ?)) AS spent "
         "FROM paper_entry_decisions a JOIN paper_entry_decisions s USING (symbol, side) "
         "WHERE a.closed_at IS NULL AND s.closed_at IS NULL AND a.adopted_external "
@@ -7155,7 +7164,7 @@ def adopt_unmanaged_broker_positions(
                     "ON CONFLICT (client_order_id) DO UPDATE SET adopted_external=true, "
                     "initial_stop=excluded.initial_stop, natr_pct=excluded.natr_pct, "
                     "session=excluded.session, entry_qty=excluded.entry_qty, "
-                    "active_stop=excluded.active_stop, "
+                    "active_stop=excluded.active_stop, exit_triggered=excluded.exit_triggered, "
                     "adoption_anchor_price=excluded.adoption_anchor_price",
                     (
                         cid,
@@ -7511,7 +7520,8 @@ def restore_guards(
                 "SELECT client_order_id,symbol,side,initial_stop,"
                 "coalesce(active_stop,initial_stop),"
                 "natr_pct,session,exit_triggered,origin,adoption_anchor_price,"
-                "strategy_assignment,entry_authority,macro_regime,adopted_external "
+                "strategy_assignment,entry_authority,macro_regime,attribution_source_client_id,"
+                "adopted_external "
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             )
             rows = db.execute(query).fetchall()
@@ -7531,6 +7541,7 @@ def restore_guards(
             assignment,
             entry_auth,
             row_macro_regime,
+            attribution_source_client_id,
             adopted_external,
         ) in rows:
             is_synthetic_adopted = origin == _ADOPTED_EXTERNAL_ORIGIN or str(cid).startswith(
@@ -7539,7 +7550,9 @@ def restore_guards(
             if is_synthetic_adopted or (lane.environment == "LIVE" and adopted_external):
                 pos = positions.get(acct, {}).get(sym)
                 if pos is None:
-                    if not is_synthetic_adopted:
+                    if lane.environment == "LIVE" and (
+                        not is_synthetic_adopted or attribution_source_client_id is not None
+                    ):
                         lane_open_orders = open_orders(acct)
                         if lane_open_orders is None or _has_working_exit_stop(
                             lane_open_orders, sym, side

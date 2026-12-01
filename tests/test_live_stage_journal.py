@@ -132,10 +132,13 @@ def test_ambiguous_alias_repair_is_visible_and_idempotent(tmp_path, caplog):
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("previously_adopted", [False, True], ids=["first", "flagged"])
 @pytest.mark.parametrize(
     "case", ["tighter", "initial_only", "looser", "at_market", "through_market"]
 )
-def test_adoption_uses_tighter_valid_journal_stop(tmp_path, side, case):
+def test_adoption_only_retains_a_flagged_rows_tighter_valid_stop(
+    tmp_path, side, previously_adopted, case
+):
     sim, farm, lane = _holding(tmp_path, side=side)
     sign = 1 if side == "LONG" else -1
     offset = {
@@ -152,15 +155,173 @@ def test_adoption_uses_tighter_valid_journal_stop(tmp_path, side, case):
         initial=journal_stop if case == "initial_only" else 100 - sign * 2,
         active=None if case == "initial_only" else journal_stop,
     )
-    guard = _adopt(sim, farm)
-    expected = journal_stop if case in {"tighter", "initial_only"} else guard.initial
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET adopted_external=?, exit_triggered=true, "
+            "decision_price=120",
+            [previously_adopted],
+        )
+    positions = tiers._broker_positions(sim)
+    if not previously_adopted:
+        assert not execution.restore_guards(farm, positions)
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, {}, positions=positions, session="RTH"
+    )
+    expected = guard.initial
+    if previously_adopted and case in {"tighter", "initial_only"}:
+        expected = journal_stop
     assert guard.stop == expected
     (stop,) = tiers._resting_stops(sim, "NVDA")
     assert Decimal(str(stop.stop_price)) == expected
     with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
-        assert db.execute("SELECT active_stop FROM paper_entry_decisions").fetchone() == (expected,)
-    tiers._tick(guard, "100", "RTH")
+        assert db.execute(
+            "SELECT active_stop, exit_triggered FROM paper_entry_decisions"
+        ).fetchone() == (expected, False)
+    price = Decimal(100) if previously_adopted else Decimal(100) - sign * Decimal("0.06")
+    sim.set_price("NVDA", price)
+    tiers._tick(guard, price, "RTH")
     assert not guard.triggered and abs(tiers._position_qty(sim, "NVDA")) == 1
+
+
+def test_adoption_cold_restore_round_trips_every_journal_guard_field(tmp_path, monkeypatch):
+    sim, farm, lane = _holding(tmp_path, price="150")
+    sim.set_price("NVDA", "145")
+    _scanner_row(lane)
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET exit_triggered=true, adoption_anchor_price=90, "
+            "macro_regime=-1"
+        )
+    adopted = _adopt(sim, farm)
+    decide = execution._live_restore_decisions
+    columns = []
+
+    def record_columns(db, query, rows, positions):
+        columns.extend(
+            col[0].lower().replace(" ", "") for col in db.execute(query + " LIMIT 0").description
+        )
+        return decide(db, query, rows, positions)
+
+    monkeypatch.setattr(execution, "_live_restore_decisions", record_columns)
+    restored = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    fields = {
+        "client_order_id": ("client_id", "lifecycle_id"),
+        "symbol": ("symbol",),
+        "side": ("side",),
+        "initial_stop": ("initial",),
+        "coalesce(active_stop,initial_stop)": ("stop",),
+        "natr_pct": ("natr",),
+        "session": ("entered_session",),
+        "exit_triggered": ("triggered",),
+        "origin": ("entry_origin",),
+        "adoption_anchor_price": ("adoption_anchor_price",),
+        "entry_authority": ("entry_authority",),
+        "adopted_external": ("adopted_external", "_synthetic_parent"),
+        "strategy_assignment": ("strategy_assignment",),  # Paper-only. Both live guards have None.
+    }
+    exemptions = {
+        "macro_regime",  # Restore reads scanner context. Adoption has no regime input.
+        "attribution_source_client_id",  # Selects the flat-settlement path, never a Guard field.
+    }
+
+    def journal_fields(guard):
+        return {
+            column: tuple(getattr(guard, attr) for attr in attrs)
+            for column, attrs in fields.items()
+        }
+
+    cold_fields = journal_fields(restored)
+    assert adopted.adoption_anchor_price == Decimal("145") and not adopted.triggered
+    assert (adopted.macro_regime, restored.macro_regime) == (None, -1)
+    before = tuple(len(sim.calls(op)) for op in ("cancel_order_by_id", "submit_order"))
+    (original_stop,) = tiers._resting_stops(sim, "NVDA")
+    for _ in range(3):
+        tiers._tick(restored, "145", "RTH")
+    assert tiers._position_qty(sim, "NVDA") == 1
+    assert [s.id for s in tiers._resting_stops(sim, "NVDA")] == [original_stop.id]
+    assert tuple(len(sim.calls(op)) for op in ("cancel_order_by_id", "submit_order")) == before
+    assert cold_fields == journal_fields(adopted)
+    assert set(columns) == set(fields) | exemptions
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT entry_qty, exit_triggered FROM paper_entry_decisions"
+        ).fetchone() == (1, False)
+
+
+def _repaired_pair(sim, farm, lane):
+    alias = _adopt(sim, farm).client_id
+    _scanner_row(lane)
+    guard = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    assert (guard.client_id, guard.entry_authority) == (alias, "OPERATOR_CONFIRMED")
+    return guard
+
+
+@pytest.mark.parametrize("new_alias", [False, True])
+def test_closed_repaired_alias_does_not_spend_its_source(tmp_path, new_alias):
+    sim, farm, lane = _holding(tmp_path)
+    alias = _repaired_pair(sim, farm, lane)
+    # The guard's flat reading can close just its own row while the source stays open.
+    alias._end_lifecycle_when_flat()
+    assert tiers._open_ledger_rows(lane) == 1
+    if new_alias:
+        with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+            db.execute(
+                "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+                "entry_authority, adopted_external, initial_stop, natr_pct, session) VALUES "
+                "('adopted-next', 'NVDA', 'LONG', 'ADOPTED_EXTERNAL_POSITION', 'OWNER_ADOPTED', "
+                "true, 98, 0.015, 'RTH')"
+            )
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH")
+    guard = guards["NVDA"]
+    assert (guard.client_id, guard.entry_origin, guard.entry_authority) == (
+        "adopted-next" if new_alias else "scanner-parent",
+        SCANNER,
+        "OPERATOR_CONFIRMED",
+    )
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
+def test_repaired_pair_survives_missing_reading_and_closes_together_when_flat(tmp_path):
+    sim, farm, lane = _holding(tmp_path)
+    alias = _repaired_pair(sim, farm, lane)
+    guards = execution.restore_guards(farm, {lane.account: {}}, existing_guards={"NVDA": alias})
+    assert guards == {} and tiers._open_ledger_rows(lane) == 2
+    guards = execution.restore_guards(farm, tiers._broker_positions(sim))
+    assert execution.adopt_unmanaged_broker_positions(farm, guards, session="RTH") == []
+    guard = guards["NVDA"]
+    assert (guard.client_id, guard.entry_origin, guard.entry_authority) == (
+        alias.client_id,
+        SCANNER,
+        "OPERATOR_CONFIRMED",
+    )
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+    sim.close_all_positions(cancel_orders=True)
+    assert execution.restore_guards(farm, tiers._broker_positions(sim)) == {}
+    assert tiers._open_ledger_rows(lane) == 0
+
+
+def test_second_reattribution_keeps_first_prior_values(tmp_path):
+    sim, farm, lane = _holding(tmp_path)
+    alias = _repaired_pair(sim, farm, lane)
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+            "entry_authority, decided_at) VALUES ('new-source', 'NVDA', 'LONG', "
+            "'RAPID_REENTRY', 'AUTONOMOUS', '2026-11-15')"
+        )
+    guard = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
+    assert (guard.client_id, guard.entry_origin, guard.entry_authority) == (
+        alias.client_id,
+        "RAPID_REENTRY",
+        "AUTONOMOUS",
+    )
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT prior_origin, prior_entry_authority, attribution_source_client_id "
+            "FROM paper_entry_decisions WHERE client_order_id=?",
+            [alias.client_id],
+        ).fetchone() == ("ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED", "new-source")
 
 
 def test_retained_row_survives_missing_position_with_resting_stop(tmp_path):
