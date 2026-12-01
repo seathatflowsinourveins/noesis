@@ -21,6 +21,7 @@ from alpaca.trading.enums import OrderClass
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
 from tier0_sota.live import (
     ALPACA_LANE_PROFILES,
@@ -324,6 +325,7 @@ def test_worker_admits_one_paper_oto_from_fresh_sip_trades(tmp_path: Path, monke
                 "entries": [
                     {
                         "symbol": "NVDA",
+                        **MOVER_ADMISSION_EVIDENCE,
                         "extreme_mover_eligible": True,
                         "side": "BUY",
                         "session": "RTH",
@@ -522,11 +524,14 @@ def test_paper_farm_non_overlapping_lanes_and_fail_closed_gates(tmp_path: Path) 
         "SMCI", market_regime=-1, borrow_meta=None, session="RTH", sector_hint="QQQ"
     ) == ("SQQQ", "LONG", "INVERSE_HEDGE_SQQQ")
 
+    # TOD volume scores the row without supplying the lane selector a rotation override.
+    evidence = dict(MOVER_ADMISSION_EVIDENCE)
+    evidence["tod_rvol"] = evidence.pop("rvol")
     routed = coord.dispatch_movers(
         [
-            {"symbol": "SOXL", "last_price": 32.0, **etb},
-            {"symbol": "SMCI", "last_price": 42.0, **etb},
-            {"symbol": "SOXS", "last_price": 24.0, **etb},
+            {**evidence, "symbol": "SOXL", "last_price": 32.0, **etb},
+            {**evidence, "symbol": "SMCI", "last_price": 42.0, **etb},
+            {**evidence, "symbol": "SOXS", "last_price": 24.0, **etb},
         ],
         macro_regime=1,
         session="RTH",
@@ -1242,6 +1247,7 @@ def test_overnight_rejects_symbol_without_overnight_tradable(tmp_path: Path, mon
                 "entries": [
                     {
                         "symbol": "NVDA",
+                        **MOVER_ADMISSION_EVIDENCE,
                         "extreme_mover_eligible": True,
                         "side": "BUY",
                         "session": "OVERNIGHT",
@@ -1690,7 +1696,12 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
     coord.lanes["ALPACA_PA2"].breaker.tripped = False
 
     # 3. Coordinator dispatch_movers routes by situation & preserves CrossLaneSymbolLock.
-    etb = {"shortable": True, "easy_to_borrow": True, "borrow_source": "alpaca_paper_asset"}
+    etb = {
+        **MOVER_ADMISSION_EVIDENCE,
+        "shortable": True,
+        "easy_to_borrow": True,
+        "borrow_source": "alpaca_paper_asset",
+    }
     routed = coord.dispatch_movers(
         [
             {
@@ -1848,6 +1859,7 @@ def test_situation_aware_lane_routing_and_breaker_fallback(tmp_path: Path, monke
                 "entries": [
                     {
                         "symbol": "SMCI",
+                        **MOVER_ADMISSION_EVIDENCE,
                         "extreme_mover_eligible": True,
                         "side": "BUY",
                         "session": "RTH",
@@ -2145,6 +2157,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
     routed = coord.dispatch_movers(
         [
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "SQQQ",
                 "last_price": 22.50,
                 "prior_close": 21.00,
@@ -2247,6 +2260,7 @@ def test_inverse_hedge_soxs_sqqq_carries_prior_close_and_borrow_rate_through_exe
                         "extreme_mover_eligible": True,
                         "side": "BUY",
                         "session": "OVERNIGHT",
+                        **MOVER_ADMISSION_EVIDENCE,
                         "bar_close_utc": now,
                         "natr_pct": 0.024,
                         "rvol_normalized": 3.5,
@@ -4111,6 +4125,7 @@ def test_alpaca_paper_1000_full_matrix_runner_execution_and_tv_handoff(
                 "entries": [
                     {
                         "symbol": "NVDA",
+                        **MOVER_ADMISSION_EVIDENCE,
                         "extreme_mover_eligible": True,
                         "side": "BUY",
                         "session": "RTH",
@@ -10010,6 +10025,7 @@ def test_wave9_causal_neutral_admission_and_refusals(tmp_path: Path) -> None:
             "side": "BUY",
             "last_price": 190.0,
             "natr_pct": "0.015",
+            **MOVER_ADMISSION_EVIDENCE,
             "extreme_mover_eligible": True,
             "avwap_reclaim": True,
         },
@@ -10025,7 +10041,7 @@ def test_wave9_causal_neutral_admission_and_refusals(tmp_path: Path) -> None:
     }
     admitted_plan = coord.route_situations(rows["AAPL"], rows, macro_regime=0, session="RTH")
     assert (
-        admitted_plan is not None
+        isinstance(admitted_plan, pf.PaperLaneEntryPlan)
         and admitted_plan.symbol == "AAPL"
         and admitted_plan.side == "LONG"
     )
@@ -10144,6 +10160,7 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
         },
         "HIGHIS": {
             "symbol": "HIGHIS",
+            **MOVER_ADMISSION_EVIDENCE,
             "side": "BUY",
             "last_price": 100.0,
             "natr_pct": "0.015",
@@ -10152,6 +10169,7 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
         },
         "SMALLN": {
             "symbol": "SMALLN",
+            **MOVER_ADMISSION_EVIDENCE,
             "side": "BUY",
             "last_price": 100.0,
             "natr_pct": "0.015",
@@ -10177,7 +10195,7 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
         session="OVERNIGHT",
         adverse_watch_symbols=watch_map,
     )
-    assert hi_plan is not None and hi_plan.limit_price == Decimal("100.05")
+    assert isinstance(hi_plan, pf.PaperLaneEntryPlan) and hi_plan.limit_price == Decimal("100.05")
     # SMALLN (< 10 fills) stays normal overnight 50 bps collar!
     sm_plan = coord.route_situations(
         rows["SMALLN"],
@@ -10186,7 +10204,7 @@ def test_wave10_adverse_selection_watch_and_mtf_sync_consumption(tmp_path: Path)
         session="OVERNIGHT",
         adverse_watch_symbols=watch_map,
     )
-    assert sm_plan is not None and sm_plan.limit_price == Decimal("100.50")
+    assert isinstance(sm_plan, pf.PaperLaneEntryPlan) and sm_plan.limit_price == Decimal("100.50")
 
     # MTF sync: PULLBACK_LONG_DIP / INTRADAY_GAP_FADE_IN_GREEN_TAPE with SOXX >= +3.0%
     # blocks counter-trend INVERSE_HEDGE_SOXS/SQQQ unless peak_confirmed=True.
@@ -10452,7 +10470,7 @@ def test_wave12_mtf_decisive_entry_liquidity_tiers_and_paper_cash_scaling(
     rows = {"DRIFT": weak_row, "NVDA": strong_row}
     assert coord.route_situations(weak_row, rows, macro_regime=1, session="RTH") is None
     nvda_plan = coord.route_situations(strong_row, rows, macro_regime=1, session="RTH")
-    assert nvda_plan is not None
+    assert isinstance(nvda_plan, pf.PaperLaneEntryPlan)
     assert nvda_plan.confidence_tier == "DECISIVE_TIER_S"
     assert nvda_plan.symbol_quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID"
     assert nvda_plan.recommended_cash_alloc_pct is not None

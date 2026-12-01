@@ -827,6 +827,15 @@ _UNMODELLED = "unmodelled_route"
 _METHOD_NAMES = frozenset(name for _, _, name in _ROUTES)
 
 
+MOVER_ADMISSION_EVIDENCE: dict[str, Any] = {
+    "mtf_aligned_count": 5,
+    "rvol": 3.0,
+    "vol_buildup_ratio": 2.0,
+    "spread_bps": 4,
+    "dollar_vol": 500_000_000,
+}
+
+
 class FaultInjectingAlpacaSim(TradingClient):
     """An alpaca-py ``TradingClient`` backed by an in-memory, scriptable broker."""
 

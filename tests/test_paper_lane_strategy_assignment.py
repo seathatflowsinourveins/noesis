@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 from alpaca.data.enums import DataFeed
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 from tests.test_execution_auto_reverse_reentry import (
     _FakeDataClient,
     _make_closed_or_open_guard,
@@ -92,6 +93,7 @@ def test_ready_overnight_etb_or_inverse_fallback(farm):
     )
     rows = {
         "NVDA": {
+            **MOVER_ADMISSION_EVIDENCE,
             "symbol": "NVDA",
             "shortable": True,
             "easy_to_borrow": True,
@@ -395,6 +397,7 @@ def test_ibkr_reverse_is_only_a_plan_and_loses_preference_when_gateway_drops(far
 def test_scanner_proxy_submission_and_execution_report(farm, tmp_path, monkeypatch):
     now = datetime.now(UTC).isoformat()
     source = {
+        **MOVER_ADMISSION_EVIDENCE,
         "symbol": "NVDA",
         "side": "BUY",
         "session": "RTH",
@@ -548,6 +551,7 @@ def test_alpaca_overnight_enforces_session_notional_scale(farm):
 def test_scanner_vix_stress_and_unranked_signal_strip(farm):
     now_iso = datetime.now(UTC).isoformat()
     base_entry = {
+        **MOVER_ADMISSION_EVIDENCE,
         "symbol": "IBM",
         "side": "BUY",
         "session": "RTH",
@@ -669,6 +673,7 @@ def test_inverse_reverse_uses_target_natr_and_spread(farm, tmp_path):
 def test_route_situations_unmasks_potential_category_from_generic_setup(farm):
     rows = {"IBM": {"symbol": "IBM", "last_price": 50, "natr_pct": "0.012"}}
     item = {
+        **MOVER_ADMISSION_EVIDENCE,
         "symbol": "IBM",
         "side": "BUY",
         "setup_archetype": "EXTREME_REVERSAL",
@@ -718,6 +723,7 @@ def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp
                 "macro_regime": {"regime": 0, "vix_available": True, "vix_proxy_daily_pct": -1.0},
                 "entries": [
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "MUU",
                         "side": "BUY",
                         "session": "OVERNIGHT",
@@ -729,6 +735,7 @@ def test_paper_rotation_queue_and_hold_reason_detail_in_neutral_regime(farm, tmp
                         "peak_confirmed": False,
                     },
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "TSLA",
                         "side": "BUY",
                         "session": "OVERNIGHT",
@@ -847,6 +854,7 @@ def test_live_scanner_never_bypasses_tier3_via_historical_owner_adopted_lineage(
                         "side": "BUY",
                         "session": "OVERNIGHT",
                         "bar_close_utc": now_iso,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "extreme_mover_eligible": True,
                         "last_price": px,
                         "natr_pct": 0.002,

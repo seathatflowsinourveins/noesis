@@ -39,7 +39,12 @@ from alpaca.trading.requests import (
 )
 from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
-from tests.alpaca_sim import MUTATING, SIM_SESSIONS, FaultInjectingAlpacaSim
+from tests.alpaca_sim import (
+    MOVER_ADMISSION_EVIDENCE,
+    MUTATING,
+    SIM_SESSIONS,
+    FaultInjectingAlpacaSim,
+)
 
 from tier0_sota import risk
 from tier0_sota.engine import (
@@ -1556,6 +1561,7 @@ def _scan_with_one_mover(session: str, side: str) -> tuple[dict[str, Any], str, 
         "bar_close_utc": now_iso,
         "natr_pct": 0.012,
         "last_price": 100,
+        **MOVER_ADMISSION_EVIDENCE,
         "shortable": True,
         "easy_to_borrow": True,
         "borrow_source": "alpaca_paper_asset",
@@ -7499,7 +7505,7 @@ def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_rat
 def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Live HTB/session reroutes preserve origin prefix, gate DISARMED targets & clamp unscored."""
+    """Live HTB/session reroutes preserve origin and hold disarmed or unscored targets."""
     monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
     monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
     monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
@@ -7702,7 +7708,7 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
     )
     assert ok_sqqq_lin is False and reason_sqqq_lin == "MTF_LOW_CONFIDENCE_DISARMED"
 
-    # 4. Unscored reverse target (NVDS absent from manifest) clamps strictly to TIER_3 qty == 1.
+    # 4. A reverse target absent from the manifest has no evidence for even one share.
     pending_unscored = {
         "NVDS": execution.PendingReverseCandidate(
             source_symbol="NVDA",
@@ -7738,8 +7744,8 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         now_utc=sim.now,
         unprotected_shares_count=0,
     )
-    assert ok_unsc is True and reason_unsc == "AUTO_REVERSE_DISPATCHED"
-    assert _position_qty(sim, "NVDS") == Decimal("1")
+    assert not ok_unsc and reason_unsc == "HOLD_SPARSE_EVIDENCE"
+    assert not sim.calls("submit_order")
 
     # 5. Live qty > 1 reverse MUST be blocked when unprotected_shares_count != 0.
     pending_tier1 = {

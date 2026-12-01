@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -276,6 +277,192 @@ def test_compounding_sota_audit_workflow_pr_trigger_and_scorecard() -> None:
     assert {"compounding-sota-audit-report", "sota-tracking-manifest"} == set(uploads)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL recipes use Linux tools")
+def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
+    just = shutil.which("just")
+    if just is None:
+        pytest.skip("just unavailable")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    scripts = {
+        "ss": """
+            for port in 4001 7496 8798 8796 9223; do
+              [[ $2 == *"sport = :$port or dport = :$port"* ]]
+            done
+            echo "${SOCKET:-}"; exit "${SS_RC:-0}"
+        """,
+        "git": 'echo "${GIT_STATUS:-}"',
+        "python": 'echo "paper adapter smoke $0"',
+        "curl": """
+            url=${!#}
+            case "$url" in
+              */api/health) echo '{"status":"ok"}'; exit ;;
+              */widgets.json)
+                echo '{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1}'; exit ;;
+            esac
+            while (( $# > 1 )); do
+              case "$1" in
+                -D) echo "${SERVER_HEADER-sErVeR: Caddy}" > "$2"; shift ;;
+                -o) printf 'otelcol_test 1\\nnoesis\\n{"success":true}' > "$2"; shift ;;
+              esac
+              shift
+            done
+            echo "${HTTP_STATUS:-200}"
+        """,
+    }
+    for name, script in scripts.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/bash\nset -eu\n{script}\n", encoding="utf-8")
+        path.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TIER0_PROD_REPO": str(REPO_ROOT),
+        "TIER0_DATA_ROOT": str(tmp_path),
+        "UV_PROJECT_ENVIRONMENT": str(tmp_path),
+    }
+    env.pop("TIER0_RECEIPT_MAX_AGE_SECS", None)
+    receipt = {
+        "schema_version": "tier0.lossless-coverage.v1",
+        "complete": True,
+        "all_shares_protected": True,
+        "unprotected_shares_count": 0,
+        "live_execution_enabled": False,
+        "orders_unreadable_accounts": [],
+    }
+
+    def write_receipt(lane: str, **fields: object) -> Path:
+        prefix = tmp_path if lane == "PAPER" else tmp_path / "live"
+        directory = prefix / "manifests"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "lossless_coverage_manifest.json"
+        doc = {**receipt, "environment": lane, "generated_at_utc": datetime.now(UTC).isoformat()}
+        path.write_text(json.dumps({**doc, **fields}), encoding="utf-8")
+        return path
+
+    def run(**overrides: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [just, "premarket-wsl"],
+            cwd=REPO_ROOT,
+            env={**env, **overrides},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    write_receipt("PAPER")
+    write_receipt("LIVE")
+    ok = run()
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert all(f"{lane} unprotected_shares_count=0" in ok.stdout for lane in ("PAPER", "LIVE"))
+    assert f"paper adapter smoke {bin_dir}/python" in ok.stdout
+
+    audited = tmp_path / "audited"
+    audited.mkdir()
+    (audited / "src").symlink_to(REPO_ROOT / "src", target_is_directory=True)
+    (audited / "ARCHITECTURE_MANIFEST.json").symlink_to(REPO_ROOT / "ARCHITECTURE_MANIFEST.json")
+    home = tmp_path / "home"
+    # Keep tool managers in their installed XDG locations while isolating the shared venv.
+    fallback_env = {
+        "HOME": str(home),
+        "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share")),
+        "XDG_STATE_HOME": os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")),
+        "XDG_CONFIG_HOME": os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")),
+        "UV_PROJECT_ENVIRONMENT": str(tmp_path / "absent-worktree-venv"),
+        "TIER0_PROD_REPO": str(audited),
+    }
+    audited_py = audited / ".venv/bin/python"
+    shared_py = home / "noesis/.venv/bin/python"
+    for interpreter in (audited_py, shared_py):
+        interpreter.parent.mkdir(parents=True)
+        interpreter.symlink_to(bin_dir / "python")
+    for interpreter in (audited_py, shared_py):
+        fallback = run(**fallback_env)
+        assert fallback.returncode == 0, fallback.stdout + fallback.stderr
+        assert f"paper adapter smoke {interpreter}" in fallback.stdout
+        interpreter.unlink()
+    missing = run(**fallback_env)
+    assert missing.returncode == 1 and "no executable Python" in missing.stderr
+
+    for override, reason in (
+        ({"SOCKET": "LISTEN 0 1 [::]:9223 [::]:*"}, "forbidden WSL TCP"),
+        ({"SOCKET": "ESTAB 0 0 127.0.0.1:50000 127.0.0.1:4001"}, "forbidden WSL TCP"),
+        ({"SS_RC": "1"}, "socket inspection"),
+        ({"GIT_STATUS": "?? new"}, "dirty production"),
+        ({"HTTP_STATUS": "503"}, "healthy_portals=0/15"),
+        ({"SERVER_HEADER": "Date: Tue"}, "healthy_portals=14/15 tearsheets(200:server=)"),
+    ):
+        failed = run(**override)
+        assert failed.returncode != 0 and reason in failed.stdout + failed.stderr
+
+    now = datetime.now(UTC)
+    stale = (now - timedelta(hours=1)).isoformat()
+    for invalid in (
+        {"unprotected_shares_count": 1},
+        {"complete": False},
+        {"environment": "PAPER"},
+        {"generated_at_utc": None},
+        {"generated_at_utc": stale},
+        {"generated_at_utc": (now + timedelta(minutes=5)).isoformat()},
+        {"generated_at_utc": "garbage"},
+        {"generated_at_utc": now.replace(tzinfo=None).isoformat()},
+        {"orders_unreadable_accounts": ["PA1"]},
+    ):
+        write_receipt("PAPER")
+        write_receipt("LIVE", **invalid)
+        failed = run()
+        assert failed.returncode != 0 and "unsafe LIVE" in failed.stderr
+    write_receipt("PAPER", generated_at_utc=stale)
+    write_receipt("LIVE")
+    assert "unsafe PAPER" in run().stderr
+    assert run(TIER0_RECEIPT_MAX_AGE_SECS="7200").returncode == 0
+    write_receipt("PAPER")
+    write_receipt("LIVE").unlink()
+    assert run().returncode != 0
+
+    # Record the heavy gate argv and CPU limits without invoking any real gate.
+    calls = tmp_path / "calls"
+    for tool in ("just", "zensical", "gitleaks", "zizmor"):
+        stub = bin_dir / tool
+        stub.write_text(
+            "#!/bin/bash\nset -eu\n[[ $(nproc) == 1 && $TIER0_AST_THREADS == 1 ]]\n"
+            "if [[ ${0##*/} == zensical ]]; then [[ $PWD == /tmp/* && -d docs ]]; fi\n"
+            'echo "${0##*/} $*" >> "$CALLS"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+    def eod() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [just, "eod-audit-wsl"],
+            cwd=REPO_ROOT,
+            env={**env, "CALLS": str(calls)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    for invalid in (
+        {"live_execution_enabled": True},
+        {"unprotected_shares_count": 1},
+        {"generated_at_utc": stale},
+    ):
+        write_receipt("LIVE", **invalid)
+        failed = eod()
+        assert failed.returncode != 0 and "unsafe LIVE" in failed.stderr
+        assert not calls.exists()
+    write_receipt("LIVE")
+    result = eod()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "just lint typecheck ast manifest-check z3",
+        "just spec --serial",
+        "zensical build --strict",
+        "gitleaks git --redact --config .gitleaks.toml --log-opts=-m --since=24.hours.ago HEAD .",
+        "zizmor --offline --persona=pedantic .github/workflows",
+    ]
+
+
 def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     """open-orca-wsl and omx-exec pass shellcheck and fail closed on unsafe profiles/flags."""
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
@@ -349,6 +536,58 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     profile = str(fake_home / ".config/orca-wsl-gui")
     assert gui.returncode == 7
     assert gui.stdout.splitlines() == [profile, f"--user-data-dir={profile}"]
+
+    scaled = subprocess.run(
+        [bash_exe, str(open_script), "--scale", "1.75"],
+        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert scaled.returncode == 7
+    assert scaled.stdout.splitlines() == [
+        profile,
+        "--ozone-platform=x11",
+        "--force-device-scale-factor=1.75",
+        f"--user-data-dir={profile}",
+    ]
+    for boundary in ("0.5", "4.0"):
+        preview = subprocess.run(
+            [bash_exe, str(open_script), "--dry-run", "--scale", boundary],
+            env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert (
+            preview.returncode == 0 and f"--force-device-scale-factor={boundary}" in preview.stdout
+        )
+    wayland_env = {**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "WAYLAND_DISPLAY": "wayland-0"}
+    for args, expected in (([], 7), (["--scale", "1.75"], 1)):
+        launch = subprocess.run(
+            [bash_exe, str(open_script), *args], env=wayland_env, capture_output=True, text=True
+        )
+        assert launch.returncode == expected
+        if args:
+            assert "DISPLAY" in launch.stderr
+    for args in (
+        [],
+        ["0.00"],
+        ["-1"],
+        ["NaN"],
+        ["999"],
+        ["0.0001"],
+        ["1 --other"],
+        ["1", "--scale", "2"],
+    ):
+        invalid = subprocess.run(
+            [bash_exe, str(open_script), "--dry-run", "--scale", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert invalid.returncode == 2 and "--scale" in invalid.stderr
 
     # Sharing ~/.config/orca fails closed.
     bad_prof = subprocess.run(

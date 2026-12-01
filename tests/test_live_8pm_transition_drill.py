@@ -17,7 +17,7 @@ from alpaca.trading.enums import OrderSide, TimeInForce
 from alpaca.trading.requests import StopOrderRequest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import Gauge, InMemoryMetricReader
-from tests.alpaca_sim import FaultInjectingAlpacaSim
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 from tests.test_live_runner_modes import _live_env
 from tests.test_live_tiers import _P3Drive
 
@@ -427,6 +427,22 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
                 "duckdb_errors": [],
                 "duckdb_tca_rows": 1,
                 "parity_within_2x_envelope": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        **MOVER_ADMISSION_EVIDENCE,
+                        "symbol": "SOXS",
+                        "side": "BUY",
+                        "session": "OVERNIGHT",
+                        "last_price": 100,
+                    }
+                ]
             }
         ),
         encoding="utf-8",

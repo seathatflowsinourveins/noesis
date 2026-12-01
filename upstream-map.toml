@@ -197,6 +197,12 @@ upstream = "own-logic"
 feature = "Exact Decimal Rule-612 stop <=2.00%, latched -1.50% breaker, >=10% exit reserve"
 why = "Immutable pure Decimal Rule-612 risk kernel (SHA-256 & Z3 UNSAT verified)"
 
+[files."src/tier0_sota/sizing.py"]
+how = "integrate"
+upstream = "decimal"
+feature = "Pure fixed-trigger entry sizing and typed admission decisions"
+why = "Compose the immutable risk kernel under an explicit Decimal context without order-path imports"
+
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"

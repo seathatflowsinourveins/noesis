@@ -70,10 +70,12 @@ from tier0_sota.live.paper_farm import (
     ExtendedHoursStopSupervision,
     PaperFarmCoordinator,
     PaperLaneEntryPlan,
+    RouteHold,
     _atomic_write_json,
     _duckdb_filename,
     _ensure_entry_decisions_table,
     _entry_refusal_http,
+    _feedback_notional,
     _lane_exit_reserve_intact,
     _paper_scanner_rows,
     build_live_venue_coordinator,
@@ -6710,11 +6712,10 @@ def execute_house_money_pyramid_tranche(
 
     mf_dir_fb = manifest_dir or getattr(lane, "manifest_dir", None)
     fb_gate = evaluate_symbol_feedback_gate(mf_dir_fb, sym, lane_account=lane.account)
-    if fb_gate.get("policy_present"):
-        if not fb_gate.get("allowed", True):
-            return _blocked("COMPOUNDING_BLEED_QUARANTINE")
-        if not fb_gate.get("auto_leverage_allowed", True):
-            return _blocked("COMPOUNDING_FEEDBACK_AUTO_LEVERAGE_DISABLED")
+    if fb_gate.get("allowed") is not True:
+        return _blocked("COMPOUNDING_BLEED_QUARANTINE")
+    if not fb_gate.get("auto_leverage_allowed", True):
+        return _blocked("COMPOUNDING_FEEDBACK_AUTO_LEVERAGE_DISABLED")
 
     margin_snapshot = lane.margin_snapshot
     if margin_snapshot is None:
@@ -9194,7 +9195,7 @@ def admit_pending_reverse_on_tick(
     rev_quality_tier: str | None = None
     rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
     rev_fb_gate = evaluate_symbol_feedback_gate(manifest_dir, eff_sym, lane_account=lane.account)
-    if rev_fb_gate.get("policy_present") and not rev_fb_gate.get("allowed", True):
+    if rev_fb_gate.get("allowed") is not True:
         lane.counters["disarmed_false_alarms"] = lane.counters.get("disarmed_false_alarms", 0) + 1
         return False, "COMPOUNDING_BLEED_QUARANTINE"
     if not is_live_farm and plan is not None and rev_fb_gate.get("policy_present"):
@@ -9202,12 +9203,11 @@ def admit_pending_reverse_on_tick(
         if not rev_fb_gate.get("auto_leverage_allowed", True):
             plan = plan.model_copy(update={"auto_leverage": None, "opportunity_leverage": None})
         if rev_fb_mult < Decimal("1") and plan.confidence_notional_pct is None:
-            rev_conf_notional_pct = max(
-                Decimal("0.0100"),
-                (lane.profile["max_notional_pct"] * rev_fb_mult).quantize(
-                    Decimal("0.0001"), rounding=ROUND_FLOOR
-                ),
+            rev_conf_notional_pct = _feedback_notional(
+                lane.profile["max_notional_pct"], rev_fb_mult
             )
+            if rev_conf_notional_pct <= 0:
+                return False, "FEEDBACK_NOTIONAL_ZERO"
     rev_dec: dict[str, Any] | None = None
     rev_mtf_sync: dict[str, Any] | None = None
     rev_macro_regime: int | None = None
@@ -9276,6 +9276,8 @@ def admit_pending_reverse_on_tick(
             lane.counters["disarmed_false_alarms"] = (
                 lane.counters.get("disarmed_false_alarms", 0) + 1
             )
+            if "HOLD_SPARSE_EVIDENCE" in rev_dec["disarm_reasons"]:
+                return False, "HOLD_SPARSE_EVIDENCE"
             return False, "MTF_LOW_CONFIDENCE_DISARMED"
         rev_quality_tier = str(rev_dec["symbol_quality_tier"])
         eff_unprotected = (
@@ -11366,6 +11368,17 @@ def run_execution(
                     adverse_watch_symbols=adverse_watch_symbols,
                     market_indicator_mtf_sync=mtf_sync_doc,
                 )
+                if isinstance(plan, RouteHold):
+                    _append_rotation(
+                        row,
+                        tgt_sym=None,
+                        tgt_side=None,
+                        tgt_acct=None,
+                        tgt_lane=None,
+                        reason=plan.reason,
+                        actionable=False,
+                    )
+                    continue
                 if plan is None:
                     mtf_blk = resolve_mtf_sync_context(
                         row, mtf_sync=mtf_sync_doc, market_rows=rows
@@ -11459,7 +11472,7 @@ def run_execution(
                 rot_fb_gate = evaluate_symbol_feedback_gate(
                     manifest_dir, sym, lane_account=lane.account
                 )
-                if rot_fb_gate.get("policy_present") and not rot_fb_gate.get("allowed", True):
+                if rot_fb_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
                     paper_candidates.pop(sym, None)
                     _append_rotation(
@@ -11508,7 +11521,7 @@ def run_execution(
                 rot_live_gate = evaluate_symbol_feedback_gate(
                     manifest_dir, sym, lane_account=lane.account
                 )
-                if rot_live_gate.get("policy_present") and not rot_live_gate.get("allowed", True):
+                if rot_live_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
                     _append_rotation(
                         row,
@@ -11998,7 +12011,7 @@ def run_execution(
             disarmed_false_alarms_total += 1
             return
         fb_gate = evaluate_symbol_feedback_gate(manifest_dir, sym, lane_account=lane.account)
-        if fb_gate.get("policy_present") and not fb_gate.get("allowed", True):
+        if fb_gate.get("allowed") is not True:
             disarmed_false_alarms_total += 1
             entry_holds[sym] = "COMPOUNDING_BLEED_QUARANTINE"
             return
@@ -12008,23 +12021,7 @@ def run_execution(
         micro_live_active = is_live and not dyn_live_active and is_live_micro_1share_enabled()
         submit_conf_risk_pct: Decimal | None = None
         submit_conf_notional_pct: Decimal | None = None
-        has_explicit_qual = bool(
-            row.get("symbol_quality_tier")
-            or row.get("thin_prior_adv20") is True
-            or row.get("early_momentum_rocket") is True
-            or row.get("dollar_volume") is not None
-            or row.get("dollar_vol") is not None
-            or row.get("spread_bps") is not None
-        )
-        submit_quality_tier: str | None = (
-            str(decisive.get("symbol_quality_tier") or "") or None
-            if (
-                not bool(decisive.get("legacy_fallback", False))
-                or has_explicit_qual
-                or dyn_live_active
-            )
-            else None
-        )
+        submit_quality_tier = str(decisive.get("symbol_quality_tier") or "") or None
         if (dyn_live_active or micro_live_active) and _coverage_unprotected_count(
             coverage_summary
         ) != 0:
@@ -12193,6 +12190,9 @@ def run_execution(
                     ADVERSE_WATCH_ENTRY_COLLAR_MAX_PCT if adv_watch_entry else None
                 ),
             )
+            if isinstance(entry_plan, RouteHold):
+                entry_holds[sym] = entry_plan.reason
+                return
             if entry_plan is None or (entry_plan.account, entry_plan.symbol, entry_plan.side) != (
                 lane.account,
                 sym,
@@ -12213,12 +12213,12 @@ def run_execution(
                     and entry_plan.confidence_notional_pct is None
                     and submit_conf_notional_pct is None
                 ):
-                    submit_conf_notional_pct = max(
-                        Decimal("0.0100"),
-                        (lane.profile["max_notional_pct"] * fb_mult).quantize(
-                            Decimal("0.0001"), rounding=ROUND_FLOOR
-                        ),
+                    submit_conf_notional_pct = _feedback_notional(
+                        lane.profile["max_notional_pct"], fb_mult
                     )
+                    if submit_conf_notional_pct <= 0:
+                        entry_holds[sym] = "FEEDBACK_NOTIONAL_ZERO"
+                        return
         try:
             res = lane.submit_guarded_entry(
                 symbol=sym,
@@ -13179,7 +13179,7 @@ def submit_confirmed_tv_preset_paper(
             # This handoff is the paper one; a live lane has its own operator-confirmed path.
             raise PermissionError("Live execution disabled; paper_only=True enforced.")
         tv_fb_gate = evaluate_symbol_feedback_gate(manifest_dir, sym, lane_account=lane.account)
-        if tv_fb_gate.get("policy_present") and not tv_fb_gate.get("allowed", True):
+        if tv_fb_gate.get("allowed") is not True:
             raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")
 
         broker = lane.trading_client
@@ -13595,7 +13595,7 @@ def submit_confirmed_tv_preset_live(
         tv_live_fb_gate = evaluate_symbol_feedback_gate(
             evidence_dir, sym, lane_account=lane.account
         )
-        if tv_live_fb_gate.get("policy_present") and not tv_live_fb_gate.get("allowed", True):
+        if tv_live_fb_gate.get("allowed") is not True:
             raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")
         owners = active_farm.symbol_lock.snapshot()
         if sym in owners:
