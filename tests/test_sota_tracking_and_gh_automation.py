@@ -402,3 +402,22 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
         )
         assert bad_mod.returncode == 2
         assert "cannot be overridden" in bad_mod.stderr
+
+
+def test_convergence_systemd_unit_allowlisted_and_refreshes_tracking_manifest() -> None:
+    """Convergence systemd unit stays in prod-sync allowlist and runs strict tracking manifest."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    prod_sync_body = _extract_just_unix_recipe(just_text, "prod-sync")
+    allowlist_match = re.search(
+        r"system_owned_units=\((?P<body>[^)]*)\)", prod_sync_body, re.DOTALL
+    )
+    assert allowlist_match is not None
+    allowlist_body = allowlist_match.group("body")
+    assert '"tier0-multi-runtime-convergence.service"' in allowlist_body
+    assert '"tier0-multi-runtime-convergence.timer"' in allowlist_body
+
+    svc_text = (
+        REPO_ROOT / "docker" / "systemd" / "tier0-multi-runtime-convergence.service"
+    ).read_text(encoding="utf-8")
+    assert "scripts/run_multi_runtime_convergence.py" in svc_text
+    assert "scripts/build_sota_tracking_manifest.py --strict" in svc_text

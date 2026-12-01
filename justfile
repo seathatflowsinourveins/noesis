@@ -890,6 +890,15 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
         if [[ "$attempt" -ge "$max_attempts" ]]; then
           return 1
         fi
+        if [[ "${1:-}" == "--force-recreate" && "$#" -ge 2 ]]; then
+          TIER0_REPO_ROOT="$repo" \
+            TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" \
+            TIER0_STATE_ROOT="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}" \
+            TIER0_TAILSCALE_HOST="$ts_host" \
+            TIER0_TAILSCALE_SHORT="$ts_short" \
+            TIER0_TAILSCALE_IP="$ts_ip" \
+            docker compose -p docker -f "$repo/docker/compose.sota.yml" --profile alerting rm -sf "${@:2}" >/dev/null 2>&1 || true
+        fi
         echo "[RETRY] docker compose up attempt ${attempt}/${max_attempts} failed (e.g. WSL2 mirrored port release); retrying in ${retry_sleep}s..." >&2
         if [[ "$retry_sleep" -gt 0 ]]; then
           sleep "$retry_sleep"
@@ -3513,7 +3522,7 @@ live-up *args:
       sudo systemctl start tier0-live-supervisor.service
       systemctl is-active tier0-live-supervisor.service
     else
-      exec env FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --supervise-live {{args}}
+      exec env FNOX_AGE_KEY_FILE="$HOME/.config/fnox/live-age.txt" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_VENUE_PROFILE=ALPACA_LIVE_PRO_LINE_1000 TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY LIVE_EXECUTION_ENABLED=false TIER0_LIVE_MICRO_1SHARE_ENABLED=true TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED=false TIER0_LIVE_MAX_NOTIONAL_PCT=0.20 TIER0_LIVE_RISK_PER_TRADE_PCT=0.0050 TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60 "{{wsl_venv}}/bin/python" -P -B -m tier0_sota.live.runner --supervise-live {{args}}
     fi
 
 # Start the live Tier-1 supervisor from the current frozen release
