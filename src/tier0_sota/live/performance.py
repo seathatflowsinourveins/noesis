@@ -1406,11 +1406,15 @@ class PaperPerformanceAggregator:
             or dd_pct >= 0.015
             or dd_pct <= -0.015
         )
-        if status_latched and (generated_at := status.get("generated_at_utc")):
+        if generated_at := status.get("generated_at_utc"):
             try:
                 observed = datetime.fromisoformat(generated_at)
-                if observed.utcoffset() is not None:
-                    status_latched = observed.astimezone(_NY_TZ).date() == today_et
+                if (
+                    observed.utcoffset() is not None
+                    and observed.astimezone(_NY_TZ).date() != today_et
+                ):
+                    status_latched = False
+                    dd_pct = 0.0
             except (ValueError, TypeError):
                 pass  # Undated legacy status retains its existing breaker fallback.
         breaker_latched = bool(duck.get("breaker_latched_db") or status_latched)

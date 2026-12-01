@@ -1262,7 +1262,7 @@ def _fuse_day(value: Any) -> date | None:
         except ValueError:
             return None
         return day if day.isoformat() == value else None
-    return value if isinstance(value, date) else None
+    return value if isinstance(value, date) and not isinstance(value, datetime) else None
 
 
 def _breaker_criterion(

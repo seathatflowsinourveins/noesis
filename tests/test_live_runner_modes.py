@@ -866,7 +866,119 @@ def test_daily_fuse_real_breach_stays_latched(
         assert _fuse_rows(lane) == [False, True]
 
 
-def test_daily_fuse_performance_uses_today_et(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sunday_breach", [True, False])
+def test_daily_fuse_monday_overnight(tmp_path: Path, sunday_breach: bool) -> None:
+    farm, sims = _paper_farm(tmp_path)
+    sim = sims["ALPACA_PA2"]
+    sim.set_account(last_equity="100000", equity="98000" if sunday_breach else "100000")
+    runner.refresh_accounts(
+        farm, datetime(2026, 11, 29, 22, tzinfo=runner.NY), "OVERNIGHT", publish=False
+    )
+    assert farm.lanes["ALPACA_PA2"].breaker.tripped is sunday_breach
+    # A new process must see Sunday's trip even after a recovery, or catch a fresh Monday loss.
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    lane = farm.lanes["ALPACA_PA2"]
+    sim.set_account(equity="101000" if sunday_breach else "98000")
+    for hour, minute, second in [(0, 5, 0), (3, 59, 59), (4, 0, 0)]:
+        now = datetime(2026, 11, 30, hour, minute, second, tzinfo=runner.NY)
+        for record in (False, True):
+            runner.refresh_accounts(farm, now, "OVERNIGHT", publish=False, record_fuse=record)
+            assert lane.breaker.tripped
+        sim.set_account(equity="101000")
+    assert _fuse_rows(lane) == [sunday_breach, True]
+
+
+@pytest.mark.parametrize(
+    ("broker_close", "first_equity", "low_equity", "minute"),
+    [("118872", "116981", "115109", 90), ("100000", "100000", "98000", 210)],
+)
+def test_daily_fuse_interim_loss_before_settlement(
+    tmp_path: Path, broker_close: str, first_equity: str, low_equity: str, minute: int
+) -> None:
+    farm, sims = _paper_farm(tmp_path)
+    sim = sims["ALPACA_PA2"]
+    sim.set_account(last_equity=broker_close, equity=first_equity)
+    runner.refresh_accounts(
+        farm, datetime(2026, 11, 30, 15, tzinfo=runner.NY), "RTH", publish=False
+    )
+    midnight = datetime(2026, 12, 1, tzinfo=runner.NY)
+    runner.refresh_accounts(farm, midnight + timedelta(minutes=5), "OVERNIGHT", publish=False)
+    assert not farm.lanes["ALPACA_PA2"].breaker.tripped
+    # Reopen the ledger, publish the loss through the read-only sync, then record the latch.
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    lane = farm.lanes["ALPACA_PA2"]
+    sim.set_account(equity=low_equity)
+    now = midnight + timedelta(minutes=minute)
+    with mock.patch.object(pf, "datetime", wraps=datetime) as clock:
+        clock.now.side_effect = now.astimezone
+        lane.sync_broker_fills_and_status()
+    assert lane.breaker.tripped
+    assert lane.breaker.start_equity == Decimal(first_equity)
+    assert json.loads(lane.status_path.read_text())["daily_drawdown_pct"] > 0.015
+    runner.refresh_accounts(farm, now, "OVERNIGHT", publish=False)
+    sim.set_account(last_equity=first_equity, equity=first_equity)
+    settled = midnight + timedelta(minutes=max(minute + 1, 205))
+    runner.refresh_accounts(farm, settled, "OVERNIGHT", publish=False)
+    assert lane.breaker.tripped and lane.breaker.drawdown_pct == 0
+    with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
+        assert db.execute(
+            "SELECT tripped, interim_start_equity FROM paper_daily_fuse WHERE day = '2026-12-01'"
+        ).fetchone() == (True, first_equity)
+
+
+@pytest.mark.parametrize("four_column_ledger", [False, True])
+def test_daily_fuse_readonly_first_observation_and_restarts(
+    tmp_path: Path, four_column_ledger: bool
+) -> None:
+    farm, sims = _paper_farm(tmp_path)
+    lane, sim = farm.lanes["ALPACA_PA2"], sims["ALPACA_PA2"]
+    if four_column_ledger:
+        with duckdb.connect(str(lane.duckdb_path)) as db:
+            db.execute(
+                "CREATE TABLE paper_daily_fuse (day DATE PRIMARY KEY, account_id UUID, "
+                "tripped BOOLEAN, last_equity VARCHAR)"
+            )
+            db.execute(
+                "INSERT INTO paper_daily_fuse VALUES ('2026-12-01', ?, FALSE, '118872')",
+                [sim.get_account().id],
+            )
+    before = lane.duckdb_path.read_bytes() if lane.duckdb_path.exists() else None
+    midnight = datetime(2026, 12, 1, tzinfo=runner.NY)
+    sim.set_account(last_equity="118872", equity="116981")
+    runner.refresh_accounts(farm, midnight, "OVERNIGHT", publish=False, record_fuse=False)
+    assert not lane.breaker.tripped
+    sim.set_account(equity="115109")
+    runner.refresh_accounts(
+        farm, midnight + timedelta(hours=1), "OVERNIGHT", publish=False, record_fuse=False
+    )
+    assert lane.breaker.tripped
+    assert (lane.duckdb_path.read_bytes() if lane.duckdb_path.exists() else None) == before
+    # Recovery before the writer arrives cannot erase the observed loss or move its baseline.
+    sim.set_account(equity="117000")
+    runner.refresh_accounts(farm, midnight + timedelta(hours=2), "OVERNIGHT", publish=False)
+    assert _fuse_rows(lane) == [True]
+    # With no previous day in this ledger, detect the changed broker close across restarts.
+    sim.set_account(last_equity="117010", equity="117010")
+    for minute in (205, 206):
+        farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+        lane = farm.lanes["ALPACA_PA2"]
+        runner.refresh_accounts(
+            farm, midnight + timedelta(minutes=minute), "OVERNIGHT", publish=False
+        )
+        assert lane.breaker.tripped and lane.breaker.drawdown_pct == 0
+        assert lane.breaker.start_equity == Decimal("117010")
+    with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
+        assert db.execute(
+            "SELECT last_equity, interim_start_equity, interim_last_equity FROM paper_daily_fuse"
+        ).fetchone() == ("117010", "116981", "118872")
+
+
+def test_daily_fuse_merit_rejects_datetime() -> None:
+    assert merit._fuse_day(datetime(2026, 12, 1, tzinfo=runner.NY)) is None
+
+
+@pytest.mark.parametrize("prior_dd", [0.0159, 0.006])
+def test_daily_fuse_performance_uses_today_et(tmp_path: Path, prior_dd: float) -> None:
     farm, _ = _paper_farm(tmp_path)
     lane = farm.lanes["ALPACA_PA2"]
     with duckdb.connect(str(lane.duckdb_path)) as db:
@@ -876,8 +988,8 @@ def test_daily_fuse_performance_uses_today_et(tmp_path: Path) -> None:
         json.dumps(
             {
                 "generated_at_utc": "2026-12-01T04:59:59Z",
-                "breaker_tripped": True,
-                "daily_drawdown_pct": 0.0159,
+                "breaker_tripped": prior_dd >= 0.015,
+                "daily_drawdown_pct": prior_dd,
             }
         )
     )
@@ -886,7 +998,9 @@ def test_daily_fuse_performance_uses_today_et(tmp_path: Path) -> None:
         clock.now.side_effect = now.astimezone
         agg = performance.PaperPerformanceAggregator(tmp_path)
         assert performance._read_duckdb_counts(lane.duckdb_path)["breaker_latched_db"] is False
-        assert agg.collect_lane_metrics(lane.account)["breaker_latched"] is False
+        metrics = agg.collect_lane_metrics(lane.account)
+        assert metrics["breaker_latched"] is False
+        assert metrics["drawdown_pct"] == 0.0
         with duckdb.connect(str(lane.duckdb_path)) as db:
             db.execute("INSERT INTO paper_daily_fuse VALUES ('2026-12-01', TRUE)")
         assert agg.collect_lane_metrics(lane.account)["breaker_latched"] is True
