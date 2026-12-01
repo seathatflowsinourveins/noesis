@@ -17,6 +17,7 @@ from tier0_sota.live.workflow_manifest import (
     EXPECTED_RISK_SHA256,
     WORKFLOW_MANIFEST_FILENAME,
     WORKFLOW_MANIFEST_SCHEMA,
+    GrandRankingGainProtectV1,
     WorkflowManifestV1,
     build_1000rpm_lossless_workflow_manifest,
     write_1000rpm_lossless_workflow_manifest,
@@ -960,3 +961,145 @@ def test_wave10_cli_enriches_rpm_breakdown_and_mtf_with_graceful_fallback(
     assert validated_persisted.decision_quality_scarcity.mtf_manifest_present is True
     assert validated_persisted.decision_quality_scarcity.mtf_sync_state == "STRONG_LONG"
     assert validated_persisted.decision_quality_scarcity.mtf_symbols_evaluated_count == 1
+
+
+def test_wave3_grand_ranking_gain_protect_absent_defaults_ok(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    _seed_full_disk_z_fixture(tmp_path, now)
+    assert not (tmp_path / "manifests" / "grand_market_ranking_manifest.json").exists()
+
+    doc = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    WorkflowManifestV1.model_validate(doc)
+    assert doc["manifest_health"] == "OK"
+    gp = doc["grand_ranking_gain_protect"]
+    assert gp["available"] is False
+    assert gp["source"] == "unavailable"
+    assert gp["mega_trend_unanimous_count"] == 0
+    assert gp["landscape_extreme_movers_count"] == 0
+    assert gp["lossless_high_liq_mid_large_caps_count"] == 0
+    assert gp["landscape_rocket_cadence_secs"] == 0.60
+    assert gp["mid_large_cap_cadence_secs"] == 0.75
+    assert gp["exit_reserve_rpm"] >= 100
+    assert gp["unprotected_shares_count"] == 0
+    assert gp["per_track_policies"]["landscape_extreme_movers"]["lane_id"] == "L1_ORB_BURST"
+    assert (
+        gp["per_track_policies"]["lossless_high_liq_mid_large_caps"]["ratchet_cadence_secs"] == 0.75
+    )
+
+    with pytest.raises(ValidationError):
+        GrandRankingGainProtectV1.model_validate({"unknown_key": 1})
+    with pytest.raises(ValidationError):
+        GrandRankingGainProtectV1.model_validate({"landscape_rocket_cadence_secs": math.nan})
+
+
+def test_wave3_grand_ranking_gain_protect_present_movers_fallback_and_safety(
+    tmp_path: Path,
+) -> None:
+    now = datetime.now(UTC)
+    _seed_full_disk_z_fixture(tmp_path, now)
+    m_dir = tmp_path / "manifests"
+
+    grand_doc = {
+        "schema_version": "tier0.grand-market-ranking.v1",
+        "generated_at_utc": now.isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+        "unprotected_shares_count": 0,
+        "summary": {
+            "mega_trend_unanimous_count": 2,
+            "landscape_extreme_movers_count": 1,
+            "lossless_high_liq_mid_large_caps_count": 1,
+            "exit_reserve_rpm": 100,
+            "unprotected_shares_count": 0,
+        },
+        "tracks": {
+            "mega_trend_mtf_unanimous": [
+                {
+                    "symbol": "RETO",
+                    "early_momentum_rocket": True,
+                    "mtf_mega_trend": {
+                        "aligned": True,
+                        "aligned_intervals_count": 5,
+                        "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+                    },
+                },
+                {
+                    "symbol": "NVDA",
+                    "mtf_mega_trend": {
+                        "aligned": True,
+                        "aligned_intervals_count": 5,
+                        "mega_trend_tier": "UNANIMOUS_5_OF_5_MEGA_TREND",
+                    },
+                },
+            ]
+        },
+        "landscape_extreme_movers": [
+            {
+                "symbol": "RETO",
+                "early_momentum_rocket": True,
+                "lossless_1000rpm_plan": {
+                    "venue_profile": "ALPACA_PAPER_1000",
+                    "max_rpm": 1000,
+                    "exit_reserve_rpm": 100,
+                    "ratchet_cadence_secs": 0.60,
+                    "unprotected_shares_count": 0,
+                },
+            }
+        ],
+        "lossless_high_liq_mid_large_caps": [
+            {
+                "symbol": "NVDA",
+                "lossless_1000rpm_plan": {
+                    "venue_profile": "ALPACA_PAPER_1000",
+                    "max_rpm": 1000,
+                    "exit_reserve_rpm": 100,
+                    "ratchet_cadence_secs": 0.75,
+                    "unprotected_shares_count": 0,
+                },
+            }
+        ],
+    }
+    grand_path = m_dir / "grand_market_ranking_manifest.json"
+    _write_json(grand_path, grand_doc)
+
+    doc_present = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    WorkflowManifestV1.model_validate(doc_present)
+    assert doc_present["manifest_health"] == "OK"
+    gp = doc_present["grand_ranking_gain_protect"]
+    assert gp["available"] is True
+    assert gp["source"] == "grand_market_ranking_manifest"
+    assert gp["mega_trend_unanimous_count"] == 2
+    assert gp["landscape_extreme_movers_count"] == 1
+    assert gp["lossless_high_liq_mid_large_caps_count"] == 1
+    assert gp["landscape_rocket_cadence_secs"] == 0.60
+    assert gp["mid_large_cap_cadence_secs"] == 0.75
+    assert gp["exit_reserve_rpm"] >= 100
+    assert gp["unprotected_shares_count"] == 0
+    assert gp["top_mega_trend_symbols"] == ["RETO", "NVDA"]
+    assert gp["top_landscape_extreme_symbols"] == ["RETO"]
+    assert gp["top_high_liq_mid_large_symbols"] == ["NVDA"]
+
+    # Fallback via whole_market_movers["grand_market_ranking"] when standalone file absent
+    grand_path.unlink()
+    movers_path = m_dir / "live_whole_market_movers_manifest.json"
+    movers_doc = json.loads(movers_path.read_text(encoding="utf-8"))
+    movers_doc["grand_market_ranking"] = grand_doc
+    _write_json(movers_path, movers_doc)
+
+    doc_fb = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    WorkflowManifestV1.model_validate(doc_fb)
+    assert doc_fb["manifest_health"] == "OK"
+    assert doc_fb["grand_ranking_gain_protect"]["available"] is True
+    assert doc_fb["grand_ranking_gain_protect"]["source"] == "whole_market_movers"
+    assert doc_fb["grand_ranking_gain_protect"]["top_landscape_extreme_symbols"] == ["RETO"]
+
+    # Safety mismatch on grand_market_ranking_manifest fails closed
+    bad_grand = dict(grand_doc)
+    bad_grand["live_execution_enabled"] = True
+    _write_json(grand_path, bad_grand)
+    doc_bad = build_1000rpm_lossless_workflow_manifest(data_root=tmp_path, now_utc=now)
+    WorkflowManifestV1.model_validate(doc_bad)
+    assert doc_bad["manifest_health"] == "DEGRADED"
+    assert "grand_market_ranking_safety_mismatch" in doc_bad["degraded_reasons"]
+    assert doc_bad["grand_ranking_gain_protect"]["available"] is False

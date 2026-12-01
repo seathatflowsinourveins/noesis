@@ -1770,6 +1770,11 @@ def test_prewall_rank_signal_keeps_its_plan_next_to_a_postwall_bundle(
     assert baseline.auto_leverage.leverage_factor > Decimal("1")
     assert plan == baseline
 
+    # A measured low current volume cannot be overwritten by the liquid playback history.
+    thin_rows = ranked_rows()
+    thin_rows["NVDA"]["dollar_vol"] = 100_000
+    assert _route_paper_row(farm, thin_rows, "LONG") is None
+
 
 def test_observed_rule612_crossing_still_caps_the_paper_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -2180,7 +2180,7 @@ def plan_account_eod_regt_trims(
 
 
 # ---------------------------------------------------------------------------
-# ADR-0040: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
+# ADR-0040 / ADR-0044: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
 # and Extreme-Volume Climax Reconcile-Point Reversal Kernel (exact Decimal)
 # ---------------------------------------------------------------------------
 
@@ -2985,7 +2985,7 @@ def build_pit_fundamental_and_liquidity_profiles_from_frames(
 
 
 class SymbolPlaybackQualityInput(BaseModel):
-    """Strict exact-Decimal input for ADR-0040 symbol opportunity quality & confidence."""
+    """Exact-Decimal input for ADR-0040 / ADR-0044 opportunity quality & confidence."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -3039,6 +3039,8 @@ class SymbolPlaybackQualityInput(BaseModel):
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
     as_of_ns: int | None = Field(default=None, gt=0)
     enforce_prewall: bool = True
+    paper_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
 
     @field_validator("symbol", mode="before")
     @classmethod
@@ -3700,23 +3702,43 @@ def resolve_quality_confidence_auto_leverage(
     max_single_tranche_notional_pct: Decimal = Decimal("1.00"),
 ) -> MaxAutoLeverageDecision:
     """Resolve quality & confidence auto-leverage strictly within risk.py & FINRA 4210 bounds."""
+    # Fail closed on side mismatch and on session mismatch; a CLOSED signal is exempt because it
+    # always resolves DISARMED below. Symbol identity is not enforced here (ADR-0042 contract).
+    if signal.side != opportunity.side or (
+        signal.session != "CLOSED" and signal.session != opportunity.session
+    ):
+        raise ValueError(
+            "ConvictionSignalInput (side/session) does not match SymbolOpportunityConfidence"
+        )
     if base_risk_per_trade_pct <= _ZERO or max_risk_per_trade_pct < base_risk_per_trade_pct:
         raise ValueError("Invalid risk_per_trade_pct bounds")
     if max_risk_per_trade_pct > _risk.DAILY_DRAWDOWN_BREAKER_PCT:
         raise ValueError("max_risk_per_trade_pct cannot exceed DAILY_DRAWDOWN_BREAKER_PCT (0.0150)")
-    if base_max_notional_pct <= _ZERO or max_single_tranche_notional_pct > Decimal("1.00"):
+    if (
+        base_max_notional_pct <= _ZERO
+        or base_max_notional_pct > Decimal("1.00")
+        or max_single_tranche_notional_pct < base_max_notional_pct
+        or max_single_tranche_notional_pct > Decimal("1.00")
+    ):
         raise ValueError("Invalid single-tranche notional bounds (must be <= 1.00)")
 
     reasons: list[str] = list(opportunity.reasons)
     session_norm = str(signal.session).strip().upper()
     stop_cap = _session_stop_cap(session_norm)
 
+    tier = opportunity.leverage_tier
+    # Empirical-Bayes scarcity gate: scarce/low-confidence symbols never unlock Stage-1 2x/3x
+    # leveraged ETF proxies or Stage-2 >1.0x margin escalation.
+    eff_prefer_etf_proxy = False if tier == "SCARCE_OR_LOW_CONFIDENCE" else prefer_etf_proxy
+    eff_max_margin = _ONE if tier == "SCARCE_OR_LOW_CONFIDENCE" else DEFAULT_MAX_MARGIN_LEVERAGE
+
     base_res = resolve_two_stage_auto_leverage(
         signal,
         drawdown_breaker=drawdown_breaker,
         rate_budget=None,
         now_s=now_s,
-        prefer_etf_proxy=prefer_etf_proxy,
+        prefer_etf_proxy=eff_prefer_etf_proxy,
+        max_margin_leverage=eff_max_margin,
         risk_per_trade_pct=base_risk_per_trade_pct,
         max_notional_pct=base_max_notional_pct,
     )
@@ -3739,7 +3761,6 @@ def resolve_quality_confidence_auto_leverage(
     )
     mmr_cap = (_ONE / eff_policy.effective_mmr).quantize(_Q4, rounding=ROUND_FLOOR)
 
-    tier = opportunity.leverage_tier
     if tier == "SCARCE_OR_LOW_CONFIDENCE":
         eff_risk_pct = (base_risk_per_trade_pct * Decimal("0.50")).quantize(
             _Q6, rounding=ROUND_HALF_UP
@@ -4284,6 +4305,18 @@ def evaluate_extreme_volume_reconcile_reverse(
         risk_per_trade_pct=req.risk_per_trade_pct,
         max_notional_pct=req.max_notional_pct,
     )
+    if sized_shares < 1:
+        reasons.append("SIZED_SHARES_ZERO")
+        return _blocked_reconcile_decision(
+            req,
+            reason="SIZED_SHARES_ZERO",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=stop_price,
+            stop_dist_pct=stop_dist_pct,
+        )
 
     reasons.append("CLIMAX_RECONCILE_BREAK_CONFIRMED")
     if high_conv_climax:
