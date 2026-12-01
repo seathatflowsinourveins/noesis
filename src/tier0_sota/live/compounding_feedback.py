@@ -9,11 +9,16 @@ session-calibrated `BE+fee` / breakeven-activation thresholds.
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import itertools
 import json
 import math
 import os
 import shutil
 import tempfile
+import threading
+import time
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -131,21 +136,120 @@ class CompoundingFeedbackPolicyV1(BaseModel):
     manifest_path: str | None = None
 
 
-def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+# Manifest I/O for the whole ``tier0_sota.live`` package lives here because this module is the
+# package's import leaf: every writer and reader of a Disk-Z manifest can reach it.
+#
+# Measured on the 9p ``/mnt/z`` mount: ``os.replace`` never shows a reader part of a file, but
+# it is not atomic for existence. For a few milliseconds per replace the target is absent
+# (``ENOENT``), unreadable (``ENODATA``) or reads as empty text. A temp name shared by two
+# writers (one per process id, or a fixed ``.tmp`` suffix) lets them truncate each other's
+# temp file and lose the replace. Hence: a temp name no other write shares, and a bounded
+# retry on read.
+_ATOMIC_REPLACE_ATTEMPTS: Final[int] = 5
+_ATOMIC_REPLACE_RETRY_SECS: Final[float] = 0.01
+_ATOMIC_REPLACE_RETRY_ERRNOS: Final[frozenset[int]] = frozenset(
+    {errno.EACCES, errno.EPERM, errno.EBUSY, errno.EAGAIN}
+)
+_JSON_READ_ATTEMPTS: Final[int] = 5
+_JSON_READ_RETRY_SECS: Final[float] = 0.015
+_ATOMIC_TMP_SEQ = itertools.count()
+
+
+def atomic_write_text(path: Path, text: str, *, fsync: bool = False) -> None:
+    """Write ``text`` so that a reader gets the previous file or the new one, never a part.
+
+    The temp file is created exclusively in the target directory under a name unique to this
+    write (process, thread and a per-process sequence), written, closed and moved over the
+    target with ``os.replace``. A replace the mount refuses for a moment (the target is held
+    open on the Windows side) is retried; any other failure removes the temp file and raises.
+    ``fsync`` is for artifacts that must survive a host crash. The seconds-cadence status
+    heartbeats leave it off: the next heartbeat replaces them anyway.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{next(_ATOMIC_TMP_SEQ)}.tmp"
+    )
+    try:
+        with tmp.open("x", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            if fsync:
+                handle.flush()
+                os.fsync(handle.fileno())
+        for attempt in range(_ATOMIC_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                if (
+                    exc.errno not in _ATOMIC_REPLACE_RETRY_ERRNOS
+                    or attempt == _ATOMIC_REPLACE_ATTEMPTS - 1
+                ):
+                    raise
+                time.sleep(_ATOMIC_REPLACE_RETRY_SECS * (2**attempt))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def atomic_write_json(
+    path: Path,
+    payload: Mapping[str, Any],
+    *,
+    sort_keys: bool = False,
+    allow_nan: bool = True,
+    fsync: bool = False,
+) -> None:
+    """Serialize ``payload`` (indent 2, trailing newline) and write it with ``atomic_write_text``.
+
+    Serialization happens before the temp file exists, so a payload that cannot be encoded
+    leaves the target and its directory untouched.
+    """
+    encoded = json.dumps(payload, indent=2, sort_keys=sort_keys, allow_nan=allow_nan) + "\n"
+    atomic_write_text(path, encoded, fsync=fsync)
+
+
+def read_json_retry(
+    path: Path,
+    *,
+    attempts: int = _JSON_READ_ATTEMPTS,
+    retry_secs: float = _JSON_READ_RETRY_SECS,
+) -> Any:
+    """Parse ``path`` as JSON, riding out the moment a writer is replacing it.
+
+    A missing, unreadable, empty or cut-off file is read again up to ``attempts`` times in
+    all. What the last attempt raised propagates unchanged, so a file that really is missing
+    still raises ``FileNotFoundError`` and one that really is corrupt ``json.JSONDecodeError``:
+    callers keep their own fail-closed handling of both.
+    """
+    tries = max(1, int(attempts))
+    for attempt in range(tries):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            if attempt == tries - 1 or (
+                isinstance(exc, FileNotFoundError) and not path.parent.is_dir()
+            ):
+                raise
+            time.sleep(retry_secs)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def read_json_dict_retry(path: Path) -> dict[str, Any] | None:
+    """``read_json_retry`` for an optional manifest: ``None`` when missing, corrupt or no dict."""
+    try:
+        raw = read_json_retry(path)
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    atomic_write_json(path, payload, sort_keys=True)
 
 
 def _read_json_optional(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    return read_json_dict_retry(path) or {}
 
 
 def _safe_opt_float(val: Any) -> float | None:
@@ -687,24 +791,35 @@ def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any
     if manifest_dir is None:
         return None
     path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
-    try:
-        st = path.stat()
-    except OSError:
-        return None
     resolved = path.resolve()
     cached = _POLICY_MTIME_CACHE.get(resolved)
+    st: os.stat_result | None = None
+    # A policy this process has already loaded can only be absent for the instant its writer
+    # replaces it: look again before reporting "no policy", which would lift a quarantine. A
+    # policy never seen costs one stat, as before.
+    for attempt in range(_JSON_READ_ATTEMPTS if cached is not None else 1):
+        if attempt:
+            time.sleep(_JSON_READ_RETRY_SECS)
+        try:
+            st = path.stat()
+            break
+        except OSError:
+            continue
+    if st is None:
+        _POLICY_MTIME_CACHE.pop(resolved, None)
+        return None
     if cached is not None and cached[0] == st.st_mtime_ns:
         return cached[1]
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
-        if raw.get("schema_version") != COMPOUNDING_FEEDBACK_SCHEMA:
-            return None
-        _POLICY_MTIME_CACHE[resolved] = (st.st_mtime_ns, raw)
-        return raw
-    except (OSError, json.JSONDecodeError):
+        raw = read_json_retry(path)
+    except (OSError, ValueError):
         return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("schema_version") != COMPOUNDING_FEEDBACK_SCHEMA:
+        return None
+    _POLICY_MTIME_CACHE[resolved] = (st.st_mtime_ns, raw)
+    return raw
 
 
 def evaluate_symbol_feedback_gate(
