@@ -1309,6 +1309,7 @@
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
     "tests/test_scanner_regime_feeds.py",
+    "tests/test_scoreboard_and_ledger_hardening.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",
     "tests/test_sim_modules.py",
