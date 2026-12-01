@@ -235,6 +235,8 @@
         "CONVICTION_LEVERAGED_ENTRY"
       ],
       "conviction_universe_rank_contract": "tier0.conviction-universe-rank.v1",
+      "grand_market_ranking_contract": "tier0.grand-market-ranking.v1",
+      "tv_grand_rank_alerts_contract": "tier0.tv-grand-rank-alerts.v1",
       "tv_order_preset_contract": "tier0.tv-order-presets.v1",
       "non_noise_min_trail_contract": "tier0.non-noise-min-trail.v1",
       "tv_engine_coordination_contract": "tier0.tv-engine-coordination.v1",
@@ -328,7 +330,9 @@
         "Z:\\sota-data\\manifests\\persymbol_e2e_2020_2026_manifest.json",
         "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
         "Z:\\sota-data\\manifests\\1000rpm_lossless_workflow_manifest.json",
-        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json"
+        "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json",
+        "Z:\\sota-data\\manifests\\grand_reversal_playback_study.json",
+        "Z:\\sota-data\\manifests\\nvda_premarket_observational_diagnostic.json"
       ],
       "e2e_verification_gates": [
         "just test tests/test_core_engine.py",
@@ -339,6 +343,9 @@
         "just test tests/test_h122_study.py",
         "just test tests/test_extreme_mover_calibration.py",
         "just test tests/test_nonstop_compounding_loop.py",
+        "just test tests/test_grand_market_ranking.py",
+        "just test tests/test_mtf_volume_auto_leverage.py",
+        "just test tests/test_1000rpm_lossless_workflow_manifest.py",
         "just z3",
         "just crosshair",
         "just mcp-smoke"
@@ -419,6 +426,7 @@
         "Z:\\sota-data\\manifests\\tca_parity_reconciliation_manifest.json",
         "Z:\\sota-data\\manifests\\finos_paper_farm_performance.json",
         "Z:\\sota-data\\manifests\\live_whole_market_movers_manifest.json",
+        "Z:\\sota-data\\manifests\\grand_market_ranking_manifest.json",
         "Z:\\sota-data\\manifests\\live_lane_order_preset_bundle.json",
         "Z:\\sota-data\\manifests\\historical_extreme_mover_calibration_manifest.json",
         "Z:\\sota-data\\manifests\\nonstop_compounding_loop_status.json",
@@ -463,7 +471,10 @@
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_layout_blueprints.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\TV_LAYOUT_AND_PRESET_QUICKSTART.md",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_watchlists_live.txt",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_tv_high_liq_mid_large_caps_live.txt",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_watchlist_sync_payload.json",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_grand_rank_alerts.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_mcp_sync_receipt.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_cloud_mcp_sync_manifest.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_engine_coordination_manifest.json",

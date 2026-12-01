@@ -2314,8 +2314,8 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "38/38 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "42/42 (100%: 38 accepted + 4 superseded)",
+      "accepted_adrs_verified_2026_11_28": "39/39 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "43/43 (100%: 39 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
@@ -2516,5 +2516,63 @@
     "zero_custom_html_js_in_noesis": true,
     "paper_only": true,
     "live_execution_enabled": false
+  },
+  "grand_market_ranking_reversal_tv_sync_wave13": {
+    "verified_date": "2026-11-30",
+    "authoritative_adr": "ADR-0044",
+    "grand_market_ranking_schema": "tier0.grand-market-ranking.v1",
+    "tv_grand_rank_alerts_schema": "tier0.tv-grand-rank-alerts.v1",
+    "prewall_playback_study": {
+      "cutoff_iso": "2026-10-15",
+      "causal_bar_lag_secs": 60,
+      "primary_bars": 14716449,
+      "primary_sessions": 700,
+      "primary_symbols": 61,
+      "bear_bars": 2848674,
+      "bear_sessions": 501,
+      "bear_symbols": 8,
+      "scarcity_eb": {
+        "k_prior": 15,
+        "prior_hit_1r": 0.4095,
+        "prior_surv_60m": 0.7358,
+        "min_events": 8,
+        "min_intervals": 3,
+        "max_lev_conf_min": 0.8,
+        "max_lev_qual_min": 82.0
+      },
+      "six_gate_cpcv_verdict_standalone_climax_entries": "DISCARD",
+      "at_decisive_reversal_policy": "flatten_first_protective_exit_profit_lock_and_regime_aligned_reconcile_auto_reverse",
+      "nvda_postwall_diagnostic": {
+        "observational_only": true,
+        "excluded_from_calibration": true,
+        "zero_parameter_feedback": true
+      }
+    },
+    "nautilus_engine_mcp_tools_count": 12,
+    "pinescript_mcp_pypi_pin": "pinescript-mcp==0.7.7",
+    "wave3_mega_trend_and_dual_lists": {
+      "mega_trend_tiers": [
+        "UNANIMOUS_5_OF_5_MEGA_TREND",
+        "STRONG_4_OF_5_MEGA_TREND",
+        "MIXED_MTF"
+      ],
+      "dual_tv_watchlists": [
+        "tier0_sota_tv_landscape_extreme_movers_live.txt",
+        "tier0_sota_tv_high_liq_mid_large_caps_live.txt"
+      ],
+      "reto_early_rocket_thin_adv20_tier3_cap": true,
+      "landscape_rocket_cadence_secs": 0.6,
+      "mid_large_cap_cadence_secs": 0.75,
+      "workflow_manifest_gain_protect_model": "GrandRankingGainProtectV1",
+      "exit_reserve_rpm_min": 100
+    },
+    "paper_only": true,
+    "live_execution_enabled": false,
+    "semi_auto_confirmed": false,
+    "qty": 1,
+    "unprotected_shares_count": 0,
+    "zero_cdp_9223": true,
+    "zero_tou_scrapers": true,
+    "zero_custom_html_js": true
   }
 }

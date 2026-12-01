@@ -136,6 +136,33 @@ bool decisive_long_rev    = barstate.isconfirmed and (dp_absorb_bull or cvd_bull
 bool decisive_short_rev   = barstate.isconfirmed and peak_rev_proxy and dp_decisive_gate
 int  decisive_signal      = decisive_long_mover ? 2 : decisive_short_mover ? -2 : decisive_long_rev ? 1 : decisive_short_rev ? -1 : 0
 
+// Grand Ranking Reversal Reconcile Point (VWAP / Half-VWAP / Anchor-AVWAP) & Early Extreme-Vol Ignition
+float dp_upper_wk         = high - math.max(open, close)
+float dp_lower_wk         = math.min(open, close) - low
+float dp_upper_wk_ratio   = bar_range > 0 ? dp_upper_wk / bar_range : 0.0
+float dp_lower_wk_ratio   = bar_range > 0 ? dp_lower_wk / bar_range : 0.0
+float dp_safe_atr         = math.max(nz(atr_14, close * 0.015), syminfo.mintick)
+float dp_vwap_dist_natr   = not na(vwap_val) ? (close - vwap_val) / dp_safe_atr : 0.0
+bool  extreme_vol_ign_raw = barstate.isconfirmed and liq_ok and (is_pre ? ((vol_buildup_ratio >= 3.0 or rvol >= 2.0) and vol_zscore >= 2.5) : ((vol_buildup_ratio >= 2.5 or rvol >= 1.5) and vol_zscore >= 2.0)) and (pre_vol_ignition or first_hint_uv_ignition or mtf_bull_n >= 3 or mtf_bear_n >= 3)
+var float avwap_anchor_pv  = 0.0
+var float avwap_anchor_vol = 0.0
+if timeframe.change("D") or extreme_vol_ign_raw
+    avwap_anchor_pv  := hlc3 * vol_safe
+    avwap_anchor_vol := vol_safe
+else
+    avwap_anchor_pv  += hlc3 * vol_safe
+    avwap_anchor_vol += vol_safe
+float avwap_reconcile_px  = avwap_anchor_vol > 0 ? avwap_anchor_pv / avwap_anchor_vol : vwap_val
+float half_vwap_px        = not na(vwap_val) ? (close + vwap_val) * 0.5 : na
+float reconcile_target_px = not na(vwap_val) ? (math.abs(dp_vwap_dist_natr) >= 2.0 ? half_vwap_px : vwap_val) : avwap_reconcile_px
+bool  reconcile_short_ok  = barstate.isconfirmed and liq_ok and (peak_rev_proxy or (dp_vwap_dist_natr >= 2.0 and (vol_buildup_ratio >= 3.5 or vol_zscore >= 2.0) and (dp_upper_wk_ratio >= 0.35 or clv <= -0.35) and close < open))
+bool  reconcile_long_ok   = barstate.isconfirmed and liq_ok and (dp_absorb_bull or cvd_bull_div or (dp_vwap_dist_natr <= -2.0 and (vol_buildup_ratio >= 3.5 or vol_zscore >= 2.0) and (dp_lower_wk_ratio >= 0.35 or clv >= 0.35) and close > open))
+int   reconcile_rev_sig   = reconcile_short_ok and not reconcile_long_ok ? -1 : reconcile_long_ok and not reconcile_short_ok ? 1 : 0
+bool  approaching_short   = barstate.isconfirmed and liq_ok and reconcile_rev_sig == 0 and dp_vwap_dist_natr >= 1.5 and (vol_buildup_ratio >= 2.5 or vol_zscore >= 2.0 or rvol >= i_rvol_hi) and (dp_upper_wk_ratio >= 0.25 or clv <= -0.15)
+bool  approaching_long    = barstate.isconfirmed and liq_ok and reconcile_rev_sig == 0 and dp_vwap_dist_natr <= -1.5 and (vol_buildup_ratio >= 2.5 or vol_zscore >= 2.0 or rvol >= i_rvol_hi) and (dp_lower_wk_ratio >= 0.25 or clv >= 0.15)
+int   approaching_rev_sig = approaching_short and not approaching_long ? -1 : approaching_long and not approaching_short ? 1 : 0
+bool  extreme_vol_ign     = extreme_vol_ign_raw and dp_disarm_pass
+
 // ── Pane-2 Visualizations & Native Pine Screener Outputs ────────────────────
 hist_col = first_hint_uv_ignition or pre_vol_ignition ? color.aqua : dp_absorb_bull ? color.lime : dp_distrib_bear ? color.maroon : climax_spike ? color.yellow : uv_ramp ? color.aqua : rvol >= i_rvol_hi ? color.teal : color.new(color.gray, 55)
 
@@ -148,6 +175,11 @@ plot(dp_absorb_bull ? 1.0 : 0.0,         title="T0_PINE_SCREENER_DP_ABSORB",  co
 plot(peak_rev_proxy ? 1.0 : 0.0,         title="T0_PINE_SCREENER_PEAK_REV",   color=color.fuchsia, display=display.data_window)
 plot(decisive_score,                     title="T0_PINE_SCREENER_DECISIVE_SCORE",  color=color.yellow, display=display.data_window)
 plot(float(decisive_signal),             title="T0_PINE_SCREENER_DECISIVE_SIGNAL", color=color.lime, display=display.data_window)
+plot(float(approaching_rev_sig),         title="T0_PINE_SCREENER_APPROACHING_REV", color=color.orange, display=display.data_window)
+plot(float(reconcile_rev_sig),           title="T0_PINE_SCREENER_RECONCILE_REV",   color=color.fuchsia, display=display.data_window)
+plot(extreme_vol_ign ? 1.0 : 0.0,        title="T0_PINE_SCREENER_EXTREME_VOL_IGN", color=color.aqua, display=display.data_window)
+plot(half_vwap_px,                       title="T0_DP_HALF_VWAP_RECONCILE",        color=color.yellow, display=display.data_window)
+plot(avwap_reconcile_px,                 title="T0_DP_AVWAP_RECONCILE",            color=color.fuchsia, display=display.data_window)
 
 hline(1.0, "1.0x Baseline",  color=color.new(color.gray, 65),   linestyle=hline.style_dotted)
 hline(1.8, "1.8x UV Ramp",   color=color.new(color.aqua, 55),   linestyle=hline.style_dashed)
@@ -238,6 +270,42 @@ emit_dp_alert_json(string sig_side, string setup_arch, string cal_cat) =>
         ",\"data_source\":\"tradingview_pine_v6\"}"
     )
 
+emit_dp_grand_alert_json(string sig_side, string setup_arch, string cal_cat, string rev_stage) =>
+    float trig_px = math.max(0.0001, close)
+    float stp_px  = math.max(0.0001, sig_side == "BUY" ? trig_px * (1.0 - dp_init_cap) : trig_px * (1.0 + dp_init_cap))
+    float stp_d   = math.min(0.02, math.max(0.0, math.round(math.abs(trig_px - stp_px) / trig_px, 6)))
+    float rec_px  = math.max(0.0001, nz(reconcile_target_px, trig_px))
+    (
+        "{\"schema_version\":\"tier0.tv-alert.v1\"" +
+        ",\"symbol\":\"" + str.upper(syminfo.ticker) + "\"" +
+        ",\"ts_utc_ms\":" + str.tostring(time_close, "0") +
+        ",\"bar_confirmed\":true" +
+        ",\"side\":\"" + sig_side + "\"" +
+        ",\"qty\":1" +
+        ",\"venue\":\"IBKR\"" +
+        ",\"venue_profile\":\"IBKR_PAPER_4002\"" +
+        ",\"session\":\"" + dp_sess + "\"" +
+        ",\"order_type\":\"" + dp_otype + "\"" +
+        ",\"trigger_price\":" + str.tostring(trig_px, "0.####") +
+        ",\"stop_price\":" + str.tostring(stp_px, "0.####") +
+        ",\"stop_distance_pct\":" + str.tostring(stp_d, "0.######") +
+        ",\"limit_collar_bps\":" + str.tostring(dp_collar, "0") +
+        ",\"trailing_schedule\":\"" + dp_sched + "\"" +
+        ",\"natr_pct\":" + str.tostring(atr_pct_dp, "0.######") +
+        ",\"auto_reverse\":true" +
+        ",\"auto_reentry\":true" +
+        ",\"reentry_cooldown_secs\":60" +
+        ",\"strategy_id\":\"SignalExecutionStrategy\"" +
+        ",\"semi_auto_confirmed\":false" +
+        ",\"setup_archetype\":\"" + setup_arch + "\"" +
+        ",\"calibrated_category\":\"" + cal_cat + "\"" +
+        ",\"rvol\":" + str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##") +
+        ",\"peak_confirmed\":" + str.tostring(reconcile_rev_sig != 0) +
+        ",\"momentum_trigger_reason\":{\"alert_type\":\"" + cal_cat + "\",\"reversal_stage\":\"" + rev_stage + "\",\"reconcile_target_price\":" + str.tostring(rec_px, "0.####") + ",\"vwap_dist_natr\":" + str.tostring(dp_vwap_dist_natr, "0.##") + "}" +
+        ",\"script_kind\":\"indicator\"" +
+        ",\"data_source\":\"tradingview_pine_v6\"}"
+    )
+
 if i_emit_fh_alert and barstate.isconfirmed and dp_disarm_pass
     if first_hint_uv_ignition
         alert(emit_dp_alert_json("BUY", "EARLY_EP_MOMENTUM_BURST", "FIRST_HINT_UV_IGNITION"), alert.freq_once_per_bar_close)
@@ -245,6 +313,12 @@ if i_emit_fh_alert and barstate.isconfirmed and dp_disarm_pass
         alert(emit_dp_alert_json("BUY", "HIDDEN_VOL_ACCUM", "DARKPOOL_ACCUMULATION"), alert.freq_once_per_bar_close)
     else if dp_distrib_bear
         alert(emit_dp_alert_json("SELL", "PEAK_REVERSAL", "PARABOLIC_PEAK_REVERSAL"), alert.freq_once_per_bar_close)
+    if extreme_vol_ign
+        alert(emit_dp_grand_alert_json("BUY", "EARLY_EP_MOMENTUM_BURST", "EARLY_EXTREME_VOL_BREAKPOINT", "NONE"), alert.freq_once_per_bar_close)
+    if approaching_rev_sig != 0
+        alert(emit_dp_grand_alert_json(approaching_rev_sig == 1 ? "BUY" : "SELL", approaching_rev_sig == 1 ? "EXTREME_REVERSAL" : "PEAK_REVERSAL", "APPROACHING_REVERSAL_EARLY_WARN", "APPROACHING_REVERSAL_POINT"), alert.freq_once_per_bar_close)
+    if reconcile_rev_sig != 0
+        alert(emit_dp_grand_alert_json(reconcile_rev_sig == 1 ? "BUY" : "SELL", reconcile_rev_sig == 1 ? "HIDDEN_VOL_ACCUM" : "PEAK_REVERSAL", "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE", "AT_DECISIVE_REVERSAL"), alert.freq_once_per_bar_close)
 
 alertcondition(first_hint_uv_ignition, title="Tier-0 First-Hint UV Ignition",       message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"FIRST_HINT_UV_IGNITION\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(uv_ramp,                title="Tier-0 UV Velocity Ramp",            message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"SUDDEN_VOLUME_SURGE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
@@ -258,3 +332,8 @@ alertcondition(decisive_long_mover,    title="Tier-0 DECISIVE Extreme Mover LONG
 alertcondition(decisive_short_mover,   title="Tier-0 DECISIVE Extreme Mover SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"CRASH_ALIGNMENT\",\"calibrated_category\":\"DECISIVE_MOVER_SHORT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(decisive_long_rev,      title="Tier-0 DECISIVE Reverse Point LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DECISIVE_REVERSE_LONG\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
 alertcondition(decisive_short_rev,     title="Tier-0 DECISIVE Reverse Point SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"DECISIVE_REVERSE_SHORT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(extreme_vol_ign,        title="Tier-0 Early Extreme Vol Breakpoint", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EARLY_EP_MOMENTUM_BURST\",\"calibrated_category\":\"EARLY_EXTREME_VOL_BREAKPOINT\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(approaching_rev_sig == 1,  title="Tier-0 Approaching Reversal Early Warn LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"EXTREME_REVERSAL\",\"calibrated_category\":\"APPROACHING_REVERSAL_EARLY_WARN\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(approaching_rev_sig == -1, title="Tier-0 Approaching Reversal Early Warn SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"APPROACHING_REVERSAL_EARLY_WARN\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(reconcile_rev_sig == 1,    title="Tier-0 Decisive Reversal Reconcile Auto-Reverse LONG",  message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"setup_archetype\":\"HIDDEN_VOL_ACCUM\",\"calibrated_category\":\"DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(reconcile_rev_sig == -1,   title="Tier-0 Decisive Reversal Reconcile Auto-Reverse SHORT", message="{\"schema_version\":\"tier0.tv-alert.v1\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"setup_archetype\":\"PEAK_REVERSAL\",\"calibrated_category\":\"DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE\",\"trigger_price\":{{close}},\"qty\":1,\"semi_auto_confirmed\":false,\"data_source\":\"tradingview_pine_v6\"}")

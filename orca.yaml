@@ -1,4 +1,4 @@
-# Official Stably AI Orca workspace configuration (verified against WSL2 Orca CLI 1.4.281; macOS/Windows Desktop 1.4.280)
+# Official Stably AI Orca workspace configuration (verified against WSL2 Orca CLI 1.4.281; Desktop 1.4.281)
 # Storage split (100% physically on Disk Z, zero 9p SQLite/socket corruption):
 #   - Runtime, SQLite profile DBs & Unix sockets stay on WSL2 ext4 (Z:\WSL\Noesis-SOTA\ext4.vhdx -> ~/.config/orca, ~/.orca).
 #   - Shared repos & worktrees live on Disk-Z /mnt/z/workspaces (configured via:
