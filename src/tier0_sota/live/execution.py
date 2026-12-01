@@ -2575,11 +2575,11 @@ class Guard:
             if native:
                 child_px = Decimal(str(self.child.stop_price))
                 if behind(desired, child_px):
-                    # Never replace a working stop with a looser one. Take its price only while
-                    # the print is clear of it, so the guard cannot breach on that price.
+                    # Never replace a working stop with a looser one. Take its price in memory
+                    # only, and only while the print is clear of it, so the guard cannot breach
+                    # on that price; the journal keeps the harness's own stop.
                     if behind(child_px, price):
                         self.stop = child_px
-                        self.save()
                     return
             if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
                 return
@@ -3424,25 +3424,17 @@ def _normalize_broker_stop_child(
 
 
 def _retain_linked_stop(guard: Guard) -> None:
-    """Keep a confirmed child's tighter price across prints and cold starts."""
+    """Raise the guard's stop in memory to a confirmed child's tighter price; never journal it.
+
+    The journal stop also feeds the profit-lock tier and fast-sell arming of every guard rebuilt
+    from it, so an owner's price written there would arm an exit the harness never chose.
+    """
     child = guard.child
     # A partly filled stop has already triggered: taking its price would exit the remainder.
     if child is None or _enum_text(child.status) not in {"new", "accepted"}:
         return
     better = max if guard.side == "LONG" else min
-    floor = better(guard.stop, Decimal(str(child.stop_price)))
-    if floor != guard.stop:
-        guard.stop = floor
-        try:
-            guard.save()
-        except (duckdb.Error, OSError) as exc:
-            # The coverage pass must go on for the other positions; memory keeps the stop.
-            LOG.warning(
-                "Linked stop journal write failed for %s on %s: %s",
-                guard.symbol,
-                guard.lane.account,
-                exc,
-            )
+    guard.stop = better(guard.stop, Decimal(str(child.stop_price)))
 
 
 def _read_open_orders(broker: Any) -> list[Any] | None:
