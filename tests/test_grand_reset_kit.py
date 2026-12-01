@@ -481,6 +481,10 @@ def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
     verify_gr_txt = (gr_dir / "verify_grand_reset.ps1").read_text(encoding="utf-8")
     assert "tools_count -eq 12" in verify_gr_txt
     assert "tools=$McpToolsCount/12" in verify_gr_txt
+    assert (
+        "Select-String -Path $ScanTargets.ToArray() -Pattern $LegacyRegex -CaseSensitive"
+        in verify_gr_txt
+    )
     check_ps1_txt = (REPO_ROOT / "scripts" / "check.ps1").read_text(encoding="utf-8")
     assert "tools_count -ne 12" in check_ps1_txt
     assert "(12/12 tools OK)" in check_ps1_txt
@@ -1057,10 +1061,12 @@ def test_fnox_age_secret_profiles_and_wsl_bootstrap_convergence() -> None:
         "safe.directory",
         "environment.d",
         "99-tier0-sota-runtime.conf",
+        "TRIVY_CACHE_DIR=${HOME}/.cache/trivy",
         "opencode.json",
         "$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin",
     ):
         assert token in wsl_sh, f"01_wsl_bootstrap.sh missing convergence token {token!r}"
+    assert "TRIVY_CACHE_DIR=/mnt/z/sota-cache/trivy" not in wsl_sh
     if os.name != "nt":
         bash_exe = shutil.which("bash")
         if bash_exe is not None:

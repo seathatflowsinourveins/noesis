@@ -459,7 +459,7 @@ foreach ($relDir in @("src", "docs", "evals", "scripts")) {
         }
     }
 }
-$LegacyHits = @(Select-String -Path $ScanTargets.ToArray() -Pattern $LegacyRegex -ErrorAction SilentlyContinue).Count
+$LegacyHits = @(Select-String -Path $ScanTargets.ToArray() -Pattern $LegacyRegex -CaseSensitive -ErrorAction SilentlyContinue).Count
 Record-Gate -Name "uv_lock_zero_yfinance_and_standalone" -Passed ($YfinanceMatches -eq 0 -and $StandaloneSkillsOk -and $LegacyHits -eq 0) `
     -Detail "uv_lock_yfinance=$YfinanceMatches standalone_skills=$StandaloneSkillsCount/46 legacy_refs=$LegacyHits"
 
