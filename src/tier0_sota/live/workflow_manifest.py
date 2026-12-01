@@ -8,7 +8,6 @@ calls (compliant with ``rules/zero_self_invention.yml``).
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 import statistics
@@ -22,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.live import paper_farm as pf
+from tier0_sota.live.compounding_feedback import atomic_write_json, read_json_retry
 
 WORKFLOW_MANIFEST_SCHEMA = "tier0.1000rpm-lossless-workflow.v1"
 WORKFLOW_MANIFEST_FILENAME = "1000rpm_lossless_workflow_manifest.json"
@@ -472,15 +472,17 @@ def _read_json_with_meta(
     now_utc: datetime,
     max_age_secs: float,
 ) -> tuple[dict[str, Any] | None, SourceManifestRefV1, str | None]:
-    if not path.is_file():
+    # A source rewritten every few seconds is, on the manifest mount, briefly absent or empty
+    # while its writer replaces it. Only a file that stays that way is missing or corrupt.
+    try:
+        raw = read_json_retry(path)
+    except FileNotFoundError:
         return (
             None,
             SourceManifestRefV1(path=str(path), present=False, fresh=False),
             "missing",
         )
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return (
             None,
             SourceManifestRefV1(path=str(path), present=True, fresh=False),
@@ -524,6 +526,20 @@ def _read_json_with_meta(
         schema_version=schema_ver,
     )
     return raw, ref, err_kind
+
+
+def _reconcile_failing_error_type(exec_doc: Mapping[str, Any] | None) -> str | None:
+    """The error type a supervisor reports while its scanner reconcile keeps failing, else None.
+
+    The supervisor publishes ``reconcile_health`` with every execution status and keeps writing
+    the status while passes raise, so a failing reconcile is named here with its cause. Such
+    passes used to write nothing, and the only trace was ``stale:<lane>_execution_status``. A
+    status without the key (an older supervisor) reads as healthy.
+    """
+    health = (exec_doc or {}).get("reconcile_health")
+    if not isinstance(health, Mapping) or health.get("status") != "FAILING":
+        return None
+    return _opt_str(health.get("last_error_type")) or "UNKNOWN"
 
 
 def _extract_native_waiting_shares(
@@ -2175,6 +2191,10 @@ def build_1000rpm_lossless_workflow_manifest(
         degraded_reasons.append("live_entry_held")
     if paper_cov_snap.entry_hold.get("held") is True:
         degraded_reasons.append("paper_entry_held")
+    for lane_name, exec_doc in (("live", live_exec), ("paper", paper_exec)):
+        failing = _reconcile_failing_error_type(exec_doc)
+        if failing is not None:
+            degraded_reasons.append(f"{lane_name}_reconcile_failing:{failing}")
 
     lossless_trailing = _collect_trailing_and_positions(
         live_cov=live_cov,
@@ -2413,12 +2433,12 @@ def build_1000rpm_lossless_workflow_manifest(
     ps_path = m_dir / "persymbol_mtf_volume_playback_quality_manifest.json"
     if ps_path.is_file():
         try:
-            ps_raw = json.loads(ps_path.read_text(encoding="utf-8"))
+            ps_raw = read_json_retry(ps_path)
             if isinstance(ps_raw, Mapping) and isinstance(
                 ps_raw.get("per_symbol_profiles"), Mapping
             ):
                 persymbol_profiles = ps_raw["per_symbol_profiles"]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             persymbol_profiles = None
 
     decision_quality_scarcity = _build_decision_quality_scarcity_summary(
@@ -2493,10 +2513,7 @@ def write_1000rpm_lossless_workflow_manifest(
         if output_path is not None
         else default_workflow_manifest_path(data_root, manifest_dir=manifest_dir)
     )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    atomic_write_json(target, payload, allow_nan=False)
     return target, payload
 
 
