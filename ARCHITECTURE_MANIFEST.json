@@ -1175,6 +1175,7 @@
     "scripts/run_adr0040_real_order_e2e.py",
     "scripts/run_compounding_reflection.py",
     "scripts/run_early_mover_compounding.py",
+    "scripts/run_grand_reversal_playback_study.py",
     "scripts/run_h109_prewall_study.py",
     "scripts/run_h110_prewall_study.py",
     "scripts/run_h111_prewall_study.py",
