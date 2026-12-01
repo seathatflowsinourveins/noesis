@@ -1,0 +1,100 @@
+# Upstream directives:
+#   - https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch
+#   - https://github.com/step-security/harden-runner
+# Keeps open, non-draft, mergeable same-repo PRs up to date with `main` via GitHub's native
+# update-branch merge API (never force-pushing; cleanly skips conflicting/dirty/draft/fork PRs).
+
+name: noesis — Auto-Update Behind PRs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: noesis-pr-auto-update
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update-behind-prs:
+    name: Auto-update behind open PRs
+    if: github.repository == 'seathatflowsinourveins/noesis'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Required by GitHub native PUT /pulls/{number}/update-branch
+      pull-requests: write # Required by GitHub native PUT /pulls/{number}/update-branch
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Update behind mergeable PR branches via GitHub native API
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          prs_json="[]"
+          for attempt in 1 2 3; do
+            prs_json="$(gh pr list \
+              --repo "$REPO" \
+              --state open \
+              --base main \
+              --limit 50 \
+              --json number,isDraft,isCrossRepository,mergeable,mergeStateStatus,headRefName,headRefOid)"
+            unknown_count="$(jq '[.[] | select(.isDraft == false and .isCrossRepository == false and (.mergeable == "UNKNOWN" or .mergeStateStatus == "UNKNOWN"))] | length' <<< "$prs_json")"
+            if [[ "$unknown_count" -eq 0 || "$attempt" -eq 3 ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          updated=0
+          skipped_draft=0
+          skipped_fork=0
+          skipped_conflict=0
+          skipped_other=0
+          skipped_race=0
+
+          {
+            echo "### Behind-Branch PR Auto-Update"
+            echo ""
+            echo "| PR | Branch | Mergeable | Status | Action |"
+            echo "| --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS=$'\t' read -r pr_num is_draft is_fork mergeable state head_ref head_sha; do
+            [[ -z "$pr_num" ]] && continue
+            action=""
+            if [[ "$is_draft" == "true" ]]; then
+              skipped_draft=$((skipped_draft + 1))
+              action="skipped (draft)"
+            elif [[ "$is_fork" == "true" ]]; then
+              skipped_fork=$((skipped_fork + 1))
+              action="skipped (cross-repo fork)"
+            elif [[ "$mergeable" == "CONFLICTING" || "$state" == "DIRTY" ]]; then
+              skipped_conflict=$((skipped_conflict + 1))
+              action="skipped (conflicting)"
+            elif [[ "$mergeable" == "MERGEABLE" && "$state" == "BEHIND" ]]; then
+              if err_out="$(gh api -X PUT "repos/${REPO}/pulls/${pr_num}/update-branch" \
+                -f "expected_head_sha=${head_sha}" 2>&1 >/dev/null)"; then
+                updated=$((updated + 1))
+                action="updated via native update-branch"
+              else
+                skipped_race=$((skipped_race + 1))
+                echo "::notice::PR #${pr_num} (${head_ref}) update-branch skipped: ${err_out}"
+                action="skipped (update-branch rejected)"
+              fi
+            else
+              skipped_other=$((skipped_other + 1))
+              action="skipped (${state})"
+            fi
+            echo "| #${pr_num} | \`${head_ref}\` | \`${mergeable}\` | \`${state}\` | ${action} |" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.[] | [.number, .isDraft, .isCrossRepository, .mergeable, .mergeStateStatus, .headRefName, .headRefOid] | @tsv' <<< "$prs_json")
+
+          echo "PR_AUTO_UPDATE_OK=1 updated=${updated} skipped_conflict=${skipped_conflict} skipped_draft=${skipped_draft} skipped_fork=${skipped_fork} skipped_race=${skipped_race} skipped_other=${skipped_other}"

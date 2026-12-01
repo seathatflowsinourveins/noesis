@@ -29,7 +29,7 @@
         "require_extra_approval_for_unattributed_changes": true,
         "require_last_push_approval": false,
         "required_approving_review_count": 0,
-        "required_review_thread_resolution": false,
+        "required_review_thread_resolution": true,
         "required_reviewers": []
       },
       "type": "pull_request"
@@ -40,6 +40,10 @@
         "required_status_checks": [
           {
             "context": "Quality, AST, Formal Risk & Manifest Gate",
+            "integration_id": 15368
+          },
+          {
+            "context": "Lockfile No-Downgrade & Compose Config Proof",
             "integration_id": 15368
           },
           {

@@ -129,6 +129,8 @@ workflow-manifest *args:
 [unix]
 test *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    unset INSPECT_LOG_DIR
+    export TMPDIR=/tmp
     renice -n 5 $$ >/dev/null 2>&1 || true
     if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     {{uv_run}} pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q {{pytest_cache_flag}} "$@"
@@ -141,6 +143,7 @@ test *args:
 test *args:
     $ErrorActionPreference = 'Stop'
     foreach ($name in '{{pytest_thread_vars}}'.Split(' ')) { Set-Item "Env:$name" 1 }
+    Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue
     $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
     {{uv_run}} pytest -n auto --maxprocesses=$maxProcesses --dist worksteal -q @args
     exit $LASTEXITCODE
@@ -151,6 +154,8 @@ test *args:
 [unix]
 test-report *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    unset INSPECT_LOG_DIR
+    export TMPDIR=/tmp
     renice -n 5 $$ >/dev/null 2>&1 || true
     if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
@@ -175,6 +180,7 @@ test-report *args:
 test-report *args:
     $ErrorActionPreference = 'Stop'
     foreach ($name in '{{pytest_thread_vars}}'.Split(' ')) { Set-Item "Env:$name" 1 }
+    Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue
     $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
     $dataRoot = if ($env:TIER0_DATA_ROOT) { $env:TIER0_DATA_ROOT } else { 'Z:\sota-data' }
     $reportRoot = Join-Path $dataRoot 'manifests\test-reports'

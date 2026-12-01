@@ -32,6 +32,7 @@ RULESET_SNAPSHOT = REPO_ROOT / ".github" / "rulesets" / "protect-main.json"
 REQUIRED_CHECKS = frozenset(
     {
         "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
         "Secret Scan (gitleaks)",
         "Filesystem Vulnerability Scan (Trivy)",
         "Workflow Security Audit (zizmor)",
@@ -55,15 +56,13 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
     ("release.yml", "draft-release"): frozenset({"contents"}),
     ("multi-model-sota.yml", "claude-omniroute-or-anthropic-banked"): frozenset({"id-token"}),
     ("dependabot-auto-merge.yml", "enable-auto-merge"): frozenset({"contents", "pull-requests"}),
+    ("pr-auto-update.yml", "update-behind-prs"): frozenset({"contents", "pull-requests"}),
     ("release.yml", "attest"): frozenset({"id-token", "attestations"}),
 }
-# (workflow file, job id, step name) -> the only step conditional a required job may carry.
-# `!cancelled()` runs the step whenever the default `success()` would, and also after a failure,
-# so it can never skip a step that would otherwise run.
+# (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
+# gate job) may carry. `!cancelled()` runs whenever `success()` would, and also after a failure.
 REQUIRED_JOB_STEP_CONDITIONS: dict[tuple[str, str, str], str] = {
-    ("ci.yml", "sota-quality-and-safety-gate", "Upload JUnit XML test report"): (
-        "${{ !cancelled() }}"
-    ),
+    ("ci.yml", "pytest-and-evals", "Upload JUnit XML test report"): "${{ !cancelled() }}",
 }
 
 
@@ -98,6 +97,7 @@ def test_ruleset_snapshot_states_the_landing_decision() -> None:
     reviews = rules["pull_request"]
     assert reviews["required_approving_review_count"] == 0
     assert reviews["require_code_owner_review"] is False
+    assert reviews["required_review_thread_resolution"] is True
     checks = rules["required_status_checks"]
     assert checks["strict_required_status_checks_policy"] is True
     assert checks["do_not_enforce_on_create"] is False
@@ -106,6 +106,21 @@ def test_ruleset_snapshot_states_the_landing_decision() -> None:
     assert {check["integration_id"] for check in checks["required_status_checks"]} == {
         GITHUB_ACTIONS_APP_ID
     }
+
+
+def _needed_job_ids(jobs: dict[str, Any], root_job_id: str) -> set[str]:
+    seen: set[str] = set()
+    stack = [root_job_id]
+    while stack:
+        jid = stack.pop()
+        if jid in seen:
+            continue
+        seen.add(jid)
+        needs = jobs[jid].get("needs", [])
+        if isinstance(needs, str):
+            needs = [needs]
+        stack.extend(str(n) for n in needs)
+    return seen
 
 
 def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
@@ -127,16 +142,35 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             sorted(pull_request),
         )
         assert "main" in pull_request.get("branches", ["main"]), file_name
-        job = workflows[file_name]["jobs"][job_id]
-        assert not {"if", "needs", "strategy", "continue-on-error"} & set(job), (
-            context,
-            sorted(job),
-        )
-        for index, step in enumerate(job.get("steps", [])):
-            step_name = str(step.get("name", f"steps[{index}]"))
-            assert "continue-on-error" not in step, (file_name, job_id, step_name)
-            if "if" in step:
-                step_conditions[(file_name, job_id, step_name)] = step["if"]
+        wf_jobs = workflows[file_name]["jobs"]
+        job = wf_jobs[job_id]
+        if (file_name, job_id) == ("ci.yml", "sota-quality-and-safety-gate"):
+            assert job.get("if") == "always()"
+            assert set(job.get("needs", [])) == {
+                "change-scope",
+                "fast-quality-gate",
+                "pytest-and-evals",
+            }
+            assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
+        elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
+            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert not {"needs", "strategy", "continue-on-error"} & set(job), (
+                context,
+                sorted(job),
+            )
+        else:
+            assert not {"if", "needs", "strategy", "continue-on-error"} & set(job), (
+                context,
+                sorted(job),
+            )
+        for dep_id in sorted(_needed_job_ids(wf_jobs, job_id)):
+            dep_job = wf_jobs[dep_id]
+            assert not {"strategy", "continue-on-error"} & set(dep_job), (file_name, dep_id)
+            for index, step in enumerate(dep_job.get("steps", [])):
+                step_name = str(step.get("name", f"steps[{index}]"))
+                assert "continue-on-error" not in step, (file_name, dep_id, step_name)
+                if "if" in step:
+                    step_conditions[(file_name, dep_id, step_name)] = step["if"]
     assert step_conditions == REQUIRED_JOB_STEP_CONDITIONS
 
 
@@ -217,8 +251,9 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     win_flags = "-n auto --maxprocesses=$maxProcesses --dist worksteal"
     win_cap = "if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }"
 
-    gate = _load_workflows()["ci.yml"]["jobs"]["sota-quality-and-safety-gate"]
-    (pytest_step,) = [s for s in gate["steps"] if "pytest " in s.get("run", "")]
+    pytest_job = _load_workflows()["ci.yml"]["jobs"]["pytest-and-evals"]
+    (pytest_step,) = [s for s in pytest_job["steps"] if "pytest " in s.get("run", "")]
+    assert "env -u INSPECT_LOG_DIR TMPDIR=/tmp" in pytest_step["run"]
     assert f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
     assert all(pytest_step["env"][name] == "1" for name in thread_vars)
 
@@ -234,12 +269,15 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
             assert argv in body and "{{args}}" not in body
             if unix:
                 assert 'for name in {{pytest_thread_vars}}; do export "$name=1"; done' in body
+                assert "unset INSPECT_LOG_DIR" in body
+                assert "export TMPDIR=/tmp" in body
             else:
                 assert win_cap in body
                 assert (
                     """'{{pytest_thread_vars}}'.Split(' ')""" in body
                     and 'Set-Item "Env:$name" 1' in body
                 )
+                assert "Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue" in body
 
         deps = f"[{platform}]\ncheck-fast *args: fmt-check lint typecheck ast z3\n"
         assert deps in just and "[parallel]" in just.split(deps)[0].rsplit("\n\n", 1)[-1]
@@ -250,6 +288,7 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     scripts = REPO_ROOT / "scripts"
     check_sh = (scripts / "check.sh").read_text(encoding="utf-8")
     release = (scripts / "live_release.sh").read_text(encoding="utf-8")
+    assert "unset INSPECT_LOG_DIR" in check_sh and "export TMPDIR=/tmp" in check_sh
     assert (
         f'gate pytest uv run --no-sync pytest {unix_flags} -q -p no:cacheprovider "$@"' in release
     )
@@ -259,13 +298,18 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
         assert {f"{name}=1" for name in thread_vars} <= set(" ".join(exports).split())
     check_ps1 = (scripts / "check.ps1").read_text(encoding="utf-8")
     setup, _ = check_ps1.split(f'"pytest.exe") {win_flags}', 1)
+    assert "Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue" in setup
     assert win_cap in setup and all(f'$env:{name} = "1"' in setup for name in thread_vars)
 
+    precommit = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    assert "no-tracked-inspect-eval-logs" in precommit
 
-def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
-    steps = _load_workflows()["ci.yml"]["jobs"]["sota-quality-and-safety-gate"]["steps"]
-    runs = [s.get("run", "") for s in steps]
-    (static,) = [run for run in runs if "ruff check ." in run]
+
+def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
+    ci_jobs = _load_workflows()["ci.yml"]["jobs"]
+    fast_steps = ci_jobs["fast-quality-gate"]["steps"]
+    fast_runs = [s.get("run", "") for s in fast_steps]
+    (static,) = [run for run in fast_runs if "ruff check ." in run]
     commands = [
         *(
             f"uv run --no-sync {cmd}"
@@ -287,15 +331,21 @@ def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
         f"gate {cmd}" for cmd in commands
     }
     assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
-    downstream = "\n".join(runs[runs.index(static) + 1 :])
+    assert "zensical build --clean --strict" in "\n".join(fast_runs[fast_runs.index(static) + 1 :])
+
+    pytest_job = ci_jobs["pytest-and-evals"]
+    assert pytest_job["needs"] == ["change-scope"]
+    assert pytest_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+    pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
+        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
         "pytest ",
-        "zensical build --clean --strict",
+        "scripts/sync_manifest.py --check",
         "verify_inspect_safety_suite",
         "crosshair check",
         "caddy validate",
     ):
-        assert cmd in downstream
+        assert cmd in pytest_runs
 
     if os.name != "nt":
         bash = shutil.which("bash")
@@ -312,6 +362,87 @@ def test_ci_static_gates_are_parallel_and_fail_closed() -> None:
                 text=True,
             )
             assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+
+        # Exercise change-scope docs-only detector fail-closed across PR & non-PR cases.
+        (detect_step,) = [s for s in ci_jobs["change-scope"]["steps"] if s.get("id") == "detect"]
+        detect_script = str(detect_step["run"])
+        for event_name, files_list, expected_docs_only in (
+            (
+                "pull_request",
+                "docs/index.md\nREADME.md\nzensical.toml\n.github/pull_request_template.md",
+                "true",
+            ),
+            ("pull_request", "docs/adr/ADR-0042.md", "true"),
+            ("pull_request", "docs/index.md\nsrc/tier0_sota/engine.py", "false"),
+            ("pull_request", "AGENTS.md", "false"),
+            ("pull_request", ".claude/skills/vcp-screener/SKILL.md", "false"),
+            ("pull_request", "", "false"),
+            ("push", "docs/index.md", "false"),
+            ("merge_group", "docs/index.md", "false"),
+        ):
+            gh_out = tmp_path / f"gh_out_{event_name}_{expected_docs_only}.txt"
+            gh_out.write_text("", encoding="utf-8")
+            git_stub = (
+                'git() { printf "%s" "$FAKE_FILES"; '
+                '[[ -n "$FAKE_FILES" ]] && printf "\\n" || true; }\n'
+            )
+            proc = subprocess.run(
+                [bash, "-c", git_stub + detect_script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "EVENT_NAME": event_name,
+                    "BASE_SHA": "a" * 40 if event_name == "pull_request" else "",
+                    "FAKE_FILES": files_list,
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            out_lines = dict(
+                line.split("=", 1)
+                for line in gh_out.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            assert out_lines["docs_only"] == expected_docs_only, (event_name, files_list, out_lines)
+
+        # Exercise the final unconditional aggregator gate fail-closed across result combinations.
+        (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
+        agg_script = str(agg_step["run"])
+        summary_file = tmp_path / "ci_gate_summary.md"
+        for scope_r, docs_only, fast_r, pytest_r, expected_rc in (
+            ("success", "false", "success", "success", 0),
+            ("success", "true", "success", "skipped", 0),
+            ("success", "false", "success", "skipped", 1),
+            ("success", "false", "failure", "success", 1),
+            ("success", "false", "success", "failure", 1),
+            ("success", "false", "success", "cancelled", 1),
+            ("failure", "false", "success", "skipped", 1),
+            ("success", "true", "failure", "skipped", 1),
+        ):
+            summary_file.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                [bash, "-c", agg_script],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "SCOPE_RESULT": scope_r,
+                    "DOCS_ONLY": docs_only,
+                    "CHANGED_COUNT": "2",
+                    "FAST_RESULT": fast_r,
+                    "PYTEST_RESULT": pytest_r,
+                    "GITHUB_STEP_SUMMARY": str(summary_file),
+                },
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == expected_rc, (
+                scope_r,
+                docs_only,
+                fast_r,
+                pytest_r,
+                proc.stdout,
+                proc.stderr,
+            )
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
@@ -551,16 +682,19 @@ def test_dependabot_covers_every_pinned_ecosystem() -> None:
     assert set(docker_groups[0]["patterns"]) == {"ghcr.io/astral-sh/uv"}
     for group in docker_groups[1:]:
         assert "ghcr.io/astral-sh/uv" in set(group.get("exclude-patterns", [])), group
-    # The auto-merge group must name exactly the actions that the four required jobs run.
+    # The auto-merge group must name exactly the actions that the required checks (and their
+    # upstream gate jobs) run.
     workflows = _load_workflows()
-    required_workflow_actions = {
-        str(step["uses"]).split("@", 1)[0]
-        for file_name in ("ci.yml", "security.yml")
-        for job_id, job in workflows[file_name]["jobs"].items()
-        if str(job.get("name", job_id)) in REQUIRED_CHECKS
-        for step in job.get("steps", [])
-        if "uses" in step
-    }
+    required_workflow_actions: set[str] = set()
+    for file_name in ("ci.yml", "security.yml"):
+        wf_jobs = workflows[file_name]["jobs"]
+        for job_id, job in wf_jobs.items():
+            if str(job.get("name", job_id)) not in REQUIRED_CHECKS:
+                continue
+            for dep_id in _needed_job_ids(wf_jobs, job_id):
+                for step in wf_jobs[dep_id].get("steps", []):
+                    if "uses" in step:
+                        required_workflow_actions.add(str(step["uses"]).split("@", 1)[0])
     (actions,) = [u for u in updates if u["package-ecosystem"] == "github-actions"]
     assert next(iter(actions["groups"])) == "actions-in-required-checks"
     assert (
@@ -971,10 +1105,10 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     win_body = _extract_just_os_recipe(just_text, "lock-proof", "windows")
     unix_py = _extract_pyeof_heredoc(unix_body)
 
-    # Verify non-required read-only CI job in ci.yml runs the exact same no-downgrade script.
+    # Verify required read-only CI job in ci.yml runs the exact same no-downgrade script.
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
-    assert pr_job["name"] not in REQUIRED_CHECKS
+    assert pr_job["name"] in REQUIRED_CHECKS
     assert pr_job["if"] == "github.event_name == 'pull_request'"
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
@@ -2278,3 +2412,141 @@ def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
         )
         assert res.returncode == 2
         assert msg in res.stderr
+
+
+def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path: Path) -> None:
+    """pr-auto-update.yml uses native update-branch API, skips conflicts, never force-pushes."""
+    wf_path = WORKFLOWS_DIR / "pr-auto-update.yml"
+    raw = wf_path.read_text(encoding="utf-8")
+    doc = _load_workflows()["pr-auto-update.yml"]
+    triggers = _triggers(doc)
+    assert set(triggers) == {"push", "workflow_dispatch"}
+    assert triggers["push"]["branches"] == ["main"]
+    assert doc["permissions"] == {}
+    assert "--force" not in raw and "git push" not in raw
+
+    (job_id,) = doc["jobs"]
+    assert job_id == "update-behind-prs"
+    job = doc["jobs"][job_id]
+    assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
+    assert job["if"] == "github.repository == 'seathatflowsinourveins/noesis'"
+    assert len(job["steps"]) == 2
+    harden, update_step = job["steps"]
+    assert str(harden["uses"]).startswith("step-security/harden-runner@")
+    assert "if" not in harden
+    assert update_step["env"] == {
+        "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "REPO": "${{ github.repository }}",
+    }
+    script = str(update_step["run"])
+    assert "gh api -X PUT" in script
+    assert "/pulls/${pr_num}/update-branch" in script
+    assert "expected_head_sha=${head_sha}" in script
+
+    if os.name == "nt":
+        return
+
+    bash_exe = shutil.which("bash")
+    jq_exe = shutil.which("jq")
+    assert bash_exe is not None
+    script_file = tmp_path / "pr_auto_update.sh"
+    script_file.write_text("#!/usr/bin/env bash\n" + script + "\n", encoding="utf-8")
+    syn = subprocess.run([bash_exe, "-n", str(script_file)], capture_output=True, text=True)
+    assert syn.returncode == 0, syn.stderr
+    sc = shutil.which("shellcheck")
+    if sc is not None:
+        sc_proc = subprocess.run([sc, str(script_file)], capture_output=True, text=True)
+        assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
+
+    if jq_exe is None:
+        return
+
+    calls_log = tmp_path / "gh_calls.log"
+    summary_md = tmp_path / "summary.md"
+    fake_prs = json.dumps(
+        [
+            {
+                "number": 101,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": "feat/clean-behind",
+                "headRefOid": "1" * 40,
+            },
+            {
+                "number": 102,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "CONFLICTING",
+                "mergeStateStatus": "DIRTY",
+                "headRefName": "feat/conflicting",
+                "headRefOid": "2" * 40,
+            },
+            {
+                "number": 103,
+                "isDraft": True,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": "feat/draft",
+                "headRefOid": "3" * 40,
+            },
+            {
+                "number": 104,
+                "isDraft": False,
+                "isCrossRepository": True,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "BEHIND",
+                "headRefName": "fork/behind",
+                "headRefOid": "4" * 40,
+            },
+            {
+                "number": 105,
+                "isDraft": False,
+                "isCrossRepository": False,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefName": "feat/up-to-date",
+                "headRefOid": "5" * 40,
+            },
+        ]
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "pr" && "${2:-}" == "list" ]]; then\n'
+        '  printf "%s\\n" "$FAKE_PRS"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'printf "%s\\n" "$*" >> "{calls_log}"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+    proc = subprocess.run(
+        [bash_exe, str(script_file)],
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "REPO": "seathatflowsinourveins/noesis",
+            "GH_TOKEN": "stub",
+            "FAKE_PRS": fake_prs,
+            "GITHUB_STEP_SUMMARY": str(summary_md),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (
+        "PR_AUTO_UPDATE_OK=1 updated=1 skipped_conflict=1 skipped_draft=1 "
+        "skipped_fork=1 skipped_race=0 skipped_other=1"
+    ) in proc.stdout
+    calls = calls_log.read_text(encoding="utf-8").splitlines()
+    expected_put = (
+        "api -X PUT repos/seathatflowsinourveins/noesis/pulls/101/update-branch "
+        f"-f expected_head_sha={'1' * 40}"
+    )
+    assert calls == [expected_put]
