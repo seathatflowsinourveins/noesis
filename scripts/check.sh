@@ -6,6 +6,21 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 cd "$REPO_ROOT"
 export PYTHONDONTWRITEBYTECODE=1
 
+norm_path() {
+  local p="$1"
+  [[ -n "$p" ]] || return 0
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$p" 2>/dev/null && return 0
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    readlink -m -- "$p" 2>/dev/null && return 0
+  fi
+  if [[ -d "$p" ]]; then
+    (cd -- "$p" 2>/dev/null && pwd -P) && return 0
+  fi
+  printf '%s\n' "${p%/}"
+}
+
 venv_is_complete_posix() {
   local dir="$1"
   local tool
@@ -28,55 +43,141 @@ venv_is_complete_windows() {
   return 0
 }
 
+sanitize_linux_uv_env() {
+  local repo_real="$1"
+  local raw_env="$2"
+  local home_real="$3"
+  [[ -n "$raw_env" ]] || return 0
+
+  local norm_env
+  norm_env="$(norm_path "$raw_env")"
+  [[ -n "$norm_env" ]] || return 0
+
+  local is_prod=0
+  if [[ "$repo_real" == "/mnt/z/noesis" || ( -n "$home_real" && "$repo_real" == "${home_real}/noesis" ) ]]; then
+    is_prod=1
+  fi
+  if [[ "$is_prod" -eq 1 ]]; then
+    printf '%s\n' "$norm_env"
+    return 0
+  fi
+
+  local prod_home="${home_real:+${home_real}/noesis/.venv}"
+  local cache_root="${home_real:+${home_real}/.cache/noesis-venvs}"
+  if [[ -n "$prod_home" && "$norm_env" == "$prod_home" ]]; then
+    return 0
+  fi
+  if [[ "$norm_env" == "/mnt/z/noesis/.venv" ]]; then
+    return 0
+  fi
+  if [[ -n "$cache_root" && "$norm_env" == "${cache_root}/"* ]]; then
+    return 0
+  fi
+  if [[ "$norm_env" == */.venv ]]; then
+    local env_parent="${norm_env%/.venv}"
+    if [[ "$env_parent" != "$repo_real" ]]; then
+      if [[ -e "${env_parent}/.git" || "$env_parent" == */workspaces/noesis/* || "$env_parent" == "/mnt/z/noesis" || ( -n "$home_real" && "$env_parent" == "${home_real}/noesis" ) ]]; then
+        return 0
+      fi
+    fi
+  fi
+  printf '%s\n' "$norm_env"
+}
+
 OS_NAME="$(uname -s 2>/dev/null || true)"
+REPO_REAL="$(norm_path "$REPO_ROOT")"
+HOME_REAL="$(norm_path "${HOME:-}")"
 RESOLVED_VENV=""
+SAFE_LINUX_ENV=""
 if [[ "$OS_NAME" == "Linux" ]]; then
+  SAFE_LINUX_ENV="$(sanitize_linux_uv_env "$REPO_REAL" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME_REAL")"
   if [[ -f "${SCRIPT_DIR}/bootstrap_env.sh" ]]; then
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/bootstrap_env.sh"
-    RESOLVED_VENV="$(resolve_wsl_uv_project_env "$REPO_ROOT" "${UV_PROJECT_ENVIRONMENT:-}" "${HOME:-}")"
-  elif [[ "$REPO_ROOT" == "/mnt/z/noesis" || "$REPO_ROOT" == "${HOME:-}/noesis" ]]; then
-    RESOLVED_VENV="${HOME:-}/noesis/.venv"
+    RESOLVED_VENV="$(resolve_wsl_uv_project_env "$REPO_REAL" "$SAFE_LINUX_ENV" "${HOME:-}")"
+    RESOLVED_VENV="$(norm_path "$RESOLVED_VENV")"
+  elif [[ "$REPO_REAL" == "/mnt/z/noesis" || ( -n "$HOME_REAL" && "$REPO_REAL" == "${HOME_REAL}/noesis" ) ]]; then
+    RESOLVED_VENV="${HOME_REAL}/noesis/.venv"
   fi
 fi
 
-CANDIDATES=()
-if [[ -n "$RESOLVED_VENV" ]]; then
-  CANDIDATES+=("$RESOLVED_VENV")
-fi
-if [[ "$REPO_ROOT/.venv" != "$RESOLVED_VENV" ]]; then
-  CANDIDATES+=("$REPO_ROOT/.venv")
-fi
-if [[ "$OS_NAME" != "Linux" && -n "${UV_PROJECT_ENVIRONMENT:-}" ]]; then
-  if [[ "$UV_PROJECT_ENVIRONMENT" != "$RESOLVED_VENV" && "$UV_PROJECT_ENVIRONMENT" != "$REPO_ROOT/.venv" ]]; then
-    CANDIDATES+=("$UV_PROJECT_ENVIRONMENT")
-  fi
-fi
+IS_WIN_BASH=0
+case "$OS_NAME" in
+  MINGW*|MSYS*|CYGWIN*) IS_WIN_BASH=1 ;;
+esac
 
 PY=""
 BIN_DIR=""
 VENV_DIR=""
 TOOL_EXT=""
-for cand in "${CANDIDATES[@]}"; do
-  if [[ -n "$cand" ]] && venv_is_complete_posix "$cand"; then
-    VENV_DIR="$cand"
-    BIN_DIR="$cand/bin"
-    PY="$BIN_DIR/python"
-    TOOL_EXT=""
-    break
+
+if [[ "$IS_WIN_BASH" -eq 1 ]]; then
+  WIN_CANDIDATES=()
+  for raw_ext in "${UV_PROJECT_ENVIRONMENT:-}" "${VIRTUAL_ENV:-}"; do
+    if [[ -n "$raw_ext" ]]; then
+      norm_ext="$(norm_path "$raw_ext")"
+      if [[ -n "$norm_ext" && "$norm_ext" != "${REPO_REAL}/.venv" ]]; then
+        WIN_CANDIDATES+=("$norm_ext")
+      fi
+    fi
+  done
+  WIN_CANDIDATES+=("${REPO_REAL}/.venv")
+  for cand in "${WIN_CANDIDATES[@]}"; do
+    if [[ -n "$cand" ]] && venv_is_complete_windows "$cand"; then
+      VENV_DIR="$cand"
+      BIN_DIR="${cand}/Scripts"
+      PY="${BIN_DIR}/python.exe"
+      TOOL_EXT=".exe"
+      break
+    elif [[ -n "$cand" ]] && venv_is_complete_posix "$cand"; then
+      VENV_DIR="$cand"
+      BIN_DIR="${cand}/bin"
+      PY="${BIN_DIR}/python"
+      TOOL_EXT=""
+      break
+    fi
+  done
+else
+  CANDIDATES=()
+  if [[ -n "$RESOLVED_VENV" ]]; then
+    CANDIDATES+=("$RESOLVED_VENV")
   fi
-done
-if [[ -z "$PY" ]] && venv_is_complete_windows "$REPO_ROOT/.venv"; then
-  VENV_DIR="$REPO_ROOT/.venv"
-  BIN_DIR="$REPO_ROOT/.venv/Scripts"
-  PY="$BIN_DIR/python.exe"
-  TOOL_EXT=".exe"
+  if [[ "${REPO_REAL}/.venv" != "$RESOLVED_VENV" ]]; then
+    CANDIDATES+=("${REPO_REAL}/.venv")
+  fi
+  if [[ "$OS_NAME" != "Linux" && -n "${UV_PROJECT_ENVIRONMENT:-}" ]]; then
+    norm_ext="$(norm_path "$UV_PROJECT_ENVIRONMENT")"
+    if [[ -n "$norm_ext" && "$norm_ext" != "$RESOLVED_VENV" && "$norm_ext" != "${REPO_REAL}/.venv" ]]; then
+      CANDIDATES+=("$norm_ext")
+    fi
+  fi
+  for cand in "${CANDIDATES[@]}"; do
+    if [[ -n "$cand" ]] && venv_is_complete_posix "$cand"; then
+      VENV_DIR="$cand"
+      BIN_DIR="${cand}/bin"
+      PY="${BIN_DIR}/python"
+      TOOL_EXT=""
+      break
+    fi
+  done
+  if [[ -z "$PY" ]]; then
+    for cand in "${CANDIDATES[@]}"; do
+      if [[ -n "$cand" ]] && venv_is_complete_windows "$cand"; then
+        VENV_DIR="$cand"
+        BIN_DIR="${cand}/Scripts"
+        PY="${BIN_DIR}/python.exe"
+        TOOL_EXT=".exe"
+        break
+      fi
+    done
+  fi
 fi
+
 if [[ -z "$PY" ]]; then
   echo "Expected complete environment (python, pytest, ruff, ty, deptry, ast-grep, zensical) missing under ${RESOLVED_VENV:-$REPO_ROOT/.venv}; run: bash scripts/bootstrap_env.sh" >&2
   exit 1
 fi
-export PATH="$BIN_DIR:$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
+export PATH="${BIN_DIR}:${HOME}/.local/share/mise/shims:${HOME}/.local/bin:${PATH}"
 export VIRTUAL_ENV="$VENV_DIR"
 export UV_PROJECT_ENVIRONMENT="$VENV_DIR"
 RUFF_BIN="${BIN_DIR}/ruff${TOOL_EXT}"
@@ -84,6 +185,20 @@ TY_BIN="${BIN_DIR}/ty${TOOL_EXT}"
 DEPTRY_BIN="${BIN_DIR}/deptry${TOOL_EXT}"
 AST_GREP_BIN="${BIN_DIR}/ast-grep${TOOL_EXT}"
 ZENSICAL_BIN="${BIN_DIR}/zensical${TOOL_EXT}"
+TY_PYTHON="$PY"
+if [[ "$TOOL_EXT" == ".exe" ]]; then
+  if [[ "$PY" == "${REPO_REAL}/"* ]]; then
+    TY_PYTHON="${PY#"${REPO_REAL}"/}"
+  elif command -v cygpath >/dev/null 2>&1; then
+    if translated="$(cygpath -w "$PY" 2>/dev/null)" && [[ -n "$translated" ]]; then
+      TY_PYTHON="$translated"
+    fi
+  elif command -v wslpath >/dev/null 2>&1; then
+    if translated="$(wslpath -w "$PY" 2>/dev/null)" && [[ -n "$translated" ]]; then
+      TY_PYTHON="$translated"
+    fi
+  fi
+fi
 AST_THREADS="${TIER0_AST_THREADS:-${RAYON_NUM_THREADS:-6}}"
 
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/noesis"
@@ -161,7 +276,7 @@ run_gate_bg() {
 
 run_gate_bg "ruff-format" "$RUFF_BIN" format --check src tests scripts evals
 run_gate_bg "ruff-check" "$RUFF_BIN" check .
-run_gate_bg "ty-check" "$TY_BIN" check --python "$PY"
+run_gate_bg "ty-check" "$TY_BIN" check --python "$TY_PYTHON"
 run_gate_bg "deptry" "$DEPTRY_BIN" .
 run_gate_bg "ast-grep" "$AST_GREP_BIN" scan --config sgconfig.yml --threads "$AST_THREADS"
 run_gate_bg "manifest-check" "$PY" scripts/sync_manifest.py --check

@@ -3227,10 +3227,11 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
     check_sh = check_sh_path.read_text(encoding="utf-8")
     for token in (
         'source "${SCRIPT_DIR}/bootstrap_env.sh"',
-        'resolve_wsl_uv_project_env "$REPO_ROOT" "${UV_PROJECT_ENVIRONMENT:-}" "${HOME:-}"',
-        "$HOME/.local/share/mise/shims:$HOME/.local/bin",
+        'resolve_wsl_uv_project_env "$REPO_REAL" "$SAFE_LINUX_ENV" "${HOME:-}"',
+        "${HOME}/.local/share/mise/shims:${HOME}/.local/bin",
         'AST_THREADS="${TIER0_AST_THREADS:-${RAYON_NUM_THREADS:-6}}"',
         '"$AST_GREP_BIN" scan --config sgconfig.yml --threads "$AST_THREADS"',
+        '"$TY_BIN" check --python "$TY_PYTHON"',
         '"$PY" -m pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}"',
         "env GOMAXPROCS=1 gitleaks detect",
         "NUMBA_NUM_THREADS=1",
@@ -3595,3 +3596,178 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
             res_sim_win.stdout.strip()
             == f"SIMWIN-ast-grep:scan --config sgconfig.yml --threads {expected_threads}"
         )
+
+    # 5. Round-2 P2 #1: Canonicalize paths & block dot-alias prod venv and sibling checkout .venv
+    #    while preserving intentional external custom overrides (including spaces).
+    sibling_ws_venv = case_missing / "workspaces" / "noesis" / "parent-local" / ".venv"
+    sibling_git_root = case_missing / "sibling-checkout"
+    sibling_git_root.mkdir(parents=True, exist_ok=True)
+    (sibling_git_root / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+    sibling_git_venv = sibling_git_root / ".venv"
+    _make_complete_posix_venv(sibling_ws_venv, "SIBLING-WS", log_file=log_missing)
+    _make_complete_posix_venv(sibling_git_venv, "SIBLING-GIT", log_file=log_missing)
+
+    for forbidden_env_val in (
+        f"{home_missing}/noesis/./.venv",
+        str(sibling_ws_venv),
+        str(sibling_git_venv),
+    ):
+        alias_env = {
+            "HOME": str(home_missing),
+            "UV_PROJECT_ENVIRONMENT": forbidden_env_val,
+            "VIRTUAL_ENV": forbidden_env_val,
+            "PATH": f"{guard_bin}:/usr/bin:/bin",
+        }
+        res_chk_alias = subprocess.run(
+            [bash_exe, str(wt_missing / "scripts" / "check.sh")],
+            cwd=str(wt_missing),
+            env=alias_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_chk_alias.returncode != 0, forbidden_env_val
+        for hook_id in ("ty", "ast-grep"):
+            res_hk_alias = subprocess.run(
+                [bash_exe, "-c", _hook_cmd(hook_id)],
+                cwd=str(wt_missing),
+                env=alias_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_hk_alias.returncode != 0, (hook_id, forbidden_env_val)
+    assert not log_missing.exists(), (
+        f"Dot-alias/sibling leaked execution: {log_missing.read_text(encoding='utf-8')}"
+    )
+
+    custom_spaced_linux = case_missing / "custom override with spaces"
+    log_custom_linux = case_missing / "custom_linux.log"
+    _make_complete_posix_venv(custom_spaced_linux, "CUSTOM", log_file=log_custom_linux)
+    custom_linux_env = {
+        "HOME": str(home_missing),
+        "UV_PROJECT_ENVIRONMENT": str(custom_spaced_linux),
+        "PATH": "/usr/bin:/bin",
+    }
+    res_chk_custom = subprocess.run(
+        [bash_exe, str(wt_missing / "scripts" / "check.sh")],
+        cwd=str(wt_missing),
+        env=custom_linux_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_chk_custom.returncode == 0, res_chk_custom.stdout + res_chk_custom.stderr
+    for hook_id in ("ty", "ast-grep"):
+        res_hk_custom = subprocess.run(
+            [bash_exe, "-c", _hook_cmd(hook_id)],
+            cwd=str(wt_missing),
+            env=custom_linux_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_hk_custom.returncode == 0, res_hk_custom.stderr
+        assert res_hk_custom.stdout.strip().startswith(f"CUSTOM-{hook_id}:")
+
+    # 6. Round-2 P2 #2: Translate Windows --python path when WSL check.sh invokes ty.exe.
+    def _make_complete_windows_venv(venv_dir: Path, tag: str, log_file: Path | None = None) -> None:
+        for tool in ("python", "pytest", "ruff", "ty", "deptry", "ast-grep", "zensical"):
+            _make_stub(venv_dir / "Scripts" / f"{tool}.exe", f"{tag}-{tool}", log_file=log_file)
+
+    case_wsl_pe = tmp_path / "case_wsl_pe"
+    home_wsl_pe = case_wsl_pe / "home"
+    wt_wsl_pe = case_wsl_pe / "wt"
+    log_wsl_pe = case_wsl_pe / "calls.log"
+    _prepare_check_repo(wt_wsl_pe, "/mnt/z/workspaces/noesis/child-wsl-pe")
+    _make_complete_windows_venv(wt_wsl_pe / ".venv", "WSLPE", log_file=log_wsl_pe)
+    res_wsl_pe = subprocess.run(
+        [bash_exe, str(wt_wsl_pe / "scripts" / "check.sh")],
+        cwd=str(wt_wsl_pe),
+        env={"HOME": str(home_wsl_pe), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_wsl_pe.returncode == 0, res_wsl_pe.stdout + res_wsl_pe.stderr
+    wsl_pe_calls = log_wsl_pe.read_text(encoding="utf-8").splitlines()
+    ty_pe_lines = [line for line in wsl_pe_calls if line.startswith("WSLPE-ty:")]
+    assert ty_pe_lines == ["WSLPE-ty:check --python .venv/Scripts/python.exe"], ty_pe_lines
+    assert all("/mnt/" not in line for line in ty_pe_lines)
+
+    # 7. Round-2 P2 #3: On MINGW/MSYS, honor explicit external Windows venv (with spaces)
+    #    BEFORE failing on a partial local .venv/Scripts.
+    case_mingw = tmp_path / "case_mingw_ext"
+    home_mingw = case_mingw / "home"
+    wt_mingw = case_mingw / "wt"
+    log_mingw = case_mingw / "calls.log"
+    _prepare_check_repo(wt_mingw, "/mnt/z/workspaces/noesis/child-mingw")
+    partial_local_scripts = wt_mingw / ".venv" / "Scripts"
+    partial_local_scripts.mkdir(parents=True, exist_ok=True)
+    mingw_keep = partial_local_scripts / "keep.txt"
+    mingw_keep.write_text("preserve-partial\n", encoding="utf-8")
+
+    ext_win_venv = case_mingw / "custom win venv with spaces"
+    _make_complete_windows_venv(ext_win_venv, "EXTWIN", log_file=log_mingw)
+
+    mingw_bin = case_mingw / "mingw_bin"
+    mingw_bin.mkdir(parents=True, exist_ok=True)
+    (mingw_bin / "uname").write_text(
+        "#!/usr/bin/env bash\necho MINGW64_NT-10.0\n", encoding="utf-8"
+    )
+    (mingw_bin / "uname").chmod(0o755)
+    (mingw_bin / "cygpath").write_text(
+        '#!/usr/bin/env bash\nprintf "C:%s\\n" "${2//\\//\\\\}"\n',
+        encoding="utf-8",
+    )
+    (mingw_bin / "cygpath").chmod(0o755)
+
+    for env_key in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV"):
+        log_mingw.unlink(missing_ok=True)
+        mingw_env = {
+            "HOME": str(home_mingw),
+            env_key: str(ext_win_venv),
+            "TIER0_AST_THREADS": "2",
+            "PATH": f"{mingw_bin}:/usr/bin:/bin",
+        }
+        res_mingw_chk = subprocess.run(
+            [bash_exe, str(wt_mingw / "scripts" / "check.sh")],
+            cwd=str(wt_mingw),
+            env=mingw_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_mingw_chk.returncode == 0, res_mingw_chk.stdout + res_mingw_chk.stderr
+        mingw_calls = log_mingw.read_text(encoding="utf-8").splitlines()
+        assert any(
+            line.startswith("EXTWIN-ty:check --python C:\\")
+            and line.endswith("\\Scripts\\python.exe")
+            for line in mingw_calls
+        ), mingw_calls
+        assert "EXTWIN-ast-grep:scan --config sgconfig.yml --threads 2" in mingw_calls, mingw_calls
+
+        res_mingw_ty = subprocess.run(
+            [bash_exe, "-c", _hook_cmd("ty")],
+            cwd=str(wt_mingw),
+            env=mingw_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_mingw_ty.returncode == 0, res_mingw_ty.stderr
+        assert res_mingw_ty.stdout.strip().startswith("EXTWIN-ty:check --python C:\\")
+
+        res_mingw_ag = subprocess.run(
+            [bash_exe, "-c", _hook_cmd("ast-grep")],
+            cwd=str(wt_mingw),
+            env=mingw_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_mingw_ag.returncode == 0, res_mingw_ag.stderr
+        assert (
+            res_mingw_ag.stdout.strip() == "EXTWIN-ast-grep:scan --config sgconfig.yml --threads 2"
+        )
+        assert mingw_keep.is_file()
