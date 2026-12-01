@@ -1369,6 +1369,9 @@ class Guard:
     triggered: bool
     parent: Any
     child: Any = None
+    # Id of the order the guard's own stop replace last returned: its stop price is the guard's
+    # own, whatever share count it holds. In memory only; never journaled.
+    own_replace_id: str | None = None
     checked: float = 0
     last_exit_check: float = 0
     reverse_flatten: bool = False
@@ -2562,8 +2565,10 @@ class Guard:
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
                     # Only a stop that still holds every whole share of the position just
                     # read sets the exit: one that filled, or holds part of the shares,
-                    # leaves the rest at the guard's own stop (owner ruling, Item #75).
-                    if _stop_covers_position(
+                    # leaves the rest at the guard's own stop (owner ruling, Item #75). The
+                    # successor of the guard's own replace holds the guard's own price.
+                    own_price = str(getattr(self.child, "id", "") or "") == self.own_replace_id
+                    if own_price or _stop_covers_position(
                         self.child, raw_qty.to_integral_value(rounding=ROUND_FLOOR)
                     ):
                         better = max if self.side == "LONG" else min
@@ -2872,6 +2877,7 @@ class Guard:
                     )
                     self.fetch()
                     return
+                self.own_replace_id = str(self.child.id)
                 if self.child.status.value == "rejected":
                     raise RuntimeError("Broker rejected protective stop replacement")
                 self._reset_stop_attach_backoff()
