@@ -2717,6 +2717,11 @@ def build_llm_harness_manifest(
             "windows_orca_desktop_port": 6770,
             "wsl_orca_gui_profile": "~/.config/orca-wsl-gui",
             "wsl_orca_gui_launch_command": "just open-orca-wsl",
+            "wsl_orca_gui_network_pairings": 0,
+            "wsl_orca_remote_pairing_command": (
+                'ORCA_USER_DATA_PATH="$HOME/.config/orca" orca-ide pair [--mobile] '
+                "--address <TAILSCALE_HOST>:6768"
+            ),
             "browser_capability": "browser.headless.v1",
             "agent_permission_default": "auto",
             "worktree_base_path_command": (

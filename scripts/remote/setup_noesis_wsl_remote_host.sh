@@ -115,6 +115,12 @@ fi
 ORCA_INSTALL_DIR="${TARGET_HOME}/.local/opt/orca-server"
 ORCA_BIN="${ORCA_INSTALL_DIR}/bin/orca-ide"
 ORCA_SYMLINK="${TARGET_HOME}/.local/bin/orca-ide"
+# Remote clients pair with orca-serve, whose --bind 127.0.0.1 survives pairing. Orca makes a
+# desktop runtime (the WSLg client, ~/.config/orca-wsl-gui) listen on every interface after
+# its first network pairing, so the pairing command pins the orca-serve profile explicitly
+# instead of inheriting ORCA_USER_DATA_PATH from a terminal the WSLg client hosts.
+ORCA_SERVE_PROFILE="${TARGET_HOME}/.config/orca"
+ORCA_PAIR_CMD="ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE} ${ORCA_SYMLINK} pair"
 CANONICAL_PATH_PREFIX="${TARGET_HOME}/.local/share/mise/shims:${TARGET_HOME}/.local/bin:${TARGET_HOME}/.local/npm-global/bin"
 SSH_DROPIN="/etc/ssh/sshd_config.d/99-noesis-tailnet.conf"
 SSH_DIR="${TARGET_HOME}/.ssh"
@@ -155,6 +161,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   workspaces_root      = ${WORKSPACES_ROOT} (worktreeBasePath=/mnt/z/workspaces)
   agent_permission     = agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT} (refuse full-access)
   canonical_path       = ${CANONICAL_PATH_PREFIX} (${ORCA_SYMLINK} ahead of /usr/bin/orca-ide)
+  pairing              = ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT} (orca-serve only; never the WSLg client profile)
 [DRY-RUN-OK]
 EOF
   exit 0
@@ -419,4 +426,6 @@ fi
 echo "Orca Server Unit   : ${ORCA_UNIT_NAME} (127.0.0.1:${ORCA_SERVE_PORT}, ORCA_TERMINAL_MEMORY_MAX=${ORCA_TERMINAL_MEMORY_MAX_VALUE}, DISPLAY=${ORCA_DISPLAY_VALUE})"
 echo "Orca Workspaces    : ${WORKSPACES_ROOT} (agentPermissionDefault=${ORCA_AGENT_PERMISSION_DEFAULT})"
 echo "Next Step (Windows): Run scripts/remote/setup_noesis_windows_tailscale_serve.ps1 in Admin pwsh"
-echo "Next Step (Pairing): ${ORCA_SYMLINK} pair --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"
+echo "Next Step (Pairing): ${ORCA_PAIR_CMD} --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"
+echo "Next Step (Phone)  : ${ORCA_PAIR_CMD} --mobile --address ${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"
+echo "Never pair a phone or another Orca with the WSLg client (~/.config/orca-wsl-gui): it would listen on 0.0.0.0."

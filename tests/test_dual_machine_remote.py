@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -161,6 +162,58 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         assert "agentPermissionDefault=auto" in dry.stdout
         assert "mise/shims" in dry.stdout
         assert "127.0.0.1" in dry.stdout
+        pairing = re.search(
+            r"^\s*pairing\s+= ORCA_USER_DATA_PATH=(\S+) \S+/\.local/bin/orca-ide pair "
+            r"--address \S+:6768 ",
+            dry.stdout,
+            re.MULTILINE,
+        )
+        assert pairing is not None, dry.stdout
+        assert pairing.group(1).endswith("/.config/orca")
+
+
+def test_remote_pairing_targets_orca_serve_not_the_wsl_gui_profile() -> None:
+    """Pairings go to loopback-pinned orca-serve; the WSLg client profile holds none.
+
+    Orca 1.4.281 moves a desktop runtime's WebSocket listener to 0.0.0.0 after its first
+    network pairing, and only `orca serve --bind` pins the address (`orca pair --help`).
+    The doctor's zero-wildcard check stays strict instead of allow-listing the client.
+    """
+    text = WSL_SETUP_SH.read_text(encoding="utf-8")
+    assert 'ORCA_SERVE_PROFILE="${TARGET_HOME}/.config/orca"' in text
+    assert 'ORCA_PAIR_CMD="ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE} ${ORCA_SYMLINK} pair"' in text
+    for line in (
+        'echo "Next Step (Pairing): ${ORCA_PAIR_CMD} --address '
+        '${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"',
+        'echo "Next Step (Phone)  : ${ORCA_PAIR_CMD} --mobile --address '
+        '${TAILSCALE_HOST}:${ORCA_SERVE_PORT}"',
+    ):
+        assert line in text
+    assert "${ORCA_SYMLINK} pair --address" not in text, "pairing must pin the orca-serve profile"
+
+    doctor = DOCTOR_SH.read_text(encoding="utf-8")
+    assert "0.0.0.0:*|\\*:*|\\[::\\]:*)" in doctor
+    assert "6771" not in doctor, "the doctor must not allow-list the WSLg client's port"
+
+    runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    assert "### Pair remote clients with orca-serve, not with the WSLg client" in runbook
+    assert (
+        'ORCA_USER_DATA_PATH="$HOME/.config/orca" ~/.local/bin/orca-ide pair --mobile '
+        "--address <TAILSCALE_HOST>:6768"
+    ) in runbook
+    assert "Revoking a pairing does not narrow a listener that is already open." in runbook
+
+    adr = (REPO_ROOT / "docs" / "adr" / "ADR-0034.md").read_text(encoding="utf-8")
+    assert "**Remote Pairing Targets `orca-serve` Only (`2026-12-01`):**" in adr
+
+    manifest = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
+    practice = manifest["orca_practice"]
+    assert practice["wsl_orca_gui_profile"] == "~/.config/orca-wsl-gui"
+    assert practice["wsl_orca_gui_network_pairings"] == 0
+    assert practice["wsl_orca_remote_pairing_command"] == (
+        'ORCA_USER_DATA_PATH="$HOME/.config/orca" orca-ide pair [--mobile] '
+        "--address <TAILSCALE_HOST>:6768"
+    )
 
 
 def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:

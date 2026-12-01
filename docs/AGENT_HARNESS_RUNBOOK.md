@@ -138,3 +138,22 @@ pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1
 ```
 
 Both WSL audits reject coverage receipts more than 120 seconds old or more than 60 seconds ahead of the audit clock. Set `TIER0_RECEIPT_MAX_AGE_SECS` in whole seconds to override the age limit.
+
+### Pair remote clients with orca-serve, not with the WSLg client
+
+The WSLg client (`~/.config/orca-wsl-gui`) runs its own Orca runtime with a WebSocket listener. Orca 1.4.281 keeps that listener on `127.0.0.1` until the profile gets its first network pairing. After that, the listener moves to `0.0.0.0` and stays there on every later start. Orca has no launch option to pin a desktop's bind address; only `orca serve --bind` pins it (`orca pair --help`). A wildcard listener fails the doctor's `zero_wildcard_tcp_exposures` check (ADR-0034).
+
+Pair phones and other Orcas only with `orca-serve`. It stays on `127.0.0.1:6768`, and Tailscale Serve forwards tailnet `:6768` to it:
+
+```bash
+ORCA_USER_DATA_PATH="$HOME/.config/orca" ~/.local/bin/orca-ide pair --address <TAILSCALE_HOST>:6768
+ORCA_USER_DATA_PATH="$HOME/.config/orca" ~/.local/bin/orca-ide pair --mobile --address <TAILSCALE_HOST>:6768
+```
+
+Set `ORCA_USER_DATA_PATH` explicitly. Terminals hosted by the WSLg client inherit `ORCA_USER_DATA_PATH=~/.config/orca-wsl-gui`, so a bare `orca pair` run there pairs with the WSLg client. Never pair from the WSLg client's settings either.
+
+If the doctor reports a wildcard listener owned by the WSLg client:
+
+1. Revoke every phone and remote Orca listed in the WSLg client's settings.
+2. Pair those devices again with `orca-serve` using the commands above.
+3. Restart the WSLg client. Revoking a pairing does not narrow a listener that is already open.
