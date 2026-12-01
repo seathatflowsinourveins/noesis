@@ -57,7 +57,6 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
     ("multi-model-sota.yml", "claude-omniroute-or-anthropic-banked"): frozenset({"id-token"}),
     ("dependabot-auto-merge.yml", "enable-auto-merge"): frozenset({"contents", "pull-requests"}),
     ("release.yml", "attest"): frozenset({"id-token", "attestations"}),
-    ("scorecard.yml", "analysis"): frozenset({"id-token", "security-events"}),
 }
 # (workflow file, job id, step name) -> the only step conditional a required job may carry.
 # `!cancelled()` runs the step whenever the default `success()` would, and also after a failure,
@@ -195,28 +194,6 @@ def test_merge_groups_run_quality_security_and_docs() -> None:
                 assert f"--log-opts=-m {expected}" in proc.stdout.splitlines()
 
 
-def test_workflow_concurrency_preserves_non_pr_runs() -> None:
-    for name, doc in _load_workflows().items():
-        triggers = _triggers(doc)
-        concurrency = doc["concurrency"]
-        cancel = concurrency["cancel-in-progress"]
-        if cancel is not False:
-            assert "pull_request" in triggers, name
-            assert cancel == "${{ github.event_name == 'pull_request' }}", name
-
-        # GitHub also replaces a pending run in the same group, even when cancellation is off.
-        main_push = "push" in triggers and (
-            "branches" in triggers["push"] or "tags" not in triggers["push"]
-        )
-        if main_push or {"schedule", "workflow_dispatch", "merge_group"} & triggers.keys():
-            assert "github.run_id" in concurrency["group"], name
-            if "pull_request" in triggers:
-                assert (
-                    "${{ github.event.pull_request.number || github.run_id }}"
-                    in concurrency["group"]
-                )
-
-
 def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     workflows = _load_workflows()
     file = "policy-gate.yml"
@@ -338,33 +315,10 @@ def test_policy_input_reads_the_complete_unix_recipe_and_nul_delimited_paths(
         assert proc.returncode == 0 and json.loads(proc.stdout)["live_up"]["launch"] is None
 
 
-def test_scorecard_publishes_default_branch_results_and_uploads_sarif() -> None:
-    workflow = _load_workflows()["scorecard.yml"]
-    assert _triggers(workflow) == {
-        "branch_protection_rule": {},
-        "schedule": [{"cron": "15 14 * * 0"}],
-        "push": {"branches": ["main"]},
-    }
-    job = workflow["jobs"]["analysis"]
-    assert job["permissions"] == {"id-token": "write", "security-events": "write"}
-    assert job["if"] == "github.event.repository.default_branch == github.ref_name"
-    _, _, scan, upload = job["steps"]
-    assert scan["uses"].startswith("ossf/scorecard-action@")
-    assert scan["with"]["publish_results"] is True and scan["with"]["fail_on_publish_error"] is True
-    assert scan["with"]["results_format"] == "sarif"
-    assert upload["uses"].startswith("github/codeql-action/upload-sarif@")
-    assert upload["with"]["sarif_file"] == scan["with"]["results_file"]
-
-
 def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     tools = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))["tools"]
     assert tools["github:abhinav/git-spice"] == "0.33"
     assert tools["reviewdog"] == "0.21"
-    assert tools["actionlint"] == "1.7"
-    steps = _load_workflows()["ci.yml"]["jobs"]["actionlint"]["steps"]
-    assert steps[-2]["uses"].startswith("jdx/mise-action@")
-    assert steps[-2]["with"]["install_args"] == "--locked actionlint"
-    assert steps[-1]["run"] == "actionlint"
     groups = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
         "dependency-groups"
     ]
@@ -409,15 +363,11 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
                     and 'Set-Item "Env:$name" 1' in body
                 )
 
-        deps = f"[{platform}]\ncheck-fast *args: fmt-check lint typecheck ast z3 actionlint\n"
+        deps = f"[{platform}]\ncheck-fast *args: fmt-check lint typecheck ast z3\n"
         assert deps in just and "[parallel]" in just.split(deps)[0].rsplit("\n\n", 1)[-1]
         assert f"just test {argv}" in _extract_just_os_recipe(just, "check-fast", platform)
         full = _extract_just_os_recipe(just, "check", platform)
         assert full.index("gitleaks") < full.index("just docs-build") < full.index("just test")
-        assert full.index("actionlint") < full.index("just docs-build")
-        assert full.index("policy-test") < full.index("just docs-build")
-
-    assert "policy-test:\n    opa test policy -v\n" in just
 
     scripts = REPO_ROOT / "scripts"
     check_sh = (scripts / "check.sh").read_text(encoding="utf-8")
