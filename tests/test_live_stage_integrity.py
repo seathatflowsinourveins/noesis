@@ -178,10 +178,14 @@ def test_micro_inverse_without_prior_close_holds(tmp_path):
     assert not sim.calls("submit_order")
 
 
-def test_failed_coverage_audit_keeps_pyramid_blocked_and_micro_entry_held(tmp_path, monkeypatch):
+@pytest.mark.parametrize("last_count", [1, 0])
+def test_failed_coverage_audit_keeps_pyramid_blocked_and_micro_entry_held(
+    tmp_path, monkeypatch, last_count
+):
     sim = tiers._live_sim(session="RTH")
-    sim.open_position("AMD", 1, "100")
-    sim.set_asset("AMD", tradable=False)
+    if last_count:
+        sim.open_position("AMD", 1, "100")
+        sim.set_asset("AMD", tradable=False)
     sim.open_position("MSFT", 1, "100")
     sim.submit_order(tiers._sell_stop("MSFT", 1, 98.5))
     margin = conviction.extract_broker_margin_snapshot(sim.get_account())
@@ -219,7 +223,9 @@ def test_failed_coverage_audit_keeps_pyramid_blocked_and_micro_entry_held(tmp_pa
         owner_prints.append(len(counts))
         return result
 
-    monkeypatch.setattr(execution, "drive_guard_price", eligible_owner)
+    if last_count:
+        # The pyramid half: the last good count (1) keeps the owner's pyramid blocked.
+        monkeypatch.setattr(execution, "drive_guard_price", eligible_owner)
     preflight = execution._pyramid_in_memory_preflight_reason
     pyramid_counts = []
 
@@ -229,12 +235,15 @@ def test_failed_coverage_audit_keeps_pyramid_blocked_and_micro_entry_held(tmp_pa
 
     monkeypatch.setattr(execution, "_pyramid_in_memory_preflight_reason", record_pyramid)
     run = tiers._drive_live_supervisor(tmp_path, session="RTH", opt_in=False)
-    assert counts[0] == 1 and owner_prints and min(owner_prints) >= 2
-    assert run.status["lossless_coverage"]["complete"] is False
+    assert counts[0] == last_count and len(counts) > 1
+    # With a last good count of 0 only the unknown coverage of the failed audit holds it.
     assert run.status["entry_holds"].get("NVDA") == "UNPROTECTED_SHARES_PRESENT"
     assert run.status["supervision_faults"]["process"] == 0 and not sim.calls("submit_order")
+    assert run.status["lossless_coverage"]["complete"] is False
     assert not pyramid_counts
-    assert run.status["lossless_coverage"]["unprotected_shares_count"] == 1
+    assert run.status["lossless_coverage"]["unprotected_shares_count"] == last_count
+    if last_count:
+        assert owner_prints and min(owner_prints) >= 2
 
 
 def _queue_micro_reverse(monkeypatch):

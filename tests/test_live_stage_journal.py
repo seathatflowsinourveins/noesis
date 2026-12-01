@@ -186,10 +186,24 @@ def test_adoption_builds_a_retained_row_at_its_own_stop_and_resets_it(
     assert not guard.triggered and abs(tiers._position_qty(sim, "NVDA")) == 1
 
 
-def test_adoption_cold_restore_round_trips_every_journal_guard_field(tmp_path, monkeypatch):
-    sim, farm, lane = _holding(tmp_path, price="150")
-    sim.set_price("NVDA", "145")
-    _scanner_row(lane)
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("previously_adopted", [False, True], ids=["first", "flagged"])
+@pytest.mark.parametrize("stale_active", [None, "120"], ids=["null_active", "stale_active"])
+def test_adoption_cold_restore_round_trips_every_journal_guard_field(
+    tmp_path, monkeypatch, side, previously_adopted, stale_active
+):
+    def px(price):  # LONG prices; SHORT mirrors them about the entry (150)
+        return Decimal(price) if side == "LONG" else Decimal(300) - Decimal(price)
+
+    sim, farm, lane = _holding(tmp_path, price="150", side=side)
+    sim.set_price("NVDA", px("145"))  # under water: adoption anchors the stop here
+    # The previous lifecycle's stops, both looser than adoption's.
+    _scanner_row(
+        lane,
+        side=side,
+        initial=px("98"),
+        active=None if stale_active is None else px(stale_active),
+    )
     # The previous lifecycle's reverse state: restore applies it to the guard built from the row.
     stale_reverse = json.dumps(
         {
@@ -203,19 +217,23 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(tmp_path, m
     with pf.open_bounded_duckdb(lane.duckdb_path) as db:
         db.execute(
             "UPDATE paper_entry_decisions SET exit_triggered=true, adoption_anchor_price=90, "
-            "macro_regime=-1, reconcile_reverse_state=?",
-            [stale_reverse],
+            "macro_regime=-1, reconcile_reverse_state=?, adopted_external=?",
+            [stale_reverse, previously_adopted],
         )
     positions = tiers._broker_positions(sim)
-    guards = execution.restore_guards(farm, positions)
-    assert not guards
+    guards = {}
+    if not previously_adopted:
+        # A flagged row is restored raw on a cold start; this one goes to adoption.
+        guards = execution.restore_guards(farm, positions)
+        assert not guards
     execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
     adopted = guards["NVDA"]
-    # Read before any guard save can rewrite the column.
+    # Read before any guard save can rewrite the columns.
     with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
         assert db.execute(
-            "SELECT reconcile_reverse_state FROM paper_entry_decisions"
-        ).fetchone() == (None,)
+            "SELECT initial_stop, active_stop, exit_triggered, reconcile_reverse_state "
+            "FROM paper_entry_decisions"
+        ).fetchone() == (adopted.initial, adopted.stop, False, None)
     tiers._cover(farm, guards, "RTH")
     assert tiers._stop_cover_qty(sim, "NVDA") == 1
     decide = execution._live_restore_decisions
@@ -263,13 +281,13 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(tmp_path, m
         }
 
     cold_fields = journal_fields(restored)
-    assert adopted.adoption_anchor_price == Decimal("145") and not adopted.triggered
+    assert adopted.adoption_anchor_price == px("145") and not adopted.triggered
     assert (adopted.macro_regime, restored.macro_regime) == (None, -1)
     before = tuple(len(sim.calls(op)) for op in ("cancel_order_by_id", "submit_order"))
     (original_stop,) = tiers._resting_stops(sim, "NVDA")
     for _ in range(3):
-        tiers._tick(restored, "145", "RTH")
-    assert tiers._position_qty(sim, "NVDA") == 1
+        tiers._tick(restored, px("145"), "RTH")
+    assert abs(tiers._position_qty(sim, "NVDA")) == 1
     assert [s.id for s in tiers._resting_stops(sim, "NVDA")] == [original_stop.id]
     assert tuple(len(sim.calls(op)) for op in ("cancel_order_by_id", "submit_order")) == before
     assert cold_fields == journal_fields(adopted)
