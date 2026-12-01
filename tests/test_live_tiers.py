@@ -3932,6 +3932,31 @@ def test_partial_cover_owner_stop_ahead_never_replaced_while_the_guard_ratchets(
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_partial_cover_owner_stop_ahead_costs_no_write_while_the_ratchet_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # The scale-out after a cold restore; regular-hours prints clear of the owner's stop at
+    # which the guard's own stop does not move: nothing is sent and nothing is written.
+    sim, farm, _owner, _limit, journal_stop = _adopted_under_owner_cover(
+        tmp_path, monkeypatch, side, partial=True
+    )
+    restored = _cold_restore(sim, farm, side, "restore")
+    saves: list[Decimal] = []
+    real_save = execution.Guard.save
+
+    def counted_save(guard: execution.Guard, **kwargs: Any) -> None:
+        saves.append(guard.stop)
+        real_save(guard, **kwargs)
+
+    monkeypatch.setattr(execution.Guard, "save", counted_save)
+    sim.reset_call_log()
+    for _ in range(3):
+        _tick(restored, _mirrored("100.05", side), "RTH")
+    assert not sim.calls("replace_order_by_id")
+    assert saves == [] and restored.stop == journal_stop == _journal_stop(restored.lane)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_partial_cover_owner_stop_linked_by_coverage_fill_keeps_the_rest(
     tmp_path: Path, side: str
 ) -> None:
