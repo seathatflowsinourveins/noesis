@@ -1458,19 +1458,22 @@ def test_retained_lifecycle_exits_and_readopts_with_unique_ids(tmp_path, session
 
 
 # Journal-carry probe. An open adopted_external row carries a stop on the profit side of a new
-# same-side position's entry (100); the new position is adopted, or cold-restored then adopted.
-# Each row asserts the outcome main (5526803) showed. "fresh" is main's re-adoption at the
-# harness's own stop; "raw" is main's cold restore of the row itself (an `adopted-` row). Prices
-# are for LONG; SHORT mirrors them about the entry. Without the feedback policy, main's own
-# re-adoption arms on the 0.8% rise and the giveback triggers: that is main's outcome too.
+# same-side position's entry (100); the new position is adopted, or cold-restored, adopted and
+# then covered by the stop-coverage pass that ends every supervisor rebuild. Each row asserts the
+# outcome main (b7ee85e) showed. "fresh" is main's re-adoption at the harness's own stop; "raw"
+# is main's cold restore of the row itself (an `adopted-` row), whose stop the coverage pass
+# rests at the broker. Prices are for LONG; SHORT mirrors them about the entry. Without the
+# feedback policy, main's own re-adoption arms on the 0.8% rise and the giveback triggers: that
+# is main's outcome too.
 # The 12 scanner cold-restore rows are keyed "raw". Main restarted on the same row gives "raw"
 # only when the `scanner-parent` order resolves: main then rebuilds the guard from the row, and
 # equals the branch on all 12 rows. Here the parent lookup 404s, and main restarted adopts the
-# row fresh, as one warm reconcile pass of a running main does: all 12 rows differ at build, and
-# on the "through" rows the branch exits where main holds. On the giveback rows without the
-# policy both trigger: main sends nothing then, having moved its resting stop to 100.48 on the
-# rise (still pending in the sim, so the share stays held), and the branch, which has no resting
-# stop here, sends an exit order.
+# row fresh, as one warm reconcile pass of a running main does: all 12 rows differ at build.
+# With coverage neither tree sends an exit order on them. On the "through" rows the branch's
+# resting stop at 100.02 fills at the broker where main holds at 98.50. On the giveback rows
+# without the policy main's guard triggers and the branch's does not; on both trees the rise
+# replaces the resting stop with one at 100.48, still pending in the sim, so the share is held
+# when these rows end. Once the replacement takes effect, both trees exit through that stop.
 _CARRY_ROWS = {
     "scanner": ("scanner-parent", SCANNER, "OPERATOR_CONFIRMED"),
     "alias": ("adopted-prior", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED"),
@@ -1478,7 +1481,7 @@ _CARRY_ROWS = {
 _FRESH = ("98.50", "98.50", 0, False)  # stop, initial stop, lock tier, fast-sell armed
 _RAW = ("100.02", "98", 1, True)
 _HELD = (False, 1, 0)  # triggered, shares held, exit orders sent
-_EXITED = (True, 0, 1)
+_STOP_FILLED = (False, 0, 0)  # the resting stop filled at the broker
 _MAIN_CARRY_OUTCOMES = {  # (built, after the rise: stop, tier, fast-sell, after the pullback)
     ("fresh", "clear", False): (_FRESH, None, _HELD),
     ("fresh", "clear", True): (_FRESH, None, _HELD),
@@ -1488,10 +1491,11 @@ _MAIN_CARRY_OUTCOMES = {  # (built, after the rise: stop, tier, fast-sell, after
     ("fresh", "rise_then_giveback", True): (_FRESH, ("98.50", 0, False), _HELD),
     ("raw", "clear", False): (_RAW, None, _HELD),
     ("raw", "clear", True): (_RAW, None, _HELD),
-    ("raw", "through", False): (_RAW, None, _EXITED),
-    ("raw", "through", True): (_RAW, None, _EXITED),
-    ("raw", "rise_then_giveback", False): (_RAW, ("100.48", 1, True), _EXITED),
-    ("raw", "rise_then_giveback", True): (_RAW, ("100.10", 1, True), _HELD),
+    ("raw", "through", False): (_RAW, None, _STOP_FILLED),
+    ("raw", "through", True): (_RAW, None, _STOP_FILLED),
+    # The guard reads the resting stop until its pending replacement takes effect.
+    ("raw", "rise_then_giveback", False): (_RAW, ("100.02", 1, True), _HELD),
+    ("raw", "rise_then_giveback", True): (_RAW, ("100.02", 1, True), _HELD),
 }
 
 
@@ -1546,6 +1550,7 @@ def test_journal_carry_probe_matches_main(tmp_path, side, kind, path, dip, polic
     else:
         guards = execution.restore_guards(farm, positions)
         execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
+        tiers._cover(farm, guards, "RTH")
         guard = guards["NVDA"]
     # A cold restore rebuilds from the row only when it keeps the row's id. Main keeps the id of
     # an `adopted-` row, and of a scanner row only when its parent order resolves; this input's
