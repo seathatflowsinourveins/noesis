@@ -7,6 +7,7 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -61,7 +62,7 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
 # (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
 # gate job) may carry. `!cancelled()` runs whenever `success()` would, and also after a failure.
 REQUIRED_JOB_STEP_CONDITIONS: dict[tuple[str, str, str], str] = {
-    ("ci.yml", "pytest-and-evals", "Upload JUnit XML test report"): "${{ !cancelled() }}",
+    ("ci.yml", "pytest-shards", "Upload JUnit XML test report"): "${{ !cancelled() }}",
     ("ci.yml", "docs-governance-pytest", "Upload JUnit XML test report"): "${{ !cancelled() }}",
 }
 
@@ -145,11 +146,12 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
         wf_jobs = workflows[file_name]["jobs"]
         job = wf_jobs[job_id]
         if (file_name, job_id) == ("ci.yml", "sota-quality-and-safety-gate"):
-            assert job.get("if") == "always()"
+            assert job.get("if") == "${{ !cancelled() }}"
             assert set(job.get("needs", [])) == {
                 "change-scope",
                 "fast-quality-gate",
-                "pytest-and-evals",
+                "pytest-shards",
+                "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
@@ -166,7 +168,14 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
             )
         for dep_id in sorted(_needed_job_ids(wf_jobs, job_id)):
             dep_job = wf_jobs[dep_id]
-            assert not {"strategy", "continue-on-error"} & set(dep_job), (file_name, dep_id)
+            assert "continue-on-error" not in dep_job, (file_name, dep_id)
+            if (file_name, dep_id) == ("ci.yml", "pytest-shards"):
+                assert dep_job.get("strategy") == {
+                    "fail-fast": False,
+                    "matrix": {"shard": [1, 2, 3, 4]},
+                }, (file_name, dep_id)
+            else:
+                assert "strategy" not in dep_job, (file_name, dep_id)
             for index, step in enumerate(dep_job.get("steps", [])):
                 step_name = str(step.get("name", f"steps[{index}]"))
                 assert "continue-on-error" not in step, (file_name, dep_id, step_name)
@@ -252,10 +261,15 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     win_flags = "-n auto --maxprocesses=$maxProcesses --dist worksteal"
     win_cap = "if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }"
 
-    pytest_job = _load_workflows()["ci.yml"]["jobs"]["pytest-and-evals"]
+    pytest_job = _load_workflows()["ci.yml"]["jobs"]["pytest-shards"]
     (pytest_step,) = [s for s in pytest_job["steps"] if "pytest " in s.get("run", "")]
     assert "env -u INSPECT_LOG_DIR TMPDIR=/tmp" in pytest_step["run"]
-    assert f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH"' in pytest_step["run"]
+    assert (
+        f'pytest {unix_flags} -q --junitxml="$JUNIT_XML_PATH" -p ci_pytest_shard'
+        in pytest_step["run"]
+    )
+    assert pytest_step["env"]["CI_SHARD_INDEX"] == "${{ matrix.shard }}"
+    assert pytest_step["env"]["CI_SHARD_TOTAL"] == "4"
     assert all(pytest_step["env"][name] == "1" for name in thread_vars)
 
     just = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
@@ -334,19 +348,76 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert ") &" in static and 'pids+=("$!")' in static and 'wait "$pid"' in static
     assert "zensical build --clean --strict" in "\n".join(fast_runs[fast_runs.index(static) + 1 :])
 
-    pytest_job = ci_jobs["pytest-and-evals"]
+    pytest_job = ci_jobs["pytest-shards"]
     assert pytest_job["needs"] == ["change-scope"]
     assert pytest_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+    assert pytest_job["strategy"] == {"fail-fast": False, "matrix": {"shard": [1, 2, 3, 4]}}
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
         "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
         "pytest ",
+        "-p ci_pytest_shard",
         "scripts/sync_manifest.py --check",
-        "verify_inspect_safety_suite",
-        "crosshair check",
-        "caddy validate",
     ):
         assert cmd in pytest_runs
+    (junit_upload,) = [
+        s for s in pytest_job["steps"] if s.get("name") == "Upload JUnit XML test report"
+    ]
+    assert junit_upload["with"]["name"] == "junit-shard-${{ matrix.shard }}"
+
+    # Verify the embedded ci_pytest_shard.py plugin produces a 100% exact disjoint 4-way partition.
+    (shard_step,) = [s for s in pytest_job["steps"] if "-p ci_pytest_shard" in str(s.get("run"))]
+    shard_plugin_path = tmp_path / "ci_pytest_shard.py"
+    shard_plugin_path.write_text(_extract_pyeof_heredoc(str(shard_step["run"])), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("_ci_pytest_shard_check", shard_plugin_path)
+    assert spec is not None and spec.loader is not None
+    shard_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shard_mod)
+    modify_items = shard_mod.pytest_collection_modifyitems
+    synthetic_items = [f"test_{idx}" for idx in range(255)]
+    deselected_log: list[list[str]] = []
+
+    class _FakeHook:
+        def pytest_deselected(self, *, items: list[str]) -> None:
+            deselected_log.append(list(items))
+
+    class _FakeConfig:
+        hook = _FakeHook()
+
+    seen: list[str] = []
+    old_idx, old_total = os.environ.get("CI_SHARD_INDEX"), os.environ.get("CI_SHARD_TOTAL")
+    try:
+        os.environ["CI_SHARD_TOTAL"] = "4"
+        for shard_idx in range(1, 5):
+            os.environ["CI_SHARD_INDEX"] = str(shard_idx)
+            bucket = list(synthetic_items)
+            modify_items(_FakeConfig(), bucket)
+            assert bucket, f"shard {shard_idx} empty"
+            seen.extend(bucket)
+        assert len(seen) == len(synthetic_items)
+        assert set(seen) == set(synthetic_items)
+    finally:
+        if old_idx is None:
+            os.environ.pop("CI_SHARD_INDEX", None)
+        else:
+            os.environ["CI_SHARD_INDEX"] = old_idx
+        if old_total is None:
+            os.environ.pop("CI_SHARD_TOTAL", None)
+        else:
+            os.environ["CI_SHARD_TOTAL"] = old_total
+
+    evals_job = ci_jobs["safety-evals-and-containers"]
+    assert evals_job["needs"] == ["change-scope"]
+    assert evals_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
+    evals_runs = "\n".join(str(s.get("run", "")) for s in evals_job["steps"])
+    for cmd in (
+        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
+        "verify_inspect_safety_suite",
+        "crosshair check",
+        "time just spec",
+        "caddy validate",
+    ):
+        assert cmd in evals_runs
 
     docs_pytest_job = ci_jobs["docs-governance-pytest"]
     assert docs_pytest_job["needs"] == ["change-scope"]
@@ -540,21 +611,24 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final unconditional aggregator gate fail-closed across result combinations.
+        # Exercise the final non-cancelled aggregator gate fail-closed across result combinations.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for scope_r, docs_only, fast_r, pytest_r, docs_pytest_r, expected_rc in (
-            ("success", "false", "success", "success", "skipped", 0),
-            ("success", "true", "success", "skipped", "success", 0),
-            ("success", "true", "success", "skipped", "failure", 1),
-            ("success", "true", "success", "skipped", "skipped", 1),
-            ("success", "false", "success", "skipped", "skipped", 1),
-            ("success", "false", "failure", "success", "skipped", 1),
-            ("success", "false", "success", "failure", "skipped", 1),
-            ("success", "false", "success", "cancelled", "skipped", 1),
-            ("failure", "false", "success", "skipped", "skipped", 1),
-            ("success", "true", "failure", "skipped", "success", 1),
+        for scope_r, docs_only, fast_r, pytest_r, evals_r, docs_pytest_r, expected_rc in (
+            ("success", "false", "success", "success", "success", "skipped", 0),
+            ("success", "true", "success", "skipped", "skipped", "success", 0),
+            ("success", "true", "success", "skipped", "skipped", "failure", 1),
+            ("success", "true", "success", "skipped", "skipped", "skipped", 1),
+            ("success", "true", "success", "skipped", "failure", "success", 1),
+            ("success", "false", "success", "skipped", "success", "skipped", 1),
+            ("success", "false", "success", "success", "skipped", "skipped", 1),
+            ("success", "false", "success", "success", "failure", "skipped", 1),
+            ("success", "false", "failure", "success", "success", "skipped", 1),
+            ("success", "false", "success", "failure", "success", "skipped", 1),
+            ("success", "false", "success", "cancelled", "success", "skipped", 1),
+            ("failure", "false", "success", "skipped", "skipped", "skipped", 1),
+            ("success", "true", "failure", "skipped", "skipped", "success", 1),
         ):
             summary_file.write_text("", encoding="utf-8")
             proc = subprocess.run(
@@ -565,7 +639,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     "DOCS_ONLY": docs_only,
                     "CHANGED_COUNT": "2",
                     "FAST_RESULT": fast_r,
-                    "PYTEST_RESULT": pytest_r,
+                    "PYTEST_SHARDS_RESULT": pytest_r,
+                    "SAFETY_EVALS_RESULT": evals_r,
                     "DOCS_PYTEST_RESULT": docs_pytest_r,
                     "GITHUB_STEP_SUMMARY": str(summary_file),
                 },
@@ -577,6 +652,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 docs_only,
                 fast_r,
                 pytest_r,
+                evals_r,
                 docs_pytest_r,
                 proc.stdout,
                 proc.stderr,

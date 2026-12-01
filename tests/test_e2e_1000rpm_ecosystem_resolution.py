@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 import duckdb
 import polars as pl
 import pytest
+import yaml
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, OrderStatus, TimeInForce
@@ -1634,16 +1635,55 @@ def test_tier1_f8_formal_risk_z3_proofs_pass() -> None:
 
 
 def test_tier1_f8_ast_grep_scan_zero_violations() -> None:
+    sg_config_path = REPO_ROOT / "sgconfig.yml"
+    assert sg_config_path.is_file(), "sgconfig.yml missing at repo root"
+    sg_config = yaml.safe_load(sg_config_path.read_text(encoding="utf-8"))
+    rule_dirs = sg_config.get("ruleDirs") or []
+    assert rule_dirs, "sgconfig.yml must declare at least one ruleDirs entry"
+
+    rule_ids: set[str] = set()
+    for rel_dir in rule_dirs:
+        rule_dir = REPO_ROOT / str(rel_dir)
+        assert rule_dir.is_dir(), f"Configured ast-grep rule dir missing: {rule_dir}"
+        for rule_file in sorted(rule_dir.glob("*.y*ml")):
+            for doc in yaml.safe_load_all(rule_file.read_text(encoding="utf-8")):
+                if isinstance(doc, Mapping) and doc.get("id"):
+                    rule_ids.add(str(doc["id"]))
+    assert {
+        "no-banned-library-import",
+        "no-live-broker-endpoint",
+        "no-float-cast-in-risk",
+        "no-custom-dashboard-server",
+    } <= rule_ids, f"Missing expected ast-grep rules; found {sorted(rule_ids)}"
+
+    # Full repo-wide ast-grep runs once per commit in Fast Quality Gate (ci.yml); avoid re-scanning
+    # the entire repo (~120-166s) inside pytest while keeping targeted binary+rule verification.
+    ci_doc = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
+    fast_runs = "\n".join(
+        str(step.get("run", ""))
+        for step in ci_doc["jobs"]["fast-quality-gate"]["steps"]
+        if isinstance(step, Mapping)
+    )
+    assert "ast-grep scan --config sgconfig.yml" in fast_runs
+
     sg = shutil.which("ast-grep")
     if sg is None:
         pytest.skip("ast-grep binary unavailable in PATH")
     proc = subprocess.run(
-        [sg, "scan", "--config", str(REPO_ROOT / "sgconfig.yml"), "--threads", "4"],
+        [
+            sg,
+            "scan",
+            "--config",
+            str(sg_config_path),
+            "--threads",
+            "1",
+            str(REPO_ROOT / "src" / "tier0_sota" / "risk.py"),
+        ],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
-        timeout=240.0,
+        timeout=30.0,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
 
