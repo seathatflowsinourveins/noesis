@@ -9907,7 +9907,7 @@ def run_execution(
                 "inputs_hash": record["inputs_hash"],
             }
         except Exception:
-            coverage_summary = {"complete": False}
+            coverage_summary = {**coverage_summary, "complete": False}
             last_coverage_hash = ""
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")

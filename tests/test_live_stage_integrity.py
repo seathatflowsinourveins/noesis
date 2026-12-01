@@ -178,6 +178,65 @@ def test_micro_inverse_without_prior_close_holds(tmp_path):
     assert not sim.calls("submit_order")
 
 
+def test_failed_coverage_audit_keeps_pyramid_blocked_and_micro_entry_held(tmp_path, monkeypatch):
+    sim = tiers._live_sim(session="RTH")
+    sim.open_position("AMD", 1, "100")
+    sim.set_asset("AMD", tradable=False)
+    sim.open_position("MSFT", 1, "100")
+    sim.submit_order(tiers._sell_stop("MSFT", 1, 98.5))
+    margin = conviction.extract_broker_margin_snapshot(sim.get_account())
+    sim.reset_call_log()
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    monkeypatch.setattr(execution, "LOSSLESS_COVERAGE_REPORT_SECS", 0)
+    monkeypatch.setattr(execution, "_minute_of_day_et", lambda _: 600)
+    init = tiers._SupervisorDrive.__init__
+    monkeypatch.setattr(
+        tiers._SupervisorDrive,
+        "__init__",
+        lambda drive, feed, prints: init(drive, feed, ("MSFT", *prints)),
+    )
+    write = tiers._SupervisorDrive.write_json
+    counts = []
+
+    def fail_after_first_coverage_write(drive, path, record):
+        if path.name == "lossless_coverage_manifest.json":
+            counts.append(record["unprotected_shares_count"])
+            if len(counts) > 1:
+                raise OSError("simulated coverage write failure")
+        write(drive, path, record)
+
+    monkeypatch.setattr(tiers._SupervisorDrive, "write_json", fail_after_first_coverage_write)
+    handle = execution.drive_guard_price
+    owner_prints = []
+
+    def eligible_owner(guard, *args, **kwargs):
+        result = handle(guard, *args, **kwargs)
+        assert guard.symbol == "MSFT" and guard.entry_authority == "OWNER_LINEAGE"
+        guard.lock_tier = 1
+        guard.lane.margin_snapshot = margin
+        guard.last_pyramid_mono = guard.last_stop_replace_mono = 0
+        owner_prints.append(len(counts))
+        return result
+
+    monkeypatch.setattr(execution, "drive_guard_price", eligible_owner)
+    preflight = execution._pyramid_in_memory_preflight_reason
+    pyramid_counts = []
+
+    def record_pyramid(*args, **kwargs):
+        pyramid_counts.append(kwargs["unprotected_shares_count"])
+        return preflight(*args, **kwargs)
+
+    monkeypatch.setattr(execution, "_pyramid_in_memory_preflight_reason", record_pyramid)
+    run = tiers._drive_live_supervisor(tmp_path, session="RTH", opt_in=False)
+    assert counts[0] == 1 and owner_prints and min(owner_prints) >= 2
+    assert run.status["lossless_coverage"]["complete"] is False
+    assert run.status["entry_holds"].get("NVDA") == "UNPROTECTED_SHARES_PRESENT"
+    assert run.status["supervision_faults"]["process"] == 0 and not sim.calls("submit_order")
+    assert not pyramid_counts
+    assert run.status["lossless_coverage"]["unprotected_shares_count"] == 1
+
+
 def _queue_micro_reverse(monkeypatch):
     reconcile = execution.reconcile_closed_guards_for_reverse_and_reentry
 
