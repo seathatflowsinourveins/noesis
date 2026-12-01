@@ -19,7 +19,10 @@ from tests.test_live_tiers import _live_farm, _live_sim, _scan_with_one_mover
 
 from tier0_sota import engine
 from tier0_sota.live import execution, paper_farm, runner, scanner
-from tier0_sota.live.compounding_feedback import COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+from tier0_sota.live.compounding_feedback import (
+    COMPOUNDING_FEEDBACK_MANIFEST_FILENAME,
+    evaluate_symbol_feedback_gate,
+)
 
 
 def _write_policy_manifest(manifest_dir: Path, payload: dict[str, Any]) -> Path:
@@ -672,6 +675,26 @@ def test_one_bad_row_holds_only_itself(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("venue_refusal", [True, False])
+def test_planner_permission_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venue_refusal
+):
+    farm, _ = _paper_farm(tmp_path)
+
+    def denied(*args, **kwargs):
+        raise PermissionError(paper_farm._NON_PAPER_REFUSAL if venue_refusal else "row denied")
+
+    monkeypatch.setattr(farm, "_plan_situation", denied)
+    if venue_refusal:
+        with pytest.raises(PermissionError) as exc:
+            farm.route_situations({}, {}, session="RTH", macro_regime=1)
+        assert str(exc.value) == paper_farm._NON_PAPER_REFUSAL
+    else:
+        assert farm.route_situations({}, {}, session="RTH", macro_regime=1) == paper_farm.RouteHold(
+            "HOLD_ROW_PERMISSION_DENIED"
+        )
+
+
 def _sizing(environment="LIVE", open_notional="0", dynamic=True, **fields):
     return paper_farm.resolve_dynamic_confidence_sizing(
         {
@@ -694,13 +717,31 @@ def _sizing(environment="LIVE", open_notional="0", dynamic=True, **fields):
 
 
 @pytest.mark.parametrize("environment", ["PAPER", "LIVE"])
-@pytest.mark.parametrize("multiplier", ["0", "0.000001"])
+@pytest.mark.parametrize("multiplier", ["0", "-0.1", "0.000001"])
 def test_zero_multiplier_holds(environment, multiplier):
     result = _sizing(environment, compounding_notional_multiplier=multiplier)
     assert not result["admitted"] and result["qty_cap"] == 0 and not result["force_qty_one"]
     assert result["max_notional_pct"] == 0 and result["disarm_reasons"] == [
         "FEEDBACK_NOTIONAL_ZERO"
     ]
+
+
+@pytest.mark.parametrize("environment", ["PAPER", "LIVE"])
+def test_explicit_null_multiplier_is_neutral(environment):
+    result = _sizing(environment, compounding_notional_multiplier=None)
+    assert result["admitted"] and result["compounding_notional_multiplier"] == Decimal("1")
+    assert result == _sizing(environment)
+
+
+@pytest.mark.parametrize("multiplier", ["NaN", "inf", "-inf"])
+def test_nonfinite_decision_multiplier_refuses_sizing(multiplier):
+    with pytest.raises(ValueError, match="notional_multiplier must be finite"):
+        _sizing(compounding_notional_multiplier=multiplier)
+
+
+def test_corrupt_status_without_policy_holds_sizing():
+    result = _sizing(compounding_feedback_status="POLICY_CORRUPT_FAIL_CLOSED")
+    assert not result["admitted"] and not result["auto_leverage_allowed"] and result["qty_cap"] == 0
 
 
 @pytest.mark.parametrize("dynamic", [True, False])
@@ -795,6 +836,31 @@ def test_sparse_row_is_not_admitted(tmp_path: Path):
     assert not decision["admitted"] and decision["disarm_reasons"] == ["HOLD_SPARSE_EVIDENCE"]
     assert farm.dispatch_movers([row], macro_regime=1, session="RTH") == []
     assert all(sim.mutating_call_count == 0 for sim in sims.values())
+
+
+def test_dangling_policy_link_denies_entry(tmp_path: Path):
+    assert evaluate_symbol_feedback_gate(tmp_path, "NVDA")["allowed"]
+    (tmp_path / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).symlink_to(tmp_path / "missing.json")
+    gate = evaluate_symbol_feedback_gate(tmp_path, "NVDA")
+    assert gate["policy_present"] and gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+    assert not gate["allowed"] and not gate["auto_leverage_allowed"]
+    assert gate["notional_multiplier"] == Decimal("0")
+
+
+@pytest.mark.parametrize("raw", ["NaN", "inf", "-inf", "garbage", True, False, [], {}, 0, -1])
+@pytest.mark.parametrize("symbol,lane", [("NVDA", None), ("CRWV", None), ("SOXL", "ALPACA_PA2")])
+def test_unusable_rule_multiplier_denies_entry_and_leverage(tmp_path: Path, raw, symbol, lane):
+    policy = _sample_policy_payload()
+    policy["symbol_rules"][symbol]["notional_multiplier"] = raw
+    _write_policy_manifest(tmp_path, policy)
+    gate = evaluate_symbol_feedback_gate(tmp_path, symbol, lane_account=lane)
+    assert gate["policy_present"] and not gate["allowed"] and not gate["auto_leverage_allowed"]
+    assert gate["notional_multiplier"] == Decimal("0")
+    if type(raw) is int:
+        assert gate["disarm_reason"] == f"FEEDBACK_NOTIONAL_ZERO:{symbol}"
+    else:
+        assert gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+        assert gate["disarm_reason"] == f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{symbol}"
 
 
 def test_zero_policy_multiplier_never_submits(tmp_path: Path):

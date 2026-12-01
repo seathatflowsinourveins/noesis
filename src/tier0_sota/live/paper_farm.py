@@ -2395,11 +2395,14 @@ def resolve_dynamic_confidence_sizing(
     else:
         fb_present = False
         fb_status = str(decision.get("compounding_feedback_status") or "NEUTRAL").strip().upper()
-        fb_mult = _to_finite_decimal(
-            decision.get("compounding_notional_multiplier", _DEC_ONE), "notional_multiplier"
+        raw_fb_mult = decision.get("compounding_notional_multiplier")
+        fb_mult = (
+            _DEC_ONE
+            if raw_fb_mult is None
+            else _to_finite_decimal(raw_fb_mult, "notional_multiplier")
         )
         fb_auto_lev = bool(decision.get("compounding_auto_leverage_allowed", True))
-        fb_allowed = fb_status != "QUARANTINED"
+        fb_allowed = fb_status not in ("QUARANTINED", "POLICY_CORRUPT_FAIL_CLOSED")
         fb_reasons = list(decision.get("compounding_feedback_reasons") or ())
 
     conf_tier = str(decision.get("confidence_tier") or "DISARMED_FALSE_ALARM").strip().upper()
@@ -6996,7 +6999,9 @@ class PaperFarmCoordinator:
             )
         except ValueError:  # Includes Pydantic ValidationError.
             return RouteHold("HOLD_INVALID_ROW")
-        except PermissionError:
+        except PermissionError as exc:
+            if str(exc) == _NON_PAPER_REFUSAL:
+                raise
             return RouteHold("HOLD_ROW_PERMISSION_DENIED")
 
     def _plan_situation(

@@ -11958,6 +11958,7 @@ def run_execution(
                         lane.profile["max_notional_pct"], fb_mult
                     )
                     if submit_conf_notional_pct <= 0:
+                        entry_holds[sym] = "FEEDBACK_NOTIONAL_ZERO"
                         return
         try:
             res = lane.submit_guarded_entry(

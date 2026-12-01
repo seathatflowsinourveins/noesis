@@ -839,7 +839,10 @@ def evaluate_symbol_feedback_gate(
         if (
             policy_override is None
             and manifest_dir is not None
-            and (Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
+            and (
+                (path := Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
+                or path.is_symlink()
+            )
         ):
             return {
                 "allowed": False,
@@ -875,7 +878,20 @@ def evaluate_symbol_feedback_gate(
         }
 
     base_reasons = [str(r) for r in (rule.get("reasons") or [])]
-    if lane_account:
+    raw_mult = rule.get("notional_multiplier")
+    parsed_mult = _safe_opt_float(raw_mult)
+    if raw_mult is not None and (isinstance(raw_mult, bool) or parsed_mult is None):
+        return {
+            "allowed": False,
+            "status": "POLICY_CORRUPT_FAIL_CLOSED",
+            "notional_multiplier": Decimal("0"),
+            "auto_leverage_allowed": False,
+            "disarm_reason": f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
+            "reasons": [*base_reasons, "INVALID_NOTIONAL_MULTIPLIER"],
+            "policy_present": True,
+        }
+    # A lane promotion cannot reopen a symbol with an explicit zero budget.
+    if lane_account and (parsed_mult is None or parsed_mult > 0):
         acct = str(lane_account).strip().upper()
         lane_overrides = rule.get("lane_overrides")
         lane_ov = (
@@ -925,27 +941,16 @@ def evaluate_symbol_feedback_gate(
             "reasons": base_reasons,
             "policy_present": True,
         }
-    if status == "STEPPED_DOWN":
-        raw_mult = _safe_opt_float(rule.get("notional_multiplier"))
-        mult = Decimal(str(raw_mult if raw_mult is not None else "0.35"))
-        return {
-            "allowed": mult > 0,
-            "status": "STEPPED_DOWN",
-            "notional_multiplier": mult,
-            "auto_leverage_allowed": False,
-            "disarm_reason": None,
-            "reasons": base_reasons,
-            "policy_present": True,
-        }
-
-    raw_mult = _safe_opt_float(rule.get("notional_multiplier"))
-    mult = Decimal(str(raw_mult if raw_mult is not None else "1"))
+    default_mult = "0.35" if status == "STEPPED_DOWN" else "1"
+    mult = Decimal(str(parsed_mult)) if parsed_mult is not None else Decimal(default_mult)
     return {
         "allowed": mult > 0,
         "status": status,
-        "notional_multiplier": mult,
-        "auto_leverage_allowed": bool(rule.get("auto_leverage_allowed", True)),
-        "disarm_reason": None,
+        "notional_multiplier": max(Decimal("0"), mult),
+        "auto_leverage_allowed": mult > 0
+        and status != "STEPPED_DOWN"
+        and bool(rule.get("auto_leverage_allowed", True)),
+        "disarm_reason": None if mult > 0 else f"FEEDBACK_NOTIONAL_ZERO:{sym}",
         "reasons": base_reasons,
         "policy_present": True,
     }
