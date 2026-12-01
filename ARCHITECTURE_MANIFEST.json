@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 40,
+    "total_adrs": 41,
     "counts_by_status": {
-      "accepted": 36,
+      "accepted": 37,
       "superseded": 4
     },
     "supersession_edges": [
@@ -249,7 +249,8 @@
         "ADR-0035",
         "ADR-0038",
         "ADR-0039",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0045"
       ],
       "L11": [
         "ADR-0001",
@@ -338,7 +339,8 @@
         "ADR-0039",
         "ADR-0040",
         "ADR-0041",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0045"
       ],
       "L5": [
         "ADR-0001",
@@ -358,7 +360,8 @@
         "ADR-0039",
         "ADR-0040",
         "ADR-0041",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0045"
       ],
       "L6": [
         "ADR-0001",
@@ -420,9 +423,9 @@
         "ADR-0041"
       ]
     },
-    "fitness_bound_accepted_ratio": "36/36",
+    "fitness_bound_accepted_ratio": "37/37",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "62a2960918888868868a50fbced42872275f5b1c5ab0260017a5c2db47286345"
+    "corpus_sha256": "353d50739abcee81a44cb32dff1fa750de0ea903c6143c0488d6a8d41ab03677"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -718,7 +721,8 @@
         "docs/adr/ADR-0039.md",
         "docs/adr/ADR-0040.md",
         "docs/adr/ADR-0041.md",
-        "docs/adr/ADR-0042.md"
+        "docs/adr/ADR-0042.md",
+        "docs/adr/ADR-0045.md"
       ]
     },
     "L7": {
@@ -1035,6 +1039,7 @@
     "AGENTS.md",
     "ARCHITECTURE_MANIFEST.json",
     "CLAUDE.md",
+    "LIVE_E2E_STAGE_MANIFEST.json",
     "LLM_HARNESS_MANIFEST.json",
     "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "README.md",
@@ -1132,6 +1137,7 @@
     "docs/adr/ADR-0040.md",
     "docs/adr/ADR-0041.md",
     "docs/adr/ADR-0042.md",
+    "docs/adr/ADR-0045.md",
     "docs/adr/CATALOG.md",
     "docs/index.md",
     "evals/__init__.py",
@@ -1248,6 +1254,7 @@
     "tests/e2e_extreme_mover/test_tier2_boundary_corner_cases.py",
     "tests/e2e_extreme_mover/test_tier3_cross_feature_combinations.py",
     "tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py",
+    "tests/live_launch_flags.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
@@ -1289,6 +1296,7 @@
     "tests/test_h124_h126_study.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
+    "tests/test_live_e2e_stage_manifest.py",
     "tests/test_live_merit.py",
     "tests/test_live_perf_early_entry_and_leverage.py",
     "tests/test_live_runner_modes.py",
