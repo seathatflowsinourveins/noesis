@@ -1195,6 +1195,7 @@
     "policy/input.jq",
     "policy/live_surface.rego",
     "policy/live_surface_test.rego",
+    "policy/mutations.md",
     "pyproject.toml",
     "rules/zero_self_invention.yml",
     "scripts/archive_worktree_env.sh",

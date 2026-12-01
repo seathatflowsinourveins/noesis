@@ -14,8 +14,8 @@ flags := {control: "false", micro: "true", dynamic: "false", leverage: "false", 
 prefix := "exec fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY "
 runner := " \"/example/bin/python\" -P -B -m tier0_sota.live.runner --supervise-live"
 evidence := [{"kind": "test", "ref": "tests/example.py"}]
-unit_error := "unit must assign each of the seven live flags once in the fnox env argument list"
-recipe_error := "live-up must assign each of the seven live flags once in the fnox env argument list"
+unit_error := "unit must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list"
+recipe_error := "live-up must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list"
 base_error := "sizing requires all four evidenced checklist items to have passed on the base commit"
 manifest_error := "head manifest schema, checklist, stage, quantity or launch_flags disagrees with the launch state"
 evidence_error := "change checklist evidence and launch flags in separate pull requests"
@@ -26,17 +26,121 @@ launch(f) := concat("", [prefix, concat(" ", sort([sprintf("%s=%s", [k, v]) | so
 checklist(passed, refs) := [{"id": id, "requirement": "Evidence for this exit condition", "passed": passed, "evidence": refs} | some id in ["record", "shared_sizer", "sim_e2e", "protection"]]
 e2e := {"schema_version": "tier0.live_e2e_stage.v1", "adr": "ADR-0045", "stage": "E2E", "scanner_entry_max_qty": 1, "launch_flags": object.filter(flags, {control, micro, dynamic, leverage}), "exit_checklist": checklist(false, []), "exit_checklist_passed": false}
 ready := object.union(e2e, {"exit_checklist": checklist(true, evidence), "exit_checklist_passed": true})
-sized := object.union(flags, {dynamic: "true", leverage: "true", micro: "false"})
+sized := object.union(flags, {dynamic: "true", leverage: "true"})
 automatic := object.union(ready, {"stage": "AUTOMATIC_SIZING", "scanner_entry_max_qty": null, "launch_flags": object.filter(sized, {control, micro, dynamic, leverage})})
 current := {"unit": launch(flags), "live_up": launch(flags), "base_manifest": e2e, "head_manifest": e2e, "previous_unit": launch(flags), "previous_live_up": launch(flags), "previous_manifest": e2e, "changed_paths": []}
 exit_pr := object.union(current, {"unit": launch(sized), "live_up": launch(sized), "head_manifest": automatic, "base_manifest": ready, "previous_manifest": ready, "changed_paths": [policy.unit_path, "justfile", policy.manifest_path]})
 
 violations(i) := result if result := policy.deny with input as i
 
-test_current_e2e_and_legitimate_two_pr_exit if {
+test_current_e2e if {
 	violations(current) == set()
+}
+
+test_e2e_eligible_to_exit if {
 	violations(object.union(current, {"head_manifest": ready, "changed_paths": [policy.manifest_path]})) == set()
+}
+
+test_promotion_depends_on_base if {
 	violations(exit_pr) == set()
+	violations(object.union(exit_pr, {"base_manifest": e2e})) == {base_error}
+}
+
+# Use a ready base for both fixtures. Keep the launchers and the head's flags
+# in sync so a disagreement with the stage is the only possible denial.
+fixtures := {"E2E": object.union(current, {"base_manifest": ready}), "promoted": exit_pr}
+
+test_stage_switches[fixture][mutation] if {
+	some fixture, pr in fixtures
+	some mutation, patch in {
+		"dynamic sizing true, auto-leverage false": {dynamic: "true", leverage: "false"},
+		"dynamic sizing false, auto-leverage true": {dynamic: "false", leverage: "true"},
+		"micro false": {micro: "false"},
+	}
+	governed := object.union(pr.head_manifest.launch_flags, patch)
+	text := launch(object.union(flags, governed))
+	head := object.union(pr.head_manifest, {"launch_flags": governed})
+	violations(object.union(pr, {"unit": text, "live_up": text, "head_manifest": head})) == {manifest_error}
+}
+
+test_flags_for_the_other_stage[fixture] if {
+	some fixture, pr in fixtures
+	opposite := {"E2E": sized, "promoted": flags}[fixture]
+	governed := object.filter(opposite, object.keys(e2e.launch_flags))
+	text := launch(opposite)
+	head := object.union(pr.head_manifest, {"launch_flags": governed})
+	manifest_error in violations(object.union(pr, {"unit": text, "live_up": text, "head_manifest": head}))
+}
+
+test_missing_launch_flag[fixture][name] if {
+	some fixture, pr in fixtures
+	some name in object.keys(e2e.launch_flags)
+	path := sprintf("/head_manifest/launch_flags/%s", [name])
+	manifest_error in violations(json.patch(pr, [{"op": "remove", "path": path}]))
+}
+
+test_extra_launch_flag[fixture] if {
+	some fixture, pr in fixtures
+	patch := {"op": "add", "path": "/head_manifest/launch_flags/EXTRA", "value": "false"}
+	manifest_error in violations(json.patch(pr, [patch]))
+}
+
+test_artifact_needs_sha256[fixture] if {
+	some fixture, pr in fixtures
+	refs := [{"kind": "artifact", "ref": "artifacts/replay.txt"}]
+	head := object.union(pr.head_manifest, {"exit_checklist": checklist(true, refs), "exit_checklist_passed": true})
+	manifest_error in violations(object.union(pr, {"head_manifest": head}))
+}
+
+test_artifact_digest_and_pointers if {
+	refs := [
+		{"kind": "artifact", "ref": "artifacts/replay.txt", "sha256": crypto.sha256("replay")},
+		{"kind": "test", "ref": "tests/example.py"},
+		{"kind": "commit", "ref": "abc"},
+		{"kind": "mlflow_run", "ref": "example-run"},
+	]
+	base := object.union(ready, {"exit_checklist": checklist(true, refs)})
+	violations(object.union(exit_pr, {"base_manifest": base})) == set()
+}
+
+test_operator_comment_mentions_assignment[path] if {
+	some path in ["unit", "live_up"]
+	text := concat("\n", ["    # Keep TIER0_LIVE_MICRO_1SHARE_ENABLED=true for fnox exec", current[path]])
+	violations(object.union(current, {path: text})) == set()
+}
+
+test_assignment_after_launch[path] if {
+	some path, err in {"unit": unit_error, "live_up": recipe_error}
+	text := concat("\n", [current[path], "    export TIER0_LIVE_MICRO_1SHARE_ENABLED=true"])
+	err in violations(object.union(current, {path: text}))
+}
+
+test_blank_line_in_recipe if {
+	before := concat("\n\n", ["    set -eu", current.live_up])
+	violations(object.union(current, {"live_up": before})) == set()
+	after := concat("\n\n", [current.live_up, "    export TIER0_LIVE_MICRO_1SHARE_ENABLED=true"])
+	recipe_error in violations(object.union(current, {"live_up": after}))
+}
+
+test_broken_quote_after_assignments[path][mutation] if {
+	some path, err in {"unit": unit_error, "live_up": recipe_error}
+	some mutation, text in {
+		"executable missing closing quote": replace(current[path], "/bin/python\"", "/bin/python"),
+		"unterminated argument after runner": concat("", [current[path], " \"unfinished"]),
+		"unmatched single quote after runner": concat("", [current[path], "'"]),
+	}
+	err in violations(object.union(current, {path: text}))
+}
+
+test_balanced_runner_arguments if {
+	text := replace(current.live_up, "-P -B", "-B -P")
+	violations(object.union(current, {"live_up": concat("", [text, " \"two words\""])})) == set()
+}
+
+test_systemd_command_closing_quote if {
+	command := concat("\n", ["ExecStart=:/usr/bin/env bash -lc 'set -eu; \\", current.unit])
+	violations(object.union(current, {"unit": concat("", [command, "'"])})) == set()
+	unit_error in violations(object.union(current, {"unit": command}))
 }
 
 test_one_assignment_after_single_prefix[case] if {
@@ -55,6 +159,7 @@ test_one_assignment_after_single_prefix[case] if {
 		"different_profile": replace(current.unit, "--profile live", "--profile paper"),
 		"non_assignment_argv": replace(current.unit, target, concat(" ", ["/bin/env", target])),
 		"missing_runner": replace(current.unit, runner, ""),
+		"wrong_runner_module": replace(current.unit, "tier0_sota.live.runner", "other.module"),
 	}
 	unit_error in violations(object.union(current, {"unit": text}))
 	recipe_error in violations(object.union(current, {"live_up": text}))
@@ -101,6 +206,9 @@ test_only_evidenced_base_authorizes_sizing[case] if {
 		"empty_evidence": object.union(ready, {"exit_checklist": checklist(true, [])}),
 		"no_items": object.union(ready, {"exit_checklist": []}),
 		"invalid_evidence": object.union(ready, {"exit_checklist": checklist(true, [{"kind": "comment", "ref": "abc"}])}),
+		"artifact_missing_sha256": object.union(ready, {"exit_checklist": checklist(true, [{"kind": "artifact", "ref": "artifacts/replay.txt"}])}),
+		"mixed_sizing_flags": json.patch(ready, [{"op": "replace", "path": sprintf("/launch_flags/%s", [dynamic]), "value": "true"}]),
+		"micro_off_after_exit": json.patch(automatic, [{"op": "replace", "path": sprintf("/launch_flags/%s", [micro]), "value": "false"}]),
 	}
 
 	# The head claims every item passed in every case.
@@ -144,11 +252,6 @@ test_head_truth_table[case] if {
 		"short_ref": {"exit_checklist": checklist(false, [{"kind": "artifact", "ref": "x"}])},
 	}
 	manifest_error in violations(object.union(current, {"head_manifest": object.union(e2e, update)}))
-}
-
-test_missing_switch if {
-	i := json.patch(current, [{"op": "remove", "path": sprintf("/head_manifest/launch_flags/%s", [dynamic])}])
-	manifest_error in violations(i)
 }
 
 test_automatic_needs_completion_and_null_qty if {

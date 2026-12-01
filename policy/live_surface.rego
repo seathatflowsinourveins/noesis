@@ -14,7 +14,7 @@ names := switches | object.keys(caps)
 ids := ["record", "shared_sizer", "sim_e2e", "protection"]
 
 # Parse literal env assignments between the launch prefix and runner argv.
-# Separately count live assignments in the entire unit/recipe, including quotes.
+# Separately count live assignments on all non-comment lines of the unit/recipe.
 unquote(s) := substring(s, 1, count(s) - 2) if {
 	regex.match(`^(?:"[^"]*"|'[^']*')$`, s)
 } else := s
@@ -28,15 +28,26 @@ assignment(word) := [m[1], value] if {
 is_live_name(name) if name == execution
 is_live_name(name) if startswith(name, "TIER0_LIVE_")
 
-flags(text) := result if {
+# systemd strips this delimiter from the end of its bash -lc argument.
+launch_terminator(text) := "'" if regex.match(`(?m)^ExecStart=[^'\r\n]*\bbash[ \t]+-lc[ \t]+'`, text)
+
+else := ""
+
+flags(source) := result if {
+	text := regex.replace(source, `(?m)^[ \t]*#[^\r\n]*`, "")
 	count(regex.find_n(`\bfnox\s+exec\b`, text, -1)) == 1
 	start := regex.find_n(`(?m)^[ \t]*(?:exec )?(?:env (?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\r\n]*"|[A-Za-z0-9_./:$+{}-]+)[ \t]+)+)?fnox exec --profile live --no-defaults -- env -u APCA_API_KEY_ID -u APCA_API_SECRET_KEY[ \t]+`, text, 1)[0]
 	tail := replace(split(text, start)[1], "\\\n", " ")
 
-	# A positional program ends env's assignment list. Quotes on its path are
-	# allowed. Disallow '=' in that word so a quoted assignment is never a program.
-	argv := regex.find_all_string_submatch_n(`^([^\r\n;]+?)[ \t]+(?:"[^"=\r\n]+"|'[^'=\r\n]+'|[a-zA-Z_./][a-zA-Z0-9_.+/-]*)(?:[ \t\r\n]|$)`, tail, 1)[0][1]
-	words := regex.find_n(`\S+`, argv, -1)
+	line := trim_space(split(tail, "\n")[0])
+	end := launch_terminator(text)
+	endswith(line, end)
+
+	# Match through the supervisor invocation. A quoted assignment cannot be
+	# the executable. Any remaining arguments must have paired shell quotes.
+	argv := regex.find_all_string_submatch_n(`^([^;]+?)[ \t]+(?:"[^"=]+"|'[^'=]+'|[a-zA-Z_./][a-zA-Z0-9_.+/-]*)(?:[ \t]+-[PB]+)*[ \t]+-m[ \t]+tier0_sota\.live\.runner[ \t]+--supervise-live([ \t].*)?$`, trim_suffix(line, end), 1)[0]
+	regex.match(`^(?:[^'"\\]|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)*$`, argv[2])
+	words := regex.find_n(`\S+`, argv[1], -1)
 	pairs := [p | some w in words; p := assignment(w)]
 	count(pairs) == count(words)
 	live := [p | some p in pairs; is_live_name(p[0])]
@@ -48,21 +59,25 @@ flags(text) := result if {
 	result := {p[0]: p[1] | some p in live}
 }
 
-deny contains "unit must assign each of the seven live flags once in the fnox env argument list" if {
-	not flags(input.unit)
+unit_flags := flags(input.unit)
+
+live_up_flags := flags(input.live_up)
+
+deny contains "unit must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list" if {
+	not unit_flags
 }
 
-deny contains "live-up must assign each of the seven live flags once in the fnox env argument list" if {
-	not flags(input.live_up)
+deny contains "live-up must have a well-formed supervisor launch with each of the seven live flags assigned once in the fnox env argument list" if {
+	not live_up_flags
 }
 
-deny contains "unit and live-up flags differ" if flags(input.unit) != flags(input.live_up)
+deny contains "unit and live-up flags differ" if unit_flags != live_up_flags
 
-deny contains "LIVE_EXECUTION_ENABLED must be false" if flags(input.unit)[execution] != "false"
+deny contains "LIVE_EXECUTION_ENABLED must be false" if unit_flags[execution] != "false"
 
 deny contains sprintf("%s must be true or false", [name]) if {
 	some name in (switches - {execution})
-	not flags(input.unit)[name] in {"true", "false"}
+	not unit_flags[name] in {"true", "false"}
 }
 
 valid_cap(value, limit) if {
@@ -74,14 +89,17 @@ valid_cap(value, limit) if {
 
 deny contains sprintf("%s must be positive and at most %v", [name, limit]) if {
 	some name, limit in caps
-	not valid_cap(flags(input.unit)[name], limit)
+	not valid_cap(unit_flags[name], limit)
 }
 
-valid_digest(digest) if digest == null
+valid_evidence_digest(e) if {
+	e.kind != "artifact"
+	object.get(e, "sha256", null) == null
+}
 
-valid_digest(digest) if {
-	is_string(digest)
-	regex.match(`^[0-9a-f]{64}$`, digest)
+valid_evidence_digest(e) if {
+	is_string(e.sha256)
+	regex.match(`^[0-9a-f]{64}$`, e.sha256)
 }
 
 valid_evidence(e) if {
@@ -90,7 +108,7 @@ valid_evidence(e) if {
 	e.kind in {"test", "artifact", "commit", "mlflow_run"}
 	is_string(e.ref)
 	count(e.ref) >= 3
-	valid_digest(object.get(e, "sha256", null))
+	valid_evidence_digest(e)
 }
 
 missing_evidence(item) if {
@@ -109,22 +127,9 @@ valid_item(item) if {
 	not missing_evidence(item)
 }
 
-all_passed(m) if {
-	is_array(m.exit_checklist)
-	[item.id | some item in m.exit_checklist] == ids
-	every item in m.exit_checklist {
-		valid_item(item)
-		item.passed == true
-	}
-}
-
 base_authorizes if {
 	input.base_manifest.exit_checklist_passed == true
-	all_passed(input.base_manifest)
-	head_manifest_valid(input.base_manifest, input.base_manifest.launch_flags)
-	object.keys(input.base_manifest.launch_flags) == switches
-	input.base_manifest.launch_flags[execution] == "false"
-	every value in input.base_manifest.launch_flags { value in {"true", "false"} }
+	manifest_valid(input.base_manifest, input.base_manifest.launch_flags)
 }
 
 sizing_on(f) if {
@@ -133,11 +138,11 @@ sizing_on(f) if {
 }
 
 deny contains "sizing requires all four evidenced checklist items to have passed on the base commit" if {
-	sizing_on(flags(input.unit))
+	sizing_on(unit_flags)
 	not base_authorizes
 }
 
-head_manifest_valid(m, f) if {
+manifest_valid(m, f) if {
 	is_object(m)
 	object.keys(m) == {"schema_version", "adr", "stage", "scanner_entry_max_qty", "launch_flags", "exit_checklist", "exit_checklist_passed"}
 	m.schema_version == "tier0.live_e2e_stage.v1"
@@ -148,25 +153,26 @@ head_manifest_valid(m, f) if {
 	every item in m.exit_checklist { valid_item(item) }
 	is_boolean(m.exit_checklist_passed)
 	m.exit_checklist_passed == (count([i | some i in m.exit_checklist; i.passed == false]) == 0)
-	stage_matches(m, f)
+	stage_matches(m)
 }
 
-stage_matches(m, f) if {
-	not sizing_on(f)
+stage_flags(value) := object.union({execution: "false", micro: "true"}, {name: value | some name in sizing})
+
+stage_matches(m) if {
 	m.stage == "E2E"
-	f[micro] == "true"
+	m.launch_flags == stage_flags("false")
 	m.scanner_entry_max_qty == 1
 }
 
-stage_matches(m, f) if {
-	sizing_on(f)
+stage_matches(m) if {
 	m.stage == "AUTOMATIC_SIZING"
+	m.launch_flags == stage_flags("true")
 	m.scanner_entry_max_qty == null
 	m.exit_checklist_passed == true
 }
 
 deny contains "head manifest schema, checklist, stage, quantity or launch_flags disagrees with the launch state" if {
-	not head_manifest_valid(input.head_manifest, flags(input.unit))
+	not manifest_valid(input.head_manifest, unit_flags)
 }
 
 # previous_* come from the merge base for attributing changes to this PR.
@@ -182,12 +188,12 @@ surface_changed if manifest_path in input.changed_paths
 
 changed_flags if {
 	unit_path in input.changed_paths
-	not flags(input.previous_unit) == flags(input.unit)
+	not flags(input.previous_unit) == unit_flags
 }
 
 changed_flags if {
 	live_up_changed
-	not flags(input.previous_live_up) == flags(input.live_up)
+	not flags(input.previous_live_up) == live_up_flags
 }
 
 evidence_state(m) := [m.exit_checklist_passed, [[i.id, i.passed, i.evidence] | some i in m.exit_checklist]]
