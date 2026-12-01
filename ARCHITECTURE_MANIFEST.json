@@ -422,7 +422,7 @@
     },
     "fitness_bound_accepted_ratio": "36/36",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "9f55d63f503035ef3096aabdc69ff0090bd9817513ef3dd17ce782f1d8180d23"
+    "corpus_sha256": "62a2960918888868868a50fbced42872275f5b1c5ab0260017a5c2db47286345"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1297,6 +1297,7 @@
     "tests/test_live_runner_modes.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
+    "tests/test_live_unit_flags.py",
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
