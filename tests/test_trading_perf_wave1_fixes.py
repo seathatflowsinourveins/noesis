@@ -103,6 +103,17 @@ def test_grand_market_ranking_caps_disarmed_bloat_and_preserves_counts_and_expli
         max_disarmed_candidates=10,
     )
 
+    unbounded = scanner.build_grand_market_ranking(
+        candidates,
+        snap_meta=snap_meta,
+        macro_regime=1,
+        active_session="RTH",
+        universe_scanned=len(snap_meta) + len(candidates),
+        generated_at_utc=now_iso,
+        top_n=15,
+        max_disarmed_candidates=len(snap_meta) + len(candidates),
+    )
+
     assert out_path.is_file()
     assert json.loads(out_path.read_text(encoding="utf-8")) == doc
     # Explicit disarmed candidates SLGL & MU MUST always be retained for downstream audit.
@@ -110,10 +121,41 @@ def test_grand_market_ranking_caps_disarmed_bloat_and_preserves_counts_and_expli
     assert {"SLGL", "MU"} <= disarmed_syms
     # Serialized disarmed list is bounded: 2 explicit + <= 10 non-explicit = <= 12.
     assert len(doc["disarmed_candidates"]) <= 12
-    # Summary disarmed_count still equals the exact total disarmed count across the full sweep.
-    assert doc["summary"]["disarmed_count"] >= 302
+    # Exact equality against unbounded reference for counts, compact membership, and TV consumers.
+    assert doc["summary"]["disarmed_count"] == unbounded["summary"]["disarmed_count"]
+    assert (
+        doc["summary"]["disarmed_quarantine_count"]
+        == unbounded["summary"]["disarmed_quarantine_count"]
+    )
+    assert doc["disarmed_symbols"] == unbounded["disarmed_symbols"]
+    assert len(doc["disarmed_symbols"]) == doc["summary"]["disarmed_count"]
     assert doc["summary"]["total_candidates"] == 343
     assert doc["summary"]["primary_focus_symbol"] == "NVDA"
+
+    from tier0_sota.tv import tickets as tv_tickets
+
+    assert tv_tickets._extract_grand_disarmed_symbols(
+        grand_ranking=doc
+    ) == tv_tickets._extract_grand_disarmed_symbols(grand_ranking=unbounded)
+    dummy_bp = {
+        "generated_at_et": "2026-10-15T10:35:00-04:00",
+        "generated_at_utc": now_iso,
+        "active_session": "RTH",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_1000",
+        "primary_focus_symbol": "NVDA",
+        "grand_rank_alerts": [],
+        "grand_rank_alerts_by_type": {},
+    }
+    bounded_alerts = tv_tickets.build_tv_grand_rank_alerts_document(dummy_bp, grand_ranking=doc)
+    unbounded_alerts = tv_tickets.build_tv_grand_rank_alerts_document(
+        dummy_bp, grand_ranking=unbounded
+    )
+    assert (
+        bounded_alerts["disarmed_quarantined_count"]
+        == unbounded_alerts["disarmed_quarantined_count"]
+        == unbounded["summary"]["disarmed_count"]
+    )
 
 
 def test_volume_breakpoint_derives_causal_bar_vol_ratio_and_zscore_from_live_bars() -> None:
@@ -334,6 +376,9 @@ def test_live_tier3_status_refresh_state_persists_fail_closed_merit_record(
     assert persisted["updated_at"] == t0.isoformat()
     assert persisted["record_inputs_hash"] is not None
     assert persisted["record_sha256"] is not None
+    # P2-10: returned hashes MUST match the persisted transition byte-for-byte.
+    assert res_refreshed["record_inputs_hash"] == persisted["record_inputs_hash"]
+    assert res_refreshed["record_sha256"] == persisted["record_sha256"]
     for leg in ("LONG", "SHORT"):
         assert persisted["legs"][leg]["status"] == "PAPER"
         assert persisted["legs"][leg]["live_entry_eligible"] is False
@@ -431,6 +476,7 @@ def test_observe_systemd_unit_and_timer_bounds_and_risk_sha256() -> None:
     assert "MemoryHigh=1G" in svc_text
     assert "MemoryMax=1536M" in svc_text
     assert "TimeoutStartSec=120" in svc_text
+    assert "45s Observation Timer" in tmr_text
     assert "OnUnitActiveSec=45s" in tmr_text
 
     risk_digest = hashlib.sha256(
@@ -443,7 +489,7 @@ def test_cbrs_playback_profile_not_dropped_and_mtf_short_side_not_flipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CBRS (960 pre-wall events, 5/5 MTF SHORT) must stay RICH and SELL with SHORT stop."""
-    now_utc = datetime(2026, 10, 15, 14, 35, tzinfo=UTC)
+    now_utc = datetime(2026, 12, 1, 14, 35, tzinfo=UTC)
     bars_start = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=25)
 
     # 25 steadily declining 1m bars -> aligned SHORT MTF trend even if daily_change_pct > 0.
@@ -525,7 +571,7 @@ def test_cbrs_playback_profile_not_dropped_and_mtf_short_side_not_flipped(
     monkeypatch.setattr(
         scanner,
         "_load_persymbol_mtf_playback_lookup",
-        lambda _mdir=None: {"CBRS": {**cbrs_profile, "playback_event_count": 960}},
+        lambda _mdir=None, **_kw: {"CBRS": {**cbrs_profile, "playback_event_count": 960}},
     )
     monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **_kw: ({}, {}))
 
@@ -789,4 +835,773 @@ def test_compounding_feedback_cbrs_markout_sample_size_side_scoping_and_probatio
     assert decayed_bleed["status"] == "STEPPED_DOWN"
     assert decayed_bleed["probation_active"] is True
     assert decayed_bleed["notional_multiplier"] == 0.35
+    assert decayed_bleed["lane_overrides"]["ALPACA_PA1"] == "STEPPED_DOWN"
     assert any("QUARANTINE_DECAY_PROBATION" in r for r in decayed_bleed["reasons"])
+
+
+# ==============================================================================
+# Round 2 Codex Sign-Off Regression & Contract Tests (ALL 7 P1 + 10 P2 Fixes)
+# ==============================================================================
+
+
+def test_p1_1_global_zero_budget_hard_denies_all_sides_and_revalidates_cache_and_shape(
+    tmp_path: Path,
+) -> None:
+    """[P1-1] Directional overrides never bypass global <=0 budget, global ban, or corrupt rules."""
+    import os
+
+    from tier0_sota.live import compounding_feedback as cf
+
+    policy = {
+        "schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA,
+        "symbol_rules": {
+            "ZERO_BUDGET": {
+                "symbol": "ZERO_BUDGET",
+                "status": "NEUTRAL",
+                "notional_multiplier": 0.0,
+                "auto_leverage_allowed": True,
+                "side_overrides": {"SHORT": "NEUTRAL", "LONG": "STEPPED_DOWN"},
+                "reasons": ["EXPLICIT_GLOBAL_ZERO"],
+            },
+            "NEG_BUDGET": {
+                "symbol": "NEG_BUDGET",
+                "status": "STEPPED_DOWN",
+                "notional_multiplier": -0.5,
+                "auto_leverage_allowed": False,
+                "side_overrides": {"SHORT": "PROMOTED_WINNER"},
+                "reasons": [],
+            },
+            "GLOBAL_Q": {
+                "symbol": "GLOBAL_Q",
+                "status": "QUARANTINED",
+                "quarantine_scope": "GLOBAL",
+                "notional_multiplier": 1.0,
+                "auto_leverage_allowed": False,
+                "side_overrides": {"SHORT": "NEUTRAL"},
+                "reasons": ["GLOBAL_BAN"],
+            },
+            "DIR_Q": {
+                "symbol": "DIR_Q",
+                "status": "QUARANTINED",
+                "quarantine_scope": "DIRECTIONAL",
+                "notional_multiplier": 1.0,
+                "auto_leverage_allowed": False,
+                "side_overrides": {"LONG": "QUARANTINED", "SHORT": "NEUTRAL"},
+                "reasons": ["LONG_ONLY_BLEED"],
+            },
+            "BAD_RULE": "not-a-dict",
+            "BAD_MULT": {
+                "symbol": "BAD_MULT",
+                "status": "NEUTRAL",
+                "notional_multiplier": "NaN",
+                "side_overrides": {"SHORT": "NEUTRAL"},
+            },
+        },
+    }
+    policy_path = tmp_path / cf.COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+
+    # 1. Explicit global <= 0 budget hard-denies BOTH sides despite permissive side_overrides.
+    for sym in ("ZERO_BUDGET", "NEG_BUDGET"):
+        for side in ("LONG", "SHORT", None):
+            gate = cf.evaluate_symbol_feedback_gate(tmp_path, sym, side=side)
+            assert gate["allowed"] is False, (sym, side, gate)
+            assert gate["notional_multiplier"] == Decimal("0")
+            assert gate["auto_leverage_allowed"] is False
+            assert gate["disarm_reason"] == f"FEEDBACK_NOTIONAL_ZERO:{sym}"
+
+    # 2. Hard global quarantine denies BOTH sides even if side_overrides contains SHORT=NEUTRAL.
+    for side in ("LONG", "SHORT", None):
+        gate = cf.evaluate_symbol_feedback_gate(tmp_path, "GLOBAL_Q", side=side)
+        assert gate["allowed"] is False
+        assert gate["status"] == "QUARANTINED"
+        assert gate["notional_multiplier"] == Decimal("0")
+
+    # 3. Intentional directional quarantine blocks LONG and unknown side=None, allows SHORT.
+    assert cf.evaluate_symbol_feedback_gate(tmp_path, "DIR_Q", side="LONG")["allowed"] is False
+    assert cf.evaluate_symbol_feedback_gate(tmp_path, "DIR_Q", side=None)["allowed"] is False
+    dir_short = cf.evaluate_symbol_feedback_gate(tmp_path, "DIR_Q", side="SHORT")
+    assert dir_short["allowed"] is True and dir_short["status"] == "NEUTRAL"
+
+    # 4. Malformed rule object and invalid notional_multiplier fail closed across all sides.
+    for sym, expected_reason in (
+        ("BAD_RULE", "FEEDBACK_POLICY_RULE_MALFORMED:BAD_RULE"),
+        ("BAD_MULT", "FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:BAD_MULT"),
+    ):
+        for side in ("LONG", "SHORT", None):
+            gate = cf.evaluate_symbol_feedback_gate(tmp_path, sym, side=side)
+            assert gate["allowed"] is False
+            assert gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+            assert gate["disarm_reason"] == expected_reason
+
+    # 5. Revoking read access AFTER caching MUST fail closed (never serve stale cached allow).
+    assert cf.evaluate_symbol_feedback_gate(tmp_path, "DIR_Q", side="SHORT")["allowed"] is True
+    if os.geteuid() != 0:
+        try:
+            os.chmod(policy_path, 0o000)
+            revoked = cf.evaluate_symbol_feedback_gate(tmp_path, "DIR_Q", side="SHORT")
+            assert revoked["allowed"] is False
+            assert revoked["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+            assert revoked["disarm_reason"] == "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH"
+        finally:
+            os.chmod(policy_path, 0o644)
+
+
+def test_p1_2_p1_3_p1_4_merit_refresh_cas_freshness_and_latch_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[P1-2..4, P2-10] Merit refresh CAS preserves DEMOTED, checks freshness, keeps latches."""
+    from tests import test_live_merit as merit_fixtures
+
+    from tier0_sota.live import execution
+
+    monkeypatch.delenv("LIVE_EXECUTION_ENABLED", raising=False)
+    now = merit_fixtures.NOW
+    small = merit_fixtures.SMALL
+    plan = merit_fixtures._base_plan(before=now)
+    plan["dossier"] = merit_fixtures._dossier(long_pass=True, short_pass=False)
+    shared_dir = merit_fixtures._write_plan(tmp_path / "earned", plan, now=now)
+    live_dir = tmp_path / "earned" / "live" / "manifests"
+    state_path = live_dir / execution.LIVE_PROMOTION_STATE_FILENAME
+    ev_path = live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
+
+    # --- [P1-3] Refuse absent, stale (1y old), unparseable, naive, and future timestamps ---
+    for label, ev_payload, expected_hold in (
+        ("missing_ts", merit_fixtures.QUIET, "LIVE_EVIDENCE_TIMESTAMP_MISSING"),
+        (
+            "stale_1y",
+            {**merit_fixtures.QUIET, "observed_at_utc": (now - timedelta(days=365)).isoformat()},
+            "LIVE_EVIDENCE_STALE",
+        ),
+        (
+            "bad_ts",
+            {**merit_fixtures.QUIET, "observed_at_utc": "not-a-timestamp"},
+            "LIVE_EVIDENCE_TIMESTAMP_INVALID",
+        ),
+        (
+            "naive_ts",
+            {**merit_fixtures.QUIET, "observed_at_utc": "2026-12-01T15:00:00"},
+            "LIVE_EVIDENCE_TIMESTAMP_INVALID",
+        ),
+        (
+            "future_ts",
+            {**merit_fixtures.QUIET, "observed_at_utc": (now + timedelta(minutes=20)).isoformat()},
+            "LIVE_EVIDENCE_TIMESTAMP_FUTURE",
+        ),
+    ):
+        init_doc = merit.initial_promotion_state(now_utc=now - timedelta(days=30))
+        state_path.write_text(json.dumps(init_doc), encoding="utf-8")
+        ev_path.write_text(json.dumps(ev_payload), encoding="utf-8")
+        res = runner.run_live_tier3_status(
+            live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+        )
+        persisted = json.loads(state_path.read_text(encoding="utf-8"))
+        assert persisted["legs"]["LONG"]["status"] == "PAPER", label
+        assert persisted["legs"]["LONG"]["live_entry_eligible"] is False, label
+        assert expected_hold in persisted["legs"]["LONG"]["hold_reasons"], (label, persisted)
+        assert res["record_sha256"] == persisted["record_sha256"]
+
+    # Fresh live evidence DOES promote PAPER -> PROMOTED and matches persisted hash byte-for-byte.
+    fresh_ev = {
+        **merit_fixtures.QUIET,
+        "observed_at_utc": (now - timedelta(minutes=15)).isoformat(),
+    }
+    ev_path.write_text(json.dumps(fresh_ev), encoding="utf-8")
+    state_path.write_text(
+        json.dumps(merit.initial_promotion_state(now_utc=now - timedelta(days=30))),
+        encoding="utf-8",
+    )
+    res_ok = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+    )
+    persisted_ok = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted_ok["legs"]["LONG"]["status"] == "PROMOTED"
+    assert res_ok["legs"]["LONG"]["status"] == "PROMOTED"
+    assert res_ok["record_sha256"] == persisted_ok["record_sha256"]
+
+    # --- [P1-4] Maintenance refresh NEVER releases a DEMOTED latch or PAPER/latched=True ---
+    old_demoted = merit.initial_promotion_state(now_utc=now - timedelta(days=30))
+    old_demoted["legs"]["LONG"]["status"] = "DEMOTED"
+    old_demoted["legs"]["LONG"]["latched"] = True
+    old_demoted["legs"]["LONG"]["demoted_at"] = (now - timedelta(days=20)).isoformat()
+    old_demoted["legs"]["LONG"]["demotion_reasons"] = ["MERIT_LOST"]
+    state_path.write_text(json.dumps(old_demoted), encoding="utf-8")
+    res_dem = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+    )
+    persisted_dem = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted_dem["legs"]["LONG"]["status"] == "DEMOTED"
+    assert persisted_dem["legs"]["LONG"]["latched"] is True
+    assert persisted_dem["legs"]["LONG"]["live_entry_eligible"] is False
+    assert res_dem["legs"]["LONG"]["status"] == "DEMOTED"
+
+    contradictory = merit.initial_promotion_state(now_utc=now - timedelta(days=30))
+    contradictory["legs"]["LONG"]["status"] = "PAPER"
+    contradictory["legs"]["LONG"]["latched"] = True
+    state_path.write_text(json.dumps(contradictory), encoding="utf-8")
+    res_contra = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+    )
+    persisted_contra = json.loads(state_path.read_text(encoding="utf-8"))
+    assert persisted_contra["legs"]["LONG"]["status"] == "DEMOTED"
+    assert persisted_contra["legs"]["LONG"]["latched"] is True
+    assert res_contra["legs"]["LONG"]["status"] == "DEMOTED"
+
+    # --- [P1-2] Deterministic interleaving: concurrent DEMOTED write during merit compute ---
+    state_path.write_text(
+        json.dumps(merit.initial_promotion_state(now_utc=now - timedelta(days=30))),
+        encoding="utf-8",
+    )
+    orig_compute = merit.compute_live_promotion_merit
+    injected = {"done": False}
+
+    def _interleaving_compute(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        rec = orig_compute(*args, **kwargs)
+        if not injected["done"]:
+            injected["done"] = True
+            # Simulate concurrent execution writer persisting a DEMOTED protection fault!
+            dem_state = merit.initial_promotion_state(now_utc=now)
+            dem_state["legs"]["LONG"]["status"] = "DEMOTED"
+            dem_state["legs"]["LONG"]["latched"] = True
+            dem_state["legs"]["LONG"]["demoted_at"] = now.isoformat()
+            dem_state["legs"]["LONG"]["demotion_reasons"] = ["LIVE_PROTECTION_FAULT"]
+            state_path.write_text(json.dumps(dem_state), encoding="utf-8")
+        return rec
+
+    monkeypatch.setattr(merit, "compute_live_promotion_merit", _interleaving_compute)
+    res_race = runner.run_live_tier3_status(
+        live_dir, shared_dir=shared_dir, refresh_state=True, now_utc=now, thresholds=small
+    )
+    persisted_race = json.loads(state_path.read_text(encoding="utf-8"))
+    assert injected["done"] is True
+    assert persisted_race["legs"]["LONG"]["status"] == "DEMOTED"
+    assert persisted_race["legs"]["LONG"]["latched"] is True
+    assert "LIVE_PROTECTION_FAULT" in persisted_race["legs"]["LONG"]["demotion_reasons"]
+    assert res_race["legs"]["LONG"]["status"] == "DEMOTED"
+    assert res_race["record_sha256"] == persisted_race["record_sha256"]
+
+
+def test_p1_5_same_day_intraday_playback_lookahead_rejected_and_live_december_preserved(
+    tmp_path: Path,
+) -> None:
+    """[P1-5] Replay at 10-15T14:35Z rejects 10-15T23:58Z profile; Dec live accepts it."""
+    pb_manifest = {
+        "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+        "prewall_cutoff_iso": "2026-10-15",
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "max_observed_bar_close_utc": "2026-10-15T23:58:00Z",
+        "generated_at_utc": "2026-10-16T00:05:00Z",
+        "per_symbol_profiles": {
+            "CBRS": {
+                "symbol": "CBRS",
+                "intervals_available_count": 5,
+                "early_extreme_volume_events": 595,
+                "climax_reverse_events": 365,
+                "early_extreme_volume_win_1r": 0.4924,
+                "climax_reverse_win_1r": 0.3671,
+                "max_bar_close_utc": "2026-10-15T23:58:00Z",
+            }
+        },
+    }
+    (tmp_path / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+        json.dumps(pb_manifest), encoding="utf-8"
+    )
+
+    # 1. Historical same-day replay at 14:35Z MUST reject the 23:58Z profile (zero lookahead!).
+    replay_ts = datetime(2026, 10, 15, 14, 35, tzinfo=UTC)
+    assert scanner._load_persymbol_mtf_playback_lookup(tmp_path, as_of_utc=replay_ts) == {}
+
+    # Also test direct build_grand_market_ranking causal guard even when dict is passed directly.
+    cbrs_row = {
+        "symbol": "CBRS",
+        "price": 117.0,
+        "daily_change_pct": -2.0,
+        "tod_rvol": 4.2,
+        "dollar_vol": 250_000_000.0,
+        "spread_bps": 3.0,
+        "side": "SELL",
+    }
+    replay_doc = scanner.build_grand_market_ranking(
+        [cbrs_row],
+        playback_by_symbol={"CBRS": pb_manifest["per_symbol_profiles"]["CBRS"]},
+        macro_regime=0,
+        active_session="RTH",
+        generated_at_utc=replay_ts.isoformat(),
+        top_n=5,
+    )
+    replay_entry = (replay_doc["top_candidates"] + replay_doc["disarmed_candidates"])[0]
+    assert replay_entry["playback_scarcity"]["playback_events_n"] == 0
+
+    # 2. Valid December live session MUST still consume the October pre-wall profile (960 events).
+    live_dec_ts = datetime(2026, 12, 1, 14, 35, tzinfo=UTC)
+    loaded_live = scanner._load_persymbol_mtf_playback_lookup(tmp_path, as_of_utc=live_dec_ts)
+    assert loaded_live["CBRS"]["playback_event_count"] == 960
+    live_doc = scanner.build_grand_market_ranking(
+        [cbrs_row],
+        playback_by_symbol=loaded_live,
+        macro_regime=0,
+        active_session="RTH",
+        generated_at_utc=live_dec_ts.isoformat(),
+        top_n=5,
+    )
+    live_entry = (live_doc["top_candidates"] + live_doc["disarmed_candidates"])[0]
+    assert live_entry["playback_scarcity"]["playback_events_n"] == 960
+
+
+def test_p1_6_p2_2_p2_3_quarantine_clock_canonical_fifo_and_side_scoped_counterfactual(
+    tmp_path: Path,
+) -> None:
+    """[P1-6, P2-2, P2-3] Clock isolation, flat bleed aging, SELL_TO_CLOSE/COVER, mixed cohort."""
+    from tier0_sota.live import compounding_feedback as cf
+    from tier0_sota.live.paper_farm import ensure_tca_table, open_bounded_duckdb
+
+    manifests_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    manifests_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+
+    def _row(
+        ts: str, acct: str, sym: str, side: str, qty: float, px: float, mk60: float | None, oid: str
+    ) -> tuple[Any, ...]:
+        return (
+            ts,
+            acct,
+            "L1_ORB_BURST",
+            oid,
+            sym,
+            side,
+            qty,
+            qty,
+            px,
+            px,
+            px,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "RTH",
+            "NATIVE_OTO_STOP",
+            mk60,
+            f"exec-{oid}",
+        )
+
+    def _seed(db_path: Path, rows: list[tuple[Any, ...]]) -> None:
+        with open_bounded_duckdb(db_path) as con:
+            ensure_tca_table(con)
+            con.executemany(
+                "INSERT INTO paper_tca_fills ("
+                "ts_utc, account, lane_id, broker_order_id, symbol, side, "
+                "order_qty, filled_qty, decision_price, arrival_price, fill_price, "
+                "delay_bps, execution_bps, implementation_shortfall_bps, "
+                "commission_usd, borrow_fee_usd, total_net_cost_bps, "
+                "session, protective_stop_mode, markout_60s_bps, execution_id"
+                ") VALUES ("
+                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+
+    # 1. BLEED loses -$1,500 on Nov 20, has a FLAT $0 trade on Nov 26 (no bleed reset),
+    #    and ANOTHER symbol (FUTR) has a future-dated fill on Dec 20 (must NOT advance clock!).
+    pa1_rows: list[tuple[Any, ...]] = []
+    for i in range(5):
+        pa1_rows.append(
+            _row(
+                f"2026-11-20T14:{i:02d}:00+00:00",
+                "ALPACA_PA1",
+                "BLEED",
+                "BUY",
+                100.0,
+                50.0,
+                None,
+                f"b-o-{i}",
+            )
+        )
+        pa1_rows.append(
+            _row(
+                f"2026-11-20T14:{i:02d}:30+00:00",
+                "ALPACA_PA1",
+                "BLEED",
+                "SELL_TO_CLOSE",
+                100.0,
+                47.0,
+                -25.0,
+                f"b-c-{i}",
+            )
+        )
+    # Flat $0 roundtrip on Nov 26 (6 days after bleed) must NOT refresh last_bleed_ts_utc.
+    pa1_rows.append(
+        _row(
+            "2026-11-26T14:00:00+00:00", "ALPACA_PA1", "BLEED", "BUY", 10.0, 50.0, None, "b-flat-o"
+        )
+    )
+    pa1_rows.append(
+        _row(
+            "2026-11-26T14:05:00+00:00",
+            "ALPACA_PA1",
+            "BLEED",
+            "SELL_TO_CLOSE",
+            10.0,
+            50.0,
+            None,
+            "b-flat-c",
+        )
+    )
+    # Future-dated fill on ANOTHER symbol (Dec 20) — must be ignored when as_of = Nov 25!
+    pa1_rows.append(
+        _row("2026-12-20T14:00:00+00:00", "ALPACA_PA1", "FUTR", "BUY", 10.0, 100.0, None, "f-o")
+    )
+    pa1_rows.append(
+        _row("2026-12-20T14:05:00+00:00", "ALPACA_PA1", "FUTR", "SELL", 10.0, 110.0, None, "f-c")
+    )
+    # [P2-2] Canonical COVER alias: 10 SHORT entries with -15 bps entry markout + COVER closes.
+    for i in range(10):
+        pa1_rows.append(
+            _row(
+                f"2026-11-24T15:{i:02d}:00+00:00",
+                "ALPACA_PA1",
+                "COVSYM",
+                "SELL_SHORT",
+                10.0,
+                100.0,
+                -15.0,
+                f"c-o-{i}",
+            )
+        )
+        pa1_rows.append(
+            _row(
+                f"2026-11-24T15:{i:02d}:30+00:00",
+                "ALPACA_PA1",
+                "COVSYM",
+                "COVER",
+                10.0,
+                102.0,
+                -20.0,
+                f"c-c-{i}",
+            )
+        )
+    _seed(manifests_dir / "paper_lane_pa1.duckdb", pa1_rows)
+
+    # [P2-3] Live mixed cohort: LONG -$500 (5 RTs, quarantined), SHORT +$200 (2 RTs, allowed).
+    live_rows: list[tuple[Any, ...]] = []
+    for i in range(5):
+        live_rows.append(
+            _row(
+                f"2026-11-24T16:{i:02d}:00+00:00",
+                "ALPACA_LIVE1",
+                "MIXED",
+                "BUY",
+                10.0,
+                50.0,
+                None,
+                f"ml-o-{i}",
+            )
+        )
+        live_rows.append(
+            _row(
+                f"2026-11-24T16:{i:02d}:30+00:00",
+                "ALPACA_LIVE1",
+                "MIXED",
+                "SELL_TO_CLOSE",
+                10.0,
+                40.0,
+                None,
+                f"ml-c-{i}",
+            )
+        )
+    for i in range(2):
+        live_rows.append(
+            _row(
+                f"2026-11-24T17:{i:02d}:00+00:00",
+                "ALPACA_LIVE1",
+                "MIXED",
+                "SELL_SHORT",
+                10.0,
+                50.0,
+                None,
+                f"ms-o-{i}",
+            )
+        )
+        live_rows.append(
+            _row(
+                f"2026-11-24T17:{i:02d}:30+00:00",
+                "ALPACA_LIVE1",
+                "MIXED",
+                "COVER",
+                10.0,
+                40.0,
+                None,
+                f"ms-c-{i}",
+            )
+        )
+    _seed(live_dir / "paper_lane_live1.duckdb", live_rows)
+
+    # Evaluate as of Nov 25 (5 days after BLEED loss): FUTR's Dec 20 fill MUST NOT advance clock!
+    p_nov25 = cf.build_compounding_feedback_policy(
+        manifests_dir, write_manifest=False, now_utc=datetime(2026, 11, 25, 16, 0, tzinfo=UTC)
+    )
+    assert "FUTR" not in p_nov25["symbol_rules"]
+    assert p_nov25["symbol_rules"]["BLEED"]["status"] == "QUARANTINED"
+    assert p_nov25["symbol_rules"]["BLEED"]["probation_active"] is False
+    assert p_nov25["symbol_rules"]["BLEED"]["lane_overrides"]["ALPACA_PA1"] == "QUARANTINED"
+    assert p_nov25["symbol_rules"]["BLEED"]["last_bleed_ts_utc"] == "2026-11-20T14:04:30+00:00"
+    # [P2-2] COVSYM must have exact 10 entry markouts (not 20!) and SHORT attribution via COVER.
+    cov_rule = p_nov25["symbol_rules"]["COVSYM"]
+    assert cov_rule["markout_60s_entry_fills_count"] == 10
+    assert cov_rule["side_stats"]["SHORT"]["roundtrips"] == 10
+    assert cov_rule["side_overrides"]["SHORT"] == "QUARANTINED"
+    # [P2-3] Live counterfactual for MIXED (-$500 LONG quarantined + $200 SHORT allowed) == +$200!
+    assert p_nov25["live_counterfactual"]["baseline_pnl_usd"] == -300.0
+    assert p_nov25["live_counterfactual"]["filtered_pnl_usd"] == 200.0
+    assert p_nov25["live_counterfactual"]["avoided_bleed_usd"] == 500.0
+
+    # Evaluate as of Nov 28 (8 days after Nov 20 bleed, only 2 days after Nov 26 FLAT $0 trade!):
+    # Flat $0 trade MUST NOT reset last_bleed_ts_utc -> BOTH symbol and lane decay into probation!
+    p_nov28 = cf.build_compounding_feedback_policy(
+        manifests_dir, write_manifest=False, now_utc=datetime(2026, 11, 28, 16, 0, tzinfo=UTC)
+    )
+    bleed_28 = p_nov28["symbol_rules"]["BLEED"]
+    assert bleed_28["last_bleed_ts_utc"] == "2026-11-20T14:04:30+00:00"
+    assert bleed_28["status"] == "STEPPED_DOWN"
+    assert bleed_28["probation_active"] is True
+    assert bleed_28["lane_overrides"]["ALPACA_PA1"] == "STEPPED_DOWN"
+
+
+def test_p2_1_scanner_quality_and_decisive_gates_both_forward_side() -> None:
+    """[P2-1] Quality and decisive scanner gates both forward side consistently."""
+    from tier0_sota.live import compounding_feedback as cf
+
+    policy = {
+        "schema_version": cf.COMPOUNDING_FEEDBACK_SCHEMA,
+        "symbol_rules": {
+            "CBRS": {
+                "symbol": "CBRS",
+                "status": "QUARANTINED",
+                "quarantine_scope": "DIRECTIONAL",
+                "notional_multiplier": 1.0,
+                "auto_leverage_allowed": False,
+                "side_overrides": {"LONG": "QUARANTINED", "SHORT": "NEUTRAL"},
+                "reasons": ["LONG_ONLY_BLEED"],
+            }
+        },
+    }
+    meta = {
+        "symbol": "CBRS",
+        "price": 117.0,
+        "daily_change_pct": -2.5,
+        "tod_rvol": 4.2,
+        "dollar_vol": 250_000_000.0,
+        "spread_bps": 3.0,
+        "compounding_feedback_policy": policy,
+    }
+    # Allowed SHORT keeps TIER_1 quality; quarantined LONG downgrades to TIER_3.
+    tier_short, _, _ = scanner.classify_symbol_liquidity_quality(meta, side="SELL")
+    tier_long, _, _ = scanner.classify_symbol_liquidity_quality(meta, side="BUY")
+    assert tier_short == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    assert tier_long == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+    dec_short = scanner.evaluate_decisive_moment_and_quality(meta, side="SELL")
+    dec_long = scanner.evaluate_decisive_moment_and_quality(meta, side="BUY")
+    assert dec_short["symbol_quality_tier"] == "TIER_1_MEGA_FLAGSHIP_LIQUID"
+    assert "COMPOUNDING_BLEED_QUARANTINE" not in dec_short["disarm_reasons"]
+    assert dec_long["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    assert "COMPOUNDING_BLEED_QUARANTINE" in dec_long["disarm_reasons"]
+
+
+def test_p2_5_causal_bar_vol_stats_validates_latest_first_sorts_and_dedups() -> None:
+    """[P2-5] Latest bad volume fails closed; out-of-order & duplicate timestamps handled."""
+    t0 = datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
+    # 1. Latest bar missing/NaN/negative volume MUST fail closed (NOT promote prior 5000 spike!).
+    for bad_vol in (None, float("nan"), float("inf"), -10.0):
+        bars = [
+            {"timestamp": t0 + timedelta(minutes=0), "volume": 100.0},
+            {"timestamp": t0 + timedelta(minutes=1), "volume": 100.0},
+            {"timestamp": t0 + timedelta(minutes=2), "volume": 100.0},
+            {"timestamp": t0 + timedelta(minutes=3), "volume": 5000.0},
+            {"timestamp": t0 + timedelta(minutes=4), "volume": bad_vol},
+        ]
+        assert scanner._derive_causal_bar_vol_stats(bars) == (None, None)
+
+    # 2. Out-of-order + duplicate current_ts MUST sort chronologically & exclude current_ts.
+    unordered_with_dup = [
+        {"timestamp": t0 + timedelta(minutes=3), "volume": 400.0},
+        {"timestamp": t0 + timedelta(minutes=1), "volume": 100.0},
+        {"timestamp": t0 + timedelta(minutes=0), "volume": 100.0},
+        {"timestamp": t0 + timedelta(minutes=2), "volume": 100.0},
+        {"timestamp": t0 + timedelta(minutes=3), "volume": 400.0},  # duplicate current_ts
+    ]
+    bvr, _vz = scanner._derive_causal_bar_vol_stats(unordered_with_dup)
+    assert bvr == pytest.approx(4.0)
+
+
+def test_p2_6_p2_7_p2_8_nonstop_loop_sqlite_dedup_ledger_and_typed_validation(
+    tmp_path: Path,
+) -> None:
+    """[P2-6..8] Two SQLite studies with FAIL/PRUNED + rotation, nested ledger, typed fields."""
+    import optuna
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    mod = _load_nonstop_loop_module()
+
+    # --- [P2-8] Typed field validation, explicit empty [], and symbol_rules precedence ---
+    malformed_fb = {
+        "quarantined_symbols": "NVDA",  # str must NOT become ['N', 'V', 'D', 'A']!
+        "stepped_down_symbols": 12345,  # int must NOT raise TypeError!
+        "promoted_symbols": [],  # explicit empty [] must NOT revive legacy promoted_winners!
+        "promoted_winners": ["STALE_LEGACY"],
+        "symbol_rules": {"NVDA": {"lane_overrides": {"ALPACA_PA1": "QUARANTINED"}}},
+        "lane_overrides": {"LEGACY_1": "Q", "LEGACY_2": "Q", "LEGACY_3": "Q"},
+    }
+    fb_sum = mod._summarize_compounding_feedback_doc(malformed_fb)
+    assert fb_sum["quarantined_symbols"] == []
+    assert fb_sum["stepped_down_symbols"] == []
+    assert fb_sum["promoted_winners"] == []
+    assert fb_sum["lane_overrides_count"] == 1  # prefers symbol_rules over legacy lane_overrides!
+
+    # --- [P2-6] Two distinct SQLite study identities with COMPLETE, FAIL, and PRUNED trials ---
+    db1 = tmp_path / "study_a.sqlite3"
+    db2 = tmp_path / "study_b.sqlite3"
+    s_a = optuna.create_study(study_name="refl_a", storage=f"sqlite:///{db1}")
+    for val in (1.0, 2.0, 3.0):
+        t = s_a.ask()
+        s_a.tell(t, val)  # 3 COMPLETE
+    for state in (
+        optuna.trial.TrialState.FAIL,
+        optuna.trial.TrialState.FAIL,
+        optuna.trial.TrialState.PRUNED,
+    ):
+        t = s_a.ask()
+        s_a.tell(t, state=state)  # 2 FAIL + 1 PRUNED (must NEVER be counted!)
+
+    s_b = optuna.create_study(study_name="refl_b", storage=f"sqlite:///{db2}")
+    for val in (4.0, 5.0, 6.0, 7.0):
+        t = s_b.ask()
+        s_b.tell(t, val)  # 4 COMPLETE
+    t_fail = s_b.ask()
+    s_b.tell(t_fail, state=optuna.trial.TrialState.FAIL)
+
+    # Seed stale calibration (24 trials) + reflection on study_a + nested trial_ledger.
+    (tmp_path / mod.HISTORICAL_CALIBRATION_FILENAME).write_text(
+        json.dumps({"optuna": {"n_trials": 24}}), encoding="utf-8"
+    )
+    (tmp_path / "early_mover_tuning_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T10:00:00+00:00",
+                "trials_total": 4380,
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 3794,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T11:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 3797,
+                },
+                "optuna": {
+                    "study_name": "refl_a",
+                    "storage_path": str(db1),
+                    "trials_total": 6,  # includes FAIL/PRUNED in manifest; SQLite has 3 COMPLETE!
+                    "profiles": {"p1": {}, "p2": {}, "p3": {}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Cycle 1: explicit stage_1 trials_completed=0 MUST stay 0 (never fall back to stale 24);
+    # stage_2 counts strictly 3 COMPLETE trials from study_a; [P2-7] picks latest ledger 3797.
+    t1 = mod._compute_compounding_totals(
+        manifest_dir=tmp_path,
+        prev_status=None,
+        stage_1={"status": "ok", "trials_completed": 0},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+    )
+    assert t1["optuna_trials_total"] == 3
+    assert t1["stage_2_study_trials_total"] == 3
+    assert t1["prewall_ledger_cumulative_k"] == 3797
+
+    # Cycle 2: Replay exact same study_a with no new COMPLETE trials -> +0 (zero phantom trials!).
+    t2 = mod._compute_compounding_totals(
+        manifest_dir=tmp_path,
+        prev_status={"compounding_totals": t1},
+        stage_1={"status": "ok", "trials_completed": 0},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+    )
+    assert t2["optuna_trials_total"] == 3
+
+    # Cycle 3: Rotate to distinct SQLite study_b (4 COMPLETE + 1 FAIL) -> +4 (total 7).
+    (tmp_path / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T12:00:00+00:00",
+                "trial_ledger": {
+                    "ledger_path": "/z/prewall_trial_ledger.jsonl",
+                    "cumulative_trials_total": 3801,
+                },
+                "optuna": {
+                    "study_name": "refl_b",
+                    "storage_path": str(db2),
+                    "trials_total": 5,
+                    "profiles": {"p1": {}, "p2": {}, "p3": {}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    t3 = mod._compute_compounding_totals(
+        manifest_dir=tmp_path,
+        prev_status={"compounding_totals": t2},
+        stage_1={"status": "ok", "trials_completed": 0},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+    )
+    assert t3["optuna_trials_total"] == 7
+    assert t3["stage_2_study_trials_total"] == 4
+    assert t3["prewall_ledger_cumulative_k"] == 3801
+
+    # Cycle 4: Rotate back to study_a -> +0 (deduplicated by (storage, study_name, trial_id)).
+    (tmp_path / "compounding_self_reflection_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-01T13:00:00+00:00",
+                "optuna": {"study_name": "refl_a", "storage_path": str(db1), "trials_total": 6},
+            }
+        ),
+        encoding="utf-8",
+    )
+    t4 = mod._compute_compounding_totals(
+        manifest_dir=tmp_path,
+        prev_status={"compounding_totals": t3},
+        stage_1={"status": "ok", "trials_completed": 0},
+        stage_2={"status": "ok"},
+        stage_3={"manifests": {}},
+    )
+    assert t4["optuna_trials_total"] == 7
+
+
+def test_p2_9_non_posix_lock_enforces_real_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[P2-9] Non-POSIX/win32 branch MUST enforce real mutual exclusion (never silently yield)."""
+    lock_path = tmp_path / ".test_observe.lock"
+    monkeypatch.setattr(runner.sys, "platform", "win32")
+    with runner._observe_cycle_lock(lock_path, attempts=1, retry_base_sec=0.01):
+        assert lock_path.exists()
+        with (
+            pytest.raises(BlockingIOError),
+            runner._observe_cycle_lock(lock_path, attempts=1, retry_base_sec=0.01),
+        ):
+            pass
+    assert not lock_path.exists()

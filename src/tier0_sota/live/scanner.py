@@ -2728,6 +2728,7 @@ def classify_symbol_liquidity_quality(
     *,
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
+    side: str | None = None,
 ) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
     eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
@@ -2735,11 +2736,15 @@ def classify_symbol_liquidity_quality(
     raw_policy = meta.get("compounding_feedback_policy")
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
+    eff_side = side or (str(meta.get("side") or "").strip() or None)
+    # Forward side consistently across scanner gates; downstream paper_farm.py:2016 /
+    # execution.py:11757 side forwarding is deferred to a dedicated post-PR-#220 wave.
     if manifest_dir is not None or policy_override is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
             sym,
             lane_account=eff_lane,
+            side=eff_side,
             policy_override=policy_override,
         )
         if gate.get("allowed") is not True:
@@ -2841,7 +2846,7 @@ def evaluate_decisive_moment_and_quality(
         eff_side = raw_side
 
     quality_tier, _, _ = classify_symbol_liquidity_quality(
-        meta, manifest_dir=manifest_dir, lane_account=eff_lane
+        meta, manifest_dir=manifest_dir, lane_account=eff_lane, side=eff_side
     )
     dollar_vol = _safe_finite(meta.get("dollar_vol"))
     if dollar_vol is None:
@@ -3308,10 +3313,65 @@ def _first_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
     return None
 
 
+def _parse_utc_iso_opt(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp or datetime strictly into a timezone-aware UTC datetime."""
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None or raw.utcoffset() is None:
+            return None
+        return raw.astimezone(UTC)
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip()
+    if not tok:
+        return None
+    try:
+        dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _is_playback_profile_available_as_of(
+    profile: Mapping[str, Any],
+    as_of_dt: datetime,
+    *,
+    manifest_close_dt: datetime | None = None,
+) -> bool:
+    """Verify causal availability of a playback profile at ``as_of_dt`` (no lookahead)."""
+    has_explicit_close = manifest_close_dt is not None
+    for key in ("max_bar_close_utc", "last_included_close_utc", "generated_at_utc"):
+        raw_val = profile.get(key)
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            continue
+        parsed = _parse_utc_iso_opt(raw_val)
+        if parsed is None or parsed > as_of_dt:
+            return False
+        if key in {"max_bar_close_utc", "last_included_close_utc"}:
+            has_explicit_close = True
+    wall_raw = str(
+        profile.get("prewall_cutoff_iso") or profile.get("prewall_cutoff_date") or ""
+    ).strip()
+    return not (
+        wall_raw
+        and _ISO_DATE_RE.match(wall_raw)
+        and as_of_dt.date().isoformat() <= wall_raw
+        and not has_explicit_close
+    )
+
+
 def _load_persymbol_mtf_playback_lookup(
     manifest_dir: Path | None = None,
+    *,
+    as_of_utc: datetime | str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed."""
+    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed.
+
+    When ``as_of_utc`` is provided, binds both snapshot-level and per-profile timestamps strictly
+    to ``as_of_utc`` so historical intraday replay never leaks future same-day bars while valid
+    post-wall live sessions still consume the frozen October pre-wall profile.
+    """
     if manifest_dir is not None:
         path = Path(manifest_dir) / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
     else:
@@ -3339,6 +3399,28 @@ def _load_persymbol_mtf_playback_lookup(
     max_obs = str(doc.get("max_observed_bar_close_utc") or "").strip()
     if max_obs and max_obs[:10] > PREWALL_PIT_WALL_DATE:
         return {}
+
+    as_of_dt: datetime | None = None
+    if as_of_utc is not None:
+        as_of_dt = _parse_utc_iso_opt(as_of_utc)
+        if as_of_dt is None:
+            return {}
+    manifest_close_dt: datetime | None = None
+    if as_of_dt is not None:
+        for key in ("max_observed_bar_close_utc", "last_included_close_utc", "generated_at_utc"):
+            raw_val = doc.get(key)
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                continue
+            parsed = _parse_utc_iso_opt(raw_val)
+            if parsed is None or parsed > as_of_dt:
+                return {}
+            if key in {"max_observed_bar_close_utc", "last_included_close_utc"}:
+                manifest_close_dt = (
+                    parsed
+                    if manifest_close_dt is None or parsed > manifest_close_dt
+                    else manifest_close_dt
+                )
+
     raw_profiles = doc.get("per_symbol_profiles")
     if not isinstance(raw_profiles, Mapping):
         return {}
@@ -3350,10 +3432,18 @@ def _load_persymbol_mtf_playback_lookup(
         sym = str(raw_sym or "").strip().upper()
         if not sym:
             continue
-        max_bar = str(raw_prof.get("max_bar_close_utc") or "").strip()
+        max_bar = str(
+            raw_prof.get("max_bar_close_utc") or raw_prof.get("last_included_close_utc") or ""
+        ).strip()
         if max_bar and max_bar[:10] > PREWALL_PIT_WALL_DATE:
             continue
         prof = dict(raw_prof)
+        prof.setdefault("prewall_cutoff_iso", wall_raw)
+        prof.setdefault("prewall_cutoff_date", wall_raw)
+        if as_of_dt is not None and not _is_playback_profile_available_as_of(
+            prof, as_of_dt, manifest_close_dt=manifest_close_dt
+        ):
+            continue
         n_ign = _first_int(
             prof, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
         )
@@ -3374,8 +3464,6 @@ def _load_persymbol_mtf_playback_lookup(
             and prof.get("climax_reverse_win_1r") is not None
         ):
             prof["reconcile_reversal_hit_rate"] = prof["climax_reverse_win_1r"]
-        prof.setdefault("prewall_cutoff_iso", wall_raw)
-        prof.setdefault("prewall_cutoff_date", wall_raw)
         lookup[sym] = prof
     return lookup
 
@@ -6345,7 +6433,7 @@ class ExtremeMoverScanner:
                 else None
             )
         )
-        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir)
+        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir, as_of_utc=now)
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -7450,26 +7538,96 @@ def load_grand_reversal_playback_thresholds(
     return defaults
 
 
+def _extract_bar_ts_ns(bar: Any) -> int | None:
+    """Extract canonical bar timestamp in UTC nanoseconds (None if absent or invalid)."""
+    raw_t_ns = bar.get("t_ns") if isinstance(bar, Mapping) else getattr(bar, "t_ns", None)
+    if isinstance(raw_t_ns, (int, float)) and not isinstance(raw_t_ns, bool):
+        if math.isfinite(float(raw_t_ns)):
+            return int(raw_t_ns)
+        return None
+    raw_ts = (
+        bar.get("timestamp")
+        if isinstance(bar, Mapping) and bar.get("timestamp") is not None
+        else (
+            bar.get("t")
+            if isinstance(bar, Mapping)
+            else getattr(bar, "timestamp", getattr(bar, "t", None))
+        )
+    )
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts.astimezone(UTC) if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=UTC)
+        return int(dt.timestamp() * 1_000_000_000)
+    if isinstance(raw_ts, str):
+        tok = raw_ts.strip()
+        if tok:
+            try:
+                dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+            return int(dt.timestamp() * 1_000_000_000)
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        val = float(raw_ts)
+        if math.isfinite(val):
+            return int(val if abs(val) >= 1e15 else val * 1_000_000_000)
+    return None
+
+
+def _extract_bar_raw_volume(bar: Any) -> Any:
+    if isinstance(bar, Mapping):
+        return bar.get("volume") if "volume" in bar else bar.get("v")
+    vol = getattr(bar, "volume", None)
+    return vol if vol is not None else getattr(bar, "v", None)
+
+
 def _derive_causal_bar_vol_stats(
     bars_seq: Sequence[Any] | None,
 ) -> tuple[float | None, float | None]:
-    """Derive strictly causal (prior-window) bar_vol_ratio and vol_zscore from live 1m bars."""
+    """Derive strictly causal (prior-window) bar_vol_ratio and vol_zscore from live 1m bars.
+
+    Identifies and validates the latest closed bar FIRST (after chronological sorting and
+    deduplication by timestamp). Fails closed if the latest bar's volume is missing, negative,
+    or non-finite so an older volume spike can never be promoted as the current bar. Computes
+    the baseline strictly over earlier valid bars (``bar_ts < current_ts``).
+    """
     if not bars_seq or len(bars_seq) < 4:
         return None, None
-    vols: list[float] = []
-    for bar in bars_seq:
-        raw_v = (
-            bar.get("volume")
-            if isinstance(bar, Mapping) and bar.get("volume") is not None
-            else (bar.get("v") if isinstance(bar, Mapping) else getattr(bar, "volume", None))
-        )
+    extracted: list[tuple[int, int | None, Any]] = [
+        (idx, _extract_bar_ts_ns(bar), _extract_bar_raw_volume(bar))
+        for idx, bar in enumerate(bars_seq)
+    ]
+    has_any_ts = any(ts is not None for _, ts, _ in extracted)
+    if has_any_ts:
+        if any(ts is None for _, ts, _ in extracted):
+            # Mixed timestamped and untimestamped bars: fail closed rather than guess order.
+            return None, None
+        ordered = sorted(extracted, key=lambda item: (int(item[1] or 0), item[0]))
+        dedup_by_ts: dict[int, Any] = {}
+        for _, ts, raw_v in ordered:
+            if ts is None:
+                return None, None
+            dedup_by_ts[ts] = raw_v
+        deduped = sorted(dedup_by_ts.items(), key=lambda pair: pair[0])
+    else:
+        deduped = [(idx, raw_v) for idx, _, raw_v in extracted]
+
+    if len(deduped) < 4:
+        return None, None
+
+    latest_ts, latest_raw_v = deduped[-1]
+    latest = _safe_finite(latest_raw_v)
+    if latest is None or latest < 0.0:
+        return None, None
+
+    prior: list[float] = []
+    for bar_ts, raw_v in deduped[:-1]:
+        if bar_ts >= latest_ts:
+            continue
         v_f = _safe_finite(raw_v)
         if v_f is not None and v_f >= 0.0:
-            vols.append(v_f)
-    if len(vols) < 4:
+            prior.append(v_f)
+    if len(prior) < 3:
         return None, None
-    prior = vols[:-1]
-    latest = vols[-1]
     mean_p = sum(prior) / len(prior)
     if mean_p <= 0.0:
         return None, None
@@ -7991,7 +8149,8 @@ def build_grand_market_ranking(
 
     ranked_pool: list[dict[str, Any]] = []
     disarmed_pool: list[dict[str, Any]] = []
-    disarmed_skipped_count = 0
+    disarmed_skipped_symbols: list[str] = []
+    as_of_dt = _parse_utc_iso_opt(generated_at_utc) if generated_at_utc is not None else None
 
     for sym, row in merged.items():
         px = _safe_finite(
@@ -8010,7 +8169,7 @@ def build_grand_market_ranking(
             or dollar_vol < 2_000_000.0
             or (spread_bps is not None and spread_bps > 35.0)
         ):
-            disarmed_skipped_count += 1
+            disarmed_skipped_symbols.append(sym)
             continue
         chg = (
             _safe_finite(
@@ -8026,7 +8185,13 @@ def build_grand_market_ranking(
             if isinstance((raw_hc := row.get("historical_context")), Mapping)
             else dict((historical_edge_by_symbol or {}).get(sym) or {})
         )
-        pb_ctx = dict((playback_by_symbol or {}).get(sym) or {})
+        raw_pb_ctx = (playback_by_symbol or {}).get(sym)
+        if isinstance(raw_pb_ctx, Mapping) and (
+            as_of_dt is None or _is_playback_profile_available_as_of(raw_pb_ctx, as_of_dt)
+        ):
+            pb_ctx = dict(raw_pb_ctx)
+        else:
+            pb_ctx = {}
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         hist_tier = str(
             row.get("historical_edge_tier")
@@ -8360,7 +8525,13 @@ def build_grand_market_ranking(
     ]
     selected_disarmed = [*explicit_disarmed, *other_disarmed[:disarmed_cap]]
     disarmed_candidates = [_clean(r, None) for r in selected_disarmed]
-    total_disarmed_count = len(disarmed_pool) + disarmed_skipped_count
+    all_disarmed_symbols = sorted(
+        {
+            *(str(r.get("symbol") or "").strip().upper() for r in disarmed_pool if r.get("symbol")),
+            *(s.strip().upper() for s in disarmed_skipped_symbols if s.strip()),
+        }
+    )
+    total_disarmed_count = len(all_disarmed_symbols)
 
     mega_trend_unanimous = sorted(
         [r for r in all_ranked if bool(r["mtf_mega_trend"].get("aligned"))],
@@ -8430,12 +8601,15 @@ def build_grand_market_ranking(
                 1 for r in all_ranked if bool(r["auto_leverage_plan"].get("max_leverage_eligible"))
             ),
             "disarmed_count": total_disarmed_count,
+            "disarmed_quarantine_count": total_disarmed_count,
+            "disarmed_candidates_returned": len(disarmed_candidates),
             "primary_focus_symbol": top_candidates[0]["symbol"] if top_candidates else None,
         },
         "top_candidates": top_candidates,
         "landscape_extreme_movers": landscape_extreme_movers,
         "lossless_high_liq_mid_large_caps": lossless_high_liq_mid_large_caps,
         "tracks": tracks,
+        "disarmed_symbols": all_disarmed_symbols,
         "disarmed_candidates": disarmed_candidates,
     }
     if output_path is not None:
@@ -8485,15 +8659,20 @@ def build_live_lane_preset_bundle(
         if eff_manifest_dir is not None
         else None
     )
+    bundle_as_of = scan_doc.get("generated_at_utc")
     if playback_manifest_dir is not None:
-        playback_lookup = _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
+        playback_lookup = _load_persymbol_mtf_playback_lookup(
+            playback_manifest_dir, as_of_utc=bundle_as_of
+        )
     elif (
         output_path is not None
         and (output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).is_file()
     ):
-        playback_lookup = _load_persymbol_mtf_playback_lookup(output_path.parent)
+        playback_lookup = _load_persymbol_mtf_playback_lookup(
+            output_path.parent, as_of_utc=bundle_as_of
+        )
     elif output_path is None:
-        playback_lookup = _load_persymbol_mtf_playback_lookup()
+        playback_lookup = _load_persymbol_mtf_playback_lookup(as_of_utc=bundle_as_of)
     else:
         playback_lookup = {}
     entries = [e for e in (scan_doc.get("entries") or ()) if isinstance(e, Mapping)]

@@ -766,3 +766,51 @@ def test_compounding_feedback_policy_corrupt_and_schema_mismatch_fail_closed(
         evaluate_symbol_feedback_gate(bad_schema_dir, "TQQQ", lane_account="ALPACA_PA1")
         == expected_fail_closed
     )
+    for side in ("LONG", "SHORT"):
+        assert (
+            evaluate_symbol_feedback_gate(corrupt_dir, "TQQQ", lane_account="ALPACA_PA1", side=side)
+            == expected_fail_closed
+        )
+        assert (
+            evaluate_symbol_feedback_gate(
+                bad_schema_dir, "TQQQ", lane_account="ALPACA_PA1", side=side
+            )
+            == expected_fail_closed
+        )
+
+
+@pytest.mark.parametrize("raw_mult", [0, -1, "NaN", "inf", True, False, [], {}])
+@pytest.mark.parametrize("side", [None, "LONG", "SHORT"])
+def test_pr216_parity_unusable_or_zero_multiplier_never_bypassed_by_side_override(
+    tmp_path: Path, raw_mult: Any, side: str | None
+) -> None:
+    """PR #216 parity: invalid or nonpositive global notional_multiplier denies ALL sides."""
+    policy_path = tmp_path / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    policy_path.write_text(
+        json.dumps(
+            {
+                "schema_version": COMPOUNDING_FEEDBACK_SCHEMA,
+                "symbol_rules": {
+                    "NVDA": {
+                        "symbol": "NVDA",
+                        "status": "NEUTRAL",
+                        "notional_multiplier": raw_mult,
+                        "auto_leverage_allowed": True,
+                        "side_overrides": {"LONG": "PROMOTED_WINNER", "SHORT": "NEUTRAL"},
+                        "reasons": [],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    gate = evaluate_symbol_feedback_gate(tmp_path, "NVDA", side=side)
+    assert gate["policy_present"] is True
+    assert gate["allowed"] is False
+    assert gate["auto_leverage_allowed"] is False
+    assert gate["notional_multiplier"] == Decimal("0")
+    if type(raw_mult) is int:
+        assert gate["disarm_reason"] == "FEEDBACK_NOTIONAL_ZERO:NVDA"
+    else:
+        assert gate["status"] == "POLICY_CORRUPT_FAIL_CLOSED"
+        assert gate["disarm_reason"] == "FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:NVDA"

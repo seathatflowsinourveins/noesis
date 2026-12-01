@@ -1,5 +1,5 @@
 [Unit]
-Description=Tier-0 SOTA 24/5 Paper Farm 60s Observation Timer (WSL2 Native)
+Description=Tier-0 SOTA 24/5 Paper Farm 45s Observation Timer (WSL2 Native)
 
 [Timer]
 OnBootSec=15s

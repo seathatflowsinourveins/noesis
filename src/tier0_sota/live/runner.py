@@ -1579,6 +1579,93 @@ def reconcile_staged_tv_presets_for_engine(
 
 
 @contextlib.contextmanager
+def _exclusive_file_lock(
+    lock_path: Path,
+    *,
+    attempts: int = 30,
+    retry_base_sec: float = 0.1,
+) -> Generator[None]:
+    """Acquire an interoperable exclusive file lock (POSIX flock, Windows msvcrt, or O_EXCL)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    max_attempts = max(1, int(attempts))
+
+    if sys.platform != "win32":
+        import fcntl
+
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            for attempt in range(max_attempts):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
+            yield
+        finally:
+            if acquired:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return
+
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        msvcrt = None
+
+    if msvcrt is not None:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            for attempt in range(max_attempts):
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if attempt + 1 >= max_attempts:
+                        raise BlockingIOError(f"Could not acquire lock {lock_path}") from exc
+                    time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
+            yield
+        finally:
+            if acquired:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return
+
+    # Fail-closed exclusive-create lockfile fallback when neither fcntl nor msvcrt is available.
+    fd_excl: int | None = None
+    for attempt in range(max_attempts):
+        try:
+            fd_excl = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.write(fd_excl, f"{os.getpid()}\n".encode("ascii"))
+            break
+        except FileExistsError as exc:
+            if attempt + 1 >= max_attempts:
+                raise BlockingIOError(f"Could not acquire exclusive lock {lock_path}") from exc
+            time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
+    try:
+        yield
+    finally:
+        if fd_excl is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd_excl)
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+
+
+@contextlib.contextmanager
 def _observe_cycle_lock(
     lock_path: Path,
     *,
@@ -1586,31 +1673,8 @@ def _observe_cycle_lock(
     retry_base_sec: float = 0.1,
 ) -> Generator[None]:
     """Serialize overlapping --observe cycles without holding paper_farm_runner.duckdb."""
-    if sys.platform == "win32":
+    with _exclusive_file_lock(lock_path, attempts=attempts, retry_base_sec=retry_base_sec):
         yield
-        return
-    import fcntl
-
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    acquired = False
-    try:
-        for attempt in range(max(1, int(attempts))):
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except BlockingIOError:
-                if attempt + 1 >= max(1, int(attempts)):
-                    raise
-                time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
-        yield
-    finally:
-        if acquired:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
 
 
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
@@ -2146,6 +2210,125 @@ def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, An
 
 
 LIVE_TIER3_STATUS_SCHEMA = "tier0.live-tier3-status.v1"
+LIVE_PROMOTION_STATE_LOCK_FILENAME = ".live_promotion_state.lock"
+_LIVE_EVIDENCE_TS_KEYS: tuple[str, ...] = (
+    "observed_at_utc",
+    "generated_at_utc",
+    "updated_at",
+    "as_of_utc",
+    "observed_at",
+)
+
+
+def _validate_live_evidence_freshness(
+    live_ev: Mapping[str, Any] | None,
+    *,
+    now_utc: datetime,
+    max_age_hours: int,
+    future_skew_tolerance: timedelta,
+) -> tuple[bool, str | None]:
+    """Require a fresh, attributable UTC snapshot timestamp on live_promotion_live_evidence.json."""
+    if live_ev is None:
+        return False, "LIVE_EVIDENCE_MISSING"
+    raw_ts: Any = None
+    for key in _LIVE_EVIDENCE_TS_KEYS:
+        if key in live_ev and live_ev.get(key) is not None:
+            raw_ts = live_ev.get(key)
+            break
+    if raw_ts is None:
+        return False, "LIVE_EVIDENCE_TIMESTAMP_MISSING"
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
+    try:
+        parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return False, "LIVE_EVIDENCE_TIMESTAMP_INVALID"
+    obs_utc = parsed.astimezone(UTC)
+    if obs_utc - now_utc > future_skew_tolerance:
+        return False, "LIVE_EVIDENCE_TIMESTAMP_FUTURE"
+    if (now_utc - obs_utc) > timedelta(hours=max(1, int(max_age_hours))):
+        return False, "LIVE_EVIDENCE_STALE"
+    return True, None
+
+
+def _preserve_maintenance_demotion_latches(
+    prior_state: Mapping[str, Any],
+    next_state: dict[str, Any],
+    *,
+    now_utc: datetime,
+) -> dict[str, Any]:
+    """Ensure maintenance refresh NEVER releases a DEMOTED status or latched=True leg."""
+    from tier0_sota.live import merit
+
+    prior_legs = prior_state.get("legs")
+    next_legs = next_state.get("legs")
+    if not isinstance(prior_legs, Mapping) or not isinstance(next_legs, dict):
+        return next_state
+    for leg in merit.LEGS:
+        raw_prior = prior_legs.get(leg)
+        if not isinstance(raw_prior, Mapping):
+            continue
+        prior_status = str(raw_prior.get("status") or "").strip().upper()
+        prior_latched = raw_prior.get("latched") is True
+        if prior_status != "DEMOTED" and not prior_latched:
+            continue
+        cand = next_legs.get(leg)
+        if (
+            isinstance(cand, Mapping)
+            and cand.get("status") == "DEMOTED"
+            and cand.get("latched") is True
+            and cand.get("live_entry_eligible") is False
+        ):
+            continue
+        raw_demoted_at = merit._parse_utc(raw_prior.get("demoted_at"))
+        if raw_demoted_at is None or raw_demoted_at - now_utc > merit._FUTURE_SKEW_TOLERANCE:
+            demoted_at_iso = now_utc.astimezone(UTC).isoformat()
+        else:
+            demoted_at_iso = raw_demoted_at.astimezone(UTC).isoformat()
+        raw_promoted_at = merit._parse_utc(raw_prior.get("promoted_at"))
+        promoted_at_iso = (
+            raw_promoted_at.astimezone(UTC).isoformat()
+            if raw_promoted_at is not None
+            and raw_promoted_at - now_utc <= merit._FUTURE_SKEW_TOLERANCE
+            else None
+        )
+        raw_reasons = raw_prior.get("demotion_reasons")
+        if (
+            isinstance(raw_reasons, list)
+            and raw_reasons
+            and all(isinstance(r, str) for r in raw_reasons)
+        ):
+            demotion_reasons = list(dict.fromkeys(raw_reasons))
+        else:
+            demotion_reasons = [
+                "PRIOR_STATE_LATCHED_CONFLICT" if prior_status != "DEMOTED" else "DEMOTION_LATCHED"
+            ]
+        prior_holds = (
+            [str(h) for h in cand.get("hold_reasons", [])]
+            if isinstance(cand, Mapping) and isinstance(cand.get("hold_reasons"), list)
+            else []
+        )
+        next_legs[leg] = {
+            "status": "DEMOTED",
+            "transition": "NONE" if prior_status == "DEMOTED" else "DEMOTED",
+            "latched": True,
+            "live_entry_eligible": False,
+            "promoted_at": promoted_at_iso,
+            "demoted_at": demoted_at_iso,
+            "demotion_reasons": demotion_reasons,
+            "hold_reasons": list(
+                dict.fromkeys(
+                    ["DEMOTION_LATCHED", "MAINTENANCE_REFRESH_LATCH_PRESERVED", *prior_holds]
+                )
+            ),
+            "capital_step": merit.CAPITAL_LADDER[0].model_dump(mode="json"),
+            "capital_step_entered_at": None,
+            "clean_round_trips_at_step": 0,
+            "cooloff": cand.get("cooloff") if isinstance(cand, Mapping) else None,
+        }
+    return next_state
 
 
 def run_live_tier3_status(
@@ -2155,6 +2338,7 @@ def run_live_tier3_status(
     init_state: bool = False,
     refresh_state: bool = False,
     now_utc: datetime | None = None,
+    thresholds: Any = None,
 ) -> dict[str, Any]:
     """Read-only Tier 3 (Stage 5) Key A merit & Key B opt-in audit for ALPACA_LIVE_PRO_LINE_1000.
 
@@ -2162,66 +2346,189 @@ def run_live_tier3_status(
     orders or contacting any broker. When ``init_state=True`` and ``live_promotion_state.json``
     does not yet exist, initializes an empty ``PAPER`` state via ``merit.initial_promotion_state``
     (never overwrites an existing state or demotion latch). When ``refresh_state=True`` and a
-    valid prior state exists, advances and atomically persists ``live_promotion_state.json`` via
-    ``merit.next_promotion_state`` (strictly fail-closed: never promotes without verified live
-    evidence and never clears an existing demotion latch).
+    valid prior state exists, advances and atomically persists ``live_promotion_state.json`` under
+    an exclusive lockfile + compare-and-swap re-read so concurrent execution ``DEMOTED`` writes
+    are never clobbered, stale/unattributed live evidence never authorizes upward promotion, and
+    existing ``DEMOTED`` / ``latched=True`` states are strictly preserved.
     """
     from tier0_sota.live import execution, merit
 
     execution._live_evidence_dir(live_dir, shared_dir)
     now = now_utc or datetime.now(UTC)
+    limits = merit._configured(thresholds)
+    if limits is None:
+        raise TypeError("thresholds must be a LivePromotionThresholds or None")
     opt_in_raw = str(os.environ.get("LIVE_EXECUTION_ENABLED") or "").strip().lower()
     if opt_in_raw not in ("", "false", "true"):
         raise PermissionError("LIVE_EXECUTION_ENABLED must be unset, false, or true")
     key_b_opt_in = opt_in_raw == "true"
 
     state_path = live_dir / execution.LIVE_PROMOTION_STATE_FILENAME
+    lock_path = live_dir / LIVE_PROMOTION_STATE_LOCK_FILENAME
     initialized = False
-    if init_state and not state_path.exists():
-        live_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(state_path, merit.initial_promotion_state(now_utc=now))
-        initialized = True
-
     refreshed = False
-    if refresh_state and state_path.is_file():
-        prior_state = execution._read_optional_json_object(state_path)
-        if prior_state is not None:
-            live_ev = execution._read_optional_json_object(
-                live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
-            )
-            fresh_record = merit.compute_live_promotion_merit(
-                shared_dir, now_utc=now, prior_state=prior_state
-            )
-            next_state = merit.next_promotion_state(
-                prior_state, fresh_record, live_evidence=live_ev, now_utc=now
-            )
-            _atomic_write_json(state_path, next_state)
-            refreshed = True
+    persisted_state: dict[str, Any] | None = None
+    persisted_record: dict[str, Any] | None = None
+
+    if init_state or refresh_state:
+        with _exclusive_file_lock(lock_path):
+            if init_state and not state_path.exists():
+                live_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(state_path, merit.initial_promotion_state(now_utc=now))
+                initialized = True
+
+            if refresh_state and state_path.is_file():
+                # Compare-and-swap under the shared lockfile: if a concurrent execution writer
+                # persists a DEMOTED latch while compute_live_promotion_merit runs, re-read the
+                # live on-disk state and re-evaluate instead of clobbering it.
+                for _cas_attempt in range(3):
+                    try:
+                        initial_bytes = state_path.read_bytes()
+                    except OSError:
+                        break
+                    initial_sha = hashlib.sha256(initial_bytes).hexdigest()
+                    try:
+                        parsed_prior = json.loads(initial_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        break
+                    if not isinstance(parsed_prior, dict):
+                        break
+
+                    live_ev = execution._read_optional_json_object(
+                        live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME
+                    )
+                    fresh_ok, freshness_reason = _validate_live_evidence_freshness(
+                        live_ev,
+                        now_utc=now,
+                        max_age_hours=limits.evidence_max_age_hours,
+                        future_skew_tolerance=merit._FUTURE_SKEW_TOLERANCE,
+                    )
+                    fresh_record = merit.compute_live_promotion_merit(
+                        shared_dir,
+                        now_utc=now,
+                        thresholds=limits,
+                        prior_state=parsed_prior,
+                    )
+                    if fresh_ok:
+                        next_state = merit.next_promotion_state(
+                            parsed_prior,
+                            fresh_record,
+                            live_evidence=live_ev,
+                            now_utc=now,
+                            thresholds=limits,
+                        )
+                    else:
+                        # Stale/unattributed live evidence must NEVER authorize PAPER->PROMOTED
+                        # or capital-step advancement, while still allowing active decay faults
+                        # on already-PROMOTED legs to trigger immediate demotion.
+                        next_state = merit.next_promotion_state(
+                            parsed_prior,
+                            fresh_record,
+                            live_evidence=None,
+                            now_utc=now,
+                            thresholds=limits,
+                        )
+                        if live_ev is not None and freshness_reason is not None:
+                            candidate_with_ev = merit.next_promotion_state(
+                                parsed_prior,
+                                fresh_record,
+                                live_evidence=live_ev,
+                                now_utc=now,
+                                thresholds=limits,
+                            )
+                            prior_legs_map = parsed_prior.get("legs")
+                            for leg in merit.LEGS:
+                                prior_leg_entry = (
+                                    prior_legs_map.get(leg)
+                                    if isinstance(prior_legs_map, Mapping)
+                                    else None
+                                )
+                                cand_leg = candidate_with_ev["legs"][leg]
+                                if (
+                                    isinstance(prior_leg_entry, Mapping)
+                                    and prior_leg_entry.get("status") == "PROMOTED"
+                                    and cand_leg.get("status") == "DEMOTED"
+                                ):
+                                    next_state["legs"][leg] = cand_leg
+                                else:
+                                    holds = list(next_state["legs"][leg].get("hold_reasons") or [])
+                                    holds = [
+                                        freshness_reason if h == "LIVE_EVIDENCE_MISSING" else h
+                                        for h in holds
+                                    ]
+                                    if freshness_reason not in holds:
+                                        holds.append(freshness_reason)
+                                    next_state["legs"][leg]["hold_reasons"] = list(
+                                        dict.fromkeys(holds)
+                                    )
+                                    next_state["legs"][leg]["live_entry_eligible"] = False
+
+                    next_state = _preserve_maintenance_demotion_latches(
+                        parsed_prior, next_state, now_utc=now
+                    )
+
+                    try:
+                        current_bytes = state_path.read_bytes()
+                    except OSError:
+                        break
+                    if hashlib.sha256(current_bytes).hexdigest() != initial_sha:
+                        # Concurrent writer modified state_path during evaluation; retry against
+                        # the live on-disk state rather than clobbering it.
+                        continue
+
+                    _atomic_write_json(state_path, next_state)
+                    persisted_state = next_state
+                    persisted_record = fresh_record
+                    refreshed = True
+                    break
 
     legs_summary: dict[str, Any] = {}
-    last_state: dict[str, Any] | None = None
-    last_record: dict[str, Any] | None = None
-    for leg in merit.LEGS:
-        has_merit, detail = execution.evaluate_live_tier3_leg_merit(
-            shared_dir, live_dir, leg, now_utc=now, persist_demotion=False
-        )
-        last_state = detail["state"]
-        last_record = detail["record"]
-        leg_state = last_state["legs"][leg]
-        leg_rec = last_record["legs"][leg]
-        legs_summary[leg] = {
-            "key_a_merit": has_merit,
-            "key_b_opt_in": key_b_opt_in,
-            "effective_tier3_granted": bool(has_merit and key_b_opt_in),
-            "status": leg_state["status"],
-            "live_entry_eligible": leg_state["live_entry_eligible"],
-            "latched": leg_state["latched"],
-            "capital_step": leg_state["capital_step"],
-            "hold_reasons": leg_state["hold_reasons"],
-            "demotion_reasons": leg_state["demotion_reasons"],
-            "record_merit": leg_rec["merit"],
-            "record_reasons": leg_rec["reasons"],
-        }
+    last_state: dict[str, Any] | None = persisted_state
+    last_record: dict[str, Any] | None = persisted_record
+    if refreshed and persisted_state is not None and persisted_record is not None:
+        # Build status output directly from the exact state and record persisted above so
+        # returned record hashes match the persisted transition byte-for-byte.
+        for leg in merit.LEGS:
+            has_merit = merit.live_entry_leg_merit(
+                persisted_state, persisted_record, leg, now_utc=now, thresholds=limits
+            )
+            leg_state = persisted_state["legs"][leg]
+            leg_rec = persisted_record["legs"][leg]
+            legs_summary[leg] = {
+                "key_a_merit": has_merit,
+                "key_b_opt_in": key_b_opt_in,
+                "effective_tier3_granted": bool(has_merit and key_b_opt_in),
+                "status": leg_state["status"],
+                "live_entry_eligible": leg_state["live_entry_eligible"],
+                "latched": leg_state["latched"],
+                "capital_step": leg_state["capital_step"],
+                "hold_reasons": leg_state["hold_reasons"],
+                "demotion_reasons": leg_state["demotion_reasons"],
+                "record_merit": leg_rec["merit"],
+                "record_reasons": leg_rec["reasons"],
+            }
+    else:
+        for leg in merit.LEGS:
+            has_merit, detail = execution.evaluate_live_tier3_leg_merit(
+                shared_dir, live_dir, leg, now_utc=now, thresholds=limits, persist_demotion=False
+            )
+            last_state = detail["state"]
+            last_record = detail["record"]
+            leg_state = last_state["legs"][leg]
+            leg_rec = last_record["legs"][leg]
+            legs_summary[leg] = {
+                "key_a_merit": has_merit,
+                "key_b_opt_in": key_b_opt_in,
+                "effective_tier3_granted": bool(has_merit and key_b_opt_in),
+                "status": leg_state["status"],
+                "live_entry_eligible": leg_state["live_entry_eligible"],
+                "latched": leg_state["latched"],
+                "capital_step": leg_state["capital_step"],
+                "hold_reasons": leg_state["hold_reasons"],
+                "demotion_reasons": leg_state["demotion_reasons"],
+                "record_merit": leg_rec["merit"],
+                "record_reasons": leg_rec["reasons"],
+            }
     return {
         "schema_version": LIVE_TIER3_STATUS_SCHEMA,
         "generated_at_utc": now.isoformat(),

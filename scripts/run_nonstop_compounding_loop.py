@@ -24,6 +24,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -566,9 +567,9 @@ def _run_stage_1_calibration(
     res["historical_calibration"] = _extract_calibration_summary(hist_doc)
     res["prewall_calibration"] = _extract_calibration_summary(prewall_doc)
     res["manifest_present"] = bool(hist_doc is not None or prewall_doc is not None)
-    res["trials_completed"] = res["historical_calibration"].get("trials_completed") or res[
-        "prewall_calibration"
-    ].get("trials_completed")
+    hist_tc = res["historical_calibration"].get("trials_completed")
+    prewall_tc = res["prewall_calibration"].get("trials_completed")
+    res["trials_completed"] = hist_tc if hist_tc is not None else prewall_tc
     return res
 
 
@@ -875,25 +876,43 @@ def _summarize_adr0040_manifest(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
+def _extract_symbol_list(doc: Mapping[str, Any], *keys: str) -> list[str]:
+    """Validate and extract a list of non-empty ticker strings, honoring explicit empty [].
+
+    Rejects strings (preventing char-by-char iteration) and non-sequences (preventing TypeError).
+    When a higher-precedence key is explicitly present (including ``[]`` or a malformed non-None
+    value), never falls back to revive stale legacy keys.
+    """
+    for key in keys:
+        if key not in doc:
+            continue
+        raw = doc.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (list, tuple)):
+            return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+        return []
+    return []
+
+
 def _count_feedback_lane_overrides(doc: Mapping[str, Any]) -> int:
-    top_ovr = _as_dict(doc.get("lane_overrides"))
-    if top_ovr:
-        return len(top_ovr)
-    sym_rules = _as_dict(doc.get("symbol_rules"))
-    per_sym_count = sum(
-        len(_as_dict(rule.get("lane_overrides")))
-        for rule in sym_rules.values()
-        if isinstance(rule, Mapping)
-    )
-    if per_sym_count > 0:
-        return per_sym_count
+    """Count lane overrides, preferring current per-symbol ``symbol_rules`` over legacy keys."""
+    if "symbol_rules" in doc and isinstance(doc.get("symbol_rules"), Mapping):
+        sym_rules = _as_dict(doc.get("symbol_rules"))
+        return sum(
+            len(rule["lane_overrides"])
+            for rule in sym_rules.values()
+            if isinstance(rule, Mapping) and isinstance(rule.get("lane_overrides"), Mapping)
+        )
+    if "lane_overrides" in doc and isinstance(doc.get("lane_overrides"), Mapping):
+        return len(_as_dict(doc.get("lane_overrides")))
     q_pairs = doc.get("quarantined_lane_pairs")
     return len(q_pairs) if isinstance(q_pairs, list) else 0
 
 
-def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
-    doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
-    if doc is None:
+def _summarize_compounding_feedback_doc(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Validate and summarize a compounding feedback policy document once for all callers."""
+    if not isinstance(doc, Mapping):
         return {
             "present": False,
             "schema_version": None,
@@ -909,9 +928,9 @@ def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
             "paper_counterfactual": {},
             "live_counterfactual": {},
         }
-    q_syms = list(doc.get("quarantined_symbols") or ())
-    sd_syms = list(doc.get("stepped_down_symbols") or ())
-    pw_syms = list(doc.get("promoted_symbols") or doc.get("promoted_winners") or ())
+    q_syms = _extract_symbol_list(doc, "quarantined_symbols")
+    sd_syms = _extract_symbol_list(doc, "stepped_down_symbols")
+    pw_syms = _extract_symbol_list(doc, "promoted_symbols", "promoted_winners")
     lane_ovr_count = _count_feedback_lane_overrides(doc)
     return {
         "present": True,
@@ -928,6 +947,11 @@ def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
         "paper_counterfactual": _as_dict(doc.get("paper_counterfactual")),
         "live_counterfactual": _as_dict(doc.get("live_counterfactual")),
     }
+
+
+def _summarize_compounding_feedback(manifest_dir: Path) -> dict[str, Any]:
+    doc = _read_json_optional(manifest_dir / COMPOUNDING_FEEDBACK_FILENAME)
+    return _summarize_compounding_feedback_doc(doc)
 
 
 def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
@@ -1097,17 +1121,14 @@ def _run_stage_4_parity_and_workflow_refresh(
         from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
 
         feedback_doc = build_compounding_feedback_policy(manifest_dir, write_manifest=True)
+        fb_sum = _summarize_compounding_feedback_doc(feedback_doc)
         steps["compounding_feedback_policy"] = {
             "status": "ok",
-            "observational_postwall_only": bool(
-                feedback_doc.get("observational_postwall_only", True)
-            ),
-            "quarantined_symbols_count": len(feedback_doc.get("quarantined_symbols") or ()),
-            "stepped_down_symbols_count": len(feedback_doc.get("stepped_down_symbols") or ()),
-            "promoted_winners_count": len(
-                feedback_doc.get("promoted_symbols") or feedback_doc.get("promoted_winners") or ()
-            ),
-            "lane_overrides_count": _count_feedback_lane_overrides(feedback_doc),
+            "observational_postwall_only": bool(fb_sum["observational_postwall_only"]),
+            "quarantined_symbols_count": len(fb_sum["quarantined_symbols"]),
+            "stepped_down_symbols_count": len(fb_sum["stepped_down_symbols"]),
+            "promoted_winners_count": len(fb_sum["promoted_winners"]),
+            "lane_overrides_count": int(fb_sum["lane_overrides_count"]),
         }
     except Exception as exc:  # noqa: BLE001
         steps["compounding_feedback_policy"] = {"status": "failed", "error": type(exc).__name__}
@@ -1278,6 +1299,138 @@ def _run_stage_4_parity_and_workflow_refresh(
     }
 
 
+def _opt_nonneg_int(val: Any) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return int(val)
+    return None
+
+
+def _parse_iso_utc_opt(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _resolve_optuna_sqlite_path(optuna_doc: Mapping[str, Any]) -> Path | None:
+    raw_path = str(optuna_doc.get("storage_path") or "").strip()
+    if raw_path:
+        cand = Path(raw_path)
+        if cand.is_file():
+            return cand.resolve()
+    raw_url = str(optuna_doc.get("storage_url") or "").strip()
+    if raw_url.startswith("sqlite:///"):
+        tail = raw_url[len("sqlite:///") :]
+        if tail and tail != ":memory:":
+            cand = Path(tail)
+            if cand.is_file():
+                return cand.resolve()
+    return None
+
+
+def _query_sqlite_complete_trial_ids(
+    db_path: Path,
+    *,
+    study_name: str | None = None,
+) -> dict[str, set[int]]:
+    """Read exact COMPLETE trial IDs per (storage, study_name) from an Optuna SQLite DB."""
+    out: dict[str, set[int]] = {}
+    resolved = db_path.resolve()
+    try:
+        con = sqlite3.Connection(f"file:{resolved}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return out
+    try:
+        if study_name:
+            rows = con.execute(
+                "SELECT s.study_name, t.trial_id "
+                "FROM trials t JOIN studies s ON s.study_id = t.study_id "
+                "WHERE UPPER(CAST(t.state AS TEXT)) = 'COMPLETE' AND s.study_name = ?",
+                (study_name,),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT s.study_name, t.trial_id "
+                "FROM trials t JOIN studies s ON s.study_id = t.study_id "
+                "WHERE UPPER(CAST(t.state AS TEXT)) = 'COMPLETE'"
+            ).fetchall()
+        for sname, tid in rows:
+            if isinstance(sname, str) and isinstance(tid, int) and not isinstance(tid, bool):
+                key = f"{resolved}::{sname}"
+                out.setdefault(key, set()).add(int(tid))
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    return out
+
+
+def _study_identity_key(optuna_doc: Mapping[str, Any], default_key: str) -> str:
+    sqlite_p = _resolve_optuna_sqlite_path(optuna_doc)
+    storage = (
+        str(sqlite_p)
+        if sqlite_p is not None
+        else str(optuna_doc.get("storage_path") or optuna_doc.get("storage_url") or "").strip()
+    )
+    sname = str(optuna_doc.get("study_name") or "").strip()
+    if storage or sname:
+        return f"{storage}::{sname}"
+    return default_key
+
+
+def _extract_manifest_trial_count(optuna_doc: Mapping[str, Any], keys: tuple[str, ...]) -> int:
+    for key in keys:
+        if key in optuna_doc:
+            val = _opt_nonneg_int(optuna_doc.get(key))
+            if val is not None:
+                return val
+    return 0
+
+
+def _extract_prewall_ledger_k(
+    early_tuning_doc: Mapping[str, Any] | None,
+    refl_doc: Mapping[str, Any] | None,
+) -> int | None:
+    """Read nested ``trial_ledger.cumulative_trials_total`` from the latest verified observation."""
+    observations: list[tuple[datetime | None, int, str]] = []
+    for doc in (early_tuning_doc, refl_doc):
+        if not isinstance(doc, Mapping):
+            continue
+        tl_doc = _as_dict(doc.get("trial_ledger"))
+        val = _opt_nonneg_int(tl_doc.get("cumulative_trials_total"))
+        if val is None:
+            continue
+        ts = _parse_iso_utc_opt(doc.get("generated_at_utc"))
+        lpath = str(tl_doc.get("ledger_path") or "").strip()
+        observations.append((ts, val, lpath))
+
+    if observations:
+        if len(observations) == 1:
+            return observations[0][1]
+        # Select the latest verified observation (by generated_at_utc when available, breaking ties
+        # by higher cumulative_trials_total).
+        timestamped = [obs for obs in observations if obs[0] is not None]
+        if timestamped:
+            best = max(
+                timestamped, key=lambda obs: (obs[0] or datetime.min.replace(tzinfo=UTC), obs[1])
+            )
+            return best[1]
+        return max(obs[1] for obs in observations)
+
+    # Legacy fallback only when neither manifest carries nested trial_ledger.
+    if isinstance(refl_doc, Mapping):
+        for key in ("n_trials_cumulative", "cumulative_trials_total"):
+            val = _opt_nonneg_int(refl_doc.get(key))
+            if val is not None:
+                return val
+    return None
+
+
 def _compute_compounding_totals(
     *,
     manifest_dir: Path,
@@ -1297,55 +1450,102 @@ def _compute_compounding_totals(
     early_tuning_doc = _read_json_optional(manifest_dir / "early_mover_tuning_manifest.json")
 
     refl_optuna = _as_dict(refl_doc.get("optuna")) if isinstance(refl_doc, dict) else {}
-    refl_study_trials = int(refl_optuna.get("trials_total") or 0)
     primary_cal_doc = hist_doc if hist_doc is not None else prewall_doc
     cal_optuna = (
         _as_dict(primary_cal_doc.get("optuna")) if isinstance(primary_cal_doc, dict) else {}
     )
-    cal_trials = int(
-        cal_optuna.get("n_trials")
-        or cal_optuna.get("trials_total")
-        or cal_optuna.get("trials_completed")
-        or 0
-    )
-    snapshot_trials = refl_study_trials + cal_trials
 
-    prev_optuna = int(prev_totals.get("optuna_trials_total") or 0)
-    s1_ran_trials = (
-        int(stage_1.get("trials_completed") or cal_trials or 0)
-        if stage_1.get("status") == "ok" and stage_1.get("mode") != "dry_run"
-        else 0
-    )
+    prev_seen_raw = _as_dict(prev_totals.get("optuna_seen_complete_trials_by_study"))
+    seen_by_study: dict[str, set[int]] = {}
+    for skey, raw_ids in prev_seen_raw.items():
+        if isinstance(raw_ids, list):
+            seen_by_study[str(skey)] = {
+                int(tid) for tid in raw_ids if isinstance(tid, int) and not isinstance(tid, bool)
+            }
+
+    prev_hw_raw = _as_dict(prev_totals.get("optuna_study_highwater"))
+    study_highwater: dict[str, int] = {}
+    for skey, raw_n in prev_hw_raw.items():
+        parsed_n = _opt_nonneg_int(raw_n)
+        if parsed_n is not None:
+            study_highwater[str(skey)] = parsed_n
+
+    stage_1_live = stage_1.get("status") == "ok" and stage_1.get("mode") != "dry_run"
+    stage_2_live = stage_2.get("status") == "ok" and stage_2.get("mode") != "dry_run"
+
+    # Stage 1 trial accounting (strict SQLite COMPLETE dedup when DB exists; preserves explicit 0).
+    s1_sqlite = _resolve_optuna_sqlite_path(cal_optuna)
+    s1_study_name = str(cal_optuna.get("study_name") or "").strip() or None
+    s1_ran_trials = 0
+    if s1_sqlite is not None:
+        s1_complete_map = _query_sqlite_complete_trial_ids(s1_sqlite, study_name=s1_study_name)
+        cal_trials = sum(len(ids) for ids in s1_complete_map.values())
+        if stage_1_live:
+            for skey, ids in s1_complete_map.items():
+                prev_ids = seen_by_study.get(skey, set())
+                s1_ran_trials += len(ids - prev_ids)
+                seen_by_study[skey] = prev_ids | ids
+    else:
+        cal_trials = _extract_manifest_trial_count(
+            cal_optuna, ("complete_trials", "trials_completed", "n_trials", "trials_total")
+        )
+        if stage_1_live:
+            explicit_s1 = _opt_nonneg_int(stage_1.get("trials_completed"))
+            s1_ran_trials = explicit_s1 if explicit_s1 is not None else 0
+
+    # Stage 2 trial accounting (strict SQLite COMPLETE dedup by (storage, study_name, trial_id)
+    # when DB exists; never credits phantom trials on study replay or FAIL/PRUNED trials).
+    s2_sqlite = _resolve_optuna_sqlite_path(refl_optuna)
+    s2_study_name = str(refl_optuna.get("study_name") or "").strip() or None
+    s2_study_key = _study_identity_key(refl_optuna, "default_stage2_study")
+    prev_s2_study_key = str(prev_totals.get("stage_2_study_key") or "default_stage2_study")
     s2_ran_trials = 0
-    if stage_2.get("status") == "ok" and stage_2.get("mode") != "dry_run":
-        prev_s2_study = prev_totals.get("stage_2_study_trials_total")
-        if isinstance(prev_s2_study, int) and refl_study_trials > prev_s2_study:
-            s2_ran_trials = refl_study_trials - prev_s2_study
-        else:
-            refl_profiles = _as_dict(refl_optuna.get("profiles"))
-            s2_ran_trials = (
-                len(refl_profiles) if refl_profiles else (3 if refl_study_trials > 0 else 0)
+
+    if s2_sqlite is not None:
+        s2_complete_map = _query_sqlite_complete_trial_ids(s2_sqlite, study_name=s2_study_name)
+        refl_study_trials = sum(len(ids) for ids in s2_complete_map.values())
+        if stage_2_live:
+            for skey, ids in s2_complete_map.items():
+                prev_ids = seen_by_study.get(skey, set())
+                s2_ran_trials += len(ids - prev_ids)
+                seen_by_study[skey] = prev_ids | ids
+    else:
+        refl_study_trials = _extract_manifest_trial_count(
+            refl_optuna, ("complete_trials", "trials_completed", "trials_total")
+        )
+        prev_s2_study = _opt_nonneg_int(prev_totals.get("stage_2_study_trials_total"))
+        if prev_s2_study is not None and prev_s2_study_key not in study_highwater:
+            study_highwater[prev_s2_study_key] = prev_s2_study
+        if stage_2_live:
+            explicit_s2 = _opt_nonneg_int(stage_2.get("trials_completed"))
+            if explicit_s2 is not None:
+                s2_ran_trials = explicit_s2
+            elif s2_study_key in study_highwater:
+                s2_ran_trials = max(0, refl_study_trials - study_highwater[s2_study_key])
+            else:
+                # Brand new study identity observed for the first time.
+                s2_ran_trials = refl_study_trials
+        if refl_doc is not None:
+            study_highwater[s2_study_key] = max(
+                study_highwater.get(s2_study_key, 0), refl_study_trials
             )
+
+    snapshot_trials = refl_study_trials + cal_trials
+    prev_optuna_val = _opt_nonneg_int(prev_totals.get("optuna_trials_total"))
     added_this_cycle = s1_ran_trials + s2_ran_trials
-    optuna_trials = max(
-        snapshot_trials,
-        (prev_optuna + added_this_cycle) if prev_optuna > 0 else snapshot_trials,
-    )
+    if prev_optuna_val is not None:
+        optuna_trials = prev_optuna_val + added_this_cycle
+    elif stage_1_live or stage_2_live:
+        optuna_trials = added_this_cycle
+    else:
+        optuna_trials = snapshot_trials
 
     early_mover_optuna_trials = (
-        int(early_tuning_doc.get("trials_total") or 0)
+        _opt_nonneg_int(early_tuning_doc.get("trials_total"))
         if isinstance(early_tuning_doc, dict)
         else None
     )
-    prewall_ledger_k: int | None = None
-    if isinstance(early_tuning_doc, dict):
-        tl_doc = _as_dict(early_tuning_doc.get("trial_ledger"))
-        if isinstance(tl_doc.get("cumulative_trials_total"), int):
-            prewall_ledger_k = int(tl_doc["cumulative_trials_total"])
-    if prewall_ledger_k is None and isinstance(refl_doc, dict):
-        raw_k = refl_doc.get("n_trials_cumulative") or refl_doc.get("cumulative_trials_total")
-        if isinstance(raw_k, int):
-            prewall_ledger_k = raw_k
+    prewall_ledger_k = _extract_prewall_ledger_k(early_tuning_doc, refl_doc)
 
     mlflow_logged_now = stage_2.get("status") == "ok" and bool(stage_2.get("mlflow_logged"))
     mlflow_doc = _as_dict(refl_doc.get("mlflow")) if isinstance(refl_doc, dict) else {}
@@ -1383,7 +1583,12 @@ def _compute_compounding_totals(
     return {
         "cycles_completed": prev_cycles + 1,
         "optuna_trials_total": optuna_trials,
+        "stage_2_study_key": s2_study_key,
         "stage_2_study_trials_total": refl_study_trials,
+        "optuna_study_highwater": study_highwater,
+        "optuna_seen_complete_trials_by_study": {
+            k: sorted(v) for k, v in sorted(seen_by_study.items())
+        },
         "early_mover_optuna_trials_total": early_mover_optuna_trials,
         "prewall_ledger_cumulative_k": prewall_ledger_k,
         "optuna_storage_configured": bool(track.get("optuna_storage_configured")),
