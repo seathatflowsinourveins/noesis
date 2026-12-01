@@ -40,6 +40,21 @@ jobs:
           install_args: --locked opa
           cache: false
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: false
+
+      # A base policy that fails its own tests cannot judge the head. This tests
+      # the base checkout only; a PR's own policy edits are tested after merge.
+      - name: Test the base policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          opa test policy -v
+          uv run --frozen --only-group dev pytest policy/tests -p no:xdist -q
+
       - name: Read PR blobs and evaluate the base policy
         shell: bash
         env:
@@ -92,7 +107,7 @@ jobs:
             --rawfile previous_manifest "$tmp/previous-manifest" --rawfile paths "$tmp/paths" > "$tmp/input.json"
 
           echo '### Live surface policy' >> "$GITHUB_STEP_SUMMARY"
-          opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" 'is_set(data.live_surface.deny)' >/dev/null
+          opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" 'is_set(data.live_surface.deny); true' >/dev/null
           opa eval --strict-builtin-errors --fail-defined --format raw \
             --data policy/live_surface.rego --input "$tmp/input.json" 'data.live_surface.deny[_]' \
             | tee -a "$GITHUB_STEP_SUMMARY"

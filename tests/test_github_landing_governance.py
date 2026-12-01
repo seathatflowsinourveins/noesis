@@ -238,6 +238,11 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     workflow = workflows[file]
     assert set(workflow) == {"name", "on", "permissions", "concurrency", "jobs"}
     assert workflow["name"] == "Live Surface Policy (base-anchored)"
+    # A constant group would let one pull request's run replace another's pending run.
+    assert workflow["concurrency"] == {
+        "group": "live-surface-policy-${{ github.run_id }}",
+        "cancel-in-progress": False,
+    }
     assert _triggers(workflow) == {
         "pull_request_target": {
             "branches": ["main"],
@@ -252,19 +257,24 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 10
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert job["name"] == workflow["name"] and job["name"] not in REQUIRED_CHECKS
-    harden, checkout, setup, evaluate = job["steps"]
-    for step in (harden, checkout, setup):
+    harden, checkout, setup, uv, policy_test, evaluate = job["steps"]
+    for step in (harden, checkout, setup, uv):
         assert set(step) == {"name", "uses", "with"}
+    assert set(policy_test) == {"name", "run", "shell"} and policy_test["shell"] == "bash"
     assert set(evaluate) == {"name", "run", "env", "shell"} and evaluate["shell"] == "bash"
+    # Full references: an action bump updates this pin together with the workflow.
+    assert [step["uses"] for step in (harden, checkout, setup, uv)] == [
+        "step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c",
+        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "jdx/mise-action@3277a0f272901982804abc53abd93520db809be4",
+        "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d",
+    ]
     assert harden["with"] == {"egress-policy": "audit"}
-    assert harden["uses"].startswith("step-security/harden-runner@")
-    assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"] == {
         "ref": "${{ github.event.pull_request.base.sha }}",
         "fetch-depth": 0,
         "persist-credentials": False,
     }
-    assert setup["uses"].startswith("jdx/mise-action@")
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
     assert lock["tools"]["opa"][0]["backend"] == "aqua:open-policy-agent/opa"
     assert setup["with"] == {
@@ -272,6 +282,13 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
         "install_args": "--locked opa",
         "cache": False,
     }
+    assert uv["with"] == {"version": "0.13.10", "enable-cache": False}
+    # The base policy passes its Rego tests and real-file tests before it judges the head.
+    assert policy_test["run"] == (
+        "set -euo pipefail\n"
+        "opa test policy -v\n"
+        "uv run --frozen --only-group dev pytest policy/tests -p no:xdist -q\n"
+    )
     assert evaluate["env"] == {
         "PR_NUMBER": "${{ github.event.number }}",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
@@ -295,9 +312,10 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     ] == "package live_surface"
     guard = (
         'opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" '
-        "'is_set(data.live_surface.deny)' >/dev/null"
+        "'is_set(data.live_surface.deny); true' >/dev/null"
     )
-    assert guard in script and script.index(guard) < script.index("'data.live_surface.deny[_]'")
+    query = "--input \"$tmp/input.json\" 'data.live_surface.deny[_]'"
+    assert guard in script and script.index(guard) < script.index(query)
     assert (
         "--rawfile base_unit docker/systemd/tier0-live-supervisor.service "
         "--rawfile base_justfile justfile" in script
@@ -308,7 +326,7 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     # Pin the control flow around the individual trust-boundary assertions as well.
     assert (
         hashlib.sha256(script.encode()).hexdigest()
-        == "6039b91a7720b28eaa61f308e543bfae39ced9a1ba62ee07c3e34c0b5275577b"
+        == "e6eacd6352a35bdac1a6e0fda95e457f35b9b81ee7d74ca1ee7d2e212631a123"
     )
     assert "opa eval --strict-builtin-errors --fail-defined" in script
     assert "--data policy/live_surface.rego" in script

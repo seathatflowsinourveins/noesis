@@ -13,27 +13,44 @@ switches := {execution, micro} | sizing
 names := switches | object.keys(caps)
 ids := ["record", "shared_sizer", "sim_e2e", "protection"]
 
-# Extract seven complete assignment words. Keep the key, its leading separator,
-# and every other byte in the template. The head never supplies the reference.
+# Each surface is its base text with typed holes. The template keeps each
+# flag's key, its leading separator and every other byte of the base. The head
+# never supplies the reference.
 flag_names := concat("|", sort(names))
 holes := sprintf(`(^|[ \t\n])(%s)=([^ \t\n]*)`, [flag_names])
 
-assignments(surface) := regex.find_all_string_submatch_n(holes, surface.launch, -1) if is_string(surface.launch)
+# The unit's eighth hole is the value of its one Description= line, which
+# carries the stage text a promotion updates. The value class is the type: a
+# CR, NUL, tab or backslash stays in the compared text.
+stage := `(?m)^Description=[^\\\x00-\x1f\x7f-\x9f]*`
+stage_lines := {"unit": 1, "live_up": 0}
+
+masked(surface) := regex.replace(surface.launch, stage, "Description=") if is_string(surface.launch)
+
+assignments(surface) := regex.find_all_string_submatch_n(holes, masked(surface), -1)
 
 flags(surface) := values if {
 	matches := assignments(surface)
 
 	# Count assignment names separately so a quoted duplicate also invalidates the base.
-	count(regex.find_n(sprintf(`\b(?:%s)=`, [flag_names]), surface.launch, -1)) == count(names)
+	count(regex.find_n(sprintf(`\b(?:%s)=`, [flag_names]), masked(surface), -1)) == count(names)
 	{m[2] | some m in matches} == names
 	values := {m[2]: m[3] | some m in matches}
 	every k in switches { values[k] in {"true", "false"} }
 	every k in object.keys(caps) { regex.match(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$`, values[k]) }
 }
 
-template(surface) := [surface.fixed, regex.split(holes, surface.launch), labels] if {
+template(surface) := [surface.fixed, regex.split(holes, masked(surface)), labels] if {
 	flags(surface)
 	labels := [[m[1], m[2]] | some m in assignments(surface)]
+}
+
+# A Description= line that continues a previous line would let the stage text
+# reach that line's directive.
+well_formed(p, surface) if {
+	template(surface)
+	count(regex.find_n(stage, surface.launch, -1)) == stage_lines[p]
+	not regex.match(`\\\r?\nDescription=`, surface.launch)
 }
 
 matches_base(p) if template(input[p]) == template(input[concat("", ["base_", p])])
@@ -50,19 +67,20 @@ deny contains sprintf("%s: branch is behind main's launcher; update the branch",
 	stale(p)
 }
 
-deny contains sprintf("%s: base launch must have exactly one typed assignment for each of the seven governed values", [p]) if {
+deny contains sprintf("%s: base launch must have exactly one typed assignment for each governed value", [p]) if {
 	some p in surfaces
-	not flags(input[concat("", ["base_", p])])
+	not well_formed(p, input[concat("", ["base_", p])])
 }
 
-deny contains sprintf("%s: launch text differs from the base beyond the seven governed values; this gate cannot evaluate a restructured launcher", [p]) if {
+deny contains sprintf("%s: launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher", [p]) if {
 	some p in surfaces
 	not stale(p)
-	flags(input[concat("", ["base_", p])])
+	well_formed(p, input[concat("", ["base_", p])])
 	not matches_base(p)
 }
 
-deny contains sprintf("changed path is a live supervisor unit sibling or drop-in: %s", [p]) if {
+# The path is pull-request text, so the message does not repeat it.
+deny contains "changed path is a live supervisor unit sibling or drop-in" if {
 	some p in input.changed_paths
 	startswith(p, trim_suffix(unit_path, ".service"))
 	p != unit_path

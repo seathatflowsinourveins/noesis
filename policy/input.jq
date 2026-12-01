@@ -1,16 +1,5 @@
 def bol: "(?:\\A|(?<=\\n))";
 
-# Keep the position of each ExecStart among the protected logical lines. Only
-# its text can supply flag values. systemd continues past interleaved comments.
-def unit_surface:
-  gsub("\r\n"; "\n")
-  | [scan(bol + "(?:[^\\n]*\\\\\\n(?:[ \\t]*[#;][^\\n]*\\n)*)*[^\\n]+")
-     | select(test("^[ \\t]*(?:(?:Exec|Environment)[^= \\t\\n]*|PassEnvironment|UnsetEnvironment)[ \\t]*="))
-     | gsub("\\\\\n"; " ")] as $lines
-  | def start: test("^[ \\t]*ExecStart[ \\t]*=");
-    {launch: ([$lines[] | select(start)] | join("\n")),
-     fixed: [$lines[] | if start then null else . end]};
-
 # Keep attributes, declaration text (including continuations) and indented
 # bodies as source, without interpreting any expression from either checkout.
 def just_items:
@@ -52,13 +41,14 @@ def just_surface($variables):
 ($base_justfile | just_items) as $base
 | ($base | referenced_variables) as $variables
 | {
-  unit: ($unit | unit_surface),
-  base_unit: ($base_unit | unit_surface),
-  previous_unit: ($previous_unit | unit_surface),
+  # The policy compares the whole unit file with the base.
+  unit: {launch: $unit, fixed: []},
+  base_unit: {launch: $base_unit, fixed: []},
+  previous_unit: {launch: $previous_unit, fixed: []},
   live_up: ($justfile | just_items | just_surface($variables)),
   base_live_up: ($base | just_surface($variables)),
   previous_live_up: ($previous_justfile | just_items | just_surface($variables)),
-  head_manifest: ($head_manifest | fromjson),
+  head_manifest: (try ($head_manifest | fromjson) catch null),
   base_manifest: (try ($base_manifest | fromjson) catch null),
   previous_manifest: (try ($previous_manifest | fromjson) catch null),
   changed_paths: ($paths | split("\u0000") | map(select(length > 0)))
