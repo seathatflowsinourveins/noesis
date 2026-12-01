@@ -3771,3 +3771,127 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
             res_mingw_ag.stdout.strip() == "EXTWIN-ast-grep:scan --config sgconfig.yml --threads 2"
         )
         assert mingw_keep.is_file()
+
+    # 8. Final P2 #1: Linked production ($HOME/noesis/.venv -> store) and linked sibling
+    #    (<other-worktree>/.venv -> store) symlinks MUST still be rejected in empty children.
+    case_sym = tmp_path / "case_symlinks"
+    home_sym = case_sym / "home"
+    wt_sym = case_sym / "wt"
+    log_sym = case_sym / "calls.log"
+    _prepare_check_repo(wt_sym, "/mnt/z/workspaces/noesis/child-sym")
+    prod_store = case_sym / "prod-store"
+    sib_store = case_sym / "sib-store"
+    _make_complete_posix_venv(prod_store, "LINKED-PROD", log_file=log_sym)
+    _make_complete_posix_venv(sib_store, "LINKED-SIB", log_file=log_sym)
+    (home_sym / "noesis").mkdir(parents=True, exist_ok=True)
+    linked_prod = home_sym / "noesis" / ".venv"
+    linked_prod.symlink_to(prod_store)
+    linked_sib_git_root = case_sym / "sib-git"
+    linked_sib_git_root.mkdir(parents=True, exist_ok=True)
+    (linked_sib_git_root / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+    linked_sib_git = linked_sib_git_root / ".venv"
+    linked_sib_git.symlink_to(sib_store)
+    linked_sib_ws_root = case_sym / "workspaces" / "noesis" / "parent-linked"
+    linked_sib_ws_root.mkdir(parents=True, exist_ok=True)
+    linked_sib_ws = linked_sib_ws_root / ".venv"
+    linked_sib_ws.symlink_to(sib_store)
+
+    for linked_val in (
+        str(linked_prod),
+        f"{home_sym}/noesis/./.venv",
+        str(prod_store),
+        str(linked_sib_git),
+        str(linked_sib_ws),
+    ):
+        sym_env = {
+            "HOME": str(home_sym),
+            "UV_PROJECT_ENVIRONMENT": linked_val,
+            "VIRTUAL_ENV": linked_val,
+            "PATH": f"{guard_bin}:/usr/bin:/bin",
+        }
+        res_sym_chk = subprocess.run(
+            [bash_exe, str(wt_sym / "scripts" / "check.sh")],
+            cwd=str(wt_sym),
+            env=sym_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_sym_chk.returncode != 0, linked_val
+        for hook_id in ("ty", "ast-grep"):
+            res_sym_hk = subprocess.run(
+                [bash_exe, "-c", _hook_cmd(hook_id)],
+                cwd=str(wt_sym),
+                env=sym_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_sym_hk.returncode != 0, (hook_id, linked_val)
+    assert not log_sym.exists(), (
+        f"Linked prod/sibling leaked execution: {log_sym.read_text(encoding='utf-8')}"
+    )
+
+    # 9. Final P2 #2: Sequential converter fallback (failing cygpath -> working wslpath)
+    #    and fail-closed exit 1 with 0 ty.exe calls when both converters fail.
+    case_conv = tmp_path / "case_converter"
+    home_conv = case_conv / "home"
+    wt_conv = case_conv / "wt"
+    log_conv = case_conv / "calls.log"
+    _prepare_check_repo(wt_conv, "/mnt/z/workspaces/noesis/child-conv")
+    ext_win_conv = case_conv / "ext win spaced"
+    _make_complete_windows_venv(ext_win_conv, "EXTCONV", log_file=log_conv)
+
+    # 9a. Failing cygpath (exit 1) + working wslpath -> falls over cleanly to wslpath, exit 0.
+    conv_ok_bin = case_conv / "conv_ok_bin"
+    conv_ok_bin.mkdir(parents=True, exist_ok=True)
+    (conv_ok_bin / "cygpath").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    (conv_ok_bin / "cygpath").chmod(0o755)
+    (conv_ok_bin / "wslpath").write_text(
+        '#!/usr/bin/env bash\nprintf "Z:%s\\n" "${2//\\//\\\\}"\n',
+        encoding="utf-8",
+    )
+    (conv_ok_bin / "wslpath").chmod(0o755)
+    res_conv_ok = subprocess.run(
+        [bash_exe, str(wt_conv / "scripts" / "check.sh")],
+        cwd=str(wt_conv),
+        env={
+            "HOME": str(home_conv),
+            "UV_PROJECT_ENVIRONMENT": str(ext_win_conv),
+            "PATH": f"{conv_ok_bin}:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_conv_ok.returncode == 0, res_conv_ok.stdout + res_conv_ok.stderr
+    conv_calls = log_conv.read_text(encoding="utf-8").splitlines()
+    assert any(
+        line.startswith("EXTCONV-ty:check --python Z:\\") and line.endswith("\\Scripts\\python.exe")
+        for line in conv_calls
+    ), conv_calls
+
+    # 9b. Both cygpath and wslpath fail -> fail closed with exit 1, diagnostic, 0 ty.exe calls.
+    log_conv.unlink(missing_ok=True)
+    conv_fail_bin = case_conv / "conv_fail_bin"
+    conv_fail_bin.mkdir(parents=True, exist_ok=True)
+    for conv_tool in ("cygpath", "wslpath"):
+        (conv_fail_bin / conv_tool).write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        (conv_fail_bin / conv_tool).chmod(0o755)
+    res_conv_fail = subprocess.run(
+        [bash_exe, str(wt_conv / "scripts" / "check.sh")],
+        cwd=str(wt_conv),
+        env={
+            "HOME": str(home_conv),
+            "UV_PROJECT_ENVIRONMENT": str(ext_win_conv),
+            "PATH": f"{conv_fail_bin}:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_conv_fail.returncode != 0
+    assert "Unable to translate Windows --python path" in res_conv_fail.stderr
+    assert not log_conv.exists(), (
+        f"ty.exe should not run when conversion fails: {log_conv.read_text(encoding='utf-8')}"
+    )

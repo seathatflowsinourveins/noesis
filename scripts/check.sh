@@ -43,45 +43,84 @@ venv_is_complete_windows() {
   return 0
 }
 
+norm_logical() {
+  local p="$1"
+  [[ -n "$p" ]] || return 0
+  local lex=""
+  if command -v realpath >/dev/null 2>&1; then
+    lex="$(realpath -s -m -- "$p" 2>/dev/null || true)"
+  fi
+  if [[ -z "$lex" ]]; then
+    lex="${p%/}"
+  fi
+  local base="${lex##*/}"
+  local parent="${lex%/*}"
+  if [[ "$parent" == "$lex" || -z "$parent" ]]; then
+    printf '%s\n' "$lex"
+    return 0
+  fi
+  local parent_real
+  parent_real="$(norm_path "$parent")"
+  printf '%s/%s\n' "${parent_real%/}" "$base"
+}
+
 sanitize_linux_uv_env() {
   local repo_real="$1"
   local raw_env="$2"
   local home_real="$3"
   [[ -n "$raw_env" ]] || return 0
 
-  local norm_env
-  norm_env="$(norm_path "$raw_env")"
-  [[ -n "$norm_env" ]] || return 0
+  local log_env phys_env
+  log_env="$(norm_logical "$raw_env")"
+  phys_env="$(norm_path "$raw_env")"
+  [[ -n "$phys_env" ]] || return 0
 
   local is_prod=0
   if [[ "$repo_real" == "/mnt/z/noesis" || ( -n "$home_real" && "$repo_real" == "${home_real}/noesis" ) ]]; then
     is_prod=1
   fi
   if [[ "$is_prod" -eq 1 ]]; then
-    printf '%s\n' "$norm_env"
+    printf '%s\n' "$phys_env"
     return 0
   fi
 
-  local prod_home="${home_real:+${home_real}/noesis/.venv}"
-  local cache_root="${home_real:+${home_real}/.cache/noesis-venvs}"
-  if [[ -n "$prod_home" && "$norm_env" == "$prod_home" ]]; then
-    return 0
+  local prod_home_log="${home_real:+${home_real}/noesis/.venv}"
+  local prod_home_phys=""
+  if [[ -n "$prod_home_log" ]]; then
+    prod_home_phys="$(norm_path "$prod_home_log")"
   fi
-  if [[ "$norm_env" == "/mnt/z/noesis/.venv" ]]; then
-    return 0
+  local prod_mnt_log="/mnt/z/noesis/.venv"
+  local prod_mnt_phys
+  prod_mnt_phys="$(norm_path "$prod_mnt_log")"
+  local cache_root_log="${home_real:+${home_real}/.cache/noesis-venvs}"
+  local cache_root_phys=""
+  if [[ -n "$cache_root_log" ]]; then
+    cache_root_phys="$(norm_path "$cache_root_log")"
   fi
-  if [[ -n "$cache_root" && "$norm_env" == "${cache_root}/"* ]]; then
-    return 0
-  fi
-  if [[ "$norm_env" == */.venv ]]; then
-    local env_parent="${norm_env%/.venv}"
-    if [[ "$env_parent" != "$repo_real" ]]; then
-      if [[ -e "${env_parent}/.git" || "$env_parent" == */workspaces/noesis/* || "$env_parent" == "/mnt/z/noesis" || ( -n "$home_real" && "$env_parent" == "${home_real}/noesis" ) ]]; then
-        return 0
+
+  local cand env_parent env_parent_real
+  for cand in "$log_env" "$phys_env"; do
+    [[ -n "$cand" ]] || continue
+    if [[ -n "$prod_home_log" && ( "$cand" == "$prod_home_log" || "$cand" == "$prod_home_phys" ) ]]; then
+      return 0
+    fi
+    if [[ "$cand" == "$prod_mnt_log" || "$cand" == "$prod_mnt_phys" ]]; then
+      return 0
+    fi
+    if [[ -n "$cache_root_log" && ( "$cand" == "${cache_root_log}/"* || "$cand" == "${cache_root_phys}/"* ) ]]; then
+      return 0
+    fi
+    if [[ "$cand" == */.venv ]]; then
+      env_parent="${cand%/.venv}"
+      env_parent_real="$(norm_path "$env_parent")"
+      if [[ "$env_parent_real" != "$repo_real" ]]; then
+        if [[ -e "${env_parent_real}/.git" || "$env_parent_real" == */workspaces/noesis/* || "$env_parent_real" == "/mnt/z/noesis" || ( -n "$home_real" && "$env_parent_real" == "${home_real}/noesis" ) ]]; then
+          return 0
+        fi
       fi
     fi
-  fi
-  printf '%s\n' "$norm_env"
+  done
+  printf '%s\n' "$phys_env"
 }
 
 OS_NAME="$(uname -s 2>/dev/null || true)"
@@ -189,14 +228,23 @@ TY_PYTHON="$PY"
 if [[ "$TOOL_EXT" == ".exe" ]]; then
   if [[ "$PY" == "${REPO_REAL}/"* ]]; then
     TY_PYTHON="${PY#"${REPO_REAL}"/}"
-  elif command -v cygpath >/dev/null 2>&1; then
-    if translated="$(cygpath -w "$PY" 2>/dev/null)" && [[ -n "$translated" ]]; then
-      TY_PYTHON="$translated"
+  else
+    converted=""
+    if command -v cygpath >/dev/null 2>&1; then
+      converted="$(cygpath -w "$PY" 2>/dev/null || true)"
     fi
-  elif command -v wslpath >/dev/null 2>&1; then
-    if translated="$(wslpath -w "$PY" 2>/dev/null)" && [[ -n "$translated" ]]; then
-      TY_PYTHON="$translated"
+    if [[ -z "$converted" ]]; then
+      if command -v wslpath >/dev/null 2>&1; then
+        converted="$(wslpath -w "$PY" 2>/dev/null || true)"
+      elif [[ -x "/usr/bin/wslpath" ]]; then
+        converted="$(/usr/bin/wslpath -w "$PY" 2>/dev/null || true)"
+      fi
     fi
+    if [[ -z "$converted" || "$converted" == /* ]]; then
+      echo "Unable to translate Windows --python path for ty.exe from POSIX path: $PY (cygpath/wslpath unavailable or failed)" >&2
+      exit 1
+    fi
+    TY_PYTHON="$converted"
   fi
 fi
 AST_THREADS="${TIER0_AST_THREADS:-${RAYON_NUM_THREADS:-6}}"
