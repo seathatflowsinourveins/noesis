@@ -424,7 +424,7 @@ def fit_h113_dml_conformal_model(
     from catboost import CatBoostRegressor
 
     lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
-    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "4"))
 
     leg = str(dml_bundle["leg"])
     sub: pl.DataFrame = dml_bundle["tuning_eligible_with_dml"].sort(["trade_date", "symbol"])

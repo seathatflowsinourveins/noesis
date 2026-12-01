@@ -50,6 +50,7 @@ from tier0_sota.provenance import (  # noqa: E402
     build_provenance_bundle,
     read_trial_ledger_cumulative_k,
 )
+from tier0_sota.research import duckdb_runtime_config  # noqa: E402
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 SCHEMA_VERSION = "tier0.persymbol-e2e-2020-2026-manifest.v1"
@@ -473,7 +474,11 @@ def _scan_parquet_dates_and_symbols_by_year(
         ).filter(pl.col("_d").is_not_null())
 
         post_cnt = int(
-            base.filter(pl.col("_d") > pl.lit(cutoff_date)).select(pl.len()).collect().item() or 0
+            base.filter(pl.col("_d") > pl.lit(cutoff_date))
+            .select(pl.len())
+            .collect(engine="streaming")
+            .item()
+            or 0
         )
         pre = base.filter(pl.col("_d") <= pl.lit(cutoff_date)).with_columns(
             pl.col("_d").dt.year().alias("_yr")
@@ -481,7 +486,7 @@ def _scan_parquet_dates_and_symbols_by_year(
         aggs = [pl.col("_d").n_unique().alias("days")]
         if symbol_col and symbol_col in schema.names():
             aggs.append(pl.col("_sym").n_unique().alias("syms"))
-        agg_df = pre.group_by("_yr").agg(aggs).collect()
+        agg_df = pre.group_by("_yr").agg(aggs).collect(engine="streaming")
         days_map = dict(empty)
         syms_map = dict(empty)
         for row in agg_df.iter_rows(named=True):
@@ -776,7 +781,7 @@ def aggregate_s5_paper_rule_replay_rows(
     )
 
     # Strict PIT fail-closed check on actual row dates.
-    max_day_val = base.select(pl.col("day").max()).collect().item()
+    max_day_val = base.select(pl.col("day").max()).collect(engine="streaming").item()
     if isinstance(max_day_val, date) and max_day_val > cutoff_date:
         raise disc.PreWallViolationError(
             f"S5 paper-rule-replay contains post-wall trade date {max_day_val} > {cutoff_date}"
@@ -821,7 +826,7 @@ def aggregate_s5_paper_rule_replay_rows(
             ]
         )
         .sort(["symbol", "arm_key", "year", "leg"])
-        .collect()
+        .collect(engine="streaming")
     )
 
     out_rows: list[dict[str, Any]] = []
@@ -939,7 +944,11 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
     cal_db = manifests / "historical_extreme_mover_calibration.duckdb"
     if cal_db.is_file():
         try:
-            with duckdb.connect(str(cal_db), read_only=True) as con:
+            with duckdb.connect(
+                str(cal_db),
+                read_only=True,
+                config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+            ) as con:
                 tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
                 mt_source = (
                     "latest_per_symbol_min_trailing"
@@ -1104,7 +1113,11 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         if not db_path.is_file():
             continue
         try:
-            with duckdb.connect(str(db_path), read_only=True) as con:
+            with duckdb.connect(
+                str(db_path),
+                read_only=True,
+                config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+            ) as con:
                 tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
                 if "paper_tca_fills" in tables:
                     cols = {str(r[0]) for r in con.execute("DESCRIBE paper_tca_fills").fetchall()}
@@ -1731,7 +1744,9 @@ def discover_upstream_deep_links(
     sim_audit_tables: list[str] = []
     if sim_audit_db.is_file():
         try:
-            with duckdb.connect(str(sim_audit_db), read_only=True) as con:
+            with duckdb.connect(
+                str(sim_audit_db), read_only=True, config=dict(duckdb_runtime_config())
+            ) as con:
                 sim_audit_tables = sorted(str(r[0]) for r in con.execute("SHOW TABLES").fetchall())
         except Exception:  # noqa: BLE001
             sim_audit_tables = []

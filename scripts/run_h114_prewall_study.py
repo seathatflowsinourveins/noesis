@@ -585,7 +585,9 @@ def _read_disk_z_calibration_audit(db_path: Path = DEFAULT_CALIBRATION_DB_PATH) 
     if not db_path.is_file():
         return {"available": False, "path": str(db_path)}
     try:
-        with duckdb.connect(str(db_path), read_only=True) as con:
+        with duckdb.connect(
+            str(db_path), read_only=True, config=dict(res.duckdb_runtime_config())
+        ) as con:
             tables = {str(r[0]) for r in con.execute("SHOW TABLES").fetchall()}
             mt_tbl = (
                 "latest_per_symbol_min_trailing"

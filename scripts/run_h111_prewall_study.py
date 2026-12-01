@@ -320,8 +320,8 @@ def fit_pruned_conformal_leg_model(
     import shap
     from catboost import CatBoostRegressor
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "-1"))
-    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
+    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "4"))
 
     elig_col = "long_setup_eligible" if leg == "LONG" else "short_setup_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("fwd3_oc_bps").is_not_null()).sort(

@@ -1208,9 +1208,10 @@ def build_sim_prewall_audit_duckdb(
         },
     )
 
-    con = duckdb.connect(str(tmp_db))
+    con = duckdb.connect(
+        str(tmp_db), config=dict(res.duckdb_runtime_config(preserve_insertion_order=True))
+    )
     try:
-        con.execute("SET threads TO 4")
         con.register("_h109_df", h109_df)
         con.register("_folds_df", folds_df)
         con.register("_paths_df", paths_df)

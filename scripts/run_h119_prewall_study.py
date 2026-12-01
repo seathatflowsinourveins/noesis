@@ -751,9 +751,14 @@ def evaluate(workers):
         }
         save_once(STAGE / "admission.json", audit)
         print("Panel sealed:", panel.bars, "bars;", len(panel.days), "sessions", flush=True)
-        with ProcessPoolExecutor(
-            max_workers=min(workers, 8), mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
+        with (
+            research.study_pool_environment(),
+            ProcessPoolExecutor(
+                max_workers=min(workers, 8),
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=research.configure_worker_thread_limits,
+            ) as pool,
+        ):
             jobs = [
                 pool.submit(
                     native_job,

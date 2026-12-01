@@ -26,6 +26,7 @@ from alpaca.trading.client import TradingClient
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from tier0_sota.live import merit  # noqa: E402
+from tier0_sota.research import duckdb_runtime_config  # noqa: E402
 
 DELTA = "RECONCILIATION_DELTA"
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")
@@ -59,7 +60,9 @@ def _to_utc_dt(value):
 
 
 def _snapshot(path):
-    with duckdb.connect(str(path), read_only=True) as db:
+    with duckdb.connect(
+        str(path), read_only=True, config=dict(duckdb_runtime_config(preserve_insertion_order=True))
+    ) as db:
         db.execute("BEGIN TRANSACTION")
         ids = db.execute(
             "SELECT DISTINCT sha256(CAST(account_id AS VARCHAR)) FROM paper_daily_fuse"

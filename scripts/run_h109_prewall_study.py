@@ -148,9 +148,10 @@ def run_validated_duckdb_query(
     audit = disc.validate_pit_duckdb_sql(sql, read_only=True, require_pit_safe=True)
     if not audit.get("ok") or not audit.get("pit_safe"):
         raise ValueError(f"DuckDB PIT SQL rejected by sqlglot: {audit.get('violations')}")
-    con = duckdb.connect(":memory:")
+    con = duckdb.connect(
+        ":memory:", config=dict(res.duckdb_runtime_config(preserve_insertion_order=True))
+    )
     try:
-        con.execute("SET threads TO 4")
         rel = con.execute(sql, list(params)) if params else con.execute(sql)
         cols = [str(desc[0]) for desc in (rel.description or ())]
         rows = rel.fetchall()

@@ -7,7 +7,8 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
@@ -33,6 +34,64 @@ CPCV_N_TEST_FOLDS: int = 3
 CPCV_PURGED_SIZE: int = 2
 CPCV_EMBARGO_SIZE: int = 2
 FEED_LATENCY_NS: int = 50_000
+
+
+def duckdb_runtime_config(
+    *,
+    default_threads: int = 4,
+    default_memory_limit: str = "2GB",
+    preserve_insertion_order: bool = False,
+) -> dict[str, str | int | bool]:
+    """Use bounded research settings and fail closed if the spill directory is unavailable."""
+    temp_dir = Path(
+        os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip() or Path.home() / ".cache" / "duckdb-tmp"
+    )
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "threads": disc._env_positive_int(
+            "TIER0_DUCKDB_THREADS", max(1, default_threads), max_val=16
+        ),
+        "memory_limit": os.environ.get("TIER0_DUCKDB_MEMORY_LIMIT", "").strip()
+        or default_memory_limit,
+        "temp_directory": str(temp_dir),
+        "preserve_insertion_order": preserve_insertion_order,
+    }
+
+
+_WORKER_THREAD_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+    "RAYON_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMBA_NUM_THREADS",
+    "TOKIO_WORKER_THREADS",
+    "TIER0_DUCKDB_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def configure_worker_thread_limits(threads: int = 1) -> None:
+    """Override workstation defaults, including when invoked as a spawn pool initializer."""
+    limit = str(max(1, threads))
+    for key in _WORKER_THREAD_VARS:
+        os.environ[key] = limit
+
+
+@contextmanager
+def study_pool_environment() -> Generator[None]:
+    """Spawn imports NumPy before invoking the initializer; cap the inherited env as well."""
+    previous = {key: os.environ.get(key) for key in _WORKER_THREAD_VARS}
+    try:
+        configure_worker_thread_limits()
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 @lru_cache(maxsize=1)
@@ -1304,7 +1363,9 @@ def run_starred_frontier_landscape_benchmark(
     if sql_safe_res["ok"] and cal_db.is_file():
         import duckdb
 
-        with duckdb.connect(str(cal_db), read_only=True) as con:
+        with duckdb.connect(
+            str(cal_db), read_only=True, config=dict(duckdb_runtime_config())
+        ) as con:
             duckdb_rows_scanned = len(con.execute(sql_safe_res["normalized_sql"]).fetchall())
 
     sqlglot_section: dict[str, Any] = {
@@ -2170,12 +2231,11 @@ def _open_bounded_research_duckdb(path: Path, *, max_threads: int = 2) -> Any:
     import duckdb
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    mem_limit = os.environ.get("TIER0_DUCKDB_MEMORY_LIMIT", "1GB").strip() or "1GB"
-    threads = max(1, min(int(max_threads), 4))
-    return duckdb.connect(
-        str(path),
-        config={"threads": str(threads), "memory_limit": mem_limit},
+    cfg = duckdb_runtime_config(
+        default_threads=max_threads, default_memory_limit="1GB", preserve_insertion_order=True
     )
+    cfg["threads"] = min(int(cfg["threads"]), max(1, min(max_threads, 4)))
+    return duckdb.connect(str(path), config=dict(cfg))
 
 
 def build_symbol_indicator_interval_profile(
