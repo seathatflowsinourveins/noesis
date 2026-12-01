@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import textwrap
 from collections import Counter
@@ -127,15 +128,19 @@ def manifest_fixture(stage: Stage) -> dict[str, Any]:
 
 
 def _read(argv: list[str], source: str | None = None) -> str:
-    result = subprocess.run(  # noqa: S603
-        argv, cwd=REPO_ROOT, input=source, capture_output=True, text=True, check=False
+    result = subprocess.run(
+        argv, cwd=REPO_ROOT, input=source, capture_output=True, text=True, check=False, timeout=60
     )
-    assert result.returncode == 0, f"{argv[0]} failed ({result.returncode}): {result.stderr}"
+    tool = "bash -n syntax check" if argv[0] == "bash" else argv[0]
+    assert result.returncode == 0, f"{tool} failed ({result.returncode}): {result.stderr}"
     return result.stdout
 
 
 def live_up_unix_body(justfile: str | None = None) -> str:
     """Ask Just for the complete recipe, including statements after unindented blank lines."""
+    assert shutil.which("just"), (
+        "pinned just is required for launch-flag pins (mise install --locked just)"
+    )
     path = str(JUSTFILE_PATH) if justfile is None else "-"
     rendered = _read(["just", "--justfile", path, "--show", "live-up"], justfile)
     header = re.search(r"(?m)^\[unix\]\nlive-up(?: [^:\n]+)?:\n", rendered)
@@ -159,6 +164,7 @@ _FNOX = [
     "APCA_API_SECRET_KEY",
 ]
 _SUPERVISOR = ["-P", "-B", "-m", "tier0_sota.live.runner", "--supervise-live"]
+_GOVERNED_NAMES = (LIVE, "TIER0_LIVE_")
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 # The pinned ast-grep Bash grammar supplies actual command boundaries and standalone/export
 # assignments on either side of shell operators. Comments are separate nodes.
@@ -168,7 +174,9 @@ rule: {kind: command}
 ---
 id: assignment
 language: Bash
-rule: {kind: variable_assignment}
+rule:
+  kind: variable_assignment
+  not: {inside: {kind: command}}
 """
 
 
@@ -196,6 +204,34 @@ def _env_command(argv: list[str], counts: Counter[str]) -> list[str]:
     return _assignments(argv, counts)[1]
 
 
+def _assert_unrelated(words: list[str]) -> None:
+    markers = ("fnox", "tier0_sota.live.runner", "--supervise-live", *_GOVERNED_NAMES)
+    assert not any(marker in word for word in words for marker in markers), (
+        "unrecognized command mentions a launch or governed assignment"
+    )
+
+
+def _command_launch(words: list[str], counts: Counter[str]) -> dict[str, str] | None:
+    _, command = _assignments(words, counts)
+    if command[:1] == ["exec"]:
+        command = command[1:]
+    if command and Path(command[0]).name == "env":
+        command = _env_command(command[1:], counts)
+    if command:
+        command[0] = Path(command[0]).name
+    if command[:2] != _FNOX[:2]:
+        _assert_unrelated(words)
+        return None
+    assert command[: len(_FNOX)] == _FNOX, "unexpected fnox exec prefix"
+    flags, argv = _assignments(command[len(_FNOX) :], counts)
+    assert argv and Path(argv[0]).name == "python", "expected the supervisor Python interpreter"
+    assert argv[1 : 1 + len(_SUPERVISOR)] == _SUPERVISOR, "expected the live supervisor command"
+    assert argv[1 + len(_SUPERVISOR) :] in ([], ["{{", "args", "}}"]), (
+        "unexpected supervisor arguments"
+    )
+    return flags
+
+
 def _shell_launches(body: str, counts: Counter[str]) -> list[dict[str, str]]:
     _read(["bash", "--noprofile", "--norc", "-n"], body)
     nodes = json.loads(
@@ -205,26 +241,18 @@ def _shell_launches(body: str, counts: Counter[str]) -> list[dict[str, str]]:
     )
     launches = []
     for node in nodes:
-        words = shlex.split(node["text"].replace("\\\n", ""))
+        raw = node["text"]
+        words = shlex.split(raw.replace("\\\n", ""))
+        parsed: Counter[str] = Counter()
         if node["ruleId"] == "assignment":
-            _assignments(words, counts)
-            continue
-        # Leading shell assignments have their own AST nodes. env assignments are argv words.
-        _, command = _assignments(words, Counter())
-        if command[:1] == ["exec"]:
-            command = command[1:]
-        if command and Path(command[0]).name == "env":
-            command = _env_command(command[1:], counts)
-        if command[:2] != ["fnox", "exec"]:
-            continue
-        assert command[: len(_FNOX)] == _FNOX, "unexpected fnox exec prefix"
-        flags, argv = _assignments(command[len(_FNOX) :], counts)
-        assert argv and Path(argv[0]).name == "python", "expected the supervisor Python interpreter"
-        assert argv[1 : 1 + len(_SUPERVISOR)] == _SUPERVISOR, "expected the live supervisor command"
-        assert argv[1 + len(_SUPERVISOR) :] in ([], ["{{", "args", "}}"]), (
-            "unexpected supervisor arguments"
+            _assignments(words, parsed)
+        elif (flags := _command_launch(words, parsed)) is not None:
+            launches.append(flags)
+        # Count names before shell expansion. Even an ungoverned operand can hide a flag.
+        assert sum(raw.count(name) for name in _GOVERNED_NAMES) == parsed.total(), (
+            "unparsed governed name in shell node"
         )
-        launches.append(flags)
+        counts.update(parsed)
     return launches
 
 
@@ -273,8 +301,10 @@ def unit_live_flags(text: str) -> dict[str, str]:
                     argv[0] = argv[0].lstrip(":-+!@")
                     if Path(argv[0]).name == "env":
                         argv = _env_command(argv[1:], counts)
-                    if argv and Path(argv[0]).name == "bash":
-                        assert len(argv) == 3 and argv[1] in {"-c", "-lc"}, "unexpected Bash argv"
+                    if argv and Path(argv[0]).name in {"bash", "sh"}:
+                        assert len(argv) == 3 and argv[1] in {"-c", "-lc"}, "unexpected shell argv"
                         assert not _shell_launches(argv[2], counts), "fnox exec outside ExecStart"
+                    else:
+                        _assert_unrelated(argv)
     assert starts == 1, "expected exactly one ExecStart"
     return _checked(launches, counts)

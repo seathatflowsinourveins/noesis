@@ -9,11 +9,17 @@ import pytest
 from pydantic import ValidationError
 from tests import live_launch_flags as llf
 
+from tier0_sota.live.paper_farm import MICRO_LIVE_MAX_QTY
+
 
 def test_manifest_is_valid_and_matches_the_supervisor_launch_flags() -> None:
     manifest = llf.manifest()
     unit = llf.unit_live_flags(llf.UNIT_PATH.read_text(encoding="utf-8"))
     assert {name: unit[name] for name in manifest.launch_flags} == llf.STAGES[manifest.stage].flags
+
+
+def test_e2e_cap_matches_micro_path() -> None:
+    assert llf.STAGES["E2E"].scanner_entry_max_qty == MICRO_LIVE_MAX_QTY == 1
 
 
 def manifest_cases() -> Iterator[tuple[llf.Stage, str, bool, dict[str, Any]]]:
@@ -45,16 +51,23 @@ def manifest_cases() -> Iterator[tuple[llf.Stage, str, bool, dict[str, Any]]]:
             ("micro off", {llf.MICRO: "false"}),
             ("live execution on", {llf.LIVE: "true"}),
             ("extra launch flag", {"TIER0_LIVE_EXTRA": "false"}),
+            ("non-boolean launch flag", {llf.DYNAMIC: "on"}),
         ):
             yield stage, label, False, {**base, "launch_flags": flags | change}
         for quantity in (None, 1, 2):
-            if quantity != base["scanner_entry_max_qty"]:
-                yield (
-                    stage,
-                    f"scanner cap {quantity if quantity is not None else 'null'}",
-                    False,
-                    {**base, "scanner_entry_max_qty": quantity},
-                )
+            yield (
+                stage,
+                f"scanner cap {quantity if quantity is not None else 'null'}",
+                quantity == (1 if stage == "E2E" else None),
+                {**base, "scanner_entry_max_qty": quantity},
+            )
+        yield stage, "extra manifest field", False, {**base, "extra": 1}
+        yield (
+            stage,
+            "extra checklist field",
+            False,
+            {**base, "exit_checklist": [{**items[0], "extra": 1}, *items[1:]]},
+        )
         yield (
             stage,
             "stage changed alone",
@@ -72,6 +85,11 @@ def manifest_cases() -> Iterator[tuple[llf.Stage, str, bool, dict[str, Any]]]:
 
         # Keep the summary consistent to isolate the evidence validation.
         for label, evidence, accepted in (
+            (
+                "extra evidence field",
+                [{"kind": "test", "ref": "fixture::record", "extra": 1}],
+                False,
+            ),
             ("passed item without evidence", [], False),
             ("artifact without sha256", [{"kind": "artifact", "ref": "fixture.json"}], False),
             (
@@ -123,7 +141,12 @@ def manifest_cases() -> Iterator[tuple[llf.Stage, str, bool, dict[str, Any]]]:
 
 @pytest.mark.parametrize(
     ("stage", "mutation", "accepted", "doc"),
-    [pytest.param(*case, id=f"{case[0]}-{case[1]}") for case in manifest_cases()],
+    [
+        pytest.param(
+            *case, id=f"{case[0]}|manifest|{case[1]}|{'accepted' if case[2] else 'rejected'}"
+        )
+        for case in manifest_cases()
+    ],
 )
 def test_manifest_mutation(
     stage: llf.Stage, mutation: str, accepted: bool, doc: dict[str, Any]
@@ -133,5 +156,18 @@ def test_manifest_mutation(
     if accepted:
         llf.LiveE2EStageManifest.model_validate(doc)
     else:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc:
             llf.LiveE2EStageManifest.model_validate(doc)
+        schema_errors = {
+            "extra manifest field": (("extra",), "extra_forbidden"),
+            "extra checklist field": (("exit_checklist", 0, "extra"), "extra_forbidden"),
+            "extra evidence field": (
+                ("exit_checklist", 0, "evidence", 0, "extra"),
+                "extra_forbidden",
+            ),
+            "non-boolean launch flag": (("launch_flags", llf.DYNAMIC), "literal_error"),
+        }
+        if mutation in schema_errors:
+            assert [(err["loc"], err["type"]) for err in exc.value.errors()] == [
+                schema_errors[mutation]
+            ]
