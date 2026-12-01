@@ -279,6 +279,19 @@ secondary_upstreams = ["nautilus_trader", "polars", "duckdb"]
 feature = "Live Paper Farm package entrypoint (paper_only=True)"
 why = "Exposes fail-closed Paper Farm, extreme-mover scanner, and performance adapters"
 
+[files."src/tier0_sota/live/node_data.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+secondary_upstreams = ["polars", "exchange_calendars"]
+feature = "Pinned offline AAPL bar feed and exchange session date for the sandbox pilot"
+why = "Publish repo-built Equity and Bar records through InstrumentProvider and MarketDataClient using the recorded close times"
+
+[files."src/tier0_sota/live/node_pilot.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+feature = "Offline sandbox session and atomic receipt of reference fills, stop transitions and position intervals"
+why = "Compare BacktestEngine with LiveNode using native sandbox execution and the repo venue settings"
+
 [files."src/tier0_sota/live/scanner.py"]
 how = "integrate"
 upstream = "alpaca-py"

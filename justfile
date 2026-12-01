@@ -141,6 +141,22 @@ manifest-check:
 workflow-manifest *args:
     {{uv_run}} python scripts/generate_1000rpm_lossless_manifest.py {{args}}
 
+# Replay the pinned bars on the offline sandbox and write one session receipt.
+[positional-arguments]
+[unix]
+node-pilot-session *args:
+    PYTHONPATH="$PWD/src" {{uv_run}} python -m tier0_sota.live.node_pilot "$@"
+
+# Replay the pinned bars on the offline sandbox and write one session receipt.
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+node-pilot-session *args:
+    $env:PYTHONPATH = Join-Path $PWD 'src'
+    uv run --no-sync python -m tier0_sota.live.node_pilot @args
+    exit $LASTEXITCODE
+
 # Run the full suite, or forward a pytest selection verbatim.
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
