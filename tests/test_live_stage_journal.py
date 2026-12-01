@@ -1,7 +1,9 @@
+import ast
 import json
 from copy import copy
 from datetime import UTC, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from alpaca.trading.enums import OrderSide, TimeInForce
@@ -551,23 +553,58 @@ def test_held_repaired_pair_rebinds_its_alias_after_a_drop_without_a_reset_loop(
 
     passes = []
     for _ in range(3):
-        readopt = {}
-        guards = execution.restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
-        adopted = execution.adopt_unmanaged_broker_positions(
-            farm, guards, positions=positions, session="RTH", readopt=readopt
+        # The supervisor's own rebuild: warm restore, hand-off, adoption.
+        bound = []
+        adopted = execution._restore_and_adopt(
+            farm,
+            positions,
+            guards,
+            bind=bound.append,
+            skipped={},
+            session="RTH",
+            movers_by_symbol=None,
+            calibration_trails=None,
+            now_utc=datetime.now(UTC),
         )
+        (guards,) = bound
         tiers._cover(farm, guards, "RTH")
-        passes.append((readopt, [g.client_id for g in adopted], state(guards["NVDA"])))
-    key = f"{lane.account}:NVDA"
-    assert [(readopt, adopted) for readopt, adopted, _ in passes] == [
-        ({key: alias.client_id}, [alias.client_id]),
-        ({}, []),
-        ({}, []),
-    ]
-    assert [s for *_, s in passes] == [state(alias)] * 3
+        passes.append(([g.client_id for g in adopted], state(guards["NVDA"])))
+    # The first pass hands the alias over and adoption rebinds it; later passes keep its guard.
+    assert [adopted for adopted, _ in passes] == [[alias.client_id], [], []]
+    assert [s for _, s in passes] == [state(alias)] * 3
     assert state(alias)[:3] == (alias.client_id, SCANNER, "OPERATOR_CONFIRMED")
     assert tiers._open_ledger_rows(lane) == 2 and tiers._stop_cover_qty(sim, "NVDA") == 1
     assert len(sim.calls("submit_order")) == sent
+
+
+def test_warm_rebuilds_go_through_the_hand_off_helper():
+    """Both running-supervisor rebuilds call ``_restore_and_adopt``, which owns the hand-off
+    between the warm restore and adoption; no other code restores warm."""
+    tree = ast.parse(Path(execution.__file__).read_text(encoding="utf-8"))
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def owner(node):
+        while not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Module):
+            node = parents[node]
+        return getattr(node, "name", None)
+
+    calls = [
+        (owner(call), call.func.id, {keyword.arg for keyword in call.keywords})
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    ]
+    by_owner = {}
+    for caller, name, _ in calls:
+        by_owner.setdefault(caller, set()).add(name)
+    for caller in ("_reconcile_live_guards", "_reconcile_stop_coverage"):
+        assert "_restore_and_adopt" in by_owner[caller]
+        assert not by_owner[caller] & {"restore_guards", "adopt_unmanaged_broker_positions"}
+    warm = {
+        caller
+        for caller, name, keywords in calls
+        if name == "restore_guards" and "existing_guards" in keywords
+    }
+    assert warm == {"_restore_and_adopt"}
 
 
 def test_paper_warm_restore_without_a_guard_still_rebuilds_from_the_row(tmp_path):

@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -8224,6 +8224,42 @@ def restore_guards(
     return guards
 
 
+def _restore_and_adopt(
+    farm: PaperFarmCoordinator,
+    positions: dict[str, dict[str, Any]],
+    guards: dict[str, Guard],
+    *,
+    bind: Callable[[dict[str, Guard]], None],
+    skipped: dict[str, dict[str, Any]],
+    session: str,
+    movers_by_symbol: dict[str, dict[str, Any]] | None,
+    calibration_trails: Mapping[str, float | Decimal] | None,
+    now_utc: datetime,
+) -> list[Guard]:
+    """One running-supervisor rebuild: the warm restore, then adoption in the same pass.
+
+    The restore names each live row it leaves to adoption; adoption binds exactly that row. The
+    hand-off lives only here, so a warm caller cannot drop it. ``bind`` receives the restored
+    guard map before adoption runs, so the caller holds it even if adoption raises; adoption
+    then adds to that map. ``skipped`` is cleared and refilled by adoption.
+    """
+    readopt: dict[str, str] = {}
+    restored = restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
+    bind(restored)
+    skipped.clear()
+    return adopt_unmanaged_broker_positions(
+        farm,
+        restored,
+        positions=positions,
+        session=session,
+        movers_by_symbol=movers_by_symbol,
+        calibration_trails=calibration_trails,
+        now_utc=now_utc,
+        skipped=skipped,
+        readopt=readopt,
+    )
+
+
 @dataclass(frozen=True)
 class PendingReverseCandidate:
     """Staged flatten-first reverse queued ONLY after broker-side flat confirmation."""
@@ -10336,10 +10372,14 @@ def run_execution(
         entry_holds[sym] = reason
         return True, resolved_authority, False
 
+    def _bind_guards(restored: dict[str, Guard]) -> None:
+        nonlocal guards
+        guards = restored
+
     def _reconcile_live_guards(
         now_dt: datetime, sess: str, rows_map: dict[str, dict[str, Any]] | None = None
     ) -> None:
-        nonlocal cached_ledger_sig, guards, stop_coverage_actions
+        nonlocal cached_ledger_sig, stop_coverage_actions
         prev_guards = dict(guards)
         cal_trails = _get_calibration_trails()
         with open_bounded_duckdb(
@@ -10348,19 +10388,16 @@ def run_execution(
             lock_retry_base_sec=0.1,
         ):
             positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
-            readopt: dict[str, str] = {}
-            guards = restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
-            adoption_skips.clear()
-            adopt_unmanaged_broker_positions(
+            _restore_and_adopt(
                 farm,
+                positions,
                 guards,
-                positions=positions,
+                bind=_bind_guards,
+                skipped=adoption_skips,
                 session=sess,
                 movers_by_symbol=rows_map,
                 calibration_trails=cal_trails,
                 now_utc=now_dt,
-                skipped=adoption_skips,
-                readopt=readopt,
             )
             # Every reconcile ends with the stop-coverage invariant (R1).
             stop_coverage_actions = ensure_native_protective_stops(
@@ -10519,7 +10556,7 @@ def run_execution(
         coverage audit. ``forced`` (a fill event on the trade-update stream) rebuilds without
         waiting out the pause after an unresolved rebuild.
         """
-        nonlocal cached_ledger_sig, guards, stop_coverage_actions
+        nonlocal cached_ledger_sig, stop_coverage_actions
         snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp())
         audit_coverage(snapshots, now_dt, sess)
         actions = read_tags + ensure_native_protective_stops(
@@ -10550,13 +10587,12 @@ def run_execution(
                     }
                     for acct, lane in farm.lanes.items()
                 }
-                readopt: dict[str, str] = {}
-                guards = restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
-                adoption_skips.clear()
-                adopt_unmanaged_broker_positions(
+                _restore_and_adopt(
                     farm,
+                    positions,
                     guards,
-                    positions=positions,
+                    bind=_bind_guards,
+                    skipped=adoption_skips,
                     session=sess,
                     movers_by_symbol=(
                         _merge_scanner_candidate_rows(cached_scan_doc, default_session=sess)
@@ -10565,8 +10601,6 @@ def run_execution(
                     ),
                     calibration_trails=_get_calibration_trails(),
                     now_utc=now_dt,
-                    skipped=adoption_skips,
-                    readopt=readopt,
                 )
                 actions = ensure_native_protective_stops(farm, guards, session=sess, now_utc=now_dt)
                 _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
