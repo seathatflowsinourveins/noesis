@@ -298,7 +298,7 @@ def _price(v: Decimal | None) -> bool:
 
 
 def _ns(v: int | None) -> bool:
-    return type(v) is int and 0 <= v < 2**63
+    return type(v) is int and 0 < v < 2**63
 
 
 def _fresh(now: int, then: int | None, age: int) -> bool:
@@ -428,9 +428,12 @@ def _structure(i: SizingInputs, p: EntryPrices) -> tuple[SizerHoldCode, str | No
         )
         or (
             c
-            and c.key
-            != Identity(
-                s.symbol if c.key_kind == "symbol" else i.liquidity_class or "", s.side, s.session
+            and (
+                not c.key.symbol.strip()
+                or (c.key_kind == "class" and not (i.liquidity_class or "").strip())
+                or c.key.symbol != (s.symbol if c.key_kind == "symbol" else i.liquidity_class)
+                or c.key.side != s.side
+                or c.key.session != s.session
             )
         )
     ):

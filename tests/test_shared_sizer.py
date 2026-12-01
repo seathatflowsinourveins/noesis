@@ -861,3 +861,54 @@ def test_quote_and_equity_expire_at_the_source_clock_boundary():
             ts = {field: NOW - age - excess}
             result = z.size_entry(replace(i, source_clocks=replace(i.source_clocks, **ts), **ts))
             assert result.hold_code == (code if excess else None) and result.shadow_qty
+
+
+@pytest.mark.parametrize("now", [0, NOW])
+def test_submit_gate_rejects_epoch_zero_quote(now):
+    hold = z.quote_through_stop_gate(
+        side="LONG", initial_stop=D(100), bid=D(101), ask=D(102), quote_as_of_ns=0, as_of_ns=now
+    )
+    assert hold == "HOLD_QUOTE_THROUGH_STOP"
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["as_of_ns", "prewall_ns", "policy_read_at_ns", "slots_read_at_ns", "calibration_fit_end_ns"],
+)
+def test_size_entry_rejects_epoch_zero_clock(field):
+    i = case()
+    if field == "as_of_ns":
+        # Keep the quote, equity and coverage contemporaneous: staleness must not mask zero.
+        clocks = {k: 0 if v is not None else None for k, v in asdict(i.source_clocks).items()}
+        i = replace(
+            i,
+            as_of_ns=0,
+            wall_status="PRE_WALL",
+            quote_as_of_ns=0,
+            equity_verified_at_ns=0,
+            source_clocks=z.SourceClocks(**clocks),
+            protection=replace(i.protection, generated_at_ns=0),
+        )
+    elif field == "prewall_ns":
+        i = replace(i, prewall_ns=0)
+    else:
+        i = replace(i, source_clocks=replace(i.source_clocks, **{field: 0}))
+    d = z.size_entry(i)
+    assert (d.status, d.qty, d.hold_code) == ("HOLD", 0, "HOLD_INPUT_INVALID")
+
+
+@pytest.mark.parametrize(
+    ("key", "liquidity_class"), [("", None), ("", ""), ("", "   "), ("   ", "   ")]
+)
+def test_blank_class_calibration_key_is_not_an_identity(key, liquidity_class):
+    i = case()
+    stop = z.CalibratedStop(replace(i.signal, symbol=key), "class", D(".01"))
+    d = z.size_entry(replace(i, calibrated_stop=stop, liquidity_class=liquidity_class))
+    assert (d.status, d.qty, d.hold_code) == ("HOLD", 0, "HOLD_IDENTITY_MISMATCH")
+
+
+def test_named_class_calibration_key_still_matches():
+    i = case()
+    stop = z.CalibratedStop(replace(i.signal, symbol="LIQUID"), "class", D(".01"))
+    d = z.size_entry(replace(i, calibrated_stop=stop, liquidity_class="LIQUID"))
+    assert d.status == "SIZE" and d.qty > 0
