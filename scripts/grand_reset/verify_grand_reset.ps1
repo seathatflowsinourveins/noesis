@@ -60,28 +60,31 @@ function Invoke-GateTool([string]$Tool, [string[]]$Arguments, [switch]$Capture) 
 }
 
 function Test-DiskZWslConfig([string]$Path) {
-    $config = @{}
+    # Identifiers have already passed the shared reader's ASCII grammar.
+    $config = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    $owners = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($key in 'processors','memory','swap','swapFile','dnsTunneling','localhostForwarding') { $owners[$key] = 'wsl2' }
+    foreach ($key in 'autoMemoryReclaim','sparseVhd') { $owners[$key] = 'experimental' }
     $section = ''
     foreach ($record in Read-WslConfigRecords @(Read-WslConfigLines $Path)) {
-        $line = $record.Lines[0]
-        if ($line -match '^\s*\[([a-z][a-z0-9]*)\]\s*(?:#.*)?$') { $section = $Matches[1]; continue }
-        if ($line -match '^\s*\[') { return $false }
-        if ($section -notin @('wsl2', 'experimental') -or -not $record.Key) { continue }
+        if ($record.Header) { $section = $record.Header; continue }
+        if (-not $record.Key -or -not $owners.ContainsKey($record.Key)) { continue }
+        if (-not ([string]::Equals($section, 'wsl2', [StringComparison]::Ordinal) -or
+                  [string]::Equals($section, 'experimental', [StringComparison]::Ordinal))) { continue }
+        # WSL takes the first occurrence, even when it uses a moved experimental alias.
         $key = $record.Key
-        $owner = switch ($key) {
-            { $_ -in @('processors', 'memory', 'swap', 'swapFile', 'dnsTunneling', 'localhostForwarding') } { 'wsl2' }
-            { $_ -in @('autoMemoryReclaim', 'sparseVhd') } { 'experimental' }
-        }
-        if (-not $owner) { continue }
-        # Require a single canonical spelling: no later value can repair WSL's first occurrence.
-        if ($section -ne $owner -or $config.ContainsKey("$owner.$key")) { return $false }
-        $config["$owner.$key"] = $record.Value
+        if (-not [string]::Equals($section, $owners[$key], [StringComparison]::Ordinal) -or $config.ContainsKey($key)) { return $false }
+        $config[$key] = $record.Value
     }
     return (
-        $config['wsl2.processors'] -match '^[1-9][0-9]*\z' -and $config['wsl2.memory'] -cmatch '^[1-9][0-9]*GB\z' -and
-        $config['wsl2.swap'] -ceq '32GB' -and $config['wsl2.swapFile'] -eq 'Z:\WSL\swap\swap.vhdx' -and
-        $config['experimental.autoMemoryReclaim'] -eq 'gradual' -and $config['experimental.sparseVhd'] -eq 'true' -and
-        $config['wsl2.dnsTunneling'] -eq 'true' -and $config['wsl2.localhostForwarding'] -eq 'true'
+        (Test-WslConfigNumber $config['processors'] '\A([1-9][0-9]*)\z' 1024) -and
+        (Test-WslConfigNumber $config['memory'] '\A([1-9][0-9]*)GB\z' 65535) -and
+        [string]::Equals($config['swap'], '32GB', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['swapFile'], 'Z:\WSL\swap\swap.vhdx', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['autoMemoryReclaim'], 'gradual', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['sparseVhd'], 'true', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['dnsTunneling'], 'true', [StringComparison]::Ordinal) -and
+        [string]::Equals($config['localhostForwarding'], 'true', [StringComparison]::Ordinal)
     )
 }
 

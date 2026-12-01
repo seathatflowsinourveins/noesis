@@ -552,11 +552,41 @@ Set-Content first.ini $first
         pytest.param(b"32GB", b"32gb", False, id="lowercase-swap"),
         pytest.param(b"quiet", b"quiet\\\n", True, id="lf-eof"),
         pytest.param(b"quiet", b"quiet\\\r\n", True, id="crlf-eof"),
-        pytest.param(b"quiet", b"quiet\\", False, id="bare-backslash-eof"),
+        pytest.param(b"quiet", b"quiet\\", None, id="bare-backslash-eof"),
+        pytest.param(b"[wsl2]", "\u00a0[wsl2]".encode(), None, id="nbsp-header"),
+        pytest.param(b"[wsl2]", b"\f[wsl2]", None, id="form-feed-header"),
+        pytest.param(b"[wsl2]", b"[wsl2]\v", None, id="vertical-tab-after-header"),
+        pytest.param(b"[wsl2]", b" \t[WSL2]\t # header", True, id="ascii-header"),
+        pytest.param(b"memory=", b" MeMoRy\t=\t", True, id="ascii-key"),
+        pytest.param(b"32GB", "32G\u00adB".encode(), False, id="soft-hyphen-swap"),
+        pytest.param(b"24GB", "24G\u00adB".encode(), False, id="soft-hyphen-memory"),
+        pytest.param(b"gradual", "grad\u200bual".encode(), False, id="zwsp-reclaim"),
+        pytest.param(b"sparseVhd=true", "sparseVhd=tr\ufeffue".encode(), False, id="bom-bool"),
+        pytest.param(b"swap.vhdx", "swap.vh\u00addx".encode(), False, id="soft-hyphen-path"),
+        pytest.param(b"swap=", b"vmIdleTimeout=5000\rswap=0GB\nswap=", None, id="bare-cr"),
+        pytest.param(b"kernelCommandLine=quiet", b"# end\r", None, id="bare-cr-eof"),
+        pytest.param(b"kernelCommandLine=quiet", b"# end\x00", None, id="nul-in-comment"),
+        pytest.param(b"[wsl2]", b"[wsl2]\n[Wsl2]", None, id="duplicate-wsl2"),
+        pytest.param(
+            b"[experimental]", b"[experimental]\n[EXPERIMENTAL]", None, id="duplicate-exp"
+        ),
+        pytest.param(b"24GB", b"17179869184GB", False, id="memory-wrap"),
+        pytest.param(b"24GB", b"0GB", False, id="memory-zero"),
+        pytest.param(b"24GB", b"65536GB", False, id="memory-over-limit"),
+        pytest.param(b"24GB", b"65535GB", True, id="memory-max"),
+        pytest.param(b"24GB", b"1GB", True, id="memory-min"),
+        pytest.param(b"24GB", b"24gB", False, id="mixed-case-memory"),
+        pytest.param(b"32GB", b"32Gb", False, id="mixed-case-swap"),
+        pytest.param(b"12", b"0", False, id="processors-zero"),
+        pytest.param(b"12", b"1025", False, id="processors-over-limit"),
+        pytest.param(b"12", b"4294967296", False, id="processors-overflow"),
+        pytest.param(b"12", "1\uff12".encode(), False, id="processors-fullwidth-digit"),
+        pytest.param(b"12", b"1024", True, id="processors-max"),
+        pytest.param(b"12", b"1", True, id="processors-min"),
     ],
 )
 def test_wslconfig_parser_parity(
-    tmp_path: Path, native_errors: str, original: bytes, replacement: bytes, valid: bool
+    tmp_path: Path, native_errors: str, original: bytes, replacement: bytes, valid: bool | None
 ) -> None:
     pwsh = shutil.which("pwsh")
     if not pwsh:
@@ -569,7 +599,8 @@ def test_wslconfig_parser_parity(
         b"kernelCommandLine=quiet"
     )
     config = tmp_path / ".wslconfig"
-    config.write_bytes(canonical.replace(original, replacement))
+    before = canonical.replace(original, replacement)
+    config.write_bytes(before)
     (tmp_path / "pyproject.toml").touch()  # The public verifier needs a repository scan target.
     env = {
         **os.environ,
@@ -593,7 +624,8 @@ def test_wslconfig_parser_parity(
     )
     # The fixture repo fails other gates; the public posture field is the config verdict.
     assert result.returncode != 0 and result.stdout.strip(), result.stderr
-    assert json.loads(result.stdout)["disk_z_posture"]["wslconfig"] is valid
+    # True: accepted; False: managed drift which setup repairs; None: unsafe to merge.
+    assert json.loads(result.stdout)["disk_z_posture"]["wslconfig"] is (valid is True)
     if original == b"quiet":
         setup = (
             "New-PSDrive -Name Z -PSProvider FileSystem -Root $PWD | Out-Null; "
@@ -610,6 +642,30 @@ def test_wslconfig_parser_parity(
             assert result.returncode == 0 and "DRY-RUN-OK" in result.stdout, result.stderr
         else:
             assert result.returncode != 0 and "Unterminated continuation" in result.stderr
+    if valid is not True:
+        apply = (
+            "New-PSDrive -Name Z -PSProvider FileSystem -Root $PWD | Out-Null; "
+            "function New-Item { }; function wsl { $global:LASTEXITCODE=0 }; "
+            '& "$env:TEST_SCRIPTS/01_disk_z_and_wsl_setup.ps1" -Processors 12 -MemoryGB 24'
+        )
+        result = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", caller + apply],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+        )
+        if valid is None:
+            reasons = (b"Invalid .wslconfig", b"Bare CR or NUL", b"Duplicate [", b"Unterminated")
+            assert any(reason in result.stderr for reason in reasons), result.stderr
+            assert result.returncode != 0 and config.read_bytes() == before, result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+            repaired = config.read_bytes()
+            if original == b"memory=24GB" or replacement.endswith(b"# operator comment"):
+                # Preserve the unrelated logical record or trailing comment.
+                assert b"\nmemory=24GB\n" in repaired and repaired != before
+            else:
+                assert repaired == canonical + b"\n"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="portable PowerShell probe fixtures")
