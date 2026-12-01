@@ -282,23 +282,30 @@ def _is_regular_file(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
+def _is_git_metadata_entry(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)
+
+
 def _is_frozen_release_root(code_root: Path) -> bool:
     """Return True when a src/-bearing code root must be verified as a frozen release."""
-    if _lstat_exists(code_root / RELEASE_MANIFEST_FILENAME):
-        return True
     abs_root = code_root.absolute()
     resolved_root = code_root.resolve()
     if (
-        FROZEN_RELEASES_DIR_NAME in abs_root.parts
+        _lstat_exists(code_root / RELEASE_MANIFEST_FILENAME)
+        or _lstat_exists(resolved_root / RELEASE_MANIFEST_FILENAME)
+        or FROZEN_RELEASES_DIR_NAME in abs_root.parts
         or FROZEN_RELEASES_DIR_NAME in resolved_root.parts
-        or abs_root.name == "current"
         or _RELEASE_DIR_NAME_RE.fullmatch(resolved_root.name) is not None
     ):
         return True
-    has_git_checkout = _lstat_exists(resolved_root / ".git") and _is_regular_file(
-        resolved_root / "pyproject.toml"
-    )
-    return not has_git_checkout
+    has_pyproject = _is_regular_file(resolved_root / "pyproject.toml")
+    has_git_checkout = has_pyproject and _is_git_metadata_entry(resolved_root / ".git")
+    has_packaged_source_layout = has_pyproject and _is_regular_file(resolved_root / "uv.lock")
+    return not (has_git_checkout or has_packaged_source_layout)
 
 
 def resolve_running_code_root() -> Path:

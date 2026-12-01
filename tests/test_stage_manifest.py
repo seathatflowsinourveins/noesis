@@ -1119,6 +1119,170 @@ def test_running_frozen_release_deleted_receipt_returns_unavailable(tmp_path: Pa
         assert cmp_arbitrary.ok is False
 
 
+def test_git_checkout_named_current_returns_match(tmp_path: Path) -> None:
+    """Round 4 P2: ordinary Git checkout renamed `current` must compare as MATCH."""
+    checkout_digest = release_code_digest(REPO_ROOT)
+    git_current = tmp_path / "current"
+    _copy_clean_src_tree(REPO_ROOT, git_current)
+    shutil.copy2(REPO_ROOT / "pyproject.toml", git_current / "pyproject.toml")
+    (git_current / ".git").mkdir()
+
+    scan_doc = {
+        sm.SCAN_CODE_DIGEST_FIELD: checkout_digest,
+        "entries": [{"symbol": "NVDA", sm.SCAN_CODE_DIGEST_FIELD: checkout_digest}],
+    }
+    scan_path = tmp_path / "scan_match.json"
+    scan_path.write_text(json.dumps(scan_doc) + "\n", encoding="utf-8")
+
+    probe_script = tmp_path / "git_current_probe.py"
+    probe_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "from pathlib import Path",
+                "from tier0_sota.live import stage_manifest as sm",
+                f"res = sm.load_and_compare_scan_artifact(Path({str(scan_path)!r}))",
+                "print(json.dumps({",
+                "    'root': str(sm.resolve_running_code_root()),",
+                "    'status': res.status,",
+                "    'ok': res.ok,",
+                "    'scan_code_digest': res.scan_code_digest,",
+                "    'release_code_digest': res.release_code_digest,",
+                "}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(git_current / "src")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # 1. Standard Git checkout (.git directory) renamed `current` -> MATCH.
+    proc_dir = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_dir = json.loads(proc_dir.stdout.strip().splitlines()[-1])
+    assert out_dir["root"] == str(git_current.resolve())
+    assert out_dir["status"] == "MATCH"
+    assert out_dir["ok"] is True
+    assert out_dir["scan_code_digest"] == checkout_digest
+    assert out_dir["release_code_digest"] == checkout_digest
+
+    # 2. Git worktree checkout (.git regular file) renamed `current` -> MATCH.
+    (git_current / ".git").rmdir()
+    (git_current / ".git").write_text("gitdir: /tmp/fake-worktree-gitdir\n", encoding="utf-8")
+    proc_worktree = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_worktree = json.loads(proc_worktree.stdout.strip().splitlines()[-1])
+    assert out_worktree["root"] == str(git_current.resolve())
+    assert out_worktree["status"] == "MATCH"
+    assert out_worktree["ok"] is True
+    assert out_worktree["release_code_digest"] == checkout_digest
+
+    # 3. Explicit release_root still requires a frozen RELEASE_MANIFEST.sha256 receipt.
+    explicit_cmp = sm.load_and_compare_scan_artifact(scan_path, release_root=git_current)
+    assert explicit_cmp.status == "RELEASE_DIGEST_UNAVAILABLE"
+    assert explicit_cmp.ok is False
+
+
+def test_research_container_source_layout_without_git_returns_match(tmp_path: Path) -> None:
+    """Round 4 P2: baked-in Dockerfile.research layout (src + pyproject.toml + uv.lock) matches."""
+    checkout_digest = release_code_digest(REPO_ROOT)
+    workspace = tmp_path / "workspace"
+    _copy_clean_src_tree(REPO_ROOT, workspace)
+    shutil.copy2(REPO_ROOT / "pyproject.toml", workspace / "pyproject.toml")
+    shutil.copy2(REPO_ROOT / "uv.lock", workspace / "uv.lock")
+    assert not (workspace / ".git").exists()
+    assert not (workspace / sm.RELEASE_MANIFEST_FILENAME).exists()
+
+    scan_doc = {
+        sm.SCAN_CODE_DIGEST_FIELD: checkout_digest,
+        "entries": [{"symbol": "NVDA", sm.SCAN_CODE_DIGEST_FIELD: checkout_digest}],
+    }
+    scan_path = tmp_path / "scan_match.json"
+    scan_path.write_text(json.dumps(scan_doc) + "\n", encoding="utf-8")
+
+    probe_script = tmp_path / "docker_layout_probe.py"
+    probe_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "from pathlib import Path",
+                "from tier0_sota.live import stage_manifest as sm",
+                f"res = sm.load_and_compare_scan_artifact(Path({str(scan_path)!r}))",
+                "print(json.dumps({",
+                "    'root': str(sm.resolve_running_code_root()),",
+                "    'status': res.status,",
+                "    'ok': res.ok,",
+                "    'scan_code_digest': res.scan_code_digest,",
+                "    'release_code_digest': res.release_code_digest,",
+                "}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = f"{workspace / 'src'}{os.pathsep}{workspace}"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    # 1. Full Dockerfile.research layout (src/ + pyproject.toml + uv.lock, no .git) -> MATCH.
+    proc_ok = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_ok = json.loads(proc_ok.stdout.strip().splitlines()[-1])
+    assert out_ok["root"] == str(workspace.resolve())
+    assert out_ok["status"] == "MATCH"
+    assert out_ok["ok"] is True
+    assert out_ok["scan_code_digest"] == checkout_digest
+    assert out_ok["release_code_digest"] == checkout_digest
+
+    # 2. Removing uv.lock (non-git partial layout: src/ + pyproject.toml only) -> UNAVAILABLE.
+    (workspace / "uv.lock").unlink()
+    proc_partial = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out_partial = json.loads(proc_partial.stdout.strip().splitlines()[-1])
+    assert out_partial["root"] == str(workspace.resolve())
+    assert out_partial["status"] == "RELEASE_DIGEST_UNAVAILABLE"
+    assert out_partial["ok"] is False
+    assert out_partial["release_code_digest"] is None
+
+    # 3. Same packaged layout placed under tier0-live-releases/ without receipt -> UNAVAILABLE.
+    under_releases = tmp_path / "tier0-live-releases" / "workspace"
+    _copy_clean_src_tree(REPO_ROOT, under_releases)
+    shutil.copy2(REPO_ROOT / "pyproject.toml", under_releases / "pyproject.toml")
+    shutil.copy2(REPO_ROOT / "uv.lock", under_releases / "uv.lock")
+    with patch.object(sm, "resolve_running_code_root", return_value=under_releases):
+        cmp_under = sm.compare_scan_and_release_digests(scan_doc)
+        assert cmp_under.status == "RELEASE_DIGEST_UNAVAILABLE"
+        assert cmp_under.ok is False
+
+
 def test_tampered_receipt_header_allows_scan_but_fails_comparison(tmp_path: Path) -> None:
     """P2-1: tampered receipt header does not break scan(), while comparison fails closed."""
     releases_root = tmp_path / "tier0-live-releases"
