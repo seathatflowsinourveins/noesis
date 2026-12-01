@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import os
 import sys
@@ -56,6 +57,7 @@ if str(_REPO_ROOT) not in sys.path:
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
+from tier0_sota import conviction  # noqa: E402
 from tier0_sota.discovery import (  # noqa: E402
     BAR_DURATION_NS,
     DISCOVERY_WALL_ISO,
@@ -94,6 +96,10 @@ from tier0_sota.tv.bridge import (  # noqa: E402
     refuse_live_endpoints,
     stage_tv_alert_preset,
 )
+from tier0_sota.tv.tickets import (  # noqa: E402
+    _extract_m4_early_mover_fields,
+    _sort_by_m4_priority,
+)
 
 _NY_TZ = ZoneInfo("America/New_York")
 _DEFAULT_LAKE_ROOT = (
@@ -102,6 +108,7 @@ _DEFAULT_LAKE_ROOT = (
 _DEFAULT_PERF_PATH = DEFAULT_MANIFEST_DIR / "paper_farm_live_performance_manifest.json"
 _FALLBACK_PERF_PATH = DEFAULT_MANIFEST_DIR / "live_performance_manifest.json"
 _FALLBACK_MOVERS_PATH = DEFAULT_MANIFEST_DIR / "live_whole_market_movers_manifest.json"
+LOG = logging.getLogger(__name__)
 
 mcp = FastMCP("tier0-nautilus-engine")
 # MCP tool annotation hints: eleven tools only read local state; the staging tool rewrites
@@ -139,6 +146,7 @@ def get_engine_backbone_status(venue_profile: str = "IBKR_PAPER_4002") -> dict[s
         },
         "order_handle_spec": build_venue_order_handle_spec(prof.venue_id),
         "sessions_24x5": sorted(SESSION_PROTECTION_24X5.keys()),
+        "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
     }
 
 
@@ -627,9 +635,47 @@ def get_live_watchlist_manifest(manifest_path: str | None = None) -> dict[str, A
             }
         early_summary = _summarize_movers_by_side(data)
         tv_sync["early_movers_by_side"] = early_summary
+        tv_sync["lossless_trailing_profile"] = "4_TIER_LOSSLESS_PROGRESSIVE"
+        rankings_src: list[Mapping[str, Any]] = []
+        if wl_sync is not None and isinstance(wl_sync.get("early_mover_rankings"), list):
+            rankings_src = [
+                r
+                for r in wl_sync["early_mover_rankings"]
+                if isinstance(r, Mapping) and r.get("symbol")
+            ]
+        elif tickets is not None and isinstance(tickets.get("tickets"), list):
+            rankings_src = [
+                r for r in tickets["tickets"] if isinstance(r, Mapping) and r.get("symbol")
+            ]
+        elif isinstance(data.get("entries"), list):
+            rankings_src = [
+                r for r in data["entries"] if isinstance(r, Mapping) and r.get("symbol")
+            ]
+        rankings = [
+            {
+                "symbol": str(r["symbol"]).strip().upper(),
+                **_extract_m4_early_mover_fields(r),
+            }
+            for r in _sort_by_m4_priority(rankings_src)
+        ]
+        tv_sync["early_mover_rankings"] = rankings
         res["early_movers_by_side"] = early_summary
+        res["early_mover_rankings"] = rankings
+        res["lossless_trailing_profile"] = "4_TIER_LOSSLESS_PROGRESSIVE"
         if tv_sync:
             res["tv_sync"] = tv_sync
+    elif schema == "tier0.watchlist-manifest.v1":
+        wl_entries = [
+            r for r in (data.get("entries") or ()) if isinstance(r, Mapping) and r.get("symbol")
+        ]
+        res["lossless_trailing_profile"] = "4_TIER_LOSSLESS_PROGRESSIVE"
+        res["early_mover_rankings"] = [
+            {
+                "symbol": str(r["symbol"]).strip().upper(),
+                **_extract_m4_early_mover_fields(r),
+            }
+            for r in _sort_by_m4_priority(wl_entries)
+        ]
     return res
 
 
@@ -1342,7 +1388,7 @@ def rank_symbols_advisory(
     except FileNotFoundError as exc:
         return {"ok": False, "advisory_only": True, "error": str(exc)}
     c = pl.col
-    ranked = (
+    ranked_rows = (
         bars.sort(["symbol", "t_ns"])
         .group_by("symbol")
         .agg(
@@ -1353,17 +1399,166 @@ def rank_symbols_advisory(
             ((c("h").max() - c("l").min()) / c("o").first().clip(lower_bound=1e-6)).alias(
                 "range_pct"
             ),
+            c("c").last().alias("last_close"),
         )
         .filter(c("dollar_volume") >= float(min_dollar_volume))
         .with_columns((c("signed_ret").abs() * c("range_pct") * 10_000.0).alias("score"))
         .sort("score", descending=True)
         .head(max(1, int(top_k)))
+        .to_dicts()
     )
+
+    def _opt_parquet(rel: str) -> pl.DataFrame | None:
+        p = lake_root / rel
+        return pl.read_parquet(p) if p.is_file() else None
+
+    sec_symbols_df = _opt_parquet("public-tables/sec_symbols.parquet")
+    sec_float_df = _opt_parquet("public-tables/sec_float.parquet")
+    sec_shares_df = _opt_parquet("public-tables/sec_shares.parquet")
+    sec_filings_df = _opt_parquet("public-tables/sec_filings.parquet")
+    short_interest_df = _opt_parquet("public-tables/short_interest.parquet")
+    baselines_df = _opt_parquet("derived/df10_daily_20d_baselines.parquet")
+    has_pit_tables = any(
+        df is not None
+        for df in (
+            sec_symbols_df,
+            sec_float_df,
+            sec_shares_df,
+            sec_filings_df,
+            short_interest_df,
+            baselines_df,
+        )
+    )
+    as_of_ns = (
+        int(datetime(td.year, td.month, td.day, 20, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+    )
+
+    enriched_entries: list[dict[str, Any]] = []
+    for row in ranked_rows:
+        sym = str(row["symbol"]).strip().upper()
+        dvol = float(row.get("dollar_volume") or 0.0)
+        sret = float(row.get("signed_ret") or 0.0)
+        rpct = float(row.get("range_pct") or 0.0)
+        last_close = float(row.get("last_close") or 10.0)
+        sc = float(row.get("score") or 0.0)
+        side_lit: Side = "LONG" if sret >= 0.0 else "SHORT"
+        early_stage = (
+            "EARLY_IGNITION"
+            if abs(sret) >= 0.08
+            else ("CRITICAL_BREAKOUT" if abs(sret) >= 0.04 else "POST_CRITICAL_CONTINUATION")
+        )
+        mtf_score = round(min(100.0, 50.0 + min(50.0, rpct * 200.0)), 2)
+
+        opp_conf: conviction.SymbolOpportunityConfidence | None = None
+        if has_pit_tables:
+            try:
+                fund_prof, liq_prof = (
+                    conviction.build_pit_fundamental_and_liquidity_profiles_from_frames(
+                        symbol=sym,
+                        as_of_ns=as_of_ns,
+                        as_of_date=td.isoformat(),
+                        enforce_prewall=True,
+                        sec_symbols_df=sec_symbols_df,
+                        sec_float_df=sec_float_df,
+                        sec_shares_df=sec_shares_df,
+                        sec_filings_df=sec_filings_df,
+                        short_interest_df=short_interest_df,
+                        daily_baselines_df=baselines_df,
+                        ref_price=Decimal(str(round(max(0.01, last_close), 4))),
+                        spread_bps=Decimal("5.0"),
+                    )
+                )
+                eff_dvol = (
+                    liq_prof.dollar_vol_20d_usd
+                    if liq_prof is not None
+                    else Decimal(str(round(max(1.0, dvol), 2)))
+                )
+                pb_in = conviction.SymbolPlaybackQualityInput(
+                    symbol=sym,
+                    side=side_lit,
+                    session="RTH",
+                    spread_bps=liq_prof.spread_bps if liq_prof is not None else Decimal("5.0"),
+                    dollar_vol_usd=eff_dvol,
+                    natr_pct=Decimal(str(round(min(0.45, max(0.005, rpct * 0.25)), 4))),
+                    mtf_alignment_score=Decimal(str(mtf_score)),
+                    intervals_available_count=5,
+                    tod_rvol=Decimal(str(round(min(50.0, max(1.0, sc / 20.0)), 2))),
+                    bar_vol_ratio=Decimal("3.5"),
+                    vol_buildup_ratio=Decimal("2.0"),
+                    vol_zscore=Decimal("3.0"),
+                    move_from_open_pct=Decimal(str(round(sret * 100.0, 2))),
+                    n_ignition_events=12 if dvol >= 50_000_000.0 else 4,
+                    ignition_1r_hit_rate=Decimal("0.65")
+                    if dvol >= 50_000_000.0
+                    else Decimal("0.35"),
+                    ignition_stop_survival_rate=Decimal("0.75"),
+                    fundamental_quality=fund_prof,
+                    liquidity_quality=liq_prof,
+                    as_of_date=td.isoformat(),
+                    as_of_ns=as_of_ns,
+                    enforce_prewall=True,
+                )
+                opp_conf = conviction.evaluate_symbol_opportunity_confidence(pb_in)
+            except Exception as exc:
+                LOG.warning(
+                    "PIT opportunity confidence fallback to bar heuristic for %s (%s): %s",
+                    sym,
+                    td.isoformat(),
+                    exc,
+                )
+                opp_conf = None
+
+        if opp_conf is not None:
+            qual_score = float(opp_conf.symbol_quality_score)
+            conf_score = float(opp_conf.confidence_score)
+            lev_tier = opp_conf.leverage_tier
+            max_lev = (
+                4.0
+                if lev_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+                else (2.0 if lev_tier == "STANDARD_CONVICTION" else 0.5)
+            )
+            pit_scoring_mode = "pit_confidence"
+        else:
+            pit_scoring_mode = "bar_heuristic_fallback"
+            qual_score = round(
+                min(100.0, max(10.0, math.log10(max(1.0, dvol)) * 10.0 + min(20.0, sc / 50.0))),
+                2,
+            )
+            conf_score = round(min(0.95, max(0.15, qual_score / 110.0)), 4)
+            if dvol >= 100_000_000.0 and qual_score >= 82.0:
+                lev_tier = "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+                max_lev = 4.0
+            elif dvol >= 20_000_000.0 and qual_score >= 65.0:
+                lev_tier = "STANDARD_CONVICTION"
+                max_lev = 2.0
+            else:
+                lev_tier = "SCARCE_OR_LOW_CONFIDENCE"
+                max_lev = 0.5
+
+        enriched_entries.append(
+            {
+                "symbol": sym,
+                "dollar_volume": dvol,
+                "signed_ret": sret,
+                "range_pct": rpct,
+                "score": sc,
+                "early_second_stage": early_stage,
+                "mtf_sync_score": mtf_score,
+                "symbol_quality_score": qual_score,
+                "confidence_score": conf_score,
+                "auto_leverage_tier": lev_tier,
+                "max_permitted_leverage": max_lev,
+                "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
+                "pit_scoring_mode": pit_scoring_mode,
+            }
+        )
+
     return {
         "ok": True,
         "advisory_only": True,
         "day": td.isoformat(),
-        "entries": ranked.to_dicts(),
+        "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
+        "entries": enriched_entries,
     }
 
 
@@ -1492,7 +1687,22 @@ def _stage_minimal_order_preset(
         "semi_auto_confirmed": False,
         "live_execution_enabled": False,
         "order_handle_spec": handle_spec,
+        "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
     }
+    for m4_str_key in ("early_second_stage", "auto_leverage_tier"):
+        if val := str(src.get(m4_str_key) or "").strip():
+            norm_preset[m4_str_key] = val
+    for m4_num_key, hi in (
+        ("mtf_sync_score", 100.0),
+        ("symbol_quality_score", 100.0),
+        ("confidence_score", 1.0),
+        ("max_permitted_leverage", 4.0),
+    ):
+        if src.get(m4_num_key) is not None and not isinstance(src[m4_num_key], bool):
+            nv = float(src[m4_num_key])
+            if not 0.0 <= nv <= hi:
+                raise ValueError(f"{m4_num_key} must be in [0.0, {hi}]")
+            norm_preset[m4_num_key] = round(nv, 4)
     if momentum_reason:
         norm_preset["momentum_trigger_reason"] = momentum_reason
     if src.get("darkpool_trf_ratio") is not None:
@@ -1591,6 +1801,7 @@ def stage_semi_auto_order_preset(
                 "venue_profile": resolved_vp,
                 "paper_only": True,
                 "live_execution_enabled": False,
+                "lossless_trailing_profile": "4_TIER_LOSSLESS_PROGRESSIVE",
                 "order_handle_spec": build_venue_order_handle_spec(
                     resolved_vp,
                     session=str(staged.get("session") or "RTH"),

@@ -249,6 +249,21 @@ tv-e2e:
     {{uv_run}} ty check src/tier0_sota/tv tests/test_tv_automation.py
     {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_automation.py
 
+# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference (offline-first, online uvx fallback for GitHub CI) + zero-self-invention pytest gates. pineforge-codegen (PineForge Source License 1.2, non-OSI) is firewalled and never installed.
+[unix]
+pine-ci:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    resolver='import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'
+    fn_json="$(uvx --offline --from pinescript-mcp==0.7.7 python -c "$resolver" 2>/dev/null || uvx --from pinescript-mcp==0.7.7 python -c "$resolver")"
+    test -f "$fn_json"
+    TIER0_PINE_V6_FUNCTIONS_JSON="$fn_json" {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py
+
+# OSI-only Pine v6 CI: MIT pinescript-mcp==0.7.7 builtin reference + zero-self-invention pytest gates (pineforge-codegen firewalled: non-OSI PineForge Source License 1.2)
+[windows]
+pine-ci:
+    $resolver = 'import pathlib, pinescript_mcp; print(pathlib.Path(pinescript_mcp.__file__).parent / "docs" / "reference" / "pine_v6_functions.json")'; $fnJson = (uvx --offline --from pinescript-mcp==0.7.7 python -c $resolver 2>$null); if ($LASTEXITCODE -ne 0 -or -not $fnJson) { $fnJson = (uvx --from pinescript-mcp==0.7.7 python -c $resolver) }; if (-not (Test-Path -LiteralPath $fnJson)) { throw 'pinescript-mcp==0.7.7 pine_v6_functions.json not found' }; $env:TIER0_PINE_V6_FUNCTIONS_JSON = $fnJson; {{uv_run}} pytest -q {{pytest_cache_flag}} tests/test_tv_pine_v6_and_bridge.py tests/test_zero_self_invention_strategies.py; exit $LASTEXITCODE
+
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [positional-arguments]
 [unix]
@@ -859,6 +874,8 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     fi
     ts_ip="${ts_ip:-127.0.0.1}"
     compose_up_wait() {
+      local max_attempts="${TIER0_PROD_SYNC_MAX_ATTEMPTS:-5}"
+      local retry_sleep="${TIER0_PROD_SYNC_RETRY_SLEEP:-10}"
       local attempt=1
       while true; do
         if TIER0_REPO_ROOT="$repo" \
@@ -870,11 +887,13 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
            docker compose -p docker -f "$repo/docker/compose.sota.yml" --profile alerting up -d --wait --wait-timeout 90 "$@"; then
           return 0
         fi
-        if [[ "$attempt" -ge 3 ]]; then
+        if [[ "$attempt" -ge "$max_attempts" ]]; then
           return 1
         fi
-        echo "[RETRY] docker compose up attempt ${attempt}/3 failed (e.g. WSL2 mirrored port release); retrying in 5s..." >&2
-        sleep 5
+        echo "[RETRY] docker compose up attempt ${attempt}/${max_attempts} failed (e.g. WSL2 mirrored port release); retrying in ${retry_sleep}s..." >&2
+        if [[ "$retry_sleep" -gt 0 ]]; then
+          sleep "$retry_sleep"
+        fi
         attempt=$((attempt + 1))
       done
     }
@@ -1887,6 +1906,152 @@ _pr-reviewdog:
 convergence-audit *args:
     {{uv_run}} python scripts/run_multi_runtime_convergence.py {{args}}
 
+# Build & validate unified SOTA multi-runtime + GitHub automation tracking manifest (tier0.sota-multi-runtime-tracking.v1)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+sota-tracking-manifest *args:
+    {{uv_run}} python scripts/build_sota_tracking_manifest.py "$@"
+
+# Build & validate unified SOTA multi-runtime + GitHub automation tracking manifest (tier0.sota-multi-runtime-tracking.v1)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+sota-tracking-manifest *args:
+    $ErrorActionPreference = 'Stop'
+    {{uv_run}} python scripts/build_sota_tracking_manifest.py @args
+    exit $LASTEXITCODE
+
+# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra priority fast_mode (ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+omx-exec prompt effort="high" *args:
+    prompt="$1"
+    effort="$2"
+    shift 2
+    case "$effort" in
+      low|medium|high|xhigh) ;;
+      *)
+        echo "omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
+        exit 2
+        ;;
+    esac
+    prev_flag=""
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
+          echo "omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+        -m|--model|--model=*)
+          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+          exit 2
+          ;;
+        -m*)
+          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+          exit 2
+          ;;
+      esac
+      if [[ "$prev_flag" == "-c" || "$prev_flag" == "--config" ]] && [[ "$arg" =~ ^model[[:space:]]*= ]]; then
+        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+        exit 2
+      fi
+      if [[ "$arg" =~ ^(-c|--config)=model[[:space:]]*= ]]; then
+        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+        exit 2
+      fi
+      prev_flag="$arg"
+    done
+    if ! command -v omx >/dev/null 2>&1; then
+      echo "omx-exec FAIL: omx CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
+      echo "omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    sandbox_args=()
+    has_sandbox=0
+    for arg in "$@"; do
+      case "$arg" in
+        --sandbox|-s|-s*|--sandbox=*) has_sandbox=1 ;;
+      esac
+    done
+    if [[ "$has_sandbox" -eq 0 ]]; then
+      sandbox_args=(--sandbox workspace-write)
+    fi
+    exec omx exec -c 'model="gpt-6.2-astra"' -c 'service_tier="priority"' -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
+
+# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra priority fast_mode (ADR-0033)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+omx-exec prompt effort="high" *args:
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    if ($args.Count -lt 1) {
+        [Console]::Error.WriteLine('omx-exec FAIL: prompt is required')
+        exit 2
+    }
+    $prompt = [string]$args[0]
+    $effort = if ($args.Count -gt 1) { [string]$args[1] } else { 'high' }
+    if ($effort -notin @('low', 'medium', 'high', 'xhigh')) {
+        [Console]::Error.WriteLine("omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)")
+        exit 2
+    }
+    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
+    $prevFlag = ''
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
+            [Console]::Error.WriteLine("omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
+            exit 2
+        }
+        if ($s -in @('-m', '--model') -or $s -like '--model=*' -or ($s.StartsWith('-m') -and $s.Length -gt 2)) {
+            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
+            exit 2
+        }
+        if (($prevFlag -in @('-c', '--config') -and $s -match '^model\s*=') -or $s -match '^(-c|--config)=model\s*=') {
+            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
+            exit 2
+        }
+        $prevFlag = $s
+    }
+    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
+    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
+    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
+        [Console]::Error.WriteLine("omx-exec FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
+        exit 127
+    }
+    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
+    if ($badPorts.Count -gt 0) {
+        [Console]::Error.WriteLine('omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
+        exit 1
+    }
+    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
+    $hasSandbox = $false
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
+    }
+    $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
+    & $cmdInfo.Source exec -c 'model="gpt-6.2-astra"' -c 'service_tier="priority"' -c 'features.fast_mode=true' -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
+    exit $LASTEXITCODE
+
 # Launch a non-interactive OpenAI Codex ultrafast priority worker (ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
@@ -2360,6 +2525,755 @@ omp-review prompt *args:
 reflect *args:
     {{uv_run}} python scripts/run_compounding_reflection.py {{args}}
 
+# Verify live GitHub protect-main ruleset & repo merge settings match .github/rulesets/protect-main.json (fail-closed)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+pr-governance-audit repo="seathatflowsinourveins/noesis":
+    repo="$1"
+    live_repo="$(gh api "repos/${repo}" --jq '{allow_auto_merge, delete_branch_on_merge, allow_squash_merge, allow_update_branch}')"
+    live_ruleset_id="$(gh api "repos/${repo}/rulesets" --jq '[.[] | select(.name == "protect-main")][0].id // empty')"
+    if [[ -z "$live_ruleset_id" ]]; then
+      echo "pr-governance-audit FAIL: missing protect-main ruleset on ${repo}" >&2
+      exit 1
+    fi
+    live_ruleset="$(gh api "repos/${repo}/rulesets/${live_ruleset_id}")"
+    open_prs="$(gh pr list --repo "$repo" --state open --json number,title,headRefName,mergeStateStatus,autoMergeRequest,isDraft)"
+    LIVE_REPO="$live_repo" LIVE_RULESET="$live_ruleset" OPEN_PRS="$open_prs" {{uv_run}} python -c '
+    import json, os, pathlib, sys
+    repo_cfg = json.loads(os.environ["LIVE_REPO"])
+    live = json.loads(os.environ["LIVE_RULESET"])
+    snap = json.loads(pathlib.Path(".github/rulesets/protect-main.json").read_text(encoding="utf-8"))
+    open_prs = json.loads(os.environ["OPEN_PRS"])
+    errors = []
+    for k in ("allow_auto_merge", "delete_branch_on_merge", "allow_squash_merge", "allow_update_branch"):
+        if repo_cfg.get(k) is not True:
+            errors.append(f"repo.{k}={repo_cfg.get(k)!r} (expected True)")
+    for k in ("name", "target", "enforcement", "bypass_actors", "conditions"):
+        if live.get(k) != snap.get(k):
+            errors.append(f"ruleset.{k} mismatch: live={live.get(k)!r} vs snap={snap.get(k)!r}")
+    live_rules = {r["type"]: r.get("parameters", {}) for r in live.get("rules", [])}
+    snap_rules = {r["type"]: r.get("parameters", {}) for r in snap.get("rules", [])}
+    if set(live_rules) != set(snap_rules):
+        errors.append(f"ruleset rule types mismatch: {sorted(live_rules)} vs {sorted(snap_rules)}")
+    else:
+        for rtype, sp in snap_rules.items():
+            lp = live_rules.get(rtype, {})
+            if rtype == "required_status_checks":
+                for sk in ("strict_required_status_checks_policy", "do_not_enforce_on_create"):
+                    if lp.get(sk) != sp.get(sk):
+                        errors.append(f"required_status_checks.{sk}: {lp.get(sk)!r} != {sp.get(sk)!r}")
+                l_ctx = sorted((c["context"], c["integration_id"]) for c in lp.get("required_status_checks", []))
+                s_ctx = sorted((c["context"], c["integration_id"]) for c in sp.get("required_status_checks", []))
+                if l_ctx != s_ctx:
+                    errors.append(f"required_status_checks contexts mismatch: {l_ctx} != {s_ctx}")
+            elif lp != sp:
+                errors.append(f"rule[{rtype}] mismatch: {lp!r} != {sp!r}")
+    out = {"ok": not errors, "ruleset_id": live.get("id"), "repo_settings": repo_cfg, "open_prs": open_prs, "errors": errors}
+    print(json.dumps(out, indent=2))
+    sys.exit(0 if not errors else 1)
+    '
+
+# Fail-closed PR shipping lifecycle via gh CLI: push branch, create/reuse PR, enable auto-merge, link Orca worktree, watch CI
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+pr-ship title body="":
+    title="$1"
+    body="${2:-}"
+    top="$(git rev-parse --show-toplevel)"
+    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
+      echo "pr-ship FAIL: refusing to run inside production ${top}; use an isolated worktree" >&2
+      exit 1
+    fi
+    branch="$(git rev-parse --abbrev-ref HEAD)"
+    if [[ "$branch" == "main" || "$branch" == "HEAD" ]]; then
+      echo "pr-ship FAIL: invalid branch '${branch}'" >&2
+      exit 1
+    fi
+    status_out="$(git status --porcelain)"
+    if [[ -n "$status_out" ]]; then
+      echo "pr-ship FAIL: uncommitted changes present; commit cleanly first" >&2
+      exit 1
+    fi
+    sha256sum --check --status <<< "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py"
+    {{uv_run}} python scripts/sync_manifest.py --check
+    git push -u origin "$branch"
+    pr_url="$(gh pr view "$branch" --json url --jq '.url' 2>/dev/null || true)"
+    if [[ -z "$pr_url" ]]; then
+      if [[ -n "$body" ]]; then
+        pr_url="$(gh pr create --title "$title" --body "$body")"
+      else
+        pr_url="$(gh pr create --title "$title" --fill)"
+      fi
+    fi
+    gh pr merge "$pr_url" --auto --squash
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -n "$orca_bin" ]] && "$orca_bin" status --json >/dev/null 2>&1; then
+      if ! "$orca_bin" reference add "$pr_url" --worktree active >/dev/null 2>&1; then
+        echo "pr-ship WARN: unable to attach PR reference ($pr_url) to active Orca worktree" >&2
+      fi
+    fi
+    gh pr checks "$pr_url" --watch
+
+# Sync stacked-PR repo state via pinned git-spice 0.33.0 (refuses production Z:\noesis)
+[script("bash", "-euo", "pipefail")]
+[unix]
+stack-sync:
+    top="$(git rev-parse --show-toplevel)"
+    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
+      echo "stack-sync FAIL: refusing to run inside production ${top}" >&2
+      exit 1
+    fi
+    exec git-spice repo sync
+
+# Restack dependent PR branches cleanly via pinned git-spice 0.33.0 (refuses production Z:\noesis)
+[script("bash", "-euo", "pipefail")]
+[unix]
+stack-restack:
+    top="$(git rev-parse --show-toplevel)"
+    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
+      echo "stack-restack FAIL: refusing to run inside production ${top}" >&2
+      exit 1
+    fi
+    exec git-spice stack restack
+
+# Submit or update stacked PRs cleanly via pinned git-spice 0.33.0 (refuses production Z:\noesis)
+[script("bash", "-euo", "pipefail")]
+[unix]
+stack-submit:
+    top="$(git rev-parse --show-toplevel)"
+    if [[ "$top" == "/mnt/z/noesis" || "$top" == "Z:/noesis" ]]; then
+      echo "stack-submit FAIL: refusing to run inside production ${top}" >&2
+      exit 1
+    fi
+    exec git-spice stack submit --fill
+
+# Run full 6-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+pr-review-full base="origin/main":
+    target="$(git rev-parse --verify --end-of-options "$1^{commit}")"
+    base_sha="$(git merge-base HEAD "$target")"
+    umask 077
+    root="${TMPDIR:-/tmp}/pr-review-full"
+    mkdir -p "$root"
+    [[ ! -L "$root" && -O "$root" && -d "$root" ]] || { echo "Unsafe review directory: $root" >&2; exit 1; }
+    chmod 700 "$root"
+    out="$(mktemp -d "$root/run.XXXXXXXX")"
+    echo "Full review artifacts: $out"
+    changed_files="$(git diff --name-only "$base_sha" --)"
+    set +e
+    grep -Eq '(^|/)(\.env(\.|$)|\.envrc$|auth\.json$|(live-)?age\.txt$)|\.(pem|key)$' <<<"$changed_files"
+    sec_rc=$?
+    set -e
+    if [[ "$sec_rc" -eq 0 ]]; then
+      echo "Refusing protected credential path in review diff" >&2
+      exit 1
+    elif [[ "$sec_rc" -gt 1 ]]; then
+      echo "pr-review-full FAIL: protected-path grep failed (rc=$sec_rc)" >&2
+      exit 1
+    fi
+    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
+    prompt="Review $out/changes.patch for defects, ADR/manifest parity, and missing tests. Report file and line; do not edit."
+    pids=()
+    names=()
+    launch() {
+      names+=("$1")
+      shift
+      ( "$@" ) &
+      pids+=("$!")
+    }
+    launch codex bash -c 'just codex-review "$1/codex.md" "$2" --ephemeral >"$1/codex.log" 2>&1' _ "$out" "$prompt"
+    launch claude bash -c 'claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "$1" --no-session-persistence -- "$2" >"$1/claude.md" 2>"$1/claude.log"' _ "$out" "$prompt"
+    launch omp bash -c 'just omp-review "$2" >"$1/omp.md" 2>"$1/omp.log"' _ "$out" "$prompt"
+    launch opencode bash -c 'just opencode-agent paper-gatekeeper "$2" >"$1/opencode.md" 2>"$1/opencode.log"' _ "$out" "$prompt"
+    launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
+    launch gemini bash -c 'just review-gemini "$2" >"$1/gemini.md" 2>"$1/gemini.log"' _ "$out" "$prompt"
+    launch reviewdog bash -c 'ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "$1/ruff.rdjson" 2>"$1/ruff.log" && cat "$1/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff $2 --" >"$1/reviewdog.log" 2>&1' _ "$out" "$base_sha"
+    rc=0
+    for i in "${!pids[@]}"; do
+      if ! wait "${pids[$i]}"; then
+        echo "pr-review-full FAIL: reviewer ${names[$i]} failed (see $out/${names[$i]}.log)" >&2
+        rc=1
+      fi
+    done
+    exit "$rc"
+
+# Read-only Orca 1.4.281 fleet inspection across worktrees, runs, workers, automations, accounts & memory
+[script("bash", "-euo", "pipefail")]
+[unix]
+orca-fleet-status:
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "orca-fleet-status FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    echo "=== ORCA STATUS ==="
+    "$orca_bin" status --json
+    echo "=== ORCA WORKTREES ==="
+    "$orca_bin" worktree ps --limit 20 --json
+    echo "=== ORCA RUNS ==="
+    "$orca_bin" orchestration run-list --environment local --json
+    echo "=== ORCA WORKERS ==="
+    "$orca_bin" orchestration worker-list --environment local --json
+    echo "=== ORCA AUTOMATIONS ==="
+    "$orca_bin" automations list --json
+    echo "=== ORCA ACCOUNTS ==="
+    "$orca_bin" account list --json
+    echo "=== ORCA MEMORY ==="
+    "$orca_bin" diagnostics memory --json
+
+# Spawn an isolated Orca worktree + agent session using repo orca.yaml (wait-for-setup, /mnt/z/workspaces)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+orca-spawn name agent prompt model="" effort="":
+    name="$1"
+    agent="$2"
+    prompt="$3"
+    model="${4:-}"
+    effort="${5:-}"
+    case "$agent" in
+      claude|codex|opencode|gemini|omp|pi) ;;
+      *) echo "orca-spawn FAIL: unsupported agent '${agent}' (expected claude|codex|opencode|gemini|omp|pi)" >&2; exit 2 ;;
+    esac
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "orca-spawn FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    model_args=()
+    if [[ -n "$model" ]]; then
+      model_args+=(--model "$model")
+      if [[ -n "$effort" ]]; then
+        model_args+=(--effort "$effort")
+      fi
+    fi
+    exec "$orca_bin" worktree create --repo name:noesis --name "$name" --agent "$agent" "${model_args[@]}" --prompt "$prompt" --json
+
+# Attach a GitHub PR or issue reference URL to an Orca worktree
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+orca-pr-link url worktree="active":
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "orca-pr-link FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    exec "$orca_bin" reference add "$1" --worktree "$2" --json
+
+# Create a lightweight Orca orchestration Run (Tier-1 cross-runtime coordination)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+orca-run-create objective:
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "orca-run-create FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    exec "$orca_bin" orchestration run-create --environment local --objective "$1" --json
+
+# Start a supervised multi-runtime worker inside an Orca orchestration Run & Task
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+orca-worker-start run task agent spec model="gpt-6.2-astra" effort="xhigh" worktree="current":
+    run_id="$1"
+    task_id="$2"
+    agent="$3"
+    spec="$4"
+    model="${5:-gpt-6.2-astra}"
+    effort="${6:-xhigh}"
+    worktree="${7:-current}"
+    case "$agent" in
+      claude|codex|opencode|gemini|omp|pi) ;;
+      *) echo "orca-worker-start FAIL: unsupported agent '${agent}' (expected claude|codex|opencode|gemini|omp|pi)" >&2; exit 2 ;;
+    esac
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "orca-worker-start FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    model_args=()
+    if [[ -n "$model" ]]; then
+      model_args+=(--model "$model")
+      if [[ -n "$effort" ]]; then
+        model_args+=(--effort "$effort")
+      fi
+    fi
+    exec "$orca_bin" orchestration worker-start --environment local --run "$run_id" --task "$task_id" --worktree "$worktree" --agent "$agent" "${model_args[@]}" --spec "$spec" --json
+
+# Launch a non-interactive OpenAI Codex worker in native Ultrafast tier (service_tier="ultrafast" + features.ultrafast_mode=true, ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+codex-ultrafast prompt effort="xhigh" *args:
+    if [[ "$#" -lt 1 || -z "$1" ]]; then
+      echo "codex-ultrafast FAIL: prompt is required" >&2
+      exit 2
+    fi
+    prompt="$1"
+    effort="${2:-xhigh}"
+    case "$effort" in
+      low|medium|high|xhigh|max|ultra) ;;
+      *)
+        echo "codex-ultrafast FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh, max, ultra)" >&2
+        exit 2
+        ;;
+    esac
+    if [[ "$#" -ge 2 ]]; then shift 2; else shift 1; fi
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-bypass-approvals-and-sandbox|--dangerously-bypass-hook-trust|--yolo|*danger-full-access*)
+          echo "codex-ultrafast FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if ! command -v codex >/dev/null 2>&1; then
+      echo "codex-ultrafast FAIL: codex CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "codex-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "codex-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    set +e
+    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
+    port_rc=$?
+    set -e
+    if [[ "$port_rc" -eq 0 ]]; then
+      echo "codex-ultrafast FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    elif [[ "$port_rc" -gt 1 ]]; then
+      echo "codex-ultrafast FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    has_sandbox=0
+    expect_cfg=0
+    skip_val=0
+    for arg in "$@"; do
+      if [[ "$skip_val" -eq 1 ]]; then
+        skip_val=0
+        continue
+      fi
+      if [[ "$expect_cfg" -eq 1 ]]; then
+        expect_cfg=0
+        [[ "$arg" == sandbox_mode=* ]] && { has_sandbox=1; break; }
+        continue
+      fi
+      case "$arg" in
+        --) break ;;
+        --sandbox|--sandbox=*|-s|-sread-only|-sworkspace-write) has_sandbox=1; break ;;
+        -c|--config) expect_cfg=1 ;;
+        -m|--model|-p|--profile|-C|--cd|--add-dir|-i|--image|-a|--ask-for-approval|-o|--output-last-message) skip_val=1 ;;
+      esac
+    done
+    sandbox_args=()
+    if [[ "$has_sandbox" -eq 0 ]]; then
+      sandbox_args=(--sandbox workspace-write)
+    fi
+    exec codex exec -c 'service_tier="ultrafast"' -c features.ultrafast_mode=true -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" "${sandbox_args[@]}" "$@" -- "$prompt"
+
+# Launch max-parallel supervised Ultrafast Codex workers via Orca (references/parallel-start.md, ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+orca-codex-parallel objective spec_dir model="gpt-6.2-astra" effort="xhigh" max_batch="4" worktree_mode="new-top-level" from_handle="":
+    objective="$1"
+    spec_dir="$2"
+    model="${3:-gpt-6.2-astra}"
+    effort="${4:-xhigh}"
+    max_batch="${5:-4}"
+    worktree_mode="${6:-new-top-level}"
+    from_handle="${7:-}"
+    case "$effort" in
+      low|medium|high|xhigh|max|ultra) ;;
+      *) echo "orca-codex-parallel FAIL: invalid effort '$effort'" >&2; exit 2 ;;
+    esac
+    if [[ ! "$max_batch" =~ ^[1-8]$ ]]; then
+      echo "orca-codex-parallel FAIL: max_batch must be 1..8 (got '$max_batch')" >&2
+      exit 2
+    fi
+    case "$worktree_mode" in
+      new-top-level|new-child|current|path:*|worktree:*|identity:*|branch:*|name:*) ;;
+      *) echo "orca-codex-parallel FAIL: invalid worktree_mode '$worktree_mode'" >&2; exit 2 ;;
+    esac
+    if [[ -z "${ORCA_TERMINAL_HANDLE:-}" && -z "$from_handle" ]]; then
+      echo "orca-codex-parallel FAIL: requires a live Orca terminal (ORCA_TERMINAL_HANDLE) or explicit own from_handle; outside Orca use 'just codex-parallel-ultrafast <spec_dir>'" >&2
+      exit 2
+    fi
+    from_args=()
+    if [[ -n "$from_handle" ]]; then
+      from_opt="--from"
+      from_args=("$from_opt" "$from_handle")
+    fi
+    if [[ ! -d "$spec_dir" ]]; then
+      echo "orca-codex-parallel FAIL: spec_dir not found: $spec_dir" >&2
+      exit 2
+    fi
+    shopt -s nullglob
+    specs=("$spec_dir"/*.md)
+    shopt -u nullglob
+    if [[ "${#specs[@]}" -eq 0 ]]; then
+      echo "orca-codex-parallel FAIL: no *.md spec files found in $spec_dir" >&2
+      exit 2
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "orca-codex-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "orca-codex-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    set +e
+    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
+    port_rc=$?
+    set -e
+    if [[ "$port_rc" -eq 0 ]]; then
+      echo "orca-codex-parallel FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    elif [[ "$port_rc" -gt 1 ]]; then
+      echo "orca-codex-parallel FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      exit 1
+    fi
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "orca-codex-parallel FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    repo_list_json="$("$orca_bin" repo list --environment local --json)"
+    repo_id="$(REPO_LIST_JSON="$repo_list_json" {{uv_run}} python -c '
+    import json, os, sys
+    data = json.loads(os.environ["REPO_LIST_JSON"])
+    repos = data.get("result", {}).get("repos", [])
+    for r in repos:
+        if r.get("displayName") == "noesis" or r.get("path") == "/mnt/z/noesis":
+            print(r["id"])
+            sys.exit(0)
+    sys.exit(1)
+    ')"
+    if [[ -z "$repo_id" ]]; then
+      echo "orca-codex-parallel FAIL: unable to resolve noesis repo id from $orca_bin repo list --environment local --json" >&2
+      exit 1
+    fi
+    run_json="$("$orca_bin" orchestration run-create --environment local ${from_args[@]+"${from_args[@]}"} --objective "$objective" --json)"
+    run_id="$(RUN_JSON="$run_json" {{uv_run}} python -c 'import json, os; print(json.loads(os.environ["RUN_JSON"])["result"]["run"]["id"])')"
+    umask 077
+    receipts_dir="$(mktemp -d "${TMPDIR:-/tmp}/orca-codex-parallel.XXXXXXXX")"
+    chmod 700 "$receipts_dir"
+    echo "Orca Run ID: $run_id (receipts: $receipts_dir)"
+    rc=0
+    idx=0
+    total="${#specs[@]}"
+    while [[ "$idx" -lt "$total" ]]; do
+      pids=()
+      names=()
+      batch_end=$((idx + max_batch))
+      if [[ "$batch_end" -gt "$total" ]]; then batch_end="$total"; fi
+      while [[ "$idx" -lt "$batch_end" ]]; do
+        spec_file="${specs[$idx]}"
+        base_name="$(basename "$spec_file" .md | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
+        wname="cdx-${idx}-${base_name:-worker}"
+        wname="${wname:0:32}"
+        names+=("$wname")
+        if [[ "$worktree_mode" == "new-top-level" ]]; then
+          "$orca_bin" orchestration worker-start --environment local ${from_args[@]+"${from_args[@]}"} --run "$run_id" --spec-file "$spec_file" --worktree new-top-level --repo "id:${repo_id}" --name "$wname" --agent codex --model "$model" --effort "$effort" --json >"$receipts_dir/${wname}.out" 2>"$receipts_dir/${wname}.err" &
+        elif [[ "$worktree_mode" == "new-child" ]]; then
+          "$orca_bin" orchestration worker-start --environment local ${from_args[@]+"${from_args[@]}"} --run "$run_id" --spec-file "$spec_file" --worktree new-child --name "$wname" --agent codex --model "$model" --effort "$effort" --json >"$receipts_dir/${wname}.out" 2>"$receipts_dir/${wname}.err" &
+        else
+          "$orca_bin" orchestration worker-start --environment local ${from_args[@]+"${from_args[@]}"} --run "$run_id" --spec-file "$spec_file" --worktree "$worktree_mode" --agent codex --model "$model" --effort "$effort" --json >"$receipts_dir/${wname}.out" 2>"$receipts_dir/${wname}.err" &
+        fi
+        pids+=("$!")
+        idx=$((idx + 1))
+      done
+      for i in "${!pids[@]}"; do
+        wname="${names[$i]}"
+        s=0
+        wait "${pids[$i]}" || s=$?
+        echo "=== ${wname} exit=${s} ==="
+        if [[ -s "$receipts_dir/${wname}.out" ]]; then
+          cat "$receipts_dir/${wname}.out"
+          if ! RECEIPT_FILE="$receipts_dir/${wname}.out" {{uv_run}} python -c 'import json, os; doc = json.load(open(os.environ["RECEIPT_FILE"], encoding="utf-8")); assert doc.get("ok") is True' 2>/dev/null; then
+            echo "orca-codex-parallel FAIL: malformed or non-ok receipt in ${wname}.out" >&2
+            rc=1
+          fi
+        else
+          echo "orca-codex-parallel FAIL: missing or empty receipt ${wname}.out (unknown outcome)" >&2
+          rc=1
+        fi
+        if [[ -s "$receipts_dir/${wname}.err" ]]; then
+          echo "--- ${wname} stderr ---" >&2
+          cat "$receipts_dir/${wname}.err" >&2 || true
+        fi
+        if [[ "$s" -ne 0 ]]; then
+          rc=1
+        fi
+      done
+      if [[ "$rc" -ne 0 ]]; then
+        break
+      fi
+    done
+    if [[ "$rc" -ne 0 ]]; then
+      echo "orca-codex-parallel FAIL: inspect '$orca_bin orchestration worker-list --environment local --json' before retrying" >&2
+    fi
+    exit "$rc"
+
+# Launch headless max-parallel non-interactive Ultrafast Codex workers (service_tier="ultrafast", ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+codex-parallel-ultrafast spec_dir effort="high" max_batch="4" sandbox="read-only":
+    spec_dir="$1"
+    effort="${2:-high}"
+    max_batch="${3:-4}"
+    sandbox="${4:-read-only}"
+    case "$effort" in
+      low|medium|high|xhigh|max|ultra) ;;
+      *) echo "codex-parallel-ultrafast FAIL: invalid effort '$effort'" >&2; exit 2 ;;
+    esac
+    if [[ ! "$max_batch" =~ ^[1-8]$ ]]; then
+      echo "codex-parallel-ultrafast FAIL: max_batch must be 1..8 (got '$max_batch')" >&2
+      exit 2
+    fi
+    case "$sandbox" in
+      read-only|workspace-write) ;;
+      *) echo "codex-parallel-ultrafast FAIL: invalid sandbox '$sandbox' (expected read-only|workspace-write)" >&2; exit 2 ;;
+    esac
+    if [[ ! -d "$spec_dir" ]]; then
+      echo "codex-parallel-ultrafast FAIL: spec_dir not found: $spec_dir" >&2
+      exit 2
+    fi
+    shopt -s nullglob
+    specs=("$spec_dir"/*.md)
+    shopt -u nullglob
+    if [[ "${#specs[@]}" -eq 0 ]]; then
+      echo "codex-parallel-ultrafast FAIL: no *.md spec files found in $spec_dir" >&2
+      exit 2
+    fi
+    if ! command -v codex >/dev/null 2>&1; then
+      echo "codex-parallel-ultrafast FAIL: codex CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "codex-parallel-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "codex-parallel-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    set +e
+    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
+    port_rc=$?
+    set -e
+    if [[ "$port_rc" -eq 0 ]]; then
+      echo "codex-parallel-ultrafast FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    elif [[ "$port_rc" -gt 1 ]]; then
+      echo "codex-parallel-ultrafast FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    extra_cfg=()
+    if [[ "$sandbox" == "read-only" ]]; then
+      extra_cfg=(-c mcp_servers.edgartools.enabled=false)
+    fi
+    umask 077
+    out_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-parallel-ultrafast.XXXXXXXX")"
+    chmod 700 "$out_dir"
+    echo "Codex Ultrafast parallel artifacts: $out_dir"
+    rc=0
+    idx=0
+    total="${#specs[@]}"
+    while [[ "$idx" -lt "$total" ]]; do
+      pids=()
+      names=()
+      batch_end=$((idx + max_batch))
+      if [[ "$batch_end" -gt "$total" ]]; then batch_end="$total"; fi
+      while [[ "$idx" -lt "$batch_end" ]]; do
+        spec_file="${specs[$idx]}"
+        base_name="$(basename "$spec_file" .md | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
+        wname="uf-${idx}-${base_name:-worker}"
+        names+=("$wname")
+        codex exec -c 'service_tier="ultrafast"' -c features.ultrafast_mode=true -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" "${extra_cfg[@]}" --sandbox "$sandbox" --ephemeral -o "$out_dir/${wname}.md" - < "$spec_file" >"$out_dir/${wname}.log" 2>&1 &
+        pids+=("$!")
+        idx=$((idx + 1))
+      done
+      for i in "${!pids[@]}"; do
+        wname="${names[$i]}"
+        s=0
+        wait "${pids[$i]}" || s=$?
+        echo "=== ${wname} exit=${s} ==="
+        if [[ -s "$out_dir/${wname}.md" ]]; then
+          cat "$out_dir/${wname}.md"
+        else
+          tail -n 30 "$out_dir/${wname}.log" 2>/dev/null || true
+        fi
+        if [[ "$s" -ne 0 ]]; then
+          rc=1
+        fi
+      done
+    done
+    exit "$rc"
+
+# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex Ultrafast, OMX 0.22.29, OMC 5.8.9 & skill roots
+[script("bash", "-euo", "pipefail")]
+[unix]
+sota-frameworks-audit:
+    orca_bin=""
+    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
+      [[ -z "$cand" ]] && continue
+      resolved="$(command -v "$cand" 2>/dev/null || true)"
+      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
+      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
+        orca_bin="$resolved"
+        break
+      fi
+    done
+    if [[ -z "$orca_bin" ]]; then
+      echo "sota-frameworks-audit FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
+      exit 127
+    fi
+    orca_status_json="$("$orca_bin" status --json)"
+    codex_ver="$(codex --version)"
+    codex_features="$(codex features list)"
+    omx_ver="$(omx --version)"
+    omx_list_json="$(omx list --json)"
+    set +e
+    omx_doc_out="$(omx doctor 2>&1)"
+    omx_doc_rc=$?
+    set -e
+    omc_ver="$(omc --version)"
+    omc_routing_json="$(omc doctor --team-routing --json)"
+    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" {{uv_run}} python -c '
+    import json, os, pathlib, re, sys
+    home = pathlib.Path.home()
+    orca = json.loads(os.environ["ORCA_STATUS_JSON"]).get("result", {})
+    omx_list = json.loads(os.environ["OMX_LIST_JSON"])
+    omc_route = json.loads(os.environ["OMC_ROUTING_JSON"])
+    feat_lines = os.environ["CODEX_FEATURES"].splitlines()
+    feat_map = {}
+    for line in feat_lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1] in ("true", "false"):
+            feat_map[parts[0]] = (parts[-1] == "true")
+    req_features = ("ultrafast_mode", "fast_mode", "multi_agent_v2", "memories", "goals")
+    missing_features = [k for k in req_features if not feat_map.get(k, False)]
+    skill_counts = {}
+    for label, root in (
+        ("repo_claude_skills", pathlib.Path(".claude/skills")),
+        ("user_claude_skills", home / ".claude/skills"),
+        ("user_codex_skills", home / ".codex/skills"),
+    ):
+        skill_counts[label] = len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
+    omx_doc_rc = int(os.environ["OMX_DOC_RC"])
+    omx_doc_match = re.search(r"Results:\s*([^\n]+)", os.environ["OMX_DOC_OUT"])
+    errors = []
+    if orca.get("runtime", {}).get("state") != "ready":
+        errors.append("orca_runtime_not_ready")
+    if missing_features:
+        errors.append(f"codex_features_disabled:{missing_features}")
+    if omx_doc_rc != 0:
+        errors.append(f"omx_doctor_failed:{omx_doc_rc}")
+    if omc_route.get("missing"):
+        missing_cli = omc_route.get("missing")
+        errors.append(f"omc_team_routing_missing:{missing_cli}")
+    if skill_counts["repo_claude_skills"] == 0:
+        errors.append("repo_claude_skills_empty")
+    out = {
+        "ok": not errors,
+        "orca": {"appVersion": orca.get("runtime", {}).get("appVersion"), "state": orca.get("runtime", {}).get("state")},
+        "codex": {"version": os.environ["CODEX_VER"].strip(), "features": {k: feat_map.get(k, False) for k in req_features}},
+        "omx": {
+            "version": os.environ["OMX_VER"].splitlines()[0].strip(),
+            "doctor_rc": omx_doc_rc,
+            "doctor_results": omx_doc_match.group(1).strip() if omx_doc_match else "unknown",
+            "skills_total": len(omx_list.get("skills", [])),
+            "agents_total": len(omx_list.get("agents", [])),
+        },
+        "omc": {"version": os.environ["OMC_VER"].strip(), "routing_missing": omc_route.get("missing", [])},
+        "skills": skill_counts,
+        "omx_plugin_cache_present": (home / ".codex/plugins/cache/oh-my-codex-local").is_dir(),
+        "errors": errors,
+    }
+    print(json.dumps(out, indent=2))
+    sys.exit(0 if not errors else 1)
+    '
+
 # Run native NautilusTrader v2 ParquetDataCatalog empirical backtest (engine create_tearsheet) & interactive ml4t-diagnostic / skfolio report pages (pre-wall <= 2026-10-15)
 sim-tearsheets:
     {{uv_run}} python scripts/run_sim_backtest_tearsheet_suite.py
@@ -2711,6 +3625,71 @@ open-agy-wsl:
 [unix]
 open-agy-wsl:
     setsid -f "$HOME/.local/bin/antigravity-desktop" /mnt/z/noesis </dev/null >/tmp/antigravity-wsl.log 2>&1
+
+# Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+[windows]
+open-orca-wsl *args:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just open-orca-wsl {{args}}'; exit $LASTEXITCODE
+
+# Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+open-orca-wsl *args:
+    dry_run=0
+    for arg in "$@"; do
+      case "$arg" in
+        --dry-run) dry_run=1 ;;
+        *)
+          echo "open-orca-wsl FAIL: unknown argument '$arg' (expected: --dry-run)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    gui_profile="${ORCA_WSL_GUI_PROFILE:-$HOME/.config/orca-wsl-gui}"
+    serve_profile="$HOME/.config/orca"
+    if [[ "$(realpath -m "$gui_profile")" == "$(realpath -m "$serve_profile")" ]]; then
+      echo "open-orca-wsl FAIL: refusing shared headless orca-serve profile '$gui_profile'; must stay isolated from $serve_profile" >&2
+      exit 1
+    fi
+    orca_gui_bin="${ORCA_WSL_GUI_BIN:-/opt/Orca/orca-ide}"
+    resolved_bin="$(readlink -f "$orca_gui_bin" 2>/dev/null || printf '%s' "$orca_gui_bin")"
+    if [[ "$resolved_bin" == "/usr/bin/orca" ]]; then
+      echo "open-orca-wsl FAIL: refusing Linux GNOME screen reader $resolved_bin" >&2
+      exit 1
+    fi
+    if [[ ! -x "$orca_gui_bin" ]]; then
+      echo "open-orca-wsl FAIL: GUI binary is missing or not executable: $orca_gui_bin (set ORCA_WSL_GUI_BIN or install /opt/Orca/orca-ide)" >&2
+      exit 1
+    fi
+    if [[ "$dry_run" -eq 1 ]]; then
+      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768"
+      exit 0
+    fi
+    if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+      echo "open-orca-wsl FAIL: DISPLAY and WAYLAND_DISPLAY are unset; WSLg display required" >&2
+      exit 1
+    fi
+    mkdir -p "$gui_profile"
+    setsid env \
+      DISPLAY="${DISPLAY:-:0}" \
+      ORCA_USER_DATA_PATH="$gui_profile" \
+      GALLIUM_DRIVER=d3d12 \
+      MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
+      "$orca_gui_bin" \
+      --user-data-dir="$gui_profile" \
+      --ozone-platform=x11 \
+      --force-device-scale-factor=1.75 \
+      --use-gl=angle \
+      --use-angle=gl \
+      --ignore-gpu-blocklist </dev/null >/tmp/orca-wsl-gui.log 2>&1 &
+    gui_pid=$!
+    sleep 1
+    if ! kill -0 "$gui_pid" 2>/dev/null; then
+      echo "open-orca-wsl FAIL: Orca GUI exited immediately; inspect /tmp/orca-wsl-gui.log" >&2
+      exit 1
+    fi
+    echo "OPEN_ORCA_WSL_OK=1 pid=${gui_pid} profile=${gui_profile} serve=127.0.0.1:6768"
 
 # Run the five fast gates in parallel, then the selected tests.
 [parallel]

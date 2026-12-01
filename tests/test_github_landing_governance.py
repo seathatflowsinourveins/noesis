@@ -1320,6 +1320,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         env = {
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
         }
         script = render_script(prod_repo, mode)
         return subprocess.run([bash_exe, str(script)], env=env, capture_output=True, text=True)
@@ -1343,7 +1344,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     assert res_a.returncode == 0, res_a.stdout + res_a.stderr
     assert "PROD_SYNC_OK=1" in res_a.stdout
     assert "skipping uv sync --frozen: active Python processes" in res_a.stdout
-    assert "[RETRY] docker compose up attempt 1/3 failed" in res_a.stderr
+    assert "[RETRY] docker compose up attempt 1/5 failed" in res_a.stderr
     calls_a = log_file.read_text(encoding="utf-8").splitlines()
     assert any(
         f"mise MISE_IGNORED={fake_home}/.config/mise -C {prod_repo} install --locked" in c
@@ -1407,7 +1408,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     calls_c = log_file.read_text(encoding="utf-8").splitlines()
     assert any(f"uv VENV={fake_home}/noesis/.venv sync --frozen" in c for c in calls_c), calls_c
 
-    # Scenario D: persistent Compose failure exhausts 3 attempts and fails closed.
+    # Scenario D: persistent Compose failure exhausts 5 attempts and fails closed.
     (seed / "docker" / "compose.sota.yml").write_text("services: {} # fail\n", encoding="utf-8")
     git(seed, "add", ".")
     git(seed, "commit", "-m", "compose fail")
@@ -1415,7 +1416,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
 
     res_d = run_sync("apply", pgrep_rc=0, docker_up_fails=5)
     assert res_d.returncode != 0
-    assert "[RETRY] docker compose up attempt 2/3 failed" in res_d.stderr
+    assert "[RETRY] docker compose up attempt 4/5 failed" in res_d.stderr
 
     # Scenario E: canonical checkout/origin guard, verified-commit systemd unit install,
     # fail-closed daemon-reload retry via NeedDaemonReload=yes, missing-destination recovery,
@@ -1481,6 +1482,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     env_e = {
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
     }
     fixture_script = render_systemd_fixture_script()
     res_e1 = subprocess.run(
@@ -2053,3 +2055,226 @@ def test_mise_lock_resolves_every_mise_tool() -> None:
                 platform,
             )
             assert str(pinned.get("url", "")).startswith("https://"), (name, platform)
+
+
+def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
+    """PR, git-spice stack, 6-runtime review & Orca CLI recipes exist and fail closed."""
+    just = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+
+    gov_audit = _extract_just_os_recipe(just, "pr-governance-audit", "unix")
+    assert "gh api" in gov_audit
+    assert ".github/rulesets/protect-main.json" in gov_audit
+    assert "allow_auto_merge" in gov_audit and "delete_branch_on_merge" in gov_audit
+
+    pr_ship = _extract_just_os_recipe(just, "pr-ship", "unix")
+    for token in (
+        '"$top" == "/mnt/z/noesis"',
+        "git status --porcelain",
+        "scripts/sync_manifest.py --check",
+        "gh pr create",
+        "gh pr merge",
+        "--auto --squash",
+        '"$orca_bin" reference add',
+        "gh pr checks",
+    ):
+        assert token in pr_ship, f"pr-ship missing {token!r}"
+
+    for stack_recipe, subcmd in (
+        ("stack-sync", "git-spice repo sync"),
+        ("stack-restack", "git-spice stack restack"),
+        ("stack-submit", "git-spice stack submit --fill"),
+    ):
+        body = _extract_just_os_recipe(just, stack_recipe, "unix")
+        assert '"$top" == "/mnt/z/noesis"' in body
+        assert subcmd in body
+
+    full_rev = _extract_just_os_recipe(just, "pr-review-full", "unix")
+    for token in (
+        "chmod 700",
+        "Refusing protected credential path in review diff",
+        "just codex-review",
+        "claude -p --permission-mode plan --strict-mcp-config",
+        "just omp-review",
+        "just opencode-agent paper-gatekeeper",
+        "just review-pi",
+        "just review-gemini",
+        "reviewdog -f=rdjson",
+    ):
+        assert token in full_rev, f"pr-review-full missing {token!r}"
+
+    fleet = _extract_just_os_recipe(just, "orca-fleet-status", "unix")
+    assert "orca-ide" in fleet and "readlink -f" in fleet
+    assert '"/usr/bin/orca"' in fleet
+    for subcmd in (
+        "status --json",
+        "worktree ps --limit 20 --json",
+        "orchestration run-list --environment local --json",
+        "orchestration worker-list --environment local --json",
+        "automations list --json",
+        "account list --json",
+        "diagnostics memory --json",
+    ):
+        assert subcmd in fleet
+
+    spawn = _extract_just_os_recipe(just, "orca-spawn", "unix")
+    assert "worktree create --repo name:noesis" in spawn
+    assert "claude|codex|opencode|gemini|omp|pi" in spawn
+    assert "--model" in spawn and "--effort" in spawn
+
+    pr_link = _extract_just_os_recipe(just, "orca-pr-link", "unix")
+    assert "reference add" in pr_link and "--worktree" in pr_link
+
+    run_create = _extract_just_os_recipe(just, "orca-run-create", "unix")
+    assert "orchestration run-create --environment local --objective" in run_create
+
+    worker_start = _extract_just_os_recipe(just, "orca-worker-start", "unix")
+    assert "orchestration worker-start --environment local" in worker_start
+    assert "claude|codex|opencode|gemini|omp|pi" in worker_start
+
+    ultra = _extract_just_os_recipe(just, "codex-ultrafast", "unix")
+    for token in (
+        'service_tier="ultrafast"',
+        "features.ultrafast_mode=true",
+        "low|medium|high|xhigh|max|ultra",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "4001|7496|8798|8796|9223",
+    ):
+        assert token in ultra, f"codex-ultrafast missing {token!r}"
+
+    par_codex = _extract_just_os_recipe(just, "orca-codex-parallel", "unix")
+    for token in (
+        "ORCA_TERMINAL_HANDLE",
+        "orchestration run-create --environment local",
+        "orchestration worker-start --environment local",
+        "--spec-file",
+        "--agent codex",
+        "max_batch",
+        "chmod 700",
+        "4001|7496|8798|8796|9223",
+    ):
+        assert token in par_codex, f"orca-codex-parallel missing {token!r}"
+
+    headless_par = _extract_just_os_recipe(just, "codex-parallel-ultrafast", "unix")
+    for token in (
+        'service_tier="ultrafast"',
+        "features.ultrafast_mode=true",
+        "read-only|workspace-write",
+        "mcp_servers.edgartools.enabled=false",
+        "chmod 700",
+        "4001|7496|8798|8796|9223",
+    ):
+        assert token in headless_par, f"codex-parallel-ultrafast missing {token!r}"
+
+    fw_audit = _extract_just_os_recipe(just, "sota-frameworks-audit", "unix")
+    for token in (
+        "omx doctor",
+        "omc doctor --team-routing --json",
+        "ultrafast_mode",
+        "repo_claude_skills",
+        "omx_doctor_failed",
+    ):
+        assert token in fw_audit, f"sota-frameworks-audit missing {token!r}"
+
+
+def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
+    """Exercise runtime fail-closed guards on Wave 2 PR, Orca & Ultrafast Codex recipes."""
+    just_bin = shutil.which("just")
+    if just_bin is None or os.name == "nt":
+        return
+
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir()
+    git_stub = stub_dir / "git"
+    git_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "${1:-}" == "rev-parse" && "${2:-}" == "--show-toplevel" ]]; then\n'
+        '  echo "/mnt/z/noesis"\n'
+        "  exit 0\n"
+        "fi\n"
+        'exec /usr/bin/git "$@"\n',
+        encoding="utf-8",
+    )
+    git_stub.chmod(0o755)
+    ss_stub = stub_dir / "ss"
+    ss_stub.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    ss_stub.chmod(0o755)
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"ORCA_TERMINAL_HANDLE", "ORCA_CLI_COMMAND", "BASH_ENV"}
+    }
+    clean_env["PATH"] = f"{stub_dir.as_posix()}:{clean_env.get('PATH', '')}"
+
+    # 1. pr-ship refuses execution inside /mnt/z/noesis.
+    ship_blocked = subprocess.run(  # noqa: S603
+        [just_bin, "pr-ship", "blocked title"],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert ship_blocked.returncode == 1
+    assert "refusing to run inside production /mnt/z/noesis" in ship_blocked.stderr
+
+    # 2. codex-ultrafast refuses hook-trust bypass and invalid effort without invoking codex.
+    for args, msg in (
+        (["hello", "high", "--dangerously-bypass-hook-trust"], "refusing forbidden bypass"),
+        (["hello", "turbo"], "invalid effort"),
+    ):
+        res = subprocess.run(  # noqa: S603
+            [just_bin, "codex-ultrafast", *args],
+            cwd=REPO_ROOT,
+            env=clean_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 2
+        assert msg in res.stderr
+
+    # 3. orca-codex-parallel refuses running without ORCA_TERMINAL_HANDLE / from_handle or bad mode.
+    specs_dir = tmp_path / "specs"
+    specs_dir.mkdir()
+    (specs_dir / "01.md").write_text("# spec\n", encoding="utf-8")
+    for cmd, msg in (
+        (
+            [just_bin, "orca-codex-parallel", "obj", str(specs_dir)],
+            "requires a live Orca terminal",
+        ),
+        (
+            [
+                just_bin,
+                "orca-codex-parallel",
+                "obj",
+                str(specs_dir),
+                "gpt-6.2-astra",
+                "high",
+                "4",
+                "existing",
+            ],
+            "invalid worktree_mode",
+        ),
+        (
+            [
+                just_bin,
+                "codex-parallel-ultrafast",
+                str(specs_dir),
+                "high",
+                "4",
+                "danger-full-access",
+            ],
+            "invalid sandbox",
+        ),
+    ):
+        res = subprocess.run(  # noqa: S603
+            cmd,
+            cwd=REPO_ROOT,
+            env=clean_env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 2
+        assert msg in res.stderr

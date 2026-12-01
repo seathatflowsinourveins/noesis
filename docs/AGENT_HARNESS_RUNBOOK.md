@@ -68,11 +68,31 @@ just license-audit                             # trivy fs --license-full + trivy
 just preflight                                 # 13/13 workstation & 15/15 baseline (+3 extended = 18) portal preflight
 just reflect                                   # Dual-Flywheel Optuna/Inspect/DSPy/MLflow compounding reflection loop
 just convergence-audit                         # tracked multi-runtime parity & OmniRoute combo audit (replaces off-repo Bash loop)
+just pr-governance-audit                       # live GitHub protect-main ruleset & repo merge-settings parity check
+just pr-ship "<title>" ["<body>"]              # fail-closed gh CLI PR create/reuse + auto-merge + CI watch (links Orca worktree if active)
+just stack-sync                                # git-spice 0.33.0 repo sync (refuses prod Z:\noesis)
+just stack-restack                             # git-spice 0.33.0 branch restack (refuses prod Z:\noesis)
+just stack-submit                              # git-spice 0.33.0 stacked-PR submit (refuses prod Z:\noesis)
+just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest
+just omx-exec "<prompt>" high                  # non-bypass OMX Codex gpt-6.2-astra priority fast_mode execution
 just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
+just pr-review-full                            # 6-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
+just orca-fleet-status                         # read-only Orca 1.4.281 fleet status (worktrees, runs, workers, automations, accounts)
+just orca-spawn <name> <agent> "<prompt>"      # spawn isolated Orca worktree + agent via orca.yaml (wait-for-setup, /mnt/z/workspaces)
+just orca-pr-link <url> [worktree]             # attach PR/issue URL to an Orca worktree (`orca reference add`)
+just orca-run-create "<objective>"              # create a local Orca orchestration Run (`--environment local`)
+just orca-worker-start <run> <task> <agent> "<spec>"  # start a supervised Orca worker inside a Run & Task
+just codex-ultrafast "<prompt>" xhigh             # native service_tier="ultrafast" + features.ultrafast_mode=true on gpt-6.2-astra
+just codex-parallel-ultrafast "<spec_dir>" high 4 read-only  # headless Linux/WSL Bash max-parallel Ultrafast Codex fan-out
+just orca-codex-parallel "<objective>" "<spec_dir>" gpt-6.2-astra xhigh 4 new-top-level  # Orca-hosted max-parallel Codex fan-out (requires ORCA_TERMINAL_HANDLE or explicit from_handle; OMX plugin + 46 repo skills)
+just omx-team 4:executor "<task>"              # OMX 0.22.29 parallel team launcher (tmux)
+just omc-interop                               # OMC 5.8.9 + OMX split-pane tmux interop
+just sota-frameworks-audit                     # Orca, Codex Ultrafast, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
 just review-codex /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
 just open-agy-wsl                              # launch WSL2 Linux AGY Desktop alongside Windows `just open-agy`
+just open-orca-wsl                             # launch isolated WSLg Orca IDE GUI (~/.config/orca-wsl-gui) paired to :6768
 prek run --all-files                           # upstream pre-commit hooks
 uv run --no-sync python scripts/sync_manifest.py --check
 pwsh -NoProfile -File scripts/check.ps1        # WSL2: bash scripts/check.sh

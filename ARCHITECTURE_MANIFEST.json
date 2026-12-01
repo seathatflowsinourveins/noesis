@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 40,
+    "total_adrs": 41,
     "counts_by_status": {
-      "accepted": 36,
+      "accepted": 37,
       "superseded": 4
     },
     "supersession_edges": [
@@ -234,6 +234,7 @@
         "ADR-0027",
         "ADR-0028",
         "ADR-0035",
+        "ADR-0042",
         "ADR-0043"
       ],
       "L10": [
@@ -249,6 +250,7 @@
         "ADR-0035",
         "ADR-0038",
         "ADR-0039",
+        "ADR-0042",
         "ADR-0043"
       ],
       "L11": [
@@ -299,7 +301,8 @@
         "ADR-0026",
         "ADR-0028",
         "ADR-0040",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0042"
       ],
       "L3": [
         "ADR-0001",
@@ -315,7 +318,8 @@
         "ADR-0035",
         "ADR-0036",
         "ADR-0039",
-        "ADR-0040"
+        "ADR-0040",
+        "ADR-0042"
       ],
       "L4": [
         "ADR-0001",
@@ -336,6 +340,7 @@
         "ADR-0039",
         "ADR-0040",
         "ADR-0041",
+        "ADR-0042",
         "ADR-0043"
       ],
       "L5": [
@@ -356,6 +361,7 @@
         "ADR-0039",
         "ADR-0040",
         "ADR-0041",
+        "ADR-0042",
         "ADR-0043"
       ],
       "L6": [
@@ -374,6 +380,7 @@
         "ADR-0028",
         "ADR-0034",
         "ADR-0039",
+        "ADR-0042",
         "ADR-0043"
       ],
       "L7": [
@@ -421,9 +428,9 @@
         "ADR-0043"
       ]
     },
-    "fitness_bound_accepted_ratio": "36/36",
+    "fitness_bound_accepted_ratio": "37/37",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "7f78eddbea0cc40ae549e6c645743a41590051cdf90e1d94ae8d052646c9821f"
+    "corpus_sha256": "25e3e230da8fddf6039726777bb14ebc6bee7b11bcd3c0ef6ade100d9172a81f"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -433,7 +440,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "24/24",
+    "src_files_mapped_ratio": "25/25",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -723,6 +730,7 @@
         "docs/adr/ADR-0039.md",
         "docs/adr/ADR-0040.md",
         "docs/adr/ADR-0041.md",
+        "docs/adr/ADR-0042.md",
         "docs/adr/ADR-0043.md"
       ]
     },
@@ -768,6 +776,7 @@
         ".github/workflows/docs.yml",
         ".github/workflows/release.yml",
         ".github/workflows/multi-model-sota.yml",
+        ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
         ".github/dependabot.yml",
@@ -886,6 +895,7 @@
         "scripts/nautilus_mcp_server.py",
         "scripts/orca_account_failover.py",
         "scripts/run_multi_runtime_convergence.py",
+        "scripts/build_sota_tracking_manifest.py",
         "docker/systemd/tier0-multi-runtime-convergence.service",
         "docker/systemd/tier0-multi-runtime-convergence.timer",
         "scripts/grand_reset/02_runtimes_agy_orca_setup.ps1",
@@ -950,6 +960,8 @@
     "generate_1000rpm_lossless_manifest": "scripts/generate_1000rpm_lossless_manifest.py",
     "orca_account_failover": "scripts/orca_account_failover.py",
     "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
+    "sota_tracking_manifest": "scripts/build_sota_tracking_manifest.py",
+    "compounding_sota_audit_workflow": ".github/workflows/compounding-sota-audit.yml",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -1099,6 +1111,7 @@
     "docs/ARCHITECTURE_LAYER_MANIFEST.md",
     "docs/CLEAN_ECOSYSTEM_MANIFEST.md",
     "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
+    "docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md",
     "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
     "docs/POST_RESTART_RESUME_PLAYBOOK.md",
     "docs/TV_AUTOMATION_PLAYBOOK.md",
@@ -1141,6 +1154,7 @@
     "docs/adr/ADR-0039.md",
     "docs/adr/ADR-0040.md",
     "docs/adr/ADR-0041.md",
+    "docs/adr/ADR-0042.md",
     "docs/adr/ADR-0043.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
@@ -1169,10 +1183,12 @@
     "pyproject.toml",
     "rules/zero_self_invention.yml",
     "scripts/archive_worktree_env.sh",
+    "scripts/backfill_extreme_mover_lake.py",
     "scripts/bootstrap_env.ps1",
     "scripts/bootstrap_env.sh",
     "scripts/build_persymbol_e2e_manifest.py",
     "scripts/build_persymbol_mtf_playback_manifest.py",
+    "scripts/build_sota_tracking_manifest.py",
     "scripts/check.ps1",
     "scripts/check.sh",
     "scripts/configure_paper_farm_ui.sh",
@@ -1201,6 +1217,7 @@
     "scripts/run_adr0040_real_order_e2e.py",
     "scripts/run_compounding_reflection.py",
     "scripts/run_early_mover_compounding.py",
+    "scripts/run_grand_reversal_playback_study.py",
     "scripts/run_h109_prewall_study.py",
     "scripts/run_h110_prewall_study.py",
     "scripts/run_h111_prewall_study.py",
@@ -1215,6 +1232,7 @@
     "scripts/run_h121_prewall_study.py",
     "scripts/run_h122_prewall_study.py",
     "scripts/run_h123_upstream_tv_parity_study.py",
+    "scripts/run_h124_h126_positive_skew_study.py",
     "scripts/run_live_paper_farm.ps1",
     "scripts/run_multi_runtime_convergence.py",
     "scripts/run_nonstop_compounding_loop.py",
@@ -1234,6 +1252,7 @@
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
     "src/tier0_sota/live/__init__.py",
+    "src/tier0_sota/live/compounding_feedback.py",
     "src/tier0_sota/live/execution.py",
     "src/tier0_sota/live/merit.py",
     "src/tier0_sota/live/paper_farm.py",
@@ -1262,9 +1281,16 @@
     "tests/e2e_catalyst/test_tier2_boundaries.py",
     "tests/e2e_catalyst/test_tier3_pairwise.py",
     "tests/e2e_catalyst/test_tier4_scenarios.py",
+    "tests/e2e_extreme_mover/_helpers.py",
+    "tests/e2e_extreme_mover/conftest.py",
+    "tests/e2e_extreme_mover/test_tier1_feature_coverage.py",
+    "tests/e2e_extreme_mover/test_tier2_boundary_corner_cases.py",
+    "tests/e2e_extreme_mover/test_tier3_cross_feature_combinations.py",
+    "tests/e2e_extreme_mover/test_tier4_real_world_scenarios.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
+    "tests/test_algo_trader_plus_sync.py",
     "tests/test_alpaca_sim.py",
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
@@ -1274,6 +1300,8 @@
     "tests/test_catalyst_dashboard_contracts.py",
     "tests/test_catalyst_multi_model_rag.py",
     "tests/test_catalyst_schedule.py",
+    "tests/test_closed_loop_compounding_feedback.py",
+    "tests/test_compounding_loop_convergence.py",
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
@@ -1282,8 +1310,11 @@
     "tests/test_dual_machine_remote.py",
     "tests/test_e2e_1000rpm_ecosystem_resolution.py",
     "tests/test_early_mover_compounding.py",
+    "tests/test_early_second_mtf_playback.py",
+    "tests/test_early_second_trailing_and_watchlist.py",
     "tests/test_engine_sota_fidelity.py",
     "tests/test_execution_auto_reverse_reentry.py",
+    "tests/test_execution_closed_loop_gates.py",
     "tests/test_extreme_mover_calibration.py",
     "tests/test_formal_and_evals.py",
     "tests/test_github_landing_governance.py",
@@ -1299,6 +1330,7 @@
     "tests/test_h120_study.py",
     "tests/test_h121_study.py",
     "tests/test_h122_study.py",
+    "tests/test_h124_h126_study.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
@@ -1319,11 +1351,13 @@
     "tests/test_phase_b_order_lifecycle.py",
     "tests/test_prewall_h109.py",
     "tests/test_provenance_and_ducklake.py",
+    "tests/test_quality_confidence_auto_leverage.py",
     "tests/test_scanner_regime_feeds.py",
     "tests/test_session_calendar.py",
     "tests/test_sim_backtest_suite.py",
     "tests/test_sim_modules.py",
     "tests/test_sip_23x5_readiness.py",
+    "tests/test_sota_tracking_and_gh_automation.py",
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",
     "tests/test_tca_parity.py",

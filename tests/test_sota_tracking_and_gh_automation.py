@@ -1,0 +1,404 @@
+"""Tests for Pydantic v2 SOTA tracking manifest, justfile recipes, and GitHub automation."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from scripts import build_sota_tracking_manifest as track_mod
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _extract_just_unix_recipe(just_text: str, name: str) -> str:
+    lines = just_text.splitlines()
+    for idx, line in enumerate(lines[:-1]):
+        if line.strip() == "[unix]" and re.match(
+            rf"^{re.escape(name)}(?: [^:]*)?:", lines[idx + 1]
+        ):
+            body: list[str] = []
+            for nxt in lines[idx + 2 :]:
+                if nxt and not nxt.startswith("    "):
+                    break
+                body.append(nxt)
+            return textwrap.dedent("\n".join(body))
+    raise AssertionError(f"missing [unix] recipe {name!r} in justfile")
+
+
+def test_sota_tracking_manifest_offline_strict_passes(tmp_path: Path) -> None:
+    """Offline tracking manifest passes strict policy & convergence gates and renders Markdown."""
+    out_json = tmp_path / "sota_tracking.json"
+    summary_md = tmp_path / "sota_scorecard.md"
+
+    payload = track_mod.build_sota_tracking_manifest(
+        repo_root=REPO_ROOT,
+        offline=True,
+        output_path=out_json,
+        tab_manifest_path=None,
+    )
+    assert payload["schema_version"] == track_mod.SCHEMA_VERSION
+    assert payload["ok"] is True, (
+        f"Unexpected policy violations: {payload['sota_policy_violations']}"
+    )
+    assert payload["sota_policy_violations"] == []
+    assert payload["risk_kernel_ok"] is True
+    assert payload["live_execution_enabled"] is False
+    assert len(payload["tracked_repo_manifests"]) == len(track_mod.CANONICAL_REPO_MANIFESTS)
+    assert all(
+        rec["present"] and rec["valid_json"] and rec["sha256"]
+        for rec in payload["tracked_repo_manifests"]
+    )
+    assert set(payload["sota_model_policy"]) == {
+        "claude_code",
+        "codex",
+        "antigravity",
+        "gemini_cli",
+        "opencode",
+        "omp",
+        "pi",
+        "orca",
+    }
+    assert payload["convergence_audit"]["ok"] is True
+    assert payload["orca_fleet"] == {"skipped": True}
+    assert out_json.is_file()
+
+    cli_json = tmp_path / "cli_tracking.json"
+    proc = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
+            "--offline",
+            "--strict",
+            "--json",
+            "--output",
+            str(cli_json),
+            "--summary-md",
+            str(summary_md),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    cli_doc = json.loads(proc.stdout)
+    assert cli_doc["ok"] is True
+    assert cli_json.is_file()
+    md_text = summary_md.read_text(encoding="utf-8")
+    assert "Tier-0 SOTA Multi-Runtime & GitHub Automation Scorecard" in md_text
+    assert "`gpt-6.2-astra`" in md_text
+    assert "`claude-fable-5-2`" in md_text
+
+
+def test_sota_tracking_manifest_secret_redaction_firewall() -> None:
+    """Secret-redaction firewall blocks private keys, tokens, Orca pair URIs, and emails."""
+    track_mod.assert_no_secret_leaks('{"ok": true, "model": "gpt-6.2-astra"}')
+    samples = (
+        "AGE-" + "SECRET-KEY-1" + "ABCDEFGHJKLMNPQRSTUVWXYZ",
+        "sk-" + "ant-api03-" + "a" * 24,
+        "ghp_" + "a" * 36,
+        "github_" + "pat_" + "a" * 32,
+        "orca://pair?" + "token=secret123",
+        '{"authToken": "' + "deadbeef" + '"}',
+        "PK" + "1234567890" + "ABCDEFGH",
+        "owner.real@example.com",
+    )
+    for sample in samples:
+        with pytest.raises(ValueError, match="Secret-redaction guard"):
+            track_mod.assert_no_secret_leaks(sample)
+
+
+def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path) -> None:
+    """Downgrading Codex model or mutating risk.py fails strict tracking manifest check."""
+    for rel_file in (
+        *track_mod.CANONICAL_REPO_MANIFESTS,
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".mcp.json",
+        "opencode.json",
+        "upstream-map.toml",
+        "justfile",
+        "src/tier0_sota/risk.py",
+        ".claude/settings.json",
+        ".claude/mcp-lanes/research-plugins.mcp.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".pi/mcp.json",
+        ".github/rulesets/protect-main.json",
+    ):
+        dst = tmp_path / rel_file
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel_file, dst)
+    for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents", ".github/workflows"):
+        shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
+
+    codex_cfg = tmp_path / ".codex" / "config.toml"
+    codex_cfg.write_text(
+        codex_cfg.read_text(encoding="utf-8").replace(
+            'model = "gpt-6.2-astra"', 'model = "legacy"'
+        ),
+        encoding="utf-8",
+    )
+    risk_file = tmp_path / "src" / "tier0_sota" / "risk.py"
+    risk_file.write_text("# tampered\n", encoding="utf-8")
+    arch_file = tmp_path / "ARCHITECTURE_MANIFEST.json"
+    arch_doc = json.loads(arch_file.read_text(encoding="utf-8"))
+    arch_doc["live_execution_enabled"] = True
+    arch_file.write_text(json.dumps(arch_doc), encoding="utf-8")
+    ruleset_file = tmp_path / ".github" / "rulesets" / "protect-main.json"
+    ruleset_doc = json.loads(ruleset_file.read_text(encoding="utf-8"))
+    ruleset_doc["enforcement"] = "disabled"
+    ruleset_file.write_text(json.dumps(ruleset_doc), encoding="utf-8")
+
+    payload = track_mod.build_sota_tracking_manifest(
+        repo_root=tmp_path,
+        offline=True,
+        output_path=None,
+        tab_manifest_path=None,
+    )
+    assert payload["ok"] is False
+    assert payload["risk_kernel_ok"] is False
+    assert payload["live_execution_enabled"] is True
+    assert payload["github_automation"]["protect_main_ruleset_active_ok"] is False
+    violations = payload["sota_policy_violations"]
+    assert any(v.startswith("risk_kernel_sha256_mismatch:") for v in violations)
+    assert any(v.startswith("codex_model_not_sota:") for v in violations)
+    assert "live_execution_enabled_true:ARCHITECTURE_MANIFEST.json" in violations
+    assert "protect_main_ruleset_not_active_or_strict" in violations
+
+    proc = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
+            "--repo-root",
+            str(tmp_path),
+            "--offline",
+            "--strict",
+            "--output",
+            "",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1
+
+
+def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
+    """multi-model-sota.yml uses SHA-pinned v1.0.291/v1.14, gpt-6.2-astra, effort, and safe env."""
+    wf_path = REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml"
+    raw_text = wf_path.read_text(encoding="utf-8")
+    assert "GEMINI_API_KEY" not in raw_text
+
+    doc = yaml.safe_load(raw_text)
+    doc["on"] = doc.pop(True, doc.get("on"))
+    assert doc["permissions"] == {}
+    inputs = doc["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["provider"]["default"] == "all-available"
+    assert inputs["effort"]["default"] == "xhigh"
+    assert inputs["effort"]["options"] == ["xhigh", "high", "medium"]
+
+    claude_steps: list[dict[str, Any]] = doc["jobs"]["claude-omniroute-or-anthropic-banked"][
+        "steps"
+    ]
+    codex_steps: list[dict[str, Any]] = doc["jobs"]["codex-omniroute-or-openai"]["steps"]
+    for job in (
+        doc["jobs"]["claude-omniroute-or-anthropic-banked"],
+        doc["jobs"]["codex-omniroute-or-openai"],
+    ):
+        for step in job["steps"]:
+            if "run" in step:
+                assert "${{ inputs." not in str(step["run"]), step.get("name")
+
+    claude_action_steps = [
+        s
+        for s in claude_steps
+        if str(s.get("uses", "")).startswith("anthropics/claude-code-action@")
+    ]
+    assert len(claude_action_steps) == 2
+    for step in claude_action_steps:
+        assert (
+            step["uses"] == "anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8"
+        )
+        assert step["with"]["allow_fork_prs"] == "false"
+        assert step["with"]["restrict_untrusted_prs"] == "true"
+        assert step["with"]["display_report"] == "false"
+        assert step["with"]["show_full_output"] == "false"
+
+    codex_action_steps = [
+        s for s in codex_steps if str(s.get("uses", "")).startswith("openai/codex-action@")
+    ]
+    assert len(codex_action_steps) == 2
+    for step in codex_action_steps:
+        assert step["uses"] == "openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec"
+        assert step["with"]["sandbox"] == "read-only"
+        assert step["with"]["safety-strategy"] == "drop-sudo"
+        assert "codex-sota-review.md" in step["with"]["output-file"]
+    omni_codex_step = next(s for s in codex_action_steps if "OmniRoute" in s["name"])
+    assert omni_codex_step["with"]["responses-api-endpoint"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
+    assert "gpt-6.2-astra" in raw_text
+    assert r"^[A-Za-z0-9._:/\[\]-]+$" in raw_text
+    assert any(str(s.get("uses", "")).startswith("actions/upload-artifact@") for s in codex_steps)
+
+
+def test_compounding_sota_audit_workflow_pr_trigger_and_scorecard() -> None:
+    """compounding-sota-audit.yml runs on PR/push/schedule and uploads both JSON artifacts."""
+    wf_path = REPO_ROOT / ".github" / "workflows" / "compounding-sota-audit.yml"
+    doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    doc["on"] = doc.pop(True, doc.get("on"))
+    assert {"push", "pull_request", "schedule", "workflow_dispatch"} <= set(doc["on"])
+    for ev in ("push", "pull_request"):
+        for req_path in ("src/tier0_sota/risk.py", "uv.lock", "sgconfig.yml", "rules/**"):
+            assert req_path in doc["on"][ev]["paths"]
+    assert doc["permissions"] == {}
+    job = doc["jobs"]["compounding-sota-audit"]
+    assert job["permissions"] == {"contents": "read"}
+    runs = "\n".join(str(s.get("run", "")) for s in job["steps"])
+    assert "scripts/build_sota_tracking_manifest.py --offline --strict" in runs
+    assert "strict_rc=0" in runs
+    assert "GITHUB_STEP_SUMMARY" in runs
+    uploads = [
+        s["with"]["name"]
+        for s in job["steps"]
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert {"compounding-sota-audit-report", "sota-tracking-manifest"} == set(uploads)
+
+
+def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
+    """open-orca-wsl and omx-exec pass shellcheck and fail closed on unsafe profiles/flags."""
+    just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+    open_orca_body = _extract_just_unix_recipe(just_text, "open-orca-wsl")
+    omx_exec_body = _extract_just_unix_recipe(just_text, "omx-exec")
+
+    assert "sota-tracking-manifest *args:" in just_text
+    assert "scripts/build_sota_tracking_manifest.py" in just_text
+    assert 'model="gpt-6.2-astra"' in omx_exec_body
+    assert 'service_tier="priority"' in omx_exec_body
+    assert "features.fast_mode=true" in omx_exec_body
+
+    if os.name == "nt":
+        return
+
+    bash_exe = shutil.which("bash")
+    assert bash_exe is not None
+    open_script = tmp_path / "open_orca_wsl.sh"
+    omx_script = tmp_path / "omx_exec.sh"
+    open_script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n" + open_orca_body + "\n", encoding="utf-8"
+    )
+    omx_script.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n" + omx_exec_body + "\n", encoding="utf-8"
+    )
+
+    for script_path in (open_script, omx_script):
+        syn = subprocess.run(
+            [bash_exe, "-n", str(script_path)], capture_output=True, text=True, check=False
+        )
+        assert syn.returncode == 0, syn.stderr
+        sc = shutil.which("shellcheck")
+        if sc is not None:
+            sc_proc = subprocess.run(
+                [sc, str(script_path)], capture_output=True, text=True, check=False
+            )
+            assert sc_proc.returncode == 0, sc_proc.stdout + sc_proc.stderr
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub_orca_ide = bin_dir / "orca-ide"
+    stub_orca_ide.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    stub_orca_ide.chmod(0o755)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = {"HOME": str(fake_home), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    # Dry-run succeeds with stub orca-ide binary and isolated profile.
+    dry_ok = subprocess.run(
+        [bash_exe, str(open_script), "--dry-run"],
+        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_ok.returncode == 0, dry_ok.stderr
+    assert "OPEN_ORCA_WSL_DRY_RUN_OK=1" in dry_ok.stdout
+
+    # Sharing ~/.config/orca fails closed.
+    bad_prof = subprocess.run(
+        [bash_exe, str(open_script), "--dry-run"],
+        env={
+            **env,
+            "ORCA_WSL_GUI_BIN": str(stub_orca_ide),
+            "ORCA_WSL_GUI_PROFILE": str(fake_home / ".config" / "orca"),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_prof.returncode != 0
+    assert "refusing shared headless orca-serve profile" in bad_prof.stderr
+
+    # GNOME /usr/bin/orca fails closed.
+    bad_bin = subprocess.run(
+        [bash_exe, str(open_script), "--dry-run"],
+        env={**env, "ORCA_WSL_GUI_BIN": "/usr/bin/orca"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_bin.returncode != 0
+    assert "refusing Linux GNOME screen reader" in bad_bin.stderr
+
+    # Missing/non-executable GUI binary fails closed even in --dry-run.
+    missing_bin = subprocess.run(
+        [bash_exe, str(open_script), "--dry-run"],
+        env={**env, "ORCA_WSL_GUI_BIN": str(tmp_path / "does-not-exist")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_bin.returncode != 0
+    assert "GUI binary is missing or not executable" in missing_bin.stderr
+
+    # omx-exec refuses bypass flags and model override flags.
+    for bad_flag in (
+        "--madmax",
+        "--yolo",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--sandbox=danger-full-access",
+    ):
+        bad_omx = subprocess.run(
+            [bash_exe, str(omx_script), "test prompt", "high", bad_flag],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_omx.returncode == 2
+        assert "refusing forbidden bypass" in bad_omx.stderr
+
+    for bad_model_args in (
+        ["--model", "legacy"],
+        ["--model=legacy"],
+        ["-m", "legacy"],
+        ["-c", "model=legacy"],
+    ):
+        bad_mod = subprocess.run(
+            [bash_exe, str(omx_script), "test prompt", "high", *bad_model_args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_mod.returncode == 2
+        assert "cannot be overridden" in bad_mod.stderr

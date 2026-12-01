@@ -55,6 +55,42 @@
   ],
   "rejected_frontier_candidates": [
     {
+      "slug": "pineforge-4pass/pineforge-codegen-oss",
+      "pypi": "pineforge-codegen==1.14.0",
+      "spdx": "PineForge-Source-License-1.2",
+      "layer": "L15",
+      "decision": "excluded_spdx_firewall",
+      "reason": "Engine C++ kernel is Apache-2.0, but Python Pine v6 transpiler pineforge-codegen==1.14.0 uses non-OSI PineForge Source License 1.2 banning Commercial Use / prop-firm / fund / SaaS use; firewalled and excluded from pyproject.toml/uv.lock/justfile."
+    },
+    {
+      "slug": "daviddme/TradingView-Unified-MCP",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "excluded_spdx_firewall",
+      "reason": "Reports NOASSERTION license and undocumented TradingView scraping."
+    },
+    {
+      "slug": "FerroxLabs/tvcontrol",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "excluded_spdx_firewall",
+      "reason": "Reports NOASSERTION license and relies on banned CDP browser automation."
+    },
+    {
+      "slug": "LuxAlgo/PineTS",
+      "spdx": "AGPL-3.0",
+      "layer": "L3",
+      "decision": "excluded_spdx_firewall",
+      "reason": "AGPL-3.0 copyleft runtime overlapping single-engine NautilusTrader v2 and lightweight-charts v5."
+    },
+    {
+      "slug": "TreborNamor/TradingView-Machine-Learning-GUI",
+      "spdx": "MIT",
+      "layer": "L4",
+      "decision": "banned_tou_scraping",
+      "reason": "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer."
+    },
+    {
       "slug": "tradingview-mcp",
       "layer": "L15",
       "decision": "pruned",
@@ -1361,12 +1397,22 @@
           "repo": "trugurpala/pinescriptv6",
           "spdx": "MIT",
           "role": "Reference-only Pine Script v6 Markdown docs repo (zero CDP; deferred unless runnable package ships)"
+        },
+        {
+          "repo": "longsurf-ai/openchart",
+          "spdx": "MIT",
+          "role": "Study reference for tradingview/lightweight-charts v5 multi-pane architecture (zero runtime import)"
+        },
+        {
+          "repo": "TradingSignalBot/tradingview-strategies",
+          "spdx": "MIT",
+          "role": "Study reference for modular Pine Script v6 library organization (zero unverified signal adoption)"
         }
       ],
       "excluded_firewall": [
         "GPL-2.0 / GPL-3.0 strong copyleft PineCoders repos excluded from src/: pinecoders/pine-utils (GPL-3.0), pinecoders/tradingview-pinescript-indicators (GPL-3.0), pinecoders/pinescript-cheatsheet (GPL-3.0), pinecoders/pine-script-mode (GPL-2.0), pinecoders/vim-pine-script (GPL-2.0), pinecoders/sublime-pine (GPL-3.0)",
-        "NOASSERTION / non-OSI / proprietary: folknor/pine-tools (NOASSERTION), pinecoders/pine-script-syntax-highlighting (archived NOASSERTION), tradingview/charting_library (Proprietary-Commercial), revanthpobala/pinescript-vscode-extension (Modified-MIT-Non-OSI), tradingview/yahoo_datafeed (unlicensed + banned Yahoo)",
-        "CDP :9223 & ToU scrapers: atilaahmettaner/tradingview-mcp, tradesdontlie/tradingview-mcp, python-tradingview-ta, TradingView-Screener, tvdatafeed, TradingView-API, tradingview-scraper"
+        "NOASSERTION / non-OSI / proprietary: pineforge-4pass/pineforge-codegen-oss (PineForge-Source-License-1.2), daviddme/TradingView-Unified-MCP (NOASSERTION), FerroxLabs/tvcontrol (NOASSERTION), LuxAlgo/PineTS (AGPL-3.0), folknor/pine-tools (NOASSERTION), pinecoders/pine-script-syntax-highlighting (archived NOASSERTION), tradingview/charting_library (Proprietary-Commercial), revanthpobala/pinescript-vscode-extension (Modified-MIT-Non-OSI), tradingview/yahoo_datafeed (unlicensed + banned Yahoo)",
+        "CDP :9223 & ToU scrapers: atilaahmettaner/tradingview-mcp, tradesdontlie/tradingview-mcp, python-tradingview-ta, TradingView-Screener, tvdatafeed, TradingView-API, tradingview-scraper, TreborNamor/TradingView-Machine-Learning-GUI (WS + ta-lib)"
       ]
     }
   },
@@ -2149,8 +2195,8 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "36/36 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "40/40 (100%: 36 accepted + 4 superseded)",
+      "accepted_adrs_verified_2026_11_28": "37/37 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "41/41 (100%: 37 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",

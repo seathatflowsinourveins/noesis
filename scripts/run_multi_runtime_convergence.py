@@ -102,6 +102,82 @@ READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
     ),
     "orca_status": ("orca-ide", "status", "--json"),
 }
+REQUIRED_PROTECT_MAIN_CONTEXTS: tuple[str, ...] = (
+    "Quality, AST, Formal Risk & Manifest Gate",
+    "Secret Scan (gitleaks)",
+    "Filesystem Vulnerability Scan (Trivy)",
+    "Workflow Security Audit (zizmor)",
+)
+REQUIRED_LIFECYCLE_RECIPES: tuple[str, ...] = (
+    "pr-governance-audit",
+    "pr-ship",
+    "stack-sync",
+    "stack-restack",
+    "stack-submit",
+    "pr-review-full",
+    "orca-fleet-status",
+    "orca-spawn",
+    "orca-pr-link",
+    "orca-run-create",
+    "orca-worker-start",
+    "codex-ultrafast",
+    "codex-parallel-ultrafast",
+    "orca-codex-parallel",
+    "sota-frameworks-audit",
+)
+REQUIRED_CORE_SKILLS: tuple[str, ...] = (
+    "orca-cli",
+    "orchestration",
+    "tier0-upstream-convergence",
+    "tier0-code-intel-and-gates",
+    "tier0-quant-falsification",
+    "verification-before-completion",
+)
+LIFECYCLE_SECURITY_CLIS: tuple[str, ...] = (
+    "gh",
+    "git-spice",
+    "orca",
+    "reviewdog",
+    "prek",
+    "zizmor",
+    "trivy",
+    "gitleaks",
+    "syft",
+    "just",
+    "mise",
+)
+
+
+def _count_skill_dirs(root: Path) -> int:
+    """Count skill subdirectories containing `SKILL.md` without reading file contents."""
+    return len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
+
+
+def _probe_user_scope_harnesses(
+    home_dir: Path | None = None, repo_root: Path = REPO_ROOT
+) -> dict[str, Any]:
+    """Check user-scope enhanced harnesses, skill counts & official Orca hooks (no secrets)."""
+    home = home_dir or Path.home()
+    return {
+        "omc": _probe_cli_version("omc"),
+        "omx": _probe_cli_version("omx"),
+        "repo_skills_count": _count_skill_dirs(repo_root / ".claude" / "skills"),
+        "user_claude_skills_count": _count_skill_dirs(home / ".claude" / "skills"),
+        "user_codex_skills_count": _count_skill_dirs(home / ".codex" / "skills"),
+        "omx_plugin_cache_present": (
+            home / ".codex" / "plugins" / "cache" / "oh-my-codex-local"
+        ).is_dir(),
+        "official_hook_artifacts_present": {
+            "orca_agent_hooks_dir": (home / ".orca" / "agent-hooks").is_dir(),
+            "opencode_orca_plugin": (
+                home / ".config" / "opencode" / "plugins" / "orca-opencode-status.js"
+            ).is_file(),
+            "pi_orca_extension": (
+                home / ".pi" / "agent" / "extensions" / "orca-agent-status.ts"
+            ).is_file(),
+            "agy_hooks_json": (home / ".gemini" / "config" / "hooks.json").is_file(),
+        },
+    }
 
 
 def inspect_passive_live_ports(
@@ -545,6 +621,103 @@ def run_repo_parity_audit(
     if not surface_ok:
         errors.append("cross_runtime_surfaces_incomplete")
 
+    # 8. GitHub protect-main ruleset, PR/Orca/git-spice lifecycle recipes & orca.yaml contract
+    ruleset_path = repo_root / ".github" / "rulesets" / "protect-main.json"
+    ruleset_ok = False
+    ruleset_errors: list[str] = []
+    if ruleset_path.is_file():
+        try:
+            rdoc = json.loads(ruleset_path.read_text(encoding="utf-8"))
+            if not isinstance(rdoc, Mapping):
+                raise ValueError("protect-main ruleset must be a JSON object")
+            raw_rules = rdoc.get("rules")
+            if not isinstance(raw_rules, list) or not all(
+                isinstance(r, Mapping) for r in raw_rules
+            ):
+                ruleset_errors.append("ruleset_invalid_rules_array")
+                raw_rules = []
+            rules_by_type = {str(r.get("type")): (r.get("parameters") or {}) for r in raw_rules}
+            req_checks_raw = rules_by_type.get("required_status_checks")
+            req_checks = req_checks_raw if isinstance(req_checks_raw, Mapping) else {}
+            ctx_list = sorted(
+                str(c.get("context"))
+                for c in (req_checks.get("required_status_checks") or ())
+                if isinstance(c, Mapping)
+            )
+            cond_ref = _as_mapping(_as_mapping(rdoc.get("conditions")).get("ref_name"))
+            include_refs = cond_ref.get("include")
+            if rdoc.get("target") != "branch":
+                ruleset_errors.append("ruleset_target_not_branch")
+            if include_refs != ["refs/heads/main"]:
+                ruleset_errors.append(f"ruleset_ref_include_mismatch:{include_refs!r}")
+            if "pull_request" not in rules_by_type:
+                ruleset_errors.append("ruleset_missing_pull_request_rule")
+            if rdoc.get("enforcement") != "active":
+                ruleset_errors.append("ruleset_not_active")
+            if rdoc.get("bypass_actors") != []:
+                ruleset_errors.append("ruleset_bypass_actors_nonempty")
+            if req_checks.get("strict_required_status_checks_policy") is not True:
+                ruleset_errors.append("ruleset_not_strict")
+            if ctx_list != sorted(REQUIRED_PROTECT_MAIN_CONTEXTS):
+                ruleset_errors.append(f"ruleset_contexts_mismatch:{ctx_list}")
+            ruleset_ok = len(ruleset_errors) == 0
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            ruleset_errors.append(f"ruleset_parse_error:{exc}")
+    else:
+        ruleset_errors.append("missing_protect_main_ruleset")
+
+    missing_recipes = [
+        name
+        for name in REQUIRED_LIFECYCLE_RECIPES
+        if not re.search(
+            rf"(?m)^{re.escape(name)}(?!\s*:=)(?::|\s+[^\n]*:(?:\s*(?:#.*)?)?$)",
+            just_txt,
+        )
+    ]
+    recipes_ok = len(missing_recipes) == 0
+
+    orca_yaml_path = repo_root / "orca.yaml"
+    orca_txt = orca_yaml_path.read_text(encoding="utf-8") if orca_yaml_path.is_file() else ""
+    orca_yaml_ok = (
+        "setupAgentStartupPolicy: wait-for-setup" in orca_txt
+        and "scripts/bootstrap_env.sh" in orca_txt
+        and "scripts/archive_worktree_env.sh" in orca_txt
+    )
+
+    codex_features = codex_cfg.get("features")
+    codex_ultrafast_ok = (
+        codex_cfg.get("service_tier") == "ultrafast"
+        and isinstance(codex_features, Mapping)
+        and codex_features.get("ultrafast_mode") is True
+    )
+    missing_core_skills = [
+        skill
+        for skill in REQUIRED_CORE_SKILLS
+        if not (repo_root / ".claude" / "skills" / skill / "SKILL.md").is_file()
+    ]
+    core_skills_ok = len(missing_core_skills) == 0
+
+    gov_lifecycle_ok = (
+        ruleset_ok and recipes_ok and orca_yaml_ok and codex_ultrafast_ok and core_skills_ok
+    )
+    checks["github_governance_and_cli_lifecycle"] = {
+        "ok": gov_lifecycle_ok,
+        "ruleset_ok": ruleset_ok,
+        "ruleset_errors": ruleset_errors,
+        "recipes_ok": recipes_ok,
+        "missing_recipes": missing_recipes,
+        "orca_yaml_ok": orca_yaml_ok,
+        "codex_ultrafast_ok": codex_ultrafast_ok,
+        "core_skills_ok": core_skills_ok,
+        "missing_core_skills": missing_core_skills,
+    }
+    if not gov_lifecycle_ok:
+        errors.append(
+            f"github_governance_or_cli_lifecycle_failed:"
+            f"ruleset={ruleset_errors},missing_recipes={missing_recipes},orca_yaml={orca_yaml_ok},"
+            f"codex_ultrafast={codex_ultrafast_ok},missing_core_skills={missing_core_skills}"
+        )
+
     return {
         "ok": len(errors) == 0,
         "errors": errors,
@@ -572,6 +745,8 @@ def run_convergence_audit(
             "pi_project_trust": {"skipped": True},
             "omp_mcp_portability": {"skipped": True},
             "runtimes": {},
+            "lifecycle_clis": {},
+            "user_scope_harnesses": {"skipped": True},
             "drift_items": [],
         }
     else:
@@ -596,6 +771,8 @@ def run_convergence_audit(
                 name: _probe_cli_version(name)
                 for name in ("claude", "codex", "pi", "omp", "opencode", "gemini", "agy", "xerj")
             },
+            "lifecycle_clis": {name: _probe_cli_version(name) for name in LIFECYCLE_SECURITY_CLIS},
+            "user_scope_harnesses": _probe_user_scope_harnesses(repo_root=repo_root),
             "drift_items": drift_items,
         }
 
@@ -634,6 +811,7 @@ _STDOUT_CHECK_NAMES: tuple[str, ...] = (
     "worker_and_egress_parity",
     "generated_runtime_copies",
     "cross_runtime_surfaces",
+    "github_governance_and_cli_lifecycle",
 )
 
 

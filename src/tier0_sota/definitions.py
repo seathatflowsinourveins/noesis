@@ -517,6 +517,12 @@ def sim_vs_paper_parity_reconciliation() -> dict[str, object]:
             True if realized_mean_is_bps is None else -100.0 <= realized_mean_is_bps <= 8.0
         ),
     }
+    parity_doc = _read_json_optional(manifests_dir / "tca_parity_reconciliation_manifest.json")
+    parity_recs = parity_doc.get("recommendations")
+    if isinstance(parity_recs, dict):
+        be_by_sess = parity_recs.get("recommended_be_plus_fee_bps_by_session")
+        if isinstance(be_by_sess, dict) and be_by_sess:
+            payload["be_plus_fee_bps_by_session"] = dict(be_by_sess)
     out_path = manifests_dir / "tca_calibration_manifest.json"
     _write_json_atomic(out_path, payload)
     return {**payload, "manifest_path": str(out_path)}

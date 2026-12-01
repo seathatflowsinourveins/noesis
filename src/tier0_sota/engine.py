@@ -32,7 +32,7 @@ from nautilus_trader.backtest import (
 )
 from nautilus_trader.common import Environment, LoggerConfig, LogLevel
 from nautilus_trader.core import UUID4
-from nautilus_trader.execution import DefaultFillModel, MakerTakerFeeModel, StaticLatencyModel
+from nautilus_trader.execution import MakerTakerFeeModel, StaticLatencyModel
 from nautilus_trader.live import LiveExecutionEngineConfig, LiveNode
 from nautilus_trader.persistence import DataCatalogConfig, ParquetDataCatalog
 from nautilus_trader.trading import Strategy, StrategyConfig
@@ -40,6 +40,7 @@ from nautilus_trader.trading import Strategy, StrategyConfig
 from tier0_sota import risk as _rk
 from tier0_sota import sim_modules as _sm
 from tier0_sota.discovery import (
+    BAR_DURATION_NS,
     MarketRegimeActor,
     MarketRegimeActorConfig,
     assert_pre_wall_ns,
@@ -1292,9 +1293,10 @@ def compute_non_noise_min_trail_spec(
 
 
 def _to_increment(px: Decimal, inc: Decimal, *, up: bool) -> Decimal:
+    eff_inc = max(inc, Decimal("0.01")) if px >= Decimal("1") else inc
     ctx = Context(prec=99)
-    steps = ctx.divide(px, inc).to_integral_value(ROUND_CEILING if up else ROUND_FLOOR, ctx)
-    return ctx.multiply(steps, inc).quantize(inc, context=ctx)
+    steps = ctx.divide(px, eff_inc).to_integral_value(ROUND_CEILING if up else ROUND_FLOOR, ctx)
+    return ctx.multiply(steps, eff_inc).quantize(inc, context=ctx)
 
 
 @dataclass(frozen=True)
@@ -1983,8 +1985,18 @@ class SignalExecutionStrategy(Strategy):
         if self.cfg.market_bar_types:
             self.subscribe_signal("market_regime")
         if self.cfg.enable_native_5m_bars:
-            b5 = f"{self.bar_type.instrument_id}-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL"
-            self.subscribe_bars(nm.BarType.from_str(b5))
+            spec = self.bar_type.spec
+            agg = spec.aggregation
+            step = int(spec.step)
+            can_agg_5m = (agg == nm.BarAggregation.MINUTE and step == 1) or (
+                agg == nm.BarAggregation.SECOND and step > 0 and 300 % step == 0
+            )
+            if can_agg_5m:
+                b5 = (
+                    f"{self.bar_type.instrument_id}-5-MINUTE-{spec.price_type.name}-INTERNAL"
+                    f"@{step}-{agg.name}-{self.bar_type.aggregation_source.name}"
+                )
+                self.subscribe_bars(nm.BarType.from_str(b5))
 
     def on_signal(self, signal: Any) -> None:
         if getattr(signal, "name", "") == "market_regime":
@@ -1997,7 +2009,11 @@ class SignalExecutionStrategy(Strategy):
 
     def on_bar(self, bar: nm.Bar) -> None:
         bt = bar.bar_type
-        is_5m = int(bt.spec.step) == 5 and bt.spec.aggregation == nm.BarAggregation.MINUTE
+        is_5m = (
+            int(bt.spec.step) == 5
+            and bt.spec.aggregation == nm.BarAggregation.MINUTE
+            and bt != self.bar_type
+        )
         if is_5m and bt.instrument_id == self.bar_type.instrument_id:
             self.bars_5m_processed += 1
             dt = _et_dt(int(bar.ts_event))
@@ -2326,11 +2342,10 @@ def build_sota_fill_and_latency_models(
     luld_mod = next((m for m in modules if isinstance(m, _sm.LuldHaltReopenModule)), None)
     borrow_mod = next((m for m in modules if isinstance(m, _sm.ShortBorrowCtbRecallModule)), None)
     corp_mod = next((m for m in modules if isinstance(m, _sm.PitCorporateActionsModule)), None)
-    has_reg_mod = any(m is not None for m in (ssr_mod, luld_mod, borrow_mod, corp_mod))
 
     if fill_model is not None:
         eff_fill = fill_model
-    elif has_reg_mod or Decimal(str(slippage_bps)) > _ZERO:
+    else:
         eff_fill = _sm.UsEquitiesMicrostructureFillModel(
             prob_fill_on_limit=float(prob_fill_on_limit),
             prob_slippage=cal_prob_slip,
@@ -2340,12 +2355,6 @@ def build_sota_fill_and_latency_models(
             luld_module=luld_mod,
             borrow_module=borrow_mod,
             corp_actions_module=corp_mod,
-        )
-    else:
-        eff_fill = DefaultFillModel(
-            prob_fill_on_limit=float(prob_fill_on_limit),
-            prob_slippage=cal_prob_slip,
-            random_seed=int(random_seed),
         )
 
     meta: dict[str, Any] = {
@@ -2454,7 +2463,16 @@ def run_nautilus_signal_backtest(
     cbps = Decimal(str(o.get("cost_bps_per_side", "4.0")))
     vp, rp = str(o.get("venue_profile", "IBKR_PAPER_4002")), o.get("rate_budget_max_rpm")
     sym, usd = str(sdf["symbol"][0]).upper(), nm.Currency.from_str("USD")
-    inst, btype, bars, prec = df_to_equity_and_bars(sdf, sym, usd, enforce_prewall=enforce_prewall)
+    bar_dur_ns = int(o.get("bar_duration_ns", BAR_DURATION_NS))
+    bar_spec_str = str(o.get("bar_spec", "1-MINUTE-LAST-EXTERNAL"))
+    inst, btype, bars, prec = df_to_equity_and_bars(
+        sdf,
+        sym,
+        usd,
+        enforce_prewall=enforce_prewall,
+        bar_duration_ns=bar_dur_ns,
+        bar_spec=bar_spec_str,
+    )
     mdf, ex_i, ex_bt, ex_b = o.get("market_bars_df"), [], [], []
     if mdf is not None and mdf.height > 0:
         msdf = mdf.sort(["t_ns", "symbol"])
@@ -2462,7 +2480,14 @@ def run_nautilus_signal_backtest(
             assert_pre_wall_ns(mx)
         for msym in {str(m).upper() for m in msdf["symbol"].unique().to_list()} - {sym}:
             sub = msdf.filter(pl.col("symbol").str.to_uppercase() == msym)
-            mi, mbt, mb, _ = df_to_equity_and_bars(sub, msym, usd, enforce_prewall=enforce_prewall)
+            mi, mbt, mb, _ = df_to_equity_and_bars(
+                sub,
+                msym,
+                usd,
+                enforce_prewall=enforce_prewall,
+                bar_duration_ns=bar_dur_ns,
+                bar_spec=bar_spec_str,
+            )
             ex_i.append(mi)
             ex_bt.append(mbt)
             ex_b.extend(mb)
@@ -2698,6 +2723,7 @@ def run_nautilus_catalog_backtest_node(
     modules: Sequence[Any] | None = None,
     enable_default_sim_modules: bool = False,
     allow_observational_postwall_replay: bool = False,
+    bar_spec_suffix: str = "1-MINUTE-LAST-EXTERNAL",
 ) -> dict[str, Any]:
     """Stream a ParquetDataCatalog through official NautilusTrader v2 BacktestNode.
 
@@ -2732,11 +2758,11 @@ def run_nautilus_catalog_backtest_node(
     bars_root = cat_path / "data" / "bars"
     bar_type_by_sym: dict[str, str] = {}
     for sym, inst in sorted(inst_by_sym.items()):
-        cand_bt = f"{inst.id}-1-MINUTE-LAST-EXTERNAL"
+        cand_bt = f"{inst.id}-{bar_spec_suffix}"
         if (bars_root / cand_bt).is_dir():
             bar_type_by_sym[sym] = cand_bt
     if not bar_type_by_sym:
-        raise ValueError(f"No 1-MINUTE-LAST-EXTERNAL bar types matched in {bars_root}")
+        raise ValueError(f"No {bar_spec_suffix} bar types matched in {bars_root}")
 
     min_ts_ns, max_ts_ns = _assert_catalog_prewall(
         cat_path, list(bar_type_by_sym.values()), enforce_prewall=enforce_prewall

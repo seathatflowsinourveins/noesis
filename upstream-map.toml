@@ -68,6 +68,11 @@ spdx_license_firewall = [
 ]
 tv_ecosystem_firewall = [
   { repo = "tradingview/charting_library", license = "Proprietary-Commercial", reason = "Proprietary TradingView Advanced Charts license (non-OSI; examples repo MIT glue only); use tradingview/lightweight-charts Apache-2.0" },
+  { repo = "pineforge-4pass/pineforge-codegen-oss", license = "PineForge-Source-License-1.2", reason = "Non-OSI source-available Pine v6 transpiler banning commercial/fund/prop-firm use; use MIT paulieb89/pinescript-mcp==0.7.7 + official https://mcp.tradingview.com/mcp" },
+  { repo = "daviddme/TradingView-Unified-MCP", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo with undocumented TradingView scraping" },
+  { repo = "FerroxLabs/tvcontrol", license = "NOASSERTION", reason = "Unlicensed NOASSERTION repo using banned CDP browser control" },
+  { repo = "LuxAlgo/PineTS", license = "AGPL-3.0", reason = "AGPL-3.0 network-viral runtime overlapping NautilusTrader v2 and lightweight-charts" },
+  { repo = "TreborNamor/TradingView-Machine-Learning-GUI", license = "MIT", reason = "Unofficial TradingView WebSocket scraping and banned ta-lib dependency; use alpacahq/alpaca-py + ml4t-engineer" },
   { repo = "revanthpobala/pinescript-vscode-extension", license = "Modified-MIT-Non-OSI", reason = "Non-standard Modified MIT attribution license fails strict SPDX OSI gate; use official https://mcp.tradingview.com/mcp, strict MIT paulieb89/pinescript-mcp, or reference-only trugurpala/pinescriptv6" },
   { repo = "folknor/pine-tools", license = "NOASSERTION", reason = "GitHub reports NOASSERTION license (fails strict SPDX OSI firewall) and unpublished on PyPI/npm; use official https://mcp.tradingview.com/mcp or strict MIT paulieb89/pinescript-mcp" },
   { repo = "tradingview-pine-seeds/docs", license = "Platform-ToU-Deprecated", reason = "Suspended by TradingView for new repos and EOD daily-only; unsuitable for 24/5 intraday extreme movers" },
@@ -304,6 +309,13 @@ secondary_upstreams = ["duckdb", "polars", "pydantic"]
 feature = "Shadow-replay live/paper-vs-backtest TCA parity reconciliation replaying Paper Farm fills & tape through NautilusTrader v2 BacktestNode/BacktestEngine -> stratified tca_parity_reconciliation_manifest.json (symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT]) & closed-loop FillModel/BE+fee recommendations"
 why = "Closes the live/paper-to-simulation execution calibration loop directly inside NautilusTrader v2 and read-only per-lane DuckDB ledgers"
 
+[files."src/tier0_sota/live/compounding_feedback.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["duckdb"]
+feature = "Closed-loop operational bleed-quarantine, session-calibrated BE+fee floor resolver & counterfactual policy engine (tier0.compounding-feedback-policy.v1) synthesizing read-only Paper/Live performance & TCA ledgers strictly as post-wall observational execution controls"
+why = "Delegates strict policy schema validation to Pydantic v2 and reads per-lane DuckDB execution stats fail-closed while keeping pre-wall backtest training strictly isolated"
+
 [files."src/tier0_sota/live/merit.py"]
 how = "integrate"
 upstream = "duckdb"
@@ -539,6 +551,13 @@ secondary_upstreams = ["skfolio", "shap", "shapiq", "lightgbm", "catboost", "pol
 feature = "Causal pre-wall skfolio CombinatorialPurgedCV (>=16 paths) artifacts, interactive reports written by the upstreams' own functions (ml4t-diagnostic generate_backtest_tearsheet / FeatureImportanceDashboard, skfolio plot_train_test_folds / Population.plot_distribution) + DuckDB sim audit snapshot (TreeSHAP and shapiq k-SII values)"
 why = "One upstream call per report file with run data only: no figure, page, section or table composed here, and no typed-in result numbers (missing inputs stay missing)"
 
+[files."scripts/backfill_extreme_mover_lake.py"]
+how = "integrate"
+upstream = "alpaca-py"
+secondary_upstreams = ["polars", "nautilus_trader"]
+feature = "Algo Trader Plus 10k RPM historical backfill, non-truncating next_page_token pagination, PIT CorporateActionsClient split adjustment & MTF sync frame / ParquetDataCatalog lake builder (<= 2026-10-15 pre-wall + segregated post-wall)"
+why = "Reuses pinned alpaca-py REST/corporate-actions clients, Polars causal joins, and NautilusTrader v2 ParquetDataCatalog instead of custom HTTP clients or unadjusted price stores"
+
 [files."docker/grafana/dashboards/tier0-sim-backtest-control-center.json"]
 how = "integrate"
 upstream = "grafana"
@@ -555,7 +574,8 @@ nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0
 nautechsystems_watches = ["nautechsystems/nautilus_agents (LGPL-3.0, off hot path)", "nautechsystems/nautilus_engineering (LGPL-3.0)"]
 nautechsystems_excluded = ["nautechsystems/nautilus_ibapi (archived)", "nautechsystems/nautilus_experiments (archived)"]
 tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/TechnicalRating/3", "STD;VWAP"]
-pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0)"]
+pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0, optional isolated dev only)"]
+tradingview_study_references = ["longsurf-ai/openchart (MIT, lightweight-charts v5 architecture reference)", "TradingSignalBot/tradingview-strategies (MIT, modular Pine v6 library pattern)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
 off_repo_paper_plugins = ["tradingview-sota-mcp", "alpaca-sota-mcp"]
 repo_mcp_parity_preserved = "4-stdio-MCP (codebase-memory, edgartools, nautilus-engine, xerj) across all 6 repo configs (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json)"

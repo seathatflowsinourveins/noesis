@@ -106,6 +106,7 @@ i_auto_reverse  = input.bool(true, "Enable Flatten-First Auto-Reverse", group=gr
 i_auto_reentry  = input.bool(true, "Enable Seamless Auto Re-Entry", group=grp_fsm)
 i_cooldown_sec  = input.int(60, "Re-Entry Cooldown (sec)", minval=60, maxval=3600, step=60, group=grp_fsm)
 i_vwap_reconcile_exit = input.bool(true, "Exit Climax/Extended Reversals at VWAP Reconcile (Pre-Wall 94.7%)", group=grp_fsm)
+i_min_rr_vwap_tp      = input.float(1.5, "Min Positive-Skew R:R Before VWAP Reconcile TP", minval=1.5, maxval=5.0, step=0.25, group=grp_fsm)
 i_eod_rth_flat        = input.bool(true, "Flatten Non-Runner RTH Positions Before Close (Avoid -0.37R EOD Hold)", group=grp_fsm)
 i_show_rungs    = input.bool(true, "Plot Lossless BE + 1R/2R/3R Profit Rungs", group=grp_fsm)
 i_show_vwap_bnd = input.bool(true, "Plot Session VWAP +/-1s & +/-2s Darkpool Bands", group=grp_fsm)
@@ -503,7 +504,7 @@ if barstate.isconfirmed and is_24x5_open and pos_dir != 0
     bool climax_flip    = pos_dir == 1 and (fast_sell_climax or peak_hit_exhaustion)
     bool opp_sig        = i_auto_reverse and (signal_dir == -pos_dir or climax_flip)
     float cur_fav_move  = pos_dir == 1 and entry_px > 0 ? (close - entry_px) / entry_px : pos_dir == -1 and entry_px > 0 ? (entry_px - close) / entry_px : 0.0
-    bool vwap_reconcile_tp = i_vwap_reconcile_exit and entry_was_ext_rev and not na(vwap_val) and cur_fav_move >= fee_buf and ((pos_dir == 1 and close >= vwap_val) or (pos_dir == -1 and close <= vwap_val))
+    bool vwap_reconcile_tp = i_vwap_reconcile_exit and entry_was_ext_rev and not na(vwap_val) and cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf and ((pos_dir == 1 and close >= vwap_val) or (pos_dir == -1 and close <= vwap_val))
     bool rth_eod_reconcile = i_eod_rth_flat and is_rth and ny_mins >= rth_end_mins - 5 and cur_r_mult < 1.5
     bool retire         = stop_touched or opp_sig or vwap_reconcile_tp or rth_eod_reconcile
     if not retire
@@ -754,7 +755,7 @@ if barstate.islast and i_show_diag
     reg_bg     = raw_regime == -1 ? color.new(color.red, 55) : raw_regime == 1 ? color.new(color.green, 65) : color.new(color.gray, 80)
 
     table.cell(hud, 0, 0,  "Omni Preset",   bgcolor=color.new(color.navy, 35), text_color=color.white, text_size=size.small)
-    table.cell(hud, 1, 0,  resolved_mode + " · " + sess_slot_tag, bgcolor=color.new(color.navy, 55), text_color=color.aqua,  text_size=size.small)
+    table.cell(hud, 1, 0,  resolved_mode + " · " + sess_slot_tag + " · OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]", bgcolor=color.new(color.navy, 55), text_color=color.aqua,  text_size=size.small)
     table.cell(hud, 0, 1,  "Presets (1)-(4)", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(hud, 1, 1,  sess_slot_strip, bgcolor=is_rth ? color.new(color.gray, 85) : color.new(color.navy, 55), text_color=is_rth ? color.white : color.aqua, text_size=size.small)
     table.cell(hud, 0, 2,  "Feed / BOATS-SIP", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
