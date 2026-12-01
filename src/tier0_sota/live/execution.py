@@ -3679,15 +3679,8 @@ def _stop_covers_position(child: Any, whole: Decimal) -> bool:
     return remaining is None or remaining >= whole
 
 
-def _read_open_orders(broker: Any) -> list[Any] | None:
-    """Every open order of the account with multi-leg orders flattened; ``None`` if unreadable."""
-    get_orders = getattr(broker, "get_orders", None)
-    if not callable(get_orders):
-        return None
-    try:
-        pending = list(get_orders(GetOrdersRequest(limit=500)) or ())
-    except Exception:  # noqa: BLE001
-        return None
+def _flatten_open_orders(orders: Iterable[Any]) -> list[Any]:
+    pending = list(orders)
     flat: list[Any] = []
     seen: set[str] = set()
     pending.reverse()
@@ -3700,6 +3693,23 @@ def _read_open_orders(broker: Any) -> list[Any] | None:
         flat.append(order)
         pending.extend(getattr(order, "legs", None) or ())
     return flat
+
+
+def _read_open_order_book(broker: Any) -> tuple[list[Any] | None, bool]:
+    """Return flattened orders and whether the raw response attests a complete page."""
+    try:
+        orders = broker.get_orders(GetOrdersRequest(limit=runner.OPEN_ORDER_READ_LIMIT))
+        pending = list(orders or ())
+    except Exception:  # noqa: BLE001
+        return None, False
+    complete = isinstance(orders, list) and len(pending) < runner.OPEN_ORDER_READ_LIMIT
+    return _flatten_open_orders(pending), complete
+
+
+def _read_open_orders(broker: Any) -> list[Any] | None:
+    """Every open order of the account with multi-leg orders flattened; ``None`` if unreadable."""
+    orders, _ = _read_open_order_book(broker)
+    return orders
 
 
 def _exit_side_orders(open_orders: Iterable[Any], symbol: str, exit_side: str) -> list[Any]:
@@ -4317,10 +4327,18 @@ def ensure_native_protective_stops(
     return actions
 
 
+type _BrokerPairs = dict[str, tuple[list[Any], list[Any]]]
+
+
+def _broker_mutation_attempts(farm: PaperFarmCoordinator) -> int:
+    # The supervisor holds its lock across the reads, intervening decisions and coverage.
+    return sum(lane.broker_mutation_attempts for lane in farm.lanes.values())
+
+
 def _read_broker_snapshots(
-    farm: PaperFarmCoordinator, now_s: float
+    farm: PaperFarmCoordinator, now_s: float, same_tick: _BrokerPairs | None = None
 ) -> tuple[dict[str, tuple[list[Any], list[Any]]], list[str]]:
-    """Positions and flattened open orders of every lane: two budgeted reads per lane (R14).
+    """Use the Reg-T pair where available, otherwise take two budgeted reads per lane (R14).
 
     A lane whose read budget is spent (``READ_DEFERRED``) or whose broker cannot be read
     (``READ_FAULT``) is left out and named in the returned tags. Only a broker or transport
@@ -4330,6 +4348,9 @@ def _read_broker_snapshots(
     faults: list[str] = []
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
+        if same_tick is not None and acct in same_tick:
+            snapshots[acct] = same_tick[acct]
+            continue
         if not (_consume_read_slot(lane, now_s) and _consume_read_slot(lane, now_s)):
             faults.append(f"{acct}:*:READ_DEFERRED")
             continue
@@ -5722,6 +5743,7 @@ def reconcile_eod_regt_trims(
     snapshots: Mapping[str, tuple[list[Any], list[Any]]] | None = None,
     asset_cache: MutableMapping[Any, conviction.AssetMarginPolicy] | None = None,
     minute_of_day_et: int | None = None,
+    coverage_pairs: _BrokerPairs | None = None,
 ) -> list[str]:
     """Enforce 15:50 ET RTH Reg-T trim while keeping ``unprotected_shares_count == 0``.
 
@@ -5733,7 +5755,12 @@ def reconcile_eod_regt_trims(
       ``PROTECTIVE`` RTH ``MarketOrderRequest`` (``client_order_id`` prefixed ``exit-regt-trim-``).
     - If ``remaining_qty == 0``: triggers a safe full flatten via ``guard.reverse_flatten = True``
       and ``guard.on_price`` without queuing an overnight reverse entry.
+
+    Publish complete pairs read here to ``coverage_pairs`` only if no mutation was attempted
+    before the return. Supplied snapshots never qualify as reads of this invocation.
     """
+    if coverage_pairs is not None:
+        coverage_pairs.clear()
     if session != "RTH":
         return []
     et_minute = minute_of_day_et if minute_of_day_et is not None else _minute_of_day_et(now_utc)
@@ -5741,6 +5768,8 @@ def reconcile_eod_regt_trims(
         return []
 
     actions: list[str] = []
+    mutation_attempts = _broker_mutation_attempts(farm) if coverage_pairs is not None else None
+    read_pairs: _BrokerPairs = {}
     heartbeat_mono = time.monotonic()
     for acct, lane in farm.lanes.items():
         lane.assert_integrity()
@@ -5763,16 +5792,19 @@ def reconcile_eod_regt_trims(
             positions, open_orders = snapshots[acct]
         else:
             try:
-                positions = list(broker.get_all_positions() or ())
+                raw_positions = broker.get_all_positions()
+                positions = list(raw_positions or ())
             except (APIError, OSError) as exc:
                 LOG.warning("EOD Reg-T trim: positions of %s unreadable: %s", acct, exc)
                 actions.append(f"{acct}:*:READ_FAULT")
                 continue
-            open_orders = _read_open_orders(broker)
+            open_orders, complete = _read_open_order_book(broker)
             if open_orders is None:
                 LOG.warning("EOD Reg-T trim: open orders of %s unreadable", acct)
                 actions.append(f"{acct}:*:READ_FAULT")
                 continue
+            if coverage_pairs is not None and isinstance(raw_positions, list) and complete:
+                read_pairs[acct] = (positions, open_orders)
         if open_orders is None:
             continue
 
@@ -6410,6 +6442,8 @@ def reconcile_eod_regt_trims(
                     )
                 )
             actions.append(f"{acct}:{sym}:REGT_TRIM_SUBMITTED")
+    if coverage_pairs is not None and mutation_attempts == _broker_mutation_attempts(farm):
+        coverage_pairs.update(read_pairs)
     return actions
 
 
@@ -10390,7 +10424,11 @@ def run_execution(
         guards = restored
 
     def _reconcile_live_guards(
-        now_dt: datetime, sess: str, rows_map: dict[str, dict[str, Any]] | None = None
+        now_dt: datetime,
+        sess: str,
+        rows_map: dict[str, dict[str, Any]] | None = None,
+        *,
+        fresh_generation: bool = False,
     ) -> None:
         nonlocal cached_ledger_sig, stop_coverage_actions
         prev_guards = dict(guards)
@@ -10400,7 +10438,12 @@ def run_execution(
             lock_attempts=30,
             lock_retry_base_sec=0.1,
         ):
-            positions = refresh_accounts(farm, now_dt, sess, publish=False) or {}
+            raw_snapshots: _BrokerPairs | None = {} if fresh_generation else None
+            mutation_attempts = _broker_mutation_attempts(farm) if fresh_generation else None
+            positions = (
+                refresh_accounts(farm, now_dt, sess, publish=False, raw_snapshots=raw_snapshots)
+                or {}
+            )
             _restore_and_adopt(
                 farm,
                 positions,
@@ -10413,8 +10456,18 @@ def run_execution(
                 now_utc=now_dt,
             )
             # Every reconcile ends with the stop-coverage invariant (R1).
+            snapshots = None
+            if (
+                raw_snapshots is not None
+                and raw_snapshots.keys() == farm.lanes.keys()
+                and mutation_attempts == _broker_mutation_attempts(farm)
+            ):
+                snapshots = {
+                    acct: (pos, _flatten_open_orders(orders))
+                    for acct, (pos, orders) in raw_snapshots.items()
+                }
             stop_coverage_actions = ensure_native_protective_stops(
-                farm, guards, session=sess, now_utc=now_dt
+                farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
             )
             reconcile_closed_guards_for_reverse_and_reentry(
                 farm,
@@ -10559,18 +10612,20 @@ def run_execution(
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")
 
-    def _reconcile_stop_coverage(now_dt: datetime, sess: str, *, forced: bool = False) -> None:
+    def _reconcile_stop_coverage(
+        now_dt: datetime, sess: str, *, forced: bool = False, same_tick: _BrokerPairs | None = None
+    ) -> None:
         """Timer path: stop coverage and adoption from broker truth alone (R1, R5).
 
         It needs neither a trade print nor the scanner file, and it reads positions itself, so
         it also runs when the account refresh is refused. A position without a guard, a side
         flip or a finished lifecycle rebuilds the guards (restore + adoption) at once. The one
-        pair of reads per lane is budgeted outside the exit reserve (R14) and also feeds the
-        coverage audit. ``forced`` (a fill event on the trade-update stream) rebuilds without
-        waiting out the pause after an unresolved rebuild.
+        pair per lane comes from Reg-T if still current, or from reads budgeted outside the exit
+        reserve (R14), and also feeds the audit. ``forced`` (a fill event on the trade-update
+        stream) rebuilds without waiting out the pause after an unresolved rebuild.
         """
         nonlocal cached_ledger_sig, stop_coverage_actions
-        snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp())
+        snapshots, read_tags = _read_broker_snapshots(farm, now_dt.timestamp(), same_tick)
         audit_coverage(snapshots, now_dt, sess)
         actions = read_tags + ensure_native_protective_stops(
             farm, guards, session=sess, now_utc=now_dt, snapshots=snapshots
@@ -11061,7 +11116,7 @@ def run_execution(
                         mtf_watch_symbols.add(b_sym)
         # Serialize ledger reconciliation with the scheduled observation.
         rows = _merge_scanner_candidate_rows(doc, default_session=session)
-        _reconcile_live_guards(now, session, rows)
+        _reconcile_live_guards(now, session, rows, fresh_generation=True)
         scan_generation = doc["generated_at_utc"]
         attempts.clear()
         macro_regime = doc["macro_regime"]["regime"]
@@ -12767,6 +12822,7 @@ def run_execution(
                             last_stop_coverage = time.monotonic()
                             reconcile_now = datetime.now(UTC)
                             reconcile_sess = current_session()
+                            regt_pairs: _BrokerPairs = {}
                             try:
                                 trim_now_et = reconcile_now + timedelta(
                                     microseconds=clock_offset_ns // 1000
@@ -12782,13 +12838,17 @@ def run_execution(
                                         session=reconcile_sess,
                                         now_utc=trim_now_et,
                                         asset_cache=asset_policy_cache,
+                                        coverage_pairs=regt_pairs,
                                     )
                             except Exception:
                                 supervision_faults["reconcile"] += 1
                                 LOG.exception("EOD Reg-T trim reconcile failed")
                             try:
                                 _reconcile_stop_coverage(
-                                    reconcile_now, reconcile_sess, forced=forced
+                                    reconcile_now,
+                                    reconcile_sess,
+                                    forced=forced,
+                                    same_tick=regt_pairs,
                                 )
                             except Exception:
                                 stop_coverage_faults += 1

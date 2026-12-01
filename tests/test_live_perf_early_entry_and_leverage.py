@@ -19,7 +19,14 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, TimeInForce
 from requests import Request, Response, Session
 from tests.alpaca_sim import FaultInjectingAlpacaSim
-from tests.test_live_tiers import _cover, _live_farm, _live_sim, _run_p3_supervisor
+from tests.test_live_tiers import (
+    _cover,
+    _live_farm,
+    _live_sim,
+    _paper_sims,
+    _run_p3_supervisor,
+    _stop_cover_qty,
+)
 
 from tier0_sota import conviction as conv
 from tier0_sota.live import execution, performance, scanner
@@ -1106,3 +1113,206 @@ def test_observation_control_consumer_inventory() -> None:
         ("workflow_manifest.py", "_build_decision_quality_scarcity_summary"),
         ("workflow_manifest.py", "build_1000rpm_lossless_workflow_manifest"),
     }
+
+
+_PAIR = ["get_all_positions", "get_orders"]
+
+
+def _refuse_orders_once(broker: FaultInjectingAlpacaSim, monkeypatch: pytest.MonkeyPatch) -> None:
+    get_orders = broker.get_orders
+
+    def refuse(*_args: Any) -> Any:
+        monkeypatch.setattr(broker, "get_orders", get_orders)
+        raise PermissionError("orders read refused before transport")
+
+    monkeypatch.setattr(broker, "get_orders", refuse)
+
+
+def _empty_generation() -> dict[str, Any]:
+    return {
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "macro_regime": {"regime": 1},
+        "entries": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "case", ["flat", "adoption-stop", "premarket-reuse", "premarket-independent"]
+)
+def test_fresh_generation_reads_after_adoption_only_if_it_sent(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    session = "PRE_MARKET" if case.startswith("premarket") else "RTH"
+    sims = _paper_sims(session=session)
+    broker = sims["ALPACA_PA1"]
+    if case == "premarket-independent":
+        original = execution.refresh_accounts
+
+        def independent(*args: Any, **kwargs: Any) -> Any:
+            kwargs.pop("raw_snapshots", None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(execution, "refresh_accounts", independent)
+
+    def start_generation(_ctx: SimpleNamespace) -> None:
+        broker.reset_call_log()
+        if case != "flat":
+            broker.open_position("NVDA", 1, "100")
+
+    with patch.object(execution, "time", wraps=time) as clock:
+        clock.monotonic.return_value = 100.0
+        run = _run_p3_supervisor(
+            tmp_path,
+            sims,
+            session=session,
+            ticks=1,
+            script={1: start_generation},
+            cadence=execution.STOP_COVERAGE_RECONCILE_SECS,
+            scan_doc=_empty_generation(),
+        )
+    calls = [c.name for c in broker.calls()]
+    assert calls[:3] == ["get_account", *_PAIR]
+    if case == "adoption-stop":
+        assert calls[calls.index("submit_order") + 1 :] == _PAIR
+    elif case == "flat":
+        assert calls == ["get_account", *_PAIR]
+    else:
+        assert calls.count("get_all_positions") == (2 if case == "premarket-independent" else 1)
+    if case != "flat":
+        assert len(broker.calls("submit_order")) == 1
+        assert _stop_cover_qty(broker, "NVDA") == 1
+    expected = ["ALPACA_PA1:NVDA:STOP_ATTACHED"] if session == "PRE_MARKET" else []
+    assert run.status["stop_coverage"]["last_actions"] == expected
+
+
+@pytest.mark.parametrize("fault", ["get_all_positions", "get_orders", "local-refusal"])
+def test_failed_generation_leaves_timer_coverage_to_read_and_protect(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    sims = _paper_sims()
+    broker = sims["ALPACA_PA1"]
+    with patch.object(execution, "time", wraps=time) as clock:
+        clock.monotonic.return_value = 100.0
+
+        def start_generation(_ctx: SimpleNamespace) -> None:
+            broker.reset_call_log()
+            broker.open_position("NVDA", 1, "100")
+            clock.monotonic.return_value = 102.0
+            if fault == "local-refusal":
+                _refuse_orders_once(broker, monkeypatch)
+            else:
+                broker.fail_next(fault, 503)
+
+        run = _run_p3_supervisor(
+            tmp_path,
+            sims,
+            session="RTH",
+            ticks=1,
+            script={1: start_generation},
+            cadence=execution.STOP_COVERAGE_RECONCILE_SECS,
+            scan_doc=_empty_generation(),
+        )
+    refresh_reads = ["get_account", "get_all_positions"]
+    if fault == "get_orders":
+        refresh_reads.append("get_orders")
+    calls = [c.name for c in broker.calls()]
+    assert calls[: len(refresh_reads) + 2] == [*refresh_reads, *_PAIR]
+    assert run.coverage["complete"] is True
+    assert len(broker.calls("submit_order")) == 1
+    assert _stop_cover_qty(broker, "NVDA") == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reuse",
+        "independent",
+        "covered",
+        "full-page",
+        "resize",
+        "replace-422",
+        "orders-503",
+        "local-refusal",
+    ],
+)
+def test_regt_pair_precedes_coverage_and_requires_complete_reads_without_send(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    sims = _paper_sims()
+    broker = sims["ALPACA_PA1"]
+    resize = case in {"resize", "replace-422"}
+    missing_stop = not resize and case not in {"covered", "full-page"}
+    broker.set_account(equity="100000", last_equity="100000", multiplier="4")
+    broker.set_asset("NVDA", marginable=True, margin_requirement_long="25")
+    broker.open_position("NVDA", 3000 if resize else 1, "133.33")
+    monkeypatch.setattr(execution, "_minute_of_day_et", lambda _now: 15 * 60 + 50)
+    if case == "independent":
+        original = execution.reconcile_eod_regt_trims
+
+        def independent(*args: Any, **kwargs: Any) -> list[str]:
+            kwargs.pop("coverage_pairs", None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(execution, "reconcile_eod_regt_trims", independent)
+    before_coverage: list[list[str]] = []
+    coverage_reads: list[str] = []
+    read_snapshots = execution._read_broker_snapshots
+
+    def observe_coverage(*args: Any, **kwargs: Any) -> Any:
+        before_coverage.append([c.name for c in broker.calls()])
+        result = read_snapshots(*args, **kwargs)
+        coverage_reads.extend(c.name for c in broker.calls()[len(before_coverage[-1]) :])
+        return result
+
+    monkeypatch.setattr(execution, "_read_broker_snapshots", observe_coverage)
+    with patch.object(execution, "time", wraps=time) as clock:
+        clock.monotonic.return_value = 100.0
+
+        def before_due(ctx: SimpleNamespace) -> None:
+            clock.monotonic.return_value = 101.99
+            if missing_stop:
+                # The venue removed the existing stop. Both read sources must replace it.
+                broker.cancel_order_by_id(ctx.guards["NVDA"].child.id)
+            broker.reset_call_log()
+
+        def due(ctx: SimpleNamespace) -> None:
+            assert not before_coverage and not broker.calls()
+            clock.monotonic.return_value = 102.0
+            ctx.guards["NVDA"].last_stop_replace_mono = 0.0
+            if case == "orders-503":
+                broker.fail_next("get_orders", 503)
+            elif case == "replace-422":
+                broker.fail_next("replace_order_by_id", 422)
+            elif case == "local-refusal":
+                _refuse_orders_once(broker, monkeypatch)
+            elif case == "full-page":
+                get_orders = broker.get_orders
+
+                def full_page(*args: Any) -> Any:
+                    monkeypatch.setattr(broker, "get_orders", get_orders)
+                    return get_orders(*args) * execution.runner.OPEN_ORDER_READ_LIMIT
+
+                monkeypatch.setattr(broker, "get_orders", full_page)
+
+        run = _run_p3_supervisor(
+            tmp_path,
+            sims,
+            session="RTH",
+            ticks=2,
+            script={1: before_due, 2: due},
+            cadence=execution.STOP_COVERAGE_RECONCILE_SECS,
+        )
+    (regt_reads,) = before_coverage
+    assert regt_reads[:2] == (_PAIR[:1] if case == "local-refusal" else _PAIR)
+    assert ("replace_order_by_id" in regt_reads) == resize
+    assert coverage_reads == ([] if case in {"reuse", "covered"} else _PAIR)
+    assert run.coverage["complete"] is True
+    if missing_stop:
+        assert run.status["stop_coverage"]["last_actions"] == ["ALPACA_PA1:NVDA:STOP_ATTACHED"]
+        assert _stop_cover_qty(broker, "NVDA") == 1
+        assert len(broker.calls("submit_order")) == 1
+    elif not resize:
+        assert run.coverage["all_shares_protected"] is True
+        assert run.status["stop_coverage"]["last_actions"] == []
+        assert not broker.calls("submit_order")
+    assert run.status["stop_coverage"]["reconcile_secs"] == 2.0

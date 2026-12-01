@@ -4921,6 +4921,8 @@ class AlpacaPaperLane:
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
+    # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
+    broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
     _last_response: _TradingResponse | None = field(default=None, init=False)
     _order_response: _TradingResponse | None = field(default=None, init=False)
     _last_limit_mismatch: _TradingResponse | None = field(default=None, init=False)
@@ -5337,6 +5339,7 @@ class AlpacaPaperLane:
             symbol_quality_tier=symbol_quality_tier,
         )
         try:
+            self.broker_mutation_attempts += 1
             return self.trading_client.submit_order(request)
         except APIError as exc:
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
@@ -5374,11 +5377,13 @@ class AlpacaPaperLane:
     ) -> Any:
         """Choke point: the only place this lane replaces a working order."""
         self._authorize_broker_mutation(intent)
+        self.broker_mutation_attempts += 1
         return self.trading_client.replace_order_by_id(order_id, request)
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
         """Choke point: the only place this lane cancels one order."""
         self._authorize_broker_mutation(intent)
+        self.broker_mutation_attempts += 1
         return self.trading_client.cancel_order_by_id(order_id)
 
     def broker_flatten(
@@ -5390,6 +5395,7 @@ class AlpacaPaperLane:
         cancel raises (it cancels resting orders itself); the cancel error then propagates.
         """
         self._authorize_broker_mutation(intent)
+        self.broker_mutation_attempts += 1
         try:
             canceled = list(self.trading_client.cancel_orders() or ())
         finally:
