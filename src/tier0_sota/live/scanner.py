@@ -3067,6 +3067,7 @@ def evaluate_decisive_moment_and_quality(
         manifest_dir,
         sym,
         lane_account=eff_lane,
+        side=eff_side,
         policy_override=policy_override,
     )
     if feedback_gate.get("allowed") is not True:
@@ -3143,12 +3144,14 @@ def _compute_scarcity_and_playback_stats(
 ) -> tuple[dict[str, Any], float, bool]:
     """Compute Empirical-Bayes shrunk playback rates, scarcity tier & credibility multiplier."""
     pb = dict(hist_ctx) | dict(playback_ctx)
-    n_ign = _first_int(pb, "n_ignition_events", "ignition_events")
+    n_ign = _first_int(pb, "n_ignition_events", "early_extreme_volume_events", "ignition_events")
     if n_ign is None:
-        n_ign = _first_int(row, "n_ignition_events", "ignition_events")
-    n_rec = _first_int(pb, "n_reconcile_events")
+        n_ign = _first_int(
+            row, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
+        )
+    n_rec = _first_int(pb, "n_reconcile_events", "climax_reverse_events")
     if n_rec is None:
-        n_rec = _first_int(row, "n_reconcile_events")
+        n_rec = _first_int(row, "n_reconcile_events", "climax_reverse_events")
     explicit_pb = _first_int(pb, "playback_events_n", "playback_event_count")
     if explicit_pb is None:
         explicit_pb = _first_int(row, "playback_events_n", "playback_event_count")
@@ -3178,9 +3181,17 @@ def _compute_scarcity_and_playback_stats(
     iv_val = min(5, max(0, iv_count))
     mtf_cov = round(iv_val / 5.0, 4)
 
-    raw_hit_1r = _safe_finite(pb.get("ignition_1r_hit_rate"))
+    raw_hit_1r = _safe_finite(
+        pb.get("ignition_1r_hit_rate")
+        if pb.get("ignition_1r_hit_rate") is not None
+        else pb.get("early_extreme_volume_win_1r")
+    )
     if raw_hit_1r is None:
-        raw_hit_1r = _safe_finite(row.get("ignition_1r_hit_rate"))
+        raw_hit_1r = _safe_finite(
+            row.get("ignition_1r_hit_rate")
+            if row.get("ignition_1r_hit_rate") is not None
+            else row.get("early_extreme_volume_win_1r")
+        )
     if raw_hit_1r is None:
         hist_wr = _safe_finite(pb.get("historical_win_rate"))
         if hist_wr is not None and 0.0 <= hist_wr <= 1.0:
@@ -3192,9 +3203,17 @@ def _compute_scarcity_and_playback_stats(
         raw_surv = _safe_finite(row.get("ignition_stop_survival_rate"))
     surv_val = min(1.0, max(0.0, raw_surv)) if raw_surv is not None else 0.7358
 
-    raw_rec = _safe_finite(pb.get("reconcile_reversal_hit_rate"))
+    raw_rec = _safe_finite(
+        pb.get("reconcile_reversal_hit_rate")
+        if pb.get("reconcile_reversal_hit_rate") is not None
+        else pb.get("climax_reverse_win_1r")
+    )
     if raw_rec is None:
-        raw_rec = _safe_finite(row.get("reconcile_reversal_hit_rate"))
+        raw_rec = _safe_finite(
+            row.get("reconcile_reversal_hit_rate")
+            if row.get("reconcile_reversal_hit_rate") is not None
+            else row.get("climax_reverse_win_1r")
+        )
     rec_val = min(1.0, max(0.0, raw_rec)) if raw_rec is not None else 0.50
 
     w_ign = pb_events_n / (pb_events_n + max(1.0, float(k_prior)))
@@ -7231,12 +7250,14 @@ class ExtremeMoverScanner:
             snap_meta=sweep_snap_meta,
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,
+            playback_by_symbol=playback_by_sym,
             market_indicator_mtf_sync=market_indicator_mtf_sync,
             macro_regime=macro_regime,
             active_session=sess,
             universe_scanned=int(sweep_summary.get("universe_scanned") or len(cands)),
             generated_at_utc=now.isoformat(),
             output_path=grand_ranking_out_path,
+            manifest_dir=output_path.parent if output_path is not None else None,
             top_n=max(15, int(top_k)),
         )
         manifest = {
@@ -7953,6 +7974,7 @@ def build_grand_market_ranking(
     generated_at_utc: str | None = None,
     output_path: Path | None = None,
     calibration_study_path: Path | None = None,
+    manifest_dir: Path | None = None,
     top_n: int = 25,
     max_disarmed_candidates: int = DEFAULT_MAX_DISARMED_CANDIDATES,
 ) -> dict[str, Any]:
@@ -8029,10 +8051,27 @@ def build_grand_market_ranking(
         )
         rev_stage = str(rev_conv["reversal_stage"])
         rev_dir = str(rev_conv["reversal_direction"])
+        mtf_mega = _resolve_mtf_mega_trend(
+            sym,
+            row,
+            mtf_sum,
+            (bars_map or {}).get(sym),
+            side=base_side,
+        )
         if rev_stage == "AT_DECISIVE_REVERSAL" and rev_dir in {"LONG", "SHORT"}:
             eff_side = "BUY" if rev_dir == "LONG" else "SELL"
+        elif mtf_mega["aligned"] and mtf_mega["direction"] in {"LONG", "SHORT"}:
+            eff_side = "BUY" if mtf_mega["direction"] == "LONG" else "SELL"
         else:
             eff_side = base_side
+        if eff_side != base_side:
+            mtf_mega = _resolve_mtf_mega_trend(
+                sym,
+                row,
+                mtf_sum,
+                (bars_map or {}).get(sym),
+                side=eff_side,
+            )
 
         dec_row = row | {
             "symbol": sym,
@@ -8043,6 +8082,7 @@ def build_grand_market_ranking(
             dec_row,
             mtf_sync=market_indicator_mtf_sync,
             side=eff_side,
+            manifest_dir=manifest_dir,
         )
         pb_stats, credibility, scarcity_penalized = _compute_scarcity_and_playback_stats(
             row,
@@ -8058,13 +8098,6 @@ def build_grand_market_ranking(
             chg=chg,
             thresholds=cal_thr,
             bars_seq=(bars_map or {}).get(sym),
-        )
-        mtf_mega = _resolve_mtf_mega_trend(
-            sym,
-            row,
-            mtf_sum,
-            (bars_map or {}).get(sym),
-            side=eff_side,
         )
         is_rocket = _is_early_momentum_rocket(
             row,

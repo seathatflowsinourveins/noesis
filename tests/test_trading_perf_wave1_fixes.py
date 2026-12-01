@@ -8,6 +8,7 @@ import json
 import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -436,3 +437,356 @@ def test_observe_systemd_unit_and_timer_bounds_and_risk_sha256() -> None:
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
     assert risk_digest == EXPECTED_RISK_SHA256
+
+
+def test_cbrs_playback_profile_not_dropped_and_mtf_short_side_not_flipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CBRS (960 pre-wall events, 5/5 MTF SHORT) must stay RICH and SELL with SHORT stop."""
+    now_utc = datetime(2026, 10, 15, 14, 35, tzinfo=UTC)
+    bars_start = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=25)
+
+    # 25 steadily declining 1m bars -> aligned SHORT MTF trend even if daily_change_pct > 0.
+    cbrs_bars = [
+        SimpleNamespace(
+            timestamp=bars_start + timedelta(minutes=i),
+            open=122.0 - i * 0.20,
+            high=122.1 - i * 0.20,
+            low=121.7 - i * 0.20,
+            close=121.8 - i * 0.20,
+            volume=20_000.0 * (4.0 if i == 24 else 1.0),
+        )
+        for i in range(25)
+    ]
+    cbrs_profile = {
+        "symbol": "CBRS",
+        "history_tier": "mid",
+        "session_count": 107,
+        "intervals_available_count": 5,
+        "scarcity_flag": False,
+        "scarcity_penalized": False,
+        "early_extreme_volume_win_1r": 0.4924,
+        "early_extreme_volume_events": 595,
+        "ignition_stop_survival_rate": 0.2672,
+        "climax_reverse_win_1r": 0.3671,
+        "climax_reverse_events": 365,
+        "max_bar_close_utc": "2026-10-15T23:58:00Z",
+    }
+
+    # 1. Direct build_grand_market_ranking check with raw per_symbol_profiles keys & 5/5 SHORT.
+    cbrs_row = {
+        "symbol": "CBRS",
+        "price": 117.0,
+        "daily_change_pct": 1.2,  # Positive gap vs prior close while intraday MTF is 5/5 SHORT!
+        "tod_rvol": 4.2,
+        "dollar_vol": 250_000_000.0,
+        "spread_bps": 3.0,
+        "symbol_quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        "mtf_mega_trend": {
+            "aligned": True,
+            "aligned_intervals_count": 5,
+            "total_intervals": 5,
+            "direction": "SHORT",
+        },
+    }
+    doc = scanner.build_grand_market_ranking(
+        [cbrs_row],
+        bars_map={"CBRS": cbrs_bars},
+        playback_by_symbol={"CBRS": cbrs_profile},
+        macro_regime=0,
+        active_session="RTH",
+        top_n=10,
+    )
+    assert doc["top_candidates"], "CBRS must not be buried or disarmed"
+    cbrs_out = doc["top_candidates"][0]
+    assert cbrs_out["symbol"] == "CBRS"
+    assert cbrs_out["side"] == "SELL"
+    assert cbrs_out["mtf_mega_trend"]["direction"] == "SHORT"
+    # SHORT Rule-612 stop MUST be ABOVE entry price!
+    prot = cbrs_out["lossless_protection"]
+    assert prot["initial_stop_px"] > prot["entry_px"]
+    # Playback scarcity must reflect 960 pre-wall events across 5/5 intervals (NEVER 0/0/0.0795).
+    pb = cbrs_out["playback_scarcity"]
+    assert pb["playback_events_n"] == 960
+    assert pb["mtf_intervals_available"] == 5
+    assert pb["scarcity_tier"] == "RICH"
+    assert pb["playback_confidence"] > 0.30
+    assert cbrs_out["auto_leverage_plan"]["blocked_reason"] != "SCARCE_PLAYBACK_HISTORY"
+
+    # 2. Verify ExtremeMoverScanner.scan() actually forwards playback_by_symbol to ranking!
+    captured_pb: dict[str, Any] = {}
+    orig_build = scanner.build_grand_market_ranking
+
+    def _spy_build(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_pb["playback_by_symbol"] = kwargs.get("playback_by_symbol")
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(scanner, "build_grand_market_ranking", _spy_build)
+    monkeypatch.setattr(
+        scanner,
+        "_load_persymbol_mtf_playback_lookup",
+        lambda _mdir=None: {"CBRS": {**cbrs_profile, "playback_event_count": 960}},
+    )
+    monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **_kw: ({}, {}))
+
+    def _snap(px: float, prev: float, dvol: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            latest_trade=SimpleNamespace(price=px),
+            latest_quote=SimpleNamespace(bid_price=px - 0.02, ask_price=px + 0.02),
+            daily_bar=SimpleNamespace(
+                open=prev, high=px + 0.2, low=px - 0.2, close=px, volume=dvol, vwap=px
+            ),
+            previous_daily_bar=SimpleNamespace(
+                close=prev, volume=dvol * 0.4, timestamp=now_utc - timedelta(days=1)
+            ),
+        )
+
+    snaps = {
+        "SPY": _snap(580.0, 579.0, 12_000_000.0),
+        "QQQ": _snap(500.0, 499.0, 10_000_000.0),
+        "SOXX": _snap(230.0, 229.0, 2_000_000.0),
+        "RSP": _snap(175.0, 174.8, 1_500_000.0),
+        "CBRS": _snap(117.0, 115.6, 4_000_000.0),
+    }
+
+    class _Screener:
+        def get_market_movers(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                gainers=[SimpleNamespace(symbol="CBRS", price=117.0, percent_change=1.21)],
+                losers=[],
+            )
+
+        def get_most_actives(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(
+                most_actives=[SimpleNamespace(symbol="CBRS", volume=4_000_000.0, trade_count=5000)]
+            )
+
+    class _Data:
+        def get_stock_snapshot(self, req: Any) -> dict[str, Any]:
+            return {s: snaps[s] for s in req.symbol_or_symbols if s in snaps}
+
+        def get_stock_bars(self, req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={s: cbrs_bars for s in req.symbol_or_symbols if s in snaps})
+
+        def get_stock_trades(self, _req: Any) -> SimpleNamespace:
+            return SimpleNamespace(data={})
+
+    class _Trading:
+        def _asset(self, s: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                symbol=s,
+                status="active",
+                tradable=True,
+                asset_class="us_equity",
+                exchange=SimpleNamespace(value="NASDAQ"),
+                shortable=True,
+                easy_to_borrow=True,
+            )
+
+        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
+            return [self._asset(s) for s in snaps]
+
+        def get_asset(self, sym: str) -> SimpleNamespace:
+            return self._asset(str(sym).upper())
+
+    sc = scanner.ExtremeMoverScanner(
+        screener_client=_Screener(),
+        data_client=_Data(),
+        trading_client=_Trading(),
+        pin_symbols=("CBRS",),
+        enable_sec_pit_catalysts=False,
+        universe_cache_path=tmp_path / "u.json",
+        split_cache_path=tmp_path / "s.json",
+        adv20_cache_path=tmp_path / "a.json",
+        multi_interval_manifest_path=tmp_path / "m.json",
+    )
+    sc.scan(
+        top_k=10, output_path=tmp_path / "live_whole_market_movers_manifest.json", now_utc=now_utc
+    )
+    assert isinstance(captured_pb.get("playback_by_symbol"), dict)
+    assert "CBRS" in captured_pb["playback_by_symbol"]
+
+
+def test_compounding_feedback_cbrs_markout_sample_size_side_scoping_and_probation_decay(
+    tmp_path: Path,
+) -> None:
+    """Fix CBRS 42-fills/8-markouts bug, -$6.25 live churn step-down, side-scoping & 7d decay."""
+    from tier0_sota.live import compounding_feedback as cf
+    from tier0_sota.live.paper_farm import ensure_tca_table, open_bounded_duckdb
+
+    manifests_dir = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    manifests_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+
+    def _seed(db_path: Path, rows: list[tuple[Any, ...]]) -> None:
+        with open_bounded_duckdb(db_path) as con:
+            ensure_tca_table(con)
+            con.executemany(
+                "INSERT INTO paper_tca_fills ("
+                "ts_utc, account, lane_id, broker_order_id, symbol, side, "
+                "order_qty, filled_qty, decision_price, arrival_price, fill_price, "
+                "delay_bps, execution_bps, implementation_shortfall_bps, "
+                "commission_usd, borrow_fee_usd, total_net_cost_bps, "
+                "session, protective_stop_mode, markout_60s_bps, execution_id"
+                ") VALUES ("
+                "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+
+    # 1. Exact CBRS reproduction: 21 1-share live LONG roundtrips totaling -$6.25 (42 fills),
+    # ONLY 2 entry fills + 6 SELL exit fills carry markout_60s_bps = -26.39 bps!
+    cbrs_live_rows: list[tuple[Any, ...]] = []
+    for i in range(21):
+        entry_mk = -26.39 if i < 2 else None
+        exit_mk = -26.39 if i < 6 else None
+        exit_px = 117.10 if i < 8 else 116.45  # 8 wins (+0.80) + 13 losses (-7.15) = -$6.35
+        cbrs_live_rows.append(
+            (
+                f"2026-12-01T10:{i:02d}:00+00:00",
+                "ALPACA_LIVE1",
+                "LV1_LOSSLESS_TRAIL",
+                f"cbrs-b-{i}",
+                "CBRS",
+                "BUY",
+                1.0,
+                1.0,
+                117.0,
+                117.0,
+                117.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                "PRE_MARKET",
+                "COLLARED_STOP_LIMIT_SUPERVISED",
+                entry_mk,
+                f"exec-cbrs-b-{i}",
+            )
+        )
+        cbrs_live_rows.append(
+            (
+                f"2026-12-01T10:{i:02d}:30+00:00",
+                "ALPACA_LIVE1",
+                "LV1_LOSSLESS_TRAIL",
+                f"cbrs-s-{i}",
+                "CBRS",
+                "SELL",
+                1.0,
+                1.0,
+                exit_px,
+                exit_px,
+                exit_px,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                "PRE_MARKET",
+                "COLLARED_STOP_LIMIT_SUPERVISED",
+                exit_mk,
+                f"exec-cbrs-s-{i}",
+            )
+        )
+    _seed(live_dir / "paper_lane_live1.duckdb", cbrs_live_rows)
+
+    # 2. Genuine directional paper bleeder (LONG-only losses -$1,500 on PA1).
+    bleed_paper_rows: list[tuple[Any, ...]] = []
+    for i in range(5):
+        bleed_paper_rows.append(
+            (
+                f"2026-12-01T14:{i:02d}:00+00:00",
+                "ALPACA_PA1",
+                "L1_ORB_BURST",
+                f"bld-b-{i}",
+                "BLEED",
+                "BUY",
+                100.0,
+                100.0,
+                50.0,
+                50.0,
+                50.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                "RTH",
+                "NATIVE_OTO_STOP",
+                -5.0,
+                f"exec-bld-b-{i}",
+            )
+        )
+        bleed_paper_rows.append(
+            (
+                f"2026-12-01T14:{i:02d}:30+00:00",
+                "ALPACA_PA1",
+                "L1_ORB_BURST",
+                f"bld-s-{i}",
+                "BLEED",
+                "SELL",
+                100.0,
+                100.0,
+                47.0,
+                47.0,
+                47.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                "RTH",
+                "NATIVE_STOP_EXIT",
+                -5.0,
+                f"exec-bld-s-{i}",
+            )
+        )
+    _seed(manifests_dir / "paper_lane_pa1.duckdb", bleed_paper_rows)
+
+    policy = cf.build_compounding_feedback_policy(manifests_dir, write_manifest=True)
+    validated = cf.CompoundingFeedbackPolicyV1.model_validate(policy)
+
+    # CBRS: NOT quarantined globally, NOT ADVERSE_MARKOUT_60S (only 2 entry markouts < 10!).
+    cbrs_rule = validated.symbol_rules["CBRS"]
+    assert cbrs_rule.markout_60s_entry_fills_count == 2
+    assert not any("ADVERSE_MARKOUT_60S" in r for r in cbrs_rule.reasons)
+    assert cbrs_rule.status == "STEPPED_DOWN"
+    assert any("MICRO_LIVE_CHURN_STEP_DOWN" in r for r in cbrs_rule.reasons)
+    # Opposite side (SHORT) on CBRS is completely unblocked (NEUTRAL 1.0x)!
+    cbrs_short_gate = cf.evaluate_symbol_feedback_gate(manifests_dir, "CBRS", side="SELL")
+    assert cbrs_short_gate["allowed"] is True
+    assert cbrs_short_gate["status"] == "NEUTRAL"
+    assert cbrs_short_gate["notional_multiplier"] == Decimal("1")
+
+    # BLEED: LONG is quarantined, SHORT is side-scoped NEUTRAL (allowed on non-quarantined lane!).
+    bleed_long = cf.evaluate_symbol_feedback_gate(manifests_dir, "BLEED", side="LONG")
+    assert bleed_long["allowed"] is False
+    assert bleed_long["status"] == "QUARANTINED"
+    bleed_short = cf.evaluate_symbol_feedback_gate(manifests_dir, "BLEED", side="SHORT")
+    assert bleed_short["allowed"] is True
+    assert bleed_short["status"] == "NEUTRAL"
+    # On quarantined lane PA1 itself, lane override still blocks fail-closed!
+    bleed_pa1_short = cf.evaluate_symbol_feedback_gate(
+        manifests_dir, "BLEED", lane_account="ALPACA_PA1", side="SHORT"
+    )
+    assert bleed_pa1_short["allowed"] is False
+    assert bleed_pa1_short["status"] == "QUARANTINED"
+
+    # 3. Rolling 7-day decay / probation recovery: after 8 days with no fresh bleed, BLEED decays
+    # from hard QUARANTINED (0.0x) to STEPPED_DOWN probation (0.35x).
+    decayed = cf.build_compounding_feedback_policy(
+        manifests_dir,
+        write_manifest=False,
+        now_utc=datetime(2026, 12, 9, 15, 0, tzinfo=UTC),
+        quarantine_decay_days=7,
+    )
+    decayed_bleed = decayed["symbol_rules"]["BLEED"]
+    assert decayed_bleed["status"] == "STEPPED_DOWN"
+    assert decayed_bleed["probation_active"] is True
+    assert decayed_bleed["notional_multiplier"] == 0.35
+    assert any("QUARANTINE_DECAY_PROBATION" in r for r in decayed_bleed["reasons"])
