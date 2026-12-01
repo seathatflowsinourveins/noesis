@@ -1,0 +1,754 @@
+{
+  "corpus_version": "tier0.stage_manifest_mutation_corpus.v1",
+  "valid": [
+    {
+      "id": "e2e_pending",
+      "description": "Pending E2E stage with 1-share scanner cap and sizing flags disabled",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": false,
+            "evidence": []
+          },
+          {
+            "id": "shared_sizer",
+            "requirement": "Fixture requirement for shared_sizer verification",
+            "passed": false,
+            "evidence": []
+          },
+          {
+            "id": "sim_e2e",
+            "requirement": "Fixture requirement for sim_e2e verification",
+            "passed": false,
+            "evidence": []
+          },
+          {
+            "id": "protection",
+            "requirement": "Fixture requirement for protection verification",
+            "passed": false,
+            "evidence": []
+          }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_completed_before_promotion",
+      "description": "E2E stage with all four exit checklist items passed using all four evidence kinds",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "test",
+                "ref": "tests/test_stage_manifest.py::test_scan_rows_carry_code_digest"
+              }
+            ]
+          },
+          {
+            "id": "shared_sizer",
+            "requirement": "Fixture requirement for shared_sizer verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "artifact",
+                "ref": "artifacts/shared_sizer_receipt.json",
+                "sha256": "c5f334493f9445e32777d9a1a20c4ad21ef40f4316e90a68aebd1e506a76d4e6"
+              }
+            ]
+          },
+          {
+            "id": "sim_e2e",
+            "requirement": "Fixture requirement for sim_e2e verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "mlflow_run",
+                "ref": "run-2026-10-15-prewall"
+              }
+            ]
+          },
+          {
+            "id": "protection",
+            "requirement": "Fixture requirement for protection verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "commit",
+                "ref": "b7ee85e5bdc470a42f95c66f7e530a603361b743"
+              }
+            ]
+          }
+        ],
+        "exit_checklist_passed": true
+      }
+    },
+    {
+      "id": "automatic_sizing_promoted",
+      "description": "Promoted AUTOMATIC_SIZING stage with null scanner cap, sizing flags enabled, and completed checklist",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "AUTOMATIC_SIZING",
+        "scanner_entry_max_qty": null,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "true",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "true"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "test",
+                "ref": "fixture::record"
+              }
+            ]
+          },
+          {
+            "id": "shared_sizer",
+            "requirement": "Fixture requirement for shared_sizer verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "test",
+                "ref": "fixture::shared_sizer"
+              }
+            ]
+          },
+          {
+            "id": "sim_e2e",
+            "requirement": "Fixture requirement for sim_e2e verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "test",
+                "ref": "fixture::sim_e2e"
+              }
+            ]
+          },
+          {
+            "id": "protection",
+            "requirement": "Fixture requirement for protection verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "artifact",
+                "ref": "fixture::protection.json",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+              }
+            ]
+          }
+        ],
+        "exit_checklist_passed": true
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "id": "missing_schema_version",
+      "description": "Required schema_version field omitted",
+      "document": {
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "wrong_schema_version",
+      "description": "Unsupported schema_version literal",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v2",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "wrong_adr",
+      "description": "Wrong ADR identifier literal",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0046",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "unknown_stage",
+      "description": "Stage outside E2E and AUTOMATIC_SIZING",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "FULL_AUTONOMOUS",
+        "scanner_entry_max_qty": null,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "extra_top_level_field",
+      "description": "Extra unknown top-level field rejected by extra=forbid",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false,
+        "unexpected": true
+      }
+    },
+    {
+      "id": "e2e_qty_null",
+      "description": "E2E stage requires scanner_entry_max_qty=1, not null",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": null,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_qty_two",
+      "description": "E2E stage rejects scanner_entry_max_qty=2",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 2,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_qty_string_strict",
+      "description": "Strict mode refuses string coercion for scanner_entry_max_qty",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": "1",
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_live_execution_enabled_true",
+      "description": "LIVE_EXECUTION_ENABLED=true is refused in stage manifest",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "true",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_dynamic_sizing_on",
+      "description": "E2E stage forbids dynamic confidence sizing flag enabled",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "true",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_missing_launch_flag",
+      "description": "Missing governed launch flag rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "e2e_non_boolean_flag_string",
+      "description": "Launch flag value outside true/false literal rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "on",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "automatic_sizing_requires_null_qty",
+      "description": "AUTOMATIC_SIZING stage rejects integer scanner_entry_max_qty=1",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "AUTOMATIC_SIZING",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "true",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "true"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::record" }] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::shared_sizer" }] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::sim_e2e" }] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::protection" }] }
+        ],
+        "exit_checklist_passed": true
+      }
+    },
+    {
+      "id": "automatic_sizing_incomplete_checklist",
+      "description": "AUTOMATIC_SIZING stage refused when exit checklist is incomplete",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "AUTOMATIC_SIZING",
+        "scanner_entry_max_qty": null,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "true",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "true"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::shared_sizer" }] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::sim_e2e" }] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": true, "evidence": [{ "kind": "test", "ref": "fixture::protection" }] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "checklist_summary_mismatch",
+      "description": "exit_checklist_passed=true disagrees with pending checklist items",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": true
+      }
+    },
+    {
+      "id": "checklist_missing_item",
+      "description": "Checklist missing protection item rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "checklist_reordered_items",
+      "description": "Checklist items out of canonical order rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "checklist_requirement_too_short",
+      "description": "Checklist requirement shorter than min_length=20 rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "too short", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "checklist_passed_without_evidence",
+      "description": "Passed checklist item with empty evidence list rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": true, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "evidence_artifact_missing_sha256",
+      "description": "Artifact evidence without sha256 rejected by validator",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": true,
+            "evidence": [{ "kind": "artifact", "ref": "artifacts/record.json" }]
+          },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "evidence_artifact_uppercase_sha256",
+      "description": "Artifact evidence with uppercase hex sha256 rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": true,
+            "evidence": [
+              {
+                "kind": "artifact",
+                "ref": "artifacts/record.json",
+                "sha256": "C5F334493F9445E32777D9A1A20C4AD21EF40F4316E90A68AEBD1E506A76D4E6"
+              }
+            ]
+          },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "evidence_ref_too_short",
+      "description": "Evidence ref shorter than min_length=3 rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": true,
+            "evidence": [{ "kind": "test", "ref": "ab" }]
+          },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "evidence_unknown_kind",
+      "description": "Evidence kind outside allowed literal values rejected",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          {
+            "id": "record",
+            "requirement": "Fixture requirement for record verification",
+            "passed": true,
+            "evidence": [{ "kind": "url", "ref": "https://example.invalid/proof" }]
+          },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": false
+      }
+    },
+    {
+      "id": "strict_bool_rejects_int",
+      "description": "Strict mode rejects integer 0 for exit_checklist_passed",
+      "document": {
+        "schema_version": "tier0.live_e2e_stage.v1",
+        "adr": "ADR-0045",
+        "stage": "E2E",
+        "scanner_entry_max_qty": 1,
+        "launch_flags": {
+          "LIVE_EXECUTION_ENABLED": "false",
+          "TIER0_LIVE_MICRO_1SHARE_ENABLED": "true",
+          "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED": "false",
+          "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED": "false"
+        },
+        "exit_checklist": [
+          { "id": "record", "requirement": "Fixture requirement for record verification", "passed": false, "evidence": [] },
+          { "id": "shared_sizer", "requirement": "Fixture requirement for shared_sizer verification", "passed": false, "evidence": [] },
+          { "id": "sim_e2e", "requirement": "Fixture requirement for sim_e2e verification", "passed": false, "evidence": [] },
+          { "id": "protection", "requirement": "Fixture requirement for protection verification", "passed": false, "evidence": [] }
+        ],
+        "exit_checklist_passed": 0
+      }
+    }
+  ]
+}
