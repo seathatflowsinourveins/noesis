@@ -874,6 +874,8 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
     fi
     ts_ip="${ts_ip:-127.0.0.1}"
     compose_up_wait() {
+      local max_attempts="${TIER0_PROD_SYNC_MAX_ATTEMPTS:-5}"
+      local retry_sleep="${TIER0_PROD_SYNC_RETRY_SLEEP:-10}"
       local attempt=1
       while true; do
         if TIER0_REPO_ROOT="$repo" \
@@ -885,11 +887,13 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
            docker compose -p docker -f "$repo/docker/compose.sota.yml" --profile alerting up -d --wait --wait-timeout 90 "$@"; then
           return 0
         fi
-        if [[ "$attempt" -ge 3 ]]; then
+        if [[ "$attempt" -ge "$max_attempts" ]]; then
           return 1
         fi
-        echo "[RETRY] docker compose up attempt ${attempt}/3 failed (e.g. WSL2 mirrored port release); retrying in 5s..." >&2
-        sleep 5
+        echo "[RETRY] docker compose up attempt ${attempt}/${max_attempts} failed (e.g. WSL2 mirrored port release); retrying in ${retry_sleep}s..." >&2
+        if [[ "$retry_sleep" -gt 0 ]]; then
+          sleep "$retry_sleep"
+        fi
         attempt=$((attempt + 1))
       done
     }
@@ -1901,6 +1905,152 @@ _pr-reviewdog:
 # Run tracked multi-runtime convergence & parity audit (retires off-repo Bash loop, ADR-0033 R5)
 convergence-audit *args:
     {{uv_run}} python scripts/run_multi_runtime_convergence.py {{args}}
+
+# Build & validate unified SOTA multi-runtime + GitHub automation tracking manifest (tier0.sota-multi-runtime-tracking.v1)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+sota-tracking-manifest *args:
+    {{uv_run}} python scripts/build_sota_tracking_manifest.py "$@"
+
+# Build & validate unified SOTA multi-runtime + GitHub automation tracking manifest (tier0.sota-multi-runtime-tracking.v1)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+sota-tracking-manifest *args:
+    $ErrorActionPreference = 'Stop'
+    {{uv_run}} python scripts/build_sota_tracking_manifest.py @args
+    exit $LASTEXITCODE
+
+# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra priority fast_mode (ADR-0033)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+omx-exec prompt effort="high" *args:
+    prompt="$1"
+    effort="$2"
+    shift 2
+    case "$effort" in
+      low|medium|high|xhigh) ;;
+      *)
+        echo "omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
+        exit 2
+        ;;
+    esac
+    prev_flag=""
+    for arg in "$@"; do
+      case "$arg" in
+        --dangerously-bypass-approvals-and-sandbox|--madmax|--madmax-spark|--yolo|*danger-full-access*)
+          echo "omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
+          exit 2
+          ;;
+        -m|--model|--model=*)
+          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+          exit 2
+          ;;
+        -m*)
+          echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+          exit 2
+          ;;
+      esac
+      if [[ "$prev_flag" == "-c" || "$prev_flag" == "--config" ]] && [[ "$arg" =~ ^model[[:space:]]*= ]]; then
+        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+        exit 2
+      fi
+      if [[ "$arg" =~ ^(-c|--config)=model[[:space:]]*= ]]; then
+        echo "omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'" >&2
+        exit 2
+      fi
+      prev_flag="$arg"
+    done
+    if ! command -v omx >/dev/null 2>&1; then
+      echo "omx-exec FAIL: omx CLI not found on PATH" >&2
+      exit 127
+    fi
+    if ! ss_out="$(ss -lntH 2>&1)"; then
+      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
+      echo "omx-exec FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      exit 1
+    fi
+    if grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"; then
+      echo "omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      exit 1
+    fi
+    export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
+    sandbox_args=()
+    has_sandbox=0
+    for arg in "$@"; do
+      case "$arg" in
+        --sandbox|-s|-s*|--sandbox=*) has_sandbox=1 ;;
+      esac
+    done
+    if [[ "$has_sandbox" -eq 0 ]]; then
+      sandbox_args=(--sandbox workspace-write)
+    fi
+    exec omx exec -c 'model="gpt-6.2-astra"' -c 'service_tier="priority"' -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
+
+# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra priority fast_mode (ADR-0033)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
+[windows]
+omx-exec prompt effort="high" *args:
+    $ErrorActionPreference = 'Stop'
+    $PSNativeCommandArgumentPassing = 'Standard'
+    if ($args.Count -lt 1) {
+        [Console]::Error.WriteLine('omx-exec FAIL: prompt is required')
+        exit 2
+    }
+    $prompt = [string]$args[0]
+    $effort = if ($args.Count -gt 1) { [string]$args[1] } else { 'high' }
+    if ($effort -notin @('low', 'medium', 'high', 'xhigh')) {
+        [Console]::Error.WriteLine("omx-exec FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)")
+        exit 2
+    }
+    $extraArgs = if ($args.Count -gt 2) { @($args[2..($args.Count - 1)]) } else { @() }
+    $prevFlag = ''
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -in @('--dangerously-bypass-approvals-and-sandbox', '--madmax', '--madmax-spark', '--yolo') -or $s -like '*danger-full-access*') {
+            [Console]::Error.WriteLine("omx-exec FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)")
+            exit 2
+        }
+        if ($s -in @('-m', '--model') -or $s -like '--model=*' -or ($s.StartsWith('-m') -and $s.Length -gt 2)) {
+            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
+            exit 2
+        }
+        if (($prevFlag -in @('-c', '--config') -and $s -match '^model\s*=') -or $s -match '^(-c|--config)=model\s*=') {
+            [Console]::Error.WriteLine("omx-exec FAIL: canonical model 'gpt-6.2-astra' cannot be overridden via '$arg'")
+            exit 2
+        }
+        $prevFlag = $s
+    }
+    $cmdInfo = Get-Command omx.exe -ErrorAction SilentlyContinue
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx.ps1 -ErrorAction SilentlyContinue }
+    if (-not $cmdInfo) { $cmdInfo = Get-Command omx -ErrorAction SilentlyContinue }
+    $cmdExt = if ($cmdInfo -and $cmdInfo.Source) { [IO.Path]::GetExtension($cmdInfo.Source).ToLowerInvariant() } else { '' }
+    if (-not $cmdInfo -or $cmdExt -in @('.cmd', '.bat') -or $cmdInfo.CommandType -notin @('Application', 'ExternalScript')) {
+        [Console]::Error.WriteLine("omx-exec FAIL: Refusing missing or cmd.exe shim launcher: $($cmdInfo.Source)")
+        exit 127
+    }
+    $badPorts = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' -and $_.LocalPort -in @(4001, 7496, 8798, 8796, 9223) })
+    if ($badPorts.Count -gt 0) {
+        [Console]::Error.WriteLine('omx-exec FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)')
+        exit 1
+    }
+    if (-not $env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES = '4' }
+    $hasSandbox = $false
+    foreach ($arg in $extraArgs) {
+        $s = [string]$arg
+        if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
+    }
+    $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
+    & $cmdInfo.Source exec -c 'model="gpt-6.2-astra"' -c 'service_tier="priority"' -c 'features.fast_mode=true' -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
+    exit $LASTEXITCODE
 
 # Launch a non-interactive OpenAI Codex ultrafast priority worker (ADR-0033)
 [positional-arguments]
@@ -3475,6 +3625,71 @@ open-agy-wsl:
 [unix]
 open-agy-wsl:
     setsid -f "$HOME/.local/bin/antigravity-desktop" /mnt/z/noesis </dev/null >/tmp/antigravity-wsl.log 2>&1
+
+# Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+[windows]
+open-orca-wsl *args:
+    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just open-orca-wsl {{args}}'; exit $LASTEXITCODE
+
+# Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+open-orca-wsl *args:
+    dry_run=0
+    for arg in "$@"; do
+      case "$arg" in
+        --dry-run) dry_run=1 ;;
+        *)
+          echo "open-orca-wsl FAIL: unknown argument '$arg' (expected: --dry-run)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    gui_profile="${ORCA_WSL_GUI_PROFILE:-$HOME/.config/orca-wsl-gui}"
+    serve_profile="$HOME/.config/orca"
+    if [[ "$(realpath -m "$gui_profile")" == "$(realpath -m "$serve_profile")" ]]; then
+      echo "open-orca-wsl FAIL: refusing shared headless orca-serve profile '$gui_profile'; must stay isolated from $serve_profile" >&2
+      exit 1
+    fi
+    orca_gui_bin="${ORCA_WSL_GUI_BIN:-/opt/Orca/orca-ide}"
+    resolved_bin="$(readlink -f "$orca_gui_bin" 2>/dev/null || printf '%s' "$orca_gui_bin")"
+    if [[ "$resolved_bin" == "/usr/bin/orca" ]]; then
+      echo "open-orca-wsl FAIL: refusing Linux GNOME screen reader $resolved_bin" >&2
+      exit 1
+    fi
+    if [[ ! -x "$orca_gui_bin" ]]; then
+      echo "open-orca-wsl FAIL: GUI binary is missing or not executable: $orca_gui_bin (set ORCA_WSL_GUI_BIN or install /opt/Orca/orca-ide)" >&2
+      exit 1
+    fi
+    if [[ "$dry_run" -eq 1 ]]; then
+      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768"
+      exit 0
+    fi
+    if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+      echo "open-orca-wsl FAIL: DISPLAY and WAYLAND_DISPLAY are unset; WSLg display required" >&2
+      exit 1
+    fi
+    mkdir -p "$gui_profile"
+    setsid env \
+      DISPLAY="${DISPLAY:-:0}" \
+      ORCA_USER_DATA_PATH="$gui_profile" \
+      GALLIUM_DRIVER=d3d12 \
+      MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
+      "$orca_gui_bin" \
+      --user-data-dir="$gui_profile" \
+      --ozone-platform=x11 \
+      --force-device-scale-factor=1.75 \
+      --use-gl=angle \
+      --use-angle=gl \
+      --ignore-gpu-blocklist </dev/null >/tmp/orca-wsl-gui.log 2>&1 &
+    gui_pid=$!
+    sleep 1
+    if ! kill -0 "$gui_pid" 2>/dev/null; then
+      echo "open-orca-wsl FAIL: Orca GUI exited immediately; inspect /tmp/orca-wsl-gui.log" >&2
+      exit 1
+    fi
+    echo "OPEN_ORCA_WSL_OK=1 pid=${gui_pid} profile=${gui_profile} serve=127.0.0.1:6768"
 
 # Run the five fast gates in parallel, then the selected tests.
 [parallel]

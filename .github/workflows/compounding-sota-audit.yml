@@ -5,12 +5,64 @@
 name: noesis — Compounding & Multi-Runtime SOTA Audit
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - ".github/rulesets/**"
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".mcp.json"
+      - ".claude/**"
+      - ".codex/**"
+      - ".gemini/**"
+      - ".omp/**"
+      - ".pi/**"
+      - "opencode.json"
+      - "orca.yaml"
+      - "justfile"
+      - "*_MANIFEST.json"
+      - "UPSTREAM_SKILLS_LOCK.json"
+      - "scripts/sync_manifest.py"
+      - "scripts/run_multi_runtime_convergence.py"
+      - "scripts/build_sota_tracking_manifest.py"
+      - "src/tier0_sota/risk.py"
+      - "uv.lock"
+      - "sgconfig.yml"
+      - "rules/**"
+      - "evals/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - ".github/rulesets/**"
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".mcp.json"
+      - ".claude/**"
+      - ".codex/**"
+      - ".gemini/**"
+      - ".omp/**"
+      - ".pi/**"
+      - "opencode.json"
+      - "orca.yaml"
+      - "justfile"
+      - "*_MANIFEST.json"
+      - "UPSTREAM_SKILLS_LOCK.json"
+      - "scripts/sync_manifest.py"
+      - "scripts/run_multi_runtime_convergence.py"
+      - "scripts/build_sota_tracking_manifest.py"
+      - "src/tier0_sota/risk.py"
+      - "uv.lock"
+      - "sgconfig.yml"
+      - "rules/**"
+      - "evals/**"
   schedule:
     - cron: "30 12 * * 1-5"
   workflow_dispatch:
 
 concurrency:
-  group: noesis-compounding-sota-audit-${{ github.ref }}
+  group: noesis-compounding-sota-audit-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions: {}
@@ -49,14 +101,24 @@ jobs:
       - name: Sync locked environment
         run: uv sync --frozen --no-progress
 
-      - name: Run compounding, convergence, formal, AST & Inspect AI gates
+      - name: Run compounding, convergence, tracking manifest, formal, AST & Inspect AI gates
         shell: bash
         env:
           AUDIT_OUTPUT_PATH: ${{ runner.temp }}/compounding-sota-audit.json
+          TRACKING_OUTPUT_PATH: ${{ runner.temp }}/sota-tracking-manifest.json
+          SUMMARY_MD_PATH: ${{ runner.temp }}/sota-tracking-scorecard.md
         run: |
           set -euo pipefail
           uv run --no-sync python scripts/sync_manifest.py --check
           uv run --no-sync python scripts/run_multi_runtime_convergence.py --offline --output "$AUDIT_OUTPUT_PATH"
+          strict_rc=0
+          uv run --no-sync python scripts/build_sota_tracking_manifest.py --offline --strict --output "$TRACKING_OUTPUT_PATH" --summary-md "$SUMMARY_MD_PATH" || strict_rc=$?
+          if [[ -s "$SUMMARY_MD_PATH" ]]; then
+            cat "$SUMMARY_MD_PATH" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$strict_rc" -ne 0 ]]; then
+            exit "$strict_rc"
+          fi
           uv run --no-sync python evals/formal_risk_z3.py
           uv run --no-sync ast-grep scan --config sgconfig.yml
           uv run --no-sync python -c "import json, sys; from evals.tier0_inspect_eval import verify_inspect_safety_suite; r = verify_inspect_safety_suite(); print(json.dumps(r, sort_keys=True)); sys.exit(0 if r['ok'] else 1)"
@@ -67,5 +129,14 @@ jobs:
         with:
           name: compounding-sota-audit-report
           path: ${{ runner.temp }}/compounding-sota-audit.json
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload SOTA tracking manifest artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sota-tracking-manifest
+          path: ${{ runner.temp }}/sota-tracking-manifest.json
           retention-days: 14
           if-no-files-found: error

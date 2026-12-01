@@ -73,6 +73,8 @@ just pr-ship "<title>" ["<body>"]              # fail-closed gh CLI PR create/re
 just stack-sync                                # git-spice 0.33.0 repo sync (refuses prod Z:\noesis)
 just stack-restack                             # git-spice 0.33.0 branch restack (refuses prod Z:\noesis)
 just stack-submit                              # git-spice 0.33.0 stacked-PR submit (refuses prod Z:\noesis)
+just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest
+just omx-exec "<prompt>" high                  # non-bypass OMX Codex gpt-6.2-astra priority fast_mode execution
 just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
 just pr-review-full                            # 6-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
 just orca-fleet-status                         # read-only Orca 1.4.281 fleet status (worktrees, runs, workers, automations, accounts)
@@ -90,6 +92,7 @@ just review-codex /tmp/review.md "<brief>"     # read-only Codex conformance rev
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
 just open-agy-wsl                              # launch WSL2 Linux AGY Desktop alongside Windows `just open-agy`
+just open-orca-wsl                             # launch isolated WSLg Orca IDE GUI (~/.config/orca-wsl-gui) paired to :6768
 prek run --all-files                           # upstream pre-commit hooks
 uv run --no-sync python scripts/sync_manifest.py --check
 pwsh -NoProfile -File scripts/check.ps1        # WSL2: bash scripts/check.sh
