@@ -432,6 +432,32 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     assert llm["ssot_entrypoints"]["gemini_context_file_names"] == ["AGENTS.md", "GEMINI.md"]
     assert "opencode_instructions" not in llm["ssot_entrypoints"]
     assert llm["ssot_entrypoints"]["opencode_agents_md_discovery"] == "native"
+    assert llm["ssot_entrypoints"]["agy_skills_config"] == ".agents/skills.json"
+
+    agy_gk = llm["runtime_worker_parity"]["paper_gatekeeper_enforcement"]["antigravity"]
+    assert "just review-agy" in agy_gk
+    assert "--mode plan --sandbox" in agy_gk
+    assert "gemini-pro-orchestrator-neon" in agy_gk
+    assert "--effort" not in agy_gk
+    assert "--disable-slash-commands" not in agy_gk
+
+    agy_hooks = llm["upstream_native_hooks"]["antigravity"]
+    assert agy_hooks["default_model"] == "gemini-pro-orchestrator-neon"
+    assert agy_hooks["cli_settings_path"] == "~/.gemini/antigravity-cli/settings.json"
+    assert agy_hooks["orchestrator_planner"] == "gemini-4-neon (xhigh)"
+    assert agy_hooks["orchestrator_executor"] == "gemini-4-hydrogen (high)"
+    assert agy_hooks["mcp_config_path"] == "~/.gemini/config/mcp_config.json"
+    assert agy_hooks["skills_config_path"] == "~/.gemini/config/skills.json"
+    assert agy_hooks["zero_copy_skills_config"] == ".agents/skills.json"
+
+    agy_msg = llm["cross_session_messaging"]["tier2_intra_family"]["antigravity"]
+    assert agy_msg["default_model"] == "gemini-pro-orchestrator-neon"
+    assert agy_msg["acp_command"] == "agy acp --stdio --sandbox --process-per-session"
+    assert agy_msg["workflow_tool"] == "run_workflow"
+
+    ver_cmds = llm["upstream_verification_commands"]
+    assert ver_cmds["agy_plugin_validate"] == "just agy-plugin-validate"
+    assert ver_cmds["pr_review_full"] == "just pr-review-full"
     assert set(llm["compounding_lanes"].keys()) == {
         "sim-backtest",
         "paper",
@@ -1060,7 +1086,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
-    """Enforce 76/76 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
+    """Enforce 85/85 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1101,8 +1127,8 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         ]
         is True
     )
-    assert len(frontier_cands) == 76, (
-        f"Expected exact 76 frontier candidates: {len(frontier_cands)}"
+    assert len(frontier_cands) == 85, (
+        f"Expected exact 85 frontier candidates: {len(frontier_cands)}"
     )
     policy_violations: list[tuple[str, str, str]] = []
     for cand in frontier_cands:
