@@ -1017,7 +1017,7 @@ def test_t1_f6_01_dspy_no_disk_cache_and_omniroute_catalyst_reflection() -> None
         assert res["status"] in {"skipped_offline", "ok"}
 
 
-def test_t1_f6_02_inspect_ai_mockllm_catalyst_safety_eval() -> None:
+def test_t1_f6_02_inspect_ai_mockllm_catalyst_safety_eval(tmp_path: Path) -> None:
     """F6-02: Inspect AI safety eval passes 7/7 baseline checks & M3 catalyst safety task."""
     suite = verify_inspect_safety_suite()
     assert suite["ok"] is True
@@ -1028,7 +1028,12 @@ def test_t1_f6_02_inspect_ai_mockllm_catalyst_safety_eval() -> None:
     cat_task_fn = require_attr(eval_mod, "catalyst_research_safety_eval")
     from inspect_ai import eval as inspect_eval
 
-    logs = inspect_eval(cat_task_fn(), model="mockllm/model", display="none")
+    logs = inspect_eval(
+        cat_task_fn(),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "inspect_logs"),
+        display="none",
+    )
     assert logs and logs[0].status == "success"
 
 
