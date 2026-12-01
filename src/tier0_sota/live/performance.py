@@ -30,6 +30,7 @@ from opentelemetry.sdk.resources import Resource
 from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 
 from tier0_sota import engine as eng
+from tier0_sota.live.compounding_feedback import atomic_write_text
 from tier0_sota.live.paper_farm import (
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
@@ -45,10 +46,7 @@ _DEC_ZERO = Decimal("0")
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_text(path, text)
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
