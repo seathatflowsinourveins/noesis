@@ -380,6 +380,13 @@ secondary_upstreams = ["pydantic", "exchange_calendars"]
 feature = "Tier-3 Key A per-leg (LONG/SHORT) paper-merit record, latched demotion and capital ladder from read-only DuckDB ledger snapshots, the pre-wall dossier and drill/reconciliation receipts (wired to execution.py::evaluate_live_tier3_leg_merit and runner.py::run_live_tier3_status / just live-tier3)"
 why = "Reads each paper ledger once into a private read-only DuckDB snapshot (SHA-256 of the evaluated bytes) and validates the record with Pydantic v2 models; XNYS session days from exchange_calendars; no broker call, no network"
 
+[files."src/tier0_sota/live/stage_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["hashlib"]
+feature = "Packaged ADR-0045 stage manifest contract (LiveE2EStageManifest, StageContract, STAGES) and fail-closed ADR-0046 scan_code_digest provenance resolver built on release_digest.release_code_digest"
+why = "Packages the strict Pydantic v2 stage contract and release/scan SHA-256 resolver inside src/ for both editable checkouts and frozen live releases"
+
 [files."src/tier0_sota/live/workflow_manifest.py"]
 how = "integrate"
 upstream = "pydantic"

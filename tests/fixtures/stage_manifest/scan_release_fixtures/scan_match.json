@@ -1,0 +1,32 @@
+{
+  "schema_version": "tier0.whole-market-movers.v2",
+  "generated_at_utc": "2026-10-15T13:35:00+00:00",
+  "scan_code_digest": "c5f334493f9445e32777d9a1a20c4ad21ef40f4316e90a68aebd1e506a76d4e6",
+  "market_data_feed": "sip",
+  "ranked_count": 2,
+  "entries": [
+    {
+      "rank": 1,
+      "symbol": "NVDA",
+      "score": 88.5,
+      "side": "BUY",
+      "session": "RTH",
+      "scan_code_digest": "c5f334493f9445e32777d9a1a20c4ad21ef40f4316e90a68aebd1e506a76d4e6"
+    },
+    {
+      "rank": 2,
+      "symbol": "TQQQ",
+      "score": 81.2,
+      "side": "BUY",
+      "session": "RTH",
+      "scan_code_digest": "c5f334493f9445e32777d9a1a20c4ad21ef40f4316e90a68aebd1e506a76d4e6"
+    }
+  ],
+  "early_stage_ignition_movers": [
+    {
+      "rank": 1,
+      "symbol": "NVDA",
+      "scan_code_digest": "c5f334493f9445e32777d9a1a20c4ad21ef40f4316e90a68aebd1e506a76d4e6"
+    }
+  ]
+}

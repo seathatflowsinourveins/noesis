@@ -3582,6 +3582,26 @@ def _extract_opportunity_confidence_from_row(
     mtf_raw = row.get("mtf_summary")
     mtf = mtf_raw if isinstance(mtf_raw, Mapping) else {}
     dvol = _extract_dollar_vol_decimal(row)
+    # Legacy ranks can contain JSON null for either count. Recover the split only
+    # from measured counts or from an exact total, never from the total alone.
+    n_ign = pb.get("n_ignition_events")
+    n_rec = pb.get("reconcile_events_n")
+    if n_ign is None:
+        n_ign = row.get("n_ignition_events")
+    if n_rec is None:
+        n_rec = row.get("n_reconcile_events")
+    total = pb.get("playback_events_n")
+    if total is not None:
+        if type(total) is not int or total < 0:
+            return None
+        if n_ign is None and total == 0:
+            n_ign = 0
+        if n_ign is None and type(n_rec) is int:
+            n_ign = total - n_rec
+        if n_rec is None and type(n_ign) is int:
+            n_rec = total - n_ign
+    posterior_hit = pb.get("shrunk_hit_1r_rate")
+    posterior_survival = pb.get("shrunk_rule612_survival_rate")
     # Supply every scoring input explicitly: schema defaults are not observations.
     # get(key, fallback) preserves observed zeros; invalid values hold rather than clamp.
     evidence = {
@@ -3599,12 +3619,14 @@ def _extract_opportunity_confidence_from_row(
             "mtf_intervals_available",
             mtf.get("intervals_available_count", row.get("intervals_available_count")),
         ),
-        "n_ignition_events": pb.get("n_ignition_events", row.get("n_ignition_events")),
-        "n_reconcile_events": pb.get("reconcile_events_n", row.get("n_reconcile_events")),
-        "ignition_1r_hit_rate": pb.get("shrunk_hit_1r_rate", row.get("ignition_1r_hit_rate")),
-        "ignition_stop_survival_rate": pb.get(
-            "shrunk_rule612_survival_rate", row.get("ignition_stop_survival_rate")
-        ),
+        "n_ignition_events": n_ign,
+        "n_reconcile_events": n_rec,
+        "ignition_1r_hit_rate": posterior_hit
+        if posterior_hit is not None
+        else row.get("ignition_1r_hit_rate"),
+        "ignition_stop_survival_rate": posterior_survival
+        if posterior_survival is not None
+        else row.get("ignition_stop_survival_rate"),
         "reconcile_reversal_hit_rate": pb.get(
             "shrunk_reconcile_hit_rate", row.get("reconcile_reversal_hit_rate")
         ),
@@ -3626,7 +3648,13 @@ def _extract_opportunity_confidence_from_row(
         inp = conviction.SymbolPlaybackQualityInput.model_validate(evidence)
     except ValidationError:
         return None
-    return conviction.evaluate_symbol_opportunity_confidence(inp)
+    if total is not None and inp.n_ignition_events + inp.n_reconcile_events != total:
+        return None
+    return conviction.evaluate_symbol_opportunity_confidence(
+        inp,
+        hit_1r_is_posterior=posterior_hit is not None,
+        survival_is_posterior=posterior_survival is not None,
+    )
 
 
 def _first_optional_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
