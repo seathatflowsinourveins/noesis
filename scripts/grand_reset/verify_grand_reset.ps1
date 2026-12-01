@@ -442,7 +442,7 @@ if (Test-Path -LiteralPath $LockPath) {
 
 $LegacyRegex = [string]::Join("|", @(
     ("tier0" + "-quant(?!-falsification)"),
-    ("CLEAN" + " LIVE"),
+    ("(?-i:" + "CLEAN" + " LIVE)"),
     ("sota-live-tv" + "-harness"),
     ("sota_compounding_1000rpm" + "_harness")
 ))

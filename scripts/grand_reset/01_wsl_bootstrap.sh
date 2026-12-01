@@ -60,7 +60,7 @@ NUMBA_NUM_THREADS=8
 TIER0_CATBOOST_THREAD_COUNT=8
 TIER0_LGBM_THREADS=8
 TIER0_DUCKDB_THREADS=8
-TRIVY_CACHE_DIR=/mnt/z/sota-cache/trivy
+TRIVY_CACHE_DIR=${HOME}/.cache/trivy
 BASH_ENV=/etc/profile.d/99-tier0-sota-runtime.sh
 EOF
 mv -f "$ENV_D_TMP" "$ENV_D_CONF"

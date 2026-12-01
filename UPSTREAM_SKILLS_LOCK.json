@@ -448,7 +448,7 @@
       "skill": "orca-cli",
       "origin": "ORCA_BUILTIN",
       "upstream_repo": "https://github.com/stablyai/orca",
-      "commit_sha": "9e9ceede7543f0cc0479a7b00508a9e4883b7f9b",
+      "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
       "source_rel_path": ".claude/skills/orca-cli/SKILL.md",
       "keywords": [
@@ -459,14 +459,14 @@
         "lane",
         "claude-code"
       ],
-      "skill_sha256": "84485364a5a7f17cf222223c25be2839d7501c9e7e92c51cf67c59dc11d0dd0b",
-      "dir_sha256": "b1d11ddfef23ac35abf49d045e3ce1b85cd38ae8c4c4999a7fdc5574615ef382"
+      "skill_sha256": "9aa54d4af8bb639986a385e3a20952012b66dfeb6519a4729e3964fc185ab2f2",
+      "dir_sha256": "9a46da8a54d69fd3f9f76b6f8c8b20bd43943a7ed80cce17f321921b64a1cde8"
     },
     {
       "skill": "orca-per-workspace-env",
       "origin": "UPSTREAM_VERBATIM",
       "upstream_repo": "https://github.com/stablyai/orca",
-      "commit_sha": "9e9ceede7543f0cc0479a7b00508a9e4883b7f9b",
+      "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
       "source_rel_path": "skills/orca-per-workspace-env/SKILL.md",
       "keywords": [
@@ -476,14 +476,14 @@
         "workspace",
         "lane"
       ],
-      "skill_sha256": "39c457ada06e320108516f97ea81a331e6bfa484bd7dccf4d025a7ca6bde99a4",
-      "dir_sha256": "eb85e7db72cd6f521603aa3572b9687d5d05ea9309af7ae8ae5369e13361c9b6"
+      "skill_sha256": "7b449975d16efe714c9a43c1f03e36ca616bf363c128fe381393b6b87c0c9dbe",
+      "dir_sha256": "441ad89427a09018d50e4ff23ff5321e94170ee5510e11b0b51c8814a5dd0018"
     },
     {
       "skill": "orchestration",
       "origin": "ORCA_BUILTIN",
       "upstream_repo": "https://github.com/stablyai/orca",
-      "commit_sha": "9e9ceede7543f0cc0479a7b00508a9e4883b7f9b",
+      "commit_sha": "6d1c1d05c733b7ba27685e586c5b0e9927803654",
       "license": "MIT",
       "source_rel_path": ".claude/skills/orchestration/SKILL.md",
       "keywords": [
@@ -494,8 +494,8 @@
         "multi-agent",
         "lane"
       ],
-      "skill_sha256": "0a781637d8c9c1dd9409b8ca6ea7eb8a83add577a1aacfb3b8146e442213be53",
-      "dir_sha256": "6f0d9334696384320cef2c1780eea61813250bb8e2760424d0f62439fb3dbe08"
+      "skill_sha256": "ce16ea779956800f0664027cae97ea1df14a75a912d3136c29027bae3c1e63a3",
+      "dir_sha256": "75b61d04ba1d04967beb35f90d0d14ceef0417ab06741674837bf20bce418adf"
     },
     {
       "skill": "parabolic-short-trade-planner",
@@ -823,5 +823,5 @@
       "dir_sha256": "29d4bd654fdc57679501bf73b2821abf4ce035c536054a3e8e90ed7ed38644c7"
     }
   ],
-  "lock_sha256": "206e733c32bf4fb5f448267adfc8054806a0b46e67b2fa0f878a5cfc94669c14"
+  "lock_sha256": "fb43cdd9c0e9a2e32f43f058049a7f6dc6487c255c8527405469d467533278fa"
 }
