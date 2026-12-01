@@ -2560,8 +2560,14 @@ class Guard:
             if self.child and getattr(self.child, "stop_price", None):
                 child_status = _enum_text(getattr(self.child, "status", ""))
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
-                    better = max if self.side == "LONG" else min
-                    self.stop = better(self.stop, Decimal(str(self.child.stop_price)))
+                    # Only a stop that still holds every whole share of the position just
+                    # read sets the exit: one that filled, or holds part of the shares,
+                    # leaves the rest at the guard's own stop (owner ruling, Item #75).
+                    if _stop_covers_position(
+                        self.child, raw_qty.to_integral_value(rounding=ROUND_FLOOR)
+                    ):
+                        better = max if self.side == "LONG" else min
+                        self.stop = better(self.stop, Decimal(str(self.child.stop_price)))
                 elif child_status in {"rejected", "canceled", "expired"}:
                     self.child = _find_open_broker_stop(broker, self.symbol, exit_side_str)
             return
