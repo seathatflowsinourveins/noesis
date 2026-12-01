@@ -927,11 +927,15 @@ def test_live_scanner_never_bypasses_tier3_via_historical_owner_adopted_lineage(
     assert status["live_execution_enabled"] is False
 
 
-def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_lanes(tmp_path):
+def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_lanes(
+    tmp_path, monkeypatch
+):
     from tests.test_live_tiers import FaultInjectingAlpacaSim, _crossed_native_stop_error
 
     from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
 
+    mono = 5_000.0
+    monkeypatch.setattr(execution.time, "monotonic", lambda: mono)
     sims = {acct: FaultInjectingAlpacaSim(session="OVERNIGHT") for acct in ALPACA_LANE_PROFILES}
     sim = sims["ALPACA_PA1"]
     sim.set_asset("SNDK", attributes=["overnight_tradable"])
@@ -946,28 +950,44 @@ def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_la
     guard.stop = D("89.94")
     assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
 
-    err = _crossed_native_stop_error()
-    # Refusal 1 + Refusal 2: sets native_stop_waiting_for_price & native_stop_crossed_price_backoff
-    for _ in range(2):
-        guard.native_stop_waiting_for_price = False
-        sim.fail_next("submit_order", err)
+    def refuse_attach(at_utc):
+        sim.fail_next("submit_order", _crossed_native_stop_error())
         assert execution.ensure_native_protective_stops(
-            farm, guards, session="OVERNIGHT", now_utc=now
+            farm, guards, session="OVERNIGHT", now_utc=at_utc
         ) == ["ALPACA_PA1:SNDK:STOP_AT_OR_THROUGH_BROKER_PRICE"]
-    assert guard.native_stop_waiting_for_price and guard.native_stop_crossed_price_backoff
 
-    def _audit(sess: str, at_utc: datetime = now):
+    def _audit(sess: str, at_utc: datetime):
         pos = {a: {p.symbol: p for p in s.get_all_positions()} for a, s in sims.items()}
         return execution.build_lossless_coverage_record(
             farm, guards, pos, session=sess, now_utc=at_utc, last_feed_trade={}
         )
 
-    rec_wait = _audit("OVERNIGHT")
+    refuse_attach(now)
+    assert guard.next_stop_attach_mono == 0.0
+    # The first eligible print makes the retry due even if a full grace period has elapsed.
+    grace = execution.CROSSED_STOP_RETRY_GRACE_SECS
+    mono += 2 * grace
+    now += timedelta(seconds=2 * grace)
+    assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
+    first_retry_due = mono
+    assert guard.next_stop_attach_mono == first_retry_due
+    assert _audit("OVERNIGHT", now)["entry_hold_positions"] == []
+    # Another fresh print cannot extend the grace for a missed retry.
+    mono += grace + 0.5
+    now += timedelta(seconds=grace + 0.5)
+    assert execution.drive_guard_price(guard, D("90.20"), "OVERNIGHT", trade_ts=now, now_utc=now)
+    assert guard.next_stop_attach_mono == first_retry_due
+    assert _audit("OVERNIGHT", now)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
+
+    refuse_attach(now)
+    assert guard.native_stop_waiting_for_price and guard.native_stop_crossed_price_backoff
+    rec_wait = _audit("OVERNIGHT", now)
     assert rec_wait["all_shares_protected"] is True
     assert rec_wait["unprotected_shares_count"] == 0
     assert rec_wait["entry_hold_positions"] == []
 
     # Live print clears native_stop_waiting_for_price while backoff holds off retry -> still no gap
+    mono += 1
     t1 = now + timedelta(seconds=1)
     assert execution.drive_guard_price(guard, D("90.25"), "OVERNIGHT", trade_ts=t1, now_utc=t1)
     assert not guard.native_stop_waiting_for_price
@@ -982,6 +1002,91 @@ def test_overnight_422_crossed_price_synthetic_protection_does_not_hold_other_la
     assert _audit("OVERNIGHT", t1)["entry_hold_positions"] == ["ALPACA_PA1:SNDK"]
     guard._reset_stop_attach_backoff()
     assert not guard.native_stop_crossed_price_backoff
+
+
+@pytest.mark.parametrize("cadence_secs", [2.0, 3.0])
+def test_overnight_422_refusal_loop_never_flaps_the_entry_hold(tmp_path, monkeypatch, cadence_secs):
+    """A refused-stop retry that is due but not yet sent must not hold entries for a cycle.
+
+    The stop-coverage reconcile audits coverage first and retries the attach after, every
+    2 s (3 s when the loop tick lands late). With a fresh print before each reconcile and the
+    broker refusing every retry (HTTP 422, stop at or through its validation price), the
+    position stays tick-supervised throughout and the entry hold must stay clear.
+    """
+    from tests.test_live_tiers import FaultInjectingAlpacaSim, _crossed_native_stop_error
+
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+
+    clock = {"mono": 5_000.0}
+    monkeypatch.setattr(execution.time, "monotonic", lambda: clock["mono"])
+    sims = {acct: FaultInjectingAlpacaSim(session="OVERNIGHT") for acct in ALPACA_LANE_PROFILES}
+    sim = sims["ALPACA_PA1"]
+    sim.set_asset("SNDK", attributes=["overnight_tradable"])
+    sim.open_position("SNDK", 2898, "89.84")
+    sim.set_price("SNDK", "90.20")
+    farm = PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    guards: dict[str, execution.Guard] = {}
+    start = datetime(2026, 11, 10, 6, 0, tzinfo=UTC)
+    (guard,) = execution.adopt_unmanaged_broker_positions(
+        farm, guards, session="OVERNIGHT", now_utc=start
+    )
+    guard.stop = D("89.94")
+    err = _crossed_native_stop_error()
+
+    def _print(at_utc, cycle):
+        assert execution.drive_guard_price(
+            guard, D("90.20") + D("0.01") * cycle, "OVERNIGHT", trade_ts=at_utc, now_utc=at_utc
+        )
+
+    def _held(at_utc, session="OVERNIGHT"):
+        pos = {a: {p.symbol: p for p in s.get_all_positions()} for a, s in sims.items()}
+        return execution.build_lossless_coverage_record(
+            farm, guards, pos, session=session, now_utc=at_utc, last_feed_trade={}
+        )["entry_hold_positions"]
+
+    def _retry(at_utc):
+        sim.fail_next("submit_order", err)
+        return execution.ensure_native_protective_stops(
+            farm, guards, session="OVERNIGHT", now_utc=at_utc
+        )
+
+    # The first attach is refused: from here on the stop is "refused, retry pending".
+    _print(start, 0)
+    assert _retry(start) == ["ALPACA_PA1:SNDK:STOP_AT_OR_THROUGH_BROKER_PRICE"]
+    assert guard.stop_attach_fault_count == 1
+
+    held_cycles: list[int] = []
+    cycles = 45
+    for cycle in range(1, cycles + 1):
+        clock["mono"] += cadence_secs
+        at_utc = start + timedelta(seconds=cadence_secs * cycle)
+        _print(at_utc, cycle)  # clears "waiting for a print" before the audit
+        if _held(at_utc):  # the audit of this reconcile
+            held_cycles.append(cycle)
+        _retry(at_utc)  # the attach retry of this reconcile, if it is due
+    assert held_cycles == []
+    # The retries really were sent and refused, with the backoff growing to its cap.
+    assert guard.stop_attach_fault_count >= 6
+    assert guard.native_stop_crossed_price_backoff is True
+    assert guard.child is None  # every attach was refused: no native stop rests at the broker
+
+    # Fail-closed boundaries. 1) The retry is overdue: the reconcile stopped sending it while
+    # prints keep the tick supervision alive.
+    at_utc = start + timedelta(seconds=cadence_secs * (cycles + 1))
+    clock["mono"] = guard.next_stop_attach_mono + execution.CROSSED_STOP_RETRY_GRACE_SECS
+    _print(at_utc, cycles + 1)
+    assert not guard.native_stop_waiting_for_price
+    assert _held(at_utc) == []
+    clock["mono"] += 0.5
+    assert _held(at_utc) == ["ALPACA_PA1:SNDK"]
+    # 2) RTH never excuses a missing native stop, even with the retry pending.
+    guard.next_stop_attach_mono = clock["mono"] + 60.0
+    assert _held(at_utc) == []
+    assert _held(at_utc, session="RTH") == ["ALPACA_PA1:SNDK"]
+    # 3) The tick supervision went stale: nothing protects the position, pending retry or not.
+    clock["mono"] = guard.last_price_mono + execution.SYNTHETIC_PRICE_AGE_MAX_SECS + 0.5
+    guard.next_stop_attach_mono = clock["mono"] + 60.0
+    assert _held(at_utc) == ["ALPACA_PA1:SNDK"]
 
 
 def test_adverse_below_entry_cut_triggers_before_initial_stop_with_confirmation(tmp_path):
