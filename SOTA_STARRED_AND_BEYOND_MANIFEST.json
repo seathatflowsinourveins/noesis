@@ -2195,8 +2195,8 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "37/37 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "40/40 (100%: 36 accepted + 4 superseded)",
+      "accepted_adrs_verified_2026_11_28": "38/38 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "42/42 (100%: 38 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
@@ -2363,5 +2363,39 @@
     "zero_tou_scrapers": true,
     "zero_custom_html_js": true,
     "semi_auto_confirmed": false
+  },
+  "adr0043_catalyst_intelligence": {
+    "verified_date": "2026-11-30",
+    "authoritative_adr": "ADR-0043",
+    "schedule_schema_version": "tier0.finos-catalyst-schedule.v1",
+    "catalyst_categories_count": 6,
+    "catalyst_categories": [
+      "IPO_SCHEDULE",
+      "SEC_FILING",
+      "FDA_CATALYST",
+      "MACRO_INCENTIVE",
+      "NON_MARKET_INCENTIVE",
+      "EARNINGS_PEAD"
+    ],
+    "openbb_catalyst_widgets_count": 5,
+    "openbb_catalyst_widgets": [
+      "tier0_catalyst_timeline_lwc",
+      "tier0_catalyst_schedule",
+      "tier0_catalyst_incentive_factors",
+      "tier0_catalyst_research_insights",
+      "tier0_catalyst_grafana_iframe"
+    ],
+    "finos_plugin_id": "catalyst-schedule",
+    "finos_plugin_version": "1.0.0",
+    "lightweight_charts_api_version": "5",
+    "grafana_dashboard": "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
+    "prometheus_metrics": [
+      "tier0_catalyst_events_total",
+      "tier0_catalyst_feed_staleness_seconds",
+      "tier0_catalyst_incentive_leverage_cap"
+    ],
+    "zero_custom_html_js_in_noesis": true,
+    "paper_only": true,
+    "live_execution_enabled": false
   }
 }

@@ -664,8 +664,9 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
     assert dqs.active_positions_foundation_distribution["TIER_1_MEGA_FLAGSHIP_LIQUID"] == 1
     assert dqs.active_positions_foundation_distribution["TIER_2_MID_INSTITUTIONAL_LIQUID"] == 1
 
-    # Definitions keeps exact 13 assets and includes be_plus_fee_bps_by_session
-    assert len(list(defs.resolve_asset_graph().get_all_asset_keys())) == 13
+    # Definitions keeps exact 14 assets (13 baseline + ADR-0043 catalyst_schedule_asset)
+    # and includes be_plus_fee_bps_by_session
+    assert len(list(defs.resolve_asset_graph().get_all_asset_keys())) == 14
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
     cal_rep = sim_vs_paper_parity_reconciliation()
     assert isinstance(cal_rep, dict)

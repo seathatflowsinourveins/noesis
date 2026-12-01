@@ -31,9 +31,11 @@ One-command CI gates ([`scripts/check.ps1`](scripts/check.ps1), [`scripts/check.
 
 ## Documentation & Living Evolvable ADRs
 
+- [`docs/AGENT_HARNESS_RUNBOOK.md`](docs/AGENT_HARNESS_RUNBOOK.md) — Canonical detailed operational reference across all 8 supported runtimes, 5 foundation pillars, 4 compounding lanes, and upstream verification commands.
 - [`docs/ARCHITECTURE_LAYER_MANIFEST.md`](docs/ARCHITECTURE_LAYER_MANIFEST.md) — Active `L0`–`L10` layers + `L11`–`L15` earned-trigger frontier, SPDX OSI License Firewall, Mermaid topology, and `15/15` portals + `OmniRoute :20128`.
 - [`docs/COMPOUNDING_SELF_REFLECTION_LOOP.md`](docs/COMPOUNDING_SELF_REFLECTION_LOOP.md) — Upstream Dual-Flywheel strategy & harness self-reflection loop (`NautilusTrader v2` + `Optuna` + `MLflow 3` + `Inspect AI` + `DSPy` + `Dagster` + `XERJ`).
-- [`docs/POST_RESTART_RESUME_PLAYBOOK.md`](docs/POST_RESTART_RESUME_PLAYBOOK.md) — Logon auto-resume, OmniRoute + Orca multi-account OAuth routing, and one-command workstation recovery.
+- [`docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md`](docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md) — Multi-timeframe extreme-mover early-second entry (`1s..1D`), Algo Trader Plus `10k` RPM sync, PIT quality/confidence auto-leverage, lossless trailing, and TV watchlist ranking ([`ADR-0042`](docs/adr/ADR-0042.md)).
+- [`docs/POST_RESTART_RESUME_PLAYBOOK.md`](docs/POST_RESTART_RESUME_PLAYBOOK.md) — Logon auto-resume, OmniRoute + Orca multi-account OAuth routing, canonical `15/15` + `3` extended portals table, and one-command workstation recovery.
 - [`docs/adr/CATALOG.md`](docs/adr/CATALOG.md) & [`zensical.toml`](zensical.toml) — Living, evolvable MADR 4.0 ADRs (`ADR-0001+`) rendered via Zensical (`:8010`).
 - [`docs/CLEAN_ECOSYSTEM_MANIFEST.md`](docs/CLEAN_ECOSYSTEM_MANIFEST.md), [`docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md`](docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md), & [`docs/TV_AUTOMATION_PLAYBOOK.md`](docs/TV_AUTOMATION_PLAYBOOK.md).
 

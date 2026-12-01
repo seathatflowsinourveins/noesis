@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 41,
+    "total_adrs": 42,
     "counts_by_status": {
-      "accepted": 37,
+      "accepted": 38,
       "superseded": 4
     },
     "supersession_edges": [
@@ -234,7 +234,8 @@
         "ADR-0027",
         "ADR-0028",
         "ADR-0035",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0043"
       ],
       "L10": [
         "ADR-0001",
@@ -250,6 +251,7 @@
         "ADR-0038",
         "ADR-0039",
         "ADR-0042",
+        "ADR-0043",
         "ADR-0045"
       ],
       "L11": [
@@ -340,6 +342,7 @@
         "ADR-0040",
         "ADR-0041",
         "ADR-0042",
+        "ADR-0043",
         "ADR-0045"
       ],
       "L5": [
@@ -361,6 +364,7 @@
         "ADR-0040",
         "ADR-0041",
         "ADR-0042",
+        "ADR-0043",
         "ADR-0045"
       ],
       "L6": [
@@ -379,7 +383,8 @@
         "ADR-0028",
         "ADR-0034",
         "ADR-0039",
-        "ADR-0042"
+        "ADR-0042",
+        "ADR-0043"
       ],
       "L7": [
         "ADR-0001",
@@ -395,7 +400,8 @@
         "ADR-0028",
         "ADR-0029",
         "ADR-0032",
-        "ADR-0033"
+        "ADR-0033",
+        "ADR-0043"
       ],
       "L8": [
         "ADR-0001",
@@ -403,7 +409,8 @@
         "ADR-0018",
         "ADR-0024",
         "ADR-0025",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0043"
       ],
       "L9": [
         "ADR-0001",
@@ -420,12 +427,13 @@
         "ADR-0032",
         "ADR-0033",
         "ADR-0034",
-        "ADR-0041"
+        "ADR-0041",
+        "ADR-0043"
       ]
     },
-    "fitness_bound_accepted_ratio": "37/37",
+    "fitness_bound_accepted_ratio": "38/38",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "8cd43b6735a9ea3d63addbfba98a584e10883afb2139828b9ffe20c9683ef22d"
+    "corpus_sha256": "4fa6ac788a9aa1743f2ab622d70af728b3b90f541dd6793d1d09cd9e1bb010f6"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -435,7 +443,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "22/22",
+    "src_files_mapped_ratio": "25/25",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -518,6 +526,8 @@
         "clickhouse-local-server"
       ],
       "repo_artifacts": [
+        "src/tier0_sota/catalysts.py",
+        "src/tier0_sota/catalyst_feeds.py",
         "src/tier0_sota/discovery.py",
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py"
@@ -673,6 +683,7 @@
         "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
         "docs/POST_RESTART_RESUME_PLAYBOOK.md",
         "docs/TV_AUTOMATION_PLAYBOOK.md",
+        "docs/catalyst_schedule.md",
         "docker/compose.sota.yml",
         "docker/otel-collector-config.yaml",
         "docker/prometheus.yml",
@@ -682,6 +693,7 @@
         "docker/workspace.yaml",
         "docker/grafana/dashboards/tier0-workstation-telemetry.json",
         "docker/grafana/dashboards/tier0-order-presets-momentum.json",
+        "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
         "docs/adr/ADR-0001.md",
         "docs/adr/ADR-0002.md",
         "docs/adr/ADR-0003.md",
@@ -722,6 +734,7 @@
         "docs/adr/ADR-0040.md",
         "docs/adr/ADR-0041.md",
         "docs/adr/ADR-0042.md",
+        "docs/adr/ADR-0043.md",
         "docs/adr/ADR-0045.md"
       ]
     },
@@ -770,6 +783,7 @@
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
+        ".github/workflows/pr-auto-update.yml",
         ".github/dependabot.yml",
         ".github/CODEOWNERS",
         ".github/pull_request_template.md",
@@ -798,6 +812,11 @@
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_mtf_volume_auto_leverage.py",
         "tests/test_adr0040_real_order_e2e.py",
+        "tests/test_catalyst_contracts.py",
+        "tests/test_catalyst_schedule.py",
+        "tests/test_catalyst_multi_model_rag.py",
+        "tests/test_catalyst_auto_leverage_coordination.py",
+        "tests/test_catalyst_dashboard_contracts.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
         "scripts/run_adr0040_real_order_e2e.py"
@@ -819,6 +838,8 @@
         "evals/__init__.py",
         "evals/dspy_self_reflect.py",
         "evals/tier0_inspect_eval.py",
+        "evals/catalyst_research_eval.py",
+        "src/tier0_sota/catalyst_research.py",
         "pyproject.toml",
         "upstream-map.toml",
         "SOTA_STARRED_AND_BEYOND_MANIFEST.json"
@@ -843,6 +864,7 @@
         "revanthpobala/pinescript-vscode-extension"
       ],
       "repo_artifacts": [
+        "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
         "LLM_HARNESS_MANIFEST.json",
@@ -945,6 +967,7 @@
     "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
     "sota_tracking_manifest": "scripts/build_sota_tracking_manifest.py",
     "compounding_sota_audit_workflow": ".github/workflows/compounding-sota-audit.yml",
+    "pr_auto_update_workflow": ".github/workflows/pr-auto-update.yml",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -966,7 +989,8 @@
     "post_restart_resume_playbook": "docs/POST_RESTART_RESUME_PLAYBOOK.md",
     "compounding_reflection": "scripts/run_compounding_reflection.py",
     "compounding_reflection_doc": "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
-    "dspy_self_reflect": "evals/dspy_self_reflect.py"
+    "dspy_self_reflect": "evals/dspy_self_reflect.py",
+    "catalyst_research_eval": "evals/catalyst_research_eval.py"
   },
   "repository_files": [
     ".agents/skills.json",
@@ -1017,6 +1041,7 @@
     ".github/workflows/dependency-review.yml",
     ".github/workflows/docs.yml",
     ".github/workflows/multi-model-sota.yml",
+    ".github/workflows/pr-auto-update.yml",
     ".github/workflows/release.yml",
     ".github/workflows/security.yml",
     ".gitignore",
@@ -1060,6 +1085,7 @@
     "docker/grafana/dashboards/tier0-sim-backtest-control-center.json",
     "docker/grafana/dashboards/tier0-sota-observability.json",
     "docker/grafana/dashboards/tier0-workstation-telemetry.json",
+    "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
     "docker/grafana/provisioning/dashboards/provider.yml",
     "docker/grafana/provisioning/datasources/loki.yml",
     "docker/grafana/provisioning/datasources/prometheus.yml",
@@ -1137,10 +1163,13 @@
     "docs/adr/ADR-0040.md",
     "docs/adr/ADR-0041.md",
     "docs/adr/ADR-0042.md",
+    "docs/adr/ADR-0043.md",
     "docs/adr/ADR-0045.md",
     "docs/adr/CATALOG.md",
+    "docs/catalyst_schedule.md",
     "docs/index.md",
     "evals/__init__.py",
+    "evals/catalyst_research_eval.py",
     "evals/dspy_self_reflect.py",
     "evals/formal_risk_z3.py",
     "evals/prewall_h109_multifeed_prereg.json",
@@ -1224,6 +1253,9 @@
     "scripts/tv_console.sh",
     "sgconfig.yml",
     "src/tier0_sota/__init__.py",
+    "src/tier0_sota/catalyst_feeds.py",
+    "src/tier0_sota/catalyst_research.py",
+    "src/tier0_sota/catalysts.py",
     "src/tier0_sota/conviction.py",
     "src/tier0_sota/definitions.py",
     "src/tier0_sota/discovery.py",
@@ -1248,6 +1280,16 @@
     "src/tier0_sota/tv/tickets.py",
     "tests/alpaca_sim.py",
     "tests/conftest.py",
+    "tests/e2e_catalyst/__init__.py",
+    "tests/e2e_catalyst/_impl_loader.py",
+    "tests/e2e_catalyst/conftest.py",
+    "tests/e2e_catalyst/fixtures/__init__.py",
+    "tests/e2e_catalyst/fixtures/judge_rubrics.py",
+    "tests/e2e_catalyst/fixtures/pit_catalyst_universe.py",
+    "tests/e2e_catalyst/test_tier1_happy_path.py",
+    "tests/e2e_catalyst/test_tier2_boundaries.py",
+    "tests/e2e_catalyst/test_tier3_pairwise.py",
+    "tests/e2e_catalyst/test_tier4_scenarios.py",
     "tests/e2e_extreme_mover/_helpers.py",
     "tests/e2e_extreme_mover/conftest.py",
     "tests/e2e_extreme_mover/test_tier1_feature_coverage.py",
@@ -1263,6 +1305,12 @@
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
+    "tests/test_catalyst_auto_leverage_coordination.py",
+    "tests/test_catalyst_contracts.py",
+    "tests/test_catalyst_dashboard_contracts.py",
+    "tests/test_catalyst_multi_model_rag.py",
+    "tests/test_catalyst_schedule.py",
+    "tests/test_claude_model_tiering.py",
     "tests/test_closed_loop_compounding_feedback.py",
     "tests/test_compounding_loop_convergence.py",
     "tests/test_conviction_leverage.py",

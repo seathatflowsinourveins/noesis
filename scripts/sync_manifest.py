@@ -91,6 +91,8 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "scripts/remote/noesis_remote_doctor.sh",
     ],
     "L1": [
+        "src/tier0_sota/catalysts.py",
+        "src/tier0_sota/catalyst_feeds.py",
         "src/tier0_sota/discovery.py",
         "src/tier0_sota/live/paper_farm.py",
         "src/tier0_sota/live/performance.py",
@@ -136,6 +138,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
         "docs/POST_RESTART_RESUME_PLAYBOOK.md",
         "docs/TV_AUTOMATION_PLAYBOOK.md",
+        "docs/catalyst_schedule.md",
         "docker/compose.sota.yml",
         "docker/otel-collector-config.yaml",
         "docker/prometheus.yml",
@@ -145,6 +148,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "docker/workspace.yaml",
         "docker/grafana/dashboards/tier0-workstation-telemetry.json",
         "docker/grafana/dashboards/tier0-order-presets-momentum.json",
+        "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
     ],
     "L7": [
         ".github/workflows/ci.yml",
@@ -155,6 +159,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         ".github/workflows/compounding-sota-audit.yml",
         ".github/workflows/dependabot-auto-merge.yml",
         ".github/workflows/dependency-review.yml",
+        ".github/workflows/pr-auto-update.yml",
         ".github/dependabot.yml",
         ".github/CODEOWNERS",
         ".github/pull_request_template.md",
@@ -183,6 +188,11 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "tests/test_margin_pyramid_convergence.py",
         "tests/test_mtf_volume_auto_leverage.py",
         "tests/test_adr0040_real_order_e2e.py",
+        "tests/test_catalyst_contracts.py",
+        "tests/test_catalyst_schedule.py",
+        "tests/test_catalyst_multi_model_rag.py",
+        "tests/test_catalyst_auto_leverage_coordination.py",
+        "tests/test_catalyst_dashboard_contracts.py",
         "scripts/run_compounding_reflection.py",
         "scripts/run_stage4_drills.py",
         "scripts/run_adr0040_real_order_e2e.py",
@@ -191,11 +201,14 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "evals/__init__.py",
         "evals/dspy_self_reflect.py",
         "evals/tier0_inspect_eval.py",
+        "evals/catalyst_research_eval.py",
+        "src/tier0_sota/catalyst_research.py",
         "pyproject.toml",
         "upstream-map.toml",
         "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     ],
     "L9": [
+        "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
         "LLM_HARNESS_MANIFEST.json",
@@ -272,6 +285,7 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "multi_runtime_convergence": "scripts/run_multi_runtime_convergence.py",
     "sota_tracking_manifest": "scripts/build_sota_tracking_manifest.py",
     "compounding_sota_audit_workflow": ".github/workflows/compounding-sota-audit.yml",
+    "pr_auto_update_workflow": ".github/workflows/pr-auto-update.yml",
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
@@ -294,6 +308,7 @@ ENTRYPOINT_CANDIDATES: dict[str, str] = {
     "compounding_reflection": "scripts/run_compounding_reflection.py",
     "compounding_reflection_doc": "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
     "dspy_self_reflect": "evals/dspy_self_reflect.py",
+    "catalyst_research_eval": "evals/catalyst_research_eval.py",
 }
 
 _UPSTREAM_QUALITY_EVAL_REPOS = frozenset(
@@ -2805,6 +2820,7 @@ def build_llm_harness_manifest(
                 "claude_code": {
                     "version": "2.1.333",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
+                    "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
                     "omc_team_cli": "omc team",
