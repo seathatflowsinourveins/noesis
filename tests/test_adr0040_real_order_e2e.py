@@ -231,7 +231,7 @@ def test_scanner_playback_lookup_enrichment_and_route_situations_opportunity_lev
         market_indicator_mtf_sync={"mtf_sync_state": "SYNCHRONIZED_BULL", "macro_regime": 1},
         now_s=now_utc.timestamp(),
     )
-    assert plan is not None
+    assert isinstance(plan, pf.PaperLaneEntryPlan)
     assert plan.opportunity_leverage is not None
     assert plan.opportunity_leverage.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
     assert plan.opportunity_leverage.unprotected_shares_count == 0

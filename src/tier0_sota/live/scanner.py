@@ -2742,7 +2742,7 @@ def classify_symbol_liquidity_quality(
             lane_account=eff_lane,
             policy_override=policy_override,
         )
-        if gate.get("policy_present") and not gate.get("allowed", True):
+        if gate.get("allowed") is not True:
             return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
     px = _safe_finite(
         next(
@@ -3069,7 +3069,7 @@ def evaluate_decisive_moment_and_quality(
         lane_account=eff_lane,
         policy_override=policy_override,
     )
-    if feedback_gate.get("policy_present") and not feedback_gate.get("allowed", True):
+    if feedback_gate.get("allowed") is not True:
         disarm_reasons.append("COMPOUNDING_BLEED_QUARANTINE")
 
     hard_disarm = bool(disarm_reasons)

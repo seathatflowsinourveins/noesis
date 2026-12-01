@@ -554,7 +554,7 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
         macro_regime=1,
         session="PRE_MARKET",
     )
-    assert plan is not None
+    assert isinstance(plan, pf.PaperLaneEntryPlan)
     assert plan.decisive_confidence_score is not None
     assert plan.confidence_tier == "DECISIVE_TIER_S"
     assert plan.symbol_quality_tier == "TIER_1_MEGA_FLAGSHIP_LIQUID"
@@ -2348,7 +2348,7 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
         session="RTH",
         now_s=sim_time.timestamp(),
     )
-    assert reto_plan is not None
+    assert isinstance(reto_plan, pf.PaperLaneEntryPlan)
     assert reto_plan.account == "ALPACA_PA1"
     assert reto_plan.lane_id == "L1_ORB_BURST"
     assert reto_plan.symbol_quality_tier == pf._QUALITY_TIER_3
@@ -2387,7 +2387,7 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
         session="RTH",
         now_s=sim_time.timestamp(),
     )
-    assert meta_plan is not None
+    assert isinstance(meta_plan, pf.PaperLaneEntryPlan)
     assert meta_plan.account == "ALPACA_PA2"
     assert meta_plan.lane_id == "L2_STRUCTURAL_TREND"
     assert meta_plan.symbol_quality_tier == pf._QUALITY_TIER_1
