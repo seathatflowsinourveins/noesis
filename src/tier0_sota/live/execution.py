@@ -59,6 +59,7 @@ from tier0_sota.live.paper_farm import (
     CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX,
     IBKR_PAPER_ACCOUNT,
     INVERSE_HEDGE_SYMBOLS,
+    LIVE_ENTRY_REPEG_SECS,
     MICRO_LIVE_MAX_QTY,
     MICRO_LIVE_ORIGIN_PREFIX,
     RTH_ENTRY_COLLAR_PCT,
@@ -218,48 +219,30 @@ def _merge_scanner_candidate_rows(
     return rows
 
 
-def _sync_lane_ratelimit_from_telemetry(
-    lane: AlpacaPaperLane,
-    evidence_dir: Path,
-    *,
-    max_age_secs: float = 120.0,
-) -> None:
-    """Fallback refresh of observed broker rate-limit headers from fresh Tier-1 telemetry."""
-    if lane.environment != "LIVE":
-        return
-    if (
-        lane.observed_broker_ratelimit_updated_mono > 0.0
-        and (time.monotonic() - lane.observed_broker_ratelimit_updated_mono) < 60.0
-    ):
-        return
-    t1_path = evidence_dir / "live_account_tier1_telemetry_manifest.json"
-    if not t1_path.is_file():
-        return
+def _report_tier1_ratelimit(evidence_dir: Path, now: datetime) -> dict[str, Any] | None:
+    """Unattributed Tier-1 headers are display-only; never write them into a lane."""
+    filename = "live_account_tier1_telemetry_manifest.json"
+    doc = _read_json_mapping(evidence_dir / filename)
+    if not doc:
+        return None
     try:
-        doc = json.loads(t1_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return
-    if not isinstance(doc, Mapping):
-        return
-    gen_raw = doc.get("generated_at_utc")
-    if isinstance(gen_raw, str) and gen_raw.strip():
-        try:
-            gen_dt = datetime.fromisoformat(gen_raw)
-            if gen_dt.tzinfo is None:
-                gen_dt = gen_dt.replace(tzinfo=UTC)
-            age_s = (datetime.now(UTC) - gen_dt).total_seconds()
-            if age_s < -60.0 or age_s > max_age_secs:
-                return
-        except ValueError:
-            return
+        stamp = datetime.fromisoformat(doc["generated_at_utc"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=UTC)
+    if not -60 <= (now - stamp).total_seconds() <= 120:
+        return None
     rb = doc.get("rate_budget")
-    rb_map: Mapping[str, Any] = rb if isinstance(rb, Mapping) else {}
-    raw_lim = rb_map.get("broker_ratelimit_limit", doc.get("broker_ratelimit_limit"))
-    raw_rem = rb_map.get("broker_ratelimit_remaining", doc.get("broker_ratelimit_remaining"))
-    if isinstance(raw_lim, int) and not isinstance(raw_lim, bool) and raw_lim > 0:
-        lane.observed_broker_ratelimit_limit = raw_lim
-    if isinstance(raw_rem, int) and not isinstance(raw_rem, bool) and raw_rem >= 0:
-        lane.observed_broker_ratelimit_remaining = raw_rem
+    budget = rb if isinstance(rb, Mapping) else {}
+    limit = budget.get("broker_ratelimit_limit", doc.get("broker_ratelimit_limit"))
+    remaining = budget.get("broker_ratelimit_remaining", doc.get("broker_ratelimit_remaining"))
+    return {
+        "source": filename,
+        "generated_at_utc": stamp.isoformat(),
+        "limit": limit if type(limit) is int and limit > 0 else None,
+        "remaining": remaining if type(remaining) is int and remaining >= 0 else None,
+    }
 
 
 def _normalize_guard_entry_authority(
@@ -821,34 +804,16 @@ def _lane_trailing_modify_cadence_secs(
     fast_sell_armed: bool = False,
     remaining_rpm: int | None = None,
 ) -> float:
-    """Adaptive sub-second trailing cadence; clamps cleanly to observed broker rate-limit."""
+    """LIVE order modifications use only the 200-regime floor and order-family slowdown."""
     if lane is None:
         return STOP_REPLACE_MIN_INTERVAL_SECS
-    obs_lim = getattr(lane, "observed_broker_ratelimit_limit", None)
-    obs_rem = getattr(lane, "observed_broker_ratelimit_remaining", None)
-    if (isinstance(obs_lim, int) and not isinstance(obs_lim, bool) and 0 < obs_lim <= 250) or (
-        isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem < 40
-    ):
-        gov = resolve_effective_rpm_governor(lane)
-        return float(gov["ratchet_cadence_secs"])
+    if lane.environment == "LIVE":
+        return 2.0 if lane.order_remaining_low else 1.5
+    obs_lim, obs_rem = lane._paper_pacing_headers
+    if (obs_lim is not None and obs_lim <= 250) or (obs_rem is not None and obs_rem < 40):
+        return 2.0 if obs_rem is not None and obs_rem < 40 else 1.5
     if remaining_rpm is not None and remaining_rpm < DYNAMIC_RATCHET_MIN_REMAINING_RPM:
         return STOP_REPLACE_MIN_INTERVAL_SECS
-    if lane.environment == "LIVE":
-        live_subsec_ok = is_live_dynamic_confidence_sizing_enabled() or (
-            is_live_micro_1share_enabled() and _is_single_share_qty(qty)
-        )
-        if live_subsec_ok:
-            if fast_sell_armed:
-                return _parse_bounded_secs(
-                    lane.profile.get("fast_gain_protect_cadence_secs", 0.40), 0.40
-                )
-            return _parse_bounded_secs(
-                lane.profile.get("micro_live_trailing_modify_cadence_secs", 0.50), 0.50
-            )
-        return _parse_bounded_secs(
-            lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS),
-            STOP_REPLACE_MIN_INTERVAL_SECS,
-        )
     base_cadence = _parse_bounded_secs(
         lane.profile.get("trailing_modify_cadence_secs", STOP_REPLACE_MIN_INTERVAL_SECS),
         STOP_REPLACE_MIN_INTERVAL_SECS,
@@ -901,7 +866,7 @@ def compute_passive_first_entry_limit(
 
 @dataclass
 class PendingEntryRepeg:
-    """Bounded passive-first entry limit re-pegger (max 3 re-pegs at 1.0s cadence)."""
+    """Bounded passive-first entry re-pegger; select cadence once at construction."""
 
     lane: AlpacaPaperLane
     symbol: str
@@ -921,6 +886,10 @@ class PendingEntryRepeg:
     passive_filled: bool = False
     entry_origin: str = ""
     symbol_quality_tier: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.lane.environment == "LIVE":
+            self.cadence_secs = LIVE_ENTRY_REPEG_SECS
 
 
 def reconcile_pending_entry_repeg(
@@ -10465,13 +10434,6 @@ def run_execution(
             remaining_total_i = max(0, max_rpm_i - used_60s)
             dyn_cadence = _lane_trailing_modify_cadence_secs(
                 acct_lane,
-                qty=(
-                    MICRO_LIVE_MAX_QTY
-                    if acct_lane.environment == "LIVE"
-                    and is_live_micro_1share_enabled()
-                    and not is_live_dynamic_confidence_sizing_enabled()
-                    else None
-                ),
                 fast_sell_armed=any(
                     g.lane.account == acct_name and g.fast_sell_armed for g in guards.values()
                 ),
@@ -10487,6 +10449,15 @@ def run_execution(
                 "effective_max_rpm": gov["effective_max_rpm"],
                 "observed_broker_ratelimit_limit": gov["observed_broker_ratelimit_limit"],
                 "observed_broker_ratelimit_remaining": gov["observed_broker_ratelimit_remaining"],
+                "broker_ratelimit_observation": gov["broker_ratelimit_observation"],
+                "tier1_ratelimit_report_only": (
+                    _report_tier1_ratelimit(evidence_dir, now_report)
+                    if is_live and gov["broker_ratelimit_observation"] is None
+                    else None
+                ),
+                "last_trading_response": gov["last_trading_response"],
+                "last_order_limit_mismatch": gov["last_order_limit_mismatch"],
+                "recent_trading_errors": gov["recent_trading_errors"],
                 "rate_limit_tier_mismatch": gov["rate_limit_tier_mismatch"],
                 "rpm_governor_mode": gov["rpm_governor_mode"],
                 "entry_repeg_interval_secs": gov["entry_repeg_interval_secs"],
@@ -10752,9 +10723,6 @@ def run_execution(
             cached_tca_ok = _calibration_allows_entry()
             cached_tca_sig = tca_sig
         calibration_ok = cached_tca_ok
-        if is_live:
-            for ln in farm.lanes.values():
-                _sync_lane_ratelimit_from_telemetry(ln, evidence_dir)
         if doc["generated_at_utc"] == scan_generation:
             if ledger_changed or has_closing_guard:
                 cur_sess = current_session()
@@ -12041,7 +12009,6 @@ def run_execution(
                 elif p_status not in TERMINAL and (
                     submitted_lim < hard_limit_d if side == "LONG" else submitted_lim > hard_limit_d
                 ):
-                    repeg_gov = resolve_effective_rpm_governor(lane)
                     pending_entry_repegs[sym] = PendingEntryRepeg(
                         lane=lane,
                         symbol=sym,
@@ -12053,7 +12020,9 @@ def run_execution(
                         current_limit_price=submitted_lim,
                         hard_limit_price=hard_limit_d,
                         qty=int(res["qty"]),
-                        cadence_secs=float(repeg_gov["entry_repeg_interval_secs"]),
+                        cadence_secs=float(
+                            resolve_effective_rpm_governor(lane)["entry_repeg_interval_secs"]
+                        ),
                         last_repeg_mono=time.monotonic(),
                         entry_origin=submit_origin,
                         symbol_quality_tier=submit_quality_tier,
@@ -12530,11 +12499,8 @@ def run_execution(
                             last_tca_sync_fills = trade_update_fills
                             now_s_tca = time.time()
                             for live_lane in farm.lanes.values():
-                                obs_rem = live_lane.observed_broker_ratelimit_remaining
-                                if not _lane_exit_reserve_intact(live_lane, now_s_tca) or (
-                                    isinstance(obs_rem, int)
-                                    and not isinstance(obs_rem, bool)
-                                    and obs_rem < 40
+                                if live_lane.order_remaining_low or not _lane_exit_reserve_intact(
+                                    live_lane, now_s_tca
                                 ):
                                     continue
                                 try:
