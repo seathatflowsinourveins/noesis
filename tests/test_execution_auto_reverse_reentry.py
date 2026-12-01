@@ -274,6 +274,66 @@ def _make_closed_or_open_guard(
     return guard
 
 
+def test_restore_reverse_queue_skips_ledger_without_queue_column(tmp_path: Path) -> None:
+    farm, _ = _make_farm(tmp_path)
+    lane = farm.lanes["ALPACA_PA1"]
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute("CREATE TABLE paper_entry_decisions (client_order_id VARCHAR PRIMARY KEY)")
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    execution._restore_reverse_queue(farm, pending, now_utc=datetime.now(UTC))
+    assert not pending
+    with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert [col[0] for col in db.execute("DESCRIBE paper_entry_decisions").fetchall()] == [
+            "client_order_id"
+        ]
+
+
+def test_guard_reconcile_metadata_owns_journal_until_tick_expiry(tmp_path: Path) -> None:
+    now = datetime(2026, 10, 15, 15, tzinfo=UTC)
+    farm, _ = _make_farm(tmp_path)
+    guard = _make_closed_or_open_guard(farm, now_utc=now)
+    guard.reconcile_reverse_decision = {"flatten_first": True}
+    with open_bounded_duckdb(guard.lane.duckdb_path) as db:
+        _ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, closed_at) VALUES (?, ?)",
+            [guard.client_id, now],
+        )
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    execution.reconcile_closed_guards_for_reverse_and_reentry(
+        farm,
+        prev_guards={"NVDA": guard},
+        active_guards={},
+        positions={acct: {} for acct in farm.lanes},
+        pending_reverses=pending,
+        reentry_cooldowns={},
+        session="RTH",
+        now_utc=now,
+    )
+    assert pending["NVDA"].journal_account == guard.lane.account
+    query = "SELECT reverse_queue_state FROM paper_entry_decisions WHERE client_order_id=?"
+    with open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        assert db.execute(query, [guard.client_id]).fetchall() == [
+            (execution._REVERSE_QUEUE.dump_json(pending["NVDA"]).decode(),)
+        ]
+    expired = now + timedelta(seconds=execution.PENDING_REVERSE_TTL_SECS + 1)
+    assert execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=_FakeDataClient({}),
+        trade=SimpleNamespace(symbol="NVDA", price=140, timestamp=expired),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending,
+        reentry_cooldowns={},
+        now_utc=expired,
+    ) == (False, "PENDING_REVERSE_EXPIRED")
+    assert not pending
+    with open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+        assert db.execute(query, [guard.client_id]).fetchone() == (None,)
+
+
 def test_flatten_first_ordering_never_simultaneous_opposing_legs(tmp_path: Path) -> None:
     """Reverse candidate is NOT enqueued or dispatched until broker-side flat is confirmed."""
     now = datetime.now(UTC)

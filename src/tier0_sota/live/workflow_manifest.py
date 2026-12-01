@@ -11,7 +11,7 @@ import hashlib
 import math
 import os
 import statistics
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -57,6 +57,7 @@ _OPTIONAL_RUNTIME_KEYS: tuple[str, ...] = (
     "tv_compounding_manifest",
     "staged_tv_presets",
     "whole_market_movers",
+    "grand_market_ranking",
     "multi_interval_sota_decision",
     "h119_prewall_dossier",
     "nonstop_compounding_loop",
@@ -264,6 +265,67 @@ class SourceManifestRefV1(BaseModel):
     schema_version: str | None = None
 
 
+def _default_grand_ranking_track_policies() -> dict[str, dict[str, Any]]:
+    return {
+        "landscape_extreme_movers": {
+            "lane_id": "L1_ORB_BURST",
+            "account": "ALPACA_PA1",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "max_rpm": 1000,
+            "exit_reserve_rpm": 100,
+            "ratchet_cadence_secs": 0.60,
+            "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+            "size_cap_policy": "TIER_3_CAP_AND_LIVE_QTY_1",
+            "unprotected_shares_count": 0,
+        },
+        "lossless_high_liq_mid_large_caps": {
+            "lane_id": "L2_STRUCTURAL_TREND",
+            "account": "ALPACA_PA2",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "max_rpm": 1000,
+            "exit_reserve_rpm": 100,
+            "ratchet_cadence_secs": 0.75,
+            "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+            "size_cap_policy": "SCALED_CASH_AND_SCARCITY_AUTO_LEVERAGE",
+            "unprotected_shares_count": 0,
+        },
+        "mega_trend_mtf_unanimous": {
+            "lane_id": "L1_ORB_BURST",
+            "account": "ALPACA_PA1",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "max_rpm": 1000,
+            "exit_reserve_rpm": 100,
+            "ratchet_cadence_secs": 0.60,
+            "gain_protect_mode": "DYNAMIC_WAVE12E_LOSSLESS",
+            "size_cap_policy": "MTF_5_OF_5_GATED_BY_LIQUIDITY",
+            "unprotected_shares_count": 0,
+        },
+    }
+
+
+class GrandRankingGainProtectV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    available: bool = False
+    schema_version: str | None = None
+    source: Literal["grand_market_ranking_manifest", "whole_market_movers", "unavailable"] = (
+        "unavailable"
+    )
+    mega_trend_unanimous_count: int = Field(default=0, ge=0)
+    landscape_extreme_movers_count: int = Field(default=0, ge=0)
+    lossless_high_liq_mid_large_caps_count: int = Field(default=0, ge=0)
+    landscape_rocket_cadence_secs: float = Field(default=0.60, gt=0.0)
+    mid_large_cap_cadence_secs: float = Field(default=0.75, gt=0.0)
+    exit_reserve_rpm: int = Field(default=100, ge=100)
+    unprotected_shares_count: int = Field(default=0, ge=0)
+    top_mega_trend_symbols: list[str] = Field(default_factory=list)
+    top_landscape_extreme_symbols: list[str] = Field(default_factory=list)
+    top_high_liq_mid_large_symbols: list[str] = Field(default_factory=list)
+    per_track_policies: dict[str, dict[str, Any]] = Field(
+        default_factory=_default_grand_ranking_track_policies
+    )
+
+
 class DecisionQualityScarcitySummaryV1(BaseModel):
     """Typed fail-closed Decision-Making Quality Under Scarcity summary (ADR-0041)."""
 
@@ -346,6 +408,9 @@ class WorkflowManifestV1(BaseModel):
     movers_summary: dict[str, Any] = Field(default_factory=dict)
     compounding_status: dict[str, Any] = Field(default_factory=dict)
     adr0040_real_order_e2e: dict[str, Any] | None = None
+    grand_ranking_gain_protect: GrandRankingGainProtectV1 = Field(
+        default_factory=GrandRankingGainProtectV1
+    )
     live_lane_performance: dict[str, Any] = Field(default_factory=dict)
     unified_performance_scoreboard: dict[str, Any] = Field(default_factory=dict)
     manifests: dict[str, SourceManifestRefV1]
@@ -1299,6 +1364,225 @@ def _summarize_compounding_loop(
     }
 
 
+def _extract_track_symbols(rows: Any, *, limit: int = 20) -> list[str]:
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in rows:
+        sym: str | None = None
+        if isinstance(item, str):
+            sym = _opt_str(item)
+        elif isinstance(item, Mapping):
+            sym = _opt_str(item.get("symbol"))
+        if not sym:
+            continue
+        sym_u = sym.upper()
+        if sym_u in seen:
+            continue
+        seen.add(sym_u)
+        out.append(sym_u)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _cadence_from_track(rows: Any, default_secs: float) -> float:
+    if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
+        for item in rows:
+            if not isinstance(item, Mapping):
+                continue
+            plan = item.get("lossless_1000rpm_plan")
+            if isinstance(plan, Mapping):
+                cad = _opt_float(plan.get("ratchet_cadence_secs"))
+                if cad is not None and cad > 0.0:
+                    return round(cad, 4)
+    return default_secs
+
+
+def _summarize_grand_ranking_gain_protect(
+    grand_ranking_doc: Mapping[str, Any] | None,
+    movers_doc: Mapping[str, Any] | None,
+    *,
+    expected_risk_sha: str,
+    exit_reserve_rpm: int,
+    unprotected_shares_count: int,
+) -> tuple[GrandRankingGainProtectV1, str | None]:
+    """Summarize Wave-3 grand-market-ranking 1000 RPM gain-protect state fail-closed."""
+    eff_reserve = max(100, int(exit_reserve_rpm))
+    eff_unprot = max(0, int(unprotected_shares_count))
+
+    src: Literal["grand_market_ranking_manifest", "whole_market_movers", "unavailable"] = (
+        "unavailable"
+    )
+    doc: Mapping[str, Any] | None = None
+    if isinstance(grand_ranking_doc, Mapping) and grand_ranking_doc:
+        doc = grand_ranking_doc
+        src = "grand_market_ranking_manifest"
+    elif isinstance(movers_doc, Mapping) and isinstance(
+        movers_doc.get("grand_market_ranking"), Mapping
+    ):
+        doc = movers_doc["grand_market_ranking"]
+        src = "whole_market_movers"
+
+    if doc is None:
+        return (
+            GrandRankingGainProtectV1(
+                available=False,
+                source="unavailable",
+                exit_reserve_rpm=eff_reserve,
+                unprotected_shares_count=eff_unprot,
+            ),
+            None,
+        )
+
+    sha_doc = _opt_str(doc.get("risk_kernel_sha256"))
+    if (
+        doc.get("paper_only") is False
+        or doc.get("live_execution_enabled") is True
+        or (sha_doc is not None and sha_doc != expected_risk_sha)
+    ):
+        return (
+            GrandRankingGainProtectV1(
+                available=False,
+                schema_version=_opt_str(doc.get("schema_version")),
+                source="unavailable",
+                exit_reserve_rpm=eff_reserve,
+                unprotected_shares_count=eff_unprot,
+            ),
+            "grand_market_ranking_safety_mismatch",
+        )
+
+    raw_summary = doc.get("summary")
+    summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
+    raw_tracks = doc.get("tracks")
+    tracks: Mapping[str, Any] = raw_tracks if isinstance(raw_tracks, Mapping) else {}
+    top_candidates = [r for r in (doc.get("top_candidates") or ()) if isinstance(r, Mapping)]
+
+    mega_rows = tracks.get("mega_trend_mtf_unanimous")
+    if mega_rows is None:
+        mega_rows = doc.get("mega_trend_mtf_unanimous")
+    if mega_rows is None:
+        mega_rows = [
+            r
+            for r in top_candidates
+            if (
+                isinstance(r.get("mtf_mega_trend"), Mapping)
+                and r["mtf_mega_trend"].get("aligned") is True
+                and (_opt_int(r["mtf_mega_trend"].get("aligned_intervals_count")) or 0) >= 5
+            )
+            or "mega_trend_mtf_unanimous" in (r.get("list_memberships") or ())
+        ]
+
+    landscape_rows = doc.get("landscape_extreme_movers")
+    if landscape_rows is None:
+        landscape_rows = tracks.get("landscape_extreme_movers")
+    if landscape_rows is None:
+        landscape_rows = [
+            r
+            for r in top_candidates
+            if r.get("early_momentum_rocket") is True
+            or "landscape_extreme_movers" in (r.get("list_memberships") or ())
+        ]
+
+    high_liq_rows = doc.get("lossless_high_liq_mid_large_caps")
+    if high_liq_rows is None:
+        high_liq_rows = tracks.get("lossless_high_liq_mid_large_caps")
+    if high_liq_rows is None:
+        high_liq_rows = [
+            r
+            for r in top_candidates
+            if "lossless_high_liq_mid_large_caps" in (r.get("list_memberships") or ())
+        ]
+
+    top_mega = _extract_track_symbols(mega_rows)
+    top_landscape = _extract_track_symbols(landscape_rows)
+    top_high_liq = _extract_track_symbols(high_liq_rows)
+
+    mega_count = max(
+        0,
+        _coalesce_int(
+            _opt_int(summary.get("mega_trend_unanimous_count")),
+            default=len(mega_rows) if isinstance(mega_rows, Sequence) else 0,
+        ),
+    )
+    landscape_count = max(
+        0,
+        _coalesce_int(
+            _opt_int(summary.get("landscape_extreme_movers_count")),
+            default=len(landscape_rows) if isinstance(landscape_rows, Sequence) else 0,
+        ),
+    )
+    high_liq_count = max(
+        0,
+        _coalesce_int(
+            _opt_int(summary.get("lossless_high_liq_mid_large_caps_count")),
+            default=len(high_liq_rows) if isinstance(high_liq_rows, Sequence) else 0,
+        ),
+    )
+
+    landscape_cadence = _cadence_from_track(landscape_rows, 0.60)
+    mid_large_cadence = _cadence_from_track(high_liq_rows, 0.75)
+
+    doc_reserve = _opt_int(summary.get("exit_reserve_rpm"))
+    if doc_reserve is not None:
+        eff_reserve = max(eff_reserve, doc_reserve)
+    doc_unprot = _opt_int(doc.get("unprotected_shares_count"))
+    if doc_unprot is None:
+        doc_unprot = _opt_int(summary.get("unprotected_shares_count"))
+    if doc_unprot is not None:
+        eff_unprot = max(eff_unprot, doc_unprot)
+
+    policies = _default_grand_ranking_track_policies()
+    policies["landscape_extreme_movers"].update(
+        {
+            "count": landscape_count,
+            "ratchet_cadence_secs": landscape_cadence,
+            "exit_reserve_rpm": eff_reserve,
+            "unprotected_shares_count": eff_unprot,
+            "top_symbols": top_landscape,
+        }
+    )
+    policies["lossless_high_liq_mid_large_caps"].update(
+        {
+            "count": high_liq_count,
+            "ratchet_cadence_secs": mid_large_cadence,
+            "exit_reserve_rpm": eff_reserve,
+            "unprotected_shares_count": eff_unprot,
+            "top_symbols": top_high_liq,
+        }
+    )
+    policies["mega_trend_mtf_unanimous"].update(
+        {
+            "count": mega_count,
+            "ratchet_cadence_secs": landscape_cadence,
+            "exit_reserve_rpm": eff_reserve,
+            "unprotected_shares_count": eff_unprot,
+            "top_symbols": top_mega,
+        }
+    )
+
+    return (
+        GrandRankingGainProtectV1(
+            available=True,
+            schema_version=_opt_str(doc.get("schema_version")),
+            source=src,
+            mega_trend_unanimous_count=mega_count,
+            landscape_extreme_movers_count=landscape_count,
+            lossless_high_liq_mid_large_caps_count=high_liq_count,
+            landscape_rocket_cadence_secs=landscape_cadence,
+            mid_large_cap_cadence_secs=mid_large_cadence,
+            exit_reserve_rpm=eff_reserve,
+            unprotected_shares_count=eff_unprot,
+            top_mega_trend_symbols=top_mega,
+            top_landscape_extreme_symbols=top_landscape,
+            top_high_liq_mid_large_symbols=top_high_liq,
+            per_track_policies=policies,
+        ),
+        None,
+    )
+
+
 def _summarize_adr0040_real_order_e2e(
     e2e_doc: Mapping[str, Any] | None,
     e2e_ref: SourceManifestRefV1 | None,
@@ -1940,6 +2224,7 @@ def build_1000rpm_lossless_workflow_manifest(
         "tv_compounding_manifest": m_dir / "tv_sota_pack" / "tv_compounding_manifest.json",
         "staged_tv_presets": m_dir / "tv_sota_pack" / "staged_tv_presets.json",
         "whole_market_movers": m_dir / "live_whole_market_movers_manifest.json",
+        "grand_market_ranking": m_dir / "grand_market_ranking_manifest.json",
         "multi_interval_sota_decision": m_dir / "multi_interval_sota_decision_manifest.json",
         "h119_prewall_dossier": m_dir / "h119_prewall_dossier.json",
         "nonstop_compounding_loop": m_dir / "nonstop_compounding_loop_status.json",
@@ -1961,6 +2246,7 @@ def build_1000rpm_lossless_workflow_manifest(
                 in {
                     "nonstop_compounding_loop",
                     "adr0040_real_order_e2e",
+                    "grand_market_ranking",
                     "live_lane_performance",
                     "multi_interval_sota_decision",
                 }
@@ -2332,6 +2618,18 @@ def build_1000rpm_lossless_workflow_manifest(
         refs["adr0040_real_order_e2e"],
         risk_sha,
     )
+    paper_exit_reserves = [
+        v.exit_reserve_rpm for v in venues_summary.per_account.values() if v.environment == "PAPER"
+    ]
+    grand_ranking_gp, grand_ranking_err = _summarize_grand_ranking_gain_protect(
+        docs.get("grand_market_ranking"),
+        docs.get("whole_market_movers"),
+        expected_risk_sha=risk_sha,
+        exit_reserve_rpm=min(paper_exit_reserves) if paper_exit_reserves else 100,
+        unprotected_shares_count=lossless_trailing.unprotected_shares_count,
+    )
+    if grand_ranking_err is not None:
+        degraded_reasons.append(grand_ranking_err)
 
     live_orders_raw = (live_t1 or {}).get("open_orders")
     live_orders_count = len(live_orders_raw) if isinstance(live_orders_raw, list) else 0
@@ -2481,6 +2779,7 @@ def build_1000rpm_lossless_workflow_manifest(
         movers_summary=movers_summary,
         compounding_status=compounding_status,
         adr0040_real_order_e2e=adr0040_real_order_e2e,
+        grand_ranking_gain_protect=grand_ranking_gp,
         live_lane_performance=live_perf_summary_out,
         unified_performance_scoreboard=unified_scoreboard_out,
         manifests=refs,
@@ -2525,6 +2824,7 @@ __all__ = [
     "EXPECTED_RISK_SHA256",
     "FeedEndpointTelemetryV1",
     "FeedsTelemetryV1",
+    "GrandRankingGainProtectV1",
     "LaneCoverageSnapshotV1",
     "LosslessTrailingSummaryV1",
     "ProtectedPositionSummaryV1",
