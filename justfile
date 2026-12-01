@@ -40,6 +40,7 @@ pytest_cache_flag := if os_family() == "windows" {
 }
 # Scope these limits to pytest, not research or other recipes.
 pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
+ast_threads := env("TIER0_AST_THREADS", env("RAYON_NUM_THREADS", "6"))
 uv_run := cache_prefix + uv_prefix + "uv run --no-sync"
 
 # Show available upstream tasks
@@ -76,13 +77,13 @@ deptry:
 
 # Scan Zero-Self-Invention & security AST rules with ast-grep
 ast:
-    {{uv_run}} ast-grep scan --config sgconfig.yml
+    {{uv_run}} ast-grep scan --config sgconfig.yml --threads {{ast_threads}}
 
 # Audit an owned source directory or single dashboard payload before serving it.
 dashboard-audit path:
     @{{assert(path_exists(path) == "true", "dashboard source path does not exist: " + path)}}
     @{{assert(path !~ '(?i)\.md$', "Markdown cannot be served as a dashboard payload: " + path)}}
-    {{uv_run}} ast-grep scan --config sgconfig.yml --filter '^no-(handbuilt-plotly-chart|custom-dashboard-(client|widget|markdown))$' --report-style short -- {{quote(path)}}
+    {{uv_run}} ast-grep scan --config sgconfig.yml --threads {{ast_threads}} --filter '^no-(handbuilt-plotly-chart|custom-dashboard-(client|widget|markdown))$' --report-style short -- {{quote(path)}}
 
 # Run Z3 SMT formal counterexample-refutation proofs on risk.py
 z3:
@@ -106,7 +107,7 @@ crosshair:
 l15-audit *args:
     {{uv_run}} python scripts/generate_l15_audit.py {{args}}
 
-# Smoke-test all 10 FastMCP stdio tools offline
+# Smoke-test all 12 FastMCP stdio tools offline
 mcp-smoke:
     {{uv_run}} python scripts/nautilus_mcp_server.py --smoke
 
@@ -128,6 +129,8 @@ workflow-manifest *args:
 [unix]
 test *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    renice -n 5 $$ >/dev/null 2>&1 || true
+    if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     {{uv_run}} pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q {{pytest_cache_flag}} "$@"
 
 # Run the full suite, or forward a pytest selection verbatim.
@@ -148,6 +151,8 @@ test *args:
 [unix]
 test-report *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    renice -n 5 $$ >/dev/null 2>&1 || true
+    if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
     report_root="${data_root}/manifests/test-reports"
     allure_out="${report_root}/allure"
@@ -2510,6 +2515,25 @@ paper-farm *args:
 paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
     ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
+
+# Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
+e2e-sim *args:
+    {{uv_run}} python scripts/run_adr0040_real_order_e2e.py --mode sim --output-path {{quote(env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { "/mnt/z/sota-data" }) / "manifests/adr0040_sim_e2e_manifest.json")}} {{args}}
+
+# Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
+[unix]
+e2e-paper symbol="NVDA" max_qty="1" account="auto":
+    active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
+
+# Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
+[windows]
+e2e-paper symbol="NVDA" max_qty="1" account="auto":
+    $ErrorActionPreference = 'Stop'; $forbidden = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { ($_.LocalPort -in @(4001,7496,8796,8798) -or $_.RemotePort -in @(4001,7496,8796,8798)) -and $_.State -ne 'TimeWait' }; if ($forbidden) { throw 'Forbidden live/CDP port open (4001/7496/8796/8798)' }; $keyFile = if ($env:FNOX_AGE_KEY_FILE) { $env:FNOX_AGE_KEY_FILE } else { [Environment]::GetEnvironmentVariable('FNOX_AGE_KEY_FILE', 'User') }; if (-not $keyFile) { $keyFile = Join-Path $HOME '.config\fnox\age.txt' }; if (-not (Get-Command fnox -ErrorAction SilentlyContinue)) { throw 'fnox is required for e2e-paper (--profile paper)' }; if (-not (Test-Path -LiteralPath $keyFile)) { throw "Missing fnox paper age key: $keyFile" }; $env:FNOX_AGE_KEY_FILE = $keyFile; $env:PYTHONDONTWRITEBYTECODE = '1'; $env:PYTHONPATH = Join-Path $PWD 'src'; $env:TIER0_ALPACA_RPM = if ($env:TIER0_ALPACA_RPM) { $env:TIER0_ALPACA_RPM } else { '1000' }; fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account '{{account}}' --symbol '{{symbol}}' --max-qty '{{max_qty}}' --refresh-workflow-manifest; exit $LASTEXITCODE
+
+# Build or refresh strictly causal pre-wall (<= 2026-10-15) per-symbol MTF playback quality manifest
+e2e-playback *args:
+    {{uv_run}} python scripts/build_persymbol_mtf_playback_manifest.py {{args}}
 
 # Store the Alpaca LIVE key pair as age_live ciphertext in the user-level fnox config (hidden fnox prompt; never an argument, a log or a repository file)
 [unix]

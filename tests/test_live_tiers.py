@@ -6806,3 +6806,470 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
     assert "LIVE_EXECUTION_ENABLED=false" in unit
     assert "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true" in unit
     assert "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60" in unit
+
+
+def test_wave12e_dynamic_lossless_profit_stop_fast_sell_reentry_and_adaptive_ratchet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact Decimal stepped profit lock, 5s/8s fast-sell cooldowns, and RPM-guarded ratchets."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_ALPACA_RPM", "1000")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+
+    # 1. Exact Decimal stepped profit lock for LONG & SHORT (+0.30%, +0.60%, +2.00%, +6.80%).
+    entry = Decimal("100.00")
+    s0 = Decimal("98.50")
+    assert (
+        pf.compute_dynamic_lossless_profit_stop(
+            entry_price=entry,
+            side="LONG",
+            favorable_extreme=Decimal("100.15"),
+            current_stop=s0,
+            profit_lock_mid=Decimal("0.55"),
+            profit_lock_high=Decimal("0.70"),
+        )
+        == s0
+    )
+    be_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("100.30"),
+        current_stop=s0,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+    )
+    assert be_stop >= Decimal("100.10")
+    mid_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("100.60"),
+        current_stop=be_stop,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+    )
+    assert mid_stop == Decimal("100.33")
+    high_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("102.00"),
+        current_stop=mid_stop,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+    )
+    assert high_stop == Decimal("101.40")
+    climax_stop = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="LONG",
+        favorable_extreme=Decimal("106.80"),
+        current_stop=high_stop,
+        profit_lock_mid=Decimal("0.55"),
+        profit_lock_high=Decimal("0.70"),
+        profit_lock_climax=Decimal("0.82"),
+    )
+    assert climax_stop == Decimal("105.58")
+    # Monotonic: pullback extreme must NEVER loosen current_stop.
+    assert (
+        pf.compute_dynamic_lossless_profit_stop(
+            entry_price=entry,
+            side="LONG",
+            favorable_extreme=Decimal("101.00"),
+            current_stop=climax_stop,
+            profit_lock_mid=Decimal("0.55"),
+            profit_lock_high=Decimal("0.70"),
+            profit_lock_climax=Decimal("0.82"),
+        )
+        == climax_stop
+    )
+    short_climax = pf.compute_dynamic_lossless_profit_stop(
+        entry_price=entry,
+        side="SHORT",
+        favorable_extreme=Decimal("93.20"),
+        current_stop=Decimal("101.50"),
+        profit_lock_mid=Decimal("0.60"),
+        profit_lock_high=Decimal("0.75"),
+        profit_lock_climax=Decimal("0.85"),
+    )
+    assert short_climax <= Decimal("94.22")
+
+    # 2. Lane profiles + order_handle_spec fast-sell & climax defaults, asymmetric cooldowns & RPM.
+    clients = {acct: FaultInjectingAlpacaSim(session="RTH") for acct in pf.ALPACA_LANE_PROFILES}
+    farm = pf.PaperFarmCoordinator(tmp_path / "w12e_paper", alpaca_clients=clients)
+    expected_paper = {
+        "ALPACA_PA1": (5.0, 30.0, 0.35),
+        "ALPACA_PA2": (8.0, 45.0, 0.35),
+        "ALPACA_PA3": (5.0, 25.0, 0.35),
+    }
+    for acct, (fs_cd, loss_cd, fast_cadence) in expected_paper.items():
+        lane = farm.lanes[acct]
+        spec = lane.order_handle_spec(session="RTH")
+        assert spec["fast_sell_reentry_cooldown_secs"] == fs_cd
+        assert spec["fast_gain_protect_cadence_secs"] == fast_cadence
+        assert (
+            execution._lane_reentry_cooldown_secs(lane, exit_in_profit=True, fast_sell_exit=True)
+            == fs_cd
+        )
+        assert (
+            execution._lane_reentry_cooldown_secs(lane, exit_in_profit=False, fast_sell_exit=True)
+            == loss_cd
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                lane, fast_sell_armed=True, remaining_rpm=800
+            )
+            == fast_cadence
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                lane, fast_sell_armed=True, remaining_rpm=399
+            )
+            == 1.0
+        )
+
+    # 3. LIVE1: micro 1-share AND dynamic confidence sizing qty>1 get 8s fast-sell & 0.40s ratchet;
+    #    losers strictly keep 60s; remaining_rpm < 400 steps back to 1.0s.
+    live_sim = _live_sim(session="RTH")
+    _, live_lane = _live_farm(tmp_path / "w12e_live", live_sim)
+    live_spec = live_lane.order_handle_spec(session="RTH")
+    assert live_spec["fast_sell_reentry_cooldown_secs"] == 8.0
+    assert live_spec["fast_gain_protect_cadence_secs"] == 0.40
+    assert (
+        execution._lane_reentry_cooldown_secs(
+            live_lane, exit_in_profit=True, qty=1, fast_sell_exit=True
+        )
+        == 8.0
+    )
+    assert (
+        execution._lane_reentry_cooldown_secs(
+            live_lane, exit_in_profit=False, qty=1, fast_sell_exit=True
+        )
+        == 60.0
+    )
+    assert (
+        execution._lane_trailing_modify_cadence_secs(
+            live_lane, qty=1, fast_sell_armed=True, remaining_rpm=700
+        )
+        == 0.40
+    )
+    assert (
+        execution._lane_trailing_modify_cadence_secs(
+            live_lane, qty=1, fast_sell_armed=True, remaining_rpm=350
+        )
+        == 1.0
+    )
+
+    with monkeypatch.context() as m_dyn:
+        m_dyn.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+        assert (
+            execution._lane_reentry_cooldown_secs(
+                live_lane, exit_in_profit=True, qty=10, fast_sell_exit=True
+            )
+            == 8.0
+        )
+        assert (
+            execution._lane_reentry_cooldown_secs(
+                live_lane, exit_in_profit=True, qty=10, fast_sell_exit=False
+            )
+            == 15.0
+        )
+        assert (
+            execution._lane_reentry_cooldown_secs(
+                live_lane, exit_in_profit=False, qty=10, fast_sell_exit=True
+            )
+            == 60.0
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                live_lane, qty=10, fast_sell_armed=True, remaining_rpm=700
+            )
+            == 0.40
+        )
+        assert (
+            execution._lane_trailing_modify_cadence_secs(
+                live_lane, qty=10, fast_sell_armed=True, remaining_rpm=399
+            )
+            == 1.0
+        )
+
+
+def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live HTB/session reroutes preserve origin prefix, gate DISARMED targets & clamp unscored."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.setenv("TIER0_LIVE_MICRO_1SHARE_ENABLED", "true")
+    monkeypatch.setenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", "true")
+
+    # 1. Origin prefix preservation helper never strips confidence-scaled / micro / owner prefixes.
+    assert (
+        execution._format_live_reverse_origin(
+            "INVERSE_HEDGE_SQQQ",
+            is_micro_live_rev=False,
+            is_conf_scaled_live_rev=True,
+        )
+        == "OWNER_CONFIDENCE_SCALED_LIVE_INVERSE_HEDGE_SQQQ"
+    )
+    assert (
+        execution._format_live_reverse_origin(
+            "INVERSE_HEDGE_NVDS",
+            is_micro_live_rev=True,
+            is_conf_scaled_live_rev=False,
+        )
+        == "OWNER_1SHARE_MICRO_LIVE_INVERSE_HEDGE_NVDS"
+    )
+    assert (
+        execution._format_live_reverse_origin(
+            "INVERSE_HEDGE_SQQQ",
+            is_micro_live_rev=False,
+            is_conf_scaled_live_rev=False,
+            source_origin="OWNER_LINEAGE_DIRECT_SHORT_ETB",
+        )
+        == "OWNER_LINEAGE_INVERSE_HEDGE_SQQQ"
+    )
+
+    sim = _live_sim(session="RTH")
+    sim.set_asset("TQQQ", shortable=False, easy_to_borrow=False, attributes=["overnight_tradable"])
+    sim.set_asset("SQQQ", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    sim.set_asset("NVDA", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    sim.set_asset("NVDS", shortable=True, easy_to_borrow=True, attributes=["overnight_tradable"])
+    sim.set_price("TQQQ", "50.00")
+    sim.set_price("SQQQ", "44.00")
+    sim.set_price("NVDA", "140.00")
+    sim.set_price("NVDS", "22.00")
+
+    manifest_dir = tmp_path / "live_rev_p0"
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    (manifest_dir / _TCA_MANIFEST).write_text(
+        json.dumps(_MEASURED_TCA_RECEIPT),
+        encoding="utf-8",
+    )
+    farm, lane = _live_farm(manifest_dir, sim)
+    lane.start_equity = Decimal("238000")
+    lane.equity_verified_at = sim.now.timestamp()
+
+    quotes = SimpleNamespace(
+        get_stock_latest_quote=lambda req: {
+            str(req.symbol_or_symbols): SimpleNamespace(
+                bid_price=43.99
+                if str(req.symbol_or_symbols) == "SQQQ"
+                else (139.98 if str(req.symbol_or_symbols) == "NVDA" else 21.99),
+                ask_price=44.01
+                if str(req.symbol_or_symbols) == "SQQQ"
+                else (140.02 if str(req.symbol_or_symbols) == "NVDA" else 22.01),
+                timestamp=sim.now,
+            )
+        }
+    )
+
+    # 2. HTB reroute (TQQQ SHORT -> SQQQ LONG) preserves OWNER_CONFIDENCE_SCALED_LIVE_ prefix.
+    pending_htb: dict[str, execution.PendingReverseCandidate] = {
+        "TQQQ": execution.PendingReverseCandidate(
+            source_symbol="TQQQ",
+            source_side="LONG",
+            source_client_id="cid-tqqq-1",
+            reverse_symbol="TQQQ",
+            reverse_side="SHORT",
+            reverse_origin="OWNER_CONFIDENCE_SCALED_LIVE_TREND_ALIGNED_LONG_AUTO_REVERSE",
+            fallback_inverse_symbol="SQQQ",
+            session="RTH",
+            natr_pct=Decimal("0.025"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("50.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+    }
+    ok_htb, reason_htb = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="TQQQ", price=50.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_htb,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_htb is False and reason_htb == "HTB_REROUTED_TO_SQQQ"
+    assert "SQQQ" in pending_htb
+    assert pf.is_confidence_scaled_live_origin(pending_htb["SQQQ"].reverse_origin)
+
+    # 3. Disarmed/TIER_3 SQQQ in movers manifest blocks both dynamic & OWNER_LINEAGE!
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "market_indicator_mtf_sync": {
+                    "block_countertrend_inverse": True,
+                    "benchmark_daily_pct": {"SPY": 1.4, "QQQ": 2.9, "SOXX": 3.1},
+                },
+                "entries": [
+                    {
+                        "symbol": "SQQQ",
+                        "side": "BUY",
+                        "last_price": 44.00,
+                        "dollar_vol": 200_000_000,
+                        "spread_bps": 4.0,
+                        "tod_rvol": 2.5,
+                        "vol_buildup_ratio": 2.0,
+                        "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+                        "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+                        "decisive_confidence_score": 62.0,
+                        "disarm_reasons": ["COUNTER_REGIME_NO_EDGE"],
+                        "historical_context": {"historical_edge_tier": "NEGATIVE_PREWALL_EDGE"},
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "side": "SELL",
+                        "last_price": 140.00,
+                        "dollar_vol": 500_000_000,
+                        "spread_bps": 4.0,
+                        "tod_rvol": 3.2,
+                        "vol_buildup_ratio": 2.1,
+                        "hidden_volume_ratio": 2.0,
+                        "darkpool_trf_ratio": 0.42,
+                        "peak_confirmed": True,
+                        "historical_context": {"historical_edge_tier": "PROVEN_POSITIVE_EDGE"},
+                        "mtf_summary": {
+                            "intervals_aligned_short": 5,
+                            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                        },
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_sqqq_dyn, reason_sqqq_dyn = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="SQQQ", price=44.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_htb,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_sqqq_dyn is False and reason_sqqq_dyn == "MTF_LOW_CONFIDENCE_DISARMED"
+
+    pending_lineage = {
+        "SQQQ": execution.PendingReverseCandidate(
+            source_symbol="TQQQ",
+            source_side="LONG",
+            source_client_id="cid-tqqq-lin",
+            reverse_symbol="SQQQ",
+            reverse_side="LONG",
+            reverse_origin="OWNER_LINEAGE_INVERSE_HEDGE_SQQQ",
+            fallback_inverse_symbol="SQQQ",
+            session="RTH",
+            natr_pct=Decimal("0.025"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("50.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OWNER_LINEAGE",
+        )
+    }
+    ok_sqqq_lin, reason_sqqq_lin = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="SQQQ", price=44.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_lineage,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_sqqq_lin is False and reason_sqqq_lin == "MTF_LOW_CONFIDENCE_DISARMED"
+
+    # 4. Unscored reverse target (NVDS absent from manifest) clamps strictly to TIER_3 qty == 1.
+    pending_unscored = {
+        "NVDS": execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="cid-nvda-unsc",
+            reverse_symbol="NVDS",
+            reverse_side="LONG",
+            reverse_origin="OWNER_CONFIDENCE_SCALED_LIVE_INVERSE_HEDGE_NVDS",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.020"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("140.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+    }
+    ok_unsc, reason_unsc = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="NVDS", price=22.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_unscored,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=0,
+    )
+    assert ok_unsc is True and reason_unsc == "AUTO_REVERSE_DISPATCHED"
+    assert _position_qty(sim, "NVDS") == Decimal("1")
+
+    # 5. Live qty > 1 reverse MUST be blocked when unprotected_shares_count != 0.
+    pending_tier1 = {
+        "NVDA": execution.PendingReverseCandidate(
+            source_symbol="NVDA",
+            source_side="LONG",
+            source_client_id="cid-nvda-t1",
+            reverse_symbol="NVDA",
+            reverse_side="SHORT",
+            reverse_origin="OWNER_CONFIDENCE_SCALED_LIVE_DIRECT_SHORT_ETB",
+            fallback_inverse_symbol="NVDS",
+            session="RTH",
+            natr_pct=Decimal("0.020"),
+            spread_bps=Decimal("4"),
+            trigger_px=Decimal("140.00"),
+            armed_at_utc=sim.now.isoformat(),
+            enqueued_at_utc=sim.now.isoformat(),
+            preferred_account=_LIVE_ACCOUNT,
+            paper_only=False,
+            live_execution_enabled=False,
+            flatten_first=True,
+            entry_authority="OPERATOR_CONFIRMED",
+        )
+    }
+    ok_unprot, reason_unprot = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=manifest_dir,
+        data=quotes,
+        trade=SimpleNamespace(symbol="NVDA", price=140.00, timestamp=sim.now),
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards={},
+        pending_reverses=pending_tier1,
+        reentry_cooldowns={},
+        now_utc=sim.now,
+        unprotected_shares_count=1,
+    )
+    assert ok_unprot is False and reason_unprot == "UNPROTECTED_SHARES_PRESENT"

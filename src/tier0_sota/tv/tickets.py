@@ -6213,7 +6213,7 @@ def _detect_local_mcp_parity(pine_ref: Mapping[str, Any]) -> dict[str, Any]:
     except importlib_metadata.PackageNotFoundError:
         edgar_ver = "not_installed"
     nautilus_script = _REPO_PINE_DIR.parent / "scripts" / "nautilus_mcp_server.py"
-    nautilus_tools_n = 10
+    nautilus_tools_n = 12
     if nautilus_script.is_file():
         with contextlib.suppress(OSError):
             src = nautilus_script.read_text(encoding="utf-8")
@@ -6826,7 +6826,7 @@ def build_tv_layout_blueprints(
         exchange_map=exchange_map,
     )
     local_mcp = _detect_local_mcp_parity({})
-    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 11)
+    naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 12)
     recommended_layout = (
         "LAYOUT_B_CRASH_DEFENSIVE_6PANE"
         if regime_int == -1
@@ -7113,7 +7113,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
     frontier = bp.get("starred_frontier_landscape_summary") or {}
     l15 = bp.get("l15_formal_audit_summary") or {}
     mcp_eco = bp.get("mcp_ecosystem") if isinstance(bp.get("mcp_ecosystem"), Mapping) else {}
-    naut_tools_n = int((mcp_eco or {}).get("nautilus_engine_tools_count") or 11)
+    naut_tools_n = int((mcp_eco or {}).get("nautilus_engine_tools_count") or 12)
     mcp_parity = str((mcp_eco or {}).get("runtime_configs_parity") or "6/6")
     recall_v = _opt_float(
         audit.get("recall_at_top15")

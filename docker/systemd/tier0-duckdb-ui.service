@@ -21,6 +21,7 @@ BindReadOnlyPaths=-/mnt/z/sota-data/manifests/paper_farm_ui/tv_audit.duckdb:/mnt
 ExecStart=/usr/bin/env bash -lc 'exec "$HOME/noesis/.venv/bin/python" -u "$HOME/sota-data/run_duckdb_ui.py"'
 Restart=on-failure
 RestartSec=5
+SuccessExitStatus=143
 
 [Install]
 WantedBy=multi-user.target

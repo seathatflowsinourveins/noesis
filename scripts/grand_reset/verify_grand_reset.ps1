@@ -8,7 +8,7 @@
       2. Immutable risk.py SHA-256 (ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847)
       3. ARCHITECTURE_MANIFEST.json across L0..L10 (11 layers) + all declared repository_files on disk
       4. Living MADR 4.0 ADRs (ADR-0001+), CATALOG.md, docs/index.md, zensical.toml, and zensical build --clean --strict
-      5. 6/6 stdio MCP parity configs (incl. .pi/mcp.json; zero bash -c wrappers) + scripts/nautilus_mcp_server.py --smoke (10/10 tools)
+      5. 6/6 stdio MCP parity configs (incl. .pi/mcp.json; zero bash -c wrappers) + scripts/nautilus_mcp_server.py --smoke (12/12 tools)
       6. 15/15 hosted portals HTTP 200 on 127.0.0.1
       7. TradingView Pine v6 balance + JSON schema_v1.json safety invariants
       8. Paper Farm preflight + Z:\sota-data\manifests\paper_farm_live_performance_manifest.json
@@ -164,7 +164,7 @@ if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $McpSmokeScrip
     if ($LASTEXITCODE -eq 0) {
         try {
             $smokeJson = ($smokeRaw -join "`n") | ConvertFrom-Json
-            $McpSmokeOk = ($smokeJson.ok -eq $true -and $smokeJson.tools_count -eq 10 -and $smokeJson.live_execution_enabled -eq $false)
+            $McpSmokeOk = ($smokeJson.ok -eq $true -and $smokeJson.tools_count -eq 12 -and $smokeJson.live_execution_enabled -eq $false)
             $McpToolsCount = [int]$smokeJson.tools_count
         } catch {
             $McpSmokeOk = $false
@@ -172,7 +172,7 @@ if ((Test-Path -LiteralPath $VenvPy) -and (Test-Path -LiteralPath $McpSmokeScrip
     }
 }
 Record-Gate -Name "mcp_parity_and_smoke" -Passed ($McpOk -and $StdioMcpOk -and $McpSmokeOk) `
-    -Detail "parity=$McpOk stdio=$StdioMcpOk smoke=$McpSmokeOk tools=$McpToolsCount/10"
+    -Detail "parity=$McpOk stdio=$StdioMcpOk smoke=$McpSmokeOk tools=$McpToolsCount/12"
 
 # 6. 15/15 hosted portals HTTP 200
 $PortalUrls = @(

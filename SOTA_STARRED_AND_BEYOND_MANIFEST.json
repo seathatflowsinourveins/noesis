@@ -1090,7 +1090,7 @@
           "pypi": "pinescript-mcp==0.7.7",
           "invocation": "uvx --from pinescript-mcp==0.7.7 pinescript-mcp",
           "role": "zero_cdp_local_pine_v6_companion_mcp",
-          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 5/5 repo 4-stdio-MCP parity configs)"
+          "trigger": "on-demand zero-CDP MIT Pine Script v6 local docs/syntax companion MCP via uvx --from pinescript-mcp==0.7.7 pinescript-mcp (outside pyproject.toml and all 6/6 repo 4-stdio-MCP parity configs)"
         },
         {
           "slug": "TradersPost/pine-mcp",
@@ -2149,19 +2149,20 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "33/33 (100%)",
-      "all_31_adrs_7col_evidence_saturated_2026_11_29": "37/37 (100%: 33 accepted + 4 superseded)",
+      "accepted_adrs_verified_2026_11_28": "36/36 (100%)",
+      "all_31_adrs_7col_evidence_saturated_2026_11_29": "40/40 (100%: 36 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,
       "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,
-      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (5/5 repo 4-stdio-MCP parity intact)",
+      "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (6/6 repo 4-stdio-MCP parity intact)",
       "live_workstation_portals_http_200": "22/22 surfaces (19/19 Docker containers + 7-tab marimo :2718 + OmniRoute :20128 591-603 models)",
       "live_compounding_totals": "Cycle #19 PASS, Optuna 2 studies / 1,233 complete trials, MLflow 9 experiments / 178 runs, 390 paper_tca_fills rows, 29 XERJ lessons"
     },
     "autonomous_multi_runtime_convergence_loop": {
-      "script_path": "/mnt/z/sota-data/hosted-research-frameworks/multi-runtime-convergence/run_multi_runtime_saturation_loop.sh",
-      "status_manifest_path": "/mnt/z/sota-data/manifests/multi_runtime_convergence_loop_status.json",
+      "script_path": "scripts/run_multi_runtime_convergence.py",
+      "status_manifest_path": "/mnt/z/sota-data/manifests/multi_runtime_convergence_status.json",
+      "retired_off_repo_script_path": "/mnt/z/sota-data/hosted-research-frameworks/multi-runtime-convergence/run_multi_runtime_saturation_loop.sh",
       "systemd_user_timer": "~/.config/systemd/user/tier0-multi-runtime-convergence.timer (active/enabled, every 2h, Persistent=true, CPUQuota=400%, MemoryMax=6G)",
       "live_once_verified": "4/4 parallel workers exit_code=0 (codex normal-speed 34s + claude plan 45s + omp OmniRoute 11s + mechanical 11s; 16/16 portals HTTP 200; XERJ synced)"
     }
@@ -2249,6 +2250,74 @@
     "semi_auto_confirmed": false,
     "qty": 1
   },
+  "decisive_mtf_quality_engine_wave12": {
+    "verified_date": "2026-11-30",
+    "authoritative_adr": "ADR-0039",
+    "mtf_intervals": [
+      "1m",
+      "5m",
+      "15m",
+      "1h",
+      "1D"
+    ],
+    "canonical_schema_keys": [
+      "decisive_confidence_score",
+      "decisive_setup_mode",
+      "confidence_tier",
+      "symbol_quality_tier",
+      "recommended_cash_alloc_pct",
+      "disarmed_false_alarms_count",
+      "disarm_reasons"
+    ],
+    "confidence_tiers": {
+      "DECISIVE_TIER_S": ">=85",
+      "CONFIDENT_TIER_A": "70..84",
+      "MICRO_WATCH": "65..69",
+      "DISARMED_FALSE_ALARM": "<65"
+    },
+    "symbol_quality_tiers": [
+      "TIER_1_MEGA_FLAGSHIP_LIQUID",
+      "TIER_2_MID_INSTITUTIONAL_LIQUID",
+      "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+    ],
+    "live_fail_closed_defaults": {
+      "live_execution_enabled_default": false,
+      "live_dynamic_confidence_sizing_code_default": false,
+      "tier3_live_hard_qty_cap": 1,
+      "live_max_notional_pct_bound": "0.20",
+      "live_risk_per_trade_pct_bound": "0.0050",
+      "live_max_portfolio_notional_pct_bound": "0.60"
+    },
+    "nautilus_engine_mcp_tools_count": 12,
+    "pinescript_mcp_pypi_pin": "pinescript-mcp==0.7.7",
+    "openbb_backend_widgets_count": 24,
+    "openbb_wave12_enriched_widgets": [
+      "tier0_multi_interval_sota_decisions",
+      "tier0_first_hint_unusual_volume",
+      "tier0_tv_ecosystem_convergence",
+      "tier0_rpm_and_multifeed_conviction"
+    ],
+    "dynamic_lossless_gain_protect_wave12e": {
+      "profit_lock_mid_gain_pct": "0.0050",
+      "profit_lock_high_gain_pct": "0.0150",
+      "profit_lock_climax_gain_pct": "0.0300",
+      "profit_lock_climax_ratio": "0.82",
+      "fast_sell_reentry_cooldown_secs": [
+        5.0,
+        8.0
+      ],
+      "loser_cooldown_secs_preserved": true,
+      "adaptive_ratchet_cadence_secs": {
+        "paper": 0.35,
+        "live": 0.4,
+        "throttle_floor_rpm": 400
+      }
+    },
+    "zero_cdp_9223": true,
+    "zero_tou_scrapers": true,
+    "zero_custom_html_js": true,
+    "semi_auto_confirmed": false
+  },
   "adr0043_catalyst_intelligence": {
     "verified_date": "2026-11-30",
     "authoritative_adr": "ADR-0043",
@@ -2262,8 +2331,9 @@
       "NON_MARKET_INCENTIVE",
       "EARNINGS_PEAD"
     ],
-    "openbb_catalyst_widgets_count": 4,
+    "openbb_catalyst_widgets_count": 5,
     "openbb_catalyst_widgets": [
+      "tier0_catalyst_timeline_lwc",
       "tier0_catalyst_schedule",
       "tier0_catalyst_incentive_factors",
       "tier0_catalyst_research_insights",

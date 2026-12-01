@@ -742,7 +742,14 @@ def test_t1_f5_02_openbb_widget_and_apps_parity() -> None:
     widgets = normalize_openbb_widget_specs(widget_spec_fn())
     assert widgets
     for w in widgets:
-        assert w["type"] in {"aggrid-table", "aggrid-livegrid", "table", "metric", "iframe"}
+        assert w["type"] in {
+            "aggrid-table",
+            "aggrid-livegrid",
+            "table",
+            "metric",
+            "iframe",
+            "catalyst-timeline",
+        }
 
     if is_live_mode():
         status, body = _probe_loopback_http(6900, "/widgets.json")

@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 37,
+    "total_adrs": 40,
     "counts_by_status": {
-      "accepted": 33,
+      "accepted": 36,
       "superseded": 4
     },
     "supersession_edges": [
@@ -221,7 +221,8 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0034"
+        "ADR-0034",
+        "ADR-0041"
       ],
       "L1": [
         "ADR-0001",
@@ -233,7 +234,7 @@
         "ADR-0027",
         "ADR-0028",
         "ADR-0035",
-        "ADR-0040"
+        "ADR-0043"
       ],
       "L10": [
         "ADR-0001",
@@ -247,7 +248,8 @@
         "ADR-0034",
         "ADR-0035",
         "ADR-0038",
-        "ADR-0040"
+        "ADR-0039",
+        "ADR-0043"
       ],
       "L11": [
         "ADR-0001",
@@ -285,7 +287,8 @@
         "ADR-0020",
         "ADR-0027",
         "ADR-0028",
-        "ADR-0038"
+        "ADR-0038",
+        "ADR-0039"
       ],
       "L2": [
         "ADR-0001",
@@ -294,7 +297,9 @@
         "ADR-0015",
         "ADR-0025",
         "ADR-0026",
-        "ADR-0028"
+        "ADR-0028",
+        "ADR-0040",
+        "ADR-0041"
       ],
       "L3": [
         "ADR-0001",
@@ -308,7 +313,9 @@
         "ADR-0027",
         "ADR-0029",
         "ADR-0035",
-        "ADR-0036"
+        "ADR-0036",
+        "ADR-0039",
+        "ADR-0040"
       ],
       "L4": [
         "ADR-0001",
@@ -326,7 +333,10 @@
         "ADR-0036",
         "ADR-0037",
         "ADR-0038",
-        "ADR-0040"
+        "ADR-0039",
+        "ADR-0040",
+        "ADR-0041",
+        "ADR-0043"
       ],
       "L5": [
         "ADR-0001",
@@ -343,7 +353,10 @@
         "ADR-0036",
         "ADR-0037",
         "ADR-0038",
-        "ADR-0040"
+        "ADR-0039",
+        "ADR-0040",
+        "ADR-0041",
+        "ADR-0043"
       ],
       "L6": [
         "ADR-0001",
@@ -360,7 +373,8 @@
         "ADR-0027",
         "ADR-0028",
         "ADR-0034",
-        "ADR-0040"
+        "ADR-0039",
+        "ADR-0043"
       ],
       "L7": [
         "ADR-0001",
@@ -377,7 +391,7 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0040"
+        "ADR-0043"
       ],
       "L8": [
         "ADR-0001",
@@ -385,7 +399,8 @@
         "ADR-0018",
         "ADR-0024",
         "ADR-0025",
-        "ADR-0040"
+        "ADR-0041",
+        "ADR-0043"
       ],
       "L9": [
         "ADR-0001",
@@ -402,12 +417,13 @@
         "ADR-0032",
         "ADR-0033",
         "ADR-0034",
-        "ADR-0040"
+        "ADR-0041",
+        "ADR-0043"
       ]
     },
-    "fitness_bound_accepted_ratio": "33/33",
+    "fitness_bound_accepted_ratio": "36/36",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "661429d24e33c94bed6750d635ef22b7f6caaeae1c0ce1d9f61e66e42a14aa8f"
+    "corpus_sha256": "7f78eddbea0cc40ae549e6c645743a41590051cdf90e1d94ae8d052646c9821f"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -528,7 +544,8 @@
         "rd-agent"
       ],
       "repo_artifacts": [
-        "src/tier0_sota/discovery.py"
+        "src/tier0_sota/discovery.py",
+        "scripts/build_persymbol_mtf_playback_manifest.py"
       ]
     },
     "L3": {
@@ -703,7 +720,10 @@
         "docs/adr/ADR-0036.md",
         "docs/adr/ADR-0037.md",
         "docs/adr/ADR-0038.md",
-        "docs/adr/ADR-0040.md"
+        "docs/adr/ADR-0039.md",
+        "docs/adr/ADR-0040.md",
+        "docs/adr/ADR-0041.md",
+        "docs/adr/ADR-0043.md"
       ]
     },
     "L7": {
@@ -776,13 +796,16 @@
         "tests/test_conviction_leverage.py",
         "tests/test_conviction_wave_d_bridge.py",
         "tests/test_margin_pyramid_convergence.py",
+        "tests/test_mtf_volume_auto_leverage.py",
+        "tests/test_adr0040_real_order_e2e.py",
         "tests/test_catalyst_contracts.py",
         "tests/test_catalyst_schedule.py",
         "tests/test_catalyst_multi_model_rag.py",
         "tests/test_catalyst_auto_leverage_coordination.py",
         "tests/test_catalyst_dashboard_contracts.py",
         "scripts/run_compounding_reflection.py",
-        "scripts/run_stage4_drills.py"
+        "scripts/run_stage4_drills.py",
+        "scripts/run_adr0040_real_order_e2e.py"
       ]
     },
     "L8": {
@@ -930,6 +953,8 @@
     "formal_risk_z3": "evals/formal_risk_z3.py",
     "symbolic_risk_crosshair": "evals/symbolic_risk_crosshair.py",
     "stage4_drills": "scripts/run_stage4_drills.py",
+    "adr0040_real_order_e2e": "scripts/run_adr0040_real_order_e2e.py",
+    "build_persymbol_mtf_playback_manifest": "scripts/build_persymbol_mtf_playback_manifest.py",
     "inspect_safety_eval": "evals/tier0_inspect_eval.py",
     "grand_reset_00": "scripts/grand_reset/00_clean_disk_z_and_agy_reset.ps1",
     "grand_reset_01": "scripts/grand_reset/01_disk_z_and_wsl_setup.ps1",
@@ -1113,7 +1138,10 @@
     "docs/adr/ADR-0036.md",
     "docs/adr/ADR-0037.md",
     "docs/adr/ADR-0038.md",
+    "docs/adr/ADR-0039.md",
     "docs/adr/ADR-0040.md",
+    "docs/adr/ADR-0041.md",
+    "docs/adr/ADR-0043.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/index.md",
@@ -1144,6 +1172,7 @@
     "scripts/bootstrap_env.ps1",
     "scripts/bootstrap_env.sh",
     "scripts/build_persymbol_e2e_manifest.py",
+    "scripts/build_persymbol_mtf_playback_manifest.py",
     "scripts/check.ps1",
     "scripts/check.sh",
     "scripts/configure_paper_farm_ui.sh",
@@ -1169,6 +1198,7 @@
     "scripts/remote/noesis_remote_doctor.sh",
     "scripts/remote/setup_noesis_windows_tailscale_serve.ps1",
     "scripts/remote/setup_noesis_wsl_remote_host.sh",
+    "scripts/run_adr0040_real_order_e2e.py",
     "scripts/run_compounding_reflection.py",
     "scripts/run_early_mover_compounding.py",
     "scripts/run_h109_prewall_study.py",
@@ -1184,6 +1214,7 @@
     "scripts/run_h120_prewall_study.py",
     "scripts/run_h121_prewall_study.py",
     "scripts/run_h122_prewall_study.py",
+    "scripts/run_h123_upstream_tv_parity_study.py",
     "scripts/run_live_paper_farm.ps1",
     "scripts/run_multi_runtime_convergence.py",
     "scripts/run_nonstop_compounding_loop.py",
@@ -1232,6 +1263,7 @@
     "tests/e2e_catalyst/test_tier3_pairwise.py",
     "tests/e2e_catalyst/test_tier4_scenarios.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
+    "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
     "tests/test_alpaca_sim.py",
     "tests/test_architecture_manifest.py",
@@ -1245,6 +1277,7 @@
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
+    "tests/test_decision_quality_foundation.py",
     "tests/test_definitions.py",
     "tests/test_dual_machine_remote.py",
     "tests/test_e2e_1000rpm_ecosystem_resolution.py",
@@ -1269,12 +1302,14 @@
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_automation.py",
     "tests/test_live_merit.py",
+    "tests/test_live_perf_early_entry_and_leverage.py",
     "tests/test_live_runner_modes.py",
     "tests/test_live_tier1_telemetry_reconciliation.py",
     "tests/test_live_tiers.py",
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
+    "tests/test_mtf_volume_auto_leverage.py",
     "tests/test_multi_runtime_convergence.py",
     "tests/test_nonstop_compounding_loop.py",
     "tests/test_paper_lane_strategy_assignment.py",
@@ -1296,6 +1331,7 @@
     "tests/test_tv_automation.py",
     "tests/test_tv_pine_v6_and_bridge.py",
     "tests/test_xerj_ollama_config.py",
+    "tests/test_zero_self_invention_strategies.py",
     "upstream-map.toml",
     "uv.lock",
     "zensical.toml"

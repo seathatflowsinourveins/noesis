@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import pathlib
 import pickle
 import subprocess
@@ -174,11 +175,13 @@ forbidden = {
 loaded = sorted(m for m in forbidden if m in sys.modules)
 assert not loaded, f"Forbidden modules loaded on import: {loaded}"
 """
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
     proc = subprocess.run(
         [sys.executable, "-c", probe],
         check=False,
         capture_output=True,
         text=True,
+        env=env,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 

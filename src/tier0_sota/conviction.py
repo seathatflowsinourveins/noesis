@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -228,8 +228,8 @@ class ConvictionSignalInput(BaseModel):
 
     symbol: str
     exchange: Literal["NASDAQ", "NYSE", "AMEX", "BATS", "IEX"] = "NASDAQ"
-    as_of_ns: int = Field(gt=0)
-    sec_accepted_ns: int | None = Field(default=None, gt=0)
+    as_of_ns: Annotated[int, Field(strict=True, gt=0)]
+    sec_accepted_ns: Annotated[int, Field(strict=True, gt=0)] | None = None
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
     enforce_prewall: bool = True
     research_conviction_score: Decimal = Field(ge=_ZERO, le=Decimal("100"))
@@ -252,11 +252,11 @@ class ConvictionSignalInput(BaseModel):
     entry_price: Decimal = Field(gt=_ZERO)
     desired_stop_price: Decimal | None = Field(default=None, gt=_ZERO)
     equity_usd: Decimal = Field(default=Decimal("100000"), gt=_ZERO)
-    hold_days_estimate: int = Field(default=5, ge=1, le=365)
+    hold_days_estimate: Annotated[int, Field(strict=True, ge=1, le=365)] = 5
     daily_scanner_score: Decimal | None = Field(default=None, ge=_ZERO)
     archetype: str = "LONG_TERM_CONVICTION_LEADER"
     catalyst_factor: PrePlannedCatalystFactorV1 | None = None
-    unprotected_shares_count: int = Field(default=0, ge=0)
+    unprotected_shares_count: Annotated[int, Field(strict=True, ge=0)] = 0
     live_execution_enabled: bool = False
     paper_only: bool = True
 
@@ -333,7 +333,7 @@ class CarryAndDecayCostModel(BaseModel):
     annual_margin_rate: Decimal = Field(ge=_ZERO)
     annual_short_borrow_rate: Decimal = Field(ge=_ZERO)
     realized_vol_annual: Decimal = Field(gt=_ZERO)
-    hold_days_estimate: int = Field(ge=1)
+    hold_days_estimate: Annotated[int, Field(strict=True, ge=1)]
     daily_expense_bps: Decimal = Field(ge=_ZERO)
     daily_vol_decay_bps: Decimal = Field(ge=_ZERO)
     daily_financing_bps: Decimal = Field(ge=_ZERO)
@@ -366,8 +366,8 @@ class AutoLeverageResolution(BaseModel):
     exit_rate_reserve_fraction: Decimal = Field(default=_risk.MIN_EXIT_RATE_RESERVE_FRACTION)
     entry_allowed: bool
     blocked_reason: str | None = None
-    sized_shares: int = Field(ge=0)
-    unprotected_shares_count: int = Field(default=0, ge=0, le=0)
+    sized_shares: Annotated[int, Field(strict=True, ge=0)]
+    unprotected_shares_count: Annotated[int, Field(strict=True, ge=0, le=0)] = 0
     cost_model: CarryAndDecayCostModel
 
 
@@ -376,7 +376,7 @@ class ConvictionRankEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    rank: int = Field(ge=1)
+    rank: Annotated[int, Field(strict=True, ge=1)]
     symbol: str
     resolved_symbol: str
     tv_symbol: str
@@ -386,8 +386,8 @@ class ConvictionRankEntry(BaseModel):
     research_conviction_score: Decimal
     scanner_score: Decimal
     blended_score: Decimal
-    as_of_ns: int = Field(gt=0)
-    sec_accepted_ns: int | None = None
+    as_of_ns: Annotated[int, Field(strict=True, gt=0)]
+    sec_accepted_ns: Annotated[int, Field(strict=True, gt=0)] | None = None
     leverage_resolution: AutoLeverageResolution
 
 
@@ -397,7 +397,7 @@ class ConvictionUniverseRankV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal["tier0.conviction-universe-rank.v1"] = SCHEMA_VERSION
-    generated_at_ns: int = Field(gt=0)
+    generated_at_ns: Annotated[int, Field(strict=True, gt=0)]
     prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
     enforce_prewall: bool = True
     paper_only: bool = True
@@ -406,8 +406,8 @@ class ConvictionUniverseRankV1(BaseModel):
     rule_612_max_stop_loss_pct: Decimal = _risk.MAX_STOP_LOSS_PCT
     daily_drawdown_fuse_pct: Decimal = _risk.DAILY_DRAWDOWN_BREAKER_PCT
     exit_rate_reserve_fraction: Decimal = _risk.MIN_EXIT_RATE_RESERVE_FRACTION
-    unprotected_shares_count: int = Field(default=0, ge=0, le=0)
-    ranked_count: int = Field(ge=0)
+    unprotected_shares_count: Annotated[int, Field(strict=True, ge=0, le=0)] = 0
+    ranked_count: Annotated[int, Field(strict=True, ge=0)]
     entries: list[ConvictionRankEntry] = Field(default_factory=list)
 
 
@@ -2115,17 +2115,1066 @@ def plan_account_eod_regt_trims(
     return final_plans
 
 
+# ---------------------------------------------------------------------------
+# ADR-0040: MTF Symbol Quality & Playback Confidence, Auto-Leverage Escalation,
+# and Extreme-Volume Climax Reconcile-Point Reversal Kernel (exact Decimal)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SCARCITY_PRIOR_STRENGTH: Decimal = Decimal("15")
+DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN: Decimal = Decimal("0.80")
+DEFAULT_MAX_LEVERAGE_QUALITY_MIN: Decimal = Decimal("82.00")
+DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE: int = 8
+DEFAULT_CLIMAX_VOL_RATIO_MIN: Decimal = Decimal("3.50")
+DEFAULT_CLIMAX_HIGH_CONVICTION_VOL_RATIO: Decimal = Decimal("5.00")
+DEFAULT_CLIMAX_WICK_REJECTION_MIN: Decimal = Decimal("0.35")
+DEFAULT_CLIMAX_EXTENSION_R_MIN: Decimal = Decimal("2.00")
+DEFAULT_CLIMAX_EXTENSION_NATR_MIN: Decimal = Decimal("2.00")
+DEFAULT_RECONCILE_CONFIDENCE_MIN: Decimal = Decimal("0.55")
+
+_DEFAULT_PRIOR_HIT_RATE: Decimal = Decimal("0.45")
+_DEFAULT_PRIOR_SURVIVAL_RATE: Decimal = Decimal("0.55")
+_MAX_STOP_BY_SESSION: dict[str, Decimal] = {
+    "RTH": _risk.MAX_STOP_LOSS_PCT,
+    "PRE_MARKET": Decimal("0.0150"),
+    "AFTER_HOURS": Decimal("0.0150"),
+    "OVERNIGHT": Decimal("0.0100"),
+    "CLOSED": Decimal("0.0100"),
+}
+
+
+def _clamp_decimal(val: Decimal, low: Decimal, high: Decimal) -> Decimal:
+    return min(high, max(low, val))
+
+
+def _session_stop_cap(session: str) -> Decimal:
+    return _MAX_STOP_BY_SESSION.get(str(session).strip().upper(), Decimal("0.0150"))
+
+
+class SymbolPlaybackQualityInput(BaseModel):
+    """Strict exact-Decimal input for ADR-0040 symbol opportunity quality & confidence."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side = "LONG"
+    session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = "RTH"
+    spread_bps: Decimal = Field(default=Decimal("5.0"), ge=_ZERO, allow_inf_nan=False)
+    dollar_vol_usd: Decimal = Field(default=Decimal("10000000"), ge=_ZERO, allow_inf_nan=False)
+    natr_pct: Decimal = Field(
+        default=Decimal("0.015"), ge=_ZERO, le=Decimal("0.50"), allow_inf_nan=False
+    )
+    mtf_alignment_score: Decimal = Field(
+        default=Decimal("50.0"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
+    )
+    intervals_available_count: int = Field(default=5, ge=0, le=5)
+    tod_rvol: Decimal = Field(default=Decimal("1.0"), ge=_ZERO, allow_inf_nan=False)
+    bar_vol_ratio: Decimal = Field(default=Decimal("1.0"), ge=_ZERO, allow_inf_nan=False)
+    vol_buildup_ratio: Decimal = Field(default=Decimal("1.0"), ge=_ZERO, allow_inf_nan=False)
+    vol_zscore: Decimal = Field(default=Decimal("0.0"), allow_inf_nan=False)
+    move_from_open_pct: Decimal = Field(default=Decimal("0.0"), allow_inf_nan=False)
+    n_ignition_events: int = Field(default=0, ge=0)
+    n_reconcile_events: int = Field(default=0, ge=0)
+    ignition_1r_hit_rate: Decimal = Field(
+        default=_DEFAULT_PRIOR_HIT_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+    )
+    ignition_stop_survival_rate: Decimal = Field(
+        default=_DEFAULT_PRIOR_SURVIVAL_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+    )
+    reconcile_reversal_hit_rate: Decimal = Field(
+        default=_DEFAULT_PRIOR_HIT_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+    )
+    macro_regime: Literal[-1, 0, 1] = 1
+    crash_detected: bool = False
+    stress_vix_level: Decimal | None = Field(default=None, ge=_ZERO, allow_inf_nan=False)
+    research_conviction_score: Decimal = Field(
+        default=Decimal("70.00"), ge=_ZERO, le=Decimal("100"), allow_inf_nan=False
+    )
+    prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
+    as_of_ns: int | None = Field(default=None, gt=0)
+    enforce_prewall: bool = True
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return _normalize_symbol_str(value)
+
+    @model_validator(mode="after")
+    def _validate_pit(self) -> SymbolPlaybackQualityInput:
+        if self.as_of_ns is not None:
+            validate_pit_timestamps(
+                as_of_ns=self.as_of_ns,
+                prewall_cutoff_date=self.prewall_cutoff_date,
+                enforce_prewall=self.enforce_prewall,
+            )
+        else:
+            validate_pit_timestamps(
+                as_of_ns=PREWALL_CUTOFF_UTC_NS,
+                prewall_cutoff_date=self.prewall_cutoff_date,
+                enforce_prewall=self.enforce_prewall,
+            )
+        return self
+
+
+class SymbolOpportunityConfidence(BaseModel):
+    """Exact-Decimal empirical-Bayes confidence and leverage tier classification."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    side: _risk.Side
+    session: str
+    symbol_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    playback_edge_confidence: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    early_extreme_volume_confirmed: bool
+    opportunity_quality_score: Decimal = Field(ge=_ZERO, le=Decimal("100"), allow_inf_nan=False)
+    confidence_score: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    scarcity_weight: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    interval_coverage: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    scarcity_penalized: bool
+    n_ignition_events: int = Field(ge=0)
+    n_reconcile_events: int = Field(ge=0)
+    leverage_tier: Literal[
+        "SCARCE_OR_LOW_CONFIDENCE",
+        "STANDARD_CONVICTION",
+        "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
+    ]
+    reasons: tuple[str, ...]
+
+
+class MaxAutoLeverageDecision(BaseModel):
+    """Session-aware auto-leverage sizing and pyramid/protection decision bounded by risk.py."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    resolved_symbol: str
+    resolved_exchange: str
+    side: _risk.Side
+    effective_side: _risk.Side
+    session: str
+    leverage_tier: Literal[
+        "SCARCE_OR_LOW_CONFIDENCE",
+        "STANDARD_CONVICTION",
+        "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
+    ]
+    leverage_stage: Literal["STAGE1_ETF_PROXY", "STAGE2_VOL_MARGIN", "UNLEVERED_DELEVERED"]
+    is_leveraged_or_inverse: bool
+    leverage_factor: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    risk_per_trade_pct: Decimal = Field(ge=_ZERO, le=Decimal("0.0150"), allow_inf_nan=False)
+    single_tranche_notional_pct: Decimal = Field(ge=_ZERO, le=Decimal("1.00"), allow_inf_nan=False)
+    target_cumulative_notional_mult: Decimal = Field(
+        ge=_ZERO, le=DEFAULT_RTH_INTRADAY_MAX_MULT, allow_inf_nan=False
+    )
+    rth_pyramid_target_mult: Decimal = Field(
+        ge=_ZERO, le=DEFAULT_RTH_INTRADAY_MAX_MULT, allow_inf_nan=False
+    )
+    arm_house_money_pyramid: bool
+    arm_rth_pyramid_on_open: bool
+    protection_order_type: Literal["STOP", "STOP_LIMIT"]
+    stop_limit_collar_bps: Decimal = Field(ge=_ZERO, allow_inf_nan=False)
+    rule_612_stop_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    rule_612_stop_distance_pct: Decimal = Field(
+        gt=_ZERO, le=_risk.MAX_STOP_LOSS_PCT, allow_inf_nan=False
+    )
+    session_stop_cap_pct: Decimal = Field(gt=_ZERO, le=_risk.MAX_STOP_LOSS_PCT, allow_inf_nan=False)
+    worst_case_tranche_loss_pct: Decimal = Field(
+        ge=_ZERO, le=_risk.DAILY_DRAWDOWN_BREAKER_PCT, allow_inf_nan=False
+    )
+    daily_drawdown_fuse_pct: Decimal = Field(default=_risk.DAILY_DRAWDOWN_BREAKER_PCT)
+    exit_rate_reserve_fraction: Decimal = Field(default=_risk.MIN_EXIT_RATE_RESERVE_FRACTION)
+    entry_allowed: bool
+    blocked_reason: str | None = None
+    sized_shares: int = Field(ge=0)
+    unprotected_shares_count: Literal[0] = 0
+    paper_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
+    cost_model: CarryAndDecayCostModel
+    base_resolution: AutoLeverageResolution
+    reasons: tuple[str, ...]
+
+
+class ExtremeVolumeReconcileInput(BaseModel):
+    """Fail-closed exact-Decimal input for climax-volume reconcile-point reversal."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    position_side: _risk.Side
+    session: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] = "RTH"
+    current_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    vwap_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    reconcile_level_px: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    natr_pct: Decimal = Field(
+        default=Decimal("0.015"), gt=_ZERO, le=Decimal("0.50"), allow_inf_nan=False
+    )
+    favorable_r_multiple: Decimal = Field(default=_ZERO, allow_inf_nan=False)
+    vwap_extension_natr: Decimal = Field(default=_ZERO, allow_inf_nan=False)
+    climax_bar_vol_ratio: Decimal = Field(default=_ZERO, ge=_ZERO, allow_inf_nan=False)
+    tod_rvol: Decimal = Field(default=_ZERO, ge=_ZERO, allow_inf_nan=False)
+    climax_vol_zscore: Decimal = Field(default=_ZERO, allow_inf_nan=False)
+    rejection_wick_ratio: Decimal = Field(default=_ZERO, ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    failed_continuation: bool = False
+    at_session_extreme: bool = False
+    n_reconcile_events: int = Field(default=0, ge=0)
+    reconcile_reversal_hit_rate: Decimal = Field(
+        default=_DEFAULT_PRIOR_HIT_RATE, ge=_ZERO, le=_ONE, allow_inf_nan=False
+    )
+    etb_available: bool = False
+    equity_usd: Decimal = Field(default=Decimal("100000"), gt=_ZERO, allow_inf_nan=False)
+    risk_per_trade_pct: Decimal = Field(
+        default=Decimal("0.0050"), gt=_ZERO, le=Decimal("0.0150"), allow_inf_nan=False
+    )
+    max_notional_pct: Decimal = Field(
+        default=Decimal("0.50"), gt=_ZERO, le=Decimal("1.00"), allow_inf_nan=False
+    )
+    unprotected_shares_count: int = Field(default=0, ge=0)
+    prewall_cutoff_date: str = PREWALL_CUTOFF_ISO
+    as_of_ns: int | None = Field(default=None, gt=0)
+    enforce_prewall: bool = True
+    paper_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _normalize_symbol(cls, value: Any) -> str:
+        return _normalize_symbol_str(value)
+
+    @model_validator(mode="after")
+    def _validate_pit(self) -> ExtremeVolumeReconcileInput:
+        ts_check = self.as_of_ns if self.as_of_ns is not None else PREWALL_CUTOFF_UTC_NS
+        validate_pit_timestamps(
+            as_of_ns=ts_check,
+            prewall_cutoff_date=self.prewall_cutoff_date,
+            enforce_prewall=self.enforce_prewall,
+        )
+        return self
+
+
+class ExtremeVolumeReconcileDecision(BaseModel):
+    """Output of climax-volume reconcile-point reversal evaluator."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str
+    position_side: _risk.Side
+    target_side: _risk.Side
+    execution_side: _risk.Side
+    resolved_symbol: str
+    route_type: Literal["DIRECT_SHORT_ETB", "INVERSE_HEDGE_ETF", "DIRECT_LONG", "BLOCKED"]
+    is_inverse_hedge: bool
+    session: str
+    should_reverse: bool
+    flatten_first: Literal[True] = True
+    high_conviction_climax: bool
+    reconcile_confidence: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    shrunk_reconcile_hit_rate: Decimal = Field(ge=_ZERO, le=_ONE, allow_inf_nan=False)
+    rule_612_stop_price: Decimal = Field(gt=_ZERO, allow_inf_nan=False)
+    rule_612_stop_distance_pct: Decimal = Field(
+        gt=_ZERO, le=_risk.MAX_STOP_LOSS_PCT, allow_inf_nan=False
+    )
+    session_stop_cap_pct: Decimal = Field(gt=_ZERO, le=_risk.MAX_STOP_LOSS_PCT, allow_inf_nan=False)
+    sized_shares: int = Field(ge=0)
+    reverse_trailing_policy: Literal["4_TIER_LOSSLESS_PROGRESSIVE"] = "4_TIER_LOSSLESS_PROGRESSIVE"
+    unprotected_shares_count: Literal[0] = 0
+    paper_only: Literal[True] = True
+    live_execution_enabled: Literal[False] = False
+    blocked_reason: str | None = None
+    reasons: tuple[str, ...]
+
+
+def evaluate_symbol_opportunity_confidence(
+    inp: SymbolPlaybackQualityInput,
+) -> SymbolOpportunityConfidence:
+    """Evaluate Empirical-Bayes playback confidence and early-extreme-volume tier."""
+    reasons: list[str] = []
+    n_ign = Decimal(inp.n_ignition_events)
+    scarcity_weight = (n_ign / (n_ign + DEFAULT_SCARCITY_PRIOR_STRENGTH)).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+    interval_coverage = min(_ONE, Decimal(inp.intervals_available_count) / Decimal("5")).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+
+    shrunk_hit = (
+        scarcity_weight * inp.ignition_1r_hit_rate
+        + (_ONE - scarcity_weight) * _DEFAULT_PRIOR_HIT_RATE
+    )
+    shrunk_surv = (
+        scarcity_weight * inp.ignition_stop_survival_rate
+        + (_ONE - scarcity_weight) * _DEFAULT_PRIOR_SURVIVAL_RATE
+    )
+    hit_score = _clamp_decimal((shrunk_hit - Decimal("0.25")) / Decimal("0.40"), _ZERO, _ONE)
+    surv_score = _clamp_decimal((shrunk_surv - Decimal("0.40")) / Decimal("0.50"), _ZERO, _ONE)
+    edge_base = Decimal("0.55") * hit_score + Decimal("0.45") * surv_score
+    playback_edge_confidence = _clamp_decimal(edge_base * interval_coverage, _ZERO, _ONE).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+
+    abs_move = abs(inp.move_from_open_pct)
+    if inp.session == "PRE_MARKET":
+        early_extreme_volume_confirmed = bool(
+            inp.tod_rvol >= Decimal("2.0")
+            and inp.bar_vol_ratio >= Decimal("3.0")
+            and inp.vol_zscore >= Decimal("2.5")
+            and Decimal("1.5") <= abs_move <= Decimal("12.0")
+            and inp.mtf_alignment_score >= Decimal("65.0")
+        )
+    elif inp.session in ("RTH", "AFTER_HOURS"):
+        early_extreme_volume_confirmed = bool(
+            inp.tod_rvol >= Decimal("1.5")
+            and (
+                inp.vol_buildup_ratio >= Decimal("1.5")
+                or inp.vol_zscore >= Decimal("2.0")
+                or inp.bar_vol_ratio >= Decimal("2.5")
+            )
+            and Decimal("1.0") <= abs_move <= Decimal("12.0")
+            and inp.mtf_alignment_score >= Decimal("65.0")
+        )
+    else:
+        early_extreme_volume_confirmed = False
+
+    if early_extreme_volume_confirmed:
+        reasons.append("EARLY_EXTREME_VOLUME_CONFIRMED")
+
+    max_spread = Decimal("35.0") if inp.session == "PRE_MARKET" else Decimal("15.0")
+    spread_ok = inp.spread_bps <= max_spread
+    liquidity_ok = inp.dollar_vol_usd >= Decimal("5000000")
+    stress_ok = (not inp.crash_detected) and (
+        inp.stress_vix_level is None or inp.stress_vix_level < Decimal("25")
+    )
+    macro_aligned = (inp.side == "LONG" and inp.macro_regime == 1) or (
+        inp.side == "SHORT" and inp.macro_regime == -1
+    )
+    scarcity_penalized = (
+        inp.n_ignition_events < DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE
+        or inp.intervals_available_count < 3
+    )
+
+    if inp.n_ignition_events < DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE:
+        reasons.append("SCARCE_IGNITION_EVENTS")
+    if inp.intervals_available_count < 3:
+        reasons.append("LOW_INTERVAL_COVERAGE")
+    if not spread_ok:
+        reasons.append("SPREAD_EXCEEDS_LIMIT")
+    if not liquidity_ok:
+        reasons.append("LIQUIDITY_BELOW_FLOOR")
+    if inp.crash_detected:
+        reasons.append("CRASH_DETECTED")
+    if inp.stress_vix_level is not None and inp.stress_vix_level >= Decimal("25"):
+        reasons.append("STRESS_VIX_ELEVATED")
+    if not macro_aligned:
+        reasons.append("MACRO_REGIME_MISALIGNED")
+    if inp.session == "CLOSED":
+        reasons.append("SESSION_CLOSED")
+
+    dvol_score = _clamp_decimal(inp.dollar_vol_usd / Decimal("25000000"), _ZERO, _ONE)
+    spread_score = (
+        _clamp_decimal(_ONE - (inp.spread_bps / max_spread), _ZERO, _ONE) if spread_ok else _ZERO
+    )
+    liq_pts = Decimal("20.0") * (Decimal("0.60") * dvol_score + Decimal("0.40") * spread_score)
+    natr_pts = (
+        Decimal("10.0") if Decimal("0.004") <= inp.natr_pct <= Decimal("0.060") else Decimal("5.0")
+    )
+    symbol_quality_score = _clamp_decimal(
+        Decimal("0.35") * inp.research_conviction_score
+        + Decimal("35.0") * playback_edge_confidence
+        + liq_pts
+        + natr_pts,
+        _ZERO,
+        Decimal("100"),
+    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    vol_tod_norm = _clamp_decimal(inp.tod_rvol / Decimal("2.5"), _ZERO, _ONE)
+    vol_bvr_norm = _clamp_decimal(inp.bar_vol_ratio / Decimal("3.5"), _ZERO, _ONE)
+    vol_z_norm = _clamp_decimal(inp.vol_zscore / Decimal("3.0"), _ZERO, _ONE)
+    vol_pts = Decimal("20.0") * (
+        Decimal("0.45") * vol_tod_norm
+        + Decimal("0.30") * vol_bvr_norm
+        + Decimal("0.25") * vol_z_norm
+    )
+    if Decimal("1.5") <= abs_move <= Decimal("8.0"):
+        move_pts = Decimal("10.0")
+    elif Decimal("1.0") <= abs_move <= Decimal("12.0"):
+        move_pts = Decimal("7.0")
+    else:
+        move_pts = Decimal("2.0")
+
+    opportunity_quality_score = _clamp_decimal(
+        Decimal("0.45") * symbol_quality_score
+        + Decimal("0.25") * inp.mtf_alignment_score
+        + vol_pts
+        + move_pts,
+        _ZERO,
+        Decimal("100"),
+    ).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+    raw_conf = (
+        Decimal("0.40") * playback_edge_confidence
+        + Decimal("0.20") * interval_coverage
+        + Decimal("0.20") * (inp.mtf_alignment_score / Decimal("100"))
+        + Decimal("0.10") * (inp.research_conviction_score / Decimal("100"))
+        + Decimal("0.10") * (Decimal("1.0") if early_extreme_volume_confirmed else Decimal("0.20"))
+    )
+    if (not liquidity_ok) or (not spread_ok) or (not stress_ok) or inp.session == "CLOSED":
+        raw_conf = min(raw_conf * Decimal("0.60"), Decimal("0.45"))
+    confidence_score = _clamp_decimal(raw_conf, _ZERO, _ONE).quantize(_Q6, rounding=ROUND_HALF_UP)
+
+    if (
+        scarcity_penalized
+        or (not liquidity_ok)
+        or (not spread_ok)
+        or (not stress_ok)
+        or inp.session == "CLOSED"
+        or confidence_score < Decimal("0.50")
+    ):
+        leverage_tier: Literal[
+            "SCARCE_OR_LOW_CONFIDENCE",
+            "STANDARD_CONVICTION",
+            "MAX_AUTO_LEVERAGE_EXTREME_VOLUME",
+        ] = "SCARCE_OR_LOW_CONFIDENCE"
+        if confidence_score < Decimal("0.50"):
+            reasons.append("CONFIDENCE_BELOW_THRESHOLD")
+    elif (
+        early_extreme_volume_confirmed
+        and (not scarcity_penalized)
+        and confidence_score >= DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN
+        and opportunity_quality_score >= DEFAULT_MAX_LEVERAGE_QUALITY_MIN
+        and macro_aligned
+        and stress_ok
+        and spread_ok
+        and inp.session in ("PRE_MARKET", "RTH", "AFTER_HOURS")
+    ):
+        leverage_tier = "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+        reasons.append("MAX_AUTO_LEVERAGE_QUALIFIED")
+    else:
+        leverage_tier = "STANDARD_CONVICTION"
+        reasons.append("STANDARD_CONVICTION_TIER")
+
+    return SymbolOpportunityConfidence(
+        symbol=inp.symbol,
+        side=inp.side,
+        session=inp.session,
+        symbol_quality_score=symbol_quality_score,
+        playback_edge_confidence=playback_edge_confidence,
+        early_extreme_volume_confirmed=early_extreme_volume_confirmed,
+        opportunity_quality_score=opportunity_quality_score,
+        confidence_score=confidence_score,
+        scarcity_weight=scarcity_weight,
+        interval_coverage=interval_coverage,
+        scarcity_penalized=scarcity_penalized,
+        n_ignition_events=inp.n_ignition_events,
+        n_reconcile_events=inp.n_reconcile_events,
+        leverage_tier=leverage_tier,
+        reasons=tuple(reasons),
+    )
+
+
+def resolve_quality_confidence_auto_leverage(
+    signal: ConvictionSignalInput,
+    opportunity: SymbolOpportunityConfidence,
+    *,
+    margin_snapshot: BrokerMarginSnapshot | None = None,
+    asset_policy: AssetMarginPolicy | None = None,
+    drawdown_breaker: _risk.DailyDrawdownBreaker | None = None,
+    rate_budget: _risk.ProtectiveExitRateBudget | None = None,
+    now_s: float = 0.0,
+    prefer_etf_proxy: bool = True,
+    base_risk_per_trade_pct: Decimal = Decimal("0.0050"),
+    max_risk_per_trade_pct: Decimal = Decimal("0.0090"),
+    base_max_notional_pct: Decimal = Decimal("0.20"),
+    max_single_tranche_notional_pct: Decimal = Decimal("1.00"),
+) -> MaxAutoLeverageDecision:
+    """Resolve quality & confidence auto-leverage strictly within risk.py & FINRA 4210 bounds."""
+    if base_risk_per_trade_pct <= _ZERO or max_risk_per_trade_pct < base_risk_per_trade_pct:
+        raise ValueError("Invalid risk_per_trade_pct bounds")
+    if max_risk_per_trade_pct > _risk.DAILY_DRAWDOWN_BREAKER_PCT:
+        raise ValueError("max_risk_per_trade_pct cannot exceed DAILY_DRAWDOWN_BREAKER_PCT (0.0150)")
+    if base_max_notional_pct <= _ZERO or max_single_tranche_notional_pct > Decimal("1.00"):
+        raise ValueError("Invalid single-tranche notional bounds (must be <= 1.00)")
+
+    reasons: list[str] = list(opportunity.reasons)
+    session_norm = str(signal.session).strip().upper()
+    stop_cap = _session_stop_cap(session_norm)
+
+    base_res = resolve_two_stage_auto_leverage(
+        signal,
+        drawdown_breaker=drawdown_breaker,
+        rate_budget=None,
+        now_s=now_s,
+        prefer_etf_proxy=prefer_etf_proxy,
+        risk_per_trade_pct=base_risk_per_trade_pct,
+        max_notional_pct=base_max_notional_pct,
+    )
+
+    eff_policy = (
+        asset_policy
+        if asset_policy is not None
+        else extract_asset_margin_policy(
+            None, side=base_res.effective_side, symbol=base_res.resolved_symbol
+        )
+    )
+    is_lev = bool(base_res.is_leveraged_or_inverse or eff_policy.is_leveraged_or_inverse)
+    cash_only = bool(eff_policy.cash_only)
+    broker_mult = (
+        margin_snapshot.multiplier
+        if margin_snapshot is not None
+        else (
+            DEFAULT_RTH_INTRADAY_MAX_MULT if session_norm == "RTH" else DEFAULT_REGT_OVERNIGHT_MULT
+        )
+    )
+    mmr_cap = (_ONE / eff_policy.effective_mmr).quantize(_Q4, rounding=ROUND_FLOOR)
+
+    tier = opportunity.leverage_tier
+    if tier == "SCARCE_OR_LOW_CONFIDENCE":
+        eff_risk_pct = (base_risk_per_trade_pct * Decimal("0.50")).quantize(
+            _Q6, rounding=ROUND_HALF_UP
+        )
+        eff_notional_pct = min(Decimal("1.00"), (base_max_notional_pct * Decimal("0.50"))).quantize(
+            _Q4, rounding=ROUND_HALF_UP
+        )
+        arm_house_money_pyramid = False
+        arm_rth_pyramid_on_open = False
+        rth_pyramid_target_mult = Decimal("1.00")
+        target_cumulative_notional_mult = Decimal("1.00")
+        reasons.append("SCARCE_OR_LOW_CONFIDENCE_DERATE_0_5X")
+    elif tier == "STANDARD_CONVICTION":
+        eff_risk_pct = base_risk_per_trade_pct
+        eff_notional_pct = (
+            min(Decimal("1.00"), base_max_notional_pct * base_res.leverage_factor)
+            if base_res.leverage_stage == "STAGE2_VOL_MARGIN"
+            else min(Decimal("1.00"), base_max_notional_pct)
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+        arm_house_money_pyramid = False
+        arm_rth_pyramid_on_open = False
+        rth_pyramid_target_mult = (
+            Decimal("1.00")
+            if (is_lev or cash_only)
+            else min(DEFAULT_REGT_OVERNIGHT_MULT, mmr_cap, max(_ONE, broker_mult))
+        )
+        target_cumulative_notional_mult = (
+            Decimal("1.00")
+            if (is_lev or cash_only)
+            else min(
+                eff_policy.max_asset_notional_mult,
+                DEFAULT_REGT_OVERNIGHT_MULT,
+                max(_ONE, broker_mult),
+            )
+        )
+    else:
+        conf_span = max(
+            Decimal("0.50"),
+            min(
+                _ONE,
+                Decimal("0.50")
+                + (
+                    (opportunity.confidence_score - DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN)
+                    / Decimal("0.15")
+                )
+                * Decimal("0.50"),
+            ),
+        )
+        eff_risk_pct = (
+            base_risk_per_trade_pct + (max_risk_per_trade_pct - base_risk_per_trade_pct) * conf_span
+        ).quantize(_Q6, rounding=ROUND_HALF_UP)
+        tranche_cap = min(max_single_tranche_notional_pct, Decimal("1.00"))
+        if cash_only:
+            tranche_cap = min(tranche_cap, Decimal("1.00"))
+        eff_notional_pct = min(
+            tranche_cap,
+            base_max_notional_pct + (tranche_cap - base_max_notional_pct) * conf_span,
+        ).quantize(_Q4, rounding=ROUND_HALF_UP)
+
+        if is_lev or cash_only:
+            rth_pyramid_target_mult = Decimal("1.00")
+            target_cumulative_notional_mult = Decimal("1.00")
+            arm_house_money_pyramid = False
+            arm_rth_pyramid_on_open = False
+            reasons.append("LEVERAGED_ETF_OR_CASH_NO_MARGIN_STACK")
+        else:
+            rth_pyramid_target_mult = max(
+                _ONE, min(DEFAULT_RTH_INTRADAY_MAX_MULT, mmr_cap, max(_ONE, broker_mult))
+            ).quantize(_Q4, rounding=ROUND_FLOOR)
+            if session_norm == "RTH":
+                target_cumulative_notional_mult = rth_pyramid_target_mult
+                arm_house_money_pyramid = True
+                arm_rth_pyramid_on_open = False
+                reasons.append("RTH_HOUSE_MONEY_PYRAMID_ARMED")
+            elif session_norm == "PRE_MARKET":
+                target_cumulative_notional_mult = max(
+                    _ONE, min(DEFAULT_REGT_OVERNIGHT_MULT, mmr_cap, max(_ONE, broker_mult))
+                ).quantize(_Q4, rounding=ROUND_FLOOR)
+                arm_house_money_pyramid = False
+                arm_rth_pyramid_on_open = True
+                reasons.append("PREMARKET_COLLARED_STOP_LIMIT_ARM_RTH_PYRAMID")
+            else:
+                target_cumulative_notional_mult = max(
+                    _ONE, min(DEFAULT_REGT_OVERNIGHT_MULT, mmr_cap, max(_ONE, broker_mult))
+                ).quantize(_Q4, rounding=ROUND_FLOOR)
+                arm_house_money_pyramid = False
+                arm_rth_pyramid_on_open = False
+
+    # Clamp stop strictly to session Rule-612 cap (2.00% RTH, 1.50% PM/AH, 1.00% OVERNIGHT)
+    stop_price = _risk.compute_capped_stop_price(
+        entry_price=signal.entry_price,
+        side=base_res.effective_side,
+        desired_stop=base_res.rule_612_stop_price
+        if (abs(signal.entry_price - base_res.rule_612_stop_price) / signal.entry_price <= stop_cap)
+        else None,
+        max_loss_pct=stop_cap,
+    )
+    stop_dist_pct = (abs(signal.entry_price - stop_price) / signal.entry_price).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+
+    protection_order_type: Literal["STOP", "STOP_LIMIT"] = (
+        "STOP_LIMIT" if session_norm in ("PRE_MARKET", "AFTER_HOURS", "OVERNIGHT") else "STOP"
+    )
+    stop_limit_collar_bps = (
+        Decimal("25.0") if protection_order_type == "STOP_LIMIT" else Decimal("0.0")
+    )
+
+    entry_allowed = base_res.entry_allowed
+    blocked_reason = base_res.blocked_reason
+    if session_norm == "CLOSED":
+        entry_allowed = False
+        blocked_reason = "SESSION_CLOSED"
+
+    if not entry_allowed:
+        sized_shares = 0
+    else:
+        if tier == "STANDARD_CONVICTION" and stop_dist_pct == base_res.rule_612_stop_distance_pct:
+            candidate_shares = base_res.sized_shares
+        else:
+            candidate_shares = _risk.size_position_by_risk(
+                equity=signal.equity_usd,
+                entry_price=signal.entry_price,
+                stop_price=stop_price,
+                risk_per_trade_pct=eff_risk_pct,
+                max_notional_pct=eff_notional_pct,
+            )
+            if base_res.leverage_stage == "UNLEVERED_DELEVERED" and base_res.leverage_factor < _ONE:
+                candidate_shares = max(0, int(Decimal(candidate_shares) * base_res.leverage_factor))
+
+        # Enforce -1.50% worst-case single-tranche fuse: qty * (stop_dist + slip) <= 1.50% * equity
+        worst_per_share = (
+            abs(signal.entry_price - stop_price)
+            + signal.entry_price * DEFAULT_PYRAMID_SLIP_BUFFER_PCT
+        )
+        if worst_per_share > _ZERO:
+            max_by_fuse = int(
+                (
+                    (signal.equity_usd * _risk.DAILY_DRAWDOWN_BREAKER_PCT) / worst_per_share
+                ).to_integral_value(rounding=ROUND_FLOOR)
+            )
+            candidate_shares = min(candidate_shares, max(0, max_by_fuse))
+
+        if margin_snapshot is not None:
+            aff = evaluate_broker_margin_affordability(
+                snapshot=margin_snapshot,
+                asset_policy=eff_policy,
+                session=session_norm,
+                entry_price=signal.entry_price,
+                requested_qty=candidate_shares,
+                disallow_leveraged_etf_margin=True,
+            )
+            candidate_shares = aff.capped_qty
+            if candidate_shares <= 0:
+                entry_allowed = False
+                blocked_reason = aff.reason
+
+        sized_shares = max(0, candidate_shares)
+        if (
+            entry_allowed
+            and sized_shares > 0
+            and rate_budget is not None
+            and not rate_budget.try_consume(now_s, is_exit=False)
+        ):
+            entry_allowed = False
+            blocked_reason = "PROTECTIVE_EXIT_RATE_RESERVE_ONLY"
+            sized_shares = 0
+
+    worst_case_loss_usd = Decimal(sized_shares) * (
+        abs(signal.entry_price - stop_price) + signal.entry_price * DEFAULT_PYRAMID_SLIP_BUFFER_PCT
+    )
+    worst_case_tranche_loss_pct = min(
+        _risk.DAILY_DRAWDOWN_BREAKER_PCT,
+        (worst_case_loss_usd / signal.equity_usd).quantize(_Q6, rounding=ROUND_HALF_UP),
+    )
+
+    return MaxAutoLeverageDecision(
+        symbol=signal.symbol,
+        resolved_symbol=base_res.resolved_symbol,
+        resolved_exchange=base_res.resolved_exchange,
+        side=signal.side,
+        effective_side=base_res.effective_side,
+        session=session_norm,
+        leverage_tier=tier,
+        leverage_stage=base_res.leverage_stage,
+        is_leveraged_or_inverse=is_lev,
+        leverage_factor=base_res.leverage_factor,
+        risk_per_trade_pct=eff_risk_pct,
+        single_tranche_notional_pct=eff_notional_pct,
+        target_cumulative_notional_mult=target_cumulative_notional_mult,
+        rth_pyramid_target_mult=rth_pyramid_target_mult,
+        arm_house_money_pyramid=arm_house_money_pyramid,
+        arm_rth_pyramid_on_open=arm_rth_pyramid_on_open,
+        protection_order_type=protection_order_type,
+        stop_limit_collar_bps=stop_limit_collar_bps,
+        rule_612_stop_price=stop_price,
+        rule_612_stop_distance_pct=stop_dist_pct,
+        session_stop_cap_pct=stop_cap,
+        worst_case_tranche_loss_pct=worst_case_tranche_loss_pct,
+        daily_drawdown_fuse_pct=_risk.DAILY_DRAWDOWN_BREAKER_PCT,
+        exit_rate_reserve_fraction=_risk.MIN_EXIT_RATE_RESERVE_FRACTION,
+        entry_allowed=entry_allowed,
+        blocked_reason=blocked_reason,
+        sized_shares=sized_shares,
+        unprotected_shares_count=0,
+        paper_only=True,
+        live_execution_enabled=False,
+        cost_model=base_res.cost_model,
+        base_resolution=base_res,
+        reasons=tuple(dict.fromkeys(reasons)),
+    )
+
+
+def _blocked_reconcile_decision(
+    req: ExtremeVolumeReconcileInput,
+    *,
+    reason: str,
+    reasons: Sequence[str],
+    reconcile_confidence: Decimal,
+    shrunk_hit_rate: Decimal,
+    stop_cap: Decimal,
+    stop_price: Decimal,
+    stop_dist_pct: Decimal,
+) -> ExtremeVolumeReconcileDecision:
+    target_side: _risk.Side = "SHORT" if req.position_side == "LONG" else "LONG"
+    return ExtremeVolumeReconcileDecision(
+        symbol=req.symbol,
+        position_side=req.position_side,
+        target_side=target_side,
+        execution_side=target_side,
+        resolved_symbol=req.symbol,
+        route_type="BLOCKED",
+        is_inverse_hedge=False,
+        session=req.session,
+        should_reverse=False,
+        flatten_first=True,
+        high_conviction_climax=req.climax_bar_vol_ratio >= DEFAULT_CLIMAX_HIGH_CONVICTION_VOL_RATIO,
+        reconcile_confidence=reconcile_confidence,
+        shrunk_reconcile_hit_rate=shrunk_hit_rate,
+        rule_612_stop_price=stop_price,
+        rule_612_stop_distance_pct=stop_dist_pct,
+        session_stop_cap_pct=stop_cap,
+        sized_shares=0,
+        reverse_trailing_policy="4_TIER_LOSSLESS_PROGRESSIVE",
+        unprotected_shares_count=0,
+        paper_only=True,
+        live_execution_enabled=False,
+        blocked_reason=reason,
+        reasons=tuple(reasons),
+    )
+
+
+def evaluate_extreme_volume_reconcile_reverse(
+    req: ExtremeVolumeReconcileInput,
+    *,
+    drawdown_breaker: _risk.DailyDrawdownBreaker | None = None,
+    rate_budget: _risk.ProtectiveExitRateBudget | None = None,
+    now_s: float = 0.0,
+    proxy_registry: Mapping[str, LeveragedProxySpec] | None = None,
+) -> ExtremeVolumeReconcileDecision:
+    """Fail-closed exact-Decimal detector for true climax volume reconcile-point reversal."""
+    stop_cap = _session_stop_cap(req.session)
+    target_side: _risk.Side = "SHORT" if req.position_side == "LONG" else "LONG"
+
+    n_rec = Decimal(req.n_reconcile_events)
+    w_rec = n_rec / (n_rec + DEFAULT_SCARCITY_PRIOR_STRENGTH)
+    shrunk_hit = (
+        w_rec * req.reconcile_reversal_hit_rate + (_ONE - w_rec) * _DEFAULT_PRIOR_HIT_RATE
+    ).quantize(_Q6, rounding=ROUND_HALF_UP)
+
+    ext_ok = (req.favorable_r_multiple >= DEFAULT_CLIMAX_EXTENSION_R_MIN) or (
+        req.vwap_extension_natr >= DEFAULT_CLIMAX_EXTENSION_NATR_MIN
+    )
+    climax_ok = (req.climax_bar_vol_ratio >= DEFAULT_CLIMAX_VOL_RATIO_MIN) and (
+        req.tod_rvol >= DEFAULT_CLIMAX_VOL_RATIO_MIN or req.climax_vol_zscore >= Decimal("3.00")
+    )
+    wick_ok = (
+        req.rejection_wick_ratio >= DEFAULT_CLIMAX_WICK_REJECTION_MIN
+    ) and req.failed_continuation
+    break_ok = (
+        req.current_price <= req.reconcile_level_px
+        if req.position_side == "LONG"
+        else req.current_price >= req.reconcile_level_px
+    )
+    high_conv_climax = req.climax_bar_vol_ratio >= DEFAULT_CLIMAX_HIGH_CONVICTION_VOL_RATIO
+
+    conf_raw = shrunk_hit
+    if ext_ok and climax_ok and wick_ok and break_ok:
+        conf_raw += Decimal("0.06")
+    if high_conv_climax:
+        conf_raw += Decimal("0.08")
+    if req.session == "PRE_MARKET" or req.at_session_extreme:
+        conf_raw += Decimal("0.05")
+    if req.rejection_wick_ratio >= Decimal("0.50"):
+        conf_raw += Decimal("0.06")
+    reconcile_confidence = _clamp_decimal(conf_raw, _ZERO, _ONE).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+
+    desired_pct = min(stop_cap, max(Decimal("0.0040"), req.natr_pct * Decimal("0.50")))
+    default_des = (
+        req.current_price * (_ONE - desired_pct)
+        if target_side == "LONG"
+        else req.current_price * (_ONE + desired_pct)
+    )
+    default_stop = _risk.compute_capped_stop_price(
+        entry_price=req.current_price,
+        side=target_side,
+        desired_stop=default_des,
+        max_loss_pct=stop_cap,
+    )
+    default_dist_pct = (abs(req.current_price - default_stop) / req.current_price).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+
+    reasons: list[str] = []
+    if req.unprotected_shares_count != 0:
+        reasons.append("UNPROTECTED_SHARES_PRESENT")
+        return _blocked_reconcile_decision(
+            req,
+            reason="UNPROTECTED_SHARES_PRESENT",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if req.session == "CLOSED":
+        reasons.append("SESSION_CLOSED")
+        return _blocked_reconcile_decision(
+            req,
+            reason="SESSION_CLOSED",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if drawdown_breaker is not None and not drawdown_breaker.allow_entry():
+        reasons.append("DAILY_DRAWDOWN_FUSE_TRIPPED")
+        return _blocked_reconcile_decision(
+            req,
+            reason="DAILY_DRAWDOWN_FUSE_TRIPPED",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if not ext_ok:
+        reasons.append("EXTENSION_BELOW_CLIMAX_THRESHOLD")
+        return _blocked_reconcile_decision(
+            req,
+            reason="EXTENSION_BELOW_CLIMAX_THRESHOLD",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if not climax_ok:
+        reasons.append("CLIMAX_VOLUME_SHOCK_NOT_MET")
+        return _blocked_reconcile_decision(
+            req,
+            reason="CLIMAX_VOLUME_SHOCK_NOT_MET",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if not wick_ok:
+        reasons.append("REJECTION_WICK_OR_FAILED_CONTINUATION_NOT_MET")
+        return _blocked_reconcile_decision(
+            req,
+            reason="REJECTION_WICK_OR_FAILED_CONTINUATION_NOT_MET",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if not break_ok:
+        reasons.append("RECONCILE_LEVEL_NOT_BROKEN")
+        return _blocked_reconcile_decision(
+            req,
+            reason="RECONCILE_LEVEL_NOT_BROKEN",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+    if reconcile_confidence < DEFAULT_RECONCILE_CONFIDENCE_MIN:
+        reasons.append("RECONCILE_CONFIDENCE_BELOW_THRESHOLD")
+        return _blocked_reconcile_decision(
+            req,
+            reason="RECONCILE_CONFIDENCE_BELOW_THRESHOLD",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+
+    registry = VERIFIED_LEVERAGED_PROXY_MAP if proxy_registry is None else proxy_registry
+    proxy_spec = registry.get(req.symbol)
+
+    route_type: Literal["DIRECT_SHORT_ETB", "INVERSE_HEDGE_ETF", "DIRECT_LONG", "BLOCKED"]
+    resolved_symbol = req.symbol
+    execution_side: _risk.Side = target_side
+    is_inverse_hedge = False
+    hedge_leverage = _ONE
+
+    if target_side == "SHORT":
+        if req.etb_available and req.session != "OVERNIGHT":
+            route_type = "DIRECT_SHORT_ETB"
+        elif proxy_spec is not None and proxy_spec.proxy_verified and proxy_spec.short_proxy:
+            route_type = "INVERSE_HEDGE_ETF"
+            resolved_symbol = proxy_spec.short_proxy
+            execution_side = "LONG"
+            is_inverse_hedge = True
+            hedge_leverage = proxy_spec.short_leverage
+        elif req.session == "OVERNIGHT":
+            reasons.append("OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE")
+            return _blocked_reconcile_decision(
+                req,
+                reason="OVERNIGHT_SHORT_REQUIRES_VERIFIED_INVERSE_HEDGE",
+                reasons=reasons,
+                reconcile_confidence=reconcile_confidence,
+                shrunk_hit_rate=shrunk_hit,
+                stop_cap=stop_cap,
+                stop_price=default_stop,
+                stop_dist_pct=default_dist_pct,
+            )
+        else:
+            reasons.append("SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE")
+            return _blocked_reconcile_decision(
+                req,
+                reason="SHORT_NOT_ETB_AND_NO_VERIFIED_INVERSE_HEDGE",
+                reasons=reasons,
+                reconcile_confidence=reconcile_confidence,
+                shrunk_hit_rate=shrunk_hit,
+                stop_cap=stop_cap,
+                stop_price=default_stop,
+                stop_dist_pct=default_dist_pct,
+            )
+    else:
+        route_type = "DIRECT_LONG"
+
+    if rate_budget is not None and not rate_budget.try_consume(now_s, is_exit=False):
+        reasons.append("PROTECTIVE_EXIT_RATE_RESERVE_ONLY")
+        return _blocked_reconcile_decision(
+            req,
+            reason="PROTECTIVE_EXIT_RATE_RESERVE_ONLY",
+            reasons=reasons,
+            reconcile_confidence=reconcile_confidence,
+            shrunk_hit_rate=shrunk_hit,
+            stop_cap=stop_cap,
+            stop_price=default_stop,
+            stop_dist_pct=default_dist_pct,
+        )
+
+    scaled_desired_pct = min(
+        stop_cap,
+        max(Decimal("0.0040"), req.natr_pct * Decimal("0.50") * hedge_leverage),
+    )
+    exec_desired = (
+        req.current_price * (_ONE - scaled_desired_pct)
+        if execution_side == "LONG"
+        else req.current_price * (_ONE + scaled_desired_pct)
+    )
+    stop_price = _risk.compute_capped_stop_price(
+        entry_price=req.current_price,
+        side=execution_side,
+        desired_stop=exec_desired,
+        max_loss_pct=stop_cap,
+    )
+    stop_dist_pct = (abs(req.current_price - stop_price) / req.current_price).quantize(
+        _Q6, rounding=ROUND_HALF_UP
+    )
+    sized_shares = _risk.size_position_by_risk(
+        equity=req.equity_usd,
+        entry_price=req.current_price,
+        stop_price=stop_price,
+        risk_per_trade_pct=req.risk_per_trade_pct,
+        max_notional_pct=req.max_notional_pct,
+    )
+
+    reasons.append("CLIMAX_RECONCILE_BREAK_CONFIRMED")
+    if high_conv_climax:
+        reasons.append("HIGH_CONVICTION_CLIMAX_BVR_GE_5")
+    reasons.append(f"ROUTE_{route_type}")
+
+    return ExtremeVolumeReconcileDecision(
+        symbol=req.symbol,
+        position_side=req.position_side,
+        target_side=target_side,
+        execution_side=execution_side,
+        resolved_symbol=resolved_symbol,
+        route_type=route_type,
+        is_inverse_hedge=is_inverse_hedge,
+        session=req.session,
+        should_reverse=True,
+        flatten_first=True,
+        high_conviction_climax=high_conv_climax,
+        reconcile_confidence=reconcile_confidence,
+        shrunk_reconcile_hit_rate=shrunk_hit,
+        rule_612_stop_price=stop_price,
+        rule_612_stop_distance_pct=stop_dist_pct,
+        session_stop_cap_pct=stop_cap,
+        sized_shares=sized_shares,
+        reverse_trailing_policy="4_TIER_LOSSLESS_PROGRESSIVE",
+        unprotected_shares_count=0,
+        paper_only=True,
+        live_execution_enabled=False,
+        blocked_reason=None,
+        reasons=tuple(reasons),
+    )
+
+
 __all__ = [
     "CONVICTION_POTENTIAL_CATEGORIES",
     "DEFAULT_ANNUAL_MARGIN_RATE",
     "DEFAULT_ANNUAL_SHORT_BORROW_RATE",
+    "DEFAULT_CLIMAX_EXTENSION_NATR_MIN",
+    "DEFAULT_CLIMAX_EXTENSION_R_MIN",
+    "DEFAULT_CLIMAX_HIGH_CONVICTION_VOL_RATIO",
+    "DEFAULT_CLIMAX_VOL_RATIO_MIN",
+    "DEFAULT_CLIMAX_WICK_REJECTION_MIN",
     "DEFAULT_EOD_REGT_TRIM_MINUTE_ET",
+    "DEFAULT_MAX_LEVERAGE_CONFIDENCE_MIN",
+    "DEFAULT_MAX_LEVERAGE_QUALITY_MIN",
     "DEFAULT_MAX_MARGIN_LEVERAGE",
+    "DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE",
     "DEFAULT_PYRAMID_FEE_BUFFER_PCT",
     "DEFAULT_PYRAMID_MAX_SPREAD_BPS",
     "DEFAULT_PYRAMID_SLIP_BUFFER_PCT",
+    "DEFAULT_RECONCILE_CONFIDENCE_MIN",
     "DEFAULT_REGT_OVERNIGHT_MULT",
     "DEFAULT_RTH_INTRADAY_MAX_MULT",
+    "DEFAULT_SCARCITY_PRIOR_STRENGTH",
     "DEFAULT_STANDARD_LONG_MMR",
     "DEFAULT_STANDARD_SHORT_MMR",
     "FINRA_LONG_MMR_PER_LEVERAGE",
@@ -2146,22 +3195,30 @@ __all__ = [
     "ConvictionSignalInput",
     "ConvictionUniverseRank",
     "ConvictionUniverseRankV1",
+    "ExtremeVolumeReconcileDecision",
+    "ExtremeVolumeReconcileInput",
     "HouseMoneyPyramidInput",
     "HouseMoneyPyramidPlan",
     "LeveragedProxySpec",
     "MarginAffordabilityDecision",
+    "MaxAutoLeverageDecision",
     "RegTCloseTrimPlan",
+    "SymbolOpportunityConfidence",
+    "SymbolPlaybackQualityInput",
     "apply_leverage_costs_to_trade_returns",
     "blend_conviction_and_scanner_score",
     "compute_carry_and_decay_costs",
     "evaluate_broker_margin_affordability",
+    "evaluate_extreme_volume_reconcile_reverse",
     "evaluate_house_money_pyramid_tranche",
+    "evaluate_symbol_opportunity_confidence",
     "extract_asset_margin_policy",
     "extract_broker_margin_snapshot",
     "load_conviction_universe_file",
     "plan_account_eod_regt_trims",
     "plan_eod_regt_trim",
     "rank_conviction_universe",
+    "resolve_quality_confidence_auto_leverage",
     "resolve_two_stage_auto_leverage",
     "to_tv_watchlist_conviction_overlay",
     "validate_pit_timestamps",

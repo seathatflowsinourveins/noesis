@@ -21,7 +21,16 @@ REQUIRED_CATALYST_CATEGORIES: frozenset[str] = frozenset(
     }
 )
 ALLOWED_OPENBB_WIDGET_TYPES: frozenset[str] = frozenset(
-    {"aggrid-table", "aggrid-livegrid", "table", "metric", "iframe", "chart", "omni"}
+    {
+        "aggrid-table",
+        "aggrid-livegrid",
+        "table",
+        "metric",
+        "iframe",
+        "chart",
+        "omni",
+        "catalyst-timeline",
+    }
 )
 BANNED_OPENBB_WIDGET_TYPES: frozenset[str] = frozenset({"markdown", "mermaid", "reactflow"})
 BANNED_SPDX_OR_SOURCE_TOKENS: tuple[str, ...] = (

@@ -76,8 +76,15 @@ def test_finos_catalyst_schedule_export_pit_and_lwc_markers_strictly_ascending()
 
 def test_openbb_catalyst_widget_specs_strictly_native() -> None:
     specs = perf.build_openbb_catalyst_widget_specs()
-    assert len(specs) >= 4
-    allowed_types = {"aggrid-table", "aggrid-livegrid", "table", "metric", "iframe"}
+    assert len(specs) >= 5
+    allowed_types = {
+        "aggrid-table",
+        "aggrid-livegrid",
+        "table",
+        "metric",
+        "iframe",
+        "catalyst-timeline",
+    }
     for widget_id, spec in specs.items():
         assert widget_id == spec["widgetId"]
         assert spec["type"] in allowed_types

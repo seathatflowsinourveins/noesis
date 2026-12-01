@@ -531,6 +531,8 @@ def test_build_persymbol_script_has_zero_ast_grep_or_custom_ui_violations() -> N
             "scan",
             "--config",
             str(REPO_ROOT / "sgconfig.yml"),
+            "--threads",
+            "2",
             "--json=compact",
             "scripts/build_persymbol_e2e_manifest.py",
             "scripts/run_sim_backtest_tearsheet_suite.py",

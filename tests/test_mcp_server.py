@@ -293,6 +293,16 @@ def test_get_live_tier_status_manifest_read_only(
         ),
         encoding="utf-8",
     )
+    (tmp_path / "live" / "manifests" / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "gain_protect_exits_total": 3,
+                "fast_sell_reentries_total": 2,
+                "dynamic_ratchet_cadence_secs": {"ALPACA_LIVE1": 0.4},
+            }
+        ),
+        encoding="utf-8",
+    )
     ok_res = mcp_srv.get_live_tier_status_manifest()
     assert ok_res["ok"] is True
     assert ok_res["read_only"] is True
@@ -303,6 +313,35 @@ def test_get_live_tier_status_manifest_read_only(
     assert ok_res["refused"] == {}
     assert ok_res["tier3_legs"]["LONG"]["status"] == "PAPER"
     assert ok_res["tier3_legs"]["SHORT"]["live_entry_eligible"] is False
+    assert ok_res["micro_live_1share"]["gain_protect_exits_total"] == 3
+    assert ok_res["micro_live_1share"]["fast_sell_reentries_total"] == 2
+    assert ok_res["micro_live_1share"]["dynamic_ratchet_cadence_secs"] == pytest.approx(0.4)
+
+    # Verify Track 12E telemetry keys merge cleanly even when observer["micro_live_1share"] exists!
+    (tmp_path / "manifests" / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.live-account-tier1-telemetry.v1",
+                "read_only": True,
+                "live_execution_enabled": False,
+                "live_total_open_shares": 166,
+                "live_protected_shares_count": 166,
+                "live_unprotected_shares_count": 0,
+                "micro_live_1share": {
+                    "enabled": True,
+                    "max_qty": 1,
+                    "entries_submitted": 7,
+                    "fills_confirmed": 6,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    obs_res = mcp_srv.get_live_tier_status_manifest()
+    assert obs_res["micro_live_1share"]["entries_submitted"] == 7
+    assert obs_res["micro_live_1share"]["gain_protect_exits_total"] == 3
+    assert obs_res["micro_live_1share"]["fast_sell_reentries_total"] == 2
+    assert obs_res["micro_live_1share"]["dynamic_ratchet_cadence_secs"] == pytest.approx(0.4)
 
 
 def test_manifest_tools_refuse_secret_and_out_of_root_paths(
@@ -480,7 +519,17 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
                 "schema_version": "tier0.whole-market-movers.v2",
                 "first_hint_summary": {"eligible_count": 1},
                 "first_hint_unusual_volume_movers": [
-                    {"symbol": "SOXL", "tod_rvol": 3.4, "spread_bps": 12.0}
+                    {
+                        "symbol": "SOXL",
+                        "tod_rvol": 3.4,
+                        "spread_bps": 12.0,
+                        "decisive_confidence_score": 88.5,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "decisive_setup_mode": "MTF_CONFIDENT_MOVER_LONG",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                        "recommended_cash_alloc_pct": 0.2,
+                        "disarm_reasons": [],
+                    }
                 ],
                 "unusual_volume_anomalies": [{"symbol": "NVDA", "hidden_vol_ratio": 2.2}],
             }
@@ -492,7 +541,27 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
             {
                 "schema_version": "tier0.multi-interval-sota-decision.v1",
                 "market_indicator_mtf_sync": {"mtf_sync_state": "PULLBACK_LONG_DIP"},
-                "symbol_mtf_decisions": {"SOXL": {"symbol": "SOXL", "recommended_side": "LONG"}},
+                "symbol_mtf_decisions": {
+                    "SOXL": {
+                        "symbol": "SOXL",
+                        "recommended_side": "LONG",
+                        "decisive_confidence_score": 88.5,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "decisive_setup_mode": "MTF_CONFIDENT_MOVER_LONG",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                        "recommended_cash_alloc_pct": 0.2,
+                    },
+                    "THIN": {
+                        "symbol": "THIN",
+                        "recommended_side": "NONE",
+                        "decisive_confidence_score": 45.0,
+                        "confidence_tier": "DISARMED_FALSE_ALARM",
+                        "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+                        "symbol_quality_tier": "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+                        "recommended_cash_alloc_pct": 0.0,
+                        "disarm_reasons": ["WIDE_SPREAD_THIN"],
+                    },
+                },
             }
         ),
         encoding="utf-8",
@@ -504,6 +573,7 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     (tv_pack / "tv_alert_and_screener_blueprints.json").write_text(
         json.dumps(
             {
+                "disarmed_false_alarms_count": 2,
                 "alert_templates": [{"id": "first_hint"}],
                 "screener_filters": [{"id": "T0_PINE_SCREENER_FIRST_HINT"}],
                 "mtf_layouts": [{"id": "LAYOUT_A"}],
@@ -527,6 +597,11 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     assert ok_res["first_hint_unusual_volume_movers"][0]["symbol"] == "SOXL"
     assert ok_res["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
     assert ok_res["tv_blueprints_summary"]["alert_templates_count"] == 1
+    assert ok_res["tv_blueprints_summary"]["disarmed_false_alarms_count"] == 2
+    assert ok_res["decisive_summary"]["decisive_candidates_count"] == 1
+    assert ok_res["decisive_summary"]["disarmed_false_alarms_count"] == 2
+    assert ok_res["decisive_summary"]["top_decisive_candidates"][0]["symbol"] == "SOXL"
+    assert ok_res["decisive_summary"]["top_disarm_reasons"] == ["WIDE_SPREAD_THIN"]
     assert ok_res["staged_presets_count"] == 1
     assert ok_res["refused"] == {}
 

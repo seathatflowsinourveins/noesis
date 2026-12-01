@@ -995,14 +995,16 @@ def generate_prewall_attribution_reports(
     )
     lgb_model.fit(x_train, y_train)
 
+    cb_threads = disc._env_positive_int("TIER0_CATBOOST_THREAD_COUNT", n_threads)
     cat_model = CatBoostRegressor(
         iterations=60,
         depth=4,
         learning_rate=0.05,
         random_seed=42,
-        thread_count=n_threads,
+        thread_count=cb_threads,
         allow_writing_files=False,
         verbose=0,
+        **disc._catboost_device_kwargs(),
     )
     cat_model.fit(x_train, y_train)
 

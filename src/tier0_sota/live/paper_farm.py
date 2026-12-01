@@ -70,6 +70,7 @@ __all__ = [
     "SESSIONS_24X5",
     "SINGLE_STOCK_INVERSE_ETF_MAP",
     "STAGE4_DRILLS_SCHEMA_VERSION",
+    "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED",
     "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
     "TIER0_LIVE_MICRO_1SHARE_ENABLED",
     "TIGHT_NATR_MAX",
@@ -91,9 +92,12 @@ __all__ = [
     "borrow_accrual_days",
     "build_alpaca_live_clients",
     "build_alpaca_rth_trailing_stop_request",
+    "build_conviction_signal_from_mover_row",
     "build_live_venue_coordinator",
+    "build_opportunity_from_mover_row",
     "build_symbol_24x5_session_presets",
     "classify_symbol_liquidity_quality",
+    "compute_dynamic_lossless_profit_stop",
     "compute_fast_reverse_trigger",
     "compute_short_borrow_accrual",
     "compute_symbol_min_trailing_pct",
@@ -108,9 +112,13 @@ __all__ = [
     "is_adverse_selection_watch",
     "is_causal_neutral_admission",
     "is_confidence_scaled_live_origin",
+    "is_early_stage_explosive_runner",
+    "is_large_cap_opening_spike",
+    "is_live_auto_leverage_high_confidence_enabled",
     "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
     "resolve_dynamic_confidence_sizing",
+    "resolve_effective_rpm_governor",
     "resolve_live_confidence_bounds",
     "is_micro_live_origin",
     "join_fills_with_quotes_asof",
@@ -154,11 +162,26 @@ MICRO_LIVE_ORIGIN_PREFIX = "OWNER_1SHARE_MICRO_LIVE_"
 MICRO_LIVE_MAX_QTY = 1
 # Fail-closed owner opt-in for Tier-2 confidence-scaled live sizing (Wave 12); default False.
 TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED = False
+# Fail-closed owner opt-in for high-confidence-only RTH house-money auto-leverage on LIVE.
+TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED = False
 CONFIDENCE_SCALED_LIVE_ORIGIN_PREFIX = "OWNER_CONFIDENCE_SCALED_LIVE_"
 _DEFAULT_LIVE_MAX_NOTIONAL_PCT = Decimal("0.20")
 _DEFAULT_LIVE_RISK_PER_TRADE_PCT = Decimal("0.0050")
 _DEFAULT_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT = Decimal("0.60")
 _NON_PAPER_REFUSAL = "Refused non-paper execution; paper_only=True required."
+
+
+def is_live_auto_leverage_high_confidence_enabled(
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff high-confidence-only live RTH house-money auto-leverage is opted in."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED")
+    if raw is not None:
+        return str(raw).strip().lower() == "true"
+    if env is None:
+        return TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED is True
+    return False
 
 
 def is_live_micro_1share_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -401,8 +424,11 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 45.0,
         "profit_lock_mid": 0.50,
         "profit_lock_high": 0.65,
+        "profit_lock_climax": 0.82,
+        "fast_sell_reentry_cooldown_secs": 5.0,
         "winner_reentry_cooldown_secs": 10.0,
         "reentry_cooldown_secs": 30.0,
+        "fast_gain_protect_cadence_secs": 0.35,
         "trailing_modify_cadence_secs": 0.50,
     },
     "ALPACA_PA2": {
@@ -414,8 +440,11 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 60.0,
         "profit_lock_mid": 0.55,
         "profit_lock_high": 0.70,
+        "profit_lock_climax": 0.82,
+        "fast_sell_reentry_cooldown_secs": 8.0,
         "winner_reentry_cooldown_secs": 20.0,
         "reentry_cooldown_secs": 45.0,
+        "fast_gain_protect_cadence_secs": 0.35,
         "trailing_modify_cadence_secs": 0.75,
     },
     "ALPACA_PA3": {
@@ -427,8 +456,11 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "stall_secs": 30.0,
         "profit_lock_mid": 0.60,
         "profit_lock_high": 0.75,
+        "profit_lock_climax": 0.85,
+        "fast_sell_reentry_cooldown_secs": 5.0,
         "winner_reentry_cooldown_secs": 10.0,
         "reentry_cooldown_secs": 25.0,
+        "fast_gain_protect_cadence_secs": 0.35,
         "trailing_modify_cadence_secs": 0.40,
     },
 }
@@ -475,8 +507,13 @@ ALPACA_LIVE_LANE_PROFILES: dict[str, dict[str, Any]] = {
         "handbook_variant": "LOSSLESS_LIVE_MICRO_ONLY",
         "risk_per_trade_pct": _RISK_SIZING_DEFAULTS["risk_per_trade_pct"],
         "max_notional_pct": _RISK_SIZING_DEFAULTS["max_notional_pct"],
+        "profit_lock_mid": 0.60,
+        "profit_lock_high": 0.75,
+        "profit_lock_climax": 0.82,
+        "fast_sell_reentry_cooldown_secs": 8.0,
         "winner_reentry_cooldown_secs": 15.0,
         "reentry_cooldown_secs": 60.0,
+        "fast_gain_protect_cadence_secs": 0.40,
         "trailing_modify_cadence_secs": 1.0,
         "micro_live_trailing_modify_cadence_secs": 0.50,
     },
@@ -866,6 +903,38 @@ def _is_transient_duckdb_lock_error(exc: BaseException) -> bool:
     return any(token in msg for token in _DUCKDB_TRANSIENT_LOCK_SUBSTRINGS)
 
 
+def _is_transient_duckdb_config_race(exc: BaseException) -> bool:
+    return "different configuration than existing connections" in str(exc).lower()
+
+
+def _resolve_duckdb_lock_attempts(lock_attempts: int | None) -> int:
+    if lock_attempts is not None:
+        return max(1, int(lock_attempts))
+    raw = os.environ.get("TIER0_DUCKDB_LOCK_ATTEMPTS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed >= 1:
+            return min(120, parsed)
+    return 6
+
+
+def _resolve_duckdb_lock_retry_base_sec(lock_retry_base_sec: float | None) -> float:
+    if lock_retry_base_sec is not None:
+        return max(0.0, float(lock_retry_base_sec))
+    raw = os.environ.get("TIER0_DUCKDB_LOCK_RETRY_BASE_SEC", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = -1.0
+        if math.isfinite(parsed) and parsed >= 0.0:
+            return min(2.0, parsed)
+    return 0.05
+
+
 def open_bounded_duckdb(
     path: str | Path,
     *,
@@ -873,8 +942,8 @@ def open_bounded_duckdb(
     default_threads: int = 4,
     max_threads: int | None = 4,
     default_memory_limit: str = "2GB",
-    lock_attempts: int = 6,
-    lock_retry_base_sec: float = 0.05,
+    lock_attempts: int | None = None,
+    lock_retry_base_sec: float | None = None,
 ) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection with bounded threads, memory limit, temp dir, and lock retry."""
     cfg: dict[str, str | bool | int | float | list[str]] = dict(
@@ -884,16 +953,22 @@ def open_bounded_duckdb(
             default_memory_limit=default_memory_limit,
         )
     )
-    attempts = max(1, int(lock_attempts))
-    base_delay = max(0.0, float(lock_retry_base_sec))
+    attempts = _resolve_duckdb_lock_attempts(lock_attempts)
+    base_delay = _resolve_duckdb_lock_retry_base_sec(lock_retry_base_sec)
     for attempt in range(attempts):
         try:
             try:
                 return duckdb.connect(str(path), read_only=read_only, config=cfg)
             except TypeError:
                 return duckdb.connect(str(path), read_only=read_only)
-        except duckdb.IOException as exc:
-            if attempt + 1 >= attempts or not _is_transient_duckdb_lock_error(exc):
+        except (duckdb.IOException, duckdb.ConnectionException) as exc:
+            transient = (
+                isinstance(exc, duckdb.IOException) and _is_transient_duckdb_lock_error(exc)
+            ) or (
+                isinstance(exc, duckdb.ConnectionException)
+                and _is_transient_duckdb_config_race(exc)
+            )
+            if attempt + 1 >= attempts or not transient:
                 raise
             if base_delay > 0.0:
                 jitter = ((os.getpid() * 31 + time.monotonic_ns()) % 41) / 1000.0
@@ -1483,15 +1558,149 @@ def _resolve_historical_edge_label(meta: Mapping[str, Any]) -> str:
     return ""
 
 
+def _effective_liquidity_dollar_vol(meta: Mapping[str, Any]) -> Decimal | None:
+    """Compute effective dollar volume using raw, ADV20*price, and early-session TOD projection."""
+    raw_dvol = _extract_dollar_vol_decimal(meta)
+    px = _opt_dec(meta.get("last_price") or meta.get("price") or meta.get("close"))
+    adv20 = _opt_dec(meta.get("adv_20") or meta.get("adv20"))
+    adv20_dvol = (
+        adv20 * px
+        if adv20 is not None and adv20 > _DEC_ZERO and px is not None and px > _DEC_ZERO
+        else None
+    )
+    tod_proj_dvol: Decimal | None = None
+    frac = _opt_dec(meta.get("tod_rvol_expected_frac"))
+    if raw_dvol is not None and frac is not None and _DEC_ZERO < frac < Decimal("0.50"):
+        eff_frac = max(frac, Decimal("0.02"))
+        tod_proj_dvol = (raw_dvol / eff_frac).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    candidates = [d for d in (raw_dvol, adv20_dvol, tod_proj_dvol) if d is not None]
+    return max(candidates) if candidates else None
+
+
+def is_large_cap_opening_spike(
+    meta: Mapping[str, Any] | None,
+    *,
+    mtf_sync: Mapping[str, Any] | None = None,
+    side: str | None = None,
+) -> bool:
+    """True for aligned liquid mega-cap opening/pre-market spikes with MTF >= 3/5."""
+    row: Mapping[str, Any] = meta or {}
+    if row.get("adverse_selection_watch") is True or row.get("adverse_selection_blocked") is True:
+        return False
+    px = _opt_dec(
+        row.get("last_price") or row.get("price") or row.get("close") or row.get("trigger_price")
+    )
+    eff_dvol = _effective_liquidity_dollar_vol(row)
+    spread_bps = _opt_dec(row.get("spread_bps"))
+    if px is None or px < Decimal("20") or eff_dvol is None or eff_dvol < Decimal("100000000"):
+        return False
+    if spread_bps is not None and spread_bps > Decimal("10"):
+        return False
+    sess = str(row.get("session") or "").strip().upper()
+    if sess and sess not in {"PRE_MARKET", "RTH"} and row.get("opening_window") is not True:
+        return False
+    chg = _opt_dec(
+        row.get("daily_change_pct")
+        if row.get("daily_change_pct") is not None
+        else row.get("session_move_pct")
+    )
+    rvol = _opt_dec(
+        row.get("tod_rvol")
+        if row.get("tod_rvol") is not None
+        else (
+            row.get("rvol_normalized")
+            if row.get("rvol_normalized") is not None
+            else row.get("rvol")
+        )
+    )
+    if chg is None or abs(chg) < Decimal("0.8") or rvol is None or rvol < Decimal("2.0"):
+        return False
+    raw_side = str(side or row.get("side") or "").strip().upper()
+    eff_side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    raw_mtf = row.get("mtf_summary")
+    mtf_map: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+    aligned_n = _opt_dec(
+        mtf_map.get(aligned_key) or row.get("mtf_aligned_count") or mtf_map.get("mtf_aligned_count")
+    )
+    if aligned_n is None or aligned_n < Decimal("3"):
+        return False
+    sync_state = (
+        str(
+            (mtf_sync or {}).get("mtf_sync_state")
+            or mtf_map.get("mtf_sync_state")
+            or row.get("mtf_sync_state")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    if eff_side == "LONG" and sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}:
+        return row.get("peak_confirmed") is True
+    if eff_side == "SHORT" and sync_state in {"STRONG_LONG", "PULLBACK_LONG_DIP"}:
+        return row.get("peak_confirmed") is True
+    return True
+
+
+def is_early_stage_explosive_runner(meta: Mapping[str, Any] | None) -> bool:
+    """True for RETO-class early-stage explosive ignition movers (price >= $3, vol surge)."""
+    row: Mapping[str, Any] = meta or {}
+    stage = str(row.get("stage") or "").strip().upper()
+    has_ignition = bool(
+        row.get("early_ignition_detected") is True
+        or row.get("sudden_volume_surge") is True
+        or stage in {"EARLY_STAGE_IGNITION", "FIRST_HINT_UNUSUAL_VOLUME", "EARLY_RUNNER_SCOUT"}
+    )
+    if not has_ignition:
+        return False
+    px = _opt_dec(
+        row.get("last_price") or row.get("price") or row.get("close") or row.get("trigger_price")
+    )
+    dvol = _extract_dollar_vol_decimal(row)
+    spread_bps = _opt_dec(row.get("spread_bps"))
+    if px is None or px < Decimal("3.0") or dvol is None or dvol < Decimal("1500000"):
+        return False
+    if spread_bps is not None and spread_bps > Decimal("120"):
+        return False
+    chg = _opt_dec(
+        row.get("daily_change_pct")
+        if row.get("daily_change_pct") is not None
+        else row.get("session_move_pct")
+    )
+    if chg is None or abs(chg) < Decimal("2.5") or abs(chg) > Decimal("35.0"):
+        return False
+    rvol = _opt_dec(
+        row.get("tod_rvol")
+        if row.get("tod_rvol") is not None
+        else (
+            row.get("rvol_normalized")
+            if row.get("rvol_normalized") is not None
+            else row.get("rvol")
+        )
+    )
+    hvr = _opt_dec(
+        row.get("hidden_volume_ratio")
+        if row.get("hidden_volume_ratio") is not None
+        else row.get("hidden_vol_ratio")
+    )
+    vbr = _opt_dec(row.get("vol_buildup_ratio"))
+    return bool(
+        (rvol is not None and rvol >= Decimal("8.0"))
+        or (hvr is not None and hvr >= Decimal("5.0"))
+        or (vbr is not None and vbr >= Decimal("2.5"))
+    )
+
+
 def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[str, Any]:
     """Classify symbol liquidity quality into TIER_1/TIER_2/TIER_3 using exact Decimal bounds."""
     row: Mapping[str, Any] = meta or {}
     last_px = _opt_dec(row.get("last_price") or row.get("price") or row.get("close"))
-    dollar_vol = _extract_dollar_vol_decimal(row)
+    dollar_vol = _effective_liquidity_dollar_vol(row)
     spread_bps = _opt_dec(row.get("spread_bps"))
     adverse = row.get("adverse_selection_watch") is True
     edge_label = _resolve_historical_edge_label(row)
     neg_edge = edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True
+    opening_spike = is_large_cap_opening_spike(row)
     reasons: list[str] = []
     if adverse:
         reasons.append("ADVERSE_SELECTION_WATCH")
@@ -1517,7 +1726,7 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         cap_one = False
     elif (
         not adverse
-        and not neg_edge
+        and (not neg_edge or opening_spike)
         and last_px is not None
         and last_px >= Decimal("10")
         and dollar_vol is not None
@@ -1532,6 +1741,14 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any] | None) -> dict[st
         tier = _QUALITY_TIER_3
         scale = Decimal("0.15")
         cap_one = True
+
+    upstream_tier = str(row.get("symbol_quality_tier") or "").strip().upper()
+    if upstream_tier == _QUALITY_TIER_3:
+        tier = _QUALITY_TIER_3
+        scale = Decimal("0.15")
+        cap_one = True
+        if "UPSTREAM_QUALITY_TIER_3" not in reasons:
+            reasons.append("UPSTREAM_QUALITY_TIER_3")
 
     return {
         "symbol_quality_tier": tier,
@@ -1574,11 +1791,53 @@ def evaluate_mtf_decisive_entry(
     qual = classify_symbol_liquidity_quality(row)
     quality_tier = str(qual["symbol_quality_tier"])
 
+    raw_upstream_disarm = row.get("disarm_reasons")
+    upstream_disarm = [
+        str(r).strip().upper()
+        for r in (raw_upstream_disarm if isinstance(raw_upstream_disarm, (list, tuple)) else ())
+        if str(r).strip()
+    ]
+    upstream_mode = str(row.get("decisive_setup_mode") or "").strip().upper()
+    upstream_conf_tier = str(row.get("confidence_tier") or "").strip().upper()
+    upstream_score = _opt_dec(row.get("decisive_confidence_score"))
+    upstream_disarmed = (
+        upstream_mode == "DISARMED_FALSE_ALARM"
+        or upstream_conf_tier == "DISARMED_FALSE_ALARM"
+        or bool(upstream_disarm)
+        or (upstream_score is not None and upstream_score < Decimal("65"))
+    )
+
     rich_keys_present = any(k in row and row[k] is not None for k in _MTF_EXPLICIT_KEYS) or (
         any(k in row and row[k] is not None for k in _SCANNER_LIQ_KEYS)
         and any(k in row and row[k] is not None for k in _SCANNER_UV_KEYS)
     )
     if not rich_keys_present:
+        if upstream_disarmed:
+            fail_reasons = list(dict.fromkeys(upstream_disarm))
+            if (
+                upstream_score is not None
+                and upstream_score < Decimal("65")
+                and "SCORE_BELOW_65" not in fail_reasons
+            ):
+                fail_reasons.append("SCORE_BELOW_65")
+            if not fail_reasons:
+                fail_reasons.append("UPSTREAM_SCANNER_DISARMED")
+            fail_score = (
+                min(Decimal("100"), max(_DEC_ZERO, upstream_score))
+                if upstream_score is not None
+                else _DEC_ZERO
+            )
+            return {
+                "admitted": False,
+                "legacy_fallback": False,
+                "mtf_data_available": False,
+                "decisive_confidence_score": fail_score,
+                "decisive_setup_mode": "DISARMED_FALSE_ALARM",
+                "confidence_tier": "DISARMED_FALSE_ALARM",
+                "symbol_quality_tier": quality_tier,
+                "disarm_reasons": fail_reasons,
+                "side": eff_side,
+            }
         fallback_mode = (
             "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
         )
@@ -1594,7 +1853,7 @@ def evaluate_mtf_decisive_entry(
             "side": eff_side,
         }
 
-    disarm_reasons: list[str] = []
+    disarm_reasons: list[str] = list(dict.fromkeys(upstream_disarm))
     # 1. 5-interval 1m/5m/15m/1h/1D confluence (0..35)
     raw_mtf = row.get("mtf_summary")
     mtf_summary: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
@@ -1692,16 +1951,20 @@ def evaluate_mtf_decisive_entry(
         else Decimal("2")
     )
     spread_bps = qual["spread_bps"]
+    explosive_runner = is_early_stage_explosive_runner(row)
+    opening_spike = is_large_cap_opening_spike(row, mtf_sync=mtf_sync, side=eff_side)
     if spread_bps is not None:
         if spread_bps <= Decimal("8"):
             tech_pts += Decimal("8")
         elif spread_bps <= Decimal("18"):
             tech_pts += Decimal("5")
-        elif spread_bps > Decimal("25"):
+        elif spread_bps > Decimal("25") and not explosive_runner:
             disarm_reasons.append("WIDE_SPREAD")
     if (
         has_causal_structural_trigger(row)
         or row.get("first_hint_uv_ignition") is True
+        or explosive_runner
+        or opening_spike
         or setup_upper
         in {"VCP_BREAKOUT", "EARLY_EP_MOMENTUM_BURST", "PEAD_DRIFT", "EXHAUSTION_HAMMER"}
     ):
@@ -1731,7 +1994,10 @@ def evaluate_mtf_decisive_entry(
 
     edge_label = _resolve_historical_edge_label(row)
     if edge_label in _NEGATIVE_EDGE_TIERS or row.get("negative_prewall_edge") is True:
-        disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
+        if opening_spike:
+            macro_pts = max(_DEC_ZERO, macro_pts - Decimal("6"))
+        else:
+            disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
     elif edge_label in _POSITIVE_EDGE_TIERS or row.get("positive_prewall_edge") is True:
         macro_pts += Decimal("6")
     elif edge_label == "MIXED_POSITIVE_WINRATE":
@@ -1745,13 +2011,30 @@ def evaluate_mtf_decisive_entry(
     # Allow explicit test score when minimal rich field set omits MTF intervals.
     if not explicit_iv_seen and explicit_score is not None:
         total_score = min(Decimal("100"), max(_DEC_ZERO, explicit_score))
+    if upstream_score is not None and upstream_disarmed:
+        total_score = min(total_score, max(_DEC_ZERO, upstream_score))
 
-    if countertrend_blocked or total_score < Decimal("65"):
+    if (
+        explosive_runner
+        and not upstream_disarmed
+        and (quality_tier == _QUALITY_TIER_3 or total_score < Decimal("70"))
+        and not countertrend_blocked
+        and not disarm_reasons
+    ):
+        total_score = max(total_score, Decimal("66"))
+        conf_tier = "MICRO_WATCH"
+        setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side}"
+        admitted = True
+        quality_tier = _QUALITY_TIER_3
+    elif upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False
         if total_score < Decimal("65") and "SCORE_BELOW_65" not in disarm_reasons:
             disarm_reasons.append("SCORE_BELOW_65")
+        if upstream_disarmed and not disarm_reasons:
+            disarm_reasons.append("UPSTREAM_SCANNER_DISARMED")
+        disarm_reasons = list(dict.fromkeys(disarm_reasons))
     else:
         admitted = True
         if total_score >= Decimal("85"):
@@ -1777,6 +2060,9 @@ def evaluate_mtf_decisive_entry(
         "decisive_setup_mode": setup_mode,
         "confidence_tier": conf_tier,
         "symbol_quality_tier": quality_tier,
+        "historical_edge_tier": edge_label or "UNMAPPED",
+        "is_flagship_liquid": bool(row.get("is_flagship_liquid")),
+        "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "disarm_reasons": disarm_reasons,
         "side": eff_side,
         "breakdown": {
@@ -1920,8 +2206,8 @@ def resolve_dynamic_confidence_sizing(
         target_risk = min(Decimal("0.0025"), live_risk_bound)
     elif conf_tier == "CONFIDENT_TIER_A":
         if qual_tier == _QUALITY_TIER_1:
-            target_notional = Decimal("0.08")
-            target_risk = min(Decimal("0.0040"), live_risk_bound)
+            target_notional = Decimal("0.12")
+            target_risk = min(Decimal("0.0045"), live_risk_bound)
         else:
             target_notional = Decimal("0.05")
             target_risk = min(Decimal("0.0035"), live_risk_bound)
@@ -1932,6 +2218,16 @@ def resolve_dynamic_confidence_sizing(
         else:
             target_notional = Decimal("0.10")
             target_risk = min(Decimal("0.0045"), live_risk_bound)
+
+    edge_label = str(decision.get("historical_edge_tier") or "").strip().upper()
+    if (
+        not force_qty_one
+        and qual_tier != _QUALITY_TIER_1
+        and edge_label == "UNMAPPED"
+        and decision.get("is_flagship_liquid") is not True
+    ):
+        target_notional = min(target_notional, Decimal("0.06"))
+        target_risk = min(target_risk, Decimal("0.0030"))
 
     eff_notional = min(target_notional, live_max_notional_bound, remaining_port_pct)
     return {
@@ -2077,6 +2373,77 @@ def compute_fast_reverse_trigger(
         raise ValueError(f"Invalid ref_price={ref_price!r} or side={side!r}")
     mult = (_DEC_ONE - trail_d) if side == "LONG" else (_DEC_ONE + trail_d)
     return rk.quantize_rule_612(max(rk.TICK_SUB_DOLLAR, px_d * mult), side=side, is_stop=True)
+
+
+def compute_dynamic_lossless_profit_stop(
+    *,
+    entry_price: Decimal,
+    side: rk.Side,
+    favorable_extreme: Decimal,
+    current_stop: Decimal,
+    profit_lock_mid: Decimal,
+    profit_lock_high: Decimal,
+    profit_lock_climax: Decimal = Decimal("0.82"),
+    be_trigger_pct: Decimal = Decimal("0.0020"),
+    fee_buffer_pct: Decimal = Decimal("0.0010"),
+) -> Decimal:
+    """Monotonic exact-Decimal stepped profit lock bounded by Rule-612 and lossless BE floor."""
+    entry_d = _to_finite_decimal(entry_price, "entry_price")
+    fav_in_d = _to_finite_decimal(favorable_extreme, "favorable_extreme")
+    cur_d = _to_finite_decimal(current_stop, "current_stop")
+    if (
+        entry_d <= _DEC_ZERO
+        or fav_in_d <= _DEC_ZERO
+        or cur_d <= _DEC_ZERO
+        or side not in ("LONG", "SHORT")
+    ):
+        raise ValueError(
+            f"Invalid entry={entry_price!r}, fav={favorable_extreme!r}, "
+            f"stop={current_stop!r}, or side={side!r}"
+        )
+    mid_d = max(_DEC_ZERO, min(_DEC_ONE, _to_finite_decimal(profit_lock_mid, "profit_lock_mid")))
+    high_d = max(mid_d, min(_DEC_ONE, _to_finite_decimal(profit_lock_high, "profit_lock_high")))
+    climax_d = max(
+        high_d, min(_DEC_ONE, _to_finite_decimal(profit_lock_climax, "profit_lock_climax"))
+    )
+    be_d = max(_DEC_ZERO, _to_finite_decimal(be_trigger_pct, "be_trigger_pct"))
+    fee_d = max(_DEC_ZERO, _to_finite_decimal(fee_buffer_pct, "fee_buffer_pct"))
+
+    is_long = side == "LONG"
+    better = max if is_long else min
+    behind = (lambda a, b: a < b) if is_long else (lambda a, b: a > b)
+    fav_d = better(entry_d, fav_in_d)
+    cur_q = rk.quantize_rule_612(cur_d, side=side, is_stop=True)
+    fav_gain = (fav_d - entry_d) if is_long else (entry_d - fav_d)
+    fav_gain_pct = fav_gain / entry_d
+    if fav_gain_pct < be_d:
+        return cur_q
+
+    cand = cur_q
+    be_raw = max(
+        rk.TICK_SUB_DOLLAR,
+        entry_d * ((_DEC_ONE + fee_d) if is_long else (_DEC_ONE - fee_d)),
+    )
+    be_q = rk.quantize_rule_612(be_raw, side=side, is_stop=True)
+    if behind(be_q, fav_d):
+        cand = better(cand, be_q)
+
+    lock_ratio = _DEC_ZERO
+    if fav_gain_pct >= Decimal("0.0300"):
+        lock_ratio = climax_d
+    elif fav_gain_pct >= Decimal("0.0150"):
+        lock_ratio = high_d
+    elif fav_gain_pct >= Decimal("0.0050"):
+        lock_ratio = mid_d
+
+    if lock_ratio > _DEC_ZERO:
+        raw_lock = (
+            (entry_d + fav_gain * lock_ratio) if is_long else (entry_d - fav_gain * lock_ratio)
+        )
+        lock_q = rk.quantize_rule_612(max(rk.TICK_SUB_DOLLAR, raw_lock), side=side, is_stop=True)
+        if behind(lock_q, fav_d):
+            cand = better(cand, lock_q)
+    return better(cur_q, cand)
 
 
 def build_alpaca_rth_trailing_stop_request(
@@ -2388,6 +2755,7 @@ class PaperLaneEntryPlan(BaseModel):
     min_trailing_pct: Decimal = Field(gt=0, le=rk.MAX_STOP_LOSS_PCT)
     qty: int = Field(gt=0)
     auto_leverage: conviction.AutoLeverageResolution | None
+    opportunity_leverage: conviction.MaxAutoLeverageDecision | None = None
     decisive_confidence_score: Decimal | None = None
     decisive_setup_mode: str | None = None
     confidence_tier: str | None = None
@@ -2405,6 +2773,11 @@ class PaperLaneEntryPlan(BaseModel):
 
     def capped_notional_pct(self, base: Decimal) -> Decimal:
         """Only Stage 2 can scale margin; never multiply ETF share count by its beta."""
+        opp = self.opportunity_leverage
+        if opp is not None:
+            if opp.is_leveraged_or_inverse or opp.leverage_stage == "STAGE1_ETF_PROXY":
+                return min(_DEC_ONE, base, opp.single_tranche_notional_pct)
+            return min(_DEC_ONE, opp.single_tranche_notional_pct)
         lev = self.auto_leverage
         if lev and lev.leverage_stage == "STAGE2_VOL_MARGIN":
             return min(
@@ -2584,6 +2957,476 @@ def _paper_scanner_rows(
     return rows
 
 
+def _first_optional_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        raw = mapping.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(val):
+            return int(val)
+    return None
+
+
+def _first_optional_decimal(mapping: Mapping[str, Any], *keys: str) -> Decimal | None:
+    for key in keys:
+        dec = _parse_optional_decimal(mapping.get(key))
+        if dec is not None:
+            return dec
+    return None
+
+
+def _normalize_session_literal(
+    session: str | None,
+) -> Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"] | None:
+    sess_u = str(session or "RTH").strip().upper()
+    if sess_u == "PRE_MARKET":
+        return "PRE_MARKET"
+    if sess_u == "RTH":
+        return "RTH"
+    if sess_u == "AFTER_HOURS":
+        return "AFTER_HOURS"
+    if sess_u == "OVERNIGHT":
+        return "OVERNIGHT"
+    if sess_u == "CLOSED":
+        return "CLOSED"
+    return None
+
+
+def _row_has_opportunity_metrics(row: Mapping[str, Any]) -> bool:
+    raw_hc = row.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    raw_mtf = row.get("mtf_summary")
+    mtf_sum: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+    playback_keys = (
+        "playback_event_count",
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "ignition_events",
+        "symbol_quality_score",
+        "opportunity_confidence",
+        "opportunity_quality_score",
+        "recommended_auto_leverage_tier",
+        "early_extreme_volume_confirmed",
+    )
+    if any(row.get(k) is not None or hist_ctx.get(k) is not None for k in playback_keys):
+        return True
+    return bool(
+        row.get("bar_vol_ratio") is not None
+        and row.get("vol_zscore") is not None
+        and (mtf_sum or row.get("mtf_alignment_score") is not None)
+    )
+
+
+def build_opportunity_from_mover_row(
+    row: Mapping[str, Any],
+    *,
+    target: str | None = None,
+    side: rk.Side | None = None,
+    session: str | None = None,
+    macro_regime: int | None = None,
+    market_indicator_mtf_sync: Mapping[str, Any] | None = None,
+) -> conviction.SymbolOpportunityConfidence | None:
+    """Build ADR-0040 SymbolOpportunityConfidence from enriched mover row; None on minimal rows."""
+    if not isinstance(row, Mapping) or not _row_has_opportunity_metrics(row):
+        return None
+    sym = str(target or row.get("symbol") or "").strip().upper()
+    if not sym:
+        return None
+    if side in ("LONG", "SHORT"):
+        eff_side: rk.Side = side
+    else:
+        raw_side = str(row.get("side") or "").strip().upper()
+        if raw_side in {"BUY", "LONG"}:
+            eff_side = "LONG"
+        elif raw_side in {"SELL", "SHORT"}:
+            eff_side = "SHORT"
+        else:
+            return None
+    sess_lit = _normalize_session_literal(
+        session if session is not None else str(row.get("session") or "RTH")
+    )
+    if sess_lit is None:
+        return None
+
+    raw_hc = row.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    raw_mtf = row.get("mtf_summary")
+    mtf_sum: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
+
+    spread_d = (
+        _first_optional_decimal(row, "spread_bps")
+        or _first_optional_decimal(hist_ctx, "spread_bps_est")
+        or Decimal("5.0")
+    )
+    spread_d = max(_DEC_ZERO, spread_d)
+
+    dvol_d = (
+        _first_optional_decimal(row, "dollar_vol", "dollar_vol_usd")
+        or _first_optional_decimal(hist_ctx, "dollar_vol_20d_usd")
+        or Decimal("10000000")
+    )
+    dvol_d = max(_DEC_ZERO, dvol_d)
+
+    natr_d = (
+        _first_optional_decimal(row, "natr_pct")
+        or _first_optional_decimal(mtf_sum, "natr_pct")
+        or _first_optional_decimal(hist_ctx, "natr_pct_median")
+        or Decimal("0.015")
+    )
+    natr_d = min(Decimal("0.50"), max(_DEC_ZERO, natr_d))
+
+    mtf_score_d = _first_optional_decimal(mtf_sum, "mtf_alignment_score")
+    if mtf_score_d is None:
+        mtf_score_d = _first_optional_decimal(row, "mtf_alignment_score")
+    if mtf_score_d is None:
+        mtf_score_d = Decimal("50.0")
+    mtf_score_d = min(Decimal("100"), max(_DEC_ZERO, mtf_score_d))
+
+    iv_count = _first_optional_int(mtf_sum, "intervals_available_count")
+    if iv_count is None:
+        iv_count = _first_optional_int(
+            row,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
+        )
+    if iv_count is None:
+        iv_count = _first_optional_int(
+            hist_ctx,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
+        )
+    if iv_count is None:
+        votes = mtf_sum.get("per_interval_votes")
+        ivs = mtf_sum.get("intervals")
+        if isinstance(votes, Mapping) and votes:
+            iv_count = len(votes)
+        elif isinstance(ivs, Mapping) and ivs:
+            iv_count = len(ivs)
+        elif (
+            mtf_sum.get("mtf_alignment_score") is not None
+            or row.get("mtf_alignment_score") is not None
+        ):
+            iv_count = 5
+        else:
+            iv_count = 0
+    iv_val = min(5, max(0, iv_count))
+
+    tod_rvol_d = max(
+        _DEC_ZERO,
+        _first_optional_decimal(row, "tod_rvol", "rvol_normalized", "rvol") or Decimal("1.0"),
+    )
+    bvr_d = max(_DEC_ZERO, _first_optional_decimal(row, "bar_vol_ratio") or Decimal("1.0"))
+    vbr_d = max(_DEC_ZERO, _first_optional_decimal(row, "vol_buildup_ratio") or Decimal("1.0"))
+    vz_d = _first_optional_decimal(row, "vol_zscore") or _DEC_ZERO
+    mfo_d = (
+        _first_optional_decimal(row, "move_from_open_pct", "daily_change_pct", "session_move_pct")
+        or _DEC_ZERO
+    )
+
+    n_ign = _first_optional_int(
+        row,
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "playback_event_count",
+        "ignition_events",
+    )
+    if n_ign is None:
+        n_ign = _first_optional_int(
+            hist_ctx,
+            "n_ignition_events",
+            "early_extreme_volume_events",
+            "playback_event_count",
+            "ignition_events",
+        )
+    n_ign_val = max(0, n_ign or 0)
+
+    n_rec = _first_optional_int(row, "n_reconcile_events", "climax_reverse_events")
+    if n_rec is None:
+        n_rec = _first_optional_int(hist_ctx, "n_reconcile_events", "climax_reverse_events")
+    n_rec_val = max(0, n_rec or 0)
+
+    hit_1r_d = _first_optional_decimal(row, "ignition_1r_hit_rate", "early_extreme_volume_win_1r")
+    if hit_1r_d is None:
+        hit_1r_d = _first_optional_decimal(
+            hist_ctx, "ignition_1r_hit_rate", "early_extreme_volume_win_1r"
+        )
+    if hit_1r_d is None:
+        hist_wr = _first_optional_decimal(hist_ctx, "historical_win_rate")
+        if hist_wr is not None and _DEC_ZERO <= hist_wr <= _DEC_ONE:
+            hit_1r_d = hist_wr
+    hit_1r_val = (
+        min(_DEC_ONE, max(_DEC_ZERO, hit_1r_d)) if hit_1r_d is not None else Decimal("0.45")
+    )
+
+    surv_d = _first_optional_decimal(row, "ignition_stop_survival_rate") or _first_optional_decimal(
+        hist_ctx, "ignition_stop_survival_rate"
+    )
+    surv_val = min(_DEC_ONE, max(_DEC_ZERO, surv_d)) if surv_d is not None else Decimal("0.55")
+
+    rec_hit_d = _first_optional_decimal(
+        row, "reconcile_reversal_hit_rate", "climax_reverse_win_1r"
+    ) or _first_optional_decimal(hist_ctx, "reconcile_reversal_hit_rate", "climax_reverse_win_1r")
+    rec_hit_val = (
+        min(_DEC_ONE, max(_DEC_ZERO, rec_hit_d)) if rec_hit_d is not None else Decimal("0.45")
+    )
+
+    raw_macro = macro_regime if macro_regime is not None else row.get("macro_regime")
+    if raw_macro is None and isinstance(market_indicator_mtf_sync, Mapping):
+        raw_macro = market_indicator_mtf_sync.get("macro_regime")
+    macro_lit: Literal[-1, 0, 1] = (
+        raw_macro
+        if raw_macro in (-1, 0, 1) and not isinstance(raw_macro, bool)
+        else (1 if eff_side == "LONG" else -1)
+    )
+    crash_detected = bool(
+        row.get("crash_detected")
+        or (
+            isinstance(market_indicator_mtf_sync, Mapping)
+            and market_indicator_mtf_sync.get("crash_detected")
+        )
+    )
+    stress_vix = _first_optional_decimal(row, "stress_vix_level")
+    if stress_vix is None and isinstance(market_indicator_mtf_sync, Mapping):
+        stress_vix = _first_optional_decimal(market_indicator_mtf_sync, "stress_vix_level")
+    if stress_vix is not None and stress_vix < _DEC_ZERO:
+        stress_vix = _DEC_ZERO
+
+    hist_tier = str(
+        mtf_sum.get("historical_edge_tier")
+        or hist_ctx.get("historical_edge_tier")
+        or row.get("historical_edge_tier")
+        or "UNMAPPED"
+    ).strip()
+    res_conv = _first_optional_decimal(row, "research_conviction_score") or _first_optional_decimal(
+        hist_ctx, "research_conviction_score"
+    )
+    if res_conv is None:
+        if hist_tier == "PROVEN_POSITIVE_EDGE":
+            res_conv = Decimal("85.0")
+        elif hist_tier == "MIXED_POSITIVE_WINRATE":
+            res_conv = Decimal("65.0")
+        else:
+            res_conv = Decimal("55.0")
+    res_conv = min(Decimal("100"), max(_DEC_ZERO, res_conv))
+
+    prewall_cutoff = str(
+        hist_ctx.get("prewall_cutoff_date")
+        or hist_ctx.get("prewall_cutoff_iso")
+        or row.get("prewall_cutoff_date")
+        or conviction.PREWALL_CUTOFF_ISO
+    ).strip()
+    raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+    as_of_ns = (
+        int(raw_as_of)
+        if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
+        else None
+    )
+
+    inp = conviction.SymbolPlaybackQualityInput(
+        symbol=sym,
+        side=eff_side,
+        session=sess_lit,
+        spread_bps=spread_d,
+        dollar_vol_usd=dvol_d,
+        natr_pct=natr_d,
+        mtf_alignment_score=mtf_score_d,
+        intervals_available_count=iv_val,
+        tod_rvol=tod_rvol_d,
+        bar_vol_ratio=bvr_d,
+        vol_buildup_ratio=vbr_d,
+        vol_zscore=vz_d,
+        move_from_open_pct=mfo_d,
+        n_ignition_events=n_ign_val,
+        n_reconcile_events=n_rec_val,
+        ignition_1r_hit_rate=hit_1r_val,
+        ignition_stop_survival_rate=surv_val,
+        reconcile_reversal_hit_rate=rec_hit_val,
+        macro_regime=macro_lit,
+        crash_detected=crash_detected,
+        stress_vix_level=stress_vix,
+        research_conviction_score=res_conv,
+        prewall_cutoff_date=prewall_cutoff,
+        as_of_ns=as_of_ns,
+    )
+    return conviction.evaluate_symbol_opportunity_confidence(inp)
+
+
+def build_conviction_signal_from_mover_row(
+    row: Mapping[str, Any],
+    *,
+    target: str,
+    side: rk.Side,
+    session: str,
+    macro_regime: int,
+    origin: str,
+    opportunity: conviction.SymbolOpportunityConfidence | None = None,
+    market_rows: Mapping[str, Mapping[str, Any]] | None = None,
+) -> conviction.ConvictionSignalInput | None:
+    """Build a PIT-safe ConvictionSignalInput from an enriched mover row; None on minimal rows."""
+    if not isinstance(row, Mapping):
+        return None
+    tgt = str(target or "").strip().upper()
+    if not tgt or side not in ("LONG", "SHORT"):
+        return None
+    sess_lit = _normalize_session_literal(session)
+    if sess_lit is None:
+        return None
+    eff_opp = (
+        opportunity
+        if opportunity is not None
+        else build_opportunity_from_mover_row(
+            row,
+            target=tgt,
+            side=side,
+            session=sess_lit,
+            macro_regime=macro_regime,
+        )
+    )
+    if eff_opp is None:
+        return None
+
+    source = str(row.get("symbol") or tgt).strip().upper()
+    target_row: Mapping[str, Any] = (market_rows or {}).get(tgt) or {}
+    if tgt != source and market_rows is not None and not target_row:
+        return None
+    price_src = _first_optional_decimal(target_row, "last_price", "price")
+    if price_src is None and tgt == source:
+        price_src = _first_optional_decimal(row, "last_price", "price")
+    if price_src is None or price_src <= _DEC_ZERO:
+        return None
+
+    natr_src = _first_optional_decimal(target_row, "natr_pct")
+    if natr_src is None and tgt == source:
+        natr_src = _first_optional_decimal(row, "natr_pct")
+    natr_clamped = min(Decimal("0.50"), max(_DEC_ZERO, natr_src or Decimal("0.015")))
+
+    raw_hc = row.get("historical_context")
+    hist_ctx: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+    res_conv = _first_optional_decimal(row, "research_conviction_score") or _first_optional_decimal(
+        hist_ctx, "research_conviction_score"
+    )
+    if res_conv is None:
+        if eff_opp.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+            res_conv = Decimal("85.00")
+        elif eff_opp.leverage_tier == "STANDARD_CONVICTION":
+            res_conv = Decimal("70.00")
+        else:
+            res_conv = Decimal("50.00")
+    res_conv = min(Decimal("100"), max(_DEC_ZERO, res_conv))
+
+    macro_val: Literal[-1, 0, 1] = (
+        macro_regime
+        if macro_regime in (-1, 0, 1) and not isinstance(macro_regime, bool)
+        else (1 if side == "LONG" else -1)
+    )
+    direct_etb = origin == "DIRECT_SHORT_ETB" or _verified_etb(target_row) or _verified_etb(row)
+    archetype = (
+        str(
+            row.get("potential_category")
+            or row.get("setup_archetype")
+            or row.get("archetype")
+            or "LONG_TERM_CONVICTION_LEADER"
+        ).strip()
+        or "LONG_TERM_CONVICTION_LEADER"
+    )
+    prewall_cutoff = str(
+        hist_ctx.get("prewall_cutoff_date")
+        or hist_ctx.get("prewall_cutoff_iso")
+        or row.get("prewall_cutoff_date")
+        or conviction.PREWALL_CUTOFF_ISO
+    ).strip()
+    raw_as_of = row.get("as_of_ns") if row.get("as_of_ns") is not None else hist_ctx.get("as_of_ns")
+    as_of_ns = (
+        int(raw_as_of)
+        if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool) and raw_as_of > 0
+        else conviction.PREWALL_CUTOFF_UTC_NS
+    )
+    return conviction.ConvictionSignalInput(
+        symbol=tgt,
+        as_of_ns=as_of_ns,
+        prewall_cutoff_date=prewall_cutoff,
+        side=side,
+        session=sess_lit,
+        entry_price=price_src,
+        natr_pct=natr_clamped,
+        macro_regime=macro_val,
+        stress_vix_level=_first_optional_decimal(row, "stress_vix_level"),
+        crash_detected=bool(row.get("crash_detected", False)),
+        etb_available=direct_etb,
+        research_conviction_score=res_conv,
+        archetype=archetype,
+        realized_vol_annual=_first_optional_decimal(row, "realized_vol_annual") or Decimal("0.35"),
+        target_vol_annual=_first_optional_decimal(row, "target_vol_annual") or Decimal("0.30"),
+    )
+
+
+def _synthesize_opportunity_signal(
+    *,
+    source: str,
+    side: rk.Side,
+    session: str,
+    row_src: Mapping[str, Any],
+    direct_etb: bool,
+    archetype: str,
+    opportunity: conviction.SymbolOpportunityConfidence,
+) -> conviction.ConvictionSignalInput:
+    """Build a PIT-safe ConvictionSignalInput when only SymbolOpportunityConfidence is passed."""
+    price_src = _parse_optional_decimal(row_src.get("last_price"))
+    entry_px = price_src if price_src is not None and price_src > 0 else Decimal("100")
+    natr_src = _parse_optional_decimal(row_src.get("natr_pct")) or Decimal("0.015")
+    natr_clamped = min(Decimal("0.50"), max(Decimal("0"), natr_src))
+    raw_macro = row_src.get("macro_regime")
+    macro_val: Literal[-1, 0, 1] = (
+        raw_macro
+        if raw_macro in (-1, 0, 1) and not isinstance(raw_macro, bool)
+        else (1 if side == "LONG" else -1)
+    )
+    res_conv = _parse_optional_decimal(row_src.get("research_conviction_score"))
+    if res_conv is None:
+        if opportunity.leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+            res_conv = Decimal("85.00")
+        elif opportunity.leverage_tier == "STANDARD_CONVICTION":
+            res_conv = Decimal("70.00")
+        else:
+            res_conv = Decimal("50.00")
+    res_conv = min(Decimal("100"), max(Decimal("0"), res_conv))
+    sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
+    if session == "PRE_MARKET":
+        sess_lit = "PRE_MARKET"
+    elif session == "AFTER_HOURS":
+        sess_lit = "AFTER_HOURS"
+    elif session == "OVERNIGHT":
+        sess_lit = "OVERNIGHT"
+    elif session == "CLOSED":
+        sess_lit = "CLOSED"
+    else:
+        sess_lit = "RTH"
+    return conviction.ConvictionSignalInput(
+        symbol=source,
+        as_of_ns=conviction.PREWALL_CUTOFF_UTC_NS,
+        side=side,
+        session=sess_lit,
+        entry_price=entry_px,
+        natr_pct=natr_clamped,
+        macro_regime=macro_val,
+        stress_vix_level=_parse_optional_decimal(row_src.get("stress_vix_level")),
+        crash_detected=bool(row_src.get("crash_detected", False)),
+        etb_available=direct_etb,
+        research_conviction_score=res_conv,
+        archetype=archetype or "LONG_TERM_CONVICTION_LEADER",
+        realized_vol_annual=_parse_optional_decimal(row_src.get("realized_vol_annual"))
+        or Decimal("0.35"),
+        target_vol_annual=_parse_optional_decimal(row_src.get("target_vol_annual"))
+        or Decimal("0.30"),
+    )
+
+
 def resolve_lane_entry_plan(
     lanes: dict[str, AlpacaPaperLane],
     *,
@@ -2595,6 +3438,7 @@ def resolve_lane_entry_plan(
     archetype: str = "",
     conviction_stage: str | None = None,
     signal: conviction.ConvictionSignalInput | None = None,
+    opportunity: conviction.SymbolOpportunityConfidence | None = None,
     leverage_ceiling: Decimal | None = None,
     ibkr: IbkrPaperAdapter | None = None,
     ibkr_ready: bool = False,
@@ -2700,12 +3544,32 @@ def resolve_lane_entry_plan(
             raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
         if (signal.symbol, signal.side, signal.session) != (source, side, session):
             raise ValueError("Conviction signal does not match requested symbol, side and session")
+    if opportunity is not None and (
+        opportunity.symbol,
+        opportunity.side,
+        opportunity.session,
+    ) != (source, side, session):
+        raise ValueError("Opportunity confidence does not match requested symbol, side and session")
+
+    eff_signal: conviction.ConvictionSignalInput | None = signal
+    if eff_signal is None and opportunity is not None:
+        eff_signal = _synthesize_opportunity_signal(
+            source=source,
+            side=side,
+            session=session,
+            row_src=market_rows.get(source, {}),
+            direct_etb=direct_etb,
+            archetype=archetype,
+            opportunity=opportunity,
+        )
+
+    if eff_signal is not None:
         decision = conviction.resolve_two_stage_auto_leverage(
-            signal, prefer_etf_proxy=prefer_proxy, max_margin_leverage=max_margin
+            eff_signal, prefer_etf_proxy=prefer_proxy, max_margin_leverage=max_margin
         )
         target, effective_side = decision.resolved_symbol, decision.effective_side
         conviction_stage = decision.leverage_stage
-        archetype = archetype or signal.archetype
+        archetype = archetype or eff_signal.archetype
         if target != source:
             origin = f"INVERSE_HEDGE_{target}" if side == "SHORT" else "CONVICTION_LEVERAGED_ENTRY"
     if effective_side == "SHORT" and overnight_short and not use_ibkr:
@@ -2735,6 +3599,7 @@ def resolve_lane_entry_plan(
             return None  # Never apply the underlying NATR to a different instrument.
         raw_natr = signal.natr_pct
     natr = _to_finite_decimal(raw_natr if raw_natr is not None else "0.015", "natr_pct")
+    selected_lane: AlpacaPaperLane | None = None
     if use_ibkr and ibkr is not None:
         ibkr_equity = ibkr.verified_equity()
         if ibkr_equity is None or ibkr_equity <= 0:
@@ -2742,7 +3607,7 @@ def resolve_lane_entry_plan(
         account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
         equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
     else:
-        lane = select_situation_lane(
+        selected_lane = select_situation_lane(
             available,
             origin=origin,
             archetype=archetype,
@@ -2754,13 +3619,17 @@ def resolve_lane_entry_plan(
             rvol_normalized=row.get("rvol_normalized", row.get("rvol")),
             fallback_index=fallback_index,
         )
-        if lane is None:
+        if selected_lane is None:
             return None
-        account, lane_id, venue = lane.account, lane.profile["lane_id"], lane.venue_profile
+        account, lane_id, venue = (
+            selected_lane.account,
+            selected_lane.profile["lane_id"],
+            selected_lane.venue_profile,
+        )
         equity, risk_pct, notional = (
-            lane.start_equity,
-            lane.profile["risk_per_trade_pct"],
-            lane.profile["max_notional_pct"],
+            selected_lane.start_equity,
+            selected_lane.profile["risk_per_trade_pct"],
+            selected_lane.profile["max_notional_pct"],
         )
     _, schedule = eng.select_pooled_trailing_schedule(natr)
     prof = eng.get_session_protection_profile(session, schedule)
@@ -2782,11 +3651,14 @@ def resolve_lane_entry_plan(
         venue_profile=venue,
         calibrated_min_trailing_pct=row.get("min_trailing_pct"),
         catalyst_trailing_mult=(
-            eff_cf.trailing_tightness_mult if (signal is None and eff_cf is not None) else None
+            eff_cf.trailing_tightness_mult
+            if ((eff_signal is None or eff_signal.catalyst_factor is None) and eff_cf is not None)
+            else None
         ),
     )
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     leverage = None
+    opp_leverage: conviction.MaxAutoLeverageDecision | None = None
     dec_score: Decimal | None = None
     dec_mode: str | None = None
     dec_conf_tier: str | None = None
@@ -2794,7 +3666,7 @@ def resolve_lane_entry_plan(
     dec_alloc_pct: Decimal | None = None
     dec_risk_pct: Decimal | None = None
     dec_notional_pct: Decimal | None = None
-    if decisive_decision is not None and not use_ibkr:
+    if decisive_decision is not None and not use_ibkr and selected_lane is not None:
         if not bool(decisive_decision.get("admitted", True)):
             return None
         dec_score = _opt_dec(decisive_decision.get("decisive_confidence_score"))
@@ -2805,7 +3677,7 @@ def resolve_lane_entry_plan(
             dyn = resolve_dynamic_confidence_sizing(
                 decisive_decision,
                 environment="PAPER",
-                lane_profile=lane.profile,
+                lane_profile=selected_lane.profile,
                 equity=equity,
             )
             if not dyn["admitted"]:
@@ -2816,7 +3688,7 @@ def resolve_lane_entry_plan(
             dec_risk_pct = risk_pct
             dec_notional_pct = notional
     notional = min(_DEC_ONE, notional * prof.max_notional_scale)
-    if signal is None and eff_cf is not None:
+    if (eff_signal is None or eff_signal.catalyst_factor is None) and eff_cf is not None:
         if eff_cf.event_blackout_active:
             notional = notional * min(
                 _DEC_ONE, eff_cf.auto_leverage_multiplier_cap, Decimal("0.50")
@@ -2824,9 +3696,9 @@ def resolve_lane_entry_plan(
         elif eff_cf.auto_leverage_multiplier_cap < _DEC_ONE:
             notional = notional * eff_cf.auto_leverage_multiplier_cap
     noise_floor = max(spec["fee_and_spread_noise_floor"], spec["two_tick_pct"])
-    if signal is not None:
+    if eff_signal is not None:
         leverage = conviction.resolve_two_stage_auto_leverage(
-            signal.model_copy(
+            eff_signal.model_copy(
                 update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
             ),
             prefer_etf_proxy=prefer_proxy,
@@ -2834,7 +3706,7 @@ def resolve_lane_entry_plan(
             base_trail_pct=trail,
             min_trail_floor_pct=(
                 noise_floor
-                if (signal.catalyst_factor is not None or row.get("min_trailing_pct") is None)
+                if (eff_signal.catalyst_factor is not None or row.get("min_trailing_pct") is None)
                 else None
             ),
             risk_per_trade_pct=risk_pct,
@@ -2843,23 +3715,74 @@ def resolve_lane_entry_plan(
         if leverage_ceiling is not None and leverage.leverage_factor > leverage_ceiling:
             return None
         trail = leverage.beta_scaled_trailing_pct
-    stop = rk.compute_capped_stop_price(
-        limit,
-        effective_side,
-        desired_stop=leverage.rule_612_stop_price if leverage else None,
-        max_loss_pct=prof.initial_max_loss_pct,
-    )
-    qty = (
-        leverage.sized_shares
-        if leverage
-        else rk.size_position_by_risk(
-            equity=equity,
-            entry_price=limit,
-            stop_price=stop,
-            risk_per_trade_pct=risk_pct,
-            max_notional_pct=notional,
+
+    if opportunity is not None and eff_signal is not None:
+        raw_policy = row.get("asset_margin_policy")
+        asset_pol = raw_policy if isinstance(raw_policy, conviction.AssetMarginPolicy) else None
+        opp_leverage = conviction.resolve_quality_confidence_auto_leverage(
+            eff_signal.model_copy(
+                update={"entry_price": limit, "equity_usd": equity, "desired_stop_price": None}
+            ),
+            opportunity,
+            margin_snapshot=selected_lane.margin_snapshot if selected_lane is not None else None,
+            asset_policy=asset_pol,
+            drawdown_breaker=(
+                ibkr.breaker
+                if use_ibkr and ibkr is not None
+                else (selected_lane.breaker if selected_lane is not None else None)
+            ),
+            rate_budget=None,
+            now_s=now,
+            prefer_etf_proxy=prefer_proxy,
+            base_risk_per_trade_pct=risk_pct,
+            max_risk_per_trade_pct=max(risk_pct, Decimal("0.0090")),
+            base_max_notional_pct=min(_DEC_ONE, notional),
+            max_single_tranche_notional_pct=min(_DEC_ONE, max(notional, prof.max_notional_scale)),
         )
-    )
+        if not opp_leverage.entry_allowed or opp_leverage.sized_shares < 1:
+            return None
+        if leverage_ceiling is not None and opp_leverage.leverage_factor > leverage_ceiling:
+            return None
+        leverage = opp_leverage.base_resolution if leverage is None else leverage
+        desired_opp_stop = opp_leverage.rule_612_stop_price
+        if (effective_side == "LONG" and desired_opp_stop >= limit) or (
+            effective_side == "SHORT" and desired_opp_stop <= limit
+        ):
+            desired_opp_stop = None
+        stop = rk.compute_capped_stop_price(
+            limit,
+            effective_side,
+            desired_stop=desired_opp_stop,
+            max_loss_pct=min(prof.initial_max_loss_pct, opp_leverage.session_stop_cap_pct),
+        )
+        qty = min(
+            opp_leverage.sized_shares,
+            rk.size_position_by_risk(
+                equity=equity,
+                entry_price=limit,
+                stop_price=stop,
+                risk_per_trade_pct=opp_leverage.risk_per_trade_pct,
+                max_notional_pct=min(_DEC_ONE, opp_leverage.single_tranche_notional_pct),
+            ),
+        )
+    else:
+        stop = rk.compute_capped_stop_price(
+            limit,
+            effective_side,
+            desired_stop=leverage.rule_612_stop_price if leverage else None,
+            max_loss_pct=prof.initial_max_loss_pct,
+        )
+        qty = (
+            leverage.sized_shares
+            if leverage
+            else rk.size_position_by_risk(
+                equity=equity,
+                entry_price=limit,
+                stop_price=stop,
+                risk_per_trade_pct=risk_pct,
+                max_notional_pct=notional,
+            )
+        )
     if qty < 1:
         return None
     return PaperLaneEntryPlan(
@@ -2879,6 +3802,7 @@ def resolve_lane_entry_plan(
         natr_pct=natr,
         qty=qty,
         auto_leverage=leverage,
+        opportunity_leverage=opp_leverage,
         decisive_confidence_score=dec_score,
         decisive_setup_mode=dec_mode,
         confidence_tier=dec_conf_tier,
@@ -2892,6 +3816,77 @@ def resolve_lane_entry_plan(
         catalyst_trailing_mult=(eff_cf.trailing_tightness_mult if eff_cf is not None else None),
         catalyst_factor=eff_cf,
     )
+
+
+def resolve_effective_rpm_governor(
+    lane: AlpacaPaperLane, *, now_s: float | None = None
+) -> dict[str, Any]:
+    """Compute effective broker-aware RPM governor and cadences without extra API calls."""
+    now = time.time() if now_s is None else now_s
+    rb = lane.rate_budget
+    configured_max_rpm = int(rb.max_rpm)
+    obs_limit = getattr(lane, "observed_broker_ratelimit_limit", None)
+    obs_rem = getattr(lane, "observed_broker_ratelimit_remaining", None)
+    effective_max_rpm = (
+        min(configured_max_rpm, int(obs_limit))
+        if isinstance(obs_limit, int) and not isinstance(obs_limit, bool) and obs_limit > 0
+        else configured_max_rpm
+    )
+    exit_reserve_rpm = max(
+        int(math.ceil(effective_max_rpm * 0.10)),
+        20 if effective_max_rpm <= 200 else 100,
+    )
+    cutoff = now - 60.0
+    with lane._budget_lock:
+        used_rpm_60s = sum(1 for ts in rb._timestamps if ts > cutoff)
+    remaining_total_rpm = max(0, effective_max_rpm - used_rpm_60s)
+    if isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem >= 0:
+        remaining_total_rpm = min(remaining_total_rpm, int(obs_rem))
+    entry_modify_budget_rpm = max(0, effective_max_rpm - exit_reserve_rpm)
+    remaining_entry_rpm = max(0, entry_modify_budget_rpm - used_rpm_60s)
+    if isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and obs_rem >= 0:
+        remaining_entry_rpm = min(remaining_entry_rpm, max(0, int(obs_rem) - exit_reserve_rpm))
+    mismatch = (
+        isinstance(obs_limit, int)
+        and not isinstance(obs_limit, bool)
+        and 0 < int(obs_limit) < configured_max_rpm
+    )
+    low_rem = isinstance(obs_rem, int) and not isinstance(obs_rem, bool) and int(obs_rem) < 40
+    if effective_max_rpm <= 250 or low_rem:
+        mode = "CONSERVATIVE_200"
+        ratchet_cadence = 2.0 if low_rem else 1.5
+        repeg_interval = 3.0
+        nbbo_poll_symbols = 8
+        allow_subsec = False
+    elif effective_max_rpm >= 800 and remaining_total_rpm >= 400:
+        mode = "HIGH_RPM_1000"
+        ratchet_cadence = 0.40 if lane.environment == "LIVE" else 0.35
+        repeg_interval = 1.5
+        nbbo_poll_symbols = 25
+        allow_subsec = True
+    else:
+        mode = "STANDARD"
+        ratchet_cadence = 1.0
+        repeg_interval = 2.0
+        nbbo_poll_symbols = 12
+        allow_subsec = False
+    return {
+        "configured_max_rpm": configured_max_rpm,
+        "observed_broker_ratelimit_limit": obs_limit,
+        "observed_broker_ratelimit_remaining": obs_rem,
+        "effective_max_rpm": effective_max_rpm,
+        "exit_reserve_rpm": exit_reserve_rpm,
+        "entry_modify_budget_rpm": entry_modify_budget_rpm,
+        "used_rpm_60s": used_rpm_60s,
+        "remaining_total_rpm": remaining_total_rpm,
+        "remaining_entry_rpm": remaining_entry_rpm,
+        "rate_limit_tier_mismatch": mismatch,
+        "rpm_governor_mode": mode,
+        "ratchet_cadence_secs": ratchet_cadence,
+        "entry_repeg_interval_secs": repeg_interval,
+        "early_window_nbbo_poll_symbols": nbbo_poll_symbols,
+        "allow_subsec_ratchet": allow_subsec,
+    }
 
 
 @dataclass
@@ -2918,6 +3913,8 @@ class AlpacaPaperLane:
             "reverses": 0,
             "reentries": 0,
             "fast_sells": 0,
+            "gain_protect_exits": 0,
+            "fast_sell_reentries": 0,
             "orders_submitted": 0,
             "extended_hours_orders": 0,
             "extended_hours_protected": 0,
@@ -2944,6 +3941,49 @@ class AlpacaPaperLane:
     # holds every entry while this is None: the dataclass default equity is a placeholder.
     equity_verified_at: float | None = None
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
+    observed_broker_ratelimit_limit: int | None = None
+    observed_broker_ratelimit_remaining: int | None = None
+    observed_broker_ratelimit_updated_mono: float = 0.0
+
+    def _attach_ratelimit_header_hook(self) -> None:
+        """Capture X-Ratelimit-Limit/Remaining from alpaca-py HTTP responses (no extra calls)."""
+        sess_obj = getattr(self.trading_client, "_session", None)
+        hooks = getattr(sess_obj, "hooks", None)
+        if not isinstance(hooks, dict):
+            return
+        resp_hooks = hooks.setdefault("response", [])
+        if not isinstance(resp_hooks, list):
+            return
+        if any(getattr(fn, "__name__", "") == "_tier0_capture_ratelimit_hook" for fn in resp_hooks):
+            return
+
+        def _tier0_capture_ratelimit_hook(resp: Any, *_args: Any, **_kwargs: Any) -> None:
+            hdrs = getattr(resp, "headers", None)
+            if not hdrs:
+                return
+            raw_lim = hdrs.get("X-Ratelimit-Limit") or hdrs.get("x-ratelimit-limit")
+            raw_rem = hdrs.get("X-Ratelimit-Remaining") or hdrs.get("x-ratelimit-remaining")
+            updated = False
+            if raw_lim is not None:
+                try:
+                    lim_i = int(str(raw_lim).strip())
+                    if lim_i > 0:
+                        self.observed_broker_ratelimit_limit = lim_i
+                        updated = True
+                except (TypeError, ValueError):
+                    pass
+            if raw_rem is not None:
+                try:
+                    rem_i = int(str(raw_rem).strip())
+                    if rem_i >= 0:
+                        self.observed_broker_ratelimit_remaining = rem_i
+                        updated = True
+                except (TypeError, ValueError):
+                    pass
+            if updated:
+                self.observed_broker_ratelimit_updated_mono = time.monotonic()
+
+        resp_hooks.append(_tier0_capture_ratelimit_hook)
 
     def __post_init__(self) -> None:
         if not self.paper_only:
@@ -2985,6 +4025,7 @@ class AlpacaPaperLane:
             eng.validate_venue_order_capability(inferred_vp, requested_rpm=self.rate_budget.max_rpm)
             self.venue_profile = inferred_vp
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
+        self._attach_ratelimit_header_hook()
 
     def _init_live_lane(self) -> None:
         """``paper_only=False`` path: live lane account, tiered venue and live client, or refuse.
@@ -3011,6 +4052,7 @@ class AlpacaPaperLane:
                 self.venue_profile, intent="PROTECTIVE", requested_rpm=self.rate_budget.max_rpm
             )
         self.breaker = rk.DailyDrawdownBreaker(start_equity=self.start_equity)
+        self._attach_ratelimit_header_hook()
 
     @property
     def environment(self) -> Literal["PAPER", "LIVE"]:
@@ -3387,6 +4429,12 @@ class AlpacaPaperLane:
             "handbook_variant": str(
                 self.profile.get("handbook_variant") or self.profile["lane_id"]
             ),
+            "fast_sell_reentry_cooldown_secs": float(
+                self.profile.get(
+                    "fast_sell_reentry_cooldown_secs",
+                    self.profile.get("winner_reentry_cooldown_secs", 15.0),
+                )
+            ),
             "winner_reentry_cooldown_secs": float(
                 self.profile.get(
                     "winner_reentry_cooldown_secs",
@@ -3394,6 +4442,14 @@ class AlpacaPaperLane:
                 )
             ),
             "reentry_cooldown_secs": float(self.profile.get("reentry_cooldown_secs", 60.0)),
+            "fast_gain_protect_cadence_secs": float(
+                self.profile.get(
+                    "fast_gain_protect_cadence_secs",
+                    self.profile.get(
+                        "trailing_modify_cadence_secs", spec["trailing_modify_cadence_secs"]
+                    ),
+                )
+            ),
             "trailing_modify_cadence_secs": float(
                 self.profile.get(
                     "trailing_modify_cadence_secs", spec["trailing_modify_cadence_secs"]
@@ -3627,6 +4683,11 @@ class AlpacaPaperLane:
             if eff_quality_tier is None:
                 eff_quality_tier = entry_plan.symbol_quality_tier
             notional = entry_plan.capped_notional_pct(notional)
+            if entry_plan.opportunity_leverage is not None:
+                risk_per_trade_pct = min(
+                    rk.DAILY_DRAWDOWN_BREAKER_PCT,
+                    entry_plan.opportunity_leverage.risk_per_trade_pct,
+                )
         if self.environment == "PAPER":
             if confidence_notional_pct is not None:
                 notional = min(
@@ -4093,8 +5154,10 @@ class AlpacaPaperLane:
         *,
         data_client: Any | None = None,
         limit: int = 100,
+        publish_status: bool = True,
+        max_quote_lookups: int | None = None,
     ) -> dict[str, Any]:
-        """Idempotently sync live Paper account equity, positions, and SIP-quoted fill TCA."""
+        """Idempotently sync account equity, positions, and SIP-quoted fill TCA."""
         self.assert_integrity()
 
         acct_obj = self.trading_client.get_account()
@@ -4139,6 +5202,7 @@ class AlpacaPaperLane:
         newly_recorded = 0
         sip_quoted = 0
         sip_quote_errors = 0
+        quote_lookups = 0
         for order in filled_orders:
             oid = str(getattr(order, "id", "")).strip()
             if not oid or oid in existing_ids:
@@ -4178,7 +5242,10 @@ class AlpacaPaperLane:
             arrival_px = fill_px
             markout_60s: Decimal | None = None
 
-            if data_client is not None:
+            if data_client is not None and (
+                max_quote_lookups is None or quote_lookups < max_quote_lookups
+            ):
+                quote_lookups += 1
                 try:
                     q_start = min(submitted_at, filled_at) - timedelta(seconds=15)
                     q_end = filled_at + timedelta(seconds=75)
@@ -4274,10 +5341,14 @@ class AlpacaPaperLane:
             self.counters["orders_submitted"], len(closed_orders)
         )
         self.counters["fills"] = max(self.counters["fills"], len(existing_ids))
-        status_doc = self.write_status(
-            equity=live_equity,
-            session=curr_sess,
-            open_positions_count=len(positions),
+        status_doc = (
+            self.write_status(
+                equity=live_equity,
+                session=curr_sess,
+                open_positions_count=len(positions),
+            )
+            if publish_status
+            else {"session_24x5": curr_sess}
         )
         return {
             "account": self.account,
@@ -4289,6 +5360,7 @@ class AlpacaPaperLane:
             "total_tca_fills_duckdb": len(existing_ids),
             "sip_quoted_fills": sip_quoted,
             "sip_quote_errors": sip_quote_errors,
+            "status_published": publish_status,
             "status_path": str(self.status_path),
             "session_24x5": status_doc["session_24x5"],
         }
@@ -4954,6 +6026,54 @@ class PaperFarmCoordinator:
             if item_cf is None and signal.catalyst_factor is not None:
                 item_cf = signal.catalyst_factor
             target, side = source, signal.side
+        opp_row = (
+            dict(item)
+            if target == source
+            else dict(item)
+            | {
+                k: v
+                for k, v in (market_rows.get(target) or {}).items()
+                if k
+                in (
+                    "last_price",
+                    "natr_pct",
+                    "spread_bps",
+                    "dollar_vol",
+                    "asset_margin_policy",
+                )
+                and v is not None
+            }
+        )
+        opportunity = build_opportunity_from_mover_row(
+            opp_row,
+            target=target,
+            side=side,
+            session=session,
+            macro_regime=macro_regime,
+            market_indicator_mtf_sync=market_indicator_mtf_sync,
+        )
+        if signal is None and opportunity is not None:
+            overnight_non_ibkr_short = (
+                session == "OVERNIGHT"
+                and side == "SHORT"
+                and not (ibkr_ready and origin == "DIRECT_SHORT_ETB")
+            )
+            if not overnight_non_ibkr_short:
+                signal = build_conviction_signal_from_mover_row(
+                    opp_row,
+                    target=target,
+                    side=side,
+                    session=session,
+                    macro_regime=macro_regime,
+                    origin=origin,
+                    opportunity=opportunity,
+                    market_rows=market_rows,
+                )
+        eff_conviction_stage = item.get("conviction_stage")
+        if eff_conviction_stage is None and opportunity is not None:
+            eff_policy = conviction.extract_asset_margin_policy(None, side=side, symbol=target)
+            if not (eff_policy.is_leveraged_or_inverse or eff_policy.cash_only):
+                eff_conviction_stage = "STAGE2_VOL_MARGIN"
         setup_arch = str(item.get("setup_archetype") or "").strip()
         explicit_arch = str(item.get("archetype") or "").strip()
         potential_cat = str(item.get("potential_category") or "").strip()
@@ -4988,8 +6108,9 @@ class PaperFarmCoordinator:
             session=session,
             origin=origin,
             archetype=resolved_archetype,
-            conviction_stage=item.get("conviction_stage"),
+            conviction_stage=eff_conviction_stage,
             signal=signal,
+            opportunity=opportunity,
             leverage_ceiling=_to_finite_decimal(
                 item["conviction_leverage_ceiling"], "conviction_leverage_ceiling"
             )

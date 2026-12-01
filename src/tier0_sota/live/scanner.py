@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import alpaca.data as ad
@@ -49,6 +49,7 @@ from alpaca.trading.enums import AssetBorrowStatus, AssetClass, AssetStatus
 from alpaca.trading.requests import GetAssetsRequest, GetOptionContractsRequest
 from nautilus_trader.indicators import AverageTrueRange
 
+from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
@@ -123,6 +124,10 @@ DEFAULT_PREWALL_CALIBRATION_MANIFEST = Path(
 )
 DEFAULT_PERSYMBOL_SUMMARY_PARQUET = Path(
     "/mnt/z/sota-data/manifests/persymbol_unified_summary.parquet"
+)
+DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
+DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST = Path(
+    f"/mnt/z/sota-data/manifests/{DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME}"
 )
 DEFAULT_MULTI_INTERVAL_MANIFEST_FILENAME = "multi_interval_sota_decision_manifest.json"
 MTF_INTERVALS: tuple[tuple[str, str, int], ...] = (
@@ -1064,7 +1069,7 @@ def _select_balanced_top_k(scored: Sequence[dict[str, Any]], top_k: int) -> list
             reserve_syms.add(sym)
 
     if cap >= 6:
-        max_total_reserve = min(len(reserves) + 3, max(len(reserves), cap // 2))
+        max_total_reserve = min(len(reserves) + 5, max(len(reserves), (cap * 2) // 3))
 
         def _add_if_missing(predicate: Callable[[Mapping[str, Any]], bool], limit: int = 1) -> None:
             if any(predicate(r) for r in selected) or any(predicate(r) for r in reserves):
@@ -1091,6 +1096,22 @@ def _select_balanced_top_k(scored: Sequence[dict[str, Any]], top_k: int) -> list
         )
         _add_if_missing(
             lambda r: str(r.get("liquidity_tier") or "") in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"},
+            limit=1,
+        )
+        _add_if_missing(
+            lambda r: (
+                str(r.get("liquidity_tier") or "") in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"}
+                and str(r.get("side") or "") == "SELL"
+                and abs(_f(r.get("daily_change_pct", r.get("session_move_pct")), 0.0)) >= 0.8
+            ),
+            limit=1,
+        )
+        _add_if_missing(
+            lambda r: bool(
+                r.get("early_ignition_detected")
+                or str(r.get("stage") or "").upper()
+                in {"EARLY_RUNNER_SCOUT", "EARLY_STAGE_IGNITION"}
+            ),
             limit=1,
         )
 
@@ -1703,8 +1724,24 @@ def load_historical_edge_bridge(
     return by_sym, provenance
 
 
+def _paper_farm_early_helpers() -> tuple[Any, Any, Any]:
+    """Lazily import early-opportunity helpers from paper_farm to avoid import cycles."""
+    from tier0_sota.live.paper_farm import (
+        _effective_liquidity_dollar_vol,
+        is_early_stage_explosive_runner,
+        is_large_cap_opening_spike,
+    )
+
+    return (
+        _effective_liquidity_dollar_vol,
+        is_large_cap_opening_spike,
+        is_early_stage_explosive_runner,
+    )
+
+
 def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
+    eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
     sym = str(meta.get("symbol") or "").strip().upper()
     px = _safe_finite(
         next(
@@ -1716,7 +1753,10 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
             None,
         )
     )
-    dollar_vol = _safe_finite(meta.get("dollar_vol"))
+    eff_dvol_dec = eff_dvol_fn(meta)
+    dollar_vol = (
+        float(eff_dvol_dec) if eff_dvol_dec is not None else _safe_finite(meta.get("dollar_vol"))
+    )
     if dollar_vol is None:
         dvol_m = _safe_finite(meta.get("cum_dollar_volume_m") or meta.get("dollar_volume_m"))
         if dvol_m is not None:
@@ -1728,11 +1768,11 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
         or (raw_hc.get("historical_edge_tier") if isinstance(raw_hc, Mapping) else "")
         or ""
     ).strip()
-    adverse = bool(
-        meta.get("adverse_selection_watch")
-        or meta.get("adverse_selection_blocked")
-        or hist_tier == "NEGATIVE_PREWALL_EDGE"
+    adverse_watch = bool(
+        meta.get("adverse_selection_watch") or meta.get("adverse_selection_blocked")
     )
+    neg_edge = hist_tier == "NEGATIVE_PREWALL_EDGE" or bool(meta.get("negative_prewall_edge"))
+    opening_spike = bool(opening_spike_fn(meta))
     liq_label = str(meta.get("liquidity_tier") or "").strip().upper()
     is_flagship_or_lc = bool(
         meta.get("is_flagship_liquid")
@@ -1740,7 +1780,8 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
         or liq_label in {"FLAGSHIP_LIQUID", "LARGE_CAP_LIQUID"}
     )
     if (
-        adverse
+        adverse_watch
+        or (neg_edge and not opening_spike)
         or px is None
         or px < 10.0
         or dollar_vol is None
@@ -1749,7 +1790,8 @@ def classify_symbol_liquidity_quality(meta: Mapping[str, Any]) -> tuple[str, flo
     ):
         return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD", 0.15, True
     if (
-        px >= 20.0
+        not neg_edge
+        and px >= 20.0
         and dollar_vol >= 100_000_000.0
         and (spread_bps is None or spread_bps <= 8.0)
         and (is_flagship_or_lc or dollar_vol >= 100_000_000.0)
@@ -1958,46 +2000,66 @@ def evaluate_decisive_moment_and_quality(
 
     raw_score = round(max(0.0, min(100.0, mtf_pts + uv_pts + qual_tech_pts + macro_edge_pts)), 2)
 
+    _, opening_spike_fn, explosive_runner_fn = _paper_farm_early_helpers()
+    opening_spike = bool(opening_spike_fn(meta, mtf_sync=mtf_sync, side=eff_side))
+    explosive_runner = bool(explosive_runner_fn(meta))
+
     disarm_reasons: list[str] = []
-    if spread_bps is not None and spread_bps > 35.0:
+    if spread_bps is not None and spread_bps > 35.0 and not explosive_runner:
         disarm_reasons.append(f"WIDE_SPREAD_NOISE({spread_bps:.1f}bps)")
-    if dollar_vol is not None and dollar_vol < 5_000_000.0:
+    if dollar_vol is not None and dollar_vol < 5_000_000.0 and not explosive_runner:
         disarm_reasons.append(f"ILLIQUID_DOLLAR_VOL(${dollar_vol / 1_000_000.0:.2f}M)")
     if has_mtf_votes and aligned_n is not None and aligned_n < 2 and not is_climax_reverse:
         disarm_reasons.append(f"MTF_CONFLUENCE_WEAK({aligned_n}/5)")
-    if (
+    counter_regime_blocked = (
         sync_state in {"STRONG_SHORT", "BOUNCE_SHORT_FADE"}
         and eff_side == "BUY"
         and not is_inv
         and not is_climax_reverse
-    ) or (sync_state == "STRONG_LONG" and eff_side == "SELL" and not is_climax_reverse):
+    ) or (sync_state == "STRONG_LONG" and eff_side == "SELL" and not is_climax_reverse)
+    if counter_regime_blocked:
         disarm_reasons.append(f"COUNTER_REGIME_NO_EDGE({eff_side}_VS_{sync_state})")
-    if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse:
+    if hist_tier == "NEGATIVE_PREWALL_EDGE" and not is_climax_reverse and not opening_spike:
         disarm_reasons.append("NEGATIVE_PREWALL_EDGE")
 
     hard_disarm = bool(disarm_reasons)
-    if hard_disarm and raw_score >= 65.0:
-        raw_score = 62.0
-    if raw_score < 65.0:
-        disarm_reasons.append(f"LOW_DECISIVE_SCORE({raw_score:.1f}<65)")
-
-    if raw_score < 65.0 or hard_disarm:
-        conf_tier = "DISARMED_FALSE_ALARM"
-        setup_mode = "DISARMED_FALSE_ALARM"
+    if (
+        explosive_runner
+        and (quality_tier == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD" or raw_score < 70.0)
+        and not counter_regime_blocked
+        and not hard_disarm
+    ):
+        raw_score = round(max(raw_score, 66.0), 2)
+        conf_tier = "MICRO_WATCH"
+        setup_mode = "EARLY_RUNNER_SCOUT_SHORT" if eff_side == "SELL" else "EARLY_RUNNER_SCOUT_LONG"
+        quality_tier = "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
     else:
-        conf_tier = (
-            "DECISIVE_TIER_S"
-            if raw_score >= 85.0
-            else ("CONFIDENT_TIER_A" if raw_score >= 70.0 else "MICRO_WATCH")
-        )
-        if is_climax_reverse:
-            setup_mode = (
-                "MTF_DECISIVE_REVERSE_SHORT" if eff_side == "SELL" else "MTF_DECISIVE_REVERSE_LONG"
-            )
+        if hard_disarm and raw_score >= 65.0:
+            raw_score = 62.0
+        if raw_score < 65.0:
+            disarm_reasons.append(f"LOW_DECISIVE_SCORE({raw_score:.1f}<65)")
+
+        if raw_score < 65.0 or hard_disarm:
+            conf_tier = "DISARMED_FALSE_ALARM"
+            setup_mode = "DISARMED_FALSE_ALARM"
         else:
-            setup_mode = (
-                "MTF_CONFIDENT_MOVER_SHORT" if eff_side == "SELL" else "MTF_CONFIDENT_MOVER_LONG"
+            conf_tier = (
+                "DECISIVE_TIER_S"
+                if raw_score >= 85.0
+                else ("CONFIDENT_TIER_A" if raw_score >= 70.0 else "MICRO_WATCH")
             )
+            if is_climax_reverse:
+                setup_mode = (
+                    "MTF_DECISIVE_REVERSE_SHORT"
+                    if eff_side == "SELL"
+                    else "MTF_DECISIVE_REVERSE_LONG"
+                )
+            else:
+                setup_mode = (
+                    "MTF_CONFIDENT_MOVER_SHORT"
+                    if eff_side == "SELL"
+                    else "MTF_CONFIDENT_MOVER_LONG"
+                )
 
     alloc_pct = _decisive_cash_alloc_pct(conf_tier, quality_tier)
     return {
@@ -2006,6 +2068,7 @@ def evaluate_decisive_moment_and_quality(
         "decisive_setup_mode": setup_mode,
         "symbol_quality_tier": quality_tier,
         "recommended_cash_alloc_pct": alloc_pct,
+        "early_stage_opportunity": bool(explosive_runner or opening_spike),
         "disarm_reasons": disarm_reasons,
     }
 
@@ -2037,12 +2100,362 @@ def _merge_first_hint_rows(
     return merged
 
 
+def _first_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = _safe_finite(mapping.get(key))
+        if val is not None:
+            return int(val)
+    return None
+
+
+def _load_persymbol_mtf_playback_lookup(
+    manifest_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed."""
+    if manifest_dir is not None:
+        path = Path(manifest_dir) / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+    else:
+        env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+        path = (
+            Path(env_root) / "manifests" / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
+            if env_root
+            else DEFAULT_PERSYMBOL_MTF_PLAYBACK_MANIFEST
+        )
+    if not path.is_file():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(doc, Mapping):
+        return {}
+    wall_raw = str(doc.get("prewall_cutoff_iso") or doc.get("prewall_cutoff_date") or "").strip()
+    if not (_ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE):
+        return {}
+    if doc.get("strict_causal_pit") is not True:
+        return {}
+    if doc.get("zero_postwall_data") is False:
+        return {}
+    max_obs = str(doc.get("max_observed_bar_close_utc") or "").strip()
+    if max_obs and max_obs[:10] > PREWALL_PIT_WALL_DATE:
+        return {}
+    raw_profiles = doc.get("per_symbol_profiles")
+    if not isinstance(raw_profiles, Mapping):
+        return {}
+
+    lookup: dict[str, dict[str, Any]] = {}
+    for raw_sym, raw_prof in raw_profiles.items():
+        if not isinstance(raw_prof, Mapping):
+            continue
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            continue
+        max_bar = str(raw_prof.get("max_bar_close_utc") or "").strip()
+        if max_bar and max_bar[:10] > PREWALL_PIT_WALL_DATE:
+            continue
+        prof = dict(raw_prof)
+        n_ign = _first_int(
+            prof, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
+        )
+        n_rec = _first_int(prof, "n_reconcile_events", "climax_reverse_events")
+        if prof.get("n_ignition_events") is None and n_ign is not None:
+            prof["n_ignition_events"] = max(0, n_ign)
+        if prof.get("n_reconcile_events") is None and n_rec is not None:
+            prof["n_reconcile_events"] = max(0, n_rec)
+        if prof.get("playback_event_count") is None and (n_ign is not None or n_rec is not None):
+            prof["playback_event_count"] = max(0, (n_ign or 0) + (n_rec or 0))
+        if (
+            prof.get("ignition_1r_hit_rate") is None
+            and prof.get("early_extreme_volume_win_1r") is not None
+        ):
+            prof["ignition_1r_hit_rate"] = prof["early_extreme_volume_win_1r"]
+        if (
+            prof.get("reconcile_reversal_hit_rate") is None
+            and prof.get("climax_reverse_win_1r") is not None
+        ):
+            prof["reconcile_reversal_hit_rate"] = prof["climax_reverse_win_1r"]
+        prof.setdefault("prewall_cutoff_iso", wall_raw)
+        prof.setdefault("prewall_cutoff_date", wall_raw)
+        lookup[sym] = prof
+    return lookup
+
+
+def _compute_auto_leverage_max_multiplier(
+    *,
+    sym: str,
+    side: str,
+    session: str,
+    leverage_tier: str,
+) -> float:
+    """Compute FINRA 4210 & session-bounded max notional multiplier for ADR-0040 telemetry."""
+    norm_side: rk.Side = "LONG" if str(side).strip().upper() in {"BUY", "LONG"} else "SHORT"
+    policy = conv.extract_asset_margin_policy(None, side=norm_side, symbol=sym)
+    if policy.is_leveraged_or_inverse or policy.cash_only:
+        return 1.0
+    sess_u = str(session).strip().upper()
+    if leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME":
+        base_cap = (
+            float(conv.DEFAULT_RTH_INTRADAY_MAX_MULT)
+            if sess_u == "RTH"
+            else float(conv.DEFAULT_REGT_OVERNIGHT_MULT)
+        )
+        return round(max(1.0, min(base_cap, float(policy.max_asset_notional_mult))), 4)
+    if leverage_tier == "STANDARD_CONVICTION":
+        return round(
+            max(
+                1.0,
+                min(
+                    float(conv.DEFAULT_REGT_OVERNIGHT_MULT),
+                    float(policy.max_asset_notional_mult),
+                ),
+            ),
+            4,
+        )
+    return 1.0
+
+
+def _compute_first_hint_opportunity_enrichment(
+    *,
+    sym: str,
+    side: str,
+    row: Mapping[str, Any],
+    hist_ctx: Mapping[str, Any],
+    hist_edge_entry: Mapping[str, Any],
+    mtf_sum: Mapping[str, Any],
+    market_indicator_mtf_sync: Mapping[str, Any] | None,
+    chg: float,
+    dollar_vol: float,
+    spread_bps: float | None,
+    tod_rvol: float | None,
+    vol_buildup: float | None,
+    mtf_score: float | None,
+    hist_tier: str,
+    sync_state: str,
+) -> dict[str, Any]:
+    """Compute additive ADR-0040 MTF/playback opportunity confidence fields for First-Hint."""
+    playback_ctx = dict(hist_edge_entry) | dict(hist_ctx)
+    raw_session = str(row.get("session") or "RTH").strip().upper()
+    session_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
+    if raw_session == "PRE_MARKET":
+        session_lit = "PRE_MARKET"
+    elif raw_session == "AFTER_HOURS":
+        session_lit = "AFTER_HOURS"
+    elif raw_session == "OVERNIGHT":
+        session_lit = "OVERNIGHT"
+    elif raw_session == "CLOSED":
+        session_lit = "CLOSED"
+    else:
+        session_lit = "RTH"
+
+    n_ign = _first_int(
+        playback_ctx,
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "playback_event_count",
+        "ignition_events",
+    )
+    if n_ign is None:
+        n_ign = _first_int(
+            row,
+            "n_ignition_events",
+            "early_extreme_volume_events",
+            "playback_event_count",
+            "ignition_events",
+        )
+    n_ign_val = max(0, n_ign or 0)
+
+    n_rec = _first_int(playback_ctx, "n_reconcile_events", "climax_reverse_events")
+    if n_rec is None:
+        n_rec = _first_int(row, "n_reconcile_events", "climax_reverse_events")
+    n_rec_val = max(0, n_rec or 0)
+
+    iv_count = _first_int(mtf_sum, "intervals_available_count")
+    if iv_count is None:
+        iv_count = _first_int(
+            row,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
+        )
+    if iv_count is None:
+        iv_count = _first_int(
+            playback_ctx,
+            "intervals_available_count",
+            "intervals_available_session",
+            "intervals_available_session_median",
+        )
+    if iv_count is None:
+        votes = mtf_sum.get("per_interval_votes")
+        ivs = mtf_sum.get("intervals")
+        if isinstance(votes, Mapping) and votes:
+            iv_count = len(votes)
+        elif isinstance(ivs, Mapping) and ivs:
+            iv_count = len(ivs)
+        elif mtf_score is not None:
+            iv_count = 5
+        else:
+            iv_count = 0
+    iv_val = min(5, max(0, iv_count))
+
+    hit_1r = _safe_finite(playback_ctx.get("ignition_1r_hit_rate"))
+    if hit_1r is None:
+        hit_1r = _safe_finite(playback_ctx.get("early_extreme_volume_win_1r"))
+    if hit_1r is None:
+        hit_1r = _safe_finite(row.get("ignition_1r_hit_rate"))
+    if hit_1r is None:
+        hist_wr = _safe_finite(playback_ctx.get("historical_win_rate"))
+        if hist_wr is not None and 0.0 <= hist_wr <= 1.0:
+            hit_1r = hist_wr
+    hit_1r_val = min(1.0, max(0.0, hit_1r)) if hit_1r is not None else 0.45
+
+    surv = _safe_finite(playback_ctx.get("ignition_stop_survival_rate"))
+    if surv is None:
+        surv = _safe_finite(row.get("ignition_stop_survival_rate"))
+    surv_val = min(1.0, max(0.0, surv)) if surv is not None else 0.55
+
+    rec_hit = _safe_finite(playback_ctx.get("reconcile_reversal_hit_rate"))
+    if rec_hit is None:
+        rec_hit = _safe_finite(playback_ctx.get("climax_reverse_win_1r"))
+    if rec_hit is None:
+        rec_hit = _safe_finite(row.get("reconcile_reversal_hit_rate"))
+    rec_hit_val = min(1.0, max(0.0, rec_hit)) if rec_hit is not None else 0.45
+
+    natr_raw = _safe_finite(row.get("natr_pct") or mtf_sum.get("natr_pct"))
+    natr_val = min(0.50, max(0.0, natr_raw)) if natr_raw is not None else 0.015
+    bvr_raw = _safe_finite(row.get("bar_vol_ratio"))
+    bvr_val = max(0.0, bvr_raw) if bvr_raw is not None else 1.0
+    vz_raw = _safe_finite(row.get("vol_zscore"))
+    vz_val = vz_raw if vz_raw is not None else 0.0
+    mfo_raw = _safe_finite(row.get("move_from_open_pct"))
+    mfo_val = mfo_raw if mfo_raw is not None else chg
+    eff_mtf = min(100.0, max(0.0, mtf_score)) if mtf_score is not None else 50.0
+
+    raw_macro = row.get("macro_regime")
+    if raw_macro is None and isinstance(market_indicator_mtf_sync, Mapping):
+        raw_macro = market_indicator_mtf_sync.get("macro_regime")
+    macro_lit: Literal[-1, 0, 1]
+    if raw_macro in (-1, 0, 1) and not isinstance(raw_macro, bool):
+        macro_lit = raw_macro
+    elif "LONG" in sync_state:
+        macro_lit = 1
+    elif "SHORT" in sync_state:
+        macro_lit = -1
+    else:
+        macro_lit = 0
+
+    crash_detected = bool(
+        row.get("crash_detected")
+        or (
+            isinstance(market_indicator_mtf_sync, Mapping)
+            and market_indicator_mtf_sync.get("crash_detected")
+        )
+    )
+    stress_vix = _safe_finite(row.get("stress_vix_level"))
+    if stress_vix is None and isinstance(market_indicator_mtf_sync, Mapping):
+        stress_vix = _safe_finite(market_indicator_mtf_sync.get("stress_vix_level"))
+
+    res_conv = _safe_finite(row.get("research_conviction_score"))
+    if res_conv is None:
+        res_conv = _safe_finite(playback_ctx.get("research_conviction_score"))
+    if res_conv is None:
+        if hist_tier == "PROVEN_POSITIVE_EDGE":
+            res_conv = 85.0
+        elif hist_tier == "MIXED_POSITIVE_WINRATE":
+            res_conv = 65.0
+        else:
+            res_conv = 55.0
+    res_conv_val = min(100.0, max(0.0, res_conv))
+
+    prewall_cutoff = str(
+        playback_ctx.get("prewall_cutoff_date")
+        or playback_ctx.get("prewall_cutoff_iso")
+        or conv.PREWALL_CUTOFF_ISO
+    ).strip()
+    as_of_ns_raw = playback_ctx.get("as_of_ns")
+    as_of_ns = (
+        int(as_of_ns_raw)
+        if isinstance(as_of_ns_raw, int) and not isinstance(as_of_ns_raw, bool) and as_of_ns_raw > 0
+        else None
+    )
+
+    opp_inp = conv.SymbolPlaybackQualityInput(
+        symbol=sym,
+        side="LONG" if side == "BUY" else "SHORT",
+        session=session_lit,
+        spread_bps=Decimal(str(round(max(0.0, spread_bps if spread_bps is not None else 5.0), 4))),
+        dollar_vol_usd=Decimal(str(round(max(0.0, dollar_vol), 2))),
+        natr_pct=Decimal(str(round(natr_val, 6))),
+        mtf_alignment_score=Decimal(str(round(eff_mtf, 4))),
+        intervals_available_count=iv_val,
+        tod_rvol=Decimal(str(round(max(0.0, tod_rvol if tod_rvol is not None else 0.0), 4))),
+        bar_vol_ratio=Decimal(str(round(bvr_val, 4))),
+        vol_buildup_ratio=Decimal(
+            str(round(max(0.0, vol_buildup if vol_buildup is not None else 1.0), 4))
+        ),
+        vol_zscore=Decimal(str(round(vz_val, 4))),
+        move_from_open_pct=Decimal(str(round(mfo_val, 4))),
+        n_ignition_events=n_ign_val,
+        n_reconcile_events=n_rec_val,
+        ignition_1r_hit_rate=Decimal(str(round(hit_1r_val, 4))),
+        ignition_stop_survival_rate=Decimal(str(round(surv_val, 4))),
+        reconcile_reversal_hit_rate=Decimal(str(round(rec_hit_val, 4))),
+        macro_regime=macro_lit,
+        crash_detected=crash_detected,
+        stress_vix_level=(
+            Decimal(str(round(max(0.0, stress_vix), 4))) if stress_vix is not None else None
+        ),
+        research_conviction_score=Decimal(str(round(res_conv_val, 4))),
+        prewall_cutoff_date=prewall_cutoff,
+        as_of_ns=as_of_ns,
+    )
+    opp_conf = conv.evaluate_symbol_opportunity_confidence(opp_inp)
+
+    explicit_pb = _first_int(playback_ctx, "playback_event_count")
+    if explicit_pb is None:
+        explicit_pb = _first_int(row, "playback_event_count")
+    pb_count = (
+        max(0, explicit_pb)
+        if explicit_pb is not None
+        else int(opp_conf.n_ignition_events + opp_conf.n_reconcile_events)
+    )
+    iv_session_raw = (
+        _safe_finite(playback_ctx.get("intervals_available_session"))
+        or _safe_finite(playback_ctx.get("intervals_available_session_median"))
+        or _safe_finite(row.get("intervals_available_session"))
+        or _safe_finite(row.get("intervals_available_session_median"))
+        or _safe_finite(mtf_sum.get("intervals_available_session"))
+    )
+    iv_session = (
+        round(min(5.0, max(0.0, iv_session_raw)), 4)
+        if iv_session_raw is not None
+        else float(iv_val)
+    )
+    max_mult = _compute_auto_leverage_max_multiplier(
+        sym=sym,
+        side=side,
+        session=session_lit,
+        leverage_tier=opp_conf.leverage_tier,
+    )
+    return {
+        "symbol_quality_score": round(float(opp_conf.symbol_quality_score), 4),
+        "playback_event_count": pb_count,
+        "intervals_available_session": iv_session,
+        "scarcity_penalized": bool(opp_conf.scarcity_penalized),
+        "opportunity_confidence": round(float(opp_conf.confidence_score), 6),
+        "early_extreme_volume_confirmed": bool(opp_conf.early_extreme_volume_confirmed),
+        "recommended_auto_leverage_tier": opp_conf.leverage_tier,
+        "auto_leverage_max_multiplier": max_mult,
+    }
+
+
 def compute_first_hint_unusual_volume_movers(
     candidates: Sequence[Mapping[str, Any]],
     *,
     snap_meta: Mapping[str, Mapping[str, Any]] | None = None,
     historical_edge_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     market_indicator_mtf_sync: Mapping[str, Any] | None = None,
+    playback_manifest_dir: Path | None = None,
+    playback_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
     min_abs_move_pct: float = FIRST_HINT_MIN_ABS_MOVE_PCT,
     max_abs_move_pct: float = FIRST_HINT_MAX_ABS_MOVE_PCT,
     min_price: float = FIRST_HINT_MIN_PRICE,
@@ -2056,6 +2469,11 @@ def compute_first_hint_unusual_volume_movers(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Isolate pre-parabolic First-Hint Unusual Volume Ignition before parabolic extension."""
     merged = _merge_first_hint_rows(candidates, snap_meta)
+    pb_lookup: Mapping[str, Mapping[str, Any]] = (
+        playback_by_symbol
+        if playback_by_symbol is not None
+        else _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
+    )
     first_hint: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
     trigger_counts: dict[str, int] = {
@@ -2123,7 +2541,13 @@ def compute_first_hint_unusual_volume_movers(
             )
         ):
             triggers.append(f"darkpool_trf>={min_darkpool_trf_ratio:g}")
-        if not triggers or dollar_vol < min_dollar_vol:
+        _, _, explosive_runner_fn = _paper_farm_early_helpers()
+        explosive_scout = bool(explosive_runner_fn(row))
+        if not triggers and explosive_scout:
+            triggers.append("early_runner_surge")
+        if not triggers or (
+            dollar_vol < min_dollar_vol and not (explosive_scout and dollar_vol >= 1_500_000.0)
+        ):
             continue
 
         pre_parabolic = (
@@ -2131,11 +2555,25 @@ def compute_first_hint_unusual_volume_movers(
             and px >= min_price
             and (spread_bps is None or spread_bps <= max_spread_bps)
         )
+        scout_admitted = (not pre_parabolic) and explosive_scout
+        fh_stage = (
+            "FIRST_HINT_UNUSUAL_VOLUME"
+            if pre_parabolic
+            else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
+        )
+        fh_anom_stage = (
+            "FIRST_HINT_PRE_PARABOLIC"
+            if pre_parabolic
+            else ("EARLY_RUNNER_SCOUT" if scout_admitted else "EXTENDED_UNUSUAL_VOLUME")
+        )
 
+        hist_edge_entry = dict(pb_lookup.get(sym) or {}) | dict(
+            (historical_edge_by_symbol or {}).get(sym) or {}
+        )
         hist_ctx = (
-            dict(raw_hc)
+            dict(pb_lookup.get(sym) or {}) | dict(raw_hc)
             if isinstance((raw_hc := row.get("historical_context")), Mapping)
-            else dict((historical_edge_by_symbol or {}).get(sym) or {})
+            else dict(hist_edge_entry)
         )
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         sec_score = _safe_finite(row.get("sec_catalyst_score")) or 0.0
@@ -2205,11 +2643,10 @@ def compute_first_hint_unusual_volume_movers(
             "tv_symbol": tv_sym,
             "exchange": tv_ex,
             "side": side,
-            "stage": "FIRST_HINT_UNUSUAL_VOLUME" if pre_parabolic else "EXTENDED_UNUSUAL_VOLUME",
-            "anomaly_stage": "FIRST_HINT_PRE_PARABOLIC"
-            if pre_parabolic
-            else "EXTENDED_UNUSUAL_VOLUME",
+            "stage": fh_stage,
+            "anomaly_stage": fh_anom_stage,
             "pre_parabolic": pre_parabolic,
+            "early_stage_opportunity": bool(pre_parabolic or scout_admitted),
             "session": row.get("session"),
             "last_price": round(px, 4),
             "prior_close": row.get("prior_close"),
@@ -2268,12 +2705,35 @@ def compute_first_hint_unusual_volume_movers(
             side=side,
         )
         record.update(dec)
+        record.update(
+            _compute_first_hint_opportunity_enrichment(
+                sym=sym,
+                side=side,
+                row=row,
+                hist_ctx=hist_ctx,
+                hist_edge_entry=hist_edge_entry,
+                mtf_sum=mtf_sum,
+                market_indicator_mtf_sync=market_indicator_mtf_sync,
+                chg=chg,
+                dollar_vol=dollar_vol,
+                spread_bps=spread_bps,
+                tod_rvol=tod_rvol,
+                vol_buildup=vol_buildup,
+                mtf_score=mtf_score,
+                hist_tier=hist_tier,
+                sync_state=sync_state,
+            )
+        )
         anomalies.append(record)
-        if pre_parabolic:
+        if pre_parabolic or scout_admitted:
             first_hint.append(record)
             if tod_rvol is not None and tod_rvol >= min_tod_rvol:
                 trigger_counts["tod_rvol"] += 1
-            if vol_buildup is not None and vol_buildup >= min_vol_buildup_ratio:
+            if (
+                vol_buildup is not None
+                and vol_buildup >= min_vol_buildup_ratio
+                and abs_chg >= FIRST_HINT_MIN_VOL_BUILDUP_MOVE_PCT
+            ):
                 trigger_counts["vol_buildup_ratio"] += 1
             if hidden_vol is not None and hidden_vol >= min_hidden_vol_ratio:
                 trigger_counts["hidden_vol_ratio"] += 1
@@ -3757,10 +4217,24 @@ class ExtremeMoverScanner:
                 vwap_dist_pct = (((px / dvwap) - 1.0) * 100.0) if dvwap > 0.0 else None
                 dollar_vol = px * dvol
                 is_flagship = sym in FLAGSHIP_LIQUID_SYMBOLS
+                eff_sweep_dvol = max(dollar_vol, prev_close * pvol * 0.25 if pvol > 0.0 else 0.0)
                 is_large_cap_liquid = (
                     px >= 10.0
                     and dollar_vol >= 10_000_000.0
                     and (spread_bps is None or float(spread_bps) <= 35.0)
+                ) or (
+                    px >= 20.0
+                    and eff_sweep_dvol >= 25_000_000.0
+                    and dvol >= 25_000.0
+                    and abs(daily_pct) >= 0.8
+                    and (spread_bps is None or float(spread_bps) <= 12.0)
+                )
+                is_early_runner_probe = (
+                    px >= 3.0
+                    and dollar_vol >= 1_500_000.0
+                    and dvol >= 100_000.0
+                    and 3.0 <= abs(daily_pct) <= 35.0
+                    and (spread_bps is None or float(spread_bps) <= 120.0)
                 )
                 is_qual = (
                     px >= self.early_mover_min_price
@@ -3770,12 +4244,12 @@ class ExtremeMoverScanner:
                             dvol >= 100_000.0
                             and (
                                 abs(daily_pct) >= 3.0
-                                or (is_large_cap_liquid and abs(daily_pct) >= 1.5)
+                                or (is_large_cap_liquid and abs(daily_pct) >= 0.8)
                             )
                         )
-                        or (is_flagship and px >= 10.0 and abs(daily_pct) >= 1.5)
+                        or (is_flagship and px >= 10.0 and abs(daily_pct) >= 0.8)
                     )
-                )
+                ) or is_early_runner_probe
                 is_first_hint_probe = (
                     px >= FIRST_HINT_MIN_PRICE
                     and dollar_vol >= FIRST_HINT_MIN_DOLLAR_VOL
@@ -3848,6 +4322,8 @@ class ExtremeMoverScanner:
                 "rvol_baseline_source": rvol_baseline_source,
                 "daily_rvol": round(daily_rvol, 2),
                 "tod_rvol": round(tod_rvol, 2),
+                "tod_rvol_expected_frac": round(elapsed_frac, 4),
+                "is_flagship_liquid": sym in FLAGSHIP_LIQUID_SYMBOLS,
                 "dollar_vol": round(dollar_vol, 2),
                 "spread_bps": spread_bps,
                 "split_adjusted": split_adjusted,
@@ -3922,6 +4398,9 @@ class ExtremeMoverScanner:
                 "rvol_baseline_source": rvol_baseline_source,
                 "daily_rvol": round(daily_rvol, 2),
                 "tod_rvol": round(tod_rvol, 2),
+                "tod_rvol_expected_frac": round(elapsed_frac, 4),
+                "is_flagship_liquid": sym in FLAGSHIP_LIQUID_SYMBOLS,
+                "early_ignition_detected": bool(tod_rvol >= 8.0 and abs(daily_pct) >= 2.5),
                 "rvol": round(tod_rvol, 2),
                 "rvol_normalized": round(tod_rvol, 2),
                 "dollar_vol": round(dollar_vol, 2),
@@ -3943,8 +4422,9 @@ class ExtremeMoverScanner:
                 or (daily_pct < 0.0 and -12.0 <= vwap_dist_pct <= 2.5)
             )
             early_move_ok = 3.0 <= abs(daily_pct) < 25.0 and tod_rvol >= 2.0
-            large_cap_early_ok = (
-                is_large_cap_liquid and 1.5 <= abs(daily_pct) < 25.0 and tod_rvol >= 1.5
+            large_cap_early_ok = is_large_cap_liquid and (
+                (1.5 <= abs(daily_pct) < 25.0 and tod_rvol >= 1.5)
+                or (0.8 <= abs(daily_pct) < 25.0 and tod_rvol >= 2.0)
             )
             flagship_early_ok = (
                 sym in FLAGSHIP_LIQUID_SYMBOLS
@@ -4501,6 +4981,16 @@ class ExtremeMoverScanner:
             parquet_path=self.persymbol_summary_parquet_path,
             calibration_manifest_path=self.calibration_manifest_path,
         )
+        playback_dir = (
+            self.calibration_manifest_path.parent
+            if self.calibration_manifest_path is not None
+            else (
+                self.multi_interval_manifest_path.parent
+                if self.multi_interval_manifest_path is not None
+                else None
+            )
+        )
+        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir)
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -5225,7 +5715,8 @@ class ExtremeMoverScanner:
                 daily_change_pct=_safe_finite(enriched.get("daily_change_pct")),
                 prev_close=prev_closes.get(sym),
             )
-            hist_ctx = dict(hist_edge_by_sym.get(sym) or {})
+            pb_ctx = dict(playback_by_sym.get(sym) or {})
+            hist_ctx = pb_ctx | dict(hist_edge_by_sym.get(sym) or {})
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
             mtf_summary_entry["historical_edge_tier"] = str(
@@ -5237,6 +5728,24 @@ class ExtremeMoverScanner:
                 enriched, mtf_sync=market_indicator_mtf_sync, side=str(enriched.get("side") or "")
             )
             enriched.update(dec)
+            opp_enrich = _compute_first_hint_opportunity_enrichment(
+                sym=sym,
+                side=str(enriched.get("side") or "BUY"),
+                row=enriched,
+                hist_ctx=hist_ctx,
+                hist_edge_entry=pb_ctx,
+                mtf_sum=mtf_summary_entry,
+                market_indicator_mtf_sync=market_indicator_mtf_sync,
+                chg=daily_disp,
+                dollar_vol=max(0.0, _f(enriched.get("dollar_vol"), 0.0)),
+                spread_bps=_safe_finite(enriched.get("spread_bps")),
+                tod_rvol=_safe_finite(enriched.get("rvol_normalized")),
+                vol_buildup=_safe_finite(enriched.get("vol_buildup_ratio")),
+                mtf_score=_safe_finite(mtf_summary_entry.get("mtf_alignment_score")),
+                hist_tier=mtf_summary_entry["historical_edge_tier"],
+                sync_state=mtf_summary_entry["mtf_sync_state"],
+            )
+            enriched.update(opp_enrich)
             symbol_mtf_decisions[sym] = {
                 "symbol": sym,
                 "side": enriched.get("side"),
@@ -5257,6 +5766,7 @@ class ExtremeMoverScanner:
                 "mtf_summary": mtf_summary_entry,
                 "intervals": sym_per_iv,
                 "historical_context": hist_ctx or None,
+                **opp_enrich,
             }
             entries.append(enriched)
 
@@ -5302,6 +5812,7 @@ class ExtremeMoverScanner:
                 snap_meta=sweep_snap_meta,
                 historical_edge_by_symbol=hist_edge_by_sym,
                 market_indicator_mtf_sync=market_indicator_mtf_sync,
+                playback_by_symbol=playback_by_sym,
                 top_n=max(10, int(top_k)),
             )
         )
@@ -5441,6 +5952,7 @@ def build_live_lane_preset_bundle(
     lanes: Mapping[str, Any] | None = None,
     output_path: Path | None = None,
     tca_allows_entry: bool = True,
+    playback_manifest_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build deterministic `live_lane_order_preset_bundle.json` bridging Paper <-> TV <-> FINOS."""
     from tier0_sota.live.paper_farm import (
@@ -5457,6 +5969,22 @@ def build_live_lane_preset_bundle(
     lane_map: Mapping[str, Any] = ALPACA_LANE_PROFILES if lanes is None else lanes
     macro = dict(scan_doc.get("macro_regime") or {})
     macro_regime = int(macro.get("regime", 0))
+    mtf_sync_doc = (
+        dict(scan_doc["market_indicator_mtf_sync"])
+        if isinstance(scan_doc.get("market_indicator_mtf_sync"), Mapping)
+        else {}
+    )
+    if playback_manifest_dir is not None:
+        playback_lookup = _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
+    elif (
+        output_path is not None
+        and (output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).is_file()
+    ):
+        playback_lookup = _load_persymbol_mtf_playback_lookup(output_path.parent)
+    elif output_path is None:
+        playback_lookup = _load_persymbol_mtf_playback_lookup()
+    else:
+        playback_lookup = {}
     entries = [e for e in (scan_doc.get("entries") or ()) if isinstance(e, Mapping)]
     active_session = str(entries[0].get("session") if entries else "CLOSED").strip().upper()
     top_symbols: list[dict[str, Any]] = []
@@ -5576,6 +6104,45 @@ def build_live_lane_preset_bundle(
                 alpaca_max_rpm=alpaca_max_rpm,
             )
 
+        pb_row_ctx = dict(playback_lookup.get(sym) or {})
+        raw_hist_ctx = (
+            dict(row["historical_context"])
+            if isinstance(row.get("historical_context"), Mapping)
+            else {}
+        )
+        merged_hist_ctx = pb_row_ctx | raw_hist_ctx
+        raw_mtf_sum = (
+            dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
+        )
+        opp_fields = _compute_first_hint_opportunity_enrichment(
+            sym=sym,
+            side="BUY" if routed_side == "LONG" else "SELL",
+            row=row,
+            hist_ctx=merged_hist_ctx,
+            hist_edge_entry=pb_row_ctx,
+            mtf_sum=raw_mtf_sum,
+            market_indicator_mtf_sync=mtf_sync_doc,
+            chg=_f(row.get("daily_change_pct", row.get("session_move_pct")), 0.0),
+            dollar_vol=max(0.0, _f(row.get("dollar_vol"), 0.0)),
+            spread_bps=_safe_finite(row.get("spread_bps")),
+            tod_rvol=_safe_finite(
+                row.get("tod_rvol") if row.get("tod_rvol") is not None else rvol_raw
+            ),
+            vol_buildup=_safe_finite(row.get("vol_buildup_ratio")),
+            mtf_score=_safe_finite(raw_mtf_sum.get("mtf_alignment_score")),
+            hist_tier=str(
+                raw_mtf_sum.get("historical_edge_tier")
+                or merged_hist_ctx.get("historical_edge_tier")
+                or "UNMAPPED"
+            ),
+            sync_state=str(
+                raw_mtf_sum.get("mtf_sync_state") or mtf_sync_doc.get("mtf_sync_state") or "UNKNOWN"
+            ),
+        )
+        for opp_key in opp_fields:
+            if row.get(opp_key) is not None:
+                opp_fields[opp_key] = row[opp_key]
+
         top_symbols.append(
             {
                 "symbol": sym,
@@ -5654,14 +6221,9 @@ def build_live_lane_preset_bundle(
                     if isinstance(row.get("multifeed_signals_summary"), Mapping)
                     else {}
                 ),
-                "mtf_summary": (
-                    dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
-                ),
-                "historical_context": (
-                    dict(row["historical_context"])
-                    if isinstance(row.get("historical_context"), Mapping)
-                    else {}
-                ),
+                "mtf_summary": raw_mtf_sum,
+                "historical_context": merged_hist_ctx,
+                **opp_fields,
                 "shortable": bool(row.get("shortable")),
                 "easy_to_borrow": bool(row.get("easy_to_borrow")),
                 "lossless_trailing": {

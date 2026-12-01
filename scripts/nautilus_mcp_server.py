@@ -436,6 +436,74 @@ def _summarize_movers_by_side(movers_doc: Mapping[str, Any] | None) -> dict[str,
     }
 
 
+def _read_confined_sibling_json_dict(base_dir: Path, filename: str) -> dict[str, Any] | None:
+    """Read a sibling JSON dict only when resolved path stays confined within `base_dir`."""
+    base_resolved = base_dir.resolve(strict=False)
+    candidate = base_dir / filename
+    if not candidate.resolve(strict=False).is_relative_to(base_resolved):
+        return None
+    return _read_optional_json_dict(candidate)
+
+
+def _summarize_adr0040_e2e_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Return compact sanitized ADR-0040 E2E receipt summary without paths or secrets."""
+    raw_tiers = doc.get("auto_leverage_tiers")
+    raw_symbols = doc.get("symbols")
+    symbols = (
+        [str(s).strip().upper() for s in raw_symbols if isinstance(s, str) and s.strip()]
+        if isinstance(raw_symbols, list)
+        else []
+    )
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "mode": doc.get("mode"),
+        "account": doc.get("account"),
+        "session": doc.get("session"),
+        "session_mode": doc.get("session_mode"),
+        "target_symbol": doc.get("target_symbol"),
+        "symbols": symbols,
+        "verdict": doc.get("verdict"),
+        "orders_placed_count": doc.get("orders_placed_count"),
+        "unprotected_shares_count": doc.get("unprotected_shares_count"),
+        "all_shares_protected": doc.get("all_shares_protected"),
+        "target_symbol_flat_after_cleanup": doc.get("target_symbol_flat_after_cleanup"),
+        "paper_only": doc.get("paper_only"),
+        "live_execution_enabled": doc.get("live_execution_enabled"),
+        "risk_kernel_sha256_ok": doc.get("risk_kernel_sha256_ok"),
+        "climax_reconcile_reverse_triggered": doc.get("climax_reconcile_reverse_triggered"),
+        "auto_leverage_tiers": dict(raw_tiers) if isinstance(raw_tiers, Mapping) else None,
+    }
+
+
+def _summarize_persymbol_playback_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Return compact pre-wall playback summary omitting full `per_symbol_profiles`."""
+    raw_cohort = doc.get("cohort_breakdown")
+    raw_bear = doc.get("bear_regime_2022_2023_crosscheck")
+    bear_summary: dict[str, Any] | None = None
+    if isinstance(raw_bear, Mapping):
+        raw_agg = raw_bear.get("aggregate")
+        bear_summary = {
+            "symbol_count": raw_bear.get("symbol_count"),
+            "aggregate": dict(raw_agg) if isinstance(raw_agg, Mapping) else None,
+        }
+    return {
+        "present": True,
+        "schema_version": doc.get("schema_version"),
+        "generated_at_utc": doc.get("generated_at_utc"),
+        "prewall_cutoff_iso": doc.get("prewall_cutoff_iso"),
+        "strict_causal_pit": doc.get("strict_causal_pit"),
+        "zero_postwall_data": doc.get("zero_postwall_data"),
+        "paper_only": doc.get("paper_only"),
+        "live_execution_enabled": doc.get("live_execution_enabled"),
+        "symbol_count": doc.get("symbol_count"),
+        "max_observed_bar_close_utc": doc.get("max_observed_bar_close_utc"),
+        "cohort_breakdown": dict(raw_cohort) if isinstance(raw_cohort, Mapping) else None,
+        "bear_regime_2022_2023_crosscheck": bear_summary,
+    }
+
+
 def _summarize_compounding_doc(comp_doc: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(comp_doc, Mapping):
         return {"present": False, "overall_verdict": None, "cycles_completed": 0}
@@ -619,6 +687,16 @@ def get_live_performance_manifest(manifest_path: str | None = None) -> dict[str,
     comp_loop = _read_optional_json_dict(target.parent / "nonstop_compounding_loop_status.json")
     if comp_loop is not None:
         res["compounding_status"] = _summarize_compounding_doc(comp_loop)
+    adr0040_doc = _read_confined_sibling_json_dict(
+        target.parent, "adr0040_real_order_placed_e2e_manifest.json"
+    )
+    if adr0040_doc is not None:
+        res["adr0040_real_order_e2e"] = _summarize_adr0040_e2e_doc(adr0040_doc)
+    playback_doc = _read_confined_sibling_json_dict(
+        target.parent, "persymbol_mtf_volume_playback_quality_manifest.json"
+    )
+    if playback_doc is not None:
+        res["persymbol_mtf_playback_quality"] = _summarize_persymbol_playback_doc(playback_doc)
     return res
 
 
@@ -667,6 +745,50 @@ def _is_fresh_complete_coverage(
     if age_secs is None:
         return False, None
     return (-5.0 <= age_secs <= max_age_secs), round(age_secs, 3)
+
+
+def _coerce_cadence_float(raw: Any, *, account: str = "ALPACA_LIVE1") -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, Mapping):
+        acct_u = account.strip().upper()
+        for key, val in raw.items():
+            if str(key).strip().upper() == acct_u and not isinstance(val, bool):
+                try:
+                    return round(float(val), 3)
+                except (TypeError, ValueError):
+                    return None
+        nums: list[float] = []
+        for val in raw.values():
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    nums.append(fval)
+            except (TypeError, ValueError):
+                continue
+        return round(min(nums), 3) if nums else None
+    try:
+        fval = float(raw)
+        return round(fval, 3) if math.isfinite(fval) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_dynamic_ratchet_cadence(
+    live_exec: Mapping[str, Any] | None,
+    exec_rb: Mapping[str, Any] | None,
+    *,
+    account: str = "ALPACA_LIVE1",
+) -> float | None:
+    if isinstance(exec_rb, Mapping):
+        val = _coerce_cadence_float(exec_rb.get("dynamic_ratchet_cadence_secs"), account=account)
+        if val is not None:
+            return val
+    if isinstance(live_exec, Mapping):
+        return _coerce_cadence_float(live_exec.get("dynamic_ratchet_cadence_secs"), account=account)
+    return None
 
 
 @mcp.tool(annotations=_READ_ONLY_LOCAL)
@@ -807,75 +929,118 @@ def get_live_tier_status_manifest() -> dict[str, Any]:
     exec_rb = raw_exec_pa.get("ALPACA_LIVE1") if isinstance(raw_exec_pa, Mapping) else None
     raw_exec_cnt = exec_rb.get("counters") if isinstance(exec_rb, Mapping) else None
     exec_cnt: Mapping[str, Any] = raw_exec_cnt if isinstance(raw_exec_cnt, Mapping) else {}
-    micro_live_summary = (
-        dict(obs_micro)
+    obs_cadence = (
+        _coerce_cadence_float(obs_micro.get("dynamic_ratchet_cadence_secs"), account="ALPACA_LIVE1")
         if isinstance(obs_micro, Mapping)
-        else {
-            "enabled": bool(
-                live_exec.get("micro_live_1share_enabled")
-                if isinstance(live_exec, Mapping)
-                and isinstance(live_exec.get("micro_live_1share_enabled"), bool)
-                else (
-                    wf_doc.get("micro_live_1share_enabled", False)
-                    if isinstance(wf_doc, Mapping)
-                    else False
-                )
-            ),
-            "max_qty": int(
-                (live_exec.get("micro_live_max_qty") if isinstance(live_exec, Mapping) else None)
-                or (wf_doc.get("micro_live_max_qty") if isinstance(wf_doc, Mapping) else None)
-                or 1
-            ),
-            "entries_submitted": int(
-                (
-                    live_exec.get("orders_submitted_total")
+        else None
+    )
+    resolved_cadence = _resolve_dynamic_ratchet_cadence(live_exec, exec_rb, account="ALPACA_LIVE1")
+    track12e_micro_fields = {
+        "gain_protect_exits_total": int(
+            (live_exec.get("gain_protect_exits_total") if isinstance(live_exec, Mapping) else None)
+            or (
+                obs_micro.get("gain_protect_exits_total")
+                if isinstance(obs_micro, Mapping)
+                else None
+            )
+            or exec_cnt.get("gain_protect_exits")
+            or exec_cnt.get("fast_sells")
+            or 0
+        ),
+        "fast_sell_reentries_total": int(
+            (live_exec.get("fast_sell_reentries_total") if isinstance(live_exec, Mapping) else None)
+            or (
+                obs_micro.get("fast_sell_reentries_total")
+                if isinstance(obs_micro, Mapping)
+                else None
+            )
+            or exec_cnt.get("fast_sell_reentries")
+            or 0
+        ),
+        "dynamic_ratchet_cadence_secs": (
+            resolved_cadence if resolved_cadence is not None else obs_cadence
+        ),
+    }
+    micro_live_summary = (
+        (dict(obs_micro) | track12e_micro_fields)
+        if isinstance(obs_micro, Mapping)
+        else (
+            {
+                "enabled": bool(
+                    live_exec.get("micro_live_1share_enabled")
                     if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("orders_submitted")
-                or 0
-            ),
-            "fills_confirmed": int(
-                (live_exec.get("fills_confirmed_total") if isinstance(live_exec, Mapping) else None)
-                or exec_cnt.get("fills")
-                or 0
-            ),
-            "auto_reverses_dispatched_total": int(
-                (
-                    live_exec.get("auto_reverses_dispatched_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("reverses")
-                or 0
-            ),
-            "rapid_reentries_admitted_total": int(
-                (
-                    live_exec.get("rapid_reentries_admitted_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("reentries")
-                or 0
-            ),
-            "reentry_cooldown_blocks_total": int(
-                (
-                    live_exec.get("reentry_cooldown_blocks_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or 0
-            ),
-            "adverse_below_entry_cuts_total": int(
-                (
-                    live_exec.get("adverse_below_entry_cuts_total")
-                    if isinstance(live_exec, Mapping)
-                    else None
-                )
-                or exec_cnt.get("adverse_below_entry_cuts")
-                or 0
-            ),
-        }
+                    and isinstance(live_exec.get("micro_live_1share_enabled"), bool)
+                    else (
+                        wf_doc.get("micro_live_1share_enabled", False)
+                        if isinstance(wf_doc, Mapping)
+                        else False
+                    )
+                ),
+                "max_qty": int(
+                    (
+                        live_exec.get("micro_live_max_qty")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or (wf_doc.get("micro_live_max_qty") if isinstance(wf_doc, Mapping) else None)
+                    or 1
+                ),
+                "entries_submitted": int(
+                    (
+                        live_exec.get("orders_submitted_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("orders_submitted")
+                    or 0
+                ),
+                "fills_confirmed": int(
+                    (
+                        live_exec.get("fills_confirmed_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("fills")
+                    or 0
+                ),
+                "auto_reverses_dispatched_total": int(
+                    (
+                        live_exec.get("auto_reverses_dispatched_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("reverses")
+                    or 0
+                ),
+                "rapid_reentries_admitted_total": int(
+                    (
+                        live_exec.get("rapid_reentries_admitted_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("reentries")
+                    or 0
+                ),
+                "reentry_cooldown_blocks_total": int(
+                    (
+                        live_exec.get("reentry_cooldown_blocks_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or 0
+                ),
+                "adverse_below_entry_cuts_total": int(
+                    (
+                        live_exec.get("adverse_below_entry_cuts_total")
+                        if isinstance(live_exec, Mapping)
+                        else None
+                    )
+                    or exec_cnt.get("adverse_below_entry_cuts")
+                    or 0
+                ),
+            }
+            | track12e_micro_fields
+        )
     )
 
     obs_rb = observer.get("rate_budget_utilization") if isinstance(observer, Mapping) else None
@@ -1038,16 +1203,86 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
     raw_sync = mtf_doc.get("market_indicator_mtf_sync")
     mtf_sync = dict(raw_sync) if isinstance(raw_sync, Mapping) else {}
     raw_decs = mtf_doc.get("symbol_mtf_decisions")
-    top_mtf: list[dict[str, Any]] = []
+    all_mtf_decs: list[dict[str, Any]] = []
     if isinstance(raw_decs, Mapping):
-        top_mtf = [dict(v) for v in raw_decs.values() if isinstance(v, Mapping)][:bounded_limit]
+        all_mtf_decs = [dict(v) for v in raw_decs.values() if isinstance(v, Mapping)]
     elif isinstance(raw_decs, list):
-        top_mtf = [dict(v) for v in raw_decs if isinstance(v, Mapping)][:bounded_limit]
+        all_mtf_decs = [dict(v) for v in raw_decs if isinstance(v, Mapping)]
+    top_mtf = all_mtf_decs[:bounded_limit]
 
     conv_doc = loaded["tv_convergence"]
     bp_doc = loaded["tv_blueprints"] or {}
     staged_doc = loaded["staged_presets"] or {}
     staged_list = [r for r in (staged_doc.get("presets") or ()) if isinstance(r, Mapping)]
+
+    all_fh_rows = [
+        dict(r)
+        for r in (movers_doc.get("first_hint_unusual_volume_movers") or ())
+        if isinstance(r, Mapping)
+    ]
+    all_candidates = [*all_fh_rows, *all_mtf_decs]
+    disarmed_items = [
+        r
+        for r in all_candidates
+        if str(r.get("decisive_setup_mode") or "").strip() == "DISARMED_FALSE_ALARM"
+        or str(r.get("confidence_tier") or "").strip() == "DISARMED_FALSE_ALARM"
+    ]
+    disarmed_count_candidates = (
+        bp_doc.get("disarmed_false_alarms_count"),
+        first_hint_summary.get("disarmed_false_alarms_count"),
+        mtf_doc.get("disarmed_false_alarms_count"),
+        movers_doc.get("disarmed_false_alarms_count"),
+        mtf_sync.get("disarmed_false_alarms_count"),
+    )
+    disarmed_false_alarms_count = next(
+        (int(v) for v in disarmed_count_candidates if v is not None and not isinstance(v, bool)),
+        len(disarmed_items),
+    )
+
+    quality_tier_counts: dict[str, int] = {}
+    decisive_by_sym: dict[str, dict[str, Any]] = {}
+    disarm_reasons_seen: list[str] = []
+    for cand in all_candidates:
+        q_tier = str(cand.get("symbol_quality_tier") or "").strip()
+        if q_tier:
+            quality_tier_counts[q_tier] = quality_tier_counts.get(q_tier, 0) + 1
+        reasons = cand.get("disarm_reasons")
+        if isinstance(reasons, list):
+            for reason in reasons:
+                r_txt = str(reason).strip()
+                if r_txt and r_txt not in disarm_reasons_seen:
+                    disarm_reasons_seen.append(r_txt)
+        sym = str(cand.get("symbol") or "").strip().upper()
+        score_raw = cand.get("decisive_confidence_score")
+        if not sym or score_raw is None or isinstance(score_raw, bool):
+            continue
+        score_val = float(score_raw)
+        prev = decisive_by_sym.get(sym)
+        if prev is None or score_val > float(prev["decisive_confidence_score"]):
+            decisive_by_sym[sym] = {
+                "symbol": sym,
+                "decisive_confidence_score": round(score_val, 2),
+                "confidence_tier": str(cand.get("confidence_tier") or ""),
+                "decisive_setup_mode": str(cand.get("decisive_setup_mode") or ""),
+                "symbol_quality_tier": q_tier,
+                "recommended_cash_alloc_pct": (
+                    round(float(cand["recommended_cash_alloc_pct"]), 4)
+                    if cand.get("recommended_cash_alloc_pct") is not None
+                    and not isinstance(cand.get("recommended_cash_alloc_pct"), bool)
+                    else None
+                ),
+                "disarm_reasons": [str(r) for r in reasons] if isinstance(reasons, list) else [],
+            }
+    top_decisive = sorted(
+        decisive_by_sym.values(),
+        key=lambda item: (-float(item["decisive_confidence_score"]), item["symbol"]),
+    )[:bounded_limit]
+    decisive_candidates_count = sum(
+        1
+        for item in decisive_by_sym.values()
+        if item["decisive_setup_mode"] != "DISARMED_FALSE_ALARM"
+        and float(item["decisive_confidence_score"]) >= 70.0
+    )
 
     return {
         "ok": (not refused) and any(loaded[k] is not None for k in loaded),
@@ -1062,6 +1297,13 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
         "first_hint_summary": first_hint_summary,
         "market_indicator_mtf_sync": mtf_sync,
         "top_mtf_decisions": top_mtf,
+        "decisive_summary": {
+            "decisive_candidates_count": decisive_candidates_count,
+            "disarmed_false_alarms_count": disarmed_false_alarms_count,
+            "quality_tier_counts": quality_tier_counts,
+            "top_disarm_reasons": disarm_reasons_seen[:bounded_limit],
+            "top_decisive_candidates": top_decisive,
+        },
         "tv_convergence": dict(conv_doc) if isinstance(conv_doc, Mapping) else None,
         "tv_blueprints_summary": {
             "present": loaded["tv_blueprints"] is not None,
@@ -1077,6 +1319,7 @@ def get_tv_ecosystem_and_first_hint_snapshot(limit: int = 15) -> dict[str, Any]:
             "order_presets_count": len(
                 bp_doc.get("native_tv_order_panel_presets") or bp_doc.get("order_presets") or ()
             ),
+            "disarmed_false_alarms_count": disarmed_false_alarms_count,
         },
         "staged_presets_count": len(staged_list),
         "missing": missing,
