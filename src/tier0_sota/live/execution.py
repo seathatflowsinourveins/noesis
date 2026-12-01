@@ -7254,15 +7254,15 @@ def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str 
 
 def _adoption_entry_identity(
     db: duckdb.DuckDBPyConnection, lane: AlpacaPaperLane, symbol: str, side: risk.Side
-) -> tuple[str, str, str | None, Decimal | None]:
-    """Retain the open live identity after a parent 404.
+) -> tuple[str, str, str | None]:
+    """Retain the open live identity after a parent 404: client id, origin and authority only.
 
-    A closed legacy alias with no recorded source keeps the later position's owner attribution.
+    No stop is read from the row: the guard starts at the stop adoption computes. A closed legacy
+    alias with no recorded source keeps the later position's owner attribution.
     """
     if lane.environment == "LIVE":
         row = db.execute(
-            "SELECT client_order_id, origin, entry_authority, "
-            "CASE WHEN adopted_external THEN coalesce(active_stop, initial_stop) END "
+            "SELECT client_order_id, origin, entry_authority "
             "FROM paper_entry_decisions s WHERE symbol=? AND side=? AND closed_at IS NULL "
             "AND (starts_with(client_order_id, 'adopted-') OR NOT EXISTS ("
             "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
@@ -7274,9 +7274,9 @@ def _adoption_entry_identity(
             [symbol, side, _ENTRY_REJECT_CAUSE_PREFIX],
         ).fetchone()
         if row is not None:
-            return row[0], row[1] or "", row[2], row[3]
+            return row[0], row[1] or "", row[2]
     cid = f"adopted-{lane.account.lower()}-{symbol.lower()}-{uuid4().hex[:12]}"
-    return cid, _ADOPTED_EXTERNAL_ORIGIN, _OWNER_ADOPTED_AUTHORITY, None
+    return cid, _ADOPTED_EXTERNAL_ORIGIN, _OWNER_ADOPTED_AUTHORITY
 
 
 def _restore_adoption_row(row: tuple, alias: str | None, position: Any) -> tuple | None:
@@ -7513,9 +7513,7 @@ def adopt_unmanaged_broker_positions(
             with open_bounded_duckdb(lane.duckdb_path) as db:
                 _ensure_entry_decisions_table(db)
                 db.begin()
-                cid, origin, authority, journal_stop = _adoption_entry_identity(db, lane, sym, side)
-                if journal_stop is not None and behind(journal_stop, curr_px):
-                    active_stop = better(active_stop, journal_stop)
+                cid, origin, authority = _adoption_entry_identity(db, lane, sym, side)
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"

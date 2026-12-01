@@ -137,9 +137,10 @@ def test_ambiguous_alias_repair_is_visible_and_idempotent(tmp_path, caplog):
 @pytest.mark.parametrize(
     "case", ["tighter", "initial_only", "looser", "at_market", "through_market"]
 )
-def test_adoption_only_retains_a_flagged_rows_tighter_valid_stop(
+def test_adoption_builds_a_retained_row_at_its_own_stop_and_resets_it(
     tmp_path, side, previously_adopted, case
 ):
+    """Adoption takes only identity from a row: no stop, no trigger, flagged row or not."""
     sim, farm, lane = _holding(tmp_path, side=side)
     sign = 1 if side == "LONG" else -1
     offset = {
@@ -168,17 +169,18 @@ def test_adoption_only_retains_a_flagged_rows_tighter_valid_stop(
     (guard,) = execution.adopt_unmanaged_broker_positions(
         farm, {}, positions=positions, session="RTH"
     )
+    assert guard.client_id == "scanner-parent"
     expected = guard.initial
-    if previously_adopted and case in {"tighter", "initial_only"}:
-        expected = journal_stop
-    assert guard.stop == expected
+    assert sign * (Decimal(100) - expected) > Decimal("0.06")
+    assert (guard.stop, guard.lock_tier, guard.fast_sell_armed) == (expected, 0, False)
     (stop,) = tiers._resting_stops(sim, "NVDA")
     assert Decimal(str(stop.stop_price)) == expected
     with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
         assert db.execute(
             "SELECT active_stop, exit_triggered FROM paper_entry_decisions"
         ).fetchone() == (expected, False)
-    price = Decimal(100) if previously_adopted else Decimal(100) - sign * Decimal("0.06")
+    # Inside the row's old tighter stop, far clear of the harness's own.
+    price = Decimal(100) - sign * Decimal("0.06")
     sim.set_price("NVDA", price)
     tiers._tick(guard, price, "RTH")
     assert not guard.triggered and abs(tiers._position_qty(sim, "NVDA")) == 1
