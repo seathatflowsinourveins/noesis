@@ -7135,7 +7135,42 @@ def evaluate_live_tier3_leg_merit(
             and next_leg_entry.get("status") == "DEMOTED"
             and live_manifest_dir.is_dir()
         ):
-            _atomic_write_json(state_path, next_state)
+
+            def _write_demotion_locked(
+                current_disk: dict[str, Any] | None,
+            ) -> dict[str, Any] | None:
+                if current_disk is None:
+                    return next_state
+                cur_legs = current_disk.get("legs")
+                cur_leg = cur_legs.get(leg) if isinstance(cur_legs, dict) else None
+                if (
+                    isinstance(cur_leg, dict)
+                    and cur_leg.get("status") == "DEMOTED"
+                    and cur_leg.get("latched") is True
+                ):
+                    return None
+                if current_disk == prior_state:
+                    return next_state
+                cur_record = live_merit.compute_live_promotion_merit(
+                    evidence_dir, now_utc=now, thresholds=thresholds, prior_state=current_disk
+                )
+                cur_live_ev = _read_optional_json_object(live_ev_path)
+                cur_next = live_merit.next_promotion_state(
+                    current_disk,
+                    cur_record,
+                    live_evidence=cur_live_ev,
+                    now_utc=now,
+                    thresholds=thresholds,
+                )
+                if cur_next.get("legs", {}).get(leg, {}).get("status") == "DEMOTED":
+                    return cur_next
+                return next_state
+
+            persisted = live_merit.persist_promotion_state_locked(
+                state_path, _write_demotion_locked
+            )
+            if persisted is not None:
+                next_state = persisted
     return has_merit, {
         "leg": leg,
         "merit": has_merit,

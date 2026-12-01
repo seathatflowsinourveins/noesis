@@ -434,9 +434,13 @@ def test_compounding_feedback_policy_quarantine_stepdown_and_counterfactual(
     }
     assert load_compounding_feedback_policy(manifests_dir) is None
 
-    # Emit TCA parity manifest first so BE+fee thresholds flow into feedback policy
+    # Emit TCA parity manifest first so BE+fee thresholds flow into feedback policy.
+    # Pin explicit decision time relative to the 2026-11-28 fills so the fixture never rots.
+    as_of_nov30 = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
     run_tca_parity_reconciliation(manifests_dir=manifests_dir, write_manifest=True)
-    policy = build_compounding_feedback_policy(manifests_dir, write_manifest=True)
+    policy = build_compounding_feedback_policy(
+        manifests_dir, write_manifest=True, now_utc=as_of_nov30
+    )
     validated = CompoundingFeedbackPolicyV1.model_validate(policy)
 
     assert validated.schema_version == COMPOUNDING_FEEDBACK_SCHEMA
@@ -507,7 +511,7 @@ def test_compounding_feedback_policy_quarantine_stepdown_and_counterfactual(
 
     # Counterfactual: PA1:SOXL (-$5000), ANDD (-$1500), CRWV (-$800), MU (-$1500) avoided,
     # while PA2:SOXL (+$2500), PA3:SOXL (+$1500), TQQQ (+$1000) stay captured!
-    cf = simulate_paper_counterfactual_policy(manifests_dir)
+    cf = simulate_paper_counterfactual_policy(manifests_dir, now_utc=as_of_nov30)
     assert cf["paper"]["baseline_pnl_usd"] < 0.0
     assert cf["paper"]["filtered_pnl_usd"] > 4900.0
     assert cf["paper"]["avoided_bleed_usd"] > 8000.0
@@ -567,7 +571,7 @@ def test_performance_workflow_and_definitions_telemetry_fixes(
         ),
     )
     run_tca_parity_reconciliation(manifests_dir=m_dir, write_manifest=True)
-    build_compounding_feedback_policy(m_dir, write_manifest=True)
+    build_compounding_feedback_policy(m_dir, write_manifest=True, now_utc=now)
 
     # Live & paper execution / coverage manifests (positions omit explicit symbol_quality_tier!)
     (l_dir / "lossless_coverage_manifest.json").write_text(

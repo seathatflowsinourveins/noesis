@@ -48,11 +48,15 @@ Evidence read from ``evidence_dir`` (the paper manifest directory):
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
+import sys
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import time
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -64,25 +68,31 @@ from zoneinfo import ZoneInfo
 import duckdb
 from pydantic import BaseModel, ConfigDict, Field
 
+from tier0_sota.live.compounding_feedback import atomic_write_json, read_json_dict_retry
+
 __all__ = [
     "CANONICAL_DOSSIER_FILE",
     "CAPITAL_LADDER",
     "CONVICTION_DOSSIER_FILE",
     "LEG_ENTRY_ORIGINS",
     "LIVE_PROMOTION_MERIT_SCHEMA",
+    "LIVE_PROMOTION_STATE_LOCK_FILENAME",
     "LIVE_PROMOTION_STATE_SCHEMA",
     "CapitalStep",
     "LivePromotionThresholds",
     "compute_live_promotion_merit",
+    "exclusive_file_lock",
     "initial_promotion_state",
     "leg_has_merit",
     "leg_of_entry",
     "live_entry_leg_merit",
     "next_promotion_state",
+    "persist_promotion_state_locked",
 ]
 
 LIVE_PROMOTION_MERIT_SCHEMA: Final = "tier0.live-promotion-merit.v1"
 LIVE_PROMOTION_STATE_SCHEMA: Final = "tier0.live-promotion-state.v1"
+LIVE_PROMOTION_STATE_LOCK_FILENAME: Final = ".live_promotion_state.lock"
 GENERATOR: Final[Mapping[str, str]] = {"module": "tier0_sota.live.merit", "version": "1.1.0"}
 LEGS: Final[tuple[str, ...]] = ("LONG", "SHORT")
 
@@ -2487,3 +2497,103 @@ def live_entry_leg_merit(
         return leg_has_merit(record, leg, now_utc=now, thresholds=limits)
     except Exception:  # the gate fails closed on anything a hostile or damaged input can do
         return False
+
+
+@contextlib.contextmanager
+def exclusive_file_lock(
+    lock_path: Path,
+    *,
+    attempts: int = 30,
+    retry_base_sec: float = 0.1,
+) -> Generator[None]:
+    """Acquire a consistent, fail-closed OS exclusive file lock (POSIX flock or Windows msvcrt).
+
+    Never silently falls back to an unlink-based O_EXCL file that can race OS locks on the same
+    lockfile path, and retains the lockfile on disk across both platforms so concurrent lockers
+    synchronize on the same inode/handle.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    max_attempts = max(1, int(attempts))
+
+    if sys.platform != "win32":
+        try:
+            import fcntl
+        except ImportError as exc:
+            raise RuntimeError(
+                f"Exclusive POSIX file locking (fcntl) unavailable for {lock_path}"
+            ) from exc
+
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            for attempt in range(max_attempts):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
+            yield
+        finally:
+            if acquired:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return
+
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Exclusive Windows file locking (msvcrt) unavailable for {lock_path}"
+        ) from exc
+
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"0")
+        for attempt in range(max_attempts):
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                acquired = True
+                break
+            except OSError as exc:
+                if attempt + 1 >= max_attempts:
+                    raise BlockingIOError(f"Could not acquire lock {lock_path}") from exc
+                time.sleep(min(0.5, retry_base_sec * (attempt + 1)))
+        yield
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def persist_promotion_state_locked(
+    state_path: Path,
+    compute_next: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+    *,
+    lock_path: Path | None = None,
+    attempts: int = 30,
+    retry_base_sec: float = 0.1,
+) -> dict[str, Any] | None:
+    """Serialize all writes to ``live_promotion_state.json`` under one shared OS lockfile."""
+    eff_lock = (
+        lock_path
+        if lock_path is not None
+        else state_path.parent / LIVE_PROMOTION_STATE_LOCK_FILENAME
+    )
+    with exclusive_file_lock(eff_lock, attempts=attempts, retry_base_sec=retry_base_sec):
+        current_disk = read_json_dict_retry(state_path) if state_path.is_file() else None
+        next_state = compute_next(current_disk)
+        if next_state is None:
+            return None
+        atomic_write_json(state_path, next_state, sort_keys=True, fsync=True)
+        return next_state
