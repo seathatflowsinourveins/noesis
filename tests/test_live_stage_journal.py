@@ -314,6 +314,46 @@ def test_closed_repaired_alias_does_not_spend_its_source(tmp_path, new_alias):
     assert tiers._stop_cover_qty(sim, "NVDA") == 1
 
 
+@pytest.mark.parametrize("orders", ["readable", "stop_resting", "unreadable"])
+def test_truly_flat_pair_closed_by_its_guard_settles_the_source(tmp_path, monkeypatch, orders):
+    sim, farm, lane = _holding(tmp_path)
+    alias = _repaired_pair(sim, farm, lane)
+    listed = execution._read_open_orders(sim)
+    assert listed is not None and execution._has_working_exit_stop(listed, "NVDA", "LONG")
+    # A real flat, seen first by the alias guard: it closes its own row only.
+    sim.close_all_positions(cancel_orders=True)
+    alias._end_lifecycle_when_flat()
+    assert tiers._open_ledger_rows(lane) == 1
+    if orders == "stop_resting":
+        monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: listed)
+    elif orders == "unreadable":
+        monkeypatch.setattr(execution, "_read_open_orders", lambda _broker: None)
+    guards = execution.restore_guards(
+        farm, tiers._broker_positions(sim), existing_guards={"NVDA": alias}
+    )
+    assert guards == {}
+    if orders != "readable":
+        # A listed working stop, or an unknown list, may still protect a held share.
+        assert tiers._open_ledger_rows(lane) == 1
+        return
+    assert tiers._open_ledger_rows(lane) == 0
+    # The owner reopens the same side by hand: an owner lifecycle, not the scanner's row.
+    sim.open_position("NVDA", 1, "100")
+    positions = tiers._broker_positions(sim)
+    readopt = {}
+    guards = execution.restore_guards(farm, positions, existing_guards=guards, readopt=readopt)
+    execution.adopt_unmanaged_broker_positions(
+        farm, guards, positions=positions, session="RTH", readopt=readopt
+    )
+    guard = guards["NVDA"]
+    assert guard.client_id.startswith("adopted-") and guard.client_id != alias.client_id
+    assert (guard.entry_origin, guard.entry_authority) == (
+        "ADOPTED_EXTERNAL_POSITION",
+        "OWNER_LINEAGE",
+    )
+    assert tiers._stop_cover_qty(sim, "NVDA") == 1
+
+
 def test_repaired_pair_survives_missing_reading_and_closes_together_when_flat(tmp_path):
     sim, farm, lane = _holding(tmp_path)
     alias = _repaired_pair(sim, farm, lane)

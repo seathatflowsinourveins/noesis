@@ -7912,8 +7912,16 @@ def restore_guards(
                 "FROM paper_entry_decisions WHERE closed_at IS NULL"
             )
             rows = db.execute(query).fetchall()
+            closed_alias_sources: set[str] = set()
             if lane.environment == "LIVE":
                 rows = _live_restore_decisions(db, query, rows, positions.get(acct, {}))
+                closed_alias_sources = {
+                    str(source)
+                    for (source,) in db.execute(
+                        "SELECT DISTINCT attribution_source_client_id FROM paper_entry_decisions "
+                        "WHERE closed_at IS NOT NULL AND attribution_source_client_id IS NOT NULL"
+                    ).fetchall()
+                }
         for (
             cid,
             sym,
@@ -8044,6 +8052,17 @@ def restore_guards(
             except APIError as exc:
                 if exc.status_code != 404:
                     raise
+                if (
+                    lane.environment == "LIVE"
+                    and cid in closed_alias_sources
+                    and positions.get(acct, {}).get(sym) is None
+                    and (lane_open_orders := open_orders(acct)) is not None
+                    and not _has_working_exit_stop(lane_open_orders, sym, side)
+                ):
+                    # The source of a repaired pair whose alias guard closed its own row on the
+                    # flat: with no position and no working exit stop, the pair is settled.
+                    _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
+                    continue
                 # An ambiguous submission reserves its symbol in the durable entry journal.
                 continue
             is_tv_adopted = origin == "TV_HALF_AUTO_CONFIRMED" or str(cid).startswith("noesis-tv-")
