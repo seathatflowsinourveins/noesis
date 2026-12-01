@@ -524,11 +524,14 @@ def test_paper_farm_non_overlapping_lanes_and_fail_closed_gates(tmp_path: Path) 
         "SMCI", market_regime=-1, borrow_meta=None, session="RTH", sector_hint="QQQ"
     ) == ("SQQQ", "LONG", "INVERSE_HEDGE_SQQQ")
 
+    # TOD volume scores the row without supplying the lane selector a rotation override.
+    evidence = dict(MOVER_ADMISSION_EVIDENCE)
+    evidence["tod_rvol"] = evidence.pop("rvol")
     routed = coord.dispatch_movers(
         [
-            {**MOVER_ADMISSION_EVIDENCE, "symbol": "SOXL", "last_price": 32.0, **etb},
-            {**MOVER_ADMISSION_EVIDENCE, "symbol": "SMCI", "last_price": 42.0, **etb},
-            {**MOVER_ADMISSION_EVIDENCE, "symbol": "SOXS", "last_price": 24.0, **etb},
+            {**evidence, "symbol": "SOXL", "last_price": 32.0, **etb},
+            {**evidence, "symbol": "SMCI", "last_price": 42.0, **etb},
+            {**evidence, "symbol": "SOXS", "last_price": 24.0, **etb},
         ],
         macro_regime=1,
         session="RTH",

@@ -1758,7 +1758,12 @@ def test_prewall_rank_signal_keeps_its_plan_next_to_a_postwall_bundle(
 
     def ranked_rows() -> dict[str, dict[str, Any]]:
         rows = _paper_mover_rows("LONG", enriched=True)
+        # Only playback supplies liquidity here. This marginal setup clears the score
+        # threshold with the liquid playback and falls below it on thin current volume.
+        del rows["NVDA"]["dollar_vol"]
         rows["NVDA"] |= {
+            "mtf_aligned_count": 4,
+            "vol_buildup_ratio": 1.4,
             "conviction_signal": rank_signal,
             "conviction_stage": prior.leverage_stage,
             "conviction_leverage_ceiling": prior.leverage_factor,

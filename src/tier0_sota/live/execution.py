@@ -9034,6 +9034,8 @@ def admit_pending_reverse_on_tick(
             lane.counters["disarmed_false_alarms"] = (
                 lane.counters.get("disarmed_false_alarms", 0) + 1
             )
+            if "HOLD_SPARSE_EVIDENCE" in rev_dec["disarm_reasons"]:
+                return False, "HOLD_SPARSE_EVIDENCE"
             return False, "MTF_LOW_CONFIDENCE_DISARMED"
         rev_quality_tier = str(rev_dec["symbol_quality_tier"])
         eff_unprotected = (

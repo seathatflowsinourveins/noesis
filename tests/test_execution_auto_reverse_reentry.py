@@ -17,6 +17,7 @@ import pytest
 from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.trading.requests import LimitOrderRequest
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 
 from tier0_sota import risk
 from tier0_sota.live import execution
@@ -1063,6 +1064,7 @@ def test_run_execution_e2e_on_close_auto_reverse_and_60s_reentry(
                 "macro_regime": {"regime": 1},
                 "entries": [
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "NVDA",
                         "side": "BUY",
                         "session": "RTH",
