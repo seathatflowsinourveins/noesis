@@ -57,6 +57,12 @@ DEFAULT_MLFLOW_TRACKING_URI = "http://127.0.0.1:5000"
 DEFAULT_INTERVAL_SECS = 7200
 DEFAULT_CALIBRATION_TRIALS = 24
 DEFAULT_SUBPROCESS_TIMEOUT_SECS = 1800
+# The per-symbol playback manifest is an incremental build over the whole pre-wall lake: hours
+# of work the first time, nothing once it is current. Each cycle gives it this much time; the
+# builder saves its progress, exits PLAYBACK_PARTIAL_RETURNCODE and the next cycle continues.
+# The rest of the subprocess timeout is its margin to finish the batch in flight.
+DEFAULT_PLAYBACK_TIME_BUDGET_SECS = 1200
+PLAYBACK_PARTIAL_RETURNCODE = 75
 DEFAULT_HEARTBEAT_MAX_AGE_SECS = 600.0
 STALE_CORRUPT_LOCK_AGE_SECS = 60.0
 DEFAULT_PROC_NET_PATHS: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6"))
@@ -378,13 +384,22 @@ def _resolve_optuna_mlflow_env(
     }
 
 
+def _playback_time_budget_secs(timeout_secs: int) -> float:
+    """The builder's own time budget: two thirds of its subprocess timeout, capped."""
+    if timeout_secs <= 0:
+        raise ValueError("Playback subprocess timeout must be positive")
+    return min(DEFAULT_PLAYBACK_TIME_BUDGET_SECS, timeout_secs * 2 / 3)
+
+
 def _run_stage_subprocess(
     cmd: list[str],
     *,
     cwd: Path,
     timeout_secs: int,
     extra_env: Mapping[str, str] | None = None,
+    partial_returncodes: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
+    """Run one stage command. ``partial_returncodes`` mean "progress saved, not finished"."""
     t0 = time.monotonic()
     env = dict(os.environ)
     if extra_env:
@@ -409,8 +424,14 @@ def _run_stage_subprocess(
             "command": cmd,
             "stderr_tail": f"Subprocess timed out after {timeout_secs}s",
         }
+    if proc.returncode == 0:
+        status = "ok"
+    elif proc.returncode in partial_returncodes:
+        status = "partial"
+    else:
+        status = "failed"
     return {
-        "status": "ok" if proc.returncode == 0 else "failed",
+        "status": status,
         "returncode": proc.returncode,
         "duration_secs": round(time.monotonic() - t0, 3),
         "command": cmd,
@@ -965,6 +986,14 @@ def _summarize_stage4_manifests(manifest_dir: Path) -> dict[str, Any]:
             "strict_causal_pit": playback_doc.get("strict_causal_pit") if playback_doc else None,
             "zero_postwall_data": playback_doc.get("zero_postwall_data") if playback_doc else None,
             "symbol_count": playback_doc.get("symbol_count") if playback_doc else None,
+            # Absent on a manifest written before the build became incremental: complete.
+            "build_complete": playback_doc.get("build_complete", True) if playback_doc else None,
+            "symbols_target_count": (
+                playback_doc.get("symbols_target_count") if playback_doc else None
+            ),
+            "symbols_pending_count": (
+                playback_doc.get("symbols_pending_count") if playback_doc else None
+            ),
             "max_observed_bar_close_utc": (
                 playback_doc.get("max_observed_bar_close_utc") if playback_doc else None
             ),
@@ -1107,6 +1136,8 @@ def _run_stage_4_parity_and_workflow_refresh(
                 str(playback_script),
                 "--skip-if-fresh-secs",
                 "21600",
+                "--time-budget-secs",
+                f"{_playback_time_budget_secs(timeout_secs):g}",
                 "--data-root",
                 str(data_root),
                 "--output-path",
@@ -1117,11 +1148,15 @@ def _run_stage_4_parity_and_workflow_refresh(
                 cwd=repo_root,
                 timeout_secs=timeout_secs,
                 extra_env=stage_env,
+                partial_returncodes=frozenset({PLAYBACK_PARTIAL_RETURNCODE}),
             )
-            if steps["persymbol_mtf_playback"]["status"] != "ok":
-                violations.append(
-                    f"persymbol_mtf_playback_{steps['persymbol_mtf_playback']['status']}"
-                )
+            playback_status = steps["persymbol_mtf_playback"]["status"]
+            if playback_status == "partial":
+                # The build moved forward and saved its progress; the manifest it serves in
+                # the meantime is still PIT-valid. Not a failure of this cycle.
+                warnings.append("persymbol_mtf_playback_partial")
+            elif playback_status != "ok":
+                violations.append(f"persymbol_mtf_playback_{playback_status}")
     else:
         steps["persymbol_e2e"] = {"status": "skipped", "reason": "skip_persymbol_refresh_flag"}
         steps["persymbol_mtf_playback"] = {

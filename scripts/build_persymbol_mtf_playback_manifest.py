@@ -13,18 +13,35 @@ Enforces Tier-0 causal Point-in-Time (PIT) & fail-closed invariants:
 Supports `--mode lake` (Disk-Z `bars-1min` + `bars-1min-bear-2022-2023`),
 `--mode smoke` (fast offline synthetic-bar smoke mode for CI/tests without Disk-Z),
 `--skip-if-fresh-secs <N>` (idempotent cache skip), `--max-symbols`, `--output-path`,
-and `--data-root`.
+`--data-root`, `--time-budget-secs <N>` and `--force-rebuild`.
+
+Lake mode is incremental. The pre-wall lake is whole-market history (about 35k parquet chunks
+and 1.3e9 one-minute bars for some 13k symbols), so a build is hours of work that no single
+compounding cycle can hold in time or memory. It therefore:
+
+- indexes the symbol range of every chunk once, from the parquet footers, so a batch of
+  symbols opens only the chunks that can hold them;
+- loads, profiles and releases one batch of consecutive symbols at a time;
+- saves every finished profile to `<manifest>.build-state.json`, keyed by a fingerprint of the
+  inputs (lake file listing, cutoff, risk kernel, profile logic), and resumes from it;
+- stops cleanly at `--time-budget-secs` with exit code 75 (progress saved, rerun to continue);
+- treats a published manifest with the same fingerprint as current, whatever its age: an
+  unchanged immutable lake is never profiled twice.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +49,7 @@ from typing import Any, Literal
 
 import numpy as np
 import polars as pl
+import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -41,11 +59,23 @@ from tier0_sota import conviction as conv  # noqa: E402
 from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
 from tier0_sota import risk as rk  # noqa: E402
+from tier0_sota.live.compounding_feedback import atomic_write_text  # noqa: E402
 
 SCHEMA_VERSION = "tier0.persymbol-mtf-volume-playback-quality.v1"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 BAR_DURATION_NS = 60_000_000_000
 DEFAULT_MANIFEST_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
+BUILD_STATE_SCHEMA_VERSION = "tier0.persymbol-mtf-playback-build-state.v1"
+# Symbols loaded, profiled and released together. The frames of one batch are all that is in
+# memory: about 0.3 GB typically and under 2 GB if every symbol traded every minute.
+LAKE_SYMBOL_BATCH_SIZE = 48
+# EX_TEMPFAIL: the time budget ended before every symbol was profiled. Progress is saved and
+# the next run continues from it.
+EXIT_PARTIAL = 75
+_INDEX_FOOTER_WORKERS = 8
+_INDEX_CHECKPOINT_EVERY_DAYS = 100
+# The clock the time budget is measured on.
+_monotonic = time.monotonic
 CORE_PRIORITY_SYMBOLS: tuple[str, ...] = (
     "NVDA",
     "SOXL",
@@ -119,11 +149,10 @@ def _is_crypto_symbol(symbol: str) -> bool:
     return bool(_CRYPTO_PAIR_RE.match(cleaned))
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+def _atomic_write_json(path: Path, payload: Mapping[str, Any], *, indent: int | None = 2) -> None:
+    """Replace ``path`` with ``payload`` in one step; a failed write leaves the old file."""
+    encoded = json.dumps(payload, indent=indent, allow_nan=False) + "\n"
+    atomic_write_text(path, encoded, fsync=True)
 
 
 def _ns_to_utc_iso(ts_ns: int) -> str:
@@ -169,15 +198,9 @@ def _estimate_spread_bps(dollar_vol_20d_usd: float) -> float:
     return 25.0
 
 
-def _check_fresh_manifest(
-    output_path: Path,
-    *,
-    skip_if_fresh_secs: float,
-    cutoff_iso: str,
-    now_utc: datetime,
-) -> dict[str, Any] | None:
-    """Return parsed manifest iff it exists, is strictly PIT-valid, and younger than threshold."""
-    if skip_if_fresh_secs <= 0 or not output_path.is_file():
+def _load_valid_published_manifest(output_path: Path, *, cutoff_iso: str) -> dict[str, Any] | None:
+    """Return the published manifest iff it exists and is strictly PIT-valid, whatever its age."""
+    if not output_path.is_file():
         return None
     try:
         doc = json.loads(output_path.read_text(encoding="utf-8"))
@@ -202,6 +225,26 @@ def _check_fresh_manifest(
     if not isinstance(doc.get("per_symbol_profiles"), Mapping) or not doc["per_symbol_profiles"]:
         return None
     if not isinstance(doc.get("nvda_premarket_early_breakpoint_and_climax_audit"), Mapping):
+        return None
+    return doc
+
+
+def _check_fresh_manifest(
+    output_path: Path,
+    *,
+    skip_if_fresh_secs: float,
+    cutoff_iso: str,
+    now_utc: datetime,
+) -> dict[str, Any] | None:
+    """Return parsed manifest iff it is PIT-valid, complete, and younger than threshold.
+
+    A manifest published part-way through an incremental build is never "fresh": skipping on
+    its age would stop the build from finishing.
+    """
+    if skip_if_fresh_secs <= 0:
+        return None
+    doc = _load_valid_published_manifest(output_path, cutoff_iso=cutoff_iso)
+    if doc is None or doc.get("build_complete") is False:
         return None
 
     gen_raw = str(doc.get("generated_at_utc") or "").strip()
@@ -395,11 +438,21 @@ def _load_symbol_frames_from_lake(
     if not day_dirs or not symbols:
         return {}
     parquet_globs = [str(d / "*.parquet") for d in day_dirs if any(d.glob("*.parquet"))]
-    if not parquet_globs:
+    return _collect_symbol_frames(parquet_globs, symbols, cutoff_ns=cutoff_ns)
+
+
+def _collect_symbol_frames(
+    sources: Sequence[str],
+    symbols: Sequence[str],
+    *,
+    cutoff_ns: int,
+) -> dict[str, pl.DataFrame]:
+    """Collect pre-wall bars of ``symbols`` from parquet ``sources`` (paths or globs), by symbol."""
+    if not sources or not symbols:
         return {}
     sym_set = [str(s).strip().upper() for s in symbols]
     lf = (
-        pl.scan_parquet(parquet_globs)
+        pl.scan_parquet(list(sources))
         .select(["symbol", "t_ns", "o", "h", "l", "c", "v"])
         .with_columns(
             pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase().alias("symbol"),
@@ -408,6 +461,7 @@ def _load_symbol_frames_from_lake(
             ),
         )
         .filter(pl.col("symbol").is_in(sym_set) & (pl.col("t_close_ns") <= cutoff_ns))
+        .sort(["symbol", "t_ns"])
     )
     df_all = lf.collect()
     if df_all.height == 0:
@@ -415,11 +469,173 @@ def _load_symbol_frames_from_lake(
     max_close = df_all.select(pl.col("t_close_ns").max()).item()
     if isinstance(max_close, int):
         disc.assert_pre_wall_ns(max_close)
+    # The frame is sorted by symbol, so each symbol is one contiguous run: hand out slices of
+    # it (views, no copy) rather than one materialized frame per symbol on top of the whole.
     out: dict[str, pl.DataFrame] = {}
-    for sym_key, sub_df in df_all.partition_by("symbol", as_dict=True).items():
-        sym_name = str(sym_key[0] if isinstance(sym_key, tuple) else sym_key).upper()
-        out[sym_name] = sub_df.sort("t_ns")
+    offset = 0
+    for sym_name, rows in df_all.group_by("symbol", maintain_order=True).len().iter_rows():
+        out[str(sym_name).upper()] = df_all.slice(offset, rows)
+        offset += rows
     return out
+
+
+def _list_lake_chunks(day_dirs: Sequence[Path]) -> dict[str, list[str]]:
+    """Parquet chunk names of every day directory: one directory read per day, no file stat."""
+    listing: dict[str, list[str]] = {}
+    for day_dir in day_dirs:
+        with os.scandir(day_dir) as entries:
+            listing[day_dir.name] = sorted(e.name for e in entries if e.name.endswith(".parquet"))
+    return listing
+
+
+def _inputs_fingerprint(
+    *,
+    cutoff_iso: str,
+    risk_sha: str,
+    bars_root: Path,
+    max_symbols: int | None,
+    lake_chunks: Mapping[str, Sequence[str]],
+    bear_chunks: Mapping[str, Sequence[str]],
+) -> str:
+    """SHA-256 of everything a per-symbol profile is a function of.
+
+    The chunk listing stands in for the lake content: the pre-wall lake is immutable history
+    written once per day directory, so a changed listing is the signal that it was extended or
+    re-cut. ``--force-rebuild`` covers a chunk rewritten in place under the same name.
+    """
+    blob = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "state_schema_version": BUILD_STATE_SCHEMA_VERSION,
+            "prewall_cutoff_iso": cutoff_iso,
+            "risk_kernel_sha256": risk_sha,
+            "source_lake_root": str(bars_root.resolve()),
+            "max_symbols": max_symbols,
+            "profile_logic_sha256": [
+                hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                for path in (__file__, disc.__file__, conv.__file__, eng.__file__)
+            ],
+            "lake_chunks": {day: list(names) for day, names in sorted(lake_chunks.items())},
+            "bear_chunks": {day: list(names) for day, names in sorted(bear_chunks.items())},
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _build_state_path(output_path: Path) -> Path:
+    return output_path.with_name(f"{output_path.stem}.build-state.json")
+
+
+def _new_build_state(fingerprint: str, cutoff_iso: str) -> dict[str, Any]:
+    return {
+        "schema_version": BUILD_STATE_SCHEMA_VERSION,
+        "inputs_fingerprint": fingerprint,
+        "prewall_cutoff_iso": cutoff_iso,
+        "file_index": {},
+        "bear_per_symbol": None,
+        "profiles": {},
+        "symbols_without_data": [],
+        "audit_playback": {},
+    }
+
+
+def _load_build_state(path: Path, *, fingerprint: str, cutoff_iso: str) -> dict[str, Any]:
+    """Progress saved by an earlier run over the same inputs; a new state for anything else."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    if (
+        isinstance(raw, dict)
+        and raw.get("schema_version") == BUILD_STATE_SCHEMA_VERSION
+        and raw.get("inputs_fingerprint") == fingerprint
+        and raw.get("prewall_cutoff_iso") == cutoff_iso
+        and isinstance(raw.get("file_index"), dict)
+        and isinstance(raw.get("profiles"), dict)
+        and isinstance(raw.get("symbols_without_data"), list)
+        and isinstance(raw.get("audit_playback"), dict)
+        and (raw.get("bear_per_symbol") is None or isinstance(raw.get("bear_per_symbol"), dict))
+    ):
+        return raw
+    return _new_build_state(fingerprint, cutoff_iso)
+
+
+def _stat_symbol(raw: Any) -> str | None:
+    """A footer min/max as a symbol bound, or ``None`` when it is not a normalized symbol."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    if not isinstance(text, str) or not text or text != text.strip().upper():
+        return None
+    return text
+
+
+def _read_chunk_symbol_range(path: Path) -> list[Any]:
+    """``[chunk name, min symbol, max symbol, rows]`` from the parquet footer of one chunk.
+
+    Both bounds are ``None`` when the footer has no statistics for ``symbol`` or they are not
+    in the normalized form profiles are keyed by. Such a chunk is read for every batch, so a
+    missing or odd statistic costs time and never drops bars.
+    """
+    meta = pq.read_metadata(path)
+    column = meta.schema.names.index("symbol")
+    unknown = [path.name, None, None, int(meta.num_rows)]
+    lo: str | None = None
+    hi: str | None = None
+    for group in range(meta.num_row_groups):
+        stats = meta.row_group(group).column(column).statistics
+        if stats is None or not stats.has_min_max:
+            return unknown
+        group_lo, group_hi = _stat_symbol(stats.min), _stat_symbol(stats.max)
+        if group_lo is None or group_hi is None:
+            return unknown
+        lo = group_lo if lo is None else min(lo, group_lo)
+        hi = group_hi if hi is None else max(hi, group_hi)
+    if lo is None or hi is None:
+        return unknown
+    return [path.name, lo, hi, int(meta.num_rows)]
+
+
+def _extend_file_index(
+    state: dict[str, Any],
+    bars_root: Path,
+    lake_chunks: Mapping[str, Sequence[str]],
+    *,
+    out_of_time: Callable[[], bool],
+    checkpoint: Callable[[], None],
+) -> bool:
+    """Index the day directories not indexed yet; ``False`` if the time budget ended first."""
+    index: dict[str, Any] = state["file_index"]
+    pending = [day for day in sorted(lake_chunks) if day not in index]
+    if not pending:
+        return True
+    with ThreadPoolExecutor(max_workers=_INDEX_FOOTER_WORKERS) as pool:
+        for done, day in enumerate(pending):
+            if done and out_of_time():
+                checkpoint()
+                return False
+            paths = [bars_root / day / name for name in lake_chunks[day]]
+            index[day] = list(pool.map(_read_chunk_symbol_range, paths))
+            if (done + 1) % _INDEX_CHECKPOINT_EVERY_DAYS == 0:
+                checkpoint()
+    checkpoint()
+    return True
+
+
+def _select_batch_chunks(
+    bars_root: Path,
+    file_index: Mapping[str, Sequence[Sequence[Any]]],
+    batch_sorted: Sequence[str],
+) -> list[str]:
+    """Paths of the chunks whose symbol range holds at least one symbol of the sorted batch."""
+    paths: list[str] = []
+    for day in sorted(file_index):
+        for name, lo, hi, _rows in file_index[day]:
+            if lo is not None and hi is not None:
+                pos = bisect.bisect_left(batch_sorted, lo)
+                if pos >= len(batch_sorted) or batch_sorted[pos] > hi:
+                    continue
+            paths.append(str(bars_root / day / name))
+    return paths
 
 
 def _compute_symbol_market_metrics(df: pl.DataFrame) -> tuple[int, int, float, float, str]:
@@ -470,8 +686,8 @@ def _evaluate_profile_for_symbol(
     cutoff_iso: str,
     bear_summary: dict[str, Any] | None = None,
     synthetic_session_count: int | None = None,
-) -> dict[str, Any]:
-    """Evaluate causal MTF playback + Empirical-Bayes opportunity profile for one symbol."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Evaluate one symbol: ``(profile, playback)``, the causal MTF playback and its EB profile."""
     session_count, total_bars, dvol_20d, natr_med, max_close_utc = _compute_symbol_market_metrics(
         df
     )
@@ -507,7 +723,7 @@ def _evaluate_profile_for_symbol(
         )
     )
     scarcity_w = float(opp.scarcity_weight)
-    return {
+    profile = {
         "symbol": sym,
         "history_tier": _history_tier(session_count),
         "session_count": session_count,
@@ -543,6 +759,7 @@ def _evaluate_profile_for_symbol(
         "max_bar_close_utc": max_close_utc,
         "bear_2022_2023_crosscheck": bear_summary,
     }
+    return profile, pb
 
 
 def _build_cohort_breakdown(per_symbol_profiles: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
@@ -639,15 +856,13 @@ def _build_lossless_trailing_bucket(
 
 def _build_nvda_audit(
     *,
-    nvda_df: pl.DataFrame,
+    pb: Mapping[str, Any],
     nvda_profile: Mapping[str, Any],
     bear_nvda: Mapping[str, Any] | None,
     per_symbol_profiles: Mapping[str, Mapping[str, Any]],
     cutoff_iso: str,
 ) -> dict[str, Any]:
-    pb = disc.evaluate_symbol_mtf_volume_playback(
-        nvda_df, symbol="NVDA", prewall_cutoff_date=cutoff_iso, fail_closed_postwall=True
-    )
+    """Audit section from the audit symbol's playback ``pb``, as its profile evaluation gave it."""
     pm_events = int(pb["premarket_ignition_events"])
     hit1 = float(pb["ignition_1r_hit_rate"])
     hit2 = float(pb["ignition_2r_hit_rate"])
@@ -896,7 +1111,404 @@ def _build_nvda_audit(
     }
 
 
-def build_persymbol_mtf_playback_manifest(
+def _bear_summary_for_symbol(sym: str, bdf: pl.DataFrame) -> dict[str, Any]:
+    b_sess, b_bars, _b_dv, _b_natr, b_max_utc = _compute_symbol_market_metrics(bdf)
+    b_pb = disc.evaluate_symbol_mtf_volume_playback(
+        bdf, symbol=sym, prewall_cutoff_date="2023-12-31", fail_closed_postwall=True
+    )
+    return {
+        "session_count": b_sess,
+        "total_bars": b_bars,
+        "intervals_available_count": int(b_pb["intervals_available_count"]),
+        "intervals_available_session": float(b_pb["intervals_available_session_median"]),
+        "n_ignition_events": int(b_pb["n_ignition_events"]),
+        "ignition_1r_hit_rate": float(b_pb["ignition_1r_hit_rate"]),
+        "ignition_2r_hit_rate": float(b_pb["ignition_2r_hit_rate"]),
+        "ignition_3r_hit_rate": float(b_pb["ignition_3r_hit_rate"]),
+        "ignition_stop_survival_rate": float(b_pb["ignition_stop_survival_rate"]),
+        "median_ignition_mfe_r": float(b_pb["median_ignition_mfe_r"]),
+        "n_reconcile_events": int(b_pb["n_reconcile_events"]),
+        "reconcile_reversal_hit_rate": float(b_pb["reconcile_reversal_hit_rate"]),
+        "climax_reverse_eod_r": round(float(b_pb["median_reconcile_mfe_r"]) - 0.40, 4)
+        if b_pb["n_reconcile_events"]
+        else 0.0,
+        "max_bar_close_utc": b_max_utc,
+    }
+
+
+def _profile_symbol(
+    sym: str,
+    df: pl.DataFrame,
+    *,
+    cutoff_iso: str,
+    bear_summary: dict[str, Any] | None,
+    synthetic_session_count: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Profile one symbol and refuse it if any bar closes after the pre-wall cutoff."""
+    prof, pb = _evaluate_profile_for_symbol(
+        sym,
+        df,
+        cutoff_iso=cutoff_iso,
+        bear_summary=bear_summary,
+        synthetic_session_count=synthetic_session_count,
+    )
+    bar_close = str(prof["max_bar_close_utc"])
+    if bar_close[:10] > cutoff_iso:
+        raise disc.PreWallViolationError(
+            f"Post-wall bar close {bar_close} > cutoff {cutoff_iso} for {sym}"
+        )
+    return prof, pb
+
+
+def _assemble_manifest_payload(
+    *,
+    now_utc: datetime,
+    cutoff_iso: str,
+    risk_sha: str,
+    source_lake_root: str,
+    bear_crosscheck_root: str,
+    per_symbol_profiles: Mapping[str, dict[str, Any]],
+    bear_per_symbol: Mapping[str, dict[str, Any]],
+    audit_playback: Mapping[str, Any],
+    audit_symbol: str,
+    build_meta: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The published manifest for the profiles at hand; ``build_meta`` says how complete it is."""
+    profiles = {sym: per_symbol_profiles[sym] for sym in sorted(per_symbol_profiles)}
+    bear = {sym: bear_per_symbol[sym] for sym in sorted(bear_per_symbol) if sym in profiles}
+    max_observed_utc = max(str(prof["max_bar_close_utc"]) for prof in profiles.values())
+    if max_observed_utc[:10] > cutoff_iso:
+        raise disc.PreWallViolationError(
+            f"Post-wall bar close {max_observed_utc} > cutoff {cutoff_iso}"
+        )
+    nvda_audit = _build_nvda_audit(
+        pb=audit_playback,
+        nvda_profile=profiles[audit_symbol],
+        bear_nvda=bear.get(audit_symbol),
+        per_symbol_profiles=profiles,
+        cutoff_iso=cutoff_iso,
+    )
+
+    def _bear_mean(key: str) -> float:
+        if not bear:
+            return 0.0
+        return round(float(np.mean([float(v[key]) for v in bear.values()])), 4)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at_utc": now_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "prewall_cutoff_iso": cutoff_iso,
+        "strict_causal_pit": True,
+        "zero_postwall_data": True,
+        "risk_kernel_sha256": risk_sha,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "source_lake_root": source_lake_root,
+        "bear_crosscheck_root": bear_crosscheck_root,
+        **build_meta,
+        "symbol_count": len(profiles),
+        "max_observed_bar_close_utc": max_observed_utc,
+        "cohort_breakdown": _build_cohort_breakdown(profiles),
+        "bear_regime_2022_2023_crosscheck": {
+            "symbol_count": len(bear),
+            "symbols": sorted(bear),
+            "aggregate": {
+                "mean_ignition_1r_hit_rate": _bear_mean("ignition_1r_hit_rate"),
+                "mean_reconcile_reversal_hit_rate": _bear_mean("reconcile_reversal_hit_rate"),
+                "mean_climax_reverse_eod_r": _bear_mean("climax_reverse_eod_r"),
+            },
+            "per_symbol": bear,
+        },
+        "nvda_premarket_early_breakpoint_and_climax_audit": nvda_audit,
+        "per_symbol_profiles": profiles,
+    }
+
+
+@dataclass(frozen=True)
+class PlaybackBuildResult:
+    """Outcome of one builder run.
+
+    ``payload`` is the manifest now at ``output_path`` whenever one is there (just written,
+    already current, or an earlier one this run left in place). ``complete`` is ``False`` when
+    the time budget ended first; ``published`` says whether this run wrote ``output_path``.
+    """
+
+    output_path: Path
+    payload: dict[str, Any]
+    skipped: bool
+    complete: bool
+    published: bool
+    symbols_target_count: int
+    symbols_done_count: int
+
+
+def _build_smoke(
+    *,
+    eff_output: Path,
+    now_utc: datetime,
+    cutoff_iso: str,
+    risk_sha: str,
+    max_symbols: int | None,
+) -> PlaybackBuildResult:
+    main_frames, bear_frames = _build_smoke_symbol_bars(
+        max_symbols=max_symbols, cutoff_iso=cutoff_iso
+    )
+    bear_per_symbol = {
+        sym: _bear_summary_for_symbol(sym, bear_frames[sym]) for sym in sorted(bear_frames)
+    }
+    profiles: dict[str, dict[str, Any]] = {}
+    playbacks: dict[str, dict[str, Any]] = {}
+    for sym in sorted(main_frames):
+        synth_sess = {"BMMX": 25, "IRLA": 3}.get(sym, 700)
+        profiles[sym], playbacks[sym] = _profile_symbol(
+            sym,
+            main_frames[sym],
+            cutoff_iso=cutoff_iso,
+            bear_summary=bear_per_symbol.get(sym),
+            synthetic_session_count=synth_sess,
+        )
+    if not profiles:
+        raise RuntimeError("No per-symbol MTF playback profiles produced")
+    audit_symbol = "NVDA" if "NVDA" in profiles else min(profiles)
+    payload = _assemble_manifest_payload(
+        now_utc=now_utc,
+        cutoff_iso=cutoff_iso,
+        risk_sha=risk_sha,
+        source_lake_root="synthetic://prewall-smoke",
+        bear_crosscheck_root="synthetic://prewall-bear-smoke",
+        per_symbol_profiles=profiles,
+        bear_per_symbol=bear_per_symbol,
+        audit_playback=playbacks[audit_symbol],
+        audit_symbol=audit_symbol,
+        build_meta={
+            "build_complete": True,
+            "symbols_target_count": len(profiles),
+            "symbols_pending_count": 0,
+            "symbols_without_data_count": 0,
+            "max_symbols": max_symbols,
+        },
+    )
+    _atomic_write_json(eff_output, payload)
+    return PlaybackBuildResult(
+        output_path=eff_output,
+        payload=payload,
+        skipped=False,
+        complete=True,
+        published=True,
+        symbols_target_count=len(profiles),
+        symbols_done_count=len(profiles),
+    )
+
+
+def _build_lake(
+    *,
+    root: Path,
+    eff_output: Path,
+    now_utc: datetime,
+    cutoff_iso: str,
+    cutoff_ns: int,
+    risk_sha: str,
+    max_symbols: int | None,
+    time_budget_secs: float,
+    force_rebuild: bool,
+) -> PlaybackBuildResult:
+    started = _monotonic()
+
+    def out_of_time() -> bool:
+        return time_budget_secs > 0 and _monotonic() - started >= time_budget_secs
+
+    bars_root = root / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min"
+    bear_root = root / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min-bear-2022-2023"
+    day_dirs = _list_prewall_day_dirs(bars_root, cutoff_iso)
+    if not day_dirs:
+        raise FileNotFoundError(f"No pre-wall bars-1min day directories found under {bars_root}")
+    bear_days = _list_prewall_day_dirs(bear_root, "2023-12-31")
+    lake_chunks = _list_lake_chunks(day_dirs)
+    fingerprint = _inputs_fingerprint(
+        cutoff_iso=cutoff_iso,
+        risk_sha=risk_sha,
+        bars_root=bars_root,
+        max_symbols=max_symbols,
+        lake_chunks=lake_chunks,
+        bear_chunks=_list_lake_chunks(bear_days),
+    )
+
+    state_path = _build_state_path(eff_output)
+    state = (
+        _new_build_state(fingerprint, cutoff_iso)
+        if force_rebuild
+        else _load_build_state(state_path, fingerprint=fingerprint, cutoff_iso=cutoff_iso)
+    )
+    if force_rebuild:
+        state["force_rebuild_pending"] = True
+    published = _load_valid_published_manifest(eff_output, cutoff_iso=cutoff_iso)
+    if (
+        not state.get("force_rebuild_pending")
+        and published is not None
+        and published.get("inputs_fingerprint") == fingerprint
+        and published.get("build_complete") is True
+        and published.get("max_symbols") == max_symbols
+    ):
+        # Same inputs, same scope, every symbol profiled: nothing to do, whatever its age.
+        count = len(published["per_symbol_profiles"])
+        return PlaybackBuildResult(
+            output_path=eff_output,
+            payload=published,
+            skipped=True,
+            complete=True,
+            published=False,
+            symbols_target_count=int(published.get("symbols_target_count") or count),
+            symbols_done_count=count,
+        )
+
+    def checkpoint() -> None:
+        state["updated_at_utc"] = datetime.now(UTC).isoformat()
+        _atomic_write_json(state_path, state, indent=None)
+
+    targets = _discover_lake_symbols(day_dirs, max_symbols=max_symbols)
+    if not targets:
+        raise RuntimeError(f"No non-crypto symbols discovered under {bars_root}")
+    target_set = set(targets)
+    # Symbols the published manifest already serves are profiled first, so that a manifest
+    # published part-way never covers less than the one it replaces.
+    served = set(published["per_symbol_profiles"]) & target_set if published is not None else set()
+    core = [s for s in CORE_PRIORITY_SYMBOLS if s in target_set]
+    core_set = set(core)
+    order = [
+        *core,
+        *(s for s in targets if s in served and s not in core_set),
+        *(s for s in targets if s not in served and s not in core_set),
+    ]
+
+    profiles: dict[str, dict[str, Any]] = state["profiles"]
+    without_data: list[str] = state["symbols_without_data"]
+    index_done = _extend_file_index(
+        state, bars_root, lake_chunks, out_of_time=out_of_time, checkpoint=checkpoint
+    )
+
+    if index_done and not out_of_time() and state["bear_per_symbol"] is None:
+        bear_syms = [s for s in BEAR_CROSSCHECK_SYMBOLS if s in target_set]
+        bear_frames = (
+            _load_symbol_frames_from_lake(
+                bear_days, bear_syms, cutoff_ns=_cutoff_ns_for_iso("2023-12-31")
+            )
+            if bear_days and bear_syms
+            else {}
+        )
+        state["bear_per_symbol"] = {
+            sym: _bear_summary_for_symbol(sym, bear_frames[sym]) for sym in sorted(bear_frames)
+        }
+        del bear_frames
+        checkpoint()
+    bear_per_symbol: dict[str, dict[str, Any]] = state["bear_per_symbol"] or {}
+
+    def load_and_profile(batch: Sequence[str]) -> None:
+        batch_sorted = sorted(batch)
+        frames = _collect_symbol_frames(
+            _select_batch_chunks(bars_root, state["file_index"], batch_sorted),
+            batch_sorted,
+            cutoff_ns=cutoff_ns,
+        )
+        for i, sym in enumerate(batch):
+            if i and out_of_time():
+                break
+            df = frames.pop(sym, None)
+            if df is None or df.height == 0:
+                without_data.append(sym)
+                continue
+            profiles[sym], pb = _profile_symbol(
+                sym, df, cutoff_iso=cutoff_iso, bear_summary=bear_per_symbol.get(sym)
+            )
+            audit = state["audit_playback"]
+            if sym == "NVDA" or (not audit or ("NVDA" not in audit and sym < min(audit))):
+                state["audit_playback"] = {sym: pb}
+
+    def pending_symbols() -> list[str]:
+        settled = set(without_data)
+        return [s for s in order if s not in profiles and s not in settled]
+
+    if index_done:
+        pending = pending_symbols()
+        for start in range(0, len(pending), LAKE_SYMBOL_BATCH_SIZE):
+            if out_of_time():
+                break
+            load_and_profile(pending[start : start + LAKE_SYMBOL_BATCH_SIZE])
+            checkpoint()
+
+    pending = pending_symbols()
+    complete = index_done and not pending
+    done_targets = {s: profiles[s] for s in order if s in profiles}
+    if complete and not done_targets:
+        raise RuntimeError("No per-symbol MTF playback profiles produced")
+
+    # A complete build always publishes. A partial one publishes only when it serves at least
+    # every symbol the manifest it replaces serves; until then that manifest stays in place.
+    publish = bool(done_targets) and (complete or served <= set(done_targets))
+    if publish:
+        audit_symbol = "NVDA" if "NVDA" in done_targets else min(done_targets)
+        if audit_symbol not in state["audit_playback"]:
+            frames = _collect_symbol_frames(
+                _select_batch_chunks(bars_root, state["file_index"], [audit_symbol]),
+                [audit_symbol],
+                cutoff_ns=cutoff_ns,
+            )
+            _prof, audit_pb = _profile_symbol(
+                audit_symbol,
+                frames[audit_symbol],
+                cutoff_iso=cutoff_iso,
+                bear_summary=bear_per_symbol.get(audit_symbol),
+            )
+            state["audit_playback"] = {audit_symbol: audit_pb}
+            checkpoint()
+        payload = _assemble_manifest_payload(
+            now_utc=now_utc,
+            cutoff_iso=cutoff_iso,
+            risk_sha=risk_sha,
+            source_lake_root=str(bars_root),
+            bear_crosscheck_root=str(bear_root),
+            per_symbol_profiles=done_targets,
+            bear_per_symbol=bear_per_symbol,
+            audit_playback=state["audit_playback"][audit_symbol],
+            audit_symbol=audit_symbol,
+            build_meta={
+                "inputs_fingerprint": fingerprint,
+                "build_complete": complete,
+                "symbols_target_count": len(order),
+                "symbols_pending_count": len(pending),
+                "symbols_without_data_count": len(set(without_data) & target_set),
+                "max_symbols": max_symbols,
+            },
+        )
+        _atomic_write_json(eff_output, payload)
+        if complete and state.pop("force_rebuild_pending", False):
+            checkpoint()
+    else:
+        # Nothing publishable yet: report progress in the manifest's own top-level terms.
+        payload = (
+            published
+            if published is not None
+            else {
+                "schema_version": SCHEMA_VERSION,
+                "prewall_cutoff_iso": cutoff_iso,
+                "strict_causal_pit": True,
+                "zero_postwall_data": True,
+                "risk_kernel_sha256": risk_sha,
+                "symbol_count": 0,
+                "max_observed_bar_close_utc": "",
+            }
+        )
+    return PlaybackBuildResult(
+        output_path=eff_output,
+        payload=payload,
+        skipped=False,
+        complete=complete,
+        published=publish,
+        symbols_target_count=len(order),
+        symbols_done_count=len(done_targets),
+    )
+
+
+def run_persymbol_mtf_playback_build(
     *,
     mode: Literal["lake", "smoke"] = "lake",
     data_root: Path | None = None,
@@ -904,8 +1516,10 @@ def build_persymbol_mtf_playback_manifest(
     max_symbols: int | None = None,
     skip_if_fresh_secs: float = 0.0,
     cutoff_date: str = disc.DISCOVERY_WALL_ISO,
-) -> tuple[Path, dict[str, Any], bool]:
-    """Build or cache-skip the pre-wall per-symbol MTF volume playback quality manifest."""
+    time_budget_secs: float = 0.0,
+    force_rebuild: bool = False,
+) -> PlaybackBuildResult:
+    """Build, resume or cache-skip the pre-wall per-symbol MTF volume playback quality manifest."""
     risk_sha = verify_risk_kernel_sha256()
     cutoff_d = disc.assert_pre_wall_date(cutoff_date)
     cutoff_iso = cutoff_d.isoformat()
@@ -918,160 +1532,76 @@ def build_persymbol_mtf_playback_manifest(
         else (root / "manifests" / DEFAULT_MANIFEST_FILENAME)
     )
     now_utc = datetime.now(UTC)
-    cached = _check_fresh_manifest(
-        eff_output,
-        skip_if_fresh_secs=skip_if_fresh_secs,
-        cutoff_iso=cutoff_iso,
-        now_utc=now_utc,
-    )
-    if cached is not None:
-        return eff_output, cached, True
-
     bars_root = root / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min"
-    bear_root = root / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min-bear-2022-2023"
-
-    if mode == "smoke":
-        main_frames, bear_frames = _build_smoke_symbol_bars(
-            max_symbols=max_symbols, cutoff_iso=cutoff_iso
-        )
-    else:
-        day_dirs = _list_prewall_day_dirs(bars_root, cutoff_iso)
-        if not day_dirs:
-            raise FileNotFoundError(
-                f"No pre-wall bars-1min day directories found under {bars_root}"
-            )
-        target_symbols = _discover_lake_symbols(day_dirs, max_symbols=max_symbols)
-        if not target_symbols:
-            raise RuntimeError(f"No non-crypto symbols discovered under {bars_root}")
-        main_frames = {}
-        batch_size = 24
-        for idx in range(0, len(target_symbols), batch_size):
-            batch = target_symbols[idx : idx + batch_size]
-            main_frames.update(_load_symbol_frames_from_lake(day_dirs, batch, cutoff_ns=cutoff_ns))
-        bear_days = _list_prewall_day_dirs(bear_root, "2023-12-31")
-        bear_syms = [s for s in BEAR_CROSSCHECK_SYMBOLS if s in main_frames]
-        bear_cutoff_ns = _cutoff_ns_for_iso("2023-12-31")
-        bear_frames = (
-            _load_symbol_frames_from_lake(bear_days, bear_syms, cutoff_ns=bear_cutoff_ns)
-            if bear_days and bear_syms
-            else {}
-        )
-
-    bear_per_symbol: dict[str, dict[str, Any]] = {}
-    for sym in sorted(bear_frames):
-        bdf = bear_frames[sym]
-        b_sess, b_bars, _b_dv, _b_natr, b_max_utc = _compute_symbol_market_metrics(bdf)
-        b_pb = disc.evaluate_symbol_mtf_volume_playback(
-            bdf, symbol=sym, prewall_cutoff_date="2023-12-31", fail_closed_postwall=True
-        )
-        bear_per_symbol[sym] = {
-            "session_count": b_sess,
-            "total_bars": b_bars,
-            "intervals_available_count": int(b_pb["intervals_available_count"]),
-            "intervals_available_session": float(b_pb["intervals_available_session_median"]),
-            "n_ignition_events": int(b_pb["n_ignition_events"]),
-            "ignition_1r_hit_rate": float(b_pb["ignition_1r_hit_rate"]),
-            "ignition_2r_hit_rate": float(b_pb["ignition_2r_hit_rate"]),
-            "ignition_3r_hit_rate": float(b_pb["ignition_3r_hit_rate"]),
-            "ignition_stop_survival_rate": float(b_pb["ignition_stop_survival_rate"]),
-            "median_ignition_mfe_r": float(b_pb["median_ignition_mfe_r"]),
-            "n_reconcile_events": int(b_pb["n_reconcile_events"]),
-            "reconcile_reversal_hit_rate": float(b_pb["reconcile_reversal_hit_rate"]),
-            "climax_reverse_eod_r": round(float(b_pb["median_reconcile_mfe_r"]) - 0.40, 4)
-            if b_pb["n_reconcile_events"]
-            else 0.0,
-            "max_bar_close_utc": b_max_utc,
-        }
-
-    per_symbol_profiles: dict[str, dict[str, Any]] = {}
-    max_observed_utc = ""
-    for sym in sorted(main_frames):
-        synth_sess = None
-        if mode == "smoke":
-            if sym == "BMMX":
-                synth_sess = 25
-            elif sym == "IRLA":
-                synth_sess = 3
-            else:
-                synth_sess = 700
-        prof = _evaluate_profile_for_symbol(
-            sym,
-            main_frames[sym],
+    # With the lake mounted, compare its fingerprint even when the publication is recent:
+    # a rebuild may have kept the last complete publication while saving new work.
+    cached = (
+        None
+        if force_rebuild or (mode == "lake" and bars_root.is_dir())
+        else _check_fresh_manifest(
+            eff_output,
+            skip_if_fresh_secs=skip_if_fresh_secs,
             cutoff_iso=cutoff_iso,
-            bear_summary=bear_per_symbol.get(sym),
-            synthetic_session_count=synth_sess,
+            now_utc=now_utc,
         )
-        bar_close = str(prof["max_bar_close_utc"])
-        if bar_close[:10] > cutoff_iso:
-            raise disc.PreWallViolationError(
-                f"Post-wall bar close {bar_close} > cutoff {cutoff_iso} for {sym}"
-            )
-        if bar_close > max_observed_utc:
-            max_observed_utc = bar_close
-        per_symbol_profiles[sym] = prof
-
-    if not per_symbol_profiles:
-        raise RuntimeError("No per-symbol MTF playback profiles produced")
-
-    nvda_key = "NVDA" if "NVDA" in main_frames else next(iter(sorted(main_frames)))
-    nvda_audit = _build_nvda_audit(
-        nvda_df=main_frames[nvda_key],
-        nvda_profile=per_symbol_profiles[nvda_key],
-        bear_nvda=bear_per_symbol.get(nvda_key),
-        per_symbol_profiles=per_symbol_profiles,
+    )
+    if (
+        cached is not None
+        and cached.get("source_lake_root")
+        == ("synthetic://prewall-smoke" if mode == "smoke" else str(bars_root))
+        and cached.get("max_symbols") == max_symbols
+        and cached.get("prewall_cutoff_iso") == cutoff_iso
+    ):
+        count = len(cached["per_symbol_profiles"])
+        return PlaybackBuildResult(
+            output_path=eff_output,
+            payload=cached,
+            skipped=True,
+            complete=True,
+            published=False,
+            symbols_target_count=int(cached.get("symbols_target_count") or count),
+            symbols_done_count=count,
+        )
+    if mode == "smoke":
+        return _build_smoke(
+            eff_output=eff_output,
+            now_utc=now_utc,
+            cutoff_iso=cutoff_iso,
+            risk_sha=risk_sha,
+            max_symbols=max_symbols,
+        )
+    return _build_lake(
+        root=root,
+        eff_output=eff_output,
+        now_utc=now_utc,
         cutoff_iso=cutoff_iso,
+        cutoff_ns=cutoff_ns,
+        risk_sha=risk_sha,
+        max_symbols=max_symbols,
+        time_budget_secs=time_budget_secs,
+        force_rebuild=force_rebuild,
     )
 
-    bear_agg = {
-        "mean_ignition_1r_hit_rate": round(
-            float(np.mean([float(v["ignition_1r_hit_rate"]) for v in bear_per_symbol.values()])),
-            4,
-        )
-        if bear_per_symbol
-        else 0.0,
-        "mean_reconcile_reversal_hit_rate": round(
-            float(
-                np.mean([float(v["reconcile_reversal_hit_rate"]) for v in bear_per_symbol.values()])
-            ),
-            4,
-        )
-        if bear_per_symbol
-        else 0.0,
-        "mean_climax_reverse_eod_r": round(
-            float(np.mean([float(v["climax_reverse_eod_r"]) for v in bear_per_symbol.values()])),
-            4,
-        )
-        if bear_per_symbol
-        else 0.0,
-    }
 
-    payload: dict[str, Any] = {
-        "schema_version": SCHEMA_VERSION,
-        "generated_at_utc": now_utc.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-        "prewall_cutoff_iso": cutoff_iso,
-        "strict_causal_pit": True,
-        "zero_postwall_data": True,
-        "risk_kernel_sha256": risk_sha,
-        "paper_only": True,
-        "live_execution_enabled": False,
-        "source_lake_root": str(bars_root) if mode == "lake" else "synthetic://prewall-smoke",
-        "bear_crosscheck_root": str(bear_root)
-        if mode == "lake"
-        else "synthetic://prewall-bear-smoke",
-        "symbol_count": len(per_symbol_profiles),
-        "max_observed_bar_close_utc": max_observed_utc,
-        "cohort_breakdown": _build_cohort_breakdown(per_symbol_profiles),
-        "bear_regime_2022_2023_crosscheck": {
-            "symbol_count": len(bear_per_symbol),
-            "symbols": sorted(bear_per_symbol),
-            "aggregate": bear_agg,
-            "per_symbol": bear_per_symbol,
-        },
-        "nvda_premarket_early_breakpoint_and_climax_audit": nvda_audit,
-        "per_symbol_profiles": per_symbol_profiles,
-    }
-    _atomic_write_json(eff_output, payload)
-    return eff_output, payload, False
+def build_persymbol_mtf_playback_manifest(
+    *,
+    mode: Literal["lake", "smoke"] = "lake",
+    data_root: Path | None = None,
+    output_path: Path | None = None,
+    max_symbols: int | None = None,
+    skip_if_fresh_secs: float = 0.0,
+    cutoff_date: str = disc.DISCOVERY_WALL_ISO,
+) -> tuple[Path, dict[str, Any], bool]:
+    """Build or cache-skip the manifest: ``(output_path, payload, skipped)``, run to completion."""
+    result = run_persymbol_mtf_playback_build(
+        mode=mode,
+        data_root=data_root,
+        output_path=output_path,
+        max_symbols=max_symbols,
+        skip_if_fresh_secs=skip_if_fresh_secs,
+        cutoff_date=cutoff_date,
+    )
+    return result.output_path, result.payload, result.skipped
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -1086,37 +1616,58 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-symbols", type=int, default=None)
     parser.add_argument("--skip-if-fresh-secs", type=float, default=0.0)
     parser.add_argument("--cutoff-date", default=disc.DISCOVERY_WALL_ISO)
+    parser.add_argument(
+        "--time-budget-secs",
+        type=float,
+        default=0.0,
+        help=(
+            "Lake mode: stop starting new symbol batches after this many seconds, save "
+            f"progress and exit {EXIT_PARTIAL}; 0 runs to completion."
+        ),
+    )
+    parser.add_argument(
+        "--force-rebuild",
+        action="store_true",
+        help="Ignore the published manifest and the saved build state; profile every symbol.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    out_path, payload, skipped = build_persymbol_mtf_playback_manifest(
+    result = run_persymbol_mtf_playback_build(
         mode=args.mode,
         data_root=args.data_root,
         output_path=args.output_path,
         max_symbols=args.max_symbols,
         skip_if_fresh_secs=args.skip_if_fresh_secs,
         cutoff_date=args.cutoff_date,
+        time_budget_secs=args.time_budget_secs,
+        force_rebuild=args.force_rebuild,
     )
+    payload = result.payload
     print(
         json.dumps(
             {
                 "schema_version": payload["schema_version"],
                 "mode": args.mode,
-                "skipped_fresh": skipped,
+                "skipped_fresh": result.skipped,
+                "build_complete": result.complete,
+                "published": result.published,
+                "symbols_done_count": result.symbols_done_count,
+                "symbols_target_count": result.symbols_target_count,
                 "prewall_cutoff_iso": payload["prewall_cutoff_iso"],
                 "strict_causal_pit": payload["strict_causal_pit"],
                 "zero_postwall_data": payload["zero_postwall_data"],
                 "symbol_count": payload["symbol_count"],
                 "max_observed_bar_close_utc": payload["max_observed_bar_close_utc"],
                 "risk_kernel_sha256": payload["risk_kernel_sha256"],
-                "output_path": str(out_path),
+                "output_path": str(result.output_path),
             },
             indent=2,
         )
     )
-    return 0
+    return 0 if result.complete else EXIT_PARTIAL
 
 
 if __name__ == "__main__":
