@@ -1966,8 +1966,12 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
     )
     par_calls = _pop_agy_calls()
     assert len(par_calls) == 2
-    prompts = sorted(str(c["argv"][-1]) for c in par_calls)  # type: ignore[index]
-    assert prompts == ["-p=- Check task 1", "-p=Check task 2"]
+    prompts: list[str] = []
+    for call in par_calls:
+        argv = call["argv"]
+        assert isinstance(argv, list) and argv
+        prompts.append(str(argv[-1]))
+    assert sorted(prompts) == ["-p=- Check task 1", "-p=Check task 2"]
 
     # agy-plugin-validate and agy-acp pass exact upstream flags.
     subprocess.run(  # noqa: S603
