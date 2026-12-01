@@ -49,7 +49,11 @@ from tier0_sota import conviction
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
-from tier0_sota.live.compounding_feedback import evaluate_symbol_feedback_gate
+from tier0_sota.live.compounding_feedback import (
+    atomic_write_json,
+    evaluate_symbol_feedback_gate,
+    read_json_retry,
+)
 
 __all__ = [
     "ALPACA_LANE_PROFILES",
@@ -118,6 +122,7 @@ __all__ = [
     "is_live_auto_leverage_high_confidence_enabled",
     "is_live_dynamic_confidence_sizing_enabled",
     "is_live_micro_1share_enabled",
+    "is_prewall_paper_only_signal",
     "resolve_dynamic_confidence_sizing",
     "resolve_effective_rpm_governor",
     "resolve_live_confidence_bounds",
@@ -1219,10 +1224,7 @@ def _duckdb_filename(account: str) -> str:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    atomic_write_json(path, payload)
 
 
 class CrossLaneSymbolLock:
@@ -3156,7 +3158,7 @@ def _paper_scanner_rows(
     rank_raw: Any = embedded_rank
     from_separate_file = False
     if rank_raw is None and rank_path is not None and rank_path.is_file():
-        rank_raw = json.loads(rank_path.read_text(encoding="utf-8"))
+        rank_raw = read_json_retry(rank_path)
         from_separate_file = True
     if rank_raw is None:
         return rows
@@ -3750,6 +3752,17 @@ def _synthesize_opportunity_signal(
     )
 
 
+def is_prewall_paper_only_signal(signal: conviction.ConvictionSignalInput) -> bool:
+    """Whether ``signal`` may authorize paper leverage: pre-wall PIT evidence, paper-only.
+
+    A signal built from live post-wall bars (``enforce_prewall=False``) is an observation, not
+    research evidence. ``resolve_lane_entry_plan`` refuses one that is passed to it;
+    ``route_situations`` keeps such an observation away from the planner, and the supervisor
+    does not attach one to a paper row.
+    """
+    return bool(signal.enforce_prewall and signal.paper_only and not signal.live_execution_enabled)
+
+
 def resolve_lane_entry_plan(
     lanes: dict[str, AlpacaPaperLane],
     *,
@@ -3763,6 +3776,7 @@ def resolve_lane_entry_plan(
     signal: conviction.ConvictionSignalInput | None = None,
     opportunity: conviction.SymbolOpportunityConfidence | None = None,
     early_second_signal: conviction.EarlySecondBreakingPointSignal | None = None,
+    rule612_boundary_observed: bool = False,
     leverage_ceiling: Decimal | None = None,
     ibkr: IbkrPaperAdapter | None = None,
     ibkr_ready: bool = False,
@@ -3781,6 +3795,8 @@ def resolve_lane_entry_plan(
 
     market_rows is keyed by instrument: a proxy must have its own price and calibration.
     Only a validated research signal authorizes leverage; ordinary entries keep lane sizing.
+    ``rule612_boundary_observed`` can only restrict: it caps the plan like a Rule-612 crossing
+    on ``early_second_signal`` does, for a crossing seen outside pre-wall evidence.
     """
     if (
         os.environ.get("LIVE_EXECUTION_ENABLED", "false").lower() != "false"
@@ -3865,7 +3881,7 @@ def resolve_lane_entry_plan(
         )
     )
     if signal is not None:
-        if not signal.enforce_prewall or signal.live_execution_enabled or not signal.paper_only:
+        if not is_prewall_paper_only_signal(signal):
             raise PermissionError("Paper leverage requires a pre-wall paper-only conviction signal")
         if (signal.symbol, signal.side, signal.session) != (source, side, session):
             raise ValueError("Conviction signal does not match requested symbol, side and session")
@@ -4182,8 +4198,11 @@ def resolve_lane_entry_plan(
             and "liquidity_quality" not in qual_row
         ):
             qual_row["liquidity_quality"] = early_second_signal.liquidity_quality
-        if early_second_signal.rule612_boundary_crossed:
-            qual_row["rule612_boundary_crossed"] = True
+    rule612_crossed = rule612_boundary_observed or (
+        early_second_signal is not None and early_second_signal.rule612_boundary_crossed
+    )
+    if rule612_crossed:
+        qual_row["rule612_boundary_crossed"] = True
     explicit_quality_present = any(
         qual_row.get(k) is not None
         for k in (
@@ -4222,7 +4241,7 @@ def resolve_lane_entry_plan(
     if opportunity is not None and (
         opportunity.dilution_risk_flag
         or opportunity.fundamental_score < Decimal("35")
-        or (early_second_signal is not None and early_second_signal.rule612_boundary_crossed)
+        or rule612_crossed
     ):
         qty = min(qty, 1)
         if dec_qual_tier is None:
@@ -6467,8 +6486,14 @@ class PaperFarmCoordinator:
                 else PrePlannedCatalystFactorV1.model_validate(item_cf_raw)
             )
         signal = None
+        raw: conviction.ConvictionSignalInput | None = None
         if item.get("conviction_signal") is not None:
             raw = conviction.ConvictionSignalInput.model_validate(item["conviction_signal"])
+            if not raw.enforce_prewall:
+                # Observed on live post-wall bars: not research evidence, so it authorizes
+                # nothing and the row is planned as if it carried no signal at all.
+                raw = None
+        if raw is not None:
             requested = "SHORT" if target != source else side
             if raw.symbol != source or raw.side != requested:
                 return None
@@ -6566,22 +6591,35 @@ class PaperFarmCoordinator:
             if (item_cf is not None and (signal is None or item_cf.known_at_ns <= signal.as_of_ns))
             else (signal.catalyst_factor if signal is not None else None)
         )
-        raw_early_sig = item.get("early_second_signal") or (market_rows.get(target) or {}).get(
-            "early_second_signal"
-        )
-        early_sig: conviction.EarlySecondBreakingPointSignal | None = None
-        if isinstance(raw_early_sig, conviction.EarlySecondBreakingPointSignal):
-            if (raw_early_sig.symbol, raw_early_sig.side, raw_early_sig.session) == (
-                target,
-                side,
-                session,
+        # The supervisor enriches rows from the live MTF buffer with enforce_prewall=False. That
+        # bundle is an observation of post-wall bars: neither its signal nor the opportunity
+        # confidence derived from it (which carries no provenance of its own) may size or lever
+        # a paper entry, so such a row is planned from its own pre-wall evidence. The one thing
+        # an observation may do is restrict: a Rule-612 crossing still caps the plan.
+        raw_early_sig: Any = None
+        raw_opp: Any = None
+        rule612_observed = False
+        for evidence_row in (item, market_rows.get(target) or {}):
+            row_sig = evidence_row.get("early_second_signal")
+            if row_sig and isinstance(row_sig, Mapping):
+                row_sig = conviction.EarlySecondBreakingPointSignal.model_validate(row_sig)
+            if (
+                isinstance(row_sig, conviction.EarlySecondBreakingPointSignal)
+                and not row_sig.enforce_prewall
             ):
-                early_sig = raw_early_sig
-        elif isinstance(raw_early_sig, Mapping):
-            parsed_es = conviction.EarlySecondBreakingPointSignal.model_validate(raw_early_sig)
-            if (parsed_es.symbol, parsed_es.side, parsed_es.session) == (target, side, session):
-                early_sig = parsed_es
-        raw_opp = item.get("opportunity") or (market_rows.get(target) or {}).get("opportunity")
+                rule612_observed = rule612_observed or (
+                    row_sig.symbol == target and row_sig.rule612_boundary_crossed
+                )
+                continue
+            raw_early_sig = raw_early_sig or row_sig
+            raw_opp = raw_opp or evidence_row.get("opportunity")
+        early_sig: conviction.EarlySecondBreakingPointSignal | None = (
+            raw_early_sig
+            if isinstance(raw_early_sig, conviction.EarlySecondBreakingPointSignal)
+            and (raw_early_sig.symbol, raw_early_sig.side, raw_early_sig.session)
+            == (target, side, session)
+            else None
+        )
         opp_conf: conviction.SymbolOpportunityConfidence | None = (
             raw_opp
             if isinstance(raw_opp, conviction.SymbolOpportunityConfidence)
@@ -6599,6 +6637,7 @@ class PaperFarmCoordinator:
             signal=signal,
             opportunity=opp_conf if opp_conf is not None else opportunity,
             early_second_signal=early_sig,
+            rule612_boundary_observed=rule612_observed,
             leverage_ceiling=_to_finite_decimal(
                 item["conviction_leverage_ceiling"], "conviction_leverage_ceiling"
             )

@@ -9,10 +9,8 @@ and `BE+fee` recommendations.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-import os
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -32,6 +30,7 @@ from tier0_sota.engine import (
     run_nautilus_catalog_backtest_node,
     run_nautilus_signal_backtest,
 )
+from tier0_sota.live.compounding_feedback import atomic_write_json
 from tier0_sota.live.paper_farm import open_bounded_duckdb
 
 TCA_PARITY_MANIFEST_SCHEMA: Final[str] = "tier0.tca-parity-reconciliation-manifest.v1"
@@ -391,10 +390,7 @@ def _replay_symbol_in_nautilus(
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write_json(path, payload, sort_keys=True)
 
 
 def _build_calibration_manifest_payload(
