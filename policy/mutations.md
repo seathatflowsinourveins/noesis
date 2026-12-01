@@ -34,6 +34,8 @@ The views split on LF only. `just` 1.59.0 keeps a lone CR inside its line: measu
 
 Limit: the views are line level. Inside a multi-line string, a content line that looks like a comment, an attribute, a header or a blank line is treated as one. Adding such a string changes J1; the base justfile has no top-level multi-line string.
 
+A comment or blank line between an attribute line and its recipe header is not a benign edit (review finding `bypass-min-1`). J2 collects attribute lines across comments and blank lines, so the gate accepts such a line between `[unix]` and `live-up` as free. `just` 1.59.0 rejects that justfile with `error: extraneous attribute`, measured by the review's bypass lens with `just --dump` on the edited file. The accepted edit therefore cannot yield a working launcher: no recipe of that justfile runs, `just live-up` included. The installed systemd unit does not read the justfile. The gate does not check that the justfile parses.
+
 ## Review regression inputs
 
 Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -q`. The policy-gate workflow runs both against the base checkout before it evaluates the head. `policy/tests` is outside `testpaths`, so the required pytest jobs, which have no OPA, never collect it. A missing jq or OPA fails the module; nothing is skipped. The real-file tests pass text through the workflow's jq filter and run the workflow's own guard and deny commands, read from its script. Each denied case asserts its complete denial list.
@@ -63,6 +65,7 @@ Every case that edits launch text starts from `policy/testdata/launch/`, a byte-
 | Snapshot | Unit sibling or drop-in path, including one with a new line | Denied | `test_live_unit_sibling` |
 | Snapshot | Head manifest that is not JSON | Denied | `test_unparseable_head_manifest` |
 | Snapshot | Unchanged head against a newer launcher or newer cap | Denied as stale | `test_event_base_moved`, `test_value_only_stale_branch` |
+| Snapshot | Head behind a new top-level line on main: unchanged (stale), or with its own live-up change (J1 and J2); updated branch accepted | Denied | `test_behind_a_top_level_line` |
 | Snapshot | Base hole missing, duplicated or ill-typed; base `Description=` missing, repeated, or continued directly or through a comment | Denied | `test_unusable_base_hole`, `test_unusable_base_stage_line` |
 
 ## Comparison with the Python stage contract
@@ -86,6 +89,17 @@ An external replay joined the 206 rows of the Python mutation table by fixture, 
 
 The Python unit `operator comment` row places a comment before the service section. The policy denies it like every other unit line outside the eight holes; `test_protected_text` holds the real-file case.
 
+## Branches behind main
+
+The stale rule compares each surface as a whole, J1 included. Once main gains a line outside the justfile's recipe bodies, even one live-up never reads, such as a new variable or alias, every open pull request whose branch lacks that line is denied until the branch is updated (review finding W4):
+
+- A pull request that left the justfile's two views unchanged, including one that touches no launch file, gets `live_up: branch is behind main's launcher; update the branch`.
+- One that changed them gets the J1 denial, because its head lacks main's new line.
+
+Skipping the stale rule would not help: the head still lacks main's new line, so the J1 denial would fire instead.
+
+`pr-auto-update.yml` clears the denial when `secrets.PR_AUTO_UPDATE_TOKEN` is configured. On each push to main it updates every open, non-draft, same-repository pull request that GitHub reports as mergeable and behind, and the resulting `synchronize` event runs the gate again. Without the token, and for a draft, fork or conflicting pull request, someone must update the branch.
+
 ## Outside this check
 
 - The release tree, `scripts/live_release.sh` (which both launchers run before the launch) and the rest of the production checkout are code the launch runs but this check does not compare.
@@ -97,8 +111,8 @@ The Python unit `operator comment` row places a comment before the service secti
 - Verify the producer, base and exact head or merge SHA on GitHub for fork PRs, synchronized heads and benign and violating edits. A dedicated GitHub App or organization-required workflow can distinguish the trusted producer from a same-named PR job.
 - Cover retargeting. The current trigger omits `edited`, so changing the base branch can leave the target without a fresh result. Include merge-group evaluation if the repository uses a merge queue.
 - Enforcing this comparison would create a standing approval step for legitimate launcher restructures. The owner decides whether to adopt that process and how to authorize a new template.
-- J1 widens that step to every top-level justfile line. Of the last 20 merged PRs that touched the justfile, 3 changed a top-level line (measured for this round, outside the repository). A branch behind such a change on main shows the stale message until it is updated.
+- J1 widens that step to every top-level justfile line. Of the last 20 merged PRs that touched the justfile, 3 changed a top-level line (measured for this round, outside the repository). Each such change also marks every open branch as behind (see Branches behind main). A required check would need the update token, or would judge each surface the pull request did not change by the base's own text.
 - Coordinate any required producer with the ruleset snapshot and offline governance pins. The current check is advisory.
 - The workflow tests the base checkout's policy only. A PR that edits `policy/` is tested by its own run only after it merges, or locally.
 - The runner's jq is the image's package (1.7.1 on ubuntu-24.04), not a pinned tool. Pin jq before the result is required.
-- `tests/test_github_landing_governance.py` pins each action's full reference, so an action update changes that pin in the same PR.
+- `tests/test_github_landing_governance.py` checks each action's owner/action and a 40-hex commit SHA, and requires the uv and mise-action versions to equal those of `ci.yml`'s own setup steps. A Dependabot SHA bump or a lockstep toolchain bump therefore needs no edit to it.

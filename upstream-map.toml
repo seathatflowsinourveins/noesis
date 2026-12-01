@@ -206,14 +206,14 @@ why = "Exercise the policy against consistent states and individual violations"
 [files."policy/input.jq"]
 how = "integrate"
 upstream = "jqlang/jq"
-feature = "Extract the Unix live-up recipe and build a single JSON policy input from Git blobs"
+feature = "Split the justfile into its top-level lines and every live-up recipe, and build a single JSON policy input from Git blobs"
 why = "Inspect proposed launch data without evaluating PR code"
 
 [files.".github/workflows/policy-gate.yml"]
 how = "integrate"
 upstream = "jdx/mise-action"
-secondary_upstreams = ["actions/checkout", "step-security/harden-runner", "open-policy-agent/opa"]
-feature = "Read-only advisory policy check on pull_request_target"
+secondary_upstreams = ["actions/checkout", "step-security/harden-runner", "astral-sh/setup-uv", "open-policy-agent/opa"]
+feature = "Read-only advisory policy check on pull_request_target; tests the base policy with OPA and pytest (uv) before it judges the head"
 why = "Keep policy and input extraction anchored to the base commit"
 
 [files."src/tier0_sota/risk.py"]

@@ -387,6 +387,17 @@ def test_event_base_moved(key: str, tmp_path: Path) -> None:
     assert evaluate(tmp_path, base, FILES, previous=FILES) == [BEHIND.format(surface)]
 
 
+def test_behind_a_top_level_line(tmp_path: Path) -> None:
+    # Main gains a variable live-up never reads; open branches lack it until updated.
+    base = FILES | {"justfile": FILES["justfile"].replace(SETTINGS, SETTINGS + 'x := "1"\n')}
+    assert evaluate(tmp_path, base, FILES, previous=FILES) == [BEHIND.format("live_up")]
+    head = FILES | {"justfile": FILES["justfile"].replace("--supervise-live", "--observe")}
+    expected = [TOP_LEVEL, JUST_DIFFERENT]
+    assert evaluate(tmp_path, base, head, previous=FILES, paths=("justfile",)) == expected
+    # An updated branch merges main, so main is its merge base too.
+    assert evaluate(tmp_path, base, base, previous=base) == []
+
+
 def test_unusable_base_hole(key: str, form: str, tmp_path: Path) -> None:
     name = SIZING[0]
     word = name + "=" + json.loads(FILES["manifest"])["launch_flags"][name]
