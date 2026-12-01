@@ -57,6 +57,36 @@ Every future session, worktree, and peer runtime operates on **five consolidated
 
 ---
 
+## Native worker launch on Noesis WSL
+
+In an Orca shell, use the CLI supplied for that session. On a standalone WSL terminal use `orca-ide`. First check which agent IDs the execution host offers. The Noesis WSL host currently exposes `antigravity`, `claude`, `claude-agent-teams`, `codex`, `omp`, `opencode`, and `pi`. Gemini CLI also runs directly through `just review-gemini`.
+
+```bash
+"$ORCA_CLI_COMMAND" agent installed --json
+"$ORCA_CLI_COMMAND" agent hooks status --json
+"$ORCA_CLI_COMMAND" skills get orchestration
+"$ORCA_CLI_COMMAND" orchestration worker-start --spec-file task.md --agent codex --worktree new-child --setup run --json
+```
+
+Run the last command from the coordinator's Orca session. Use the agent ID for the intended runtime and let it select its configured model. Orca owns worktree creation, setup readiness and task delivery. Use `--task <id>` to start a previously created task or `--spec-file` to create one. For parallel tasks follow the installed orchestration guide's `references/parallel-start.md`. For a one-way handoff use `worktree create --agent <id> --prompt <text>`. Use `reference add <url> --worktree <selector>` to attach a PR.
+
+With `wait-for-setup`, Orca waits for the locked uv installation and import checks in `orca.yaml` before delivering the task. On WSL, `just` selects the same isolated environment for its recipes and their children. A new child worktree gets its own environment even if it inherits the parent’s managed cache path. Use `just --command` to run a native CLI with the worktree environment.
+
+```bash
+just --command uv run --no-sync python -c 'import sys, tier0_sota; print(sys.prefix, tier0_sota.__file__)'
+```
+
+### Codex speed and OMC/OMX
+
+Trusted worktrees default to **Standard** speed for Codex and its generated agents. Model choice and reasoning effort are independent of speed. Use `omx exec` for a single OMX task, `omx team` for an OMX team in tmux, and `omc interop` for the Claude Code and Codex split-pane session. Check routing with `omc doctor --team-routing --json` and installation health with `omx doctor`.
+
+When a task explicitly calls for lower latency and the selected model and account support the tier, enable the matching control for that invocation only. Each command below runs a separate read-only task. [Codex configuration reference](https://developers.openai.com/codex/config-reference/) · [Speed and availability](https://learn.chatgpt.com/docs/agent-configuration/speed)
+
+```bash
+codex exec --enable fast_mode -c 'service_tier="fast"' --sandbox read-only -- "<time-sensitive task>"
+codex exec --enable ultrafast_mode -c 'service_tier="ultrafast"' --sandbox read-only -- "<time-sensitive task>"
+```
+
 ## 5. Upstream Verification Commands
 
 ```bash
@@ -81,25 +111,18 @@ just stack-sync                                # git-spice 0.33.0 repo sync (ref
 just stack-restack                             # git-spice 0.33.0 branch restack (refuses prod Z:\noesis)
 just stack-submit                              # git-spice 0.33.0 stacked-PR submit (refuses prod Z:\noesis)
 just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest (`tier0-multi-runtime-convergence.service` refreshes both `multi_runtime_convergence_manifest.json` & `sota_multi_runtime_tracking_manifest.json --strict` on its 2h timer)
-just omx-exec "<prompt>" high                  # non-bypass OMX Codex gpt-6.2-astra priority fast_mode execution
+just omx-exec "<prompt>" high                  # OMX runs gpt-6.2-astra at normal speed
 just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
 just pr-review-full                            # 6-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
 just orca-fleet-status                         # read-only Orca 1.4.281 fleet status (worktrees, runs, workers, automations, accounts)
-just orca-spawn <name> <agent> "<prompt>"      # spawn isolated Orca worktree + agent via orca.yaml (wait-for-setup, /mnt/z/workspaces)
-just orca-pr-link <url> [worktree]             # attach PR/issue URL to an Orca worktree (`orca reference add`)
-just orca-run-create "<objective>"              # create a local Orca orchestration Run (`--environment local`)
-just orca-worker-start <run> <task> <agent> "<spec>"  # start a supervised Orca worker inside a Run & Task
-just codex-ultrafast "<prompt>" xhigh             # native service_tier="ultrafast" + features.ultrafast_mode=true on gpt-6.2-astra
-just codex-parallel-ultrafast "<spec_dir>" high 4 read-only  # headless Linux/WSL Bash max-parallel Ultrafast Codex fan-out
-just orca-codex-parallel "<objective>" "<spec_dir>" gpt-6.2-astra xhigh 4 new-top-level  # Orca-hosted max-parallel Codex fan-out (requires ORCA_TERMINAL_HANDLE or explicit from_handle; OMX plugin + 46 repo skills)
 just omx-team 4:executor "<task>"              # OMX 0.22.29 parallel team launcher (tmux)
 just omc-interop                               # OMC 5.8.9 + OMX split-pane tmux interop
-just sota-frameworks-audit                     # Orca, Codex Ultrafast, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
+just sota-frameworks-audit                     # Orca, Codex speed defaults, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
 just review-codex /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
-just open-agy-wsl                              # launch WSL2 Linux AGY Desktop alongside Windows `just open-agy`
-just open-orca-wsl                             # launch isolated WSLg Orca IDE GUI (~/.config/orca-wsl-gui) paired to :6768
+just open-agy-wsl                              # open the current worktree in WSLg Antigravity Desktop
+just open-orca-wsl                             # run the WSLg client in this terminal using its isolated profile
 prek run --all-files                           # upstream pre-commit hooks
 uv run --no-sync python scripts/sync_manifest.py --check
 pwsh -NoProfile -File scripts/check.ps1        # WSL2: bash scripts/check.sh
