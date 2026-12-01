@@ -1,4 +1,4 @@
-"""Unit and integration tests for ADR-0040 M4 catalyst coordination across auto-entry,
+"""Unit and integration tests for ADR-0043 M4 catalyst coordination across auto-entry,
 two-stage Long/Short auto-leverage, lossless trailing, scanner, paper farm, and execution.
 """
 

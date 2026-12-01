@@ -1,4 +1,4 @@
-"""Comprehensive deterministic & property tests for ADR-0040 Milestone M2."""
+"""Comprehensive deterministic & property tests for ADR-0043 Milestone M2."""
 
 from __future__ import annotations
 

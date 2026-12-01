@@ -49,7 +49,7 @@ R2_RUBRIC_CRITERIA: dict[str, float] = {
     "pit_prewall_provenance": 0.10,
     "lwc_v5_and_plugin_contract": 0.10,
     "observability_prometheus_grafana": 0.10,
-    "zensical_adr0040_mermaid": 0.05,
+    "zensical_adr0043_mermaid": 0.05,
     "headless_runtime_health": 0.10,
 }
 
@@ -218,8 +218,8 @@ def _score_observability(
 
 def _score_zensical_adr(zensical_html: str) -> tuple[int, list[str]]:
     lowered = zensical_html.lower()
-    if "adr-0040" not in lowered:
-        return 2, ["Zensical HTML missing ADR-0040 reference"]
+    if "adr-0043" not in lowered:
+        return 2, ["Zensical HTML missing ADR-0043 reference"]
     if "catalyst" not in lowered:
         return 4, ["Zensical HTML missing catalyst schedule content"]
     if "mermaid" not in lowered and "<svg" not in lowered:
@@ -281,7 +281,7 @@ def evaluate_r2_sota_rubric(
         "observability_prometheus_grafana": _score_observability(
             emitted_metrics, grafana_panel_metrics
         ),
-        "zensical_adr0040_mermaid": _score_zensical_adr(zensical_html),
+        "zensical_adr0043_mermaid": _score_zensical_adr(zensical_html),
         "headless_runtime_health": _score_headless_health(
             console_errors, runtime_exceptions, http_5xx_urls, dom_length
         ),

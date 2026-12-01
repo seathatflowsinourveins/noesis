@@ -1,4 +1,4 @@
-"""Unit and property tests for ADR-0040 typed catalyst & incentive domain contracts."""
+"""Unit and property tests for ADR-0043 typed catalyst & incentive domain contracts."""
 
 from __future__ import annotations
 
@@ -97,7 +97,7 @@ def _make_peer_record(**overrides: object) -> cat.PeerResolutionRecordV1:
         "citation_ids": ("cit-edgar-001",),
         "resolved_at_utc": datetime(2026, 10, 15, 16, 0, 0, tzinfo=UTC),
         "checksum_or_commit": "96e7bf5",
-        "notes": "Allocated ADR-0040 cleanly without ADR-0039 collision.",
+        "notes": "Allocated ADR-0043 cleanly without ADR-0039 collision.",
     }
     base.update(overrides)
     return cat.PeerResolutionRecordV1.model_validate(base)

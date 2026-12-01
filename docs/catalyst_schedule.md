@@ -1,6 +1,6 @@
-# Tier-0 SOTA Catalyst Schedule & Event-Intelligence System (`ADR-0040`)
+# Tier-0 SOTA Catalyst Schedule & Event-Intelligence System (`ADR-0043`)
 
-> **Sole Source of Truth:** SOTA Upstream Convergence (`docs/adr/ADR-0040.md`) — strictly offline-first, point-in-time (`known_at_ns <= as_of_ns <= 2026-10-15T23:59:59Z`), OSI-licensed, zero handwritten HTML/JS/CSS or custom dashboard servers inside `src/` or `scripts/`.
+> **Sole Source of Truth:** SOTA Upstream Convergence (`docs/adr/ADR-0043.md`) — strictly offline-first, point-in-time (`known_at_ns <= as_of_ns <= 2026-10-15T23:59:59Z`), OSI-licensed, zero handwritten HTML/JS/CSS or custom dashboard servers inside `src/` or `scripts/`.
 
 ## Overview
 

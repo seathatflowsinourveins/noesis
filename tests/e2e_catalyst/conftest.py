@@ -1,4 +1,4 @@
-"""Shared fixtures, PIT constants, and headless Chrome probes for ADR-0040 E2E tests."""
+"""Shared fixtures, PIT constants, and headless Chrome probes for ADR-0043 E2E tests."""
 
 from __future__ import annotations
 

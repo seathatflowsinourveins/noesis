@@ -1,4 +1,4 @@
-"""Offline-first point-in-time (PIT) catalyst & incentive feed adapters (ADR-0040 L1).
+"""Offline-first point-in-time (PIT) catalyst & incentive feed adapters (ADR-0043 L1).
 
 All adapters enforce:
 - Causal PIT ordering (`known_at_ns <= as_of_ns`) and pre-wall cutoff (`<= 2026-10-15`)

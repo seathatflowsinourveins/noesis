@@ -1,4 +1,4 @@
-"""Tier 1: 36 Opaque-Box Happy-Path E2E Tests for ADR-0040 Catalyst Intelligence (F1..F7)."""
+"""Tier 1: 36 Opaque-Box Happy-Path E2E Tests for ADR-0043 Catalyst Intelligence (F1..F7)."""
 
 from __future__ import annotations
 
@@ -753,7 +753,7 @@ def test_t1_f5_02_openbb_widget_and_apps_parity() -> None:
 
 def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) -> None:
     """F5-03: External FINOS plugin manifest checksum & lightweight-charts v5 API pass."""
-    _require_repo_file("docs/adr/ADR-0040.md", reason="M5 FINOS plugin contract")
+    _require_repo_file("docs/adr/ADR-0043.md", reason="M5 FINOS plugin contract")
     dash_path = _require_repo_file(
         "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
         reason="M5 Grafana dashboard",
@@ -809,7 +809,7 @@ def test_t1_f5_03_finos_plugin_manifest_digest_and_lwc_v5_api(tmp_path: Path) ->
     )
     grafana_panel_metrics = extract_grafana_panel_metrics(dash_path)
     site_path = _validate_zensical_build(tmp_path)
-    adr_html = (site_path / "adr" / "ADR-0040" / "index.html").read_text(encoding="utf-8")
+    adr_html = (site_path / "adr" / "ADR-0043" / "index.html").read_text(encoding="utf-8")
 
     report = evaluate_r2_sota_rubric(
         schedule_payload=sched_payload,
@@ -850,21 +850,21 @@ def test_t1_f5_04_zensical_build_strict_and_headless_chrome_dom(tmp_path: Path) 
     assert not probe.http_5xx_urls
     assert len(probe.dom_html) > 256
 
-    adr_path = _require_repo_file("docs/adr/ADR-0040.md", reason="M1/M5 ADR-0040 Zensical HTML")
-    assert "ADR-0040" in adr_path.read_text(encoding="utf-8")
-    adr_html = site_path / "adr" / "ADR-0040" / "index.html"
-    assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0040/index.html"
+    adr_path = _require_repo_file("docs/adr/ADR-0043.md", reason="M1/M5 ADR-0043 Zensical HTML")
+    assert "ADR-0043" in adr_path.read_text(encoding="utf-8")
+    adr_html = site_path / "adr" / "ADR-0043" / "index.html"
+    assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
     adr_probe = probe_headless_chrome(
         adr_html.resolve().as_uri(), user_data_dir=tmp_path / "chrome_adr", capture_cdp=True
     )
     assert adr_probe.returncode == 0
     assert not adr_probe.console_errors
-    assert "ADR-0040" in adr_probe.dom_html
+    assert "ADR-0043" in adr_probe.dom_html
 
     if is_live_mode():
-        status, _ = _probe_loopback_http(8010, "/adr/ADR-0040/")
+        status, _ = _probe_loopback_http(8010, "/adr/ADR-0043/")
         if is_live_strict_mode():
-            assert status == 200, f"Live Zensical :8010/adr/ADR-0040/ returned {status}"
+            assert status == 200, f"Live Zensical :8010/adr/ADR-0043/ returned {status}"
 
 
 def test_t1_f5_05_prometheus_catalyst_metrics_and_grafana_json() -> None:
@@ -899,7 +899,7 @@ def test_t1_f5_05_prometheus_catalyst_metrics_and_grafana_json() -> None:
 
 def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
     """F5-06: Agent-as-Judge R2 SOTA rubric scores >= 70 with every criterion >= 7."""
-    _require_repo_file("docs/adr/ADR-0040.md", reason="M5 full R2 Agent-as-Judge audit")
+    _require_repo_file("docs/adr/ADR-0043.md", reason="M5 full R2 Agent-as-Judge audit")
     dash_path = _require_repo_file(
         "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
         reason="M5 Grafana dashboard",
@@ -932,8 +932,8 @@ def test_t1_f5_06_agent_as_judge_r2_sota_rubric_pass(tmp_path: Path) -> None:
         output_path=tmp_path / "finos_catalyst_schedule.json",
     )
     site_path = _validate_zensical_build(tmp_path)
-    adr_html_path = site_path / "adr" / "ADR-0040" / "index.html"
-    assert adr_html_path.is_file(), "Built Zensical site missing adr/ADR-0040/index.html"
+    adr_html_path = site_path / "adr" / "ADR-0043" / "index.html"
+    assert adr_html_path.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
     chrome_res = probe_headless_chrome(
         adr_html_path.resolve().as_uri(),
         user_data_dir=tmp_path / "chrome_judge_f5",
@@ -1068,14 +1068,14 @@ def test_t1_f6_04_xerj_384d_to_768d_reindex_and_aliases_swap() -> None:
     assert any("remove" in a and "add" in b for a in actions for b in actions)
 
 
-def test_t1_f6_05_sync_manifest_and_multi_runtime_convergence_adr0040_parity() -> None:
-    """F6-05: Multi-runtime convergence passes offline & ADR-0040 passes sync_manifest parity."""
+def test_t1_f6_05_sync_manifest_and_multi_runtime_convergence_adr0043_parity() -> None:
+    """F6-05: Multi-runtime convergence passes offline & ADR-0043 passes sync_manifest parity."""
     conv = run_convergence_audit(repo_root=REPO_ROOT, offline=True)
     assert conv["ok"] is True
     assert conv["checks"]["risk_kernel_sha256"]["ok"] is True
     assert conv["checks"]["mcp_parity_6x6"]["ok"] is True
 
-    _require_repo_file("docs/adr/ADR-0040.md", reason="M1/M3 ADR-0040 parity")
+    _require_repo_file("docs/adr/ADR-0043.md", reason="M1/M3 ADR-0043 parity")
     adr_graph = parse_and_validate_adrs(REPO_ROOT)
     assert adr_graph["catalog_and_zensical_in_sync"] is True
 

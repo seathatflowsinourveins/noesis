@@ -1,4 +1,4 @@
-"""Tier 2: 36 Boundary, PIT, Failure & Safety E2E Tests for ADR-0040 Catalyst Intelligence."""
+"""Tier 2: 36 Boundary, PIT, Failure & Safety E2E Tests for ADR-0043 Catalyst Intelligence."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def _valid_r2_baseline_inputs() -> dict[str, Any]:
         "emitted_metrics": ("tier0_catalyst_events_total",),
         "grafana_panel_metrics": ("tier0_catalyst_events_total",),
         "zensical_html": (
-            "<html><body><h1>ADR-0040 Catalyst Intelligence</h1>"
+            "<html><body><h1>ADR-0043 Catalyst Intelligence</h1>"
             "<svg class='mermaid'></svg></body></html>"
         ),
         "plugin_manifest": {"manifestVersion": 1, "checksum": "c" * 64},
@@ -870,7 +870,7 @@ def test_t2_f5_06_incomplete_schedule_or_console_error_fails_agent_as_judge() ->
     kwargs_no_adr = _valid_r2_baseline_inputs()
     kwargs_no_adr["zensical_html"] = "<html><body>catalyst <svg></svg></body></html>"
     report_no_adr = evaluate_r2_sota_rubric(**kwargs_no_adr)
-    assert report_no_adr.criterion_scores["zensical_adr0040_mermaid"] < 7
+    assert report_no_adr.criterion_scores["zensical_adr0043_mermaid"] < 7
     assert report_no_adr.overall_passed is False
     assert report_no_adr.publication_status == "fail"
 
@@ -976,7 +976,7 @@ def test_t2_f6_04_xerj_384d_vs_768d_refuses_inplace_overwrite_without_reindex() 
         validate_dim(existing_dim=384, target_dim=768, allow_inplace_overwrite=False)
 
 
-def test_t2_f6_05_adr0039_adr0040_collision_and_banned_package_detected(tmp_path: Path) -> None:
+def test_t2_f6_05_adr0039_adr0043_collision_and_banned_package_detected(tmp_path: Path) -> None:
     """T2-F6-05: Duplicate ADR row collision & banned package in ADR upstreams raise ValueError."""
     # Verify real repo ADR graph passes cleanly
     real_graph = parse_and_validate_adrs(REPO_ROOT)

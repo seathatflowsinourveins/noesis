@@ -425,7 +425,7 @@ def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: 
     )
     assert synth.cited_event_ids == ("EVT_FDA_BIOT_01",)
     assert synth.peer_resolutions
-    assert any(p.adr_or_ref == "ADR-0040" for p in synth.peer_resolutions)
+    assert any(p.adr_or_ref == "ADR-0043" for p in synth.peer_resolutions)
     assert ckpt.is_file()
 
     replay = replay_catalyst_research_run(ckpt)
@@ -474,7 +474,7 @@ def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: 
         )
 
     peers = resolve_ecosystem_peers(repo_root=REPO_ROOT, offline=True)
-    assert {p.adr_or_ref for p in peers} >= {"ADR-0040", "ADR-0039"}
+    assert {p.adr_or_ref for p in peers} >= {"ADR-0043", "ADR-0039"}
 
 
 def test_live_loopback_xerj_and_omniroute_readonly_smoke() -> None:
@@ -885,7 +885,7 @@ def test_operator_tool_skill_gates_and_factor_pit_low_confidence_bounds(
     monkeypatch.setattr(sys, "path", trimmed_path)
     peers = op._tool_resolve_peers(state, offline=True)
     assert str(REPO_ROOT) in sys.path
-    assert any(p["adr_or_ref"] == "ADR-0040" for p in peers)
+    assert any(p["adr_or_ref"] == "ADR-0043" for p in peers)
 
     # Factor adjustment: known_at_ns advances to synthesis.as_of_ns, low confidence < 0.50 tightens.
     older_known = AS_OF_NS - 120_000_000_000

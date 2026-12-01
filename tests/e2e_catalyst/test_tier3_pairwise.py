@@ -396,8 +396,8 @@ def test_t3_02_r1_r3_fda_incentives_to_xerj_index_and_recall(
         assert cit.spdx_license.lower() not in BANNED_SPDX_OR_SOURCE_TOKENS
 
 
-def test_t3_03_r1_r3_adapters_adr0040_sync_manifest_and_convergence() -> None:
-    """R1+R3: Catalyst adapters, ADR-0040, sync_manifest, and multi-runtime convergence align."""
+def test_t3_03_r1_r3_adapters_adr0043_sync_manifest_and_convergence() -> None:
+    """R1+R3: Catalyst adapters, ADR-0043, sync_manifest, and multi-runtime convergence align."""
     risk_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
@@ -417,13 +417,13 @@ def test_t3_03_r1_r3_adapters_adr0040_sync_manifest_and_convergence() -> None:
     require_module("tier0_sota.catalysts", reason="R1+R3 manifest registration")
     require_module("tier0_sota.catalyst_feeds", reason="R1+R3 feed adapter registration")
     require_module("tier0_sota.catalyst_research", reason="R3 research module registration")
-    adr_path = _require_repo_artifact("docs/adr/ADR-0040.md", reason="Living ADR-0040 deliverable")
+    adr_path = _require_repo_artifact("docs/adr/ADR-0043.md", reason="Living ADR-0043 deliverable")
     catalog_path = _require_repo_artifact("docs/adr/CATALOG.md", reason="Living ADR catalog")
 
     adr_text = adr_path.read_text(encoding="utf-8")
     catalog_text = catalog_path.read_text(encoding="utf-8")
-    assert "ADR-0040" in adr_text
-    assert "ADR-0040" in catalog_text
+    assert "ADR-0043" in adr_text
+    assert "ADR-0043" in catalog_text
     assert "ADR-0039" not in adr_text.splitlines()[0]
 
     upstream_text = (REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8")
@@ -923,7 +923,7 @@ def test_t3_10_r1_r4_r2_dagster_lineage_provenance_and_prometheus_staleness_rule
 # ---------------------------------------------------------------------------
 
 
-def test_t3_11_r3_r2_adr0040_citations_zensical_build_and_headless_chrome_dom(
+def test_t3_11_r3_r2_adr0043_citations_zensical_build_and_headless_chrome_dom(
     tmp_path: Path,
 ) -> None:
     """R3+R2: Zensical strict build & headless Chrome DOM probe pass with 0 console/5xx errors."""
@@ -980,12 +980,12 @@ def test_t3_11_r3_r2_adr0040_citations_zensical_build_and_headless_chrome_dom(
             status, body = _probe_loopback_http("127.0.0.1", 8010, "/")
             assert status == 200
             if is_live_strict_mode():
-                assert "ADR-0040" in body or "catalyst" in body.lower()
+                assert "ADR-0043" in body or "catalyst" in body.lower()
         except OSError as exc:
             if is_live_strict_mode():
                 pytest.fail(f"Live strict mode requires Zensical :8010 reachable: {exc}")
 
-    adr_path = _require_repo_artifact("docs/adr/ADR-0040.md", reason="R3+R2 Zensical ADR-0040")
+    adr_path = _require_repo_artifact("docs/adr/ADR-0043.md", reason="R3+R2 Zensical ADR-0043")
     _require_repo_artifact("docs/catalyst_schedule.md", reason="R3+R2 Zensical schedule page")
 
     repo_ws = tmp_path / "repo_zensical_ws"
@@ -993,7 +993,7 @@ def test_t3_11_r3_r2_adr0040_citations_zensical_build_and_headless_chrome_dom(
     shutil.copytree(REPO_ROOT / "docs", repo_ws / "docs", dirs_exist_ok=True)
     repo_cfg = repo_ws / "zensical.toml"
     base_toml = (REPO_ROOT / "zensical.toml").read_text(encoding="utf-8")
-    assert "ADR-0040" in base_toml, "zensical.toml must list ADR-0040 in nav"
+    assert "ADR-0043" in base_toml, "zensical.toml must list ADR-0043 in nav"
     repo_cfg.write_text(base_toml, encoding="utf-8")
     repo_build = subprocess.run(
         [_find_zensical_bin(), "build", "-f", str(repo_cfg), "--clean", "--strict"],
@@ -1004,7 +1004,7 @@ def test_t3_11_r3_r2_adr0040_citations_zensical_build_and_headless_chrome_dom(
         check=False,
     )
     assert repo_build.returncode == 0, f"Repo zensical build failed:\n{repo_build.stderr}"
-    assert "ADR-0040" in adr_path.read_text(encoding="utf-8")
+    assert "ADR-0043" in adr_path.read_text(encoding="utf-8")
 
 
 def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
@@ -1020,7 +1020,7 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
 
     require_module("tier0_sota.catalysts", reason="R3+R2 schedule payload")
     require_module("tier0_sota.catalyst_research", reason="R3+R2 research_insights")
-    _require_repo_artifact("docs/adr/ADR-0040.md", reason="R3+R2 Zensical ADR-0040")
+    _require_repo_artifact("docs/adr/ADR-0043.md", reason="R3+R2 Zensical ADR-0043")
     grafana_path = _require_repo_artifact(
         "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
         reason="R2 Grafana catalyst dashboard",
@@ -1070,8 +1070,8 @@ def test_t3_12_r3_r2_research_insights_to_finos_schedule_and_agent_judge_pass(
         check=False,
     )
     assert z_proc.returncode == 0, f"Zensical strict build failed:\n{z_proc.stderr}"
-    adr_html_path = repo_ws / "site" / "adr" / "ADR-0040" / "index.html"
-    assert adr_html_path.is_file(), "Built Zensical site missing adr/ADR-0040/index.html"
+    adr_html_path = repo_ws / "site" / "adr" / "ADR-0043" / "index.html"
+    assert adr_html_path.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
     chrome_res = probe_headless_chrome(
         adr_html_path.as_uri(),
         user_data_dir=tmp_path / "chrome_judge",

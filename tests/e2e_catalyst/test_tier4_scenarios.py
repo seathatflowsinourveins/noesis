@@ -913,7 +913,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     require_module("tier0_sota.catalyst_feeds", reason="W6 R1 feed ingestion")
     require_module("tier0_sota.catalyst_research", reason="W6 R3 research & XERJ RAG")
     require_module("evals.catalyst_research_eval", reason="W6 R3 catalyst eval")
-    adr_path = _require_repo_artifact("docs/adr/ADR-0040.md", reason="W6 Zensical ADR-0040")
+    adr_path = _require_repo_artifact("docs/adr/ADR-0043.md", reason="W6 Zensical ADR-0043")
     grafana_path = _require_repo_artifact(
         "docker/grafana/dashboards/tier0_catalyst_intelligence.json",
         reason="W6 Grafana dashboard",
@@ -947,7 +947,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
     categories = {row["category"] for row in payload.get("openbb_rows", [])}
     assert categories >= REQUIRED_CATALYST_CATEGORIES
 
-    # Build real repo Zensical site into tmp_path and probe ADR-0040 via headless Chrome
+    # Build real repo Zensical site into tmp_path and probe ADR-0043 via headless Chrome
     assert find_headless_chrome() is not None
     repo_ws = tmp_path / "repo_zensical_ws"
     repo_ws.mkdir(parents=True, exist_ok=True)
@@ -964,8 +964,8 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
         check=False,
     )
     assert z_proc.returncode == 0, f"Zensical strict build failed:\n{z_proc.stderr}"
-    adr_html = repo_site / "adr" / "ADR-0040" / "index.html"
-    assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0040/index.html"
+    adr_html = repo_site / "adr" / "ADR-0043" / "index.html"
+    assert adr_html.is_file(), "Built Zensical site missing adr/ADR-0043/index.html"
     chrome_res = probe_headless_chrome(
         adr_html.resolve().as_uri(),
         user_data_dir=tmp_path / "chrome_w6",
@@ -986,7 +986,7 @@ def test_t4_s06_full_stack_r2_portal_and_judge_end_to_end_audit(
         check=False,
     )
     assert sync_proc.returncode == 0, f"sync_manifest --check drifted:\n{sync_proc.stdout}"
-    assert "ADR-0040" in adr_path.read_text(encoding="utf-8")
+    assert "ADR-0043" in adr_path.read_text(encoding="utf-8")
 
     openbb_widgets = normalize_openbb_widget_specs(widget_spec_fn())
     ast_violations = count_zero_self_invention_violations(REPO_ROOT)

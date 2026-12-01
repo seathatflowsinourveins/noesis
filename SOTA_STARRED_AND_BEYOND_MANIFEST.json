@@ -2249,9 +2249,9 @@
     "semi_auto_confirmed": false,
     "qty": 1
   },
-  "adr0040_catalyst_intelligence": {
+  "adr0043_catalyst_intelligence": {
     "verified_date": "2026-11-30",
-    "authoritative_adr": "ADR-0040",
+    "authoritative_adr": "ADR-0043",
     "schedule_schema_version": "tier0.finos-catalyst-schedule.v1",
     "catalyst_categories_count": 6,
     "catalyst_categories": [

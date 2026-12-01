@@ -1,4 +1,4 @@
-"""Unit and contract tests for ADR-0040 M5 declarative dashboard & telemetry exports."""
+"""Unit and contract tests for ADR-0043 M5 declarative dashboard & telemetry exports."""
 
 from __future__ import annotations
 
@@ -182,7 +182,7 @@ def test_docs_zensical_and_risk_sha256_invariants(tmp_path: pathlib.Path) -> Non
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
     assert sota_manifest["tv_ecosystem_convergence_wave11"]["openbb_backend_widgets_count"] == 24
-    assert sota_manifest["adr0040_catalyst_intelligence"]["catalyst_categories_count"] == 6
+    assert sota_manifest["adr0043_catalyst_intelligence"]["catalyst_categories_count"] == 6
 
     assert (REPO_ROOT / "docs" / "catalyst_schedule.md").is_file()
     zensical_bin = shutil.which("zensical")
@@ -203,5 +203,5 @@ def test_docs_zensical_and_risk_sha256_invariants(tmp_path: pathlib.Path) -> Non
         check=False,
     )
     assert proc.returncode == 0, f"zensical build failed: {proc.stderr}\n{proc.stdout}"
-    assert (ws / "site" / "adr" / "ADR-0040" / "index.html").is_file()
+    assert (ws / "site" / "adr" / "ADR-0043" / "index.html").is_file()
     assert (ws / "site" / "catalyst_schedule" / "index.html").is_file()

@@ -3183,7 +3183,7 @@ def export_catalyst_prometheus_metrics(
     registry: CollectorRegistry | None = None,
     output_path: Path | None = None,
 ) -> str:
-    """Emit official prometheus_client text exposition for ADR-0040 catalyst intelligence."""
+    """Emit official prometheus_client text exposition for ADR-0043 catalyst intelligence."""
     reg = registry if registry is not None else CollectorRegistry()
     resolved_schedule, eff_factors, _ = _resolve_catalyst_schedule_and_factors(
         schedule,

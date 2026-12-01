@@ -5,7 +5,7 @@
   "version": 1,
   "refresh": "30s",
   "timezone": "browser",
-  "tags": ["tier0", "adr-0040", "catalysts", "observability"],
+  "tags": ["tier0", "adr-0043", "catalysts", "observability"],
   "panels": [
     {
       "id": 1,

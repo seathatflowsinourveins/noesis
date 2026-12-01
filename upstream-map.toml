@@ -210,7 +210,7 @@ why = "Realizes US-equities regulatory and microstructure constraints natively i
 how = "integrate"
 upstream = "pydantic"
 secondary_upstreams = ["polars", "duckdb", "sqlglot"]
-feature = "Typed PIT & pre-wall-enforced catalyst schedule, upstream citation, pre-planned L/S incentive factor, unified schedule builder, DuckDB persistence & FINOS schedule payload (ADR-0040)"
+feature = "Typed PIT & pre-wall-enforced catalyst schedule, upstream citation, pre-planned L/S incentive factor, unified schedule builder, DuckDB persistence & FINOS schedule payload (ADR-0043)"
 why = "Delegates schema validation, strict immutability, exact Decimal constraints & sqlglot-guarded DuckDB persistence to pinned upstreams with zero custom HTTP/LLM imports"
 
 [files."src/tier0_sota/catalyst_feeds.py"]
@@ -224,7 +224,7 @@ why = "Adapts converged OSI SDKs, exchange calendars and skill rubrics strictly 
 how = "integrate"
 upstream = "dspy"
 secondary_upstreams = ["gepa", "inspect-ai", "xerj", "mcp", "omniroute", "pydantic"]
-feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.0 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0040)"
+feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.0 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0043)"
 why = "Delegates prompt reflection, safety evals, MCP stdio transport, and semantic memory to pinned OSI upstreams strictly off execution hot paths with zero raw HTTP/sockets in src/"
 
 [files."src/tier0_sota/discovery.py"]

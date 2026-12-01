@@ -1189,7 +1189,7 @@ def resolve_ecosystem_peers(
         )
     )
 
-    adr40_path = root / "docs" / "adr" / "ADR-0040.md"
+    adr43_path = root / "docs" / "adr" / "ADR-0043.md"
     adr39_path = root / "docs" / "adr" / "ADR-0039.md"
     try:
         adr_graph = parse_and_validate_adrs(root)
@@ -1201,15 +1201,15 @@ def resolve_ecosystem_peers(
 
     records.append(
         PeerResolutionRecordV1(
-            peer_name="ADR-0040",
+            peer_name="ADR-0043",
             ecosystem_repo="seathatflowsinourveins/noesis",
-            adr_or_ref="ADR-0040",
-            resolution_status="ALIGNED" if (adr40_path.is_file() and in_sync) else "PENDING_PR",
-            citation_ids=("CIT_ADR_0040",),
+            adr_or_ref="ADR-0043",
+            resolution_status="ALIGNED" if (adr43_path.is_file() and in_sync) else "PENDING_PR",
+            citation_ids=("CIT_ADR_0043",),
             resolved_at_utc=ts,
             checksum_or_commit=(
-                hashlib.sha256(adr40_path.read_bytes()).hexdigest()[:16]
-                if adr40_path.is_file()
+                hashlib.sha256(adr43_path.read_bytes()).hexdigest()[:16]
+                if adr43_path.is_file()
                 else graph_sha
             ),
             notes="Living MADR 4.0 Catalyst Schedule & Event-Intelligence ADR",

@@ -952,7 +952,7 @@ def record_catalyst_schedule_provenance(
     *,
     manifests_dir: Path,
     ledger_dir: Path | None = None,
-    study_id: str = "adr0040_catalyst_schedule",
+    study_id: str = "adr0043_catalyst_schedule",
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Record deterministic provenance manifest and optional DuckLake snapshot for a schedule."""
