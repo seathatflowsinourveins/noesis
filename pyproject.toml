@@ -22,6 +22,7 @@ dependencies = [
     "pandas-market-calendars>=5.7.0",
     "pandera>=0.35.0",
     "polars>=2.1.0",
+    "pyarrow>=26.0.0",
     "pydantic>=2.10.0",
     "river>=0.22.0",
     "ruptures>=1.1.9",
@@ -51,8 +52,6 @@ research = [
     "fredapi>=0.5.2",
     "lightgbm>=4.5.0",
     "mapie>=1.6.0",
-    # 2026-11-28: polars DataFrame.to_pandas needs pyarrow (scripts/run_sim_backtest_tearsheet_suite.py; https://docs.pola.rs/api/python/stable/reference/dataframe/api/polars.DataFrame.to_pandas.html)
-    "pyarrow>=26.0.0",
     "shap>=0.54.0",
     "shapiq>=1.8.0",
     "skchange>=0.18.0",

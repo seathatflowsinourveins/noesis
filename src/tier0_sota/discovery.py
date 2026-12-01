@@ -4164,8 +4164,13 @@ def _normalize_mtf_playback_bars(
     symbol: str,
     prewall_cutoff_date: str,
     fail_closed_postwall: bool,
+    observational_only: bool = False,
 ) -> tuple[pl.DataFrame, date]:
     """Normalize 1m bars schema and enforce strict causal pre-wall t_close_ns boundary."""
+    if not fail_closed_postwall and not observational_only:
+        raise PreWallViolationError(
+            "fail_closed_postwall=False requires explicit observational_only=True"
+        )
     if bars_1m.height == 0:
         raise ValueError("bars_1m DataFrame is empty")
     sym = str(symbol).strip().upper()
@@ -4399,7 +4404,7 @@ def _attach_causal_mtf_intervals(
 
 
 def _add_causal_playback_features(df: pl.DataFrame) -> pl.DataFrame:
-    """Compute strictly causal ToD RVOL, bar_vol_ratio, NATR, VWAP, and 1m-1h alignment."""
+    """Compute strictly causal ToD RVOL, bar_vol_ratio, NATR, VWAP/AVWAP, CLV/CVD & MTF votes."""
     c = pl.col
     has_base = "mean_20d_vol" in df.columns
     if not has_base:
@@ -4417,6 +4422,8 @@ def _add_causal_playback_features(df: pl.DataFrame) -> pl.DataFrame:
     grp = ["ny_day", "sess"]
     is_open = (c("close_m") == RTH_OPEN_AUCTION_CLOSE_M).cast(pl.Float64)
     tp = (c("h") + c("l") + c("c")) / 3.0
+    rng = (c("h") - c("l")).clip(lower_bound=1e-9)
+    clv_expr = (((c("c") - c("l")) - (c("h") - c("c"))) / rng).clip(-1.0, 1.0)
     prev_c = c("c").shift(1).fill_null(c("o"))
     tr = pl.max_horizontal(
         c("h") - c("l"),
@@ -4432,10 +4439,13 @@ def _add_causal_playback_features(df: pl.DataFrame) -> pl.DataFrame:
         is_open.cum_sum().shift(5).over(grp).fill_null(0.0).alias("_rv_open_n"),
         c("v").cum_sum().over("ny_day").alias("_rv_day_cum"),
         (tp * c("v")).cum_sum().over("ny_day").alias("_cum_pv"),
+        (tp * c("v")).cum_sum().over(grp).alias("_sess_cum_pv"),
         c("o").first().over("ny_day").alias("day_open"),
         c("v").shift(1).rolling_mean(20, min_samples=1).alias("_v_mean20_prior"),
         c("v").shift(1).rolling_std(20, min_samples=2).alias("_v_std20_prior"),
         tr.rolling_mean(14, min_samples=1).alias("atr14"),
+        clv_expr.alias("clv"),
+        (c("v") * clv_expr).cum_sum().over("ny_day").alias("cvd"),
     )
 
     prior_n = c("_rv_idx") - 4.0
@@ -4475,11 +4485,19 @@ def _add_causal_playback_features(df: pl.DataFrame) -> pl.DataFrame:
         .then(c("_cum_pv") / c("_rv_day_cum"))
         .otherwise(c("c"))
         .alias("vwap"),
+        pl.when(c("_rv_cum") > 0.0)
+        .then(c("_sess_cum_pv") / c("_rv_cum"))
+        .otherwise(c("c"))
+        .alias("avwap"),
         ((c("c") / c("day_open").clip(lower_bound=1e-6) - 1.0) * 100.0).alias("move_from_open_pct"),
         pl.when(c("_v_mean20_prior").is_not_null() & (c("_v_mean20_prior") > 0.0))
         .then(c("v") / c("_v_mean20_prior"))
         .otherwise(1.0)
         .alias("bar_vol_ratio"),
+        pl.when(c("_v_mean20_prior").is_not_null() & (c("_v_mean20_prior") > 0.0))
+        .then((c("_rv_rec5") / 5.0) / c("_v_mean20_prior"))
+        .otherwise(1.0)
+        .alias("vol_buildup_ratio"),
         pl.when(c("_v_std20_prior").is_not_null() & (c("_v_std20_prior") > 1e-6))
         .then((c("v") - c("_v_mean20_prior")) / c("_v_std20_prior"))
         .otherwise(0.0)
@@ -5155,7 +5173,10 @@ def evaluate_symbol_mtf_volume_playback(
     climax_vol_ratio: float = 3.5,
     min_wick_rejection: float = 0.35,
     min_extension_natr: float = 2.0,
+    k_prior: float = 15.0,
+    min_events_for_full_credibility: int = 8,
     fail_closed_postwall: bool = True,
+    observational_only: bool = False,
     mtf_sync_df: pl.DataFrame | None = None,
     trades_df: pl.DataFrame | None = None,
     emit_early_second_signals: bool = False,
@@ -5167,6 +5188,7 @@ def evaluate_symbol_mtf_volume_playback(
         symbol=symbol,
         prewall_cutoff_date=prewall_cutoff_date,
         fail_closed_postwall=fail_closed_postwall,
+        observational_only=observational_only,
     )
     mtf_df, intervals_available_count, intervals_available_session_median = (
         _attach_causal_mtf_intervals(norm)
@@ -5182,6 +5204,7 @@ def evaluate_symbol_mtf_volume_playback(
     ema5_5m = feat["ema5_5m"].fill_null(feat["ema5_1m"]).to_numpy().astype(float)
     natrs = feat["natr_frac"].to_numpy().astype(float)
     bvrs = feat["bar_vol_ratio"].to_numpy().astype(float)
+    vzs = feat["vol_zscore"].to_numpy().astype(float)
     tod_rvols = feat["eff_tod_rvol"].to_numpy().astype(float)
     mfos = feat["move_from_open_pct"].to_numpy().astype(float)
     mtf_votes = feat["mtf_1m_1h"].to_numpy().astype(int)
@@ -5310,33 +5333,79 @@ def evaluate_symbol_mtf_volume_playback(
 
     n_ign = len(ign_mfes)
     n_rec = len(rec_mfes)
+    raw_hit_1r = sum(1 for m in ign_mfes if m >= 1.0) / n_ign if n_ign else 0.0
+    raw_surv = sum(1 for s in ign_survivals if s) / n_ign if n_ign else 0.0
+    raw_rec_hit = sum(1 for h in rec_hits if h) / n_rec if n_rec else 0.0
+
+    k_eff = max(1.0, float(k_prior))
+    w_ign = n_ign / (n_ign + k_eff)
+    w_rec = n_rec / (n_rec + k_eff)
+    shrunk_hit_1r = w_ign * raw_hit_1r + (1.0 - w_ign) * 0.4095
+    shrunk_surv = w_ign * raw_surv + (1.0 - w_ign) * 0.7358
+    shrunk_rec = w_rec * raw_rec_hit + (1.0 - w_rec) * 0.50
+
+    playback_events_n = n_ign + n_rec
+    mtf_cov = min(1.0, max(0.0, intervals_available_count / 5.0))
+    n_days = len(day_end_idx)
+    if (
+        playback_events_n < 3
+        or intervals_available_count < 2
+        or (n_days < 10 and playback_events_n < 4)
+    ):
+        scarcity_tier = "ULTRA_SCARCE"
+    elif playback_events_n < min_events_for_full_credibility or intervals_available_count < 3:
+        scarcity_tier = "SCARCE"
+    elif n_days >= 650 or playback_events_n >= 30:
+        scarcity_tier = "RICH"
+    else:
+        scarcity_tier = "MID"
+
+    scarcity_flag = bool(n_ign < min_events_for_full_credibility or intervals_available_count < 3)
+    scarcity_mult = (
+        1.0 if not scarcity_flag else max(0.25, n_ign / float(min_events_for_full_credibility))
+    )
+    playback_conf = min(
+        1.0,
+        max(
+            0.0,
+            (0.45 * shrunk_hit_1r + 0.30 * shrunk_surv + 0.25 * shrunk_rec)
+            * (0.5 + 0.5 * mtf_cov)
+            * scarcity_mult,
+        ),
+    )
+
     res: dict[str, Any] = {
         "symbol": str(symbol).strip().upper(),
         "prewall_cutoff_date": cutoff_d.isoformat(),
+        "observed_days": n_days,
         "intervals_available_count": intervals_available_count,
         "intervals_available_session_median": intervals_available_session_median,
+        "mtf_coverage_ratio": round(mtf_cov, 4),
         "n_ignition_events": n_ign,
         "n_reconcile_events": n_rec,
-        "ignition_1r_hit_rate": (
-            round(sum(1 for m in ign_mfes if m >= 1.0) / n_ign, 4) if n_ign else 0.0
-        ),
+        "playback_events_n": playback_events_n,
+        "scarcity_tier": scarcity_tier,
+        "ignition_1r_hit_rate": round(raw_hit_1r, 4),
         "ignition_2r_hit_rate": (
             round(sum(1 for m in ign_mfes if m >= 2.0) / n_ign, 4) if n_ign else 0.0
         ),
         "ignition_3r_hit_rate": (
             round(sum(1 for m in ign_mfes if m >= 3.0) / n_ign, 4) if n_ign else 0.0
         ),
-        "ignition_stop_survival_rate": round(sum(1 for s in ign_survivals if s) / n_ign, 4)
-        if n_ign
-        else 0.0,
-        "reconcile_reversal_hit_rate": round(sum(1 for h in rec_hits if h) / n_rec, 4)
-        if n_rec
-        else 0.0,
+        "ignition_stop_survival_rate": round(raw_surv, 4),
+        "reconcile_reversal_hit_rate": round(raw_rec_hit, 4),
+        "shrunk_hit_1r_rate": round(shrunk_hit_1r, 4),
+        "shrunk_rule612_survival_rate": round(shrunk_surv, 4),
+        "shrunk_reconcile_hit_rate": round(shrunk_rec, 4),
+        "playback_confidence": round(playback_conf, 4),
         "median_ignition_mfe_r": round(float(np.median(ign_mfes)), 4) if n_ign else 0.0,
         "median_reconcile_mfe_r": round(float(np.median(rec_mfes)), 4) if n_rec else 0.0,
         "premarket_ignition_events": pm_ign_count,
         "early_rth_ignition_events": early_rth_ign_count,
-        "scarcity_flag": bool(n_ign < 8 or intervals_available_count < 3),
+        "max_bar_vol_ratio": round(float(np.max(bvrs)), 4) if n else 0.0,
+        "max_vol_zscore": round(float(np.max(vzs)), 4) if n else 0.0,
+        "max_tod_rvol": round(float(np.max(tod_rvols)), 4) if n else 0.0,
+        "scarcity_flag": scarcity_flag,
     }
     if emit_early_second_signals or mtf_sync_df is not None or trades_df is not None:
         if mtf_sync_df is not None:
@@ -5374,6 +5443,480 @@ def evaluate_symbol_mtf_volume_playback(
         res["trigger_interval"] = es_sigs[0].trigger_interval if es_sigs else None
         res["rule612_boundary_crossed"] = any(s.rule612_boundary_crossed for s in es_sigs)
     return res
+
+
+def _compute_upstream_reversal_indicators(
+    feat: pl.DataFrame,
+    *,
+    natr_fallback: float,
+) -> dict[str, Any]:
+    """Compute causal ml4t-engineer RSI/ROC/NATR plus river ADWIN, stumpy & skchange breaks."""
+    import stumpy
+    from ml4t.engineer import compute_features
+    from river.drift import ADWIN
+
+    n = feat.height
+    closes = feat["c"].to_numpy().astype(float)
+    rets = np.diff(np.log(np.maximum(closes, 1e-6)), prepend=np.log(max(closes[0], 1e-6)))
+
+    rsi_val = 50.0
+    roc_val = 0.0
+    natr_ml4t_frac = natr_fallback
+    if n >= 2:
+        c = pl.col
+        ohlcv = feat.select(
+            pl.from_epoch("t_close_ns", time_unit="ns").alias("timestamp"),
+            c("o").alias("open"),
+            c("h").alias("high"),
+            c("l").alias("low"),
+            c("c").alias("close"),
+            c("v").alias("volume"),
+        )
+        try:
+            f_df = compute_features(
+                ohlcv,
+                ["roc", "rsi", "natr"],
+                timestamp_col="timestamp",
+                assume_sorted=True,
+                calendar=None,
+            )
+            if isinstance(f_df, pl.DataFrame) and f_df.height > 0:
+                last_row = f_df.tail(1).to_dicts()[0]
+                if (raw_rsi := last_row.get("rsi")) is not None and math.isfinite(float(raw_rsi)):
+                    rsi_val = float(raw_rsi)
+                if (raw_roc := last_row.get("roc")) is not None and math.isfinite(float(raw_roc)):
+                    roc_val = float(raw_roc)
+                if (
+                    (raw_natr := last_row.get("natr")) is not None
+                    and math.isfinite(float(raw_natr))
+                    and float(raw_natr) > 0.0
+                ):
+                    natr_ml4t_frac = max(1e-4, float(raw_natr) / 100.0)
+        except (ValueError, TypeError, RuntimeError):
+            pass
+
+    adwin_drift = False
+    if n >= 10:
+        adwin = ADWIN(delta=0.01)
+        for idx, r_val in enumerate(np.abs(rets).tolist()):
+            adwin.update(float(r_val))
+            if idx >= n - 3 and adwin.drift_detected:
+                adwin_drift = True
+
+    stumpy_anomaly = False
+    if n >= 24 and float(np.std(rets)) > 1e-12:
+        warmup_n = min(max(12, n // 2), n - 4)
+        win_m = max(4, min(8, warmup_n // 3))
+        if warmup_n > win_m + 2:
+            mp_s = stumpy.stumpi(rets[:warmup_n], m=win_m, egress=False)
+            mp_vals = mp_s.left_P_[np.isfinite(mp_s.left_P_)]
+            mp_thr = float(np.quantile(mp_vals, 0.75)) if mp_vals.size else float("inf")
+            for idx in range(warmup_n, n):
+                mp_s.update(float(rets[idx]))
+                last_p = float(mp_s.left_P_[-1])
+                if idx >= n - 3 and math.isfinite(last_p) and last_p > mp_thr:
+                    stumpy_anomaly = True
+
+    skchange_break = False
+    if n >= 15 and float(np.std(rets)) > 1e-12:
+        sk_res = detect_skchange_regime_anomalies(rets, min_segment_length=5, recent_window=4)
+        skchange_break = bool(sk_res.get("latest_regime_break"))
+
+    return {
+        "rsi": round(rsi_val, 3),
+        "roc": round(roc_val, 6),
+        "natr_frac": max(natr_fallback, natr_ml4t_frac),
+        "adwin_drift": adwin_drift,
+        "stumpy_anomaly": stumpy_anomaly,
+        "skchange_break": skchange_break,
+    }
+
+
+def evaluate_causal_decisive_reversal_state(
+    bars_1m: pl.DataFrame,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str = "2026-10-15",
+    fail_closed_postwall: bool = True,
+    observational_only: bool = False,
+    climax_vol_ratio: float = 3.5,
+    climax_vol_zscore_min: float = 2.0,
+    min_wick_rejection: float = 0.35,
+    approaching_extension_natr: float = 1.5,
+    decisive_extension_natr: float = 2.0,
+) -> dict[str, Any]:
+    """Classify causal reversal stage: NONE, APPROACHING_REVERSAL_POINT, or AT_DECISIVE_REVERSAL."""
+    norm, cutoff_d = _normalize_mtf_playback_bars(
+        bars_1m,
+        symbol=symbol,
+        prewall_cutoff_date=prewall_cutoff_date,
+        fail_closed_postwall=fail_closed_postwall,
+        observational_only=observational_only,
+    )
+    mtf_df, intervals_avail, _ = _attach_causal_mtf_intervals(norm)
+    feat = _add_causal_playback_features(mtf_df)
+    n = feat.height
+
+    opens = feat["o"].to_numpy().astype(float)
+    highs = feat["h"].to_numpy().astype(float)
+    lows = feat["l"].to_numpy().astype(float)
+    closes = feat["c"].to_numpy().astype(float)
+    vwaps = feat["vwap"].to_numpy().astype(float)
+    avwaps = feat["avwap"].to_numpy().astype(float)
+    ema5_1m = feat["ema5_1m"].to_numpy().astype(float)
+    ema5_5m = feat["ema5_5m"].fill_null(feat["ema5_1m"]).to_numpy().astype(float)
+    natrs = feat["natr_frac"].to_numpy().astype(float)
+    bvrs = feat["bar_vol_ratio"].to_numpy().astype(float)
+    vzs = feat["vol_zscore"].to_numpy().astype(float)
+    tod_rvols = feat["eff_tod_rvol"].to_numpy().astype(float)
+    clvs = feat["clv"].to_numpy().astype(float)
+    cvds = feat["cvd"].to_numpy().astype(float)
+    sess_last = str(feat["sess"].to_list()[-1])
+
+    up = _compute_upstream_reversal_indicators(feat, natr_fallback=float(natrs[-1]))
+    natr_eff = max(1e-4, float(up["natr_frac"]))
+    stop_cap = (
+        0.0150
+        if sess_last in {"PRE_MARKET", "AFTER_HOURS"}
+        else (0.0100 if sess_last == "CLOSED" else 0.0200)
+    )
+
+    ci = float(closes[-1])
+    vw_i = max(1e-6, float(vwaps[-1]))
+    avw_i = max(1e-6, float(avwaps[-1]))
+    e1_i = float(ema5_1m[-1])
+    e5_i = float(ema5_5m[-1])
+
+    vwap_dist_natr = (ci - vw_i) / max(vw_i * natr_eff, 1e-6)
+    avwap_dist_natr = (ci - avw_i) / max(avw_i * natr_eff, 1e-6)
+    vwap_dist_r = (ci - vw_i) / max(vw_i * stop_cap, 1e-6)
+
+    recent_start = max(0, n - 4)
+    recent_hi = float(np.max(highs[recent_start:n]))
+    recent_lo = float(np.min(lows[recent_start:n]))
+    ext_up_natr = (recent_hi - vw_i) / max(vw_i * natr_eff, 1e-6)
+    ext_dn_natr = (vw_i - recent_lo) / max(vw_i * natr_eff, 1e-6)
+    ext_up_r = (recent_hi - vw_i) / max(vw_i * stop_cap, 1e-6)
+    ext_dn_r = (vw_i - recent_lo) / max(vw_i * stop_cap, 1e-6)
+
+    if abs(vwap_dist_natr) < 0.25 and max(ext_up_natr, ext_dn_natr) < approaching_extension_natr:
+        rev_dir = "NEUTRAL"
+        ext_natr = max(abs(vwap_dist_natr), ext_up_natr, ext_dn_natr)
+        ext_r = max(abs(vwap_dist_r), ext_up_r, ext_dn_r)
+    elif vwap_dist_natr >= 0.0 or ext_up_natr >= ext_dn_natr:
+        rev_dir = "SHORT"
+        ext_natr = max(vwap_dist_natr, ext_up_natr)
+        ext_r = max(vwap_dist_r, ext_up_r)
+    else:
+        rev_dir = "LONG"
+        ext_natr = max(-vwap_dist_natr, ext_dn_natr)
+        ext_r = max(-vwap_dist_r, ext_dn_r)
+
+    max_bvr = float(np.max(bvrs[recent_start:n]))
+    max_vz = float(np.max(vzs[recent_start:n]))
+    max_tod = float(np.max(tod_rvols[recent_start:n]))
+
+    wick_ratios: list[float] = []
+    climax_bars: list[int] = []
+    for k in range(recent_start, n):
+        ok, hk, lk, ck = float(opens[k]), float(highs[k]), float(lows[k]), float(closes[k])
+        rng_k = max(1e-9, hk - lk)
+        if rev_dir == "SHORT":
+            w_k = (hk - max(ok, ck)) / rng_k
+        elif rev_dir == "LONG":
+            w_k = (min(ok, ck) - lk) / rng_k
+        else:
+            w_k = max((hk - max(ok, ck)) / rng_k, (min(ok, ck) - lk) / rng_k)
+        wick_ratios.append(w_k)
+        if float(bvrs[k]) >= float(climax_vol_ratio) or float(vzs[k]) >= float(
+            climax_vol_zscore_min
+        ):
+            climax_bars.append(k)
+
+    wick_rej = max(wick_ratios) if wick_ratios else 0.0
+    clv_last = float(clvs[-1])
+
+    lookback_start = max(0, n - 12)
+    cvd_div = False
+    if n - lookback_start >= 6:
+        mid = lookback_start + (n - lookback_start) // 2
+        if rev_dir == "SHORT":
+            px_new_hi = float(np.max(highs[mid:n])) >= float(np.max(highs[lookback_start:mid]))
+            cvd_lower = float(np.max(cvds[mid:n])) < float(np.max(cvds[lookback_start:mid]))
+            cvd_slope_dn = float(cvds[-1]) < float(cvds[max(0, n - 3)])
+            cvd_div = bool((px_new_hi and cvd_lower) or (clv_last < -0.15 and cvd_slope_dn))
+        elif rev_dir == "LONG":
+            px_new_lo = float(np.min(lows[mid:n])) <= float(np.min(lows[lookback_start:mid]))
+            cvd_higher = float(np.min(cvds[mid:n])) > float(np.min(cvds[lookback_start:mid]))
+            cvd_slope_up = float(cvds[-1]) > float(cvds[max(0, n - 3)])
+            cvd_div = bool((px_new_lo and cvd_higher) or (clv_last > 0.15 and cvd_slope_up))
+
+    rsi_val = float(up["rsi"])
+    rsi_extreme = (rev_dir == "SHORT" and rsi_val >= 68.0) or (
+        rev_dir == "LONG" and rsi_val <= 32.0
+    )
+
+    if rev_dir == "SHORT":
+        half_retrace = 0.5 * (vw_i + recent_hi)
+        climax_ref = float(lows[climax_bars[-1]]) if climax_bars else e1_i
+        reconcile_level_px = max(vw_i, min(max(climax_ref, e1_i), max(e5_i, half_retrace)))
+        reconcile_triggered = bool(
+            ci <= reconcile_level_px
+            or ci < e1_i
+            or ci < e5_i
+            or (climax_bars and ci < float(lows[climax_bars[-1]]))
+        )
+        failed_continuation = bool(
+            ci < float(opens[-1]) or (n >= 2 and ci < float(closes[-2])) or clv_last < 0.0
+        )
+    elif rev_dir == "LONG":
+        half_retrace = 0.5 * (vw_i + recent_lo)
+        climax_ref = float(highs[climax_bars[-1]]) if climax_bars else e1_i
+        reconcile_level_px = min(vw_i, max(min(climax_ref, e1_i), min(e5_i, half_retrace)))
+        reconcile_triggered = bool(
+            ci >= reconcile_level_px
+            or ci > e1_i
+            or ci > e5_i
+            or (climax_bars and ci > float(highs[climax_bars[-1]]))
+        )
+        failed_continuation = bool(
+            ci > float(opens[-1]) or (n >= 2 and ci > float(closes[-2])) or clv_last > 0.0
+        )
+    else:
+        reconcile_level_px = vw_i
+        reconcile_triggered = False
+        failed_continuation = False
+
+    reconcile_distance_pct = abs(ci - reconcile_level_px) / max(ci, 1e-6) * 100.0
+    structural_break_any = bool(up["adwin_drift"] or up["stumpy_anomaly"] or up["skchange_break"])
+
+    stretch_pts = min(
+        30.0,
+        max(0.0, max(ext_natr / max(decisive_extension_natr, 1e-6), ext_r / 2.0) * 22.0),
+    )
+    vol_pts = min(
+        25.0,
+        (12.0 if max_bvr >= climax_vol_ratio else (7.0 if max_bvr >= 2.0 else 0.0))
+        + (8.0 if max_vz >= climax_vol_zscore_min else (4.0 if max_vz >= 1.8 else 0.0))
+        + (5.0 if max_tod >= 2.5 else (2.5 if max_tod >= 1.5 else 0.0)),
+    )
+    rej_pts = min(
+        25.0,
+        (13.0 if wick_rej >= min_wick_rejection else (6.0 if wick_rej >= 0.22 else 0.0))
+        + (5.0 if cvd_div else 0.0)
+        + (4.0 if rsi_extreme else 0.0)
+        + (3.0 if failed_continuation else 0.0),
+    )
+    brk_pts = min(
+        20.0,
+        (10.0 if reconcile_triggered else (5.0 if reconcile_distance_pct <= 0.50 else 0.0))
+        + (4.0 if up["adwin_drift"] else 0.0)
+        + (3.0 if up["stumpy_anomaly"] else 0.0)
+        + (3.0 if up["skchange_break"] else 0.0),
+    )
+    proximity_score = round(min(100.0, max(0.0, stretch_pts + vol_pts + rej_pts + brk_pts)), 2)
+
+    stretch_decisive = ext_natr >= decisive_extension_natr or ext_r >= 2.0
+    stretch_approaching = ext_natr >= approaching_extension_natr or ext_r >= 1.5
+    vol_climax_ok = max_bvr >= climax_vol_ratio or max_vz >= climax_vol_zscore_min
+    rej_ok = wick_rej >= min_wick_rejection or (cvd_div and failed_continuation)
+
+    if (
+        rev_dir != "NEUTRAL"
+        and stretch_decisive
+        and vol_climax_ok
+        and rej_ok
+        and (reconcile_triggered or (structural_break_any and reconcile_distance_pct <= 0.35))
+    ):
+        reversal_stage = "AT_DECISIVE_REVERSAL"
+    elif (
+        rev_dir != "NEUTRAL"
+        and stretch_approaching
+        and (
+            proximity_score >= 45.0
+            or max_bvr >= 2.0
+            or max_vz >= 1.8
+            or wick_rej >= 0.25
+            or rsi_extreme
+            or cvd_div
+        )
+    ):
+        reversal_stage = "APPROACHING_REVERSAL_POINT"
+    else:
+        reversal_stage = "NONE"
+
+    base_conf = proximity_score / 100.0
+    if reversal_stage == "AT_DECISIVE_REVERSAL":
+        base_conf = max(base_conf, 0.72)
+    elif reversal_stage == "APPROACHING_REVERSAL_POINT":
+        base_conf = max(base_conf, 0.45)
+    reconcile_confidence = round(min(1.0, max(0.0, base_conf)), 4)
+
+    return {
+        "symbol": str(symbol).strip().upper(),
+        "prewall_cutoff_date": cutoff_d.isoformat(),
+        "session": sess_last,
+        "intervals_available_count": intervals_avail,
+        "reversal_stage": reversal_stage,
+        "reversal_direction": rev_dir,
+        "reversal_proximity_score": proximity_score,
+        "vwap": round(vw_i, 4),
+        "avwap": round(avw_i, 4),
+        "vwap_dist_natr": round(vwap_dist_natr, 4),
+        "avwap_dist_natr": round(avwap_dist_natr, 4),
+        "vwap_dist_r": round(vwap_dist_r, 4),
+        "bar_vol_ratio": round(float(bvrs[-1]), 4),
+        "max_recent_bar_vol_ratio": round(max_bvr, 4),
+        "vol_zscore": round(float(vzs[-1]), 4),
+        "max_recent_vol_zscore": round(max_vz, 4),
+        "tod_rvol": round(float(tod_rvols[-1]), 4),
+        "wick_rejection_ratio": round(wick_rej, 4),
+        "clv": round(clv_last, 4),
+        "cvd_divergence": cvd_div,
+        "rsi": up["rsi"],
+        "roc": up["roc"],
+        "natr_pct": round(natr_eff, 6),
+        "adwin_drift": up["adwin_drift"],
+        "stumpy_anomaly": up["stumpy_anomaly"],
+        "skchange_break": up["skchange_break"],
+        "structural_break_any": structural_break_any,
+        "reconcile_level_px": round(reconcile_level_px, 4),
+        "reconcile_distance_pct": round(reconcile_distance_pct, 4),
+        "reconcile_triggered": reconcile_triggered,
+        "failed_continuation": failed_continuation,
+        "reconcile_confidence": reconcile_confidence,
+        "auto_reverse_ready": bool(
+            reversal_stage == "AT_DECISIVE_REVERSAL" and reconcile_confidence >= 0.55
+        ),
+    }
+
+
+def classify_mtf_mega_trend(
+    *,
+    per_interval_votes: Mapping[str, int] | None = None,
+    intervals_aligned_long: int | None = None,
+    intervals_aligned_short: int | None = None,
+    mtf_alignment_score: float | None = None,
+    side: str | None = None,
+    total_intervals: int = 5,
+) -> dict[str, Any]:
+    """Classify 5-interval (1m/5m/15m/1h/1D) unanimous/strong MTF mega-trend agreement."""
+    tot = max(1, int(total_intervals))
+    long_n = 0
+    short_n = 0
+    if isinstance(per_interval_votes, Mapping) and per_interval_votes:
+        for raw_v in per_interval_votes.values():
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                if int(raw_v) > 0:
+                    long_n += 1
+                elif int(raw_v) < 0:
+                    short_n += 1
+    else:
+        if intervals_aligned_long is not None:
+            long_n = max(0, int(intervals_aligned_long))
+        if intervals_aligned_short is not None:
+            short_n = max(0, int(intervals_aligned_short))
+        if long_n == 0 and short_n == 0 and mtf_alignment_score is not None:
+            sc = float(mtf_alignment_score)
+            if sc >= 85.0:
+                long_n = 5
+            elif sc >= 72.0:
+                long_n = 4
+            elif sc <= 15.0:
+                short_n = 5
+            elif sc <= 28.0:
+                short_n = 4
+
+    long_n = min(tot, long_n)
+    short_n = min(tot, short_n)
+    raw_side = str(side or "").strip().upper()
+    if long_n > short_n:
+        direction = "LONG"
+        aligned_count = long_n
+    elif short_n > long_n:
+        direction = "SHORT"
+        aligned_count = short_n
+    elif raw_side in {"BUY", "LONG"} and long_n > 0:
+        direction = "LONG"
+        aligned_count = long_n
+    elif raw_side in {"SELL", "SHORT"} and short_n > 0:
+        direction = "SHORT"
+        aligned_count = short_n
+    else:
+        direction = "NEUTRAL"
+        aligned_count = max(long_n, short_n)
+
+    if aligned_count >= 5 and direction != "NEUTRAL":
+        tier = "UNANIMOUS_5_OF_5_MEGA_TREND"
+        aligned = True
+    elif aligned_count == 4 and direction != "NEUTRAL":
+        tier = "STRONG_4_OF_5_MEGA_TREND"
+        aligned = True
+    else:
+        tier = "MIXED_MTF"
+        aligned = False
+
+    return {
+        "aligned": aligned,
+        "agreement_ratio": round(aligned_count / float(tot), 4),
+        "aligned_intervals_count": aligned_count,
+        "total_intervals": tot,
+        "mega_trend_tier": tier,
+        "direction": direction,
+    }
+
+
+def evaluate_causal_mtf_mega_trend(
+    bars_1m: pl.DataFrame,
+    *,
+    symbol: str,
+    prewall_cutoff_date: str = "2026-10-15",
+    fail_closed_postwall: bool = True,
+    observational_only: bool = False,
+) -> dict[str, Any]:
+    """Evaluate causal 1m/5m/15m/1h/1D MTF mega-trend alignment on the latest closed bar."""
+    norm, _ = _normalize_mtf_playback_bars(
+        bars_1m,
+        symbol=symbol,
+        prewall_cutoff_date=prewall_cutoff_date,
+        fail_closed_postwall=fail_closed_postwall,
+        observational_only=observational_only,
+    )
+    mtf_df, _, _ = _attach_causal_mtf_intervals(norm)
+    feat = _add_causal_playback_features(mtf_df)
+    last = feat.tail(1).to_dicts()[0]
+    ci = float(last["c"])
+    vw = float(last["vwap"])
+
+    def _dir_vote(val: float | None, e5: float | None, e13: float | None, op: float | None) -> int:
+        if val is None:
+            return 0
+        ema_bull = e5 is not None and e13 is not None and e5 >= e13
+        ema_bear = e5 is not None and e13 is not None and e5 <= e13
+        bull = val > vw and (ema_bull or (op is not None and val > op))
+        bear = val < vw and (ema_bear or (op is not None and val < op))
+        return 1 if bull else (-1 if bear else 0)
+
+    votes: dict[str, int] = {
+        "1m": _dir_vote(ci, last.get("ema5_1m"), last.get("ema13_1m"), float(last["o"])),
+        "5m": _dir_vote(
+            last.get("c_5m"), last.get("ema5_5m"), last.get("ema13_5m"), last.get("o_5m")
+        ),
+        "15m": _dir_vote(
+            last.get("c_15m"), last.get("ema5_15m"), last.get("ema13_15m"), last.get("o_15m")
+        ),
+        "1h": _dir_vote(
+            last.get("c_1h"), last.get("ema5_1h"), last.get("ema13_1h"), last.get("o_1h")
+        ),
+    }
+    c_1d = last.get("c_1D")
+    if c_1d is not None:
+        votes["1D"] = 1 if ci > float(c_1d) else (-1 if ci < float(c_1d) else 0)
+    else:
+        day_open = float(last["day_open"])
+        votes["1D"] = 1 if ci > day_open else (-1 if ci < day_open else 0)
+
+    return classify_mtf_mega_trend(per_interval_votes=votes, total_intervals=5)
 
 
 __all__ = [
@@ -5415,6 +5958,7 @@ __all__ = [
     "build_h111_pit_event_panel",
     "build_prewall_early_mover_session_panel",
     "classify_extreme_mover_category",
+    "classify_mtf_mega_trend",
     "classify_potential_category",
     "compute_causal_market_regime",
     "compute_causal_session_rvol_frame",
@@ -5423,6 +5967,8 @@ __all__ = [
     "detect_early_second_breaking_points",
     "detect_skchange_regime_anomalies",
     "df_to_equity_and_bars",
+    "evaluate_causal_decisive_reversal_state",
+    "evaluate_causal_mtf_mega_trend",
     "evaluate_early_mover_detection",
     "evaluate_early_mover_weights",
     "evaluate_symbol_mtf_volume_playback",

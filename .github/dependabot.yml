@@ -54,6 +54,7 @@ updates:
           - "actions/upload-artifact"
           - "astral-sh/setup-uv"
           - "aquasecurity/trivy-action"
+          - "jdx/mise-action"
           - "step-security/harden-runner"
           - "zizmorcore/zizmor-action"
         update-types:

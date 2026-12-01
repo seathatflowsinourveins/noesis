@@ -1254,6 +1254,17 @@ def _paper_criteria(
     return out, unattributed, [] if counted_gaps else round_trips
 
 
+def _fuse_day(value: Any) -> date | None:
+    """Read a DuckDB DATE or the ISO calendar day used by legacy VARCHAR ledgers."""
+    if isinstance(value, str):
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            return None
+        return day if day.isoformat() == value else None
+    return value if isinstance(value, date) and not isinstance(value, datetime) else None
+
+
 def _breaker_criterion(
     view: _LedgerView, counted: Mapping[str, set[date]], limits: LivePromotionThresholds
 ) -> dict[str, Any]:
@@ -1276,7 +1287,8 @@ def _breaker_criterion(
         return _criterion("missing", reasons=gaps, detail=view.detail, **common)
     rows = [row for ledger_rows in view.fuse.values() for row in ledger_rows]
     if not all(
-        isinstance(row.get("tripped"), bool) and isinstance(row.get("day"), date) for row in rows
+        isinstance(row.get("tripped"), bool) and _fuse_day(row.get("day")) is not None
+        for row in rows
     ):
         return _criterion(
             "missing",
@@ -1285,7 +1297,7 @@ def _breaker_criterion(
             **common,
         )
     uncovered = sum(
-        len(days - {row.get("day") for row in view.fuse.get(name, ())})
+        len(days - {_fuse_day(row.get("day")) for row in view.fuse.get(name, ())})
         for name, days in counted.items()
     )
     if uncovered:

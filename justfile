@@ -5,28 +5,13 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 set windows-shell := ["pwsh", "-NoProfile", "-Command"]
 
 wsl_venv := env("HOME", "") / "noesis/.venv"
-preset_uv_env := env("UV_PROJECT_ENVIRONMENT", "")
 cache_root := if os_family() == "windows" { "" } else { env("HOME", "/tmp") / ".cache/noesis" }
-uv_prefix := if os_family() == "windows" {
-    ""
-} else if preset_uv_env != "" {
-    if preset_uv_env == wsl_venv {
-        if path_exists(".venv/bin/python") == "true" {
-            "UV_PROJECT_ENVIRONMENT=" + justfile_directory() / ".venv" + " "
-        } else {
-            ""
-        }
-    } else {
-        ""
-    }
-} else if path_exists(".venv/bin/python") == "true" {
-    ""
-} else if path_exists(wsl_venv / "bin/python") == "true" {
-    "UV_PROJECT_ENVIRONMENT=" + wsl_venv + " "
-} else if path_exists(".venv/Scripts/python.exe") == "true" {
-    "UV_PROJECT_ENVIRONMENT=" + wsl_venv + " "
+
+# Orca setup and the recipes/child processes it starts must agree on uv's environment.
+export UV_PROJECT_ENVIRONMENT := if os() == "linux" {
+    shell('source "$1/scripts/bootstrap_env.sh" && resolve_wsl_uv_project_env "$1" "${UV_PROJECT_ENVIRONMENT:-}"', justfile_directory())
 } else {
-    ""
+    env("UV_PROJECT_ENVIRONMENT", justfile_directory() / ".venv")
 }
 cache_prefix := if os_family() == "windows" {
     ""
@@ -38,10 +23,10 @@ pytest_cache_flag := if os_family() == "windows" {
 } else {
     "-o cache_dir=" + cache_root + "/pytest"
 }
-# Scope these limits to pytest, not research or other recipes.
+# Thread caps for pytest and the read-only workstation audits.
 pytest_thread_vars := "OPENBLAS_NUM_THREADS OMP_NUM_THREADS MKL_NUM_THREADS NUMEXPR_NUM_THREADS BLIS_NUM_THREADS POLARS_MAX_THREADS RAYON_NUM_THREADS TIER0_DUCKDB_THREADS TIER0_LGBM_THREADS TIER0_CATBOOST_THREAD_COUNT"
 ast_threads := env("TIER0_AST_THREADS", env("RAYON_NUM_THREADS", "6"))
-uv_run := cache_prefix + uv_prefix + "uv run --no-sync"
+uv_run := cache_prefix + "uv run --no-sync"
 
 # Show available upstream tasks
 default:
@@ -53,7 +38,7 @@ lock:
 
 # Sync Python environment strictly from uv.lock
 sync:
-    {{uv_prefix}}uv sync --frozen
+    uv sync --frozen
 
 # Format Python sources (risk.py is excluded in pyproject.toml)
 fmt:
@@ -103,6 +88,39 @@ crosshair:
 crosshair:
     $env:PYTHONPATH = Join-Path $PWD 'src'; uvx --from crosshair-tool==0.0.114 crosshair check --per_condition_timeout=10 evals/symbolic_risk_crosshair.py; exit $LASTEXITCODE
 
+# Sample Tier-3 promotion and entry-hold invariants and replay their scenarios (ADR-0047).
+[script("bash", "-euo", "pipefail")]
+[arg("serial", long, value="true")]
+spec $serial="false":
+    cores=$(python -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count())')
+    echo "Quint gate on $cores logical CPUs"
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    export QUINT_HOME="${QUINT_HOME:-$scratch}"
+    pids=()
+    run_quint() {
+        if [[ $serial == true ]]; then
+            quint "$@"
+        else
+            quint "$@" &
+            pids+=("$!")
+        fi
+    }
+    sample() {
+        local args=("evals/$1.qnt" --main "$2" --backend typescript --seed 0x2a)
+        run_quint test "${args[@]}" --max-samples 1
+        run_quint run "${args[@]}" --max-samples 500 --max-steps "$3" --verbosity 1
+    }
+    sample live_promotion promotion_as_wired 20
+    sample entry_hold entry_hold_pr200 40
+    if [[ $serial == true ]] || (( cores > 2 )); then
+        sample live_promotion promotion_pure 1
+        sample entry_hold entry_hold_pr200_slow 40
+    fi
+    status=0
+    for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+    exit "$status"
+
 # Generate reproducible L15 formal & supply-chain audit manifest (Z3, CrossHair, Inspect 7/7, 46 skills, Alertmanager :9093)
 l15-audit *args:
     {{uv_run}} python scripts/generate_l15_audit.py {{args}}
@@ -129,6 +147,8 @@ workflow-manifest *args:
 [unix]
 test *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    unset INSPECT_LOG_DIR
+    export TMPDIR=/tmp
     renice -n 5 $$ >/dev/null 2>&1 || true
     if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     {{uv_run}} pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q {{pytest_cache_flag}} "$@"
@@ -141,6 +161,7 @@ test *args:
 test *args:
     $ErrorActionPreference = 'Stop'
     foreach ($name in '{{pytest_thread_vars}}'.Split(' ')) { Set-Item "Env:$name" 1 }
+    Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue
     $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
     {{uv_run}} pytest -n auto --maxprocesses=$maxProcesses --dist worksteal -q @args
     exit $LASTEXITCODE
@@ -151,6 +172,8 @@ test *args:
 [unix]
 test-report *args:
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    unset INSPECT_LOG_DIR
+    export TMPDIR=/tmp
     renice -n 5 $$ >/dev/null 2>&1 || true
     if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then export TIER0_PYTEST_MAXPROCESSES=8; fi
     data_root="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
@@ -175,6 +198,7 @@ test-report *args:
 test-report *args:
     $ErrorActionPreference = 'Stop'
     foreach ($name in '{{pytest_thread_vars}}'.Split(' ')) { Set-Item "Env:$name" 1 }
+    Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue
     $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
     $dataRoot = if ($env:TIER0_DATA_ROOT) { $env:TIER0_DATA_ROOT } else { 'Z:\sota-data' }
     $reportRoot = Join-Path $dataRoot 'manifests\test-reports'
@@ -210,8 +234,8 @@ mutate-risk *args:
     pytest_add_cli_args = ["-q", "-p", "no:cacheprovider", "-k", "test_rule_612_stop_cap_property or test_24x5_session_protection_and_4tier_progressive_trailing or test_compute_non_noise_min_trail_spec_24x5_and_invariants"]
     EOF
     cd "$tmp_work"
-    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}}
-    {{uv_prefix}}uv run --no-sync --with mutmut==3.9.0 mutmut results
+    uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}}
+    uv run --no-sync --with mutmut==3.9.0 mutmut results
 
 # Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false)
 tv-tickets:
@@ -269,7 +293,7 @@ pine-ci:
 [unix]
 tv-confirm-paper alert_id *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B -m tier0_sota.live.runner --confirm-tv-alert "$@"
 
 # Confirm a staged TradingView alert into the Alpaca PAPER farm via encrypted fnox paper profile (never live)
 [windows]
@@ -1215,12 +1239,62 @@ prod-sync repo="/mnt/z/noesis" mode="apply":
 
 # Report upstream dependency drift (majors/caps hidden by lockfile-only) and Dagster upstream watch triggers
 upstream-watch:
-    {{uv_prefix}}uv tree --frozen --outdated --depth 1 --all-groups --no-progress
+    uv tree --frozen --outdated --depth 1 --all-groups --no-progress
     {{uv_run}} python -c "import json; from tier0_sota.definitions import _evaluate_upstream_watch_triggers; print(json.dumps(_evaluate_upstream_watch_triggers(), indent=2, sort_keys=True))"
 
 # Run read-only workstation & ecosystem preflight (writes workstation_preflight_resume_manifest.json)
 preflight *args:
     {{ if os_family() == "windows" { "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/preflight_resume.ps1" } else { "bash scripts/preflight_resume.sh" } }} {{args}}
+
+# Read deployed git state, WSL TCP sockets, portal health and both supervisor receipts.
+[linux]
+[script("bash", "-euo", "pipefail")]
+premarket-wsl:
+    source scripts/preflight_resume.sh
+    repo="${TIER0_PROD_REPO:-/mnt/z/noesis}"
+    data="${TIER0_DATA_ROOT:-/mnt/z/sota-data}"
+    for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    check_wsl_audit_safety "$repo"
+    status=$(git --no-optional-locks -c core.fsmonitor=false -C "$repo" status --porcelain --untracked-files=normal)
+    [[ -z $status ]] || { echo "FAIL dirty production checkout: $repo" >&2; exit 1; }
+    echo "clean_git=$repo"
+    probe_all_portals
+    echo "healthy_portals=$PORTALS_HEALTHY/15 ${PORTALS_DOWN[*]}"
+    [[ $PORTALS_HEALTHY == 15 ]]
+    probe_omniroute || { echo "FAIL OmniRoute :20128" >&2; exit 1; }
+    echo "omniroute=ok"
+    source scripts/bootstrap_env.sh
+    repo_env=$(resolve_wsl_uv_project_env "$repo" "")
+    python=
+    for venv in "$UV_PROJECT_ENVIRONMENT" "$repo_env" "$HOME/noesis/.venv"; do
+        if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
+    done
+    [[ -n $python ]] || { echo "FAIL no executable Python in the caller, audited ($repo), or shared venv" >&2; exit 1; }
+    paper_farm_preflight "$python" "$repo" "$data/manifests"
+    check_lossless_coverage PAPER "$data/manifests/lossless_coverage_manifest.json"
+    check_lossless_coverage LIVE "$data/live/manifests/lossless_coverage_manifest.json"
+
+# Run serial EOD checks on one allowed CPU; the documentation build lives in /tmp.
+[linux]
+[script("bash", "-euo", "pipefail")]
+eod-audit-wsl:
+    source scripts/preflight_resume.sh
+    check_wsl_audit_safety "$PWD"
+    live_receipt="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests/lossless_coverage_manifest.json"
+    check_lossless_coverage LIVE "$live_receipt"
+    echo "live_receipt_execution_enabled=false"
+    for name in {{pytest_thread_vars}}; do export "$name=1"; done
+    export TIER0_AST_THREADS=1 GOMAXPROCS=1 TOKIO_WORKER_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+    export PYTHONPATH="$PWD/src:$PWD"
+    taskset -pc "$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')" "$$" >/dev/null
+    just lint typecheck ast manifest-check z3
+    just spec --serial
+    scratch=$(mktemp -d /tmp/noesis-eod.XXXXXXXX)
+    trap 'rm -rf -- "$scratch"' EXIT
+    cp -R -- zensical.toml docs "$scratch/"
+    (cd "$scratch" && "$UV_PROJECT_ENVIRONMENT/bin/zensical" build --strict)
+    gitleaks git --redact --config .gitleaks.toml --log-opts="-m --since=24.hours.ago HEAD" .
+    zizmor --offline --persona=pedantic .github/workflows
 
 # Run read-only Noesis WSL2 remote & Orca v1.4.281 readiness doctor (11/11 checks, ADR-0034)
 [unix]
@@ -1932,7 +2006,7 @@ sota-tracking-manifest *args:
     {{uv_run}} python scripts/build_sota_tracking_manifest.py @args
     exit $LASTEXITCODE
 
-# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra priority fast_mode (ADR-0033)
+# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra at normal speed (ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -2000,9 +2074,9 @@ omx-exec prompt effort="high" *args:
     if [[ "$has_sandbox" -eq 0 ]]; then
       sandbox_args=(--sandbox workspace-write)
     fi
-    exec omx exec -c 'model="gpt-6.2-astra"' -c 'service_tier="priority"' -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
+    exec omx exec -c 'model="gpt-6.2-astra"' -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
 
-# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra priority fast_mode (ADR-0033)
+# Launch a non-interactive oh-my-codex (OMX) worker pinned to canonical SOTA gpt-6.2-astra at normal speed (ADR-0033)
 [positional-arguments]
 [script("pwsh", "-NoProfile", "-File")]
 [extension(".ps1")]
@@ -2058,10 +2132,10 @@ omx-exec prompt effort="high" *args:
         if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
     }
     $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
-    & $cmdInfo.Source exec -c 'model="gpt-6.2-astra"' -c 'service_tier="priority"' -c 'features.fast_mode=true' -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
+    & $cmdInfo.Source exec -c 'model="gpt-6.2-astra"' -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
     exit $LASTEXITCODE
 
-# Launch a non-interactive OpenAI Codex ultrafast priority worker (ADR-0033)
+# Launch a non-interactive normal-speed OpenAI Codex worker (ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -2111,9 +2185,9 @@ codex-worker prompt effort="medium" *args:
     if [[ "$has_sandbox" -eq 0 ]]; then
       sandbox_args=(--sandbox workspace-write)
     fi
-    exec codex exec -c 'service_tier="priority"' -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
+    exec codex exec -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=\"${effort}\"" ${sandbox_args[@]+"${sandbox_args[@]}"} "$@" -- "$prompt"
 
-# Launch a non-interactive OpenAI Codex ultrafast priority worker (ADR-0033)
+# Launch a non-interactive normal-speed OpenAI Codex worker (ADR-0033)
 [positional-arguments]
 [script("pwsh", "-NoProfile", "-File")]
 [extension(".ps1")]
@@ -2159,7 +2233,7 @@ codex-worker prompt effort="medium" *args:
         if ($s -eq '--sandbox' -or $s -like '--sandbox=*' -or $s -like '-s*') { $hasSandbox = $true }
     }
     $sandboxArgs = if (-not $hasSandbox) { @('--sandbox', 'workspace-write') } else { @() }
-    & $cmdInfo.Source exec -c 'service_tier="priority"' -c 'features.fast_mode=true' -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
+    & $cmdInfo.Source exec -c 'service_tier="default"' --disable fast_mode --disable ultrafast_mode -c "model_reasoning_effort=`"$effort`"" @sandboxArgs @extraArgs '--' $prompt
     exit $LASTEXITCODE
 
 # Launch an oh-my-codex (OMX) multi-worker team with ADR-0033 worker bounds
@@ -2474,6 +2548,197 @@ review-gemini prompt *args:
         ).returncode
     )
 
+# Run a mechanically read-only Antigravity (`agy` 1.5.20) Orchestrator (Neon) conformance review (`--mode plan --sandbox`, ADR-0033)
+[unix]
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+review-agy prompt *args:
+    if [[ "$#" -lt 1 || -z "$1" ]]; then
+      echo "review-agy FAIL: prompt is required" >&2
+      exit 2
+    fi
+    prompt="$1"
+    shift 1
+    output_format="text"
+    extra_args=()
+    while [[ "$#" -gt 0 ]]; do
+      arg="$1"
+      shift 1
+      case "$arg" in
+        --output-format)
+          if [[ "$#" -lt 1 ]]; then
+            echo "review-agy FAIL: --output-format requires a value (text|json|stream-json)" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "review-agy FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --output-format=*)
+          val="${arg#--output-format=}"
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "review-agy FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --print-timeout)
+          if [[ "$#" -lt 1 ]]; then
+            echo "review-agy FAIL: --print-timeout requires a duration value" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "review-agy FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --print-timeout=*)
+          val="${arg#--print-timeout=}"
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "review-agy FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --json-schema)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "review-agy FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$1")
+          shift 1
+          ;;
+        --json-schema=*)
+          val="${arg#--json-schema=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "review-agy FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$val")
+          ;;
+        --log-file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "review-agy FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$1")
+          shift 1
+          ;;
+        --log-file=*)
+          val="${arg#--log-file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "review-agy FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$val")
+          ;;
+        *)
+          echo "review-agy FAIL: refusing disallowed or non-read-only policy arg '$arg' (ADR-0033; allowed: --output-format, --print-timeout, --json-schema, --log-file)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    exec agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}' --output-format "$output_format" ${extra_args[@]+"${extra_args[@]}"} "-p=$prompt"
+
+# Run a mechanically read-only Antigravity (`agy` 1.5.20) Orchestrator (Neon) conformance review (`--mode plan --sandbox`, ADR-0033)
+[windows]
+[positional-arguments]
+[script("uv", "run", "--no-sync", "python")]
+review-agy prompt *args:
+    import pathlib, re, shutil, subprocess, sys
+    exe = shutil.which("agy.exe") or shutil.which("agy")
+    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
+        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
+    if len(sys.argv) < 2 or not sys.argv[1]:
+        raise SystemExit("review-agy FAIL: prompt is required")
+    prompt, *extra = sys.argv[1:]
+    output_format = "text"
+    allowed_formats = {"text", "json", "stream-json"}
+    duration_re = re.compile(r"^(?:0|(?:[0-9]+(?:ns|us|ms|s|m|h))+)$")
+    extra_args: list[str] = []
+    idx = 0
+    while idx < len(extra):
+        arg = extra[idx]
+        idx += 1
+        if arg == "--output-format" or arg.startswith("--output-format="):
+            if arg == "--output-format":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --output-format requires a value (text|json|stream-json)")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if val not in allowed_formats:
+                raise SystemExit(f"review-agy FAIL: invalid --output-format {val!r} (expected: text, json, stream-json)")
+            output_format = val
+        elif arg == "--print-timeout" or arg.startswith("--print-timeout="):
+            if arg == "--print-timeout":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --print-timeout requires a duration value")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if not duration_re.match(val):
+                raise SystemExit(f"review-agy FAIL: invalid --print-timeout {val!r}")
+            extra_args.extend(["--print-timeout", val])
+        elif arg == "--json-schema" or arg.startswith("--json-schema="):
+            if arg == "--json-schema":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --json-schema requires a non-option value")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if not val or val.startswith("-"):
+                raise SystemExit("review-agy FAIL: --json-schema requires a non-option value")
+            extra_args.extend(["--json-schema", val])
+        elif arg == "--log-file" or arg.startswith("--log-file="):
+            if arg == "--log-file":
+                if idx >= len(extra):
+                    raise SystemExit("review-agy FAIL: --log-file requires a non-option path")
+                val = extra[idx]
+                idx += 1
+            else:
+                val = arg.split("=", 1)[1]
+            if not val or val.startswith("-"):
+                raise SystemExit("review-agy FAIL: --log-file requires a non-option path")
+            extra_args.extend(["--log-file", val])
+        else:
+            raise SystemExit(
+                f"review-agy FAIL: refusing disallowed or non-read-only policy arg {arg!r} (ADR-0033; allowed: --output-format, --print-timeout, --json-schema, --log-file)"
+            )
+    raise SystemExit(
+        subprocess.run(
+            [
+                exe,
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--model",
+                "gemini-pro-orchestrator-neon",
+                "--settings",
+                '{"orchestrator":{"planner":"gemini-4-neon-xhigh","executor":"gemini-4-hydrogen-high"}}',
+                "--output-format",
+                output_format,
+                *extra_args,
+                f"-p={prompt}",
+            ],
+            check=False,
+        ).returncode
+    )
+
 # Run a named canonical OpenCode V2 worker role (`opencode run --agent`, ADR-0033)
 [unix]
 [positional-arguments]
@@ -2667,13 +2932,14 @@ stack-submit:
     fi
     exec git-spice stack submit --fill
 
-# Run full 6-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini) + reviewdog
+# Run full 7-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini, Antigravity) + reviewdog
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
 pr-review-full base="origin/main":
     target="$(git rev-parse --verify --end-of-options "$1^{commit}")"
-    base_sha="$(git merge-base HEAD "$target")"
+    head_sha="$(git rev-parse --verify HEAD)"
+    base_sha="$(git merge-base "$head_sha" "$target")"
     umask 077
     root="${TMPDIR:-/tmp}/pr-review-full"
     mkdir -p "$root"
@@ -2681,7 +2947,7 @@ pr-review-full base="origin/main":
     chmod 700 "$root"
     out="$(mktemp -d "$root/run.XXXXXXXX")"
     echo "Full review artifacts: $out"
-    changed_files="$(git diff --name-only "$base_sha" --)"
+    changed_files="$(git diff --name-only "$base_sha" "$head_sha" --)"
     set +e
     grep -Eq '(^|/)(\.env(\.|$)|\.envrc$|auth\.json$|(live-)?age\.txt$)|\.(pem|key)$' <<<"$changed_files"
     sec_rc=$?
@@ -2693,8 +2959,38 @@ pr-review-full base="origin/main":
       echo "pr-review-full FAIL: protected-path grep failed (rc=$sec_rc)" >&2
       exit 1
     fi
-    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" -- . ':!uv.lock' ':!mise.lock' ':!ARCHITECTURE_MANIFEST.json'
-    prompt="Review $out/changes.patch for defects, ADR/manifest parity, and missing tests. Report file and line; do not edit."
+    git diff --no-ext-diff --no-textconv --output="$out/changes.patch" "$base_sha" "$head_sha" -- . ':!uv.lock' ':!mise.lock'
+    dirty_status="$(git status --porcelain)"
+    excluded_lock_stat="$(git diff --stat "$base_sha" "$head_sha" -- uv.lock mise.lock)"
+    set +e
+    merge_tree_out="$(git merge-tree --write-tree "$target" "$head_sha" 2>&1)"
+    merge_tree_rc=$?
+    set -e
+    {
+      echo "base_ref=$1"
+      echo "target_sha=$target"
+      echo "merge_base_sha=$base_sha"
+      echo "head_sha=$head_sha"
+      echo ""
+      echo "=== committed_files ($base_sha..$head_sha) ==="
+      git diff --name-status "$base_sha" "$head_sha" --
+      echo ""
+      echo "=== excluded_from_patch (uv.lock, mise.lock; ARCHITECTURE_MANIFEST.json included in changes.patch) ==="
+      if [[ -n "$excluded_lock_stat" ]]; then
+        printf '%s\n' "$excluded_lock_stat"
+      else
+        echo "(none)"
+      fi
+      echo ""
+      echo "=== merge_tree_check ($target vs $head_sha, exit=$merge_tree_rc) ==="
+      printf '%s\n' "$merge_tree_out"
+      if [[ -n "$dirty_status" ]]; then
+        echo ""
+        echo "=== working_tree_uncommitted_notice (excluded from committed PR diff) ==="
+        printf '%s\n' "$dirty_status"
+      fi
+    } >"$out/review-inventory.txt"
+    prompt="Review $out/changes.patch and $out/review-inventory.txt (committed $base_sha..$head_sha) for defects, merge conflicts, excluded lockfile changes, ADR/manifest parity, and missing tests. Report file and line; do not edit."
     pids=()
     names=()
     launch() {
@@ -2709,7 +3005,8 @@ pr-review-full base="origin/main":
     launch opencode bash -c 'just opencode-agent paper-gatekeeper "$2" >"$1/opencode.md" 2>"$1/opencode.log"' _ "$out" "$prompt"
     launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
     launch gemini bash -c 'just review-gemini "$2" >"$1/gemini.md" 2>"$1/gemini.log"' _ "$out" "$prompt"
-    launch reviewdog bash -c 'ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "$1/ruff.rdjson" 2>"$1/ruff.log" && cat "$1/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff $2 --" >"$1/reviewdog.log" 2>&1' _ "$out" "$base_sha"
+    launch agy bash -c 'just review-agy "$2" >"$1/agy.md" 2>"$1/agy.log"' _ "$out" "$prompt"
+    launch reviewdog bash -c 'ruff check --output-format=rdjson . --no-fix --exit-zero --output-file "$1/ruff.rdjson" 2>"$1/ruff.log" && cat "$1/ruff.rdjson" | reviewdog -f=rdjson -reporter=local -filter-mode=added -fail-level=any "-diff=git diff --no-ext-diff $2 $3 --" >"$1/reviewdog.log" 2>&1' _ "$out" "$base_sha" "$head_sha"
     rc=0
     for i in "${!pids[@]}"; do
       if ! wait "${pids[$i]}"; then
@@ -2723,28 +3020,20 @@ pr-review-full base="origin/main":
 [script("bash", "-euo", "pipefail")]
 [unix]
 orca-fleet-status:
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "orca-fleet-status FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
+    cli="${ORCA_CLI_COMMAND:-{{if os() == "linux" { "orca-ide" } else { "orca" }}}}"
+    orca_bin="$(command -v "$cli")" || { echo "Orca CLI unavailable: $cli" >&2; exit 127; }
+    if [[ "$(realpath "$orca_bin")" == "/usr/bin/orca" ]]; then
+      echo "Refusing the GNOME screen reader as the Orca IDE CLI" >&2
+      exit 1
     fi
     echo "=== ORCA STATUS ==="
     "$orca_bin" status --json
     echo "=== ORCA WORKTREES ==="
     "$orca_bin" worktree ps --limit 20 --json
     echo "=== ORCA RUNS ==="
-    "$orca_bin" orchestration run-list --environment local --json
+    "$orca_bin" orchestration run-list --json
     echo "=== ORCA WORKERS ==="
-    "$orca_bin" orchestration worker-list --environment local --json
+    "$orca_bin" orchestration worker-list --json
     echo "=== ORCA AUTOMATIONS ==="
     "$orca_bin" automations list --json
     echo "=== ORCA ACCOUNTS ==="
@@ -2752,161 +3041,125 @@ orca-fleet-status:
     echo "=== ORCA MEMORY ==="
     "$orca_bin" diagnostics memory --json
 
-# Spawn an isolated Orca worktree + agent session using repo orca.yaml (wait-for-setup, /mnt/z/workspaces)
+# Launch headless Antigravity (`agy` 1.5.20) Orchestrator (Neon) sandboxed worker (`gemini-pro-orchestrator-neon`, ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
-orca-spawn name agent prompt model="" effort="":
-    name="$1"
-    agent="$2"
-    prompt="$3"
-    model="${4:-}"
-    effort="${5:-}"
-    case "$agent" in
-      claude|codex|opencode|gemini|omp|pi) ;;
-      *) echo "orca-spawn FAIL: unsupported agent '${agent}' (expected claude|codex|opencode|gemini|omp|pi)" >&2; exit 2 ;;
-    esac
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "orca-spawn FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
-    fi
-    model_args=()
-    if [[ -n "$model" ]]; then
-      model_args+=(--model "$model")
-      if [[ -n "$effort" ]]; then
-        model_args+=(--effort "$effort")
-      fi
-    fi
-    exec "$orca_bin" worktree create --repo name:noesis --name "$name" --agent "$agent" "${model_args[@]}" --prompt "$prompt" --json
-
-# Attach a GitHub PR or issue reference URL to an Orca worktree
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-orca-pr-link url worktree="active":
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "orca-pr-link FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
-    fi
-    exec "$orca_bin" reference add "$1" --worktree "$2" --json
-
-# Create a lightweight Orca orchestration Run (Tier-1 cross-runtime coordination)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-orca-run-create objective:
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "orca-run-create FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
-    fi
-    exec "$orca_bin" orchestration run-create --environment local --objective "$1" --json
-
-# Start a supervised multi-runtime worker inside an Orca orchestration Run & Task
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-orca-worker-start run task agent spec model="gpt-6.2-astra" effort="xhigh" worktree="current":
-    run_id="$1"
-    task_id="$2"
-    agent="$3"
-    spec="$4"
-    model="${5:-gpt-6.2-astra}"
-    effort="${6:-xhigh}"
-    worktree="${7:-current}"
-    case "$agent" in
-      claude|codex|opencode|gemini|omp|pi) ;;
-      *) echo "orca-worker-start FAIL: unsupported agent '${agent}' (expected claude|codex|opencode|gemini|omp|pi)" >&2; exit 2 ;;
-    esac
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "orca-worker-start FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
-    fi
-    model_args=()
-    if [[ -n "$model" ]]; then
-      model_args+=(--model "$model")
-      if [[ -n "$effort" ]]; then
-        model_args+=(--effort "$effort")
-      fi
-    fi
-    exec "$orca_bin" orchestration worker-start --environment local --run "$run_id" --task "$task_id" --worktree "$worktree" --agent "$agent" "${model_args[@]}" --spec "$spec" --json
-
-# Launch a non-interactive OpenAI Codex worker in native Ultrafast tier (service_tier="ultrafast" + features.ultrafast_mode=true, ADR-0033)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-codex-ultrafast prompt effort="xhigh" *args:
+agy-neon prompt effort="xhigh" *args:
     if [[ "$#" -lt 1 || -z "$1" ]]; then
-      echo "codex-ultrafast FAIL: prompt is required" >&2
+      echo "agy-neon FAIL: prompt is required" >&2
       exit 2
     fi
     prompt="$1"
     effort="${2:-xhigh}"
     case "$effort" in
-      low|medium|high|xhigh|max|ultra) ;;
+      low|medium|high|xhigh) ;;
       *)
-        echo "codex-ultrafast FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh, max, ultra)" >&2
+        echo "agy-neon FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2
         exit 2
         ;;
     esac
     if [[ "$#" -ge 2 ]]; then shift 2; else shift 1; fi
-    for arg in "$@"; do
+    output_format="text"
+    extra_args=()
+    while [[ "$#" -gt 0 ]]; do
+      arg="$1"
+      shift 1
       case "$arg" in
-        --dangerously-bypass-approvals-and-sandbox|--dangerously-bypass-hook-trust|--yolo|*danger-full-access*)
-          echo "codex-ultrafast FAIL: refusing forbidden bypass/full-access arg '$arg' (ADR-0033)" >&2
+        --output-format)
+          if [[ "$#" -lt 1 ]]; then
+            echo "agy-neon FAIL: --output-format requires a value (text|json|stream-json)" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "agy-neon FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --output-format=*)
+          val="${arg#--output-format=}"
+          case "$val" in
+            text|json|stream-json) output_format="$val" ;;
+            *)
+              echo "agy-neon FAIL: invalid --output-format '$val' (expected: text, json, stream-json)" >&2
+              exit 2
+              ;;
+          esac
+          ;;
+        --print-timeout)
+          if [[ "$#" -lt 1 ]]; then
+            echo "agy-neon FAIL: --print-timeout requires a duration value" >&2
+            exit 2
+          fi
+          val="$1"
+          shift 1
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "agy-neon FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --print-timeout=*)
+          val="${arg#--print-timeout=}"
+          if [[ ! "$val" =~ ^(0|([0-9]+(ns|us|ms|s|m|h))+)$ ]]; then
+            echo "agy-neon FAIL: invalid --print-timeout '$val'" >&2
+            exit 2
+          fi
+          extra_args+=(--print-timeout "$val")
+          ;;
+        --json-schema)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-neon FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$1")
+          shift 1
+          ;;
+        --json-schema=*)
+          val="${arg#--json-schema=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-neon FAIL: --json-schema requires a non-option value" >&2
+            exit 2
+          fi
+          extra_args+=(--json-schema "$val")
+          ;;
+        --log-file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-neon FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$1")
+          shift 1
+          ;;
+        --log-file=*)
+          val="${arg#--log-file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-neon FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$val")
+          ;;
+        *)
+          echo "agy-neon FAIL: refusing forbidden or disallowed policy arg '$arg' (ADR-0033; allowed: --output-format, --print-timeout, --json-schema, --log-file)" >&2
           exit 2
           ;;
       esac
     done
-    if ! command -v codex >/dev/null 2>&1; then
-      echo "codex-ultrafast FAIL: codex CLI not found on PATH" >&2
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-neon FAIL: agy CLI not found on PATH" >&2
       exit 127
     fi
     if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "codex-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      echo "agy-neon FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
     if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "codex-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      echo "agy-neon FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
     set +e
@@ -2914,235 +3167,80 @@ codex-ultrafast prompt effort="xhigh" *args:
     port_rc=$?
     set -e
     if [[ "$port_rc" -eq 0 ]]; then
-      echo "codex-ultrafast FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      echo "agy-neon FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     elif [[ "$port_rc" -gt 1 ]]; then
-      echo "codex-ultrafast FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      echo "agy-neon FAIL: port scan matcher failed (rc=$port_rc)" >&2
       exit 1
     fi
     export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    has_sandbox=0
-    expect_cfg=0
-    skip_val=0
-    for arg in "$@"; do
-      if [[ "$skip_val" -eq 1 ]]; then
-        skip_val=0
-        continue
-      fi
-      if [[ "$expect_cfg" -eq 1 ]]; then
-        expect_cfg=0
-        [[ "$arg" == sandbox_mode=* ]] && { has_sandbox=1; break; }
-        continue
-      fi
-      case "$arg" in
-        --) break ;;
-        --sandbox|--sandbox=*|-s|-sread-only|-sworkspace-write) has_sandbox=1; break ;;
-        -c|--config) expect_cfg=1 ;;
-        -m|--model|-p|--profile|-C|--cd|--add-dir|-i|--image|-a|--ask-for-approval|-o|--output-last-message) skip_val=1 ;;
-      esac
-    done
-    sandbox_args=()
-    if [[ "$has_sandbox" -eq 0 ]]; then
-      sandbox_args=(--sandbox workspace-write)
-    fi
-    exec codex exec -c 'service_tier="ultrafast"' -c features.ultrafast_mode=true -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" "${sandbox_args[@]}" "$@" -- "$prompt"
+    orch_settings="{\"orchestrator\":{\"planner\":\"gemini-4-neon-${effort}\",\"executor\":\"gemini-4-hydrogen-high\"}}"
+    exec agy --mode auto --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format "$output_format" ${extra_args[@]+"${extra_args[@]}"} "-p=$prompt"
 
-# Launch max-parallel supervised Ultrafast Codex workers via Orca (references/parallel-start.md, ADR-0033)
+# Launch bounded 1..8 batch parallel Antigravity (`agy` 1.5.20) Orchestrator (Neon) workers over *.md specs (ADR-0033)
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
-orca-codex-parallel objective spec_dir model="gpt-6.2-astra" effort="xhigh" max_batch="4" worktree_mode="new-top-level" from_handle="":
-    objective="$1"
-    spec_dir="$2"
-    model="${3:-gpt-6.2-astra}"
-    effort="${4:-xhigh}"
-    max_batch="${5:-4}"
-    worktree_mode="${6:-new-top-level}"
-    from_handle="${7:-}"
-    case "$effort" in
-      low|medium|high|xhigh|max|ultra) ;;
-      *) echo "orca-codex-parallel FAIL: invalid effort '$effort'" >&2; exit 2 ;;
-    esac
-    if [[ ! "$max_batch" =~ ^[1-8]$ ]]; then
-      echo "orca-codex-parallel FAIL: max_batch must be 1..8 (got '$max_batch')" >&2
+agy-parallel spec_dir effort="high" max_batch="4" mode="plan":
+    if [[ "$#" -lt 1 || -z "$1" ]]; then
+      echo "agy-parallel FAIL: spec_dir is required" >&2
       exit 2
     fi
-    case "$worktree_mode" in
-      new-top-level|new-child|current|path:*|worktree:*|identity:*|branch:*|name:*) ;;
-      *) echo "orca-codex-parallel FAIL: invalid worktree_mode '$worktree_mode'" >&2; exit 2 ;;
-    esac
-    if [[ -z "${ORCA_TERMINAL_HANDLE:-}" && -z "$from_handle" ]]; then
-      echo "orca-codex-parallel FAIL: requires a live Orca terminal (ORCA_TERMINAL_HANDLE) or explicit own from_handle; outside Orca use 'just codex-parallel-ultrafast <spec_dir>'" >&2
-      exit 2
-    fi
-    from_args=()
-    if [[ -n "$from_handle" ]]; then
-      from_opt="--from"
-      from_args=("$from_opt" "$from_handle")
-    fi
-    if [[ ! -d "$spec_dir" ]]; then
-      echo "orca-codex-parallel FAIL: spec_dir not found: $spec_dir" >&2
-      exit 2
-    fi
-    shopt -s nullglob
-    specs=("$spec_dir"/*.md)
-    shopt -u nullglob
-    if [[ "${#specs[@]}" -eq 0 ]]; then
-      echo "orca-codex-parallel FAIL: no *.md spec files found in $spec_dir" >&2
-      exit 2
-    fi
-    if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "orca-codex-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "orca-codex-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
-      exit 1
-    fi
-    set +e
-    grep -Eq ':(4001|7496|8798|8796|9223)([[:space:]]|$)' <<<"$ss_out"
-    port_rc=$?
-    set -e
-    if [[ "$port_rc" -eq 0 ]]; then
-      echo "orca-codex-parallel FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
-      exit 1
-    elif [[ "$port_rc" -gt 1 ]]; then
-      echo "orca-codex-parallel FAIL: port scan matcher failed (rc=$port_rc)" >&2
-      exit 1
-    fi
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "orca-codex-parallel FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
-    fi
-    repo_list_json="$("$orca_bin" repo list --environment local --json)"
-    repo_id="$(REPO_LIST_JSON="$repo_list_json" {{uv_run}} python -c '
-    import json, os, sys
-    data = json.loads(os.environ["REPO_LIST_JSON"])
-    repos = data.get("result", {}).get("repos", [])
-    for r in repos:
-        if r.get("displayName") == "noesis" or r.get("path") == "/mnt/z/noesis":
-            print(r["id"])
-            sys.exit(0)
-    sys.exit(1)
-    ')"
-    if [[ -z "$repo_id" ]]; then
-      echo "orca-codex-parallel FAIL: unable to resolve noesis repo id from $orca_bin repo list --environment local --json" >&2
-      exit 1
-    fi
-    run_json="$("$orca_bin" orchestration run-create --environment local ${from_args[@]+"${from_args[@]}"} --objective "$objective" --json)"
-    run_id="$(RUN_JSON="$run_json" {{uv_run}} python -c 'import json, os; print(json.loads(os.environ["RUN_JSON"])["result"]["run"]["id"])')"
-    umask 077
-    receipts_dir="$(mktemp -d "${TMPDIR:-/tmp}/orca-codex-parallel.XXXXXXXX")"
-    chmod 700 "$receipts_dir"
-    echo "Orca Run ID: $run_id (receipts: $receipts_dir)"
-    rc=0
-    idx=0
-    total="${#specs[@]}"
-    while [[ "$idx" -lt "$total" ]]; do
-      pids=()
-      names=()
-      batch_end=$((idx + max_batch))
-      if [[ "$batch_end" -gt "$total" ]]; then batch_end="$total"; fi
-      while [[ "$idx" -lt "$batch_end" ]]; do
-        spec_file="${specs[$idx]}"
-        base_name="$(basename "$spec_file" .md | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
-        wname="cdx-${idx}-${base_name:-worker}"
-        wname="${wname:0:32}"
-        names+=("$wname")
-        if [[ "$worktree_mode" == "new-top-level" ]]; then
-          "$orca_bin" orchestration worker-start --environment local ${from_args[@]+"${from_args[@]}"} --run "$run_id" --spec-file "$spec_file" --worktree new-top-level --repo "id:${repo_id}" --name "$wname" --agent codex --model "$model" --effort "$effort" --json >"$receipts_dir/${wname}.out" 2>"$receipts_dir/${wname}.err" &
-        elif [[ "$worktree_mode" == "new-child" ]]; then
-          "$orca_bin" orchestration worker-start --environment local ${from_args[@]+"${from_args[@]}"} --run "$run_id" --spec-file "$spec_file" --worktree new-child --name "$wname" --agent codex --model "$model" --effort "$effort" --json >"$receipts_dir/${wname}.out" 2>"$receipts_dir/${wname}.err" &
-        else
-          "$orca_bin" orchestration worker-start --environment local ${from_args[@]+"${from_args[@]}"} --run "$run_id" --spec-file "$spec_file" --worktree "$worktree_mode" --agent codex --model "$model" --effort "$effort" --json >"$receipts_dir/${wname}.out" 2>"$receipts_dir/${wname}.err" &
-        fi
-        pids+=("$!")
-        idx=$((idx + 1))
-      done
-      for i in "${!pids[@]}"; do
-        wname="${names[$i]}"
-        s=0
-        wait "${pids[$i]}" || s=$?
-        echo "=== ${wname} exit=${s} ==="
-        if [[ -s "$receipts_dir/${wname}.out" ]]; then
-          cat "$receipts_dir/${wname}.out"
-          if ! RECEIPT_FILE="$receipts_dir/${wname}.out" {{uv_run}} python -c 'import json, os; doc = json.load(open(os.environ["RECEIPT_FILE"], encoding="utf-8")); assert doc.get("ok") is True' 2>/dev/null; then
-            echo "orca-codex-parallel FAIL: malformed or non-ok receipt in ${wname}.out" >&2
-            rc=1
-          fi
-        else
-          echo "orca-codex-parallel FAIL: missing or empty receipt ${wname}.out (unknown outcome)" >&2
-          rc=1
-        fi
-        if [[ -s "$receipts_dir/${wname}.err" ]]; then
-          echo "--- ${wname} stderr ---" >&2
-          cat "$receipts_dir/${wname}.err" >&2 || true
-        fi
-        if [[ "$s" -ne 0 ]]; then
-          rc=1
-        fi
-      done
-      if [[ "$rc" -ne 0 ]]; then
-        break
-      fi
-    done
-    if [[ "$rc" -ne 0 ]]; then
-      echo "orca-codex-parallel FAIL: inspect '$orca_bin orchestration worker-list --environment local --json' before retrying" >&2
-    fi
-    exit "$rc"
-
-# Launch headless max-parallel non-interactive Ultrafast Codex workers (service_tier="ultrafast", ADR-0033)
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-[unix]
-codex-parallel-ultrafast spec_dir effort="high" max_batch="4" sandbox="read-only":
     spec_dir="$1"
     effort="${2:-high}"
     max_batch="${3:-4}"
-    sandbox="${4:-read-only}"
+    mode="${4:-plan}"
     case "$effort" in
-      low|medium|high|xhigh|max|ultra) ;;
-      *) echo "codex-parallel-ultrafast FAIL: invalid effort '$effort'" >&2; exit 2 ;;
+      low|medium|high|xhigh) ;;
+      *) echo "agy-parallel FAIL: invalid effort '$effort' (expected: low, medium, high, xhigh)" >&2; exit 2 ;;
     esac
     if [[ ! "$max_batch" =~ ^[1-8]$ ]]; then
-      echo "codex-parallel-ultrafast FAIL: max_batch must be 1..8 (got '$max_batch')" >&2
+      echo "agy-parallel FAIL: max_batch must be 1..8 (got '$max_batch')" >&2
       exit 2
     fi
-    case "$sandbox" in
-      read-only|workspace-write) ;;
-      *) echo "codex-parallel-ultrafast FAIL: invalid sandbox '$sandbox' (expected read-only|workspace-write)" >&2; exit 2 ;;
+    case "$mode" in
+      plan|auto|accept-edits) ;;
+      *) echo "agy-parallel FAIL: invalid mode '$mode' (expected plan|auto|accept-edits)" >&2; exit 2 ;;
     esac
     if [[ ! -d "$spec_dir" ]]; then
-      echo "codex-parallel-ultrafast FAIL: spec_dir not found: $spec_dir" >&2
+      echo "agy-parallel FAIL: spec_dir not found: $spec_dir" >&2
       exit 2
     fi
     shopt -s nullglob
     specs=("$spec_dir"/*.md)
     shopt -u nullglob
     if [[ "${#specs[@]}" -eq 0 ]]; then
-      echo "codex-parallel-ultrafast FAIL: no *.md spec files found in $spec_dir" >&2
+      echo "agy-parallel FAIL: no *.md spec files found in $spec_dir" >&2
       exit 2
     fi
-    if ! command -v codex >/dev/null 2>&1; then
-      echo "codex-parallel-ultrafast FAIL: codex CLI not found on PATH" >&2
+    spec_names=()
+    spec_prompts=()
+    idx=0
+    for spec_file in "${specs[@]}"; do
+      if [[ ! -f "$spec_file" || ! -r "$spec_file" ]]; then
+        echo "agy-parallel FAIL: unreadable spec file $spec_file" >&2
+        exit 2
+      fi
+      spec_prompt="$(cat "$spec_file")"
+      if [[ -z "${spec_prompt//[[:space:]]/}" ]]; then
+        echo "agy-parallel FAIL: empty spec file $spec_file" >&2
+        exit 2
+      fi
+      base_name="$(basename "$spec_file" .md | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
+      spec_names+=("agy-${idx}-${base_name:-worker}")
+      spec_prompts+=("$spec_prompt")
+      idx=$((idx + 1))
+    done
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-parallel FAIL: agy CLI not found on PATH" >&2
       exit 127
     fi
     if ! ss_out="$(ss -lntH 2>&1)"; then
-      echo "codex-parallel-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      echo "agy-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
     if grep -qiE 'operation not permitted|permission denied|rtnetlink|cannot open' <<<"$ss_out"; then
-      echo "codex-parallel-ultrafast FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
+      echo "agy-parallel FAIL: unable to inspect listening TCP sockets ($ss_out)" >&2
       exit 1
     fi
     set +e
@@ -3150,21 +3248,36 @@ codex-parallel-ultrafast spec_dir effort="high" max_batch="4" sandbox="read-only
     port_rc=$?
     set -e
     if [[ "$port_rc" -eq 0 ]]; then
-      echo "codex-parallel-ultrafast FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
+      echo "agy-parallel FAIL: forbidden live broker or CDP port listening (4001/7496/8798/8796/9223)" >&2
       exit 1
     elif [[ "$port_rc" -gt 1 ]]; then
-      echo "codex-parallel-ultrafast FAIL: port scan matcher failed (rc=$port_rc)" >&2
+      echo "agy-parallel FAIL: port scan matcher failed (rc=$port_rc)" >&2
       exit 1
     fi
     export TIER0_PYTEST_MAXPROCESSES="${TIER0_PYTEST_MAXPROCESSES:-4}"
-    extra_cfg=()
-    if [[ "$sandbox" == "read-only" ]]; then
-      extra_cfg=(-c mcp_servers.edgartools.enabled=false)
-    fi
+    orch_settings="{\"orchestrator\":{\"planner\":\"gemini-4-neon-${effort}\",\"executor\":\"gemini-4-hydrogen-high\"}}"
     umask 077
-    out_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-parallel-ultrafast.XXXXXXXX")"
+    out_dir="$(mktemp -d "${TMPDIR:-/tmp}/agy-parallel.XXXXXXXX")"
     chmod 700 "$out_dir"
-    echo "Codex Ultrafast parallel artifacts: $out_dir"
+    echo "AGY Neon parallel artifacts: $out_dir"
+    active_pids=()
+    cleanup_children() {
+      local pid
+      for pid in "${active_pids[@]:-}"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+          kill -TERM "$pid" 2>/dev/null || true
+        fi
+      done
+      for pid in "${active_pids[@]:-}"; do
+        if [[ -n "$pid" ]]; then
+          wait "$pid" 2>/dev/null || true
+        fi
+      done
+      active_pids=()
+    }
+    trap 'cleanup_children' EXIT
+    trap 'cleanup_children; exit 130' INT
+    trap 'cleanup_children; exit 143' TERM
     rc=0
     idx=0
     total="${#specs[@]}"
@@ -3174,12 +3287,13 @@ codex-parallel-ultrafast spec_dir effort="high" max_batch="4" sandbox="read-only
       batch_end=$((idx + max_batch))
       if [[ "$batch_end" -gt "$total" ]]; then batch_end="$total"; fi
       while [[ "$idx" -lt "$batch_end" ]]; do
-        spec_file="${specs[$idx]}"
-        base_name="$(basename "$spec_file" .md | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
-        wname="uf-${idx}-${base_name:-worker}"
+        wname="${spec_names[$idx]}"
+        spec_prompt="${spec_prompts[$idx]}"
         names+=("$wname")
-        codex exec -c 'service_tier="ultrafast"' -c features.ultrafast_mode=true -c features.fast_mode=true -c "model_reasoning_effort=\"${effort}\"" "${extra_cfg[@]}" --sandbox "$sandbox" --ephemeral -o "$out_dir/${wname}.md" - < "$spec_file" >"$out_dir/${wname}.log" 2>&1 &
-        pids+=("$!")
+        agy --mode "$mode" --sandbox --model gemini-pro-orchestrator-neon --settings "$orch_settings" --output-format text "-p=$spec_prompt" >"$out_dir/${wname}.md" 2>"$out_dir/${wname}.log" &
+        child_pid="$!"
+        pids+=("$child_pid")
+        active_pids+=("$child_pid")
         idx=$((idx + 1))
       done
       for i in "${!pids[@]}"; do
@@ -3196,26 +3310,104 @@ codex-parallel-ultrafast spec_dir effort="high" max_batch="4" sandbox="read-only
           rc=1
         fi
       done
+      active_pids=()
     done
     exit "$rc"
 
-# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex Ultrafast, OMX 0.22.29, OMC 5.8.9 & skill roots
+# Strictly validate an Antigravity (`agy` 1.5.20) plugin directory/manifest/marketplace JSON
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+agy-plugin-validate target=".":
+    target="${1:-.}"
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-plugin-validate FAIL: agy CLI not found on PATH" >&2
+      exit 127
+    fi
+    exec agy plugin validate "$target" --strict --json
+
+# Start sandboxed per-session Antigravity (`agy` 1.5.20) ACP stdio JSON-RPC server
+[positional-arguments]
+[script("bash", "-euo", "pipefail")]
+[unix]
+agy-acp *args:
+    extra_args=()
+    while [[ "$#" -gt 0 ]]; do
+      arg="$1"
+      shift 1
+      case "$arg" in
+        --add-dir)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-acp FAIL: --add-dir requires a non-option directory path" >&2
+            exit 2
+          fi
+          extra_args+=(--add-dir "$1")
+          shift 1
+          ;;
+        --add-dir=*)
+          val="${arg#--add-dir=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-acp FAIL: --add-dir requires a non-option directory path" >&2
+            exit 2
+          fi
+          extra_args+=(--add-dir "$val")
+          ;;
+        --log-file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-acp FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$1")
+          shift 1
+          ;;
+        --log-file=*)
+          val="${arg#--log-file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-acp FAIL: --log-file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--log-file "$val")
+          ;;
+        --cli_log_file)
+          if [[ "$#" -lt 1 || -z "$1" || "$1" == -* ]]; then
+            echo "agy-acp FAIL: --cli_log_file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--cli_log_file "$1")
+          shift 1
+          ;;
+        --cli_log_file=*)
+          val="${arg#--cli_log_file=}"
+          if [[ -z "$val" || "$val" == -* ]]; then
+            echo "agy-acp FAIL: --cli_log_file requires a non-option path" >&2
+            exit 2
+          fi
+          extra_args+=(--cli_log_file "$val")
+          ;;
+        --disable-telemetry)
+          extra_args+=(--disable-telemetry)
+          ;;
+        *)
+          echo "agy-acp FAIL: refusing forbidden or disallowed policy arg '$arg' (ADR-0033; allowed: --add-dir, --log-file, --cli_log_file, --disable-telemetry)" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if ! command -v agy >/dev/null 2>&1; then
+      echo "agy-acp FAIL: agy CLI not found on PATH" >&2
+      exit 127
+    fi
+    exec agy acp --stdio --sandbox --process-per-session ${extra_args[@]+"${extra_args[@]}"}
+
+# Run local diagnostics across SOTA frameworks: Orca 1.4.281, Codex, OMX 0.22.29, OMC 5.8.9 & skill roots
 [script("bash", "-euo", "pipefail")]
 [unix]
 sota-frameworks-audit:
-    orca_bin=""
-    for cand in "${ORCA_CLI_COMMAND:-}" "orca-ide" "orca"; do
-      [[ -z "$cand" ]] && continue
-      resolved="$(command -v "$cand" 2>/dev/null || true)"
-      canon="$(readlink -f "$resolved" 2>/dev/null || printf '%s' "$resolved")"
-      if [[ -n "$resolved" && "$canon" != "/usr/bin/orca" ]]; then
-        orca_bin="$resolved"
-        break
-      fi
-    done
-    if [[ -z "$orca_bin" ]]; then
-      echo "sota-frameworks-audit FAIL: Orca CLI (orca-ide/orca) not found on PATH" >&2
-      exit 127
+    cli="${ORCA_CLI_COMMAND:-{{if os() == "linux" { "orca-ide" } else { "orca" }}}}"
+    orca_bin="$(command -v "$cli")" || { echo "Orca CLI unavailable: $cli" >&2; exit 127; }
+    if [[ "$(realpath "$orca_bin")" == "/usr/bin/orca" ]]; then
+      echo "Refusing the GNOME screen reader as the Orca IDE CLI" >&2
+      exit 1
     fi
     orca_status_json="$("$orca_bin" status --json)"
     codex_ver="$(codex --version)"
@@ -3228,7 +3420,13 @@ sota-frameworks-audit:
     set -e
     omc_ver="$(omc --version)"
     omc_routing_json="$(omc doctor --team-routing --json)"
-    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" {{uv_run}} python -c '
+    set +e
+    agy_ver="$(agy --version 2>/dev/null)"
+    agy_ver_rc=$?
+    agy_plugins_json="$(agy plugin list --json 2>/dev/null)"
+    agy_plugins_rc=$?
+    set -e
+    ORCA_STATUS_JSON="$orca_status_json" CODEX_VER="$codex_ver" CODEX_FEATURES="$codex_features" OMX_VER="$omx_ver" OMX_LIST_JSON="$omx_list_json" OMX_DOC_OUT="$omx_doc_out" OMX_DOC_RC="$omx_doc_rc" OMC_VER="$omc_ver" OMC_ROUTING_JSON="$omc_routing_json" AGY_VER="$agy_ver" AGY_VER_RC="$agy_ver_rc" AGY_PLUGINS_JSON="$agy_plugins_json" AGY_PLUGINS_RC="$agy_plugins_rc" {{uv_run}} python -c '
     import json, os, pathlib, re, sys
     home = pathlib.Path.home()
     orca = json.loads(os.environ["ORCA_STATUS_JSON"]).get("result", {})
@@ -3240,8 +3438,8 @@ sota-frameworks-audit:
         parts = line.split()
         if len(parts) >= 2 and parts[-1] in ("true", "false"):
             feat_map[parts[0]] = (parts[-1] == "true")
-    req_features = ("ultrafast_mode", "fast_mode", "multi_agent_v2", "memories", "goals")
-    missing_features = [k for k in req_features if not feat_map.get(k, False)]
+    expected_features = {"ultrafast_mode": False, "fast_mode": False, "multi_agent_v2": True, "memories": True, "goals": True}
+    drifted_features = [k for k, expected in expected_features.items() if feat_map.get(k) is not expected]
     skill_counts = {}
     for label, root in (
         ("repo_claude_skills", pathlib.Path(".claude/skills")),
@@ -3250,23 +3448,120 @@ sota-frameworks-audit:
     ):
         skill_counts[label] = len(list(root.glob("*/SKILL.md"))) if root.is_dir() else 0
     omx_doc_rc = int(os.environ["OMX_DOC_RC"])
-    omx_doc_match = re.search(r"Results:\s*([^\n]+)", os.environ["OMX_DOC_OUT"])
+    omx_doc_match = re.search(r"^Results: (\d+ passed, \d+ warnings?, (\d+) failed)$", os.environ["OMX_DOC_OUT"], re.MULTILINE)
+    agy_ver_raw = os.environ.get("AGY_VER", "").strip()
+    agy_ver_rc = int(os.environ["AGY_VER_RC"])
+    agy_plugins_rc = int(os.environ["AGY_PLUGINS_RC"])
+    agy_plugins_raw = os.environ.get("AGY_PLUGINS_JSON", "").strip()
+    agy_plugins_count = None
+    if agy_plugins_rc == 0 and agy_plugins_raw:
+        try:
+            parsed_plugins = json.loads(agy_plugins_raw)
+            if isinstance(parsed_plugins, list):
+                agy_plugins_count = len(parsed_plugins)
+            elif isinstance(parsed_plugins, dict) and isinstance(parsed_plugins.get("plugins"), list):
+                agy_plugins_count = len(parsed_plugins["plugins"])
+        except json.JSONDecodeError:
+            agy_plugins_count = None
+    neon_model_aliases = {"gemini-pro-orchestrator-neon", "Orchestrator (Neon)"}
+    neon_planner_models = {
+        "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+        "Gemini 4 Neon (Low)", "Gemini 4 Neon (Medium)", "Gemini 4 Neon (High)", "Gemini 4 Neon (XHigh)",
+    }
+    neon_executor_models = {
+        "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+        "Gemini 4 Hydrogen (Low)", "Gemini 4 Hydrogen (Medium)", "Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (XHigh)",
+    }
+    agy_cli_settings_path = home / ".gemini/antigravity-cli/settings.json"
+    agy_settings_present = agy_cli_settings_path.is_file()
+    agy_settings_valid = False
+    agy_model = None
+    agy_planner_model = None
+    agy_executor_model = None
+    agy_distinct_dual_models = False
+    agy_sandbox_enabled = False
+    agy_allow_non_workspace_ok = False
+    if agy_settings_present:
+        try:
+            agy_doc = json.loads(agy_cli_settings_path.read_text(encoding="utf-8"))
+            if isinstance(agy_doc, dict):
+                agy_settings_valid = True
+                agy_model = str(agy_doc.get("model") or "").strip() or None
+                agy_sandbox_enabled = agy_doc.get("enableTerminalSandbox") is True
+                raw_non_ws = agy_doc.get("allowNonWorkspaceAccess")
+                agy_allow_non_workspace_ok = (raw_non_ws is None) or (raw_non_ws is False)
+                orch = agy_doc.get("orchestrator") if isinstance(agy_doc.get("orchestrator"), dict) else {}
+                raw_planner = orch.get("planner")
+                raw_executor = orch.get("executor")
+                agy_planner_model = str((raw_planner.get("model") if isinstance(raw_planner, dict) else raw_planner) or "").strip() or None
+                agy_executor_model = str((raw_executor.get("model") if isinstance(raw_executor, dict) else raw_executor) or "").strip() or None
+                p_norm = str(agy_planner_model or "").strip().lower()
+                e_norm = str(agy_executor_model or "").strip().lower()
+                agy_distinct_dual_models = bool(p_norm and e_norm and p_norm != e_norm)
+        except (OSError, json.JSONDecodeError):
+            agy_settings_valid = False
+    agy_user_configs = {
+        "skills_json": (home / ".gemini/config/skills.json").is_file(),
+        "mcp_config_json": (home / ".gemini/config/mcp_config.json").is_file(),
+        "hooks_json": (home / ".gemini/config/hooks.json").is_file(),
+    }
+    agy_repo_skills_path = pathlib.Path(".agents/skills.json")
+    agy_repo_skills_ok = False
+    if agy_repo_skills_path.is_file():
+        try:
+            rs_doc = json.loads(agy_repo_skills_path.read_text(encoding="utf-8"))
+            rs_entries = rs_doc.get("entries") if isinstance(rs_doc, dict) else None
+            agy_repo_skills_ok = isinstance(rs_entries, list) and any(
+                isinstance(e, dict) and e.get("path") == ".claude/skills" for e in rs_entries
+            )
+        except (OSError, json.JSONDecodeError):
+            agy_repo_skills_ok = False
+    agy_model_is_neon = agy_model in neon_model_aliases
+    agy_planner_ok = agy_planner_model in neon_planner_models
+    agy_executor_ok = agy_executor_model in neon_executor_models
     errors = []
     if orca.get("runtime", {}).get("state") != "ready":
         errors.append("orca_runtime_not_ready")
-    if missing_features:
-        errors.append(f"codex_features_disabled:{missing_features}")
+    if drifted_features:
+        errors.append(f"codex_feature_drift:{drifted_features}")
     if omx_doc_rc != 0:
-        errors.append(f"omx_doctor_failed:{omx_doc_rc}")
+        errors.append(f"omx_doctor_failed:exit={omx_doc_rc}")
+    elif not omx_doc_match:
+        errors.append("omx_doctor_missing_summary")
+    elif int(omx_doc_match[2]):
+        errors.append(f"omx_doctor_failed:{omx_doc_match[1]}")
     if omc_route.get("missing"):
         missing_cli = omc_route.get("missing")
         errors.append(f"omc_team_routing_missing:{missing_cli}")
     if skill_counts["repo_claude_skills"] == 0:
         errors.append("repo_claude_skills_empty")
+    if agy_ver_rc != 0 or not agy_ver_raw:
+        errors.append(f"agy_cli_version_failed:{agy_ver_rc}")
+    if agy_plugins_rc != 0 or agy_plugins_count is None:
+        errors.append(f"agy_plugin_list_failed:{agy_plugins_rc}")
+    if not agy_repo_skills_ok:
+        errors.append("agy_repo_skills_json_missing_or_invalid")
+    if not agy_settings_present:
+        errors.append("agy_cli_settings_missing")
+    elif not agy_settings_valid:
+        errors.append("agy_cli_settings_invalid_json")
+    else:
+        if not agy_model_is_neon:
+            errors.append(f"agy_cli_model_drift:{agy_model}" if agy_model else "agy_cli_model_drift:unset")
+        if not agy_distinct_dual_models:
+            errors.append("agy_orchestrator_planner_executor_not_distinct")
+        if not agy_planner_ok:
+            errors.append(f"agy_orchestrator_planner_drift:{agy_planner_model}" if agy_planner_model else "agy_orchestrator_planner_drift:unset")
+        if not agy_executor_ok:
+            errors.append(f"agy_orchestrator_executor_drift:{agy_executor_model}" if agy_executor_model else "agy_orchestrator_executor_drift:unset")
+        if not agy_sandbox_enabled:
+            errors.append("agy_cli_sandbox_disabled")
+        if not agy_allow_non_workspace_ok:
+            errors.append("agy_cli_allow_non_workspace_access_enabled")
     out = {
         "ok": not errors,
         "orca": {"appVersion": orca.get("runtime", {}).get("appVersion"), "state": orca.get("runtime", {}).get("state")},
-        "codex": {"version": os.environ["CODEX_VER"].strip(), "features": {k: feat_map.get(k, False) for k in req_features}},
+        "codex": {"version": os.environ["CODEX_VER"].strip(), "features": {k: feat_map.get(k) for k in expected_features}},
         "omx": {
             "version": os.environ["OMX_VER"].splitlines()[0].strip(),
             "doctor_rc": omx_doc_rc,
@@ -3275,6 +3570,23 @@ sota-frameworks-audit:
             "agents_total": len(omx_list.get("agents", [])),
         },
         "omc": {"version": os.environ["OMC_VER"].strip(), "routing_missing": omc_route.get("missing", [])},
+        "agy": {
+            "version": agy_ver_raw if agy_ver_rc == 0 else None,
+            "plugin_list_rc": agy_plugins_rc,
+            "plugins_count": agy_plugins_count,
+            "cli_settings_present": agy_settings_present,
+            "model": agy_model,
+            "model_is_neon": agy_model_is_neon,
+            "planner_model": agy_planner_model,
+            "planner_model_ok": agy_planner_ok,
+            "executor_model": agy_executor_model,
+            "executor_model_ok": agy_executor_ok,
+            "distinct_dual_models": agy_distinct_dual_models,
+            "sandbox_enabled": agy_sandbox_enabled,
+            "allow_non_workspace_ok": agy_allow_non_workspace_ok,
+            "user_configs_present": agy_user_configs,
+            "repo_agents_skills_json_present": agy_repo_skills_ok,
+        },
         "skills": skill_counts,
         "omx_plugin_cache_present": (home / ".codex/plugins/cache/oh-my-codex-local").is_dir(),
         "errors": errors,
@@ -3392,7 +3704,7 @@ compound-early-movers *args:
 [unix]
 compounding-loop-once *args:
     test -z "$(ss -lntH | grep -E ':(4001|7496|8798|8796)\b' || true)"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python scripts/run_nonstop_compounding_loop.py --once {{args}}
 
 # Run one fail-closed paper-only non-stop compounding cycle (systemd/Dagster single-tick entrypoint)
 [windows]
@@ -3437,7 +3749,7 @@ paper-farm *args:
 [unix]
 paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
+    ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
 
 # Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
 e2e-sim *args:
@@ -3447,7 +3759,7 @@ e2e-sim *args:
 [unix]
 e2e-paper symbol="NVDA" max_qty="1" account="auto":
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
-    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_prefix}}fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
+    FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-/mnt/z/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -B scripts/run_adr0040_real_order_e2e.py --mode paper-live --account "{{account}}" --symbol "{{symbol}}" --max-qty "{{max_qty}}" --refresh-workflow-manifest
 
 # Run 24x5 session-aware ADR-0040 real Alpaca Paper E2E via encrypted fnox paper profile (zero live/CDP ports)
 [windows]
@@ -3488,7 +3800,7 @@ live-key:
 # Cut a frozen, hash-manifested release of src/ for the live supervisor (refuses unless ruff, ty, ast-grep and the pytest selection pass; no selection = whole suite)
 [unix]
 live-release *pytest_selection:
-    {{cache_prefix}}{{uv_prefix}}bash scripts/live_release.sh {{pytest_selection}}
+    {{cache_prefix}}bash scripts/live_release.sh {{pytest_selection}}
 
 # Cut a frozen, hash-manifested release of src/ for the live supervisor (refuses unless ruff, ty, ast-grep and the pytest selection pass; no selection = whole suite)
 [windows]
@@ -3615,30 +3927,34 @@ automate: resume
 [unix]
 automate: resume scan paper-farm reflect check
 
-# Launch a fresh Antigravity window attached to Z:\noesis (without killing running instances)
+# Launch a fresh Antigravity window attached to this worktree
 [windows]
 open-agy:
-    Start-Process (Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe') -ArgumentList @('--new-window', 'Z:\noesis') -WorkingDirectory 'Z:\noesis'
+    & (Join-Path $env:LOCALAPPDATA 'Programs\antigravity\Antigravity.exe') --new-window $PWD.Path
 
-# Launch a fresh Antigravity window attached to Z:\noesis (Windows-only helper)
+# Show the Windows launch instructions when called from WSL (e.g. /mnt/z/noesis)
 [unix]
 open-agy:
     @echo "open-agy is Windows-only; run 'just open-agy' from Windows pwsh."
 
-# Launch WSL2 Linux Antigravity Desktop (2.35.2 via WSLg) attached to /mnt/z/noesis
+# Launch WSL2 Linux Antigravity Desktop (2.35.2 via WSLg) attached to this worktree
 [windows]
 open-agy-wsl:
-    wsl.exe -d Noesis-SOTA -- bash -lc 'setsid -f "$HOME/.local/bin/antigravity-desktop" /mnt/z/noesis </dev/null >/tmp/antigravity-wsl.log 2>&1'
+    wsl.exe -d Noesis-SOTA --cd $PWD.Path --exec bash -lc 'exec just open-agy-wsl'; exit $LASTEXITCODE
 
-# Launch WSL2 Linux Antigravity Desktop (2.35.2 via WSLg) attached to /mnt/z/noesis
+# Launch WSL2 Linux Antigravity Desktop (2.35.2 via WSLg) attached to this worktree
 [unix]
 open-agy-wsl:
-    setsid -f "$HOME/.local/bin/antigravity-desktop" /mnt/z/noesis </dev/null >/tmp/antigravity-wsl.log 2>&1
+    "$HOME/.local/opt/antigravity/antigravity" "$PWD"
 
 # Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
+[positional-arguments]
+[script("pwsh", "-NoProfile", "-File")]
+[extension(".ps1")]
 [windows]
 open-orca-wsl *args:
-    wsl.exe -d Noesis-SOTA --cd '{{justfile_directory()}}' -- bash -lc 'just open-orca-wsl {{args}}'; exit $LASTEXITCODE
+    wsl.exe -d Noesis-SOTA --cd $PWD.Path --exec bash -lc 'exec just open-orca-wsl "$@"' bash @args
+    exit $LASTEXITCODE
 
 # Launch isolated WSLg Orca IDE Desktop client (~/.config/orca-wsl-gui) paired to WSL2 headless orca-serve (127.0.0.1:6768)
 [positional-arguments]
@@ -3646,14 +3962,25 @@ open-orca-wsl *args:
 [unix]
 open-orca-wsl *args:
     dry_run=0
-    for arg in "$@"; do
-      case "$arg" in
+    gui_args=()
+    while (( $# )); do
+      case "$1" in
         --dry-run) dry_run=1 ;;
+        --scale)
+          # Match 0.5 through 4.0 inclusively, without rounding the supplied decimal.
+          if [[ ! ${2:-} =~ ^0*(0[.][5-9][0-9]*|[1-3]([.][0-9]+)?|4([.]0+)?)$ || ${#gui_args[@]} != 0 ]]; then
+            echo "open-orca-wsl FAIL: --scale requires one decimal factor between 0.5 and 4.0" >&2
+            exit 2
+          fi
+          gui_args=(--ozone-platform=x11 "--force-device-scale-factor=$2")
+          shift
+          ;;
         *)
-          echo "open-orca-wsl FAIL: unknown argument '$arg' (expected: --dry-run)" >&2
+          echo "open-orca-wsl FAIL: unknown argument '$1' (expected: --dry-run or --scale FACTOR)" >&2
           exit 2
           ;;
       esac
+      shift
     done
     gui_profile="${ORCA_WSL_GUI_PROFILE:-$HOME/.config/orca-wsl-gui}"
     serve_profile="$HOME/.config/orca"
@@ -3672,33 +3999,19 @@ open-orca-wsl *args:
       exit 1
     fi
     if [[ "$dry_run" -eq 1 ]]; then
-      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768"
+      echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768${gui_args[*]:+ ${gui_args[*]}}"
       exit 0
+    fi
+    if (( ${#gui_args[@]} )) && [[ -z ${DISPLAY:-} ]]; then
+      echo "open-orca-wsl FAIL: --scale requires an X11 DISPLAY" >&2
+      exit 1
     fi
     if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
       echo "open-orca-wsl FAIL: DISPLAY and WAYLAND_DISPLAY are unset; WSLg display required" >&2
       exit 1
     fi
-    mkdir -p "$gui_profile"
-    setsid env \
-      DISPLAY="${DISPLAY:-:0}" \
-      ORCA_USER_DATA_PATH="$gui_profile" \
-      GALLIUM_DRIVER=d3d12 \
-      MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
-      "$orca_gui_bin" \
-      --user-data-dir="$gui_profile" \
-      --ozone-platform=x11 \
-      --force-device-scale-factor=1.75 \
-      --use-gl=angle \
-      --use-angle=gl \
-      --ignore-gpu-blocklist </dev/null >/tmp/orca-wsl-gui.log 2>&1 &
-    gui_pid=$!
-    sleep 1
-    if ! kill -0 "$gui_pid" 2>/dev/null; then
-      echo "open-orca-wsl FAIL: Orca GUI exited immediately; inspect /tmp/orca-wsl-gui.log" >&2
-      exit 1
-    fi
-    echo "OPEN_ORCA_WSL_OK=1 pid=${gui_pid} profile=${gui_profile} serve=127.0.0.1:6768"
+    exec env ORCA_USER_DATA_PATH="$gui_profile" "$orca_gui_bin" "${gui_args[@]}" --user-data-dir="$gui_profile"
+
 
 # Run the five fast gates in parallel, then the selected tests.
 [parallel]

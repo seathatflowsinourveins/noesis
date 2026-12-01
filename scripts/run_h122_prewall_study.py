@@ -757,7 +757,8 @@ def decisions(
 
     x_mat = cands.select(META_FEATURES).to_numpy().astype(float)
     booster = lgb.Booster(model_file=str(stage_dir / "meta_lgbm.txt"))
-    scores = np.asarray(booster.predict(x_mat), dtype=float).reshape(-1)
+    lgb_threads = disc._env_positive_int("TIER0_LGBM_THREADS", 2, max_val=2)
+    scores = np.asarray(booster.predict(x_mat, num_threads=lgb_threads), dtype=float).reshape(-1)
     meta_thr = float(meta_cfg["meta_threshold"])
     mtf_min = float(meta_cfg["mtf_sync_min"])
     watch_syms = set(meta_cfg.get("adverse_selection_watch_symbols") or ())
@@ -1424,9 +1425,14 @@ def evaluate(workers: int):
             "prereg_sha256": digest,
         }
         save_once(STAGE / "admission.json", audit)
-        with ProcessPoolExecutor(
-            max_workers=min(workers, 8), mp_context=multiprocessing.get_context("spawn")
-        ) as pool:
+        with (
+            research.study_pool_environment(),
+            ProcessPoolExecutor(
+                max_workers=min(workers, 8),
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=research.configure_worker_thread_limits,
+            ) as pool,
+        ):
             jobs = [
                 pool.submit(
                     _native_job,
@@ -1516,12 +1522,24 @@ def attribution():
     cands = extract_candidate_rows(tuning.x, with_tuning_targets=True)
     x_mat = cands.select(META_FEATURES).to_numpy().astype(float)
     y_mat = cands["signed_fwd_10m_net"].to_numpy().astype(float)
+    lgbm_threads = research.study_thread_count(os.environ.get("TIER0_LGBM_THREADS", "2"))
     model = lgb.LGBMRegressor(
-        n_estimators=32, max_depth=3, num_leaves=7, n_jobs=2, verbosity=-1, random_state=122
+        n_estimators=32,
+        max_depth=3,
+        num_leaves=7,
+        n_jobs=lgbm_threads,
+        verbosity=-1,
+        random_state=122,
     )
     model.fit(x_mat, y_mat)
     sample = x_mat[:: max(1, x_mat.shape[0] // 180)]
-    sv = shap.TreeExplainer(model, feature_names=list(META_FEATURES))(sample)
+    contrib = research.lgbm_shap_contributions(model, sample, lgbm_threads)
+    sv = shap.Explanation(
+        values=contrib[:, :-1],
+        base_values=contrib[:, -1],
+        data=sample,
+        feature_names=list(META_FEATURES),
+    )
     SHEETS.mkdir(parents=True, exist_ok=True)
     shap.save_html(str(SHEETS / "shap_tuning_force.html"), shap.plots.force(sv[0]))
     for b in BOOKS:

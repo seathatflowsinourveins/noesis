@@ -1547,3 +1547,570 @@ def test_rank_symbols_advisory_pit_scoring_mode_and_fallback_logging(
     assert res_err["ok"] is True
     assert res_err["entries"][0]["pit_scoring_mode"] == "bar_heuristic_fallback"
     assert "PIT opportunity confidence fallback to bar heuristic for MRNA" in caplog.text
+
+
+# --- Post-wall live MTF bundle on paper rows (paper reconcile abort, manifest DEGRADED) ---------
+
+_POSTWALL_RTH = datetime(2026, 11, 30, 15, 35, 0, tzinfo=UTC)  # Monday 10:35 ET, past the wall
+_PAPER_ROUTE_NOW_S = _POSTWALL_RTH.timestamp() + 60.0
+_PREWALL_PLAYBACK_KEYS: dict[str, Any] = {
+    "playback_event_count": 1350,
+    "symbol_quality_score": 88.0,
+    "opportunity_confidence": 0.62,
+    "recommended_auto_leverage_tier": "STANDARD_CONVICTION",
+    "historical_context": {
+        "n_ignition_events": 1350,
+        "n_reconcile_events": 400,
+        "ignition_1r_hit_rate": 0.55,
+        "ignition_stop_survival_rate": 0.70,
+        "reconcile_reversal_hit_rate": 0.50,
+        "intervals_available_count": 5,
+        "dollar_vol_20d_usd": 500000000.0,
+        "spread_bps_est": 4.0,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "prewall_cutoff_date": "2026-10-15",
+        "prewall_cutoff_iso": "2026-10-15",
+    },
+}
+
+
+def _postwall_live_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    side: Any,
+    strong: bool = False,
+    rule612: bool = False,
+    symbol: str = "NVDA",
+) -> dict[str, Any]:
+    """The bundle ``run_execution`` builds for a row: the real bridge, ``enforce_prewall=False``.
+
+    The plain call uses the unmodified detector on post-wall ticks. ``strong`` and ``rule612``
+    need a signal those few ticks cannot produce, so the detector's output is supplied and the
+    conviction signal, opportunity and decision still come from the production bridge.
+    """
+    buf = execution.LiveMTFSyncBuffer(max_bars_per_interval=120)
+    last_ns = _populate_buffer_for_spike(
+        buf,
+        symbol=symbol,
+        base_dt=_POSTWALL_RTH,
+        base_px=150.0,
+        spike_px=154.5 if side == "LONG" else 145.5,
+    )
+    as_of_ns = last_ns + 1_000_000_000
+    if strong or rule612:
+        observed = conviction.EarlySecondBreakingPointSignal(
+            symbol=symbol,
+            side=side,
+            session="RTH",
+            trigger_interval="1s",
+            breaking_point_stage="EARLY_IGNITION",
+            volume_impulse_ratio=Decimal("8.5"),
+            mtf_alignment_count=5,
+            intervals_available_count=5,
+            n_ignition_events=1350 if strong else 3,
+            hit_1r_rate=Decimal("0.72") if strong else Decimal("0.45"),
+            hit_2r_rate=Decimal("0.58") if strong else Decimal("0.20"),
+            stop_survival_rate=Decimal("0.80") if strong else Decimal("0.55"),
+            liquidity_quality=(
+                conviction.compute_liquidity_quality_profile(
+                    dollar_vol_20d_usd=Decimal("500000000"),
+                    spread_bps=Decimal("4.0"),
+                    l1_depth_usd=Decimal("250000"),
+                    session="RTH",
+                )
+                if strong
+                else None
+            ),
+            natr_pct=Decimal("0.015"),
+            rule612_boundary_crossed=rule612,
+            research_conviction_score=Decimal("92.00") if strong else Decimal("75.00"),
+            macro_regime=1 if side == "LONG" else -1,
+            as_of_ns=as_of_ns,
+            as_of_date="2026-11-30",
+            enforce_prewall=False,
+        )
+        monkeypatch.setattr(
+            discovery, "detect_early_second_breaking_points", lambda *_a, **_k: [observed]
+        )
+    bundle = execution.evaluate_live_mtf_early_second_signals(
+        buf,
+        symbols=[symbol],
+        as_of_ns=as_of_ns,
+        enforce_prewall=False,
+        macro_regime=1 if side == "LONG" else -1,
+        equity_usd=Decimal("100000"),
+        now_s=as_of_ns / 1e9,
+    )[symbol]
+    # What made the paper planner raise in production: a post-wall, non-pre-wall signal.
+    assert bundle["signal"].side == side
+    assert bundle["signal"].enforce_prewall is False
+    assert bundle["conviction_signal"].enforce_prewall is False
+    assert bundle["conviction_signal"].as_of_ns > conviction.PREWALL_CUTOFF_UTC_NS
+    return bundle
+
+
+def _paper_mover_rows(side: Any, *, enriched: bool) -> dict[str, dict[str, Any]]:
+    row: dict[str, Any] = {
+        "symbol": "NVDA",
+        "side": "BUY" if side == "LONG" else "SELL",
+        "session": "RTH",
+        "extreme_mover_eligible": True,
+        "last_price": 150.0,
+        "natr_pct": 0.015,
+        "spread_bps": 4.0,
+        "rvol": 20.0,
+        "shortable": True,
+        "easy_to_borrow": True,
+        "borrow_source": "alpaca_paper_asset",
+    }
+    if enriched:
+        row |= _PREWALL_PLAYBACK_KEYS
+    return {
+        "NVDA": row,
+        "NVDS": {"symbol": "NVDS", "session": "RTH", "last_price": 23.0, "natr_pct": 0.03},
+        "NVDL": {"symbol": "NVDL", "session": "RTH", "last_price": 60.0, "natr_pct": 0.03},
+    }
+
+
+def _attach_bundle_unfiltered(rows: dict[str, dict[str, Any]], bundle: dict[str, Any]) -> None:
+    """Every key the supervisor took from the bundle before the fix, conviction signal included.
+
+    ``route_situations`` is the trust boundary, so it is tested against the worst row it can be
+    handed, not against the row today's supervisor happens to build.
+    """
+    row = dict(rows["NVDA"])
+    row.setdefault("early_second_signal", bundle["signal"])
+    row.setdefault("opportunity", bundle["opportunity"])
+    row.setdefault("auto_leverage_decision", bundle["decision"])
+    row.setdefault("early_second_stage", bundle["early_second_stage"])
+    row.setdefault("mtf_sync_score", float(bundle["mtf_sync_score"]))
+    row.setdefault("lossless_trailing_profile", bundle["lossless_trailing_profile"])
+    row.setdefault("conviction_signal", bundle["conviction_signal"])
+    rows["NVDA"] = row
+
+
+def _route_paper_row(
+    farm: paper_farm.PaperFarmCoordinator, rows: dict[str, dict[str, Any]], side: Any
+) -> paper_farm.PaperLaneEntryPlan | None:
+    return farm.route_situations(
+        rows["NVDA"],
+        rows,
+        session="RTH",
+        macro_regime=1 if side == "LONG" else -1,
+        now_s=_PAPER_ROUTE_NOW_S,
+    )
+
+
+@pytest.mark.parametrize("strong", [False, True], ids=["detector-bundle", "strong-bundle"])
+@pytest.mark.parametrize("enriched", [True, False], ids=["playback-row", "minimal-row"])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_postwall_live_bundle_never_sizes_or_levers_a_paper_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: Any, enriched: bool, strong: bool
+) -> None:
+    """A paper row carrying the live post-wall MTF bundle plans exactly like the row without it.
+
+    Before the fix this raised ``PermissionError("Paper leverage requires a pre-wall paper-only
+    conviction signal")`` out of the reconcile pass, which then wrote no status.
+    """
+    farm, _ = _make_farm(tmp_path)
+    bundle = _postwall_live_bundle(monkeypatch, side=side, strong=strong)
+    assert paper_farm.is_prewall_paper_only_signal(bundle["conviction_signal"]) is False
+
+    baseline = _route_paper_row(farm, _paper_mover_rows(side, enriched=enriched), side)
+    rows = _paper_mover_rows(side, enriched=enriched)
+    _attach_bundle_unfiltered(rows, bundle)
+    plan = _route_paper_row(farm, rows, side)
+
+    assert baseline is not None
+    assert plan == baseline
+    if not enriched:
+        # No pre-wall evidence on the row: ordinary lane sizing, whatever the bundle claims.
+        assert plan.auto_leverage is None
+        assert plan.opportunity_leverage is None
+    if strong:
+        assert bundle["opportunity"].leverage_tier == "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+        assert plan.opportunity_leverage is None or (
+            plan.opportunity_leverage.tier != "MAX_AUTO_LEVERAGE_EXTREME_VOLUME"
+        )
+
+
+def test_prewall_rank_signal_keeps_its_plan_next_to_a_postwall_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-wall rank evidence still levers the entry; the live bundle beside it changes nothing."""
+    farm, _ = _make_farm(tmp_path)
+    rank_signal = conviction.ConvictionSignalInput.model_validate(
+        {
+            "symbol": "NVDA",
+            "as_of_ns": conviction.PREWALL_CUTOFF_UTC_NS,
+            "entry_price": "150",
+            "research_conviction_score": 95,
+            "realized_vol_annual": "0.10",
+            "target_vol_annual": "0.35",
+        }
+    )
+    prior = conviction.resolve_two_stage_auto_leverage(rank_signal)
+
+    def ranked_rows() -> dict[str, dict[str, Any]]:
+        rows = _paper_mover_rows("LONG", enriched=True)
+        rows["NVDA"] |= {
+            "conviction_signal": rank_signal,
+            "conviction_stage": prior.leverage_stage,
+            "conviction_leverage_ceiling": prior.leverage_factor,
+        }
+        return rows
+
+    baseline = _route_paper_row(farm, ranked_rows(), "LONG")
+    rows = ranked_rows()
+    _attach_bundle_unfiltered(rows, _postwall_live_bundle(monkeypatch, side="LONG", strong=True))
+    plan = _route_paper_row(farm, rows, "LONG")
+
+    assert rows["NVDA"]["conviction_signal"] is rank_signal
+    assert baseline is not None and baseline.auto_leverage is not None
+    assert baseline.auto_leverage.leverage_factor > Decimal("1")
+    assert plan == baseline
+
+    # A measured low current volume cannot be overwritten by the liquid playback history.
+    thin_rows = ranked_rows()
+    thin_rows["NVDA"]["dollar_vol"] = 100_000
+    assert _route_paper_row(farm, thin_rows, "LONG") is None
+
+
+def test_observed_rule612_crossing_still_caps_the_paper_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one thing a post-wall observation may do to a paper plan is restrict it."""
+    farm, _ = _make_farm(tmp_path)
+    baseline = _route_paper_row(farm, _paper_mover_rows("LONG", enriched=True), "LONG")
+    rows = _paper_mover_rows("LONG", enriched=True)
+    _attach_bundle_unfiltered(rows, _postwall_live_bundle(monkeypatch, side="LONG", rule612=True))
+    plan = _route_paper_row(farm, rows, "LONG")
+
+    assert baseline is not None and baseline.qty > 1
+    assert plan is not None
+    assert plan.qty == 1
+    assert plan.auto_leverage == baseline.auto_leverage
+    assert plan.opportunity_leverage == baseline.opportunity_leverage
+
+
+def test_planner_still_refuses_postwall_evidence_handed_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The boundary moved to ``route_situations``; the planner's own refusals are unchanged."""
+    farm, _ = _make_farm(tmp_path)
+    bundle = _postwall_live_bundle(monkeypatch, side="LONG", strong=True)
+    rows = _paper_mover_rows("LONG", enriched=False)
+
+    with pytest.raises(
+        PermissionError, match="^Paper leverage requires a pre-wall paper-only conviction signal$"
+    ):
+        paper_farm.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol="NVDA",
+            side="LONG",
+            session="RTH",
+            market_rows=rows,
+            signal=bundle["conviction_signal"].model_copy(update={"session": "RTH"}),
+            now_s=_PAPER_ROUTE_NOW_S,
+        )
+    with pytest.raises(ValueError, match="Post-wall as_of_ns refused"):
+        paper_farm.resolve_lane_entry_plan(
+            farm.lanes,
+            symbol="NVDA",
+            side="LONG",
+            session="RTH",
+            market_rows=rows,
+            early_second_signal=bundle["signal"],
+            now_s=_PAPER_ROUTE_NOW_S,
+        )
+
+
+def _wait_for_execution_status(path: Path, predicate: Any, *, timeout: float = 20.0) -> Any:
+    """Poll the supervisor's status file until ``predicate`` accepts it."""
+    deadline = time.monotonic() + timeout
+    doc: Any = None
+    while time.monotonic() < deadline:
+        try:
+            doc = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict) and predicate(doc):
+            return doc
+        time.sleep(0.05)
+    seen = None if doc is None else (doc.get("status"), doc.get("reconcile_health"))
+    raise AssertionError(f"execution status never matched; last seen: {seen}")
+
+
+class _PaperSupervisorHarness:
+    """``run_execution`` on the paper farm with fake brokers and scripted market streams."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: Any) -> None:
+        self.root = tmp_path
+        self.stop = threading.Event()
+        self.scenario_error: Exception | None = None
+        self.scan_path = tmp_path / "live_whole_market_movers_manifest.json"
+        self.status_path = tmp_path / "paper_farm_execution_status.json"
+        self.farm, _ = _make_farm(tmp_path)
+        for idx, ln in enumerate(self.farm.lanes.values(), start=1):
+            ln.trading_client = _make_fake_broker(
+                account_id=f"00000000-0000-4000-8000-{idx:012d}",
+                etb_symbols={"MRNA"},
+                clock_open=True,
+            )
+            if ln.margin_snapshot is None:
+                ln.margin_snapshot = self.farm.lanes["ALPACA_PA1"].margin_snapshot
+        _write_clean_tca_manifest(tmp_path)
+        harness = self
+
+        class _Quotes:
+            def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+                return {
+                    "MRNA": SimpleNamespace(
+                        bid_price=149.98, ask_price=150.02, timestamp=datetime.now(UTC)
+                    )
+                }
+
+        class _Stream:
+            def __init__(self, *args: Any, feed: DataFeed) -> None:
+                self.feed = feed
+                self.callback: Any = None
+
+            def subscribe_trades(self, callback: Any, *symbols: str) -> None:
+                self.callback = callback
+
+            def run(self) -> None:
+                if self.feed == DataFeed.SIP:
+                    try:
+                        # Base subscriptions are set before the streams start. A failed
+                        # routing pass never subscribes to a candidate.
+                        assert self.callback is not None
+                        scenario(harness, self.callback)
+                    except Exception as exc:
+                        harness.scenario_error = exc
+                    finally:
+                        harness.stop.set()
+                assert harness.stop.wait(90)
+
+            def stop(self) -> None:
+                harness.stop.set()
+
+        monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+        monkeypatch.setattr(execution, "resolve_alpaca_env_creds", lambda: ("", ""))
+        monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _dir: self.farm)
+        monkeypatch.setattr(execution, "StockDataStream", _Stream)
+        monkeypatch.setattr(
+            execution.ExtremeMoverScanner,
+            "from_env",
+            lambda: SimpleNamespace(data_client=_Quotes()),
+        )
+        monkeypatch.setattr(execution.engine, "classify_us_equity_session_et", lambda _dt: "RTH")
+
+    def write_scan(self) -> str:
+        """Publish a new scanner generation with one shortable MRNA row; returns its id."""
+        generation = datetime.now(UTC).isoformat()
+        self.scan_path.write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": generation,
+                    "macro_regime": {"regime": -1},
+                    "entries": [
+                        {
+                            "symbol": "MRNA",
+                            "extreme_mover_eligible": True,
+                            "side": "SELL",
+                            "session": "RTH",
+                            "bar_close_utc": datetime.now(UTC).isoformat(),
+                            "natr_pct": 0.015,
+                            "last_price": 150.0,
+                            "rvol": 20.0,
+                            "peak_confirmed": True,
+                            "shortable": True,
+                            "easy_to_borrow": True,
+                            "borrow_source": "alpaca_paper_asset",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return generation
+
+    def wait_status(self, predicate: Any, *, timeout: float = 20.0) -> Any:
+        return _wait_for_execution_status(self.status_path, predicate, timeout=timeout)
+
+    def run(self) -> Any:
+        self.write_scan()
+        execution.run_execution(self.root, stop=self.stop)
+        if self.scenario_error is not None:
+            raise self.scenario_error
+        return json.loads(self.status_path.read_text("utf-8"))
+
+    def submitted_orders(self) -> list[Any]:
+        return [r for ln in self.farm.lanes.values() for r in ln.trading_client.submitted_requests]
+
+
+@pytest.mark.parametrize("bundle_on_refresh", [True, False], ids=["refresh", "trade"])
+def test_run_execution_paper_reconcile_completes_with_a_postwall_live_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle_on_refresh: bool
+) -> None:
+    """The production failure, end to end: live MTF bundle on a paper row, refresh then handle.
+
+    Before the fix the refresh pass raised the planner's PermissionError on every scan
+    generation, built no candidates and wrote no status.
+    """
+    bundle = _postwall_live_bundle(monkeypatch, side="SHORT", strong=True, symbol="MRNA")
+    refresh_eval_seen = threading.Event()
+    handle_eval_seen = threading.Event()
+
+    def _live_eval(*_args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+        assert kwargs["enforce_prewall"] is False
+        if kwargs.get("ref_price_by_symbol"):
+            handle_eval_seen.set()
+        else:
+            refresh_eval_seen.set()
+            if not bundle_on_refresh:
+                return {}
+        return {"MRNA": bundle}
+
+    monkeypatch.setattr(execution, "evaluate_live_mtf_early_second_signals", _live_eval)
+
+    def scenario(harness: _PaperSupervisorHarness, on_trade: Any) -> None:
+        harness.wait_status(lambda d: d["reconcile_health"]["last_completed_pass_utc"])
+        # A print fills the live MTF buffer, so the next generation's pass evaluates the bundle.
+        asyncio.run(
+            on_trade(SimpleNamespace(symbol="WARM", price=50.0, size=100, timestamp=_now()))
+        )
+        generation = harness.write_scan()
+        assert refresh_eval_seen.wait(15)
+        harness.wait_status(
+            lambda d: (
+                d["reconcile_health"]["last_completed_pass_utc"] is not None
+                and d["reconcile_health"]["last_completed_pass_utc"] >= generation
+            )
+        )
+        asyncio.run(
+            on_trade(SimpleNamespace(symbol="MRNA", price=150.0, size=100, timestamp=_now()))
+        )
+        # A trade evaluates the buffer only if its refresh did not already attach a signal.
+        assert handle_eval_seen.is_set() == (not bundle_on_refresh)
+
+    harness = _PaperSupervisorHarness(tmp_path, monkeypatch, scenario)
+    status_doc = harness.run()
+
+    assert status_doc["supervision_faults"]["reconcile"] == 0
+    assert status_doc["supervision_faults"]["process"] == 0
+    assert status_doc["reconcile_health"]["status"] == "OK"
+    assert status_doc["reconcile_health"]["failures_total"] == 0
+    submitted = harness.submitted_orders()
+    assert len(submitted) == 1
+    assert submitted[0].side.value == "sell"
+    snap = next(s for s in status_doc["active_positions"] if s["symbol"] == "MRNA")
+    assert snap["side"] == "SHORT"
+    # Ordinary lane sizing: the post-wall bundle levered nothing.
+    assert snap["auto_leverage"] is None
+    assert snap["opportunity_leverage"] is None
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def test_run_execution_reports_a_failing_reconcile_instead_of_going_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reconcile pass that raises keeps the status current and says so in ``reconcile_health``.
+
+    Covers both failure classes: a pass that fails after claiming its scan generation (retried
+    on the next generation) and one that never reaches a generation (retried every tick).
+    """
+    monkeypatch.setattr(execution, "RECONCILE_FAILING_AFTER_GENERATIONS", 2)
+    monkeypatch.setattr(execution, "RECONCILE_FAILING_AFTER_SECS", 3600.0)
+    monkeypatch.setattr(execution, "STATUS_HEARTBEAT_SECS", 0.5)
+    route_fails = threading.Event()
+    route_fails.set()
+    seen: dict[str, Any] = {}
+
+    def health(doc: Any) -> Any:
+        return doc.get("reconcile_health") or {}
+
+    def scenario(harness: _PaperSupervisorHarness, _on_trade: Any) -> None:
+        # 1. First generation raises in routing: recorded at once, not yet FAILING.
+        first = harness.wait_status(lambda d: health(d).get("status") == "RETRYING")
+        seen["first"] = first
+        # The loop keeps ticking on the same generation. Those ticks are not passes: they must
+        # neither clear the failure nor let the status file age.
+        time.sleep(2.2)
+        later = harness.wait_status(
+            lambda d: d["generated_at_utc"] > first["generated_at_utc"], timeout=5.0
+        )
+        seen["same_generation"] = later
+        # 2. Second failed generation in a row: FAILING.
+        harness.write_scan()
+        seen["failing"] = harness.wait_status(lambda d: health(d).get("status") == "FAILING")
+        # 3. A pass completes: healthy again.
+        route_fails.clear()
+        harness.write_scan()
+        seen["recovered"] = harness.wait_status(lambda d: health(d).get("status") == "OK")
+        # 4. The scan file disappears: no generation to count, so time decides.
+        monkeypatch.setattr(execution, "RECONCILE_FAILING_AFTER_SECS", 1.5)
+        harness.scan_path.unlink()
+        seen["missing"] = harness.wait_status(lambda d: health(d).get("status") == "RETRYING")
+        seen["missing_failing"] = harness.wait_status(
+            lambda d: health(d).get("status") == "FAILING"
+        )
+        # 5. It comes back.
+        harness.write_scan()
+        seen["back"] = harness.wait_status(lambda d: health(d).get("status") == "OK")
+
+    harness = _PaperSupervisorHarness(tmp_path, monkeypatch, scenario)
+    real_route = harness.farm.route_situations
+
+    def _route(*args: Any, **kwargs: Any) -> Any:
+        if route_fails.is_set():
+            raise RuntimeError("synthetic routing failure\nsecond line")
+        return real_route(*args, **kwargs)
+
+    monkeypatch.setattr(harness.farm, "route_situations", _route)
+    harness.run()
+
+    first = seen["first"]
+    assert health(first) | {"first_failure_utc": None, "last_failure_utc": None} == {
+        "status": "RETRYING",
+        "consecutive_failures": 1,
+        "failed_generations": 1,
+        "failures_total": 1,
+        "first_failure_utc": None,
+        "last_failure_utc": None,
+        "last_error_type": "RuntimeError",
+        "last_error": "synthetic routing failure second line",
+        "last_completed_pass_utc": None,
+    }
+    assert health(first)["first_failure_utc"] == health(first)["last_failure_utc"] is not None
+    assert first["supervision_faults"]["reconcile"] == 1
+    # The base status is kept: positions stay supervised while candidates are not being built.
+    assert first["status"] in {"AWAITING_MARKET_DATA", "SUPERVISING"}
+    assert health(seen["same_generation"]) == health(first)
+
+    failing = seen["failing"]
+    assert health(failing)["failed_generations"] == 2
+    assert health(failing)["consecutive_failures"] == 2
+    assert failing["supervision_faults"]["reconcile"] == 2
+    assert failing["status"] in {"AWAITING_MARKET_DATA", "SUPERVISING"}
+
+    recovered = seen["recovered"]
+    assert health(recovered)["consecutive_failures"] == 0
+    assert health(recovered)["failed_generations"] == 0
+    assert health(recovered)["first_failure_utc"] is None
+    assert health(recovered)["failures_total"] == 2
+    assert health(recovered)["last_completed_pass_utc"] is not None
+    assert health(recovered)["last_error_type"] == "RuntimeError"
+
+    missing_failing = seen["missing_failing"]
+    assert health(seen["missing"])["last_error_type"] == "FileNotFoundError"
+    assert health(missing_failing)["last_error_type"] == "FileNotFoundError"
+    assert health(missing_failing)["failed_generations"] == 0
+    assert health(missing_failing)["consecutive_failures"] >= 2
+    # A missing scan file is expected now and then: recorded, but not a counted fault.
+    assert missing_failing["supervision_faults"]["reconcile"] == 2
+    assert health(seen["back"])["status"] == "OK"
+    assert seen["back"]["supervision_faults"]["report"] == 0

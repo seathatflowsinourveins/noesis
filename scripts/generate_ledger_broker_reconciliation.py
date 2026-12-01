@@ -26,6 +26,7 @@ from alpaca.trading.client import TradingClient
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from tier0_sota.live import merit  # noqa: E402
+from tier0_sota.research import paper_lane_duckdb_config  # noqa: E402
 
 DELTA = "RECONCILIATION_DELTA"
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.\-]{0,9}")
@@ -59,7 +60,7 @@ def _to_utc_dt(value):
 
 
 def _snapshot(path):
-    with duckdb.connect(str(path), read_only=True) as db:
+    with duckdb.connect(str(path), read_only=True, config=dict(paper_lane_duckdb_config())) as db:
         db.execute("BEGIN TRANSACTION")
         ids = db.execute(
             "SELECT DISTINCT sha256(CAST(account_id AS VARCHAR)) FROM paper_daily_fuse"
@@ -146,19 +147,31 @@ def _snapshot(path):
     )
 
 
+def _validated_snapshot(path):
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return None
+    try:
+        return _snapshot(path)
+    except (duckdb.IOException, duckdb.ConnectionException, duckdb.ParserException):
+        raise
+    except (duckdb.Error, ValueError, ArithmeticError):
+        return None
+
+
 def _reconcile_lane(lane, path, clients):
     problems = []
     digest = None
     completed = False
     ledger_count = broker_count = None
-    try:
-        local = _snapshot(path)
+    local = _validated_snapshot(path)
+    if local is None:
+        problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
+        ledger_id, expected, ledger_problems = None, defaultdict(Decimal), []
+    else:
         ledger_id, expected, ledger_count, ledger_problems = local
         problems.extend(ledger_problems)
-    except (duckdb.Error, OSError, ValueError, ArithmeticError):
-        problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
-        local = None
-        ledger_id, expected, ledger_problems = None, defaultdict(Decimal), []
     if not ledger_id and local is not None:
         problems.append({"kind": "LEDGER_IDENTITY_NOT_SINGLE_VALUED"})
     try:
@@ -181,24 +194,28 @@ def _reconcile_lane(lane, path, clients):
                     raise ValueError("duplicate broker position")
                 actual[key] = amount
             broker_count = len(positions)
-            if local is not None and not ledger_problems:
-                if local != _snapshot(path):
-                    problems.append({"kind": "LEDGER_CHANGED_DURING_OBSERVATION"})
-                else:
-                    completed = True
-                    for sym, side in sorted(expected.keys() | actual.keys()):
-                        if expected[sym, side] != actual[sym, side]:
-                            problems.append(
-                                {
-                                    "kind": "POSITION_DELTA",
-                                    "symbol": sym,
-                                    "side": side,
-                                    "ledger_qty": str(expected[sym, side]),
-                                    "broker_qty": str(actual[sym, side]),
-                                }
-                            )
     except Exception:  # SDK/transport exceptions can contain account ids or signed request details.
         problems.append({"kind": "BROKER_OR_COMPARISON_UNVERIFIABLE"})
+    else:
+        if client is not None and local is not None and not ledger_problems:
+            second = _validated_snapshot(path)
+            if second is None:
+                problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
+            elif local != second:
+                problems.append({"kind": "LEDGER_CHANGED_DURING_OBSERVATION"})
+            else:
+                completed = True
+                for sym, side in sorted(expected.keys() | actual.keys()):
+                    if expected[sym, side] != actual[sym, side]:
+                        problems.append(
+                            {
+                                "kind": "POSITION_DELTA",
+                                "symbol": sym,
+                                "side": side,
+                                "ledger_qty": str(expected[sym, side]),
+                                "broker_qty": str(actual[sym, side]),
+                            }
+                        )
     return {
         "account_sha256": digest,
         "ledger_account_sha256": ledger_id,

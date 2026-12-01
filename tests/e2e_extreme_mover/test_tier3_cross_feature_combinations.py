@@ -1,7 +1,7 @@
 """Tier 3 E2E Tests: Pairwise Cross-Feature Combinatorial Pipelines (F1-F6).
 
-Each of the 8 tests exercises a real cross-feature pipeline connecting two features
-from F1..F6 end-to-end without mocks that bypass business logic:
+The eight pipelines below connect pairs of features from F1..F6 end-to-end
+without mocks that bypass business logic.
   1. F1 <-> F2: Paginated 10k RPM backfill + PIT split -> Market-wide Stream & Polars MTF sync.
   2. F1 <-> F3: Pre-wall lake & df10 -> Nautilus v2 + hftbacktest + 6-gate falsification.
   3. F2 <-> F3: Unlimited StockDataStream (1s/5s/15s) -> EarlySecondBreakingPointSignal + LULD/SSR.
@@ -620,14 +620,15 @@ def test_t3_04_f3_f4_causal_playback_and_pit_sec_finra_feed_auto_leverage_decisi
 # ---------------------------------------------------------------------------
 # 5. F4 <-> F5: AutoLeverageDecision -> Guard + House-Money Pyramid + Reg-T Trim
 # ---------------------------------------------------------------------------
-def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
-    tmp_path: Path,
-    prewall_extreme_mover_lake: Path,
-) -> None:
-    """F4<->F5: AutoLeverageDecision + Stage-1/2 pyramid + 15:50 ET Reg-T trim in Guard."""
-    mrna_fund, mrna_liq, _, _, as_of_ns = _mrna_and_slgl_pit_inputs(prewall_extreme_mover_lake)
-    mrna_sig = conv.EarlySecondBreakingPointSignal(
-        symbol="MRNA",
+def _early_ignition_opportunity(
+    symbol: str,
+    as_of_ns: int,
+    *,
+    fundamental_quality: conv.FundamentalQualityProfile | None = None,
+    liquidity_quality: conv.LiquidityQualityProfile | None = None,
+) -> conv.SymbolOpportunityConfidence:
+    signal = conv.EarlySecondBreakingPointSignal(
+        symbol=symbol,
         side="LONG",
         session="RTH",
         trigger_interval="1s",
@@ -639,16 +640,39 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
         hit_1r_rate=Decimal("0.64"),
         hit_2r_rate=Decimal("0.44"),
         stop_survival_rate=Decimal("0.58"),
-        fundamental_quality=mrna_fund,
-        liquidity_quality=mrna_liq,
+        fundamental_quality=fundamental_quality,
+        liquidity_quality=liquidity_quality,
         natr_pct=Decimal("0.015"),
         research_conviction_score=Decimal("88.0"),
         session_count=700,
         as_of_ns=as_of_ns,
         as_of_date="2026-10-15",
     )
-    mrna_conf = conv.evaluate_symbol_opportunity_confidence(
-        conv.early_second_signal_to_playback_input(mrna_sig)
+    return conv.evaluate_symbol_opportunity_confidence(
+        conv.early_second_signal_to_playback_input(signal)
+    )
+
+
+def _nvda_conviction_signal(as_of_ns: int) -> conv.ConvictionSignalInput:
+    return conv.ConvictionSignalInput(
+        symbol="NVDA",
+        as_of_ns=as_of_ns,
+        entry_price=Decimal("37.50"),
+        research_conviction_score=Decimal("88.0"),
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+    )
+
+
+def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
+    tmp_path: Path,
+    prewall_extreme_mover_lake: Path,
+) -> None:
+    """F4<->F5: AutoLeverageDecision + Stage-1/2 pyramid + 15:50 ET Reg-T trim in Guard."""
+    mrna_fund, mrna_liq, _, _, as_of_ns = _mrna_and_slgl_pit_inputs(prewall_extreme_mover_lake)
+    nvda_conf = _early_ignition_opportunity("NVDA", as_of_ns)
+    mrna_conf = _early_ignition_opportunity(
+        "MRNA", as_of_ns, fundamental_quality=mrna_fund, liquidity_quality=mrna_liq
     )
 
     rth_open_t = datetime(2026, 12, 7, 15, 0, tzinfo=UTC)  # 10:00 ET
@@ -664,10 +688,10 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
         "MRNA", marginable=True, margin_requirement_long="25", margin_requirement_short="30"
     )
     sim.set_asset(
-        "SOXL",
+        "NVDL",
         marginable=True,
-        margin_requirement_long="75",
-        margin_requirement_short="90",
+        margin_requirement_long="50",
+        margin_requirement_short="60",
     )
     sim.set_price("MRNA", "100.00")
 
@@ -675,19 +699,16 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
     assert snap is not None
     # Stage-1 leveraged ETF proxy option vs Stage-2 RTH direct pyramid decision.
     stage1_dec = conv.resolve_quality_confidence_auto_leverage(
-        conv.ConvictionSignalInput(
-            symbol="NVDA",
-            as_of_ns=as_of_ns,
-            entry_price=Decimal("37.50"),
-            research_conviction_score=Decimal("88.0"),
-            session="RTH",
-            natr_pct=Decimal("0.015"),
-        ),
-        mrna_conf,
+        _nvda_conviction_signal(as_of_ns),
+        nvda_conf,
         margin_snapshot=snap,
+        asset_policy=conv.extract_asset_margin_policy(sim.get_asset("NVDL"), side="LONG"),
         prefer_etf_proxy=True,
     )
-    assert stage1_dec.leverage_stage in ("STAGE1_ETF_PROXY", "STAGE2_VOL_MARGIN")
+    assert stage1_dec.entry_allowed
+    assert stage1_dec.symbol == nvda_conf.symbol == "NVDA"
+    assert stage1_dec.leverage_stage == "STAGE1_ETF_PROXY"
+    assert stage1_dec.resolved_symbol == "NVDL"
     stage2_dec = conv.resolve_quality_confidence_auto_leverage(
         conv.ConvictionSignalInput(
             symbol="MRNA",
@@ -788,6 +809,31 @@ def test_t3_05_f4_f5_auto_leverage_integrates_with_lossless_guard_in_alpaca_sim(
     )
     assert cov["unprotected_shares_count"] == 0
     assert cov["all_shares_protected"] is True
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="ADR-0046 PR-D0 must refuse an NVDA signal paired with an MRNA opportunity",
+)
+def test_t3_05_mixed_identity_is_refused(prewall_extreme_mover_lake: Path) -> None:
+    try:
+        mrna_fund, mrna_liq, _, _, as_of_ns = _mrna_and_slgl_pit_inputs(prewall_extreme_mover_lake)
+        mrna_conf = _early_ignition_opportunity(
+            "MRNA", as_of_ns, fundamental_quality=mrna_fund, liquidity_quality=mrna_liq
+        )
+        decision = conv.resolve_quality_confidence_auto_leverage(
+            _nvda_conviction_signal(as_of_ns),
+            mrna_conf,
+            margin_snapshot=_make_account_snapshot(),
+            prefer_etf_proxy=True,
+        )
+    except AssertionError as exc:
+        pytest.fail(f"Unexpected assertion while evaluating the mixed pair: {exc}")
+
+    if not decision.entry_allowed and decision.blocked_reason != "HOLD_IDENTITY_MISMATCH":
+        pytest.fail(f"Mixed pair refused for an unexpected reason: {decision.blocked_reason}")
+    assert not decision.entry_allowed, "NVDA was admitted using MRNA's opportunity"
 
 
 # ---------------------------------------------------------------------------

@@ -432,6 +432,32 @@ def test_philosophy_and_llm_harness_manifests() -> None:
     assert llm["ssot_entrypoints"]["gemini_context_file_names"] == ["AGENTS.md", "GEMINI.md"]
     assert "opencode_instructions" not in llm["ssot_entrypoints"]
     assert llm["ssot_entrypoints"]["opencode_agents_md_discovery"] == "native"
+    assert llm["ssot_entrypoints"]["agy_skills_config"] == ".agents/skills.json"
+
+    agy_gk = llm["runtime_worker_parity"]["paper_gatekeeper_enforcement"]["antigravity"]
+    assert "just review-agy" in agy_gk
+    assert "--mode plan --sandbox" in agy_gk
+    assert "gemini-pro-orchestrator-neon" in agy_gk
+    assert "--effort" not in agy_gk
+    assert "--disable-slash-commands" not in agy_gk
+
+    agy_hooks = llm["upstream_native_hooks"]["antigravity"]
+    assert agy_hooks["default_model"] == "gemini-pro-orchestrator-neon"
+    assert agy_hooks["cli_settings_path"] == "~/.gemini/antigravity-cli/settings.json"
+    assert agy_hooks["orchestrator_planner"] == "gemini-4-neon (xhigh)"
+    assert agy_hooks["orchestrator_executor"] == "gemini-4-hydrogen (high)"
+    assert agy_hooks["mcp_config_path"] == "~/.gemini/config/mcp_config.json"
+    assert agy_hooks["skills_config_path"] == "~/.gemini/config/skills.json"
+    assert agy_hooks["zero_copy_skills_config"] == ".agents/skills.json"
+
+    agy_msg = llm["cross_session_messaging"]["tier2_intra_family"]["antigravity"]
+    assert agy_msg["default_model"] == "gemini-pro-orchestrator-neon"
+    assert agy_msg["acp_command"] == "agy acp --stdio --sandbox --process-per-session"
+    assert agy_msg["workflow_tool"] == "run_workflow"
+
+    ver_cmds = llm["upstream_verification_commands"]
+    assert ver_cmds["agy_plugin_validate"] == "just agy-plugin-validate"
+    assert ver_cmds["pr_review_full"] == "just pr-review-full"
     assert set(llm["compounding_lanes"].keys()) == {
         "sim-backtest",
         "paper",
@@ -1060,7 +1086,7 @@ def test_workstation_lazy_imports_and_thread_bounds_fitness(
 
 
 def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
-    """Enforce 76/76 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
+    """Enforce 84/84 frontier SPDX/copyleft policy, zero-crypto QC trigger, and truthful sidecar."""
     sota = json.loads(
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
@@ -1101,8 +1127,26 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         ]
         is True
     )
-    assert len(frontier_cands) == 76, (
-        f"Expected exact 76 frontier candidates: {len(frontier_cands)}"
+    assert len(frontier_cands) == 84, (
+        f"Expected exact 84 verified OSI frontier candidates: {len(frontier_cands)}"
+    )
+    assert all(cand.get("slug") != "stablyai/orca-workflow-skills" for cand in frontier_cands), (
+        "stablyai/orca-workflow-skills lacks a first-party OSI license and must not be counted "
+        "in OSI-verified frontier candidates"
+    )
+    rejected_by_slug = {
+        str(entry["slug"]): entry for entry in sota.get("rejected_frontier_candidates", [])
+    }
+    assert "stablyai/orca-workflow-skills" in rejected_by_slug
+    orca_skills_entry = rejected_by_slug["stablyai/orca-workflow-skills"]
+    assert orca_skills_entry["spdx"] == "NOASSERTION"
+    assert orca_skills_entry["decision"] == "deferred_missing_first_party_license"
+    assert "change-handoff" in str(orca_skills_entry["reason"])
+    assert "repository-review" in str(orca_skills_entry["reason"])
+    assert "84/84" in str(
+        sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
+            "frontier_candidates_spdx_backfilled"
+        ]
     )
     policy_violations: list[tuple[str, str, str]] = []
     for cand in frontier_cands:
@@ -1485,3 +1529,42 @@ def test_wave12_adr0039_and_sota_decisive_engine_metadata() -> None:
     assert w12["zero_cdp_9223"] is True
     assert w12["zero_tou_scrapers"] is True
     assert w12["semi_auto_confirmed"] is False
+
+
+def test_wave13_adr0044_and_sota_grand_ranking_metadata() -> None:
+    """Verify ADR-0044 and SOTA_STARRED_AND_BEYOND_MANIFEST Wave 13 Grand Ranking metadata."""
+    from scripts.sync_manifest import validate_adr_frontmatter_and_sections
+
+    adrs = validate_adr_frontmatter_and_sections(REPO_ROOT)
+    assert "ADR-0044" in adrs
+    fm, _body = adrs["ADR-0044"]
+    assert fm.status == "accepted"
+
+    sota = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    w13 = sota["grand_market_ranking_reversal_tv_sync_wave13"]
+    assert w13["authoritative_adr"] == "ADR-0044"
+    assert w13["grand_market_ranking_schema"] == "tier0.grand-market-ranking.v1"
+    assert w13["tv_grand_rank_alerts_schema"] == "tier0.tv-grand-rank-alerts.v1"
+    assert w13["prewall_playback_study"]["cutoff_iso"] == "2026-10-15"
+    assert (
+        w13["prewall_playback_study"]["six_gate_cpcv_verdict_standalone_climax_entries"]
+        == "DISCARD"
+    )
+    assert w13["prewall_playback_study"]["nvda_postwall_diagnostic"]["observational_only"] is True
+    assert (
+        w13["prewall_playback_study"]["nvda_postwall_diagnostic"]["excluded_from_calibration"]
+        is True
+    )
+    assert w13["nautilus_engine_mcp_tools_count"] == 12
+    assert w13["pinescript_mcp_pypi_pin"] == "pinescript-mcp==0.7.7"
+    assert w13["wave3_mega_trend_and_dual_lists"]["reto_early_rocket_thin_adv20_tier3_cap"] is True
+    assert w13["wave3_mega_trend_and_dual_lists"]["exit_reserve_rpm_min"] == 100
+    assert w13["paper_only"] is True
+    assert w13["live_execution_enabled"] is False
+    assert w13["semi_auto_confirmed"] is False
+    assert w13["qty"] == 1
+    assert w13["unprotected_shares_count"] == 0
+    assert w13["zero_cdp_9223"] is True
+    assert w13["zero_tou_scrapers"] is True

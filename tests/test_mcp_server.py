@@ -6,7 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -201,6 +201,12 @@ def test_manifests_ranking_and_semi_auto_staging(tmp_path: Path) -> None:
     ).write_parquet(bars_dir / "part.parquet")
     rk = mcp_srv.rank_symbols_advisory(day="2026-10-15", min_dollar_volume=1e6, root=str(tmp_path))
     assert rk["ok"] is True and rk["entries"][0]["symbol"] == "NVDA"
+    assert "reconcile_level_px" in rk["entries"][0]
+    assert "reversal_stage" in rk["entries"][0]
+    assert "grand_market_ranking" in rk and rk["grand_market_ranking"]["present"] is False
+    assert "decisive_summary" in rk
+    assert "approaching_reversals" in rk
+    assert "tv_sync_status" in rk
 
     staged_p = tmp_path / "staged.json"
     ok_s = mcp_srv.stage_semi_auto_order_preset(
@@ -342,6 +348,68 @@ def test_get_live_tier_status_manifest_read_only(
     assert obs_res["micro_live_1share"]["gain_protect_exits_total"] == 3
     assert obs_res["micro_live_1share"]["fast_sell_reentries_total"] == 2
     assert obs_res["micro_live_1share"]["dynamic_ratchet_cadence_secs"] == pytest.approx(0.4)
+
+
+def test_workflow_manifest_summary_surfaces_exact_degraded_predicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP telemetry states why the workflow manifest is DEGRADED, not only that it is."""
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    manifests = tmp_path / "manifests"
+    manifests.mkdir(parents=True)
+    (tmp_path / "live" / "manifests").mkdir(parents=True)
+    wf_path = manifests / "1000rpm_lossless_workflow_manifest.json"
+
+    assert mcp_srv.get_live_tier_status_manifest()["workflow_manifest_summary"] is None
+
+    generated = datetime.now(UTC) - timedelta(seconds=40)
+    wf_doc: dict[str, Any] = {
+        "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+        "generated_at_utc": generated.isoformat(),
+        "manifest_health": "DEGRADED",
+        # Order, duplicates and junk entries of the source file must not reach the operator.
+        "degraded_reasons": [
+            "stale:paper_execution_status",
+            "paper_reconcile_failing:PermissionError",
+            "stale:paper_execution_status",
+            7,
+            "",
+        ],
+        "micro_live_1share_enabled": True,
+        "tiers": {"tier1_protective": {"unprotected_shares_count": 0}},
+    }
+    wf_path.write_text(json.dumps(wf_doc), encoding="utf-8")
+    summary = mcp_srv.get_live_tier_status_manifest()["workflow_manifest_summary"]
+    assert summary["manifest_health"] == "DEGRADED"
+    assert summary["degraded_reasons"] == [
+        "paper_reconcile_failing:PermissionError",
+        "stale:paper_execution_status",
+    ]
+    assert summary["generated_at_utc"] == generated.isoformat()
+    assert 40 <= summary["manifest_age_secs"] < 160
+    assert summary["micro_live_1share_enabled"] is True
+    assert summary["tier1_protective"] == {"unprotected_shares_count": 0}
+
+    # A healthy manifest reports an empty list, and a malformed field never raises.
+    for raw_reasons in ([], None, "stale:paper_execution_status", {"a": 1}):
+        wf_path.write_text(
+            json.dumps(wf_doc | {"manifest_health": "OK", "degraded_reasons": raw_reasons}),
+            encoding="utf-8",
+        )
+        ok_summary = mcp_srv.get_live_tier_status_manifest()["workflow_manifest_summary"]
+        assert ok_summary["manifest_health"] == "OK"
+        assert ok_summary["degraded_reasons"] == []
+
+    # The performance tool reads the same manifest and reports the same predicates.
+    wf_path.write_text(json.dumps(wf_doc), encoding="utf-8")
+    perf_path = manifests / "paper_farm_live_performance_manifest.json"
+    perf_path.write_text(
+        json.dumps({"schema_version": "tier0.paper-farm-live-performance.v1"}), encoding="utf-8"
+    )
+    perf = mcp_srv.get_live_performance_manifest(str(perf_path))
+    assert perf["ok"] is True
+    assert perf["workflow_1000rpm"]["manifest_health"] == "DEGRADED"
+    assert perf["workflow_1000rpm"]["degraded_reasons"] == summary["degraded_reasons"]
 
 
 def test_manifest_tools_refuse_secret_and_out_of_root_paths(
@@ -566,14 +634,117 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
         ),
         encoding="utf-8",
     )
+    (manifests / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "summary": {
+                    "primary_focus_symbol": "NASDAQ:NVDA",
+                    "top_ranked_count": 2,
+                    "disarmed_count": 1,
+                },
+                "top_candidates": [
+                    {
+                        "grand_rank": 1,
+                        "symbol": "NVDA",
+                        "tv_symbol": "NASDAQ:NVDA",
+                        "side": "BUY",
+                        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+                        "grand_rank_score": 93.5,
+                        "confidence_score": 91.0,
+                        "confidence_tier": "DECISIVE_TIER_S",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                    },
+                    {
+                        "grand_rank": 2,
+                        "symbol": "TSLA",
+                        "tv_symbol": "NASDAQ:TSLA",
+                        "side": "SELL",
+                        "opportunity_track": "APPROACHING_REVERSAL_POINT",
+                        "grand_rank_score": 81.2,
+                        "confidence_score": 76.0,
+                        "confidence_tier": "APPROACHING_WATCH",
+                        "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID",
+                        "reversal_convergence": {
+                            "reversal_stage": "APPROACHING_REVERSAL_POINT",
+                            "reversal_direction": "SHORT",
+                            "reversal_proximity_score": 78.5,
+                            "vwap_dist_natr": 1.85,
+                            "reconcile_level_px": 252.4,
+                            "reconcile_distance_pct": 2.1,
+                            "reconcile_confidence": 0.72,
+                            "auto_reverse_ready": False,
+                        },
+                    },
+                ],
+                "tracks": {
+                    "early_momentum_ignition": [],
+                    "at_decisive_reversal": [],
+                    "approaching_reversal_point": [
+                        {
+                            "symbol": "TSLA",
+                            "tv_symbol": "NASDAQ:TSLA",
+                            "side": "SELL",
+                            "opportunity_track": "APPROACHING_REVERSAL_POINT",
+                            "confidence_tier": "APPROACHING_WATCH",
+                            "grand_rank_score": 81.2,
+                            "reversal_convergence": {
+                                "reversal_stage": "APPROACHING_REVERSAL_POINT",
+                                "reversal_direction": "SHORT",
+                                "reversal_proximity_score": 78.5,
+                                "vwap_dist_natr": 1.85,
+                                "reconcile_level_px": 252.4,
+                                "reconcile_distance_pct": 2.1,
+                                "reconcile_confidence": 0.72,
+                                "auto_reverse_ready": False,
+                            },
+                        }
+                    ],
+                },
+                "disarmed_candidates": [{"symbol": "MU"}],
+            }
+        ),
+        encoding="utf-8",
+    )
     (tv_pack / "tv_upstream_sota_convergence_manifest.json").write_text(
-        json.dumps({"schema_version": "tier0.tv-upstream-convergence.v1", "mcp_tools_count": 12}),
+        json.dumps(
+            {
+                "schema_version": "tier0.tv-upstream-sota-convergence.v1",
+                "mcp_tools_count": 12,
+                "official_tradingview_upstreams": {
+                    "tradingview_official_mcp": {
+                        "authenticated": True,
+                        "status": "AUTHENTICATED_VERIFIED_LIVE",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps(
+            {
+                "official_tv_mcp": {
+                    "authenticated": True,
+                    "status": "AUTHENTICATED_VERIFIED_LIVE",
+                },
+                "pinescript_reference_mcp": {"status": "VERIFIED_PASS"},
+                "pine_cloud_validations": {
+                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": True}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tv_pack / "tv_grand_rank_alerts.json").write_text(
+        json.dumps({"schema_version": "tier0.tv-grand-rank-alerts.v1", "alerts_count": 2}),
         encoding="utf-8",
     )
     (tv_pack / "tv_alert_and_screener_blueprints.json").write_text(
         json.dumps(
             {
                 "disarmed_false_alarms_count": 2,
+                "grand_rank_alerts_count": 2,
                 "alert_templates": [{"id": "first_hint"}],
                 "screener_filters": [{"id": "T0_PINE_SCREENER_FIRST_HINT"}],
                 "mtf_layouts": [{"id": "LAYOUT_A"}],
@@ -598,10 +769,23 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     assert ok_res["market_indicator_mtf_sync"]["mtf_sync_state"] == "PULLBACK_LONG_DIP"
     assert ok_res["tv_blueprints_summary"]["alert_templates_count"] == 1
     assert ok_res["tv_blueprints_summary"]["disarmed_false_alarms_count"] == 2
-    assert ok_res["decisive_summary"]["decisive_candidates_count"] == 1
+    assert ok_res["tv_blueprints_summary"]["grand_rank_alerts_count"] == 2
+    assert ok_res["decisive_summary"]["decisive_candidates_count"] == 3
     assert ok_res["decisive_summary"]["disarmed_false_alarms_count"] == 2
-    assert ok_res["decisive_summary"]["top_decisive_candidates"][0]["symbol"] == "SOXL"
+    assert ok_res["decisive_summary"]["top_decisive_candidates"][0]["symbol"] == "NVDA"
+    assert any(
+        item["symbol"] == "SOXL" for item in ok_res["decisive_summary"]["top_decisive_candidates"]
+    )
     assert ok_res["decisive_summary"]["top_disarm_reasons"] == ["WIDE_SPREAD_THIN"]
+    assert ok_res["decisive_summary"]["primary_focus_symbol"] == "NASDAQ:NVDA"
+    assert ok_res["grand_market_ranking"]["present"] is True
+    assert ok_res["grand_market_ranking"]["summary"]["primary_focus_symbol"] == "NASDAQ:NVDA"
+    assert ok_res["approaching_reversals"][0]["symbol"] == "TSLA"
+    assert ok_res["approaching_reversals"][0]["reconcile_level_px"] == pytest.approx(252.4)
+    assert ok_res["tv_sync_status"]["official_tv_mcp_authenticated"] is True
+    assert ok_res["tv_sync_status"]["auth_status_consistent"] is True
+    assert ok_res["tv_sync_status"]["pine_cloud_sha256_matches_count"] == 1
+    assert ok_res["tv_sync_status"]["grand_rank_alerts_count"] == 2
     assert ok_res["staged_presets_count"] == 1
     assert ok_res["refused"] == {}
 
@@ -613,3 +797,136 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
     escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot()
     assert escaped["ok"] is False
     assert "tv_convergence" in escaped["refused"]
+
+
+def test_mcp_wave3_dual_lists_mega_trend_and_1000rpm_gain_protect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 12/12 MCP tools expose Wave-3A dual lists, 5/5 mega-trend & 1000-RPM gain protect."""
+    lake = tmp_path / "lake"
+    td = "2026-10-15"
+    bar_dir = lake / "alpaca-sip" / "raw" / "bars-1min" / td
+    bar_dir.mkdir(parents=True)
+    t0 = int(datetime(2026, 10, 15, 9, 30, tzinfo=NY_TZ).astimezone(UTC).timestamp()) * 10**9
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "NVDA"],
+            "t_ns": [t0, t0 + BAR_DURATION_NS],
+            "o": [138.0, 139.0],
+            "h": [140.0, 141.5],
+            "l": [137.8, 138.9],
+            "c": [139.5, 141.2],
+            "v": [500_000.0, 650_000.0],
+        }
+    ).write_parquet(bar_dir / "part.parquet")
+
+    manifests = tmp_path / "manifests"
+    tv_pack = manifests / "tv_sota_pack"
+    tv_pack.mkdir(parents=True)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+
+    mega_nvda = {
+        "grand_rank": 1,
+        "symbol": "NVDA",
+        "tv_symbol": "NASDAQ:NVDA",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "grand_rank_score": 96.4,
+        "confidence_score": 92.8,
+        "confidence_tier": "DECISIVE_TIER_S",
+        "mtf_mega_trend": {"aligned": True, "aligned_intervals_count": 5, "total_intervals": 5},
+        "list_memberships": ["MEGA_TREND_MTF_UNANIMOUS", "LOSSLESS_HIGH_LIQ_MID_LARGE_CAPS"],
+    }
+    rocket_reto = {
+        "grand_rank": 2,
+        "symbol": "RETO",
+        "tv_symbol": "NASDAQ:RETO",
+        "side": "BUY",
+        "opportunity_track": "EARLY_MOMENTUM_IGNITION",
+        "grand_rank_score": 88.2,
+        "confidence_score": 83.0,
+        "confidence_tier": "CONFIDENT_TIER_A",
+        "early_momentum_rocket": True,
+        "list_memberships": ["LANDSCAPE_EXTREME_MOVERS"],
+    }
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps({"schema_version": "tier0.whole-market-movers.v2", "entries": [mega_nvda]}),
+        encoding="utf-8",
+    )
+    (manifests / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.grand-market-ranking.v1",
+                "summary": {
+                    "primary_focus_symbol": "NASDAQ:NVDA",
+                    "mega_trend_unanimous_count": 1,
+                    "landscape_extreme_movers_count": 1,
+                    "lossless_high_liq_mid_large_caps_count": 1,
+                },
+                "top_candidates": [mega_nvda, rocket_reto],
+                "tracks": {
+                    "early_momentum_ignition": [mega_nvda, rocket_reto],
+                    "at_decisive_reversal": [],
+                    "approaching_reversal_point": [],
+                    "mega_trend_mtf_unanimous": [mega_nvda],
+                },
+                "landscape_extreme_movers": [rocket_reto],
+                "lossless_high_liq_mid_large_caps": [mega_nvda],
+                "disarmed_candidates": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "1000rpm_lossless_workflow_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.1000rpm-lossless-workflow.v1",
+                "venue_profile": "ALPACA_PAPER_1000",
+                "rate_budgets": {"total_rpm_budget": 1000, "exit_reserve_rpm": 125},
+                "grand_ranking_gain_protect": {
+                    "available": True,
+                    "mega_trend_unanimous_count": 1,
+                    "landscape_extreme_movers_count": 1,
+                    "lossless_high_liq_mid_large_caps_count": 1,
+                    "landscape_rocket_cadence_secs": 0.60,
+                    "mid_large_cap_cadence_secs": 0.75,
+                    "exit_reserve_rpm": 125,
+                    "unprotected_shares_count": 0,
+                    "top_mega_trend_symbols": ["NVDA"],
+                    "top_landscape_extreme_symbols": ["RETO"],
+                    "top_high_liq_mid_large_symbols": ["NVDA"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tools = asyncio.run(mcp_srv.mcp.list_tools())
+    assert len(tools) == 12
+
+    snap = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
+    assert snap["ok"] is True
+    assert snap["mega_trend_mtf_unanimous"][0]["symbol"] == "NVDA"
+    assert snap["landscape_extreme_movers"][0]["symbol"] == "RETO"
+    assert snap["lossless_high_liq_mid_large_caps"][0]["symbol"] == "NVDA"
+    assert snap["lossless_1000rpm_gain_protect"]["exit_reserve_rpm"] == 125
+    assert snap["lossless_1000rpm_gain_protect"]["unprotected_shares_count"] == 0
+
+    adv = mcp_srv.rank_symbols_advisory(
+        day=td, top_k=5, min_dollar_volume=100_000.0, root=str(lake)
+    )
+    assert adv["ok"] is True
+    assert adv["advisory_only"] is True
+    assert adv["mega_trend_mtf_unanimous"][0]["symbol"] == "NVDA"
+    assert adv["landscape_extreme_movers"][0]["symbol"] == "RETO"
+    assert adv["lossless_high_liq_mid_large_caps"][0]["symbol"] == "NVDA"
+    assert adv["lossless_1000rpm_gain_protect"]["exit_reserve_rpm"] == 125
+
+    # Symlink escape on 1000rpm_lossless_workflow_manifest.json must be refused.
+    outside = tmp_path / "outside_wf.json"
+    outside.write_text(json.dumps({"bad": True}), encoding="utf-8")
+    (manifests / "1000rpm_lossless_workflow_manifest.json").unlink()
+    (manifests / "1000rpm_lossless_workflow_manifest.json").symlink_to(outside)
+    escaped = mcp_srv.get_tv_ecosystem_and_first_hint_snapshot(limit=5)
+    assert escaped["ok"] is False
+    assert "workflow_manifest" in escaped["refused"]

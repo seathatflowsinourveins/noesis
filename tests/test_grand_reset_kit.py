@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -480,9 +481,115 @@ def test_grand_reset_scripts_ps1_ast_dryrun_and_wsl_safety() -> None:
     verify_gr_txt = (gr_dir / "verify_grand_reset.ps1").read_text(encoding="utf-8")
     assert "tools_count -eq 12" in verify_gr_txt
     assert "tools=$McpToolsCount/12" in verify_gr_txt
+    assert '("(?-i:" + "CLEAN" + " LIVE)")' in verify_gr_txt
+    assert (
+        "Select-String -Path $ScanTargets.ToArray() -Pattern $LegacyRegex"
+        " -ErrorAction SilentlyContinue"
+    ) in verify_gr_txt
+    assert "-Pattern $LegacyRegex -CaseSensitive" not in verify_gr_txt
     check_ps1_txt = (REPO_ROOT / "scripts" / "check.ps1").read_text(encoding="utf-8")
     assert "tools_count -ne 12" in check_ps1_txt
     assert "(12/12 tools OK)" in check_ps1_txt
+
+
+def test_verify_grand_reset_legacy_regex_behavior(tmp_path: Path) -> None:
+    """Scope case sensitivity strictly to CLEAN LIVE while keeping other legacy markers CI."""
+    verify_ps1 = REPO_ROOT / "scripts" / "grand_reset" / "verify_grand_reset.ps1"
+    verify_txt = verify_ps1.read_text(encoding="utf-8")
+
+    block_match = re.search(
+        r"\$LegacyRegex\s*=\s*\[string\]::Join\(\"\|\",\s*@\((.*?)\)\)",
+        verify_txt,
+        re.DOTALL,
+    )
+    assert block_match is not None, "Failed to locate $LegacyRegex in verify_grand_reset.ps1"
+
+    parts: list[str] = []
+    for raw_line in block_match.group(1).splitlines():
+        line = raw_line.strip().rstrip(",")
+        if not line:
+            continue
+        literals = re.findall(r'"([^"]*)"', line)
+        assert literals, f"Unexpected $LegacyRegex entry: {raw_line!r}"
+        parts.append("".join(literals))
+    legacy_pattern = "|".join(parts)
+    assert legacy_pattern == (
+        "tier0-quant(?!-falsification)|(?-i:CLEAN LIVE)|"
+        "sota-live-tv-harness|sota_compounding_1000rpm_harness"
+    )
+
+    negative_cases: dict[str, str] = {
+        "neg_clean_live_lower.txt": "advance only on clean live evidence",
+        "neg_clean_live_title.txt": "Consecutive Clean Live round trips",
+        "neg_clean_live_mixed_a.txt": "CLEAN live session",
+        "neg_clean_live_mixed_b.txt": "clean LIVE session",
+        "neg_tier0_quant_falsif_lower.txt": "tier0-quant-falsification",
+        "neg_tier0_quant_falsif_upper.txt": "TIER0-QUANT-FALSIFICATION",
+    }
+    positive_cases: dict[str, str] = {
+        "pos_clean_live_upper.txt": "legacy CLEAN LIVE banner",
+        "pos_tv_harness_upper.txt": "SOTA-LIVE-TV-HARNESS",
+        "pos_tv_harness_lower.txt": "sota-live-tv-harness",
+        "pos_tv_harness_mixed.txt": "Sota-Live-Tv-Harness",
+        "pos_tier0_quant_upper.txt": "TIER0-QUANT",
+        "pos_tier0_quant_lower.txt": "tier0-quant",
+        "pos_compounding_upper.txt": "SOTA_COMPOUNDING_1000RPM_HARNESS",
+        "pos_compounding_lower.txt": "sota_compounding_1000rpm_harness",
+    }
+
+    compiled = re.compile(legacy_pattern, re.IGNORECASE)
+    for name, text in negative_cases.items():
+        assert compiled.search(text) is None, f"Python regex unexpectedly matched {name}: {text!r}"
+    for name, text in positive_cases.items():
+        assert compiled.search(text) is not None, f"Python regex failed to match {name}: {text!r}"
+
+    merit_path = REPO_ROOT / "src" / "tier0_sota" / "live" / "merit.py"
+    merit_txt = merit_path.read_text(encoding="utf-8")
+    assert "clean live" in merit_txt
+    assert compiled.search(merit_txt) is None, (
+        "merit.py lowercase prose must not trigger $LegacyRegex"
+    )
+
+    pwsh_exe = shutil.which("pwsh")
+    if os.name == "nt":
+        assert pwsh_exe is not None
+    if pwsh_exe is not None:
+        all_cases = {**negative_cases, **positive_cases}
+        for name, text in all_cases.items():
+            (tmp_path / name).write_text(text + "\n", encoding="utf-8")
+
+        ps_cmd = (
+            "$ErrorActionPreference='Stop'; "
+            "$tok=$null; $err=$null; "
+            "$ast=[System.Management.Automation.Language.Parser]::ParseFile("
+            f"'{verify_ps1}',[ref]$tok,[ref]$err); "
+            "if($err.Count -gt 0){ throw 'AST parse errors' }; "
+            "$assign=$ast.FindAll({ param($n) "
+            "$n -is [System.Management.Automation.Language.AssignmentStatementAst] "
+            "-and $n.Left.Extent.Text -eq '$LegacyRegex' }, $true) | Select-Object -First 1; "
+            "if($null -eq $assign){ throw 'Missing $LegacyRegex assignment' }; "
+            "Invoke-Expression $assign.Extent.Text; "
+            "$out=@{}; "
+            f"foreach($f in Get-ChildItem -LiteralPath '{tmp_path}' -File){{ "
+            "$out[$f.Name]=@(Select-String -LiteralPath $f.FullName "
+            "-Pattern $LegacyRegex).Count }; "
+            f"$out['__merit_py__']=@(Select-String -LiteralPath '{merit_path}' "
+            "-Pattern $LegacyRegex).Count; "
+            "$out | ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(
+            [pwsh_exe, "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+        counts = json.loads(proc.stdout)
+        assert counts["__merit_py__"] == 0, counts
+        for name in negative_cases:
+            assert counts[name] == 0, f"pwsh Select-String unexpectedly matched {name}: {counts}"
+        for name in positive_cases:
+            assert counts[name] == 1, f"pwsh Select-String failed to match {name}: {counts}"
 
 
 def test_preflight_resume_kit_scripts_and_playbook() -> None:
@@ -1056,10 +1163,12 @@ def test_fnox_age_secret_profiles_and_wsl_bootstrap_convergence() -> None:
         "safe.directory",
         "environment.d",
         "99-tier0-sota-runtime.conf",
+        "TRIVY_CACHE_DIR=${HOME}/.cache/trivy",
         "opencode.json",
         "$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin",
     ):
         assert token in wsl_sh, f"01_wsl_bootstrap.sh missing convergence token {token!r}"
+    assert "TRIVY_CACHE_DIR=/mnt/z/sota-cache/trivy" not in wsl_sh
     if os.name != "nt":
         bash_exe = shutil.which("bash")
         if bash_exe is not None:
@@ -1495,10 +1604,10 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     assert "hooks" not in codex_cfg
     assert codex_cfg.get("sandbox_mode") == "workspace-write"
-    assert codex_cfg.get("service_tier") == "ultrafast"
+    assert codex_cfg.get("service_tier") == "default"
     features = codex_cfg.get("features", {})
-    assert features.get("fast_mode") is True
-    assert features.get("ultrafast_mode") is True
+    assert features.get("fast_mode") is False
+    assert features.get("ultrafast_mode") is False
     assert features.get("multi_agent_v2") is True
     assert features.get("memories") is True
     assert features.get("goals") is True
@@ -1787,6 +1896,132 @@ def test_grand_reset_writes_agy_skills_json_with_repo_path() -> None:
     for name in spine:
         assert (REPO_ROOT / ".claude" / "skills" / name / "SKILL.md").is_file(), name
 
+    # Both 01_wsl_bootstrap.sh and 02_runtimes_agy_orca_setup.ps1 provision
+    # ~/.gemini/antigravity-cli/settings.json with Orchestrator (Neon) defaults
+    # without ever touching the AGY Desktop config store.
+    ps1_02 = (reset_dir / "02_runtimes_agy_orca_setup.ps1").read_text(encoding="utf-8")
+    for text in (bootstrap, ps1_02):
+        assert "antigravity-cli" in text
+        assert "settings.json" in text
+        assert "gemini-pro-orchestrator-neon" in text
+        assert "gemini-4-neon" in text
+        assert "gemini-4-hydrogen" in text
+        assert ".gemini/config/config.json" not in text
+        assert ".gemini\\config\\config.json" not in text
+        assert "config/config.json" not in text
+        assert 'Join-Path $AgyConfigDir "config.json"' not in text
+
+    # Atomic unique-temp replacement and non-object JSON backup invariants in both scripts.
+    assert "tempfile.mkstemp(" in bootstrap
+    assert "os.chmod(tmp_path," in bootstrap
+    assert "stat.S_IMODE(" in bootstrap
+    assert "valid_agy_object" in bootstrap
+    assert "Guid]::NewGuid()" in ps1_02
+    assert "[System.IO.File]::Replace(" in ps1_02
+    assert "[System.IO.File]::Move(" in ps1_02
+    assert "PSCustomObject" in ps1_02
+    assert ".bak-invalid-" in ps1_02
+
+
+def test_wsl_bootstrap_settings_atomic_mode_preservation_and_non_object_backup(
+    tmp_path: Path,
+) -> None:
+    """Verify 01_wsl_bootstrap.sh preserves 0600 mode and backs up non-object JSON atomically."""
+    if os.name == "nt":
+        return
+    import stat as stat_mod
+
+    bootstrap = (REPO_ROOT / "scripts" / "grand_reset" / "01_wsl_bootstrap.sh").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"<<'PYEOF'\n(.*?)\nPYEOF", bootstrap, re.S)
+    assert match is not None, "Missing embedded Python block in 01_wsl_bootstrap.sh"
+    py_block = match.group(1)
+
+    # 1. Existing 0600 JSON object preserves user keys AND 0600 permissions under umask 022.
+    fake_home = tmp_path / "home_mode"
+    cli_dir = fake_home / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    settings_path = cli_dir / "settings.json"
+    settings_path.write_text(
+        json.dumps({"customUserKey": "preserve-me", "model": "old-model"}) + "\n",
+        encoding="utf-8",
+    )
+    settings_path.chmod(0o600)
+
+    env = dict(os.environ, HOME=fake_home.as_posix())
+    old_umask = os.umask(0o022)
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                py_block,
+                (tmp_path / "venv").as_posix(),
+                REPO_ROOT.as_posix(),
+                (tmp_path / "data").as_posix(),
+                (tmp_path / "state").as_posix(),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.umask(old_umask)
+    assert proc.returncode == 0, proc.stderr
+    updated = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated["customUserKey"] == "preserve-me"
+    assert updated["model"] == "gemini-pro-orchestrator-neon"
+    assert updated["enableTerminalSandbox"] is True
+    assert updated["allowNonWorkspaceAccess"] is False
+    assert updated["orchestrator"] == {
+        "planner": "gemini-4-neon-xhigh",
+        "executor": "gemini-4-hydrogen-high",
+    }
+    assert stat_mod.S_IMODE(settings_path.stat().st_mode) == 0o600
+    assert list(cli_dir.glob("*.tmp")) == []
+
+    # 2. Valid non-object JSON (array) is backed up to .bak-invalid-* instead of silently discarded,
+    # and permissions stay 0600.
+    fake_home_bad = tmp_path / "home_non_object"
+    cli_dir_bad = fake_home_bad / ".gemini" / "antigravity-cli"
+    cli_dir_bad.mkdir(parents=True)
+    bad_settings = cli_dir_bad / "settings.json"
+    bad_payload = '["not", "a", "json", "object"]\n'
+    bad_settings.write_text(bad_payload, encoding="utf-8")
+    bad_settings.chmod(0o600)
+
+    env_bad = dict(os.environ, HOME=fake_home_bad.as_posix())
+    old_umask = os.umask(0o022)
+    try:
+        proc_bad = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                py_block,
+                (tmp_path / "venv").as_posix(),
+                REPO_ROOT.as_posix(),
+                (tmp_path / "data").as_posix(),
+                (tmp_path / "state").as_posix(),
+            ],
+            env=env_bad,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.umask(old_umask)
+    assert proc_bad.returncode == 0, proc_bad.stderr
+    backups = list(cli_dir_bad.glob("settings.json.bak-invalid-*"))
+    assert len(backups) == 1, f"Expected 1 non-object backup file, found {backups}"
+    assert backups[0].read_text(encoding="utf-8") == bad_payload
+    recovered = json.loads(bad_settings.read_text(encoding="utf-8"))
+    assert isinstance(recovered, dict)
+    assert recovered["model"] == "gemini-pro-orchestrator-neon"
+    assert stat_mod.S_IMODE(bad_settings.stat().st_mode) == 0o600
+    assert list(cli_dir_bad.glob("*.tmp")) == []
+
 
 def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Path) -> None:
     """Verify 9/9 multi-runtime worker parity (historical test name preserved for ADR bindings)."""
@@ -1899,6 +2134,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         "omp",
         "pi",
         "gemini",
+        "antigravity",
     }
 
     # Weakening OpenCode paper-gatekeeper (including adding bash=allow) must fail closed.

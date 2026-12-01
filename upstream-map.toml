@@ -222,6 +222,12 @@ upstream = "own-logic"
 feature = "Exact Decimal Rule-612 stop <=2.00%, latched -1.50% breaker, >=10% exit reserve"
 why = "Immutable pure Decimal Rule-612 risk kernel (SHA-256 & Z3 UNSAT verified)"
 
+[files."src/tier0_sota/sizing.py"]
+how = "integrate"
+upstream = "decimal"
+feature = "Pure fixed-trigger entry sizing and typed admission decisions"
+why = "Compose the immutable risk kernel under an explicit Decimal context without order-path imports"
+
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"
@@ -277,6 +283,12 @@ upstream = "pydantic"
 secondary_upstreams = ["mlflow", "duckdb", "polars", "nautilus_trader", "hftbacktest", "skfolio"]
 feature = "Unified BacktestRunManifestV1 / ProvenanceBundleV1 Pydantic v2 provenance contracts, Nautilus ParquetDataCatalog directory fingerprinting, canonical manifests/dossiers/ writer, unified prewall_trial_ledger.jsonl cumulative K accounting, fail-loud MLflow 3 dataset/artifact lineage (mlflow.log_input + mlflow.log_artifact) & OSI DuckLake (MIT) AT (VERSION => n) snapshot ledger helper"
 why = "Delegates schema validation, dataset/artifact lineage, catalog fingerprinting and ACID time-travel snapshots strictly to pinned Pydantic v2, MLflow 3 and DuckDB/DuckLake upstreams"
+
+[files."src/tier0_sota/release_digest.py"]
+how = "integrate"
+upstream = "hashlib"
+feature = "SHA-256 of the release source file manifest"
+why = "Read the files_sha256 defined by scripts/live_release.sh using the Python standard library"
 
 [files."src/tier0_sota/definitions.py"]
 how = "integrate"

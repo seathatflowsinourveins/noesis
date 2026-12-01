@@ -20,6 +20,11 @@ x-hardened: &hardened
     - no-new-privileges:true
   pids_limit: 256
   stop_grace_period: 30s
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
 
 services:
   mlflow:
@@ -114,6 +119,7 @@ services:
     image: tier0-sota-research:latest
     cpus: "2.0"
     mem_limit: 4g
+    shm_size: 512m
     pids_limit: 512
     pull_policy: never
     user: "1000:1000"
@@ -131,7 +137,7 @@ services:
       - -d
       - /workspace
       - --max-workers
-      - "4"
+      - "2"
     volumes:
       - ${TIER0_REPO_ROOT:-..}:/workspace:ro
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/dagster_home:/var/dagster_home
@@ -147,14 +153,16 @@ services:
       MLFLOW_TRACKING_URI: http://mlflow:5000
       XERJ_URL: http://xerj:9200
       PYTHONPATH: /workspace/src:/workspace
-      OMP_NUM_THREADS: "4"
-      OPENBLAS_NUM_THREADS: "4"
-      MKL_NUM_THREADS: "4"
-      NUMEXPR_NUM_THREADS: "4"
-      BLIS_NUM_THREADS: "4"
-      POLARS_MAX_THREADS: "4"
-      RAYON_NUM_THREADS: "4"
-      TIER0_DUCKDB_THREADS: "4"
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      NUMEXPR_NUM_THREADS: "2"
+      BLIS_NUM_THREADS: "2"
+      POLARS_MAX_THREADS: "2"
+      RAYON_NUM_THREADS: "2"
+      NUMBA_NUM_THREADS: "2"
+      TOKIO_WORKER_THREADS: "2"
+      TIER0_DUCKDB_THREADS: "2"
     depends_on:
       mlflow:
         condition: service_healthy
@@ -339,6 +347,8 @@ services:
       - https://${TIER0_TAILSCALE_HOST:-localhost}:8010
     ports:
       - "127.0.0.1:8010:8000"
+    # Keep /workspace RW because site/ and .cache/ are nested ext4 bind-mounts under /workspace;
+    # those directories are gitignored on fresh clones, so mounting /workspace:ro blocks Docker mountpoint mkdir.
     volumes:
       - ${TIER0_REPO_ROOT:-..}:/workspace
       - ${TIER0_STATE_ROOT:-${HOME}/tier0-sota-state}/zensical-site:/workspace/site
@@ -647,6 +657,7 @@ services:
     image: tier0-sota-aideml-sandbox:latest
     cpus: "4.0"
     mem_limit: 8g
+    shm_size: 512m
     pids_limit: 512
     build:
       context: ..

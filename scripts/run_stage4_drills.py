@@ -41,11 +41,14 @@ from tier0_sota import engine as eng
 from tier0_sota import risk as rk
 from tier0_sota.discovery import df_to_equity_and_bars
 from tier0_sota.live.paper_farm import (
+    _NY_TZ,
     PAPER_ALPACA_ENDPOINT,
+    daily_fuse_tripped,
 )
 from tier0_sota.live.paper_farm import (
     run_all_stage4_drills as run_paper_farm_stage4_drills,
 )
+from tier0_sota.research import duckdb_runtime_config
 
 SCHEMA_VERSION = "tier0.stage4-drills.v1"
 EXPECTED_RISK_PY_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -792,6 +795,7 @@ def reconcile_three_way_positions(
 def load_duckdb_open_positions_readonly(manifest_dir: Path) -> dict[str, Any]:
     """Read-only inspection of `paper_lane_pa{1,2,3}.duckdb` via `/tmp` copies (zero live locks)."""
     lanes_report: dict[str, Any] = {}
+    today_et = datetime.now(_NY_TZ).date()
     open_positions: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="tier0_stage4_duckdb_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -810,7 +814,11 @@ def load_duckdb_open_positions_readonly(manifest_dir: Path) -> dict[str, Any]:
             wal_src = src.with_name(f"{src.name}.wal")
             if wal_src.is_file():
                 shutil.copy2(wal_src, dst.with_name(f"{dst.name}.wal"))
-            with duckdb.connect(str(dst), read_only=True) as conn:
+            with duckdb.connect(
+                str(dst),
+                read_only=True,
+                config=dict(duckdb_runtime_config(preserve_insertion_order=True)),
+            ) as conn:
                 tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
                 tca_cnt = 0
                 if "paper_tca_fills" in tables:
@@ -818,10 +826,7 @@ def load_duckdb_open_positions_readonly(manifest_dir: Path) -> dict[str, Any]:
                     tca_cnt = int(cnt_row[0]) if cnt_row is not None else 0
                 fuse_tripped = False
                 if "paper_daily_fuse" in tables:
-                    f_row = conn.execute(
-                        "SELECT tripped FROM paper_daily_fuse ORDER BY day DESC LIMIT 1"
-                    ).fetchone()
-                    fuse_tripped = bool(f_row and f_row[0])
+                    fuse_tripped = daily_fuse_tripped(conn, today_et)
                 open_entries: list[dict[str, Any]] = []
                 if "paper_entry_decisions" in tables:
                     rows = conn.execute(

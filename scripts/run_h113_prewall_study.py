@@ -254,7 +254,7 @@ def run_chernozhukov_plr_dml(
     """
     import lightgbm as lgb
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
+    lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
     elig_col = "h112_long_eligible" if leg == "LONG" else "h112_short_eligible"
     sub = tuning_df.filter(pl.col(elig_col) & pl.col("fwd3_oc_bps").is_not_null()).sort(
         ["trade_date", "symbol"]
@@ -420,11 +420,10 @@ def fit_h113_dml_conformal_model(
 ) -> dict[str, Any]:
     """Train GPU CatBoost + LightGBM on DML-orthogonalized target & features (Tuning only)."""
     import lightgbm as lgb
-    import shap
     from catboost import CatBoostRegressor
 
-    lgbm_threads = int(os.environ.get("TIER0_LGBM_THREADS", "4"))
-    cb_threads = int(os.environ.get("TIER0_CATBOOST_THREAD_COUNT", "-1"))
+    lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
+    cb_threads = res.study_thread_count(os.environ.get("TIER0_CATBOOST_THREAD_COUNT"))
 
     leg = str(dml_bundle["leg"])
     sub: pl.DataFrame = dml_bundle["tuning_eligible_with_dml"].sort(["trade_date", "symbol"])
@@ -476,10 +475,7 @@ def fit_h113_dml_conformal_model(
     lgb_full.fit(x_tr_full, y_tr)
 
     shap_n = min(400, x_ca_full.shape[0])
-    explainer = shap.TreeExplainer(lgb_full)
-    shap_vals = np.asarray(explainer.shap_values(x_ca_full[:shap_n]), dtype=float)
-    if shap_vals.ndim == 3:
-        shap_vals = shap_vals[0]
+    shap_vals = res.lgbm_shap_contributions(lgb_full, x_ca_full[:shap_n], lgbm_threads)[:, :-1]
     shap_imp = np.mean(np.abs(shap_vals), axis=0)
 
     shapiq_rep: dict[str, Any] = {}
