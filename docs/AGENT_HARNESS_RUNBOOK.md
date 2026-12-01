@@ -128,8 +128,13 @@ just review-pi "<brief>"                       # read-only Pi JSON review (--exc
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
 just open-agy-wsl                              # open the current worktree in WSLg Antigravity Desktop
 just open-orca-wsl                             # run the WSLg client in this terminal using its isolated profile
+just open-orca-wsl --dry-run --scale 1.75      # preview an X11 scale from 0.5 to 4.0 (launch requires DISPLAY)
+just premarket-wsl                             # inspect the production checkout, portals and paper/live coverage receipts
+just eod-audit-wsl                             # run serial checks on one CPU and scan the last 24 hours of commits
 prek run --all-files                           # upstream pre-commit hooks
 uv run --no-sync python scripts/sync_manifest.py --check
 pwsh -NoProfile -File scripts/check.ps1        # WSL2: bash scripts/check.sh
 pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1
 ```
+
+Both WSL audits reject coverage receipts more than 120 seconds old or more than 60 seconds ahead of the audit clock. Set `TIER0_RECEIPT_MAX_AGE_SECS` in whole seconds to override the age limit.
