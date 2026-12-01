@@ -721,6 +721,20 @@ def evaluate_symbol_feedback_gate(
         else load_compounding_feedback_policy(manifest_dir)
     )
     if policy is None:
+        if (
+            policy_override is None
+            and manifest_dir is not None
+            and (Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
+        ):
+            return {
+                "allowed": False,
+                "status": "POLICY_CORRUPT_FAIL_CLOSED",
+                "notional_multiplier": Decimal("0"),
+                "auto_leverage_allowed": False,
+                "disarm_reason": "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
+                "reasons": ["POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA"],
+                "policy_present": False,
+            }
         return {
             "allowed": True,
             "status": "NEUTRAL",
