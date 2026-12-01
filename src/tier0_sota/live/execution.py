@@ -3404,6 +3404,18 @@ def _normalize_broker_stop_child(
     )
 
 
+def _retain_linked_stop(guard: Guard) -> None:
+    """Keep a confirmed child's tighter price across prints and cold starts."""
+    child = guard.child
+    if child is None or _enum_text(child.status) not in {"new", "accepted", "partially_filled"}:
+        return
+    better = max if guard.side == "LONG" else min
+    floor = better(guard.stop, Decimal(str(child.stop_price)))
+    if floor != guard.stop:
+        guard.stop = floor
+        guard.save()
+
+
 def _read_open_orders(broker: Any) -> list[Any] | None:
     """Every open order of the account with multi-leg orders flattened; ``None`` if unreadable."""
     get_orders = getattr(broker, "get_orders", None)
@@ -3744,9 +3756,7 @@ def _ensure_guard_stop_coverage(
                 != _enum_text(getattr(found, "status", ""))
             ):
                 guard.child = found
-                if _enum_text(getattr(found, "status", "")) in {"new", "accepted"}:
-                    better = max if guard.side == "LONG" else min
-                    guard.stop = better(guard.stop, Decimal(str(found.stop_price)))
+                _retain_linked_stop(guard)
 
     if len(own) > 1:
         # One harness stop per guard: keep the largest, release the rest, size it next tick.
@@ -7600,6 +7610,7 @@ def restore_guards(
                 )
                 if sym in guards:
                     raise PermissionError("Overlapping managed paper orders")
+                _retain_linked_stop(guard)
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 continue
             try:

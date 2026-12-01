@@ -3229,6 +3229,40 @@ def test_side_flip_at_the_broker_rebuilds_the_guard_for_the_new_side(tmp_path: P
     assert stale_guard.side_flip_detected is True and stale.mutating_call_count == 0
 
 
+@pytest.mark.parametrize("broker_tighter", [True, False])
+def test_adoption_and_cold_restore_keep_tighter_working_stop(
+    tmp_path: Path, broker_tighter: bool
+) -> None:
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 1, "100")
+    broker_stop = Decimal("99.95" if broker_tighter else "97")
+    sim.submit_order(_sell_stop("NVDA", 1, float(broker_stop)))
+    farm, lane = _live_farm(tmp_path, sim)
+    (adopted,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    expected = max(adopted.initial, broker_stop)
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        saved = db.execute("SELECT active_stop FROM paper_entry_decisions").fetchone()
+        # A cold restore must also protect older journals written before child linkage.
+        db.execute("UPDATE paper_entry_decisions SET active_stop=?", [adopted.initial])
+    guards = execution.restore_guards(farm, _broker_positions(sim))
+    restored = guards["NVDA"]
+    cold_stop = restored.stop
+    _cover(farm, guards, "RTH")
+    for _ in range(2):
+        _tick(restored, "100", "RTH")
+        sim.complete_replace()
+        restored.fetch()
+    prices = [Decimal(str(c.payload["stop_price"])) for c in sim.calls("replace_order_by_id")]
+    assert all(price >= expected for price in prices)
+    assert prices or broker_tighter
+    (resting,) = _resting_stops(sim, "NVDA")
+    assert cold_stop == restored.stop == Decimal(str(resting.stop_price)) == expected
+    assert saved == (adopted.stop,) == (expected,)
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute("SELECT active_stop FROM paper_entry_decisions").fetchone() == (expected,)
+
+
 def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
     # 1. Eligibility and isolation. Only US equities with a whole share and a tradable asset
     #    are adopted; the rest is reported. A refused stop costs no other position its guard.
