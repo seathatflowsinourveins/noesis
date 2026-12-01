@@ -366,11 +366,11 @@ def test_adoption_cold_restore_round_trips_every_journal_guard_field(
     decide = execution._live_restore_decisions
     columns = []
 
-    def record_columns(db, query, rows, positions):
+    def record_columns(db, query, rows, *args):
         columns.extend(
             col[0].lower().replace(" ", "") for col in db.execute(query + " LIMIT 0").description
         )
-        return decide(db, query, rows, positions)
+        return decide(db, query, rows, *args)
 
     monkeypatch.setattr(execution, "_live_restore_decisions", record_columns)
     restored = execution.restore_guards(farm, tiers._broker_positions(sim))["NVDA"]
@@ -1240,6 +1240,132 @@ def test_row_left_to_adoption_and_a_harness_entry_overlap(tmp_path, monkeypatch,
     _restore_order(monkeypatch, adoption if first == "adoption" else "entry-x")
     with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
         execution.restore_guards(farm, tiers._broker_positions(sim), existing_guards={}, readopt={})
+
+
+def _owner_alias(lane, decided_at, *, qty=1):
+    """An owner adoption row as main's adoption writes it: OWNER_ADOPTED, stop 98.50."""
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+            "entry_authority, decision_price, initial_stop, active_stop, natr_pct, session, "
+            "entry_qty, adopted_external, decided_at) VALUES ('adopted-alias', 'NVDA', 'LONG', "
+            "'ADOPTED_EXTERNAL_POSITION', 'OWNER_ADOPTED', 100, 98.5, 98.5, 0.015, 'RTH', ?, "
+            "true, ?)",
+            [qty, decided_at],
+        )
+
+
+def _harness_entry(sim, lane, decided_at, *, resting=False):
+    """A same-side scanner entry 'src', journaled as the scanner journals it; the broker knows
+    its order: filled at once, or ``resting`` as a buy limit far under the market."""
+    request = (
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.BUY,
+            limit_price=90,
+            time_in_force=TimeInForce.DAY,
+            client_order_id="src",
+        )
+        if resting
+        else MarketOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY,
+            client_order_id="src",
+        )
+    )
+    sim.submit_order(request)
+    _source_row(lane, decided_at)
+
+
+def _source_row(lane, decided_at):
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+            "entry_authority, decision_price, initial_stop, natr_pct, session, entry_qty, "
+            "decided_at) VALUES ('src', 'NVDA', 'LONG', ?, 'AUTONOMOUS', 100, 98, 0.03, 'RTH', "
+            "1, ?)",
+            [SCANNER, decided_at],
+        )
+
+
+@pytest.mark.parametrize("phase", ["cold", "warm"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "src404_before",
+        "src404_after",
+        "filled_before",
+        "filled_after",
+        "owner_shares_plus_filled",
+        "owner_shares_plus_resting",
+    ],
+)
+def test_alias_pairs_only_with_a_source_the_broker_never_saw(tmp_path, case, phase):
+    """The legacy repair pairs an alias with a same-side source only in main's legacy shape: the
+    broker answers 404 for the source's order. A source whose order the broker knows, filled or
+    working, is a second lifecycle on the symbol: both rows go to restore and its overlap check
+    raises, as main raises, instead of putting the alias's shares under the source's authority
+    (the review's q3 probes)."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if case.startswith("src404"):
+        sim.open_position("NVDA", 1, "100")
+        _owner_alias(lane, "2026-11-25")
+        _source_row(lane, "2026-11-20" if case == "src404_before" else "2026-11-28")
+    elif case.startswith("filled"):
+        _harness_entry(sim, lane, "2026-11-20" if case == "filled_before" else "2026-11-28")
+        _owner_alias(lane, "2026-11-25")
+    else:
+        sim.open_position("NVDA", 5, "100")  # the owner's shares, adopted as an owner row
+        _owner_alias(lane, "2026-11-10", qty=5)
+        _harness_entry(sim, lane, "2026-11-20", resting=case.endswith("resting"))
+    positions = tiers._broker_positions(sim)
+
+    def rebuild():
+        if phase == "cold":
+            return execution.restore_guards(farm, positions)
+        return _warm_pass(farm, {}, positions)[0]
+
+    if not case.startswith("src404"):
+        with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
+            rebuild()
+        with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            assert db.execute(
+                "SELECT origin, entry_authority, attribution_source_client_id "
+                "FROM paper_entry_decisions WHERE client_order_id='adopted-alias'"
+            ).fetchone() == ("ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED", None)
+        return
+    # The source's lookup 404s: main's own legacy pair, repaired to the source's attribution.
+    guard = rebuild()["NVDA"]
+    assert (guard.client_id, guard.entry_origin, guard.entry_authority) == (
+        "adopted-alias",
+        SCANNER,
+        "AUTONOMOUS",
+    )
+
+
+def test_pair_repair_asks_the_broker_once_per_candidate_pair(tmp_path):
+    """The repair reads the broker only when a symbol and side has more than one open row: one
+    order lookup per candidate pair and restore pass."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 1, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    _owner_alias(lane, "2026-11-25")
+    positions = tiers._broker_positions(sim)
+    execution.restore_guards(farm, positions)
+    assert sim.calls("get_order_by_client_id") == []
+    _source_row(lane, "2026-11-20")
+    for passes in (1, 2):
+        execution.restore_guards(farm, positions)
+        lookups = sim.calls("get_order_by_client_id")
+        assert len(lookups) == passes and all("src" in str(c.payload) for c in lookups)
 
 
 @pytest.mark.parametrize(

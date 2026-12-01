@@ -7303,12 +7303,31 @@ def _restore_adoption_row(row: tuple, alias: str | None, position: Any) -> tuple
     return (*row[:-1], True)  # Close all paired rows on a confirmed flat or side flip.
 
 
+def _order_unknown_to_broker(broker: Any, client_id: str) -> bool:
+    """True when the broker answers 404 for ``client_id``; any other refusal propagates."""
+    try:
+        broker.get_order_by_client_id(client_id)
+    except APIError as exc:
+        if exc.status_code == 404:
+            return True
+        raise
+    return False
+
+
 def _live_restore_decisions(
-    db: duckdb.DuckDBPyConnection, query: str, rows: list[tuple], positions: Mapping[str, Any]
+    db: duckdb.DuckDBPyConnection,
+    query: str,
+    rows: list[tuple],
+    positions: Mapping[str, Any],
+    broker: Any,
 ) -> list[tuple]:
     """Repair the synthetic alias older releases could journal after a parent lookup 404.
 
-    A closed legacy alias with no recorded source keeps the later position's owner attribution.
+    An alias pairs with a same-side source only in that shape: the broker answers 404 for the
+    source's order. That costs one order lookup per candidate pair, and only when a symbol and
+    side has more than one open row. A source whose order the broker knows, filled or working, is
+    a second lifecycle: both rows go to restore, whose overlap check raises, as on main. A closed
+    legacy alias with no recorded source keeps the later position's owner attribution.
     """
     if len({(symbol, side) for _, symbol, side, *_ in rows}) == len(rows):
         return rows
@@ -7330,6 +7349,8 @@ def _live_restore_decisions(
     ).fetchall()
     aliases = {}
     for alias, source, symbol, side, origin, auth, old_origin, old_auth, spent in pairs:
+        if not _order_unknown_to_broker(broker, source):
+            continue
         aliases.setdefault((symbol, side), alias)
         if spent:
             continue
@@ -7933,7 +7954,9 @@ def restore_guards(
             rows = db.execute(query).fetchall()
             closed_alias_sources: set[str] = set()
             if lane.environment == "LIVE":
-                rows = _live_restore_decisions(db, query, rows, positions.get(acct, {}))
+                rows = _live_restore_decisions(
+                    db, query, rows, positions.get(acct, {}), lane.trading_client
+                )
                 closed_alias_sources = {
                     str(source)
                     for (source,) in db.execute(
