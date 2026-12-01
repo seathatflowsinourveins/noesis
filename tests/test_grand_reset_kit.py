@@ -1495,10 +1495,10 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     codex_cfg = tomllib.loads((REPO_ROOT / ".codex" / "config.toml").read_text("utf-8"))
     assert "hooks" not in codex_cfg
     assert codex_cfg.get("sandbox_mode") == "workspace-write"
-    assert codex_cfg.get("service_tier") == "ultrafast"
+    assert codex_cfg.get("service_tier") == "default"
     features = codex_cfg.get("features", {})
-    assert features.get("fast_mode") is True
-    assert features.get("ultrafast_mode") is True
+    assert features.get("fast_mode") is False
+    assert features.get("ultrafast_mode") is False
     assert features.get("multi_agent_v2") is True
     assert features.get("memories") is True
     assert features.get("goals") is True
