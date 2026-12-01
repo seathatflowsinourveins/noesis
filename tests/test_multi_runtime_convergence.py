@@ -468,7 +468,7 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     assert gov["recipes_ok"] is True
     assert gov["missing_recipes"] == []
     assert gov["orca_yaml_ok"] is True
-    assert gov["codex_ultrafast_ok"] is True
+    assert gov["codex_normal_speed_ok"] is True
     assert gov["core_skills_ok"] is True
     assert gov["missing_core_skills"] == []
     assert report["host_probes"]["lifecycle_clis"] == {}
@@ -510,24 +510,18 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     orca_path = tmp_path / "orca.yaml"
     orca_orig = orca_path.read_text(encoding="utf-8")
 
-    # 1a. service_tier drift alone fails closed.
-    cdx_path.write_text(
-        cdx_orig.replace('service_tier = "ultrafast"', 'service_tier = "default"'),
-        encoding="utf-8",
-    )
-    a1 = conv_mod.run_repo_parity_audit(tmp_path)
-    assert a1["ok"] is False
-    assert a1["checks"]["github_governance_and_cli_lifecycle"]["codex_ultrafast_ok"] is False
-    cdx_path.write_text(cdx_orig, encoding="utf-8")
-
-    # 1b. ultrafast_mode=false alone fails closed.
-    cdx_path.write_text(
-        cdx_orig.replace("ultrafast_mode = true", "ultrafast_mode = false"),
-        encoding="utf-8",
-    )
-    a2 = conv_mod.run_repo_parity_audit(tmp_path)
-    assert a2["ok"] is False
-    assert a2["checks"]["github_governance_and_cli_lifecycle"]["codex_ultrafast_ok"] is False
+    for normal, accelerated in (
+        ('service_tier = "default"', 'service_tier = "priority"'),
+        ("\nfast_mode = false", "\nfast_mode = true"),
+        ("ultrafast_mode = false", "ultrafast_mode = true"),
+    ):
+        cdx_path.write_text(cdx_orig.replace(normal, accelerated), encoding="utf-8")
+        drifted = conv_mod.run_repo_parity_audit(tmp_path)
+        assert drifted["ok"] is False
+        assert (
+            drifted["checks"]["github_governance_and_cli_lifecycle"]["codex_normal_speed_ok"]
+            is False
+        )
     cdx_path.write_text(cdx_orig, encoding="utf-8")
 
     # 2. Malformed rules array fails cleanly (no AttributeError) + target/pr checks.
@@ -573,7 +567,8 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
     skill_md.write_text(skill_orig, encoding="utf-8")
 
     orca_path.write_text(
-        orca_orig.replace("wait-for-setup", "start-immediately"),
+        orca_orig.replace("wait-for-setup", "start-immediately")
+        + "\n# setupAgentStartupPolicy: wait-for-setup\n",
         encoding="utf-8",
     )
     a7 = conv_mod.run_repo_parity_audit(tmp_path)
