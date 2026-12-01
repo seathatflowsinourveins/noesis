@@ -8296,6 +8296,8 @@ def admit_pending_reverse_on_tick(
     if enq_age < 0 or enq_age > PENDING_REVERSE_TTL_SECS:
         pending_reverses.pop(sym, None)
         return False, "PENDING_REVERSE_EXPIRED"
+    if is_micro_live_rev and unprotected_shares_count not in (None, 0):
+        return False, "UNPROTECTED_SHARES_PRESENT"
 
     # Strict flatten-first check: never permit simultaneous opposing legs.
     src_sym = pending_rev.source_symbol
@@ -9881,6 +9883,8 @@ def run_execution(
                 "inputs_hash": record["inputs_hash"],
             }
         except Exception:
+            coverage_summary = {"complete": False}
+            last_coverage_hash = ""
             supervision_faults["coverage_audit"] += 1
             LOG.exception("Coverage audit failed")
 
@@ -9969,6 +9973,8 @@ def run_execution(
             reentry_cooldowns=reentry_cooldowns,
             lanes=farm.lanes,
         )
+        if is_live:
+            transition_sig += (tuple(sorted(entry_holds.items())),)
         should_flush, event_type = should_flush_execution_report(
             transition_sig=transition_sig,
             previous_transition_sig=previous_transition_sig,
@@ -10983,7 +10989,7 @@ def run_execution(
                 guards=guards,
                 pending_reverses=pending_reverses,
                 reentry_cooldowns=reentry_cooldowns,
-                unprotected_shares_count=int(coverage_summary.get("unprotected_shares_count", 0)),
+                unprotected_shares_count=_coverage_unprotected_count(coverage_summary),
             )
             if dispatched:
                 entry_holds.pop(sym, None)
@@ -11244,8 +11250,8 @@ def run_execution(
         submit_conf_risk_pct: Decimal | None = None
         submit_conf_notional_pct: Decimal | None = None
         submit_quality_tier: str | None = str(decisive.get("symbol_quality_tier") or "") or None
-        if (dyn_live_active or micro_live_active) and int(
-            coverage_summary.get("unprotected_shares_count", 0)
+        if (dyn_live_active or micro_live_active) and _coverage_unprotected_count(
+            coverage_summary
         ) != 0:
             entry_holds[sym] = "UNPROTECTED_SHARES_PRESENT"
             return
@@ -11640,7 +11646,10 @@ def run_execution(
                     and getattr(trade, "price", 0) > 0
                 ):
                     mtf_sync_buffer.on_trade(trade, feed=feed)
+                previous_hold = entry_holds.get(trade.symbol)
                 handle(trade, feed)
+                if is_live and previous_hold != entry_holds.get(trade.symbol):
+                    report(base_status)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
                 # counted and logged (at most once a second) and holds nothing farm-wide.
@@ -11858,6 +11867,11 @@ def run_execution(
             stop_coverage_actions = ensure_native_protective_stops(
                 farm, guards, session=init_sess, now_utc=init_now
             )
+            if is_live and (
+                is_live_micro_1share_enabled() or is_live_dynamic_confidence_sizing_enabled()
+            ):
+                snapshots, _ = _read_broker_snapshots(farm, init_now.timestamp())
+                audit_coverage(snapshots, init_now, init_sess)
             for g_sym, guard in guards.items():
                 parsed_cal = _parse_calibrated_min_trailing_pct(init_cal_trails.get(g_sym))
                 if parsed_cal is not None:
@@ -12155,15 +12169,18 @@ def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | Non
     return row
 
 
+def _coverage_unprotected_count(summary: Mapping[str, Any] | None) -> int:
+    """Use -1 for unknown coverage so only an audited zero admits the entry."""
+    if summary is None or summary.get("complete") is not True:
+        return -1
+    count = summary.get("unprotected_shares_count")
+    return count if type(count) is int and count >= 0 else -1
+
+
 def _read_unprotected_shares_count(manifest_dir: Path) -> int:
-    doc = _read_json_mapping(manifest_dir / "lossless_coverage_manifest.json")
-    if doc is None:
-        return 0
-    raw = doc.get("unprotected_shares_count", 0)
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 0
+    return _coverage_unprotected_count(
+        _read_json_mapping(manifest_dir / "lossless_coverage_manifest.json")
+    )
 
 
 def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None:

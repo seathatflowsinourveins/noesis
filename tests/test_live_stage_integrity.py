@@ -1,9 +1,11 @@
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from tests import test_live_tiers as tiers
+from tests.test_execution_auto_reverse_reentry import _make_closed_or_open_guard
 
 from tier0_sota import conviction
 from tier0_sota.live import execution
@@ -174,3 +176,100 @@ def test_micro_inverse_without_prior_close_holds(tmp_path):
     )
     assert result is None
     assert not sim.calls("submit_order")
+
+
+def _queue_micro_reverse(monkeypatch):
+    reconcile = execution.reconcile_closed_guards_for_reverse_and_reentry
+
+    def reconcile_short_exit(farm, **kwargs):
+        closed = _make_closed_or_open_guard(
+            farm,
+            account=next(iter(farm.lanes)),
+            side="SHORT",
+            entry_px="100",
+            stop_px="101.50",
+            session=kwargs["session"],
+            now_utc=kwargs["now_utc"],
+        )
+        closed.entry_origin = pf.MICRO_LIVE_ORIGIN_PREFIX + "DIRECT_SHORT_ETB"
+        kwargs["prev_guards"] = {closed.symbol: closed}
+        return reconcile(farm, **kwargs)
+
+    monkeypatch.setattr(
+        execution, "reconcile_closed_guards_for_reverse_and_reentry", reconcile_short_exit
+    )
+
+
+@pytest.mark.parametrize("path", ["scanner", "reverse"])
+@pytest.mark.parametrize("audit", ["first_print", "incomplete"])
+def test_micro_paths_require_complete_coverage(tmp_path, monkeypatch, path, audit):
+    sim = tiers._live_sim(session="OVERNIGHT")
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    if audit == "first_print":
+        sim.open_position("AMD", 1, "100")
+        sim.set_asset("AMD", tradable=False)
+        monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 10**9)
+    else:
+        monkeypatch.setattr(execution, "_read_broker_snapshots", lambda *_: ({}, []))
+        monkeypatch.setattr(execution, "STOP_COVERAGE_RECONCILE_SECS", 0)
+    if path == "reverse":
+        _queue_micro_reverse(monkeypatch)
+    run = tiers._drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT")
+    assert not sim.calls("submit_order")
+    assert run.status["entry_holds"][run.symbol] == "UNPROTECTED_SHARES_PRESENT"
+    coverage = run.status["lossless_coverage"]
+    assert coverage["complete"] is (audit == "first_print")
+    assert coverage["unprotected_shares_count"] == (1 if audit == "first_print" else 0)
+
+
+@pytest.mark.parametrize("path", ["scanner", "reentry", "reverse"])
+def test_hold_is_on_disk_while_supervisor_is_running(tmp_path, monkeypatch, path):
+    monkeypatch.setattr(tiers._FreshQuotes, "get_stock_latest_quote", lambda *_: {})
+    if path == "reverse":
+        _queue_micro_reverse(monkeypatch)
+    write = tiers._SupervisorDrive.write_json
+    running_holds = []
+
+    def read_live_status(drive, file, payload):
+        write(drive, file, payload)
+        if file.name == tiers._EXECUTION_STATUS and payload["status"] != "STOPPED":
+            running_holds.append(json.loads(file.read_text())["entry_holds"])
+
+    monkeypatch.setattr(tiers._SupervisorDrive, "write_json", read_live_status)
+    run = tiers._drive_live_supervisor(
+        tmp_path,
+        opt_in=False,
+        session="OVERNIGHT",
+        candidate="REENTRY" if path == "reentry" else "FIRST",
+    )
+    assert {run.symbol: "QUOTE_MICROSTRUCTURE_REJECTED"} in running_holds
+
+
+@pytest.mark.parametrize("coverage", ["known_gap", "no_manifest", "partial_manifest"])
+def test_reverse_refuses_gap_before_reads_and_checks_unsupplied_coverage(
+    tmp_path, monkeypatch, coverage
+):
+    _queue_micro_reverse(monkeypatch)
+    sim = tiers._live_sim(session="OVERNIGHT")
+    monkeypatch.setattr(tiers, "_live_sim", lambda **_: sim)
+    admit = execution.admit_pending_reverse_on_tick
+    observations = []
+
+    def admit_with_coverage(**kwargs):
+        if coverage == "partial_manifest":
+            (kwargs["manifest_dir"] / "lossless_coverage_manifest.json").write_text(
+                json.dumps({"complete": False, "unprotected_shares_count": 0})
+            )
+        kwargs["unprotected_shares_count"] = 1 if coverage == "known_gap" else None
+        before = len(sim.call_log)
+        result = admit(**kwargs)
+        observations.append((result, [c.name for c in sim.call_log[before:]]))
+        return result
+
+    monkeypatch.setattr(execution, "admit_pending_reverse_on_tick", admit_with_coverage)
+    run = tiers._drive_live_supervisor(tmp_path, opt_in=False, session="OVERNIGHT")
+    (observation,) = observations
+    result, calls = observation
+    assert result == (False, "UNPROTECTED_SHARES_PRESENT") and not run.sim.calls("submit_order")
+    if coverage == "known_gap":
+        assert calls == []

@@ -5975,6 +5975,7 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
             pending_reverses=pending_reverses,
             reentry_cooldowns=reentry_cooldowns,
             now_utc=sim.now,
+            unprotected_shares_count=rec_entry["unprotected_shares_count"],
         )
         assert ok_rev is True and reason_rev == "AUTO_REVERSE_DISPATCHED", reason_rev
         assert _position_qty(sim, "NVDS") == Decimal("1")
