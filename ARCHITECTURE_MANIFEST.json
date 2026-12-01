@@ -1327,6 +1327,7 @@
     "tests/test_stage4_drills.py",
     "tests/test_starred_frontier_landscape.py",
     "tests/test_tca_parity.py",
+    "tests/test_trial_ledger_lock.py",
     "tests/test_tv_8pm_e2e_readiness.py",
     "tests/test_tv_automation.py",
     "tests/test_tv_pine_v6_and_bridge.py",
