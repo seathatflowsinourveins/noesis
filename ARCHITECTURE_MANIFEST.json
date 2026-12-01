@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 42,
+    "total_adrs": 43,
     "counts_by_status": {
-      "accepted": 38,
+      "accepted": 39,
       "superseded": 4
     },
     "supersession_edges": [
@@ -235,7 +235,8 @@
         "ADR-0028",
         "ADR-0035",
         "ADR-0042",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0044"
       ],
       "L10": [
         "ADR-0001",
@@ -252,6 +253,7 @@
         "ADR-0039",
         "ADR-0042",
         "ADR-0043",
+        "ADR-0044",
         "ADR-0045"
       ],
       "L11": [
@@ -344,6 +346,7 @@
         "ADR-0041",
         "ADR-0042",
         "ADR-0043",
+        "ADR-0044",
         "ADR-0045"
       ],
       "L5": [
@@ -366,6 +369,7 @@
         "ADR-0041",
         "ADR-0042",
         "ADR-0043",
+        "ADR-0044",
         "ADR-0045"
       ],
       "L6": [
@@ -402,7 +406,8 @@
         "ADR-0029",
         "ADR-0032",
         "ADR-0033",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0044"
       ],
       "L8": [
         "ADR-0001",
@@ -429,12 +434,13 @@
         "ADR-0033",
         "ADR-0034",
         "ADR-0041",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0044"
       ]
     },
-    "fitness_bound_accepted_ratio": "38/38",
+    "fitness_bound_accepted_ratio": "39/39",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "5cf8fbf1ea1494bebbec2e1f73aca77e96497a86a30ed918d5cf1ba5b7844328"
+    "corpus_sha256": "0bc0aff853ca3cfeff17d197abd8aa0d34ccb2e0aed6464715163c8af7facc55"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -736,6 +742,7 @@
         "docs/adr/ADR-0041.md",
         "docs/adr/ADR-0042.md",
         "docs/adr/ADR-0043.md",
+        "docs/adr/ADR-0044.md",
         "docs/adr/ADR-0045.md"
       ]
     },
@@ -1165,6 +1172,7 @@
     "docs/adr/ADR-0041.md",
     "docs/adr/ADR-0042.md",
     "docs/adr/ADR-0043.md",
+    "docs/adr/ADR-0044.md",
     "docs/adr/ADR-0045.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",

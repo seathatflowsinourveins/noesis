@@ -396,6 +396,31 @@ def test_scarcity_empirical_bayes_penalizes_thin_history_and_unlocks_proxy_and_m
     assert tight_budget.try_consume(101.1, is_exit=True) is True
 
 
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "spread_bps",
+        "dollar_vol_usd",
+        "natr_pct",
+        "ignition_1r_hit_rate",
+        "research_conviction_score",
+    ],
+)
+def test_missing_opportunity_evidence_holds_not_defaults(missing: str) -> None:
+    row = _make_extreme_quality_input().model_dump() | {"playback_scarcity": {}}
+
+    def extract() -> conv.SymbolOpportunityConfidence | None:
+        return pf._extract_opportunity_confidence_from_row(
+            row, source="NVDA", side="LONG", session="PRE_MARKET", macro_regime=1
+        )
+
+    assert extract() == conv.evaluate_symbol_opportunity_confidence(_make_extreme_quality_input())
+    del row[missing]
+    assert extract() is None
+    row[missing] = "NaN"
+    assert extract() is None
+
+
 def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_alignment(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -476,6 +501,8 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
                     "playback_scarcity": {
                         "scarcity_tier": "RICH",
                         "playback_events_n": 145,
+                        "n_ignition_events": 133,
+                        "reconcile_events_n": 12,
                         "mtf_intervals_available": 5,
                         "mtf_coverage_ratio": 1.0,
                         "shrunk_hit_1r_rate": 0.64,
@@ -541,6 +568,14 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     assert plan.lossless_protection["session_order_mode"] == "COLLARED_STOP_LIMIT_SUPERVISED"
     assert plan.lossless_protection["unprotected_shares_count"] == 0
     assert plan.lossless_protection["be_plus_fee_px"] > plan.lossless_protection["entry_px"]
+    incomplete = dict(rows["NVDA"])
+    del incomplete["dollar_volume"]
+    assert (
+        farm.route_situations(
+            incomplete, {"NVDA": incomplete}, macro_regime=1, session="PRE_MARKET"
+        )
+        is None
+    )
     assert plan.paper_only is True and plan.live_execution_enabled is False
 
     # Tampered grand_market_ranking fails closed.
@@ -659,6 +694,9 @@ def test_climax_reconcile_reverse_tick_supervision_and_guard_persistence(
     assert cold_g.reconcile_reverse_decision is not None
     assert cold_g.reconcile_reverse_decision["reverse_route"] == "DIRECT_SHORT_ETB"
     assert cold_g.reconcile_context is not None
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    execution._restore_reverse_queue(farm, pending, now_utc=sim.now)
+    assert not pending  # Window 1: never dispatch while the source is open.
 
     warm_restored = execution.restore_guards(
         farm, positions=pos_map, existing_guards={"NVDA": guard}
@@ -1008,6 +1046,108 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
         last_feed_trade={DataFeed.SIP: rev_sim.now},
     )
     assert cov_flat["unprotected_shares_count"] == 0
+
+
+def test_reverse_restart_after_exit_and_during_inflight_order(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    clients = {
+        acct: FaultInjectingAlpacaSim(start=now, auto_fill=False)
+        for acct in pf.ALPACA_LANE_PROFILES
+    }
+    for client in clients.values():
+        client.set_asset("NVDA", shortable=True, marginable=True)
+        client.set_price("NVDA", "144")
+    sim = clients["ALPACA_PA1"]
+    sim.open_position("NVDA", 10, "140")
+    _write_clean_tca_manifest(tmp_path)
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=now)
+    req = conv.ExtremeVolumeReconcileInput.model_validate(
+        {
+            "symbol": "NVDA",
+            "position_side": "LONG",
+            "session": "RTH",
+            "current_price": "144",
+            "vwap_price": "139",
+            "reconcile_level_px": "144.50",
+            "natr_pct": "0.015",
+            "favorable_r_multiple": "2.80",
+            "vwap_extension_natr": "2.40",
+            "climax_bar_vol_ratio": "5.50",
+            "tod_rvol": "4.20",
+            "climax_vol_zscore": "3.80",
+            "rejection_wick_ratio": "0.45",
+            "failed_continuation": True,
+            "at_session_extreme": True,
+            "n_reconcile_events": 25,
+            "reconcile_reversal_hit_rate": "0.68",
+            "etb_available": True,
+        }
+    )
+    armed, _, _ = guard.maybe_trigger_extreme_volume_reconcile_reverse(req, now_utc=now)
+    assert armed
+    # Broker finishes flattening before the process can enqueue the opposite leg.
+    for order in sim.inspect_orders("open", "NVDA"):
+        sim.external_cancel(order.id)
+    sim.open_position("NVDA", -10, "144")
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    positions = runner.refresh_accounts(farm, now, "RTH", publish=False)
+    assert not execution.restore_guards(farm, positions)
+    pending: dict[str, execution.PendingReverseCandidate] = {}
+    execution._restore_reverse_queue(farm, pending, now_utc=now)
+    assert pending["NVDA"].source_client_id == guard.client_id
+    assert pending["NVDA"].reverse_side == "SHORT"
+    for client in clients.values():
+        client.fail_next("submit_order", "timeout", applied=True)
+    with pytest.raises(TimeoutError, match="submit_order"):
+        execution.admit_pending_reverse_on_tick(
+            farm=farm,
+            manifest_dir=tmp_path,
+            data=_FakeDataClient({"NVDA": (143.98, 144.02)}, now),
+            trade=SimpleNamespace(symbol="NVDA", price=144, timestamp=now),
+            feed=DataFeed.SIP,
+            session="RTH",
+            guards={},
+            pending_reverses=pending,
+            reentry_cooldowns={},
+            now_utc=now,
+        )
+
+    # Ambiguous ACK, no fill yet: reconstruct from the order journal, not a new submission.
+    class SimClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> SimClock:
+            return cls.fromtimestamp(now.timestamp(), tz=tz)
+
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    positions = runner.refresh_accounts(farm, now, "RTH", publish=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(execution, "datetime", SimClock)
+        guards = execution.restore_guards(farm, positions)
+    pending.clear()
+    execution._restore_reverse_queue(farm, pending, now_utc=now)
+    assert not pending
+    orders = [
+        o
+        for c in clients.values()
+        for o in c.inspect_orders("all")
+        if o.client_order_id.startswith("noesis-rev-")
+    ]
+    assert len(orders) == 1 and orders[0].status.value in {"new", "accepted"}
+    reverse = guards["NVDA"]
+    assert reverse.parent.id == orders[0].id and reverse.side == "SHORT"
+    assert reverse.reconcile_reverse_decision == guard.reconcile_reverse_decision
+    reverse.lane.trading_client.fill(orders[0].id, "144")
+    reverse.fetch()
+    positions = runner.refresh_accounts(farm, now, "RTH", publish=False)
+    execution.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=now)
+    coverage = execution.build_lossless_coverage_record(
+        farm, guards, positions, session="RTH", now_utc=now, last_feed_trade={DataFeed.SIP: now}
+    )
+    assert coverage["natively_protected_shares"] > 0 and coverage["unprotected_shares_count"] == 0
 
 
 def test_after_hours_non_etb_climax_reconcile_routes_inverse_etf_with_24x5_protection(
@@ -2036,6 +2176,9 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
                 "prior_adv20_shares": Decimal("42000"),  # thin prior ADV20 -> TIER_3 cap
                 "thin_prior_adv20": True,
                 "rvol_normalized": Decimal("4.8"),
+                "research_conviction_score": Decimal("79"),
+                "mtf_alignment_score": Decimal("95"),
+                "move_from_open_pct": Decimal("18"),
                 "vol_buildup_ratio": Decimal("3.2"),
                 "first_hint_uv_ignition": True,
                 "extreme_mover_eligible": True,
@@ -2044,6 +2187,7 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
                 "intervals": {iv: "UP" for iv in ("1m", "5m", "15m", "1h", "1D")},
                 "playback_scarcity": {
                     "playback_events_n": 18,
+                    "n_ignition_events": 6,
                     "reconcile_events_n": 12,
                     "mtf_intervals_available": 5,
                     "shrunk_hit_1r_rate": "0.60",
@@ -2071,6 +2215,8 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
                 "realized_vol_annual": Decimal("0.14"),
                 "target_vol_annual": Decimal("0.25"),
                 "research_conviction_score": Decimal("92.0"),
+                "mtf_alignment_score": Decimal("95"),
+                "move_from_open_pct": Decimal("4.3"),
                 "first_hint_uv_ignition": True,
                 "extreme_mover_eligible": True,
                 "positive_prewall_edge": True,
@@ -2078,6 +2224,7 @@ def test_wave3_reto_rocket_5of5_routes_l1_tier3_cap_and_high_liq_mid_large_scale
                 "intervals": {iv: "UP" for iv in ("1m", "5m", "15m", "1h", "1D")},
                 "playback_scarcity": {
                     "playback_events_n": 120,
+                    "n_ignition_events": 84,
                     "reconcile_events_n": 36,
                     "mtf_intervals_available": 5,
                     "shrunk_hit_1r_rate": "0.70",

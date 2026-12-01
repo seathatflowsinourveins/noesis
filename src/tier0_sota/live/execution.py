@@ -40,6 +40,7 @@ from alpaca.trading.requests import (
     StopLossRequest,
     StopOrderRequest,
 )
+from pydantic import TypeAdapter, ValidationError
 
 from tier0_sota import conviction, discovery, engine, risk
 from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
@@ -1734,6 +1735,13 @@ class Guard:
         now_utc: datetime | None = None,
     ) -> dict[str, Any]:
         """Trigger flatten-first peak-climax reverse and stage the opposite-leg candidate."""
+        cand = self._arm_climax_reverse(price, session, now_utc=now_utc)
+        self.on_price(price, session)
+        return cand
+
+    def _arm_climax_reverse(
+        self, price: Decimal, session: str, *, now_utc: datetime | None
+    ) -> dict[str, Any]:
         now = now_utc or datetime.now(UTC)
         entry_px = self._reference_entry_price() or self.initial
         trail_spec = self._trail_spec(session, entry_px)
@@ -1751,7 +1759,6 @@ class Guard:
                 )
             )
         ).isoformat()
-        self.on_price(price, session)
         return cand
 
     def _reconcile_state_payload(self) -> str | None:
@@ -1919,7 +1926,7 @@ class Guard:
         if not (decision.should_reverse and decision.flatten_first):
             return False, decision, None
 
-        cand = self.flatten_first_climax_reverse(req.current_price, req.session, now_utc=now_utc)
+        cand = self._arm_climax_reverse(req.current_price, req.session, now_utc=now_utc)
         if decision.route_type == "INVERSE_HEDGE_ETF":
             rev_origin = f"INVERSE_HEDGE_{decision.resolved_symbol}"
         elif decision.route_type == "DIRECT_SHORT_ETB":
@@ -1956,7 +1963,47 @@ class Guard:
         enriched["reconcile_reverse_decision"] = reconcile_meta
         self.reverse_candidate = enriched
         self.reconcile_reverse_decision = dict(reconcile_meta)
-        self.save()
+        # Write the opposite-leg intent before the exit can reach the broker. It is
+        # not dispatchable until restore/reconcile confirms the source lifecycle is flat.
+        staged = PendingReverseCandidate(
+            source_symbol=self.symbol,
+            source_side=self.side,
+            source_client_id=self.client_id,
+            reverse_symbol=decision.resolved_symbol,
+            reverse_side=decision.execution_side,
+            reverse_origin=rev_origin,
+            fallback_inverse_symbol=enriched["fallback_inverse_symbol"],
+            session=req.session,
+            natr_pct=self.natr,
+            spread_bps=self.spread_bps,
+            trigger_px=req.current_price,
+            armed_at_utc=enriched["armed_at_utc"],
+            enqueued_at_utc=enriched["armed_at_utc"],
+            preferred_account=self.lane.account,
+            journal_account=self.lane.account,
+            paper_only=self.lane.environment == "PAPER",
+            live_execution_enabled=self.lane.live_execution_enabled,
+            entry_authority=self.entry_authority,
+            reconcile_reverse_decision=reconcile_meta,
+            calibrated_min_trailing_pct=self.calibrated_min_trailing_pct
+            if decision.resolved_symbol == self.symbol
+            else None,
+            early_second_stage=self.early_second_stage,
+            mtf_sync_score=self.mtf_sync_score,
+            archetype=self.strategy_assignment.archetype if self.strategy_assignment else "",
+        )
+        if self.lane.environment == "LIVE" and self.entry_authority == "OPERATOR_CONFIRMED":
+            staged = replace(
+                staged,
+                reverse_origin=_format_live_reverse_origin(
+                    rev_origin,
+                    source_origin=self.entry_origin,
+                    is_micro_live_rev=is_micro_live_origin(self.entry_origin),
+                    is_conf_scaled_live_rev=is_confidence_scaled_live_origin(self.entry_origin),
+                ),
+            )
+        self.save(reverse_intent=staged)
+        self.on_price(req.current_price, req.session)
         return True, decision, dict(enriched)
 
     def evaluate_live_climax_reconcile_from_row(
@@ -2377,10 +2424,28 @@ class Guard:
             ),
         }
 
-    def save(self) -> None:
+    def save(self, *, reverse_intent: PendingReverseCandidate | None = None) -> None:
         reconcile_json = self._reconcile_state_payload()
         with open_bounded_duckdb(self.lane.duckdb_path) as db:
             _ensure_entry_decisions_table(db)
+            if reverse_intent is not None:
+                # One durable write: even a broker stop filling during arming cannot
+                # expose a saved guard without its post-exit candidate.
+                row = db.execute(
+                    "UPDATE paper_entry_decisions SET active_stop=?,exit_triggered=?,"
+                    "reconcile_reverse_state=?,reverse_queue_state=? WHERE client_order_id=? "
+                    "RETURNING client_order_id",
+                    [
+                        self.stop,
+                        self.triggered,
+                        reconcile_json,
+                        _REVERSE_QUEUE.dump_json(reverse_intent).decode(),
+                        self.client_id,
+                    ],
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError(f"Missing reverse source lifecycle: {self.client_id}")
+                return
             db.execute(
                 "UPDATE paper_entry_decisions SET active_stop=?,exit_triggered=?,"
                 "reconcile_reverse_state=? WHERE client_order_id=?",
@@ -7936,6 +8001,7 @@ class PendingReverseCandidate:
     mtf_sync_score: Decimal | None = None
     lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
     auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
+    journal_account: str | None = None  # Immutable source ledger, even after route changes.
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -8060,6 +8126,91 @@ def is_rapid_reentry_ready_for_lane(
     if not cooldown.is_ready(now):
         return False, "REENTRY_COOLDOWN_ACTIVE"
     return True, "RAPID_REENTRY_READY"
+
+
+_REVERSE_QUEUE = TypeAdapter(PendingReverseCandidate)
+
+
+def _write_reverse_queue(
+    lane: AlpacaPaperLane, item: PendingReverseCandidate, *, clear: bool = False
+) -> None:
+    if item.journal_account is None:
+        return  # Other reverse policies do not participate in the ADR-0044 journal.
+    with open_bounded_duckdb(lane.duckdb_path) as db:
+        updated = db.execute(
+            "UPDATE paper_entry_decisions SET reverse_queue_state=? WHERE client_order_id=? "
+            "RETURNING client_order_id",
+            [None if clear else _REVERSE_QUEUE.dump_json(item).decode(), item.source_client_id],
+        ).fetchone()
+    if updated is None:
+        raise RuntimeError(f"Missing reverse source lifecycle: {item.source_client_id}")
+
+
+def _restore_reverse_queue(
+    farm: PaperFarmCoordinator, pending: dict[str, PendingReverseCandidate], *, now_utc: datetime
+) -> None:
+    """Rehydrate closed-source intents, never a broker request. The entry journal owns
+    a submitted leg (including ambiguous ACKs), independent of its route or account.
+    Only a fresh tick can pass the all-account flat, stop, venue, TTL and admission gates.
+    """
+    for lane in farm.lanes.values():
+        if not lane.duckdb_path.is_file():
+            continue
+        with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
+                continue
+            rows = db.execute(
+                "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
+                "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
+                "AND reverse_queue_state IS NOT NULL ORDER BY closed_at"
+            ).fetchall()
+        for cid, symbol, side, cause, raw in rows:
+            try:
+                item = _REVERSE_QUEUE.validate_json(raw)
+                age = (now_utc - datetime.fromisoformat(item.enqueued_at_utc)).total_seconds()
+            except (ValidationError, TypeError, ValueError):
+                LOG.error("HOLD invalid reverse journal %s/%s", lane.account, cid)
+                continue
+            if (
+                item.source_client_id,
+                item.source_symbol,
+                item.source_side,
+                item.journal_account,
+            ) != (cid, symbol, side, lane.account) or (
+                not item.flatten_first
+                or _pending_reverse_is_paper(item) != (lane.environment == "PAPER")
+                or item.live_execution_enabled != lane.live_execution_enabled
+            ):
+                LOG.error("HOLD mismatched reverse journal %s/%s", lane.account, cid)
+                continue
+            if cause == "SIDE_FLIP_REBUILD" or not 0 <= age <= PENDING_REVERSE_TTL_SECS:
+                LOG.info("Retiring stale or flipped reverse %s/%s", lane.account, cid)
+                _write_reverse_queue(lane, item, clear=True)
+                continue
+            if any(p.source_client_id == cid for p in pending.values()):
+                continue
+            if _reverse_entry_claimed(farm, cid):
+                LOG.info("Reverse %s already belongs to the entry journal", cid)
+                _write_reverse_queue(lane, item, clear=True)
+                continue
+            if item.reverse_symbol in pending:
+                LOG.warning("HOLD colliding reverse intents for %s", item.reverse_symbol)
+                continue
+            pending[item.reverse_symbol] = item
+
+
+def _reverse_entry_claimed(farm: PaperFarmCoordinator, source_id: str) -> bool:
+    for lane in farm.lanes.values():
+        if not lane.duckdb_path.is_file():
+            continue
+        with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+            if ("paper_entry_decisions",) in db.execute("SHOW TABLES").fetchall() and db.execute(
+                "SELECT 1 FROM paper_entry_decisions WHERE lineage_parent_id=? "
+                "AND starts_with(client_order_id,'noesis-rev-') LIMIT 1",
+                [source_id],
+            ).fetchone():
+                return True
+    return False
 
 
 def resolve_reverse_candidate_for_session(
@@ -8302,6 +8453,9 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             else "",
             paper_only=not is_live_lane,
             live_execution_enabled=prev_guard.lane.live_execution_enabled is True,
+            journal_account=prev_guard.lane.account
+            if raw_cand.get("reconcile_reverse_decision") is not None
+            else None,
             flatten_first=True,
             entry_authority=(
                 "OPERATOR_CONFIRMED"
@@ -8325,6 +8479,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
                 else None
             ),
         )
+        _write_reverse_queue(prev_guard.lane, pending_reverses[rev_sym])
         enqueued_reverses.append(rev_sym)
 
     return {
@@ -8526,6 +8681,8 @@ def admit_pending_reverse_on_tick(
             strategy_assignment=None,
             auto_leverage_decision=None,
         )
+        if pending_rev.journal_account:
+            _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_reverses[eff_sym])
         return False, f"REROUTED_TO_{eff_sym}"
 
     open_sides = _collect_open_symbol_sides(farm, positions=positions, guards=guards)
@@ -8613,6 +8770,10 @@ def admit_pending_reverse_on_tick(
                     strategy_assignment=None,
                     auto_leverage_decision=None,
                 )
+                if pending_rev.journal_account:
+                    _write_reverse_queue(
+                        farm.lanes[pending_rev.journal_account], pending_reverses[fb_sym]
+                    )
                 return False, f"HTB_REROUTED_TO_{fb_sym}"
             return False, "SHORT_NOT_ETB"
 
@@ -8634,6 +8795,10 @@ def admit_pending_reverse_on_tick(
             f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
         ).hexdigest()[:28]
     )
+    if pending_rev.journal_account and _reverse_entry_claimed(farm, pending_rev.source_client_id):
+        _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
+        pending_reverses.pop(sym, None)
+        return False, "REVERSE_ALREADY_JOURNALED"
     for other in farm.lanes.values():
         if not other.duckdb_path.is_file():
             continue
@@ -8645,7 +8810,8 @@ def admit_pending_reverse_on_tick(
                 "(symbol=? AND closed_at IS NULL)",
                 [cid, eff_sym],
             ).fetchone():
-                pending_reverses.pop(sym, None)
+                if pending_rev.journal_account is None:
+                    pending_reverses.pop(sym, None)
                 return False, "DUPLICATE_OR_OPEN_IN_LEDGER"
             if db.execute(
                 "SELECT 1 FROM paper_entry_decisions WHERE symbol=? AND side=? "
@@ -8863,6 +9029,8 @@ def admit_pending_reverse_on_tick(
         session=session,
         origin=effective_origin,
         client_order_id=cid,
+        lineage_parent_id=pending_rev.source_client_id if pending_rev.journal_account else None,
+        reverse_decision=pending_rev.reconcile_reverse_decision,
         overnight_tradable=overnight,
         annual_borrow_rate=annual_borrow_rate,
         prior_close=prior_close,
@@ -8880,6 +9048,8 @@ def admit_pending_reverse_on_tick(
     if not res:
         return False, "SUBMIT_REJECTED"
 
+    if pending_rev.journal_account:
+        _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
     pending_reverses.pop(sym, None)
     lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
     parent = broker.get_order_by_id(res["broker_order_id"], GetOrderByIdRequest(nested=True))
@@ -9940,6 +10110,7 @@ def run_execution(
                 session=sess,
                 now_utc=now_dt,
             )
+            _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             for g_sym, guard in guards.items():
                 row_meta = rows_map.get(g_sym) if rows_map else None
                 if isinstance(row_meta, dict):
@@ -10128,6 +10299,7 @@ def run_execution(
                     skipped=adoption_skips,
                 )
                 actions = ensure_native_protective_stops(farm, guards, session=sess, now_utc=now_dt)
+                _restore_reverse_queue(farm, pending_reverses, now_utc=now_dt)
             cached_ledger_sig = _ledger_sig()
             # What a rebuild could not resolve (an ineligible position, a fill still settling)
             # is looked at again after a pause, not on every tick.
@@ -12163,6 +12335,7 @@ def run_execution(
             stop_coverage_actions = ensure_native_protective_stops(
                 farm, guards, session=init_sess, now_utc=init_now
             )
+            _restore_reverse_queue(farm, pending_reverses, now_utc=init_now)
             for g_sym, guard in guards.items():
                 parsed_cal = _parse_calibrated_min_trailing_pct(init_cal_trails.get(g_sym))
                 if parsed_cal is not None:
@@ -12175,7 +12348,7 @@ def run_execution(
             cached_ledger_sig = _ledger_sig()
             last_stop_coverage = time.monotonic()
             last_live_tca_sync = time.monotonic()
-        subscribe(base_watch | set(guards))
+        subscribe(base_watch | set(guards) | set(pending_reverses))
         # Trade-update streams, when the coordinator has them: a fill event asks for a
         # reconcile at once. They are not part of what ends the loop, and without them the
         # timer reconcile below does the same work within STOP_COVERAGE_RECONCILE_SECS.

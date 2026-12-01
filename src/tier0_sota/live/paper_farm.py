@@ -43,7 +43,7 @@ from alpaca.trading.requests import (
     StopLossRequest,
     TrailingStopOrderRequest,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tier0_sota import conviction
 from tier0_sota import engine as eng
@@ -1084,6 +1084,7 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS adoption_anchor_price DECIMAL(18,6)",
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reconcile_reverse_state VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS reverse_queue_state VARCHAR",
 )
 
 
@@ -3561,7 +3562,7 @@ def _extract_opportunity_confidence_from_row(
     source: str,
     side: rk.Side,
     session: str,
-    macro_regime: int = 1,
+    macro_regime: int,
 ) -> conviction.SymbolOpportunityConfidence | None:
     """Build SymbolOpportunityConfidence from explicit or grand-market-ranking row metadata."""
     explicit_opp = row.get("opportunity_confidence")
@@ -3573,120 +3574,53 @@ def _extract_opportunity_confidence_from_row(
         return None
     pb: Mapping[str, Any] = pb_raw if isinstance(pb_raw, Mapping) else {}
     vb: Mapping[str, Any] = vb_raw if isinstance(vb_raw, Mapping) else {}
-    sess_lit: Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT", "CLOSED"]
-    if session == "PRE_MARKET":
-        sess_lit = "PRE_MARKET"
-    elif session == "AFTER_HOURS":
-        sess_lit = "AFTER_HOURS"
-    elif session == "OVERNIGHT":
-        sess_lit = "OVERNIGHT"
-    elif session == "CLOSED":
-        sess_lit = "CLOSED"
-    else:
-        sess_lit = "RTH"
-
-    def _dec(val: Any, default: str) -> Decimal:
-        parsed = _opt_dec(val)
-        return parsed if parsed is not None else Decimal(default)
-
-    dvol = _extract_dollar_vol_decimal(row) or _dec(row.get("dollar_vol_usd"), "10000000")
-    natr_val = min(Decimal("0.50"), max(_DEC_ZERO, _dec(row.get("natr_pct"), "0.015")))
     mtf_raw = row.get("mtf_summary")
-    mtf_map = mtf_raw if isinstance(mtf_raw, Mapping) else {}
-    mtf_score = min(
-        Decimal("100"),
-        max(
-            _DEC_ZERO,
-            _dec(
-                row.get("mtf_alignment_score")
-                or mtf_map.get("mtf_alignment_score")
-                or row.get("decisive_confidence_score"),
-                "70.0",
-            ),
+    mtf = mtf_raw if isinstance(mtf_raw, Mapping) else {}
+    dvol = _extract_dollar_vol_decimal(row)
+    # Supply every scoring input explicitly: schema defaults are not observations.
+    # get(key, fallback) preserves observed zeros; invalid values hold rather than clamp.
+    evidence = {
+        "symbol": source,
+        "side": side,
+        "session": session,
+        "spread_bps": row.get("spread_bps"),
+        "dollar_vol_usd": row.get("dollar_vol_usd") if dvol is None else dvol,
+        "natr_pct": row.get("natr_pct"),
+        "mtf_alignment_score": row.get(
+            "mtf_alignment_score",
+            mtf.get("mtf_alignment_score", row.get("decisive_confidence_score")),
         ),
-    )
-    iv_avail = int(
-        pb.get("mtf_intervals_available")
-        or mtf_map.get("intervals_available_count")
-        or row.get("intervals_available_count")
-        or 5
-    )
-    iv_avail = max(0, min(5, iv_avail))
-    n_ign = max(0, int(pb.get("playback_events_n") or row.get("n_ignition_events") or 0))
-    n_rec = max(0, int(pb.get("reconcile_events_n") or row.get("n_reconcile_events") or 0))
-    hit_1r = min(
-        _DEC_ONE,
-        max(
-            _DEC_ZERO,
-            _dec(pb.get("shrunk_hit_1r_rate") or row.get("ignition_1r_hit_rate"), "0.45"),
+        "intervals_available_count": pb.get(
+            "mtf_intervals_available",
+            mtf.get("intervals_available_count", row.get("intervals_available_count")),
         ),
-    )
-    surv_rate = min(
-        _DEC_ONE,
-        max(
-            _DEC_ZERO,
-            _dec(
-                pb.get("shrunk_rule612_survival_rate") or row.get("ignition_stop_survival_rate"),
-                "0.55",
-            ),
+        "n_ignition_events": pb.get("n_ignition_events", row.get("n_ignition_events")),
+        "n_reconcile_events": pb.get("reconcile_events_n", row.get("n_reconcile_events")),
+        "ignition_1r_hit_rate": pb.get("shrunk_hit_1r_rate", row.get("ignition_1r_hit_rate")),
+        "ignition_stop_survival_rate": pb.get(
+            "shrunk_rule612_survival_rate", row.get("ignition_stop_survival_rate")
         ),
-    )
-    rec_rate = min(
-        _DEC_ONE,
-        max(
-            _DEC_ZERO,
-            _dec(
-                pb.get("shrunk_reconcile_hit_rate") or row.get("reconcile_reversal_hit_rate"),
-                "0.45",
-            ),
+        "reconcile_reversal_hit_rate": pb.get(
+            "shrunk_reconcile_hit_rate", row.get("reconcile_reversal_hit_rate")
         ),
-    )
-    raw_macro = row.get("macro_regime", macro_regime)
-    macro_val: Literal[-1, 0, 1] = (
-        raw_macro
-        if raw_macro in (-1, 0, 1) and not isinstance(raw_macro, bool)
-        else (1 if side == "LONG" else -1)
-    )
-    res_conv = min(
-        Decimal("100"),
-        max(
-            _DEC_ZERO,
-            _dec(
-                row.get("research_conviction_score") or row.get("opportunity_quality_score"),
-                "75.0",
-            ),
+        "move_from_open_pct": row.get("move_from_open_pct", row.get("daily_change_pct")),
+        "research_conviction_score": row.get(
+            "research_conviction_score", row.get("opportunity_quality_score")
         ),
-    )
-    inp = conviction.SymbolPlaybackQualityInput(
-        symbol=source,
-        side=side,
-        session=sess_lit,
-        spread_bps=max(_DEC_ZERO, _dec(row.get("spread_bps"), "5.0")),
-        dollar_vol_usd=max(_DEC_ZERO, dvol),
-        natr_pct=natr_val,
-        mtf_alignment_score=mtf_score,
-        intervals_available_count=iv_avail,
-        tod_rvol=max(_DEC_ZERO, _dec(vb.get("tod_rvol") or row.get("tod_rvol"), "1.0")),
-        bar_vol_ratio=max(
-            _DEC_ZERO, _dec(vb.get("bar_vol_ratio") or row.get("bar_vol_ratio"), "1.0")
-        ),
-        vol_buildup_ratio=max(
-            _DEC_ZERO, _dec(vb.get("vol_buildup_ratio") or row.get("vol_buildup_ratio"), "1.0")
-        ),
-        vol_zscore=_dec(vb.get("vol_zscore") or row.get("vol_zscore"), "0.0"),
-        move_from_open_pct=_dec(
-            row.get("move_from_open_pct") or row.get("daily_change_pct"), "0.0"
-        ),
-        n_ignition_events=n_ign,
-        n_reconcile_events=n_rec,
-        ignition_1r_hit_rate=hit_1r,
-        ignition_stop_survival_rate=surv_rate,
-        reconcile_reversal_hit_rate=rec_rate,
-        macro_regime=macro_val,
-        crash_detected=bool(row.get("crash_detected", False)),
-        stress_vix_level=_opt_dec(row.get("stress_vix_level")),
-        research_conviction_score=res_conv,
-    )
+        "macro_regime": row.get("macro_regime", macro_regime),
+        "crash_detected": row.get("crash_detected"),
+        "stress_vix_level": row.get("stress_vix_level"),
+        **{
+            key: vb.get(key, row.get(key))
+            for key in ("tod_rvol", "bar_vol_ratio", "vol_buildup_ratio", "vol_zscore")
+        },
+    }
+    if any(isinstance(v, bool) for k, v in evidence.items() if k != "crash_detected"):
+        return None
+    try:
+        inp = conviction.SymbolPlaybackQualityInput.model_validate(evidence)
+    except ValidationError:
+        return None
     return conviction.evaluate_symbol_opportunity_confidence(inp)
 
 
@@ -5516,6 +5450,7 @@ class AlpacaPaperLane:
         lineage_parent_id: str | None = None,
         lineage_depth: int = 0,
         macro_regime: int | None = None,
+        reverse_decision: Mapping[str, Any] | None = None,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
@@ -5807,13 +5742,17 @@ class AlpacaPaperLane:
             qty,
             macro_regime,
             entry_plan.model_dump_json() if entry_plan else None,
+            json.dumps({"reconcile_reverse_decision": reverse_decision})
+            if reverse_decision is not None
+            else None,
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
             "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
             "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,lineage_root_id,"
-            "lineage_parent_id,lineage_depth,entry_qty,macro_regime,strategy_assignment) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "lineage_parent_id,lineage_depth,entry_qty,macro_regime,strategy_assignment,"
+            "reconcile_reverse_state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if self._batch_conn is not None:
             self._batch_conn.execute(entry_sql, entry_params)
@@ -7121,6 +7060,16 @@ class PaperFarmCoordinator:
             session=session,
             macro_regime=macro_regime,
         )
+        if grand_opportunity is None and any(
+            key in merged_row
+            for key in (
+                "grand_rank",
+                "playback_scarcity",
+                "volume_breakpoint",
+                "opportunity_confidence",
+            )
+        ):
+            return None  # A rank missing its evidence cannot fall back to legacy sizing.
         # The supervisor enriches rows from the live MTF buffer with enforce_prewall=False. That
         # bundle is an observation of post-wall bars: neither its signal nor the opportunity
         # confidence derived from it (which carries no provenance of its own) may size or lever

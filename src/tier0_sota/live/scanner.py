@@ -3240,6 +3240,8 @@ def _compute_scarcity_and_playback_stats(
         {
             "scarcity_tier": scarcity_tier,
             "playback_events_n": pb_events_n,
+            "n_ignition_events": n_ign,
+            "reconcile_events_n": n_rec,
             "mtf_intervals_available": iv_val,
             "mtf_coverage_ratio": mtf_cov,
             "shrunk_hit_1r_rate": round(min(1.0, max(0.0, shrunk_hit_1r)), 4),
