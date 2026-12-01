@@ -2,7 +2,10 @@
 #   - https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch
 #   - https://github.com/step-security/harden-runner
 # Keeps open, non-draft, mergeable same-repo PRs up to date with `main` via GitHub's native
-# update-branch merge API (never force-pushing; cleanly skips conflicting/dirty/draft/fork PRs).
+# update-branch merge API when a scoped GitHub App/PAT token (`secrets.PR_AUTO_UPDATE_TOKEN`) is
+# configured. Refuses default `GITHUB_TOKEN` (which suppresses required PR workflows on updated
+# PRs), never force-pushes, cleanly skips conflicting/draft/fork PRs & 422 head races, and fails
+# non-zero on unexpected API/HTTP errors (403/404/500/503/non-race 422).
 
 name: noesis — Auto-Update Behind PRs
 
@@ -24,8 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write # Required by GitHub native PUT /pulls/{number}/update-branch
-      pull-requests: write # Required by GitHub native PUT /pulls/{number}/update-branch
+      contents: read
     steps:
       - name: Harden runner (egress audit)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -35,10 +37,21 @@ jobs:
       - name: Update behind mergeable PR branches via GitHub native API
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.PR_AUTO_UPDATE_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1 (secrets.PR_AUTO_UPDATE_TOKEN is not configured; refusing GITHUB_TOKEN which suppresses required PR workflows — Orca watch-pr / owner-attributed updates handle behind PRs meanwhile)"
+            {
+              echo "### Behind-Branch PR Auto-Update"
+              echo ""
+              echo "Skipped (\`PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1\`): \`secrets.PR_AUTO_UPDATE_TOKEN\` is not configured. Refusing default \`GITHUB_TOKEN\` (which pauses/suppresses required PR workflows on updated PRs); Orca \`watch-pr\` / owner-attributed updates handle behind PRs until configured."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1"
+            exit 0
+          fi
+
           prs_json="[]"
           for attempt in 1 2 3; do
             prs_json="$(gh pr list \
@@ -54,7 +67,11 @@ jobs:
             sleep 5
           done
 
+          # Materialize TSV rows explicitly so any jq error fails closed under set -euo pipefail.
+          pr_rows="$(jq -r '.[] | [.number, .isDraft, .isCrossRepository, .mergeable, .mergeStateStatus, .headRefName, .headRefOid] | @tsv' <<< "$prs_json")"
+
           updated=0
+          failed=0
           skipped_draft=0
           skipped_fork=0
           skipped_conflict=0
@@ -81,20 +98,39 @@ jobs:
               skipped_conflict=$((skipped_conflict + 1))
               action="skipped (conflicting)"
             elif [[ "$mergeable" == "MERGEABLE" && "$state" == "BEHIND" ]]; then
-              if err_out="$(gh api -X PUT "repos/${REPO}/pulls/${pr_num}/update-branch" \
-                -f "expected_head_sha=${head_sha}" 2>&1 >/dev/null)"; then
+              put_rc=0
+              put_out="$(gh api -i -X PUT "repos/${REPO}/pulls/${pr_num}/update-branch" \
+                -f "expected_head_sha=${head_sha}" 2>&1)" || put_rc=$?
+              http_status="$(printf '%s\n' "$put_out" | awk '
+                /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/ { code = $2 }
+                END { if (code != "") print code }
+              ')"
+              if [[ -z "$http_status" ]]; then
+                http_status="$(printf '%s\n' "$put_out" | sed -nE 's/.*\(HTTP ([0-9]{3})\).*/\1/p' | tail -n 1)"
+              fi
+
+              if [[ "$put_rc" -eq 0 && "$http_status" == "202" ]]; then
                 updated=$((updated + 1))
-                action="updated via native update-branch"
-              else
+                action="updated via native update-branch (HTTP 202)"
+              elif [[ "$http_status" == "422" ]] && grep -Eiq 'expected[_ ]head[_ ]sha|didn.?t match.*head|head.*changed|already up[- ]to[- ]date|no merge needed' <<< "$put_out"; then
                 skipped_race=$((skipped_race + 1))
-                echo "::notice::PR #${pr_num} (${head_ref}) update-branch skipped: ${err_out}"
-                action="skipped (update-branch rejected)"
+                echo "::notice::PR #${pr_num} (${head_ref}) update-branch skipped (HTTP 422 head race / up-to-date)"
+                action="skipped (HTTP 422 head race)"
+              else
+                failed=$((failed + 1))
+                echo "::error::PR #${pr_num} (${head_ref}) update-branch failed (HTTP ${http_status:-unknown}, rc=${put_rc}): ${put_out}"
+                action="FAILED (HTTP ${http_status:-unknown})"
               fi
             else
               skipped_other=$((skipped_other + 1))
               action="skipped (${state})"
             fi
             echo "| #${pr_num} | \`${head_ref}\` | \`${mergeable}\` | \`${state}\` | ${action} |" >> "$GITHUB_STEP_SUMMARY"
-          done < <(jq -r '.[] | [.number, .isDraft, .isCrossRepository, .mergeable, .mergeStateStatus, .headRefName, .headRefOid] | @tsv' <<< "$prs_json")
+          done <<< "$pr_rows"
 
-          echo "PR_AUTO_UPDATE_OK=1 updated=${updated} skipped_conflict=${skipped_conflict} skipped_draft=${skipped_draft} skipped_fork=${skipped_fork} skipped_race=${skipped_race} skipped_other=${skipped_other}"
+          if [[ "$failed" -gt 0 ]]; then
+            echo "PR_AUTO_UPDATE_FAIL=1 updated=${updated} failed=${failed} skipped_conflict=${skipped_conflict} skipped_draft=${skipped_draft} skipped_fork=${skipped_fork} skipped_race=${skipped_race} skipped_other=${skipped_other}" >&2
+            exit 1
+          fi
+
+          echo "PR_AUTO_UPDATE_OK=1 updated=${updated} failed=0 skipped_conflict=${skipped_conflict} skipped_draft=${skipped_draft} skipped_fork=${skipped_fork} skipped_race=${skipped_race} skipped_other=${skipped_other}"

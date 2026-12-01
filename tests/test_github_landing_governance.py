@@ -56,13 +56,13 @@ WRITE_GRANTS: dict[tuple[str, str], frozenset[str]] = {
     ("release.yml", "draft-release"): frozenset({"contents"}),
     ("multi-model-sota.yml", "claude-omniroute-or-anthropic-banked"): frozenset({"id-token"}),
     ("dependabot-auto-merge.yml", "enable-auto-merge"): frozenset({"contents", "pull-requests"}),
-    ("pr-auto-update.yml", "update-behind-prs"): frozenset({"contents", "pull-requests"}),
     ("release.yml", "attest"): frozenset({"id-token", "attestations"}),
 }
 # (workflow file, job id, step name) -> the only step conditional a required job (or its upstream
 # gate job) may carry. `!cancelled()` runs whenever `success()` would, and also after a failure.
 REQUIRED_JOB_STEP_CONDITIONS: dict[tuple[str, str, str], str] = {
     ("ci.yml", "pytest-and-evals", "Upload JUnit XML test report"): "${{ !cancelled() }}",
+    ("ci.yml", "docs-governance-pytest", "Upload JUnit XML test report"): "${{ !cancelled() }}",
 }
 
 
@@ -150,6 +150,7 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "change-scope",
                 "fast-quality-gate",
                 "pytest-and-evals",
+                "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
         elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
@@ -347,6 +348,21 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     ):
         assert cmd in pytest_runs
 
+    docs_pytest_job = ci_jobs["docs-governance-pytest"]
+    assert docs_pytest_job["needs"] == ["change-scope"]
+    assert docs_pytest_job["if"] == "needs.change-scope.outputs.docs_only == 'true'"
+    docs_pytest_runs = "\n".join(str(s.get("run", "")) for s in docs_pytest_job["steps"])
+    for cmd in (
+        "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
+        "tests/test_architecture_manifest.py",
+        "tests/test_agent_runtime.py",
+        "tests/test_decision_quality_foundation.py",
+        "tests/test_grand_reset_kit.py",
+        "scripts/sync_manifest.py --check",
+        "verify_inspect_safety_suite",
+    ):
+        assert cmd in docs_pytest_runs
+
     if os.name != "nt":
         bash = shutil.which("bash")
         assert bash is not None
@@ -363,36 +379,62 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert proc.returncode == expected_rc, proc.stdout + proc.stderr
 
-        # Exercise change-scope docs-only detector fail-closed across PR & non-PR cases.
+        # Exercise Python change-scope NUL-delimited detector across docs, renames & errors.
         (detect_step,) = [s for s in ci_jobs["change-scope"]["steps"] if s.get("id") == "detect"]
         detect_script = str(detect_step["run"])
-        for event_name, files_list, expected_docs_only in (
+        assert "git" in detect_script and "--name-status" in detect_script
+        stub_dir = tmp_path / "git_scope_stub"
+        stub_dir.mkdir()
+        git_stub = stub_dir / "git"
+        git_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "${FAKE_GIT_RC:-0}" != "0" ]]; then\n'
+            '  echo "fatal: bad revision" >&2\n'
+            '  exit "${FAKE_GIT_RC}"\n'
+            "fi\n"
+            'cat "$FAKE_DIFF_FILE"\n',
+            encoding="utf-8",
+        )
+        git_stub.chmod(0o755)
+        scope_cases: tuple[tuple[str, bytes, int, str], ...] = (
             (
                 "pull_request",
-                "docs/index.md\nREADME.md\nzensical.toml\n.github/pull_request_template.md",
+                b"M\x00docs/index.md\x00M\x00README.md\x00"
+                b"M\x00zensical.toml\x00M\x00.github/pull_request_template.md\x00",
+                0,
                 "true",
             ),
-            ("pull_request", "docs/adr/ADR-0042.md", "true"),
-            ("pull_request", "docs/index.md\nsrc/tier0_sota/engine.py", "false"),
-            ("pull_request", "AGENTS.md", "false"),
-            ("pull_request", ".claude/skills/vcp-screener/SKILL.md", "false"),
-            ("pull_request", "", "false"),
-            ("push", "docs/index.md", "false"),
-            ("merge_group", "docs/index.md", "false"),
-        ):
-            gh_out = tmp_path / f"gh_out_{event_name}_{expected_docs_only}.txt"
+            ("pull_request", b"R100\x00docs/old.md\x00docs/new.md\x00", 0, "true"),
+            ("pull_request", b"R100\x00src/foo.py\x00docs/foo.md\x00", 0, "false"),
+            ("pull_request", b"R100\x00docs/foo.md\x00src/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00.github/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00src/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00tests/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00.agents/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00.gemini/foo.md\x00", 0, "false"),
+            ("pull_request", b"M\x00GEMINI.md\x00", 0, "false"),
+            ("pull_request", b"M\x00AGENTS.md\x00", 0, "false"),
+            ("pull_request", b"M\x00docs/diagram.png\x00", 0, "false"),
+            ("pull_request", b"M\x00.claude/skills/vcp-screener/SKILL.md\x00", 0, "false"),
+            ("pull_request", b"", 0, "false"),
+            ("pull_request", b"M\x00docs/index.md\x00", 128, "false"),
+            ("push", b"M\x00docs/index.md\x00", 0, "false"),
+            ("merge_group", b"M\x00docs/index.md\x00", 0, "false"),
+        )
+        for idx, (event_name, diff_bytes, fake_rc, expected_docs_only) in enumerate(scope_cases):
+            diff_file = tmp_path / f"diff_{idx}.bin"
+            diff_file.write_bytes(diff_bytes)
+            gh_out = tmp_path / f"gh_out_{idx}.txt"
             gh_out.write_text("", encoding="utf-8")
-            git_stub = (
-                'git() { printf "%s" "$FAKE_FILES"; '
-                '[[ -n "$FAKE_FILES" ]] && printf "\\n" || true; }\n'
-            )
             proc = subprocess.run(
-                [bash, "-c", git_stub + detect_script],
+                [bash, "-c", detect_script],
                 env={
-                    "PATH": os.environ["PATH"],
+                    "PATH": f"{stub_dir}:{os.environ['PATH']}",
                     "EVENT_NAME": event_name,
                     "BASE_SHA": "a" * 40 if event_name == "pull_request" else "",
-                    "FAKE_FILES": files_list,
+                    "HEAD_SHA": "b" * 40,
+                    "FAKE_DIFF_FILE": str(diff_file),
+                    "FAKE_GIT_RC": str(fake_rc),
                     "GITHUB_OUTPUT": str(gh_out),
                 },
                 capture_output=True,
@@ -404,21 +446,28 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 for line in gh_out.read_text(encoding="utf-8").splitlines()
                 if "=" in line
             )
-            assert out_lines["docs_only"] == expected_docs_only, (event_name, files_list, out_lines)
+            assert out_lines["docs_only"] == expected_docs_only, (
+                event_name,
+                diff_bytes,
+                fake_rc,
+                out_lines,
+            )
 
         # Exercise the final unconditional aggregator gate fail-closed across result combinations.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for scope_r, docs_only, fast_r, pytest_r, expected_rc in (
-            ("success", "false", "success", "success", 0),
-            ("success", "true", "success", "skipped", 0),
-            ("success", "false", "success", "skipped", 1),
-            ("success", "false", "failure", "success", 1),
-            ("success", "false", "success", "failure", 1),
-            ("success", "false", "success", "cancelled", 1),
-            ("failure", "false", "success", "skipped", 1),
-            ("success", "true", "failure", "skipped", 1),
+        for scope_r, docs_only, fast_r, pytest_r, docs_pytest_r, expected_rc in (
+            ("success", "false", "success", "success", "skipped", 0),
+            ("success", "true", "success", "skipped", "success", 0),
+            ("success", "true", "success", "skipped", "failure", 1),
+            ("success", "true", "success", "skipped", "skipped", 1),
+            ("success", "false", "success", "skipped", "skipped", 1),
+            ("success", "false", "failure", "success", "skipped", 1),
+            ("success", "false", "success", "failure", "skipped", 1),
+            ("success", "false", "success", "cancelled", "skipped", 1),
+            ("failure", "false", "success", "skipped", "skipped", 1),
+            ("success", "true", "failure", "skipped", "success", 1),
         ):
             summary_file.write_text("", encoding="utf-8")
             proc = subprocess.run(
@@ -430,6 +479,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     "CHANGED_COUNT": "2",
                     "FAST_RESULT": fast_r,
                     "PYTEST_RESULT": pytest_r,
+                    "DOCS_PYTEST_RESULT": docs_pytest_r,
                     "GITHUB_STEP_SUMMARY": str(summary_file),
                 },
                 capture_output=True,
@@ -440,6 +490,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 docs_only,
                 fast_r,
                 pytest_r,
+                docs_pytest_r,
                 proc.stdout,
                 proc.stderr,
             )
@@ -2451,7 +2502,7 @@ def test_wave2_recipes_fail_closed_behavior(tmp_path: Path) -> None:
 
 
 def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path: Path) -> None:
-    """pr-auto-update.yml uses native update-branch API, skips conflicts, never force-pushes."""
+    """pr-auto-update.yml avoids GITHUB_TOKEN CI trap, surfaces HTTP errors & never force-pushes."""
     wf_path = WORKFLOWS_DIR / "pr-auto-update.yml"
     raw = wf_path.read_text(encoding="utf-8")
     doc = _load_workflows()["pr-auto-update.yml"]
@@ -2460,24 +2511,26 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
     assert triggers["push"]["branches"] == ["main"]
     assert doc["permissions"] == {}
     assert "--force" not in raw and "git push" not in raw
+    assert "secrets.GITHUB_TOKEN" not in raw
 
     (job_id,) = doc["jobs"]
     assert job_id == "update-behind-prs"
     job = doc["jobs"][job_id]
-    assert job["permissions"] == {"contents": "write", "pull-requests": "write"}
+    assert job["permissions"] == {"contents": "read"}
     assert job["if"] == "github.repository == 'seathatflowsinourveins/noesis'"
     assert len(job["steps"]) == 2
     harden, update_step = job["steps"]
     assert str(harden["uses"]).startswith("step-security/harden-runner@")
     assert "if" not in harden
     assert update_step["env"] == {
-        "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}",
+        "GH_TOKEN": "${{ secrets.PR_AUTO_UPDATE_TOKEN }}",
         "REPO": "${{ github.repository }}",
     }
     script = str(update_step["run"])
-    assert "gh api -X PUT" in script
+    assert "gh api -i -X PUT" in script
     assert "/pulls/${pr_num}/update-branch" in script
     assert "expected_head_sha=${head_sha}" in script
+    assert "PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1" in script
 
     if os.name == "nt":
         return
@@ -2558,31 +2611,80 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
         "  exit 0\n"
         "fi\n"
         f'printf "%s\\n" "$*" >> "{calls_log}"\n'
-        "exit 0\n",
+        'printf "%s\\n" "$FAKE_PUT_OUT"\n'
+        'exit "${FAKE_PUT_RC:-0}"\n',
         encoding="utf-8",
     )
     gh_stub.chmod(0o755)
-    proc = subprocess.run(
-        [bash_exe, str(script_file)],
-        env={
-            "PATH": f"{bin_dir}:{os.environ['PATH']}",
-            "REPO": "seathatflowsinourveins/noesis",
-            "GH_TOKEN": "stub",
-            "FAKE_PRS": fake_prs,
-            "GITHUB_STEP_SUMMARY": str(summary_md),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    def _run_update(
+        *,
+        auth_val: str = "stub-app-auth",
+        prs_payload: str = fake_prs,
+        put_out: str = 'HTTP/2.0 202 Accepted\r\n\r\n{"message":"Updating pull request branch."}',
+        put_rc: int = 0,
+    ) -> subprocess.CompletedProcess[str]:
+        calls_log.write_text("", encoding="utf-8")
+        summary_md.write_text("", encoding="utf-8")
+        return subprocess.run(
+            [bash_exe, str(script_file)],
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "REPO": "seathatflowsinourveins/noesis",
+                "GH_TOKEN": auth_val,
+                "FAKE_PRS": prs_payload,
+                "FAKE_PUT_OUT": put_out,
+                "FAKE_PUT_RC": str(put_rc),
+                "GITHUB_STEP_SUMMARY": str(summary_md),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Unset PR_AUTO_UPDATE_TOKEN exits 0 cleanly without calling update-branch.
+    no_tok = _run_update(auth_val="")
+    assert no_tok.returncode == 0, no_tok.stdout + no_tok.stderr
+    assert "PR_AUTO_UPDATE_SKIPPED_NO_APP_TOKEN=1" in no_tok.stdout
+    assert calls_log.read_text(encoding="utf-8") == ""
+
+    # 2. HTTP 202 updates only PR #101 and skips conflicting/draft/fork/clean PRs.
+    ok_res = _run_update()
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
     assert (
-        "PR_AUTO_UPDATE_OK=1 updated=1 skipped_conflict=1 skipped_draft=1 "
+        "PR_AUTO_UPDATE_OK=1 updated=1 failed=0 skipped_conflict=1 skipped_draft=1 "
         "skipped_fork=1 skipped_race=0 skipped_other=1"
-    ) in proc.stdout
-    calls = calls_log.read_text(encoding="utf-8").splitlines()
+    ) in ok_res.stdout
     expected_put = (
-        "api -X PUT repos/seathatflowsinourveins/noesis/pulls/101/update-branch "
+        "api -i -X PUT repos/seathatflowsinourveins/noesis/pulls/101/update-branch "
         f"-f expected_head_sha={'1' * 40}"
     )
-    assert calls == [expected_put]
+    assert calls_log.read_text(encoding="utf-8").splitlines() == [expected_put]
+
+    # 3. HTTP 422 head-race is tolerated cleanly.
+    race_res = _run_update(
+        put_out=(
+            "HTTP/2.0 422 Unprocessable Entity\r\n\r\n"
+            '{"message":"expected head sha didn\'t match current head ref"}'
+        ),
+        put_rc=1,
+    )
+    assert race_res.returncode == 0, race_res.stdout + race_res.stderr
+    assert (
+        "PR_AUTO_UPDATE_OK=1 updated=0 failed=0 skipped_conflict=1 skipped_draft=1 "
+        "skipped_fork=1 skipped_race=1 skipped_other=1"
+    ) in race_res.stdout
+
+    # 4. HTTP 403, 503, and non-race 422 MUST fail non-zero.
+    for status_out in (
+        'HTTP/2.0 403 Forbidden\r\n\r\n{"message":"Resource not accessible by integration"}',
+        'HTTP/2.0 503 Service Unavailable\r\n\r\n{"message":"Service Unavailable"}',
+        'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{"message":"Branch protection rule failed"}',
+    ):
+        err_res = _run_update(put_out=status_out, put_rc=1)
+        assert err_res.returncode != 0, (status_out, err_res.stdout, err_res.stderr)
+        assert "PR_AUTO_UPDATE_FAIL=1" in err_res.stderr
+
+    # 5. Malformed JSON from gh pr list fails closed (jq producer exit code never masked).
+    bad_json = _run_update(prs_payload="not-json")
+    assert bad_json.returncode != 0

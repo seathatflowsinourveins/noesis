@@ -53,36 +53,106 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          docs_only="false"
-          changed_count="0"
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_SHA" ]]; then
-            mapfile -t changed < <(git diff --name-only "${BASE_SHA}...HEAD")
-            changed_count="${#changed[@]}"
-            if [[ "$changed_count" -gt 0 ]]; then
-              docs_only="true"
-              for path in "${changed[@]}"; do
-                case "$path" in
-                  AGENTS.md|CLAUDE.md|.claude/*|.opencode/*|.codex/*|.omp/*)
-                    docs_only="false"
-                    break
-                    ;;
-                  docs/*|zensical.toml|.github/pull_request_template.md|*.md)
-                    ;;
-                  *)
-                    docs_only="false"
-                    break
-                    ;;
-                esac
-              done
-            fi
-          fi
-          {
-            echo "docs_only=${docs_only}"
-            echo "changed_count=${changed_count}"
-          } >> "$GITHUB_OUTPUT"
-          echo "CHANGE_SCOPE docs_only=${docs_only} changed_count=${changed_count} event=${EVENT_NAME}"
+          python3 - <<'PYEOF'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path, PurePosixPath
+
+          EXACT_DOC_FILES = frozenset(
+              {
+                  "README.md",
+                  "zensical.toml",
+                  ".github/pull_request_template.md",
+              }
+          )
+
+
+          def is_allowed_doc_path(path: str) -> bool:
+              if not path or "\n" in path or "\r" in path or path.startswith("/"):
+                  return False
+              if path in EXACT_DOC_FILES:
+                  return True
+              parts = PurePosixPath(path).parts
+              if ".." in parts:
+                  return False
+              return (
+                  len(parts) >= 2
+                  and parts[0] == "docs"
+                  and path.endswith(".md")
+                  and parts[-1] != ".md"
+              )
+
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          base_sha = os.environ.get("BASE_SHA", "").strip()
+          head_sha = os.environ.get("HEAD_SHA", "").strip() or "HEAD"
+          docs_only = False
+          changed_count = 0
+
+          if event_name == "pull_request" and base_sha:
+              proc = subprocess.run(
+                  ["git", "diff", "--name-status", "-z", base_sha, head_sha],
+                  capture_output=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  err = proc.stderr.decode("utf-8", errors="replace").strip()
+                  print(
+                      f"::warning::change-scope: git diff exited {proc.returncode} ({err}); "
+                      "failing closed to docs_only=false",
+                      file=sys.stderr,
+                  )
+              else:
+                  raw = proc.stdout
+                  if raw.endswith(b"\x00"):
+                      raw = raw[:-1]
+                  tokens = raw.split(b"\x00") if raw else []
+                  idx = 0
+                  paths: list[str] = []
+                  parse_error = False
+                  while idx < len(tokens):
+                      status = tokens[idx].decode("utf-8", errors="replace")
+                      idx += 1
+                      if status.startswith(("R", "C")):
+                          if idx + 1 >= len(tokens):
+                              parse_error = True
+                              break
+                          old_path = tokens[idx].decode("utf-8", errors="replace")
+                          new_path = tokens[idx + 1].decode("utf-8", errors="replace")
+                          idx += 2
+                          paths.extend((old_path, new_path))
+                      else:
+                          if idx >= len(tokens):
+                              parse_error = True
+                              break
+                          path = tokens[idx].decode("utf-8", errors="replace")
+                          idx += 1
+                          paths.append(path)
+                      changed_count += 1
+                  if parse_error:
+                      print(
+                          "::warning::change-scope: malformed NUL diff stream; "
+                          "failing closed to docs_only=false",
+                          file=sys.stderr,
+                      )
+                  elif paths:
+                      docs_only = all(is_allowed_doc_path(p) for p in paths)
+
+          docs_only_str = "true" if docs_only else "false"
+          out_path = os.environ.get("GITHUB_OUTPUT")
+          if out_path:
+              with Path(out_path).open("a", encoding="utf-8") as fh:
+                  fh.write(f"docs_only={docs_only_str}\n")
+                  fh.write(f"changed_count={changed_count}\n")
+          print(
+              f"CHANGE_SCOPE docs_only={docs_only_str} "
+              f"changed_count={changed_count} event={event_name}"
+          )
+          PYEOF
 
   fast-quality-gate:
     name: Fast Quality Gate (<60s)
@@ -215,9 +285,78 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  docs-governance-pytest:
+    name: Docs-Governance Pytest Fast Path
+    needs: [change-scope]
+    if: needs.change-scope.outputs.docs_only == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Docs-governance pytest subset
+        env:
+          # Each xdist worker owns a core; avoid N workers each spawning N native threads.
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          NUMEXPR_NUM_THREADS: "1"
+          BLIS_NUM_THREADS: "1"
+          POLARS_MAX_THREADS: "1"
+          RAYON_NUM_THREADS: "1"
+          TIER0_DUCKDB_THREADS: "1"
+          TIER0_LGBM_THREADS: "1"
+          TIER0_CATBOOST_THREAD_COUNT: "1"
+          JUNIT_XML_PATH: ${{ runner.temp }}/test-results/junit-docs.xml
+        run: >-
+          env -u INSPECT_LOG_DIR TMPDIR=/tmp
+          uv run --no-sync pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q --junitxml="$JUNIT_XML_PATH"
+          tests/test_architecture_manifest.py
+          tests/test_agent_runtime.py
+          tests/test_decision_quality_foundation.py
+          tests/test_grand_reset_kit.py
+
+      - name: Post-pytest manifest & clean-tree check
+        run: uv run --no-sync python scripts/sync_manifest.py --check
+
+      - name: Inspect AI deterministic safety & clean-harness suite (7/7)
+        run: >-
+          env -u INSPECT_LOG_DIR TMPDIR=/tmp
+          uv run --no-sync python -c
+          "import json, sys; from evals.tier0_inspect_eval import verify_inspect_safety_suite; r = verify_inspect_safety_suite(); print(json.dumps(r, sort_keys=True)); sys.exit(0 if r['ok'] else 1)"
+
+      - name: Upload JUnit XML test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-docs-junit-report
+          path: ${{ runner.temp }}/test-results/junit-docs.xml
+          retention-days: 14
+          if-no-files-found: warn
+
   sota-quality-and-safety-gate:
     name: Quality, AST, Formal Risk & Manifest Gate
-    needs: [change-scope, fast-quality-gate, pytest-and-evals]
+    needs: [change-scope, fast-quality-gate, pytest-and-evals, docs-governance-pytest]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -237,6 +376,7 @@ jobs:
           CHANGED_COUNT: ${{ needs.change-scope.outputs.changed_count }}
           FAST_RESULT: ${{ needs.fast-quality-gate.result }}
           PYTEST_RESULT: ${{ needs.pytest-and-evals.result }}
+          DOCS_PYTEST_RESULT: ${{ needs.docs-governance-pytest.result }}
         run: |
           set -euo pipefail
           {
@@ -247,6 +387,7 @@ jobs:
             echo "| \`change-scope\` (\`docs_only=${DOCS_ONLY}\`, \`changed=${CHANGED_COUNT}\`) | \`${SCOPE_RESULT}\` |"
             echo "| \`fast-quality-gate\` | \`${FAST_RESULT}\` |"
             echo "| \`pytest-and-evals\` | \`${PYTEST_RESULT}\` |"
+            echo "| \`docs-governance-pytest\` | \`${DOCS_PYTEST_RESULT}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "$SCOPE_RESULT" != "success" ]]; then
@@ -258,15 +399,23 @@ jobs:
             exit 1
           fi
           if [[ "$DOCS_ONLY" == "true" ]]; then
+            if [[ "$DOCS_PYTEST_RESULT" != "success" ]]; then
+              echo "::error::docs-governance-pytest did not succeed on docs-only PR (result=${DOCS_PYTEST_RESULT})"
+              exit 1
+            fi
             if [[ "$PYTEST_RESULT" != "skipped" && "$PYTEST_RESULT" != "success" ]]; then
               echo "::error::pytest-and-evals had unexpected result on docs-only PR (result=${PYTEST_RESULT})"
               exit 1
             fi
-            echo "CI_GATE_OK=1 mode=docs_only_fast_path changed=${CHANGED_COUNT}"
+            echo "CI_GATE_OK=1 mode=docs_governance_fast_path changed=${CHANGED_COUNT}"
             exit 0
           fi
           if [[ "$PYTEST_RESULT" != "success" ]]; then
             echo "::error::pytest-and-evals did not succeed (result=${PYTEST_RESULT})"
+            exit 1
+          fi
+          if [[ "$DOCS_PYTEST_RESULT" != "skipped" && "$DOCS_PYTEST_RESULT" != "success" ]]; then
+            echo "::error::docs-governance-pytest had unexpected result on full-suite run (result=${DOCS_PYTEST_RESULT})"
             exit 1
           fi
           echo "CI_GATE_OK=1 mode=full_suite changed=${CHANGED_COUNT}"
