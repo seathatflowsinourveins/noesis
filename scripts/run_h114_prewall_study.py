@@ -588,6 +588,8 @@ def _read_disk_z_calibration_audit(db_path: Path = DEFAULT_CALIBRATION_DB_PATH) 
     try:
         con = duckdb.connect(str(db_path), read_only=True, config=dict(cfg))
     except duckdb.IOException as exc:
+        if not res.is_corrupt_duckdb_open_error(db_path, exc):
+            raise
         print(f"[WARN] Skipping unreadable optional DuckDB {db_path}: {exc}", file=sys.stderr)
         return {"available": False, "path": str(db_path), "error": str(exc)}
     with con:

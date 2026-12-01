@@ -950,9 +950,10 @@ def generate_prewall_attribution_reports(
     TreeSHAP values feed the additivity check and the DuckDB audit tables; shapiq k-SII values
     feed the interaction table. Pages come only from ``FeatureImportanceDashboard``.
     """
+    from functools import partial
+
     import lightgbm as lgb
-    import shap
-    from catboost import CatBoostRegressor
+    from catboost import CatBoostRegressor, Pool
     from ml4t.diagnostic.api import analyze_ml_importance, compute_shap_interactions
     from ml4t.diagnostic.visualization import FeatureImportanceDashboard
 
@@ -994,6 +995,9 @@ def generate_prewall_attribution_reports(
         verbosity=-1,
     )
     lgb_model.fit(x_train, y_train)
+    # ml4t's TreeExplainer bypasses sklearn's n_jobs and calls Booster.predict directly.
+    booster = lgb_model.booster_
+    booster.predict = partial(booster.predict, num_threads=n_threads)
 
     cb_threads = disc._env_positive_int("TIER0_CATBOOST_THREAD_COUNT", n_threads)
     cat_model = CatBoostRegressor(
@@ -1006,16 +1010,25 @@ def generate_prewall_attribution_reports(
         verbose=0,
         **disc._catboost_device_kwargs(),
     )
-    cat_model.fit(x_train, y_train)
+    # ml4t/SHAP call these on this report's model only, without positional thread arguments.
+    cat_model.get_feature_importance = partial(  # ty: ignore[invalid-assignment]
+        cat_model.get_feature_importance, thread_count=cb_threads
+    )
+    cat_model.predict = partial(  # ty: ignore[invalid-assignment]
+        cat_model.predict, thread_count=cb_threads
+    )
+    cat_model.fit(Pool(x_train, y_train, thread_count=cb_threads))
 
     # Exact TreeSHAP Explanations for both models, with additivity checked against predictions
-    lgb_expl = shap.TreeExplainer(lgb_model, feature_names=fnames)(x_eval)
-    cat_expl = shap.TreeExplainer(cat_model, feature_names=fnames)(x_eval)
+    lgb_contrib = res.lgbm_shap_contributions(lgb_model, x_eval, n_threads)
+    cat_contrib = cat_model.get_feature_importance(
+        Pool(x_eval, thread_count=cb_threads), type="ShapValues", thread_count=cb_threads
+    )
     lgb_additivity_err = float(
         np.max(
             np.abs(
                 np.asarray(lgb_model.predict(x_eval), dtype=float)
-                - (np.asarray(lgb_expl.base_values) + np.sum(lgb_expl.values, axis=1))
+                - (lgb_contrib[:, -1] + np.sum(lgb_contrib[:, :-1], axis=1))
             )
         )
     )
@@ -1023,12 +1036,12 @@ def generate_prewall_attribution_reports(
         np.max(
             np.abs(
                 np.asarray(cat_model.predict(x_eval, thread_count=cb_threads), dtype=float)
-                - (np.asarray(cat_expl.base_values) + np.sum(cat_expl.values, axis=1))
+                - (cat_contrib[:, -1] + np.sum(cat_contrib[:, :-1], axis=1))
             )
         )
     )
-    lgb_mean_abs = np.mean(np.abs(lgb_expl.values), axis=0)
-    cat_mean_abs = np.mean(np.abs(cat_expl.values), axis=0)
+    lgb_mean_abs = np.mean(np.abs(lgb_contrib[:, :-1]), axis=0)
+    cat_mean_abs = np.mean(np.abs(cat_contrib[:, :-1]), axis=0)
 
     # ml4t-diagnostic multi-method importance (MDI + PFI + SHAP) per model & SHAP interactions
     imp_res = analyze_ml_importance(
@@ -1045,6 +1058,7 @@ def generate_prewall_attribution_reports(
         x_eval,
         y_eval,
         feature_names=fnames,
+        scoring="r2",  # Same metric via bounded predict; CatBoost.score hardcodes thread_count=-1.
         methods=["mdi", "pfi", "shap"],
         n_repeats=5,
         random_state=42,

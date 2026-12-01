@@ -153,15 +153,22 @@ def _reconcile_lane(lane, path, clients):
     completed = False
     ledger_count = broker_count = None
     try:
-        local = _snapshot(path)
+        path.stat()
+    except FileNotFoundError:
+        local = None  # No ledger yet: still report the broker observation as unreconciled.
+    else:
+        try:
+            local = _snapshot(path)
+        except (duckdb.IOException, duckdb.ConnectionException, duckdb.ParserException):
+            raise
+        except (duckdb.Error, ValueError, ArithmeticError):
+            local = None
+    if local is None:
+        problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
+        ledger_id, expected, ledger_problems = None, defaultdict(Decimal), []
+    else:
         ledger_id, expected, ledger_count, ledger_problems = local
         problems.extend(ledger_problems)
-    except (duckdb.ConnectionException, duckdb.ParserException):
-        raise
-    except (duckdb.Error, ValueError, ArithmeticError):
-        problems.append({"kind": "LEDGER_UNREADABLE_OR_POSITION_INVALID"})
-        local = None
-        ledger_id, expected, ledger_problems = None, defaultdict(Decimal), []
     if not ledger_id and local is not None:
         problems.append({"kind": "LEDGER_IDENTITY_NOT_SINGLE_VALUED"})
     try:

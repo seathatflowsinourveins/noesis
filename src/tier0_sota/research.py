@@ -37,6 +37,36 @@ CPCV_EMBARGO_SIZE: int = 2
 FEED_LATENCY_NS: int = 50_000
 
 
+def is_corrupt_duckdb_open_error(path: Path, exc: BaseException) -> bool:
+    """Only readable, malformed evidence is optional; access and lock failures are not."""
+    import duckdb
+
+    if not isinstance(exc, duckdb.IOException):
+        return False
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(16)
+    except OSError:
+        return False
+    # DuckDB quotes the filename in diagnostics; its text is not a corruption signal.
+    reason = str(exc).replace(str(path), "").lower()
+    if any(
+        term in reason
+        for term in (
+            "could not set lock",
+            "conflicting lock",
+            "permission denied",
+            "cannot open file",
+        )
+    ):
+        return False
+    return (
+        header[8:12] != b"DUCK"
+        or "not a valid duckdb database file" in reason
+        or "corrupt" in reason
+    )
+
+
 def _validate_duckdb_spill_directory(temp_dir: Path) -> None:
     try:
         temp_dir.mkdir(parents=True, exist_ok=True)

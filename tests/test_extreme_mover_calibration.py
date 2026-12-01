@@ -10,6 +10,7 @@ import pickle
 import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -741,7 +742,37 @@ def test_paper_lane_readers_share_canonical_connection(
         )
 
 
-@pytest.mark.parametrize("fault", ["invalid_memory", "connect_oserror"])
+@contextmanager
+def _deny_duckdb_open(fault: str, *paths: Path):
+    with ExitStack() as stack:
+        if fault == "mode000":
+            if os.name != "posix" or os.geteuid() == 0:
+                pytest.skip("mode 000 requires a non-root POSIX process")
+            for path in paths:
+                stack.callback(path.chmod, path.stat().st_mode)
+                path.chmod(0)
+        else:
+            # Keep all write connections alive until the parent closes stdin.
+            code = (
+                "import duckdb, sys; "
+                "dbs = [duckdb.connect(p, config={'threads': 1}) for p in sys.argv[1:]]; "
+                "print('locked', flush=True); sys.stdin.read()"
+            )
+            writer = stack.enter_context(
+                subprocess.Popen(
+                    [sys.executable, "-c", code, *map(str, paths)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                )
+            )
+            assert writer.stdin is not None and writer.stdout is not None
+            stack.callback(writer.stdin.close)
+            assert writer.stdout.readline().strip() == "locked"
+        yield
+
+
+@pytest.mark.parametrize("fault", ["invalid_memory", "connect_oserror", "mode000", "writer_lock"])
 def test_optional_readers_propagate_open_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
@@ -751,28 +782,34 @@ def test_optional_readers_propagate_open_errors(
     audit = manifests / "paper_farm_ui" / "sim_prewall_audit.duckdb"
     audit.parent.mkdir(parents=True)
     cal = manifests / "historical_extreme_mover_calibration.duckdb"
-    for path in (cal, audit, manifests / "paper_lane_pa1.duckdb"):
+    paths = (cal, audit, manifests / "paper_lane_pa1.duckdb")
+    for path in paths:
         with duckdb.connect(path) as db:
             db.execute("CREATE TABLE fixture(i INTEGER)")
     monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
     if fault == "invalid_memory":
         monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", "not-a-size")
         error = duckdb.ParserException
-    else:
+    elif fault == "connect_oserror":
 
         def denied(*args, **kwargs):
             raise OSError("connect denied")
 
         monkeypatch.setattr(duckdb, "connect", denied)
         error = OSError
-    for read_evidence in (
-        lambda: e2e.load_per_symbol_trailing_and_catalog(tmp_path),
-        lambda: e2e.load_postwall_paper_tca_by_symbol(tmp_path),
-        lambda: e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={}),
-        lambda: _read_disk_z_calibration_audit(cal),
-    ):
-        with pytest.raises(error):
-            read_evidence()
+    else:
+        error = duckdb.IOException
+    with ExitStack() as stack:
+        if fault in ("mode000", "writer_lock"):
+            stack.enter_context(_deny_duckdb_open(fault, *paths))
+        for read_evidence in (
+            lambda: e2e.load_per_symbol_trailing_and_catalog(tmp_path),
+            lambda: e2e.load_postwall_paper_tca_by_symbol(tmp_path),
+            lambda: e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={}),
+            lambda: _read_disk_z_calibration_audit(cal),
+        ):
+            with pytest.raises(error):
+                read_evidence()
 
 
 def test_optional_paper_lane_incompatible_schema(paper_lane: Path, tmp_path: Path) -> None:
@@ -783,17 +820,19 @@ def test_optional_paper_lane_incompatible_schema(paper_lane: Path, tmp_path: Pat
 
 
 @pytest.mark.parametrize("read_number", [1, 2])
-@pytest.mark.parametrize("fault", ["spill", "config_mismatch", "invalid_memory"])
+@pytest.mark.parametrize(
+    "fault", ["spill", "config_mismatch", "invalid_memory", "mode000", "writer_lock"]
+)
 def test_local_snapshot_errors_escape_reconciliation(
     paper_lane: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, read_number: int
 ) -> None:
-    from contextlib import ExitStack
-
     monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
     error = {
         "spill": OSError,
         "config_mismatch": duckdb.ConnectionException,
         "invalid_memory": duckdb.ParserException,
+        "mode000": duckdb.IOException,
+        "writer_lock": duckdb.IOException,
     }[fault]
     with ExitStack() as stack:
 
@@ -802,6 +841,8 @@ def test_local_snapshot_errors_escape_reconciliation(
                 monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(paper_lane / "spill"))
             elif fault == "invalid_memory":
                 monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", "not-a-size")
+            elif fault in ("mode000", "writer_lock"):
+                stack.enter_context(_deny_duckdb_open(fault, paper_lane))
             else:
                 stack.enter_context(
                     duckdb.connect(paper_lane, read_only=True, config={"threads": 1})
@@ -847,32 +888,123 @@ np.testing.assert_allclose(c.sum(axis=1), pred)
     )
 
 
-def test_tearsheet_catboost_prediction_uses_resolved_cap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import numpy as np
-    from catboost import CatBoostRegressor
-    from scripts import generate_ml4t_and_shap_tearsheets as sheets
+def test_attribution_consumers_under_ambient_two_threads(tmp_path: Path) -> None:
+    # Start a fresh OpenMP runtime; changing os.environ in the test runner is too late.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from test_extreme_mover_calibration import _probe_attribution; "
+            "import sys; from pathlib import Path; _probe_attribution(Path(sys.argv[1]))",
+            str(tmp_path),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(sys.path),
+            "OMP_NUM_THREADS": "2",
+            "TIER0_LGBM_THREADS": "1",
+            "TIER0_CATBOOST_THREAD_COUNT": "1",
+            "TIER0_CATBOOST_TASK_TYPE": "CPU",
+        },
+        check=True,
+    )
 
-    class PredictionObserved(Exception):
+
+def _probe_attribution(tmp_path: Path) -> None:
+    from collections import Counter
+
+    import lightgbm as lgb
+    import ml4t.diagnostic.api as api
+    import numpy as np
+    import shap
+    from catboost import CatBoostRegressor
+    from lightgbm.basic import _LIB
+    from scripts import generate_ml4t_and_shap_tearsheets as sheets
+    from scripts import run_h119_prewall_study as h119
+    from scripts import run_h120_prewall_study as h120
+
+    assert _LIB.OMP_NUM_THREADS() == 2
+    phase = ""
+    calls = Counter()
+    predict = lgb.Booster.predict
+    fit = lgb.LGBMRegressor.fit
+    cat_fi = CatBoostRegressor.get_feature_importance
+    cat_predict = CatBoostRegressor._base_predict
+    analyze = api.analyze_ml_importance
+
+    def record_fit(model, *args, **kwargs):
+        assert model.get_params()["n_jobs"] == 1
+        return fit(model, *args, **kwargs)
+
+    def record_predict(model, *args, **kwargs):
+        out = predict(model, *args, **kwargs)
+        assert _LIB.OMP_NUM_THREADS() == 1
+        calls[phase, "shap" if kwargs.get("pred_contrib") else "predict"] += 1
+        return out
+
+    def record_fi(model, *args, **kwargs):
+        assert kwargs["thread_count"] == 1
+        if "ShapValues" in (kwargs.get("type"), kwargs.get("fstr_type")):
+            calls[phase, "cat_shap"] += 1
+        return cat_fi(model, *args, **kwargs)
+
+    def record_cat_predict(
+        model, pool, prediction_type, ntree_start, ntree_end, thread_count, verbose, task_type
+    ):
+        assert thread_count == 1
+        calls[phase, "cat_predict"] += 1
+        return cat_predict(
+            model, pool, prediction_type, ntree_start, ntree_end, thread_count, verbose, task_type
+        )
+
+    def record_analysis(model, *args, **kwargs):
+        nonlocal phase
+        phase = type(model).__name__
+        result = analyze(model, *args, **kwargs)
+        assert set(result["methods_run"]) == {"mdi", "pfi", "shap"}, result["methods_failed"]
+        return result
+
+    class AttributionRendered(Exception):
         pass
 
-    predict = CatBoostRegressor.predict
+    def rendered(*args):
+        raise AttributionRendered
 
-    def capture(model, data, *args, **kwargs):
-        assert kwargs["thread_count"] == 1
-        assert predict(model, data, *args, **kwargs).shape == (12,)
-        raise PredictionObserved
-
-    monkeypatch.setenv("TIER0_CATBOOST_THREAD_COUNT", "1")
-    monkeypatch.setattr(CatBoostRegressor, "predict", capture)
     x = np.random.default_rng(42).normal(size=(96, len(sheets.CAUSAL_FEATURE_COLUMNS)))
-    df = pl.DataFrame(x, schema=list(sheets.CAUSAL_FEATURE_COLUMNS)).with_columns(
-        pl.Series("next1_mfe_pct", x[:, 0]), pl.lit("2025-01-02").alias("trade_date")
+    panel = pl.DataFrame({name: x[:, i] for i, name in enumerate(h119.FEATURES)}).with_columns(
+        pl.lit("NVDA").alias("symbol"),
+        pl.Series("ts", np.arange(96) * h119.MINUTE),
+        pl.Series("day", ["2025-06-30"] * 64 + ["2025-07-01"] * 32),
+        pl.Series("c", 50 + x[:, 0]),
     )
-    # Stop at the additivity prediction; no dashboard or interaction report is needed here.
-    with pytest.raises(PredictionObserved):
-        sheets.generate_prewall_attribution_reports(df, output_dir=tmp_path, max_eval_rows=12)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(lgb.LGBMRegressor, "fit", record_fit)
+        mp.setattr(lgb.Booster, "predict", record_predict)
+        mp.setattr(h119, "load_panel", lambda *_: SimpleNamespace(x=panel))
+        mp.setattr(shap, "save_html", rendered)
+        for study in (h119, h120):
+            phase = study.__name__
+            mp.setattr(study, "SHEETS", tmp_path)
+            with pytest.raises(AttributionRendered):
+                study.attribution()
+            assert calls[phase, "shap"] > 0
+        phase = "direct"
+        mp.setattr(CatBoostRegressor, "get_feature_importance", record_fi)
+        mp.setattr(CatBoostRegressor, "_base_predict", record_cat_predict)
+        mp.setattr(api, "analyze_ml_importance", record_analysis)
+        df = pl.DataFrame(x, schema=list(sheets.CAUSAL_FEATURE_COLUMNS)).with_columns(
+            pl.Series("next1_mfe_pct", x[:, 0]), pl.lit("2025-01-02").alias("trade_date")
+        )
+        report = sheets.generate_prewall_attribution_reports(
+            df, output_dir=tmp_path, max_eval_rows=12, shapiq_eval_rows=2
+        )
+    assert max(report[f"{name}_additivity_max_error"] for name in ("lgbm", "catboost")) < 1e-10
+    for stage, methods in (
+        ("direct", ("shap", "cat_shap", "cat_predict")),
+        ("LGBMRegressor", ("predict", "shap")),
+        ("CatBoostRegressor", ("cat_predict", "cat_shap")),
+    ):
+        assert all(calls[stage, method] for method in methods), calls
 
 
 def test_optional_duckdb_corruption_warns_and_falls_back(

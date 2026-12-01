@@ -50,7 +50,11 @@ from tier0_sota.provenance import (  # noqa: E402
     build_provenance_bundle,
     read_trial_ledger_cumulative_k,
 )
-from tier0_sota.research import duckdb_runtime_config, paper_lane_duckdb_config  # noqa: E402
+from tier0_sota.research import (  # noqa: E402
+    duckdb_runtime_config,
+    is_corrupt_duckdb_open_error,
+    paper_lane_duckdb_config,
+)
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 SCHEMA_VERSION = "tier0.persymbol-e2e-2020-2026-manifest.v1"
@@ -947,6 +951,8 @@ def load_per_symbol_trailing_and_catalog(data_root: Path) -> dict[str, dict[str,
         try:
             con = duckdb.connect(str(cal_db), read_only=True, config=dict(cfg))
         except duckdb.IOException as exc:
+            if not is_corrupt_duckdb_open_error(cal_db, exc):
+                raise
             print(f"[WARN] Skipping unreadable optional DuckDB {cal_db}: {exc}", file=sys.stderr)
             q_rows, ind_rows = [], []
         else:
@@ -1118,6 +1124,8 @@ def load_postwall_paper_tca_by_symbol(data_root: Path) -> dict[str, dict[str, An
         try:
             con = duckdb.connect(str(db_path), read_only=True, config=dict(cfg))
         except duckdb.IOException as exc:
+            if not is_corrupt_duckdb_open_error(db_path, exc):
+                raise
             print(f"[WARN] Skipping unreadable optional DuckDB {db_path}: {exc}", file=sys.stderr)
             continue
         with con:
@@ -1749,6 +1757,8 @@ def discover_upstream_deep_links(
         try:
             con = duckdb.connect(str(sim_audit_db), read_only=True, config=dict(cfg))
         except duckdb.IOException as exc:
+            if not is_corrupt_duckdb_open_error(sim_audit_db, exc):
+                raise
             print(
                 f"[WARN] Skipping unreadable optional DuckDB {sim_audit_db}: {exc}", file=sys.stderr
             )
