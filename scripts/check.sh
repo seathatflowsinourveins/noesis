@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR_LOG="$(cd "$(dirname "$0")" && pwd -L)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 cd "$REPO_ROOT"
@@ -64,10 +65,47 @@ norm_logical() {
   printf '%s/%s\n' "${parent_real%/}" "$base"
 }
 
+_is_win_abs() {
+  case "$1" in
+    [A-Za-z]:\\*|[A-Za-z]:/*|\\\\*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+win_abs_path() {
+  local src="$1"
+  local out=""
+  if _is_win_abs "$src"; then
+    printf '%s\n' "$src"
+    return 0
+  fi
+  if command -v cygpath >/dev/null 2>&1; then
+    if out="$(cygpath -w "$src" 2>/dev/null)" && _is_win_abs "$out"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  if command -v wslpath >/dev/null 2>&1; then
+    if out="$(wslpath -w "$src" 2>/dev/null)" && _is_win_abs "$out"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  elif [[ -x "/usr/bin/wslpath" ]]; then
+    if out="$(/usr/bin/wslpath -w "$src" 2>/dev/null)" && _is_win_abs "$out"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
+  fi
+  return 1
+}
+
 sanitize_linux_uv_env() {
   local repo_real="$1"
   local raw_env="$2"
   local home_real="$3"
+  local is_prod="$4"
+  local prod_mnt_phys="$5"
+  local prod_home_phys="$6"
   [[ -n "$raw_env" ]] || return 0
 
   local log_env phys_env
@@ -75,23 +113,24 @@ sanitize_linux_uv_env() {
   phys_env="$(norm_path "$raw_env")"
   [[ -n "$phys_env" ]] || return 0
 
-  local is_prod=0
-  if [[ "$repo_real" == "/mnt/z/noesis" || ( -n "$home_real" && "$repo_real" == "${home_real}/noesis" ) ]]; then
-    is_prod=1
-  fi
   if [[ "$is_prod" -eq 1 ]]; then
     printf '%s\n' "$phys_env"
     return 0
   fi
 
   local prod_home_log="${home_real:+${home_real}/noesis/.venv}"
-  local prod_home_phys=""
+  local prod_home_venv_phys=""
   if [[ -n "$prod_home_log" ]]; then
-    prod_home_phys="$(norm_path "$prod_home_log")"
+    prod_home_venv_phys="$(norm_path "$prod_home_log")"
   fi
   local prod_mnt_log="/mnt/z/noesis/.venv"
-  local prod_mnt_phys
-  prod_mnt_phys="$(norm_path "$prod_mnt_log")"
+  local prod_mnt_venv_phys
+  prod_mnt_venv_phys="$(norm_path "$prod_mnt_log")"
+  local prod_mnt_target_venv="${prod_mnt_phys:+${prod_mnt_phys}/.venv}"
+  local prod_mnt_target_venv_phys=""
+  if [[ -n "$prod_mnt_target_venv" ]]; then
+    prod_mnt_target_venv_phys="$(norm_path "$prod_mnt_target_venv")"
+  fi
   local cache_root_log="${home_real:+${home_real}/.cache/noesis-venvs}"
   local cache_root_phys=""
   if [[ -n "$cache_root_log" ]]; then
@@ -101,10 +140,13 @@ sanitize_linux_uv_env() {
   local cand env_parent env_parent_real
   for cand in "$log_env" "$phys_env"; do
     [[ -n "$cand" ]] || continue
-    if [[ -n "$prod_home_log" && ( "$cand" == "$prod_home_log" || "$cand" == "$prod_home_phys" ) ]]; then
+    if [[ -n "$prod_home_log" && ( "$cand" == "$prod_home_log" || "$cand" == "$prod_home_venv_phys" ) ]]; then
       return 0
     fi
-    if [[ "$cand" == "$prod_mnt_log" || "$cand" == "$prod_mnt_phys" ]]; then
+    if [[ "$cand" == "$prod_mnt_log" || "$cand" == "$prod_mnt_venv_phys" ]]; then
+      return 0
+    fi
+    if [[ -n "$prod_mnt_target_venv" && ( "$cand" == "$prod_mnt_target_venv" || "$cand" == "$prod_mnt_target_venv_phys" ) ]]; then
       return 0
     fi
     if [[ -n "$cache_root_log" && ( "$cand" == "${cache_root_log}/"* || "$cand" == "${cache_root_phys}/"* ) ]]; then
@@ -114,7 +156,7 @@ sanitize_linux_uv_env() {
       env_parent="${cand%/.venv}"
       env_parent_real="$(norm_path "$env_parent")"
       if [[ "$env_parent_real" != "$repo_real" ]]; then
-        if [[ -e "${env_parent_real}/.git" || "$env_parent_real" == */workspaces/noesis/* || "$env_parent_real" == "/mnt/z/noesis" || ( -n "$home_real" && "$env_parent_real" == "${home_real}/noesis" ) ]]; then
+        if [[ -e "${env_parent_real}/.git" || "$env_parent_real" == */workspaces/noesis/* || "$env_parent_real" == "/mnt/z/noesis" || ( -n "$prod_mnt_phys" && "$env_parent_real" == "$prod_mnt_phys" ) || ( -n "$home_real" && "$env_parent_real" == "${home_real}/noesis" ) || ( -n "$prod_home_phys" && "$env_parent_real" == "$prod_home_phys" ) ]]; then
           return 0
         fi
       fi
@@ -124,19 +166,46 @@ sanitize_linux_uv_env() {
 }
 
 OS_NAME="$(uname -s 2>/dev/null || true)"
+REPO_LOG="$(norm_logical "${SCRIPT_DIR_LOG}/..")"
 REPO_REAL="$(norm_path "$REPO_ROOT")"
 HOME_REAL="$(norm_path "${HOME:-}")"
+PROD_MNT_LOG="/mnt/z/noesis"
+PROD_MNT_PHYS="$(norm_path "$PROD_MNT_LOG")"
+PROD_HOME_LOG="${HOME_REAL:+${HOME_REAL}/noesis}"
+PROD_HOME_PHYS=""
+if [[ -n "$PROD_HOME_LOG" ]]; then
+  PROD_HOME_PHYS="$(norm_path "$PROD_HOME_LOG")"
+fi
+IS_PROD_CHECKOUT=0
+for _rc in "$REPO_LOG" "$REPO_REAL"; do
+  [[ -n "$_rc" ]] || continue
+  if [[ "$_rc" == "$PROD_MNT_LOG" || "$_rc" == "$PROD_MNT_PHYS" ]]; then
+    IS_PROD_CHECKOUT=1
+    break
+  fi
+  if [[ -n "$PROD_HOME_LOG" && ( "$_rc" == "$PROD_HOME_LOG" || "$_rc" == "$PROD_HOME_PHYS" ) ]]; then
+    IS_PROD_CHECKOUT=1
+    break
+  fi
+done
+
 RESOLVED_VENV=""
 SAFE_LINUX_ENV=""
+SAFE_LINUX_VENV=""
 if [[ "$OS_NAME" == "Linux" ]]; then
-  SAFE_LINUX_ENV="$(sanitize_linux_uv_env "$REPO_REAL" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME_REAL")"
-  if [[ -f "${SCRIPT_DIR}/bootstrap_env.sh" ]]; then
+  SAFE_LINUX_ENV="$(sanitize_linux_uv_env "$REPO_REAL" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME_REAL" "$IS_PROD_CHECKOUT" "$PROD_MNT_PHYS" "$PROD_HOME_PHYS")"
+  SAFE_LINUX_VENV="$(sanitize_linux_uv_env "$REPO_REAL" "${VIRTUAL_ENV:-}" "$HOME_REAL" "$IS_PROD_CHECKOUT" "$PROD_MNT_PHYS" "$PROD_HOME_PHYS")"
+  if [[ "$IS_PROD_CHECKOUT" -eq 1 ]]; then
+    if [[ -n "$SAFE_LINUX_ENV" ]]; then
+      RESOLVED_VENV="$SAFE_LINUX_ENV"
+    elif [[ -n "$HOME_REAL" ]]; then
+      RESOLVED_VENV="${HOME_REAL}/noesis/.venv"
+    fi
+  elif [[ -f "${SCRIPT_DIR}/bootstrap_env.sh" ]]; then
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/bootstrap_env.sh"
     RESOLVED_VENV="$(resolve_wsl_uv_project_env "$REPO_REAL" "$SAFE_LINUX_ENV" "${HOME:-}")"
     RESOLVED_VENV="$(norm_path "$RESOLVED_VENV")"
-  elif [[ "$REPO_REAL" == "/mnt/z/noesis" || ( -n "$HOME_REAL" && "$REPO_REAL" == "${HOME_REAL}/noesis" ) ]]; then
-    RESOLVED_VENV="${HOME_REAL}/noesis/.venv"
   fi
 fi
 
@@ -180,6 +249,12 @@ else
   CANDIDATES=()
   if [[ -n "$RESOLVED_VENV" ]]; then
     CANDIDATES+=("$RESOLVED_VENV")
+  fi
+  if [[ -n "$SAFE_LINUX_VENV" && "$SAFE_LINUX_VENV" != "$RESOLVED_VENV" && "$SAFE_LINUX_VENV" != "${REPO_REAL}/.venv" ]]; then
+    CANDIDATES+=("$SAFE_LINUX_VENV")
+  fi
+  if [[ "$IS_PROD_CHECKOUT" -eq 1 && -n "$HOME_REAL" && "${HOME_REAL}/noesis/.venv" != "$RESOLVED_VENV" ]]; then
+    CANDIDATES+=("${HOME_REAL}/noesis/.venv")
   fi
   if [[ "${REPO_REAL}/.venv" != "$RESOLVED_VENV" ]]; then
     CANDIDATES+=("${REPO_REAL}/.venv")
@@ -229,22 +304,10 @@ if [[ "$TOOL_EXT" == ".exe" ]]; then
   if [[ "$PY" == "${REPO_REAL}/"* ]]; then
     TY_PYTHON="${PY#"${REPO_REAL}"/}"
   else
-    converted=""
-    if command -v cygpath >/dev/null 2>&1; then
-      converted="$(cygpath -w "$PY" 2>/dev/null || true)"
-    fi
-    if [[ -z "$converted" ]]; then
-      if command -v wslpath >/dev/null 2>&1; then
-        converted="$(wslpath -w "$PY" 2>/dev/null || true)"
-      elif [[ -x "/usr/bin/wslpath" ]]; then
-        converted="$(/usr/bin/wslpath -w "$PY" 2>/dev/null || true)"
-      fi
-    fi
-    if [[ -z "$converted" || "$converted" == /* ]]; then
-      echo "Unable to translate Windows --python path for ty.exe from POSIX path: $PY (cygpath/wslpath unavailable or failed)" >&2
+    if ! TY_PYTHON="$(win_abs_path "$PY")"; then
+      echo "Unable to translate Windows --python path for ty.exe from POSIX path: $PY (cygpath/wslpath unavailable or returned non-Windows path)" >&2
       exit 1
     fi
-    TY_PYTHON="$converted"
   fi
 fi
 AST_THREADS="${TIER0_AST_THREADS:-${RAYON_NUM_THREADS:-6}}"

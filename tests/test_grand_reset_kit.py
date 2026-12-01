@@ -3258,7 +3258,7 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
     for hook_id in ("ty", "ast-grep"):
         entry = str(local_hooks[hook_id]["entry"])
         assert "resolve_wsl_uv_project_env" in entry, hook_id
-        assert 'for d in "$v" "$r/.venv"' in entry, hook_id
+        assert 'for d in "${cands[@]}"' in entry, hook_id
         assert 'if [ -d .venv/Scripts ] || [ -n "$v" ]' in entry, hook_id
 
     if os.name != "nt":
@@ -3895,3 +3895,250 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
     assert not log_conv.exists(), (
         f"ty.exe should not run when conversion fails: {log_conv.read_text(encoding='utf-8')}"
     )
+
+    # 10. Round-3 P2 #1: Strict exit-code + drive/UNC validation across check.sh & ty hook
+    #     (reject noisy nonzero "unconverted" and POSIX "/mnt/..." stdout; fail closed on MINGW).
+    conv_noisy_bin = case_conv / "conv_noisy_bin"
+    conv_noisy_bin.mkdir(parents=True, exist_ok=True)
+    (conv_noisy_bin / "cygpath").write_text(
+        '#!/usr/bin/env bash\necho "unconverted"\nexit 1\n',
+        encoding="utf-8",
+    )
+    (conv_noisy_bin / "cygpath").chmod(0o755)
+    (conv_noisy_bin / "wslpath").write_text(
+        "#!/usr/bin/env bash\nprintf '%s%s\\n' '\\\\wsl.localhost\\Noesis' \"${2//\\//\\\\}\"\n",
+        encoding="utf-8",
+    )
+    (conv_noisy_bin / "wslpath").chmod(0o755)
+    res_noisy = subprocess.run(
+        [bash_exe, str(wt_conv / "scripts" / "check.sh")],
+        cwd=str(wt_conv),
+        env={
+            "HOME": str(home_conv),
+            "UV_PROJECT_ENVIRONMENT": str(ext_win_conv),
+            "PATH": f"{conv_noisy_bin}:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_noisy.returncode == 0, res_noisy.stdout + res_noisy.stderr
+    noisy_calls = log_conv.read_text(encoding="utf-8").splitlines()
+    assert any(
+        line.startswith("EXTCONV-ty:check --python \\\\wsl.localhost\\Noesis\\")
+        for line in noisy_calls
+    ), noisy_calls
+
+    # 10b. First converter exits 0 with POSIX "/mnt/..." -> rejected, falls over to wslpath.
+    log_conv.unlink(missing_ok=True)
+    conv_posix_bin = case_conv / "conv_posix_bin"
+    conv_posix_bin.mkdir(parents=True, exist_ok=True)
+    (conv_posix_bin / "cygpath").write_text(
+        '#!/usr/bin/env bash\nprintf "/mnt/z/bogus/python.exe\\n"\nexit 0\n',
+        encoding="utf-8",
+    )
+    (conv_posix_bin / "cygpath").chmod(0o755)
+    (conv_posix_bin / "wslpath").write_text(
+        '#!/usr/bin/env bash\nprintf "Z:%s\\n" "${2//\\//\\\\}"\n',
+        encoding="utf-8",
+    )
+    (conv_posix_bin / "wslpath").chmod(0o755)
+    res_posix_fb = subprocess.run(
+        [bash_exe, str(wt_conv / "scripts" / "check.sh")],
+        cwd=str(wt_conv),
+        env={
+            "HOME": str(home_conv),
+            "UV_PROJECT_ENVIRONMENT": str(ext_win_conv),
+            "PATH": f"{conv_posix_bin}:/usr/bin:/bin",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_posix_fb.returncode == 0, res_posix_fb.stdout + res_posix_fb.stderr
+    posix_fb_calls = log_conv.read_text(encoding="utf-8").splitlines()
+    assert any(line.startswith("EXTCONV-ty:check --python Z:\\") for line in posix_fb_calls), (
+        posix_fb_calls
+    )
+
+    # 10c. Both converters print "unconverted" (exit 0) -> fail closed with 0 ty.exe calls
+    #      in BOTH scripts/check.sh AND simulated MINGW ty hook.
+    log_conv.unlink(missing_ok=True)
+    conv_bad_bin = case_conv / "conv_bad_bin"
+    conv_bad_bin.mkdir(parents=True, exist_ok=True)
+    for conv_tool in ("cygpath", "wslpath"):
+        (conv_bad_bin / conv_tool).write_text(
+            '#!/usr/bin/env bash\necho "unconverted"\nexit 0\n',
+            encoding="utf-8",
+        )
+        (conv_bad_bin / conv_tool).chmod(0o755)
+    (conv_bad_bin / "uname").write_text(
+        "#!/usr/bin/env bash\necho MINGW64_NT-10.0\n", encoding="utf-8"
+    )
+    (conv_bad_bin / "uname").chmod(0o755)
+    bad_mingw_env = {
+        "HOME": str(home_conv),
+        "UV_PROJECT_ENVIRONMENT": str(ext_win_conv),
+        "PATH": f"{conv_bad_bin}:/usr/bin:/bin",
+    }
+    res_bad_chk = subprocess.run(
+        [bash_exe, str(wt_conv / "scripts" / "check.sh")],
+        cwd=str(wt_conv),
+        env=bad_mingw_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad_chk.returncode != 0
+    res_bad_ty = subprocess.run(
+        [bash_exe, "-c", _hook_cmd("ty")],
+        cwd=str(wt_conv),
+        env=bad_mingw_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad_ty.returncode != 0
+    assert "Unable to translate Windows --python path" in res_bad_ty.stderr
+    assert not log_conv.exists(), (
+        f"ty.exe ran on unconverted path: {log_conv.read_text(encoding='utf-8')}"
+    )
+
+    # 11. Round-3 P2 #2: Symlinked production checkout root (/mnt/z/noesis -> target)
+    #     with tools in $HOME/noesis/.venv succeeds across check.sh + both hooks,
+    #     while non-prod child worktrees still reject prod venvs.
+    case_prod_sym = tmp_path / "case_prod_sym"
+    home_prod_sym = case_prod_sym / "home"
+    prod_target = case_prod_sym / "storage" / "prod-repo"
+    log_prod_sym = case_prod_sym / "prod_calls.log"
+    _prepare_check_repo(prod_target, str(prod_target))
+    prod_home_venv = home_prod_sym / "noesis" / ".venv"
+    _make_complete_posix_venv(prod_home_venv, "PRODSYM", log_file=log_prod_sym)
+
+    real_rp = shutil.which("realpath")
+    assert real_rp is not None
+    rp_shim_bin = case_prod_sym / "rp_bin"
+    rp_shim_bin.mkdir(parents=True, exist_ok=True)
+    (rp_shim_bin / "realpath").write_text(
+        "#!/usr/bin/env bash\n"
+        'for a in "$@"; do last="$a"; done\n'
+        'if [[ "$last" == "/mnt/z/noesis" ]]; then\n'
+        f'  printf "%s\\n" "{prod_target.resolve()}"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{real_rp}" "$@"\n',
+        encoding="utf-8",
+    )
+    (rp_shim_bin / "realpath").chmod(0o755)
+
+    for prod_extra in ({}, {"UV_PROJECT_ENVIRONMENT": str(prod_home_venv)}):
+        log_prod_sym.unlink(missing_ok=True)
+        prod_env = {
+            "HOME": str(home_prod_sym),
+            "PATH": f"{rp_shim_bin}:/usr/bin:/bin",
+            **prod_extra,
+        }
+        res_ps_chk = subprocess.run(
+            [bash_exe, str(prod_target / "scripts" / "check.sh")],
+            cwd=str(prod_target),
+            env=prod_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ps_chk.returncode == 0, res_ps_chk.stdout + res_ps_chk.stderr
+        assert all(
+            line.startswith("PRODSYM-")
+            for line in log_prod_sym.read_text(encoding="utf-8").splitlines()
+        )
+        for hook_id in ("ty", "ast-grep"):
+            res_ps_hk = subprocess.run(
+                [bash_exe, "-c", _hook_cmd(hook_id)],
+                cwd=str(prod_target),
+                env=prod_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_ps_hk.returncode == 0, res_ps_hk.stderr
+            assert res_ps_hk.stdout.strip().startswith(f"PRODSYM-{hook_id}:")
+
+    # Non-prod child worktree with the SAME symlinked /mnt/z/noesis still rejects prod venvs.
+    child_with_sym_prod = case_prod_sym / "child-wt"
+    log_child_sym_prod = case_prod_sym / "child_calls.log"
+    _prepare_check_repo(child_with_sym_prod, "/mnt/z/workspaces/noesis/child-sym-prod")
+    _make_complete_posix_venv(prod_target / ".venv", "PRODTARGET", log_file=log_child_sym_prod)
+    for bad_prod_val in (str(prod_home_venv), str(prod_target / ".venv")):
+        bad_env = {
+            "HOME": str(home_prod_sym),
+            "UV_PROJECT_ENVIRONMENT": bad_prod_val,
+            "VIRTUAL_ENV": bad_prod_val,
+            "PATH": f"{rp_shim_bin}:/usr/bin:/bin",
+        }
+        assert (
+            subprocess.run(
+                [bash_exe, str(child_with_sym_prod / "scripts" / "check.sh")],
+                cwd=str(child_with_sym_prod),
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            ).returncode
+            != 0
+        )
+        for hook_id in ("ty", "ast-grep"):
+            assert (
+                subprocess.run(
+                    [bash_exe, "-c", _hook_cmd(hook_id)],
+                    cwd=str(child_with_sym_prod),
+                    env=bad_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).returncode
+                != 0
+            )
+    assert not log_child_sym_prod.exists()
+
+    # 12. Round-3 P2 #3: WSL spaced external Windows venv honored in BOTH ty & ast-grep hooks
+    #     (via UV_PROJECT_ENVIRONMENT and via VIRTUAL_ENV) with translated Windows --python.
+    case_wsl_ext = tmp_path / "case_wsl_ext_win"
+    home_wsl_ext = case_wsl_ext / "home"
+    wt_wsl_ext = case_wsl_ext / "wt"
+    log_wsl_ext = case_wsl_ext / "calls.log"
+    _write_mnt_bootstrap_shim(wt_wsl_ext, "/mnt/z/workspaces/noesis/child-wsl-ext")
+    ext_wsl_win = case_wsl_ext / "wsl external win venv"
+    _make_complete_windows_venv(ext_wsl_win, "WSLEXT", log_file=log_wsl_ext)
+    for env_key in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV"):
+        wsl_ext_env = {
+            "HOME": str(home_wsl_ext),
+            env_key: str(ext_wsl_win),
+            "TIER0_AST_THREADS": "2",
+            "PATH": f"{conv_ok_bin}:/usr/bin:/bin",
+        }
+        res_wsl_ext_ty = subprocess.run(
+            [bash_exe, "-c", _hook_cmd("ty")],
+            cwd=str(wt_wsl_ext),
+            env=wsl_ext_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_wsl_ext_ty.returncode == 0, res_wsl_ext_ty.stderr
+        assert res_wsl_ext_ty.stdout.strip().startswith("WSLEXT-ty:check --python Z:\\")
+        assert res_wsl_ext_ty.stdout.strip().endswith(
+            "\\Scripts\\python.exe src tests scripts evals"
+        )
+        res_wsl_ext_ag = subprocess.run(
+            [bash_exe, "-c", _hook_cmd("ast-grep")],
+            cwd=str(wt_wsl_ext),
+            env=wsl_ext_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_wsl_ext_ag.returncode == 0, res_wsl_ext_ag.stderr
+        assert (
+            res_wsl_ext_ag.stdout.strip()
+            == "WSLEXT-ast-grep:scan --config sgconfig.yml --threads 2"
+        )
