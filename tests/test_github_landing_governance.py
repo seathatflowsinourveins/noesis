@@ -2446,10 +2446,28 @@ def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
         "'multi_agent_v2 stable true' 'memories stable true' 'goals stable true'",
         "omc": """echo '{"missing":[]}'""",
         "omx": """case "$1" in doctor) echo "$SUMMARY";; list) echo '{}';; *) echo OMX;; esac""",
+        "agy": """case "$1" in --version) echo 1.5.20;; *) echo '[{"name":"astral"}]';; esac""",
     }.items():
         stub = tmp_path / name
         stub.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
         stub.chmod(0o755)
+    fake_home = tmp_path / "home"
+    agy_cfg_dir = fake_home / ".gemini" / "antigravity-cli"
+    agy_cfg_dir.mkdir(parents=True)
+    (agy_cfg_dir / "settings.json").write_text(
+        json.dumps(
+            {
+                "model": "gemini-pro-orchestrator-neon",
+                "enableTerminalSandbox": True,
+                "allowNonWorkspaceAccess": False,
+                "orchestrator": {
+                    "planner": "gemini-4-neon-xhigh",
+                    "executor": "gemini-4-hydrogen-high",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     for summary, expected_rc in (
         ("Results: 20 passed, 3 warnings, 0 failed", 0),
         ("Results: 20 passed, 2 warnings, 1 failed", 1),
@@ -2457,6 +2475,7 @@ def test_framework_audit_checks_omx_doctor_summary(tmp_path: Path) -> None:
     ):
         env = {
             **os.environ,
+            "HOME": str(fake_home),
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
             "ORCA_CLI_COMMAND": str(tmp_path / "orca-ide"),
             "SUMMARY": summary,
