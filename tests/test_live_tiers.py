@@ -3736,6 +3736,231 @@ def test_linked_stop_price_is_never_written_to_the_journal(
     assert guard.stop == hand_px and saves == []
 
 
+# Owner ruling (Item #75): when an owner's stop for part of an adopted position fills, the rest
+# stays protected at the guard's own stop, the owner's other order keeps working, and nothing is
+# sold or cancelled at the filled stop's price. Prices are a LONG's; a SHORT mirrors them at 100.
+
+
+def _mirrored(price: str, side: str) -> Decimal:
+    px = Decimal(price)
+    return px if side == "LONG" else Decimal("200") - px
+
+
+def _rest_held_at_guard_stop(
+    sim: FaultInjectingAlpacaSim,
+    guard: execution.Guard,
+    other: Any,
+    side: str,
+    *,
+    rest: int,
+    stop: Decimal,
+    filled_px: Decimal,
+) -> None:
+    """The ruling's outcome once the owner's stop for part of the shares has filled."""
+    assert not guard.triggered
+    assert guard.stop == stop != filled_px
+    working = sim.inspect_order(other.id)
+    assert working.status in (OrderStatus.NEW, OrderStatus.ACCEPTED)
+    assert Decimal(str(working.qty)) - Decimal(str(working.filled_qty)) == rest
+    assert _position_qty(sim, "NVDA") == (rest if side == "LONG" else -rest)
+    assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
+    assert not sim.calls("close_position") and not sim.calls("close_all_positions")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("then", ["hold", "own_stop_breach"])
+def test_partial_cover_owner_stop_gap_fill_keeps_the_rest_at_the_guard_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, then: str, side: str
+) -> None:
+    # (a) After a cold restore the first regular-hours print gaps through the owner's stop for
+    # 50, which fills; then a coverage pass and two prints at that price.
+    sim, farm, owner, limit, journal_stop = _adopted_under_owner_cover(
+        tmp_path, monkeypatch, side, partial=True
+    )
+    owner_px = Decimal(str(owner.stop_price))
+    restored = _cold_restore(sim, farm, side, "restore")
+    sim.reset_call_log()
+    through = _mirrored("99.85", side)
+    sim.set_price("NVDA", through)
+    assert sim.inspect_order(owner.id).status is OrderStatus.FILLED
+    _tick(restored, through, "RTH")
+    _cover(farm, {"NVDA": restored}, "RTH")
+    for _ in range(2):
+        _tick(restored, through, "RTH")
+    _rest_held_at_guard_stop(
+        sim, restored, limit, side, rest=50, stop=journal_stop, filled_px=owner_px
+    )
+    assert _journal_stop(farm.lanes[_LIVE_ACCOUNT]) == journal_stop
+    if then == "own_stop_breach":
+        # Left as it is (owner, Item #85: protection wins): at the guard's own later trigger the
+        # exit ladder cancels the owner's limit to free the shares, then sells them.
+        below = _mirrored("98.40", side)
+        assert (below < journal_stop) if side == "LONG" else (below > journal_stop)
+        sim.set_price("NVDA", below)
+        for _ in range(2):
+            _tick(restored, below, "RTH")
+        assert restored.triggered and restored.trigger_cause == "STOP_BREACH"
+        assert sim.inspect_order(limit.id).status is OrderStatus.CANCELED
+        assert len(sim.calls("submit_order")) == 1 and _position_qty(sim, "NVDA") == 0
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_partial_cover_owner_stop_filled_before_a_print_is_never_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # (b) The broker fills the owner's stop for 50 while the guard's next print is still clear
+    # of it; a looser replacement sent there is refused, the stop being filled. The price then
+    # comes back through: a coverage pass and two prints.
+    sim, farm, owner, limit, journal_stop = _adopted_under_owner_cover(
+        tmp_path, monkeypatch, side, partial=True
+    )
+    owner_px = Decimal(str(owner.stop_price))
+    restored = _cold_restore(sim, farm, side, "restore")
+    sim.fill(owner.id, owner_px)
+    sim.reset_call_log()
+    _tick(restored, _mirrored("100.05", side), "RTH")
+    through = _mirrored("99.85", side)
+    sim.set_price("NVDA", through)
+    _cover(farm, {"NVDA": restored}, "RTH")
+    for _ in range(2):
+        _tick(restored, through, "RTH")
+    _rest_held_at_guard_stop(
+        sim, restored, limit, side, rest=50, stop=journal_stop, filled_px=owner_px
+    )
+    assert _journal_stop(farm.lanes[_LIVE_ACCOUNT]) == journal_stop
+    assert not sim.calls("replace_order_by_id")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_partial_cover_owner_resize_found_by_replaced_by_keeps_the_rest_at_the_guard_stop(
+    tmp_path: Path, side: str
+) -> None:
+    # (c) The owner's stop holds every share, behind the guard's own stop, so linking it takes
+    # nothing. The owner resizes it to a stop for 50 ahead of the guard and puts a limit on the
+    # other 50. A coverage pass follows replaced_by to the 50-share stop, which then fills.
+    long = side == "LONG"
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 if long else -100, "100")
+    whole_cover = sim.submit_order(_owner_stop("NVDA", side, _mirrored("98.00", side), qty=100))
+    farm, lane = _live_farm(tmp_path, sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    journal_stop = _journal_stop(lane)
+    assert str(guard.child.id) == str(whole_cover.id)
+    assert guard.stop == guard.initial == journal_stop
+    owner_px = _mirrored("99.90", side)
+    resized = sim.replace_order_by_id(
+        whole_cover.id, ReplaceOrderRequest(qty=50, stop_price=float(owner_px))
+    )
+    sim.complete_replace(whole_cover.id)
+    limit = sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=50,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            limit_price=103.0 if long else 97.0,
+        )
+    )
+    (held,) = sim.get_all_positions()
+    assert Decimal(str(held.qty_available)) == 0
+    sim.reset_call_log()
+    _cover(farm, {"NVDA": guard}, "RTH")
+    assert str(guard.child.id) == str(resized.id)
+    through = _mirrored("99.85", side)
+    sim.set_price("NVDA", through)
+    assert sim.inspect_order(resized.id).status is OrderStatus.FILLED
+    _cover(farm, {"NVDA": guard}, "RTH")
+    for _ in range(2):
+        _tick(guard, through, "RTH")
+    _rest_held_at_guard_stop(
+        sim, guard, limit, side, rest=50, stop=journal_stop, filled_px=owner_px
+    )
+    assert _journal_stop(lane) == journal_stop
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_partial_cover_owner_stop_ahead_never_replaced_while_the_guard_ratchets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # (d) The scale-out shape adopted at a 1% gain, the owner's stop for 50 on the profit side.
+    # (At the shared fixture's prices the guard's own stop jumps from its hard cap past the
+    # owner's 99.90 to break-even, so it never moves while behind that stop.) Regular-hours
+    # prints rise: the guard's own stop moves up and stays behind the owner's stop. A replace
+    # takes effect at once, so a looser replacement, if sent, carries part of the ratchet too.
+    long = side == "LONG"
+    sim = _live_sim(session="RTH", replace_pending="never")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 if long else -100, "100")
+    sim.set_price("NVDA", _mirrored("101.00", side))
+    owner_px = _mirrored("100.90", side)
+    owner = sim.submit_order(_owner_stop("NVDA", side, owner_px, qty=50))
+    sim.submit_order(
+        LimitOrderRequest(
+            symbol="NVDA",
+            qty=50,
+            side=OrderSide.SELL if long else OrderSide.BUY,
+            time_in_force=TimeInForce.GTC,
+            limit_price=103.0 if long else 97.0,
+        )
+    )
+    (held,) = sim.get_all_positions()
+    assert Decimal(str(held.qty_available)) == 0
+    farm, lane = _live_farm(tmp_path, sim)
+    (adopted,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert adopted.child is None
+    journal_stop = _journal_stop(lane)
+    restored = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
+    assert str(restored.child.id) == str(owner.id) and restored.stop == journal_stop
+    # The guard's own ratchet with no owner order: a twin of the same journal row, no child,
+    # writing nothing.
+    twin = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
+    twin.child = None
+    monkeypatch.setattr(twin, "save", lambda **_: None)
+    sim.reset_call_log()
+    for price in ("101.05", "101.10", "101.15"):
+        px = _mirrored(price, side)
+        sim.set_price("NVDA", px)
+        _tick(restored, px, "RTH")
+        _tick(twin, px, "RTH")
+    assert not sim.calls("replace_order_by_id")
+    (resting,) = _resting_stops(sim, "NVDA")
+    assert resting.id == owner.id and Decimal(str(resting.stop_price)) == owner_px
+    desired = twin.stop
+    assert (journal_stop < desired < owner_px) if long else (owner_px < desired < journal_stop)
+    assert restored.stop == desired == _journal_stop(lane) and not restored.triggered
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_partial_cover_owner_stop_linked_by_coverage_fill_keeps_the_rest(
+    tmp_path: Path, side: str
+) -> None:
+    # (e) Two owner stops hold every share together, 60 ahead of the guard's own stop and 40
+    # between the two. The coverage pass links the larger one; it fills. The 40 left are then
+    # held whole by the owner's other stop, which is taken in memory as #214 takes any stop
+    # that covers every share; the filled stop's price never sets their exit.
+    long = side == "LONG"
+    sim = _live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 100 if long else -100, "100")
+    first_px, second_px = _mirrored("99.90", side), _mirrored("99.00", side)
+    first = sim.submit_order(_owner_stop("NVDA", side, first_px, qty=60))
+    second = sim.submit_order(_owner_stop("NVDA", side, second_px, qty=40))
+    farm, lane = _live_farm(tmp_path, sim)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    journal_stop = _journal_stop(lane)
+    assert str(guard.child.id) == str(first.id)
+    sim.reset_call_log()
+    through = _mirrored("99.85", side)
+    sim.set_price("NVDA", through)
+    assert sim.inspect_order(first.id).status is OrderStatus.FILLED
+    _cover(farm, {"NVDA": guard}, "RTH")
+    for _ in range(2):
+        _tick(guard, through, "RTH")
+    _rest_held_at_guard_stop(sim, guard, second, side, rest=40, stop=second_px, filled_px=first_px)
+    assert _journal_stop(lane) == journal_stop
+
+
 def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
     # 1. Eligibility and isolation. Only US equities with a whole share and a tradable asset
     #    are adopted; the rest is reported. A refused stop costs no other position its guard.
