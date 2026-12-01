@@ -178,6 +178,7 @@ try {
         $env:TIER0_DUCKDB_THREADS = "1"
         $env:TIER0_LGBM_THREADS = "1"
         $env:TIER0_CATBOOST_THREAD_COUNT = "1"
+        Remove-Item Env:INSPECT_LOG_DIR -ErrorAction SilentlyContinue
         $maxProcesses = if ($env:TIER0_PYTEST_MAXPROCESSES) { $env:TIER0_PYTEST_MAXPROCESSES } else { 16 }
         & (Join-Path $VenvScripts "pytest.exe") -n auto --maxprocesses=$maxProcesses --dist worksteal -q
         if ($LASTEXITCODE -ne 0) { throw "pytest failed (exit=$LASTEXITCODE)" }

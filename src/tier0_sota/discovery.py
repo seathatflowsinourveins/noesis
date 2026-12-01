@@ -2717,6 +2717,32 @@ _LOOKAHEAD_SQL_FUNCTIONS: frozenset[str] = frozenset(
 _SEC_CATALYST_FORMS: frozenset[str] = frozenset(
     {"8-K", "8-K/A", "10-Q", "10-Q/A", "10-K", "10-K/A", "4", "4/A"}
 )
+_SEC_EXPANDED_CATALYST_FORMS: frozenset[str] = frozenset(
+    {
+        *_SEC_CATALYST_FORMS,
+        "SC 13D",
+        "SC 13D/A",
+        "SC 13G",
+        "SC 13G/A",
+        "13F-HR",
+        "13F-HR/A",
+        "DEF 14A",
+        "DEFA14A",
+        "25",
+        "25-NSE",
+        "S-3",
+        "S-3ASR",
+        "424B5",
+        "S-1",
+        "S-1/A",
+        "F-1",
+        "F-1/A",
+        "424B4",
+        "CERT",
+        "EFFECT",
+        "RW",
+    }
+)
 _SEC_MATERIAL_8K_ITEMS: frozenset[str] = frozenset({"1.01", "2.02", "5.02", "7.01", "8.01"})
 
 
@@ -2898,6 +2924,7 @@ def _score_sec_filings_pit(
     *,
     as_of_dt: datetime,
     lookback_days: int,
+    allowed_forms: frozenset[str] = _SEC_CATALYST_FORMS,
 ) -> dict[str, Any]:
     """Filter SEC filings strictly by accepted_at_utc <= as_of_utc and score catalysts."""
     window_start = as_of_dt - timedelta(days=max(1, int(lookback_days)))
@@ -2907,7 +2934,7 @@ def _score_sec_filings_pit(
 
     for rec in records:
         form = str(rec.get("form") or "").strip().upper()
-        if form not in _SEC_CATALYST_FORMS:
+        if form not in allowed_forms:
             continue
         raw_acc = (
             rec.get("accepted_at_utc") or rec.get("accepted") or rec.get("acceptance_datetime")
@@ -2973,6 +3000,7 @@ def load_causal_sec_catalysts(
     allow_network: bool = False,
     lookback_days: int = 30,
     parquet_dir: Path | None = None,
+    include_expanded_forms: bool = False,
 ) -> dict[str, Any]:
     """Load strictly causal SEC 8-K/10-Q/10-K/Form-4 catalysts via EdgarTools & PIT parquet."""
     from importlib.metadata import PackageNotFoundError
@@ -2985,6 +3013,7 @@ def load_causal_sec_catalysts(
     except PackageNotFoundError:
         edgar_ver = str(getattr(edgar, "__version__", "unknown"))
 
+    active_forms = _SEC_EXPANDED_CATALYST_FORMS if include_expanded_forms else _SEC_CATALYST_FORMS
     as_of_dt = (
         _parse_utc_timestamp(as_of_utc)
         if as_of_utc is not None
@@ -3036,7 +3065,7 @@ def load_causal_sec_catalysts(
                     pl.col("form").cast(pl.String).str.to_uppercase().alias("form"),
                     pl.col("items").cast(pl.String).fill_null(""),
                 )
-                .filter(pl.col("form").is_in(sorted(_SEC_CATALYST_FORMS)))
+                .filter(pl.col("form").is_in(sorted(active_forms)))
             )
             joined = fil_lf.join(sym_lf, on="cik", how="inner").collect()
             for row in joined.iter_rows(named=True):
@@ -3059,7 +3088,7 @@ def load_causal_sec_catalysts(
             for sym in norm_symbols:
                 try:
                     company = edgar.Company(sym)
-                    filings = company.get_filings(form=["8-K", "10-Q", "10-K", "4"]).head(25)
+                    filings = company.get_filings(form=sorted(active_forms)).head(25)
                     for filing in filings:
                         acc = getattr(filing, "acceptance_datetime", None) or getattr(
                             filing, "accepted", None
@@ -3084,6 +3113,7 @@ def load_causal_sec_catalysts(
             raw_by_sym.get(sym, []),
             as_of_dt=as_of_dt,
             lookback_days=lookback_days,
+            allowed_forms=active_forms,
         )
         by_symbol[sym] = scored
         total_accepted += int(scored["accepted_filings_count"])
@@ -3102,6 +3132,64 @@ def load_causal_sec_catalysts(
         "total_accepted_filings": int(total_accepted),
         "excluded_future_filings": int(total_excluded_future),
         "by_symbol": by_symbol,
+    }
+
+
+def load_causal_sec_events_pit(
+    symbols: Sequence[str],
+    *,
+    as_of_utc: str | None = None,
+    allow_network: bool = False,
+    lookback_days: int = 30,
+    parquet_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Load causal expanded SEC filing catalysts (8-K, 13D/G, 13F-HR, DEF 14A, 25-NSE, S-3)."""
+    return load_causal_sec_catalysts(
+        list(symbols),
+        as_of_utc=as_of_utc,
+        allow_network=allow_network,
+        lookback_days=lookback_days,
+        parquet_dir=parquet_dir,
+        include_expanded_forms=True,
+    )
+
+
+def load_causal_macro_calendar_vintages(
+    *,
+    series_ids: Sequence[str] | None = None,
+    cutoff_date: date | str = DISCOVERY_WALL_ISO,
+    snapshot_path: Path | None = None,
+    allow_network: bool = False,
+) -> dict[str, Any]:
+    """Load PIT ALFRED macro vintages paired with XNYS quarterly OPEX calendar dates."""
+    wall = assert_pre_wall_date(cutoff_date)
+    vintages_df = load_causal_fred_vintages(
+        series_ids=series_ids,
+        cutoff_date=wall,
+        snapshot_path=snapshot_path,
+        allow_network=allow_network,
+        keep_all_vintages=False,
+    )
+    xnys = get_xnys_calendar()
+    opex_dates: list[str] = []
+    for month in (3, 6, 9, 12):
+        first_day = date(wall.year, month, 1)
+        days_to_fri = (4 - first_day.weekday()) % 7
+        third_fri = first_day + timedelta(days=days_to_fri + 14)
+        session = xnys.date_to_session(third_fri.isoformat(), direction="previous").date()
+        if session <= wall:
+            opex_dates.append(session.isoformat())
+
+    return {
+        "schema_version": "tier0.causal-macro-calendar-vintages.v1",
+        "cutoff_date": wall.isoformat(),
+        "prewall_compliant": wall <= DISCOVERY_WALL_DATE,
+        "vintages_count": int(vintages_df.height),
+        "series_ids": sorted(vintages_df["series_id"].unique().to_list())
+        if vintages_df.height > 0
+        else [],
+        "xnys_quad_opex_dates": opex_dates,
+        "vintages_frame": vintages_df,
     }
 
 
@@ -5346,7 +5434,9 @@ __all__ = [
     "join_causal_fred_asof",
     "list_prewall_bar_days",
     "load_causal_fred_vintages",
+    "load_causal_macro_calendar_vintages",
     "load_causal_sec_catalysts",
+    "load_causal_sec_events_pit",
     "load_minute_bars_day",
     "normalize_early_mover_scoring_weights",
     "normalize_early_mover_simplex_weights",

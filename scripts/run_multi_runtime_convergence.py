@@ -104,6 +104,7 @@ READ_ONLY_COMMAND_PROFILES: dict[str, tuple[str, ...]] = {
 }
 REQUIRED_PROTECT_MAIN_CONTEXTS: tuple[str, ...] = (
     "Quality, AST, Formal Risk & Manifest Gate",
+    "Lockfile No-Downgrade & Compose Config Proof",
     "Secret Scan (gitleaks)",
     "Filesystem Vulnerability Scan (Trivy)",
     "Workflow Security Audit (zizmor)",
