@@ -57,6 +57,7 @@ def test_sota_tracking_manifest_offline_strict_passes(tmp_path: Path) -> None:
         rec["present"] and rec["valid_json"] and rec["sha256"]
         for rec in payload["tracked_repo_manifests"]
     )
+    assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
     assert set(payload["sota_model_policy"]) == {
         "claude_code",
         "codex",
@@ -284,8 +285,8 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     assert "sota-tracking-manifest *args:" in just_text
     assert "scripts/build_sota_tracking_manifest.py" in just_text
     assert 'model="gpt-6.2-astra"' in omx_exec_body
-    assert 'service_tier="priority"' in omx_exec_body
-    assert "features.fast_mode=true" in omx_exec_body
+    assert 'service_tier="default"' in omx_exec_body
+    assert "--disable fast_mode --disable ultrafast_mode" in omx_exec_body
 
     if os.name == "nt":
         return
@@ -332,6 +333,22 @@ def test_open_orca_wsl_and_omx_exec_recipes_fail_closed(tmp_path: Path) -> None:
     )
     assert dry_ok.returncode == 0, dry_ok.stderr
     assert "OPEN_ORCA_WSL_DRY_RUN_OK=1" in dry_ok.stdout
+
+    # A regular launch delegates the isolated profile to the desktop and returns its exit status.
+    stub_orca_ide.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$ORCA_USER_DATA_PATH" "$@"\nexit 7\n',
+        encoding="utf-8",
+    )
+    gui = subprocess.run(  # noqa: S603
+        [bash_exe, str(open_script)],
+        env={**env, "ORCA_WSL_GUI_BIN": str(stub_orca_ide), "DISPLAY": ":0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    profile = str(fake_home / ".config/orca-wsl-gui")
+    assert gui.returncode == 7
+    assert gui.stdout.splitlines() == [profile, f"--user-data-dir={profile}"]
 
     # Sharing ~/.config/orca fails closed.
     bad_prof = subprocess.run(

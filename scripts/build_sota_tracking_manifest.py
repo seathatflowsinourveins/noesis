@@ -39,7 +39,7 @@ from scripts.run_multi_runtime_convergence import (  # noqa: E402
     _build_cli_json_summary,
     run_convergence_audit,
 )
-from scripts.sync_manifest import EXPECTED_RISK_SHA256  # noqa: E402
+from scripts.sync_manifest import EXPECTED_RISK_SHA256, codex_normal_speed_default  # noqa: E402
 
 SCHEMA_VERSION = "tier0.sota-multi-runtime-tracking.v1"
 _DEFAULT_DATA_ROOT = Path(
@@ -174,7 +174,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             canonical_model="gpt-6.2-astra",
             allowed_models=["gpt-6.2-astra"],
             reasoning_effort="xhigh",
-            service_tier="ultrafast-or-priority",
+            service_tier="default",
             framework="oh-my-codex",
             framework_version="0.22.29",
         ),
@@ -782,11 +782,8 @@ def build_sota_tracking_manifest(
             violations.append(f"codex_model_not_sota:{codex_cfg.get('model')!r}")
         if codex_cfg.get("model_reasoning_effort") != "xhigh":
             violations.append(f"codex_effort_not_xhigh:{codex_cfg.get('model_reasoning_effort')!r}")
-        features = codex_cfg.get("features")
-        if not isinstance(features, Mapping) or not (
-            features.get("fast_mode") is True or features.get("ultrafast_mode") is True
-        ):
-            violations.append("codex_fast_or_ultrafast_mode_disabled")
+        if not codex_normal_speed_default(codex_cfg):
+            violations.append("codex_speed_default_not_normal")
 
     gh_audit, gh_violations = _audit_github_automation(repo_root, offline=offline)
     violations.extend(gh_violations)
