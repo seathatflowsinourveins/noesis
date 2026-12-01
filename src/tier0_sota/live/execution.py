@@ -7886,9 +7886,11 @@ def restore_guards(
     """Rebuild the guards of the open journal rows the broker positions still hold.
 
     ``readopt`` receives ``"<account>:<symbol>" -> client id`` of each live adoption row that a
-    running supervisor (``existing_guards`` given) leaves to adoption in this pass.
+    running supervisor (``existing_guards`` given) leaves to adoption in this pass. A second open
+    row for a symbol raises ``PermissionError`` whether either row is built or left to adoption.
     """
     guards: dict[str, Guard] = {}
+    handed: set[str] = set()  # symbols whose row is left to adoption in this pass
     prev_map = existing_guards or {}
 
     @cache
@@ -7986,6 +7988,9 @@ def restore_guards(
                     # closes on a flat reading, so it keeps its stored state, as on main. A
                     # position adoption declines is restored from the row, stale state included,
                     # as on main: an unguarded position is the worse outcome.
+                    if sym in guards or sym in handed:
+                        raise PermissionError("Overlapping managed paper orders")
+                    handed.add(sym)
                     if readopt is not None:
                         readopt[f"{acct}:{sym}"] = cid
                     continue
@@ -8036,7 +8041,7 @@ def restore_guards(
                     macro_regime=(int(row_macro_regime) if row_macro_regime is not None else None),
                 )
                 guard._apply_reconcile_state_payload(reconcile_state)
-                if sym in guards:
+                if sym in guards or sym in handed:
                     raise PermissionError("Overlapping managed paper orders")
                 # Raise only to a stop clear of a price the broker states: one at or through
                 # the market would breach on the next off-hours print and exit the position.
@@ -8213,7 +8218,7 @@ def restore_guards(
                 and (datetime.now(UTC) - guard.parent.submitted_at).total_seconds() >= 60
             ):
                 lane.broker_cancel(guard.parent.id)
-            if sym in guards:
+            if sym in guards or sym in handed:
                 raise PermissionError("Overlapping managed paper orders")
             guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
     return guards

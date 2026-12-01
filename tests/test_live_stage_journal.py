@@ -4,6 +4,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 from tests import test_live_tiers as tiers
 
 from tier0_sota.live import execution
@@ -669,6 +671,104 @@ def test_held_position_adoption_declines_keeps_a_restored_guard(tmp_path, row, d
     guard = guards["NVDA"]
     assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (cid, False, 99, 98)
     assert (guard.entry_origin, guard.entry_authority) == (SCANNER, "OPERATOR_CONFIRMED")
+
+
+def _restore_order(monkeypatch, first):
+    """Restore reads the row ``first`` before the others."""
+    decide = execution._live_restore_decisions
+    monkeypatch.setattr(
+        execution,
+        "_live_restore_decisions",
+        lambda *args: sorted(decide(*args), key=lambda row: row[0] != first),
+    )
+
+
+def _overlap_row(lane, kind, name):
+    """A row restore leaves to adoption: a flagged scanner row, or an alias with a source."""
+    if kind == "scanner":
+        cid = f"scanner-{name}"
+        _open_row(lane, cid)
+    else:
+        cid = f"adopted-{name}"
+        _open_row(lane, cid, source=f"gone-{name}")
+    return cid
+
+
+@pytest.mark.parametrize("first", ["guarded", "unguarded"])
+@pytest.mark.parametrize("kind", ["scanner", "alias"])
+def test_row_left_to_adoption_beside_a_guarded_row_still_overlaps(
+    tmp_path, monkeypatch, kind, first
+):
+    """Two open rows for one held symbol: main builds both and the second raises. A row left to
+    adoption does not hide that, whichever row restore reads first."""
+    sim, farm, lane = _holding(tmp_path)
+    guarded = _overlap_row(lane, kind, "a")
+    positions = tiers._broker_positions(sim)
+    running = execution.restore_guards(farm, positions)["NVDA"]
+    assert running.client_id == guarded
+    unguarded = _overlap_row(lane, kind, "b")
+    _restore_order(monkeypatch, guarded if first == "guarded" else unguarded)
+    with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
+        execution.restore_guards(farm, positions, existing_guards={"NVDA": running}, readopt={})
+
+
+@pytest.mark.parametrize("handoff", [True, False], ids=["readopt", "no_readopt"])
+@pytest.mark.parametrize("kind", ["scanner", "alias"])
+def test_two_rows_left_to_adoption_overlap(tmp_path, kind, handoff):
+    sim, farm, lane = _holding(tmp_path)
+    _overlap_row(lane, kind, "a")
+    _overlap_row(lane, kind, "b")
+    with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
+        execution.restore_guards(
+            farm,
+            tiers._broker_positions(sim),
+            existing_guards={},
+            readopt={} if handoff else None,
+        )
+
+
+@pytest.mark.parametrize("first", ["adoption", "entry"])
+@pytest.mark.parametrize("entry", ["opposite_side_pending", "same_side_filled"])
+def test_row_left_to_adoption_and_a_harness_entry_overlap(tmp_path, monkeypatch, entry, first):
+    """A harness entry restored from its own order while a row of the symbol was left to
+    adoption: two open rows for one symbol, so the restore raises in either row order."""
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("NVDA", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    if entry == "opposite_side_pending":
+        # A sourced alias holds the share while a short entry still rests unfilled.
+        sim.open_position("NVDA", 1, "100")
+        adoption, side = _overlap_row(lane, "alias", "a"), "SHORT"
+        order = LimitOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.SELL,
+            limit_price=150,
+            time_in_force=TimeInForce.DAY,
+            client_order_id="entry-x",
+        )
+    else:
+        # A retained scanner row and a filled harness entry both claim the held share.
+        adoption, side = _overlap_row(lane, "scanner", "a"), "LONG"
+        order = MarketOrderRequest(
+            symbol="NVDA",
+            qty=1,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY,
+            client_order_id="entry-x",
+        )
+    sim.submit_order(order)
+    assert tiers._position_qty(sim, "NVDA") == 1
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+            "entry_authority, initial_stop, natr_pct, session, entry_qty, decided_at) VALUES "
+            "('entry-x', 'NVDA', ?, ?, 'AUTONOMOUS', ?, 0.03, 'RTH', 1, '2026-11-20')",
+            [side, pf.MICRO_LIVE_ORIGIN_PREFIX + f"TREND_ALIGNED_{side}", _mirror(side, "98")],
+        )
+    _restore_order(monkeypatch, adoption if first == "adoption" else "entry-x")
+    with pytest.raises(PermissionError, match="Overlapping managed paper orders"):
+        execution.restore_guards(farm, tiers._broker_positions(sim), existing_guards={}, readopt={})
 
 
 @pytest.mark.parametrize(
