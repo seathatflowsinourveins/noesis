@@ -9,95 +9,47 @@ import shutil
 import subprocess
 import textwrap
 from collections import Counter
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from tier0_sota.live.stage_manifest import (
+    CHECKLIST_IDS as CHECKLIST_IDS,
+)
+from tier0_sota.live.stage_manifest import (
+    DYNAMIC as DYNAMIC,
+)
+from tier0_sota.live.stage_manifest import (
+    LEVERAGE as LEVERAGE,
+)
+from tier0_sota.live.stage_manifest import (
+    LIVE as LIVE,
+)
+from tier0_sota.live.stage_manifest import (
+    MICRO as MICRO,
+)
+from tier0_sota.live.stage_manifest import (
+    STAGES as STAGES,
+)
+from tier0_sota.live.stage_manifest import (
+    ChecklistItem as ChecklistItem,
+)
+from tier0_sota.live.stage_manifest import (
+    Evidence as Evidence,
+)
+from tier0_sota.live.stage_manifest import (
+    LiveE2EStageManifest as LiveE2EStageManifest,
+)
+from tier0_sota.live.stage_manifest import (
+    Stage as Stage,
+)
+from tier0_sota.live.stage_manifest import (
+    StageContract as StageContract,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UNIT_PATH = REPO_ROOT / "docker/systemd/tier0-live-supervisor.service"
 JUSTFILE_PATH = REPO_ROOT / "justfile"
 MANIFEST_PATH = REPO_ROOT / "LIVE_E2E_STAGE_MANIFEST.json"
-
-Stage = Literal["E2E", "AUTOMATIC_SIZING"]
-LIVE = "LIVE_EXECUTION_ENABLED"
-MICRO = "TIER0_LIVE_MICRO_1SHARE_ENABLED"
-DYNAMIC = "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED"
-LEVERAGE = "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED"
-CHECKLIST_IDS = ("record", "shared_sizer", "sim_e2e", "protection")
-
-
-@dataclass(frozen=True)
-class StageContract:
-    scanner_entry_max_qty: int | None
-    sizing: Literal["true", "false"]
-    requires_exit_checklist: bool
-
-    @property
-    def flags(self) -> dict[str, str]:
-        return {LIVE: "false", MICRO: "true", DYNAMIC: self.sizing, LEVERAGE: self.sizing}
-
-
-STAGES: dict[Stage, StageContract] = {
-    "E2E": StageContract(1, "false", False),
-    "AUTOMATIC_SIZING": StageContract(None, "true", True),
-}
-
-
-class Evidence(BaseModel):
-    """A hand-entered pointer for a later verifier to resolve."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-    kind: Literal["test", "artifact", "commit", "mlflow_run"]
-    ref: str = Field(min_length=3)
-    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-
-    @model_validator(mode="after")
-    def _artifact_needs_digest(self) -> Evidence:
-        if self.kind == "artifact" and self.sha256 is None:
-            raise ValueError("artifact evidence requires a sha256")
-        return self
-
-
-class ChecklistItem(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    id: Literal["record", "shared_sizer", "sim_e2e", "protection"]
-    requirement: str = Field(min_length=20)
-    passed: bool
-    evidence: list[Evidence]
-
-    @model_validator(mode="after")
-    def _passed_needs_evidence(self) -> ChecklistItem:
-        if self.passed and not self.evidence:
-            raise ValueError(f"checklist item {self.id!r} passed without evidence")
-        return self
-
-
-class LiveE2EStageManifest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    schema_version: Literal["tier0.live_e2e_stage.v1"]
-    adr: Literal["ADR-0045"]
-    stage: Stage
-    scanner_entry_max_qty: int | None
-    launch_flags: dict[str, Literal["true", "false"]]
-    exit_checklist: list[ChecklistItem]
-    exit_checklist_passed: bool
-
-    @model_validator(mode="after")
-    def _truth_table(self) -> LiveE2EStageManifest:
-        contract = STAGES[self.stage]
-        if self.launch_flags != contract.flags:
-            raise ValueError(f"launch_flags must match the four governed flags for {self.stage}")
-        if self.scanner_entry_max_qty != contract.scanner_entry_max_qty:
-            raise ValueError(f"invalid scanner entry quantity for {self.stage}")
-        if tuple(item.id for item in self.exit_checklist) != CHECKLIST_IDS:
-            raise ValueError(f"exit_checklist ids must be exactly {CHECKLIST_IDS}")
-        if self.exit_checklist_passed != all(item.passed for item in self.exit_checklist):
-            raise ValueError("exit_checklist_passed must equal the conjunction of the items")
-        if contract.requires_exit_checklist and not self.exit_checklist_passed:
-            raise ValueError(f"{self.stage} requires the completed exit checklist")
-        return self
 
 
 def manifest() -> LiveE2EStageManifest:

@@ -1,0 +1,148 @@
+{
+  "$defs": {
+    "ChecklistItem": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/Evidence"
+          },
+          "title": "Evidence",
+          "type": "array"
+        },
+        "id": {
+          "enum": [
+            "record",
+            "shared_sizer",
+            "sim_e2e",
+            "protection"
+          ],
+          "title": "Id",
+          "type": "string"
+        },
+        "passed": {
+          "title": "Passed",
+          "type": "boolean"
+        },
+        "requirement": {
+          "minLength": 20,
+          "title": "Requirement",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "requirement",
+        "passed",
+        "evidence"
+      ],
+      "title": "ChecklistItem",
+      "type": "object"
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "description": "A hand-entered pointer for a later verifier to resolve.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "test",
+            "artifact",
+            "commit",
+            "mlflow_run"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "ref": {
+          "minLength": 3,
+          "title": "Ref",
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sha256"
+        }
+      },
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "title": "Evidence",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "adr": {
+      "const": "ADR-0045",
+      "title": "Adr",
+      "type": "string"
+    },
+    "exit_checklist": {
+      "items": {
+        "$ref": "#/$defs/ChecklistItem"
+      },
+      "title": "Exit Checklist",
+      "type": "array"
+    },
+    "exit_checklist_passed": {
+      "title": "Exit Checklist Passed",
+      "type": "boolean"
+    },
+    "launch_flags": {
+      "additionalProperties": {
+        "enum": [
+          "true",
+          "false"
+        ],
+        "type": "string"
+      },
+      "title": "Launch Flags",
+      "type": "object"
+    },
+    "scanner_entry_max_qty": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Scanner Entry Max Qty"
+    },
+    "schema_version": {
+      "const": "tier0.live_e2e_stage.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "stage": {
+      "enum": [
+        "E2E",
+        "AUTOMATIC_SIZING"
+      ],
+      "title": "Stage",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "adr",
+    "stage",
+    "scanner_entry_max_qty",
+    "launch_flags",
+    "exit_checklist",
+    "exit_checklist_passed"
+  ],
+  "title": "LiveE2EStageManifest",
+  "type": "object"
+}
