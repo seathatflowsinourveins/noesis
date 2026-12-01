@@ -1058,6 +1058,7 @@ def refresh_accounts(
     publish: bool = True,
     data_client: Any = None,
     record_fuse: bool = True,
+    raw_snapshots: dict[str, tuple[list[Any], list[Any]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read every required account and return its positions (account -> symbol -> position).
 
@@ -1073,7 +1074,12 @@ def refresh_accounts(
     asks, ``breaker.allow_entry()``) and ``equity_verified_at`` is ``None`` (the hold a live
     lane's choke point asks). Neither is written to ``paper_daily_fuse``, so the gate lifts on
     the first refresh that finds every account healthy. ``account_entry_gates`` states why.
+
+    When requested, publish the raw positions and open orders of this refresh only after it
+    completes. A full page of orders cannot attest a complete book.
     """
+    if raw_snapshots is not None:
+        raw_snapshots.clear()
     if set(farm.lanes) != set(farm.required_accounts):
         if tuple(farm.required_accounts) == tuple(ALPACA_LANE_PROFILES):
             raise PermissionError("All three Alpaca paper accounts are required")
@@ -1157,6 +1163,14 @@ def refresh_accounts(
             )
             export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
+    if raw_snapshots is not None:
+        raw_snapshots.update(
+            (lane.account, (positions, orders))
+            for lane, (_, positions, orders) in zip(lanes_list, snapshots, strict=True)
+            if isinstance(positions, list)
+            and isinstance(orders, list)
+            and len(orders) < OPEN_ORDER_READ_LIMIT
+        )
     return inventory
 
 
