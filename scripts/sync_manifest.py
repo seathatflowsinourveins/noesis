@@ -2054,17 +2054,24 @@ def _verify_mcp_config_parity(
 
 
 def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
-    """Verify ADR-0033 Step 1: sandbox_mode, omitted features.hooks, and MCP disabled_tools."""
+    """Verify ADR-0033 Step 1: sandbox_mode, ultrafast tier, omitted hooks, MCP disabled_tools."""
     if codex_cfg.get("sandbox_mode") != "workspace-write":
         raise ValueError(
             ".codex/config.toml must set top-level sandbox_mode='workspace-write' "
             f"(got {codex_cfg.get('sandbox_mode')!r})"
+        )
+    if codex_cfg.get("service_tier") != "ultrafast":
+        raise ValueError(
+            ".codex/config.toml must set top-level service_tier='ultrafast' "
+            f"(got {codex_cfg.get('service_tier')!r}, ADR-0033)"
         )
     features = codex_cfg.get("features")
     if isinstance(features, dict) and "hooks" in features:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
+    if not isinstance(features, dict) or features.get("ultrafast_mode") is not True:
+        raise ValueError(".codex/config.toml must set [features].ultrafast_mode=true (ADR-0033)")
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
@@ -2904,6 +2911,9 @@ def build_llm_harness_manifest(
             "security_suite": "just security",
             "fnox_check": "just fnox-check",
             "orca_doctor": "just orca-doctor",
+            "orca_fleet_status": "just orca-fleet-status",
+            "pr_governance_audit": "just pr-governance-audit",
+            "sota_frameworks_audit": "just sota-frameworks-audit",
             "symbolic_crosshair": "just crosshair",
             "allure_test_report": "just test-report",
             "mutation_audit_risk": "just mutate-risk",
