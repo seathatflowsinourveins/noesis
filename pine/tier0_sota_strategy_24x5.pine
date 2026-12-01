@@ -111,6 +111,7 @@ i_qqq_sym          = input.string("NASDAQ:QQQ", "Growth / Nasdaq Regime Feed", g
 i_semi_sym         = input.string("NASDAQ:SOXX", "Semiconductor Regime Feed", group=grp_omni)
 i_rsp_sym          = input.string("AMEX:RSP", "Equal-Weight Breadth Feed", group=grp_omni)
 i_vix_sym          = input.string("TVC:VIX", "Volatility Regime Feed (VIX)", group=grp_omni)
+i_exec_mode        = input.string("OVERLAY_TELEMETRY_ONLY", "Execution Mode (Unpromoted 1m Default = Overlay Telemetry)", options=["OVERLAY_TELEMETRY_ONLY", "STRATEGY_RESEARCH_PAPER_ONLY"], group=grp_omni)
 
 // ── 2. Risk Kernel, Lossless Trailing, Auto-Reverse & Re-Entry ──────────────
 grp_fsm = "02 · Risk Kernel, 4-Tier R-Lock & Auto-Reverse"
@@ -129,6 +130,7 @@ i_auto_reverse  = input.bool(true, "Enable Flatten-First Auto-Reverse", group=gr
 i_auto_reentry  = input.bool(true, "Enable Seamless Auto Re-Entry", group=grp_fsm)
 i_cooldown_sec  = input.int(60, "Re-Entry Cooldown (sec)", minval=60, maxval=3600, step=60, group=grp_fsm)
 i_vwap_reconcile_exit = input.bool(true, "Exit Climax/Extended Reversals at VWAP Reconcile (Pre-Wall 94.7%)", group=grp_fsm)
+i_min_rr_vwap_tp      = input.float(1.5, "Min Positive-Skew R:R Before VWAP Reconcile TP", minval=1.5, maxval=5.0, step=0.25, group=grp_fsm)
 i_eod_rth_flat        = input.bool(true, "Flatten Non-Runner RTH Positions Before Close (Avoid -0.37R EOD Hold)", group=grp_fsm)
 i_emit_alert_fn = input.bool(false, "Also Fire alert() on Confirmed 1m Bar (Off = Order-Fills Webhook Only)", group=grp_fsm)
 
@@ -550,6 +552,8 @@ bool  tv_gate_short     = not i_req_tv_rating or tv_rating_short_ok
 bool  htf_long_ok       = eff_regime != -1 and strat_mtf_bull_n >= 3 and (not i_req_supertrend or st_dir < 0)
 bool  htf_short_ok      = eff_regime != 1  and strat_mtf_bear_n >= 3 and (not i_req_supertrend or st_dir > 0)
 bool  strat_dec_gate_ok = not i_disarm_low_quality_alerts or dec_gate_ok
+bool  strat_orders_enabled = i_exec_mode == "STRATEGY_RESEARCH_PAPER_ONLY"
+string strat_exec_badge = strat_orders_enabled ? "STRATEGY_RESEARCH [RESEARCH_NOT_PROMOTED]" : "OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]"
 
 // ── 10. Latched -1.50% Session Drawdown Fuse & Strategy Execution Engine ────
 var int   last_sess_day   = na
@@ -629,7 +633,7 @@ else if barstate.isconfirmed and is_24x5_open
         bool climax_flip = climax_exit and can_direct_short
         bool opp_sig     = i_auto_reverse and (signal_dir == -cur_pos_dir or climax_flip)
         float cur_fav_move = cur_pos_dir == 1 and cur_entry > 0 ? (close - cur_entry) / cur_entry : cur_pos_dir == -1 and cur_entry > 0 ? (cur_entry - close) / cur_entry : 0.0
-        bool vwap_reconcile_tp = i_vwap_reconcile_exit and entry_was_ext_rev and not na(vwap_val) and cur_fav_move >= fee_buf and ((cur_pos_dir == 1 and close >= vwap_val) or (cur_pos_dir == -1 and close <= vwap_val))
+        bool vwap_reconcile_tp = i_vwap_reconcile_exit and entry_was_ext_rev and not na(vwap_val) and cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf and ((cur_pos_dir == 1 and close >= vwap_val) or (cur_pos_dir == -1 and close <= vwap_val))
         bool rth_eod_reconcile = i_eod_rth_flat and is_rth and ny_mins >= rth_end_mins - 5 and cur_r_mult < 1.5
         if opp_sig
             // Flatten-first auto-reverse (never flips directly without closing first)
@@ -718,8 +722,10 @@ else if barstate.isconfirmed and is_24x5_open
         bool cooldown_ok = na(last_exit_ts) or time_close - last_exit_ts >= i_cooldown_sec * 1000
         int  eff_signal  = pending_rev_dir != 0 ? pending_rev_dir : signal_dir
         bool reentry_ok  = eff_signal != last_exit_dir or (i_auto_reentry and cooldown_ok) or pending_rev_dir != 0
-        bool can_enter_long  = eff_signal == 1  and tv_gate_long  and htf_long_ok  and strat_dec_gate_ok
-        bool can_enter_short = eff_signal == -1 and can_direct_short and tv_gate_short and htf_short_ok and strat_dec_gate_ok
+        bool can_signal_long  = eff_signal == 1  and tv_gate_long  and htf_long_ok  and strat_dec_gate_ok
+        bool can_signal_short = eff_signal == -1 and can_direct_short and tv_gate_short and htf_short_ok and strat_dec_gate_ok
+        bool can_enter_long   = strat_orders_enabled and can_signal_long
+        bool can_enter_short  = strat_orders_enabled and can_signal_short
         if eff_signal != 0 and later_bar and reentry_ok and not na(natr_out)
             pending_rev_dir := 0
             float trig = math.round(close, 4)
@@ -741,6 +747,10 @@ else if barstate.isconfirmed and is_24x5_open
                     strategy.exit("T0_S_SL", from_entry="T0_SHORT", stop=init_s, comment="R612_INIT", disable_alert=true)
                     if i_emit_alert_fn and standard_minute and dec_gate_ok
                         alert(msg_s, alert.freq_once_per_bar_close)
+                else if not strat_orders_enabled and i_emit_alert_fn and standard_minute and dec_gate_ok and can_signal_long
+                    alert(emit_alert_json("BUY", trig, init_s), alert.freq_once_per_bar_close)
+                else if not strat_orders_enabled and i_emit_alert_fn and standard_minute and dec_gate_ok and can_signal_short
+                    alert(emit_alert_json("SELL", trig, init_s), alert.freq_once_per_bar_close)
         else if later_bar and pending_rev_dir != 0
             pending_rev_dir := 0
             if i_emit_alert_fn and standard_minute and first_hint_uv_ignition and (not i_disarm_low_quality_alerts or dec_gate_ok)
@@ -843,7 +853,7 @@ if barstate.islast and i_show_diag
     string dd_txt = "-" + str.tostring(sess_dd_pct, "0.00") + "% / -" + str.tostring(i_max_dd_pct, "0.00") + "% " + (dd_tripped ? "[LATCHED HALT]" : "[OK]")
 
     table.cell(shud, 0, 0,  "Strategy Mode",   bgcolor=color.new(color.navy, 35), text_color=color.white, text_size=size.small)
-    table.cell(shud, 1, 0,  resolved_mode + " [strategy]", bgcolor=color.new(color.navy, 55), text_color=color.aqua, text_size=size.small)
+    table.cell(shud, 1, 0,  resolved_mode + " · " + strat_exec_badge, bgcolor=strat_orders_enabled ? color.new(color.navy, 55) : color.new(color.orange, 60), text_color=color.aqua, text_size=size.small)
     table.cell(shud, 0, 1,  "Macro / TV Rate", bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
     table.cell(shud, 1, 1,  reg_txt + " | TV " + tv_rating_lbl + " (" + str.tostring(tv_rating_all, "0.00") + ")", bgcolor=raw_regime == -1 ? color.new(color.red, 55) : raw_regime == 1 ? color.new(color.green, 65) : color.new(color.gray, 80), text_color=color.white, text_size=size.small)
     table.cell(shud, 0, 2,  "24/5 Session",    bgcolor=color.new(color.gray, 75), text_color=color.white, text_size=size.small)
