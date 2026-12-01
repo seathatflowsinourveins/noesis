@@ -6690,7 +6690,7 @@ def execute_house_money_pyramid_tranche(
     if pre_reason is not None:
         return _blocked(pre_reason, touch_cooldown=pre_reason != "PYRAMID_COOLDOWN_ACTIVE")
 
-    mf_dir_fb = manifest_dir or getattr(lane, "manifest_dir", None)
+    mf_dir_fb = evidence_dir or manifest_dir or getattr(lane, "manifest_dir", None)
     fb_gate = evaluate_symbol_feedback_gate(mf_dir_fb, sym, lane_account=lane.account)
     if fb_gate.get("allowed") is not True:
         return _blocked("COMPOUNDING_BLEED_QUARANTINE")
@@ -11086,7 +11086,7 @@ def run_execution(
                 row,
                 mtf_sync=mtf_sync_doc,
                 market_rows=rows,
-                manifest_dir=manifest_dir,
+                manifest_dir=evidence_dir,
             )
             if not decisive_row["admitted"]:
                 disarmed_false_alarms_total += 1
@@ -11243,7 +11243,7 @@ def run_execution(
                     continue
                 lane = farm.lanes[plan.account]
                 rot_fb_gate = evaluate_symbol_feedback_gate(
-                    manifest_dir, sym, lane_account=lane.account
+                    evidence_dir, sym, lane_account=lane.account
                 )
                 if rot_fb_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -11292,7 +11292,7 @@ def run_execution(
                     )
                     continue
                 rot_live_gate = evaluate_symbol_feedback_gate(
-                    manifest_dir, sym, lane_account=lane.account
+                    evidence_dir, sym, lane_account=lane.account
                 )
                 if rot_live_gate.get("allowed") is not True:
                     disarmed_false_alarms_total += 1
@@ -11771,13 +11771,13 @@ def run_execution(
             dict(row.get("_source_row") or row) | dict(row),
             mtf_sync=row.get("_mtf_sync_doc"),
             side=side,
-            manifest_dir=manifest_dir,
+            manifest_dir=evidence_dir,
             lane_account=lane.account,
         )
         if not decisive["admitted"]:
             disarmed_false_alarms_total += 1
             return
-        fb_gate = evaluate_symbol_feedback_gate(manifest_dir, sym, lane_account=lane.account)
+        fb_gate = evaluate_symbol_feedback_gate(evidence_dir, sym, lane_account=lane.account)
         if fb_gate.get("allowed") is not True:
             disarmed_false_alarms_total += 1
             entry_holds[sym] = "COMPOUNDING_BLEED_QUARANTINE"
@@ -11799,7 +11799,7 @@ def run_execution(
                 lane_profile=lane.profile,
                 equity=lane.start_equity,
                 current_open_notional_usd=open_live_notional,
-                manifest_dir=manifest_dir,
+                manifest_dir=evidence_dir,
                 symbol=sym,
                 lane_account=lane.account,
             )
