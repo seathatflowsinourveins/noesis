@@ -11,11 +11,36 @@ app = marimo.App(app_title="Pre-wall & Per-Symbol DuckDB SQL")
 @app.cell
 def _():
     import os
+    import re
     from collections.abc import Mapping
     from pathlib import Path
 
     import duckdb
     import marimo as mo  # ty: ignore[import-not-found]
+
+    _mem_re = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib)\s*$", re.IGNORECASE)
+    _unit_specs = {
+        "b": (1, "B"),
+        "kb": (1_000, "KB"),
+        "kib": (1_024, "KiB"),
+        "mb": (1_000_000, "MB"),
+        "mib": (1_048_576, "MiB"),
+        "gb": (1_000_000_000, "GB"),
+        "gib": (1_073_741_824, "GiB"),
+    }
+    _min_mem_bytes = 64 * 1_000_000
+    _max_mem_bytes = 2 * 1_073_741_824
+
+    def _sanitize_memory_limit(raw: str) -> str:
+        match = _mem_re.fullmatch(raw)
+        if match is None:
+            return "512MB"
+        amount = float(match.group(1))
+        scale, canonical_unit = _unit_specs[match.group(2).lower()]
+        total_bytes = amount * scale
+        if total_bytes < _min_mem_bytes or total_bytes > _max_mem_bytes:
+            return "512MB"
+        return f"{match.group(1)}{canonical_unit}"
 
     def build_duckdb_config(env: Mapping[str, str] | None = None) -> dict[str, str | int | bool]:
         """Build bounded, read-only-safe DuckDB config from environment."""
@@ -26,7 +51,7 @@ def _():
         except ValueError:
             threads = 2
         threads = max(1, min(threads, 4))
-        memory_limit = source.get("TIER0_DUCKDB_MEMORY_LIMIT", "").strip() or "512MB"
+        memory_limit = _sanitize_memory_limit(source.get("TIER0_DUCKDB_MEMORY_LIMIT", ""))
         raw_temp_dir = source.get("DUCKDB_TEMP_DIRECTORY", "").strip()
         temp_dir = Path(raw_temp_dir) if raw_temp_dir else Path.home() / ".cache" / "duckdb-tmp"
         temp_dir.mkdir(parents=True, exist_ok=True)

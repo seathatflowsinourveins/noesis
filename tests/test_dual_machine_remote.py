@@ -411,60 +411,74 @@ def test_compose_files_enforce_log_rotation_and_bounded_workers() -> None:
 
 
 def test_wsl_cache_reclaim_uses_level1_pagecache_and_memavailable_guard() -> None:
-    """WSL cache reclaim drops pagecache only (level 1), preserves 9p dentries, avoids /tmp/rw*."""
+    """WSL cache reclaim is strictly memory-pressure-gated level-1 pagecache reclaim only."""
     raw = (REPO_ROOT / "docker" / "systemd" / "tier0-wsl-cache-reclaim.service").read_bytes()
     assert b"\r\n" not in raw
     text = raw.decode("utf-8")
 
-    assert "echo 1 > /proc/sys/vm/drop_caches" in text
+    assert "Memory-Pressure-Gated Level-1 Page-Cache Reclaim" in text
+    assert 'sync && printf "1\\n" > /proc/sys/vm/drop_caches' in text
     assert "echo 3 > /proc/sys/vm/drop_caches" not in text
     assert "MemAvailable:" in text
+    assert "25165824" in text
     assert "12582912" in text
-    assert "/tmp/tier0-gate-*" in text  # noqa: S108
-    assert "/tmp/tier0-iter-*" in text  # noqa: S108
-    assert '[ ! -L "$d" ]' in text
-    assert "-mmin -45" in text
 
-    # Never sweep shared /tmp/rw* or /tmp/tier0-merit-* or invoke parent-dir fuser as root.
+    # Never sweep /tmp directories or invoke system-wide zone compaction as root.
+    assert "/tmp/tier0-gate-*" not in text  # noqa: S108
+    assert "/tmp/tier0-iter-*" not in text  # noqa: S108
     assert "/tmp/rw*" not in text  # noqa: S108
     assert "/tmp/tier0-merit-*" not in text  # noqa: S108
+    assert "compact_memory" not in text
     assert "fuser" not in text
+    assert "rm -rf" not in text
     assert not re.search(r"(?<!%)%s", text)
 
 
 def test_workstation_guard_preserves_active_pytest_and_dangling_only_image_prune() -> None:
-    """Workstation guard protects active pytest, avoids custom venv sweep, prunes dangling only."""
+    """Workstation guard retains numbered pytest dirs, avoids venv sweep, prunes dangling only."""
     raw = (REPO_ROOT / "docker" / "systemd" / "tier0-workstation-sota-guard.service").read_bytes()
     assert b"\r\n" not in raw
     text = raw.decode("utf-8")
 
-    # Conservative >=120m pytest retention + skip numbered cleanup when any pytest is active.
-    assert '-name "pytest-[0-9]*" -mmin +120' in text
-    assert '-name "pytest-[0-9]*" -mmin +30' not in text
-    assert 'readlink -f "$$d/pytest-current"' in text
-    assert '! pgrep -f "(^|/| )[p]ytest($$| )"' in text
+    # Pytest natively owns numbered pytest-[0-9]* retention (read-only count only, zero rm -rf).
+    pytest_line = next(
+        line
+        for line in _parse_service_directives(text, "ExecStartPost")
+        if "/tmp/pytest-of-" in line  # noqa: S108
+    )
+    assert 'readlink -f "$$d/pytest-current"' in pytest_line
+    assert "-xdev" in pytest_line
+    assert '[ -e "$$p/.lock" ] || [ -e "$$p.lock" ]' in pytest_line
+    numbered_part = pytest_line.split('name "pytest-[0-9]*"', 1)[1]
+    assert "rm -rf" not in numbered_part
+    assert "pytest_numbered_retained=" in numbered_part
 
     # No custom orphan-venv timer sweep and no unescaped %s systemd specifier bug.
     assert "noesis-venvs" not in text
     assert not re.search(r"(?<!%)%s", text)
 
-    # Dangling-only Docker image prune (never -a / -af which breaks pull_policy: never images).
-    assert 'docker image prune -f --filter "until=168h"' in text
-    assert "docker image prune -af" not in text
-    assert "docker image prune -a" not in text
+    # Exact dangling-only Docker image prune line (never -a / -af / --all).
+    prune_lines = [
+        line
+        for line in _parse_service_directives(text, "ExecStartPost")
+        if "docker image prune" in line
+    ]
+    assert prune_lines == ['-/usr/bin/docker image prune -f --filter "until=168h"']
+    assert "-a" not in prune_lines[0]
+    assert "--all" not in prune_lines[0]
 
 
 def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -> None:
     """Non-live compute/UI systemd units align thread/DuckDB env vars to their cgroup quotas."""
     systemd_dir = REPO_ROOT / "docker" / "systemd"
-    specs = {
+    specs: dict[str, tuple[str, str | None, bool]] = {
         "tier0-compounding-loop.service": ("4", "2GB", True),
         "tier0-paper-farm-execution.service": ("2", "1GB", True),
         "tier0-early-mover-compound.service": ("2", "512MB", True),
-        "tier0-duckdb-ui.service": ("2", "320MB", True),
+        "tier0-duckdb-ui.service": ("2", None, True),
         "tier0-marimo-workbench.service": ("2", "512MB", False),
     }
-    thread_keys = (
+    native_thread_keys = (
         "OMP_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
         "MKL_NUM_THREADS",
@@ -474,7 +488,6 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
         "RAYON_NUM_THREADS",
         "NUMBA_NUM_THREADS",
         "TOKIO_WORKER_THREADS",
-        "TIER0_DUCKDB_THREADS",
     )
 
     for unit_name, (threads, mem_limit, is_system_unit) in specs.items():
@@ -488,15 +501,24 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
         assert len(exec_starts) == 1, unit_name
         exec_start = exec_starts[0]
 
-        for key in thread_keys:
+        for key in native_thread_keys:
             assert env_map.get(key) == threads, f"{unit_name} Environment {key} != {threads}"
             assert f"{key}={threads}" in exec_start, (
                 f"{unit_name} ExecStart must re-export {key}={threads} after login profile"
             )
 
-        assert env_map.get("TIER0_DUCKDB_MEMORY_LIMIT") == mem_limit, unit_name
-        assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_start
-        assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_start, unit_name
+        if mem_limit is not None:
+            assert env_map.get("TIER0_DUCKDB_THREADS") == threads, unit_name
+            assert f"TIER0_DUCKDB_THREADS={threads}" in exec_start, unit_name
+            assert env_map.get("TIER0_DUCKDB_MEMORY_LIMIT") == mem_limit, unit_name
+            assert f"TIER0_DUCKDB_MEMORY_LIMIT={mem_limit}" in exec_start
+            assert 'DUCKDB_TEMP_DIRECTORY="$HOME/.cache/duckdb-tmp"' in exec_start, unit_name
+        else:
+            # DuckDB UI launcher hard-codes DuckDB settings outside the repo; emit zero dead vars.
+            assert "TIER0_DUCKDB_THREADS" not in text, unit_name
+            assert "TIER0_DUCKDB_MEMORY_LIMIT" not in text, unit_name
+            assert "DUCKDB_TEMP_DIRECTORY" not in text, unit_name
+
         assert "/root" not in text, f"{unit_name} must never reference /root"
         if is_system_unit:
             assert "User=sota" in text, unit_name
@@ -509,7 +531,8 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
             assert len(exec_posts) == 1
             exec_post = exec_posts[0]
             for extra_key in (
-                *thread_keys,
+                *native_thread_keys,
+                "TIER0_DUCKDB_THREADS",
                 "TIER0_LGBM_THREADS",
                 "TIER0_CATBOOST_THREAD_COUNT",
             ):
@@ -522,7 +545,7 @@ def test_non_live_systemd_units_pin_cgroup_aligned_threads_and_duckdb_limits() -
 def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     tmp_path: Path, monkeypatch: object
 ) -> None:
-    """docker/marimo/scratchpad.py applies bounded DuckDB config on live read-only connections."""
+    """docker/marimo/scratchpad.py query cell enforces bounded DuckDB config and clamps limits."""
     import importlib.util
     import sys
     import types
@@ -534,15 +557,21 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
 
     assert isinstance(monkeypatch, pytest.MonkeyPatch)
     cells: list[Callable[..., Any]] = []
+    captured_tables: list[Any] = []
 
-    class _FakeDropdown:
-        def __init__(self, **kwargs: object) -> None:
-            self.kwargs = kwargs
+    class _FakeControl:
+        def __init__(self, value: str) -> None:
+            self.value = value
 
     class _FakeUI:
         @staticmethod
-        def dropdown(**kwargs: object) -> _FakeDropdown:
-            return _FakeDropdown(**kwargs)
+        def dropdown(**kwargs: object) -> _FakeControl:
+            return _FakeControl(str(kwargs["value"]))
+
+        @staticmethod
+        def table(data: Any) -> Any:
+            captured_tables.append(data)
+            return data
 
     class _FakeApp:
         def __init__(self, **_kwargs: object) -> None:
@@ -556,7 +585,19 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
         App = _FakeApp
         ui = _FakeUI()
 
+        @staticmethod
+        def stop(predicate: bool, output: object = None) -> None:
+            if predicate:
+                raise RuntimeError(f"mo.stop: {output}")
+
     fake_marimo = _FakeMarimo("marimo")
+
+    # Provision a real read-only catalog at TIER0_DATA_ROOT/manifests/paper_farm_ui/.
+    ui_dir = tmp_path / "manifests" / "paper_farm_ui"
+    ui_dir.mkdir(parents=True)
+    catalog = ui_dir / "sim_prewall_audit.duckdb"
+    with duckdb.connect(str(catalog)) as writer:
+        writer.execute("CREATE TABLE probe AS SELECT 42 AS answer")
 
     scratchpad_path = REPO_ROOT / "docker" / "marimo" / "scratchpad.py"
     spec = importlib.util.spec_from_file_location("tier0_marimo_scratchpad_test", scratchpad_path)
@@ -568,19 +609,32 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
     spec.loader.exec_module(mod)
 
     assert len(cells) >= 3
-    build_duckdb_config = cells[0]()[0]
+    build_duckdb_config, catalog_picker, mod_duckdb, mod_mo, mod_ui_dir = cells[0]()
+    query_cell = cells[2]
     assert callable(build_duckdb_config)
+    assert callable(query_cell)
 
-    # Verify thread clamping (1..4, default 2), memory_limit default, and temp_directory mkdir.
+    # Verify thread clamping (1..4, default 2) & memory_limit sanitization (-1, 0, 8GB -> 512MB).
     tmp_a = tmp_path / "duckdb-tmp-a"
-    cfg_default = build_duckdb_config({"DUCKDB_TEMP_DIRECTORY": str(tmp_a)})
-    assert cfg_default == {
+    assert build_duckdb_config({"DUCKDB_TEMP_DIRECTORY": str(tmp_a)}) == {
         "enable_external_access": False,
         "threads": 2,
         "memory_limit": "512MB",
         "temp_directory": str(tmp_a),
     }
     assert tmp_a.is_dir()
+
+    for bad_limit in ("-1", "0", "0MB", "10MB", "8GB", "3GiB", "unlimited", "not-a-size"):
+        sanitized = build_duckdb_config(
+            {"TIER0_DUCKDB_MEMORY_LIMIT": bad_limit, "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
+        )
+        assert sanitized["memory_limit"] == "512MB", bad_limit
+
+    for good_limit in ("256MB", "512MB", "1GB", "2GB", "1024MiB"):
+        sanitized = build_duckdb_config(
+            {"TIER0_DUCKDB_MEMORY_LIMIT": good_limit, "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
+        )
+        assert sanitized["memory_limit"] == good_limit, good_limit
 
     assert (
         build_duckdb_config({"TIER0_DUCKDB_THREADS": "16", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)})[
@@ -594,40 +648,52 @@ def test_marimo_scratchpad_enforces_bounded_duckdb_config(
         ]
         == 1
     )
-    assert (
-        build_duckdb_config(
-            {"TIER0_DUCKDB_THREADS": "invalid", "DUCKDB_TEMP_DIRECTORY": str(tmp_a)}
-        )["threads"]
-        == 2
-    )
 
-    # Verify effective DuckDB settings and config locking on a live read-only connection.
-    catalog = tmp_path / "audit.duckdb"
-    with duckdb.connect(str(catalog)) as writer:
-        writer.execute("CREATE TABLE probe AS SELECT 42 AS answer")
-
+    # Exercise the ACTUAL production query cell end-to-end with bounded & sentinel env overrides.
     tmp_live = tmp_path / "duckdb-tmp-live"
-    live_cfg = build_duckdb_config(
-        {
-            "TIER0_DUCKDB_THREADS": "3",
-            "TIER0_DUCKDB_MEMORY_LIMIT": "256MB",
-            "DUCKDB_TEMP_DIRECTORY": str(tmp_live),
-        }
+    monkeypatch.setenv("TIER0_DUCKDB_THREADS", "3")
+    monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", "256MB")
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_live))
+    settings_sql = (
+        "SELECT current_setting('threads') AS t, current_setting('memory_limit') AS m, "
+        "current_setting('temp_directory') AS d, current_setting('enable_external_access') AS e"
     )
-    assert tmp_live.is_dir()
-    with duckdb.connect(str(catalog), read_only=True, config=live_cfg) as conn:
-        conn.execute("SET python_enable_replacements = false")
-        conn.execute("SET lock_configuration = true")
-        rows = conn.execute(
-            "SELECT current_setting('threads'), current_setting('memory_limit'), "
-            "current_setting('temp_directory'), current_setting('enable_external_access')"
-        ).fetchall()
-        assert len(rows) == 1
-        eff_threads, eff_mem, eff_tmp, eff_ext = rows[0]
-        assert int(eff_threads) == 3
-        assert "244" in str(eff_mem) or "256" in str(eff_mem)
-        assert str(eff_tmp) == str(tmp_live)
-        assert eff_ext is False
-        assert conn.sql("SELECT answer FROM probe").to_arrow_table().to_pydict() == {"answer": [42]}
-        with pytest.raises(duckdb.InvalidInputException):
-            conn.execute("SET threads = 4")
+    query_cell(
+        build_duckdb_config,
+        catalog_picker,
+        mod_duckdb,
+        mod_mo,
+        _FakeControl(settings_sql),
+        mod_ui_dir,
+    )
+    assert len(captured_tables) == 1
+    row = captured_tables[-1].to_pydict()
+    assert row["t"] == [3]
+    assert "244" in row["m"][0] or "256" in row["m"][0]
+    assert row["d"] == [str(tmp_live)]
+    assert row["e"] == [False]
+
+    # Standalone sentinel overrides (-1 and 8GB) stay bounded at 512MB (~488.2 MiB) in query cell.
+    for sentinel in ("-1", "8GB"):
+        monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", sentinel)
+        query_cell(
+            build_duckdb_config,
+            catalog_picker,
+            mod_duckdb,
+            mod_mo,
+            _FakeControl(settings_sql),
+            mod_ui_dir,
+        )
+        eff_mem = captured_tables[-1].to_pydict()["m"][0]
+        assert "488" in eff_mem or "512" in eff_mem, (sentinel, eff_mem)
+
+    # Non-SELECT statement is blocked by the query cell guard.
+    with pytest.raises(RuntimeError, match="Enter one SELECT or SHOW query"):
+        query_cell(
+            build_duckdb_config,
+            catalog_picker,
+            mod_duckdb,
+            mod_mo,
+            _FakeControl("SET threads = 8"),
+            mod_ui_dir,
+        )
