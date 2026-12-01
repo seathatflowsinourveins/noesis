@@ -7261,6 +7261,7 @@ class ExtremeMoverScanner:
             "grand_market_ranking": grand_market_ranking,
             "macro_regime": {
                 "regime": macro_regime,
+                "crash_detected": macro_regime == -1,
                 "raw_intraday_regime": raw_intraday_regime,
                 "regime_label": {-1: "CRASH", 0: "NEUTRAL", 1: "BULL"}[macro_regime],
                 "regime_substate": regime_substate,

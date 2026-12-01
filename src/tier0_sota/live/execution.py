@@ -1925,6 +1925,9 @@ class Guard:
         )
         if not (decision.should_reverse and decision.flatten_first):
             return False, decision, None
+        # A qualifying signal (including a scanner refresh) cannot reverse an unfilled order.
+        if Decimal(str(getattr(self.parent, "filled_qty", None) or "0")) <= 0:
+            return False, decision, None
 
         cand = self._arm_climax_reverse(req.current_price, req.session, now_utc=now_utc)
         if decision.route_type == "INVERSE_HEDGE_ETF":
@@ -8159,6 +8162,9 @@ def _restore_reverse_queue(
         with open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
             if ("paper_entry_decisions",) not in db.execute("SHOW TABLES").fetchall():
                 continue
+            columns = db.execute("PRAGMA table_info('paper_entry_decisions')").fetchall()
+            if not any(col[1] == "reverse_queue_state" for col in columns):
+                continue  # Legacy ledger: there was no durable queue to restore.
             rows = db.execute(
                 "SELECT client_order_id,symbol,side,close_cause,reverse_queue_state "
                 "FROM paper_entry_decisions WHERE closed_at IS NOT NULL "
@@ -8453,9 +8459,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             else "",
             paper_only=not is_live_lane,
             live_execution_enabled=prev_guard.lane.live_execution_enabled is True,
-            journal_account=prev_guard.lane.account
-            if raw_cand.get("reconcile_reverse_decision") is not None
-            else None,
+            journal_account=prev_guard.lane.account if reconcile_rev_meta is not None else None,
             flatten_first=True,
             entry_authority=(
                 "OPERATOR_CONFIRMED"
@@ -8597,6 +8601,8 @@ def admit_pending_reverse_on_tick(
     except ValueError:
         enq_age = PENDING_REVERSE_TTL_SECS + 1.0
     if enq_age < 0 or enq_age > PENDING_REVERSE_TTL_SECS:
+        if pending_rev.journal_account is not None:
+            _write_reverse_queue(farm.lanes[pending_rev.journal_account], pending_rev, clear=True)
         pending_reverses.pop(sym, None)
         return False, "PENDING_REVERSE_EXPIRED"
 
@@ -11312,19 +11318,22 @@ def run_execution(
             guard = guards[sym]
             now_et_dt = datetime.now(UTC) + timedelta(microseconds=clock_offset_ns // 1000)
             unprot_cnt = int(coverage_summary.get("unprotected_shares_count", 0))
-            if drive_guard_price(
+            tick_accepted = drive_guard_price(
                 guard,
                 Decimal(str(trade.price)),
                 session,
                 trade_ts=trade.timestamp,
                 now_utc=now_et_dt,
                 unprotected_shares_count=unprot_cnt,
-            ):
+            )
+            if tick_accepted:
                 stamp = _as_utc(trade.timestamp)
                 if stamp is not None:
                     last_feed_trade[feed] = max(stamp, last_feed_trade.get(feed, stamp))
             if (
-                not guard.triggered
+                tick_accepted
+                and Decimal(str(getattr(guard.parent, "filled_qty", None) or "0")) > Decimal("0")
+                and not guard.triggered
                 and not guard.reverse_flatten
                 and guard.reverse_candidate is None
                 and not guard.lifecycle_closed

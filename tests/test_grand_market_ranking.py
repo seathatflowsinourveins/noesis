@@ -11,9 +11,10 @@ from typing import Any
 
 import polars as pl
 import pytest
+from tests.alpaca_sim import FaultInjectingAlpacaSim
 
 from tier0_sota import discovery as disc
-from tier0_sota.live import scanner
+from tier0_sota.live import paper_farm, runner, scanner
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -613,6 +614,24 @@ def test_scanner_scan_emits_and_embeds_grand_market_ranking(
     assert gmr["risk_kernel_sha256"] == EXPECTED_RISK_SHA256
     assert gmr["summary"]["primary_focus_symbol"] == "NVDA"
     assert json.loads(grand_file.read_text(encoding="utf-8")) == gmr
+
+    # Consume the scan as written: neither the rank nor its macro evidence is patched in.
+    rows = paper_farm._paper_scanner_rows(doc, {})
+    assert rows["NVDA"]["grand_rank"] == 1
+    assert rows["NVDA"]["crash_detected"] is False
+    clients = {
+        acct: FaultInjectingAlpacaSim(start=now_utc) for acct in paper_farm.ALPACA_LANE_PROFILES
+    }
+    farm = paper_farm.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    runner.refresh_accounts(farm, now_utc, "RTH", publish=False)
+    plan = farm.route_situations(
+        rows["NVDA"],
+        rows,
+        macro_regime=doc["macro_regime"]["regime"],
+        session=rows["NVDA"]["session"],
+        market_indicator_mtf_sync=doc["market_indicator_mtf_sync"],
+    )
+    assert isinstance(plan, paper_farm.PaperLaneEntryPlan)
 
 
 def test_load_grand_reversal_playback_thresholds_pit_guard(tmp_path: pathlib.Path) -> None:

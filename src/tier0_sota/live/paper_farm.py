@@ -7039,8 +7039,23 @@ class PaperFarmCoordinator:
                 potential_cat or setup_arch or (item_cf.archetype_hint if item_cf else "") or ""
             )
         merged_row = dict(item) | dict(market_rows.get(target) or {})
+        quality_row = merged_row
+        # An ADR-0040 rank may carry its measured 20-day dollar volume only in playback.
+        # Use that observation for the paper quality tier, never over a current volume.
+        hist = merged_row.get("historical_context")
+        if (
+            raw is not None
+            and opportunity is not None
+            and target == source
+            and isinstance(hist, Mapping)
+            and hist.get("prewall_cutoff_date") == conviction.PREWALL_CUTOFF_ISO
+            and _effective_liquidity_dollar_vol(merged_row) is None
+        ):
+            playback_dvol = _opt_dec(hist.get("dollar_vol_20d_usd"))
+            if playback_dvol is not None and playback_dvol >= _DEC_ZERO:
+                quality_row = merged_row | {"dollar_vol_20d_usd": playback_dvol}
         decisive = evaluate_mtf_decisive_entry(
-            merged_row,
+            quality_row,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
             side=side,
@@ -7060,14 +7075,12 @@ class PaperFarmCoordinator:
             session=session,
             macro_regime=macro_regime,
         )
-        if grand_opportunity is None and any(
-            key in merged_row
-            for key in (
-                "grand_rank",
-                "playback_scarcity",
-                "volume_breakpoint",
-                "opportunity_confidence",
+        if grand_opportunity is None and (
+            any(
+                key in merged_row
+                for key in ("grand_rank", "playback_scarcity", "volume_breakpoint")
             )
+            or isinstance(merged_row.get("opportunity_confidence"), Mapping)
         ):
             return None  # A rank missing its evidence cannot fall back to legacy sizing.
         # The supervisor enriches rows from the live MTF buffer with enforce_prewall=False. That

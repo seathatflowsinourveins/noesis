@@ -1048,24 +1048,9 @@ def test_nvda_premarket_to_rth_pyramid_climax_reconcile_auto_reverse_lossless_ex
     assert cov_flat["unprotected_shares_count"] == 0
 
 
-def test_reverse_restart_after_exit_and_during_inflight_order(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
-    clients = {
-        acct: FaultInjectingAlpacaSim(start=now, auto_fill=False)
-        for acct in pf.ALPACA_LANE_PROFILES
-    }
-    for client in clients.values():
-        client.set_asset("NVDA", shortable=True, marginable=True)
-        client.set_price("NVDA", "144")
-    sim = clients["ALPACA_PA1"]
-    sim.open_position("NVDA", 10, "140")
-    _write_clean_tca_manifest(tmp_path)
-    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
-    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=now)
-    req = conv.ExtremeVolumeReconcileInput.model_validate(
+@pytest.fixture
+def decisive_climax_request() -> conv.ExtremeVolumeReconcileInput:
+    return conv.ExtremeVolumeReconcileInput.model_validate(
         {
             "symbol": "NVDA",
             "position_side": "LONG",
@@ -1087,7 +1072,64 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
             "etb_available": True,
         }
     )
-    armed, _, _ = guard.maybe_trigger_extreme_volume_reconcile_reverse(req, now_utc=now)
+
+
+def test_unfilled_parent_never_journals_a_climax_reverse(
+    tmp_path: pathlib.Path, decisive_climax_request: conv.ExtremeVolumeReconcileInput
+) -> None:
+    clients = {acct: FaultInjectingAlpacaSim(auto_fill=False) for acct in pf.ALPACA_LANE_PROFILES}
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    lane = farm.lanes["ALPACA_PA1"]
+    guard = execution.Guard(
+        lane=lane,
+        client_id="unfilled-entry",
+        symbol="NVDA",
+        side="LONG",
+        initial=Decimal("137.20"),
+        stop=Decimal("137.20"),
+        natr=Decimal("0.015"),
+        entered_session="RTH",
+        triggered=False,
+        parent=SimpleNamespace(filled_qty="0"),
+        child=None,
+    )
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id) VALUES (?)", [guard.client_id]
+        )
+    armed, decision, candidate = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        decisive_climax_request
+    )
+    assert decision.should_reverse  # Market evidence qualifies; broker fill does not.
+    assert not armed and candidate is None and not guard.reverse_flatten
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute("SELECT reverse_queue_state FROM paper_entry_decisions").fetchall() == [
+            (None,)
+        ]
+
+
+def test_reverse_restart_after_exit_and_during_inflight_order(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    decisive_climax_request: conv.ExtremeVolumeReconcileInput,
+) -> None:
+    now = datetime(2026, 11, 30, 16, 0, tzinfo=UTC)
+    clients = {
+        acct: FaultInjectingAlpacaSim(start=now, auto_fill=False)
+        for acct in pf.ALPACA_LANE_PROFILES
+    }
+    for client in clients.values():
+        client.set_asset("NVDA", shortable=True, marginable=True)
+        client.set_price("NVDA", "144")
+    sim = clients["ALPACA_PA1"]
+    sim.open_position("NVDA", 10, "140")
+    _write_clean_tca_manifest(tmp_path)
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=clients)
+    (guard,) = execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH", now_utc=now)
+    armed, _, _ = guard.maybe_trigger_extreme_volume_reconcile_reverse(
+        decisive_climax_request, now_utc=now
+    )
     assert armed
     # Broker finishes flattening before the process can enqueue the opposite leg.
     for order in sim.inspect_orders("open", "NVDA"):
