@@ -904,10 +904,13 @@ def test_retained_lifecycle_exits_and_readopts_with_unique_ids(tmp_path, session
 # harness's own stop; "raw" is main's cold restore of the row itself (an `adopted-` row). Prices
 # are for LONG; SHORT mirrors them about the entry. Without the feedback policy, main's own
 # re-adoption arms on the 0.8% rise and the giveback triggers: that is main's outcome too.
-# The 12 scanner cold-restore rows are keyed "raw" against main NEVER RESTARTED on the same row:
-# the guard main itself builds from the resolvable `scanner-parent` parent at the row's stop,
-# kept in memory through the same prints with no restore. Main restarted adopts that row fresh
-# instead (its parent lookup 404s), and so does one warm reconcile pass of a running main.
+# The 12 scanner cold-restore rows are keyed "raw". Main restarted on the same row gives "raw"
+# only when the `scanner-parent` order resolves: main then rebuilds the guard from the row, and
+# equals the branch on all 12 rows. Here the parent lookup 404s, and main restarted adopts the
+# row fresh, as one warm reconcile pass of a running main does: all 12 rows differ at build, and
+# on the "through" rows the branch exits where main holds. On the giveback rows without the
+# policy both trigger, main by replacing its resting stop (the share stays held in the sim) and
+# the branch by an exit order.
 _CARRY_ROWS = {
     "scanner": ("scanner-parent", SCANNER, "OPERATOR_CONFIRMED"),
     "alias": ("adopted-prior", "ADOPTED_EXTERNAL_POSITION", "OWNER_ADOPTED"),
@@ -984,10 +987,11 @@ def test_journal_carry_probe_matches_main(tmp_path, side, kind, path, dip, polic
         guards = execution.restore_guards(farm, positions)
         execution.adopt_unmanaged_broker_positions(farm, guards, positions=positions, session="RTH")
         guard = guards["NVDA"]
-    # A cold restore rebuilds from the row only when it keeps the row's id; main's keeps the id
-    # of an `adopted-` row and adopts a scanner row afresh. The branch keeps a scanner row's id:
-    # its yardstick is main never restarted (the guard main builds from that row, kept in memory
-    # through the same prints), which measured "raw" on all 12 rows; see the block above.
+    # A cold restore rebuilds from the row only when it keeps the row's id. Main keeps the id of
+    # an `adopted-` row, and of a scanner row only when its parent order resolves; this input's
+    # parent lookup 404s, so main adopts the scanner row afresh. The branch keeps the scanner
+    # row's id either way: its "raw" rows equal main restarted with a resolvable parent, not main
+    # restarted on this input; see the block above.
     family = "raw" if path == "cold_restore" and guard.client_id == cid else "fresh"
     built = (guard.stop, guard.initial, int(guard.lock_tier), bool(guard.fast_sell_armed))
     risen = None
