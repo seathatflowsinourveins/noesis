@@ -99,7 +99,9 @@
     "cli_verification_commands": [
       "orca status --json",
       "orca vm env doctor --json",
-      "orca skills list"
+      "orca skills list",
+      "orca agent installed --json",
+      "orca agent hooks status --json"
     ]
   },
   "agent_roles": [
@@ -842,7 +844,8 @@
       "codex": {
         "model": "gpt-6.2-astra",
         "effort": "xhigh",
-        "service_tier": "priority/ultrafast",
+        "service_tier": "default",
+        "speed_opt_in": "per invocation",
         "framework": "oh-my-codex@0.22.29"
       },
       "opencode": {

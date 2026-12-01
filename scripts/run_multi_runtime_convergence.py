@@ -46,9 +46,11 @@ from scripts.orca_account_failover import (  # noqa: E402
 )
 from scripts.sync_manifest import (  # noqa: E402
     EXPECTED_RISK_SHA256,
+    _parse_orca_yaml,
     _verify_codex_project_config,
     _verify_mcp_config_parity,
     _verify_runtime_worker_parity,
+    codex_normal_speed_default,
     render_generated_runtime_agent_files,
 )
 
@@ -116,13 +118,6 @@ REQUIRED_LIFECYCLE_RECIPES: tuple[str, ...] = (
     "stack-submit",
     "pr-review-full",
     "orca-fleet-status",
-    "orca-spawn",
-    "orca-pr-link",
-    "orca-run-create",
-    "orca-worker-start",
-    "codex-ultrafast",
-    "codex-parallel-ultrafast",
-    "orca-codex-parallel",
     "sota-frameworks-audit",
 )
 REQUIRED_CORE_SKILLS: tuple[str, ...] = (
@@ -676,20 +671,15 @@ def run_repo_parity_audit(
     ]
     recipes_ok = len(missing_recipes) == 0
 
-    orca_yaml_path = repo_root / "orca.yaml"
-    orca_txt = orca_yaml_path.read_text(encoding="utf-8") if orca_yaml_path.is_file() else ""
-    orca_yaml_ok = (
-        "setupAgentStartupPolicy: wait-for-setup" in orca_txt
-        and "scripts/bootstrap_env.sh" in orca_txt
-        and "scripts/archive_worktree_env.sh" in orca_txt
-    )
+    try:
+        _parse_orca_yaml(repo_root)
+    except (ValueError, OSError) as exc:
+        orca_yaml_ok = False
+        errors.append(f"orca_worktree_setup_invalid:{exc}")
+    else:
+        orca_yaml_ok = True
 
-    codex_features = codex_cfg.get("features")
-    codex_ultrafast_ok = (
-        codex_cfg.get("service_tier") == "ultrafast"
-        and isinstance(codex_features, Mapping)
-        and codex_features.get("ultrafast_mode") is True
-    )
+    normal_speed_ok = codex_normal_speed_default(codex_cfg)
     missing_core_skills = [
         skill
         for skill in REQUIRED_CORE_SKILLS
@@ -698,7 +688,7 @@ def run_repo_parity_audit(
     core_skills_ok = len(missing_core_skills) == 0
 
     gov_lifecycle_ok = (
-        ruleset_ok and recipes_ok and orca_yaml_ok and codex_ultrafast_ok and core_skills_ok
+        ruleset_ok and recipes_ok and orca_yaml_ok and normal_speed_ok and core_skills_ok
     )
     checks["github_governance_and_cli_lifecycle"] = {
         "ok": gov_lifecycle_ok,
@@ -707,7 +697,7 @@ def run_repo_parity_audit(
         "recipes_ok": recipes_ok,
         "missing_recipes": missing_recipes,
         "orca_yaml_ok": orca_yaml_ok,
-        "codex_ultrafast_ok": codex_ultrafast_ok,
+        "codex_normal_speed_ok": normal_speed_ok,
         "core_skills_ok": core_skills_ok,
         "missing_core_skills": missing_core_skills,
     }
@@ -715,7 +705,7 @@ def run_repo_parity_audit(
         errors.append(
             f"github_governance_or_cli_lifecycle_failed:"
             f"ruleset={ruleset_errors},missing_recipes={missing_recipes},orca_yaml={orca_yaml_ok},"
-            f"codex_ultrafast={codex_ultrafast_ok},missing_core_skills={missing_core_skills}"
+            f"codex_normal_speed={normal_speed_ok},missing_core_skills={missing_core_skills}"
         )
 
     return {

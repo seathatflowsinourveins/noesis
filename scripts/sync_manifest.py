@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
@@ -1564,14 +1565,21 @@ def _parse_orca_yaml(repo_root: Path) -> dict[str, str]:
     orca_path = repo_root / "orca.yaml"
     if not orca_path.is_file():
         raise ValueError("Missing orca.yaml")
-    text = orca_path.read_text(encoding="utf-8")
-    policy_match = re.search(r"(?m)^setupAgentStartupPolicy:\s*(\S+)", text)
-    setup_match = re.search(r"(?m)^\s+setup:\s*(.+?)\s*$", text)
-    archive_match = re.search(r"(?m)^\s+archive:\s*(.+?)\s*$", text)
+    try:
+        config = yaml.safe_load(orca_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid orca.yaml: {exc}") from exc
+    if not isinstance(config, dict) or config.get("setupAgentStartupPolicy") != "wait-for-setup":
+        raise ValueError("orca.yaml must wait for setup before starting the agent")
+    scripts = config.get("scripts")
+    if not isinstance(scripts, dict) or scripts.get("setup") != "bash scripts/bootstrap_env.sh":
+        raise ValueError("orca.yaml scripts.setup must run the worktree bootstrap")
+    if scripts.get("archive") != "bash scripts/archive_worktree_env.sh":
+        raise ValueError("orca.yaml scripts.archive must run the worktree archive script")
     return {
-        "setup_agent_startup_policy": policy_match.group(1) if policy_match else "",
-        "setup_script": setup_match.group(1).strip() if setup_match else "",
-        "archive_script": archive_match.group(1).strip() if archive_match else "",
+        "setup_agent_startup_policy": config["setupAgentStartupPolicy"],
+        "setup_script": scripts["setup"],
+        "archive_script": scripts["archive"],
     }
 
 
@@ -2057,25 +2065,34 @@ def _verify_mcp_config_parity(
     return parity_names
 
 
+def codex_normal_speed_default(config: Mapping[str, Any]) -> bool:
+    """Both speed controls are independent and enabled by default upstream."""
+    features = config.get("features")
+    return (
+        config.get("service_tier") == "default"
+        and isinstance(features, Mapping)
+        and features.get("fast_mode") is False
+        and features.get("ultrafast_mode") is False
+    )
+
+
 def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
-    """Verify ADR-0033 Step 1: sandbox_mode, ultrafast tier, omitted hooks, MCP disabled_tools."""
+    """Verify ADR-0033 Step 1: sandbox_mode, standard tier, omitted hooks, MCP disabled_tools."""
     if codex_cfg.get("sandbox_mode") != "workspace-write":
         raise ValueError(
             ".codex/config.toml must set top-level sandbox_mode='workspace-write' "
             f"(got {codex_cfg.get('sandbox_mode')!r})"
         )
-    if codex_cfg.get("service_tier") != "ultrafast":
+    if not codex_normal_speed_default(codex_cfg):
         raise ValueError(
-            ".codex/config.toml must set top-level service_tier='ultrafast' "
-            f"(got {codex_cfg.get('service_tier')!r}, ADR-0033)"
+            ".codex/config.toml must use service_tier='default' with fast_mode=false "
+            "and ultrafast_mode=false (ADR-0033)"
         )
     features = codex_cfg.get("features")
     if isinstance(features, dict) and "hooks" in features:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
-    if not isinstance(features, dict) or features.get("ultrafast_mode") is not True:
-        raise ValueError(".codex/config.toml must set [features].ultrafast_mode=true (ADR-0033)")
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
@@ -2704,6 +2721,8 @@ def build_llm_harness_manifest(
                 "orca status --json",
                 "orca vm env doctor --json",
                 "orca skills list",
+                "orca agent installed --json",
+                "orca agent hooks status --json",
             ],
         },
         "agent_roles": agent_roles,
@@ -2926,7 +2945,8 @@ def build_llm_harness_manifest(
                 "codex": {
                     "model": "gpt-6.2-astra",
                     "effort": "xhigh",
-                    "service_tier": "priority/ultrafast",
+                    "service_tier": codex_cfg["service_tier"],
+                    "speed_opt_in": "per invocation",
                     "framework": "oh-my-codex@0.22.29",
                 },
                 "opencode": {
