@@ -42,6 +42,7 @@ from alpaca.trading.requests import (
 )
 
 from tier0_sota import conviction, discovery, engine, risk
+from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner
 from tier0_sota.live.compounding_feedback import (
@@ -1439,6 +1440,9 @@ class Guard:
     entry_authority: EntryAuthority = "AUTONOMOUS"
     early_stage_opportunity: bool = False
     mtf_sync_state: str | None = None
+    catalyst_trailing_mult: Decimal | None = None
+    catalyst_event_ids: tuple[str, ...] = ()
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None
     lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
     early_second_stage: str | None = None
     mtf_sync_score: Decimal | None = None
@@ -1449,6 +1453,25 @@ class Guard:
             if self.lane.environment != "PAPER":
                 raise PermissionError("Refused paper assignment on a live guard")
             self.archetype = self.strategy_assignment.archetype or self.archetype
+            if (
+                self.catalyst_factor is None
+                and self.strategy_assignment.catalyst_factor is not None
+            ):
+                self.catalyst_factor = self.strategy_assignment.catalyst_factor
+            if self.catalyst_trailing_mult is None:
+                self.catalyst_trailing_mult = (
+                    self.strategy_assignment.catalyst_trailing_mult
+                    if self.strategy_assignment.catalyst_trailing_mult is not None
+                    else (
+                        self.catalyst_factor.trailing_tightness_mult
+                        if self.catalyst_factor is not None
+                        else None
+                    )
+                )
+            if not self.catalyst_event_ids:
+                self.catalyst_event_ids = self.strategy_assignment.catalyst_event_ids or (
+                    self.catalyst_factor.active_event_ids if self.catalyst_factor else ()
+                )
             if (
                 self.auto_leverage_decision is None
                 and self.strategy_assignment.opportunity_leverage is not None
@@ -1610,6 +1633,7 @@ class Guard:
             spread_bps=self.spread_bps,
             archetype=self.archetype,
             venue_profile=self.lane.venue_profile,
+            catalyst_trailing_mult=self.catalyst_trailing_mult,
         )
 
     def _effective_non_noise_min_trail_pct(
@@ -2185,6 +2209,23 @@ class Guard:
                 else None
             ),
             "early_stage_opportunity": bool(self.early_stage_opportunity),
+            "catalyst_factor_applied": bool(
+                (self.strategy_assignment and self.strategy_assignment.catalyst_factor_applied)
+                or self.catalyst_trailing_mult is not None
+                or bool(self.catalyst_event_ids)
+            ),
+            "catalyst_event_ids": list(self.catalyst_event_ids),
+            "catalyst_leverage_cap": (
+                float(self.strategy_assignment.catalyst_leverage_cap)
+                if self.strategy_assignment
+                and self.strategy_assignment.catalyst_leverage_cap is not None
+                else None
+            ),
+            "catalyst_trailing_mult": (
+                float(self.catalyst_trailing_mult)
+                if self.catalyst_trailing_mult is not None
+                else None
+            ),
             "adverse_below_entry_cut": bool(self.adverse_below_entry_cut),
             "adverse_below_entry_ticks": int(self.adverse_below_entry_ticks),
             "adverse_cut_trigger_px": (
@@ -2493,6 +2534,7 @@ class Guard:
                 natr_pct=self.natr,
                 profile=profile,
                 breakeven_trigger_override=eff_be_trigger,
+                catalyst_trailing_mult=self.catalyst_trailing_mult,
             )
             desired = self.stop
             if behind(prog_stop, price):
@@ -4690,6 +4732,37 @@ def _sync_guard_pyramid_metadata(
             continue
         if dec.is_finite() and (dec > Decimal("0") if positive_only else dec >= Decimal("0")):
             setattr(guard, attr_name, dec)
+    row_cf = getattr(sig, "catalyst_factor", None) if sig is not None else None
+    if row_cf is None:
+        row_cf = row_meta.get("catalyst_factor")
+    if row_cf is not None:
+        if isinstance(row_cf, Mapping):
+            row_cf = PrePlannedCatalystFactorV1.model_validate(row_cf)
+        if not isinstance(row_cf, PrePlannedCatalystFactorV1):
+            raise TypeError(
+                "Expected PrePlannedCatalystFactorV1 for catalyst_factor, "
+                f"got {type(row_cf).__name__}"
+            )
+        allowed_symbols = {guard.symbol.strip().upper(), "*"}
+        if guard.strategy_assignment is not None and guard.strategy_assignment.source_symbol:
+            allowed_symbols.add(guard.strategy_assignment.source_symbol.strip().upper())
+        if row_cf.symbol not in allowed_symbols:
+            raise ValueError(
+                f"Catalyst factor symbol {row_cf.symbol!r} does not match guard symbol "
+                f"{guard.symbol!r}"
+            )
+        if not row_cf.prewall_enforced:
+            raise ValueError(f"Catalyst factor for {guard.symbol!r} requires prewall_enforced=True")
+        assert_catalyst_pit_safe(
+            known_at_ns=row_cf.known_at_ns,
+            as_of_ns=row_cf.as_of_ns,
+            prewall_enforced=row_cf.prewall_enforced,
+            context=f"_sync_guard_pyramid_metadata:{guard.symbol}",
+        )
+        guard.catalyst_factor = row_cf
+        guard.catalyst_trailing_mult = row_cf.trailing_tightness_mult
+        if row_cf.active_event_ids and not guard.catalyst_event_ids:
+            guard.catalyst_event_ids = row_cf.active_event_ids
 
 
 def _macro_stress_vix(macro_doc: Mapping[str, Any] | None) -> Decimal | None:
@@ -5546,10 +5619,27 @@ def reconcile_eod_regt_trims(
         if not pos_contexts:
             continue
 
+        cat_factors_by_sym: dict[str, PrePlannedCatalystFactorV1] = {}
+        for ctx in pos_contexts:
+            g = ctx["guard"]
+            g_sym = str(ctx["sym"]).strip().upper()
+            g_cf = getattr(g, "catalyst_factor", None)
+            if g_cf is None and getattr(g, "strategy_assignment", None) is not None:
+                g_cf = getattr(g.strategy_assignment, "catalyst_factor", None)
+            if isinstance(g_cf, PrePlannedCatalystFactorV1):
+                if g_cf.symbol in (g_sym, "*"):
+                    cat_factors_by_sym[g_sym] = g_cf
+                elif (
+                    getattr(g, "strategy_assignment", None) is not None
+                    and g.strategy_assignment.source_symbol
+                    and g_cf.symbol == g.strategy_assignment.source_symbol.strip().upper()
+                ):
+                    cat_factors_by_sym[g_sym] = g_cf.model_copy(update={"symbol": g_sym})
         trim_plans = conviction.plan_account_eod_regt_trims(
             positions=account_inputs,
             snapshot=lane.margin_snapshot,
             minute_of_day_et=et_minute,
+            catalyst_factors=cat_factors_by_sym or None,
         )
 
         for ctx in pos_contexts:
@@ -6349,6 +6439,15 @@ def execute_house_money_pyramid_tranche(
         except (APIError, OSError) as exc:
             return _blocked(f"ASSET_UNREADABLE_HTTP_{getattr(exc, 'status_code', 'IO')}")
 
+    sa = guard.strategy_assignment
+    g_cf = guard.catalyst_factor
+    if g_cf is None and sa is not None:
+        g_cf = sa.catalyst_factor
+    if isinstance(g_cf, PrePlannedCatalystFactorV1) and g_cf.symbol not in (sym, "*"):
+        if sa is not None and sa.source_symbol and g_cf.symbol == sa.source_symbol.strip().upper():
+            g_cf = g_cf.model_copy(update={"symbol": sym})
+        else:
+            g_cf = None
     fuse_start_eq = getattr(lane.breaker, "start_equity", None) or lane.start_equity
     pyramid_req = conviction.HouseMoneyPyramidInput(
         symbol=sym,
@@ -6373,6 +6472,7 @@ def execute_house_money_pyramid_tranche(
         spread_bps=eff_spread,
         minute_of_day_et=minute_et,
         is_leveraged_or_inverse=asset_policy.is_leveraged_or_inverse,
+        catalyst_factor=g_cf,
     )
     plan = conviction.evaluate_house_money_pyramid_tranche(
         pyramid_req,
@@ -7157,6 +7257,20 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         guard.target_vol_annual = prev.target_vol_annual
     if prev.spread_bps != Decimal("5") and guard.spread_bps == Decimal("5"):
         guard.spread_bps = prev.spread_bps
+    if guard.catalyst_factor is None and prev.catalyst_factor is not None:
+        guard.catalyst_factor = prev.catalyst_factor
+    if guard.catalyst_trailing_mult is None and prev.catalyst_trailing_mult is not None:
+        guard.catalyst_trailing_mult = prev.catalyst_trailing_mult
+        if guard.strategy_assignment is None:
+            ref_px = guard._reference_entry_price() or guard.initial
+            if ref_px > Decimal("0"):
+                guard.non_noise_min_trail_pct = guard._effective_non_noise_min_trail_pct(
+                    guard.entered_session,
+                    ref_px,
+                    guard._trail_spec(guard.entered_session, ref_px),
+                )
+    if not guard.catalyst_event_ids and prev.catalyst_event_ids:
+        guard.catalyst_event_ids = prev.catalyst_event_ids
     guard.protection_fault_code = prev.protection_fault_code
     guard.protection_fault_count = int(prev.protection_fault_count)
     guard.exit_refusal_count = int(prev.exit_refusal_count)

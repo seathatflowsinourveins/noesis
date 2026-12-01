@@ -6799,12 +6799,13 @@ def test_wave12_live_dynamic_confidence_sizing_defaults_false_and_enforces_bound
     assert full_res["admitted"] is False
     assert "LIVE_PORTFOLIO_NOTIONAL_CAP_REACHED" in full_res["disarm_reasons"]
 
-    # 5. Live supervisor systemd unit keeps LIVE_EXECUTION_ENABLED=false & appends opt-in env.
+    # 5. Live supervisor systemd unit keeps LIVE_EXECUTION_ENABLED=false. During the live E2E
+    #    stage confidence-scaled sizing stays off, so scanner entries take the 1-share micro path.
     unit = (
         Path(__file__).resolve().parents[1] / "docker" / "systemd" / "tier0-live-supervisor.service"
     ).read_text(encoding="utf-8")
     assert "LIVE_EXECUTION_ENABLED=false" in unit
-    assert "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=true" in unit
+    assert "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED=false" in unit
     assert "TIER0_LIVE_MAX_PORTFOLIO_NOTIONAL_PCT=0.60" in unit
 
 

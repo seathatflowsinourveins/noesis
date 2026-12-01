@@ -28,6 +28,11 @@ import duckdb
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback without POSIX fcntl
+    fcntl = None  # type: ignore[assignment]
+
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 EXPECTED_RISK_SHA256: Final[str] = (
     "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -36,6 +41,8 @@ BACKTEST_RUN_MANIFEST_SCHEMA: Final[str] = "tier0.backtest_run_manifest.v1"
 PROVENANCE_BUNDLE_SCHEMA: Final[str] = "tier0.provenance_bundle.v1"
 CATALOG_SNAPSHOT_SCHEMA: Final[str] = "tier0.nautilus_catalog_snapshot.v1"
 DUCKLAKE_SNAPSHOT_SCHEMA: Final[str] = "tier0.ducklake_snapshot_ledger.v1"
+CATALYST_PROVENANCE_SCHEMA: Final[str] = "tier0.catalyst_schedule_provenance.v1"
+FINOS_CATALYST_SCHEDULE_SCHEMA: Final[str] = "tier0.finos-catalyst-schedule.v1"
 CANONICAL_DOSSIERS_DIRNAME: Final[str] = "dossiers"
 DEFAULT_TRIAL_LEDGER_FILENAME: Final[str] = "prewall_trial_ledger.jsonl"
 
@@ -435,6 +442,7 @@ def read_trial_ledger_cumulative_k(ledger_path: Path, floor_k: int = 0) -> int:
     k_freeze = 0
     k_counted_sum = 0
     k_post_freeze = 0
+    k_max_after = 0
     for line in ledger_path.read_text(encoding="utf-8").splitlines():
         txt = line.strip()
         if not txt:
@@ -447,12 +455,14 @@ def read_trial_ledger_cumulative_k(ledger_path: Path, floor_k: int = 0) -> int:
             continue
         if rec.get("K_counted_at_freeze") is not None:
             k_freeze = max(k_freeze, int(rec["K_counted_at_freeze"]))
+        if rec.get("cumulative_K_after") is not None:
+            k_max_after = max(k_max_after, int(rec["cumulative_K_after"]))
         if rec.get("counted_in_K") is True:
             ev = int(rec.get("trials_evaluated") or rec.get("n_trials_added") or 0)
             k_counted_sum += ev
             if rec.get("is_trial") is True:
                 k_post_freeze += ev
-    return max(int(floor_k), k_counted_sum, k_freeze + k_post_freeze)
+    return max(int(floor_k), k_counted_sum, k_freeze + k_post_freeze, k_max_after)
 
 
 def append_trial_ledger_entry(
@@ -491,33 +501,43 @@ def append_trial_ledger_entry(
     else:
         overall_verdict = None
 
-    record: dict[str, Any] = {
-        "row_type": "TRIAL",
-        "study_id": study_id,
-        "hypothesis_id": hypothesis_id,
-        "compounding_run_id": compounding_run_id,
-        "is_trial": True,
-        "counted_in_K": True,
-        "registered_hypothesis": bool(registered_hypothesis),
-        "objective_kind": objective_kind,
-        "trials_evaluated": added,
-        "prior_cumulative_K": prior_int,
-        "cumulative_K_after": prior_int + added,
-        "headline_arm": headline_arm,
-        "prereg_path": str(prereg_path) if prereg_path is not None else None,
-        "prereg_sha256": prereg_sha256,
-        "risk_kernel_sha256": compute_risk_kernel_sha256(),
-        "prewall_cutoff_iso": prewall_cutoff_iso,
-        "mlflow_run_id": mlflow_run_id,
-        "verdict": overall_verdict,
-        "per_leg_verdict": per_leg,
-        "recorded_at_utc": datetime.now(UTC).isoformat(),
-    }
-    if extra:
-        for k, v in extra.items():
-            record.setdefault(str(k), v)
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+    with ledger_path.open("a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            current_k = read_trial_ledger_cumulative_k(ledger_path, floor_k=prior_int)
+            effective_prior = max(prior_int, current_k)
+            record: dict[str, Any] = {
+                "row_type": "TRIAL",
+                "study_id": study_id,
+                "hypothesis_id": hypothesis_id,
+                "compounding_run_id": compounding_run_id,
+                "is_trial": True,
+                "counted_in_K": True,
+                "registered_hypothesis": bool(registered_hypothesis),
+                "objective_kind": objective_kind,
+                "trials_evaluated": added,
+                "prior_cumulative_K": effective_prior,
+                "cumulative_K_after": effective_prior + added,
+                "headline_arm": headline_arm,
+                "prereg_path": str(prereg_path) if prereg_path is not None else None,
+                "prereg_sha256": prereg_sha256,
+                "risk_kernel_sha256": compute_risk_kernel_sha256(),
+                "prewall_cutoff_iso": prewall_cutoff_iso,
+                "mlflow_run_id": mlflow_run_id,
+                "verdict": overall_verdict,
+                "per_leg_verdict": per_leg,
+                "recorded_at_utc": datetime.now(UTC).isoformat(),
+            }
+            if extra:
+                for k, v in extra.items():
+                    record.setdefault(str(k), v)
+            fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return {"appended": True, "ledger_path": str(ledger_path), "record": record}
 
 
@@ -943,3 +963,101 @@ class DuckLakeSnapshotLedger:
             ]
         finally:
             con.close()
+
+
+def record_catalyst_schedule_provenance(
+    schedule: Any,
+    *,
+    manifests_dir: Path,
+    ledger_dir: Path | None = None,
+    study_id: str = "adr0043_catalyst_schedule",
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Record deterministic provenance manifest and optional DuckLake snapshot for a schedule."""
+    from tier0_sota.catalysts import CatalystScheduleV1
+
+    sched = (
+        schedule
+        if isinstance(schedule, CatalystScheduleV1)
+        else CatalystScheduleV1.model_validate(schedule)
+    )
+    sched_dump = sched.model_dump(mode="json")
+    schedule_sha256 = compute_canonical_sha256(sched_dump)
+    git_commit, git_dirty = detect_git_provenance(repo_root)
+    uv_lock_sha = compute_uv_lock_sha256(repo_root)
+    risk_sha = compute_risk_kernel_sha256(repo_root)
+    dataset_digest = compute_dataset_digest(
+        metadata={
+            "as_of_ns": sched.as_of_ns,
+            "prewall_enforced": sched.prewall_enforced,
+            "category_counts": dict(sched.category_counts),
+            "schedule_sha256": schedule_sha256,
+        },
+        extra_parts=(study_id,),
+    )
+    record: dict[str, Any] = {
+        "schema_version": CATALYST_PROVENANCE_SCHEMA,
+        "study_id": study_id,
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "as_of_ns": int(sched.as_of_ns),
+        "prewall_enforced": bool(sched.prewall_enforced),
+        "events_count": len(sched.events),
+        "citations_count": len(sched.citations),
+        "category_counts": dict(sched.category_counts),
+        "citation_ids": [cit.citation_id for cit in sched.citations],
+        "schedule_sha256": schedule_sha256,
+        "dataset_digest": dataset_digest,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "uv_lock_sha256": uv_lock_sha,
+        "risk_kernel_sha256": risk_sha,
+        "risk_kernel_sha256_match": risk_sha == EXPECTED_RISK_SHA256,
+        "paper_only": True,
+        "live_execution_enabled": False,
+    }
+
+    manifest_path = Path(manifests_dir) / "catalyst_schedule_provenance.json"
+    if ledger_dir is not None:
+        ledger = DuckLakeSnapshotLedger(Path(ledger_dir), allow_install=False)
+        bundle = build_provenance_bundle(
+            study_id=study_id,
+            fill_model="nautilus_tca_default",
+            latency_model="nautilus_default",
+            cost_table={"schema": "catalyst_schedule", "events": len(sched.events)},
+            dataset_digest=dataset_digest,
+            repo_root=repo_root,
+        )
+        snap_receipt = ledger.record_snapshot(
+            bundle.manifest,
+            table_name="catalyst_schedule_ledger",
+            extra_payload={"schedule_sha256": schedule_sha256, "as_of_ns": sched.as_of_ns},
+        )
+        record["ducklake_snapshot"] = snap_receipt
+
+    _write_json_atomic(manifest_path, record)
+    record["manifest_path"] = str(manifest_path)
+    return record
+
+
+def export_finos_catalyst_schedule(
+    schedule: Any,
+    *,
+    output_path: Path,
+    factors: Sequence[Any] = (),
+    research_insights: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Export `tier0.finos-catalyst-schedule.v1` JSON atomically via provenance layer."""
+    from tier0_sota.catalysts import CatalystScheduleV1, build_finos_catalyst_schedule_payload
+
+    sched = (
+        schedule
+        if isinstance(schedule, CatalystScheduleV1) or schedule is None
+        else CatalystScheduleV1.model_validate(schedule)
+    )
+    payload = build_finos_catalyst_schedule_payload(
+        sched,
+        factors=factors,
+        research_insights=research_insights,
+    )
+    _write_json_atomic(Path(output_path), payload)
+    return payload

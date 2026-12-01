@@ -48,6 +48,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tier0_sota import conviction
 from tier0_sota import engine as eng
 from tier0_sota import risk as rk
+from tier0_sota.catalysts import PrePlannedCatalystFactorV1, assert_catalyst_pit_safe
 from tier0_sota.live.compounding_feedback import (
     atomic_write_json,
     evaluate_symbol_feedback_gate,
@@ -3050,6 +3051,11 @@ class PaperLaneEntryPlan(BaseModel):
     recommended_cash_alloc_pct: Decimal | None = None
     confidence_risk_pct: Decimal | None = None
     confidence_notional_pct: Decimal | None = None
+    catalyst_factor_applied: bool = False
+    catalyst_event_ids: tuple[str, ...] = ()
+    catalyst_leverage_cap: Decimal | None = None
+    catalyst_trailing_mult: Decimal | None = None
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
 
@@ -3093,12 +3099,41 @@ def _paper_scanner_rows(
     rank_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Join current per-leg quotes to the PIT research rank, never to historical share counts."""
+    scan_time = datetime.fromisoformat(doc["generated_at_utc"])
+    if scan_time.tzinfo is None:
+        raise ValueError("Scanner generated_at_utc must be timezone-aware")
+    scan_time_ns = int(scan_time.timestamp() * 1_000_000_000)
+
+    raw_doc_catalysts_val = doc.get("catalyst_factors")
+    raw_doc_catalysts: Mapping[str, Any] = (
+        raw_doc_catalysts_val if isinstance(raw_doc_catalysts_val, Mapping) else {}
+    )
     rows: dict[str, dict[str, Any]] = {}
     for raw_entry in doc["entries"]:
         row = dict(raw_entry)
         # Never accept unverified leverage signals directly from raw mover entries.
         row.pop("conviction_signal", None)
         row.pop("conviction_leverage_ceiling", None)
+        raw_cf = row.pop("catalyst_factor", None)
+        if raw_cf is None:
+            raw_cf = raw_doc_catalysts.get(row["symbol"])
+        if raw_cf is not None:
+            cf = (
+                raw_cf
+                if isinstance(raw_cf, PrePlannedCatalystFactorV1)
+                else PrePlannedCatalystFactorV1.model_validate(raw_cf)
+            )
+            if cf.symbol not in (row["symbol"], "*") or not cf.prewall_enforced:
+                raise ValueError(
+                    f"Catalyst factor symbol/prewall mismatch for {row['symbol']!r}: {cf.symbol!r}"
+                )
+            assert_catalyst_pit_safe(
+                known_at_ns=cf.known_at_ns,
+                as_of_ns=scan_time_ns,
+                prewall_enforced=True,
+                context=f"paper_scanner:{row['symbol']}",
+            )
+            row["catalyst_factor"] = cf
         rows[row["symbol"]] = row
     macro = doc["macro_regime"]
     raw_vix_level = _parse_optional_decimal(macro.get("stress_vix_level"))
@@ -3141,10 +3176,6 @@ def _paper_scanner_rows(
         prewall_cutoff_date=rank.prewall_cutoff_date,
         enforce_prewall=True,
     )
-    scan_time = datetime.fromisoformat(doc["generated_at_utc"])
-    if scan_time.tzinfo is None:
-        raise ValueError("Scanner generated_at_utc must be timezone-aware")
-    scan_time_ns = int(scan_time.timestamp() * 1_000_000_000)
     if rank.generated_at_ns > scan_time_ns:
         if from_separate_file:
             return rows
@@ -3178,6 +3209,7 @@ def _paper_scanner_rows(
         # Rerun ADR-0035 at admission. A rank does not carry the original volatility
         # target; use the signal schema default unless observed, never exceed its approved
         # exposure. Its historical entry price, stop and share count are not executable.
+        row_cf = row.get("catalyst_factor")
         row.update(
             conviction_signal=conviction.ConvictionSignalInput.model_validate(
                 {
@@ -3194,6 +3226,12 @@ def _paper_scanner_rows(
                         "realized_vol_annual", prior.cost_model.realized_vol_annual
                     ),
                     "hold_days_estimate": prior.cost_model.hold_days_estimate,
+                    **(
+                        {"catalyst_factor": row_cf}
+                        if isinstance(row_cf, PrePlannedCatalystFactorV1)
+                        and row_cf.known_at_ns <= entry.as_of_ns
+                        else {}
+                    ),
                     **(
                         {"target_vol_annual": row["target_vol_annual"]}
                         if "target_vol_annual" in row
@@ -3747,6 +3785,8 @@ def resolve_lane_entry_plan(
     now_s: float | None = None,
     entry_collar_override: Decimal | None = None,
     decisive_decision: Mapping[str, Any] | None = None,
+    catalyst_factor: PrePlannedCatalystFactorV1 | None = None,
+    underlying_symbol: str | None = None,
     manifest_dir: Path | None = None,
     paper_only: bool = True,
     live_execution_enabled: bool = False,
@@ -3779,6 +3819,39 @@ def resolve_lane_entry_plan(
         return None
     source = symbol.strip().upper()
     target, effective_side = source, side
+    eff_cf: PrePlannedCatalystFactorV1 | None = None
+    if catalyst_factor is not None:
+        eff_cf = (
+            catalyst_factor
+            if isinstance(catalyst_factor, PrePlannedCatalystFactorV1)
+            else PrePlannedCatalystFactorV1.model_validate(catalyst_factor)
+        )
+    if signal is not None:
+        if eff_cf is not None:
+            assert_catalyst_pit_safe(
+                known_at_ns=eff_cf.known_at_ns,
+                as_of_ns=signal.as_of_ns,
+                prewall_enforced=signal.enforce_prewall,
+                context=f"resolve_lane_entry_plan:{source}",
+            )
+        if signal.catalyst_factor is None and eff_cf is not None:
+            signal = conviction.ConvictionSignalInput.model_validate(
+                signal.model_dump() | {"catalyst_factor": eff_cf}
+            )
+        elif eff_cf is None and signal.catalyst_factor is not None:
+            eff_cf = signal.catalyst_factor
+    if eff_cf is not None:
+        allowed_cf_symbols = {source, "*"}
+        if underlying_symbol is not None and underlying_symbol.strip():
+            allowed_cf_symbols.add(underlying_symbol.strip().upper())
+        if eff_cf.symbol not in allowed_cf_symbols:
+            raise ValueError(
+                f"Catalyst factor symbol {eff_cf.symbol!r} does not match entry symbol {source!r}"
+            )
+        if not eff_cf.prewall_enforced:
+            raise PermissionError("Paper catalyst factor requires prewall_enforced=True")
+    if not archetype and signal is None and eff_cf is not None and eff_cf.archetype_hint:
+        archetype = eff_cf.archetype_hint
     overnight_short = session == "OVERNIGHT" and side == "SHORT"
     direct_etb = (
         origin == "DIRECT_SHORT_ETB"
@@ -3944,6 +4017,11 @@ def resolve_lane_entry_plan(
         archetype=archetype,
         venue_profile=venue,
         calibrated_min_trailing_pct=row.get("min_trailing_pct"),
+        catalyst_trailing_mult=(
+            eff_cf.trailing_tightness_mult
+            if ((eff_signal is None or eff_signal.catalyst_factor is None) and eff_cf is not None)
+            else None
+        ),
     )
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     raw_fb_policy = row.get("compounding_feedback_policy")
@@ -4006,6 +4084,14 @@ def resolve_lane_entry_plan(
         )
         dec_notional_pct = notional
         fb_auto_lev_ok = False
+    if (eff_signal is None or eff_signal.catalyst_factor is None) and eff_cf is not None:
+        if eff_cf.event_blackout_active:
+            notional = notional * min(
+                _DEC_ONE, eff_cf.auto_leverage_multiplier_cap, Decimal("0.50")
+            )
+        elif eff_cf.auto_leverage_multiplier_cap < _DEC_ONE:
+            notional = notional * eff_cf.auto_leverage_multiplier_cap
+    noise_floor = max(spec["fee_and_spread_noise_floor"], spec["two_tick_pct"])
     if eff_signal is not None and fb_auto_lev_ok:
         leverage = conviction.resolve_two_stage_auto_leverage(
             eff_signal.model_copy(
@@ -4014,6 +4100,11 @@ def resolve_lane_entry_plan(
             prefer_etf_proxy=prefer_proxy,
             max_margin_leverage=max_margin,
             base_trail_pct=trail,
+            min_trail_floor_pct=(
+                noise_floor
+                if (eff_signal.catalyst_factor is not None or row.get("min_trailing_pct") is None)
+                else None
+            ),
             risk_per_trade_pct=risk_pct,
             max_notional_pct=notional,
         )
@@ -4183,6 +4274,11 @@ def resolve_lane_entry_plan(
         recommended_cash_alloc_pct=dec_alloc_pct,
         confidence_risk_pct=dec_risk_pct,
         confidence_notional_pct=dec_notional_pct,
+        catalyst_factor_applied=(eff_cf is not None),
+        catalyst_event_ids=(eff_cf.active_event_ids if eff_cf is not None else ()),
+        catalyst_leverage_cap=(eff_cf.auto_leverage_multiplier_cap if eff_cf is not None else None),
+        catalyst_trailing_mult=(eff_cf.trailing_tightness_mult if eff_cf is not None else None),
+        catalyst_factor=eff_cf,
     )
 
 
@@ -6381,6 +6477,14 @@ class PaperFarmCoordinator:
             )
         if target != source and source in self.symbol_lock.snapshot():
             return None  # An inverse substitution must not bypass ownership of the underlying.
+        item_cf_raw = item.get("catalyst_factor")
+        item_cf: PrePlannedCatalystFactorV1 | None = None
+        if item_cf_raw is not None:
+            item_cf = (
+                item_cf_raw
+                if isinstance(item_cf_raw, PrePlannedCatalystFactorV1)
+                else PrePlannedCatalystFactorV1.model_validate(item_cf_raw)
+            )
         signal = None
         raw: conviction.ConvictionSignalInput | None = None
         if item.get("conviction_signal") is not None:
@@ -6394,16 +6498,22 @@ class PaperFarmCoordinator:
             if raw.symbol != source or raw.side != requested:
                 return None
             # Keep the PIT research evidence, but never its stale session, regime or ETB.
-            signal = conviction.ConvictionSignalInput.model_validate(
-                raw.model_dump()
-                | {
-                    "session": session,
-                    "macro_regime": macro_regime,
-                    "etb_available": origin == "DIRECT_SHORT_ETB",
-                    "stress_vix_level": item.get("stress_vix_level", raw.stress_vix_level),
-                    "crash_detected": raw.crash_detected or item.get("crash_detected") is True,
-                }
-            )
+            sig_payload = raw.model_dump() | {
+                "session": session,
+                "macro_regime": macro_regime,
+                "etb_available": origin == "DIRECT_SHORT_ETB",
+                "stress_vix_level": item.get("stress_vix_level", raw.stress_vix_level),
+                "crash_detected": raw.crash_detected or item.get("crash_detected") is True,
+            }
+            if (
+                sig_payload.get("catalyst_factor") is None
+                and item_cf is not None
+                and item_cf.known_at_ns <= raw.as_of_ns
+            ):
+                sig_payload["catalyst_factor"] = item_cf
+            signal = conviction.ConvictionSignalInput.model_validate(sig_payload)
+            if item_cf is None and signal.catalyst_factor is not None:
+                item_cf = signal.catalyst_factor
             target, side = source, signal.side
         opp_row = (
             dict(item)
@@ -6464,7 +6574,9 @@ class PaperFarmCoordinator:
         elif setup_arch and setup_arch.upper() not in generic_tags:
             resolved_archetype = setup_arch
         else:
-            resolved_archetype = potential_cat or setup_arch
+            resolved_archetype = (
+                potential_cat or setup_arch or (item_cf.archetype_hint if item_cf else "") or ""
+            )
         decisive = evaluate_mtf_decisive_entry(
             dict(item) | dict(market_rows.get(target) or {}),
             mtf_sync=market_indicator_mtf_sync,
@@ -6474,6 +6586,11 @@ class PaperFarmCoordinator:
         )
         if not decisive["admitted"]:
             return None
+        plan_cf = (
+            item_cf
+            if (item_cf is not None and (signal is None or item_cf.known_at_ns <= signal.as_of_ns))
+            else (signal.catalyst_factor if signal is not None else None)
+        )
         # The supervisor enriches rows from the live MTF buffer with enforce_prewall=False. That
         # bundle is an observation of post-wall bars: neither its signal nor the opportunity
         # confidence derived from it (which carries no provenance of its own) may size or lever
@@ -6534,6 +6651,8 @@ class PaperFarmCoordinator:
             now_s=now_s,
             entry_collar_override=eff_collar_override,
             decisive_decision=decisive,
+            catalyst_factor=plan_cf,
+            underlying_symbol=(source if target != source else None),
             manifest_dir=self.manifest_dir,
         )
 

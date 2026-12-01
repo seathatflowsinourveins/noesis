@@ -1,0 +1,101 @@
+{
+  "uid": "tier0-catalyst-intel",
+  "title": "Tier-0 SOTA — Catalyst Intelligence & Incentive Coordination",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "timezone": "browser",
+  "tags": ["tier0", "adr-0043", "catalysts", "observability"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total PIT Catalyst Events",
+      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [{"expr": "sum(tier0_catalyst_events_total)", "refId": "A"}]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Max Catalyst Feed Staleness (s)",
+      "gridPos": {"h": 6, "w": 6, "x": 6, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s", "decimals": 0}, "overrides": []},
+      "targets": [{"expr": "max(tier0_catalyst_feed_staleness_seconds)", "refId": "A"}]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Max Catalyst Auto-Leverage Cap (x)",
+      "gridPos": {"h": 6, "w": 6, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "fieldConfig": {"defaults": {"decimals": 2}, "overrides": []},
+      "targets": [{"expr": "max(tier0_catalyst_incentive_leverage_cap)", "refId": "A"}]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Pre-Planned Catalyst Factors",
+      "gridPos": {"h": 6, "w": 6, "x": 18, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [{"expr": "count(tier0_catalyst_incentive_leverage_cap)", "refId": "A"}]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Catalyst Events by Category",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 6},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "sum by (category) (tier0_catalyst_events_total)",
+          "legendFormat": "{{category}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Catalyst Feed Staleness by Feed (seconds)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 6},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_catalyst_feed_staleness_seconds",
+          "legendFormat": "{{feed}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Pre-Planned Catalyst L/S Auto-Leverage Caps",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_catalyst_incentive_leverage_cap",
+          "legendFormat": "{{symbol}} ({{archetype}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Catalyst Events by Category & Direction",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "targets": [
+        {
+          "expr": "tier0_catalyst_events_total",
+          "legendFormat": "{{category}} [{{direction}}]",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}
