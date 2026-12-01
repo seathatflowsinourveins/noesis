@@ -1,6 +1,19 @@
 # Live-surface policy decisions
 
-The event-base checkout supplies the reference text. Each surface must equal its base text except for typed holes. The four switches take `true` or `false`. The three caps take a plain decimal and must satisfy their bounds. In the unit, the value of the one `Description=` line is an eighth hole: it carries the stage text, which a promotion updates, and it is one line with no backslash and no control character. The merge base identifies which changes belong to the PR. A branch whose untouched launcher differs from the event base must be updated.
+The event base supplies the reference text: its checkout supplies the policy, and its Git blobs supply the launch files. Each surface must equal its base text except for typed holes. The four switches take `true` or `false`. The three caps take a plain decimal and must satisfy their bounds. In the unit, the value of the one `Description=` line is an eighth hole: it carries the stage text, which a promotion updates, and it is one line with no backslash and no control character. The merge base identifies which changes belong to the PR. A branch whose untouched launcher differs from the event base must be updated.
+
+## Reading the launch files
+
+The evaluate step reads the unit, the justfile and the manifest of the event base, the head and the merge base with `git show <commit>:<path>`. These are the blobs, so no checkout filter applies. Before this round the base unit and justfile came from the working checkout. Under an `eol=crlf` attribute that text differs from the blob, so a pull request with identical blobs was denied `unit: branch is behind main's launcher; update the branch`.
+
+The step then requires the base and head copies of the three files to be strict UTF-8, before jq reads them. jq replaces an undecodable byte with U+FFFD and carries on: 1.7.1 on the runner and 1.8.2 locally. So a Latin-1 byte in the `Description=` value, a justfile comment or a manifest requirement string compared equal and was accepted. Once merged, that base fails the self-test's live case, which decodes strictly, so every later pull request's self-test fails. Now each such file is denied with a fixed label, one line per file and copy:
+
+- `unit: head file is not valid UTF-8; this gate reads launch files as UTF-8`;
+- the same with `justfile` or `manifest`, and with `base` for the event base.
+
+The step prints these lines to its log and summary and exits 1 before jq runs. The live case fails with an assertion naming the file, such as `docker/systemd/tier0-live-supervisor.service is not valid UTF-8`, not with `UnicodeDecodeError`.
+
+The check is `iconv -f UTF-8 -t UTF-32LE`. glibc's UTF-8 reader also takes code points above U+10FFFF and five- and six-byte forms, measured with glibc 2.43; UTF-32 cannot hold them, so the conversion fails wherever Python's strict decoder does. `test_utf8_check_matches_strict_decoding` runs the step's own command over valid and invalid byte sequences and compares it with Python's decoder on the machine that runs the self-test.
 
 ## Unit file
 
@@ -40,7 +53,9 @@ A comment or blank line between an attribute line and its recipe header is not a
 
 Run `opa test policy -v` and `uv run --no-sync pytest policy/tests -p no:xdist -q`. The policy-gate workflow runs both against the base checkout before it evaluates the head. `policy/tests` is outside `testpaths`, so the required pytest jobs, which have no OPA, never collect it. A missing jq or OPA fails the module; nothing is skipped. The real-file tests pass text through the workflow's jq filter and run the workflow's own guard and deny commands, read from its script. Each denied case asserts its complete denial list.
 
-Every case that edits launch text starts from `policy/testdata/launch/`, a byte-exact copy of the unit (`unit`), the justfile (`justfile`) and the stage manifest (`manifest`) at `b7ee85e`. Each case requires its source anchor to occur exactly once in that copy. The copy does not follow main, so an edit the gate accepts, such as new `Description=` wording, a changed comment or the promotion, cannot break the base self-test of later pull requests. Only `test_checked_in_launch` reads the live files: the base's own unit, justfile and manifest must pass against themselves. The seven review cases use the supplied edits in `policy/testdata/review-launch-edits.json`. In the table below, every fixture except `Live base` starts from the snapshot; `E2E` and `Promoted` name the stage it is in.
+Every case that edits launch text starts from `policy/testdata/launch/`, a byte-exact copy of the unit (`unit`), the justfile (`justfile`) and the stage manifest (`manifest`) at `b7ee85e`. Each case requires its source anchor to occur exactly once in that copy. The copy does not follow main, so an edit the gate accepts, such as new `Description=` wording, a changed comment or the promotion, cannot break the base self-test of later pull requests. Only `test_checked_in_launch` reads the live files: the base's own unit, justfile and manifest must be UTF-8 and pass against themselves. The seven review cases use the supplied edits in `policy/testdata/review-launch-edits.json`. In the table below, every fixture except `Live base` starts from the snapshot; `E2E` and `Promoted` name the stage it is in.
+
+The `Step` rows run the evaluate step's own script, read from the workflow, on a scratch pull request. That is a Git repository in a temporary directory with the policy files, a base commit and the head commit on `refs/pull/1/head`, plus a clone of the base. `test_accepted_head_keeps_the_base_self_test` compares the head decision with the base self-test: when the step accepts a head, the live case must pass with that head as the next base.
 
 | Fixture | Input | Decision | Committed pytest case |
 | --- | --- | --- | --- |
@@ -67,6 +82,11 @@ Every case that edits launch text starts from `policy/testdata/launch/`, a byte-
 | Snapshot | Unchanged head against a newer launcher or newer cap | Denied as stale | `test_event_base_moved`, `test_value_only_stale_branch` |
 | Snapshot | Head behind a new top-level line on main: unchanged (stale), or with its own live-up change (J1 and J2); updated branch accepted | Denied | `test_behind_a_top_level_line` |
 | Snapshot | Base hole missing, duplicated or ill-typed; base `Description=` missing, repeated, or continued directly or through a comment | Denied | `test_unusable_base_hole`, `test_unusable_base_stage_line` |
+| Step | The five edits the W1 review found accepted: `Description=` wording, the live-up doc comment, the header comment, the `check` recipe tail, and the promotion with its stage text from an evidenced base. Each leaves a base on which the live case passes | Accepted | `test_accepted_head_keeps_the_base_self_test` |
+| Step | A Latin-1 byte in the head unit's `Description=` value, a justfile comment or a manifest requirement. The live case fails on each as the next base | Denied | `test_accepted_head_keeps_the_base_self_test` |
+| Step | Base unit that is not UTF-8: the live case fails on an assertion naming the file, and the step denies with the base and head labels | Denied | `test_base_not_utf8` |
+| Step | Identical blobs under an `eol=crlf` attribute on the unit and the justfile | Accepted | `test_base_launchers_read_from_git` |
+| Step command | Latin-1, a lone continuation byte, overlong forms, a surrogate, code points above U+10FFFF, five-byte forms, `FE` and `FF`, truncated sequences; and valid text with a BOM, NUL, CR, U+FFFD, U+FFFE and U+10FFFF | Same verdict as Python's strict decoder | `test_utf8_check_matches_strict_decoding` |
 
 ## Comparison with the Python stage contract
 
@@ -104,7 +124,8 @@ Skipping the stale rule would not help: the head still lacks main's new line, so
 
 - The release tree, `scripts/live_release.sh` (which both launchers run before the launch) and the rest of the production checkout are code the launch runs but this check does not compare.
 - Host-side drop-ins and `EnvironmentFile=` files that an administrator installs outside the repository.
-- Messages never repeat pull-request text. The sibling denial names no path, and a head manifest that is not JSON is read as missing.
+- Messages never repeat pull-request text. The sibling denial names no path, a head manifest that is not JSON is read as missing, and the UTF-8 denial names a fixed label.
+- The merge-base copies of the launch files are not checked for UTF-8. They feed only the stale and changed-flag rules, which attribute changes to the pull request. The launch comparison reads the base and head, and sizing authority reads only the base manifest; all of these are checked.
 
 ## Before making the check required
 
@@ -114,5 +135,5 @@ Skipping the stale rule would not help: the head still lacks main's new line, so
 - J1 widens that step to every top-level justfile line. Of the last 20 merged PRs that touched the justfile, 3 changed a top-level line (measured for this round, outside the repository). Each such change also marks every open branch as behind (see Branches behind main). A required check would need the update token, or would judge each surface the pull request did not change by the base's own text.
 - Coordinate any required producer with the ruleset snapshot and offline governance pins. The current check is advisory.
 - The workflow tests the base checkout's policy only. A PR that edits `policy/` is tested by its own run only after it merges, or locally.
-- The runner's jq is the image's package (1.7.1 on ubuntu-24.04), not a pinned tool. Pin jq before the result is required.
+- The runner's jq is the image's package (1.7.1 on ubuntu-24.04), not a pinned tool, and so is iconv (glibc). Pin jq before the result is required. The UTF-8 check runs before jq, and `test_utf8_check_matches_strict_decoding` checks the runner's iconv on each run.
 - `tests/test_github_landing_governance.py` checks each action's owner/action and a 40-hex commit SHA, and requires the uv and mise-action versions to equal those of `ci.yml`'s own setup steps. A Dependabot SHA bump or a lockstep toolchain bump therefore needs no edit to it.

@@ -9,6 +9,9 @@ Every case that edits launch text starts from `policy/testdata/launch/`, a byte-
 the unit, the justfile and the stage manifest at b7ee85e. The workflow runs this module on the
 base checkout, so anchors in the live files would break on the next pull request after any edit
 the gate accepts. Only `test_checked_in_launch` reads the live files.
+
+The `run_step` cases run the evaluate step's own script on a scratch pull request: a Git
+repository in `tmp_path` holding the snapshot and the policy files, never this checkout.
 """
 
 # ruff: noqa: S101, S603
@@ -17,6 +20,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -28,9 +32,8 @@ ROOT = Path(__file__).resolve().parents[2]
 UNIT = "docker/systemd/tier0-live-supervisor.service"
 MANIFEST = "LIVE_E2E_STAGE_MANIFEST.json"
 LIVE_PATHS = {"unit": UNIT, "justfile": "justfile", "manifest": MANIFEST}
-FILES = {
-    key: (ROOT / "policy/testdata/launch" / key).read_text(encoding="utf-8") for key in LIVE_PATHS
-}
+SNAPSHOT = {key: (ROOT / "policy/testdata/launch" / key).read_bytes() for key in LIVE_PATHS}
+FILES = {key: data.decode("utf-8") for key, data in SNAPSHOT.items()}
 SIZING = (
     "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
     "TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED",
@@ -49,6 +52,7 @@ TOP_LEVEL = (
     "(settings, exports, variables and aliases reach live-up); review it"
 )
 BEHIND = "{}: branch is behind main's launcher; update the branch"
+NOT_UTF8 = "{}: {} file is not valid UTF-8; this gate reads launch files as UTF-8"
 BASE = "{}: base launch must have exactly one typed assignment for each governed value"
 SIBLING = "changed path is a live supervisor unit sibling or drop-in"
 MANIFEST_ERROR = (
@@ -170,11 +174,247 @@ def test_guard_requires_a_deny_set(rule: str, code: int, tmp_path: Path) -> None
     assert opa(GUARD, tmp_path / "input.json", policy)[0] == code
 
 
+def utf8(path: str, data: bytes) -> str:
+    # jq would replace an undecodable byte, so fail on the file's name instead of raising.
+    text = data.decode("utf-8", "replace")
+    decodes = text.encode("utf-8") == data
+    assert decodes, f"{path} is not valid UTF-8"
+    return text
+
+
+def check_live_base(tmp_path: Path, raw: dict[str, bytes]) -> None:
+    # Raw bytes, as the evaluate step's `jq --rawfile` reads them: no newline translation.
+    live = {key: utf8(LIVE_PATHS[key], data) for key, data in raw.items()}
+    assert evaluate(tmp_path, live, live) == []
+
+
+def live_failure(tmp_path: Path, raw: dict[str, bytes]) -> str | None:
+    # The first line of the live case's failure on these launch files, or None if it passes.
+    tmp_path.mkdir()
+    try:
+        check_live_base(tmp_path, raw)
+    except AssertionError as error:
+        return str(error).splitlines()[0]
+    return None
+
+
 def test_checked_in_launch(tmp_path: Path) -> None:
     # The one case on the live checkout: its launch files must pass against themselves.
-    # Raw bytes, as the evaluate step's `jq --rawfile` reads them: no newline translation.
-    live = {key: (ROOT / path).read_bytes().decode("utf-8") for key, path in LIVE_PATHS.items()}
-    assert evaluate(tmp_path, live, live) == []
+    check_live_base(tmp_path, {key: (ROOT / path).read_bytes() for key, path in LIVE_PATHS.items()})
+
+
+def run_step(
+    tmp_path: Path, base: dict[str, bytes], head: dict[str, bytes], *, attributes: str = ""
+) -> tuple[int, list[str]]:
+    """Run the evaluate step's script on a scratch pull request from base to head.
+
+    The origin holds the policy files and a base commit on main, with the head commit as its
+    child on refs/pull/1/head. The checkout is a clone of main, as actions/checkout leaves it.
+    """
+    tools = {name: shutil.which(name) for name in ("git", "bash")}
+    assert all(tools.values()), tools
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "policy-test",
+        "GIT_AUTHOR_EMAIL": "policy-test@example.invalid",
+        "GIT_COMMITTER_NAME": "policy-test",
+        "GIT_COMMITTER_EMAIL": "policy-test@example.invalid",
+    }
+
+    def git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            [str(tools["git"]), *args],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.strip()
+
+    origin = tmp_path / "origin"
+    (origin / "policy").mkdir(parents=True)
+    for name in ("input.jq", "live_surface.rego"):
+        shutil.copyfile(ROOT / "policy" / name, origin / "policy" / name)
+    if attributes:
+        (origin / ".gitattributes").write_text(attributes, encoding="utf-8")
+    git(origin, "init", "-q", "-b", "main")
+
+    def commit(files: dict[str, bytes], message: str) -> str:
+        for key, path in LIVE_PATHS.items():
+            (origin / path).parent.mkdir(parents=True, exist_ok=True)
+            (origin / path).write_bytes(files[key])
+        git(origin, "add", "-A")
+        git(origin, "commit", "-q", "--allow-empty", "-m", message)
+        return git(origin, "rev-parse", "HEAD")
+
+    base_sha = commit(base, "base")
+    head_sha = commit(head, "head")
+    git(origin, "update-ref", "refs/pull/1/head", head_sha)
+    git(origin, "update-ref", "refs/heads/main", base_sha)
+    git(tmp_path, "clone", "-q", str(origin), "checkout")
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    script = tmp_path / "step.sh"
+    script.write_text(_SCRIPT, encoding="utf-8")
+    step_env = env | {
+        "PR_NUMBER": "1",
+        "HEAD_SHA": head_sha,
+        "BASE_SHA": base_sha,
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail {0}`.
+    proc = subprocess.run(
+        [str(tools["bash"]), "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        cwd=tmp_path / "checkout",
+        env=step_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    lines = proc.stdout.splitlines()
+    # A denial prints its lines and exits 1; anything else is a crash, not a decision.
+    assert proc.returncode == (1 if lines else 0), proc.stderr
+    verdict = lines if lines else ["No violations."]
+    assert summary.read_text(encoding="utf-8").splitlines() == ["### Live surface policy", *verdict]
+    return proc.returncode, sorted(lines)
+
+
+def edit(files: dict[str, bytes], key: str, old: bytes, new: bytes) -> dict[str, bytes]:
+    assert files[key].count(old) == 1, (key, old)
+    return files | {key: files[key].replace(old, new)}
+
+
+def encoded(files: dict[str, str]) -> dict[str, bytes]:
+    return {key: text.encode("utf-8") for key, text in files.items()}
+
+
+def accepted_edits() -> dict[str, tuple[dict[str, bytes], dict[str, bytes]]]:
+    # The five edits the W1 review found accepted: each must leave a base the self-test passes.
+    check = CHECK_END.encode()
+    doc = LIVE_UP_DOC.encode()
+    evidenced, promoted = promotion(FILES)
+    return {
+        "Description wording": (
+            SNAPSHOT,
+            edit(SNAPSHOT, "unit", b"entries off)", b"entries disabled)"),
+        ),
+        "live-up doc comment": (
+            SNAPSHOT,
+            edit(SNAPSHOT, "justfile", doc, doc.replace(b"Start", b"Starts")),
+        ),
+        "header comment": (
+            SNAPSHOT,
+            edit(
+                SNAPSHOT,
+                "justfile",
+                b"Declarative Upstream Task Runner",
+                b"declarative upstream task runner",
+            ),
+        ),
+        "check recipe tail": (
+            SNAPSHOT,
+            edit(SNAPSHOT, "justfile", check, check.replace(b"just test\n", b"just test-fast\n")),
+        ),
+        "promotion with its stage text": (encoded(evidenced), encoded(promoted)),
+    }
+
+
+# A Latin-1 byte where the gate compares no text: the Description= value, a comment, a
+# requirement string. jq reads it as U+FFFD, so before the UTF-8 check the gate accepted each.
+LATIN1 = {
+    "unit": (b"entries off)", b"entr\xe9es off)"),
+    "justfile": (LIVE_UP_DOC.encode(), LIVE_UP_DOC.encode().replace(b"Start", b"St\xe4rt")),
+    "manifest": (b"history is recorded", b"history is r\xe9corded"),
+}
+
+
+def test_accepted_head_keeps_the_base_self_test(case: str, tmp_path: Path) -> None:
+    # Compare the head decision with the base self-test: an accepted head becomes the next
+    # base, and the self-test's one live case must pass on it.
+    key = case.removeprefix("Latin-1 in the ")
+    if key in LATIN1:
+        base, head = SNAPSHOT, edit(SNAPSHOT, key, *LATIN1[key])
+        expected, breaks = [NOT_UTF8.format(key, "head")], f"{LIVE_PATHS[key]} is not valid UTF-8"
+    else:
+        (base, head), expected, breaks = accepted_edits()[case], [], None
+    (tmp_path / "step").mkdir()
+    code, denied = run_step(tmp_path / "step", base, head)
+    assert denied == expected
+    failure = live_failure(tmp_path / "next", head)
+    assert code == 1 or failure is None, failure
+    assert failure == breaks
+
+
+def test_base_not_utf8(tmp_path: Path) -> None:
+    # A base that is not UTF-8 fails the live case on an assertion naming the file, and the
+    # evaluate step denies by its label.
+    base = edit(SNAPSHOT, "unit", *LATIN1["unit"])
+    assert live_failure(tmp_path / "live", base) == f"{UNIT} is not valid UTF-8"
+    (tmp_path / "step").mkdir()
+    expected = [NOT_UTF8.format("unit", tree) for tree in ("base", "head")]
+    assert run_step(tmp_path / "step", base, base) == (1, expected)
+
+
+def test_base_launchers_read_from_git(tmp_path: Path) -> None:
+    # Under an eol=crlf checkout filter the checked-out launchers differ from their blobs.
+    # Identical blobs must still give no denial.
+    attributes = f"{UNIT} eol=crlf\njustfile eol=crlf\n"
+    assert run_step(tmp_path, SNAPSHOT, SNAPSHOT, attributes=attributes) == (0, [])
+    for key in ("unit", "justfile"):
+        checked_out = (tmp_path / "checkout" / LIVE_PATHS[key]).read_bytes()
+        assert b"\r\n" in checked_out and b"\r" not in SNAPSHOT[key], key
+
+
+UTF8_CORPUS = [
+    b"",
+    b"plain ASCII\n",
+    "café \U0001f600\n".encode(),
+    b"\xef\xbb\xbfbyte order mark",
+    b"NUL \x00, CR \r, CRLF \r\n",
+    b"\xef\xbf\xbd replacement character",
+    b"\xef\xbf\xbe noncharacter U+FFFE",
+    b"\xf4\x8f\xbf\xbf U+10FFFF",
+    b"caf\xe9 Latin-1",
+    b"\x80 lone continuation byte",
+    b"\xc0\xaf overlong two bytes",
+    b"\xe0\x80\xaf overlong three bytes",
+    b"\xed\xa0\x80 surrogate",
+    b"\xf4\x90\x80\x80 above U+10FFFF",
+    b"\xf5\x80\x80\x80 F5 lead byte",
+    b"\xf8\x88\x80\x80\x80 five-byte form",
+    b"\xfe and \xff",
+    b"truncated \xe2\x82 in the middle",
+    b"truncated at the end \xf0\x9f\x98",
+]
+
+
+def test_utf8_check_matches_strict_decoding(data: bytes, tmp_path: Path) -> None:
+    # The step's validator accepts exactly what the live case can decode, on this runner's tools.
+    lines = [line.strip() for line in _SCRIPT.splitlines() if "iconv " in line]
+    assert len(lines) == 1 and lines[0].startswith("if ! "), lines
+    command = shlex.split(lines[0].removeprefix("if ! ").split(" >", 1)[0])
+    assert command[-1] == "$tmp/$tree-$key", command
+    binary = shutil.which(command[0])
+    assert binary, command[0]
+    path = tmp_path / "file"
+    path.write_bytes(data)
+    argv = [binary, *command[1:-1], str(path)]
+    proc = subprocess.run(argv, capture_output=True, timeout=60, check=False)
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        decodes = False
+    else:
+        decodes = True
+    assert (proc.returncode == 0) == decodes, proc.stderr
 
 
 REVIEW_DENIALS = {
@@ -526,6 +766,11 @@ PARAMETERS = {
         ("stage", "key", "mutation", "old", "new"),
         [(stage, *case) for stage, case in itertools.product(["E2E", "promoted"], PYTHON_ACCEPTED)],
     ),
+    "test_accepted_head_keeps_the_base_self_test": (
+        "case",
+        [*accepted_edits(), *(f"Latin-1 in the {key}" for key in LATIN1)],
+    ),
+    "test_utf8_check_matches_strict_decoding": ("data", UTF8_CORPUS),
 }
 
 

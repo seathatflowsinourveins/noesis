@@ -83,9 +83,12 @@ jobs:
               exit 1
             fi
           done
-          git show "$HEAD_SHA:$unit" > "$tmp/unit"
-          git show "$HEAD_SHA:justfile" > "$tmp/justfile"
+          git show "$HEAD_SHA:$unit" > "$tmp/head-unit"
+          git show "$HEAD_SHA:justfile" > "$tmp/head-justfile"
           git show "$HEAD_SHA:$manifest" > "$tmp/head-manifest"
+          # Blobs, as for the head: a checkout filter such as eol=crlf would change the base text.
+          git show "$BASE_SHA:$unit" > "$tmp/base-unit"
+          git show "$BASE_SHA:justfile" > "$tmp/base-justfile"
           git show "$ancestor:$unit" > "$tmp/previous-unit"
           git show "$ancestor:justfile" > "$tmp/previous-justfile"
           for tree in base previous; do
@@ -99,14 +102,28 @@ jobs:
             fi
           done
           git diff --no-ext-diff --no-textconv --no-renames --name-only -z "$ancestor" "$HEAD_SHA" > "$tmp/paths"
+
+          echo '### Live surface policy' >> "$GITHUB_STEP_SUMMARY"
+          # jq replaces an undecodable byte with U+FFFD, but the base self-test decodes strictly.
+          # iconv's UTF-8 reader takes code points above U+10FFFF; UTF-32 cannot hold them.
+          utf8=true
+          for tree in base head; do
+            for key in unit justfile manifest; do
+              if ! iconv -f UTF-8 -t UTF-32LE "$tmp/$tree-$key" > /dev/null 2>&1; then
+                echo "$key: $tree file is not valid UTF-8; this gate reads launch files as UTF-8" \
+                  | tee -a "$GITHUB_STEP_SUMMARY"
+                utf8=false
+              fi
+            done
+          done
+          [[ "$utf8" == true ]]
           jq -n -f policy/input.jq \
-            --rawfile base_unit docker/systemd/tier0-live-supervisor.service --rawfile base_justfile justfile \
-            --rawfile unit "$tmp/unit" --rawfile justfile "$tmp/justfile" \
+            --rawfile base_unit "$tmp/base-unit" --rawfile base_justfile "$tmp/base-justfile" \
+            --rawfile unit "$tmp/head-unit" --rawfile justfile "$tmp/head-justfile" \
             --rawfile base_manifest "$tmp/base-manifest" --rawfile head_manifest "$tmp/head-manifest" \
             --rawfile previous_unit "$tmp/previous-unit" --rawfile previous_justfile "$tmp/previous-justfile" \
             --rawfile previous_manifest "$tmp/previous-manifest" --rawfile paths "$tmp/paths" > "$tmp/input.json"
 
-          echo '### Live surface policy' >> "$GITHUB_STEP_SUMMARY"
           opa eval --fail --format raw --data policy/live_surface.rego --input "$tmp/input.json" 'is_set(data.live_surface.deny); true' >/dev/null
           opa eval --strict-builtin-errors --fail-defined --format raw \
             --data policy/live_surface.rego --input "$tmp/input.json" 'data.live_surface.deny[_]' \

@@ -334,17 +334,22 @@ def test_live_surface_policy_reads_pr_blobs_from_a_base_only_checkout() -> None:
     )
     query = "--input \"$tmp/input.json\" 'data.live_surface.deny[_]'"
     assert guard in script and script.index(guard) < script.index(query)
+    # The base launchers are blobs of the event base, never the checkout's filtered text.
+    for path in ("$unit", "justfile"):
+        assert f'git show "$BASE_SHA:{path}"' in script
     assert (
-        "--rawfile base_unit docker/systemd/tier0-live-supervisor.service "
-        "--rawfile base_justfile justfile" in script
+        '--rawfile base_unit "$tmp/base-unit" --rawfile base_justfile "$tmp/base-justfile"'
+        in script
     )
+    # Strict UTF-8 before jq, which would replace an undecodable byte with U+FFFD.
+    assert script.index("iconv -f UTF-8 -t UTF-32LE") < script.index("jq -n -f policy/input.jq")
     assert "|| true" not in script
     assert 'if [[ "$mode" != 100644 && "$mode" != 100755 ]]; then' in script
     assert "git diff --no-ext-diff --no-textconv --no-renames --name-only -z" in script
     # Pin the control flow around the individual trust-boundary assertions as well.
     assert (
         hashlib.sha256(script.encode()).hexdigest()
-        == "e6eacd6352a35bdac1a6e0fda95e457f35b9b81ee7d74ca1ee7d2e212631a123"
+        == "b88c9c08f8cf0e2724408588346b631a54ab766453da1189c284500dc9dba165"
     )
     assert "opa eval --strict-builtin-errors --fail-defined" in script
     assert "--data policy/live_surface.rego" in script
