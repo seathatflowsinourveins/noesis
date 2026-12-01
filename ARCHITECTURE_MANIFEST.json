@@ -422,7 +422,7 @@
     },
     "fitness_bound_accepted_ratio": "36/36",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "03d52d75cb0954ef7a0525b266d144e6ba1d7eac9e7ea5025c626bfd7b5d0600"
+    "corpus_sha256": "d68609730ed1cf24fb2057922934789a9238afcf710b9f8747f9b2ec1a67ecfa"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -432,7 +432,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "21/21",
+    "src_files_mapped_ratio": "22/22",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 52,
@@ -1218,6 +1218,7 @@
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
     "src/tier0_sota/live/__init__.py",
+    "src/tier0_sota/live/compounding_feedback.py",
     "src/tier0_sota/live/execution.py",
     "src/tier0_sota/live/merit.py",
     "src/tier0_sota/live/paper_farm.py",
@@ -1250,6 +1251,8 @@
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
+    "tests/test_closed_loop_compounding_feedback.py",
+    "tests/test_compounding_loop_convergence.py",
     "tests/test_conviction_leverage.py",
     "tests/test_conviction_wave_d_bridge.py",
     "tests/test_core_engine.py",
@@ -1262,6 +1265,7 @@
     "tests/test_early_second_trailing_and_watchlist.py",
     "tests/test_engine_sota_fidelity.py",
     "tests/test_execution_auto_reverse_reentry.py",
+    "tests/test_execution_closed_loop_gates.py",
     "tests/test_extreme_mover_calibration.py",
     "tests/test_formal_and_evals.py",
     "tests/test_github_landing_governance.py",

@@ -1360,6 +1360,82 @@ def _normalize_quality_tier(raw: Any) -> str:
     return "UNCLASSIFIED"
 
 
+def _resolve_symbol_foundation_tier(
+    symbol: str,
+    row_meta: Mapping[str, Any] | None = None,
+    persymbol_profiles: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve liquidity foundation tier before falling back to `UNCLASSIFIED`."""
+    meta_in = row_meta if isinstance(row_meta, Mapping) else {}
+    explicit = _normalize_quality_tier(meta_in.get("symbol_quality_tier"))
+    if explicit != "UNCLASSIFIED":
+        return explicit
+
+    sym = (_opt_str(symbol) or "").upper()
+    if not sym:
+        return "UNCLASSIFIED"
+
+    from tier0_sota.live.scanner import (
+        FLAGSHIP_LIQUID_SYMBOLS,
+        classify_symbol_liquidity_quality,
+    )
+
+    meta: dict[str, Any] = {str(k): v for k, v in meta_in.items()}
+    meta["symbol"] = sym
+    ps_prof = (
+        persymbol_profiles.get(sym)
+        if isinstance(persymbol_profiles, Mapping)
+        and isinstance(persymbol_profiles.get(sym), Mapping)
+        else None
+    )
+    if ps_prof is not None:
+        if (
+            meta.get("dollar_vol") is None
+            and meta.get("cum_dollar_volume_m") is None
+            and meta.get("dollar_volume_m") is None
+            and ps_prof.get("dollar_vol_20d_usd") is not None
+        ):
+            meta["dollar_vol"] = ps_prof.get("dollar_vol_20d_usd")
+        if meta.get("spread_bps") is None and ps_prof.get("spread_bps_est") is not None:
+            meta["spread_bps"] = ps_prof.get("spread_bps_est")
+
+    adverse = bool(meta.get("adverse_selection_watch") or meta.get("adverse_selection_blocked"))
+    px = _opt_float(
+        meta.get("last_price")
+        or meta.get("price")
+        or meta.get("trigger_price")
+        or meta.get("entry_price")
+        or meta.get("entry_ref_price")
+    )
+    sp = _opt_float(meta.get("spread_bps"))
+    if sym in FLAGSHIP_LIQUID_SYMBOLS:
+        meta.setdefault("is_flagship_liquid", True)
+        if adverse or (sp is not None and sp > 18.0) or (px is not None and px < 10.0):
+            return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+        has_dvol = any(
+            meta.get(k) is not None
+            for k in ("dollar_vol", "cum_dollar_volume_m", "dollar_volume_m")
+        )
+        if not has_dvol:
+            if px is None or px >= 20.0:
+                return "TIER_1_MEGA_FLAGSHIP_LIQUID"
+            return "TIER_2_MID_INSTITUTIONAL_LIQUID"
+
+    if px is not None:
+        tier, _, _ = classify_symbol_liquidity_quality(meta)
+        return tier
+
+    if ps_prof is not None:
+        dv = _opt_float(ps_prof.get("dollar_vol_20d_usd"))
+        if not adverse and dv is not None and dv >= 100_000_000.0 and (sp is None or sp <= 8.0):
+            return "TIER_1_MEGA_FLAGSHIP_LIQUID"
+        if not adverse and dv is not None and dv >= 15_000_000.0 and (sp is None or sp <= 18.0):
+            return "TIER_2_MID_INSTITUTIONAL_LIQUID"
+        return "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+
+    return "UNCLASSIFIED"
+
+
 def _merge_candidate_rows_for_scarcity(
     movers_doc: Mapping[str, Any] | None,
     mtf_doc: Mapping[str, Any] | None,
@@ -1467,6 +1543,7 @@ def _build_decision_quality_scarcity_summary(
     live_lane_perf_doc: Mapping[str, Any] | None,
     live_perf_summary_out: Mapping[str, Any],
     unified_scoreboard_out: Mapping[str, Any],
+    persymbol_profiles: Mapping[str, Any] | None = None,
 ) -> DecisionQualityScarcitySummaryV1:
     """Synthesize fail-closed Decision-Making Quality Under Scarcity telemetry (ADR-0041)."""
     live_slots = sum(1 for p in lossless_trailing.protected_positions if p.environment == "LIVE")
@@ -1498,8 +1575,12 @@ def _build_decision_quality_scarcity_summary(
     early_ignition_ready_n = 0
     scarcity_penalized_n = 0
 
-    for row in candidates.values():
-        foundation_dist[_normalize_quality_tier(row.get("symbol_quality_tier"))] += 1
+    for sym_k, row in candidates.items():
+        foundation_dist[
+            _resolve_symbol_foundation_tier(
+                str(row.get("symbol") or sym_k), row, persymbol_profiles
+            )
+        ] += 1
 
         sc = _opt_float(row.get("decisive_confidence_score"))
         if sc is not None:
@@ -1594,10 +1675,14 @@ def _build_decision_quality_scarcity_summary(
     active_pos_foundation_dist: dict[str, int] = {k: 0 for k in _QUALITY_TIER_KEYS}
     for p in lossless_trailing.protected_positions:
         raw_p = raw_pos_by_key.get((p.environment, p.account, p.symbol), {})
-        raw_q = raw_p.get("symbol_quality_tier")
-        if raw_q is None and p.symbol in candidates:
-            raw_q = candidates[p.symbol].get("symbol_quality_tier")
-        active_pos_foundation_dist[_normalize_quality_tier(raw_q)] += 1
+        cand_p = candidates.get(p.symbol) or {}
+        merged_meta: dict[str, Any] = dict(cand_p)
+        merged_meta.update(raw_p)
+        if merged_meta.get("entry_price") is None and p.entry_price is not None:
+            merged_meta["entry_price"] = p.entry_price
+        active_pos_foundation_dist[
+            _resolve_symbol_foundation_tier(p.symbol, merged_meta, persymbol_profiles)
+        ] += 1
 
     disarmed_runtime_total = _sum_exec_counter(
         (live_exec, paper_exec),
@@ -1660,19 +1745,28 @@ def _build_decision_quality_scarcity_summary(
         else {}
     )
     if raw_paper_cu is None and paper_lanes_m:
-        eq_vals = [
-            eq
-            for v in paper_lanes_m.values()
-            if isinstance(v, Mapping) and (eq := _opt_float(v.get("equity"))) is not None
-        ]
-        cash_vals = [
-            c
-            for v in paper_lanes_m.values()
-            if isinstance(v, Mapping) and (c := _opt_float(v.get("cash"))) is not None
-        ]
-        eq_sum = sum(eq_vals)
-        if eq_sum > 0.0 and cash_vals:
-            raw_paper_cu = max(0.0, (eq_sum - sum(cash_vals)) / eq_sum * 100.0)
+        eq_sum = 0.0
+        cash_sum = 0.0
+        matched_lanes = 0
+        for acct_k, lane_v in paper_lanes_m.items():
+            if not isinstance(lane_v, Mapping):
+                continue
+            eq = _opt_float(lane_v.get("equity"))
+            if eq is None or eq <= 0.0:
+                continue
+            c = _opt_float(lane_v.get("cash"))
+            if c is None:
+                lane_mv = sum(
+                    abs(p.qty * (p.entry_price or 0.0))
+                    for p in lossless_trailing.protected_positions
+                    if p.environment == "PAPER" and p.account == str(acct_k)
+                )
+                c = max(0.0, eq - lane_mv)
+            eq_sum += eq
+            cash_sum += c
+            matched_lanes += 1
+        if eq_sum > 0.0 and matched_lanes > 0:
+            raw_paper_cu = max(0.0, (eq_sum - cash_sum) / eq_sum * 100.0)
     paper_cash_util = (
         round(raw_paper_cu, 2) if (raw_paper_cu is not None and raw_paper_cu >= 0.0) else None
     )
@@ -1718,10 +1812,17 @@ def _build_decision_quality_scarcity_summary(
         if acct_name == "ALPACA_LIVE1":
             lane_cu = live_cash_util
         elif isinstance(paper_lanes_m.get(acct_name), Mapping):
-            l_eq = _opt_float(paper_lanes_m[acct_name].get("equity"))
-            l_cash = _opt_float(paper_lanes_m[acct_name].get("cash"))
-            if l_eq is not None and l_eq > 0.0 and l_cash is not None:
-                lane_cu = round(max(0.0, (l_eq - l_cash) / l_eq * 100.0), 2)
+            l_cu = _opt_float(paper_lanes_m[acct_name].get("cash_utilization_pct"))
+            if l_cu is not None and l_cu >= 0.0:
+                lane_cu = round(l_cu, 2)
+            else:
+                l_eq = _opt_float(paper_lanes_m[acct_name].get("equity"))
+                l_cash = _opt_float(paper_lanes_m[acct_name].get("cash"))
+                if l_eq is not None and l_eq > 0.0:
+                    if l_cash is None:
+                        lane_mv = sum(abs(p.qty * (p.entry_price or 0.0)) for p in lane_pos)
+                        l_cash = max(0.0, l_eq - lane_mv)
+                    lane_cu = round(max(0.0, (l_eq - l_cash) / l_eq * 100.0), 2)
         active_lane_posture[acct_name] = _sanitize_json_mapping(
             {
                 "environment": acct_util.environment,
@@ -2308,6 +2409,18 @@ def build_1000rpm_lossless_workflow_manifest(
                 live_lane_perf_doc["unified_performance_scoreboard"]
             )
 
+    persymbol_profiles: Mapping[str, Any] | None = None
+    ps_path = m_dir / "persymbol_mtf_volume_playback_quality_manifest.json"
+    if ps_path.is_file():
+        try:
+            ps_raw = json.loads(ps_path.read_text(encoding="utf-8"))
+            if isinstance(ps_raw, Mapping) and isinstance(
+                ps_raw.get("per_symbol_profiles"), Mapping
+            ):
+                persymbol_profiles = ps_raw["per_symbol_profiles"]
+        except (OSError, json.JSONDecodeError):
+            persymbol_profiles = None
+
     decision_quality_scarcity = _build_decision_quality_scarcity_summary(
         venues_summary=venues_summary,
         lossless_trailing=lossless_trailing,
@@ -2322,6 +2435,7 @@ def build_1000rpm_lossless_workflow_manifest(
         live_lane_perf_doc=live_lane_perf_doc,
         live_perf_summary_out=live_perf_summary_out,
         unified_scoreboard_out=unified_scoreboard_out,
+        persymbol_profiles=persymbol_profiles,
     )
 
     model = WorkflowManifestV1(

@@ -1134,6 +1134,8 @@ def run_early_mover_compounding(
     trials: int = 12,
     n_prewall_days: int = 15,
     top_k: int = 15,
+    plateau_window_trials: int = 120,
+    force_explore: bool = False,
     manifest_dir: Path | None = None,
     lake_root: Path | None = None,
     optuna_db: Path | None = None,
@@ -1249,14 +1251,47 @@ def run_early_mover_compounding(
         sampler=sampler,
         load_if_exists=True,
     )
+    prior_study_digest = study.user_attrs.get("data_digest")
     study.set_user_attr("git_commit", provenance_bundle.manifest.git_commit)
     study.set_user_attr("data_digest", dataset_digest)
     study.set_user_attr("mode", "offline" if offline else "lake")
     study.set_user_attr("split_window", split_window_label)
     study.set_user_attr("compounding_run_id", compounding_run_id)
+    effective_plateau_window = max(1, int(plateau_window_trials))
     try:
-        if len(study.trials) == 0:
-            study.enqueue_trial(baseline_weights)
+        all_completed_existing = sorted(
+            (
+                t
+                for t in study.trials
+                if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None
+            ),
+            key=lambda t: int(t.number),
+        )
+        completed_existing = [
+            t
+            for t in all_completed_existing
+            if (t.user_attrs.get("data_digest") == dataset_digest)
+            or (t.user_attrs.get("data_digest") is None and prior_study_digest == dataset_digest)
+        ]
+        best_idx = 0
+        best_existing_val = float("-inf")
+        for idx_c, t_c in enumerate(completed_existing):
+            if t_c.value is None:
+                continue
+            val_c = float(t_c.value)
+            if val_c > best_existing_val:
+                best_existing_val = val_c
+                best_idx = idx_c
+        trials_since_best = (len(completed_existing) - 1 - best_idx) if completed_existing else 0
+        best_existing_trial_num = (
+            int(completed_existing[best_idx].number) if completed_existing else None
+        )
+        k_burn_prevented = bool(
+            not offline
+            and not force_explore
+            and len(completed_existing) >= effective_plateau_window
+            and trials_since_best >= effective_plateau_window
+        )
 
         def _objective(trial: optuna.Trial) -> float:
             cand_w = {
@@ -1279,15 +1314,32 @@ def run_early_mover_compounding(
                 "train_post_detect_mfe_pct", tr_eval["mean_post_detect_mfe_capture_pct"]
             )
             trial.set_user_attr("compounding_run_id", compounding_run_id)
+            trial.set_user_attr("data_digest", dataset_digest)
             return float(tr_eval["composite_objective"])
 
-        study.optimize(_objective, n_trials=n_run)
-        completed = [
-            t
-            for t in study.trials
-            if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None
-        ]
-        completed.sort(key=lambda t: float(t.value or 0.0), reverse=True)
+        if k_burn_prevented:
+            n_run_effective = 0
+            loop_status = "CONVERGED_PLATEAU_NO_K_BURN"
+            completed = sorted(
+                completed_existing,
+                key=lambda t: float(t.value or 0.0),
+                reverse=True,
+            )
+            best_trial = completed[0]
+        else:
+            if len(study.trials) == 0:
+                study.enqueue_trial(baseline_weights)
+            study.optimize(_objective, n_trials=n_run)
+            n_run_effective = n_run
+            loop_status = "ACTIVE_15MIN_TIMER"
+            completed = [
+                t
+                for t in study.trials
+                if t.state == optuna.trial.TrialState.COMPLETE and t.value is not None
+            ]
+            completed.sort(key=lambda t: float(t.value or 0.0), reverse=True)
+            best_trial = study.best_trial
+
         top_candidates = [
             (
                 int(t.number),
@@ -1297,13 +1349,29 @@ def run_early_mover_compounding(
             for t in completed[:8]
         ]
         trials_total = len(study.trials)
-        best_trial = study.best_trial
         best_trial_num = int(best_trial.number)
         best_obj = round(float(best_trial.value or 0.0), 6)
     finally:
         storage.engine.dispose()
 
-    cumulative_trials_ledger = max(trials_total, prior_ledger_k + n_run)
+    convergence_status: dict[str, Any] = {
+        "converged": bool(k_burn_prevented),
+        "loop_status": loop_status,
+        "k_burn_prevented": bool(k_burn_prevented),
+        "dataset_digest": dataset_digest,
+        "plateau_window_trials": int(effective_plateau_window),
+        "force_explore": bool(force_explore),
+        "existing_completed_trials_for_digest": len(completed_existing),
+        "best_existing_trial_number": best_existing_trial_num,
+        "trials_since_best": int(trials_since_best),
+        "n_run_requested": int(n_run),
+        "n_run_effective": int(n_run_effective),
+    }
+
+    if k_burn_prevented:
+        cumulative_trials_ledger = int(prior_ledger_k)
+    else:
+        cumulative_trials_ledger = max(trials_total, prior_ledger_k + n_run_effective)
     provenance_bundle.manifest.n_trials_cumulative = int(cumulative_trials_ledger)
 
     # Select best generalizing candidate strictly on purged pre-wall val_days (anti-overfit)
@@ -1367,8 +1435,9 @@ def run_early_mover_compounding(
                 {
                     **{k: round(float(v), 6) for k, v in active_weights.items()},
                     "study_name": STUDY_NAME,
-                    "trials_this_cycle": int(trials),
+                    "trials_this_cycle": int(n_run_effective),
                     "trials_total": int(trials_total),
+                    "k_burn_prevented": str(k_burn_prevented),
                     "train_days_count": len(train_days),
                     "val_days_count": len(val_days),
                     "adopted_tuned": str(adopted_tuned),
@@ -1461,16 +1530,18 @@ def run_early_mover_compounding(
     ledger_info: dict[str, Any] = {
         "ledger_path": str(resolved_ledger_path),
         "prior_cumulative_k": prior_ledger_k,
-        "trials_added_this_cycle": n_run,
-        "cumulative_trials_total": cumulative_trials_ledger,
+        "trials_added_this_cycle": int(n_run_effective),
+        "cumulative_trials_total": int(cumulative_trials_ledger),
         "ledger_appended": False,
     }
-    if effective_write_ledger:
+    if k_burn_prevented:
+        ledger_info["skipped_reason"] = "CONVERGED_PLATEAU_NO_K_BURN"
+    elif effective_write_ledger:
         lres = prov.append_trial_ledger_entry(
             resolved_ledger_path,
             study_id=STUDY_NAME,
             hypothesis_id="EARLY_MOVER_PREWALL_SCORING_COMPOUNDING",
-            trials_evaluated=n_run,
+            trials_evaluated=n_run_effective,
             prior_k=prior_ledger_k,
             compounding_run_id=compounding_run_id,
             objective_kind="RECALL",
@@ -1508,7 +1579,7 @@ def run_early_mover_compounding(
         "tuning_run_id": tuning_run_id,
         "study_name": STUDY_NAME,
         "optuna_storage": storage_url,
-        "trials_this_cycle": int(trials),
+        "trials_this_cycle": int(n_run_effective),
         "trials_count": int(trials_total),
         "trials_total": int(trials_total),
         "best_trial_number": int(best_trial_num),
@@ -1549,11 +1620,12 @@ def run_early_mover_compounding(
         "mlflow_run_id": mlflow_status.get("run_id"),
         "mlflow": mlflow_status,
         "xerj": xerj_status,
-        "loop_status": "ACTIVE_15MIN_TIMER",
+        "loop_status": loop_status,
+        "convergence_status": convergence_status,
         "compounding_timer": {
             "unit": "tier0-early-mover-compound.timer",
             "interval": "15min",
-            "trials_per_cycle": int(trials),
+            "trials_per_cycle": int(n_run_effective),
         },
     }
 
@@ -1633,10 +1705,11 @@ def run_early_mover_compounding(
         "optuna": {
             "study_name": STUDY_NAME,
             "storage": storage_url,
-            "trials_this_cycle": int(trials),
+            "trials_this_cycle": int(n_run_effective),
             "trials_total": int(trials_total),
             "best_trial_number": int(best_trial_num),
             "best_objective_score": best_obj,
+            "convergence_status": convergence_status,
         },
         "mlflow": mlflow_status,
         "xerj": xerj_status,
@@ -1655,6 +1728,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--once", action="store_true", help="Run a single compounding cycle.")
     parser.add_argument("--trials", type=int, default=12, help="Optuna trials per cycle.")
+    parser.add_argument(
+        "--plateau-window-trials",
+        type=int,
+        default=120,
+        help="Completed trials window without a new best before skipping Optuna K-burn.",
+    )
+    parser.add_argument(
+        "--force-explore",
+        action="store_true",
+        help="Force Optuna trials even when plateau convergence has been reached.",
+    )
     parser.add_argument(
         "--days", type=int, default=15, help="Pre-wall trading days (<= 2026-10-15) to benchmark."
     )
@@ -1705,6 +1789,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         trials=args.trials,
         n_prewall_days=args.days,
         top_k=args.top_k,
+        plateau_window_trials=args.plateau_window_trials,
+        force_explore=bool(args.force_explore),
         manifest_dir=args.manifest_dir,
         lake_root=args.lake_root,
         optuna_db=args.optuna_db,

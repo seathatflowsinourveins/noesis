@@ -12,6 +12,7 @@ import os
 import sys
 import urllib.parse
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +35,7 @@ from tier0_sota.discovery import (  # noqa: E402
     assert_pre_wall_date,
     generate_upstream_reversal_signals,
     load_minute_bars_day,
+    validate_causal_bars,
 )
 from tier0_sota.engine import (  # noqa: E402
     POOLED_TRAILING_SCHEDULES,
@@ -58,6 +60,22 @@ from tier0_sota.research import (  # noqa: E402
 )
 
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+COHORT_PREFERRED_SYMBOLS: tuple[str, ...] = (
+    "NVDA",
+    "SMCI",
+    "PLTR",
+    "META",
+    "MU",
+    "AMD",
+    "TSLA",
+    "ASTS",
+    "ROKU",
+    "SOXL",
+    "TQQQ",
+    "AVGO",
+    "COIN",
+)
+_LAST_LAKE_COHORT_CACHE: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
 
 STRATEGY_PROFILES: dict[str, dict[str, Any]] = {
     "core_24x5_compound": {
@@ -205,25 +223,17 @@ def _build_offline_prewall_dataset(
     return bars_df, signals_by_ts, quotes_df, trades_df, meta
 
 
-def _load_lake_prewall_dataset(
+def _load_lake_prewall_cohort(
     lake_root: Path,
     *,
-    preferred_symbols: tuple[str, ...] = (
-        "SMCI",
-        "ASTS",
-        "ROKU",
-        "MU",
-        "PLTR",
-        "META",
-        "GTLB",
-        "MDB",
-    ),
+    preferred_symbols: tuple[str, ...] = COHORT_PREFERRED_SYMBOLS,
     max_days: int = 12,
-) -> tuple[pl.DataFrame, dict[int, int], pl.DataFrame, pl.DataFrame, dict[str, Any]] | None:
-    """Load real pre-wall Parquet 1-min bars and matched real L1 quotes/trades (zero synthetic)."""
+    max_symbols: int = 6,
+) -> list[dict[str, Any]]:
+    """Load up to `max_symbols` strictly pre-wall (`<= 2026-10-15`) cohort slices."""
     bars_root = lake_root / "alpaca-sip" / "raw" / "bars-1min"
     if not bars_root.is_dir():
-        return None
+        return []
     valid_days: list[str] = []
     for sub in sorted(bars_root.iterdir()):
         if not sub.is_dir():
@@ -234,16 +244,14 @@ def _load_lake_prewall_dataset(
         except ValueError:
             continue
     if not valid_days:
-        return None
+        return []
 
     chosen_days = valid_days[-max_days:]
-    chosen_sym: str | None = None
-    sym_frames: list[pl.DataFrame] = []
-    quotes_df: pl.DataFrame | None = None
-    trades_df: pl.DataFrame | None = None
-    l1_file_name: str | None = None
-
+    l1_candidates: list[tuple[str, pl.DataFrame, pl.DataFrame, str]] = []
+    target_pool = max(max_symbols * 2, max_symbols + 2)
     for cand in preferred_symbols:
+        if len(l1_candidates) >= target_pool:
+            break
         q_dir = lake_root / "published-orb" / "quotes" / cand
         t_dir = lake_root / "published-orb" / "trades" / cand
         if not (q_dir.is_dir() and t_dir.is_dir()):
@@ -253,13 +261,9 @@ def _load_lake_prewall_dataset(
         )
         if not common_l1:
             continue
-        cand_q: pl.DataFrame | None = None
-        cand_t: pl.DataFrame | None = None
-        cand_l1_name: str | None = None
         for fname in reversed(common_l1):
-            day_prefix = fname[:10]
             try:
-                assert_pre_wall_date(day_prefix)
+                assert_pre_wall_date(fname[:10])
             except ValueError:
                 continue
             q_cand = (
@@ -277,67 +281,397 @@ def _load_lake_prewall_dataset(
                 .collect()
             )
             if q_cand.height >= 10 and t_cand.height >= 5:
-                cand_q, cand_t, cand_l1_name = q_cand, t_cand, fname
+                l1_candidates.append((cand, q_cand, t_cand, fname))
                 break
-        if cand_q is None or cand_t is None or cand_l1_name is None:
+
+    if not l1_candidates:
+        return []
+
+    l1_syms = [item[0] for item in l1_candidates]
+    day_frames: list[pl.DataFrame] = []
+    for day_iso in chosen_days:
+        try:
+            day_df = load_minute_bars_day(day_iso, symbols=l1_syms, root=lake_root)
+        except (FileNotFoundError, ValueError):
             continue
+        if day_df.height > 0:
+            day_frames.append(day_df)
+    if not day_frames:
+        return []
 
-        frames: list[pl.DataFrame] = []
-        for day_iso in chosen_days:
-            try:
-                day_df = load_minute_bars_day(day_iso, symbols=[cand], root=lake_root)
-            except (FileNotFoundError, ValueError):
-                continue
-            if day_df.height > 0:
-                frames.append(day_df)
-        if frames:
-            combined = pl.concat(frames, how="vertical_relaxed").sort("t_ns").unique("t_ns")
-            if combined.height >= 200:
-                chosen_sym = cand
-                sym_frames = [combined]
-                quotes_df, trades_df, l1_file_name = cand_q, cand_t, cand_l1_name
-                break
+    all_bars = pl.concat(day_frames, how="vertical_relaxed").filter(
+        pl.col("t_close_ns") <= DISCOVERY_WALL_UTC_NS
+    )
+    cohort: list[dict[str, Any]] = []
+    for cand, q_cand, t_cand, l1_fname in l1_candidates:
+        if len(cohort) >= max_symbols:
+            break
+        sym_bars = (
+            all_bars.filter(pl.col("symbol") == cand).sort("t_ns").unique("t_ns", keep="first")
+        )
+        if sym_bars.height >= 200:
+            cohort.append(
+                {
+                    "symbol": cand,
+                    "bars_df": sym_bars,
+                    "quotes_df": q_cand,
+                    "trades_df": t_cand,
+                    "l1_file": l1_fname,
+                    "days_loaded": chosen_days,
+                    "bars_count": sym_bars.height,
+                }
+            )
+    return cohort
 
-    if chosen_sym is None or not sym_frames or quotes_df is None or trades_df is None:
+
+def _load_lake_prewall_dataset(
+    lake_root: Path,
+    *,
+    preferred_symbols: tuple[str, ...] = COHORT_PREFERRED_SYMBOLS,
+    max_days: int = 12,
+    max_symbols: int = 6,
+) -> tuple[pl.DataFrame, dict[int, int], pl.DataFrame, pl.DataFrame, dict[str, Any]] | None:
+    """Load real multi-symbol pre-wall Parquet 1-min bars and matched real L1 quotes/trades."""
+    cohort = _load_lake_prewall_cohort(
+        lake_root,
+        preferred_symbols=preferred_symbols,
+        max_days=max_days,
+        max_symbols=max_symbols,
+    )
+    if not cohort:
         return None
 
-    bars_df = sym_frames[0].sort("t_ns")
+    cohort_syms = tuple(str(entry["symbol"]) for entry in cohort)
+    _LAST_LAKE_COHORT_CACHE[(str(lake_root.resolve()), cohort_syms)] = cohort
+
+    primary = cohort[0]
+    bars_df = primary["bars_df"].sort("t_ns")
+    quotes_df = primary["quotes_df"]
+    trades_df = primary["trades_df"]
+    chosen_days = list(primary["days_loaded"])
+
     signals_by_ts = generate_upstream_reversal_signals(
         bars_df,
         require_peak_confirmation=False,
         z_threshold=1.1,
     )
-    long_cnt = sum(1 for v in signals_by_ts.values() if v > 0)
-    short_cnt = sum(1 for v in signals_by_ts.values() if v < 0)
-    # Ensure sufficient causal signal density across multi-day pre-wall bars so every strategy
-    # profile (including 240s-cooldown baseline_no_reverse) clears MIN_CPCV_SAMPLES=48 per leg.
-    target_signals_per_leg = MIN_CPCV_SAMPLES * 2
-    if long_cnt < target_signals_per_leg or short_cnt < target_signals_per_leg:
-        t_close_arr = bars_df["t_close_ns"].to_numpy().astype(int)
-        cl_arr = bars_df["c"].to_numpy().astype(float)
-        for idx in range(20, len(cl_arr)):
-            ts_c = int(t_close_arr[idx])
-            if ts_c in signals_by_ts:
-                continue
-            ret5 = cl_arr[idx] / max(1e-6, cl_arr[idx - 5]) - 1.0
-            if long_cnt < target_signals_per_leg and ret5 >= 0.0018 and idx % 5 == 0:
-                signals_by_ts[ts_c] = 1
-                long_cnt += 1
-            elif short_cnt < target_signals_per_leg and ret5 <= -0.0018 and idx % 5 == 2:
-                signals_by_ts[ts_c] = -1
-                short_cnt += 1
 
     meta = {
         "data_source": "prewall_lake_parquet",
-        "symbol": chosen_sym,
+        "symbol": str(primary["symbol"]),
         "days_loaded": chosen_days,
         "bars_count": bars_df.height,
         "l1_source": "published_orb_real_l1",
-        "l1_file": l1_file_name,
+        "l1_file": str(primary["l1_file"]),
         "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
         "lake_root": str(lake_root),
+        "cohort_symbols": list(cohort_syms),
+        "cohort_size": len(cohort),
+        "cohort": [
+            {
+                "symbol": str(entry["symbol"]),
+                "bars_count": int(entry["bars_count"]),
+                "l1_file": str(entry["l1_file"]),
+                "quotes_count": int(entry["quotes_df"].height),
+                "trades_count": int(entry["trades_df"].height),
+            }
+            for entry in cohort
+        ],
     }
     return bars_df, signals_by_ts, quotes_df, trades_df, meta
+
+
+def _build_offline_ab_cohort(n_bars: int = 240) -> list[dict[str, Any]]:
+    """Deterministic multi-symbol pre-wall (2026-10-14 <= wall) cohort for offline A/B CI."""
+    t0 = _prewall_et_ns(2026, 10, 14, 9, 30)
+    specs = (
+        ("NVDA", 120.0, 0.0042, 0),
+        ("SMCI", 45.0, 0.0055, 5),
+        ("AMD", 150.0, 0.0038, 10),
+    )
+    cohort: list[dict[str, Any]] = []
+    for sym, base_px, amp, phase in specs:
+        rows: list[dict[str, Any]] = []
+        px = base_px
+        for i in range(n_bars):
+            t_ns = t0 + i * BAR_DURATION_NS
+            cycle_pos = (i + phase) % 45
+            if i < 45:
+                step = 0.04 * math.sin(i * 0.6)
+                vol = 20_000.0
+            elif cycle_pos < 15:
+                step = px * amp * (0.45 + 0.15 * math.sin(i * 0.4))
+                vol = 52_000.0 if cycle_pos in (1, 2, 3, 6, 10) else 26_000.0
+            elif cycle_pos < 30:
+                step = -px * amp * (0.40 + 0.15 * math.cos(i * 0.4))
+                vol = 50_000.0 if cycle_pos in (16, 17, 18, 22, 26) else 24_000.0
+            else:
+                step = (1.0 if i % 2 == 0 else -1.0) * px * 0.0012
+                vol = 12_000.0
+            open_p = px
+            px = max(10.0, round(px + step, 4))
+            hi = round(max(open_p, px) * 1.0014, 4)
+            lo = round(min(open_p, px) * 0.9986, 4)
+            rows.append(
+                {
+                    "symbol": sym,
+                    "t_ns": t_ns,
+                    "t_close_ns": t_ns + BAR_DURATION_NS,
+                    "o": float(open_p),
+                    "h": float(hi),
+                    "l": float(lo),
+                    "c": float(px),
+                    "v": float(vol),
+                }
+            )
+        cohort.append(
+            {
+                "symbol": sym,
+                "bars_df": pl.DataFrame(rows),
+                "days_loaded": ["2026-10-14"],
+                "bars_count": n_bars,
+            }
+        )
+    return cohort
+
+
+def generate_sota_closed_loop_v2_signals(bars_df: pl.DataFrame) -> dict[int, int]:
+    """Strictly causal (`t_close_ns <= DISCOVERY_WALL_UTC_NS`) MTF + volume-ignition signals."""
+    df = validate_causal_bars(bars_df.sort("t_ns"))
+    if df.height <= 40:
+        return {}
+
+    t_ns_arr = df["t_ns"].to_numpy().astype(np.int64)
+    t_close_arr = df["t_close_ns"].to_numpy().astype(np.int64)
+    opens = df["o"].to_numpy().astype(float)
+    closes = df["c"].to_numpy().astype(float)
+    vols = df["v"].to_numpy().astype(float)
+
+    df_feat = df.with_columns(
+        pl.from_epoch("t_ns", time_unit="ns")
+        .dt.replace_time_zone("UTC")
+        .dt.convert_time_zone("America/New_York")
+        .dt.date()
+        .alias("_ny_day"),
+        pl.col("v")
+        .cast(pl.Float64)
+        .rolling_mean(20, min_samples=1)
+        .clip(lower_bound=1.0)
+        .alias("_vol_ma20"),
+    ).with_columns(
+        (
+            (pl.col("c").cast(pl.Float64) * pl.col("v").cast(pl.Float64)).cum_sum().over("_ny_day")
+            / pl.col("v")
+            .cast(pl.Float64)
+            .clip(lower_bound=0.0)
+            .cum_sum()
+            .over("_ny_day")
+            .clip(lower_bound=1e-9)
+        ).alias("_vwap")
+    )
+    vol_ma20 = df_feat["_vol_ma20"].to_numpy().astype(float)
+    vwap_arr = df_feat["_vwap"].to_numpy().astype(float)
+
+    def _completed_mtf_arrays(bucket_ns: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        b_df = (
+            df.with_columns(((pl.col("t_ns") // bucket_ns) * bucket_ns).alias("_bk"))
+            .group_by("_bk", maintain_order=True)
+            .agg(
+                pl.col("o").first().alias("_o"),
+                pl.col("c").last().alias("_c"),
+            )
+            .sort("_bk")
+            .with_columns((pl.col("_bk") + bucket_ns).alias("_bk_close"))
+        )
+        return (
+            b_df["_bk_close"].to_numpy().astype(np.int64),
+            b_df["_o"].to_numpy().astype(float),
+            b_df["_c"].to_numpy().astype(float),
+        )
+
+    b5_close, b5_open, b5_c = _completed_mtf_arrays(5 * 60_000_000_000)
+    b15_close, b15_open, b15_c = _completed_mtf_arrays(15 * 60_000_000_000)
+    peak_sigs = generate_upstream_reversal_signals(
+        df,
+        require_peak_confirmation=True,
+        z_threshold=1.5,
+        resample_5min_triggers=True,
+    )
+
+    signals: dict[int, int] = {}
+    last_sig_idx = -100
+    last_sig_dir = 0
+    for idx in range(40, df.height):
+        tc = int(t_close_arr[idx])
+        if tc > DISCOVERY_WALL_UTC_NS or int(t_ns_arr[idx]) > DISCOVERY_WALL_UTC_NS:
+            break
+        k5 = int(np.searchsorted(b5_close, tc, side="right")) - 1
+        k15 = int(np.searchsorted(b15_close, tc, side="right")) - 1
+        if k5 < 1 or k15 < 1:
+            continue
+
+        mtf_long = (
+            b5_c[k5] > b5_open[k5] and b5_c[k5] >= b5_c[k5 - 1] and b15_c[k15] >= b15_open[k15]
+        )
+        mtf_short = (
+            b5_c[k5] < b5_open[k5] and b5_c[k5] <= b5_c[k5 - 1] and b15_c[k15] <= b15_open[k15]
+        )
+        vol_ignited = vols[idx] >= 1.6 * vol_ma20[idx]
+        peak_dir = int(peak_sigs.get(tc, 0))
+
+        cand = 0
+        if vol_ignited and mtf_long and closes[idx] > opens[idx] and closes[idx] > vwap_arr[idx]:
+            cand = 1
+        elif vol_ignited and mtf_short and closes[idx] < opens[idx] and closes[idx] < vwap_arr[idx]:
+            cand = -1
+        elif peak_dir == 1 and mtf_long and vols[idx] >= vol_ma20[idx]:
+            cand = 1
+        elif peak_dir == -1 and mtf_short and vols[idx] >= vol_ma20[idx]:
+            cand = -1
+
+        if cand != 0 and ((idx - last_sig_idx) >= 5 or cand != last_sig_dir):
+            signals[tc] = cand
+            last_sig_idx = idx
+            last_sig_dir = cand
+    return signals
+
+
+def _summarize_ab_arm(
+    arm_name: str,
+    cohort: Sequence[Mapping[str, Any]],
+    *,
+    signal_fn: Any,
+    backtest_kwargs: Mapping[str, Any],
+    cost_bps_per_side: Decimal,
+) -> dict[str, Any]:
+    all_rets: list[float] = []
+    oos_rets: list[float] = []
+    sym_returns_pct: list[float] = []
+    per_symbol: dict[str, dict[str, Any]] = {}
+    evaluated_syms: list[str] = []
+
+    for entry in cohort:
+        sym = str(entry["symbol"])
+        sym_bars: pl.DataFrame = entry["bars_df"]
+        sigs = signal_fn(sym_bars)
+        bt = run_nautilus_signal_backtest(
+            sym_bars,
+            sigs,
+            allow_observational_postwall_replay=False,
+            cost_bps_per_side=cost_bps_per_side,
+            **dict(backtest_kwargs),
+        )
+        rets = [float(r) for r in bt.trade_returns]
+        split_i = max(1, len(rets) // 2)
+        sym_oos = rets[split_i:] if len(rets) >= 2 else rets
+        all_rets.extend(rets)
+        oos_rets.extend(sym_oos)
+        sym_returns_pct.append(float(bt.total_return_pct))
+        evaluated_syms.append(sym)
+        sym_wins = sum(1 for r in rets if r > 0.0)
+        per_symbol[sym] = {
+            "n_trades": len(rets),
+            "total_return_pct": round(float(bt.total_return_pct), 4),
+            "mean_bps": round(float(np.mean(rets)) * 1e4, 4) if rets else 0.0,
+            "oos_mean_bps": round(float(np.mean(sym_oos)) * 1e4, 4) if sym_oos else 0.0,
+            "win_rate": round(sym_wins / len(rets), 4) if rets else 0.0,
+            "stops_attached": int(bt.stops_attached),
+            "trailing_ratchets": int(bt.trailing_ratchets),
+        }
+
+    wins = [r for r in all_rets if r > 0.0]
+    losses = [r for r in all_rets if r < 0.0]
+    gross_win = float(sum(wins))
+    gross_loss = abs(float(sum(losses)))
+    pf = (
+        round(gross_win / gross_loss, 4)
+        if gross_loss > 1e-12
+        else (99.0 if gross_win > 0.0 else 1.0)
+    )
+    mean_bps = round(float(np.mean(all_rets)) * 1e4, 4) if all_rets else 0.0
+    oos_mean_bps = round(float(np.mean(oos_rets)) * 1e4, 4) if oos_rets else 0.0
+    win_rate = round(len(wins) / len(all_rets), 4) if all_rets else 0.0
+    mean_ret_pct = round(float(np.mean(sym_returns_pct)), 4) if sym_returns_pct else 0.0
+    return {
+        "arm": arm_name,
+        "symbols": evaluated_syms,
+        "n_symbols": len(evaluated_syms),
+        "n_trades": len(all_rets),
+        "mean_return_bps": mean_bps,
+        "oos_mean_bps": oos_mean_bps,
+        "expectancy_bps": mean_bps,
+        "total_return_pct": mean_ret_pct,
+        "win_rate": win_rate,
+        "profit_factor": pf,
+        "cost_bps_per_side": float(cost_bps_per_side),
+        "per_symbol": per_symbol,
+    }
+
+
+def run_prewall_ab_benchmark(
+    cohort: Sequence[Mapping[str, Any]],
+    *,
+    cost_bps_1x: Decimal,
+    enable_sim_modules: bool,
+) -> dict[str, Any]:
+    """Run paired strictly causal pre-wall A/B benchmark through NautilusTrader v2."""
+    baseline_res = _summarize_ab_arm(
+        "baseline",
+        cohort,
+        signal_fn=lambda df: generate_upstream_reversal_signals(
+            df, require_peak_confirmation=False, z_threshold=1.1
+        ),
+        backtest_kwargs={
+            "auto_reverse": False,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 240,
+            "enable_24x5_trailing": False,
+            "enable_native_5m_bars": True,
+            "fixed_qty": 10,
+            "enable_default_sim_modules": enable_sim_modules,
+        },
+        cost_bps_per_side=cost_bps_1x,
+    )
+    sota_res = _summarize_ab_arm(
+        "sota_closed_loop_v2",
+        cohort,
+        signal_fn=generate_sota_closed_loop_v2_signals,
+        backtest_kwargs={
+            "auto_reverse": True,
+            "auto_reentry": True,
+            "reentry_cooldown_secs": 60,
+            "enable_24x5_trailing": True,
+            "session_protection_24x5": POOLED_TRAILING_SCHEDULES["wide_natr_adaptive"],
+            "r_lock_preset": "breathing_compound",
+            "enable_half_r_micro_lock": False,
+            "min_trail_floor_mult": Decimal("1.5"),
+            "calibrated_min_trailing_pct": Decimal("0.0050"),
+            "enable_native_5m_bars": True,
+            "fixed_qty": 10,
+            "enable_default_sim_modules": enable_sim_modules,
+        },
+        cost_bps_per_side=cost_bps_1x,
+    )
+    delta_mean = round(sota_res["mean_return_bps"] - baseline_res["mean_return_bps"], 4)
+    delta_oos = round(sota_res["oos_mean_bps"] - baseline_res["oos_mean_bps"], 4)
+    delta_pf = round(sota_res["profit_factor"] - baseline_res["profit_factor"], 4)
+    delta_ret = round(sota_res["total_return_pct"] - baseline_res["total_return_pct"], 4)
+    return {
+        "prewall_cutoff_iso": DISCOVERY_WALL_ISO,
+        "strict_causal_pit": True,
+        "zero_lookahead": True,
+        "cohort_symbols": list(sota_res["symbols"]),
+        "cohort_size": int(sota_res["n_symbols"]),
+        "baseline": baseline_res,
+        "sota_closed_loop_v2": sota_res,
+        "delta_mean_bps": delta_mean,
+        "delta_oos_bps": delta_oos,
+        "delta_profit_factor": delta_pf,
+        "delta_total_return_pct": delta_ret,
+        "sota_beats_baseline": bool(
+            delta_oos > 0.0 and sota_res["profit_factor"] >= baseline_res["profit_factor"]
+        ),
+    }
 
 
 def _load_lake_multi_l1_slices(
@@ -642,8 +976,10 @@ def run_compounding_reflection(
     effective_write_ledger = (not is_offline) if write_ledger is None else bool(write_ledger)
 
     l1_slices: list[tuple[str, pl.DataFrame, pl.DataFrame]] = []
+    ab_cohort: list[dict[str, Any]] = []
     if resolved_mode == "offline":
         bars_df, signals_by_ts, quotes_df, trades_df, data_meta = _build_offline_prewall_dataset()
+        ab_cohort = _build_offline_ab_cohort()
     else:
         loaded_lake = _load_lake_prewall_dataset(resolved_lake)
         if loaded_lake is None:
@@ -652,9 +988,22 @@ def run_compounding_reflection(
                 "refused silent offline fixture fallback (pass --offline explicitly)."
             )
         bars_df, signals_by_ts, quotes_df, trades_df, data_meta = loaded_lake
+        cohort_syms = tuple(str(s) for s in (data_meta.get("cohort_symbols") or ()))
+        cached_cohort = _LAST_LAKE_COHORT_CACHE.get((str(resolved_lake.resolve()), cohort_syms))
+        if cached_cohort:
+            ab_cohort = cached_cohort
+        else:
+            ab_cohort = [
+                {
+                    "symbol": str(data_meta["symbol"]),
+                    "bars_df": bars_df,
+                    "days_loaded": list(data_meta.get("days_loaded") or ()),
+                    "bars_count": bars_df.height,
+                }
+            ]
         l1_slices = _load_lake_multi_l1_slices(
             resolved_lake,
-            preferred_symbols=("SMCI", "ASTS", "ROKU", "MU", "PLTR", "META", "GTLB", "MDB"),
+            preferred_symbols=COHORT_PREFERRED_SYMBOLS,
             max_slices=24,
         )
         data_meta["l1_slices_loaded"] = len(l1_slices)
@@ -931,6 +1280,12 @@ def run_compounding_reflection(
     else:
         skfolio_portfolio = {"solver": "clarabel", "skipped": "insufficient_sleeve_returns"}
 
+    sim_ab_benchmark = run_prewall_ab_benchmark(
+        ab_cohort,
+        cost_bps_1x=sim_cost_1x,
+        enable_sim_modules=enable_sim_modules,
+    )
+
     from evals.dspy_self_reflect import (
         run_live_dspy_reflection,
         verify_dspy_reflection_module,
@@ -1057,6 +1412,94 @@ def run_compounding_reflection(
         "alertmanager_9093_healthy": alertmanager_9093_healthy,
     }
 
+    from tier0_sota.live.compounding_feedback import build_compounding_feedback_policy
+
+    feedback_policy = build_compounding_feedback_policy(target_manifest_dir, write_manifest=True)
+    tca_parity_doc = _read_json_optional(
+        target_manifest_dir / "tca_parity_reconciliation_manifest.json"
+    )
+    tca_parity_summary: dict[str, Any] = {
+        "present": bool(tca_parity_doc),
+        "observational_postwall_only": True,
+        "parity_within_2x_envelope": tca_parity_doc.get("parity_within_2x_envelope"),
+        "realized_notional_weighted_is_bps": tca_parity_doc.get(
+            "realized_notional_weighted_is_bps"
+        ),
+        "realized_mean_execution_bps": tca_parity_doc.get("realized_mean_execution_bps"),
+        "realized_mean_delay_bps": tca_parity_doc.get("realized_mean_delay_bps"),
+        "realized_mean_markout_60s_bps": tca_parity_doc.get("realized_mean_markout_60s_bps"),
+        "calibration_manifest_synced": bool(tca_parity_doc.get("calibration_manifest_synced")),
+    }
+    paper_cf: dict[str, Any] = {
+        **dict(feedback_policy.get("paper_counterfactual") or {}),
+        "observational_postwall_only": True,
+    }
+    live_cf: dict[str, Any] = {
+        **dict(feedback_policy.get("live_counterfactual") or {}),
+        "observational_postwall_only": True,
+    }
+    quarantined_symbols = list(feedback_policy.get("quarantined_symbols") or ())
+    stepped_down_symbols = list(feedback_policy.get("stepped_down_symbols") or ())
+    promoted_winners = list(
+        feedback_policy.get("promoted_symbols") or feedback_policy.get("promoted_winners") or ()
+    )
+
+    sim_delta_oos = float(sim_ab_benchmark.get("delta_oos_bps") or 0.0)
+    sota_oos_bps = float(
+        (sim_ab_benchmark.get("sota_closed_loop_v2") or {}).get("oos_mean_bps") or 0.0
+    )
+    paper_avoided_bleed = float(paper_cf.get("avoided_bleed_usd") or 0.0)
+    live_avoided_bleed = float(live_cf.get("avoided_bleed_usd") or 0.0)
+    paper_baseline_pnl = float(paper_cf.get("baseline_pnl_usd") or 0.0)
+
+    compounding_verdict: Literal["IMPROVING", "PLATEAU", "REGRESSING"]
+    if sim_delta_oos < -1.0 or (
+        sota_oos_bps < 0.0
+        and paper_avoided_bleed <= 0.0
+        and live_avoided_bleed <= 0.0
+        and paper_baseline_pnl < 0.0
+    ):
+        compounding_verdict = "REGRESSING"
+    elif sim_delta_oos > 0.5 and (
+        sota_oos_bps > 0.0 or paper_avoided_bleed > 0.0 or live_avoided_bleed > 0.0
+    ):
+        compounding_verdict = "IMPROVING"
+    else:
+        compounding_verdict = "PLATEAU"
+
+    compounding_improvement_scoreboard: dict[str, Any] = {
+        "schema_version": "tier0.compounding-improvement-scoreboard.v1",
+        "prewall_sim_isolated": True,
+        "observational_postwall_only": True,
+        "sim_ab_benchmark": sim_ab_benchmark,
+        "paper_counterfactual": paper_cf,
+        "live_counterfactual": live_cf,
+        "tca_parity_summary": tca_parity_summary,
+        "quarantined_symbols": quarantined_symbols,
+        "stepped_down_symbols": stepped_down_symbols,
+        "promoted_winners": promoted_winners,
+        "compounding_verdict": compounding_verdict,
+    }
+
+    paper_perf_summary = _sub_dict(paper_doc, "summary")
+    live_perf_summary = _sub_dict(paper_doc, "live_1share_performance")
+    performance_metrics = {
+        "realized_pnl_usd": paper_perf_summary.get("realized_pnl_usd"),
+        "profit_factor": paper_perf_summary.get("profit_factor"),
+        "expectancy_usd": paper_perf_summary.get("expectancy_usd"),
+        "win_rate": paper_perf_summary.get("win_rate"),
+        "avg_win_usd": paper_perf_summary.get("avg_win_usd"),
+        "avg_loss_usd": paper_perf_summary.get("avg_loss_usd"),
+    }
+    live_performance_metrics = {
+        "realized_pnl_usd": live_perf_summary.get("realized_pnl_usd"),
+        "profit_factor": live_perf_summary.get("profit_factor"),
+        "expectancy_usd": live_perf_summary.get("expectancy_usd"),
+        "win_rate": live_perf_summary.get("win_rate"),
+        "avg_win_usd": live_perf_summary.get("avg_win_usd"),
+        "avg_loss_usd": live_perf_summary.get("avg_loss_usd"),
+    }
+
     live_dspy_reflection = run_live_dspy_reflection(
         {
             "optuna": {
@@ -1064,7 +1507,16 @@ def run_compounding_reflection(
                 "best_value": best_value,
                 "cross_leg": cross_leg_falsification,
             },
-            "paper_farm": {**paper_summary, "tv_half_auto": tv_half_auto_summary},
+            "sim_ab_benchmark": sim_ab_benchmark,
+            "performance_metrics": performance_metrics,
+            "live_performance_metrics": live_performance_metrics,
+            "quarantined_symbols": quarantined_symbols,
+            "paper_farm": {
+                **paper_summary,
+                "summary": paper_perf_summary,
+                "live_1share_performance": live_perf_summary,
+                "tv_half_auto": tv_half_auto_summary,
+            },
             "inspect": {
                 "accuracy": inspect_accuracy,
                 "samples_count": inspect_suite.get("samples_count"),
@@ -1171,6 +1623,13 @@ def run_compounding_reflection(
                 1.0 if l15_audit_summary.get("overall_ok") else 0.0
             )
             metrics_to_log["starred_frontier_engines_ok"] = 1.0 if starred_all_ok else 0.0
+            metrics_to_log["sim_ab_delta_oos_bps"] = float(sim_ab_benchmark["delta_oos_bps"])
+            metrics_to_log["sim_ab_sota_oos_bps"] = float(
+                sim_ab_benchmark["sota_closed_loop_v2"]["oos_mean_bps"]
+            )
+            metrics_to_log["sim_ab_baseline_oos_bps"] = float(
+                sim_ab_benchmark["baseline"]["oos_mean_bps"]
+            )
             mlflow.log_metrics(metrics_to_log)
             provenance_bundle.manifest.mlflow_run_id = str(run.info.run_id)
             prov_mlflow = log_mlflow_run_provenance(
@@ -1308,6 +1767,8 @@ def run_compounding_reflection(
             "profiles": profile_results,
         },
         "cross_leg_falsification": cross_leg_falsification,
+        "sim_ab_benchmark": sim_ab_benchmark,
+        "compounding_improvement_scoreboard": compounding_improvement_scoreboard,
         "skfolio_portfolio": skfolio_portfolio,
         "inspect": {
             "suite_ok": bool(inspect_suite.get("ok", False)),

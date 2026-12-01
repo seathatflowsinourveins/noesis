@@ -124,9 +124,15 @@ class TcaParityReconciliationManifestV1(BaseModel):
     stop_trigger_drift: float
     pnl_attribution_drift: float
     realized_notional_weighted_is_bps: float | None = None
+    realized_mean_execution_bps: float | None = None
+    realized_notional_weighted_execution_bps: float | None = None
+    realized_mean_delay_bps: float | None = None
+    realized_mean_markout_60s_bps: float | None = None
+    adverse_execution_cost_bps: float | None = None
     sim_baseline_cost_bps_1x: float
     sim_baseline_cost_bps_2x: float
     parity_within_2x_envelope: bool
+    calibration_manifest_synced: bool = False
     strata: list[TcaParityStratumV1] = Field(default_factory=list)
     by_session_bucket: dict[str, dict[str, Any]] = Field(default_factory=dict)
     by_leg: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -391,6 +397,140 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _build_calibration_manifest_payload(
+    *,
+    raw_fills: Sequence[Mapping[str, Any]],
+    normalized_fills: Sequence[Mapping[str, Any]],
+    lanes_queried: list[str],
+    duckdb_errors: list[str],
+    sim_base_1x: float,
+    sim_base_2x: float,
+    rec_1x: float,
+    rec_2x: float,
+    overall_within_2x: bool,
+    be_fee_by_session: Mapping[SessionBucket, float],
+) -> dict[str, Any]:
+    """Build ``tier0.tca-calibration-manifest.v1`` payload from observed fills."""
+    from tier0_sota.live.performance import _DEC_ZERO, _summarize_tca_fill_details, _to_dec
+
+    has_order_or_qty_cols = any("broker_order_id" in r or "filled_qty" in r for r in raw_fills)
+    fill_details: list[dict[str, Any]] = []
+    is_samples: list[float] = []
+    liquid_ge10_samples: list[float] = []
+    liquid_ge10_exec_samples: list[float] = []
+    liquid_ge10_mk60_samples: list[float] = []
+
+    for idx, (raw, norm) in enumerate(zip(raw_fills, normalized_fills, strict=True)):
+        is_f = float(norm["is_bps"])
+        exec_f = float(norm["execution_bps"])
+        delay_f = float(norm["delay_bps"])
+        fpx_f = float(norm["fill_price"])
+        is_samples.append(is_f)
+        if fpx_f >= 10.0:
+            liquid_ge10_samples.append(is_f)
+            liquid_ge10_exec_samples.append(exec_f)
+            if norm.get("has_markout_60s"):
+                liquid_ge10_mk60_samples.append(float(norm["markout_60s_bps"]))
+        qty_raw = raw.get("filled_qty")
+        fpx_raw = raw.get("fill_price")
+        fill_details.append(
+            {
+                "account": str(raw.get("account") or norm.get("account") or ""),
+                "broker_order_id": str(raw.get("broker_order_id") or f"ord-{idx}"),
+                "filled_qty": _to_dec(qty_raw) if qty_raw is not None else Decimal("1"),
+                "fill_price": _to_dec(fpx_raw) if fpx_raw is not None else _DEC_ZERO,
+                "execution_bps": _to_dec(exec_f),
+                "delay_bps": _to_dec(delay_f),
+                "is_bps": _to_dec(is_f),
+            }
+        )
+
+    perold = _summarize_tca_fill_details(fill_details)
+    realized_mean_is_bps = round(sum(is_samples) / len(is_samples), 4) if is_samples else None
+    liquid_ge10_mean_is_bps = (
+        round(sum(liquid_ge10_samples) / len(liquid_ge10_samples), 4)
+        if liquid_ge10_samples
+        else None
+    )
+    liquid_ge10_order_mean_is_bps = (
+        round(float(perold["liquid_ge10_order_mean_is_bps"]), 4) if liquid_ge10_samples else None
+    )
+    liquid_ge10_notional_weighted_is_bps = (
+        round(float(perold["liquid_ge10_notional_weighted_is_bps"]), 4)
+        if liquid_ge10_samples
+        else None
+    )
+    liquid_ge10_median_is_bps: float | None = None
+    if liquid_ge10_samples:
+        s_liq = sorted(liquid_ge10_samples)
+        mid_i = len(s_liq) // 2
+        liquid_ge10_median_is_bps = round(
+            s_liq[mid_i] if len(s_liq) % 2 == 1 else 0.5 * (s_liq[mid_i - 1] + s_liq[mid_i]),
+            4,
+        )
+
+    if liquid_ge10_mean_is_bps is None:
+        liquid_ge10_within_2x = True
+    else:
+        liq_adverse_exec = max(
+            0.0, sum(liquid_ge10_exec_samples) / max(1, len(liquid_ge10_exec_samples))
+        )
+        liq_mk60_ok = (
+            not liquid_ge10_mk60_samples
+            or (sum(liquid_ge10_mk60_samples) / len(liquid_ge10_mk60_samples)) >= -sim_base_2x
+        )
+        liq_not_corrupt = liquid_ge10_mean_is_bps >= -100.0
+        if (
+            has_order_or_qty_cols
+            and liquid_ge10_order_mean_is_bps is not None
+            and liquid_ge10_notional_weighted_is_bps is not None
+        ):
+            liq_not_corrupt = (
+                liquid_ge10_order_mean_is_bps >= -100.0
+                and liquid_ge10_notional_weighted_is_bps >= -100.0
+            )
+        liquid_ge10_within_2x = liq_not_corrupt and liq_adverse_exec <= sim_base_2x and liq_mk60_ok
+
+    return {
+        "schema_version": "tier0.tca-calibration-manifest.v1",
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "lanes_queried": list(lanes_queried),
+        "duckdb_tca_rows": len(normalized_fills),
+        "duckdb_errors": list(duckdb_errors),
+        "tca_aggregation_method": (
+            "perold_order_and_notional_weighted"
+            if has_order_or_qty_cols
+            else "raw_fill_mean_fallback"
+        ),
+        "unique_orders_count": int(perold["unique_orders_count"]),
+        "order_mean_is_bps": (
+            round(float(perold["order_mean_is_bps"]), 4) if fill_details else None
+        ),
+        "notional_weighted_is_bps": (
+            round(float(perold["notional_weighted_is_bps"]), 4) if fill_details else None
+        ),
+        "realized_mean_is_bps": realized_mean_is_bps,
+        "liquid_ge10_tca_rows": len(liquid_ge10_samples),
+        "liquid_ge10_orders_count": int(perold["liquid_ge10_orders_count"]),
+        "liquid_ge10_mean_is_bps": liquid_ge10_mean_is_bps,
+        "liquid_ge10_order_mean_is_bps": liquid_ge10_order_mean_is_bps,
+        "liquid_ge10_notional_weighted_is_bps": liquid_ge10_notional_weighted_is_bps,
+        "liquid_ge10_median_is_bps": liquid_ge10_median_is_bps,
+        "liquid_ge10_within_2x_envelope": liquid_ge10_within_2x,
+        "rth_entry_collar_bps": 5.0,
+        "min_liquid_entry_price_usd": 10.0,
+        "max_rth_quoted_spread_bps": 12.0,
+        "sim_default_cost_bps_1x": sim_base_1x,
+        "sim_default_cost_bps_2x": sim_base_2x,
+        "recommended_sim_cost_bps_1x": rec_1x,
+        "recommended_sim_cost_bps_2x": rec_2x,
+        "parity_within_2x_envelope": overall_within_2x,
+        "be_plus_fee_bps_by_session": dict(be_fee_by_session),
+    }
+
+
 def run_tca_parity_reconciliation(
     manifests_dir: Path,
     *,
@@ -403,6 +543,7 @@ def run_tca_parity_reconciliation(
     compounding_run_id: str | None = None,
     enable_default_sim_modules: bool = True,
     write_manifest: bool = True,
+    sync_calibration_manifest: bool = True,
 ) -> dict[str, Any]:
     """Execute shadow-replay live/paper-vs-backtest TCA parity reconciliation."""
     run_id = compounding_run_id or str(uuid.uuid4())
@@ -447,10 +588,20 @@ def run_tca_parity_reconciliation(
         arr_px = max(0.0, _safe_float(row.get("arrival_price"), fill_px))
         hor_px = max(0.0, _safe_float(row.get("horizon_price"), fill_px))
         is_bps = _safe_float(row.get("implementation_shortfall_bps"), 0.0)
-        markout_bps = _safe_float(row.get("markout_60s_bps"), 0.0)
-        if markout_bps == 0.0 and arr_px > 0.0 and hor_px > 0.0 and hor_px != fill_px:
+        has_exec_col = "execution_bps" in row and row.get("execution_bps") is not None
+        execution_bps = (
+            _safe_float(row.get("execution_bps"), 0.0) if has_exec_col else max(0.0, is_bps)
+        )
+        has_delay_col = "delay_bps" in row and row.get("delay_bps") is not None
+        delay_bps = _safe_float(row.get("delay_bps"), 0.0) if has_delay_col else 0.0
+        raw_mk60 = row.get("markout_60s_bps")
+        has_mk60_col = raw_mk60 is not None and not isinstance(raw_mk60, bool)
+        markout_bps = _safe_float(raw_mk60, 0.0) if has_mk60_col else 0.0
+        has_markout_60s = has_mk60_col
+        if not has_mk60_col and arr_px > 0.0 and hor_px > 0.0 and hor_px != fill_px:
             direction = 1.0 if leg == "LONG" else -1.0
             markout_bps = direction * ((hor_px - fill_px) / arr_px) * 10_000.0
+            has_markout_60s = True
         stop_triggered = bool(
             row.get("stop_triggered")
             or otype in {"STOP_MARKET", "STOP_LIMIT", "TRAILING_STOP"}
@@ -458,6 +609,7 @@ def run_tca_parity_reconciliation(
         )
         normalized_fills.append(
             {
+                "account": str(row.get("account") or ""),
                 "symbol": sym,
                 "session_bucket": sess,
                 "order_type": otype,
@@ -470,6 +622,10 @@ def run_tca_parity_reconciliation(
                 "horizon_price": hor_px,
                 "notional_usd": filled_qty * fill_px,
                 "is_bps": is_bps,
+                "execution_bps": execution_bps,
+                "delay_bps": delay_bps,
+                "markout_60s_bps": markout_bps,
+                "has_markout_60s": has_markout_60s,
                 "pnl_bps": markout_bps - is_bps,
                 "stop_triggered": stop_triggered,
                 "ts_ns": _parse_ts_ns(row.get("ts_utc"), idx),
@@ -524,6 +680,10 @@ def run_tca_parity_reconciliation(
         sim_fill_rate = float(sim_info.get("sim_fill_rate", 1.0))
 
         paper_mean_is = sum(r["is_bps"] for r in rows) / len(rows)
+        mean_execution_bps = sum(r["execution_bps"] for r in rows) / len(rows)
+        adverse_exec = max(0.0, mean_execution_bps)
+        mk60_rows = [r["markout_60s_bps"] for r in rows if r.get("has_markout_60s")]
+        mean_mk60 = (sum(mk60_rows) / len(mk60_rows)) if mk60_rows else 0.0
         sim_expected_is = sim_base_1x * _SESSION_SLIPPAGE_MULT[sess]
         slip_drift = paper_mean_is - sim_expected_is
 
@@ -534,7 +694,7 @@ def run_tca_parity_reconciliation(
         sim_pnl_bps = float(sim_info.get("sim_pnl_bps", 0.0))
 
         notional = sum(r["notional_usd"] for r in rows)
-        within_2x = abs(paper_mean_is) <= sim_base_2x and abs(slip_drift) <= sim_base_2x
+        within_2x = (adverse_exec <= sim_base_2x) and (not mk60_rows or mean_mk60 >= -sim_base_2x)
 
         strata.append(
             TcaParityStratumV1(
@@ -564,10 +724,28 @@ def run_tca_parity_reconciliation(
 
     total_notional = sum(r["notional_usd"] for r in normalized_fills)
     realized_nw_is: float | None = None
+    realized_mean_exec: float | None = None
+    realized_nw_exec: float | None = None
+    realized_mean_delay: float | None = None
+    realized_mean_mk60: float | None = None
+    adverse_exec_cost: float | None = None
     if normalized_fills:
+        realized_mean_exec = round(
+            sum(r["execution_bps"] for r in normalized_fills) / len(normalized_fills), 4
+        )
+        realized_mean_delay = round(
+            sum(r["delay_bps"] for r in normalized_fills) / len(normalized_fills), 4
+        )
+        mk60_all = [r["markout_60s_bps"] for r in normalized_fills if r.get("has_markout_60s")]
+        realized_mean_mk60 = round(sum(mk60_all) / len(mk60_all), 4) if mk60_all else None
         if total_notional > 0.0:
             realized_nw_is = round(
                 sum(r["is_bps"] * r["notional_usd"] for r in normalized_fills) / total_notional,
+                4,
+            )
+            realized_nw_exec = round(
+                sum(r["execution_bps"] * r["notional_usd"] for r in normalized_fills)
+                / total_notional,
                 4,
             )
         else:
@@ -575,6 +753,10 @@ def run_tca_parity_reconciliation(
                 sum(r["is_bps"] for r in normalized_fills) / len(normalized_fills),
                 4,
             )
+            realized_nw_exec = realized_mean_exec
+        adverse_exec_cost = round(
+            max(0.0, realized_nw_exec if realized_nw_exec is not None else 0.0), 4
+        )
 
     if strata:
         weights = [max(1.0, float(s.paper_fills_count)) for s in strata]
@@ -592,10 +774,10 @@ def run_tca_parity_reconciliation(
             sum(s.pnl_attribution_drift * w for s, w in zip(strata, weights, strict=True)) / w_sum,
             4,
         )
-        overall_within_2x = (
-            abs(realized_nw_is if realized_nw_is is not None else 0.0) <= sim_base_2x
-            and abs(agg_slip_drift) <= sim_base_2x
-        )
+        adverse_nw = max(0.0, realized_nw_exec if realized_nw_exec is not None else 0.0)
+        adverse_mean = max(0.0, realized_mean_exec if realized_mean_exec is not None else 0.0)
+        mk60_ok = realized_mean_mk60 is None or realized_mean_mk60 >= -sim_base_2x
+        overall_within_2x = adverse_nw <= sim_base_2x and adverse_mean <= sim_base_2x and mk60_ok
     else:
         agg_fill_drift = 0.0
         agg_slip_drift = 0.0
@@ -607,6 +789,11 @@ def run_tca_parity_reconciliation(
     be_fee_by_session: dict[SessionBucket, float] = {}
     for sess in _SESSION_BUCKETS:
         s_rows = [s for s in strata if s.session_bucket == sess]
+        s_fill_rows = [r for r in normalized_fills if r["session_bucket"] == sess]
+        s_mean_exec = (
+            sum(r["execution_bps"] for r in s_fill_rows) / len(s_fill_rows) if s_fill_rows else 0.0
+        )
+        adverse_exec_sess = max(0.0, s_mean_exec)
         if s_rows:
             s_fills = sum(s.paper_fills_count for s in s_rows)
             s_is = sum(s.paper_mean_slippage_bps * s.paper_fills_count for s in s_rows) / max(
@@ -615,20 +802,35 @@ def run_tca_parity_reconciliation(
             s_drift = sum(s.slippage_bps_drift * s.paper_fills_count for s in s_rows) / max(
                 1, s_fills
             )
+            s_mk60_rows = [r["markout_60s_bps"] for r in s_fill_rows if r.get("has_markout_60s")]
+            s_mean_mk60 = round(sum(s_mk60_rows) / len(s_mk60_rows), 4) if s_mk60_rows else None
             by_session[sess] = {
                 "strata_count": len(s_rows),
                 "paper_fills_count": s_fills,
                 "paper_mean_slippage_bps": round(s_is, 4),
+                "mean_execution_bps": round(s_mean_exec, 4),
+                "adverse_execution_cost_bps": round(adverse_exec_sess, 4),
+                "mean_markout_60s_bps": s_mean_mk60,
                 "slippage_bps_drift": round(s_drift, 4),
                 "parity_within_2x_envelope": all(s.parity_within_2x_envelope for s in s_rows),
             }
             be_fee_by_session[sess] = round(
-                2.0 * max(sim_base_1x * _SESSION_SLIPPAGE_MULT[sess], abs(s_is)) + 1.0,
+                min(
+                    35.0,
+                    max(
+                        12.0,
+                        2.0 * max(sim_base_1x * _SESSION_SLIPPAGE_MULT[sess], adverse_exec_sess)
+                        + 2.0,
+                    ),
+                ),
                 2,
             )
         else:
             be_fee_by_session[sess] = round(
-                2.0 * (sim_base_1x * _SESSION_SLIPPAGE_MULT[sess]) + 1.0,
+                min(
+                    35.0,
+                    max(12.0, 2.0 * (sim_base_1x * _SESSION_SLIPPAGE_MULT[sess]) + 2.0),
+                ),
                 2,
             )
 
@@ -651,10 +853,12 @@ def run_tca_parity_reconciliation(
                 "parity_within_2x_envelope": all(s.parity_within_2x_envelope for s in l_rows),
             }
 
-    rec_1x = round(
-        max(sim_base_1x, abs(realized_nw_is)) if realized_nw_is is not None else sim_base_1x,
-        2,
+    adverse_cost_for_rec = (
+        max(0.0, realized_nw_exec)
+        if realized_nw_exec is not None
+        else (max(0.0, realized_nw_is) if realized_nw_is is not None else 0.0)
     )
+    rec_1x = round(max(sim_base_1x, adverse_cost_for_rec), 2)
     rec_2x = round(2.0 * rec_1x, 2)
     rec_prob_slip = round(min(0.95, max(0.15, base_prob_slip + max(0.0, agg_slip_drift) * 0.02)), 4)
     avg_paper_fill_rate = (
@@ -676,6 +880,23 @@ def run_tca_parity_reconciliation(
         envelope_2x_limit_bps=sim_base_2x,
     )
 
+    calibration_synced = False
+    if write_manifest and sync_calibration_manifest:
+        cal_payload = _build_calibration_manifest_payload(
+            raw_fills=raw_fills,
+            normalized_fills=normalized_fills,
+            lanes_queried=lanes_queried,
+            duckdb_errors=duckdb_errors,
+            sim_base_1x=sim_base_1x,
+            sim_base_2x=sim_base_2x,
+            rec_1x=rec_1x,
+            rec_2x=rec_2x,
+            overall_within_2x=overall_within_2x,
+            be_fee_by_session=be_fee_by_session,
+        )
+        _write_json_atomic(manifests_dir / "tca_calibration_manifest.json", cal_payload)
+        calibration_synced = True
+
     out_path = manifests_dir / TCA_PARITY_MANIFEST_FILENAME
     manifest = TcaParityReconciliationManifestV1(
         compounding_run_id=run_id,
@@ -694,9 +915,15 @@ def run_tca_parity_reconciliation(
         stop_trigger_drift=agg_stop_drift,
         pnl_attribution_drift=agg_pnl_drift,
         realized_notional_weighted_is_bps=realized_nw_is,
+        realized_mean_execution_bps=realized_mean_exec,
+        realized_notional_weighted_execution_bps=realized_nw_exec,
+        realized_mean_delay_bps=realized_mean_delay,
+        realized_mean_markout_60s_bps=realized_mean_mk60,
+        adverse_execution_cost_bps=adverse_exec_cost,
         sim_baseline_cost_bps_1x=sim_base_1x,
         sim_baseline_cost_bps_2x=sim_base_2x,
         parity_within_2x_envelope=overall_within_2x,
+        calibration_manifest_synced=calibration_synced,
         strata=strata,
         by_session_bucket=by_session,
         by_leg=by_leg,

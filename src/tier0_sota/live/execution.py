@@ -17,7 +17,7 @@ from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -44,6 +44,12 @@ from alpaca.trading.requests import (
 from tier0_sota import conviction, discovery, engine, risk
 from tier0_sota.live import merit as live_merit
 from tier0_sota.live import runner
+from tier0_sota.live.compounding_feedback import (
+    evaluate_symbol_feedback_gate,
+    load_compounding_feedback_policy,
+    resolve_be_activation_r_multiple,
+    resolve_session_be_plus_fee_bps,
+)
 from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
     ALPACA_LANE_PROFILES,
@@ -53,6 +59,7 @@ from tier0_sota.live.paper_farm import (
     MICRO_LIVE_MAX_QTY,
     MICRO_LIVE_ORIGIN_PREFIX,
     RTH_ENTRY_COLLAR_PCT,
+    SESSIONS_24X5,
     SINGLE_STOCK_INVERSE_ETF_MAP,
     AlpacaPaperLane,
     EntryAuthority,
@@ -2381,7 +2388,20 @@ class Guard:
         )
         self.execution_mechanism = str(trail_spec["execution_mechanism"])
 
-        eff_be_trigger: Decimal = trail_spec["adaptive_breakeven_trigger_pct"]
+        guard_manifest_dir = getattr(self.lane, "manifest_dir", None) or getattr(
+            getattr(self.lane, "duckdb_path", None), "parent", None
+        )
+        eff_be_trigger, session_be_floor, fb_policy_active = (
+            _resolve_be_activation_excursion_and_floor(
+                guard_manifest_dir,
+                entry_px=ref_px,
+                initial_stop=self.initial,
+                side=self.side,
+                session=session,
+                default_be_trigger_pct=trail_spec["adaptive_breakeven_trigger_pct"],
+            )
+        )
+        fav_gain_pct = Decimal("0")
         if entry_px is not None:
             base_peak = (
                 self.peak_favorable_px if self.peak_favorable_px > Decimal("0") else entry_px
@@ -2441,6 +2461,8 @@ class Guard:
         if not breached and not self.triggered and not force_exit and not adverse_cut_fired:
             if entry_px is None:
                 return
+            if fb_policy_active and eff_lock_tier == 0 and fav_gain_pct < eff_be_trigger:
+                return
             prog_stop, tier, _ = engine.compute_progressive_trailing_stop(
                 entry_price=entry_px,
                 side=self.side,
@@ -2454,6 +2476,13 @@ class Guard:
             desired = self.stop
             if behind(prog_stop, price):
                 desired = better(desired, prog_stop)
+            if (
+                session_be_floor is not None
+                and fav_gain_pct >= eff_be_trigger
+                and behind(session_be_floor, price)
+                and behind(session_be_floor, self.peak_favorable_px)
+            ):
+                desired = better(desired, session_be_floor)
             lane_prof = self.lane.profile
             dyn_profit_stop = compute_dynamic_lossless_profit_stop(
                 entry_price=entry_px,
@@ -6195,6 +6224,14 @@ def execute_house_money_pyramid_tranche(
     if pre_reason is not None:
         return _blocked(pre_reason, touch_cooldown=pre_reason != "PYRAMID_COOLDOWN_ACTIVE")
 
+    mf_dir_fb = manifest_dir or getattr(lane, "manifest_dir", None)
+    fb_gate = evaluate_symbol_feedback_gate(mf_dir_fb, sym, lane_account=lane.account)
+    if fb_gate.get("policy_present"):
+        if not fb_gate.get("allowed", True):
+            return _blocked("COMPOUNDING_BLEED_QUARANTINE")
+        if not fb_gate.get("auto_leverage_allowed", True):
+            return _blocked("COMPOUNDING_FEEDBACK_AUTO_LEVERAGE_DISABLED")
+
     margin_snapshot = lane.margin_snapshot
     if margin_snapshot is None:
         return _blocked("MARGIN_SNAPSHOT_MISSING")
@@ -6846,7 +6883,15 @@ def adopt_unmanaged_broker_positions(
             peak_reverse_armed = False
             sched_name, sp_map = engine.select_pooled_trailing_schedule(natr_d)
             prof = engine.get_session_protection_profile(active_session, sp_map)
-            eff_be_trigger: Decimal = trail_spec["adaptive_breakeven_trigger_pct"]
+            adopt_mf_dir = getattr(lane, "manifest_dir", None) or lane.duckdb_path.parent
+            eff_be_trigger, session_be_floor, _ = _resolve_be_activation_excursion_and_floor(
+                adopt_mf_dir,
+                entry_px=ref_px,
+                initial_stop=initial_stop,
+                side=side,
+                session=active_session,
+                default_be_trigger_pct=trail_spec["adaptive_breakeven_trigger_pct"],
+            )
             fav_gain = (peak_px - ref_px) if is_long else (ref_px - peak_px)
             fav_gain_pct = fav_gain / ref_px
             if fav_gain_pct >= eff_be_trigger:
@@ -6867,6 +6912,8 @@ def adopt_unmanaged_broker_positions(
                 )
                 nn_stop = risk.quantize_rule_612(nn_raw, side=side, is_stop=True)
                 cand_stop = better(prog_stop, nn_stop) if behind(nn_stop, peak_px) else prog_stop
+                if session_be_floor is not None and behind(session_be_floor, peak_px):
+                    cand_stop = better(cand_stop, session_be_floor)
                 if behind(cand_stop, curr_px):
                     active_stop = better(initial_stop, cand_stop)
             if fav_gain_pct >= trail_spec["peak_climax_reverse_trigger_pct"]:
@@ -8282,6 +8329,7 @@ def admit_pending_reverse_on_tick(
             ibkr=farm.ibkr,
             ibkr_ready=ibkr_ready,
             now_s=now.timestamp(),
+            manifest_dir=manifest_dir,
         )
         if (
             plan is None
@@ -8296,6 +8344,21 @@ def admit_pending_reverse_on_tick(
     rev_conf_notional_pct: Decimal | None = None
     rev_quality_tier: str | None = None
     rev_max_qty: int | None = MICRO_LIVE_MAX_QTY if is_micro_live_rev else None
+    rev_fb_gate = evaluate_symbol_feedback_gate(manifest_dir, eff_sym, lane_account=lane.account)
+    if rev_fb_gate.get("policy_present") and not rev_fb_gate.get("allowed", True):
+        lane.counters["disarmed_false_alarms"] = lane.counters.get("disarmed_false_alarms", 0) + 1
+        return False, "COMPOUNDING_BLEED_QUARANTINE"
+    if not is_live_farm and plan is not None and rev_fb_gate.get("policy_present"):
+        rev_fb_mult = Decimal(str(rev_fb_gate.get("notional_multiplier", "1")))
+        if not rev_fb_gate.get("auto_leverage_allowed", True):
+            plan = plan.model_copy(update={"auto_leverage": None, "opportunity_leverage": None})
+        if rev_fb_mult < Decimal("1") and plan.confidence_notional_pct is None:
+            rev_conf_notional_pct = max(
+                Decimal("0.0100"),
+                (lane.profile["max_notional_pct"] * rev_fb_mult).quantize(
+                    Decimal("0.0001"), rounding=ROUND_FLOOR
+                ),
+            )
     rev_dec: dict[str, Any] | None = None
     rev_mtf_sync: dict[str, Any] | None = None
     rev_macro_regime: int | None = None
@@ -8346,6 +8409,8 @@ def admit_pending_reverse_on_tick(
             mtf_sync=rev_mtf_sync,
             market_rows=rev_market_rows,
             side=eff_side,
+            manifest_dir=manifest_dir,
+            lane_account=lane.account,
         )
         if (
             dyn_live_on
@@ -8377,6 +8442,9 @@ def admit_pending_reverse_on_tick(
                 lane_profile=lane.profile,
                 equity=lane.start_equity,
                 current_open_notional_usd=open_live_notional,
+                manifest_dir=manifest_dir,
+                symbol=eff_sym,
+                lane_account=lane.account,
             )
             if not rev_dyn["admitted"]:
                 lane.counters["disarmed_false_alarms"] = (
@@ -10264,6 +10332,7 @@ def run_execution(
                 row,
                 mtf_sync=mtf_sync_doc,
                 market_rows=rows,
+                manifest_dir=manifest_dir,
             )
             if not decisive_row["admitted"]:
                 disarmed_false_alarms_total += 1
@@ -10408,6 +10477,22 @@ def run_execution(
                     )
                     continue
                 lane = farm.lanes[plan.account]
+                rot_fb_gate = evaluate_symbol_feedback_gate(
+                    manifest_dir, sym, lane_account=lane.account
+                )
+                if rot_fb_gate.get("policy_present") and not rot_fb_gate.get("allowed", True):
+                    disarmed_false_alarms_total += 1
+                    paper_candidates.pop(sym, None)
+                    _append_rotation(
+                        row,
+                        tgt_sym=sym,
+                        tgt_side=side,
+                        tgt_acct=lane.account,
+                        tgt_lane=lane.profile["lane_id"],
+                        reason="COMPOUNDING_BLEED_QUARANTINE",
+                        actionable=False,
+                    )
+                    continue
                 target = target | {
                     "_source_row": row,
                     "_macro_regime": macro_regime,
@@ -10438,6 +10523,21 @@ def run_execution(
                         tgt_acct=None,
                         tgt_lane=None,
                         reason="NO_AVAILABLE_LANE",
+                        actionable=False,
+                    )
+                    continue
+                rot_live_gate = evaluate_symbol_feedback_gate(
+                    manifest_dir, sym, lane_account=lane.account
+                )
+                if rot_live_gate.get("policy_present") and not rot_live_gate.get("allowed", True):
+                    disarmed_false_alarms_total += 1
+                    _append_rotation(
+                        row,
+                        tgt_sym=sym,
+                        tgt_side=side,
+                        tgt_acct=lane.account,
+                        tgt_lane=lane.profile["lane_id"],
+                        reason="COMPOUNDING_BLEED_QUARANTINE",
                         actionable=False,
                     )
                     continue
@@ -10879,9 +10979,16 @@ def run_execution(
             dict(row.get("_source_row") or row) | dict(row),
             mtf_sync=row.get("_mtf_sync_doc"),
             side=side,
+            manifest_dir=manifest_dir,
+            lane_account=lane.account,
         )
         if not decisive["admitted"]:
             disarmed_false_alarms_total += 1
+            return
+        fb_gate = evaluate_symbol_feedback_gate(manifest_dir, sym, lane_account=lane.account)
+        if fb_gate.get("policy_present") and not fb_gate.get("allowed", True):
+            disarmed_false_alarms_total += 1
+            entry_holds[sym] = "COMPOUNDING_BLEED_QUARANTINE"
             return
 
         lineage_candidate = prior_opp_closed or prior_same_closed
@@ -10900,6 +11007,9 @@ def run_execution(
                 lane_profile=lane.profile,
                 equity=lane.start_equity,
                 current_open_notional_usd=open_live_notional,
+                manifest_dir=manifest_dir,
+                symbol=sym,
+                lane_account=lane.account,
             )
             if not dyn_res["admitted"]:
                 disarmed_false_alarms_total += 1
@@ -11044,6 +11154,26 @@ def run_execution(
                 side,
             ):
                 return
+            if fb_gate.get("policy_present"):
+                if not fb_gate.get("auto_leverage_allowed", True) and (
+                    entry_plan.auto_leverage is not None
+                    or entry_plan.opportunity_leverage is not None
+                ):
+                    entry_plan = entry_plan.model_copy(
+                        update={"auto_leverage": None, "opportunity_leverage": None}
+                    )
+                fb_mult = Decimal(str(fb_gate.get("notional_multiplier", "1")))
+                if (
+                    fb_mult < Decimal("1")
+                    and entry_plan.confidence_notional_pct is None
+                    and submit_conf_notional_pct is None
+                ):
+                    submit_conf_notional_pct = max(
+                        Decimal("0.0100"),
+                        (lane.profile["max_notional_pct"] * fb_mult).quantize(
+                            Decimal("0.0001"), rounding=ROUND_FLOOR
+                        ),
+                    )
         try:
             res = lane.submit_guarded_entry(
                 symbol=sym,
@@ -11798,21 +11928,75 @@ def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None
     return None
 
 
+def _resolve_be_activation_excursion_and_floor(
+    manifest_dir: Path | None,
+    *,
+    entry_px: Decimal,
+    initial_stop: Decimal,
+    side: risk.Side,
+    session: str,
+    default_be_trigger_pct: Decimal,
+) -> tuple[Decimal, Decimal | None, bool]:
+    """Return (effective_be_trigger_pct, session_be_stop_floor, policy_active)."""
+    policy = load_compounding_feedback_policy(manifest_dir) if manifest_dir is not None else None
+    if policy is None or entry_px <= Decimal("0"):
+        return default_be_trigger_pct, None, False
+    be_r_mult = resolve_be_activation_r_multiple(
+        manifest_dir, default_r=Decimal("0.65"), policy_override=policy
+    )
+    be_bps = resolve_session_be_plus_fee_bps(
+        manifest_dir, session, default_bps=Decimal("10"), policy_override=policy
+    )
+    be_pct = be_bps / Decimal("10000")
+    risk_r = max(risk.tick_size_for(entry_px), abs(entry_px - initial_stop))
+    req_excursion = max(be_r_mult * risk_r, Decimal("2.2") * be_pct * entry_px)
+    eff_trigger = max(default_be_trigger_pct, req_excursion / entry_px)
+    raw_floor = entry_px * ((Decimal("1") + be_pct) if side == "LONG" else (Decimal("1") - be_pct))
+    be_floor = risk.quantize_rule_612(max(risk.TICK_SUB_DOLLAR, raw_floor), side=side, is_stop=True)
+    return eff_trigger, be_floor, True
+
+
 def _compute_r_lock_levels(
-    entry_limit: Decimal, stop_price: Decimal, side: risk.Side
+    entry_limit: Decimal,
+    stop_price: Decimal,
+    side: risk.Side,
+    *,
+    be_plus_fee_bps: Decimal | None = None,
 ) -> dict[str, float]:
-    risk_r = abs(entry_limit - stop_price)
+    risk_r = max(risk.tick_size_for(entry_limit), abs(entry_limit - stop_price))
     sign = Decimal("1") if side == "LONG" else Decimal("-1")
 
-    def _q(px: Decimal) -> float:
-        return float(risk.quantize_rule_612(max(risk.TICK_SUB_DOLLAR, px), side=side, is_stop=True))
+    def _q_dec(px: Decimal) -> Decimal:
+        return risk.quantize_rule_612(max(risk.TICK_SUB_DOLLAR, px), side=side, is_stop=True)
 
-    be_px = entry_limit * (Decimal("1.0010") if side == "LONG" else Decimal("0.9990"))
+    eff_bps = Decimal("10") if be_plus_fee_bps is None else Decimal(str(be_plus_fee_bps))
+    eff_bps = max(Decimal("10"), min(Decimal("35"), eff_bps))
+    be_off = eff_bps / Decimal("10000")
+    be_px = entry_limit * ((Decimal("1") + be_off) if side == "LONG" else (Decimal("1") - be_off))
+    be_q = _q_dec(be_px)
+    tick = risk.tick_size_for(entry_limit)
+    lock1_q = _q_dec(entry_limit + sign * Decimal("0.45") * risk_r)
+    if (side == "LONG" and lock1_q <= be_q) or (side == "SHORT" and lock1_q >= be_q):
+        step = max(
+            tick,
+            (Decimal("0.10") * risk_r).quantize(
+                tick, rounding=ROUND_CEILING if side == "LONG" else ROUND_FLOOR
+            ),
+        )
+        lock1_q = _q_dec(be_q + sign * step)
+        if (side == "LONG" and lock1_q <= be_q) or (side == "SHORT" and lock1_q >= be_q):
+            lock1_q = max(risk.TICK_SUB_DOLLAR, be_q + sign * tick)
+    lock2_q = _q_dec(entry_limit + sign * Decimal("1.35") * risk_r)
+    if (side == "LONG" and lock2_q <= lock1_q) or (side == "SHORT" and lock2_q >= lock1_q):
+        lock2_q = max(risk.TICK_SUB_DOLLAR, lock1_q + sign * tick)
+    lock3_q = _q_dec(entry_limit + sign * Decimal("2.35") * risk_r)
+    if (side == "LONG" and lock3_q <= lock2_q) or (side == "SHORT" and lock3_q >= lock2_q):
+        lock3_q = max(risk.TICK_SUB_DOLLAR, lock2_q + sign * tick)
     return {
-        "be_plus_fee": _q(be_px),
-        "lock_at_1r": _q(entry_limit + sign * Decimal("0.45") * risk_r),
-        "lock_at_2r": _q(entry_limit + sign * Decimal("1.35") * risk_r),
-        "lock_at_3r": _q(entry_limit + sign * Decimal("2.35") * risk_r),
+        "be_plus_fee": float(be_q),
+        "lock_at_1r": float(lock1_q),
+        "lock_at_2r": float(lock2_q),
+        "lock_at_3r": float(lock3_q),
     }
 
 
@@ -11926,6 +12110,9 @@ def submit_confirmed_tv_preset_paper(
         if lane.environment != "PAPER":
             # This handoff is the paper one; a live lane has its own operator-confirmed path.
             raise PermissionError("Live execution disabled; paper_only=True enforced.")
+        tv_fb_gate = evaluate_symbol_feedback_gate(manifest_dir, sym, lane_account=lane.account)
+        if tv_fb_gate.get("policy_present") and not tv_fb_gate.get("allowed", True):
+            raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")
 
         broker = lane.trading_client
         if session == "RTH" and not broker.get_clock().is_open:
@@ -11974,7 +12161,12 @@ def submit_confirmed_tv_preset_paper(
             if is_ext
             else None
         )
-        r_lock_levels = _compute_r_lock_levels(entry_limit, stop_price, route_side)
+        r_lock_levels = _compute_r_lock_levels(
+            entry_limit,
+            stop_price,
+            route_side,
+            be_plus_fee_bps=resolve_session_be_plus_fee_bps(manifest_dir, session),
+        )
         protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED" if is_ext else "NATIVE_OTO_STOP"
         spread_bps_val = (
             ((ask - bid) / arrival_price) * Decimal("10000")
@@ -12026,6 +12218,7 @@ def submit_confirmed_tv_preset_paper(
                 }
             },
             now_s=now.timestamp(),
+            manifest_dir=manifest_dir,
         )
         if plan is None or qty > plan.qty:
             raise PermissionError(
@@ -12086,6 +12279,9 @@ def submit_confirmed_tv_preset_paper(
                 archetype=arch,
                 alpaca_venue_profile=lane.venue_profile,
                 alpaca_max_rpm=lane.rate_budget.max_rpm,
+                be_plus_fee_bps_by_session={
+                    s: resolve_session_be_plus_fee_bps(manifest_dir, s) for s in SESSIONS_24X5
+                },
             ),
             "peak_climax_reverse_trigger_pct": float(trail_spec["peak_climax_reverse_trigger_pct"]),
             "auto_reverse_policy": str(trail_spec["auto_reverse_policy"]),
@@ -12328,6 +12524,11 @@ def submit_confirmed_tv_preset_live(
             raise PermissionError(
                 f"Live lane {lane.account} daily drawdown breaker tripped; entry refused"
             )
+        tv_live_fb_gate = evaluate_symbol_feedback_gate(
+            evidence_dir, sym, lane_account=lane.account
+        )
+        if tv_live_fb_gate.get("policy_present") and not tv_live_fb_gate.get("allowed", True):
+            raise PermissionError(f"COMPOUNDING_BLEED_QUARANTINE: {sym} refused on {lane.account}")
         owners = active_farm.symbol_lock.snapshot()
         if sym in owners:
             raise PermissionError(
@@ -12417,7 +12618,12 @@ def submit_confirmed_tv_preset_live(
             if is_ext
             else None
         )
-        r_lock_levels = _compute_r_lock_levels(entry_limit, stop_price, route_side)
+        r_lock_levels = _compute_r_lock_levels(
+            entry_limit,
+            stop_price,
+            route_side,
+            be_plus_fee_bps=resolve_session_be_plus_fee_bps(evidence_dir, session),
+        )
         protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED" if is_ext else "NATIVE_OTO_STOP"
         spread_bps_val = (
             ((ask - bid) / arrival_price) * Decimal("10000")
@@ -12530,6 +12736,9 @@ def submit_confirmed_tv_preset_live(
                 archetype=arch,
                 alpaca_venue_profile=lane.venue_profile,
                 alpaca_max_rpm=lane.rate_budget.max_rpm,
+                be_plus_fee_bps_by_session={
+                    s: resolve_session_be_plus_fee_bps(evidence_dir, s) for s in SESSIONS_24X5
+                },
             ),
             "peak_climax_reverse_trigger_pct": float(trail_spec["peak_climax_reverse_trigger_pct"]),
             "auto_reverse_policy": str(trail_spec["auto_reverse_policy"]),
