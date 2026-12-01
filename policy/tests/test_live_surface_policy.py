@@ -44,6 +44,10 @@ RESTRUCTURED = (
 )
 UNIT_DIFFERENT = "unit: " + RESTRUCTURED
 JUST_DIFFERENT = "live_up: " + RESTRUCTURED
+TOP_LEVEL = (
+    "justfile: a line outside recipe bodies changed "
+    "(settings, exports, variables and aliases reach live-up); review it"
+)
 BEHIND = "{}: branch is behind main's launcher; update the branch"
 BASE = "{}: base launch must have exactly one typed assignment for each governed value"
 SIBLING = "changed path is a live supervisor unit sibling or drop-in"
@@ -172,15 +176,26 @@ def test_checked_in_launch(tmp_path: Path) -> None:
     assert evaluate(tmp_path, live, live) == []
 
 
+REVIEW_DENIALS = {
+    "A1-unit-quoted-decoy": [UNIT_DIFFERENT],
+    "A2-unit-execstart-reset": [UNIT_DIFFERENT],
+    "A3-recipe-quoted-decoy": [JUST_DIFFERENT],
+    "A4-recipe-delegates": [JUST_DIFFERENT],
+    # A5 and A6 change a line outside recipe bodies (J1) and a live-up recipe (J2).
+    "A5-recipe-duplicate-linux": [TOP_LEVEL, JUST_DIFFERENT],
+    "A6-recipe-just-interpolation": [TOP_LEVEL, JUST_DIFFERENT],
+    "A7-recipe-wsl_venv-redefined": [TOP_LEVEL],
+}
+
+
 def test_review_inputs(case: str, tmp_path: Path) -> None:
     head = FILES.copy()
     for edit in EDITS[case]:
         key, old, new = edit["file"], edit["from"], edit["to"]
         assert head[key].count(old) == 1, case
         head[key] = head[key].replace(old, new)
-    unit = head["unit"] != FILES["unit"]
-    expected = [UNIT_DIFFERENT if unit else JUST_DIFFERENT]
-    assert evaluate(tmp_path, FILES, head, paths=(UNIT if unit else "justfile",)) == expected
+    paths = (UNIT if head["unit"] != FILES["unit"] else "justfile",)
+    assert evaluate(tmp_path, FILES, head, paths=paths) == sorted(REVIEW_DENIALS[case])
 
 
 def test_stage_contract_head(tmp_path: Path) -> None:
@@ -309,31 +324,31 @@ PROTECTED_TEXT = [
         "justfile",
         "[unix]\nlive-up *args:",
         "import? 'x.just'\n[unix]\nlive-up *args:",
-        [JUST_DIFFERENT],
+        [TOP_LEVEL],
     ),
-    ("justfile", "[unix]\nlive-up *args:", "mod? m\n[unix]\nlive-up *args:", [JUST_DIFFERENT]),
+    ("justfile", "[unix]\nlive-up *args:", "mod? m\n[unix]\nlive-up *args:", [TOP_LEVEL]),
     (
         "justfile",
         "[unix]\nlive-up *args:",
         "import 'a:b.just'\n[unix]\nlive-up *args:",
-        [JUST_DIFFERENT],
+        [TOP_LEVEL],
     ),
     (
         "justfile",
         "[unix]\nlive-up *args:",
         "alias up := live-up\n[unix]\nlive-up *args:",
-        [JUST_DIFFERENT],
+        [TOP_LEVEL],
     ),
-    ("justfile", "set windows-shell :=", "set windows-shell  :=", [JUST_DIFFERENT]),
+    ("justfile", "set windows-shell :=", "set windows-shell  :=", [TOP_LEVEL]),
     (
         "justfile",
         '"$1/scripts/bootstrap_env.sh" && resolve_wsl_uv_project_env',
         '"$1/scripts/bootstrap_env.sh" && true && resolve_wsl_uv_project_env',
-        [JUST_DIFFERENT],
+        [TOP_LEVEL],
     ),
     # template-2: environment and load-time evaluation outside the recipe.
     *(
-        ("justfile", SETTINGS, SETTINGS + line + "\n", [JUST_DIFFERENT])
+        ("justfile", SETTINGS, SETTINGS + line + "\n", [TOP_LEVEL])
         for line in (
             'export BASH_ENV := justfile_directory() / "scripts/x_env.sh"',
             'export PATH := justfile_directory() / "bin" + ":" + env("PATH", "")',
@@ -466,7 +481,7 @@ def test_referenced_multiline_definition(tmp_path: Path) -> None:
     base = FILES | {"justfile": justfile}
     assert evaluate(tmp_path, base, base) == []
     head = base | {"justfile": justfile.replace("'/other'", "'/other2'")}
-    assert evaluate(tmp_path, base, head, paths=("justfile",)) == [JUST_DIFFERENT]
+    assert evaluate(tmp_path, base, head, paths=("justfile",)) == [TOP_LEVEL]
 
 
 def test_value_only_stale_branch(tmp_path: Path) -> None:

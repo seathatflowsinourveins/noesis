@@ -19,7 +19,14 @@ Changes from the per-line comparison:
 - J1 (`live_up.fixed`): the ordered list of every line outside a recipe body that is not blank, a comment, an attribute line or a recipe header. This covers `set`, `import` and `mod` with or without `?`, `export`, `unexport`, `alias` and every assignment. An indented line belongs to the unindented line before it, so the continuation of a multi-line assignment, such as the `shell(...)` line of the exported `UV_PROJECT_ENVIRONMENT`, is compared too.
 - J2 (`live_up.launch`): every recipe named `live-up`, in every OS variant, with its attribute lines (collected across comments and blank lines), header and body. The seven flags are typed holes in it.
 
-Every other recipe, comments and blank lines are free. A line is a recipe header only if it is not led by `set`, `import`, `mod`, `export`, `unexport` or `alias` and is not `NAME :=`, so an ambiguous line counts as J1. The denial reads `live_up: launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher`.
+Every other recipe, comments and blank lines are free. A line is a recipe header only if it is not led by `set`, `import`, `mod`, `export`, `unexport` or `alias` and is not `NAME :=`, so an ambiguous line counts as J1.
+
+Each view has its own denial, so the message names the kind of line that changed. An edit that touches both views gets both lines.
+
+- J1: `justfile: a line outside recipe bodies changed (settings, exports, variables and aliases reach live-up); review it`.
+- J2: `live_up: launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher`.
+
+What is denied is unchanged: the two denials together fire exactly when the single comparison denial did before.
 
 J1 closes `template-2`: a new `export`, `unexport`, backtick or `shell()` assignment, or an exported `PATH` or `BASH_ENV`, changes the list. It also catches A5 (`set allow-duplicate-recipes`), A6 (a new variable) and A7 (`wsl_venv` redefined), and an added `import? 'x.just'` or `mod? m`. J2 catches A3, A4, A5's `[linux] live-up` and any change to `[windows] live-up`.
 

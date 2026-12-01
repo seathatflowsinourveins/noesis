@@ -20,6 +20,7 @@ description_error := "stage, scanner_entry_max_qty and launch_flags may change o
 restructured := "launch text differs from the base beyond the governed values; this gate cannot evaluate a restructured launcher"
 unit_error := concat(": ", ["unit", restructured])
 live_up_error := concat(": ", ["live_up", restructured])
+top_level_error := "justfile: a line outside recipe bodies changed (settings, exports, variables and aliases reach live-up); review it"
 sibling_error := "changed path is a live supervisor unit sibling or drop-in"
 flags_error := "unit and live-up flags differ"
 execution_error := "LIVE_EXECUTION_ENABLED must be false"
@@ -143,9 +144,23 @@ with_base(path, text) := object.union(current, {
 })
 
 # J1: justfile lines outside recipe bodies travel in live_up.fixed and must equal the base.
+# They have their own denial, separate from the live-up recipes (J2).
 test_top_level_lines_compared if {
 	head := object.union(current.live_up, {"fixed": ["export BASH_ENV := \"x\""]})
-	violations(object.union(current, {"live_up": head, "changed_paths": ["justfile"]})) == {live_up_error}
+	violations(object.union(current, {"live_up": head, "changed_paths": ["justfile"]})) == {top_level_error}
+}
+
+test_top_level_and_live_up_lines_compared if {
+	launch := replace(current.live_up.launch, "--supervise-live", "--observe")
+	head := {"fixed": ["export BASH_ENV := \"x\""], "launch": launch}
+	violations(object.union(current, {"live_up": head, "changed_paths": ["justfile"]})) == {top_level_error, live_up_error}
+}
+
+# A branch that did not touch the justfile is behind a top-level change on main.
+test_stale_top_level_line if {
+	moved := object.union(current.live_up, {"fixed": ["x := \"1\""]})
+	violations(object.union(current, {"base_live_up": moved})) == {behind("live_up")}
+	violations(object.union(current, {"base_live_up": moved, "live_up": moved})) == set()
 }
 
 test_every_base_hole_required[path][name] if {
@@ -304,7 +319,7 @@ test_policy_and_live_surface_separate[path][protected] if {
 	some path in ["policy/live_surface.rego", "policy/new.jq", policy.workflow_path]
 	some protected in [policy.unit_path, "justfile", policy.manifest_path]
 	i := object.union(current, {"changed_paths": [path, protected], "live_up": object.union(current.live_up, {"fixed": ["changed header"]})})
-	violations(i) == {separation_error, live_up_error}
+	violations(i) == {separation_error, top_level_error}
 }
 
 test_policy_with_unrelated_justfile_edit_passes if {

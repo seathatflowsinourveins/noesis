@@ -40,7 +40,9 @@ flags(surface) := values if {
 	every k in object.keys(caps) { regex.match(`^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$`, values[k]) }
 }
 
-template(surface) := [surface.fixed, regex.split(holes, masked(surface)), labels] if {
+# The launch text with its holes. The justfile's lines outside recipe bodies
+# (fixed, J1) are compared on their own, so each part has its own denial.
+template(surface) := [regex.split(holes, masked(surface)), labels] if {
 	flags(surface)
 	labels := [[m[1], m[2]] | some m in assignments(surface)]
 }
@@ -55,6 +57,8 @@ well_formed(p, surface) if {
 }
 
 matches_base(p) if template(input[p]) == template(input[concat("", ["base_", p])])
+
+fixed_matches_base(p) if input[p].fixed == input[concat("", ["base_", p])].fixed
 
 surfaces := {"unit", "live_up"}
 
@@ -78,6 +82,12 @@ deny contains sprintf("%s: launch text differs from the base beyond the governed
 	not stale(p)
 	well_formed(p, input[concat("", ["base_", p])])
 	not matches_base(p)
+}
+
+deny contains "justfile: a line outside recipe bodies changed (settings, exports, variables and aliases reach live-up); review it" if {
+	not stale("live_up")
+	well_formed("live_up", input.base_live_up)
+	not fixed_matches_base("live_up")
 }
 
 # The path is pull-request text, so the message does not repeat it.
