@@ -147,6 +147,15 @@ def live_up_unix_body(justfile: str | None = None) -> str:
     assert header, "Just did not return the Unix live-up recipe"
     body = textwrap.dedent(rendered[header.end() :])
     assert body.startswith("#!/usr/bin/env bash\n"), "expected live-up to use Bash"
+    if "{{ wsl_venv }}" in body:
+        dump = json.loads(
+            _read(["just", "--justfile", path, "--dump", "--dump-format", "json"], justfile)
+        )
+        assert dump["assignments"]["wsl_venv"]["value"] == [
+            "join",
+            ["call", "env", "HOME", ""],
+            "noesis/.venv",
+        ], "unexpected wsl_venv definition"
     return body
 
 
@@ -166,6 +175,7 @@ _FNOX = [
 _SUPERVISOR = ["-P", "-B", "-m", "tier0_sota.live.runner", "--supervise-live"]
 _GOVERNED_NAMES = (LIVE, "TIER0_LIVE_")
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_STORED_LAUNCH = re.compile(r"tier0_sota\.live\.runner|--supervise-live|\bfnox\s+exec\b")
 # The pinned ast-grep Bash grammar supplies actual command boundaries and standalone/export
 # assignments on either side of shell operators. Comments are separate nodes.
 _SHELL_NODES = """id: command
@@ -177,6 +187,24 @@ language: Bash
 rule:
   kind: variable_assignment
   not: {inside: {kind: command}}
+---
+id: heredoc
+language: Bash
+rule: {kind: heredoc_redirect}
+---
+id: unquoted-expansion
+language: Bash
+rule:
+  kind: command
+  has:
+    stopBy: end
+    any:
+      - {kind: simple_expansion}
+      - {kind: expansion}
+      - {kind: ansi_c_string}
+      - {kind: command_substitution}
+      - {kind: process_substitution}
+    not: {inside: {kind: string, stopBy: end}}
 """
 
 
@@ -187,6 +215,7 @@ def _assignments(words: list[str], counts: Counter[str]) -> tuple[dict[str, str]
         if not match:
             return flags, words[index:]
         name, value = match.groups()
+        assert not _STORED_LAUNCH.search(value), "launch marker in assignment value"
         if name == LIVE or name.startswith("TIER0_LIVE_"):
             counts[name] += 1
             flags[name] = value
@@ -218,6 +247,12 @@ def _command_launch(words: list[str], counts: Counter[str]) -> dict[str, str] | 
     if command and Path(command[0]).name == "env":
         command = _env_command(command[1:], counts)
     if command:
+        # The unit runs its preflight with this literal path under HOME.
+        executable = command[0]
+        assert Path(executable).name != "eval" and (
+            not executable.startswith("$") or executable == "$HOME/noesis/.venv/bin/python"
+        ), "indirect shell command"
+        assert not any(Path(word).name == "just" for word in command), "nested just invocation"
         command[0] = Path(command[0]).name
     if command[:2] != _FNOX[:2]:
         _assert_unrelated(words)
@@ -232,6 +267,12 @@ def _command_launch(words: list[str], counts: Counter[str]) -> dict[str, str] | 
     return flags
 
 
+def _check_governed_names(raw: str, words: list[str], parsed: Counter[str]) -> None:
+    raw_count = sum(raw.count(name) for name in _GOVERNED_NAMES)
+    word_count = sum(word.count(name) for word in words for name in _GOVERNED_NAMES)
+    assert raw_count == word_count == parsed.total(), "unparsed governed name"
+
+
 def _shell_launches(body: str, counts: Counter[str]) -> list[dict[str, str]]:
     _read(["bash", "--noprofile", "--norc", "-n"], body)
     nodes = json.loads(
@@ -239,8 +280,17 @@ def _shell_launches(body: str, counts: Counter[str]) -> list[dict[str, str]]:
             ["ast-grep", "scan", "--inline-rules", _SHELL_NODES, "--stdin", "--json=compact"], body
         )
     )
+    assert not any(node["ruleId"] == "heredoc" for node in nodes), "here-document in launcher"
+    unquoted_commands = {
+        node["range"]["byteOffset"]["start"]
+        for node in nodes
+        if node["ruleId"] == "unquoted-expansion"
+    }
     launches = []
+    launch_offsets = set()
     for node in nodes:
+        if node["ruleId"] == "unquoted-expansion":
+            continue
         raw = node["text"]
         words = shlex.split(raw.replace("\\\n", ""))
         parsed: Counter[str] = Counter()
@@ -248,11 +298,10 @@ def _shell_launches(body: str, counts: Counter[str]) -> list[dict[str, str]]:
             _assignments(words, parsed)
         elif (flags := _command_launch(words, parsed)) is not None:
             launches.append(flags)
-        # Count names before shell expansion. Even an ungoverned operand can hide a flag.
-        assert sum(raw.count(name) for name in _GOVERNED_NAMES) == parsed.total(), (
-            "unparsed governed name in shell node"
-        )
+            launch_offsets.add(node["range"]["byteOffset"]["start"])
+        _check_governed_names(raw, words, parsed)
         counts.update(parsed)
+    assert launch_offsets.isdisjoint(unquoted_commands), "unquoted expansion in launch"
     return launches
 
 
@@ -284,11 +333,17 @@ def unit_live_flags(text: str) -> dict[str, str]:
         if line.startswith("["):
             section = line
         elif section == "[Service]" and line:
+            assert "\\" not in line, "systemd escape in active directive"
             key, separator, value = line.partition("=")
             assert separator, "malformed systemd directive"
             key = key.strip()
             if key == "Environment":
-                _assignments(shlex.split(value), counts)
+                words = shlex.split(value)
+                parsed: Counter[str] = Counter()
+                _, rest = _assignments(words, parsed)
+                assert not rest, "unexpected Environment operand"
+                _check_governed_names(value, words, parsed)
+                counts.update(parsed)
             elif key.startswith("Exec"):
                 argv = shlex.split(value)
                 if key == "ExecStart":

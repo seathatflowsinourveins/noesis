@@ -47,8 +47,24 @@ def test_launchers_match_manifest() -> None:
 
 def test_launch_flag_pins_require_just(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
-    with pytest.raises(AssertionError, match="pinned just is required for launch-flag pins"):
-        llf.live_up_unix_body()
+    try:
+        with pytest.raises(AssertionError, match="pinned just is required for launch-flag pins"):
+            llf.live_up_unix_body()
+    except pytest.skip.Exception:
+        pytest.fail("The missing Just prerequisite must raise an assertion")
+
+
+def test_review_missing_just_guard_fails_on_skip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with (
+        patch.object(
+            llf, "live_up_unix_body", side_effect=pytest.skip.Exception("Just unavailable")
+        ),
+        pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as outcome,
+    ):
+        test_launch_flag_pins_require_just(monkeypatch, tmp_path)
+    assert isinstance(outcome.value, pytest.fail.Exception)
 
 
 def test_launcher_tools_have_a_timeout() -> None:
@@ -81,6 +97,16 @@ def _recipe(script: str) -> str:
     )
 
 
+def test_review_wsl_venv_definition() -> None:
+    launch = _fixture_launch("E2E").replace("/venv/bin/python", '"{{wsl_venv}}/bin/python"')
+    recipe = _recipe(launch)
+    llf.recipe_live_flags(
+        llf.live_up_unix_body('wsl_venv := env("HOME", "") / "noesis/.venv"\n' + recipe)
+    )
+    with pytest.raises(AssertionError, match="unexpected wsl_venv definition"):
+        llf.live_up_unix_body('wsl_venv := "/fixture/other"\n' + recipe)
+
+
 @pytest.mark.parametrize("stage", llf.STAGES)
 def test_fixture_launchers_match_manifest(stage: llf.Stage) -> None:
     manifest = llf.LiveE2EStageManifest.model_validate(llf.manifest_fixture(stage))
@@ -110,6 +136,94 @@ def launcher_cases() -> Iterator[tuple[llf.Stage, str, str, str | None, str]]:
             outside = "live flag assigned outside the launch or more than once"
             unrecognized = "unrecognized command mentions a launch or governed assignment"
             hidden = "unparsed governed name"
+            escape = "systemd escape in active directive"
+            expansion = "unquoted expansion in launch"
+            # A synthetic flag exercises word recognition without changing any sizing control.
+            for label, operand, reason in (
+                ("quote-removed name", 'X=${IFS}T""IER0_LIVE_FIXTURE_ONLY=sample', hidden),
+                ("split name without expansion", 'X=T""IER0_LIVE_FIXTURE_ONLY=sample', hidden),
+                ("unquoted simple expansion", "X=$fixture", expansion),
+                ("unquoted parameter expansion", "X=${fixture:-sample}", expansion),
+                ("unquoted command substitution", "X=$(true)", expansion),
+                ("unquoted process substitution", "X=<(true)", expansion),
+                ("ANSI-C word", "X=$'sample'", expansion),
+            ):
+                yield (
+                    stage,
+                    path,
+                    "review " + label,
+                    reason,
+                    wrap(launch.replace("/venv", operand + " /venv")),
+                )
+            for marker in ("fnox exec", "--supervise-live", "tier0_sota.live.runner"):
+                for position, script in (
+                    ("before", f'fixture="{marker}";\n' + launch),
+                    ("after", launch + f';\nexport fixture="{marker}"'),
+                ):
+                    yield (
+                        stage,
+                        path,
+                        f"review stored {marker} {position}",
+                        "launch marker in assignment",
+                        wrap(script),
+                    )
+            for label, command, reason in (
+                ("indirect command", "$fixture", "indirect shell command"),
+                ("eval", "eval true", "indirect shell command"),
+                ("delegated recipe", "just _fixture", "nested just invocation"),
+            ):
+                source = wrap(command + ";\n" + launch)
+                if path == "recipe" and label == "delegated recipe":
+                    source += "\n_fixture:\n    @true\n"
+                yield stage, path, "review " + label, reason, source
+            if path == "unit":
+                yield (
+                    stage,
+                    path,
+                    "review escape in ExecStart",
+                    escape,
+                    wrap(launch.replace("/venv", r"\x54IER0_LIVE_FIXTURE_ONLY=sample /venv")),
+                )
+                yield (
+                    stage,
+                    path,
+                    "review escape in ExecStartPost",
+                    escape,
+                    wrap(launch) + r"ExecStartPost=/fixture/f\x6eox" + "\n",
+                )
+                yield (
+                    stage,
+                    path,
+                    "review escape in Environment",
+                    escape,
+                    wrap(launch) + r"Environment=FIXTURE=\x41" + "\n",
+                )
+                for marker in ("fnox exec", "tier0_sota.live.runner", "--supervise-live"):
+                    yield (
+                        stage,
+                        path,
+                        "review Environment " + marker,
+                        "launch marker in assignment",
+                        wrap(launch) + f'Environment=A=1 "FIXTURE={marker}"\n',
+                    )
+                yield (
+                    stage,
+                    path,
+                    "review Environment hidden name",
+                    hidden,
+                    wrap(launch) + "Environment=FIXTURE=TIER0_LIVE_FIXTURE_ONLY\n",
+                )
+            else:
+                sized = _fixture_launch("AUTOMATIC_SIZING").replace(
+                    "exec fnox", "exec /fixture/uninstalled/fnox"
+                )
+                yield (
+                    stage,
+                    path,
+                    "review sized launch in heredoc",
+                    "here-document in launcher",
+                    wrap("bash <<'EOF'\n" + sized + "\nEOF\n" + launch),
+                )
             for label, reason, script in (
                 (
                     "quoted value duplicate",
@@ -234,7 +348,7 @@ def launcher_cases() -> Iterator[tuple[llf.Stage, str, str, str | None, str]]:
                     stage,
                     path,
                     "systemd space escape in env operand",
-                    hidden,
+                    escape,
                     wrap(launch.replace("/venv", r"X=x\s" + duplicate + " /venv")),
                 )
                 yield (
