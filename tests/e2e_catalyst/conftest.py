@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -203,6 +205,7 @@ _CHROME_ISOLATION_FLAGS: tuple[str, ...] = (
     "--headless=new",
     "--disable-gpu",
     "--no-sandbox",
+    "--disable-dev-shm-usage",
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-sync",
@@ -221,52 +224,61 @@ _CDP_MERMAID_STUB_B64 = base64.b64encode(
 _CDP_DOM_EXPR = "document.documentElement ? document.documentElement.outerHTML : ''"
 
 
+class _DevToolsActivePortTimeout(TimeoutError):
+    """Chrome was still running when its startup deadline expired."""
+
+
+def _chrome_stderr_excerpt(path: Path) -> str:
+    with path.open("rb") as log:
+        log.seek(max(0, path.stat().st_size - 500))
+        return log.read(500).decode("utf-8", errors="replace")
+
+
 def _run_cdp_telemetry_capture(
     *,
     chrome_bin: str,
     url: str,
-    profile_dir: Path,
+    cdp_dir: Path,
     timeout_s: float,
     capture_dom: bool = True,
 ) -> tuple[int, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], str]:
-    cdp_dir = profile_dir / "cdp_profile"
-    cdp_dir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        [
-            chrome_bin,
-            *_CHROME_ISOLATION_FLAGS,
-            "--remote-debugging-port=0",
-            f"--user-data-dir={cdp_dir}",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    stderr_path = cdp_dir / "chrome.stderr"
+    # An undrained pipe can block a noisy Chrome before it publishes the port.
+    with stderr_path.open("wb") as stderr_log:
+        proc = subprocess.Popen(
+            [
+                chrome_bin,
+                *_CHROME_ISOLATION_FLAGS,
+                "--remote-debugging-port=0",
+                f"--user-data-dir={cdp_dir}",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_log,
+            start_new_session=os.name == "posix",
+        )
     console_errors: list[str] = []
     runtime_exceptions: list[str] = []
     http_5xx_urls: list[str] = []
     dom_html = ""
-    returncode = 0
-    stderr_text = ""
 
     try:
         active_port_file = cdp_dir / "DevToolsActivePort"
-        deadline = time.monotonic() + min(8.0, timeout_s)
-        while not active_port_file.exists():
-            if proc.poll() is not None:
-                returncode = proc.returncode if proc.returncode is not None else 1
-                if proc.stderr is not None:
-                    stderr_text = proc.stderr.read()
-                return returncode, "", (), (), (), stderr_text[:500]
+        startup_timeout = min(30.0, timeout_s)
+        deadline = time.monotonic() + startup_timeout
+        while True:
+            if (returncode := proc.poll()) is not None:
+                return returncode, "", (), (), (), _chrome_stderr_excerpt(stderr_path)
+            if active_port_file.is_file():
+                port_lines = active_port_file.read_text(encoding="utf-8").splitlines()
+                if len(port_lines) >= 2:
+                    cdp_port = int(port_lines[0])
+                    break
             if time.monotonic() >= deadline:
-                raise TimeoutError("Timed out waiting for Chrome DevToolsActivePort")
+                raise _DevToolsActivePortTimeout(
+                    f"Timed out waiting for Chrome DevToolsActivePort after {startup_timeout:g}s"
+                )
             time.sleep(0.05)
-
-        port_lines = active_port_file.read_text(encoding="utf-8").splitlines()
-        cdp_port = int(port_lines[0].strip())
 
         ws_url = ""
         target_deadline = time.monotonic() + 5.0
@@ -409,6 +421,9 @@ def _run_cdp_telemetry_capture(
                         load_deadline = min(load_deadline, time.monotonic() + 0.15)
         finally:
             ws_sock.close()
+    except TimeoutError as exc:
+        stderr_tail = _chrome_stderr_excerpt(stderr_path) or "<empty>"
+        raise type(exc)(f"{exc}\nChrome stderr (tail): {stderr_tail}") from exc
     finally:
         proc.terminate()
         try:
@@ -416,18 +431,19 @@ def _run_cdp_telemetry_capture(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2.0)
-        if proc.stderr is not None:
-            if not proc.stderr.closed:
-                stderr_text = proc.stderr.read()
-            proc.stderr.close()
+        finally:
+            # Chrome helpers can still write to the profile after the browser exits.
+            if os.name == "posix":
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
 
     return (
-        returncode,
+        0,
         dom_html,
         tuple(console_errors),
         tuple(runtime_exceptions),
         tuple(http_5xx_urls),
-        stderr_text[:500],
+        _chrome_stderr_excerpt(stderr_path),
     )
 
 
@@ -438,7 +454,7 @@ def probe_headless_chrome(
     timeout_s: float = 20.0,
     capture_cdp: bool = True,
 ) -> HeadlessChromeProbeResult:
-    """Render ``url`` in a single offline-isolated headless Chrome process (DOM + CDP telemetry)."""
+    """Render ``url`` in offline-isolated headless Chrome and collect DOM and CDP telemetry."""
     chrome_bin = find_headless_chrome()
     if chrome_bin is None:
         raise FileNotFoundError("google-chrome/chromium binary not found on PATH")
@@ -446,30 +462,21 @@ def probe_headless_chrome(
     with tempfile.TemporaryDirectory(prefix="tier0_chrome_") as temp_dir_str:
         profile_root = user_data_dir if user_data_dir is not None else Path(temp_dir_str)
         if capture_cdp:
-            (
-                returncode,
-                dom_html,
-                console_errors,
-                runtime_exceptions,
-                http_5xx_urls,
-                stderr_excerpt,
-            ) = _run_cdp_telemetry_capture(
-                chrome_bin=chrome_bin,
-                url=url,
-                profile_dir=profile_root,
-                timeout_s=timeout_s,
-                capture_dom=True,
-            )
-            return HeadlessChromeProbeResult(
-                url=url,
-                chrome_binary=chrome_bin,
-                returncode=returncode,
-                dom_html=dom_html,
-                console_errors=console_errors,
-                runtime_exceptions=runtime_exceptions,
-                http_5xx_urls=http_5xx_urls,
-                stderr_excerpt=stderr_excerpt,
-            )
+            profile_root.mkdir(parents=True, exist_ok=True)
+            for attempt in (1, 2):
+                with tempfile.TemporaryDirectory(dir=profile_root, prefix="cdp_") as cdp_dir:
+                    try:
+                        result = _run_cdp_telemetry_capture(
+                            chrome_bin=chrome_bin,
+                            url=url,
+                            cdp_dir=Path(cdp_dir),
+                            timeout_s=timeout_s,
+                        )
+                    except _DevToolsActivePortTimeout:
+                        if attempt == 2:
+                            raise
+                    else:
+                        return HeadlessChromeProbeResult(url, chrome_bin, *result)
 
         dom_dir = profile_root / "dom_profile"
         dom_dir.mkdir(parents=True, exist_ok=True)
