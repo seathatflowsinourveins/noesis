@@ -54,13 +54,13 @@ repos:
         files: \.eval$
       - id: ty
         name: ty type check
-        entry: bash -c 'if [ "$(uname -s)" = "Linux" ] && [ -x "$HOME/noesis/.venv/bin/ty" ]; then exec "$HOME/noesis/.venv/bin/ty" check --python "$HOME/noesis/.venv/bin/python" src tests scripts evals; elif [ "$(uname -s)" = "Linux" ] && [ -x .venv/bin/ty ]; then exec .venv/bin/ty check --python .venv/bin/python src tests scripts evals; elif [ -x .venv/Scripts/ty.exe ]; then exec .venv/Scripts/ty.exe check --python .venv/Scripts/python.exe src tests scripts evals; else exec uv run --no-sync ty check src tests scripts evals; fi'
+        entry: bash -c 'if [ "$(uname -s)" = "Linux" ]; then v=""; if [ -f scripts/bootstrap_env.sh ]; then source scripts/bootstrap_env.sh && v="$(resolve_wsl_uv_project_env "$(pwd -P)" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME")"; fi; for d in "$v" ".venv" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME/noesis/.venv"; do if [ -n "$d" ] && [ -x "$d/bin/ty" ] && [ -x "$d/bin/python" ]; then exec "$d/bin/ty" check --python "$d/bin/python" src tests scripts evals; fi; done; elif [ -x .venv/Scripts/ty.exe ]; then exec .venv/Scripts/ty.exe check --python .venv/Scripts/python.exe src tests scripts evals; fi; exec uv run --no-sync ty check src tests scripts evals'
         language: system
         pass_filenames: false
         always_run: true
       - id: ast-grep
         name: ast-grep structural rules
-        entry: bash -c 'if [ "$(uname -s)" = "Linux" ] && [ -x "$HOME/noesis/.venv/bin/ast-grep" ]; then exec "$HOME/noesis/.venv/bin/ast-grep" scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"; elif [ "$(uname -s)" = "Linux" ] && [ -x .venv/bin/ast-grep ]; then exec .venv/bin/ast-grep scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"; elif [ -x .venv/Scripts/ast-grep.exe ]; then exec .venv/Scripts/ast-grep.exe scan --config sgconfig.yml --threads 6; else exec uv run --no-sync ast-grep scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"; fi'
+        entry: bash -c 'if [ "$(uname -s)" = "Linux" ]; then v=""; if [ -f scripts/bootstrap_env.sh ]; then source scripts/bootstrap_env.sh && v="$(resolve_wsl_uv_project_env "$(pwd -P)" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME")"; fi; for d in "$v" ".venv" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME/noesis/.venv"; do if [ -n "$d" ] && [ -x "$d/bin/ast-grep" ]; then exec "$d/bin/ast-grep" scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"; fi; done; elif [ -x .venv/Scripts/ast-grep.exe ]; then exec .venv/Scripts/ast-grep.exe scan --config sgconfig.yml --threads 6; fi; exec uv run --no-sync ast-grep scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"'
         language: system
         pass_filenames: false
         always_run: true

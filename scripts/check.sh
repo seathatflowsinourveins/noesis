@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 cd "$REPO_ROOT"
 export PYTHONDONTWRITEBYTECODE=1
 
-if [[ -x ".venv/bin/python" ]]; then
+RESOLVED_VENV=""
+if [[ "$(uname -s 2>/dev/null || true)" == "Linux" && -f "${SCRIPT_DIR}/bootstrap_env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${SCRIPT_DIR}/bootstrap_env.sh"
+  RESOLVED_VENV="$(resolve_wsl_uv_project_env "$REPO_ROOT" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME")"
+fi
+
+if [[ -n "$RESOLVED_VENV" && -x "$RESOLVED_VENV/bin/python" ]]; then
+  PY="$RESOLVED_VENV/bin/python"
+  BIN_DIR="$RESOLVED_VENV/bin"
+elif [[ -x ".venv/bin/python" ]]; then
   PY=".venv/bin/python"
   BIN_DIR="$REPO_ROOT/.venv/bin"
 elif [[ -n "${UV_PROJECT_ENVIRONMENT:-}" && -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]]; then
@@ -18,10 +29,10 @@ elif [[ -x ".venv/Scripts/python.exe" ]]; then
   PY=".venv/Scripts/python.exe"
   BIN_DIR="$REPO_ROOT/.venv/Scripts"
 else
-  echo "Expected .venv interpreter missing under $REPO_ROOT/.venv or $HOME/noesis/.venv" >&2
+  echo "Expected .venv interpreter missing under ${RESOLVED_VENV:-$REPO_ROOT/.venv} or $HOME/noesis/.venv" >&2
   exit 1
 fi
-export PATH="$BIN_DIR:$HOME/.local/bin:$PATH"
+export PATH="$BIN_DIR:$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
 VENV_DIR="$(dirname "$BIN_DIR")"
 export VIRTUAL_ENV="$VENV_DIR"
 export UV_PROJECT_ENVIRONMENT="$VENV_DIR"
@@ -103,12 +114,12 @@ run_gate_bg "ruff-format" ruff format --check src tests scripts evals
 run_gate_bg "ruff-check" ruff check .
 run_gate_bg "ty-check" ty check --python "$PY"
 run_gate_bg "deptry" deptry .
-run_gate_bg "ast-grep" ast-grep scan --config sgconfig.yml
+run_gate_bg "ast-grep" ast-grep scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"
 run_gate_bg "manifest-check" "$PY" scripts/sync_manifest.py --check
 run_gate_bg "z3" "$PY" evals/formal_risk_z3.py
 run_gate_bg "mcp-smoke" "$PY" scripts/nautilus_mcp_server.py --smoke
 if command -v gitleaks >/dev/null 2>&1; then
-  run_gate_bg "gitleaks" gitleaks detect --no-git --source "$REPO_ROOT" --config "$REPO_ROOT/.gitleaks.toml" --no-banner
+  run_gate_bg "gitleaks" env GOMAXPROCS=1 gitleaks detect --no-git --source "$REPO_ROOT" --config "$REPO_ROOT/.gitleaks.toml" --no-banner
 fi
 
 GATE_FAILED=0
@@ -128,10 +139,15 @@ echo "[OK] parallel static/security/smoke gates (${#GATE_NAMES[@]}/${#GATE_NAMES
 zensical build --clean --strict
 echo "[OK] zensical build --clean --strict"
 
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1
-export POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 TIER0_DUCKDB_THREADS=1 TIER0_LGBM_THREADS=1 TIER0_CATBOOST_THREAD_COUNT=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 NUMBA_NUM_THREADS=1
+export POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 TOKIO_WORKER_THREADS=1 DOTNET_PROCESSOR_COUNT=1 POWERSHELL_TELEMETRY_OPTOUT=1
+export TIER0_DUCKDB_THREADS=1 TIER0_LGBM_THREADS=1 TIER0_CATBOOST_THREAD_COUNT=1
 unset INSPECT_LOG_DIR
 export TMPDIR=/tmp
+renice -n 5 $$ >/dev/null 2>&1 || true
+if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then
+  export TIER0_PYTEST_MAXPROCESSES=8
+fi
 pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q -o "cache_dir=$PYTEST_CACHE_DIR"
 
 echo "[CHECK-SH VERDICT: PASS]"

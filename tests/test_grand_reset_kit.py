@@ -3219,3 +3219,107 @@ def test_wave9_telemetry_opt_out_just_fail_closed_and_compounding_audit_workflow
         "verify_inspect_safety_suite",
     ):
         assert needle in runs, needle
+
+
+def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Path) -> None:
+    """Verify check.sh and .pre-commit-config.yaml resolve worktree venvs & bound thread caps."""
+    check_sh_path = REPO_ROOT / "scripts" / "check.sh"
+    check_sh = check_sh_path.read_text(encoding="utf-8")
+    for token in (
+        'source "${SCRIPT_DIR}/bootstrap_env.sh"',
+        'resolve_wsl_uv_project_env "$REPO_ROOT" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME"',
+        "$HOME/.local/share/mise/shims:$HOME/.local/bin",
+        'ast-grep scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"',
+        "env GOMAXPROCS=1 gitleaks detect",
+        "NUMBA_NUM_THREADS=1",
+        "TOKIO_WORKER_THREADS=1",
+        "DOTNET_PROCESSOR_COUNT=1",
+        "POWERSHELL_TELEMETRY_OPTOUT=1",
+        'if [[ "${TIER0_COMPUTE_MODE:-}" == "multi"'
+        ' && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then',
+        "export TIER0_PYTEST_MAXPROCESSES=8",
+    ):
+        assert token in check_sh, f"scripts/check.sh missing parity token {token!r}"
+
+    precommit_doc = yaml.safe_load(
+        (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    )
+    local_hooks = {
+        hook["id"]: hook
+        for repo in precommit_doc["repos"]
+        if repo["repo"] == "local"
+        for hook in repo["hooks"]
+    }
+    for hook_id in ("ty", "ast-grep"):
+        entry = str(local_hooks[hook_id]["entry"])
+        assert "resolve_wsl_uv_project_env" in entry, hook_id
+        assert entry.index('"$v" ".venv"') < entry.index('"$HOME/noesis/.venv"'), hook_id
+
+    if os.name != "nt":
+        bash_exe = shutil.which("bash")
+        if bash_exe is not None:
+            chk = subprocess.run(
+                [bash_exe, "-n", str(check_sh_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert chk.returncode == 0, f"scripts/check.sh bash -n failed: {chk.stderr}"
+        sc_exe = shutil.which("shellcheck")
+        if sc_exe is not None:
+            sc = subprocess.run(
+                [sc_exe, str(check_sh_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert sc.returncode == 0, f"scripts/check.sh shellcheck failed:\n{sc.stdout}"
+
+    if sys.platform.startswith("linux") and shutil.which("bash") is not None:
+        bash_exe = shutil.which("bash")
+        assert bash_exe is not None
+        fake_home = tmp_path / "home"
+        wt_dir = tmp_path / "wt"
+        (wt_dir / "scripts").mkdir(parents=True)
+        shutil.copy2(
+            REPO_ROOT / "scripts" / "bootstrap_env.sh",
+            wt_dir / "scripts" / "bootstrap_env.sh",
+        )
+
+        def _make_stub(path: Path, tag: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stub_body = f'#!/usr/bin/env bash\nprintf "%s:%s\\n" "{tag}" "$*"\n'
+            path.write_text(stub_body, encoding="utf-8")
+            path.chmod(0o755)
+
+        for tool in ("python", "ty", "ast-grep"):
+            _make_stub(wt_dir / ".venv" / "bin" / tool, f"WT-{tool}")
+            _make_stub(fake_home / "noesis" / ".venv" / "bin" / tool, f"PROD-{tool}")
+
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "UV_PROJECT_ENVIRONMENT": str(fake_home / "noesis" / ".venv"),
+        }
+        for hook_id in ("ty", "ast-grep"):
+            entry = str(local_hooks[hook_id]["entry"])
+            prefix = "bash -c '"
+            assert entry.startswith(prefix) and entry.endswith("'")
+            inner_cmd = entry[len(prefix) : -1]
+            res = subprocess.run(
+                [bash_exe, "-c", inner_cmd],
+                cwd=str(wt_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"{hook_id} hook failed: {res.stderr}"
+            out = res.stdout.strip()
+            assert out.startswith(f"WT-{hook_id}:"), (
+                f"{hook_id} hook selected wrong venv (expected WT-{hook_id}): {out!r}"
+            )
+            if hook_id == "ty":
+                assert f"--python {wt_dir.resolve()}/.venv/bin/python" in out
+            else:
+                assert "--threads " in out
