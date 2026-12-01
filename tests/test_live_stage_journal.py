@@ -32,6 +32,36 @@ def _scanner_row(lane, *, side="LONG", initial=98, active=None):
         )
 
 
+def _open_row(
+    lane,
+    cid,
+    *,
+    side="LONG",
+    origin=SCANNER,
+    authority="OPERATOR_CONFIRMED",
+    source=None,
+    triggered=False,
+    decided_at="2026-11-01",
+):
+    """An open flagged NVDA row at entry 100: initial stop 98, stored stop 99 (SHORT mirrors)."""
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, origin, "
+            "entry_authority, decision_price, initial_stop, active_stop, natr_pct, session, "
+            "entry_qty, adopted_external, exit_triggered, decided_at) VALUES "
+            "(?, 'NVDA', ?, ?, ?, 100, ?, ?, 0.03, 'RTH', 1, true, ?, ?)",
+            [cid, side, origin, authority, _mirror(side, "98"), _mirror(side, "99")]
+            + [triggered, decided_at],
+        )
+        if source is not None:
+            db.execute(
+                "UPDATE paper_entry_decisions SET attribution_source_client_id=? "
+                "WHERE client_order_id=?",
+                [source, cid],
+            )
+
+
 def _adopt(sim, farm, session="RTH"):
     positions = tiers._broker_positions(sim)
     guards = execution.restore_guards(farm, positions)
@@ -580,6 +610,40 @@ def test_warm_restore_keeps_a_same_id_guard_mid_exit(tmp_path, row):
             "SELECT exit_triggered FROM paper_entry_decisions WHERE client_order_id=?",
             [guard.client_id],
         ).fetchone() == (True,)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_warm_restore_keeps_a_hand_opened_adoptions_stored_state(tmp_path, side):
+    """A plain adoption row (no recorded source) closes on a flat reading, so its stored stop and
+    trigger are those of the lifecycle that still holds the share. A running supervisor without
+    its guard rebuilds it from the row, as main does; adoption leaves it alone."""
+    sim, farm, lane = _holding(tmp_path, side=side)
+    cid = "adopted-alpaca_live1-nvda-0a1b2c3d4e5f"
+    _open_row(
+        lane,
+        cid,
+        side=side,
+        origin="ADOPTED_EXTERNAL_POSITION",
+        authority="OWNER_ADOPTED",
+        triggered=True,
+    )
+    positions = tiers._broker_positions(sim)
+    guards = execution.restore_guards(farm, positions, existing_guards={})
+    adopted = execution.adopt_unmanaged_broker_positions(
+        farm, guards, positions=positions, session="RTH"
+    )
+    guard = guards["NVDA"]
+    assert adopted == []
+    assert (guard.client_id, guard.triggered, guard.stop, guard.initial) == (
+        cid,
+        True,
+        _mirror(side, "99"),
+        _mirror(side, "98"),
+    )
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT active_stop, exit_triggered FROM paper_entry_decisions"
+        ).fetchone() == (_mirror(side, "99"), True)
 
 
 @pytest.mark.parametrize(
