@@ -1,7 +1,8 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from tests import test_live_tiers as tiers
@@ -311,6 +312,70 @@ def test_hold_is_on_disk_while_supervisor_is_running(tmp_path, monkeypatch, path
         candidate="REENTRY" if path == "reentry" else "FIRST",
     )
     assert {run.symbol: "QUOTE_MICROSTRUCTURE_REJECTED"} in running_holds
+
+
+def test_reverse_hold_is_published_when_set_not_when_only_its_reason_changes(tmp_path, monkeypatch):
+    """adm-2: a pending reverse is refused on every print, its reason alternating with the quote's
+    freshness: a stale quote, then the 60 s re-entry cooldown of a same-side row that just closed.
+    The hold is published once, when it is set; a print that changes only its reason writes no
+    status file."""
+    _queue_micro_reverse(monkeypatch)
+    live_dir = tmp_path / "live" / "manifests"
+    live_dir.mkdir(parents=True)
+    _, lane = tiers._live_farm(live_dir, tiers._live_sim())
+    with pf.open_bounded_duckdb(lane.duckdb_path) as db:
+        pf._ensure_entry_decisions_table(db)
+        db.execute(
+            "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
+            "session, origin, initial_stop, natr_pct, closed_at, close_cause) VALUES "
+            "('noesis-just-closed', 'NVDA', 'LONG', 100, 'OVERNIGHT', 'TREND_ALIGNED_LONG', 98, "
+            "0.012, now(), 'NATIVE_STOP_OR_EXTERNAL_CLOSE')"
+        )
+    quotes = []
+
+    def alternating_quote(_client, request):
+        quotes.append(request.symbol_or_symbols)
+        age = 30 if len(quotes) % 2 else 0  # stale, fresh, stale, ...
+        quote = SimpleNamespace(
+            bid_price=100.0,
+            ask_price=100.01,
+            timestamp=datetime.now(UTC) - timedelta(seconds=age),
+        )
+        return {request.symbol_or_symbols: quote}
+
+    monkeypatch.setattr(tiers._FreshQuotes, "get_stock_latest_quote", alternating_quote)
+    init = tiers._SupervisorDrive.__init__
+    monkeypatch.setattr(
+        tiers._SupervisorDrive,
+        "__init__",
+        lambda drive, feed, prints: init(drive, feed, prints * 6),
+    )
+    admit = execution.admit_pending_reverse_on_tick
+    results = []
+
+    def observe(**kwargs):
+        results.append(admit(**kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(execution, "admit_pending_reverse_on_tick", observe)
+    write = tiers._SupervisorDrive.write_json
+    published = []
+
+    def record(drive, path, payload):
+        write(drive, path, payload)
+        if path.name == tiers._EXECUTION_STATUS and payload["status"] != "STOPPED":
+            published.append((len(results), payload["entry_holds"].get("NVDA")))
+
+    monkeypatch.setattr(tiers._SupervisorDrive, "write_json", record)
+    run = tiers._drive_live_supervisor(
+        tmp_path, opt_in=False, session="OVERNIGHT", live_dir=live_dir
+    )
+    stale, fresh = (False, "QUOTE_MICROSTRUCTURE_REJECTED"), (False, "REENTRY_COOLDOWN_ACTIVE")
+    assert results == [stale, fresh] * 3
+    assert not run.sim.calls("submit_order")
+    # One status write after the first refused print, when the hold was set; none after.
+    assert [entry for entry in published if entry[0]] == [(1, "QUOTE_MICROSTRUCTURE_REJECTED")]
+    assert run.status["entry_holds"] == {"NVDA": "REENTRY_COOLDOWN_ACTIVE"}
 
 
 @pytest.mark.parametrize("coverage", ["known_gap", "no_manifest", "partial_manifest"])

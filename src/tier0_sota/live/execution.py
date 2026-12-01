@@ -12479,7 +12479,10 @@ def run_execution(
                     mtf_sync_buffer.on_trade(trade, feed=feed)
                 previous_hold = entry_holds.get(trade.symbol)
                 handle(trade, feed)
-                if is_live and previous_hold != entry_holds.get(trade.symbol):
+                # A hold is published when it is set or cleared. A print that changes only its
+                # reason (a pending reverse refused on every print, its reason following the
+                # quote) writes nothing; the supervisor's next status write carries the reason.
+                if is_live and (previous_hold is None) != (entry_holds.get(trade.symbol) is None):
                     report(base_status)
             except Exception:
                 # R13: one failed entry attempt or print is that attempt's outcome. It is
