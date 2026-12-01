@@ -6,36 +6,85 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 cd "$REPO_ROOT"
 export PYTHONDONTWRITEBYTECODE=1
 
+venv_is_complete_posix() {
+  local dir="$1"
+  local tool
+  for tool in python pytest ruff ty deptry ast-grep zensical; do
+    if [[ ! -x "${dir}/bin/${tool}" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+venv_is_complete_windows() {
+  local dir="$1"
+  local tool
+  for tool in python.exe pytest.exe ruff.exe ty.exe deptry.exe ast-grep.exe zensical.exe; do
+    if [[ ! -x "${dir}/Scripts/${tool}" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+OS_NAME="$(uname -s 2>/dev/null || true)"
 RESOLVED_VENV=""
-if [[ "$(uname -s 2>/dev/null || true)" == "Linux" && -f "${SCRIPT_DIR}/bootstrap_env.sh" ]]; then
-  # shellcheck disable=SC1091
-  source "${SCRIPT_DIR}/bootstrap_env.sh"
-  RESOLVED_VENV="$(resolve_wsl_uv_project_env "$REPO_ROOT" "${UV_PROJECT_ENVIRONMENT:-}" "$HOME")"
+if [[ "$OS_NAME" == "Linux" ]]; then
+  if [[ -f "${SCRIPT_DIR}/bootstrap_env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/bootstrap_env.sh"
+    RESOLVED_VENV="$(resolve_wsl_uv_project_env "$REPO_ROOT" "${UV_PROJECT_ENVIRONMENT:-}" "${HOME:-}")"
+  elif [[ "$REPO_ROOT" == "/mnt/z/noesis" || "$REPO_ROOT" == "${HOME:-}/noesis" ]]; then
+    RESOLVED_VENV="${HOME:-}/noesis/.venv"
+  fi
 fi
 
-if [[ -n "$RESOLVED_VENV" && -x "$RESOLVED_VENV/bin/python" ]]; then
-  PY="$RESOLVED_VENV/bin/python"
-  BIN_DIR="$RESOLVED_VENV/bin"
-elif [[ -x ".venv/bin/python" ]]; then
-  PY=".venv/bin/python"
-  BIN_DIR="$REPO_ROOT/.venv/bin"
-elif [[ -n "${UV_PROJECT_ENVIRONMENT:-}" && -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]]; then
-  PY="$UV_PROJECT_ENVIRONMENT/bin/python"
-  BIN_DIR="$UV_PROJECT_ENVIRONMENT/bin"
-elif [[ -x "$HOME/noesis/.venv/bin/python" ]]; then
-  PY="$HOME/noesis/.venv/bin/python"
-  BIN_DIR="$HOME/noesis/.venv/bin"
-elif [[ -x ".venv/Scripts/python.exe" ]]; then
-  PY=".venv/Scripts/python.exe"
+CANDIDATES=()
+if [[ -n "$RESOLVED_VENV" ]]; then
+  CANDIDATES+=("$RESOLVED_VENV")
+fi
+if [[ "$REPO_ROOT/.venv" != "$RESOLVED_VENV" ]]; then
+  CANDIDATES+=("$REPO_ROOT/.venv")
+fi
+if [[ "$OS_NAME" != "Linux" && -n "${UV_PROJECT_ENVIRONMENT:-}" ]]; then
+  if [[ "$UV_PROJECT_ENVIRONMENT" != "$RESOLVED_VENV" && "$UV_PROJECT_ENVIRONMENT" != "$REPO_ROOT/.venv" ]]; then
+    CANDIDATES+=("$UV_PROJECT_ENVIRONMENT")
+  fi
+fi
+
+PY=""
+BIN_DIR=""
+VENV_DIR=""
+TOOL_EXT=""
+for cand in "${CANDIDATES[@]}"; do
+  if [[ -n "$cand" ]] && venv_is_complete_posix "$cand"; then
+    VENV_DIR="$cand"
+    BIN_DIR="$cand/bin"
+    PY="$BIN_DIR/python"
+    TOOL_EXT=""
+    break
+  fi
+done
+if [[ -z "$PY" ]] && venv_is_complete_windows "$REPO_ROOT/.venv"; then
+  VENV_DIR="$REPO_ROOT/.venv"
   BIN_DIR="$REPO_ROOT/.venv/Scripts"
-else
-  echo "Expected .venv interpreter missing under ${RESOLVED_VENV:-$REPO_ROOT/.venv} or $HOME/noesis/.venv" >&2
+  PY="$BIN_DIR/python.exe"
+  TOOL_EXT=".exe"
+fi
+if [[ -z "$PY" ]]; then
+  echo "Expected complete environment (python, pytest, ruff, ty, deptry, ast-grep, zensical) missing under ${RESOLVED_VENV:-$REPO_ROOT/.venv}; run: bash scripts/bootstrap_env.sh" >&2
   exit 1
 fi
 export PATH="$BIN_DIR:$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"
-VENV_DIR="$(dirname "$BIN_DIR")"
 export VIRTUAL_ENV="$VENV_DIR"
 export UV_PROJECT_ENVIRONMENT="$VENV_DIR"
+RUFF_BIN="${BIN_DIR}/ruff${TOOL_EXT}"
+TY_BIN="${BIN_DIR}/ty${TOOL_EXT}"
+DEPTRY_BIN="${BIN_DIR}/deptry${TOOL_EXT}"
+AST_GREP_BIN="${BIN_DIR}/ast-grep${TOOL_EXT}"
+ZENSICAL_BIN="${BIN_DIR}/zensical${TOOL_EXT}"
+AST_THREADS="${TIER0_AST_THREADS:-${RAYON_NUM_THREADS:-6}}"
 
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/noesis"
 export RUFF_CACHE_DIR="${RUFF_CACHE_DIR:-$CACHE_ROOT/ruff}"
@@ -110,11 +159,11 @@ run_gate_bg() {
   GATE_PIDS+=("$!")
 }
 
-run_gate_bg "ruff-format" ruff format --check src tests scripts evals
-run_gate_bg "ruff-check" ruff check .
-run_gate_bg "ty-check" ty check --python "$PY"
-run_gate_bg "deptry" deptry .
-run_gate_bg "ast-grep" ast-grep scan --config sgconfig.yml --threads "${TIER0_AST_THREADS:-6}"
+run_gate_bg "ruff-format" "$RUFF_BIN" format --check src tests scripts evals
+run_gate_bg "ruff-check" "$RUFF_BIN" check .
+run_gate_bg "ty-check" "$TY_BIN" check --python "$PY"
+run_gate_bg "deptry" "$DEPTRY_BIN" .
+run_gate_bg "ast-grep" "$AST_GREP_BIN" scan --config sgconfig.yml --threads "$AST_THREADS"
 run_gate_bg "manifest-check" "$PY" scripts/sync_manifest.py --check
 run_gate_bg "z3" "$PY" evals/formal_risk_z3.py
 run_gate_bg "mcp-smoke" "$PY" scripts/nautilus_mcp_server.py --smoke
@@ -136,7 +185,7 @@ if [[ "$GATE_FAILED" -ne 0 ]]; then
 fi
 echo "[OK] parallel static/security/smoke gates (${#GATE_NAMES[@]}/${#GATE_NAMES[@]})"
 
-zensical build --clean --strict
+"$ZENSICAL_BIN" build --clean --strict
 echo "[OK] zensical build --clean --strict"
 
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 NUMBA_NUM_THREADS=1
@@ -148,6 +197,6 @@ renice -n 5 $$ >/dev/null 2>&1 || true
 if [[ "${TIER0_COMPUTE_MODE:-}" == "multi" && -z "${TIER0_PYTEST_MAXPROCESSES:-}" ]]; then
   export TIER0_PYTEST_MAXPROCESSES=8
 fi
-pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q -o "cache_dir=$PYTEST_CACHE_DIR"
+"$PY" -m pytest -n auto --maxprocesses="${TIER0_PYTEST_MAXPROCESSES:-16}" --dist worksteal -q -o "cache_dir=$PYTEST_CACHE_DIR"
 
 echo "[CHECK-SH VERDICT: PASS]"
