@@ -2195,7 +2195,7 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "36/36 (100%)",
+      "accepted_adrs_verified_2026_11_28": "37/37 (100%)",
       "all_31_adrs_7col_evidence_saturated_2026_11_29": "40/40 (100%: 36 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake admitted -> 76/76 (0 missing)",
       "spdx_license_firewall_preserved_exact_7": true,

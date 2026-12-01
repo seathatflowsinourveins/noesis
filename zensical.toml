@@ -55,6 +55,7 @@ nav = [
   { "ADR-0040: MTF Playback Confidence, Max Auto-Leverage & Climax Reverse" = "adr/ADR-0040.md" },
   { "ADR-0041: Harness Foundation Consolidation & 1,000-RPM Decision Quality" = "adr/ADR-0041.md" },
   { "ADR-0042: Early-Second Entry, Quality Auto-Leverage & Watchlist Ranking" = "adr/ADR-0042.md" },
+  { "ADR-0045: Live E2E Stage, Automatic Live Sizing & Mechanical Stage Exit" = "adr/ADR-0045.md" },
 ]
 
 [project.theme]
