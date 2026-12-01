@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -145,7 +146,9 @@ def test_convergence_systemd_units_enforce_bounds_and_safety() -> None:
     assert "Type=oneshot" in svc_txt
     assert "CPUQuota=" in svc_txt
     assert "MemoryMax=" in svc_txt
+    assert "TimeoutStartSec=120" in svc_txt
     assert "scripts/run_multi_runtime_convergence.py" in svc_txt
+    assert "scripts/build_sota_tracking_manifest.py --strict" in svc_txt
     assert conv_mod.EXPECTED_RISK_SHA256 in svc_txt
     for port in ("4001", "7496", "8798", "8796"):
         assert port in svc_txt
@@ -153,6 +156,16 @@ def test_convergence_systemd_units_enforce_bounds_and_safety() -> None:
     tmr_txt = tmr_path.read_text(encoding="utf-8")
     assert "OnUnitActiveSec=2h" in tmr_txt
     assert "WantedBy=timers.target" in tmr_txt
+
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None:
+        sa = subprocess.run(  # noqa: S603
+            [sa_exe, "verify", "--man=no", str(svc_path), str(tmr_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
 
 
 def test_omniroute_health_probe_mocked_http_and_loopback_guard(
