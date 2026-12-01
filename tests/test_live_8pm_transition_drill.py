@@ -459,6 +459,9 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
         data=SimpleNamespace(get_stock_latest_quote=lambda request: {"SOXS": quote}),
         trade=SimpleNamespace(symbol="SOXS", price=100, timestamp=sim.now),
         now_utc=sim.now,
+        # The supervisor passes the audited count from its coverage summary; without it, an
+        # unknown coverage state holds the reverse (only an audited zero admits).
+        unprotected_shares_count=0,
     ) == (True, "AUTO_REVERSE_DISPATCHED")
     assert sim.inspect_position("SOXS") is not None and not pending
 
