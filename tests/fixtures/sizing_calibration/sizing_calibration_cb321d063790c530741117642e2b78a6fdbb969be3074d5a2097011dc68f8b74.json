@@ -1,0 +1,78 @@
+{
+  "schema_version": "tier0.sizing-calibration.v1",
+  "generated_at_utc": "2026-10-16T00:00:00Z",
+  "method": {
+    "name": "empirical_order_statistic_adverse_excursion",
+    "confidence_level": "0.95",
+    "observation_unit": "first_signal_per_symbol_side_session_trade_date",
+    "qualifying_rule_id": "sip_1m_directional_1000_trades_1m_shares.v1",
+    "outcome_window": "after_signal_close_to_session_close"
+  },
+  "source_window": {
+    "first_trade_date": "2026-09-18",
+    "last_trade_date": "2026-10-01"
+  },
+  "generator_code_digest": "3ccebf2f5b24220f1905cbde03360c23985a3a6ce89870b87c43895e3fecad63",
+  "source_samples_sha256": "36b8ef0d21b0c4f20ebfd0c2f713bca4c750d61b9e14f1fdb9b2ab07f26f044a",
+  "symbol_class_map_version": "v1",
+  "symbol_class_map_sha256": "5c5bca06efba2021fb2479086ac5820706c472b0ecb170b73ca12be2a6abb4e1",
+  "rows": [
+    {
+      "key_kind": "class",
+      "key": {
+        "class": "flagship_liquid",
+        "side": "LONG",
+        "session": "AFTER_HOURS"
+      },
+      "event_ids": [
+        "0169209af19d0c3f87231097bd6642805e363dda672ccf4e9b0694af804f4fae",
+        "01bee2268f362b85347d83c162072695b1dcba1ac153b3e330ca8bac89c4e048",
+        "04f7872de1e4ed151d2aa5377129675ab530919ef32167349006c08c8a472b89",
+        "05047408c1ffa3429254213242d777e0de81e5af585364a95ca2db05da3ff2fb",
+        "08b19bac7fec19c6d97ba43f2616e3cbde3ffa69d8d8a6b90343cb7365fde745",
+        "0deebd5576fd63c9ea51a420256cf7c1c46a54f86ddaf905f1ed7b292528f0db",
+        "132816a2759dead371284a27b773898b788e695e2c8a6e4fef0b68eec7bec0d2",
+        "1379028db7cd1ed3c8ca4c8cab131c2a5a6e06e25c034bfc6b621ce2d0e25996",
+        "18912d18c1b550cdd4b6a029e5c8ceb22d0de2490f2b53fe0bd2909d6fb36204",
+        "1aded64fa9eaaa9b46d7a0df3c23601fd5dc9f25f82203b7ffc8d336a81bf7f0",
+        "1b16cedefdbb391bbfe34b615a7bf21bbc563d23a49175791153d44af92d135b",
+        "211973af17e1ca444a74970560f20c5a410d7fb32044467560977e7226f9d813",
+        "26a542ae7fcd3c3bba622fa776c1ba14196009b487b3136b50ac0ae7d1816331",
+        "2dfd78b32bb0cf8e506b0e1b5df169c4a14f9b89950d58f0652a60afa74e2736",
+        "30555b9131c76f05c2521bacbdecf4cfabace735cfb2be9a434cf1bc7b929668",
+        "3382029746448c2bc61e5c25d57a6773c2895b183f82086f53273245098e1309",
+        "44963b898c0fff357b3d98141964b3e7afa432b9c1af8e16ee38c136c9b2bd51",
+        "55681115079b9f5192bd864cd5daf3276454579cdcda9ba93b03fdb8c2e4cd9b",
+        "65b3e26a007caf428ad08778cf1dbe7947dc48e4f9abb533fcc462c0df185266",
+        "689cea09dc719bf0f9b977f4b4c9184bb1676832faebd54f2ccf96473357b40e",
+        "6dc67fcde906e003790296d41a1e2bfadcee504a187439b3ae36f38ccd6e8d1d",
+        "71c722aad14d83d4e8262e0a730bcf4634a1b4ba332478589c069f6659cee210",
+        "7964ba8882eae058957f5c6a62346e9de23fbc48f2f96aadad59c01e8ee04578",
+        "89c9c61b30f7b18200f12c63af5f002fcd00af6156206376a6aa92688087c227",
+        "89dd13170870e05ae86990677f47160f203a983bd102ba869811c0d0ac566b9d",
+        "93b8856cf3e7401bd4090809e76641792649a56da64e5d2f129b36453a853642",
+        "9516e41e0db9f7c33f5504d3d7dd8c3a8a5014745e02e92a0886ddd55e00de69",
+        "9d43c9f5880fd82d6f9710d4b9984a1a8d5d82f98b412aaaea20a546227baf36",
+        "a67735c288a5540f2e1efd4f142dfe71dfc7214b49631cb9b019f8be364dc6d0",
+        "b87a48cee6381b81343e7c1de6ef9369f022dec741f2527a074579f36be8fad3",
+        "ba2475435ae3794f3c403de57c8f805bdd81ecf330560a5f789438d584470574",
+        "bfd92b19e4daac3ce1d902564e05ada584530476004fc1faab6a781793ea7080",
+        "c07c944ece21678afb0c65bfc5e4c2c7fdb91f50bec88709725a579b6193d5f4",
+        "cb6d5e40d13b40edb3b84bbbf9192cdca5bf381a138cb23aecbfe3dc6bc05d48",
+        "d1f92c669ec3c9269b9153254b32de0723efa991f35d81b2a6e5f643cc820147",
+        "d56e2ee36e1f740f1b9785967fded0e811adaf38cf2c982af7eeb5584a21163d",
+        "de6969efe43c7ee9d0af4bdcf0810f95c93a72facbd319d719a8fe6eacf2e436",
+        "eab5e9a4711c849b47736e1e6ae46f0ff601a7aface37a0df7e7cc4bfa574dce",
+        "f107d97f0de85e25e48f14dcefc5f04f9c967b02ad01dc23394748e695c1d420"
+      ],
+      "n_fit": 0,
+      "n_cal": 39,
+      "n_sessions": 10,
+      "first_trade_date": "2026-09-18",
+      "last_trade_date": "2026-10-01",
+      "sample_ids_sha256": "7b981c550f3fd17fd78c693632f531ac5d781c65297e67a7692add6c9d42766b",
+      "distance_pct": "0.0038"
+    }
+  ],
+  "payload_sha256": "cb321d063790c530741117642e2b78a6fdbb969be3074d5a2097011dc68f8b74"
+}
