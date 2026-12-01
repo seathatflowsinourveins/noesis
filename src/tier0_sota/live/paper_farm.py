@@ -1077,6 +1077,10 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS macro_regime INTEGER",
     "ALTER TABLE paper_entry_decisions "
     "ADD COLUMN IF NOT EXISTS adoption_anchor_price DECIMAL(18,6)",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS prior_origin VARCHAR",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS prior_entry_authority VARCHAR",
+    "ALTER TABLE paper_entry_decisions "
+    "ADD COLUMN IF NOT EXISTS attribution_source_client_id VARCHAR",
 )
 
 

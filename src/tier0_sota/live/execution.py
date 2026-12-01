@@ -18,6 +18,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -3460,6 +3461,14 @@ def _pending_cancel_cover_stops(
     return matched
 
 
+def _has_working_exit_stop(open_orders: list[Any], symbol: str, side: risk.Side) -> bool:
+    exit_side = "sell" if side == "LONG" else "buy"
+    return any(
+        _order_type_text(order) in _STOP_ORDER_TYPES | {_TRAILING_STOP_ORDER_TYPE}
+        for order in _exit_side_orders(open_orders, symbol, exit_side)
+    )
+
+
 def _rate_budget_has_capacity(
     budget: risk.ProtectiveExitRateBudget,
     now_s: float,
@@ -6874,20 +6883,24 @@ def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str 
 
 def _adoption_entry_identity(
     db: duckdb.DuckDBPyConnection, lane: AlpacaPaperLane, symbol: str, side: risk.Side
-) -> tuple[str, str, str | None]:
+) -> tuple[str, str, str | None, Decimal | None]:
     """Retain the matching open live journal lifecycle when the broker parent is unavailable."""
     if lane.environment == "LIVE":
         row = db.execute(
-            "SELECT client_order_id, origin, entry_authority "
-            "FROM paper_entry_decisions WHERE symbol=? AND side=? AND closed_at IS NULL "
+            "SELECT client_order_id, origin, entry_authority, coalesce(active_stop, initial_stop) "
+            "FROM paper_entry_decisions s WHERE symbol=? AND side=? AND closed_at IS NULL "
+            "AND (starts_with(client_order_id, 'adopted-') OR NOT EXISTS ("
+            "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
+            "AND c.closed_at IS NOT NULL AND c.decided_at > s.decided_at "
+            "AND NOT starts_with(coalesce(c.close_cause, ''), ?))) "
             "ORDER BY starts_with(client_order_id, 'adopted-'), decided_at DESC, "
             "client_order_id LIMIT 1",
-            [symbol, side],
+            [symbol, side, _ENTRY_REJECT_CAUSE_PREFIX],
         ).fetchone()
         if row is not None:
-            return row[0], row[1] or "", row[2]
+            return row[0], row[1] or "", row[2], row[3]
     cid = f"adopted-{lane.account.lower()}-{symbol.lower()}-{uuid4().hex[:12]}"
-    return cid, _ADOPTED_EXTERNAL_ORIGIN, _OWNER_ADOPTED_AUTHORITY
+    return cid, _ADOPTED_EXTERNAL_ORIGIN, _OWNER_ADOPTED_AUTHORITY, None
 
 
 def _restore_adoption_row(row: tuple, alias: str | None, position: Any) -> tuple | None:
@@ -6907,24 +6920,44 @@ def _live_restore_decisions(
         return rows
     pairs = db.execute(
         "SELECT a.client_order_id, s.client_order_id, s.symbol, s.side, s.origin, "
-        "s.entry_authority, a.origin, a.entry_authority "
+        "s.entry_authority, a.origin, a.entry_authority, EXISTS ("
+        "SELECT 1 FROM paper_entry_decisions c WHERE c.symbol=s.symbol AND c.side=s.side "
+        "AND c.closed_at IS NOT NULL AND c.decided_at > s.decided_at "
+        "AND NOT starts_with(coalesce(c.close_cause, ''), ?)) AS spent "
         "FROM paper_entry_decisions a JOIN paper_entry_decisions s USING (symbol, side) "
         "WHERE a.closed_at IS NULL AND s.closed_at IS NULL AND a.adopted_external "
         "AND starts_with(a.client_order_id, 'adopted-') "
         "AND NOT starts_with(s.client_order_id, 'adopted-') "
         "QUALIFY row_number() OVER (PARTITION BY a.client_order_id "
         "ORDER BY s.decided_at DESC, s.client_order_id) = 1 "
-        "ORDER BY a.decided_at DESC, a.client_order_id"
+        "ORDER BY a.decided_at DESC, a.client_order_id",
+        [_ENTRY_REJECT_CAUSE_PREFIX],
     ).fetchall()
     aliases = {}
-    for alias, source, symbol, side, origin, auth, old_origin, old_auth in pairs:
+    for alias, source, symbol, side, origin, auth, old_origin, old_auth, spent in pairs:
         aliases.setdefault((symbol, side), alias)
+        if spent:
+            continue
         authority = _journal_guard_authority(auth, origin, source)
         if (old_origin, old_auth) != (origin, authority):
             db.execute(
-                "UPDATE paper_entry_decisions SET origin=?, entry_authority=? "
+                "UPDATE paper_entry_decisions SET "
+                "prior_origin=CASE WHEN attribution_source_client_id IS NULL THEN origin "
+                "ELSE prior_origin END, prior_entry_authority=CASE "
+                "WHEN attribution_source_client_id IS NULL THEN entry_authority "
+                "ELSE prior_entry_authority END, "
+                "attribution_source_client_id=?, origin=?, entry_authority=? "
                 "WHERE client_order_id=?",
-                [origin, authority, alias],
+                [source, origin, authority, alias],
+            )
+            LOG.warning(
+                "Reattributed adoption %s from source %s: origin %s -> %s, authority %s -> %s",
+                alias,
+                source,
+                old_origin,
+                origin,
+                old_auth,
+                authority,
             )
     restored = []
     for row in db.execute(query).fetchall():
@@ -7100,7 +7133,9 @@ def adopt_unmanaged_broker_positions(
             with open_bounded_duckdb(lane.duckdb_path) as db:
                 _ensure_entry_decisions_table(db)
                 db.begin()
-                cid, origin, authority = _adoption_entry_identity(db, lane, sym, side)
+                cid, origin, authority, journal_stop = _adoption_entry_identity(db, lane, sym, side)
+                if journal_stop is not None and behind(journal_stop, curr_px):
+                    active_stop = better(active_stop, journal_stop)
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
@@ -7108,6 +7143,8 @@ def adopt_unmanaged_broker_positions(
                     "adopted_external,entry_authority,entry_qty,adoption_anchor_price) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT (client_order_id) DO UPDATE SET adopted_external=true, "
+                    "initial_stop=excluded.initial_stop, natr_pct=excluded.natr_pct, "
+                    "session=excluded.session, entry_qty=excluded.entry_qty, "
                     "active_stop=excluded.active_stop, "
                     "adoption_anchor_price=excluded.adoption_anchor_price",
                     (
@@ -7447,6 +7484,12 @@ def restore_guards(
 ) -> dict[str, Guard]:
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
+
+    @cache
+    def open_orders(account: str) -> list[Any] | None:
+        # A failed read stays unknown for every row in this restore pass.
+        return _read_open_orders(farm.lanes[account].trading_client)
+
     for acct, lane in farm.lanes.items():
         for oid, sup in load_armed_supervised_stops_duckdb(lane.duckdb_path).items():
             lane.supervised_stops.setdefault(oid, sup)
@@ -7464,7 +7507,6 @@ def restore_guards(
             rows = db.execute(query).fetchall()
             if lane.environment == "LIVE":
                 rows = _live_restore_decisions(db, query, rows, positions.get(acct, {}))
-        lane_open_orders: list[Any] | None = None
         for (
             cid,
             sym,
@@ -7487,14 +7529,18 @@ def restore_guards(
             if is_synthetic_adopted or (lane.environment == "LIVE" and adopted_external):
                 pos = positions.get(acct, {}).get(sym)
                 if pos is None:
+                    if not is_synthetic_adopted:
+                        lane_open_orders = open_orders(acct)
+                        if lane_open_orders is None or _has_working_exit_stop(
+                            lane_open_orders, sym, side
+                        ):
+                            continue
                     _close_flat_entry_decision(lane, sym=sym, cid=cid, prev_map=prev_map)
                     continue
                 parsed = _parse_position_for_adoption(pos)
                 if parsed is None:
                     continue
                 _, pos_side, abs_qty, entry_px, curr_px = parsed
-                if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(lane.trading_client) or []
                 if pos_side != side:
                     prev_guard = prev_map.get(sym)
                     _close_flipped_lifecycle(
@@ -7503,12 +7549,12 @@ def restore_guards(
                         sym,
                         side,
                         child=prev_guard.child if prev_guard is not None else None,
-                        open_orders=lane_open_orders,
+                        open_orders=open_orders(acct),
                     )
                     continue
                 exit_side_str = "sell" if side == "LONG" else "buy"
                 child = _find_open_broker_stop(
-                    lane.trading_client, sym, exit_side_str, open_orders=lane_open_orders
+                    lane.trading_client, sym, exit_side_str, open_orders=open_orders(acct) or []
                 )
                 anchor_px = (
                     Decimal(str(anchor))
@@ -7605,15 +7651,13 @@ def restore_guards(
             ):
                 # This entry filled, yet the broker holds the other side (an unfilled entry
                 # proves nothing and is left alone).
-                if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(lane.trading_client) or []
                 _close_flipped_lifecycle(
                     lane,
                     cid,
                     sym,
                     side,
                     child=guard.child,
-                    open_orders=lane_open_orders,
+                    open_orders=open_orders(acct),
                     parent=guard.parent,
                 )
                 continue
@@ -7643,11 +7687,9 @@ def restore_guards(
                     )
                 )
             ):
-                if lane_open_orders is None:
-                    lane_open_orders = _read_open_orders(lane.trading_client) or []
                 exit_side_str = "sell" if side == "LONG" else "buy"
                 pooled_child = _find_open_broker_stop(
-                    lane.trading_client, sym, exit_side_str, open_orders=lane_open_orders
+                    lane.trading_client, sym, exit_side_str, open_orders=open_orders(acct) or []
                 )
                 abs_qty_pos = held_parsed[2]
                 entry_px_pos = held_parsed[3]
