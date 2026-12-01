@@ -420,7 +420,6 @@ def fit_h113_dml_conformal_model(
 ) -> dict[str, Any]:
     """Train GPU CatBoost + LightGBM on DML-orthogonalized target & features (Tuning only)."""
     import lightgbm as lgb
-    import shap
     from catboost import CatBoostRegressor
 
     lgbm_threads = res.study_thread_count(os.environ.get("TIER0_LGBM_THREADS"))
@@ -476,10 +475,7 @@ def fit_h113_dml_conformal_model(
     lgb_full.fit(x_tr_full, y_tr)
 
     shap_n = min(400, x_ca_full.shape[0])
-    explainer = shap.TreeExplainer(lgb_full)
-    shap_vals = np.asarray(explainer.shap_values(x_ca_full[:shap_n]), dtype=float)
-    if shap_vals.ndim == 3:
-        shap_vals = shap_vals[0]
+    shap_vals = res.lgbm_shap_contributions(lgb_full, x_ca_full[:shap_n], lgbm_threads)[:, :-1]
     shap_imp = np.mean(np.abs(shap_vals), axis=0)
 
     shapiq_rep: dict[str, Any] = {}

@@ -12,6 +12,7 @@ import sys
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -20,6 +21,7 @@ import polars as pl
 import pytest
 from scripts import build_persymbol_e2e_manifest as e2e
 from scripts import build_persymbol_mtf_playback_manifest as mtf
+from scripts import generate_ledger_broker_reconciliation as reconciliation
 
 from tier0_sota import discovery as disc
 from tier0_sota import research as res
@@ -704,6 +706,175 @@ def test_shared_duckdb_evidence_readers(tmp_path: Path, monkeypatch: pytest.Monk
         e2e.load_postwall_paper_tca_by_symbol(tmp_path)
 
 
+@pytest.fixture
+def paper_lane(tmp_path: Path) -> Path:
+    lane = tmp_path / "manifests" / "paper_lane_pa1.duckdb"
+    lane.parent.mkdir()
+    with duckdb.connect(lane) as db:
+        db.execute("CREATE TABLE paper_daily_fuse AS SELECT 'owner' AS account_id")
+        db.execute("""CREATE TABLE paper_entry_decisions (
+            symbol VARCHAR, side VARCHAR, entry_qty INT, closed_at TIMESTAMP)""")
+        db.execute("""CREATE TABLE paper_supervised_stops AS SELECT 'NVDA' AS symbol,
+            'id' AS broker_order_id, 'RTH' AS session, 'native' AS protective_stop_mode,
+            10 AS collar_bps, 1 AS max_loss_pct, 'OPEN' AS status""")
+    return lane
+
+
+@pytest.mark.parametrize("explicit_spill", [False, True])
+def test_paper_lane_readers_share_canonical_connection(
+    paper_lane: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_spill: bool
+) -> None:
+    from tier0_sota.live.paper_farm import open_bounded_duckdb
+
+    if explicit_spill:
+        monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+    else:
+        monkeypatch.delenv("DUCKDB_TEMP_DIRECTORY", raising=False)
+    with open_bounded_duckdb(paper_lane, read_only=True) as held:
+        evidence = e2e.load_postwall_paper_tca_by_symbol(tmp_path)
+        assert evidence["NVDA"]["supervised_stops"]["stops_count"] == 1
+        assert reconciliation._snapshot(paper_lane) == (
+            held.execute("SELECT sha256('owner')").fetchall()[0][0],
+            {},
+            0,
+            [],
+        )
+
+
+@pytest.mark.parametrize("fault", ["invalid_memory", "connect_oserror"])
+def test_optional_readers_propagate_open_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from scripts.run_h114_prewall_study import _read_disk_z_calibration_audit
+
+    manifests = tmp_path / "manifests"
+    audit = manifests / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    audit.parent.mkdir(parents=True)
+    cal = manifests / "historical_extreme_mover_calibration.duckdb"
+    for path in (cal, audit, manifests / "paper_lane_pa1.duckdb"):
+        with duckdb.connect(path) as db:
+            db.execute("CREATE TABLE fixture(i INTEGER)")
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+    if fault == "invalid_memory":
+        monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", "not-a-size")
+        error = duckdb.ParserException
+    else:
+
+        def denied(*args, **kwargs):
+            raise OSError("connect denied")
+
+        monkeypatch.setattr(duckdb, "connect", denied)
+        error = OSError
+    for read_evidence in (
+        lambda: e2e.load_per_symbol_trailing_and_catalog(tmp_path),
+        lambda: e2e.load_postwall_paper_tca_by_symbol(tmp_path),
+        lambda: e2e.discover_upstream_deep_links(tmp_path, mlflow_meta_by_strategy={}),
+        lambda: _read_disk_z_calibration_audit(cal),
+    ):
+        with pytest.raises(error):
+            read_evidence()
+
+
+def test_optional_paper_lane_incompatible_schema(paper_lane: Path, tmp_path: Path) -> None:
+    with duckdb.connect(paper_lane) as db:
+        db.execute("CREATE TABLE paper_tca_fills AS SELECT 'NVDA' AS symbol")
+    with pytest.raises(duckdb.BinderException, match="implementation_shortfall_bps"):
+        e2e.load_postwall_paper_tca_by_symbol(tmp_path)
+
+
+@pytest.mark.parametrize("read_number", [1, 2])
+@pytest.mark.parametrize("fault", ["spill", "config_mismatch", "invalid_memory"])
+def test_local_snapshot_errors_escape_reconciliation(
+    paper_lane: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, read_number: int
+) -> None:
+    from contextlib import ExitStack
+
+    monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(tmp_path / "spill"))
+    error = {
+        "spill": OSError,
+        "config_mismatch": duckdb.ConnectionException,
+        "invalid_memory": duckdb.ParserException,
+    }[fault]
+    with ExitStack() as stack:
+
+        def trigger():
+            if fault == "spill":
+                monkeypatch.setenv("DUCKDB_TEMP_DIRECTORY", str(paper_lane / "spill"))
+            elif fault == "invalid_memory":
+                monkeypatch.setenv("TIER0_DUCKDB_MEMORY_LIMIT", "not-a-size")
+            else:
+                stack.enter_context(
+                    duckdb.connect(paper_lane, read_only=True, config={"threads": 1})
+                )
+
+        def positions():
+            assert read_number == 2
+            trigger()
+            return []
+
+        if read_number == 1:
+            trigger()
+        client = SimpleNamespace(
+            get_account=lambda: SimpleNamespace(id="00000000-0000-0000-0000-000000000001"),
+            get_all_positions=positions,
+        )
+        with pytest.raises(error):
+            reconciliation._reconcile_lane("PA1", paper_lane, {"PA1": client})
+
+
+def test_bounded_native_lgbm_shap_under_ambient_two_threads() -> None:
+    # Read LightGBM's own OpenMP team-size accessor, not the host libgomp default.
+    probe = """
+import lightgbm as lgb
+import numpy as np
+import shap
+from lightgbm.basic import _LIB
+from tier0_sota.research import lgbm_shap_contributions
+
+x = np.arange(96, dtype=float).reshape(32, 3)
+m = lgb.LGBMRegressor(n_jobs=1, n_estimators=4, min_child_samples=2, verbosity=-1).fit(x, x[:, 0])
+reference = shap.TreeExplainer(m)(x)
+pred = m.booster_.predict(x, num_threads=2)
+assert _LIB.OMP_NUM_THREADS() == 2
+c = lgbm_shap_contributions(m, x, 1)
+assert _LIB.OMP_NUM_THREADS() == 1
+np.testing.assert_allclose(c[:, :-1], reference.values)
+np.testing.assert_allclose(c[:, -1], reference.base_values)
+np.testing.assert_allclose(c.sum(axis=1), pred)
+"""
+    subprocess.run(
+        [sys.executable, "-c", probe], env={**os.environ, "OMP_NUM_THREADS": "2"}, check=True
+    )
+
+
+def test_tearsheet_catboost_prediction_uses_resolved_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from catboost import CatBoostRegressor
+    from scripts import generate_ml4t_and_shap_tearsheets as sheets
+
+    class PredictionObserved(Exception):
+        pass
+
+    predict = CatBoostRegressor.predict
+
+    def capture(model, data, *args, **kwargs):
+        assert kwargs["thread_count"] == 1
+        assert predict(model, data, *args, **kwargs).shape == (12,)
+        raise PredictionObserved
+
+    monkeypatch.setenv("TIER0_CATBOOST_THREAD_COUNT", "1")
+    monkeypatch.setattr(CatBoostRegressor, "predict", capture)
+    x = np.random.default_rng(42).normal(size=(96, len(sheets.CAUSAL_FEATURE_COLUMNS)))
+    df = pl.DataFrame(x, schema=list(sheets.CAUSAL_FEATURE_COLUMNS)).with_columns(
+        pl.Series("next1_mfe_pct", x[:, 0]), pl.lit("2025-01-02").alias("trade_date")
+    )
+    # Stop at the additivity prediction; no dashboard or interaction report is needed here.
+    with pytest.raises(PredictionObserved):
+        sheets.generate_prewall_attribution_reports(df, output_dir=tmp_path, max_eval_rows=12)
+
+
 def test_optional_duckdb_corruption_warns_and_falls_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -894,6 +1065,7 @@ def test_compute_call_contract(path: str) -> None:
                 config = assignments[0]
             assert isinstance(config, ast.Call) and ast.unparse(config.func) in (
                 "duckdb_runtime_config",
+                "paper_lane_duckdb_config",
                 "res.duckdb_runtime_config",
             ), where
         elif name == "ProcessPoolExecutor":
@@ -923,9 +1095,9 @@ def test_compute_call_contract(path: str) -> None:
             and call.args[0].value in ("TIER0_LGBM_THREADS", "TIER0_CATBOOST_THREAD_COUNT")
         ):
             parent = parents[call]
-            assert (
-                isinstance(parent, ast.Call)
-                and ast.unparse(parent.func) == "res.study_thread_count"
+            assert isinstance(parent, ast.Call) and ast.unparse(parent.func) in (
+                "res.study_thread_count",
+                "research.study_thread_count",
             ), where
     if expected_collects is not None:
         assert collects == expected_collects, path

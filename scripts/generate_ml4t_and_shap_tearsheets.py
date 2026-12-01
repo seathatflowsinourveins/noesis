@@ -1022,7 +1022,7 @@ def generate_prewall_attribution_reports(
     cat_additivity_err = float(
         np.max(
             np.abs(
-                np.asarray(cat_model.predict(x_eval), dtype=float)
+                np.asarray(cat_model.predict(x_eval, thread_count=cb_threads), dtype=float)
                 - (np.asarray(cat_expl.base_values) + np.sum(cat_expl.values, axis=1))
             )
         )

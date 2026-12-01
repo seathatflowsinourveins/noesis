@@ -37,6 +37,27 @@ CPCV_EMBARGO_SIZE: int = 2
 FEED_LATENCY_NS: int = 50_000
 
 
+def _validate_duckdb_spill_directory(temp_dir: Path) -> None:
+    try:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=temp_dir, prefix="duckdb-spill-probe-") as probe:
+            probe.write(b"\0")
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"Cannot use DuckDB spill directory: {exc.strerror}", str(temp_dir)
+        ) from exc
+
+
+def paper_lane_duckdb_config() -> dict[str, str]:
+    """Match open_bounded_duckdb defaults, including DuckDB's native spill path when unset."""
+    from tier0_sota.live.paper_farm import duckdb_connect_config
+
+    spill = os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip()
+    if spill:
+        _validate_duckdb_spill_directory(Path(spill))
+    return duckdb_connect_config(max_threads=4)
+
+
 def duckdb_runtime_config(
     *,
     default_threads: int = 4,
@@ -47,14 +68,7 @@ def duckdb_runtime_config(
     temp_dir = Path(
         os.environ.get("DUCKDB_TEMP_DIRECTORY", "").strip() or Path.home() / ".cache" / "duckdb-tmp"
     )
-    try:
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=temp_dir, prefix="duckdb-spill-probe-") as probe:
-            probe.write(b"\0")
-    except OSError as exc:
-        raise OSError(
-            exc.errno, f"Cannot use DuckDB spill directory: {exc.strerror}", str(temp_dir)
-        ) from exc
+    _validate_duckdb_spill_directory(temp_dir)
     return {
         "threads": disc._env_positive_int(
             "TIER0_DUCKDB_THREADS", min(16, max(1, default_threads)), max_val=16
@@ -73,6 +87,11 @@ def study_thread_count(value: str | int | None) -> int:
     except ValueError:
         return 4
     return min(count, 16) if count > 0 else 4
+
+
+def lgbm_shap_contributions(model: Any, sample: np.ndarray, threads: int) -> np.ndarray:
+    """Native exact TreeSHAP for a regressor: one column per feature, then the base value."""
+    return np.asarray(model.booster_.predict(sample, pred_contrib=True, num_threads=threads))
 
 
 _WORKER_THREAD_VARS = (
