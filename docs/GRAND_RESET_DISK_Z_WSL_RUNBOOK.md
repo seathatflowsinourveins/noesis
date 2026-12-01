@@ -1,4 +1,4 @@
-# Grand-Reset Runbook: Standalone Zero-Hook Clean Disk-Z, WSL2, Fresh AGY, TradingView, 4-Runtime & Orca Setup
+# Grand-Reset Runbook: Standalone Zero-Hook Clean Disk-Z, WSL2, Fresh AGY, TradingView, Multi-Runtime & Orca Setup
 
 This runbook executes a **standalone, non-destructive, zero-hook, fail-closed Grand Reset** anchored on `Z:\noesis` (`$env:TIER0_REPO_ROOT`): archiving superseded Disk-Z clutter, preparing a fresh Antigravity (AGY 2.0) reinstall (preserving official Orca status hooks), initializing clean Disk-Z + WSL2 `Noesis-SOTA`, syncing `6/6` stdio MCP parity (`codebase-memory` and `xerj` direct binaries; `nautilus-engine` and `edgartools` via `uv run --no-sync`) + `.claude/mcp-lanes/*.mcp.json` (`--strict-mcp-config`) + Orca + `46` standalone locked skills (`.agents/skills.json` + zero-copy `~/.gemini/config/skills.json`), bringing up the `15` hosted SOTA portals, syncing TradingView Pine v6 + Paper Farm manifests, and passing all `12/12` gates of the master verifier.
 
@@ -38,7 +38,7 @@ What this establishes:
 - WSL2 `Noesis-SOTA` runtime via `scripts/grand_reset/01_wsl_bootstrap.sh` (`uv`, Python `3.13`, `~/noesis/.venv`, `/mnt/z/workspaces` + `git safe.directory` for `/mnt/z/noesis` and `/mnt/z/workspaces/*`, ext4 `~/.config/environment.d/99-tier0-sota-runtime.conf`, global V1 -> V2 `~/.config/opencode/opencode.json` migration, canonical login `PATH` order `mise/shims` -> `.local/bin` -> `.local/npm-global/bin`, encrypted `fnox` + `age` key `~/.config/fnox/age.txt` with `chmod 600` per [ADR-0023](adr/ADR-0023.md), and removal of legacy `with_lane_env.sh` shims).
 - Portable cross-OS (macOS + Linux/WSL2) surgical legacy hook & V1 OpenCode audit/cleaner: `bash scripts/grand_reset/clean_legacy_hooks.sh --dry-run` (default-safe; pass `--apply` to scrub legacy `harness_directive_hook`, `rtk`, and OMC/OMX entries while strictly preserving official `~/.orca/agent-hooks/` status hooks).
 
-### Step 02: Zero-Hook 4-Runtime Parity, Standalone Locked Skills & Orca Setup
+### Step 02: Zero-Hook Multi-Runtime Parity (`6/6` Stdio MCP), Standalone Locked Skills & Orca Setup
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File Z:\noesis\scripts\grand_reset\02_runtimes_agy_orca_setup.ps1 -DryRun
@@ -72,7 +72,7 @@ Requires `[VERDICT: PASS]` across all `12/12` gates:
 1. `0` live broker ports (`4001/7496/8798/8796`)
 2. `risk.py` SHA-256 (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`)
 3. `ARCHITECTURE_MANIFEST.json` (`L0..L10`, `11/11` layers)
-4. Living MADR 4.0 ADRs (`ADR-0001..ADR-0041`) + `zensical build --clean --strict`
+4. Living MADR 4.0 ADRs ([`CATALOG.md`](adr/CATALOG.md), `ADR-0001+`) + `zensical build --clean --strict`
 5. `6/6` stdio MCP parity + `scripts/nautilus_mcp_server.py --smoke` (`12/12`)
 6. `15/15` hosted portals HTTP `200`
 7. TradingView Pine v6 balance + `schema_v1.json`
