@@ -4961,6 +4961,7 @@ def build_finos_tv_cockpit(
     compounding: Mapping[str, Any],
     manual_staged_presets: Sequence[Mapping[str, Any]] = (),
     paper_coordination: Mapping[str, Any] | None = None,
+    catalyst_schedule: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build declarative FINOS / OpenBB / Lightweight-Charts v5 TV cockpit JSON (zero HTML/JS)."""
     tickets = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
@@ -5208,6 +5209,8 @@ def build_finos_tv_cockpit(
     active_positions = [
         dict(p) for p in (coord_dict.get("active_positions") or ()) if isinstance(p, Mapping)
     ]
+    cat_doc = dict(catalyst_schedule) if isinstance(catalyst_schedule, Mapping) else {}
+    cat_markers = [dict(m) for m in (cat_doc.get("lwc_markers") or ()) if isinstance(m, Mapping)]
     return {
         "schema_version": "tier0.finos-openbb-tv-cockpit.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -5229,6 +5232,15 @@ def build_finos_tv_cockpit(
             "display_timezone": "America/New_York",
             "v5_apis": ["createChart", "addSeries", "createSeriesMarkers", "createPriceLine"],
             "symbols": lwc_symbols,
+            "catalyst_markers": cat_markers,
+        },
+        "catalyst_schedule_summary": {
+            "schema_version": str(
+                cat_doc.get("schema_version") or "tier0.finos-catalyst-schedule.v1"
+            ),
+            "category_counts": dict(cat_doc.get("category_counts") or {}),
+            "events_count": len(cat_doc.get("openbb_rows") or ()),
+            "markers_count": len(cat_markers),
         },
         "summary": {
             "active_session": active_sess,

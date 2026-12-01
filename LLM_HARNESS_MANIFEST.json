@@ -319,6 +319,7 @@
       "claude_code": {
         "version": "2.1.333",
         "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
+        "subagent_model": "opus",
         "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
         "teams_dir": "~/.claude/teams",
         "omc_team_cli": "omc team"
