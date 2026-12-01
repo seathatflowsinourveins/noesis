@@ -1263,19 +1263,16 @@ premarket-wsl:
     [[ $PORTALS_HEALTHY == 15 ]]
     probe_omniroute || { echo "FAIL OmniRoute :20128" >&2; exit 1; }
     echo "omniroute=ok"
-    paper_farm_preflight "$UV_PROJECT_ENVIRONMENT/bin/python" "$repo" "$data/manifests"
-    for lane in PAPER LIVE; do
-        dir="$data/manifests"
-        if [[ $lane == LIVE ]]; then dir="$data/live/manifests"; fi
-        jq -ers --arg lane "$lane" '
-            if length == 1 and (.[0] |
-                .schema_version == "tier0.lossless-coverage.v1" and .environment == $lane and
-                .live_execution_enabled == false and .complete == true and
-                .all_shares_protected == true and .unprotected_shares_count == 0)
-            then "\($lane) unprotected_shares_count=0 generated_at_utc=\(.[0].generated_at_utc)"
-            else error("invalid or unsafe \($lane) lossless coverage") end
-        ' "$dir/lossless_coverage_manifest.json"
+    source scripts/bootstrap_env.sh
+    repo_env=$(resolve_wsl_uv_project_env "$repo" "")
+    python=
+    for venv in "$UV_PROJECT_ENVIRONMENT" "$repo_env" "$HOME/noesis/.venv"; do
+        if [[ -f $venv/bin/python && -x $venv/bin/python ]]; then python="$venv/bin/python"; break; fi
     done
+    [[ -n $python ]] || { echo "FAIL no executable Python in the caller, audited ($repo), or shared venv" >&2; exit 1; }
+    paper_farm_preflight "$python" "$repo" "$data/manifests"
+    check_lossless_coverage PAPER "$data/manifests/lossless_coverage_manifest.json"
+    check_lossless_coverage LIVE "$data/live/manifests/lossless_coverage_manifest.json"
 
 # Run serial EOD checks on one allowed CPU; the documentation build lives in /tmp.
 [linux]
@@ -1284,7 +1281,7 @@ eod-audit-wsl:
     source scripts/preflight_resume.sh
     check_wsl_audit_safety "$PWD"
     live_receipt="${TIER0_DATA_ROOT:-/mnt/z/sota-data}/live/manifests/lossless_coverage_manifest.json"
-    jq -es 'length == 1 and (.[0] | .schema_version == "tier0.lossless-coverage.v1" and .environment == "LIVE" and .live_execution_enabled == false)' "$live_receipt" >/dev/null || { echo "FAIL live receipt execution flag" >&2; exit 1; }
+    check_lossless_coverage LIVE "$live_receipt"
     echo "live_receipt_execution_enabled=false"
     for name in {{pytest_thread_vars}}; do export "$name=1"; done
     export TIER0_AST_THREADS=1 GOMAXPROCS=1 TOKIO_WORKER_THREADS=1 PYTHONDONTWRITEBYTECODE=1
@@ -3970,8 +3967,9 @@ open-orca-wsl *args:
       case "$1" in
         --dry-run) dry_run=1 ;;
         --scale)
-          if [[ ! ${2:-} =~ ^[0-9]+([.][0-9]+)?$ || ! ${2:-} =~ [1-9] || ${#gui_args[@]} != 0 ]]; then
-            echo "open-orca-wsl FAIL: --scale requires one positive decimal factor" >&2
+          # Match 0.5 through 4.0 inclusively, without rounding the supplied decimal.
+          if [[ ! ${2:-} =~ ^0*(0[.][5-9][0-9]*|[1-3]([.][0-9]+)?|4([.]0+)?)$ || ${#gui_args[@]} != 0 ]]; then
+            echo "open-orca-wsl FAIL: --scale requires one decimal factor between 0.5 and 4.0" >&2
             exit 2
           fi
           gui_args=(--ozone-platform=x11 "--force-device-scale-factor=$2")
@@ -4003,6 +4001,10 @@ open-orca-wsl *args:
     if [[ "$dry_run" -eq 1 ]]; then
       echo "OPEN_ORCA_WSL_DRY_RUN_OK=1 bin=${orca_gui_bin} profile=${gui_profile} serve=127.0.0.1:6768${gui_args[*]:+ ${gui_args[*]}}"
       exit 0
+    fi
+    if (( ${#gui_args[@]} )) && [[ -z ${DISPLAY:-} ]]; then
+      echo "open-orca-wsl FAIL: --scale requires an X11 DISPLAY" >&2
+      exit 1
     fi
     if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
       echo "open-orca-wsl FAIL: DISPLAY and WAYLAND_DISPLAY are unset; WSLg display required" >&2

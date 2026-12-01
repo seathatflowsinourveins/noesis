@@ -145,6 +145,48 @@ print("PREFLIGHT_OK", list(ALPACA_LANE_PROFILES), ibkr.connection_spec["port"], 
 ' "$3"
 }
 
+check_lossless_coverage() {
+  python3 -I -S -c '
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+
+lane, path, max_age = sys.argv[1:]
+def unsafe(reason):
+    sys.exit(f"invalid or unsafe {lane} lossless coverage: {reason}")
+
+if not max_age.isascii() or not max_age.isdecimal():
+    sys.exit("TIER0_RECEIPT_MAX_AGE_SECS must be a nonnegative integer")
+try:
+    doc = json.loads(Path(path).read_bytes())
+except (OSError, ValueError) as exc:
+    unsafe(f"{path}: {exc}")
+if not isinstance(doc, dict) or not (
+    doc.get("schema_version") == "tier0.lossless-coverage.v1" and doc.get("environment") == lane
+    and doc.get("live_execution_enabled") is False and doc.get("complete") is True
+    and doc.get("all_shares_protected") is True
+):
+    unsafe("wrong schema, lane, execution flag or protection status")
+count = doc.get("unprotected_shares_count")
+if type(count) not in (int, float) or count != 0:
+    unsafe("unprotected_shares_count must be zero")
+if doc.get("orders_unreadable_accounts") not in (None, []):
+    unsafe("orders_unreadable_accounts must be empty")
+stamp = doc.get("generated_at_utc")
+if not isinstance(stamp, str) or not stamp:
+    unsafe("missing generated_at_utc")
+try:
+    generated = datetime.fromisoformat(stamp)
+    age = (datetime.now(timezone.utc) - generated).total_seconds()
+except (TypeError, ValueError):
+    unsafe("generated_at_utc must be an ISO timestamp with a timezone")
+if not -60 <= age <= int(max_age):
+    unsafe(f"receipt age {age:.3f}s outside [-60, {max_age}] seconds")
+print(f"{lane} unprotected_shares_count=0 generated_at_utc={stamp}")
+' "$1" "$2" "${TIER0_RECEIPT_MAX_AGE_SECS:-120}"
+}
+
 probe_all_portals() {
   local -a PORTAL_SPECS=(
     "xerj|http://127.0.0.1:9200/"
@@ -199,7 +241,7 @@ probe_all_portals() {
           ;;
         tearsheets)
           local srv_hdr
-          srv_hdr="$(grep -i '^Server:' "$hdr_tmp" | head -n 1 | tr -d '\r' | sed 's/^[Ss]erver:[[:space:]]*//')"
+          srv_hdr="$(awk 'tolower($0) ~ /^server:/ {sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit}' "$hdr_tmp")"
           if ! grep -qi 'caddy' <<<"$srv_hdr"; then
             pok="false"
           fi
