@@ -4121,8 +4121,10 @@ def test_coverage_pass_relinking_the_guard_own_replace_takes_its_price(
 ) -> None:
     # Prints 2 s apart, as for a quiet symbol, with the coverage pass (every 2 s) between them.
     # Once the broker confirms the guard's own replace, the pass links the successor before any
-    # print reads it. Its price is the guard's own, so the link takes it, as on main: each price
-    # is sent once, never looser, and the guard's stop ends at its own desired.
+    # print reads it. Its price is the guard's own, so the link takes it, as on main: every
+    # replace (the guard's, and the pass's own reprice of the harness's stop for the shares the
+    # owner added) moves its order tighter, none repeats a price, and the guard's stop ends at
+    # its own desired.
     clock = _PrintClock(monkeypatch)
     sim, farm, guard = _own_replace_layout(tmp_path, side, layout)
     twin = _own_ratchet_twin(farm, _broker_positions(sim), monkeypatch)
@@ -4132,8 +4134,12 @@ def test_coverage_pass_relinking_the_guard_own_replace_takes_its_price(
         clock.advance(sim, 1.0)
         _cover(farm, {"NVDA": guard}, "RTH")
     desired = twin.stop
-    prices = _replace_prices(sim)
-    assert prices == sorted(set(prices), reverse=side == "SHORT") and prices[-1] == desired
+    replaces = sim.calls("replace_order_by_id")
+    assert replaces
+    for call in replaces:
+        sent = Decimal(str(call.payload["stop_price"]))
+        held = Decimal(str(sim.inspect_order(call.path.rsplit("/", 1)[-1]).stop_price))
+        assert sent > held if side == "LONG" else sent < held
     assert guard.stop == desired == Decimal(str(sim.inspect_order(guard.child.id).stop_price))
     assert not guard.triggered
     assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
