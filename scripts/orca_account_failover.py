@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Official-CLI wrapper for Orca native multi-account inspection & rate-limit failover."""
+"""Official-CLI wrapper for Orca native multi-account inspection, failover & Bifrost probe."""
 
 from __future__ import annotations
 
@@ -26,13 +26,21 @@ _DEFAULT_DATA_ROOT = Path(
     or (r"Z:\sota-data" if os.name == "nt" else "/mnt/z/sota-data")
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
+DEFAULT_BIFROST_BASE_URL = (
+    os.environ.get("BIFROST_BASE_URL", "").strip()
+    or os.environ.get("GATEWAY_BASE_URL", "").strip()
+    or "http://127.0.0.1:8080"
+)
+DEFAULT_GATEWAY_BASE_URL = DEFAULT_BIFROST_BASE_URL
+# Backwards-compatible alias for legacy callers (defaults to Bifrost :8080 unless overridden).
 DEFAULT_OMNIROUTE_BASE_URL = (
-    os.environ.get("OMNIROUTE_BASE_URL", "").strip() or "http://127.0.0.1:20128"
+    os.environ.get("OMNIROUTE_BASE_URL", "").strip() or DEFAULT_BIFROST_BASE_URL
 )
 DEFAULT_THRESHOLD_PCT = 82.0
 DEFAULT_STRATEGY = "pre-reset-drain"
 DEFAULT_MAX_SNAPSHOT_AGE_S = 86400.0
-MAX_OMNIROUTE_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_GATEWAY_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_OMNIROUTE_RESPONSE_BYTES = MAX_GATEWAY_RESPONSE_BYTES
 SUPPORTED_STRATEGIES: tuple[str, ...] = ("pre-reset-drain", "lowest-usage")
 FAILOVER_AGENTS = ("claude", "codex")
 SUPPORTED_AGENTS = ("claude", "codex", "antigravity")
@@ -57,6 +65,14 @@ PLAYGROUND_FREE_PROVIDERS: frozenset[str] = frozenset(
         "duckduckgo-web",
         "uncloseai",
         "veoaifree-web",
+    }
+)
+LOCAL_SELF_HOSTED_PROVIDERS: frozenset[str] = frozenset(
+    {
+        "llamacpp",
+        "lmstudio",
+        "ollama",
+        "vllm",
     }
 )
 PAID_ELIGIBLE_PROVIDERS: frozenset[str] = frozenset(
@@ -136,106 +152,111 @@ _TASK_TIER_ROUTING_POLICY: dict[str, dict[str, Any]] = {
     "trading-engine": {
         "tier": "trading-engine",
         "critical": True,
-        "primary_plane": "native-oauth",
-        "primary_route": "noesis/coding-sota",
-        "omniroute_combo": "noesis/coding-sota",
-        "cache_sticky_combos": ("noesis/anthropic-cached-1h", "noesis/openai-cached-24h"),
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("claude", "codex", "antigravity"),
+        "primary_route": "orca-native/claude-codex",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/anthropic-api",
         "fallback_routes": (
-            "noesis/anthropic-cached-1h",
-            "noesis/openai-cached-24h",
-            "auto/pro-coding",
-            "auto/best-coding",
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
         ),
-        "sticky_session_header": "X-Session-Id",
         "routing_mode": "fill-first",
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
     },
     "backtest-falsification": {
         "tier": "backtest-falsification",
         "critical": True,
-        "primary_plane": "native-oauth",
-        "primary_route": "noesis/openai-cached-24h",
-        "omniroute_combo": "noesis/openai-cached-24h",
-        "cache_sticky_combos": ("noesis/openai-cached-24h", "noesis/anthropic-cached-1h"),
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("codex", "claude", "antigravity"),
+        "primary_route": "orca-native/codex-claude",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/openai-api",
         "fallback_routes": (
-            "noesis/coding-sota",
-            "noesis/anthropic-cached-1h",
-            "auto/best-reasoning",
-            "auto/pro-coding",
+            "bifrost/openai-api",
+            "bifrost/anthropic-api",
         ),
-        "sticky_session_header": "X-Session-Id",
         "routing_mode": "fill-first",
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
     },
     "live-protection": {
         "tier": "live-protection",
         "critical": True,
-        "primary_plane": "native-oauth",
-        "primary_route": "noesis/anthropic-cached-1h",
-        "omniroute_combo": "noesis/anthropic-cached-1h",
-        "cache_sticky_combos": ("noesis/anthropic-cached-1h", "noesis/cross-family-eval"),
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("claude", "codex"),
+        "primary_route": "orca-native/claude",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/anthropic-api",
         "fallback_routes": (
-            "noesis/coding-sota",
-            "noesis/cross-family-eval",
-            "auto/pro-coding",
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
         ),
-        "sticky_session_header": "X-Session-Id",
         "routing_mode": "fill-first",
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
     },
     "adr-architecture": {
         "tier": "adr-architecture",
         "critical": True,
-        "primary_plane": "native-oauth",
-        "primary_route": "noesis/anthropic-cached-1h",
-        "omniroute_combo": "noesis/anthropic-cached-1h",
-        "cache_sticky_combos": ("noesis/anthropic-cached-1h", "noesis/openai-cached-24h"),
+        "primary_plane": "native-orca",
+        "native_orca_agents": ("claude", "antigravity", "codex"),
+        "primary_route": "orca-native/claude-agy",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/anthropic-api",
         "fallback_routes": (
-            "noesis/coding-sota",
-            "auto/best-reasoning",
-            "auto/best-coding",
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
         ),
-        "sticky_session_header": "X-Session-Id",
         "routing_mode": "fill-first",
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
     },
     "cross-family-eval": {
         "tier": "cross-family-eval",
         "critical": True,
-        "primary_plane": "omniroute",
-        "primary_route": "noesis/cross-family-eval",
-        "omniroute_combo": "noesis/cross-family-eval",
-        "cache_sticky_combos": (
-            "noesis/cross-family-eval",
-            "noesis/anthropic-cached-1h",
-            "noesis/openai-cached-24h",
-        ),
+        "primary_plane": "bifrost-gateway",
+        "native_orca_agents": ("codex", "claude", "antigravity"),
+        "primary_route": "bifrost/cross-family-api",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/cross-family-api",
         "fallback_routes": (
-            "noesis/coding-sota",
-            "auto/best-reasoning",
-            "auto/pro-coding",
+            "bifrost/anthropic-api",
+            "bifrost/openai-api",
         ),
-        "sticky_session_header": "X-Session-Id",
         "routing_mode": "fill-first",
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": True,
+        "local_self_hosted_fallback_allowed": False,
     },
     "routine-eval": {
         "tier": "routine-eval",
         "critical": False,
-        "primary_plane": "omniroute",
-        "primary_route": "noesis/coding-sota",
-        "omniroute_combo": "noesis/coding-sota",
-        "cache_sticky_combos": ("noesis/coding-sota", "noesis/openai-cached-24h"),
-        "fallback_routes": ("auto/best-coding", "auto/best-reasoning"),
-        "sticky_session_header": "X-Session-Id",
+        "primary_plane": "bifrost-gateway",
+        "native_orca_agents": ("antigravity", "codex"),
+        "primary_route": "bifrost/ollama-vllm",
+        "gateway_plane": "bifrost",
+        "gateway_route": "bifrost/ollama-vllm",
+        "fallback_routes": (
+            "bifrost/ollama",
+            "bifrost/vllm",
+            "bifrost/openai-api",
+        ),
         "routing_mode": "fill-first",
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": False,
+        "local_self_hosted_fallback_allowed": True,
     },
 }
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1136,11 +1157,13 @@ def _build_pinned_worker_warning(
 
 
 def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
-    """Map a task tier deterministically to a frontier native or cache-sticky OmniRoute route.
+    """Map a task tier deterministically to native Orca logins or loopback Bifrost :8080 routes.
 
-    Enforces a strict canonical lowercase tier spelling contract: rejects non-strings,
-    empty strings, surrounding whitespace, mixed/uppercase spellings, and unknown tiers
-    with ValueError, and guarantees zero downgrade to free/playground providers.
+    Critical tiers target native Orca CLI logins (``claude``/``codex``/``antigravity``) with
+    optional loopback Bifrost ``:8080`` API-key / local Ollama / vLLM fallback routes. Enforces
+    a strict canonical lowercase tier spelling contract (rejecting non-strings, empty strings,
+    surrounding whitespace, mixed/uppercase spellings, and unknown tiers with ``ValueError``),
+    hard-bans consumer-OAuth proxying, and guarantees zero downgrade to free/playground providers.
     """
     if not isinstance(tier, str) or not tier:
         raise ValueError("Task tier must be a non-empty canonical lowercase string")
@@ -1159,14 +1182,17 @@ def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
         "tier": spec["tier"],
         "critical": bool(spec["critical"]),
         "primary_plane": str(spec["primary_plane"]),
+        "native_orca_agents": list(spec["native_orca_agents"]),
         "primary_route": str(spec["primary_route"]),
-        "omniroute_combo": str(spec["omniroute_combo"]),
-        "cache_sticky_combos": list(spec["cache_sticky_combos"]),
+        "gateway_plane": str(spec["gateway_plane"]),
+        "gateway_default_url": DEFAULT_BIFROST_BASE_URL,
+        "gateway_route": str(spec["gateway_route"]),
         "fallback_routes": list(spec["fallback_routes"]),
-        "sticky_session_header": str(spec["sticky_session_header"]),
         "routing_mode": str(spec["routing_mode"]),
         "allow_playground_fallback": False,
+        "allow_consumer_oauth_proxy": False,
         "banked_api_fallback_allowed": bool(spec["banked_api_fallback_allowed"]),
+        "local_self_hosted_fallback_allowed": bool(spec["local_self_hosted_fallback_allowed"]),
         "forbidden_providers": forbidden,
     }
 
@@ -1353,19 +1379,25 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _build_omniroute_opener() -> urllib.request.OpenerDirector:
-    """Build dedicated OmniRoute opener with env proxies and HTTP redirects disabled."""
+def _build_gateway_opener() -> urllib.request.OpenerDirector:
+    """Build dedicated loopback gateway opener with env proxies and HTTP redirects disabled."""
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
     )
 
 
-def _omniroute_open(req: urllib.request.Request, *, timeout: float) -> Any:
+_build_omniroute_opener = _build_gateway_opener
+
+
+def _gateway_open(req: urllib.request.Request, *, timeout: float) -> Any:
     if urllib.request.urlopen is not _DEFAULT_URLOPEN:
         return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
-    opener = _build_omniroute_opener()
+    opener = _build_gateway_opener()
     return opener.open(req, timeout=timeout)
+
+
+_omniroute_open = _gateway_open
 
 
 def _reject_non_finite_json(token: str) -> Any:
@@ -1389,7 +1421,7 @@ def _read_bounded_bytes(resp: Any, max_bytes: int) -> tuple[bytes, bool]:
 
 
 def _validate_loopback_base_url(base_url: Any) -> tuple[str | None, str | None]:
-    """Validate and normalize a loopback OmniRoute origin before any network I/O."""
+    """Validate and normalize a loopback gateway origin before any network I/O."""
     if not isinstance(base_url, str):
         return (None, "invalid_base_url")
     raw = base_url.strip()
@@ -1442,31 +1474,42 @@ def _validate_loopback_base_url(base_url: Any) -> tuple[str | None, str | None]:
 def _is_conflicting_owner_and_model_id(raw_owner: str, id_prefix: str) -> bool:
     if not raw_owner or not id_prefix:
         return False
-    if raw_owner not in PAID_ELIGIBLE_PROVIDERS and (
+    eligible_owners = PAID_ELIGIBLE_PROVIDERS | LOCAL_SELF_HOSTED_PROVIDERS
+    if raw_owner in PLAYGROUND_FREE_PROVIDERS and (
+        id_prefix in _PAID_MODEL_ID_PREFIXES or id_prefix in eligible_owners
+    ):
+        return True
+    if raw_owner not in eligible_owners and (
         id_prefix in _PAID_MODEL_ID_PREFIXES or id_prefix in PAID_ELIGIBLE_PROVIDERS
     ):
         return True
-    if raw_owner in PAID_ELIGIBLE_PROVIDERS and id_prefix in PLAYGROUND_FREE_PROVIDERS:
+    if raw_owner in eligible_owners and id_prefix in PLAYGROUND_FREE_PROVIDERS:
         return True
     if raw_owner in {"anthropic", "openai"} and id_prefix in {"anthropic", "openai"}:
         return raw_owner != id_prefix
-    return False
+    return bool(raw_owner in LOCAL_SELF_HOSTED_PROVIDERS and id_prefix in {"anthropic", "openai"})
 
 
-def _omniroute_error_report(
+def _gateway_error_report(
     *,
     base_url: str,
     reachable: bool,
     latency_ms: float | None,
     error: str,
     http_status: int | None = None,
+    health_endpoint_ok: bool | None = None,
+    health_http_status: int | None = None,
 ) -> dict[str, Any]:
     return {
+        "gateway_kind": "bifrost",
         "base_url": base_url,
         "reachable": reachable,
         "healthy": False,
         "http_status": http_status,
+        "health_endpoint_ok": health_endpoint_ok,
+        "health_http_status": health_http_status,
         "availability_scope": "catalog_only",
+        "consumer_oauth_proxying_allowed": False,
         "total_models": 0,
         "invalid_model_rows": 0,
         "conflicting_model_rows": 0,
@@ -1476,8 +1519,12 @@ def _omniroute_error_report(
         "default_coding_combo_available": False,
         "provider_model_counts": {},
         "verified_paid_providers": [],
+        "local_self_hosted_providers": [],
+        "eligible_providers": [],
         "banked_anthropic_ready": False,
         "banked_openai_ready": False,
+        "local_ollama_ready": False,
+        "local_vllm_ready": False,
         "sota_combos_present": [],
         "noesis_combos_present": [],
         "playground_only": False,
@@ -1487,15 +1534,168 @@ def _omniroute_error_report(
     }
 
 
-def probe_omniroute_health(
-    base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+def _fetch_loopback_response(
+    url: str,
+    *,
+    normalized_origin: str,
+    timeout_s: float,
+    started: float,
+    health_endpoint_ok: bool | None = None,
+    health_http_status: int | None = None,
+) -> tuple[int, bytes, dict[str, Any] | None]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})  # noqa: S310
+    try:
+        with _gateway_open(req, timeout=timeout_s) as resp:
+            status_code = int(getattr(resp, "status", 200))
+            if 300 <= status_code < 400:
+                return (
+                    status_code,
+                    b"",
+                    _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error="redirect_refused",
+                        http_status=status_code,
+                        health_endpoint_ok=health_endpoint_ok,
+                        health_http_status=health_http_status,
+                    ),
+                )
+            if status_code >= 400:
+                return (
+                    status_code,
+                    b"",
+                    _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error=f"http_status_{status_code}",
+                        http_status=status_code,
+                        health_endpoint_ok=health_endpoint_ok,
+                        health_http_status=health_http_status,
+                    ),
+                )
+            raw_bytes, too_large = _read_bounded_bytes(resp, MAX_GATEWAY_RESPONSE_BYTES)
+    except _RedirectRefusedError as exc:
+        return (
+            exc.status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="redirect_refused",
+                http_status=exc.status_code,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except urllib.error.HTTPError as exc:
+        code = int(getattr(exc, "code", 0) or 0)
+        with contextlib.suppress(Exception):
+            exc.close()
+        if 300 <= code < 400:
+            return (
+                code,
+                b"",
+                _gateway_error_report(
+                    base_url=normalized_origin,
+                    reachable=True,
+                    latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                    error="redirect_refused",
+                    http_status=code,
+                    health_endpoint_ok=health_endpoint_ok,
+                    health_http_status=health_http_status,
+                ),
+            )
+        return (
+            code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error=f"http_status_{code}" if code else "http_error",
+                http_status=code or None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except TimeoutError:
+        return (
+            0,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=False,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="request_timeout",
+                http_status=None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except urllib.error.URLError as exc:
+        is_timeout = isinstance(getattr(exc, "reason", None), TimeoutError)
+        return (
+            0,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=False,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="request_timeout" if is_timeout else "connection_failed",
+                http_status=None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    except (OSError, ValueError):
+        return (
+            0,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=False,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="connection_failed",
+                http_status=None,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+
+    if too_large:
+        return (
+            status_code,
+            b"",
+            _gateway_error_report(
+                base_url=normalized_origin,
+                reachable=True,
+                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                error="response_too_large",
+                http_status=status_code,
+                health_endpoint_ok=health_endpoint_ok,
+                health_http_status=health_http_status,
+            ),
+        )
+    return (status_code, raw_bytes, None)
+
+
+def probe_bifrost_health(
+    base_url: str = DEFAULT_BIFROST_BASE_URL,
     *,
     timeout_s: float = 3.0,
+    probe_health_endpoint: bool = True,
 ) -> dict[str, Any]:
-    """Probe loopback OmniRoute `/v1/models` for combo & provider readiness (read-only)."""
+    """Probe loopback Bifrost gateway (`/health` + `/v1/models`) for API-key/Ollama/vLLM readiness.
+
+    Uses a dedicated no-proxy, no-redirect loopback-only opener with a 2 MiB response byte cap,
+    strict finite JSON parsing, conflicting owner/model-ID rejection, and zero secret echoing.
+    """
     normalized_origin, url_err = _validate_loopback_base_url(base_url)
     if normalized_origin is None or url_err is not None:
-        return _omniroute_error_report(
+        return _gateway_error_report(
             base_url=_REFUSED_BASE_URL,
             reachable=False,
             latency_ms=None,
@@ -1503,119 +1703,116 @@ def probe_omniroute_health(
             http_status=None,
         )
 
-    models_url = f"{normalized_origin}/v1/models"
-    req = urllib.request.Request(models_url, headers={"Accept": "application/json"})  # noqa: S310
     started = time.monotonic()
-    try:
-        with _omniroute_open(req, timeout=timeout_s) as resp:
-            status_code = int(getattr(resp, "status", 200))
-            if 300 <= status_code < 400:
-                return _omniroute_error_report(
-                    base_url=normalized_origin,
-                    reachable=True,
-                    latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-                    error="redirect_refused",
-                    http_status=status_code,
-                )
-            if status_code >= 400:
-                return _omniroute_error_report(
-                    base_url=normalized_origin,
-                    reachable=True,
-                    latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-                    error=f"http_status_{status_code}",
-                    http_status=status_code,
-                )
-            raw_bytes, too_large = _read_bounded_bytes(resp, MAX_OMNIROUTE_RESPONSE_BYTES)
-    except _RedirectRefusedError as exc:
-        return _omniroute_error_report(
-            base_url=normalized_origin,
-            reachable=True,
-            latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-            error="redirect_refused",
-            http_status=exc.status_code,
+    health_endpoint_ok: bool | None = None
+    health_http_status: int | None = None
+
+    if probe_health_endpoint:
+        h_status, h_bytes, h_err = _fetch_loopback_response(
+            f"{normalized_origin}/health",
+            normalized_origin=normalized_origin,
+            timeout_s=timeout_s,
+            started=started,
         )
-    except urllib.error.HTTPError as exc:
-        code = int(getattr(exc, "code", 0) or 0)
-        with contextlib.suppress(Exception):
-            exc.close()
-        if 300 <= code < 400:
-            return _omniroute_error_report(
-                base_url=normalized_origin,
-                reachable=True,
-                latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-                error="redirect_refused",
-                http_status=code,
-            )
-        return _omniroute_error_report(
-            base_url=normalized_origin,
-            reachable=True,
-            latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-            error=f"http_status_{code}" if code else "http_error",
-            http_status=code or None,
-        )
-    except TimeoutError:
-        return _omniroute_error_report(
-            base_url=normalized_origin,
-            reachable=False,
-            latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-            error="request_timeout",
-            http_status=None,
-        )
-    except urllib.error.URLError as exc:
-        is_timeout = isinstance(getattr(exc, "reason", None), TimeoutError)
-        return _omniroute_error_report(
-            base_url=normalized_origin,
-            reachable=False,
-            latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-            error="request_timeout" if is_timeout else "connection_failed",
-            http_status=None,
-        )
-    except (OSError, ValueError):
-        return _omniroute_error_report(
-            base_url=normalized_origin,
-            reachable=False,
-            latency_ms=round((time.monotonic() - started) * 1000.0, 2),
-            error="connection_failed",
-            http_status=None,
-        )
+        if h_err is not None:
+            if h_status == 404:
+                health_endpoint_ok = False
+                health_http_status = 404
+            else:
+                h_err["health_endpoint_ok"] = False
+                h_err["health_http_status"] = h_status or None
+                return h_err
+        else:
+            health_http_status = h_status
+            h_text = h_bytes.decode("utf-8", errors="replace").strip()
+            if h_text.startswith("{") or h_text.startswith("["):
+                try:
+                    h_payload = json.loads(h_text, parse_constant=_reject_non_finite_json)
+                except _NonFiniteJsonError:
+                    return _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error="invalid_json_non_finite",
+                        http_status=h_status,
+                        health_endpoint_ok=False,
+                        health_http_status=h_status,
+                    )
+                except json.JSONDecodeError:
+                    return _gateway_error_report(
+                        base_url=normalized_origin,
+                        reachable=True,
+                        latency_ms=round((time.monotonic() - started) * 1000.0, 2),
+                        error="invalid_json",
+                        http_status=h_status,
+                        health_endpoint_ok=False,
+                        health_http_status=h_status,
+                    )
+                if isinstance(h_payload, dict):
+                    raw_h_status = str(h_payload.get("status") or "").strip().lower()
+                    health_endpoint_ok = not (
+                        h_payload.get("ok") is False
+                        or h_payload.get("healthy") is False
+                        or raw_h_status
+                        in {"error", "unhealthy", "down", "degraded", "fail", "failed"}
+                    )
+                else:
+                    health_endpoint_ok = False
+            else:
+                health_endpoint_ok = h_text.lower() not in {
+                    "error",
+                    "unhealthy",
+                    "down",
+                    "degraded",
+                    "fail",
+                    "failed",
+                }
+
+    status_code, raw_bytes, models_err = _fetch_loopback_response(
+        f"{normalized_origin}/v1/models",
+        normalized_origin=normalized_origin,
+        timeout_s=timeout_s,
+        started=started,
+        health_endpoint_ok=health_endpoint_ok,
+        health_http_status=health_http_status,
+    )
+    if models_err is not None:
+        return models_err
 
     latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-    if too_large:
-        return _omniroute_error_report(
-            base_url=normalized_origin,
-            reachable=True,
-            latency_ms=latency_ms,
-            error="response_too_large",
-            http_status=status_code,
-        )
-
     raw_body = raw_bytes.decode("utf-8", errors="replace")
     try:
         payload = json.loads(raw_body, parse_constant=_reject_non_finite_json)
     except _NonFiniteJsonError:
-        return _omniroute_error_report(
+        return _gateway_error_report(
             base_url=normalized_origin,
             reachable=True,
             latency_ms=latency_ms,
             error="invalid_json_non_finite",
             http_status=status_code,
+            health_endpoint_ok=health_endpoint_ok,
+            health_http_status=health_http_status,
         )
     except json.JSONDecodeError:
-        return _omniroute_error_report(
+        return _gateway_error_report(
             base_url=normalized_origin,
             reachable=True,
             latency_ms=latency_ms,
             error="invalid_json",
             http_status=status_code,
+            health_endpoint_ok=health_endpoint_ok,
+            health_http_status=health_http_status,
         )
 
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-        return _omniroute_error_report(
+        return _gateway_error_report(
             base_url=normalized_origin,
             reachable=True,
             latency_ms=latency_ms,
             error="invalid_catalog_shape",
             http_status=status_code,
+            health_endpoint_ok=health_endpoint_ok,
+            health_http_status=health_http_status,
         )
 
     items = payload["data"]
@@ -1623,6 +1820,8 @@ def probe_omniroute_health(
     raw_provider_counts: dict[str, int] = {}
     banked_anthropic_ready = False
     banked_openai_ready = False
+    local_ollama_ready = False
+    local_vllm_ready = False
     valid_models = 0
     invalid_model_rows = 0
     conflicting_model_rows = 0
@@ -1669,6 +1868,10 @@ def probe_omniroute_health(
             banked_anthropic_ready = True
         elif provider_key == "openai" and (not raw_owner or raw_owner == "openai"):
             banked_openai_ready = True
+        elif provider_key == "ollama" and (not raw_owner or raw_owner == "ollama"):
+            local_ollama_ready = True
+        elif provider_key == "vllm" and (not raw_owner or raw_owner == "vllm"):
+            local_vllm_ready = True
 
     combos = sorted(combos)
     provider_model_counts = dict(sorted(raw_provider_counts.items()))
@@ -1685,9 +1888,13 @@ def probe_omniroute_health(
     verified_paid_providers = sorted(
         provider for provider in non_combo_providers if provider in PAID_ELIGIBLE_PROVIDERS
     )
+    local_self_hosted_providers = sorted(
+        provider for provider in non_combo_providers if provider in LOCAL_SELF_HOSTED_PROVIDERS
+    )
+    eligible_providers = sorted(set(verified_paid_providers) | set(local_self_hosted_providers))
     playground_only = bool(
         non_combo_providers
-        and not verified_paid_providers
+        and not eligible_providers
         and all(
             provider in PLAYGROUND_FREE_PROVIDERS or provider in {"unknown", "invalid_owner"}
             for provider in non_combo_providers
@@ -1696,14 +1903,19 @@ def probe_omniroute_health(
     )
 
     warnings: list[str] = []
+    if probe_health_endpoint and health_endpoint_ok is not True:
+        warnings.append(
+            "gateway_health_endpoint_unhealthy: loopback /health did not confirm healthy status"
+        )
     if playground_only:
         warnings.append(
             "only_free_playground_providers_remaining: "
-            "no frontier OAuth or banked API providers loaded"
+            "no paid API-key or local self-hosted providers loaded"
         )
-    if not verified_paid_providers:
+    if not eligible_providers:
         warnings.append(
-            "no_verified_paid_provider: catalog lacks any verified paid or frontier provider"
+            "no_verified_paid_provider: "
+            "catalog lacks any verified paid API-key or local Ollama/vLLM provider"
         )
     if conflicting_model_rows > 0:
         warnings.append(f"conflicting_model_rows_rejected: count={conflicting_model_rows}")
@@ -1713,24 +1925,22 @@ def probe_omniroute_health(
         )
     if not banked_openai_ready:
         warnings.append("banked_openai_provider_not_loaded: direct openai API fallback unavailable")
-    if valid_models > 0 and not noesis_combos_present:
-        warnings.append(
-            "noesis_cache_sticky_combos_not_configured: configure noesis/* combos in OmniRoute UI"
-        )
 
     combo_count = len(combos)
+    health_gate_ok = (health_endpoint_ok is True) if probe_health_endpoint else True
     healthy = bool(
-        valid_models > 0
-        and combo_count > 0
-        and len(verified_paid_providers) > 0
-        and not playground_only
+        valid_models > 0 and len(eligible_providers) > 0 and not playground_only and health_gate_ok
     )
     return {
+        "gateway_kind": "bifrost",
         "base_url": normalized_origin,
         "reachable": True,
         "healthy": healthy,
         "http_status": status_code,
+        "health_endpoint_ok": health_endpoint_ok,
+        "health_http_status": health_http_status,
         "availability_scope": "catalog_only",
+        "consumer_oauth_proxying_allowed": False,
         "total_models": valid_models,
         "invalid_model_rows": invalid_model_rows,
         "conflicting_model_rows": conflicting_model_rows,
@@ -1740,8 +1950,12 @@ def probe_omniroute_health(
         "default_coding_combo_available": "auto/best-coding" in combos,
         "provider_model_counts": provider_model_counts,
         "verified_paid_providers": verified_paid_providers,
+        "local_self_hosted_providers": local_self_hosted_providers,
+        "eligible_providers": eligible_providers,
         "banked_anthropic_ready": banked_anthropic_ready,
         "banked_openai_ready": banked_openai_ready,
+        "local_ollama_ready": local_ollama_ready,
+        "local_vllm_ready": local_vllm_ready,
         "sota_combos_present": sota_combos_present,
         "noesis_combos_present": noesis_combos_present,
         "playground_only": playground_only,
@@ -1749,6 +1963,26 @@ def probe_omniroute_health(
         "latency_ms": latency_ms,
         "error": None,
     }
+
+
+probe_gateway_health = probe_bifrost_health
+_DEFAULT_PROBE_GATEWAY_HEALTH = probe_gateway_health
+
+
+def probe_omniroute_health(
+    base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+    *,
+    timeout_s: float = 3.0,
+) -> dict[str, Any]:
+    """Backwards-compatible alias delegating to the hardened loopback Bifrost/gateway probe."""
+    return probe_bifrost_health(
+        base_url,
+        timeout_s=timeout_s,
+        probe_health_endpoint=False,
+    )
+
+
+_DEFAULT_PROBE_OMNIROUTE_HEALTH = probe_omniroute_health
 
 
 def evaluate_agent_failover(
@@ -2213,18 +2447,33 @@ def run_failover_check(
     include_fable: bool = False,
     apply: bool = False,
     manifest_path: Path | None = None,
+    probe_gateway: bool | None = None,
+    gateway_base_url: str | None = None,
     probe_omniroute: bool = True,
-    omniroute_base_url: str = DEFAULT_OMNIROUTE_BASE_URL,
+    omniroute_base_url: str | None = None,
     strategy: str = DEFAULT_STRATEGY,
     now_ms: int | None = None,
     max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
 ) -> dict[str, Any]:
-    """Query `orca account list --json`, probe OmniRoute combos, and optionally fail over."""
+    """Query `orca account list --json`, probe loopback Bifrost :8080, and optionally fail over."""
     threshold_pct = _validate_threshold_pct(threshold_pct)
     strategy = _validate_strategy(strategy)
     max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
     eval_now_ms = _resolve_eval_now_ms(now_ms)
-    omniroute_status = probe_omniroute_health(omniroute_base_url) if probe_omniroute else None
+    should_probe_gateway = probe_gateway if probe_gateway is not None else probe_omniroute
+    effective_gateway_url = (
+        gateway_base_url
+        if gateway_base_url is not None
+        else (omniroute_base_url if omniroute_base_url is not None else DEFAULT_BIFROST_BASE_URL)
+    )
+    gateway_status: dict[str, Any] | None = None
+    if should_probe_gateway:
+        if probe_gateway_health is not _DEFAULT_PROBE_GATEWAY_HEALTH:
+            gateway_status = probe_gateway_health(effective_gateway_url)
+        elif probe_omniroute_health is not _DEFAULT_PROBE_OMNIROUTE_HEALTH:
+            gateway_status = probe_omniroute_health(effective_gateway_url)
+        else:
+            gateway_status = probe_bifrost_health(effective_gateway_url)
     try:
         orca_data = _run_orca_json(["account", "list"])
     except FileNotFoundError:
@@ -2238,8 +2487,9 @@ def run_failover_check(
                 strategy=strategy,
             )
             if cached_report is not None:
-                if omniroute_status is not None:
-                    cached_report["omniroute"] = omniroute_status
+                if gateway_status is not None:
+                    cached_report["gateway"] = gateway_status
+                    cached_report["omniroute"] = gateway_status
                 return cached_report
         raise
     decisions: dict[str, dict[str, Any]] = {}
@@ -2305,8 +2555,9 @@ def run_failover_check(
         "pinned_workers_affected_agents": pinned_workers_affected_agents,
         "agents": decisions,
     }
-    if omniroute_status is not None:
-        report["omniroute"] = omniroute_status
+    if gateway_status is not None:
+        report["gateway"] = gateway_status
+        report["omniroute"] = gateway_status
     if manifest_path is not None:
         _atomic_write_json(manifest_path, report)
     return report
@@ -2326,9 +2577,12 @@ def _format_cli_error_code(exc: Exception) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Orca native multi-account health, OmniRoute probe & failover."""
+    """CLI entrypoint for Orca native multi-account health, Bifrost :8080 probe & failover."""
     parser = argparse.ArgumentParser(
-        description="Inspect Orca native OAuth headroom, OmniRoute combos, and fail over."
+        description=(
+            "Inspect Orca native multi-account headroom, optional loopback Bifrost :8080 "
+            "API-key/Ollama/vLLM gateway readiness, and fail over."
+        )
     )
     parser.add_argument(
         "--agent",
@@ -2365,14 +2619,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Call `orca account select` when active account needs failover (default: dry-run)",
     )
     parser.add_argument(
+        "--gateway-url",
+        "--bifrost-url",
         "--omniroute-url",
-        default=DEFAULT_OMNIROUTE_BASE_URL,
-        help="Loopback OmniRoute base URL to probe /v1/models (default: http://127.0.0.1:20128)",
+        dest="gateway_url",
+        default=DEFAULT_BIFROST_BASE_URL,
+        help=(
+            "Loopback Bifrost gateway base URL to probe /health and /v1/models "
+            "(default: http://127.0.0.1:8080; legacy alias: --omniroute-url)"
+        ),
     )
     parser.add_argument(
+        "--no-gateway",
+        "--no-bifrost",
         "--no-omniroute",
+        dest="no_gateway",
         action="store_true",
-        help="Skip probing local OmniRoute /v1/models",
+        help="Skip probing local loopback Bifrost gateway (/health and /v1/models)",
     )
     parser.add_argument(
         "--json",
@@ -2396,8 +2659,8 @@ def main(argv: list[str] | None = None) -> int:
             include_fable=args.include_fable,
             apply=args.apply,
             manifest_path=manifest_path,
-            probe_omniroute=not args.no_omniroute,
-            omniroute_base_url=args.omniroute_url,
+            probe_gateway=not args.no_gateway,
+            gateway_base_url=args.gateway_url,
             strategy=args.strategy,
         )
     except Exception as exc:
@@ -2455,22 +2718,21 @@ def main(argv: list[str] | None = None) -> int:
                     f"target={pinned.get('target_account_id')} "
                     f"applied={pinned.get('applied')} ({pinned.get('reason')})"
                 )
-        omni = report.get("omniroute")
-        if isinstance(omni, dict):
-            sota_combos = _as_list(omni.get("sota_combos_present"))
-            warnings = _as_list(omni.get("warnings"))
+        gw = report.get("gateway") or report.get("omniroute")
+        if isinstance(gw, dict):
+            warnings = _as_list(gw.get("warnings"))
             print(
-                f"[omniroute] base={omni.get('base_url')} reachable={omni.get('reachable')} "
-                f"healthy={omni.get('healthy')} models={omni.get('total_models')} "
-                f"combos={omni.get('combo_count')} "
-                f"best_coding={omni.get('default_coding_combo_available')} "
-                f"banked_anthropic={omni.get('banked_anthropic_ready')} "
-                f"banked_openai={omni.get('banked_openai_ready')} "
-                f"sota_combos={','.join(str(c) for c in sota_combos) or 'none'} "
-                f"error={omni.get('error')}"
+                f"[gateway] kind={gw.get('gateway_kind', 'bifrost')} base={gw.get('base_url')} "
+                f"reachable={gw.get('reachable')} health_ok={gw.get('health_endpoint_ok')} "
+                f"healthy={gw.get('healthy')} models={gw.get('total_models')} "
+                f"banked_anthropic={gw.get('banked_anthropic_ready')} "
+                f"banked_openai={gw.get('banked_openai_ready')} "
+                f"local_ollama={gw.get('local_ollama_ready')} "
+                f"local_vllm={gw.get('local_vllm_ready')} "
+                f"error={gw.get('error')}"
             )
             for warning in warnings:
-                print(f"  [omniroute-warning] {warning}")
+                print(f"  [gateway-warning] {warning}")
     return 0
 
 

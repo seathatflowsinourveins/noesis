@@ -4574,64 +4574,64 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
 ) -> None:
     from scripts import orca_account_failover as failover
 
+    assert failover.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8080"
+    assert failover.DEFAULT_GATEWAY_BASE_URL == "http://127.0.0.1:8080"
+    assert failover.probe_gateway_health is failover.probe_bifrost_health
+
     def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("urlopen must not be invoked for non-loopback host")
 
     monkeypatch.setattr(failover.urllib.request, "urlopen", _forbid_urlopen)
-    refused = failover.probe_omniroute_health("https://remote.example:20128")
-    assert refused["reachable"] is False
-    assert refused["healthy"] is False
-    assert refused["error"] == "non_loopback_base_url_refused"
-    assert refused["provider_model_counts"] == {}
-    assert refused["banked_anthropic_ready"] is False
-    assert refused["banked_openai_ready"] is False
-    assert refused["sota_combos_present"] == []
-    assert refused["playground_only"] is False
+    for probe_fn in (failover.probe_bifrost_health, failover.probe_omniroute_health):
+        refused = probe_fn("https://remote.example:8080")
+        assert refused["reachable"] is False
+        assert refused["healthy"] is False
+        assert refused["base_url"] == "<refused>"
+        assert refused["error"] == "non_loopback_base_url_refused"
+        assert refused["provider_model_counts"] == {}
+        assert refused["banked_anthropic_ready"] is False
+        assert refused["banked_openai_ready"] is False
+        assert refused["local_ollama_ready"] is False
+        assert refused["local_vllm_ready"] is False
+        assert refused["sota_combos_present"] == []
+        assert refused["playground_only"] is False
 
-    oauth_only_body = json.dumps(
+    # Bifrost :8080 with local Ollama/vLLM + banked API-key models (no combo rows needed).
+    bifrost_body = json.dumps(
         {
             "object": "list",
             "data": [
-                {"id": "auto/best-coding", "owned_by": "combo"},
-                {"id": "auto/pro-coding", "owned_by": "combo"},
-                {"id": "auto/best-reasoning", "owned_by": "combo"},
-                {"id": "auto/best-free", "owned_by": "combo"},
-                {"id": "cx/gpt-6.2-astra", "owned_by": "codex"},
-                {"id": "agy/gemini-4-neon-xhigh", "owned_by": "agy"},
-                {"id": "aihorde/2DN", "owned_by": "aihorde"},
-                {"id": "ddgw/gpt-5.4-mini", "owned_by": "duckduckgo-web"},
-                {"id": "cfp/moonshotai/kimi-k2.7-code", "owned_by": "cloudflare-playground"},
+                {"id": "anthropic/claude-fable-5-2", "owned_by": "anthropic"},
+                {"id": "openai/gpt-6.2-astra", "owned_by": "openai"},
+                {"id": "ollama/qwen3-coder", "owned_by": "ollama"},
+                {"id": "vllm/deepseek-r1", "owned_by": "vllm"},
             ],
         }
     ).encode("utf-8")
-    monkeypatch.setattr(
-        failover.urllib.request,
-        "urlopen",
-        lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(oauth_only_body, status=200),
-    )
-    res_oauth = failover.probe_omniroute_health("http://127.0.0.1:20128")
-    assert res_oauth["reachable"] is True
-    assert res_oauth["healthy"] is True
-    assert res_oauth["provider_model_counts"] == {
-        "agy": 1,
-        "aihorde": 1,
-        "cloudflare-playground": 1,
-        "codex": 1,
-        "combo": 4,
-        "duckduckgo-web": 1,
-    }
-    assert res_oauth["banked_anthropic_ready"] is False
-    assert res_oauth["banked_openai_ready"] is False
-    assert res_oauth["sota_combos_present"] == [
-        "auto/best-coding",
-        "auto/best-reasoning",
-        "auto/pro-coding",
-    ]
-    assert res_oauth["playground_only"] is False
-    assert any("banked_anthropic_provider_not_loaded" in w for w in res_oauth["warnings"])
-    assert any("banked_openai_provider_not_loaded" in w for w in res_oauth["warnings"])
-    assert any("noesis_cache_sticky_combos_not_configured" in w for w in res_oauth["warnings"])
+    health_ok_body = json.dumps({"status": "ok"}).encode("utf-8")
 
+    def _bifrost_mock_open(req: Any, timeout: float = 3.0) -> _FakeOmniRouteHttpResponse:
+        if req.full_url.endswith("/health"):
+            return _FakeOmniRouteHttpResponse(health_ok_body, status=200)
+        return _FakeOmniRouteHttpResponse(bifrost_body, status=200)
+
+    monkeypatch.setattr(failover.urllib.request, "urlopen", _bifrost_mock_open)
+    res_bifrost = failover.probe_bifrost_health("http://127.0.0.1:8080")
+    assert res_bifrost["gateway_kind"] == "bifrost"
+    assert res_bifrost["reachable"] is True
+    assert res_bifrost["health_endpoint_ok"] is True
+    assert res_bifrost["healthy"] is True
+    assert res_bifrost["consumer_oauth_proxying_allowed"] is False
+    assert res_bifrost["banked_anthropic_ready"] is True
+    assert res_bifrost["banked_openai_ready"] is True
+    assert res_bifrost["local_ollama_ready"] is True
+    assert res_bifrost["local_vllm_ready"] is True
+    assert res_bifrost["verified_paid_providers"] == ["anthropic", "openai"]
+    assert res_bifrost["local_self_hosted_providers"] == ["ollama", "vllm"]
+    assert res_bifrost["eligible_providers"] == ["anthropic", "ollama", "openai", "vllm"]
+    assert res_bifrost["warnings"] == []
+
+    # Backwards-compatible probe_omniroute_health alias preserves allowlisted combo parsing.
     full_body = json.dumps(
         {
             "object": "list",
@@ -4651,7 +4651,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         "urlopen",
         lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(full_body, status=200),
     )
-    res_full = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    res_full = failover.probe_omniroute_health("http://127.0.0.1:8080")
     assert res_full["healthy"] is True
     assert res_full["banked_anthropic_ready"] is True
     assert res_full["banked_openai_ready"] is True
@@ -4686,7 +4686,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         "urlopen",
         lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(playground_only_body, status=200),
     )
-    res_pg = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    res_pg = failover.probe_bifrost_health("http://127.0.0.1:8080")
     assert res_pg["reachable"] is True
     assert res_pg["playground_only"] is True
     assert res_pg["healthy"] is False
@@ -4698,7 +4698,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
         raise urllib.error.URLError(f"refused with {fake_secret}")
 
     monkeypatch.setattr(failover.urllib.request, "urlopen", _err_urlopen)
-    res_err = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    res_err = failover.probe_bifrost_health("http://127.0.0.1:8080")
     assert res_err["reachable"] is False
     assert res_err["error"] == "connection_failed"
     assert fake_secret not in res_err["error"]
@@ -4708,28 +4708,38 @@ def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed() -> Non
     from scripts import orca_account_failover as failover
 
     expected_primary = {
-        "trading-engine": "noesis/coding-sota",
-        "backtest-falsification": "noesis/openai-cached-24h",
-        "live-protection": "noesis/anthropic-cached-1h",
-        "adr-architecture": "noesis/anthropic-cached-1h",
-        "cross-family-eval": "noesis/cross-family-eval",
-        "routine-eval": "noesis/coding-sota",
+        "trading-engine": ("native-orca", "orca-native/claude-codex", "bifrost/anthropic-api"),
+        "backtest-falsification": (
+            "native-orca",
+            "orca-native/codex-claude",
+            "bifrost/openai-api",
+        ),
+        "live-protection": ("native-orca", "orca-native/claude", "bifrost/anthropic-api"),
+        "adr-architecture": ("native-orca", "orca-native/claude-agy", "bifrost/anthropic-api"),
+        "cross-family-eval": (
+            "bifrost-gateway",
+            "bifrost/cross-family-api",
+            "bifrost/cross-family-api",
+        ),
+        "routine-eval": ("bifrost-gateway", "bifrost/ollama-vllm", "bifrost/ollama-vllm"),
     }
     forbidden_playground = {"aihorde", "duckduckgo-web", "cloudflare-playground"}
 
-    for tier, expected_combo in expected_primary.items():
+    for tier, (exp_plane, exp_primary, exp_gw_route) in expected_primary.items():
         policy = failover.select_sota_route_for_task_tier(tier)
         assert policy["tier"] == tier
-        assert policy["primary_route"] == expected_combo
-        assert policy["omniroute_combo"] == expected_combo
-        assert policy["sticky_session_header"] == "X-Session-Id"
+        assert policy["primary_plane"] == exp_plane
+        assert policy["primary_route"] == exp_primary
+        assert policy["gateway_plane"] == "bifrost"
+        assert policy["gateway_default_url"] == "http://127.0.0.1:8080"
+        assert policy["gateway_route"] == exp_gw_route
         assert policy["routing_mode"] == "fill-first"
         assert policy["allow_playground_fallback"] is False
+        assert policy["allow_consumer_oauth_proxy"] is False
         assert forbidden_playground.issubset(set(policy["forbidden_providers"]))
         all_routes = [
             policy["primary_route"],
-            policy["omniroute_combo"],
-            *policy["cache_sticky_combos"],
+            policy["gateway_route"],
             *policy["fallback_routes"],
         ]
         for route in all_routes:
@@ -4773,6 +4783,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     ]
 
     orca_calls: list[list[str]] = []
+    probed_urls: list[str] = []
 
     def _fake_orca(args: list[str]) -> dict[str, Any]:
         orca_calls.append(list(args))
@@ -4782,29 +4793,33 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
             return {"ok": True}
         raise AssertionError(f"Unexpected orca args: {args}")
 
-    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
-    monkeypatch.setattr(
-        failover,
-        "probe_omniroute_health",
-        lambda _url: {
-            "base_url": "http://127.0.0.1:20128",
+    def _fake_bifrost(url: str) -> dict[str, Any]:
+        probed_urls.append(url)
+        return {
+            "gateway_kind": "bifrost",
+            "base_url": url,
             "reachable": True,
+            "health_endpoint_ok": True,
             "healthy": True,
-            "total_models": 595,
-            "combo_count": 41,
-            "combos": ["auto/best-coding", "auto/pro-coding"],
-            "default_coding_combo_available": True,
-            "provider_model_counts": {"codex": 128, "combo": 41},
+            "total_models": 12,
+            "combo_count": 0,
+            "combos": [],
+            "default_coding_combo_available": False,
+            "provider_model_counts": {"ollama": 8, "openai": 4},
             "banked_anthropic_ready": False,
-            "banked_openai_ready": False,
-            "sota_combos_present": ["auto/best-coding", "auto/pro-coding"],
+            "banked_openai_ready": True,
+            "local_ollama_ready": True,
+            "local_vllm_ready": False,
+            "sota_combos_present": [],
             "noesis_combos_present": [],
             "playground_only": False,
             "warnings": ["banked_anthropic_provider_not_loaded: missing"],
             "latency_ms": 3.1,
             "error": None,
-        },
-    )
+        }
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    monkeypatch.setattr(failover, "probe_bifrost_health", _fake_bifrost)
 
     manifest_out = tmp_path / "failover_report.json"
     rc = failover.main(
@@ -4817,6 +4832,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
         ]
     )
     assert rc == 0
+    assert probed_urls == ["http://127.0.0.1:8080"]
     assert ["account", "select", "--agent", "codex", "--account", "codex-soonest"] in orca_calls
     out = capsys.readouterr().out
     assert "strategy=pre-reset-drain" in out
@@ -4825,8 +4841,10 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert "f178506a-stale" in out
     assert "[pinned-workers-warning] codex:" in out
     assert "applied=True" in out
+    assert "[gateway] kind=bifrost base=http://127.0.0.1:8080" in out
     assert "banked_anthropic=False" in out
-    assert "[omniroute-warning] banked_anthropic_provider_not_loaded: missing" in out
+    assert "local_ollama=True" in out
+    assert "[gateway-warning] banked_anthropic_provider_not_loaded: missing" in out
 
     written = json.loads(manifest_out.read_text(encoding="utf-8"))
     assert written["threshold_pct"] == 82.0
@@ -4837,6 +4855,8 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert written["agents"]["codex"]["switched"] is True
     assert written["agents"]["codex"]["pinned_worker_warning"]["applied"] is True
     assert written["agents"]["claude"]["switched"] is False
+    assert written["gateway"]["gateway_kind"] == "bifrost"
+    assert written["omniroute"]["base_url"] == "http://127.0.0.1:8080"
 
     orca_calls.clear()
     rc_json = failover.main(
@@ -4845,7 +4865,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
             "codex",
             "--strategy",
             "lowest-usage",
-            "--no-omniroute",
+            "--no-gateway",
             "--json",
             "--manifest",
             "",
@@ -4856,6 +4876,28 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert parsed["strategy"] == "lowest-usage"
     assert parsed["agents"]["codex"]["needs_switch"] is False
     assert parsed["pinned_workers_affected_agents"] == []
+    assert "gateway" not in parsed
+
+    # Legacy CLI flags (--omniroute-url, --no-omniroute) remain accepted aliases.
+    probed_urls.clear()
+    rc_legacy_flag = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--omniroute-url",
+            "http://127.0.0.1:8081",
+            "--json",
+            "--manifest",
+            "",
+        ]
+    )
+    assert rc_legacy_flag == 0
+    assert probed_urls == ["http://127.0.0.1:8081"]
+    capsys.readouterr()
+
+    rc_legacy_no = failover.main(["--agent", "codex", "--no-omniroute", "--json", "--manifest", ""])
+    assert rc_legacy_no == 0
+    assert "gateway" not in json.loads(capsys.readouterr().out)
 
 
 def _start_loopback_http_server(
@@ -5386,6 +5428,7 @@ def test_p1_5_refused_url_components_and_zero_raw_url_echo(
         raise AssertionError("network I/O must not occur for refused URLs")
 
     monkeypatch.setattr(failover.urllib.request, "urlopen", _forbid_open)
+    monkeypatch.setattr(failover, "_gateway_open", _forbid_open)
     monkeypatch.setattr(failover, "_omniroute_open", _forbid_open)
 
     canary_user = "_".join(["usr", "canary", "9911"])
@@ -5929,3 +5972,139 @@ def test_p2_1_to_5_size_cap_http_status_ipv6_v1_cache_and_strict_tiers(
     ):
         with pytest.raises(ValueError):
             failover.select_sota_route_for_task_tier(rejected_tier)
+
+
+def test_bifrost_8080_health_and_models_loopback_contract() -> None:
+    from scripts import orca_account_failover as failover
+
+    assert failover.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8080"
+
+    # 1. Healthy Bifrost loopback server serving /health and /v1/models (API-key + Ollama/vLLM).
+    seen_ok: list[str] = []
+    ok_health = json.dumps({"status": "ok"}).encode("utf-8")
+    ok_models = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "anthropic/claude-opus-4-6", "owned_by": "anthropic"},
+                {"id": "openai/gpt-5.4", "owned_by": "openai"},
+                {"id": "ollama/qwen3-coder", "owned_by": "ollama"},
+                {"id": "vllm/deepseek-r1", "owned_by": "vllm"},
+            ],
+        }
+    ).encode("utf-8")
+
+    class _BifrostOkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_ok.append(self.path)
+            body = ok_health if self.path == "/health" else ok_models
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv, base_url, thread = _start_loopback_http_server(_BifrostOkHandler)
+    try:
+        res_ok = failover.probe_bifrost_health(base_url, timeout_s=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)
+
+    assert seen_ok == ["/health", "/v1/models"]
+    assert res_ok["gateway_kind"] == "bifrost"
+    assert res_ok["reachable"] is True
+    assert res_ok["health_endpoint_ok"] is True
+    assert res_ok["health_http_status"] == 200
+    assert res_ok["healthy"] is True
+    assert res_ok["consumer_oauth_proxying_allowed"] is False
+    assert res_ok["banked_anthropic_ready"] is True
+    assert res_ok["banked_openai_ready"] is True
+    assert res_ok["local_ollama_ready"] is True
+    assert res_ok["local_vllm_ready"] is True
+    assert res_ok["warnings"] == []
+
+    # 2. Unhealthy /health JSON fails closed even when /v1/models has valid providers.
+    bad_health = json.dumps({"status": "unhealthy"}).encode("utf-8")
+
+    class _BifrostUnhealthyHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = bad_health if self.path == "/health" else ok_models
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_u, url_u, thread_u = _start_loopback_http_server(_BifrostUnhealthyHandler)
+    try:
+        res_u = failover.probe_gateway_health(url_u, timeout_s=2.0)
+    finally:
+        srv_u.shutdown()
+        srv_u.server_close()
+        thread_u.join(timeout=2.0)
+
+    assert res_u["reachable"] is True
+    assert res_u["health_endpoint_ok"] is False
+    assert res_u["healthy"] is False
+    assert any("gateway_health_endpoint_unhealthy" in w for w in res_u["warnings"])
+
+    # 3. Redirect on /health is refused immediately with zero follow-up and zero /v1/models hit.
+    seen_redir: list[str] = []
+
+    class _BifrostRedirHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_redir.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "http://192.0.2.99/bifrost-redirect-canary")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_r, url_r, thread_r = _start_loopback_http_server(_BifrostRedirHandler)
+    try:
+        res_r = failover.probe_bifrost_health(url_r, timeout_s=2.0)
+    finally:
+        srv_r.shutdown()
+        srv_r.server_close()
+        thread_r.join(timeout=2.0)
+
+    assert seen_redir == ["/health"]
+    assert res_r["reachable"] is True
+    assert res_r["healthy"] is False
+    assert res_r["http_status"] == 302
+    assert res_r["error"] == "redirect_refused"
+    assert "bifrost-redirect-canary" not in json.dumps(res_r)
+
+    # 4. Non-finite JSON on /health is rejected cleanly.
+    class _BifrostNanHealthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = b'{"status":"ok","uptime":NaN}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return None
+
+    srv_n, url_n, thread_n = _start_loopback_http_server(_BifrostNanHealthHandler)
+    try:
+        res_n = failover.probe_bifrost_health(url_n, timeout_s=2.0)
+    finally:
+        srv_n.shutdown()
+        srv_n.server_close()
+        thread_n.join(timeout=2.0)
+
+    assert res_n["reachable"] is True
+    assert res_n["healthy"] is False
+    assert res_n["error"] == "invalid_json_non_finite"
