@@ -1445,6 +1445,7 @@
     "tests/test_stage4_drills.py",
     "tests/test_stage_manifest.py",
     "tests/test_starred_frontier_landscape.py",
+    "tests/test_table2_playback_event_export.py",
     "tests/test_tca_parity.py",
     "tests/test_trading_perf_wave1_fixes.py",
     "tests/test_trial_ledger_lock.py",
