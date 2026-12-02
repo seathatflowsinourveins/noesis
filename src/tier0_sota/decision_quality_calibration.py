@@ -607,9 +607,11 @@ class Gates(Strict):
     hac_t_stat_significant: bool
 
 
-# The only place this module names a key of a `tier0_sota.research` result. Gates 2 to 6
-# come from `falsify_trade_returns(...)["gate_checks"]`; Gate 1 is decided here from the L1
-# replay and never taken from research's optional-L1 wrapper.
+# The only place this module names a gate key or an L1 result key of `tier0_sota.research`.
+# Gates 2 to 6 come from `falsify_trade_returns(...)["gate_checks"]`; Gate 1 is decided here
+# from the L1 replay and never taken from research's optional-L1 wrapper. The statistics
+# reported beside the gates (CPCV, DSR, HAC t, SPA p, verdict) are read in `falsification`
+# and decide nothing.
 RESEARCH_GATE_KEYS: Mapping[str, str] = {
     "return_positive": "2_return_positive",
     "cpcv_oos_positive": "3_cpcv_oos_positive",
