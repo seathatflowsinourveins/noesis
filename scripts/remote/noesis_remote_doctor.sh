@@ -500,6 +500,7 @@ public_bind_safe = ss_ok and orca_loopback and (not orca_nonloop) and (wildcard_
 perm_ok = False
 perm_default = "absent"
 native_mode = "absent"
+perm_conflict = False
 invalid_overrides = 0
 
 real_profile = os.path.realpath(profile_str)
@@ -524,8 +525,42 @@ if db_path.exists() or db_path.is_symlink():
                         perm_default = f"invalid_type:{type(settings).__name__}"
                         perm_ok = False
                     else:
-                        perm_default = str(settings.get("agentPermissionDefault") or "").strip() or "missing"
-                        native_mode = str(settings.get("nativeChatPermissionMode") or "").strip()
+                        perm_candidates: dict[str, str] = {}
+                        malformed_perm = False
+
+                        if "agentPermissionDefault" in settings:
+                            raw_default = settings.get("agentPermissionDefault")
+                            if isinstance(raw_default, str) and raw_default.strip():
+                                perm_default = raw_default.strip()
+                                perm_candidates["agentPermissionDefault"] = perm_default
+                            else:
+                                perm_default = "invalid"
+                                malformed_perm = True
+                        else:
+                            perm_default = "unset"
+
+                        if "nativeChatPermissionMode" in settings:
+                            raw_native = settings.get("nativeChatPermissionMode")
+                            if isinstance(raw_native, str) and raw_native.strip():
+                                native_mode = raw_native.strip()
+                                perm_candidates["nativeChatPermissionMode"] = native_mode
+                            else:
+                                native_mode = "invalid"
+                                malformed_perm = True
+                        else:
+                            native_mode = "unset"
+
+                        if "agentPermission" in settings:
+                            nested_perm = settings.get("agentPermission")
+                            if not isinstance(nested_perm, dict):
+                                malformed_perm = True
+                            elif "default" in nested_perm:
+                                raw_nested = nested_perm.get("default")
+                                if isinstance(raw_nested, str) and raw_nested.strip():
+                                    perm_candidates["agentPermission.default"] = raw_nested.strip()
+                                else:
+                                    malformed_perm = True
+
                         overrides = settings.get("agentPermissionOverrides")
                         if overrides is None:
                             overrides = {}
@@ -537,10 +572,14 @@ if db_path.exists() or db_path.is_symlink():
                             )
                         else:
                             invalid_overrides = 1
-                        native_ok = (native_mode == "") or (native_mode in allowed_modes)
+
+                        unique_modes = set(perm_candidates.values())
+                        perm_conflict = len(unique_modes) > 1
+                        resolved_mode = next(iter(unique_modes)) if len(unique_modes) == 1 else ""
                         perm_ok = (
-                            perm_default in allowed_modes
-                            and native_ok
+                            not malformed_perm
+                            and not perm_conflict
+                            and resolved_mode in allowed_modes
                             and invalid_overrides == 0
                         )
                 else:
@@ -569,8 +608,9 @@ path_order_ok = (i_mise >= 0 and i_local >= 0 and i_npm >= 0 and i_mise < i_loca
 ok = perm_ok and public_bind_safe and path_order_ok
 print(
     f"{'true' if ok else 'false'}|"
-    f"agentPermissionDefault={perm_default} nativeChatPermissionMode={native_mode or 'unset'} "
-    f"invalid_overrides={invalid_overrides} ss_ok={ss_ok} orca_loopback={orca_loopback} "
+    f"agentPermissionDefault={perm_default} nativeChatPermissionMode={native_mode} "
+    f"perm_conflict={perm_conflict} invalid_overrides={invalid_overrides} "
+    f"ss_ok={ss_ok} orca_loopback={orca_loopback} "
     f"orca_nonloop={orca_nonloop} public_bind_safe={public_bind_safe} "
     f"path_order_ok={path_order_ok}"
 )

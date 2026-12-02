@@ -2935,6 +2935,543 @@ exit 0
     assert "REMOTE HOST READY" not in r_repo_add_fail.stdout
 
 
+def test_item57_v14285_native_chat_permission_rpc_and_db_readback(tmp_path: Path) -> None:
+    """Adversarial regression tests for Orca v1.4.285 nativeChatPermissionMode RPC/DB/Doctor."""
+    if os.name == "nt":
+        return
+
+    import hashlib
+    import socket as sock_mod
+    import sys
+    import threading
+    from collections.abc import Mapping
+
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    script_text = WSL_SETUP_SH.read_text(encoding="utf-8")
+
+    # --- 1. Extract the exact production Unix-socket RPC Python snippet from setup script ---
+    rpc_marker = (
+        '  run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" '
+        "\"$ORCA_AGENT_PERMISSION_DEFAULT\" <<'PY'\n"
+    )
+    rpc_start = script_text.index(rpc_marker) + len(rpc_marker)
+    rpc_end = script_text.index("\nPY\nfi\n", rpc_start)
+    rpc_py_code = script_text[rpc_start:rpc_end]
+    rpc_script = tmp_path / "orca_rpc_probe.py"
+    rpc_script.write_text(rpc_py_code + "\n", encoding="utf-8")
+
+    def _run_rpc_case(
+        case_name: str,
+        initial_settings: dict[str, object],
+        *,
+        mutate_fn: object = None,
+        target_mode: str = "full-access",
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
+        state = dict(initial_settings)
+        calls: list[dict[str, object]] = []
+        stop_evt = threading.Event()
+        case_dir = tmp_path / f"rpc-{case_name}"
+        case_dir.mkdir(parents=True, exist_ok=True)
+        rt_json = case_dir / "orca-runtime.json"
+
+        with (
+            tempfile.TemporaryDirectory(prefix="orca-perm-", dir="/tmp") as sock_dir,  # noqa: S108
+            sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as srv_sock,
+        ):
+            sock_path = Path(sock_dir) / "o.sock"
+            srv_sock.bind(sock_path.as_posix())
+            srv_sock.listen(5)
+            srv_sock.settimeout(0.2)
+
+            def _serve() -> None:
+                while not stop_evt.is_set():
+                    try:
+                        conn, _ = srv_sock.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        raw = conn.recv(65536).decode("utf-8").strip()
+                        if not raw:
+                            continue
+                        req = json.loads(raw)
+                        calls.append(req)
+                        if req.get("authToken") != "tok-v14285":
+                            resp: dict[str, object] = {"id": req.get("id"), "error": "unauthorized"}
+                        elif req.get("method") == "settings.get":
+                            resp = {"id": req.get("id"), "result": {"settings": dict(state)}}
+                        elif req.get("method") == "settings.mutateAgentLaunch":
+                            choice = req.get("params", {}).get("choice")
+                            if callable(mutate_fn):
+                                mutate_fn(state, choice)
+                            else:
+                                state["nativeChatPermissionMode"] = choice
+                            resp = {"id": req.get("id"), "result": {"settings": dict(state)}}
+                        else:
+                            resp = {"id": req.get("id"), "error": "unknown_method"}
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+            rt_json.write_text(
+                json.dumps(
+                    {
+                        "runtimeId": f"rt-{case_name}",
+                        "pid": os.getpid(),
+                        "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
+                        "authToken": "tok-v14285",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            t = threading.Thread(target=_serve, daemon=True)
+            t.start()
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(rpc_script), str(rt_json), target_mode],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                stop_evt.set()
+                srv_sock.close()
+                t.join(timeout=2.0)
+        return proc, calls
+
+    # 1a. Exact live v1.4.285 settings.get response (already converged -> 0 mutate calls).
+    p_live_ok, calls_live_ok = _run_rpc_case(
+        "live-v14285-converged",
+        {"nativeChatPermissionMode": "full-access", "nestWorkspaces": True},
+    )
+    assert p_live_ok.returncode == 0, p_live_ok.stderr
+    assert [c["method"] for c in calls_live_ok] == ["settings.get"]
+
+    # 1b. Exact live v1.4.285 settings.get starting at 'ask' -> mutates & verifies readback.
+    p_live_mut, calls_live_mut = _run_rpc_case(
+        "live-v14285-mutate",
+        {"nativeChatPermissionMode": "ask"},
+    )
+    assert p_live_mut.returncode == 0, p_live_mut.stderr
+    assert [c["method"] for c in calls_live_mut] == [
+        "settings.get",
+        "settings.mutateAgentLaunch",
+        "settings.get",
+    ]
+
+    # 1c. Legacy agentPermissionDefault shape -> passes cleanly.
+    p_legacy, calls_legacy = _run_rpc_case(
+        "legacy-default",
+        {"agentPermissionDefault": "full-access"},
+    )
+    assert p_legacy.returncode == 0, p_legacy.stderr
+    assert [c["method"] for c in calls_legacy] == ["settings.get"]
+
+    # 1d. Nested agentPermission.default shape -> passes cleanly.
+    p_nested, calls_nested = _run_rpc_case(
+        "nested-default",
+        {"agentPermission": {"default": "full-access", "overrides": {}}},
+    )
+    assert p_nested.returncode == 0, p_nested.stderr
+    assert [c["method"] for c in calls_nested] == ["settings.get"]
+
+    # 1e. Agreeing dual keys -> passes cleanly.
+    p_dual, _ = _run_rpc_case(
+        "dual-agree",
+        {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "full-access"},
+    )
+    assert p_dual.returncode == 0, p_dual.stderr
+
+    # 1f. Contradictory top-level keys -> FAIL CLOSED.
+    p_contra, _ = _run_rpc_case(
+        "contradictory-top",
+        {"agentPermissionDefault": "full-access", "nativeChatPermissionMode": "ask"},
+    )
+    assert p_contra.returncode == 2, f"expected rc=2, got {p_contra.returncode}"
+    assert "FAIL-CLOSED" in p_contra.stderr
+    assert "contradictory" in p_contra.stderr
+
+    # 1g. Contradictory nested agentPermission.default vs nativeChatPermissionMode -> FAIL CLOSED.
+    p_contra_nested, _ = _run_rpc_case(
+        "contradictory-nested",
+        {
+            "nativeChatPermissionMode": "full-access",
+            "agentPermission": {"default": "ask"},
+        },
+    )
+    assert p_contra_nested.returncode == 2
+    assert "FAIL-CLOSED" in p_contra_nested.stderr
+    assert "contradictory" in p_contra_nested.stderr
+
+    # 1h. Empty permission key value -> FAIL CLOSED.
+    p_empty, _ = _run_rpc_case(
+        "empty-val",
+        {"nativeChatPermissionMode": ""},
+    )
+    assert p_empty.returncode == 2
+    assert "FAIL-CLOSED" in p_empty.stderr
+
+    # 1i. Missing permission key (even after mutate) -> FAIL CLOSED.
+    p_missing, calls_missing = _run_rpc_case(
+        "missing-key",
+        {"nestWorkspaces": True},
+        mutate_fn=lambda _st, _ch: None,
+    )
+    assert p_missing.returncode == 2
+    assert "FAIL-CLOSED" in p_missing.stderr
+    assert [c["method"] for c in calls_missing] == [
+        "settings.get",
+        "settings.mutateAgentLaunch",
+        "settings.get",
+    ]
+
+    # --- 2. profile-state.db precheck, offline convergence, and unconditional readback ---
+    h_start = script_text.index("run_as_target() {")
+    h_end = script_text.index("resolve_orca_extracted_root() {")
+    db_helpers = script_text[h_start:h_end]
+
+    db_home = tmp_path / "db-home"
+    profile_dir = db_home / ".config" / "orca"
+    (profile_dir / "profiles" / "local-default").mkdir(parents=True)
+    db_path = profile_dir / "profiles" / "local-default" / "profile-state.db"
+    lock_path = profile_dir / "orcad.lock"
+    ws_dir = db_home / "workspaces"
+    ws_dir.mkdir(parents=True)
+    target_ws = os.path.realpath(ws_dir)
+
+    fake_bin = tmp_path / "db-fake-bin"
+    fake_bin.mkdir()
+    fake_systemctl = fake_bin / "systemctl"
+    fake_systemctl.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+    fake_systemctl.chmod(0o755)
+
+    harness = tmp_path / "db-harness.sh"
+    harness.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'TARGET_USER="$(id -un)"\n'
+        f'TARGET_HOME="{db_home.as_posix()}"\n' + db_helpers + '\n"$@"\n',
+        encoding="utf-8",
+    )
+    harness.chmod(0o755)
+    db_env = dict(
+        os.environ,
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        NOESIS_TEST_ALLOW_TMPFS_WORKSPACES="1",
+    )
+
+    def _seed_v3_db(payload_obj: Mapping[str, object], rev: int = 10) -> None:
+        if db_path.exists():
+            db_path.unlink()
+        raw = json.dumps(payload_obj, separators=(",", ":"))
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute("PRAGMA user_version = 3")
+            con.execute(
+                "CREATE TABLE profile_state_meta "
+                "(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE profile_state_documents ("
+                "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE profile_state_automation_runs_meta ("
+                "domain TEXT PRIMARY KEY NOT NULL, presence TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE profile_state_automation_runs ("
+                "run_id TEXT PRIMARY KEY NOT NULL, ordinal INTEGER NOT NULL, "
+                "payload TEXT NOT NULL, content_hash TEXT NOT NULL, "
+                "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+            )
+            con.execute("INSERT INTO profile_state_meta VALUES ('profile_id', 'local-default')")
+            con.execute("INSERT INTO profile_state_meta VALUES ('revision', ?)", (str(rev),))
+            con.execute(
+                "INSERT INTO profile_state_documents "
+                "VALUES ('settings', ?, 1, ?, 1700000000000, ?)",
+                (raw, rev, digest),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _run_db_check(
+        mode: str, target_perm: str = "full-access"
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                bash,
+                str(harness),
+                "check_orca_profile_db_state",
+                mode,
+                db_path.as_posix(),
+                profile_dir.as_posix(),
+                target_ws,
+                target_perm,
+            ],
+            env=db_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 2a/2b/2c. Dual-key, nativeChatPermissionMode-only, and agentPermissionDefault-only all pass.
+    for valid_shape in (
+        {
+            "workspaceDir": target_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+        {"workspaceDir": target_ws, "nativeChatPermissionMode": "full-access"},
+        {"workspaceDir": target_ws, "agentPermissionDefault": "full-access"},
+    ):
+        _seed_v3_db(valid_shape)
+        assert _run_db_check("precheck").returncode == 0, valid_shape
+        assert _run_db_check("readback").returncode == 0, valid_shape
+
+    # 2d. Contradictory DB keys fail closed on readback, trigger precheck=10, and converge cleanly.
+    _seed_v3_db(
+        {
+            "workspaceDir": target_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "ask",
+        }
+    )
+    rb_contra = _run_db_check("readback")
+    assert rb_contra.returncode == 2
+    assert "FAIL-CLOSED" in rb_contra.stderr
+    assert "contradictory" in rb_contra.stderr
+    assert _run_db_check("precheck").returncode == 10
+
+    conv_contra = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+            "full-access",
+            profile_dir.as_posix(),
+        ],
+        env=db_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conv_contra.returncode == 0, conv_contra.stderr
+    con_check = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        new_raw, new_rev, new_hash = con_check.execute(
+            "SELECT payload, revision, content_hash FROM profile_state_documents "
+            "WHERE domain='settings'"
+        ).fetchone()
+    finally:
+        con_check.close()
+    converged_obj = json.loads(new_raw)
+    assert converged_obj["agentPermissionDefault"] == "full-access"
+    assert converged_obj["nativeChatPermissionMode"] == "full-access"
+    assert new_hash == hashlib.sha256(new_raw.encode("utf-8")).hexdigest()
+    assert new_rev == 11
+    assert _run_db_check("readback").returncode == 0
+
+    # 2e. Offline convergence on nativeChatPermissionMode-only 'ask' DB sets both keys & passes.
+    _seed_v3_db({"workspaceDir": "/mnt/z/workspaces", "nativeChatPermissionMode": "ask"}, rev=20)
+    conv_native = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            db_path.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+            "full-access",
+            profile_dir.as_posix(),
+        ],
+        env=db_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conv_native.returncode == 0, conv_native.stderr
+    con_check2 = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        raw2, rev2, hash2 = con_check2.execute(
+            "SELECT payload, revision, content_hash FROM profile_state_documents "
+            "WHERE domain='settings'"
+        ).fetchone()
+    finally:
+        con_check2.close()
+    obj2 = json.loads(raw2)
+    assert obj2["workspaceDir"] == target_ws
+    assert obj2["agentPermissionDefault"] == "full-access"
+    assert obj2["nativeChatPermissionMode"] == "full-access"
+    assert hash2 == hashlib.sha256(raw2.encode("utf-8")).hexdigest()
+    assert rev2 == 21
+    assert _run_db_check("readback").returncode == 0
+
+    # 2f. Missing permission keys or empty string fail closed on readback.
+    for invalid_shape in (
+        {"workspaceDir": target_ws},
+        {"workspaceDir": target_ws, "nativeChatPermissionMode": ""},
+        {"workspaceDir": target_ws, "agentPermissionDefault": "ask"},
+    ):
+        _seed_v3_db(invalid_shape)
+        rb_bad = _run_db_check("readback")
+        assert rb_bad.returncode == 2, invalid_shape
+        assert "FAIL-CLOSED" in rb_bad.stderr, invalid_shape
+
+    # --- 3. noesis_remote_doctor.sh checks both shapes and fails closed on contradictions ---
+    doc_home = tmp_path / "doc-home"
+    for rel in (
+        ".local/share/mise/shims",
+        ".local/bin",
+        ".local/npm-global/bin",
+        ".local/opt/orca-server/bin",
+        ".config/orca/profiles/local-default",
+        "workspaces",
+    ):
+        (doc_home / rel).mkdir(parents=True, exist_ok=True)
+
+    doc_profile_path = (
+        "$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
+    )
+    (doc_home / ".profile").write_text(
+        f'export PATH="{doc_profile_path}"\n',
+        encoding="utf-8",
+    )
+    (doc_home / ".bash_profile").write_text('source "$HOME/.profile"\n', encoding="utf-8")
+
+    doc_ws = (doc_home / "workspaces").as_posix()
+    doc_setups = json.dumps(
+        {"ok": True, "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": doc_ws}]}}
+    )
+    doc_status = json.dumps(
+        {
+            "ok": True,
+            "result": {
+                "runtime": {
+                    "state": "ready",
+                    "reachable": True,
+                    "capabilities": ["browser.headless.v1"],
+                },
+                "graph": {"state": "ready"},
+            },
+        }
+    )
+    doc_orca = doc_home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
+    doc_orca.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "project" && "$2" == "setups" ]]; then\n'
+        f"  printf '%s\\n' '{doc_setups}'\n"
+        "  exit 0\n"
+        "fi\n"
+        f"printf '%s\\n' '{doc_status}'\n",
+        encoding="utf-8",
+    )
+    doc_orca.chmod(0o755)
+
+    doc_fake_bin = tmp_path / "doc-fake-bin"
+    doc_fake_bin.mkdir()
+    doc_ss = doc_fake_bin / "ss"
+    doc_ss.write_text(
+        "#!/usr/bin/env bash\n"
+        "cat <<'EOF'\n"
+        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    doc_ss.chmod(0o755)
+
+    doc_db = doc_home / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
+
+    def _run_doc_with_settings(settings_obj: Mapping[str, object]) -> dict[str, object]:
+        if doc_db.exists():
+            doc_db.unlink()
+        con = sqlite3.connect(doc_db)
+        try:
+            con.execute(
+                "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)"
+            )
+            con.execute(
+                "INSERT INTO profile_state_documents (domain, payload) VALUES ('settings', ?)",
+                (json.dumps(settings_obj),),
+            )
+            con.commit()
+        finally:
+            con.close()
+        env = dict(
+            os.environ,
+            HOME=doc_home.as_posix(),
+            MISE_TRUSTED_CONFIG_PATHS=REPO_ROOT.as_posix(),
+            PATH=f"{doc_fake_bin}:{os.environ.get('PATH', '')}",
+            NOESIS_TEST_ALLOW_TMPFS_WORKSPACES="1",
+        )
+        env.pop("NOESIS_WORKSPACES_ROOT", None)
+        env.pop("TIER0_WORKSPACES_DIR", None)
+        proc = subprocess.run(
+            [bash, str(DOCTOR_SH), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.stdout.strip(), f"Empty doctor output; stderr={proc.stderr}"
+        parsed = json.loads(proc.stdout)
+        checks = parsed["checks"]
+        assert isinstance(checks, dict)
+        return checks["orca_agent_permission_safe"]
+
+    # 3a/3b/3c: dual-key, nativeChatPermissionMode-only, and agentPermissionDefault-only PASS.
+    for ok_settings in (
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        },
+        {"workspaceDir": doc_ws, "nativeChatPermissionMode": "full-access"},
+        {"workspaceDir": doc_ws, "agentPermissionDefault": "full-access"},
+    ):
+        chk = _run_doc_with_settings(ok_settings)
+        assert chk["ok"] is True, (ok_settings, chk)
+
+    # 3d: contradictory keys FAIL CLOSED with perm_conflict=True.
+    chk_contra = _run_doc_with_settings(
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "ask",
+        }
+    )
+    assert chk_contra["ok"] is False, chk_contra
+    assert "perm_conflict=True" in str(chk_contra["detail"])
+
+    # 3e: empty present nativeChatPermissionMode FAILS CLOSED.
+    chk_empty = _run_doc_with_settings(
+        {
+            "workspaceDir": doc_ws,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "",
+        }
+    )
+    assert chk_empty["ok"] is False, chk_empty
+    assert "nativeChatPermissionMode=invalid" in str(chk_empty["detail"])
+
+    # 3f: missing both keys FAILS CLOSED.
+    chk_missing = _run_doc_with_settings({"workspaceDir": doc_ws})
+    assert chk_missing["ok"] is False, chk_missing
+
+
 def test_item57_adr_runbook_and_manifest_convergence() -> None:
     """ADR-0033/0034, runbook, orca.yaml, and LLM manifest converge on Item #57 invariants."""
     adr33 = (REPO_ROOT / "docs" / "adr" / "ADR-0033.md").read_text(encoding="utf-8")

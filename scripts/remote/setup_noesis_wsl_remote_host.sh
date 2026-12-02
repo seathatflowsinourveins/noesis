@@ -662,8 +662,38 @@ raw_ws = str(data.get("workspaceDir") or "").strip()
 ws_is_abs = bool(raw_ws) and os.path.isabs(raw_ws)
 actual_ws = os.path.realpath(raw_ws) if ws_is_abs else ""
 ws_match = ws_is_abs and actual_ws == expected_ws
-actual_perm = str(data.get("agentPermissionDefault") or "").strip()
-perm_match = (not target_perm) or (actual_perm == target_perm)
+
+perm_candidates: dict[str, str] = {}
+perm_error = ""
+for key in ("agentPermissionDefault", "nativeChatPermissionMode"):
+    if key in data:
+        raw_val = data.get(key)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            perm_error = f"settings.{key} in {real_db} is empty or non-string"
+            break
+        perm_candidates[key] = raw_val.strip()
+
+if not perm_error and "agentPermission" in data:
+    nested = data.get("agentPermission")
+    if not isinstance(nested, dict):
+        perm_error = f"settings.agentPermission in {real_db} is not a JSON object"
+    elif "default" in nested:
+        raw_nested = nested.get("default")
+        if not isinstance(raw_nested, str) or not raw_nested.strip():
+            perm_error = f"settings.agentPermission.default in {real_db} is empty or non-string"
+        else:
+            perm_candidates["agentPermission.default"] = raw_nested.strip()
+
+actual_perm = ""
+if not perm_error and perm_candidates:
+    unique_perms = set(perm_candidates.values())
+    if len(unique_perms) > 1:
+        detail = ", ".join(f"{k}={v!r}" for k, v in sorted(perm_candidates.items()))
+        perm_error = f"contradictory permission keys in {real_db}: {detail}"
+    else:
+        actual_perm = next(iter(unique_perms))
+
+perm_match = (not target_perm) or (not perm_error and actual_perm == target_perm)
 
 if mode == "precheck":
     sys.exit(0 if (ws_match and perm_match) else 10)
@@ -676,10 +706,13 @@ if actual_ws != expected_ws:
     fail_closed(
         f"settings.workspaceDir in {real_db} is '{actual_ws}' (expected '{expected_ws}')"
     )
-if target_perm and actual_perm != target_perm:
-    fail_closed(
-        f"settings.agentPermissionDefault in {real_db} is '{actual_perm or 'unset'}' (expected '{target_perm}')"
-    )
+if target_perm:
+    if perm_error:
+        fail_closed(perm_error)
+    if actual_perm != target_perm:
+        fail_closed(
+            f"settings permission mode in {real_db} is '{actual_perm or 'unset'}' (expected '{target_perm}')"
+        )
 sys.exit(0)
 PY
 }
@@ -966,6 +999,10 @@ try:
         settings["workspaceDir"] = target_ws
         if target_perm:
             settings["agentPermissionDefault"] = target_perm
+            settings["nativeChatPermissionMode"] = target_perm
+            nested_perm = settings.get("agentPermission")
+            if isinstance(nested_perm, dict) and "default" in nested_perm:
+                nested_perm["default"] = target_perm
 
         new_payload = json.dumps(settings, separators=(",", ":"))
         new_hash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
@@ -1494,6 +1531,12 @@ def rpc(req_id: str, method: str, params: dict) -> dict:
     return resp
 
 
+ALLOWED_MODES = {"ask", "auto", "full-access"}
+if target_mode not in ALLOWED_MODES:
+    print(f"FAIL-CLOSED: unsupported target permission mode '{target_mode}'", file=sys.stderr)
+    sys.exit(2)
+
+
 def extract_perm(resp: dict) -> str:
     res = resp.get("result")
     if not isinstance(res, dict):
@@ -1501,13 +1544,36 @@ def extract_perm(resp: dict) -> str:
     settings_obj = res.get("settings") if isinstance(res.get("settings"), dict) else res
     if not isinstance(settings_obj, dict):
         return ""
-    val = settings_obj.get("agentPermissionDefault")
-    if isinstance(val, str) and val.strip():
-        return val.strip()
-    nested = settings_obj.get("agentPermission")
-    if isinstance(nested, dict) and isinstance(nested.get("default"), str):
-        return nested["default"].strip()
-    return ""
+
+    candidates: dict[str, str] = {}
+    for key in ("agentPermissionDefault", "nativeChatPermissionMode"):
+        if key in settings_obj:
+            raw_val = settings_obj.get(key)
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise RuntimeError(f"empty or non-string {key} in settings RPC response")
+            candidates[key] = raw_val.strip()
+
+    if "agentPermission" in settings_obj:
+        nested = settings_obj.get("agentPermission")
+        if not isinstance(nested, dict):
+            raise RuntimeError("non-object agentPermission in settings RPC response")
+        if "default" in nested:
+            raw_nested = nested.get("default")
+            if not isinstance(raw_nested, str) or not raw_nested.strip():
+                raise RuntimeError(
+                    "empty or non-string agentPermission.default in settings RPC response"
+                )
+            candidates["agentPermission.default"] = raw_nested.strip()
+
+    if not candidates:
+        return ""
+
+    unique_vals = set(candidates.values())
+    if len(unique_vals) > 1:
+        detail = ", ".join(f"{k}={v!r}" for k, v in sorted(candidates.items()))
+        raise RuntimeError(f"contradictory permission keys in settings RPC response: {detail}")
+
+    return next(iter(unique_vals))
 
 
 try:
@@ -1519,9 +1585,9 @@ try:
             {"type": "permission", "choice": target_mode},
         )
         verified_mode = extract_perm(rpc("setup-get-2", "settings.get", {}))
-        if verified_mode != target_mode:
+        if verified_mode not in ALLOWED_MODES or verified_mode != target_mode:
             print(
-                f"FAIL-CLOSED: agentPermissionDefault RPC readback mismatch: got '{verified_mode}' (expected '{target_mode}')",
+                f"FAIL-CLOSED: agentPermissionDefault/nativeChatPermissionMode RPC readback mismatch: got '{verified_mode}' (expected '{target_mode}')",
                 file=sys.stderr,
             )
             sys.exit(2)
