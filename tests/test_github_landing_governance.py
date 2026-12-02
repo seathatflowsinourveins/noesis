@@ -1075,6 +1075,18 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
             "name: T\non:\n  schedule:\n    - cron: '*/15 0,12 1-15 JAN-DEC MON-FRI'\n"
             "  workflow_call:\njobs: {}\n"
         ),
+        "dict-schedule-with-timezone.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '0 9 * * 1-5'\n"
+            "      timezone: 'America/New_York'\n  workflow_call:\njobs: {}\n"
+        ),
+        "dict-schedule-with-etc-utc.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '0 9 * * 1-5'\n"
+            "      timezone: 'Etc/UTC'\n  workflow_call:\njobs: {}\n"
+        ),
+        "dict-wc-input-typed-control.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\n        type: string\njobs: {}\n"
+        ),
         "dict-full-workflow-call-and-alias.yml": (
             "name: T\non:\n  workflow_call:\n    inputs:\n      a: &inp\n"
             "        description: Shared input\n        required: true\n"
@@ -1166,7 +1178,31 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
             'name: T\non:\n  schedule:\n    - foo: "* * * * *"\n  workflow_call: {}\njobs: {}\n'
         ),
         "dict-schedule-extra-key.yml": (
-            'name: T\non:\n  schedule:\n    - cron: "0 0 * * *"\n      foo: 1\n'
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      foo: "bar"\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-int.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: 123\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-empty.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: ""\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-blank.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: "   "\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-null.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: null\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-tz-space.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n'
+            '      timezone: "America/New York"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-tz-only.yml": (
+            'name: T\non:\n  schedule:\n    - timezone: "America/New_York"\n'
             "  workflow_call: {}\njobs: {}\n"
         ),
         "dict-schedule-6-fields.yml": (
@@ -1181,24 +1217,39 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
             "name: T\non:\n  workflow_call:\n    inputs:\n"
             "      1bad:\n        type: string\njobs: {}\n"
         ),
+        "dict-wc-inputs-missing-type.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      label:\n        required: false\njobs: {}\n"
+        ),
+        "dict-wc-inputs-empty-spec.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      label: {}\njobs: {}\n"
+        ),
+        "dict-wc-inputs-null-spec.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      label:\njobs: {}\n"
+        ),
         "dict-wc-inputs-bad-type.yml": (
             "name: T\non:\n  workflow_call:\n    inputs:\n"
             "      a:\n        type: choice\njobs: {}\n"
         ),
+        "dict-wc-inputs-bad-type-env.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: environment\njobs: {}\n"
+        ),
         "dict-wc-inputs-bad-req.yml": (
             "name: T\non:\n  workflow_call:\n    inputs:\n"
-            '      a:\n        required: "true"\njobs: {}\n'
+            '      a:\n        type: string\n        required: "true"\njobs: {}\n'
         ),
         "dict-wc-inputs-bad-desc.yml": (
             "name: T\non:\n  workflow_call:\n    inputs:\n"
-            "      a:\n        description: 123\njobs: {}\n"
+            "      a:\n        type: string\n        description: 123\njobs: {}\n"
         ),
         "dict-wc-inputs-bad-default.yml": (
             "name: T\non:\n  workflow_call:\n    inputs:\n"
-            "      a:\n        default: [1, 2]\njobs: {}\n"
+            "      a:\n        type: string\n        default: [1, 2]\njobs: {}\n"
         ),
         "dict-wc-inputs-unknown-key.yml": (
-            "name: T\non:\n  workflow_call:\n    inputs:\n      a:\n        extra: 1\njobs: {}\n"
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: string\n        extra: 1\njobs: {}\n"
         ),
         "dict-wc-outputs-int.yml": "name: T\non:\n  workflow_call:\n    outputs: 123\njobs: {}\n",
         "dict-wc-outputs-missing-val.yml": (
@@ -1233,6 +1284,22 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
         assert not _is_valid_same_repo_uses(
             f"$/.github/workflows/{name}", tmp_path, call_site="job"
         ), name
+
+    import zoneinfo
+
+    if zoneinfo.available_timezones():
+        bad_tz_name = "dict-schedule-tz-unknown-iana.yml"
+        (wf_dir / bad_tz_name).write_text(
+            'name: T\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n'
+            '      timezone: "Not/A_Real_Zone"\n  workflow_call: {}\njobs: {}\n',
+            encoding="utf-8",
+        )
+        assert not _is_valid_same_repo_uses(
+            f"./.github/workflows/{bad_tz_name}", tmp_path, call_site="job"
+        )
+        assert not _is_valid_same_repo_uses(
+            f"$/.github/workflows/{bad_tz_name}", tmp_path, call_site="job"
+        )
 
     # Verify _uses_values and _uses_line_call_sites preserve job vs step context accurately.
     sample_yaml = textwrap.dedent(

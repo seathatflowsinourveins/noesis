@@ -135,8 +135,13 @@ def test_sota_tracking_manifest_secret_redaction_firewall() -> None:
             track_mod.assert_no_secret_leaks(sample)
 
 
-def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path) -> None:
+def test_sota_tracking_manifest_fails_closed_on_policy_violation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """Downgrading Codex model or mutating risk.py fails strict tracking manifest check."""
+    monkeypatch.setattr(conv_mod, "inspect_passive_live_ports", lambda *_args, **_kwargs: [])
     for rel_file in (
         *track_mod.CANONICAL_REPO_MANIFESTS,
         "AGENTS.md",
@@ -193,10 +198,8 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path)
     assert "live_execution_enabled_true:ARCHITECTURE_MANIFEST.json" in violations
     assert "protect_main_ruleset_not_active_or_strict" in violations
 
-    proc = subprocess.run(  # noqa: S603
+    rc, cli_out, cli_err = _run_strict_cli_isolated(
         [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "build_sota_tracking_manifest.py"),
             "--repo-root",
             str(tmp_path),
             "--offline",
@@ -204,12 +207,10 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(tmp_path: Path)
             "--output",
             "",
         ],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
+        monkeypatch=monkeypatch,
+        capsys=capsys,
     )
-    assert proc.returncode == 1
+    assert rc == 1, cli_err or cli_out
 
 
 def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
@@ -1358,8 +1359,48 @@ def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
             "permissions: {}\njobs: {}\n",
         ),
         (
+            "dict-schedule-extra-key",
+            'name: C\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      foo: "bar"\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-tz-int",
+            'name: C\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: 123\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-tz-empty",
+            'name: C\non:\n  schedule:\n    - cron: "0 9 * * 1-5"\n      timezone: ""\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-tz-only",
+            'name: C\non:\n  schedule:\n    - timezone: "America/New_York"\n'
+            "  workflow_call: {}\npermissions: {}\njobs: {}\n",
+        ),
+        (
             "dict-wc-inputs-int",
             "name: C\non:\n  workflow_call:\n    inputs: 123\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-missing-type",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\npermissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-null-spec",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-empty-spec",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label: {}\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-bad-type-choice",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\n        type: choice\npermissions: {}\njobs: {}\n",
         ),
         (
             "dict-wc-outputs-int",
@@ -1399,6 +1440,18 @@ def test_strict_cli_enforces_yaml12_on_key_and_workflow_call_event_schema(
         (
             "dict-schedule-and-call",
             "name: C\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-schedule-with-timezone",
+            "name: C\non:\n  schedule:\n    - cron: '0 9 * * 1-5'\n"
+            "      timezone: 'America/New_York'\n  workflow_call:\n"
+            "permissions: {}\njobs: {}\n",
+        ),
+        (
+            "dict-wc-input-typed-control",
+            "name: C\non:\n  workflow_call:\n    inputs:\n      label:\n"
+            "        required: false\n        type: string\n"
             "permissions: {}\njobs: {}\n",
         ),
         (

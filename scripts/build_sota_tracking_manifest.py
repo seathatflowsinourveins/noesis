@@ -13,6 +13,7 @@ Generates and validates `sota_multi_runtime_tracking_manifest.json`
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tomllib
 import uuid
+import zoneinfo
 from collections.abc import Hashable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -61,6 +63,8 @@ CANONICAL_REPO_MANIFESTS: tuple[str, ...] = (
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _YAML12_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 _WORKFLOW_CALL_ID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_SCHEDULE_ENTRY_KEYS: frozenset[str] = frozenset({"cron", "timezone"})
+_SCHEDULE_TIMEZONE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*$")
 
 # Exact GitHub Actions workflow trigger events per official GitHub `workflow-v1.0.json`.
 _GITHUB_WORKFLOW_EVENTS: frozenset[str] = frozenset(
@@ -265,6 +269,19 @@ def _is_valid_posix_cron(expr: object) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _available_iana_timezones() -> frozenset[str]:
+    return frozenset(zoneinfo.available_timezones())
+
+
+def _is_valid_schedule_timezone(tz: object) -> bool:
+    """Validate optional ``on.schedule[].timezone`` against IANA tzdb (with syntax fallback)."""
+    if type(tz) is not str or _SCHEDULE_TIMEZONE_RE.fullmatch(tz) is None:
+        return False
+    zones = _available_iana_timezones()
+    return not zones or tz in zones
+
+
 def _is_valid_schedule_trigger(event_cfg: Any) -> bool:
     """Validate GitHub Actions ``on.schedule`` entry list against ``workflow-v1.0.json``."""
     if type(event_cfg) is not list or not event_cfg:
@@ -274,9 +291,11 @@ def _is_valid_schedule_trigger(event_cfg: Any) -> bool:
             return False
         if not entry or not all(type(k) is str for k in entry):
             return False
-        if set(entry.keys()) != {"cron"}:
+        if "cron" not in entry or not set(entry.keys()) <= _SCHEDULE_ENTRY_KEYS:
             return False
         if not _is_valid_posix_cron(entry["cron"]):
+            return False
+        if "timezone" in entry and not _is_valid_schedule_timezone(entry["timezone"]):
             return False
     return True
 
@@ -302,8 +321,6 @@ def _is_valid_workflow_call_config(event_cfg: Any) -> bool:
             for inp_name, inp_spec in inputs.items():
                 if not _is_valid_workflow_call_id(inp_name):
                     return False
-                if inp_spec is None:
-                    continue
                 if type(inp_spec) is not dict:
                     return False
                 if not all(type(k) is str and k in _WORKFLOW_CALL_INPUT_KEYS for k in inp_spec):
@@ -312,8 +329,9 @@ def _is_valid_workflow_call_config(event_cfg: Any) -> bool:
                     return False
                 if "required" in inp_spec and type(inp_spec["required"]) is not bool:
                     return False
-                if "type" in inp_spec and (
-                    type(inp_spec["type"]) is not str
+                if (
+                    "type" not in inp_spec
+                    or type(inp_spec["type"]) is not str
                     or inp_spec["type"] not in _WORKFLOW_CALL_INPUT_TYPES
                 ):
                     return False
