@@ -113,6 +113,54 @@ def test_pine_v6_first_hint_screener_plots_and_invariants() -> None:
     assert "(not i_disarm_low_quality_alerts or reg_cooldown_ok)" in reg_src
 
 
+def _estimate_pine_plot_slots(src: str) -> int:
+    """Count TradingView Pine v6 runtime plot slots (calls + dynamic series colors)."""
+    slot_weights = {
+        "plot": 1,
+        "plotshape": 1,
+        "plotchar": 1,
+        "plotbar": 4,
+        "plotcandle": 4,
+        "bgcolor": 1,
+        "barcolor": 1,
+        "fill": 1,
+        "alertcondition": 1,
+    }
+    total = 0
+    for raw_line in src.splitlines():
+        code = raw_line.split("//", 1)[0].strip()
+        if not code:
+            continue
+        m = re.match(
+            r"^(plot|plotshape|plotchar|plotbar|plotcandle|bgcolor|barcolor|fill|alertcondition)\s*\(",
+            code,
+        )
+        if not m:
+            continue
+        fn = m.group(1)
+        total += slot_weights[fn]
+        if fn in {"plot", "plotshape", "plotchar", "plotbar", "plotcandle"}:
+            cm = re.search(r"\bcolor\s*=\s*([^,)]+(?:\([^)]*\))?)", code)
+            if cm:
+                c_expr = cm.group(1).strip()
+                if not c_expr.startswith("color.") or "?" in c_expr:
+                    total += 1
+    return total
+
+
+def test_pine_v6_plot_slot_budget_le_64() -> None:
+    """Every Pine v6 script stays within TradingView's hard 64-plot runtime limit."""
+    for p in sorted(PINE_DIR.glob("*.pine")):
+        src = p.read_text(encoding="utf-8")
+        slots = _estimate_pine_plot_slots(src)
+        assert slots <= 64, f"{p.name} exceeds TradingView 64-plot limit ({slots} > 64)"
+
+    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    assert _estimate_pine_plot_slots(omni_src) <= 64
+    for badge in ('"H"', '"PRE"', '"FH"', '"PK"'):
+        assert "label.new(bar_index, " in omni_src and badge in omni_src
+
+
 def test_pine_v6_zero_self_invention_upstream_entry_gates() -> None:
     """Strategies & Omni purge LOSSLESS_TIGHT_SCALP and gate entries on TV upstreams + dec_gate."""
     for p in sorted(PINE_DIR.glob("*.pine")):
