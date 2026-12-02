@@ -10,8 +10,9 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import urllib.error
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -4142,3 +4143,701 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
             res_wsl_ext_ag.stdout.strip()
             == "WSLEXT-ast-grep:scan --config sgconfig.yml --threads 2"
         )
+
+
+class _FakeOmniRouteHttpResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _FakeOmniRouteHttpResponse:
+        return self
+
+    def __exit__(self, *_args: Any) -> bool:
+        return False
+
+
+def _build_codex_pre_reset_payload() -> dict[str, Any]:
+    """Synthetic Codex snapshot mirroring long-horizon Pro active vs sooner-resetting alternates."""
+    return {
+        "ok": True,
+        "result": {
+            "codex": {
+                "activeAccountId": "codex-pro-late",
+                "accounts": [
+                    {
+                        "id": "codex-pro-late",
+                        "email": "pro.owner@example.com",
+                        "providerAccountId": "prov-pro",
+                    },
+                    {
+                        "id": "codex-soonest",
+                        "email": "soonest@example.com",
+                        "providerAccountId": "prov-soonest",
+                    },
+                    {
+                        "id": "codex-mid",
+                        "email": "mid@example.com",
+                        "providerAccountId": "prov-mid",
+                    },
+                ],
+                "systemDefault": {
+                    "hasAuth": True,
+                    "email": "sys.codex@example.com",
+                    "providerAccountId": "prov-sys",
+                },
+            },
+            "rateLimits": {
+                "codex": {
+                    "status": "ok",
+                    "planType": "pro",
+                    "weekly": {
+                        "usedPercent": 3,
+                        "resetsAt": 1796847457000,
+                        "resetDescription": "Wed 3:17 PM",
+                    },
+                    "rateLimitResetCredits": {
+                        "availableCount": 2,
+                        "totalEarnedCount": 0,
+                        "nextExpiresAt": 1797105956458,
+                    },
+                    "extraUsage": {
+                        "balance": 51059.83,
+                        "unit": "credits",
+                        "unlimited": False,
+                        "enabled": True,
+                        "disabledReason": None,
+                        "resetsAt": None,
+                    },
+                },
+                "inactiveCodexAccounts": [
+                    {
+                        "accountId": "codex-soonest",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "prolite",
+                            "weekly": {
+                                "usedPercent": 61,
+                                "resetsAt": 1796791538000,
+                                "resetDescription": "Tue 11:45 PM",
+                            },
+                            "rateLimitResetCredits": {
+                                "availableCount": 2,
+                                "totalEarnedCount": 0,
+                                "nextExpiresAt": 1797114153063,
+                            },
+                        },
+                    },
+                    {
+                        "accountId": "codex-mid",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "prolite",
+                            "weekly": {
+                                "usedPercent": 12,
+                                "resetsAt": 1796847243000,
+                                "resetDescription": "Wed 3:14 PM",
+                            },
+                            "rateLimitResetCredits": {
+                                "availableCount": 1,
+                                "totalEarnedCount": 0,
+                                "nextExpiresAt": 1798265508604,
+                            },
+                        },
+                    },
+                    {
+                        "accountId": "codex-system-default",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "free",
+                            "session": {
+                                "usedPercent": 9,
+                                "resetsAt": 1798687519000,
+                                "resetDescription": "Wed 10:25 PM",
+                            },
+                            "rateLimitResetCredits": {
+                                "availableCount": 2,
+                                "totalEarnedCount": 0,
+                                "credits": [
+                                    {"status": "available", "expiresAt": 1797113931825},
+                                    {"status": "available", "expiresAt": 1798264236803},
+                                ],
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    }
+
+
+def _build_claude_stale_and_exhausted_payload() -> dict[str, Any]:
+    """Synthetic Claude snapshot with healthy active, exhausted alternates, and stale tokens."""
+    return {
+        "ok": True,
+        "result": {
+            "claude": {
+                "activeAccountId": "claude-active-ok",
+                "accounts": [
+                    {
+                        "id": "claude-active-ok",
+                        "email": "active.claude@example.com",
+                        "organizationUuid": "org-active",
+                    },
+                    {
+                        "id": "claude-exhausted",
+                        "email": "exhausted.claude@example.com",
+                        "organizationUuid": "org-exhausted",
+                    },
+                    {
+                        "id": "ab4272d8-stale",
+                        "email": "stale.one@example.com",
+                        "organizationUuid": "org-stale-1",
+                    },
+                    {
+                        "id": "f178506a-stale",
+                        "email": "stale.two@example.com",
+                        "organizationUuid": "org-stale-2",
+                    },
+                ],
+                "systemDefaultEmail": "sys.claude@example.com",
+                "systemDefaultOrganizationUuid": "org-sys",
+            },
+            "rateLimits": {
+                "claude": {
+                    "status": "ok",
+                    "planType": "max_20x",
+                    "weekly": {
+                        "usedPercent": 28,
+                        "resetsAt": 1796785200187,
+                        "resetDescription": "Tue 10:00 PM",
+                    },
+                    "fableWeekly": {
+                        "usedPercent": 34,
+                        "resetsAt": 1796785200187,
+                        "resetDescription": "Tue 10:00 PM",
+                    },
+                    "extraUsage": None,
+                },
+                "inactiveClaudeAccounts": [
+                    {
+                        "accountId": "claude-exhausted",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "max_20x",
+                            "weekly": {
+                                "usedPercent": 100,
+                                "resetsAt": 1796630399512,
+                                "resetDescription": "Mon 2:59 AM",
+                            },
+                            "extraUsage": {
+                                "balance": None,
+                                "unit": "currency",
+                                "currencyCode": "USD",
+                                "enabled": False,
+                                "disabledReason": "out_of_credits",
+                                "spent": 0,
+                                "spendLimit": 700,
+                                "spentPercent": 0,
+                            },
+                        },
+                    },
+                    {
+                        "accountId": "ab4272d8-stale",
+                        "rateLimits": {
+                            "status": "error",
+                            "usageMetadata": {"failureKind": "stale-token"},
+                        },
+                    },
+                    {
+                        "accountId": "f178506a-stale",
+                        "rateLimits": {
+                            "status": "error",
+                            "usageMetadata": {"failureKind": "stale-token"},
+                        },
+                    },
+                    {
+                        "accountId": "claude-system-default",
+                        "rateLimits": {
+                            "status": "ok",
+                            "planType": "max_20x",
+                            "weekly": {
+                                "usedPercent": 90,
+                                "resetsAt": 1796738399714,
+                                "resetDescription": "Tue 8:59 AM",
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    }
+
+
+def test_pre_reset_drain_rotates_to_soonest_resetting_healthy_account() -> None:
+    from scripts import orca_account_failover as failover
+
+    payload = _build_codex_pre_reset_payload()
+    assert failover.DEFAULT_THRESHOLD_PCT == 82.0
+    assert failover.DEFAULT_STRATEGY == "pre-reset-drain"
+
+    decision = failover.evaluate_agent_failover(payload, "codex")
+    assert decision["strategy"] == "pre-reset-drain"
+    assert decision["threshold_pct"] == 82.0
+    assert decision["needs_switch"] is True
+    assert decision["switch_reason"] == "pre_reset_drain"
+    assert decision["recommended_target"] == "codex-soonest"
+    assert decision["healthy_alternates_count"] == 3
+    assert decision["pinned_worker_warning"]["may_have_pinned_workers"] is True
+    assert decision["pinned_worker_warning"]["previous_account_id"] == "codex-pro-late"
+    assert decision["pinned_worker_warning"]["target_account_id"] == "codex-soonest"
+    assert decision["pinned_worker_warning"]["applied"] is False
+
+    # Under lowest-usage, healthy active 3% account is kept without pre-reset churn.
+    lowest_keep = failover.evaluate_agent_failover(payload, "codex", strategy="lowest-usage")
+    assert lowest_keep["strategy"] == "lowest-usage"
+    assert lowest_keep["needs_switch"] is False
+    assert lowest_keep["switch_reason"] is None
+    assert lowest_keep["recommended_target"] is None
+    assert lowest_keep["pinned_worker_warning"]["may_have_pinned_workers"] is False
+
+    # When active crosses the 82% watermark, pre-reset-drain vs lowest-usage pick differently.
+    payload_high = json.loads(json.dumps(payload))
+    payload_high["result"]["rateLimits"]["codex"]["weekly"]["usedPercent"] = 82.0
+    dec_pre_reset = failover.evaluate_agent_failover(
+        payload_high, "codex", strategy="pre-reset-drain"
+    )
+    assert dec_pre_reset["needs_switch"] is True
+    assert dec_pre_reset["switch_reason"] == "watermark_threshold"
+    assert dec_pre_reset["recommended_target"] == "codex-soonest"
+
+    dec_lowest = failover.evaluate_agent_failover(payload_high, "codex", strategy="lowest-usage")
+    assert dec_lowest["needs_switch"] is True
+    assert dec_lowest["switch_reason"] == "watermark_threshold"
+    assert dec_lowest["recommended_target"] == "codex-mid"
+
+
+def test_pre_reset_drain_null_resets_at_and_deterministic_tie_breaking() -> None:
+    from scripts import orca_account_failover as failover
+
+    payload = {
+        "ok": True,
+        "result": {
+            "claude": {
+                "activeAccountId": "acc-over",
+                "accounts": [
+                    {"id": "acc-over", "email": "over@example.com", "organizationUuid": "o0"},
+                    {"id": "acc-no-reset", "email": "nr@example.com", "organizationUuid": "o1"},
+                    {"id": "acc-tie-b", "email": "tb@example.com", "organizationUuid": "o2"},
+                    {"id": "acc-tie-a", "email": "ta@example.com", "organizationUuid": "o3"},
+                    {"id": "acc-iso-soon", "email": "iso@example.com", "organizationUuid": "o4"},
+                ],
+            },
+            "rateLimits": {
+                "claude": {"status": "ok", "weekly": {"usedPercent": 85}},
+                "inactiveClaudeAccounts": [
+                    {
+                        "accountId": "acc-no-reset",
+                        "rateLimits": {"status": "ok", "weekly": {"usedPercent": 1}},
+                    },
+                    {
+                        "accountId": "acc-tie-b",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 20, "resetsAt": 1796800000000},
+                        },
+                    },
+                    {
+                        "accountId": "acc-tie-a",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {"usedPercent": 20, "resetsAt": 1796800000000},
+                        },
+                    },
+                    {
+                        "accountId": "acc-iso-soon",
+                        "rateLimits": {
+                            "status": "ok",
+                            "weekly": {
+                                "usedPercent": 70,
+                                "resetsAt": "2026-12-08T12:00:00Z",
+                            },
+                        },
+                    },
+                ],
+            },
+        },
+    }
+    dec = failover.evaluate_agent_failover(payload, "claude", strategy="pre-reset-drain")
+    assert dec["recommended_target"] == "acc-iso-soon"
+
+    # Removing acc-iso-soon breaks the identical resetsAt & usage tie cleanly to acc-tie-a.
+    payload["result"]["claude"]["accounts"] = [
+        acc for acc in payload["result"]["claude"]["accounts"] if acc["id"] != "acc-iso-soon"
+    ]
+    dec_tie = failover.evaluate_agent_failover(payload, "claude", strategy="pre-reset-drain")
+    assert dec_tie["recommended_target"] == "acc-tie-a"
+
+    # Removing both known-reset accounts falls back cleanly to unknown resetsAt (acc-no-reset).
+    payload["result"]["claude"]["accounts"] = [
+        acc
+        for acc in payload["result"]["claude"]["accounts"]
+        if acc["id"] not in {"acc-tie-a", "acc-tie-b"}
+    ]
+    dec_unknown = failover.evaluate_agent_failover(payload, "claude", strategy="pre-reset-drain")
+    assert dec_unknown["recommended_target"] == "acc-no-reset"
+
+
+def test_watermark_threshold_override_and_fail_closed_validation() -> None:
+    from scripts import orca_account_failover as failover
+
+    payload = _build_claude_stale_and_exhausted_payload()
+    payload["result"]["rateLimits"]["claude"]["weekly"]["usedPercent"] = 81.9
+
+    dec_below = failover.evaluate_agent_failover(payload, "claude")
+    assert dec_below["needs_switch"] is False
+    assert dec_below["healthy_alternates_count"] == 0
+
+    payload["result"]["rateLimits"]["claude"]["weekly"]["usedPercent"] = 82.0
+    dec_at = failover.evaluate_agent_failover(payload, "claude")
+    assert dec_at["needs_switch"] is True
+    assert dec_at["switch_reason"] == "watermark_threshold"
+    assert dec_at["recommended_target"] is None
+
+    payload["result"]["rateLimits"]["claude"]["weekly"]["usedPercent"] = 85.0
+    dec_override = failover.evaluate_agent_failover(payload, "claude", threshold_pct=90.0)
+    assert dec_override["needs_switch"] is False
+    assert dec_override["threshold_pct"] == 90.0
+
+    with pytest.raises(ValueError, match="Unsupported failover strategy"):
+        failover.evaluate_agent_failover(payload, "claude", strategy="random-guess")
+    for bad_thresh in (0.0, -10.0, 100.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="threshold_pct"):
+            failover.evaluate_agent_failover(payload, "claude", threshold_pct=bad_thresh)
+
+
+def test_stale_token_reset_credits_extra_usage_and_pinned_worker_telemetry() -> None:
+    from scripts import orca_account_failover as failover
+
+    claude_payload = _build_claude_stale_and_exhausted_payload()
+    claude_dec = failover.evaluate_agent_failover(claude_payload, "claude")
+    assert claude_dec["needs_switch"] is False
+    assert claude_dec["stale_accounts_count"] == 2
+    assert {s["account_id"] for s in claude_dec["stale_accounts"]} == {
+        "ab4272d8-stale",
+        "f178506a-stale",
+    }
+    assert all(s["failure_kind"] == "stale-token" for s in claude_dec["stale_accounts"])
+    assert claude_dec["extra_usage_summary"]["enabled_accounts_count"] == 0
+    assert claude_dec["extra_usage_summary"]["accounts_reporting"] == 1
+    assert claude_dec["extra_usage_summary"]["by_account"][0]["disabled_reason"] == "out_of_credits"
+    assert claude_dec["extra_usage_summary"]["by_account"][0]["spend_limit"] == 700.0
+
+    active_stale_payload = json.loads(json.dumps(claude_payload))
+    active_stale_payload["result"]["rateLimits"]["claude"] = {
+        "status": "error",
+        "usageMetadata": {"failureKind": "stale-token"},
+    }
+    active_stale_payload["result"]["rateLimits"]["inactiveClaudeAccounts"][3]["rateLimits"][
+        "weekly"
+    ]["usedPercent"] = 25
+    dec_stale_active = failover.evaluate_agent_failover(active_stale_payload, "claude")
+    assert dec_stale_active["needs_switch"] is True
+    assert dec_stale_active["switch_reason"] == "stale_token"
+    assert dec_stale_active["recommended_target"] == "system"
+    assert dec_stale_active["stale_accounts_count"] == 3
+
+    codex_payload = _build_codex_pre_reset_payload()
+    codex_dec = failover.evaluate_agent_failover(codex_payload, "codex")
+    credits_summary = codex_dec["reset_credits_summary"]
+    assert credits_summary["total_available_count"] == 7
+    assert credits_summary["accounts_with_credits"] == 4
+    assert credits_summary["next_expires_at_ms"] == 1797105956458
+    assert credits_summary["next_expires_at_utc"] is not None
+    extra_summary = codex_dec["extra_usage_summary"]
+    assert extra_summary["enabled_accounts_count"] == 1
+    assert extra_summary["by_account"][0]["balance"] == pytest.approx(51059.83)
+    assert extra_summary["by_account"][0]["unit"] == "credits"
+
+
+def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playground_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    def _forbid_urlopen(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("urlopen must not be invoked for non-loopback host")
+
+    monkeypatch.setattr(failover.urllib.request, "urlopen", _forbid_urlopen)
+    refused = failover.probe_omniroute_health("https://remote.example:20128")
+    assert refused["reachable"] is False
+    assert refused["healthy"] is False
+    assert refused["error"] == "non_loopback_base_url_refused"
+    assert refused["provider_model_counts"] == {}
+    assert refused["banked_anthropic_ready"] is False
+    assert refused["banked_openai_ready"] is False
+    assert refused["sota_combos_present"] == []
+    assert refused["playground_only"] is False
+
+    oauth_only_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "auto/pro-coding", "owned_by": "combo"},
+                {"id": "auto/best-reasoning", "owned_by": "combo"},
+                {"id": "auto/best-free", "owned_by": "combo"},
+                {"id": "cx/gpt-6.2-astra", "owned_by": "codex"},
+                {"id": "agy/gemini-4-neon-xhigh", "owned_by": "agy"},
+                {"id": "aihorde/2DN", "owned_by": "aihorde"},
+                {"id": "ddgw/gpt-5.4-mini", "owned_by": "duckduckgo-web"},
+                {"id": "cfp/moonshotai/kimi-k2.7-code", "owned_by": "cloudflare-playground"},
+            ],
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        failover.urllib.request,
+        "urlopen",
+        lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(oauth_only_body, status=200),
+    )
+    res_oauth = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    assert res_oauth["reachable"] is True
+    assert res_oauth["healthy"] is True
+    assert res_oauth["provider_model_counts"] == {
+        "agy": 1,
+        "aihorde": 1,
+        "cloudflare-playground": 1,
+        "codex": 1,
+        "combo": 4,
+        "duckduckgo-web": 1,
+    }
+    assert res_oauth["banked_anthropic_ready"] is False
+    assert res_oauth["banked_openai_ready"] is False
+    assert res_oauth["sota_combos_present"] == [
+        "auto/best-coding",
+        "auto/best-reasoning",
+        "auto/pro-coding",
+    ]
+    assert res_oauth["playground_only"] is False
+    assert any("banked_anthropic_provider_not_loaded" in w for w in res_oauth["warnings"])
+    assert any("banked_openai_provider_not_loaded" in w for w in res_oauth["warnings"])
+    assert any("noesis_cache_sticky_combos_not_configured" in w for w in res_oauth["warnings"])
+
+    full_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-coding", "owned_by": "combo"},
+                {"id": "noesis/coding-sota", "owned_by": "combo"},
+                {"id": "noesis/anthropic-cached-1h", "owned_by": "combo"},
+                {"id": "noesis/openai-cached-24h", "owned_by": "combo"},
+                {"id": "noesis/cross-family-eval", "owned_by": "combo"},
+                {"id": "anthropic/claude-fable-5-2", "owned_by": "anthropic"},
+                {"id": "openai/gpt-6.2-astra", "owned_by": "openai"},
+            ],
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        failover.urllib.request,
+        "urlopen",
+        lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(full_body, status=200),
+    )
+    res_full = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    assert res_full["healthy"] is True
+    assert res_full["banked_anthropic_ready"] is True
+    assert res_full["banked_openai_ready"] is True
+    assert res_full["sota_combos_present"] == [
+        "auto/best-coding",
+        "noesis/anthropic-cached-1h",
+        "noesis/coding-sota",
+        "noesis/cross-family-eval",
+        "noesis/openai-cached-24h",
+    ]
+    assert res_full["noesis_combos_present"] == [
+        "noesis/anthropic-cached-1h",
+        "noesis/coding-sota",
+        "noesis/cross-family-eval",
+        "noesis/openai-cached-24h",
+    ]
+    assert res_full["warnings"] == []
+
+    playground_only_body = json.dumps(
+        {
+            "object": "list",
+            "data": [
+                {"id": "auto/best-free", "owned_by": "combo"},
+                {"id": "aihorde/2DN", "owned_by": "aihorde"},
+                {"id": "ddgw/gpt-5.4-mini", "owned_by": "duckduckgo-web"},
+                {"id": "cfp/zai-org/glm-5.2", "owned_by": "cloudflare-playground"},
+            ],
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        failover.urllib.request,
+        "urlopen",
+        lambda _req, timeout=3.0: _FakeOmniRouteHttpResponse(playground_only_body, status=200),
+    )
+    res_pg = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    assert res_pg["reachable"] is True
+    assert res_pg["playground_only"] is True
+    assert res_pg["healthy"] is False
+    assert any("only_free_playground_providers_remaining" in w for w in res_pg["warnings"])
+
+    fake_secret = "-".join(["sk", "synthetic", "REDACTED987654321"])
+
+    def _err_urlopen(_req: Any, timeout: float = 3.0) -> Any:
+        raise urllib.error.URLError(f"refused with {fake_secret}")
+
+    monkeypatch.setattr(failover.urllib.request, "urlopen", _err_urlopen)
+    res_err = failover.probe_omniroute_health("http://127.0.0.1:20128")
+    assert res_err["reachable"] is False
+    assert res_err["error"] is not None
+    assert fake_secret not in res_err["error"]
+    assert "[REDACTED]" in res_err["error"]
+
+
+def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed() -> None:
+    from scripts import orca_account_failover as failover
+
+    expected_primary = {
+        "trading-engine": "noesis/coding-sota",
+        "backtest-falsification": "noesis/openai-cached-24h",
+        "live-protection": "noesis/anthropic-cached-1h",
+        "adr-architecture": "noesis/anthropic-cached-1h",
+        "cross-family-eval": "noesis/cross-family-eval",
+        "routine-eval": "noesis/coding-sota",
+    }
+    forbidden_playground = {"aihorde", "duckduckgo-web", "cloudflare-playground"}
+
+    for tier, expected_combo in expected_primary.items():
+        policy = failover.select_sota_route_for_task_tier(tier)
+        assert policy["tier"] == tier
+        assert policy["primary_route"] == expected_combo
+        assert policy["omniroute_combo"] == expected_combo
+        assert policy["sticky_session_header"] == "X-Session-Id"
+        assert policy["routing_mode"] == "fill-first"
+        assert policy["allow_playground_fallback"] is False
+        assert forbidden_playground.issubset(set(policy["forbidden_providers"]))
+        all_routes = [
+            policy["primary_route"],
+            policy["omniroute_combo"],
+            *policy["cache_sticky_combos"],
+            *policy["fallback_routes"],
+        ]
+        for route in all_routes:
+            assert all(pg not in route for pg in forbidden_playground)
+
+    copy_a = failover.select_sota_route_for_task_tier("  Trading-Engine  ")
+    copy_a["fallback_routes"].append("mutated")
+    copy_b = failover.select_sota_route_for_task_tier("trading-engine")
+    assert "mutated" not in copy_b["fallback_routes"]
+
+    for bad_tier in ("", "   ", "free-playground", "unknown-tier", "aihorde"):
+        with pytest.raises(ValueError):
+            failover.select_sota_route_for_task_tier(bad_tier)
+    with pytest.raises(ValueError):
+        failover.select_sota_route_for_task_tier(cast(Any, None))
+
+
+def test_cli_pre_reset_apply_and_human_summary_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import orca_account_failover as failover
+
+    combined_payload = _build_claude_stale_and_exhausted_payload()
+    codex_part = _build_codex_pre_reset_payload()["result"]
+    combined_payload["result"]["codex"] = codex_part["codex"]
+    combined_payload["result"]["rateLimits"]["codex"] = codex_part["rateLimits"]["codex"]
+    combined_payload["result"]["rateLimits"]["inactiveCodexAccounts"] = codex_part["rateLimits"][
+        "inactiveCodexAccounts"
+    ]
+
+    orca_calls: list[list[str]] = []
+
+    def _fake_orca(args: list[str]) -> dict[str, Any]:
+        orca_calls.append(list(args))
+        if args == ["account", "list"]:
+            return combined_payload
+        if args[:2] == ["account", "select"]:
+            return {"ok": True}
+        raise AssertionError(f"Unexpected orca args: {args}")
+
+    monkeypatch.setattr(failover, "_run_orca_json", _fake_orca)
+    monkeypatch.setattr(
+        failover,
+        "probe_omniroute_health",
+        lambda _url: {
+            "base_url": "http://127.0.0.1:20128",
+            "reachable": True,
+            "healthy": True,
+            "total_models": 595,
+            "combo_count": 41,
+            "combos": ["auto/best-coding", "auto/pro-coding"],
+            "default_coding_combo_available": True,
+            "provider_model_counts": {"codex": 128, "combo": 41},
+            "banked_anthropic_ready": False,
+            "banked_openai_ready": False,
+            "sota_combos_present": ["auto/best-coding", "auto/pro-coding"],
+            "noesis_combos_present": [],
+            "playground_only": False,
+            "warnings": ["banked_anthropic_provider_not_loaded: missing"],
+            "latency_ms": 3.1,
+            "error": None,
+        },
+    )
+
+    manifest_out = tmp_path / "failover_report.json"
+    rc = failover.main(
+        [
+            "--agent",
+            "all",
+            "--apply",
+            "--manifest",
+            str(manifest_out),
+        ]
+    )
+    assert rc == 0
+    assert ["account", "select", "--agent", "codex", "--account", "codex-soonest"] in orca_calls
+    out = capsys.readouterr().out
+    assert "strategy=pre-reset-drain" in out
+    assert "[stale-token] claude:" in out
+    assert "ab4272d8-stale" in out
+    assert "f178506a-stale" in out
+    assert "[pinned-workers-warning] codex:" in out
+    assert "applied=True" in out
+    assert "banked_anthropic=False" in out
+    assert "[omniroute-warning] banked_anthropic_provider_not_loaded: missing" in out
+
+    written = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert written["threshold_pct"] == 82.0
+    assert written["strategy"] == "pre-reset-drain"
+    assert len(written["stale_accounts"]) == 2
+    assert written["reset_credits_total_available"] == 7
+    assert written["pinned_workers_affected_agents"] == ["codex"]
+    assert written["agents"]["codex"]["switched"] is True
+    assert written["agents"]["codex"]["pinned_worker_warning"]["applied"] is True
+    assert written["agents"]["claude"]["switched"] is False
+
+    orca_calls.clear()
+    rc_json = failover.main(
+        [
+            "--agent",
+            "codex",
+            "--strategy",
+            "lowest-usage",
+            "--no-omniroute",
+            "--json",
+            "--manifest",
+            "",
+        ]
+    )
+    assert rc_json == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["strategy"] == "lowest-usage"
+    assert parsed["agents"]["codex"]["needs_switch"] is False
+    assert parsed["pinned_workers_affected_agents"] == []
