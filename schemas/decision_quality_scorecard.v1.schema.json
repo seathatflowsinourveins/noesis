@@ -1,0 +1,669 @@
+{
+  "$defs": {
+    "EB": {
+      "additionalProperties": false,
+      "properties": {
+        "alpha": {
+          "title": "Alpha",
+          "type": "number"
+        },
+        "beta": {
+          "title": "Beta",
+          "type": "number"
+        },
+        "fallback": {
+          "enum": [
+            "NONE",
+            "NONPOSITIVE_VHM",
+            "MLE_DID_NOT_CONVERGE"
+          ],
+          "title": "Fallback",
+          "type": "string"
+        },
+        "k_bs": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "K Bs"
+        },
+        "posterior_hit_rate": {
+          "title": "Posterior Hit Rate",
+          "type": "number"
+        },
+        "vhm": {
+          "title": "Vhm",
+          "type": "number"
+        }
+      },
+      "required": [
+        "alpha",
+        "beta",
+        "fallback",
+        "k_bs",
+        "posterior_hit_rate",
+        "vhm"
+      ],
+      "title": "EB",
+      "type": "object"
+    },
+    "Falsification": {
+      "additionalProperties": false,
+      "properties": {
+        "cost_mult": {
+          "enum": [
+            1,
+            2
+          ],
+          "title": "Cost Mult",
+          "type": "integer"
+        },
+        "cpcv_min_samples": {
+          "const": 48,
+          "title": "Cpcv Min Samples",
+          "type": "integer"
+        },
+        "cpcv_oos_paths": {
+          "title": "Cpcv Oos Paths",
+          "type": "integer"
+        },
+        "cpcv_splits": {
+          "title": "Cpcv Splits",
+          "type": "integer"
+        },
+        "gates": {
+          "$ref": "#/$defs/Gates"
+        },
+        "n_trials_total": {
+          "minimum": 1,
+          "title": "N Trials Total",
+          "type": "integer"
+        },
+        "promoted": {
+          "title": "Promoted",
+          "type": "boolean"
+        },
+        "round_trip_cost_bps": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Round Trip Cost Bps",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cost_mult",
+        "cpcv_min_samples",
+        "cpcv_oos_paths",
+        "cpcv_splits",
+        "gates",
+        "n_trials_total",
+        "promoted",
+        "round_trip_cost_bps"
+      ],
+      "title": "Falsification",
+      "type": "object"
+    },
+    "Gates": {
+      "additionalProperties": false,
+      "properties": {
+        "cpcv_oos_positive": {
+          "title": "Cpcv Oos Positive",
+          "type": "boolean"
+        },
+        "dsr_pbo_credible": {
+          "title": "Dsr Pbo Credible",
+          "type": "boolean"
+        },
+        "hac_t_stat_significant": {
+          "title": "Hac T Stat Significant",
+          "type": "boolean"
+        },
+        "hansen_spa_significant": {
+          "title": "Hansen Spa Significant",
+          "type": "boolean"
+        },
+        "hftbacktest_l1_markout": {
+          "title": "Hftbacktest L1 Markout",
+          "type": "boolean"
+        },
+        "return_positive": {
+          "title": "Return Positive",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cpcv_oos_positive",
+        "dsr_pbo_credible",
+        "hac_t_stat_significant",
+        "hansen_spa_significant",
+        "hftbacktest_l1_markout",
+        "return_positive"
+      ],
+      "title": "Gates",
+      "type": "object"
+    },
+    "L1": {
+      "additionalProperties": false,
+      "properties": {
+        "markout_bps": {
+          "title": "Markout Bps",
+          "type": "number"
+        },
+        "orders_evaluated": {
+          "exclusiveMinimum": 0,
+          "title": "Orders Evaluated",
+          "type": "integer"
+        },
+        "partial_fills": {
+          "minimum": 0,
+          "title": "Partial Fills",
+          "type": "integer"
+        },
+        "passive_fills": {
+          "minimum": 0,
+          "title": "Passive Fills",
+          "type": "integer"
+        },
+        "passive_orders_submitted": {
+          "minimum": 0,
+          "title": "Passive Orders Submitted",
+          "type": "integer"
+        },
+        "queue_model": {
+          "const": "RiskAdverseQueueModel",
+          "default": "RiskAdverseQueueModel",
+          "title": "Queue Model",
+          "type": "string"
+        },
+        "side": {
+          "enum": [
+            "BUY",
+            "SELL"
+          ],
+          "title": "Side",
+          "type": "string"
+        }
+      },
+      "required": [
+        "markout_bps",
+        "orders_evaluated",
+        "partial_fills",
+        "passive_fills",
+        "passive_orders_submitted",
+        "queue_model",
+        "side"
+      ],
+      "title": "L1",
+      "type": "object"
+    },
+    "Metrics": {
+      "additionalProperties": false,
+      "properties": {
+        "adverse_cut_savings_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Adverse Cut Savings Bps"
+        },
+        "control_mean_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Control Mean Bps 2X"
+        },
+        "disarm_precision": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Disarm Precision"
+        },
+        "edge_vs_control_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Edge Vs Control Bps 2X"
+        },
+        "edge_vs_control_hac_t": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Edge Vs Control Hac T"
+        },
+        "fast_sell_precision": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fast Sell Precision"
+        },
+        "fast_sell_recall": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Fast Sell Recall"
+        },
+        "gain_protect_capture_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Gain Protect Capture Bps"
+        },
+        "gain_protect_trigger_rate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Gain Protect Trigger Rate"
+        },
+        "lead_time_p05_bars": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Lead Time P05 Bars"
+        },
+        "lead_time_p50_bars": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Lead Time P50 Bars"
+        },
+        "mae_adverse_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mae Adverse Ratio"
+        },
+        "mfe_capture_ratio": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mfe Capture Ratio"
+        },
+        "status": {
+          "enum": [
+            "CALIBRATED",
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "stop_first_rate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Stop First Rate"
+        },
+        "trigger_precision": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Trigger Precision"
+        }
+      },
+      "required": [
+        "adverse_cut_savings_bps",
+        "control_mean_bps_2x",
+        "disarm_precision",
+        "edge_vs_control_bps_2x",
+        "edge_vs_control_hac_t",
+        "fast_sell_precision",
+        "fast_sell_recall",
+        "gain_protect_capture_bps",
+        "gain_protect_trigger_rate",
+        "lead_time_p05_bars",
+        "lead_time_p50_bars",
+        "mae_adverse_ratio",
+        "mfe_capture_ratio",
+        "status",
+        "stop_first_rate",
+        "trigger_precision"
+      ],
+      "title": "Metrics",
+      "type": "object"
+    },
+    "PilotContract": {
+      "additionalProperties": false,
+      "properties": {
+        "installed_nautilus": {
+          "const": "2.0.0rc9",
+          "title": "Installed Nautilus",
+          "type": "string"
+        },
+        "live_activation_evidence": {
+          "const": false,
+          "default": false,
+          "title": "Live Activation Evidence",
+          "type": "boolean"
+        },
+        "schema_version": {
+          "const": "tier0.node-pilot-receipt.v1",
+          "default": "tier0.node-pilot-receipt.v1",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "status": {
+          "const": "SCHEMA_ONLY_NO_FIT_RECEIPT",
+          "default": "SCHEMA_ONLY_NO_FIT_RECEIPT",
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "installed_nautilus",
+        "live_activation_evidence",
+        "schema_version",
+        "status"
+      ],
+      "title": "PilotContract",
+      "type": "object"
+    },
+    "Shadow": {
+      "additionalProperties": false,
+      "properties": {
+        "harmful_shift_detected": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Harmful Shift Detected"
+        },
+        "mode": {
+          "const": "SHADOW_ONLY",
+          "default": "SHADOW_ONLY",
+          "title": "Mode",
+          "type": "string"
+        },
+        "online_lcb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Online Lcb"
+        },
+        "reference_ucb": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference Ucb"
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold"
+        }
+      },
+      "required": [
+        "harmful_shift_detected",
+        "mode",
+        "online_lcb",
+        "reference_ucb",
+        "threshold"
+      ],
+      "title": "Shadow",
+      "type": "object"
+    },
+    "Slice": {
+      "additionalProperties": false,
+      "properties": {
+        "direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "empirical_bayes": {
+          "$ref": "#/$defs/EB"
+        },
+        "falsification": {
+          "items": {
+            "$ref": "#/$defs/Falsification"
+          },
+          "title": "Falsification",
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "IGNITION",
+            "REVERSAL",
+            "REENTRY"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "l1": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/L1"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "liq_cohort": {
+          "title": "Liq Cohort",
+          "type": "string"
+        },
+        "metrics": {
+          "$ref": "#/$defs/Metrics"
+        },
+        "risk_monitoring": {
+          "$ref": "#/$defs/Shadow"
+        },
+        "samples": {
+          "title": "Samples",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "symbol": {
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "direction",
+        "empirical_bayes",
+        "falsification",
+        "kind",
+        "l1",
+        "liq_cohort",
+        "metrics",
+        "risk_monitoring",
+        "samples",
+        "session",
+        "symbol"
+      ],
+      "title": "Slice",
+      "type": "object"
+    }
+  },
+  "$id": "https://noesis.invalid/schemas/decision_quality_scorecard.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "broker_calls": {
+      "const": 0,
+      "default": 0,
+      "title": "Broker Calls",
+      "type": "integer"
+    },
+    "fit_cutoff_ns": {
+      "const": 1790899200000000000,
+      "default": 1790899200000000000,
+      "title": "Fit Cutoff Ns",
+      "type": "integer"
+    },
+    "holdout_outcome_reads": {
+      "const": 0,
+      "default": 0,
+      "title": "Holdout Outcome Reads",
+      "type": "integer"
+    },
+    "nautilus_pilot": {
+      "$ref": "#/$defs/PilotContract"
+    },
+    "promotion_eligible": {
+      "const": false,
+      "default": false,
+      "title": "Promotion Eligible",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "tier0.decision-quality-scorecard.v1",
+      "default": "tier0.decision-quality-scorecard.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "slices": {
+      "items": {
+        "$ref": "#/$defs/Slice"
+      },
+      "title": "Slices",
+      "type": "array"
+    },
+    "source": {
+      "enum": [
+        "TABLE2",
+        "SYNTHETIC"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "wall_date": {
+      "const": "2026-10-15",
+      "default": "2026-10-15",
+      "title": "Wall Date",
+      "type": "string"
+    },
+    "window": {
+      "const": "FIT",
+      "default": "FIT",
+      "title": "Window",
+      "type": "string"
+    }
+  },
+  "required": [
+    "broker_calls",
+    "fit_cutoff_ns",
+    "holdout_outcome_reads",
+    "nautilus_pilot",
+    "promotion_eligible",
+    "schema_version",
+    "slices",
+    "source",
+    "wall_date",
+    "window"
+  ],
+  "title": "Scorecard",
+  "type": "object"
+}

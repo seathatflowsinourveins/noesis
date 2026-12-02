@@ -1,0 +1,355 @@
+{
+  "$defs": {
+    "CalibrationMetadata": {
+      "additionalProperties": false,
+      "properties": {
+        "fast_sell_trend_change_threshold": {
+          "$ref": "#/$defs/FastSell"
+        },
+        "gain_protect_arm_r": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Gain Protect Arm R",
+          "type": "string"
+        },
+        "gain_protect_lock_floor_r": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Gain Protect Lock Floor R",
+          "type": "string"
+        },
+        "min_trailing_pct": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Min Trailing Pct",
+          "type": "string"
+        },
+        "outside_hours_extended_hours": {
+          "title": "Outside Hours Extended Hours",
+          "type": "boolean"
+        },
+        "outside_hours_max_spread_bps": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Outside Hours Max Spread Bps",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fast_sell_trend_change_threshold",
+        "gain_protect_arm_r",
+        "gain_protect_lock_floor_r",
+        "min_trailing_pct",
+        "outside_hours_extended_hours",
+        "outside_hours_max_spread_bps"
+      ],
+      "title": "CalibrationMetadata",
+      "type": "object"
+    },
+    "FastSell": {
+      "additionalProperties": false,
+      "properties": {
+        "adverse_cut_r": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Adverse Cut R",
+          "type": "string"
+        },
+        "ema_vwap_break_bars": {
+          "maximum": 60,
+          "minimum": 1,
+          "title": "Ema Vwap Break Bars",
+          "type": "integer"
+        },
+        "trigger_r": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Trigger R",
+          "type": "string"
+        }
+      },
+      "required": [
+        "adverse_cut_r",
+        "ema_vwap_break_bars",
+        "trigger_r"
+      ],
+      "title": "FastSell",
+      "type": "object"
+    },
+    "Preset": {
+      "additionalProperties": false,
+      "properties": {
+        "calibration_metadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalibrationMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "last_evidence_ns": {
+          "title": "Last Evidence Ns",
+          "type": "integer"
+        },
+        "liq_cohort": {
+          "title": "Liq Cohort",
+          "type": "string"
+        },
+        "natr_bucket": {
+          "enum": [
+            "LOW",
+            "MEDIUM",
+            "HIGH"
+          ],
+          "title": "Natr Bucket",
+          "type": "string"
+        },
+        "promotion_eligible": {
+          "const": false,
+          "default": false,
+          "title": "Promotion Eligible",
+          "type": "boolean"
+        },
+        "samples": {
+          "minimum": 1,
+          "title": "Samples",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "stage_kwargs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StageKwargs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "CALIBRATED_SHADOW",
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "symbol": {
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "calibration_metadata",
+        "direction",
+        "last_evidence_ns",
+        "liq_cohort",
+        "natr_bucket",
+        "promotion_eligible",
+        "samples",
+        "session",
+        "stage_kwargs",
+        "status",
+        "symbol"
+      ],
+      "title": "Preset",
+      "type": "object"
+    },
+    "StageKwargs": {
+      "additionalProperties": false,
+      "properties": {
+        "live_intake": {
+          "const": false,
+          "default": false,
+          "title": "Live Intake",
+          "type": "boolean"
+        },
+        "preset": {
+          "$ref": "#/$defs/StagePreset"
+        }
+      },
+      "required": [
+        "live_intake",
+        "preset"
+      ],
+      "title": "StageKwargs",
+      "type": "object"
+    },
+    "StagePreset": {
+      "additionalProperties": false,
+      "properties": {
+        "auto_reentry": {
+          "const": false,
+          "default": false,
+          "title": "Auto Reentry",
+          "type": "boolean"
+        },
+        "auto_reverse": {
+          "const": false,
+          "default": false,
+          "title": "Auto Reverse",
+          "type": "boolean"
+        },
+        "entry_price": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Entry Price",
+          "type": "string"
+        },
+        "limit_collar_bps": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Limit Collar Bps",
+          "type": "string"
+        },
+        "natr_pct": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Natr Pct",
+          "type": "string"
+        },
+        "order_type": {
+          "enum": [
+            "STOP_MARKET",
+            "STOP_LIMIT"
+          ],
+          "title": "Order Type",
+          "type": "string"
+        },
+        "qty": {
+          "const": 1,
+          "default": 1,
+          "title": "Qty",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "side": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Side",
+          "type": "string"
+        },
+        "spread_bps": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Spread Bps",
+          "type": "string"
+        },
+        "symbol": {
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "auto_reentry",
+        "auto_reverse",
+        "entry_price",
+        "limit_collar_bps",
+        "natr_pct",
+        "order_type",
+        "qty",
+        "session",
+        "side",
+        "spread_bps",
+        "symbol"
+      ],
+      "title": "StagePreset",
+      "type": "object"
+    }
+  },
+  "$id": "https://noesis.invalid/schemas/lossless_24x5_preset_calibration.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "broker_calls": {
+      "const": 0,
+      "default": 0,
+      "title": "Broker Calls",
+      "type": "integer"
+    },
+    "fit_cutoff_ns": {
+      "const": 1790899200000000000,
+      "default": 1790899200000000000,
+      "title": "Fit Cutoff Ns",
+      "type": "integer"
+    },
+    "holdout_outcome_reads": {
+      "const": 0,
+      "default": 0,
+      "title": "Holdout Outcome Reads",
+      "type": "integer"
+    },
+    "presets": {
+      "items": {
+        "$ref": "#/$defs/Preset"
+      },
+      "title": "Presets",
+      "type": "array"
+    },
+    "promotion_eligible": {
+      "const": false,
+      "default": false,
+      "title": "Promotion Eligible",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "tier0.lossless-24x5-preset-calibration.v1",
+      "default": "tier0.lossless-24x5-preset-calibration.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "source": {
+      "enum": [
+        "TABLE2",
+        "SYNTHETIC"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "wall_date": {
+      "const": "2026-10-15",
+      "default": "2026-10-15",
+      "title": "Wall Date",
+      "type": "string"
+    },
+    "window": {
+      "const": "FIT",
+      "default": "FIT",
+      "title": "Window",
+      "type": "string"
+    }
+  },
+  "required": [
+    "broker_calls",
+    "fit_cutoff_ns",
+    "holdout_outcome_reads",
+    "presets",
+    "promotion_eligible",
+    "schema_version",
+    "source",
+    "wall_date",
+    "window"
+  ],
+  "title": "Presets",
+  "type": "object"
+}
