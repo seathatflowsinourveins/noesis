@@ -1,0 +1,722 @@
+"""Tests for Track 3A §2A.2 FIT-only Table-2 playback-event Parquet exporter."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import polars as pl
+import pyarrow.parquet as pq
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import build_persymbol_mtf_playback_manifest as pb_builder  # noqa: E402
+
+from tier0_sota import discovery as disc  # noqa: E402
+
+NY_TZ = ZoneInfo("America/New_York")
+LAKE_REL = Path("prewall-lake") / "alpaca-sip" / "raw" / "bars-1min"
+
+
+def _et_ns(day_iso: str, hour: int, minute: int, *, extra_ns: int = 0) -> int:
+    dt = datetime.fromisoformat(f"{day_iso}T{hour:02d}:{minute:02d}:00").replace(tzinfo=NY_TZ)
+    return int(dt.timestamp()) * 1_000_000_000 + extra_ns
+
+
+def _make_ignition_and_climax_day(
+    symbol: str,
+    day_iso: str,
+    *,
+    base_price: float = 100.0,
+    vol_scale: float = 10.0,
+    include_1959_et_bar: bool = False,
+    last_bar_extra_ns: int = 0,
+    hit_2r_only_on_1959: bool = False,
+) -> pl.DataFrame:
+    """Synthetic 1m bars producing deterministic PRE_MARKET ignition and RTH climax reversal."""
+    rows: list[dict[str, Any]] = []
+
+    # Pre-market 08:00..09:29 ET (90 bars)
+    pm_start = _et_ns(day_iso, 8, 0)
+    for idx in range(90):
+        t_ns = pm_start + idx * disc.BAR_DURATION_NS
+        if idx == 45:
+            o = base_price * 1.016
+            h = base_price * 1.023
+            low = base_price * 1.0155
+            c = base_price * 1.0225
+            v = 25000.0 * vol_scale
+        elif 46 <= idx < 65:
+            if hit_2r_only_on_1959:
+                # Hold safely above stop (1.0225 * 0.985 = 1.00716) and below +2R (1.05318)
+                px = base_price * (1.0225 + (idx - 45) * 0.0005)
+                o, h, low, c, v = px, px + 0.10, px - 0.05, px + 0.04, 4000.0 * vol_scale
+            else:
+                px = base_price * (1.0225 + (idx - 45) * 0.0025)
+                o, h, low, c, v = px, px + 0.30, px - 0.05, px + 0.24, 6000.0 * vol_scale
+        elif hit_2r_only_on_1959 and idx >= 65:
+            px = base_price * 1.032
+            o, h, low, c, v = px, px + 0.05, px - 0.05, px + 0.01, 1500.0 * vol_scale
+        else:
+            px = base_price + idx * 0.01
+            o, h, low, c, v = px, px + 0.10, px - 0.08, px + 0.02, 1200.0 * vol_scale
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": t_ns,
+                "o": float(o),
+                "h": float(h),
+                "l": float(low),
+                "c": float(c),
+                "v": float(v),
+            }
+        )
+
+    # RTH 09:30..11:29 ET (120 bars)
+    rth_start = _et_ns(day_iso, 9, 30)
+    for idx in range(120):
+        t_ns = rth_start + idx * disc.BAR_DURATION_NS
+        if not hit_2r_only_on_1959 and idx == 45:
+            o = base_price * 1.120
+            h = base_price * 1.144
+            low = base_price * 1.118
+            c = base_price * 1.131
+            v = 80000.0 * vol_scale
+        elif not hit_2r_only_on_1959 and idx == 46:
+            o = base_price * 1.1305
+            h = base_price * 1.1310
+            low = base_price * 1.1110
+            c = base_price * 1.1120
+            v = 15000.0 * vol_scale
+        elif hit_2r_only_on_1959:
+            px = base_price * 1.032 + idx * 0.002
+            o, h, low, c, v = px, px + 0.05, px - 0.05, px + 0.01, 2000.0 * vol_scale
+        else:
+            px = base_price * 1.078 + idx * 0.04
+            o, h, low, c, v = px, px + 0.15, px - 0.06, px + 0.06, 2500.0 * vol_scale
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": t_ns,
+                "o": float(o),
+                "h": float(h),
+                "l": float(low),
+                "c": float(c),
+                "v": float(v),
+            }
+        )
+
+    if include_1959_et_bar:
+        t_1959 = _et_ns(day_iso, 19, 59, extra_ns=last_bar_extra_ns)
+        px = base_price * (1.060 if hit_2r_only_on_1959 else 1.080)
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": t_1959,
+                "o": float(px),
+                "h": float(px + base_price * 0.01),
+                "l": float(px - 0.05),
+                "c": float(px + 0.10),
+                "v": float(3000.0 * vol_scale),
+            }
+        )
+    return pl.DataFrame(rows)
+
+
+def _make_closed_session_reversal_day(symbol: str, day_iso: str) -> pl.DataFrame:
+    """Climax at 19:59 ET (AFTER_HOURS), brk_idx at 20:00 ET (CLOSED), follow-through at 20:01."""
+    rows: list[dict[str, Any]] = []
+    # Quiet AH warmup 19:30..19:58 ET (29 bars) around $100
+    ah_start = _et_ns(day_iso, 19, 30)
+    for idx in range(29):
+        t_ns = ah_start + idx * disc.BAR_DURATION_NS
+        px = 100.0 + idx * 0.02
+        rows.append(
+            {
+                "symbol": symbol,
+                "t_ns": t_ns,
+                "o": px,
+                "h": px + 0.08,
+                "l": px - 0.08,
+                "c": px + 0.01,
+                "v": 1000.0,
+            }
+        )
+    # 19:59 ET (AFTER_HOURS, close_m=1200): bullish climax (> 40% upper wick, > 2R above VWAP)
+    rows.append(
+        {
+            "symbol": symbol,
+            "t_ns": _et_ns(day_iso, 19, 59),
+            "o": 104.0,
+            "h": 110.0,
+            "l": 103.8,
+            "c": 105.0,
+            "v": 25000.0,
+        }
+    )
+    # 20:00 ET (CLOSED, close_m=1201): confirmation breakdown bar brk_idx (ck < ok, ci, li)
+    rows.append(
+        {
+            "symbol": symbol,
+            "t_ns": _et_ns(day_iso, 20, 0),
+            "o": 104.5,
+            "h": 104.6,
+            "l": 102.0,
+            "c": 102.5,
+            "v": 6000.0,
+        }
+    )
+    # 20:01 ET (CLOSED, close_m=1202): forward bar drops > 1R (stop_frac=0.02 -> <= 100.45)
+    rows.append(
+        {
+            "symbol": symbol,
+            "t_ns": _et_ns(day_iso, 20, 1),
+            "o": 102.4,
+            "h": 102.5,
+            "l": 99.5,
+            "c": 100.0,
+            "v": 5000.0,
+        }
+    )
+    return pl.DataFrame(rows)
+
+
+def _write_lake_partition(
+    bars_root: Path, day_iso: str, frame: pl.DataFrame, chunk_name: str = "chunk-000.parquet"
+) -> Path:
+    day_dir = bars_root / day_iso
+    day_dir.mkdir(parents=True, exist_ok=True)
+    out = day_dir / chunk_name
+    frame.sort(["symbol", "t_ns"]).write_parquet(out, statistics=True)
+    return out
+
+
+def test_default_return_dict_parity_and_policy_refusals() -> None:
+    df = pl.concat(
+        [
+            _make_ignition_and_climax_day("NVDA", "2026-09-30", base_price=130.0),
+            _make_ignition_and_climax_day("NVDA", "2026-10-01", base_price=135.0),
+        ]
+    )
+    default_res = disc.evaluate_symbol_mtf_volume_playback(
+        df, symbol="NVDA", prewall_cutoff_date="2026-10-01"
+    )
+    assert "events" not in default_res
+
+    with_events = disc.evaluate_symbol_mtf_volume_playback(
+        df, symbol="NVDA", prewall_cutoff_date="2026-10-01", return_events=True
+    )
+    assert "events" in with_events
+    stripped = {k: v for k, v in with_events.items() if k != "events"}
+    assert stripped == default_res
+
+    events = with_events["events"]
+    ign_events = [e for e in events if e["event_kind"] == "IGNITION"]
+    rev_events = [e for e in events if e["event_kind"] == "REVERSAL"]
+    assert len(ign_events) == default_res["n_ignition_events"] and len(ign_events) > 0
+    assert len(rev_events) == default_res["n_reconcile_events"] and len(rev_events) > 0
+
+    for ev in events:
+        expected_id = hashlib.sha256(
+            f"{ev['symbol']}:{ev['event_kind']}:{ev['direction']}:{ev['signal_bar_close_ns']}".encode()
+        ).hexdigest()
+        assert ev["event_id"] == expected_id
+        assert ev["label_truncated_at_wall"] is False
+        assert ev["signal_bar_close_ns"] < ev["label_end_ns"] <= disc.FIT_END_CLOSE_UTC_NS
+
+    for ev in ign_events:
+        expected_stop = 0.015 if ev["session"] == "PRE_MARKET" else 0.020
+        assert ev["stop_frac"] == pytest.approx(expected_stop)
+        assert isinstance(ev["hit_1r"], bool)
+        assert isinstance(ev["hit_2r"], bool)
+        assert isinstance(ev["survived"], bool)
+        assert isinstance(ev["mfe_r"], float)
+        assert ev["reversal_hit"] is None
+
+    for ev in rev_events:
+        assert ev["hit_1r"] is None
+        assert ev["hit_2r"] is None
+        assert ev["survived"] is None
+        assert ev["mfe_r"] is None
+        assert isinstance(ev["reversal_hit"], bool)
+
+    # Observational and post-wall / holdout policy overrides must fail closed when exporting events.
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_symbol_mtf_volume_playback(
+            df, symbol="NVDA", return_events=True, observational_only=True
+        )
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_symbol_mtf_volume_playback(
+            df,
+            symbol="NVDA",
+            return_events=True,
+            fail_closed_postwall=False,
+            observational_only=True,
+        )
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_symbol_mtf_volume_playback(
+            df, symbol="NVDA", return_events=True, fit_end_date="2026-10-02"
+        )
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_symbol_mtf_volume_playback(
+            df, symbol="NVDA", prewall_cutoff_date="2026-10-16", return_events=True
+        )
+
+
+def test_oct1_1959_et_open_included_and_plus_1ns_rejected() -> None:
+    expected_fit_close_ns = _et_ns("2026-10-01", 20, 0)
+    assert expected_fit_close_ns == disc.FIT_END_CLOSE_UTC_NS
+
+    prior_day = _make_ignition_and_climax_day("NVDA", "2026-09-30", base_price=99.0)
+    # Exact boundary: 19:59 ET open -> 20:00 NY close == FIT_END_CLOSE_UTC_NS (right-inclusive).
+    df_exact = pl.concat(
+        [
+            prior_day,
+            _make_ignition_and_climax_day(
+                "NVDA",
+                "2026-10-01",
+                base_price=100.0,
+                include_1959_et_bar=True,
+                last_bar_extra_ns=0,
+                hit_2r_only_on_1959=True,
+            ),
+        ]
+    )
+    res = disc.evaluate_symbol_mtf_volume_playback(
+        df_exact, symbol="NVDA", prewall_cutoff_date="2026-10-01", return_events=True
+    )
+    ign_oct1 = [
+        e
+        for e in res["events"]
+        if e["event_kind"] == "IGNITION" and e["trade_date"] == date(2026, 10, 1)
+    ]
+    assert len(ign_oct1) >= 1
+    assert ign_oct1[0]["label_end_ns"] == expected_fit_close_ns
+    assert ign_oct1[0]["hit_2r"] is True
+    assert ign_oct1[0]["label_truncated_at_wall"] is False
+
+    # +1ns beyond 2026-10-01 20:00 NY close must fail closed.
+    df_plus_1ns = pl.concat(
+        [
+            prior_day,
+            _make_ignition_and_climax_day(
+                "NVDA",
+                "2026-10-01",
+                base_price=100.0,
+                include_1959_et_bar=True,
+                last_bar_extra_ns=1,
+                hit_2r_only_on_1959=True,
+            ),
+        ]
+    )
+    with pytest.raises(disc.PreWallViolationError):
+        disc.evaluate_symbol_mtf_volume_playback(
+            df_plus_1ns, symbol="NVDA", prewall_cutoff_date="2026-10-01", return_events=True
+        )
+
+
+def test_fit_partition_trap_never_enumerates_or_opens_oct2_or_postwall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_root = tmp_path / "sota-data"
+    bars_root = data_root / LAKE_REL
+    _write_lake_partition(
+        bars_root, "2026-09-30", _make_ignition_and_climax_day("NVDA", "2026-09-30")
+    )
+    _write_lake_partition(
+        bars_root,
+        "2026-10-01",
+        _make_ignition_and_climax_day("NVDA", "2026-10-01", include_1959_et_bar=True),
+    )
+    # Fake HOLDOUT (2026-10-02) and POST-WALL (2026-10-16) partitions that must NEVER be touched.
+    for forbidden_day in ("2026-10-02", "2026-10-16"):
+        bad_dir = bars_root / forbidden_day
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / "chunk-000.parquet").write_bytes(b"NOT_EVEN_VALID_PARQUET")
+
+    forbidden_tokens = ("2026-10-02", "2026-10-16")
+
+    def _assert_not_forbidden(obj: Any) -> None:
+        text = str(obj)
+        for tok in forbidden_tokens:
+            if tok in text:
+                raise AssertionError(f"Forbidden partition {tok} touched via {text}")
+
+    real_scandir = os.scandir
+    real_glob = Path.glob
+    real_read_metadata = pq.read_metadata
+    real_scan_parquet = pl.scan_parquet
+
+    def _trapped_scandir(path: Any = ".") -> Any:
+        _assert_not_forbidden(path)
+        return real_scandir(path)
+
+    def _trapped_glob(self: Path, pattern: str, *args: Any, **kwargs: Any) -> Any:
+        _assert_not_forbidden(self)
+        return real_glob(self, pattern, *args, **kwargs)
+
+    def _trapped_read_metadata(where: Any, *args: Any, **kwargs: Any) -> Any:
+        _assert_not_forbidden(where)
+        return real_read_metadata(where, *args, **kwargs)
+
+    def _trapped_scan_parquet(source: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(source, (list, tuple)):
+            for item in source:
+                _assert_not_forbidden(item)
+        else:
+            _assert_not_forbidden(source)
+        return real_scan_parquet(source, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", _trapped_scandir)
+    monkeypatch.setattr(Path, "glob", _trapped_glob)
+    monkeypatch.setattr(pq, "read_metadata", _trapped_read_metadata)
+    monkeypatch.setattr(pl, "scan_parquet", _trapped_scan_parquet)
+
+    out_pq = data_root / "studies" / "track3a" / "table2_fit_events.parquet"
+    res = pb_builder.export_table2_playback_events(
+        events_parquet=out_pq,
+        mode="lake",
+        data_root=data_root,
+    )
+    assert res.row_count > 0
+    df_out = pl.read_parquet(out_pq)
+    assert max(df_out["trade_date"].to_list()) <= date(2026, 10, 1)
+
+    # HOLDOUT and post-wall cutoffs must be refused by default.
+    for refused_cutoff in ("2026-10-02", "2026-10-15", "2026-10-16"):
+        with pytest.raises(disc.PreWallViolationError):
+            pb_builder.export_table2_playback_events(
+                events_parquet=out_pq,
+                mode="lake",
+                data_root=data_root,
+                cutoff_date=refused_cutoff,
+            )
+
+
+def test_reversal_keyed_to_brk_idx_preserves_closed_session_and_null_ignition_flags() -> None:
+    df = _make_closed_session_reversal_day("NVDA", "2026-09-30")
+    res = disc.evaluate_symbol_mtf_volume_playback(
+        df, symbol="NVDA", prewall_cutoff_date="2026-10-01", return_events=True
+    )
+    rev_events = [e for e in res["events"] if e["event_kind"] == "REVERSAL"]
+    assert len(rev_events) == 1
+    ev = rev_events[0]
+
+    brk_close_ns = _et_ns("2026-09-30", 20, 0) + disc.BAR_DURATION_NS
+    climax_close_ns = _et_ns("2026-09-30", 19, 59) + disc.BAR_DURATION_NS
+    assert ev["signal_bar_close_ns"] == brk_close_ns
+    assert ev["signal_bar_close_ns"] != climax_close_ns
+    assert ev["session"] == "CLOSED"
+    assert ev["direction"] == "SHORT"
+    assert ev["entry_price"] == pytest.approx(102.5)
+    assert ev["stop_frac"] == pytest.approx(0.020)
+    assert ev["hit_1r"] is None
+    assert ev["hit_2r"] is None
+    assert ev["survived"] is None
+    assert ev["mfe_r"] is None
+    assert ev["reversal_hit"] is True
+    assert ev["event_id"] == disc.compute_playback_event_id(
+        "NVDA", "REVERSAL", "SHORT", brk_close_ns
+    )
+
+
+def test_retained_nulls_pit_liquidity_cohorts_sidecar_and_wall_truncation(tmp_path: Path) -> None:
+    data_root = tmp_path / "sota-data"
+    bars_root = data_root / LAKE_REL
+
+    # NVDA has 2 FIT sessions (day 0 -> null natr_pit, day 1 -> causal natr_pit >= 0.001).
+    # AMD/AAPL/MSFT/BMMX test the $10M/$50M/$200M liquidity cohort thresholds + missing symbol null.
+    day0_frames = [
+        _make_ignition_and_climax_day("NVDA", "2026-09-30", base_price=130.0),
+        _make_ignition_and_climax_day("AMD", "2026-09-30", base_price=150.0),
+        _make_ignition_and_climax_day("AAPL", "2026-09-30", base_price=220.0),
+        _make_ignition_and_climax_day("MSFT", "2026-09-30", base_price=415.0),
+        _make_ignition_and_climax_day("BMMX", "2026-09-30", base_price=18.0),
+    ]
+    day1_frames = [
+        _make_ignition_and_climax_day("NVDA", "2026-10-01", base_price=132.0),
+        _make_ignition_and_climax_day("AMD", "2026-10-01", base_price=152.0),
+        _make_ignition_and_climax_day("AAPL", "2026-10-01", base_price=222.0),
+        _make_ignition_and_climax_day("MSFT", "2026-10-01", base_price=418.0),
+        _make_ignition_and_climax_day("BMMX", "2026-10-01", base_price=18.5),
+    ]
+    _write_lake_partition(bars_root, "2026-09-30", pl.concat(day0_frames))
+    _write_lake_partition(bars_root, "2026-10-01", pl.concat(day1_frames))
+
+    # PIT liquidity table:
+    # - NVDA available ONLY on 2026-10-01 00:00 ET (so 2026-09-30 NVDA events MUST stay null!)
+    # - AMD = $250M (>= $200M -> GE_200M)
+    # - AAPL = $75M ($50M..<$200M -> 50M_200M)
+    # - MSFT = $20M ($10M..<$50M -> 10M_50M)
+    # - BMMX = $4M (< $10M -> LT_10M) on day 1 only (day 0 null!)
+    pit_liq_path = data_root / "studies" / "pit_liquidity_input.parquet"
+    pit_liq_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "AMD", "AAPL", "MSFT", "BMMX"],
+            "feature_available_ns": [
+                _et_ns("2026-10-01", 0, 0),
+                _et_ns("2026-09-30", 0, 0),
+                _et_ns("2026-09-30", 0, 0),
+                _et_ns("2026-09-30", 0, 0),
+                _et_ns("2026-10-01", 0, 0),
+            ],
+            "dvol_20d_pit": [
+                300_000_000.0,
+                250_000_000.0,
+                75_000_000.0,
+                20_000_000.0,
+                4_000_000.0,
+            ],
+            "dvol_definition": [
+                "pit_20d_dvol_usd",
+                "pit_20d_dvol_usd",
+                "pit_20d_dvol_usd",
+                "pit_20d_dvol_usd",
+                "pit_20d_dvol_usd",
+            ],
+        }
+    ).write_parquet(pit_liq_path)
+
+    out_pq = data_root / "studies" / "track3a" / "events.parquet"
+    res = pb_builder.export_table2_playback_events(
+        events_parquet=out_pq,
+        mode="lake",
+        data_root=data_root,
+        pit_liquidity_path=pit_liq_path,
+    )
+
+    # Parquet-only: zero CSV files written, single Parquet file + sidecar JSON only.
+    written_files = sorted(p.name for p in out_pq.parent.iterdir())
+    assert written_files == ["events.meta.json", "events.parquet"]
+    assert not list(out_pq.parent.glob("*.csv"))
+    assert not (data_root / "manifests").exists()
+
+    df = pl.read_parquet(out_pq)
+    assert tuple(df.columns) == pb_builder.TABLE2_EVENTS_COLUMNS
+    assert df.schema["label_truncated_at_wall"] == pl.Boolean
+    assert df["label_truncated_at_wall"].null_count() == 0
+    assert df["label_truncated_at_wall"].to_list() == [False] * df.height
+    assert df.schema["natr_pit"] == pl.Float64
+    assert df.schema["dvol_20d_pit"] == pl.Float64
+
+    # Day 0 rows have null natr_pit and are RETAINED; day 1 rows have causal natr_pit >= 0.001.
+    day0_rows = df.filter(pl.col("trade_date") == date(2026, 9, 30))
+    day1_rows = df.filter(pl.col("trade_date") == date(2026, 10, 1))
+    assert day0_rows.height > 0 and day0_rows["natr_pit"].null_count() == day0_rows.height
+    assert day1_rows.height > 0 and day1_rows["natr_pit"].null_count() == 0
+    assert all(v >= 0.001 for v in day1_rows["natr_pit"].to_list())
+
+    # Strict causality: NVDA & BMMX on 2026-09-30 stay null (feature_available_ns is Oct 1).
+    nvda_d0 = day0_rows.filter(pl.col("symbol") == "NVDA")
+    nvda_d1 = day1_rows.filter(pl.col("symbol") == "NVDA")
+    assert nvda_d0.height > 0 and nvda_d0["dvol_20d_pit"].null_count() == nvda_d0.height
+    assert set(nvda_d0["liq_cohort"].to_list()) == {"UNKNOWN"}
+    assert nvda_d1.height > 0 and set(nvda_d1["liq_cohort"].to_list()) == {"GE_200M"}
+
+    # Cohort threshold verification ($10M/$50M/$200M).
+    cohorts_by_sym = {
+        sym: set(day1_rows.filter(pl.col("symbol") == sym)["liq_cohort"].to_list())
+        for sym in ("AMD", "AAPL", "MSFT", "BMMX")
+    }
+    assert cohorts_by_sym == {
+        "AMD": {"GE_200M"},
+        "AAPL": {"50M_200M"},
+        "MSFT": {"10M_50M"},
+        "BMMX": {"LT_10M"},
+    }
+
+    # Sidecar SHA-256 and null counts match Parquet exactly.
+    sidecar = json.loads(res.sidecar_path.read_text(encoding="utf-8"))
+    assert sidecar["events_parquet_sha256"] == hashlib.sha256(out_pq.read_bytes()).hexdigest()
+    assert sidecar["row_count"] == df.height
+    assert sidecar["null_natr_pit_count"] == df["natr_pit"].null_count() > 0
+    assert sidecar["null_dvol_20d_pit_count"] == df["dvol_20d_pit"].null_count() > 0
+    assert sidecar["null_counts"]["natr_pit"] == df["natr_pit"].null_count()
+    assert sidecar["null_counts"]["dvol_20d_pit"] == df["dvol_20d_pit"].null_count()
+    assert sidecar["retained_null_rows_policy"] == "RETAIN_IN_SINGLE_PARQUET"
+    assert sidecar["window"] == "FIT"
+    assert sidecar["fit_end_date"] == "2026-10-01"
+    assert sidecar["wall_date"] == "2026-10-15"
+
+    # Explicit wall-truncation check: label_truncated_at_wall is True ONLY for 2026-10-15 rows.
+    wall_bars = pl.concat(
+        [
+            _make_ignition_and_climax_day("NVDA", "2026-10-14", base_price=130.0),
+            _make_ignition_and_climax_day(
+                "NVDA", "2026-10-15", base_price=131.0, include_1959_et_bar=True
+            ),
+        ]
+    ).filter((pl.col("t_ns") + disc.BAR_DURATION_NS) <= disc.DISCOVERY_WALL_UTC_NS)
+    wall_pb = disc.evaluate_symbol_mtf_volume_playback(
+        wall_bars,
+        symbol="NVDA",
+        prewall_cutoff_date="2026-10-15",
+        return_events=True,
+        allow_holdout_events=True,
+    )
+    d14_evs = [e for e in wall_pb["events"] if e["trade_date"] == date(2026, 10, 14)]
+    d15_evs = [e for e in wall_pb["events"] if e["trade_date"] == date(2026, 10, 15)]
+    assert d14_evs and all(e["label_truncated_at_wall"] is False for e in d14_evs)
+    assert d15_evs and all(e["label_truncated_at_wall"] is True for e in d15_evs)
+
+
+def test_byte_identical_sha256_determinism_and_allowlist_enforcement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data_root = tmp_path / "sota-data"
+    bars_root = data_root / LAKE_REL
+    _write_lake_partition(
+        bars_root,
+        "2026-09-30",
+        pl.concat(
+            [
+                _make_ignition_and_climax_day("TSLA", "2026-09-30", base_price=240.0),
+                _make_ignition_and_climax_day("AAPL", "2026-09-30", base_price=220.0),
+            ]
+        ),
+    )
+    _write_lake_partition(
+        bars_root,
+        "2026-10-01",
+        pl.concat(
+            [
+                _make_ignition_and_climax_day("TSLA", "2026-10-01", base_price=242.0),
+                _make_ignition_and_climax_day("AAPL", "2026-10-01", base_price=221.0),
+            ]
+        ),
+    )
+
+    out1 = data_root / "studies" / "track3a" / "run1.parquet"
+    out2 = data_root / "studies" / "track3a" / "run2.parquet"
+    r1 = pb_builder.export_table2_playback_events(
+        events_parquet=out1, mode="lake", data_root=data_root
+    )
+    r2 = pb_builder.export_table2_playback_events(
+        events_parquet=out2, mode="lake", data_root=data_root
+    )
+    assert r1.events_parquet_sha256 == r2.events_parquet_sha256
+    assert out1.read_bytes() == out2.read_bytes()
+
+    # Verify canonical sort order.
+    df = pl.read_parquet(out1)
+    assert df.equals(df.sort(list(pb_builder.TABLE2_CANONICAL_SORT_COLS)))
+
+    # CLI study-only smoke invocation works and writes cleanly to allowlisted study directory.
+    smoke_pq = data_root / "studies" / "track3a" / "smoke.parquet"
+    rc = pb_builder.main(
+        [
+            "--mode",
+            "smoke",
+            "--data-root",
+            str(data_root),
+            "--max-symbols",
+            "3",
+            "--events-parquet",
+            str(smoke_pq),
+        ]
+    )
+    assert rc == 0
+    cli_summary = json.loads(capsys.readouterr().out)
+    assert cli_summary["window"] == "FIT"
+    assert cli_summary["duckdb_threads"] == 1
+    assert smoke_pq.is_file()
+    assert not (data_root / "manifests").exists()
+
+    # Allowlist & Parquet-only refusals: CSV, manifests, prewall-lake, traversal, outside dir.
+    for bad_path in (
+        data_root / "studies" / "events.csv",
+        data_root / "manifests" / "events.parquet",
+        data_root / "prewall-lake" / "events.parquet",
+        data_root / "studies" / ".." / "manifests" / "events.parquet",
+        tmp_path / "unlisted_dir" / "events.parquet",
+    ):
+        with pytest.raises(ValueError):
+            pb_builder.export_table2_playback_events(
+                events_parquet=bad_path, mode="smoke", data_root=data_root, max_symbols=1
+            )
+
+
+def test_tier0_duckdb_threads_1_enforced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Even if environment attempts 8 threads, exporter enforces TIER0_DUCKDB_THREADS=1.
+    monkeypatch.setenv("TIER0_DUCKDB_THREADS", "8")
+    data_root = tmp_path / "sota-data"
+    out_pq = data_root / "studies" / "track3a" / "threads_check.parquet"
+
+    res = pb_builder.export_table2_playback_events(
+        events_parquet=out_pq, mode="smoke", data_root=data_root, max_symbols=2
+    )
+    assert os.environ["TIER0_DUCKDB_THREADS"] == "1"
+    assert res.sidecar_payload["duckdb_threads"] == 1
+
+    con, verified = pb_builder._open_table2_duckdb()
+    try:
+        assert verified == 1
+        row = con.execute("SELECT current_setting('threads')").fetchone()
+        assert row is not None and int(row[0]) == 1
+    finally:
+        con.close()
+
+    # Confirm zero hardcoded 8-thread settings in the exporter script.
+    script_src = (REPO_ROOT / "scripts" / "build_persymbol_mtf_playback_manifest.py").read_text(
+        encoding="utf-8"
+    )
+    assert "SET threads TO 8" not in script_src
+    assert "_INDEX_FOOTER_WORKERS = 8" not in script_src
+
+
+def test_lake_df10_auto_join_and_in_partition_plus_1ns_fail_closed(tmp_path: Path) -> None:
+    data_root = tmp_path / "sota-data"
+    bars_root = data_root / LAKE_REL
+    _write_lake_partition(
+        bars_root, "2026-09-30", _make_ignition_and_climax_day("NVDA", "2026-09-30")
+    )
+    _write_lake_partition(
+        bars_root,
+        "2026-10-01",
+        _make_ignition_and_climax_day("NVDA", "2026-10-01", include_1959_et_bar=True),
+    )
+    df10_path = data_root / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet"
+    df10_path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "NVDA"],
+            "trade_date": ["2026-10-01", "2026-10-02"],
+            "mean_20d_dvol": [250_000_000.0, 999_000_000.0],
+        }
+    ).write_parquet(df10_path)
+
+    out_pq = data_root / "studies" / "track3a" / "df10_joined.parquet"
+    res = pb_builder.export_table2_playback_events(
+        events_parquet=out_pq, mode="lake", data_root=data_root
+    )
+    df = pl.read_parquet(out_pq)
+    d0 = df.filter(pl.col("trade_date") == date(2026, 9, 30))
+    d1 = df.filter(pl.col("trade_date") == date(2026, 10, 1))
+    assert d0["dvol_20d_pit"].null_count() == d0.height
+    assert set(d1["dvol_20d_pit"].to_list()) == {250_000_000.0}
+    assert set(d1["dvol_definition"].to_list()) == {"df10_prior_20d_mean_dvol_usd"}
+    assert set(d1["liq_cohort"].to_list()) == {"GE_200M"}
+    assert res.sidecar_payload["pit_liquidity_source"] == str(df10_path)
+
+    # Inject a +1ns bar inside 2026-10-01 partition -> must fail closed in FIT lake export.
+    _write_lake_partition(
+        bars_root,
+        "2026-10-01",
+        _make_ignition_and_climax_day(
+            "NVDA", "2026-10-01", include_1959_et_bar=True, last_bar_extra_ns=1
+        ),
+    )
+    with pytest.raises(disc.PreWallViolationError):
+        pb_builder.export_table2_playback_events(
+            events_parquet=out_pq, mode="lake", data_root=data_root
+        )

@@ -35,6 +35,7 @@ import argparse
 import bisect
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -42,11 +43,13 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
+import duckdb
 import numpy as np
 import polars as pl
 import pyarrow.parquet as pq
@@ -60,8 +63,10 @@ from tier0_sota import discovery as disc  # noqa: E402
 from tier0_sota import engine as eng  # noqa: E402
 from tier0_sota import risk as rk  # noqa: E402
 from tier0_sota.live.compounding_feedback import atomic_write_text  # noqa: E402
+from tier0_sota.provenance import detect_git_provenance  # noqa: E402
 
 SCHEMA_VERSION = "tier0.persymbol-mtf-volume-playback-quality.v1"
+TABLE2_EVENTS_SCHEMA_VERSION = "tier0.table2-playback-events.v1"
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 BAR_DURATION_NS = 60_000_000_000
 DEFAULT_MANIFEST_FILENAME = "persymbol_mtf_volume_playback_quality_manifest.json"
@@ -72,8 +77,54 @@ LAKE_SYMBOL_BATCH_SIZE = 48
 # EX_TEMPFAIL: the time budget ended before every symbol was profiled. Progress is saved and
 # the next run continues from it.
 EXIT_PARTIAL = 75
-_INDEX_FOOTER_WORKERS = 8
 _INDEX_CHECKPOINT_EVERY_DAYS = 100
+_NY_TZ = ZoneInfo("America/New_York")
+TABLE2_DUCKDB_THREADS = 1
+TABLE2_EVENTS_SCHEMA: dict[str, pl.DataType] = {
+    "event_id": pl.String(),
+    "symbol": pl.String(),
+    "event_kind": pl.String(),
+    "direction": pl.String(),
+    "session": pl.String(),
+    "trade_date": pl.Date(),
+    "signal_bar_close_ns": pl.Int64(),
+    "label_end_ns": pl.Int64(),
+    "entry_price": pl.Float64(),
+    "stop_frac": pl.Float64(),
+    "hit_1r": pl.Boolean(),
+    "hit_2r": pl.Boolean(),
+    "survived": pl.Boolean(),
+    "mfe_r": pl.Float64(),
+    "reversal_hit": pl.Boolean(),
+    "label_truncated_at_wall": pl.Boolean(),
+    "natr_pit": pl.Float64(),
+    "dvol_20d_pit": pl.Float64(),
+    "dvol_definition": pl.String(),
+    "liq_cohort": pl.String(),
+    "code_commit": pl.String(),
+    "wall_date": pl.Date(),
+    "fit_end_date": pl.Date(),
+    "window": pl.String(),
+}
+TABLE2_EVENTS_COLUMNS: tuple[str, ...] = tuple(TABLE2_EVENTS_SCHEMA)
+TABLE2_CANONICAL_SORT_COLS: tuple[str, ...] = (
+    "trade_date",
+    "symbol",
+    "signal_bar_close_ns",
+    "event_kind",
+    "direction",
+    "event_id",
+)
+TABLE2_PARQUET_WRITER_SETTINGS: dict[str, Any] = {
+    "compression": "zstd",
+    "compression_level": 3,
+    "use_dictionary": True,
+    "write_statistics": True,
+    "version": "2.6",
+    "data_page_version": "2.0",
+    "row_group_size": 65536,
+    "store_schema": False,
+}
 # The clock the time budget is measured on.
 _monotonic = time.monotonic
 CORE_PRIORITY_SYMBOLS: tuple[str, ...] = (
@@ -388,13 +439,53 @@ def _build_smoke_symbol_bars(
 
 
 def _list_prewall_day_dirs(bars_root: Path, max_date_iso: str) -> list[Path]:
+    """List ET date partition dirs `<= max_date_iso`, bounding names BEFORE stat/open."""
     if not bars_root.is_dir():
         return []
     days: list[Path] = []
-    for entry in sorted(bars_root.iterdir()):
-        if entry.is_dir() and _DATE_DIR_RE.match(entry.name) and entry.name <= max_date_iso:
-            days.append(entry)
+    with os.scandir(bars_root) as entries:
+        for entry in entries:
+            if not _DATE_DIR_RE.match(entry.name) or entry.name > max_date_iso:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                days.append(Path(entry.path))
+    days.sort(key=lambda p: p.name)
     return days
+
+
+def _list_bounded_et_day_dirs(
+    bars_root: Path,
+    *,
+    max_date_iso: str,
+    allow_holdout: bool = False,
+) -> list[Path]:
+    """Fail-closed bounded ET day partition discovery; never enumerates dirs > max_date_iso."""
+    max_d = disc.assert_pre_wall_date(max_date_iso)
+    if not allow_holdout and max_d > disc.FIT_END_DATE:
+        raise disc.PreWallViolationError(
+            f"FIT-only event export refuses partition cutoff "
+            f"{max_d.isoformat()} > {disc.FIT_END_ISO}"
+        )
+    bounded_iso = max_d.isoformat()
+    day_dirs = _list_prewall_day_dirs(bars_root, bounded_iso)
+    for d in day_dirs:
+        if d.name > bounded_iso:
+            raise disc.PreWallViolationError(
+                f"Partition {d.name} exceeds bounded cutoff {bounded_iso}"
+            )
+    return day_dirs
+
+
+def _resolve_footer_workers(*, max_cap: int = 4) -> int:
+    """Resolve bounded worker count from TIER0_DUCKDB_THREADS (default 1; never hardcoded 8)."""
+    raw = os.environ.get("TIER0_DUCKDB_THREADS", "").strip()
+    if not raw:
+        return 1
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 1
+    return max(1, min(parsed, max_cap))
 
 
 def _discover_lake_symbols(day_dirs: Sequence[Path], max_symbols: int | None) -> list[str]:
@@ -608,7 +699,7 @@ def _extend_file_index(
     pending = [day for day in sorted(lake_chunks) if day not in index]
     if not pending:
         return True
-    with ThreadPoolExecutor(max_workers=_INDEX_FOOTER_WORKERS) as pool:
+    with ThreadPoolExecutor(max_workers=_resolve_footer_workers()) as pool:
         for done, day in enumerate(pending):
             if done and out_of_time():
                 checkpoint()
@@ -1604,6 +1695,585 @@ def build_persymbol_mtf_playback_manifest(
     return result.output_path, result.payload, result.skipped
 
 
+def table2_events_sidecar_path(events_path: Path) -> Path:
+    """Return canonical SHA-256 metadata sidecar JSON path for a Table-2 events Parquet file."""
+    return events_path.with_suffix(".meta.json")
+
+
+def _validate_events_parquet_output_path(
+    events_parquet: Path,
+    *,
+    data_root: Path,
+    allowed_study_roots: Sequence[Path] | None = None,
+) -> Path:
+    """Allowlist study-only `.parquet` output strictly outside scanner/source roots."""
+    if events_parquet.suffix.lower() != ".parquet":
+        raise ValueError(
+            f"--events-parquet must end with '.parquet' (zero CSV allowed), got {events_parquet}"
+        )
+    if events_parquet.is_symlink():
+        raise ValueError(f"Refusing symlink for --events-parquet: {events_parquet}")
+
+    target = events_parquet.resolve(strict=False)
+    resolved_data_root = data_root.resolve(strict=False)
+    resolved_repo_root = REPO_ROOT.resolve(strict=False)
+    forbidden_roots = (
+        resolved_data_root / "manifests",
+        resolved_data_root / "prewall-lake",
+        resolved_data_root / "postwall-lake",
+        resolved_data_root / "nautilus-catalog",
+        Path("/mnt/z/sota-data/manifests").resolve(strict=False),
+        Path("/mnt/z/sota-data/prewall-lake").resolve(strict=False),
+        resolved_repo_root / "src",
+        resolved_repo_root / ".git",
+    )
+    for forb in forbidden_roots:
+        if target.is_relative_to(forb):
+            raise ValueError(
+                f"Refused --events-parquet inside forbidden scanner/source root {forb}: {target}"
+            )
+
+    allowlist: list[Path] = [
+        resolved_data_root / "studies",
+        resolved_repo_root / "docs" / "evidence",
+    ]
+    env_study_root = os.environ.get("TIER0_STUDY_OUTPUT_ROOT", "").strip()
+    if env_study_root:
+        allowlist.append(Path(env_study_root).resolve(strict=False))
+    if allowed_study_roots:
+        allowlist.extend(Path(r).resolve(strict=False) for r in allowed_study_roots)
+
+    if not any(target.is_relative_to(root) for root in allowlist):
+        allowed_desc = ", ".join(str(r) for r in allowlist)
+        raise ValueError(
+            f"Refused --events-parquet outside allowlisted study directories "
+            f"({allowed_desc}): {target}"
+        )
+    return target
+
+
+def _open_table2_duckdb() -> tuple[duckdb.DuckDBPyConnection, int]:
+    """Open single-threaded in-memory DuckDB enforcing TIER0_DUCKDB_THREADS=1."""
+    os.environ["TIER0_DUCKDB_THREADS"] = str(TABLE2_DUCKDB_THREADS)
+    con = duckdb.connect(":memory:", config={"threads": TABLE2_DUCKDB_THREADS})
+    rows = con.execute("SELECT current_setting('threads')").fetchall()
+    verified = int(rows[0][0]) if rows else -1
+    if verified != TABLE2_DUCKDB_THREADS:
+        con.close()
+        raise RuntimeError(f"Expected DuckDB threads={TABLE2_DUCKDB_THREADS}, got {verified}")
+    return con, verified
+
+
+def _event_close_cutoff_ns(cutoff_iso: str, *, allow_holdout: bool = False) -> tuple[date, int]:
+    """Resolve right-inclusive ET close cutoff ns, refusing HOLDOUT/post-wall by default."""
+    cutoff_d = disc.assert_pre_wall_date(cutoff_iso)
+    if not allow_holdout and cutoff_d > disc.FIT_END_DATE:
+        raise disc.PreWallViolationError(
+            f"FIT-only event export refuses HOLDOUT/post-wall cutoff_date="
+            f"{cutoff_d.isoformat()} > {disc.FIT_END_ISO}"
+        )
+    close_ns = min(disc.et_session_end_close_ns(cutoff_d), disc.DISCOVERY_WALL_UTC_NS)
+    if not allow_holdout:
+        close_ns = min(close_ns, disc.FIT_END_CLOSE_UTC_NS)
+    return cutoff_d, close_ns
+
+
+def _compute_causal_natr_pit_by_date(df: pl.DataFrame) -> dict[date, float | None]:
+    """Causal 20-prior-date median `(h - l) / max(c, 1e-6)` floored at 0.001 (None on day 0)."""
+    if df.height == 0:
+        return {}
+    c = pl.col
+    norm = df.sort("t_ns")
+    if "t_close_ns" not in norm.columns:
+        norm = norm.with_columns(
+            (c("t_ns").cast(pl.Int64) + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns")
+        )
+    close_ny_day = (
+        pl.from_epoch("t_close_ns", time_unit="ns")
+        .dt.replace_time_zone("UTC")
+        .dt.convert_time_zone("America/New_York")
+        .dt.date()
+    )
+    daily = (
+        norm.with_columns(
+            close_ny_day.alias("_close_day"),
+            (
+                (c("h").cast(pl.Float64) - c("l").cast(pl.Float64))
+                / c("c").cast(pl.Float64).clip(lower_bound=1e-6)
+            ).alias("_hl_frac"),
+        )
+        .group_by("_close_day")
+        .agg(c("_hl_frac").median().alias("_day_hl_med"))
+        .sort("_close_day")
+        .with_columns(
+            c("_day_hl_med")
+            .shift(1)
+            .rolling_median(window_size=20, min_samples=1)
+            .clip(lower_bound=0.001)
+            .alias("natr_pit")
+        )
+    )
+    out: dict[date, float | None] = {}
+    for d_val, natr_val in daily.select("_close_day", "natr_pit").iter_rows():
+        if d_val is not None:
+            out[d_val] = (
+                float(natr_val) if natr_val is not None and math.isfinite(float(natr_val)) else None
+            )
+    return out
+
+
+def _classify_liq_cohort(dvol_20d_pit: float | None) -> str:
+    """Bucket PIT 20d dollar volume using canonical $10M/$50M/$200M thresholds."""
+    if dvol_20d_pit is None or not math.isfinite(dvol_20d_pit) or dvol_20d_pit < 0.0:
+        return "UNKNOWN"
+    if dvol_20d_pit >= 200_000_000.0:
+        return "GE_200M"
+    if dvol_20d_pit >= 50_000_000.0:
+        return "50M_200M"
+    if dvol_20d_pit >= 10_000_000.0:
+        return "10M_50M"
+    return "LT_10M"
+
+
+def _load_pit_liquidity_frame(
+    pit_liquidity_path: Path | None,
+    *,
+    cutoff_close_ns: int,
+    cutoff_date: date,
+) -> tuple[pl.DataFrame | None, int]:
+    """Load optional PIT liquidity via single-threaded DuckDB, bounded <= cutoff."""
+    con, verified_threads = _open_table2_duckdb()
+    try:
+        if pit_liquidity_path is None or not pit_liquidity_path.is_file():
+            return None, verified_threads
+        arrow_tbl = con.sql(
+            "SELECT * FROM read_parquet(?)", params=[str(pit_liquidity_path)]
+        ).to_arrow_table()
+    finally:
+        con.close()
+
+    raw_df = pl.from_arrow(arrow_tbl)
+    if not isinstance(raw_df, pl.DataFrame) or raw_df.height == 0:
+        return None, verified_threads
+    if "symbol" not in raw_df.columns:
+        raise ValueError(f"PIT liquidity table missing 'symbol' column: {pit_liquidity_path}")
+
+    dvol_src = (
+        "dvol_20d_pit"
+        if "dvol_20d_pit" in raw_df.columns
+        else ("mean_20d_dvol" if "mean_20d_dvol" in raw_df.columns else None)
+    )
+    if dvol_src is None:
+        raise ValueError(
+            f"PIT liquidity table missing 'dvol_20d_pit'/'mean_20d_dvol': {pit_liquidity_path}"
+        )
+    default_def = (
+        "df10_prior_20d_mean_dvol_usd" if dvol_src == "mean_20d_dvol" else "pit_20d_dvol_usd"
+    )
+
+    c = pl.col
+    if "feature_available_ns" in raw_df.columns:
+        avail_expr = c("feature_available_ns").cast(pl.Int64).alias("feature_available_ns")
+        base = raw_df.with_columns(avail_expr)
+    elif "trade_date" in raw_df.columns:
+        td_col = (
+            c("trade_date").cast(pl.Date)
+            if raw_df.schema["trade_date"] == pl.Date
+            else c("trade_date").cast(pl.String).str.slice(0, 10).str.to_date("%Y-%m-%d")
+        )
+        base = raw_df.with_columns(td_col.alias("_pit_td")).filter(c("_pit_td") <= cutoff_date)
+        avail_ns_vals = [
+            int(datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=_NY_TZ).timestamp())
+            * 1_000_000_000
+            for d in base["_pit_td"].to_list()
+        ]
+        base = base.with_columns(pl.Series("feature_available_ns", avail_ns_vals, dtype=pl.Int64))
+    else:
+        raise ValueError(
+            "PIT liquidity table must contain 'feature_available_ns' or 'trade_date': "
+            f"{pit_liquidity_path}"
+        )
+
+    def_expr = (
+        c("dvol_definition").cast(pl.String).fill_null(default_def).alias("dvol_definition")
+        if "dvol_definition" in base.columns
+        else pl.lit(default_def, dtype=pl.String).alias("dvol_definition")
+    )
+    liq = (
+        base.select(
+            c("symbol").cast(pl.String).str.strip_chars().str.to_uppercase().alias("symbol"),
+            c("feature_available_ns").cast(pl.Int64).alias("feature_available_ns"),
+            c(dvol_src).cast(pl.Float64).alias("dvol_20d_pit"),
+            def_expr,
+        )
+        .filter(
+            c("symbol").is_not_null()
+            & c("feature_available_ns").is_not_null()
+            & (c("feature_available_ns") <= cutoff_close_ns)
+            & c("dvol_20d_pit").is_not_null()
+            & c("dvol_20d_pit").is_finite()
+            & (c("dvol_20d_pit") >= 0.0)
+        )
+        .sort(["symbol", "feature_available_ns"])
+        .unique(subset=["symbol", "feature_available_ns"], keep="last", maintain_order=True)
+    )
+    return liq, verified_threads
+
+
+def _attach_pit_liquidity(events_df: pl.DataFrame, liq_df: pl.DataFrame | None) -> pl.DataFrame:
+    """Join PIT liquidity with strict `feature_available_ns <= signal_bar_close_ns`."""
+    if events_df.height == 0 or liq_df is None or liq_df.height == 0:
+        return events_df.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("dvol_20d_pit"),
+            pl.lit(None, dtype=pl.String).alias("dvol_definition"),
+            pl.lit("UNKNOWN", dtype=pl.String).alias("liq_cohort"),
+        )
+
+    c = pl.col
+    joined = events_df.sort(["signal_bar_close_ns", "symbol"]).join_asof(
+        liq_df.sort(["feature_available_ns", "symbol"]),
+        left_on="signal_bar_close_ns",
+        right_on="feature_available_ns",
+        by="symbol",
+        strategy="backward",
+        allow_exact_matches=True,
+        check_sortedness=False,
+    )
+    leaked = joined.filter(
+        c("feature_available_ns").is_not_null()
+        & (c("feature_available_ns") > c("signal_bar_close_ns"))
+    ).height
+    if leaked > 0:
+        raise disc.PreWallViolationError(
+            f"PIT liquidity causality violated: {leaked} rows had "
+            "feature_available_ns > signal_bar_close_ns"
+        )
+
+    dvol_vals = joined["dvol_20d_pit"].to_list()
+    cohorts = [_classify_liq_cohort(v) for v in dvol_vals]
+    return joined.drop("feature_available_ns").with_columns(
+        pl.when(c("dvol_20d_pit").is_not_null())
+        .then(c("dvol_definition"))
+        .otherwise(pl.lit(None, dtype=pl.String))
+        .alias("dvol_definition"),
+        pl.Series("liq_cohort", cohorts, dtype=pl.String),
+    )
+
+
+def _discover_event_lake_symbols(day_dirs: Sequence[Path], max_symbols: int | None) -> list[str]:
+    """Discover non-crypto symbols from bounded ET day_dirs (all days when <= 20 days)."""
+    if len(day_dirs) > 20:
+        return _discover_lake_symbols(day_dirs, max_symbols=max_symbols)
+    seen: set[str] = set()
+    for d in day_dirs:
+        files = sorted(d.glob("*.parquet"))
+        if not files:
+            continue
+        syms = (
+            pl.scan_parquet([str(f) for f in files])
+            .select(pl.col("symbol").cast(pl.String).str.to_uppercase().unique())
+            .collect(engine="streaming")["symbol"]
+            .to_list()
+        )
+        for s in syms:
+            cleaned = str(s or "").strip().upper()
+            if cleaned and not _is_crypto_symbol(cleaned):
+                seen.add(cleaned)
+    prioritized = [s for s in CORE_PRIORITY_SYMBOLS if s in seen]
+    rest = sorted(s for s in seen if s not in set(prioritized))
+    ordered = prioritized + rest
+    if max_symbols is not None:
+        return ordered[: max(1, max_symbols)]
+    return ordered
+
+
+def _collect_event_symbol_frames(
+    sources: Sequence[str],
+    symbols: Sequence[str],
+    *,
+    cutoff_close_ns: int,
+    fail_closed_above_cutoff: bool,
+) -> dict[str, pl.DataFrame]:
+    """Collect 1m bars for Table-2 event export; fail closed on FIT close cutoff violations."""
+    if not sources or not symbols:
+        return {}
+    sym_set = [str(s).strip().upper() for s in symbols]
+    lf = (
+        pl.scan_parquet(list(sources))
+        .select(["symbol", "t_ns", "o", "h", "l", "c", "v"])
+        .with_columns(
+            pl.col("symbol").cast(pl.String).str.strip_chars().str.to_uppercase().alias("symbol"),
+            (pl.col("t_ns").cast(pl.Int64) + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias(
+                "t_close_ns"
+            ),
+        )
+        .filter(pl.col("symbol").is_in(sym_set))
+    )
+    if not fail_closed_above_cutoff:
+        lf = lf.filter(pl.col("t_close_ns") <= cutoff_close_ns)
+    df_all = lf.sort(["symbol", "t_ns"]).collect(engine="streaming")
+    if df_all.height == 0:
+        return {}
+    max_close = df_all.select(pl.col("t_close_ns").max()).item()
+    if isinstance(max_close, int):
+        disc.assert_pre_wall_ns(max_close)
+        if fail_closed_above_cutoff and max_close > cutoff_close_ns:
+            raise disc.PreWallViolationError(
+                f"Refused bar close t_close_ns={max_close} > FIT close cutoff={cutoff_close_ns}"
+            )
+    out: dict[str, pl.DataFrame] = {}
+    offset = 0
+    for sym_name, rows in df_all.group_by("symbol", maintain_order=True).len().iter_rows():
+        out[str(sym_name).upper()] = df_all.slice(offset, rows)
+        offset += rows
+    return out
+
+
+def _write_table2_parquet_atomic(path: Path, df: pl.DataFrame) -> tuple[str, int]:
+    """Atomically write canonical Table-2 Parquet with pinned deterministic writer settings."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = df.select([pl.col(col).cast(dtype) for col, dtype in TABLE2_EVENTS_SCHEMA.items()])
+    arrow_table = ordered.to_arrow().combine_chunks()
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp_path.open("wb") as fh:
+            pq.write_table(arrow_table, fh, **TABLE2_PARQUET_WRITER_SETTINGS)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    raw_bytes = path.read_bytes()
+    return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
+
+
+@dataclass(frozen=True)
+class Table2EventsExportResult:
+    """Outcome of one study-only Table-2 playback-event Parquet export."""
+
+    events_parquet_path: Path
+    sidecar_path: Path
+    events_parquet_sha256: str
+    row_count: int
+    null_natr_pit_count: int
+    null_dvol_20d_pit_count: int
+    sidecar_payload: dict[str, Any]
+
+
+def export_table2_playback_events(
+    *,
+    events_parquet: Path,
+    mode: Literal["lake", "smoke"] = "lake",
+    data_root: Path | None = None,
+    max_symbols: int | None = None,
+    cutoff_date: str = disc.FIT_END_ISO,
+    allow_holdout: bool = False,
+    pit_liquidity_path: Path | None = None,
+    allowed_study_roots: Sequence[Path] | None = None,
+) -> Table2EventsExportResult:
+    """Export canonical FIT-only Table-2 playback events to a single deterministic Parquet file."""
+    risk_sha = verify_risk_kernel_sha256()
+    root = _resolve_data_root(data_root)
+    out_path = _validate_events_parquet_output_path(
+        Path(events_parquet),
+        data_root=root,
+        allowed_study_roots=allowed_study_roots,
+    )
+    cutoff_d, cutoff_close_ns = _event_close_cutoff_ns(cutoff_date, allow_holdout=allow_holdout)
+    cutoff_iso = cutoff_d.isoformat()
+    window_label = "FIT" if not allow_holdout else "PREWALL"
+
+    eff_pit_liq_path = pit_liquidity_path
+    if eff_pit_liq_path is None and mode == "lake":
+        candidate_df10 = root / "prewall-lake" / "derived" / "df10_daily_20d_baselines.parquet"
+        if candidate_df10.is_file():
+            eff_pit_liq_path = candidate_df10
+    liq_df, duckdb_threads = _load_pit_liquidity_frame(
+        eff_pit_liq_path,
+        cutoff_close_ns=cutoff_close_ns,
+        cutoff_date=cutoff_d,
+    )
+
+    code_commit, _git_dirty = detect_git_provenance(REPO_ROOT)
+    rows: list[dict[str, Any]] = []
+
+    def _collect_for_symbol(sym: str, sym_df: pl.DataFrame) -> None:
+        if sym_df.height == 0:
+            return
+        natr_by_date = _compute_causal_natr_pit_by_date(sym_df)
+        pb = disc.evaluate_symbol_mtf_volume_playback(
+            sym_df,
+            symbol=sym,
+            prewall_cutoff_date=cutoff_iso,
+            fail_closed_postwall=True,
+            observational_only=False,
+            return_events=True,
+            fit_end_date=disc.FIT_END_ISO,
+            allow_holdout_events=allow_holdout,
+        )
+        for ev in pb["events"]:
+            td = ev["trade_date"]
+            rows.append(
+                {
+                    "event_id": ev["event_id"],
+                    "symbol": ev["symbol"],
+                    "event_kind": ev["event_kind"],
+                    "direction": ev["direction"],
+                    "session": ev["session"],
+                    "trade_date": td,
+                    "signal_bar_close_ns": int(ev["signal_bar_close_ns"]),
+                    "label_end_ns": int(ev["label_end_ns"]),
+                    "entry_price": float(ev["entry_price"]),
+                    "stop_frac": float(ev["stop_frac"]),
+                    "hit_1r": ev["hit_1r"],
+                    "hit_2r": ev["hit_2r"],
+                    "survived": ev["survived"],
+                    "mfe_r": ev["mfe_r"],
+                    "reversal_hit": ev["reversal_hit"],
+                    "label_truncated_at_wall": bool(ev["label_truncated_at_wall"]),
+                    "natr_pit": natr_by_date.get(td),
+                    "code_commit": code_commit,
+                    "wall_date": disc.DISCOVERY_WALL_DATE,
+                    "fit_end_date": disc.FIT_END_DATE,
+                    "window": window_label,
+                }
+            )
+
+    if mode == "smoke":
+        smoke_base = "2026-09-28" if not allow_holdout else "2026-10-12"
+        specs: list[tuple[str, int, float, float, bool]] = [
+            ("NVDA", 4, 130.0, 20.0, True),
+            ("SOXL", 4, 32.0, 15.0, True),
+            ("AMD", 4, 150.0, 10.0, True),
+            ("AAPL", 4, 220.0, 12.0, True),
+            ("MSFT", 4, 415.0, 8.0, True),
+            ("QQQ", 4, 490.0, 14.0, True),
+            ("SPY", 4, 575.0, 16.0, True),
+            ("TSLA", 4, 240.0, 18.0, True),
+            ("BMMX", 1, 18.0, 0.25, False),
+            ("IRLA", 1, 12.0, 0.10, False),
+        ]
+        if max_symbols is not None:
+            specs = specs[: max(1, max_symbols)]
+        for sym, sess_n, base_px, v_scale, inc_climax in sorted(specs, key=lambda item: item[0]):
+            sym_df = _build_synthetic_prewall_1m_bars(
+                sym,
+                sessions=sess_n,
+                base_date_iso=smoke_base,
+                base_price=base_px,
+                vol_scale=v_scale,
+                include_climax=inc_climax,
+            ).filter(pl.col("t_close_ns") <= cutoff_close_ns)
+            _collect_for_symbol(sym, sym_df)
+    else:
+        bars_root = root / "prewall-lake" / "alpaca-sip" / "raw" / "bars-1min"
+        day_dirs = _list_bounded_et_day_dirs(
+            bars_root, max_date_iso=cutoff_iso, allow_holdout=allow_holdout
+        )
+        if not day_dirs:
+            raise FileNotFoundError(
+                f"No bounded ET bars-1min day directories <= {cutoff_iso} found under {bars_root}"
+            )
+        lake_chunks = _list_lake_chunks(day_dirs)
+        file_index: dict[str, list[list[Any]]] = {}
+        for day_name, names in sorted(lake_chunks.items()):
+            file_index[day_name] = [
+                _read_chunk_symbol_range(bars_root / day_name / name) for name in names
+            ]
+        targets = _discover_event_lake_symbols(day_dirs, max_symbols=max_symbols)
+        if not targets:
+            raise RuntimeError(f"No non-crypto symbols discovered under {bars_root}")
+        targets_sorted = sorted(targets)
+        for start in range(0, len(targets_sorted), LAKE_SYMBOL_BATCH_SIZE):
+            batch = targets_sorted[start : start + LAKE_SYMBOL_BATCH_SIZE]
+            frames = _collect_event_symbol_frames(
+                _select_batch_chunks(bars_root, file_index, batch),
+                batch,
+                cutoff_close_ns=cutoff_close_ns,
+                fail_closed_above_cutoff=not allow_holdout,
+            )
+            for sym in batch:
+                sym_df = frames.pop(sym, None)
+                if sym_df is not None and sym_df.height > 0:
+                    _collect_for_symbol(sym, sym_df)
+
+    pre_join_schema = {
+        k: v
+        for k, v in TABLE2_EVENTS_SCHEMA.items()
+        if k not in ("dvol_20d_pit", "dvol_definition", "liq_cohort")
+    }
+    base_df = (
+        pl.DataFrame(rows, schema=pre_join_schema) if rows else pl.DataFrame(schema=pre_join_schema)
+    )
+    full_df = (
+        _attach_pit_liquidity(base_df, liq_df)
+        .select(list(TABLE2_EVENTS_COLUMNS))
+        .sort(list(TABLE2_CANONICAL_SORT_COLS))
+    )
+
+    parquet_sha256, parquet_bytes = _write_table2_parquet_atomic(out_path, full_df)
+
+    null_natr_count = int(full_df["natr_pit"].null_count())
+    null_dvol_count = int(full_df["dvol_20d_pit"].null_count())
+    null_dvol_def_count = int(full_df["dvol_definition"].null_count())
+    ignition_count = int(full_df.filter(pl.col("event_kind") == "IGNITION").height)
+    reversal_count = int(full_df.filter(pl.col("event_kind") == "REVERSAL").height)
+    truncated_count = int(full_df.filter(pl.col("label_truncated_at_wall")).height)
+    symbol_count = int(full_df["symbol"].n_unique()) if full_df.height else 0
+
+    sidecar_path = table2_events_sidecar_path(out_path)
+    sidecar_payload: dict[str, Any] = {
+        "schema_version": TABLE2_EVENTS_SCHEMA_VERSION,
+        "events_parquet_path": str(out_path),
+        "events_parquet_filename": out_path.name,
+        "events_parquet_sha256": parquet_sha256,
+        "events_parquet_bytes": parquet_bytes,
+        "row_count": int(full_df.height),
+        "ignition_row_count": ignition_count,
+        "reversal_row_count": reversal_count,
+        "symbol_count": symbol_count,
+        "null_counts": {
+            "natr_pit": null_natr_count,
+            "dvol_20d_pit": null_dvol_count,
+            "dvol_definition": null_dvol_def_count,
+            "hit_1r": int(full_df["hit_1r"].null_count()),
+            "hit_2r": int(full_df["hit_2r"].null_count()),
+            "survived": int(full_df["survived"].null_count()),
+            "mfe_r": int(full_df["mfe_r"].null_count()),
+            "reversal_hit": int(full_df["reversal_hit"].null_count()),
+        },
+        "null_natr_pit_count": null_natr_count,
+        "null_dvol_20d_pit_count": null_dvol_count,
+        "retained_null_rows_policy": "RETAIN_IN_SINGLE_PARQUET",
+        "label_truncated_at_wall_count": truncated_count,
+        "window": window_label,
+        "fit_end_date": disc.FIT_END_ISO,
+        "cutoff_date": cutoff_iso,
+        "cutoff_close_utc_ns": cutoff_close_ns,
+        "wall_date": disc.DISCOVERY_WALL_ISO,
+        "code_commit": code_commit,
+        "risk_kernel_sha256": risk_sha,
+        "duckdb_threads": duckdb_threads,
+        "canonical_sort_order": list(TABLE2_CANONICAL_SORT_COLS),
+        "parquet_writer_settings": dict(TABLE2_PARQUET_WRITER_SETTINGS),
+        "columns": list(TABLE2_EVENTS_COLUMNS),
+        "pit_liquidity_source": str(eff_pit_liq_path) if eff_pit_liq_path is not None else None,
+    }
+    _atomic_write_json(sidecar_path, sidecar_payload)
+
+    return Table2EventsExportResult(
+        events_parquet_path=out_path,
+        sidecar_path=sidecar_path,
+        events_parquet_sha256=parquet_sha256,
+        row_count=int(full_df.height),
+        null_natr_pit_count=null_natr_count,
+        null_dvol_20d_pit_count=null_dvol_count,
+        sidecar_payload=sidecar_payload,
+    )
+
+
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -1615,7 +2285,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-path", "--output", dest="output_path", type=Path, default=None)
     parser.add_argument("--max-symbols", type=int, default=None)
     parser.add_argument("--skip-if-fresh-secs", type=float, default=0.0)
-    parser.add_argument("--cutoff-date", default=disc.DISCOVERY_WALL_ISO)
+    parser.add_argument("--cutoff-date", default=None)
+    parser.add_argument(
+        "--events-parquet",
+        type=Path,
+        default=None,
+        help=(
+            "Study-only FIT (<= 2026-10-01 20:00 America/New_York) Table-2 playback-event "
+            "Parquet export path (allowlisted study directory outside scanner roots; zero CSV)."
+        ),
+    )
+    parser.add_argument(
+        "--pit-liquidity-parquet",
+        type=Path,
+        default=None,
+        help="Optional PIT liquidity Parquet table to join causally in --events-parquet mode.",
+    )
     parser.add_argument(
         "--time-budget-secs",
         type=float,
@@ -1635,13 +2320,47 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.events_parquet is not None:
+        cutoff_iso = args.cutoff_date or disc.FIT_END_ISO
+        export_res = export_table2_playback_events(
+            events_parquet=args.events_parquet,
+            mode=args.mode,
+            data_root=args.data_root,
+            max_symbols=args.max_symbols,
+            cutoff_date=cutoff_iso,
+            allow_holdout=False,
+            pit_liquidity_path=args.pit_liquidity_parquet,
+        )
+        print(
+            json.dumps(
+                {
+                    "schema_version": TABLE2_EVENTS_SCHEMA_VERSION,
+                    "mode": args.mode,
+                    "window": export_res.sidecar_payload["window"],
+                    "cutoff_date": export_res.sidecar_payload["cutoff_date"],
+                    "fit_end_date": export_res.sidecar_payload["fit_end_date"],
+                    "wall_date": export_res.sidecar_payload["wall_date"],
+                    "row_count": export_res.row_count,
+                    "null_natr_pit_count": export_res.null_natr_pit_count,
+                    "null_dvol_20d_pit_count": export_res.null_dvol_20d_pit_count,
+                    "duckdb_threads": export_res.sidecar_payload["duckdb_threads"],
+                    "events_parquet_path": str(export_res.events_parquet_path),
+                    "events_parquet_sha256": export_res.events_parquet_sha256,
+                    "sidecar_path": str(export_res.sidecar_path),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    cutoff_iso = args.cutoff_date or disc.DISCOVERY_WALL_ISO
     result = run_persymbol_mtf_playback_build(
         mode=args.mode,
         data_root=args.data_root,
         output_path=args.output_path,
         max_symbols=args.max_symbols,
         skip_if_fresh_secs=args.skip_if_fresh_secs,
-        cutoff_date=args.cutoff_date,
+        cutoff_date=cutoff_iso,
         time_budget_secs=args.time_budget_secs,
         force_rebuild=args.force_rebuild,
     )
