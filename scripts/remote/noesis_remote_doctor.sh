@@ -3,17 +3,17 @@ set -euo pipefail
 
 # Read-only verification doctor for Noesis WSL2 dual-machine remote & Orca readiness (ADR-0034).
 # Checks (11/11):
-#   1. WSL2 sshd bound strictly to 127.0.0.1:2222
+#   1. WSL2 sshd bound strictly to 127.0.0.1:2222 / [::1]:2222 (zero non-loopback listeners)
 #   2. systemd user lingering (Linger=yes)
-#   3. headless Linux orca-ide serve bound strictly to 127.0.0.1:6768 (refusing /usr/bin/orca)
+#   3. headless Linux orca-ide serve bound strictly to 127.0.0.1:6768 / [::1]:6768 (refusing /usr/bin/orca)
 #   4. tmux availability
 #   5. non-interactive login-shell toolchain PATH (uv, mise, just, git, fnox, tmux, claude, codex, opencode, omp, pi, agy)
 #   6. 15/15 baseline loopback portals HTTP 200/302
 #   7. 0 live broker ports (4001/7496/8798/8796) and 0 CDP port (9223)
 #   8. 0 wildcard 0.0.0.0 / [::] TCP listeners
 #   9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
-#  10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, read-only profile-state.db?mode=ro; legacy /mnt/z/workspaces drainable)
-#  11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing config or unsafe public bind) + canonical login-shell PATH order (mise/shims -> .local/bin -> .local/npm-global/bin)
+#  10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, canonical Noesis repo/host match, read-only profile-state.db?mode=ro; legacy /mnt/z/workspaces drainable)
+#  11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing/invalid config, failed socket inventory, or any non-loopback/wildcard bind) + canonical login-shell PATH order (mise/shims -> .local/bin -> .local/npm-global/bin)
 #
 # Strictly read-only: mutates nothing, prints zero secrets or private keys.
 
@@ -44,6 +44,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 TARGET_USER="${NOESIS_REMOTE_USER:-${USER:-$(id -un)}}"
+NOESIS_REPO_ROOT="${NOESIS_REPO_ROOT:-/mnt/z/noesis}"
+NOESIS_ORCA_HOST_ID="${NOESIS_ORCA_HOST_ID:-}"
 FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796 9223)
 REQUIRED_TOOLS=(uv mise just git fnox tmux claude codex opencode omp pi agy)
 PORTAL_SPECS=(
@@ -89,21 +91,63 @@ record_check() {
   fi
 }
 
-SS_TCP="$(ss -lntH 2>/dev/null || true)"
+# Capture TCP listening socket inventory explicitly; fail closed if ss is missing or fails.
+SS_OK=false
+SS_TCP=""
+if command -v ss >/dev/null 2>&1; then
+  if SS_TCP="$(ss -lntH 2>/dev/null)"; then
+    SS_OK=true
+  fi
+fi
 
-# 1. WSL2 sshd listening strictly on 127.0.0.1:2222
-SSHD_LOOPBACK=false
-SSHD_NONLOOP=false
-if grep -Eq '(^|[[:space:]])127\.0\.0\.1:2222[[:space:]]' <<<"$SS_TCP"; then
-  SSHD_LOOPBACK=true
-fi
-if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]):2222[[:space:]]' <<<"$SS_TCP"; then
-  SSHD_NONLOOP=true
-fi
-if [[ "$SSHD_LOOPBACK" == "true" && "$SSHD_NONLOOP" == "false" ]]; then
-  record_check "wsl_sshd_loopback_2222" "true" "listening=127.0.0.1:2222 wildcard=false"
+inspect_port_loopback() {
+  local port="$1"
+  python3 - "$SS_OK" "$SS_TCP" "$port" <<'PY'
+import sys
+
+ss_ok = sys.argv[1] == "true"
+ss_out = sys.argv[2]
+target_port = sys.argv[3]
+
+if not ss_ok:
+    print("false|false|ss_unavailable")
+    sys.exit(0)
+
+loopback_hits = []
+nonloop_hits = []
+for raw_line in ss_out.splitlines():
+    parts = raw_line.split()
+    if len(parts) < 4:
+        continue
+    local_addr = parts[3]
+    if ":" not in local_addr:
+        continue
+    host, port = local_addr.rsplit(":", 1)
+    if port != target_port:
+        continue
+    norm_host = host.strip()
+    if norm_host.startswith("[") and norm_host.endswith("]"):
+        norm_host = norm_host[1:-1]
+    base_host = norm_host.split("%", 1)[0]
+    if base_host in {"127.0.0.1", "::1"}:
+        loopback_hits.append(local_addr)
+    else:
+        nonloop_hits.append(local_addr)
+
+has_loop = len(loopback_hits) > 0
+has_nonloop = len(nonloop_hits) > 0
+detail = ",".join(nonloop_hits) if nonloop_hits else (",".join(loopback_hits) if loopback_hits else "none")
+print(f"{'true' if has_loop else 'false'}|{'true' if has_nonloop else 'false'}|{detail}")
+PY
+}
+
+# 1. WSL2 sshd listening strictly on 127.0.0.1:2222 / [::1]:2222 (zero non-loopback listeners)
+SSHD_PROBE="$(inspect_port_loopback 2222)"
+IFS='|' read -r SSHD_LOOPBACK SSHD_NONLOOP SSHD_DETAIL <<<"$SSHD_PROBE"
+if [[ "$SS_OK" == "true" && "$SSHD_LOOPBACK" == "true" && "$SSHD_NONLOOP" == "false" ]]; then
+  record_check "wsl_sshd_loopback_2222" "true" "listening=${SSHD_DETAIL} non_loopback=false"
 else
-  record_check "wsl_sshd_loopback_2222" "false" "loopback=${SSHD_LOOPBACK} wildcard=${SSHD_NONLOOP}"
+  record_check "wsl_sshd_loopback_2222" "false" "ss_ok=${SS_OK} loopback=${SSHD_LOOPBACK} non_loopback=${SSHD_NONLOOP} detail=${SSHD_DETAIL}"
 fi
 
 # 2. systemd user lingering (Linger=yes)
@@ -114,7 +158,7 @@ else
   record_check "systemd_linger" "false" "user=${TARGET_USER} Linger=${LINGER_VAL}"
 fi
 
-# 3. orca-ide serve listening strictly on 127.0.0.1:6768
+# 3. orca-ide serve listening strictly on 127.0.0.1:6768 / [::1]:6768 (zero non-loopback listeners)
 ORCA_BIN_PATH=""
 if [[ -x "${HOME}/.local/opt/orca-server/bin/orca-ide" ]]; then
   ORCA_BIN_PATH="${HOME}/.local/opt/orca-server/bin/orca-ide"
@@ -127,18 +171,12 @@ ORCA_GNOME_CONFLICT=false
 if [[ -n "$ORCA_BIN_PATH" && "$(readlink -f "$ORCA_BIN_PATH" 2>/dev/null || true)" == "/usr/bin/orca" ]]; then
   ORCA_GNOME_CONFLICT=true
 fi
-ORCA_LOOPBACK=false
-ORCA_NONLOOP=false
-if grep -Eq '(^|[[:space:]])127\.0\.0\.1:6768[[:space:]]' <<<"$SS_TCP"; then
-  ORCA_LOOPBACK=true
-fi
-if grep -Eq '(^|[[:space:]])(0\.0\.0\.0|\*|\[::\]):6768[[:space:]]' <<<"$SS_TCP"; then
-  ORCA_NONLOOP=true
-fi
-if [[ "$ORCA_LOOPBACK" == "true" && "$ORCA_NONLOOP" == "false" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
-  record_check "orca_serve_loopback_6768" "true" "listening=127.0.0.1:6768 binary=${ORCA_BIN_PATH:-detected}"
+ORCA_PROBE="$(inspect_port_loopback 6768)"
+IFS='|' read -r ORCA_LOOPBACK ORCA_NONLOOP ORCA_PORT_DETAIL <<<"$ORCA_PROBE"
+if [[ "$SS_OK" == "true" && "$ORCA_LOOPBACK" == "true" && "$ORCA_NONLOOP" == "false" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
+  record_check "orca_serve_loopback_6768" "true" "listening=${ORCA_PORT_DETAIL} non_loopback=false binary=${ORCA_BIN_PATH:-detected}"
 else
-  record_check "orca_serve_loopback_6768" "false" "loopback=${ORCA_LOOPBACK} wildcard=${ORCA_NONLOOP} binary=${ORCA_BIN_PATH:-missing}"
+  record_check "orca_serve_loopback_6768" "false" "ss_ok=${SS_OK} loopback=${ORCA_LOOPBACK} non_loopback=${ORCA_NONLOOP} detail=${ORCA_PORT_DETAIL} binary=${ORCA_BIN_PATH:-missing}"
 fi
 
 # 4. tmux availability
@@ -182,30 +220,38 @@ else
 fi
 
 # 7. Zero live broker ports (4001/7496/8798/8796) and zero CDP port (9223)
-LIVE_HITS=()
-for port in "${FORBIDDEN_LIVE_PORTS[@]}"; do
-  if grep -Eq "[:.]${port}[[:space:]]" <<<"$SS_TCP"; then
-    LIVE_HITS+=("$port")
-  fi
-done
-if [[ "${#LIVE_HITS[@]}" -eq 0 ]]; then
-  record_check "live_broker_and_cdp_ports_zero" "true" "listeners=0 forbidden=4001,7496,8798,8796,9223"
+if [[ "$SS_OK" != "true" ]]; then
+  record_check "live_broker_and_cdp_ports_zero" "false" "ss_unavailable=true"
 else
-  record_check "live_broker_and_cdp_ports_zero" "false" "open_ports=${LIVE_HITS[*]}"
+  LIVE_HITS=()
+  for port in "${FORBIDDEN_LIVE_PORTS[@]}"; do
+    if grep -Eq "[:.]${port}[[:space:]]" <<<"$SS_TCP"; then
+      LIVE_HITS+=("$port")
+    fi
+  done
+  if [[ "${#LIVE_HITS[@]}" -eq 0 ]]; then
+    record_check "live_broker_and_cdp_ports_zero" "true" "listeners=0 forbidden=4001,7496,8798,8796,9223"
+  else
+    record_check "live_broker_and_cdp_ports_zero" "false" "open_ports=${LIVE_HITS[*]}"
+  fi
 fi
 
 # 8. Zero wildcard 0.0.0.0 / [::] TCP exposures
 WILDCARD_HITS=()
-while IFS= read -r local_addr; do
-  [[ -z "$local_addr" ]] && continue
-  case "$local_addr" in
-    0.0.0.0:*|\*:*|\[::\]:*)
-      WILDCARD_HITS+=("$local_addr")
-      ;;
-  esac
-done < <(awk '{print $4}' <<<"$SS_TCP")
+if [[ "$SS_OK" == "true" ]]; then
+  while IFS= read -r local_addr; do
+    [[ -z "$local_addr" ]] && continue
+    case "$local_addr" in
+      0.0.0.0:*|\*:*|\[::\]:*)
+        WILDCARD_HITS+=("$local_addr")
+        ;;
+    esac
+  done < <(awk '{print $4}' <<<"$SS_TCP")
+fi
 
-if [[ "${#WILDCARD_HITS[@]}" -eq 0 ]]; then
+if [[ "$SS_OK" != "true" ]]; then
+  record_check "zero_wildcard_tcp_exposures" "false" "ss_unavailable=true"
+elif [[ "${#WILDCARD_HITS[@]}" -eq 0 ]]; then
   record_check "zero_wildcard_tcp_exposures" "true" "wildcard_listeners=0"
 else
   record_check "zero_wildcard_tcp_exposures" "false" "wildcard_listeners=${WILDCARD_HITS[*]}"
@@ -236,9 +282,18 @@ try:
 except json.JSONDecodeError:
     print(f"false|status_json_invalid=true electron={electron_ok} dropin={dropin_ok}")
     sys.exit(0)
-res = doc.get("result") or {}
-rt = res.get("runtime") or {}
+if not isinstance(doc, dict):
+    print(f"false|status_json_type={type(doc).__name__} electron={electron_ok} dropin={dropin_ok}")
+    sys.exit(0)
+res = doc.get("result")
+if not isinstance(res, dict):
+    res = {}
+rt = res.get("runtime")
+if not isinstance(rt, dict):
+    rt = {}
 caps = rt.get("capabilities") or res.get("capabilities") or []
+if not isinstance(caps, list):
+    caps = []
 has_headless = "browser.headless.v1" in caps
 top_deg = res.get("degradations")
 rt_deg = rt.get("degradations")
@@ -257,49 +312,166 @@ else
   record_check "orca_headless_browser_ready" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, read-only profile-state.db?mode=ro)
+# 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, canonical Noesis repo/host match, read-only profile-state.db?mode=ro)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
   ORCA_SETUPS_RAW="$(ORCA_USER_DATA_PATH="${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --json 2>/dev/null || true)"
-  ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$EXPECTED_WORKSPACES_ROOT" <<'PY'
+  ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$EXPECTED_WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
-raw, db_path, expected_ws = sys.argv[1], Path(sys.argv[2]), sys.argv[3].rstrip("/")
+raw, db_str, profile_str, expected_raw, canonical_repo, target_host = sys.argv[1:7]
+db_path = Path(db_str)
+allow_tmpfs = os.environ.get("NOESIS_TEST_ALLOW_TMPFS_WORKSPACES") == "1"
+
+
+def detect_fstype(path: str) -> str:
+    real = os.path.realpath(path)
+    cur = real
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    try:
+        st = os.stat(cur)
+    except OSError:
+        return "unknown"
+    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    best_len = -1
+    best_fs = ""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+            for line in fh:
+                left, _, right = line.partition(" - ")
+                if not right:
+                    continue
+                lparts = left.split()
+                rparts = right.split()
+                if len(lparts) < 5 or len(rparts) < 1:
+                    continue
+                mnt_dev = lparts[2]
+                mnt_point = lparts[4].encode("utf-8").decode("unicode_escape")
+                fstype = rparts[0]
+                if (
+                    cur == mnt_point
+                    or cur.startswith(mnt_point.rstrip("/") + "/")
+                    or mnt_point == "/"
+                ):
+                    score = len(mnt_point) + (10000 if mnt_dev == dev_id else 0)
+                    if score > best_len:
+                        best_len = score
+                        best_fs = fstype
+    except OSError:
+        return "unknown"
+    return best_fs or "unknown"
+
+
+expected_ws = os.path.realpath(expected_raw) if expected_raw.startswith("/") else ""
+expected_fs = detect_fstype(expected_ws) if expected_ws else "invalid"
+allowed_fs = {"ext4"}
+if allow_tmpfs:
+    allowed_fs.add("tmpfs")
+fs_ok = bool(expected_ws) and (expected_fs in allowed_fs)
+
+real_repo = os.path.realpath(canonical_repo)
+
+
+def is_canonical_noesis_setup(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    raw_path = item.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    if os.path.realpath(raw_path.strip()) != real_repo:
+        return False
+    host_id = str(item.get("hostId") or "").strip()
+    exec_host_id = str(item.get("executionHostId") or "").strip()
+    conn_id = str(item.get("connectionId") or "").strip()
+    kind = str(item.get("kind") or "").strip().lower()
+    if target_host:
+        return target_host in {host_id, exec_host_id, conn_id}
+    if kind and kind != "local":
+        return False
+    if conn_id:
+        return False
+    if exec_host_id and exec_host_id != "local":
+        return False
+    if host_id and host_id != "local":
+        return False
+    return True
+
+
 noesis_ws = "missing"
 setups_ok = False
 try:
     doc = json.loads(raw) if raw.strip() else {}
-    setups = (doc.get("result") or {}).get("setups") or []
-    for item in setups:
-        if item.get("path") == "/mnt/z/noesis" or item.get("displayName") == "noesis":
-            noesis_ws = str(item.get("worktreeBasePath") or "").rstrip("/")
-            setups_ok = (noesis_ws == expected_ws)
-            break
+    if not isinstance(doc, dict):
+        noesis_ws = f"invalid_type:{type(doc).__name__}"
+    else:
+        res = doc.get("result")
+        setups = res.get("setups") if isinstance(res, dict) else None
+        if not isinstance(setups, list):
+            noesis_ws = "invalid_setups"
+        else:
+            matched = [item for item in setups if is_canonical_noesis_setup(item)]
+            if matched:
+                resolved_paths = []
+                all_match = True
+                for item in matched:
+                    w_raw = str(item.get("worktreeBasePath") or "").strip()
+                    w_real = os.path.realpath(w_raw) if w_raw.startswith("/") else ""
+                    resolved_paths.append(w_real or "unset")
+                    if not w_real or w_real != expected_ws or detect_fstype(w_real) not in allowed_fs:
+                        all_match = False
+                noesis_ws = ",".join(resolved_paths)
+                setups_ok = all_match
 except json.JSONDecodeError:
     noesis_ws = "json_invalid"
 
 db_ws = "absent"
 db_ok = False
-if db_path.is_file():
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        try:
-            row = con.execute(
-                "SELECT payload FROM profile_state_documents WHERE domain='settings'"
-            ).fetchone()
-            settings = json.loads(row[0]) if row and row[0] else {}
-            db_ws = str(settings.get("workspaceDir") or "").rstrip("/")
-            db_ok = (db_ws == expected_ws)
-        finally:
-            con.close()
-    except (sqlite3.Error, json.JSONDecodeError) as exc:
-        db_ws = f"error:{type(exc).__name__}"
+real_profile = os.path.realpath(profile_str)
+if db_path.exists() or db_path.is_symlink():
+    real_db = os.path.realpath(db_str)
+    if (
+        db_path.is_symlink()
+        or os.path.commonpath([real_profile, real_db]) != real_profile
+        or real_db == real_profile
+    ):
+        db_ws = "escaped_symlink"
         db_ok = False
+    elif db_path.is_file():
+        try:
+            con = sqlite3.connect(f"file:{real_db}?mode=ro", uri=True)
+            try:
+                row = con.execute(
+                    "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+                ).fetchone()
+                if not row or not row[0]:
+                    db_ws = "missing_settings"
+                else:
+                    settings = json.loads(row[0])
+                    if not isinstance(settings, dict):
+                        db_ws = f"invalid_type:{type(settings).__name__}"
+                    else:
+                        raw_ws = str(settings.get("workspaceDir") or "").strip()
+                        db_ws = os.path.realpath(raw_ws) if raw_ws.startswith("/") else (raw_ws or "unset")
+                        db_ok = bool(raw_ws.startswith("/")) and (db_ws == expected_ws) and (detect_fstype(db_ws) in allowed_fs)
+            finally:
+                con.close()
+        except (sqlite3.Error, json.JSONDecodeError) as exc:
+            db_ws = f"error:{type(exc).__name__}"
+            db_ok = False
 
-ok = setups_ok and db_ok
-print(f"{'true' if ok else 'false'}|expected={expected_ws} worktreeBasePath={noesis_ws} workspaceDir={db_ws}")
+ok = fs_ok and setups_ok and db_ok
+print(
+    f"{'true' if ok else 'false'}|"
+    f"expected={expected_ws or expected_raw} fstype={expected_fs} "
+    f"worktreeBasePath={noesis_ws} workspaceDir={db_ws}"
+)
 PY
 )"
   record_check "orca_worktree_base_path" "${ORCA_WS_RES%%|*}" "${ORCA_WS_RES#*|}"
@@ -307,64 +479,86 @@ else
   record_check "orca_worktree_base_path" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing config or unsafe public bind) + canonical login-shell PATH order
+# 11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing/invalid config, failed socket inventory, or any non-loopback/wildcard bind) + canonical login-shell PATH order
 LOGIN_PATH_VAL="$(bash -lc 'printf "%s" "$PATH"' 2>/dev/null || true)"
-ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$LOGIN_PATH_VAL" "$HOME" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" <<'PY'
+ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$LOGIN_PATH_VAL" "$HOME" "$SS_OK" "$ORCA_LOOPBACK" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" <<'PY'
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
 
-db_path = Path(sys.argv[1])
-login_path = sys.argv[2]
-home_dir = sys.argv[3].rstrip("/")
-orca_nonloop = sys.argv[4] == "true"
-wildcard_count = int(sys.argv[5])
+db_str = sys.argv[1]
+db_path = Path(db_str)
+profile_str = sys.argv[2]
+login_path = sys.argv[3]
+home_dir = sys.argv[4].rstrip("/")
+ss_ok = sys.argv[5] == "true"
+orca_loopback = sys.argv[6] == "true"
+orca_nonloop = sys.argv[7] == "true"
+wildcard_count = int(sys.argv[8])
 
 allowed_modes = {"ask", "auto", "full-access"}
-public_bind_safe = (not orca_nonloop) and (wildcard_count == 0)
+public_bind_safe = ss_ok and orca_loopback and (not orca_nonloop) and (wildcard_count == 0)
 perm_ok = False
 perm_default = "absent"
 native_mode = "absent"
 invalid_overrides = 0
-if db_path.is_file():
-    try:
-        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+
+real_profile = os.path.realpath(profile_str)
+if db_path.exists() or db_path.is_symlink():
+    real_db = os.path.realpath(db_str)
+    if (
+        db_path.is_symlink()
+        or os.path.commonpath([real_profile, real_db]) != real_profile
+        or real_db == real_profile
+    ):
+        perm_default = "escaped_symlink"
+    elif db_path.is_file():
         try:
-            row = con.execute(
-                "SELECT payload FROM profile_state_documents WHERE domain='settings'"
-            ).fetchone()
-            if row and row[0]:
-                settings = json.loads(row[0])
-                perm_default = str(settings.get("agentPermissionDefault") or "").strip() or "missing"
-                native_mode = str(settings.get("nativeChatPermissionMode") or "").strip()
-                overrides = settings.get("agentPermissionOverrides") or {}
-                if isinstance(overrides, dict):
-                    invalid_overrides = sum(
-                        1
-                        for v in overrides.values()
-                        if not isinstance(v, str) or v not in allowed_modes
-                    )
+            con = sqlite3.connect(f"file:{real_db}?mode=ro", uri=True)
+            try:
+                row = con.execute(
+                    "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+                ).fetchone()
+                if row and row[0]:
+                    settings = json.loads(row[0])
+                    if not isinstance(settings, dict):
+                        perm_default = f"invalid_type:{type(settings).__name__}"
+                        perm_ok = False
+                    else:
+                        perm_default = str(settings.get("agentPermissionDefault") or "").strip() or "missing"
+                        native_mode = str(settings.get("nativeChatPermissionMode") or "").strip()
+                        overrides = settings.get("agentPermissionOverrides")
+                        if overrides is None:
+                            overrides = {}
+                        if isinstance(overrides, dict):
+                            invalid_overrides = sum(
+                                1
+                                for v in overrides.values()
+                                if not isinstance(v, str) or v not in allowed_modes
+                            )
+                        else:
+                            invalid_overrides = 1
+                        native_ok = (native_mode == "") or (native_mode in allowed_modes)
+                        perm_ok = (
+                            perm_default in allowed_modes
+                            and native_ok
+                            and invalid_overrides == 0
+                        )
                 else:
-                    invalid_overrides = 1
-                native_ok = (native_mode == "") or (native_mode in allowed_modes)
-                perm_ok = (
-                    perm_default in allowed_modes
-                    and native_ok
-                    and invalid_overrides == 0
-                )
-            else:
-                perm_default = "missing"
-        finally:
-            con.close()
-    except (sqlite3.Error, json.JSONDecodeError) as exc:
-        perm_default = f"error:{type(exc).__name__}"
-        perm_ok = False
+                    perm_default = "missing"
+            finally:
+                con.close()
+        except (sqlite3.Error, json.JSONDecodeError) as exc:
+            perm_default = f"error:{type(exc).__name__}"
+            perm_ok = False
 
 parts = [p.rstrip("/") for p in login_path.split(":") if p]
 mise_dir = f"{home_dir}/.local/share/mise/shims"
 local_bin = f"{home_dir}/.local/bin"
 npm_bin = f"{home_dir}/.local/npm-global/bin"
+
 
 def _idx(target: str) -> int:
     try:
@@ -372,13 +566,15 @@ def _idx(target: str) -> int:
     except ValueError:
         return -1
 
+
 i_mise, i_local, i_npm = _idx(mise_dir), _idx(local_bin), _idx(npm_bin)
 path_order_ok = (i_mise >= 0 and i_local >= 0 and i_npm >= 0 and i_mise < i_local < i_npm)
 ok = perm_ok and public_bind_safe and path_order_ok
 print(
     f"{'true' if ok else 'false'}|"
     f"agentPermissionDefault={perm_default} nativeChatPermissionMode={native_mode or 'unset'} "
-    f"invalid_overrides={invalid_overrides} public_bind_safe={public_bind_safe} "
+    f"invalid_overrides={invalid_overrides} ss_ok={ss_ok} orca_loopback={orca_loopback} "
+    f"orca_nonloop={orca_nonloop} public_bind_safe={public_bind_safe} "
     f"path_order_ok={path_order_ok}"
 )
 PY

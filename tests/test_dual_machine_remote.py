@@ -320,7 +320,11 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
         encoding="utf-8",
     )
     harness.chmod(0o755)
-    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+    env = dict(
+        os.environ,
+        PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        NOESIS_TEST_ALLOW_TMPFS_WORKSPACES="1",
+    )
 
     # 1. Refuses to mutate profile-state.db while orcad.lock is held.
     lock_path.write_text('{"pid": 999999}', encoding="utf-8")
@@ -402,13 +406,14 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
     )
     assert noop.returncode == 0, noop.stderr
 
-    # 4. build_sanitized_serve_path includes native ext4 venv if present and strips /tmp + stub-bin.
+    # 4. build_sanitized_serve_path includes native ext4 venv if present and strips relative,
+    # /tmp, and stub-bin segments.
     path_res = subprocess.run(
         [
             bash,
             str(harness),
             "build_sanitized_serve_path",
-            "/tmp/evil/stub-bin:/var/tmp/drop-me:/opt/stub-bin:/usr/bin:/bin",  # noqa: S108
+            "relative/bin:.:./sub:/tmp/evil/stub-bin:/var/tmp/drop-me:/opt/stub-bin:/usr/bin:/bin",  # noqa: S108
         ],
         env=env,
         capture_output=True,
@@ -418,9 +423,70 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
     assert path_res.returncode == 0, path_res.stderr
     segs = path_res.stdout.strip().split(":")
     assert f"{fake_home.as_posix()}/noesis/.venv/bin" in segs
+    assert all(seg.startswith("/") for seg in segs), segs
+    assert "relative/bin" not in segs
+    assert "." not in segs
+    assert "./sub" not in segs
     assert "/tmp/evil/stub-bin" not in segs  # noqa: S108
     assert "/var/tmp/drop-me" not in segs  # noqa: S108
     assert "/opt/stub-bin" not in segs
+
+    # 4b. version_matches_exact accepts exact 1.4.285 / v1.4.285 and rejects 1.4.2850 / 11.4.285.
+    for good_ver in ("1.4.285", "v1.4.285", "orca 1.4.285", "orca-ide v1.4.285 (linux-x64)"):
+        ok_ver = subprocess.run(
+            [bash, str(harness), "version_matches_exact", good_ver, "1.4.285"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_ver.returncode == 0, good_ver
+    for bad_ver in ("1.4.2850", "11.4.285", "1.4.285.1", "1.4.285-rc1", "1.4.281"):
+        rej_ver = subprocess.run(
+            [bash, str(harness), "version_matches_exact", bad_ver, "1.4.285"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rej_ver.returncode != 0, bad_ver
+
+    # 4c. Symlinked profile-state.db escaping ORCA_USER_DATA_PATH is rejected fail-closed.
+    outside_db = tmp_path / "outside.db"
+    outside_db.write_bytes(db_path.read_bytes())
+    escaped_link = fake_home / ".config" / "orca" / "profiles" / "local-default" / "escaped.db"
+    escaped_link.symlink_to(outside_db)
+    escaped_res = subprocess.run(
+        [
+            bash,
+            str(harness),
+            "converge_orca_workspace_dir",
+            escaped_link.as_posix(),
+            lock_path.as_posix(),
+            target_ws,
+            "orca-serve.service",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert escaped_res.returncode == 2
+    assert "FAIL-CLOSED" in escaped_res.stderr
+
+    # 4d. Non-ext4 workspaces root (9p /mnt/z) is rejected fail-closed.
+    env_no_tmpfs_override = dict(env)
+    env_no_tmpfs_override.pop("NOESIS_TEST_ALLOW_TMPFS_WORKSPACES", None)
+    if Path("/mnt/z").is_dir():
+        bad_fs = subprocess.run(
+            [bash, str(harness), "resolve_and_validate_workspaces_root", "/mnt/z/workspaces"],
+            env=env_no_tmpfs_override,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_fs.returncode == 2
+        assert "FAIL-CLOSED" in bad_fs.stderr
 
     # 5. Live service guard detects active systemd unit cleanly.
     fake_systemctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -622,7 +688,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         finally:
             con.close()
 
-    def _run_doctor() -> dict[str, object]:
+    def _run_doctor(*, allow_tmpfs: bool = True) -> dict[str, object]:
         env = dict(
             os.environ,
             HOME=fake_home.as_posix(),
@@ -631,6 +697,10 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         )
         env.pop("NOESIS_WORKSPACES_ROOT", None)
         env.pop("TIER0_WORKSPACES_DIR", None)
+        if allow_tmpfs:
+            env["NOESIS_TEST_ALLOW_TMPFS_WORKSPACES"] = "1"
+        else:
+            env.pop("NOESIS_TEST_ALLOW_TMPFS_WORKSPACES", None)
         proc = subprocess.run(
             [bash, str(DOCTOR_SH), "--json"],
             env=env,
@@ -691,13 +761,726 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
     assert checks_public["zero_wildcard_tcp_exposures"]["ok"] is False
     assert checks_public["orca_agent_permission_safe"]["ok"] is False
 
+    # 5. [P1-6] Specific non-loopback listener (100.64.0.10:6768) + full-access -> FAIL CLOSED.
+    _write_ss(
+        "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\n"
+        "LISTEN 0 128 127.0.0.1:6768 0.0.0.0:*\n"
+        "LISTEN 0 128 100.64.0.10:6768 0.0.0.0:*"
+    )
+    doc_nonloop = _run_doctor()
+    checks_nonloop = doc_nonloop["checks"]
+    assert isinstance(checks_nonloop, dict)
+    assert checks_nonloop["orca_serve_loopback_6768"]["ok"] is False
+    assert checks_nonloop["orca_agent_permission_safe"]["ok"] is False
+
+    # 6. [P1-6] Missing/failed socket inventory (ss exits 1) + full-access -> FAIL CLOSED.
+    fake_ss.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    fake_ss.chmod(0o755)
+    doc_ss_fail = _run_doctor()
+    checks_ss_fail = doc_ss_fail["checks"]
+    assert isinstance(checks_ss_fail, dict)
+    assert checks_ss_fail["orca_serve_loopback_6768"]["ok"] is False
+    assert checks_ss_fail["orca_agent_permission_safe"]["ok"] is False
+    assert checks_ss_fail["zero_wildcard_tcp_exposures"]["ok"] is False
+
+    # Restore clean loopback ss for remaining doctor regression tests.
+    _write_ss("LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*\nLISTEN 0 128 127.0.0.1:6768 0.0.0.0:*")
+
+    # 7. [P2-4] JSON array [] stored in profile-state.db -> structured JSON output & clean fail.
+    if db_path.exists():
+        db_path.unlink()
+    con_arr = sqlite3.connect(db_path)
+    try:
+        con_arr.execute(
+            "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)"
+        )
+        con_arr.execute(
+            "INSERT INTO profile_state_documents (domain, payload) VALUES ('settings', '[]')"
+        )
+        con_arr.commit()
+    finally:
+        con_arr.close()
+    doc_arr = _run_doctor()
+    checks_arr = doc_arr["checks"]
+    assert isinstance(checks_arr, dict)
+    assert checks_arr["orca_worktree_base_path"]["ok"] is False
+    assert "invalid_type:list" in checks_arr["orca_worktree_base_path"]["detail"]
+    assert checks_arr["orca_agent_permission_safe"]["ok"] is False
+    assert "invalid_type:list" in checks_arr["orca_agent_permission_safe"]["detail"]
+
+    # 8. [P2-3] Duplicate-name decoy project cannot forge a false pass in Doctor.
+    _write_profile_db(
+        {
+            "workspaceDir": ws_root,
+            "agentPermissionDefault": "full-access",
+            "nativeChatPermissionMode": "full-access",
+        }
+    )
+    decoy_setups = json.dumps(
+        {
+            "ok": True,
+            "result": {
+                "setups": [
+                    {
+                        "id": "decoy-1",
+                        "displayName": "noesis",
+                        "path": "/opt/decoy/noesis",
+                        "worktreeBasePath": ws_root,
+                    },
+                    {
+                        "id": "remote-1",
+                        "displayName": "noesis",
+                        "path": "/mnt/z/noesis",
+                        "connectionId": "conn-mac",
+                        "worktreeBasePath": ws_root,
+                    },
+                    {
+                        "id": "real-noesis",
+                        "displayName": "noesis",
+                        "path": "/mnt/z/noesis",
+                        "worktreeBasePath": "/mnt/z/workspaces",
+                    },
+                ]
+            },
+        }
+    )
+    fake_orca.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "project" && "$2" == "setups" ]]; then\n'
+        f"  printf '%s\\n' '{decoy_setups}'\n"
+        "  exit 0\n"
+        "fi\n"
+        f"printf '%s\\n' '{status_payload}'\n",
+        encoding="utf-8",
+    )
+    fake_orca.chmod(0o755)
+    doc_decoy = _run_doctor()
+    checks_decoy = doc_decoy["checks"]
+    assert isinstance(checks_decoy, dict)
+    assert checks_decoy["orca_worktree_base_path"]["ok"] is False, checks_decoy
+
+    # 9. [P2-2] Non-ext4 backing filesystem (tmpfs without test opt-in) fails closed in Doctor.
+    fake_orca.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "project" && "$2" == "setups" ]]; then\n'
+        f"  printf '%s\\n' '{setups_payload}'\n"
+        "  exit 0\n"
+        "fi\n"
+        f"printf '%s\\n' '{status_payload}'\n",
+        encoding="utf-8",
+    )
+    fake_orca.chmod(0o755)
+    findmnt_bin = shutil.which("findmnt")
+    if findmnt_bin is not None:
+        ws_fstype_probe = subprocess.run(
+            [findmnt_bin, "-no", "FSTYPE", "-T", ws_root],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ws_fstype_probe.returncode == 0 and ws_fstype_probe.stdout.strip() != "ext4":
+            doc_non_ext4 = _run_doctor(allow_tmpfs=False)
+            checks_non_ext4 = doc_non_ext4["checks"]
+            assert isinstance(checks_non_ext4, dict)
+            assert checks_non_ext4["orca_worktree_base_path"]["ok"] is False, checks_non_ext4
+
+
+def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
+    tmp_path: Path,
+) -> None:
+    """End-to-end regressions for P1-1..P1-4, P2-1..P2-3, P2-5, and P2-6 on setup script."""
+    if os.name == "nt":
+        return
+    import hashlib
+    import socket as sock_mod
+    import threading
+    from typing import TypedDict
+
+    class _SetupSandbox(TypedDict):
+        env: dict[str, str]
+        home: Path
+        db_path: Path
+        lock_path: Path
+        ws_dir: Path
+        curl_log: Path
+        dpkg_log: Path
+        installer_path_log: Path
+        setup_updates_log: Path
+        setups_file: Path
+
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    def _create_db(path: Path, payload: dict[str, object]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.unlink()
+        raw = json.dumps(payload, separators=(",", ":"))
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        con = sqlite3.connect(path)
+        try:
+            con.execute(
+                "CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE profile_state_documents ("
+                "domain TEXT PRIMARY KEY, payload TEXT NOT NULL, domain_version INTEGER NOT NULL, "
+                "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
+                "content_hash TEXT NOT NULL)"
+            )
+            con.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '5')")
+            con.execute(
+                "INSERT INTO profile_state_documents "
+                "(domain, payload, domain_version, revision, updated_at, content_hash) "
+                "VALUES ('settings', ?, 1, 5, 1700000000000, ?)",
+                (raw, digest),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+    def _build_env(
+        case_dir: Path,
+        *,
+        server_ver: str = EXPECTED_ORCA_VERSION,
+        deb_ver: str = EXPECTED_ORCA_VERSION,
+        serve_active: bool = False,
+        gui_active: bool = False,
+        systemctl_broken: bool = False,
+        setup_update_rc: int = 0,
+        create_db_on_restart_payload: dict[str, object] | None = None,
+        extra_path_prefix: str = "",
+    ) -> _SetupSandbox:
+        home = case_dir / "home"
+        repo_dir = case_dir / "repo-noesis"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        (home / ".local" / "opt" / "orca-server" / "bin").mkdir(parents=True, exist_ok=True)
+        (home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+        (home / ".config" / "orca" / "profiles" / "local-default").mkdir(
+            parents=True, exist_ok=True
+        )
+        ws_dir = home / "workspaces"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+
+        desktop_bin = case_dir / "opt-orca-ide"
+        desktop_bin.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        desktop_bin.chmod(0o755)
+
+        state_dir = case_dir / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        serve_state = state_dir / "orca-serve.state"
+        gui_state = state_dir / "orca-wsl-gui.state"
+        serve_state.write_text("active\n" if serve_active else "inactive\n", encoding="utf-8")
+        gui_state.write_text("active\n" if gui_active else "inactive\n", encoding="utf-8")
+        dropin_loaded = state_dir / "dropin-loaded"
+        curl_log = state_dir / "curl.log"
+        dpkg_log = state_dir / "dpkg.log"
+        installer_path_log = state_dir / "installer-path.log"
+        setup_updates_log = state_dir / "setup-updates.log"
+        setups_file = state_dir / "setups.json"
+        setups_file.write_text(
+            json.dumps(
+                {
+                    "ok": True,
+                    "result": {
+                        "setups": [
+                            {
+                                "id": "unrelated-proj",
+                                "displayName": "other",
+                                "path": (case_dir / "other-repo").as_posix(),
+                                "worktreeBasePath": "/mnt/z/other-workspaces",
+                            },
+                            {
+                                "id": "remote-noesis",
+                                "displayName": "noesis",
+                                "path": repo_dir.as_posix(),
+                                "connectionId": "conn-mac",
+                                "worktreeBasePath": "/mnt/z/remote-workspaces",
+                            },
+                            {
+                                "id": "local-noesis",
+                                "displayName": "noesis",
+                                "path": repo_dir.as_posix(),
+                                "worktreeBasePath": "/mnt/z/workspaces",
+                            },
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        db_path = home / ".config" / "orca" / "profiles" / "local-default" / "profile-state.db"
+        lock_path = home / ".config" / "orca" / "orcad.lock"
+        restart_db_json = state_dir / "restart-db-payload.json"
+        if create_db_on_restart_payload is not None:
+            restart_db_json.write_text(json.dumps(create_db_on_restart_payload), encoding="utf-8")
+
+        fake_bin = case_dir / "stub-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+
+        # Stub sudo (records dpkg calls, no-ops root host mutations).
+        (fake_bin / "sudo").write_text(
+            "#!/usr/bin/env bash\n"
+            f'if [[ "$1" == "dpkg" ]]; then echo "$*" >> "{dpkg_log}"; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "sudo").chmod(0o755)
+
+        (fake_bin / "Xvfb").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (fake_bin / "Xvfb").chmod(0o755)
+        (fake_bin / "ss").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (fake_bin / "ss").chmod(0o755)
+        (fake_bin / "pgrep").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        (fake_bin / "pgrep").chmod(0o755)
+        (fake_bin / "curl").write_text(
+            f'#!/usr/bin/env bash\necho "$*" >> "{curl_log}"\nexit 99\n',
+            encoding="utf-8",
+        )
+        (fake_bin / "curl").chmod(0o755)
+        (fake_bin / "dpkg-query").write_text(
+            f"#!/usr/bin/env bash\nprintf '%s' '{deb_ver}'\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "dpkg-query").chmod(0o755)
+
+        # Helper script to materialize a fresh DB on systemctl restart when requested.
+        init_db_py = state_dir / "init_db.py"
+        init_db_lines = [
+            "import hashlib, json, sqlite3, sys",
+            "from pathlib import Path",
+            "db_p, src_p = Path(sys.argv[1]), Path(sys.argv[2])",
+            "db_p.parent.mkdir(parents=True, exist_ok=True)",
+            'doc = json.loads(src_p.read_text(encoding="utf-8"))',
+            'raw = json.dumps(doc, separators=(",", ":"))',
+            'h = hashlib.sha256(raw.encode("utf-8")).hexdigest()',
+            "con = sqlite3.connect(db_p)",
+            "try:",
+            "    con.execute(",
+            '        "CREATE TABLE profile_state_meta ("',
+            '        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"',
+            "    )",
+            "    con.execute(",
+            '        "CREATE TABLE profile_state_documents ("',
+            '        "domain TEXT PRIMARY KEY, payload TEXT NOT NULL, "',
+            '        "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "',
+            '        "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"',
+            "    )",
+            "    con.execute(",
+            '        "INSERT INTO profile_state_meta (key, value) "',
+            "        \"VALUES ('revision', '1')\"",
+            "    )",
+            "    con.execute(",
+            '        "INSERT INTO profile_state_documents "',
+            "        \"VALUES ('settings', ?, 1, 1, 1700000000000, ?)\",",
+            "        (raw, h),",
+            "    )",
+            "    con.commit()",
+            "finally:",
+            "    con.close()",
+        ]
+        init_db_py.write_text("\n".join(init_db_lines) + "\n", encoding="utf-8")
+
+        # Stateful systemctl stub modeling daemon-reload, stop, restart, is-active, and show.
+        systemctl_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "{str(systemctl_broken).lower()}" == "true" ]]; then
+  echo "Failed to connect to bus" >&2
+  exit 1
+fi
+if [[ "${{1:-}}" == "--user" ]]; then
+  shift
+fi
+cmd="${{1:-}}"
+shift || true
+case "$cmd" in
+  is-active)
+    quiet=false
+    if [[ "${{1:-}}" == "--quiet" ]]; then
+      quiet=true
+      shift
+    fi
+    unit="${{1:-}}"
+    st="inactive"
+    if [[ "$unit" == "orca-serve.service" ]]; then
+      st="$(cat "{serve_state}")"
+    elif [[ "$unit" == "orca-wsl-gui.service" ]]; then
+      st="$(cat "{gui_state}")"
+    fi
+    if [[ "$quiet" != "true" ]]; then
+      echo "$st"
+    fi
+    [[ "$st" == "active" ]] && exit 0 || exit 3
+    ;;
+  stop)
+    unit="${{1:-}}"
+    if [[ "$unit" == "orca-serve.service" ]]; then
+      echo "inactive" > "{serve_state}"
+      rm -f "{lock_path}"
+    elif [[ "$unit" == "orca-wsl-gui.service" ]]; then
+      echo "inactive" > "{gui_state}"
+    fi
+    exit 0
+    ;;
+  daemon-reload)
+    echo "reloaded" > "{dropin_loaded}"
+    exit 0
+    ;;
+  enable)
+    exit 0
+    ;;
+  restart)
+    unit="${{1:-}}"
+    if [[ "$unit" == "orca-serve.service" ]]; then
+      echo "active" > "{serve_state}"
+      if [[ -f "{restart_db_json}" && ! -f "{db_path}" ]]; then
+        python3 "{init_db_py}" "{db_path}" "{restart_db_json}"
+      fi
+    fi
+    exit 0
+    ;;
+  show)
+    unit="${{@: -1}}"
+    st="$(cat "{serve_state}")"
+    echo "ActiveState=$st"
+    dropin="{home}/.config/systemd/user/${{unit}}.d/05-orca-profile.conf"
+    if [[ -f "{dropin_loaded}" && -f "$dropin" ]]; then
+      env_line="$(grep '^Environment=' "$dropin" | head -n 1 | sed 's/^Environment=//')"
+      echo "Environment=$env_line"
+    else
+      echo "Environment="
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+"""
+        (fake_bin / "systemctl").write_text(systemctl_script, encoding="utf-8")
+        (fake_bin / "systemctl").chmod(0o755)
+
+        # Stub orca-ide modeling `serve service install` activating orca-serve.service + lock!
+        orca_bin = home / ".local" / "opt" / "orca-server" / "bin" / "orca-ide"
+        orca_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+case "${{1:-}}" in
+  --version)
+    echo "{server_ver}"
+    exit 0
+    ;;
+  serve)
+    if [[ "${{2:-}}" == "service" && "${{3:-}}" == "install" ]]; then
+      printf '%s\\n' "$PATH" > "{installer_path_log}"
+      mkdir -p "{home}/.config/systemd/user"
+      printf '[Unit]\\nDescription=Orca Serve\\n' > "{home}/.config/systemd/user/orca-serve.service"
+      # Upstream v1.4.285 serve service install enables AND starts orca-serve.service!
+      echo "active" > "{serve_state}"
+      printf '{{"pid":999999}}' > "{lock_path}"
+      exit 0
+    fi
+    ;;
+  status)
+    echo '{{"ok":true,"result":{{"runtime":{{"state":"ready"}}}}}}'
+    exit 0
+    ;;
+  project)
+    if [[ "${{2:-}}" == "setups" ]]; then
+      cat "{setups_file}"
+      exit 0
+    elif [[ "${{2:-}}" == "setup-update" ]]; then
+      echo "$*" >> "{setup_updates_log}"
+      if [[ "{setup_update_rc}" -ne 0 ]]; then
+        exit {setup_update_rc}
+      fi
+      sid=""
+      wpath=""
+      shift 2
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --setup) sid="$2"; shift 2 ;;
+          --worktree-base-path) wpath="$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      python3 - "{setups_file}" "$sid" "$wpath" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+sid, wpath = sys.argv[2], sys.argv[3]
+doc = json.loads(p.read_text(encoding="utf-8"))
+for item in doc["result"]["setups"]:
+    if item.get("id") == sid:
+        item["worktreeBasePath"] = wpath
+p.write_text(json.dumps(doc), encoding="utf-8")
+PY
+      echo '{{"ok":true}}'
+      exit 0
+    fi
+    ;;
+esac
+exit 0
+"""
+        orca_bin.write_text(orca_script, encoding="utf-8")
+        orca_bin.chmod(0o755)
+
+        run_path = f"{extra_path_prefix}{fake_bin}:{os.environ.get('PATH', '')}"
+        env = dict(
+            os.environ,
+            PATH=run_path,
+            NOESIS_REMOTE_USER=os.environ.get("USER") or "sota",
+            NOESIS_REMOTE_HOME=home.as_posix(),
+            NOESIS_ORCA_DESKTOP_BIN=desktop_bin.as_posix(),
+            NOESIS_REPO_ROOT=repo_dir.as_posix(),
+            NOESIS_ORCA_STOP_WAIT_SECS="3",
+            NOESIS_ORCA_READY_WAIT_SECS="3",
+            NOESIS_TEST_ALLOW_TMPFS_WORKSPACES="1",
+            TIER0_TAILSCALE_HOST="noesis-test.tailnet.internal",
+        )
+        env.pop("NOESIS_WORKSPACES_ROOT", None)
+        env.pop("TIER0_WORKSPACES_DIR", None)
+        return {
+            "env": env,
+            "home": home,
+            "db_path": db_path,
+            "lock_path": lock_path,
+            "ws_dir": ws_dir,
+            "curl_log": curl_log,
+            "dpkg_log": dpkg_log,
+            "installer_path_log": installer_path_log,
+            "setup_updates_log": setup_updates_log,
+            "setups_file": setups_file,
+        }
+
+    # --- [P1-1] + [P2-3] + [P2-5]: serve service install activates unit + stale workspaceDir +
+    # relative/tmp PATH sanitization + canonical-only project update ---
+    c1 = _build_env(
+        tmp_path / "case1",
+        extra_path_prefix="relative/bin:/tmp/foo/stub-bin:",  # noqa: S108
+    )
+    _create_db(
+        c1["db_path"],
+        {"workspaceDir": "/mnt/z/workspaces", "agentPermissionDefault": "ask"},
+    )
+    r1 = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c1["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r1.returncode == 0, f"stderr={r1.stderr}\nstdout={r1.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r1.stdout
+    assert not Path(c1["lock_path"]).exists(), "orcad.lock must be released after convergence"
+
+    con1 = sqlite3.connect(f"file:{c1['db_path']}?mode=ro", uri=True)
+    try:
+        settings1 = json.loads(
+            con1.execute(
+                "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+            ).fetchone()[0]
+        )
+    finally:
+        con1.close()
+    assert settings1["workspaceDir"] == os.path.realpath(c1["ws_dir"])
+    assert settings1["agentPermissionDefault"] == "full-access"
+
+    # Verify [P2-5]: neither relative/bin nor /tmp/foo/stub-bin reached the installer PATH.
+    seen_installer_path = Path(c1["installer_path_log"]).read_text(encoding="utf-8").strip()
+    installer_segs = seen_installer_path.split(":")
+    assert all(seg.startswith("/") for seg in installer_segs), installer_segs
+    assert "relative/bin" not in installer_segs
+    assert "/tmp/foo/stub-bin" not in installer_segs  # noqa: S108
+
+    # Verify [P2-3]: ONLY canonical local Noesis setup was updated (unrelated & remote untouched).
+    updated_setups = json.loads(Path(c1["setups_file"]).read_text(encoding="utf-8"))["result"][
+        "setups"
+    ]
+    by_id = {item["id"]: item["worktreeBasePath"] for item in updated_setups}
+    assert by_id["local-noesis"] == os.path.realpath(c1["ws_dir"])
+    assert by_id["unrelated-proj"] == "/mnt/z/other-workspaces"
+    assert by_id["remote-noesis"] == "/mnt/z/remote-workspaces"
+
+    # --- [P1-2] + [P2-6]: Crossed service guards (ALL 4 combos + broken systemctl + 1.4.2850) ---
+    guard_cases = [
+        ("srv-active-srv-replace", "1.4.281", EXPECTED_ORCA_VERSION, True, False, False),
+        ("gui-active-gui-replace", EXPECTED_ORCA_VERSION, "1.4.281", False, True, False),
+        ("gui-active-srv-replace", "1.4.281", EXPECTED_ORCA_VERSION, False, True, False),
+        ("srv-active-gui-replace", EXPECTED_ORCA_VERSION, "1.4.281", True, False, False),
+        ("systemctl-broken-srv-replace", "1.4.281", EXPECTED_ORCA_VERSION, False, False, True),
+        ("ver-142850-rejected", "1.4.2850", EXPECTED_ORCA_VERSION, True, False, False),
+    ]
+    for label, s_ver, d_ver, s_act, g_act, s_broken in guard_cases:
+        cg = _build_env(
+            tmp_path / label,
+            server_ver=s_ver,
+            deb_ver=d_ver,
+            serve_active=s_act,
+            gui_active=g_act,
+            systemctl_broken=s_broken,
+        )
+        rg = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=cg["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rg.returncode == 2, f"{label}: rc={rg.returncode} stderr={rg.stderr}"
+        assert "FAIL-CLOSED" in rg.stderr, label
+        assert not Path(cg["curl_log"]).exists(), f"{label}: curl must not run before guard"
+        assert not Path(cg["dpkg_log"]).exists(), f"{label}: dpkg must not run before guard"
+
+    # --- [P1-3]: Live v1.4.285 transports-shaped orca-runtime.json RPC mutates ask->full-access ---
+    c3 = _build_env(
+        tmp_path / "case3-rpc",
+        create_db_on_restart_payload={
+            "workspaceDir": os.path.realpath(tmp_path / "case3-rpc" / "home" / "workspaces"),
+            "agentPermissionDefault": "ask",
+        },
+    )
+    sock_path = Path(c3["home"]) / ".config" / "orca" / "o-test.sock"
+    rt_json = Path(c3["home"]) / ".config" / "orca" / "orca-runtime.json"
+    rpc_calls: list[dict[str, object]] = []
+    stop_evt = threading.Event()
+    srv_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+    srv_sock.bind(sock_path.as_posix())
+    srv_sock.listen(5)
+    srv_sock.settimeout(0.2)
+
+    def _serve_rpc() -> None:
+        db_p = Path(c3["db_path"])
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                data = conn.recv(65536).decode("utf-8").strip()
+                if not data:
+                    continue
+                req = json.loads(data)
+                rpc_calls.append(req)
+                if req.get("authToken") != "tok-v14285":
+                    resp = {"id": req.get("id"), "error": "unauthorized"}
+                elif req.get("method") == "settings.get":
+                    con_r = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+                    try:
+                        cur_s = json.loads(
+                            con_r.execute(
+                                "SELECT payload FROM profile_state_documents "
+                                "WHERE domain='settings'"
+                            ).fetchone()[0]
+                        )
+                    finally:
+                        con_r.close()
+                    resp = {"id": req.get("id"), "result": {"settings": cur_s}}
+                elif req.get("method") == "settings.mutateAgentLaunch":
+                    choice = req.get("params", {}).get("choice")
+                    con_w = sqlite3.connect(db_p)
+                    try:
+                        cur_s = json.loads(
+                            con_w.execute(
+                                "SELECT payload FROM profile_state_documents "
+                                "WHERE domain='settings'"
+                            ).fetchone()[0]
+                        )
+                        cur_s["agentPermissionDefault"] = choice
+                        con_w.execute(
+                            "UPDATE profile_state_documents SET payload=? WHERE domain='settings'",
+                            (json.dumps(cur_s, separators=(",", ":")),),
+                        )
+                        con_w.commit()
+                    finally:
+                        con_w.close()
+                    resp = {"id": req.get("id"), "result": {"settings": cur_s}}
+                else:
+                    resp = {"id": req.get("id"), "error": "unknown_method"}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    rt_json.write_text(
+        json.dumps(
+            {
+                "runtimeId": "rt-test",
+                "pid": os.getpid(),
+                "transports": [{"kind": "unix", "endpoint": sock_path.as_posix()}],
+                "authToken": "tok-v14285",
+            }
+        ),
+        encoding="utf-8",
+    )
+    t_rpc = threading.Thread(target=_serve_rpc, daemon=True)
+    t_rpc.start()
+    try:
+        r3 = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=c3["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        stop_evt.set()
+        srv_sock.close()
+        t_rpc.join(timeout=2.0)
+
+    assert r3.returncode == 0, f"stderr={r3.stderr}\nstdout={r3.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r3.stdout
+    assert any(call.get("method") == "settings.mutateAgentLaunch" for call in rpc_calls), rpc_calls
+    con3 = sqlite3.connect(f"file:{c3['db_path']}?mode=ro", uri=True)
+    try:
+        settings3 = json.loads(
+            con3.execute(
+                "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+            ).fetchone()[0]
+        )
+    finally:
+        con3.close()
+    assert settings3["agentPermissionDefault"] == "full-access"
+
+    # --- [P1-4a]: Missing profile-state.db -> FAIL CLOSED (no REMOTE HOST READY) ---
+    c4a = _build_env(tmp_path / "case4a-missing-db")
+    r4a = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c4a["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r4a.returncode != 0
+    assert "REMOTE HOST READY" not in r4a.stdout
+    assert "FAIL-CLOSED" in r4a.stderr
+
+    # --- [P1-4b]: Failing project setup-update (exit 43) -> FAIL CLOSED (no REMOTE HOST READY) ---
+    c4b = _build_env(tmp_path / "case4b-setup-update-43", setup_update_rc=43)
+    _create_db(
+        c4b["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c4b["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r4b = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c4b["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r4b.returncode == 43
+    assert "REMOTE HOST READY" not in r4b.stdout
+    assert "FAIL-CLOSED" in r4b.stderr
+
 
 def test_item57_adr_runbook_and_manifest_convergence() -> None:
     """ADR-0033/0034, runbook, orca.yaml, and LLM manifest converge on Item #57 invariants."""
     adr33 = (REPO_ROOT / "docs" / "adr" / "ADR-0033.md").read_text(encoding="utf-8")
     for token in ("15.86x", "180.57 ms", "2,863.83 ms", "$HOME/workspaces", "1.4.285"):
         assert token in adr33, f"ADR-0033 missing {token!r}"
+    cooldown_ver = f"1.4.{286}"
     assert "orca/workspaces" not in adr33
+    assert cooldown_ver not in adr33
     assert ".ts.net" not in adr33
 
     adr34 = (REPO_ROOT / "docs" / "adr" / "ADR-0034.md").read_text(encoding="utf-8")
@@ -715,10 +1498,13 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
         "electron-safe-storage-v1",
         "mask --runtime orca-serve.service",
         "mask orca-wsl-gui.service",
+        "LoadState=masked",
+        "sudo systemctl stop tier0-workstation-sota-guard.timer",
         "ORCA_ALLOW_RETIRED_WSLG_GUI=1",
     ):
         assert token in adr34, f"ADR-0034 missing {token!r}"
     assert "orca/workspaces" not in adr34
+    assert cooldown_ver not in adr34
     assert ".ts.net" not in adr34
 
     runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
@@ -734,10 +1520,13 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
         "electron-safe-storage-v1",
         "mask --runtime orca-serve.service",
         "mask orca-wsl-gui.service",
+        "LoadState=masked",
+        "sudo systemctl stop tier0-workstation-sota-guard.timer",
         "ORCA_ALLOW_RETIRED_WSLG_GUI=1",
     ):
         assert token in runbook, f"AGENT_HARNESS_RUNBOOK missing {token!r}"
     assert "orca/workspaces" not in runbook
+    assert cooldown_ver not in runbook
     assert ".ts.net" not in runbook
 
     manifest = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
