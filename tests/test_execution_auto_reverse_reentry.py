@@ -725,7 +725,9 @@ def test_htb_short_reverse_reroutes_to_inverse_etf_and_direct_long_reversal(tmp_
 
 def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: Path) -> None:
     """Fail-closed blocking on -1.50% breaker, exit RPM reserve, adverse TCA, wide quote, & live."""
-    now = datetime.now(UTC)
+    # Pin to 10:00 ET RTH so refresh_accounts evaluates the settled daily fuse rather than the
+    # 00:00-04:00 ET pre-settlement interim baseline window.
+    now = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
     pa1 = _FakePaperBroker(etb_symbols={"NVDA"})
     farm, _ = _make_farm(tmp_path, pa1=pa1)
     data = _FakeDataClient({"NVDA": (140.00, 140.02)})
