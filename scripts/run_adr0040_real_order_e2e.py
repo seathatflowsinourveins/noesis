@@ -214,7 +214,18 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
             and bool(checkpoints[-1]["all_shares_protected"])
             and bool(checkpoints[-1]["complete"])
         )
-        non_fault_cps = [c for c in checkpoints if not bool(c.get("is_intentional_fault_window"))]
+        # F2: Derive intentional-fault eligibility strictly from the single named fault step.
+        canonical_fault_step = "intentional_partial_stop_fault"
+        for cp in checkpoints:
+            cp_step = str(cp.get("step") or "").strip()
+            if cp_step != canonical_fault_step and bool(cp.get("is_intentional_fault_window")):
+                raise ValueError(
+                    f"Only {canonical_fault_step} may set is_intentional_fault_window=True "
+                    f"(found on {cp_step})"
+                )
+        non_fault_cps = [
+            c for c in checkpoints if str(c.get("step") or "").strip() != canonical_fault_step
+        ]
         derived_non_fault_all = bool(non_fault_cps) and all(
             int(c["measured_uncovered_shares"]) == 0
             and bool(c["all_shares_protected"])
@@ -336,9 +347,95 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 and isinstance(sized_cands[0], Mapping)
                 else {}
             )
+
+            def _pos_finite_num(val: Any) -> float | None:
+                if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+                    return None
+                fval = float(val)
+                return fval if fval > 0.0 and Decimal(str(fval)).is_finite() else None
+
+            # F3: Require a typed, populated lead candidate bound to lifecycle & valid stop prices.
             lead_sym = str(lead_cand.get("symbol") or "").strip().upper()
             lead_side = str(lead_cand.get("side") or "").strip().upper()
-            lc_side = str(lc.get("side") or "LONG").strip().upper()
+            lead_close = _pos_finite_num(lead_cand.get("last_close"))
+            lead_as_of_ns = lead_cand.get("as_of_ns")
+            lead_sessions = lead_cand.get("sessions")
+            rth_sess = (
+                lead_sessions.get("RTH")
+                if isinstance(lead_sessions, Mapping)
+                and isinstance(lead_sessions.get("RTH"), Mapping)
+                else (
+                    next(
+                        (v for v in lead_sessions.values() if isinstance(v, Mapping)),
+                        None,
+                    )
+                    if isinstance(lead_sessions, Mapping)
+                    else None
+                )
+            )
+            lead_sess_ok = (
+                isinstance(rth_sess, Mapping)
+                and isinstance(rth_sess.get("qty"), int)
+                and not isinstance(rth_sess.get("qty"), bool)
+                and int(rth_sess["qty"]) >= 1
+                and isinstance(rth_sess.get("shadow_qty"), int)
+                and not isinstance(rth_sess.get("shadow_qty"), bool)
+                and int(rth_sess["shadow_qty"]) >= 1
+                and rth_sess.get("stage_capped_qty") == 1
+                and rth_sess.get("replay_matches") is True
+                and bool(str(rth_sess.get("inputs_sha256") or "").strip())
+                and bool(str(rth_sess.get("sizing_policy_digest") or "").strip())
+                and (
+                    lc.get("sizer_shadow_qty") is None
+                    or lc.get("sizer_shadow_qty") == int(rth_sess["shadow_qty"])
+                )
+            )
+            lead_bound_ok = (
+                bool(lead_sym)
+                and lead_side in {"LONG", "SHORT"}
+                and lead_close is not None
+                and isinstance(lead_as_of_ns, int)
+                and not isinstance(lead_as_of_ns, bool)
+                and lead_as_of_ns > 0
+                and lead_sess_ok
+            )
+
+            lc_sym = str(lc.get("symbol") or "").strip().upper()
+            lc_side = str(lc.get("side") or "").strip().upper()
+            entry_px_f = _pos_finite_num(lc.get("entry_price"))
+            init_stop_f = _pos_finite_num(lc.get("initial_stop_price"))
+            ratch_stop_f = _pos_finite_num(lc.get("ratcheted_stop_price"))
+            ratchet_trace = lc.get("ratchet_trace")
+            trace_final_stop = (
+                _pos_finite_num(ratchet_trace[-1].get("stop_price"))
+                if isinstance(ratchet_trace, list)
+                and ratchet_trace
+                and isinstance(ratchet_trace[-1], Mapping)
+                else None
+            )
+            stop_direction_ok = (
+                entry_px_f is not None
+                and init_stop_f is not None
+                and ratch_stop_f is not None
+                and trace_final_stop is not None
+                and abs(trace_final_stop - ratch_stop_f) <= 1e-6
+                and (
+                    (init_stop_f < entry_px_f and ratch_stop_f > init_stop_f)
+                    if lc_side == "LONG"
+                    else (
+                        (init_stop_f > entry_px_f and ratch_stop_f < init_stop_f)
+                        if lc_side == "SHORT"
+                        else False
+                    )
+                )
+            )
+            all_non_fault_expected_zero = all(
+                int(c.get("expected_uncovered_shares", -1)) == 0
+                and int(c.get("measured_uncovered_shares", -1)) == 0
+                and bool(c.get("all_shares_protected")) is True
+                and bool(c.get("complete")) is True
+                for c in non_fault_cps
+            )
             required_true = (
                 not self.errors,
                 self.final_unprotected_shares_count == 0,
@@ -346,12 +443,14 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 self.all_shares_protected is False,
                 self.final_all_shares_protected is True,
                 self.non_fault_all_shares_protected is True,
+                all_non_fault_expected_zero,
                 fault_window_ok,
                 repair_window_ok,
                 isinstance(cand_count, int)
                 and not isinstance(cand_count, bool)
                 and cand_count >= 1,
                 isinstance(sized_cands, list) and len(sized_cands) >= 1,
+                lead_bound_ok,
                 replay.get("session_scale_verified") is True,
                 replay.get("scan_release_digest_match") is True,
                 lc.get("autonomous_live_entry_held") is True,
@@ -361,8 +460,9 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 lc.get("stage_cap_qty") == 1,
                 lc.get("entry_qty") == 1,
                 lc_side in {"LONG", "SHORT"},
-                not lead_side or lc_side == lead_side,
-                not lead_sym or str(lc.get("symbol") or "").strip().upper() == lead_sym,
+                lc_side == lead_side,
+                lc_sym == lead_sym,
+                stop_direction_ok,
                 isinstance(pre_entry_cov, Mapping) and pre_entry_cov.get("verified") is True,
                 _is_replace_422_checkpoint_recovered(patch_cp),
                 lc.get("replace_422_fault_recovered") is True,
@@ -378,6 +478,8 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
                 and exercised.get("clean_flatten_with_open_order_readback") is True,
                 isinstance(clean_flat, Mapping)
                 and clean_flat.get("flattened_cleanly") is True
+                and clean_flat.get("positions_response_valid", True) is True
+                and clean_flat.get("orders_response_valid", True) is True
                 and clean_flat.get("open_orders_saturated", False) is False
                 and clean_flat.get("unreadable_positions_count", 0) == 0
                 and clean_flat.get("remaining_positions_count") == 0
@@ -1709,39 +1811,50 @@ def _order_remaining_qty(order: Any) -> Decimal:
 
 
 def _evaluate_clean_flat_snapshot(
-    raw_positions: Sequence[Any],
-    raw_open_orders: Sequence[Any],
+    raw_positions: Any,
+    raw_open_orders: Any,
     *,
     tested_symbols: Sequence[str],
     max_orders_page: int = _MAX_OPEN_ORDERS_PAGE_LIMIT,
 ) -> dict[str, Any]:
     """Evaluate a captured positions + nested open orders snapshot for clean flatness."""
     tested_set = {str(s).strip().upper() for s in tested_symbols if str(s).strip()}
-    open_orders_saturated = len(raw_open_orders) >= max_orders_page
+    positions_response_valid = isinstance(raw_positions, list)
+    orders_response_valid = isinstance(raw_open_orders, list)
+    open_orders_saturated = orders_response_valid and len(raw_open_orders) >= max_orders_page
 
     surviving_positions: list[dict[str, Any]] = []
     unreadable_positions: list[dict[str, Any]] = []
     seen_syms: set[str] = set()
-    for pos in raw_positions:
-        sym, qty_d, err = _validate_position_row(pos)
-        if err is not None or sym is None or qty_d is None:
-            rec = {
-                "symbol": sym or "<UNIDENTIFIED>",
-                "qty": None,
-                "error": err or "UNREADABLE_POSITION",
-            }
-            unreadable_positions.append(rec)
-            surviving_positions.append(rec)
-            continue
-        if sym in seen_syms:
-            rec = {"symbol": sym, "qty": float(abs(qty_d)), "error": "DUPLICATE_SYMBOL"}
-            unreadable_positions.append(rec)
-            surviving_positions.append(rec)
-            continue
-        seen_syms.add(sym)
-        abs_qty = abs(qty_d)
-        if abs_qty > 0:
-            surviving_positions.append({"symbol": sym, "qty": float(abs_qty)})
+    if not positions_response_valid:
+        bad_rec = {
+            "symbol": "<NON_LIST_POSITIONS_RESPONSE>",
+            "qty": None,
+            "error": f"POSITIONS_NOT_LIST:{type(raw_positions).__name__}",
+        }
+        unreadable_positions.append(bad_rec)
+        surviving_positions.append(bad_rec)
+    else:
+        for pos in raw_positions:
+            sym, qty_d, err = _validate_position_row(pos)
+            if err is not None or sym is None or qty_d is None:
+                rec = {
+                    "symbol": sym or "<UNIDENTIFIED>",
+                    "qty": None,
+                    "error": err or "UNREADABLE_POSITION",
+                }
+                unreadable_positions.append(rec)
+                surviving_positions.append(rec)
+                continue
+            if sym in seen_syms:
+                rec = {"symbol": sym, "qty": float(abs(qty_d)), "error": "DUPLICATE_SYMBOL"}
+                unreadable_positions.append(rec)
+                surviving_positions.append(rec)
+                continue
+            seen_syms.add(sym)
+            abs_qty = abs(qty_d)
+            if abs_qty > 0:
+                surviving_positions.append({"symbol": sym, "qty": float(abs_qty)})
 
     surviving_orders: list[dict[str, Any]] = []
     unexpected_orders: list[dict[str, Any]] = []
@@ -1749,50 +1862,53 @@ def _evaluate_clean_flat_snapshot(
     remaining_exec_qty = Decimal("0")
     tracked_successors_count = 0
 
-    for order in raw_open_orders:
-        sym = str(getattr(order, "symbol", "") or "").strip().upper()
-        raw_status = getattr(order, "status", "")
-        status_s = str(getattr(raw_status, "value", raw_status) or "").lower()
-        raw_side = getattr(order, "side", "")
-        side_s = str(getattr(raw_side, "value", raw_side) or "").upper()
-        raw_type = getattr(order, "type", None) or getattr(order, "order_type", None)
-        type_s = str(getattr(raw_type, "value", raw_type) or "").lower()
-        rem_d = _order_remaining_qty(order)
-        remaining_exec_qty += rem_d
-        if getattr(order, "replaced_by", None) is not None:
-            tracked_successors_count += 1
-        legs = list(getattr(order, "legs", None) or [])
-        open_legs = []
-        for leg in legs:
-            leg_status = str(
-                getattr(getattr(leg, "status", ""), "value", getattr(leg, "status", "")) or ""
-            ).lower()
-            if leg_status not in {"filled", "canceled", "expired", "rejected", "replaced"}:
-                open_nested_legs_count += 1
-                leg_rem = _order_remaining_qty(leg)
-                remaining_exec_qty += leg_rem
-                open_legs.append(
-                    {
-                        "symbol": str(getattr(leg, "symbol", sym) or sym).strip().upper(),
-                        "status": leg_status,
-                        "remaining_qty": float(leg_rem),
-                    }
-                )
-        rec = {
-            "symbol": sym,
-            "side": side_s,
-            "order_type": type_s,
-            "status": status_s,
-            "remaining_qty": float(rem_d),
-            "open_legs_count": len(open_legs),
-            "is_tested_symbol": sym in tested_set,
-        }
-        surviving_orders.append(rec)
-        if sym not in tested_set:
-            unexpected_orders.append(rec)
+    if orders_response_valid:
+        for order in raw_open_orders:
+            sym = str(getattr(order, "symbol", "") or "").strip().upper()
+            raw_status = getattr(order, "status", "")
+            status_s = str(getattr(raw_status, "value", raw_status) or "").lower()
+            raw_side = getattr(order, "side", "")
+            side_s = str(getattr(raw_side, "value", raw_side) or "").upper()
+            raw_type = getattr(order, "type", None) or getattr(order, "order_type", None)
+            type_s = str(getattr(raw_type, "value", raw_type) or "").lower()
+            rem_d = _order_remaining_qty(order)
+            remaining_exec_qty += rem_d
+            if getattr(order, "replaced_by", None) is not None:
+                tracked_successors_count += 1
+            legs = list(getattr(order, "legs", None) or [])
+            open_legs = []
+            for leg in legs:
+                leg_status = str(
+                    getattr(getattr(leg, "status", ""), "value", getattr(leg, "status", "")) or ""
+                ).lower()
+                if leg_status not in {"filled", "canceled", "expired", "rejected", "replaced"}:
+                    open_nested_legs_count += 1
+                    leg_rem = _order_remaining_qty(leg)
+                    remaining_exec_qty += leg_rem
+                    open_legs.append(
+                        {
+                            "symbol": str(getattr(leg, "symbol", sym) or sym).strip().upper(),
+                            "status": leg_status,
+                            "remaining_qty": float(leg_rem),
+                        }
+                    )
+            rec = {
+                "symbol": sym,
+                "side": side_s,
+                "order_type": type_s,
+                "status": status_s,
+                "remaining_qty": float(rem_d),
+                "open_legs_count": len(open_legs),
+                "is_tested_symbol": sym in tested_set,
+            }
+            surviving_orders.append(rec)
+            if sym not in tested_set:
+                unexpected_orders.append(rec)
 
     flattened_cleanly = (
-        not open_orders_saturated
+        positions_response_valid
+        and orders_response_valid
+        and not open_orders_saturated
         and len(unreadable_positions) == 0
         and len(surviving_positions) == 0
         and len(surviving_orders) == 0
@@ -1803,6 +1919,8 @@ def _evaluate_clean_flat_snapshot(
     )
     return {
         "flattened_cleanly": flattened_cleanly,
+        "positions_response_valid": positions_response_valid,
+        "orders_response_valid": orders_response_valid,
         "open_orders_saturated": open_orders_saturated,
         "unreadable_positions_count": len(unreadable_positions),
         "unreadable_positions": unreadable_positions,
@@ -2334,8 +2452,13 @@ def run_live_branch_fault_injected_lifecycle(
                 clean_flat = final_clean_flat
 
             if not clean_flat["flattened_cleanly"]:
-                if clean_flat.get("unreadable_positions_count", 0) > 0:
+                if (
+                    not clean_flat.get("positions_response_valid", True)
+                    or clean_flat.get("unreadable_positions_count", 0) > 0
+                ):
                     errors.append("POSITIONS_UNREADABLE_AFTER_FLATTEN")
+                if not clean_flat.get("orders_response_valid", True):
+                    errors.append("OPEN_ORDERS_UNREADABLE_AFTER_FLATTEN")
                 if clean_flat["remaining_positions_count"] > 0:
                     errors.append("POSITIONS_SURVIVED_FLATTEN")
                 if (
@@ -2346,7 +2469,12 @@ def run_live_branch_fault_injected_lifecycle(
                     errors.append("OPEN_ORDERS_SURVIVED_FLATTEN")
 
             final_unreadable = int(final_clean_flat.get("unreadable_positions_count", 0))
-            if final_unreadable > 0 or final_clean_flat.get("open_orders_saturated", False):
+            if (
+                not final_clean_flat.get("positions_response_valid", True)
+                or not final_clean_flat.get("orders_response_valid", True)
+                or final_unreadable > 0
+                or final_clean_flat.get("open_orders_saturated", False)
+            ):
                 cov_flat: dict[str, Any] = {
                     "complete": False,
                     "all_shares_protected": False,

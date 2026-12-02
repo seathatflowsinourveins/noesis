@@ -2024,3 +2024,275 @@ def test_r4_p1_14_active_duckdb_writer_with_wal_reads_committed_rows(tmp_path: P
     assert bad["present"] is False
     assert bad["snapshot_available"] is False
     assert bad["unavailable_reason"]
+
+
+def test_r5_f5_unequal_mixed_simultaneous_group_reconciles_full_pnl_on_flat(
+    tmp_path: Path,
+) -> None:
+    """R5 F5: BUY 100 + BUY 120 + SELL 150 at t0, then SELL 130 at t1 -> +$60 overall & origin."""
+    manifests = tmp_path / "manifests"
+    live_manifests = tmp_path / "live" / "manifests"
+    manifests.mkdir(parents=True)
+    live_manifests.mkdir(parents=True)
+    live_duck = live_manifests / "paper_lane_live1.duckdb"
+
+    with duckdb.connect(str(live_duck), config={"threads": "1"}) as conn:
+        _create_tca_table(conn)
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-1",
+                ),
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-2",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    120.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-2",
+                ),
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-3",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    150.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-3",
+                ),
+                (
+                    "2026-10-15T14:01:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-4",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    130.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-4",
+                ),
+            ],
+        )
+
+    manifest = build_live_lane_performance_manifest(manifests, live_manifest_dir=live_manifests)
+    assert manifest["live_summary"]["realized_pnl_usd"] == pytest.approx(60.0)
+    unk = manifest["live_summary"]["results_by_origin"]["UNKNOWN"]
+    assert unk["realized_pnl_usd"] == pytest.approx(60.0)
+    assert unk["matched_slice_count"] == 2
+    assert unk["slice_win_count"] == 2
+    assert unk["open_lifecycle_count"] == 0
+
+
+def test_r5_f6_single_full_close_of_equal_cost_tied_lots_preserves_owners_and_slices() -> None:
+    """R5 F6: Tied $100 buys for SCANNER_AUTO & OWNER_MANUAL closed in SELL 2 @ $115 -> +$15 ea."""
+    from tier0_sota.live.performance import _compute_origin_attributed_results
+
+    t0 = "2026-10-15T14:00:00Z"
+    t1 = "2026-10-15T14:02:00Z"
+    res = _compute_origin_attributed_results(
+        (),
+        [
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "b-1",
+                "origin": "SCANNER_AUTO",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "filled_qty": Decimal("1"),
+                "fill_price": Decimal("100"),
+                "ts_utc": t0,
+                "broker_order_id": "b-2",
+                "origin": "OWNER_MANUAL",
+            },
+            {
+                "account": "A",
+                "symbol": "NVDA",
+                "side": "SELL",
+                "filled_qty": Decimal("2"),
+                "fill_price": Decimal("115"),
+                "ts_utc": t1,
+                "broker_order_id": "s-all",
+                "origin": None,
+            },
+        ],
+    )
+    assert res["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(15.0)
+    assert res["SCANNER_AUTO"]["matched_slice_count"] == 1
+    assert res["SCANNER_AUTO"]["slice_win_count"] == 1
+    assert res["SCANNER_AUTO"]["lifecycle_count"] == 1
+    assert res["OWNER_MANUAL"]["realized_pnl_usd"] == pytest.approx(15.0)
+    assert res["OWNER_MANUAL"]["matched_slice_count"] == 1
+    assert res["OWNER_MANUAL"]["slice_win_count"] == 1
+    assert res["OWNER_MANUAL"]["lifecycle_count"] == 1
+    assert res.get("UNKNOWN", {}).get("realized_pnl_usd", 0.0) == pytest.approx(0.0)
+
+
+def test_r5_f7_and_f9_non_finite_manifest_and_discarded_partial_shortfall(
+    tmp_path: Path,
+) -> None:
+    """R5 F7 & F9: Non-finite legacy fills publish cleanly; discarded partial excluded from IS."""
+    # F7: DOUBLE TCA table with NaN price and +Inf qty publishes manifest with diagnostics.
+    m1 = tmp_path / "m1" / "manifests"
+    l1 = tmp_path / "m1" / "live" / "manifests"
+    m1.mkdir(parents=True)
+    l1.mkdir(parents=True)
+    with duckdb.connect(str(l1 / "paper_lane_live1.duckdb"), config={"threads": "1"}) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, ts_utc VARCHAR, broker_order_id VARCHAR, "
+            "implementation_shortfall_bps DOUBLE)"
+        )
+        conn.executemany(
+            "INSERT INTO paper_tca_fills VALUES ('ALPACA_LIVE1','NVDA',?,?,?,?,?,?)",
+            [
+                ("BUY", 1.0, 100.0, "2026-10-15T14:00:00Z", "ok-1", 1.0),
+                ("SELL", 1.0, float("nan"), "2026-10-15T14:01:00Z", "bad-nan", 1.0),
+                ("SELL", float("inf"), 105.0, "2026-10-15T14:02:00Z", "bad-inf", 1.0),
+            ],
+        )
+    man_f7 = build_live_lane_performance_manifest(m1, live_manifest_dir=l1)
+    assert man_f7["live_summary"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert man_f7["live_summary"]["excluded_fills_count"] == 2
+    assert man_f7["live_summary"]["excluded_fill_reasons"] == {
+        "NON_FINITE_PRICE": 1,
+        "NON_FINITE_QTY": 1,
+    }
+    assert man_f7["live_summary"]["economics_complete"] is False
+    assert man_f7["fifo_attribution"]["excluded_fills_count"] == 2
+    assert man_f7["entry_decision_lifecycle"]["excluded_fills_count"] == 2
+
+    # F9: Discarded 1-share partial detail (10 bps) must NOT pollute overall mean_is_bps (1 bps).
+    m2 = tmp_path / "m2" / "manifests"
+    l2 = tmp_path / "m2" / "live" / "manifests"
+    m2.mkdir(parents=True)
+    l2.mkdir(parents=True)
+    with duckdb.connect(str(l2 / "paper_lane_live1.duckdb"), config={"threads": "1"}) as conn:
+        _create_tca_table(conn)
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    2.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    None,
+                ),
+                (
+                    "2026-10-15T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    10.0,
+                    10.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-partial-1",
+                ),
+                (
+                    "2026-10-15T14:05:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-sell-2",
+                    "NVDA",
+                    "SELL",
+                    2.0,
+                    110.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-sell-2",
+                ),
+            ],
+        )
+    man_f9 = build_live_lane_performance_manifest(m2, live_manifest_dir=l2)
+    assert man_f9["live_summary"]["tca_fills_count"] == 2
+    assert man_f9["live_summary"]["mean_is_bps"] == pytest.approx(1.0)
+    assert man_f9["live_summary"]["results_by_origin"]["UNKNOWN"]["mean_is_bps"] == pytest.approx(
+        1.0
+    )

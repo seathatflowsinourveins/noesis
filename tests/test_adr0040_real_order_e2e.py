@@ -1657,3 +1657,118 @@ def test_r4_p1_9_short_setup_executes_short_entry_stop_ratchet_and_flatten(
     assert lc["initial_stop_price"] > lc["entry_price"]
     assert lc["ratcheted_stop_price"] < lc["initial_stop_price"]
     assert lc["flattened_cleanly"] is True
+
+
+def test_r5_f1_malformed_non_list_final_responses_fail_clean_flatten(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 F1: Empty dict/non-list final positions or orders responses fail closed, never PASS."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    # (a) Exposed ORCL position + get_all_positions() returning {} must FAIL.
+    def _bad_positions_response(sim: Any) -> None:
+        sim.set_asset("ORCL", marginable=True, shortable=True)
+        sim.set_price("ORCL", "160.00")
+        sim.open_position("ORCL", 3, "160.00")
+        assert sim.inspect_position("ORCL") is not None
+        sim.get_all_positions = lambda *_a, **_kw: {}
+
+    r_pos, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "f1_pos.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+        post_flatten_hook=_bad_positions_response,
+        allow_fail_receipt=True,
+    )
+    assert r_pos.verdict == "FAIL"
+    assert r_pos.final_all_shares_protected is False
+    assert "POSITIONS_UNREADABLE_AFTER_FLATTEN" in r_pos.errors
+    assert (
+        r_pos.live_branch_lifecycle["clean_flatten_readback"]["positions_response_valid"] is False
+    )
+
+    # (b) Resting ORCL buy + get_orders() returning {} must FAIL.
+    def _bad_orders_response(sim: Any) -> None:
+        sim.set_asset("ORCL", marginable=True, shortable=True)
+        sim.set_price("ORCL", "160.00")
+        sim.submit_order(
+            LimitOrderRequest(
+                symbol="ORCL",
+                qty=1,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.GTC,
+                limit_price=1.00,
+            )
+        )
+        assert len(sim.inspect_orders("open", "ORCL")) == 1
+        sim.get_orders = lambda *_a, **_kw: {}
+
+    r_ord, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "f1_ord.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+        post_flatten_hook=_bad_orders_response,
+        allow_fail_receipt=True,
+    )
+    assert r_ord.verdict == "FAIL"
+    assert r_ord.final_all_shares_protected is False
+    assert "OPEN_ORDERS_UNREADABLE_AFTER_FLATTEN" in r_ord.errors
+    assert r_ord.live_branch_lifecycle["clean_flatten_readback"]["orders_response_valid"] is False
+
+
+def test_r5_f2_and_f3_readback_rejects_fake_fault_window_blank_lead_and_contrary_stops(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 F2 & F3: Readback rejects post_entry fault flag, blank [{}] lead, & inverted stops."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "f23_base.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+
+    def _rehash(doc: dict[str, Any]) -> dict[str, Any]:
+        rp = doc.get("lake_bar_replay")
+        if isinstance(rp, dict) and "replay_sha256" in rp:
+            rp_body = {k: v for k, v in rp.items() if k != "replay_sha256"}
+            rp["replay_sha256"] = compute_canonical_sha256(rp_body)
+        body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+        body["receipt_sha256"] = compute_canonical_sha256(body)
+        return body
+
+    # F2: Marking post_entry as is_intentional_fault_window=True with 1 uncovered share must fail.
+    f2_doc = receipt.model_dump(mode="json")
+    for cp in f2_doc["live_branch_lifecycle"]["coverage_checkpoints"]:
+        if cp["step"] == "post_entry":
+            cp["measured_uncovered_shares"] = 1
+            cp["all_shares_protected"] = False
+            cp["is_intentional_fault_window"] = True
+    with pytest.raises(ValidationError, match="intentional_partial_stop_fault"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f2_doc))
+
+    # F3a: Replacing sized_candidates with [{}] must fail PASS readback.
+    f3a_doc = receipt.model_dump(mode="json")
+    f3a_doc["lake_bar_replay"]["sized_candidates"] = [{}]
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f3a_doc))
+
+    # F3b: Contrary stop prices ($900 initial -> $1 ratcheted on LONG) must fail PASS readback.
+    f3b_doc = receipt.model_dump(mode="json")
+    f3b_doc["live_branch_lifecycle"]["initial_stop_price"] = 900.0
+    f3b_doc["live_branch_lifecycle"]["ratcheted_stop_price"] = 1.0
+    f3b_doc["live_branch_lifecycle"]["ratchet_trace"][-1]["stop_price"] = 1.0
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(_rehash(f3b_doc))

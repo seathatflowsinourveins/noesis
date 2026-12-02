@@ -469,3 +469,91 @@ def test_r4_p1_8_illiquid_bars_fail_closed_without_fabricated_10m_floor() -> Non
     assert rows[0]["dollar_vol"] < 500_000.0
     with pytest.raises(RuntimeError, match="zero first-hint candidates"):
         node_pilot.replay_production_scan_and_sizer(illiquid, stage="E2E")
+
+
+def test_r5_f4_and_f8_scanner_pit_checks_and_native_per_symbol_profiles_manifest(
+    tmp_path: Path,
+) -> None:
+    """R5 F4 & F8: Scanner PIT rejects future/undated profiles & loads native schema."""
+    import json
+
+    bars = node_pilot.build_deterministic_prewall_fixture_bars(("AMD",))
+    baseline = node_pilot.replay_production_scan_and_sizer(bars, stage="E2E")
+    base_score = baseline["sized_candidates"][0]["scanner_score"]
+
+    # F4: All four future/undated playback_by_symbol payloads must be excluded.
+    bad_profiles: list[dict[str, Any]] = [
+        {
+            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+            "mtf_edge_bonus": 4.0,
+            "ignition_win_rate": 0.85,
+            "profit_factor": 3.2,
+            "sample_size": 40,
+            "max_observed_bar_close_utc": "2026-10-15T14:55:00Z",
+            "manifest_generated_at_utc": "2026-10-15T23:50:00Z",
+        },
+        {
+            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+            "mtf_edge_bonus": 4.0,
+            "ignition_win_rate": 0.85,
+            "profit_factor": 3.2,
+            "sample_size": 40,
+            "max_observed_bar_close_utc": "2026-10-15T14:55:00Z",
+            "playback_generated_at_utc": "2026-10-15T23:50:00Z",
+        },
+        {
+            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+            "mtf_edge_bonus": 4.0,
+            "ignition_win_rate": 0.85,
+            "profit_factor": 3.2,
+            "sample_size": 40,
+            "last_included_close_utc": "2026-10-15T23:50:00Z",
+        },
+        {
+            "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+            "mtf_edge_bonus": 4.0,
+            "ignition_win_rate": 0.85,
+            "profit_factor": 3.2,
+            "sample_size": 40,
+        },
+    ]
+    for prof in bad_profiles:
+        rep = node_pilot.replay_production_scan_and_sizer(
+            bars, stage="E2E", playback_by_symbol={"AMD": prof}
+        )
+        assert rep["sized_candidates"][0]["scanner_score"] == base_score
+        assert rep["playback_lookup_provenance"]["symbols_loaded"] == []
+        assert rep["playback_lookup_provenance"]["future_profiles_excluded_count"] == 1
+
+    # F8: Valid pre-decision native `per_symbol_profiles` manifest loads via scanner loader.
+    native_manifest = tmp_path / "custom_native_playback.json"
+    native_manifest.write_text(
+        json.dumps(
+            {
+                "prewall_cutoff_iso": "2026-10-15",
+                "strict_causal_pit": True,
+                "zero_postwall_data": True,
+                "generated_at_utc": "2026-10-15T14:56:00Z",
+                "max_observed_bar_close_utc": "2026-10-15T14:55:00Z",
+                "per_symbol_profiles": {
+                    "AMD": {
+                        "symbol": "AMD",
+                        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+                        "mtf_edge_bonus": 4.0,
+                        "ignition_1r_hit_rate": 0.85,
+                        "reconcile_reversal_hit_rate": 0.80,
+                        "n_ignition_events": 25,
+                        "n_reconcile_events": 15,
+                        "max_observed_bar_close_utc": "2026-10-15T14:55:00Z",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_rep = node_pilot.replay_production_scan_and_sizer(
+        bars, stage="E2E", playback_manifest_path=native_manifest
+    )
+    assert loaded_rep["playback_lookup_provenance"]["symbols_loaded"] == ["AMD"]
+    assert loaded_rep["playback_lookup_provenance"]["future_profiles_excluded_count"] == 0
+    assert loaded_rep["sized_candidates"][0]["scanner_score"] >= base_score

@@ -8,6 +8,8 @@ import hashlib
 import json
 import math
 import re
+import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -806,17 +808,30 @@ def _resolve_point_in_time_playback_lookup(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Build a strictly point-in-time playback lookup; never read ambient mutable manifests."""
     ceiling_ns = min(int(as_of_ns), int(cutoff_ns))
+    as_of_dt = datetime.fromtimestamp(ceiling_ns / 1_000_000_000, UTC)
     filtered: dict[str, dict[str, Any]] = {}
     excluded_future = 0
     mode = "POINT_IN_TIME_EMPTY"
 
-    def _entry_is_future(entry: Mapping[str, Any]) -> bool:
-        for ts_key in ("generated_at_utc", "as_of_utc", "end_utc", "published_at_utc"):
-            if ts_key in entry and entry[ts_key] is not None:
-                parsed = _parse_iso_utc_ns(entry[ts_key])
-                if parsed is None or parsed > ceiling_ns:
-                    return True
-        return False
+    def _entry_is_causally_valid(
+        entry: Mapping[str, Any],
+        *,
+        manifest_close_dt: datetime | None = None,
+    ) -> bool:
+        for extra_key in ("end_utc", "published_at_utc"):
+            raw_extra = entry.get(extra_key)
+            if raw_extra is not None and not (isinstance(raw_extra, str) and not raw_extra.strip()):
+                parsed_extra = _parse_iso_utc_ns(raw_extra)
+                if parsed_extra is None or parsed_extra > ceiling_ns:
+                    return False
+        return bool(
+            scanner._is_playback_profile_available_as_of(
+                entry,
+                as_of_dt,
+                manifest_close_dt=manifest_close_dt,
+                require_provenance=True,
+            )
+        )
 
     if playback_by_symbol is not None:
         mode = "POINT_IN_TIME_EXPLICIT"
@@ -824,7 +839,7 @@ def _resolve_point_in_time_playback_lookup(
             sym = str(raw_sym).strip().upper()
             if not sym or not isinstance(raw_prof, Mapping):
                 continue
-            if _entry_is_future(raw_prof):
+            if not _entry_is_causally_valid(raw_prof):
                 excluded_future += 1
                 continue
             filtered[sym] = dict(raw_prof)
@@ -836,25 +851,73 @@ def _resolve_point_in_time_playback_lookup(
         doc = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(doc, Mapping):
             raise ValueError(f"Invalid playback manifest payload: {p}")
-        top_ts_ns = _parse_iso_utc_ns(doc.get("generated_at_utc") or doc.get("as_of_utc"))
-        raw_map = doc.get("symbols") or doc.get("per_symbol") or doc.get("profiles") or {}
-        if isinstance(raw_map, Mapping):
-            if top_ts_ns is None or top_ts_ns > ceiling_ns:
-                excluded_future += len(raw_map)
+
+        # F8 + F4: Support native `per_symbol_profiles` via scanner's production PIT loader.
+        raw_native = doc.get("per_symbol_profiles")
+        if isinstance(raw_native, Mapping):
+            if p.name == scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME:
+                loaded = scanner._load_persymbol_mtf_playback_lookup(p.parent, as_of_utc=as_of_dt)
             else:
-                for raw_sym, raw_prof in raw_map.items():
-                    sym = str(raw_sym).strip().upper()
-                    if not sym or not isinstance(raw_prof, Mapping):
+                with tempfile.TemporaryDirectory(prefix="tier0_pb_manifest_") as tmp_dir:
+                    shutil.copy2(p, Path(tmp_dir) / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME)
+                    loaded = scanner._load_persymbol_mtf_playback_lookup(
+                        Path(tmp_dir), as_of_utc=as_of_dt
+                    )
+            for sym_k, prof_v in loaded.items():
+                if isinstance(prof_v, Mapping):
+                    filtered[str(sym_k).strip().upper()] = dict(prof_v)
+            excluded_future += max(0, len(raw_native) - len(filtered))
+        else:
+            raw_map = doc.get("symbols") or doc.get("per_symbol") or doc.get("profiles") or {}
+            if isinstance(raw_map, Mapping):
+                top_pub_ok = True
+                top_pub_ns: int | None = None
+                for pub_k in (
+                    "generated_at_utc",
+                    "as_of_utc",
+                    "manifest_generated_at_utc",
+                    "playback_generated_at_utc",
+                ):
+                    raw_val = doc.get(pub_k)
+                    if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
                         continue
-                    if _entry_is_future(raw_prof):
-                        excluded_future += 1
+                    parsed_ns = _parse_iso_utc_ns(raw_val)
+                    if parsed_ns is None or parsed_ns > ceiling_ns:
+                        top_pub_ok = False
+                        break
+                    top_pub_ns = parsed_ns if top_pub_ns is None else max(top_pub_ns, parsed_ns)
+
+                manifest_close_dt: datetime | None = None
+                for close_k in ("max_observed_bar_close_utc", "last_included_close_utc"):
+                    raw_c = doc.get(close_k)
+                    if raw_c is None or (isinstance(raw_c, str) and not raw_c.strip()):
                         continue
-                    filtered[sym] = dict(raw_prof)
+                    parsed_c = _parse_iso_utc_ns(raw_c)
+                    if parsed_c is None or parsed_c > ceiling_ns:
+                        top_pub_ok = False
+                        break
+                    c_dt = datetime.fromtimestamp(parsed_c / 1_000_000_000, UTC)
+                    if manifest_close_dt is None or c_dt > manifest_close_dt:
+                        manifest_close_dt = c_dt
+
+                if not top_pub_ok or top_pub_ns is None:
+                    excluded_future += len(raw_map)
+                else:
+                    for raw_sym, raw_prof in raw_map.items():
+                        sym = str(raw_sym).strip().upper()
+                        if not sym or not isinstance(raw_prof, Mapping):
+                            continue
+                        if not _entry_is_causally_valid(
+                            raw_prof, manifest_close_dt=manifest_close_dt
+                        ):
+                            excluded_future += 1
+                            continue
+                        filtered[sym] = dict(raw_prof)
 
     prov = {
         "mode": mode,
         "as_of_ns": ceiling_ns,
-        "as_of_utc": datetime.fromtimestamp(ceiling_ns / 1_000_000_000, UTC).isoformat(),
+        "as_of_utc": as_of_dt.isoformat(),
         "symbols_loaded": sorted(filtered),
         "future_profiles_excluded_count": excluded_future,
         "lookup_sha256": compute_canonical_sha256(filtered),
