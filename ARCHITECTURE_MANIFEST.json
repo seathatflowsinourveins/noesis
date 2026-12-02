@@ -1412,6 +1412,7 @@
     "tests/test_persymbol_mtf_playback_incremental.py",
     "tests/test_phase_a_order_lifecycle.py",
     "tests/test_phase_b_order_lifecycle.py",
+    "tests/test_pine_darkpool_parity.py",
     "tests/test_prewall_h109.py",
     "tests/test_provenance_and_ducklake.py",
     "tests/test_quality_confidence_auto_leverage.py",
