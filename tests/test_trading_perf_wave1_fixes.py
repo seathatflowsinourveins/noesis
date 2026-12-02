@@ -5946,11 +5946,10 @@ def test_r9_p2_2_unverified_stage2_preread_never_credits_pre_stage2_external_com
     ext_st = optuna.load_study(study_name="ext_inter_s", storage=f"sqlite:///{db_path}")
     ext_st.tell(ext_st.ask(), 4.0)
 
-    # (a) Stage 2's own pre-run SQLite read FAILS (unreadable DB before Stage 2 starts),
-    #     DB becomes readable before post-run read ([1, 2, 3, 4]), and Stage 2 writes a
-    #     cumulative-only manifest (ZERO explicit current-run delta).
-    def _stage2_restore_and_write_cumulative_only(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        os.chmod(db_path, 0o644)
+    # (a) Stage 2's own pre-run SQLite read FAILS (injected single failed pre-read, root-safe),
+    #     post-run read succeeds ([1, 2, 3, 4]), and Stage 2 writes a cumulative-only manifest
+    #     (ZERO explicit current-run delta).
+    def _stage2_write_cumulative_only(*_a: Any, **_kw: Any) -> dict[str, Any]:
         refl_p.write_text(
             json.dumps(
                 {
@@ -5965,18 +5964,29 @@ def test_r9_p2_2_unverified_stage2_preread_never_credits_pre_stage2_external_com
         )
         return {"status": "ok", "returncode": 0, "duration_secs": 0.1}
 
-    monkeypatch.setattr(mod, "_run_stage_subprocess", _stage2_restore_and_write_cumulative_only)
-    os.chmod(db_path, 0o000)
-    try:
-        s2_unverified = mod._run_stage_2_reflection(
-            repo_root=tmp_path,
-            manifest_dir=m_dir,
-            skip_reflection=False,
-            dry_run=False,
-            timeout_secs=30,
-        )
-    finally:
-        os.chmod(db_path, 0o644)
+    real_query_sqlite = mod._try_query_sqlite_complete_trial_ids
+    fail_preread_once = True
+
+    def _inject_single_failed_preread(
+        db_file: Path, *, study_name: str | None = None
+    ) -> dict[str, set[int]] | None:
+        nonlocal fail_preread_once
+        if fail_preread_once and db_file.resolve() == db_path.resolve():
+            fail_preread_once = False
+            return None
+        return real_query_sqlite(db_file, study_name=study_name)
+
+    monkeypatch.setattr(mod, "_run_stage_subprocess", _stage2_write_cumulative_only)
+    monkeypatch.setattr(mod, "_try_query_sqlite_complete_trial_ids", _inject_single_failed_preread)
+    s2_unverified = mod._run_stage_2_reflection(
+        repo_root=tmp_path,
+        manifest_dir=m_dir,
+        skip_reflection=False,
+        dry_run=False,
+        timeout_secs=30,
+    )
+    assert fail_preread_once is False
+    monkeypatch.setattr(mod, "_try_query_sqlite_complete_trial_ids", real_query_sqlite)
 
     assert s2_unverified["sqlite_baseline_verified"] is False
     assert skey in (s2_unverified.get("unverified_baseline_studies") or [])
@@ -6069,3 +6079,221 @@ def test_r9_p2_2_unverified_stage2_preread_never_credits_pre_stage2_external_com
     )
     assert totals_explicit["optuna_trials_total"] == 12
     assert totals_explicit["optuna_seen_complete_trials_by_study"][skey] == [1, 2, 3, 4]
+
+
+# ================================================================================================
+# Round 10 FINAL Regression Tests — P1 Negative-Edge Disarm Preservation on Malformed Pub Timestamp
+# ================================================================================================
+
+
+def test_r10_p1_malformed_profile_pub_timestamp_preserves_negative_prewall_edge_disarm(
+    tmp_path: Path,
+) -> None:
+    """[R10 P1] Malformed per-profile pub ts preserves NEGATIVE_PREWALL_EDGE over inline edge."""
+    replay_1435 = "2026-10-15T14:35:00+00:00"
+    valid_1431 = "2026-10-15T14:31:00+00:00"
+
+    base_neg_profile = {
+        "symbol": "CBRS",
+        "intervals_available_count": 5,
+        "early_extreme_volume_events": 595,
+        "climax_reverse_events": 365,
+        "early_extreme_volume_win_1r": 0.68,
+        "climax_reverse_win_1r": 0.55,
+        "ignition_stop_survival_rate": 0.70,
+        "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+        "max_bar_close_utc": valid_1431,
+    }
+    valid_positive_inline_hist = {
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+        "historical_win_rate": 0.71,
+        "prewall_cutoff_iso": "2026-10-15",
+        "max_bar_close_utc": valid_1431,
+        "generated_at_utc": valid_1431,
+    }
+    base_cand = {
+        "symbol": "CBRS",
+        "last_price": 117.0,
+        "daily_change_pct": -3.0,
+        "session_move_pct": -3.0,
+        "tod_rvol": 5.0,
+        "rvol_normalized": 5.0,
+        "dollar_vol": 200_000_000.0,
+        "spread_bps": 4.0,
+        "side": "SELL",
+        "session": "RTH",
+        "extreme_mover_eligible": True,
+        "max_bar_close_utc": valid_1431,
+        "mtf_summary": {
+            "mtf_alignment_score": 20.0,
+            "mtf_sync_state": "STRONG_SHORT",
+            "intervals_aligned_long": 1,
+            "intervals_aligned_short": 4,
+            "intervals_available_count": 5,
+        },
+        "historical_context": dict(valid_positive_inline_hist),
+    }
+
+    def _write_manifest(sub: str, prof: dict[str, Any]) -> Path:
+        d = tmp_path / sub
+        d.mkdir()
+        doc = {
+            "schema_version": "tier0.persymbol-mtf-volume-playback-quality.v1",
+            "prewall_cutoff_iso": "2026-10-15",
+            "strict_causal_pit": True,
+            "zero_postwall_data": True,
+            "max_observed_bar_close_utc": valid_1431,
+            "generated_at_utc": valid_1431,
+            "per_symbol_profiles": {"CBRS": prof},
+        }
+        (d / scanner.DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).write_text(
+            json.dumps(doc), encoding="utf-8"
+        )
+        return d
+
+    # 1. Baseline with valid 14:31 publication ts -> DISARMED_FALSE_ALARM + NEGATIVE_PREWALL_EDGE.
+    for pub_key in ("manifest_generated_at_utc", "playback_generated_at_utc"):
+        d_valid = _write_manifest(f"valid_{pub_key}", {**base_neg_profile, pub_key: valid_1431})
+        timed_valid = scanner._load_persymbol_mtf_playback_lookup(d_valid, as_of_utc=replay_1435)
+        ranked_valid = scanner.build_grand_market_ranking(
+            [dict(base_cand)],
+            playback_by_symbol=timed_valid,
+            macro_regime=-1,
+            active_session="RTH",
+            generated_at_utc=replay_1435,
+            top_n=5,
+        )
+        assert ranked_valid["top_candidates"] == [], (pub_key, ranked_valid)
+        entry_v = ranked_valid["disarmed_candidates"][0]
+        assert entry_v["confidence_tier"] == "DISARMED_FALSE_ALARM", (pub_key, entry_v)
+        assert "NEGATIVE_PREWALL_EDGE" in entry_v["disarm_reasons"], (pub_key, entry_v)
+        assert entry_v["grand_rank_score"] <= 49.0, (pub_key, entry_v)
+
+        bundle_v = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_1435,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [dict(base_cand)],
+            },
+            playback_manifest_dir=d_valid,
+        )["top_potential_symbols"][0]
+        assert bundle_v["mtf_summary"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+
+    # 2. Malformed manifest_generated_at_utc AND malformed playback_generated_at_utc MUST preserve
+    #    the fail-closed NEGATIVE_PREWALL_EDGE disarm on BOTH timed loader AND deferred lookup,
+    #    strip positive playback count/rate fields, and NEVER promote to DECISIVE_TIER_S!
+    for pub_key in ("manifest_generated_at_utc", "playback_generated_at_utc"):
+        d_bad = _write_manifest(f"bad_{pub_key}", {**base_neg_profile, pub_key: "NOT-A-VALID-TS"})
+        timed_bad = scanner._load_persymbol_mtf_playback_lookup(d_bad, as_of_utc=replay_1435)
+        deferred_bad = scanner._load_persymbol_mtf_playback_lookup(d_bad)
+        assert timed_bad == deferred_bad, (pub_key, timed_bad, deferred_bad)
+        assert "CBRS" in timed_bad, (pub_key, timed_bad)
+        preserved = timed_bad["CBRS"]
+        assert preserved["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE"
+        for stripped_key in (
+            "early_extreme_volume_events",
+            "climax_reverse_events",
+            "n_ignition_events",
+            "n_reconcile_events",
+            "playback_event_count",
+            "early_extreme_volume_win_1r",
+            "climax_reverse_win_1r",
+            "ignition_1r_hit_rate",
+            "ignition_stop_survival_rate",
+        ):
+            assert stripped_key not in preserved, (pub_key, stripped_key, preserved)
+
+        for mode, pb_lookup in (("timed", timed_bad), ("deferred", deferred_bad)):
+            ranked_bad = scanner.build_grand_market_ranking(
+                [dict(base_cand)],
+                playback_by_symbol=pb_lookup,
+                macro_regime=-1,
+                active_session="RTH",
+                generated_at_utc=replay_1435,
+                top_n=5,
+            )
+            assert ranked_bad["top_candidates"] == [], (pub_key, mode, ranked_bad)
+            assert len(ranked_bad["disarmed_candidates"]) == 1, (pub_key, mode, ranked_bad)
+            entry_bad = ranked_bad["disarmed_candidates"][0]
+            assert entry_bad["confidence_tier"] == "DISARMED_FALSE_ALARM", (
+                pub_key,
+                mode,
+                entry_bad,
+            )
+            assert "NEGATIVE_PREWALL_EDGE" in entry_bad["disarm_reasons"], (
+                pub_key,
+                mode,
+                entry_bad,
+            )
+            assert entry_bad["grand_rank_score"] <= 49.0, (pub_key, mode, entry_bad)
+            assert entry_bad["playback_scarcity"]["playback_events_n"] == 0, (
+                pub_key,
+                mode,
+                entry_bad,
+            )
+
+        bundle_bad = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_1435,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [dict(base_cand)],
+            },
+            playback_manifest_dir=d_bad,
+        )["top_potential_symbols"][0]
+        assert bundle_bad["mtf_summary"]["historical_edge_tier"] == "NEGATIVE_PREWALL_EDGE", (
+            pub_key,
+            bundle_bad,
+        )
+        assert bundle_bad["playback_event_count"] == 0, (pub_key, bundle_bad)
+
+    # 3. Positive-profile control: malformed manifest_generated_at_utc OR playback_generated_at_utc
+    #    on a PROVEN_POSITIVE_EDGE profile MUST still be strictly rejected on BOTH timed & deferred
+    #    lookups AND flat-input bundle path -> 0 / 0.523613 / scarcity_penalized=True / 1.0x!
+    base_pos_profile = {
+        **base_neg_profile,
+        "historical_edge_tier": "PROVEN_POSITIVE_EDGE",
+    }
+    base_cand_no_inline = {k: v for k, v in base_cand.items() if k != "historical_context"}
+    for pub_key in ("manifest_generated_at_utc", "playback_generated_at_utc"):
+        bad_pos_prof = {**base_pos_profile, pub_key: "NOT-A-VALID-TS"}
+        d_pos_bad = _write_manifest(f"bad_pos_{pub_key}", bad_pos_prof)
+        assert scanner._load_persymbol_mtf_playback_lookup(d_pos_bad, as_of_utc=replay_1435) == {}
+        assert scanner._load_persymbol_mtf_playback_lookup(d_pos_bad) == {}
+
+        # Preset bundle via manifest dir (timed loader)
+        out_dir = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_1435,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [dict(base_cand_no_inline)],
+            },
+            playback_manifest_dir=d_pos_bad,
+        )["top_potential_symbols"][0]
+        assert out_dir["playback_event_count"] == 0, (pub_key, out_dir)
+        assert out_dir["opportunity_confidence"] == pytest.approx(0.523613, abs=1e-6), (
+            pub_key,
+            out_dir,
+        )
+        assert out_dir["scarcity_penalized"] is True, (pub_key, out_dir)
+        assert out_dir["auto_leverage_max_multiplier"] == pytest.approx(1.0), (pub_key, out_dir)
+
+        # Preset bundle via flat-input merge (R8 P2-1 control)
+        out_flat = scanner.build_live_lane_preset_bundle(
+            {
+                "generated_at_utc": replay_1435,
+                "session": "RTH",
+                "macro_regime": {"regime": -1},
+                "entries": [{**base_cand_no_inline, **bad_pos_prof}],
+            },
+            playback_manifest_dir=tmp_path / "empty_dir_r10",
+        )["top_potential_symbols"][0]
+        assert out_flat["playback_event_count"] == 0, (pub_key, out_flat)
+        assert out_flat["opportunity_confidence"] == pytest.approx(0.523613, abs=1e-6), (
+            pub_key,
+            out_flat,
+        )
+        assert out_flat["scarcity_penalized"] is True, (pub_key, out_flat)
+        assert out_flat["auto_leverage_max_multiplier"] == pytest.approx(1.0), (pub_key, out_flat)

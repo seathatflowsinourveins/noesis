@@ -3319,6 +3319,46 @@ def _filter_playback_mapping_as_of(
     return dict(mapping)
 
 
+def _is_negative_prewall_edge_profile(mapping: Mapping[str, Any] | None) -> bool:
+    """Return True when a mapping carries an explicit NEGATIVE_PREWALL_EDGE safety disarm."""
+    if not isinstance(mapping, Mapping):
+        return False
+    return str(
+        mapping.get("historical_edge_tier") or ""
+    ).strip() == "NEGATIVE_PREWALL_EDGE" or bool(mapping.get("negative_prewall_edge"))
+
+
+def _build_fail_closed_negative_disarm_entry(
+    sym: str,
+    raw_prof: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build a minimal fail-closed NEGATIVE_PREWALL_EDGE disarm entry with zero playback credit."""
+    entry: dict[str, Any] = {
+        "symbol": sym,
+        "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+        "negative_prewall_edge": True,
+    }
+    for key in ("adverse_selection_watch", "adverse_selection_blocked"):
+        if bool(raw_prof.get(key)):
+            entry[key] = True
+    return entry
+
+
+def _extract_negative_disarm_lookup(doc: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Preserve explicit NEGATIVE_PREWALL_EDGE disarms fail-closed when timing checks reject."""
+    raw_profiles = doc.get("per_symbol_profiles")
+    if not isinstance(raw_profiles, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_sym, raw_prof in raw_profiles.items():
+        if not isinstance(raw_prof, Mapping):
+            continue
+        sym = str(raw_sym or "").strip().upper()
+        if sym and _is_negative_prewall_edge_profile(raw_prof):
+            out[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
+    return out
+
+
 def _resolve_cutoff_validated_historical_tier(
     *,
     row: Mapping[str, Any],
@@ -3367,8 +3407,7 @@ def _resolve_cutoff_validated_historical_tier(
                 pb_ctx,
                 row_for_playback,
             )
-            if isinstance(src, Mapping)
-            and str(src.get("historical_edge_tier") or "").strip() == "NEGATIVE_PREWALL_EDGE"
+            if _is_negative_prewall_edge_profile(src)
         ),
         "",
     )
@@ -3714,7 +3753,7 @@ def _load_persymbol_mtf_playback_lookup(
             continue
         parsed_pub = _parse_utc_iso_opt(raw_pub)
         if parsed_pub is None:
-            return {}
+            return _extract_negative_disarm_lookup(doc)
         if manifest_pub_dt is None or parsed_pub > manifest_pub_dt:
             manifest_pub_dt = parsed_pub
 
@@ -3722,11 +3761,11 @@ def _load_persymbol_mtf_playback_lookup(
     if as_of_utc is not None:
         as_of_dt = _parse_utc_iso_opt(as_of_utc)
         if as_of_dt is None:
-            return {}
+            return _extract_negative_disarm_lookup(doc)
         if manifest_close_dt is not None and manifest_close_dt > as_of_dt:
-            return {}
+            return _extract_negative_disarm_lookup(doc)
         if manifest_pub_dt is not None and manifest_pub_dt > as_of_dt:
-            return {}
+            return _extract_negative_disarm_lookup(doc)
 
     raw_profiles = doc.get("per_symbol_profiles")
     if not isinstance(raw_profiles, Mapping):
@@ -3739,6 +3778,7 @@ def _load_persymbol_mtf_playback_lookup(
         sym = str(raw_sym or "").strip().upper()
         if not sym:
             continue
+        is_neg_disarm = _is_negative_prewall_edge_profile(raw_prof)
         bad_bar_ts = False
         for key in ("max_observed_bar_close_utc", "max_bar_close_utc", "last_included_close_utc"):
             raw_bar = raw_prof.get(key)
@@ -3748,6 +3788,8 @@ def _load_persymbol_mtf_playback_lookup(
                 bad_bar_ts = True
                 break
         if bad_bar_ts:
+            if is_neg_disarm:
+                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
             continue
         prof = dict(raw_prof)
         prof.setdefault("prewall_cutoff_iso", wall_raw)
@@ -3774,6 +3816,8 @@ def _load_persymbol_mtf_playback_lookup(
             if prof_pub_dt is None or parsed_pub > prof_pub_dt:
                 prof_pub_dt = parsed_pub
         if bad_pub_ts:
+            if is_neg_disarm:
+                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
             continue
         if prof_pub_dt is not None:
             prof["manifest_generated_at_utc"] = prof_pub_dt.isoformat()
@@ -3787,6 +3831,8 @@ def _load_persymbol_mtf_playback_lookup(
         if as_of_dt is not None and not _is_playback_profile_available_as_of(
             prof, as_of_dt, manifest_close_dt=manifest_close_dt
         ):
+            if is_neg_disarm:
+                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
             continue
         n_ign = _first_int(
             prof, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
@@ -4216,8 +4262,7 @@ def compute_first_hint_unusual_volume_movers(
         hist_tier = (
             "NEGATIVE_PREWALL_EDGE"
             if any(
-                isinstance(src, Mapping)
-                and str(src.get("historical_edge_tier") or "").strip() == "NEGATIVE_PREWALL_EDGE"
+                _is_negative_prewall_edge_profile(src)
                 for src in (
                     row,
                     mtf_sum,
