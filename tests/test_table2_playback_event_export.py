@@ -497,7 +497,7 @@ def test_retained_nulls_pit_liquidity_cohorts_sidecar_and_wall_truncation(tmp_pa
 
     # Parquet-only: zero CSV files written, single Parquet file + sidecar JSON only.
     written_files = sorted(p.name for p in out_pq.parent.iterdir())
-    assert written_files == ["events.meta.json", "events.parquet"]
+    assert written_files == [".events.parquet.lock", "events.meta.json", "events.parquet"]
     assert not list(out_pq.parent.glob("*.csv"))
     assert not (data_root / "manifests").exists()
 
@@ -720,3 +720,277 @@ def test_lake_df10_auto_join_and_in_partition_plus_1ns_fail_closed(tmp_path: Pat
         pb_builder.export_table2_playback_events(
             events_parquet=out_pq, mode="lake", data_root=data_root
         )
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_pit_timestamp_units_exclude_postwall(tmp_path: Path, unit: str) -> None:
+    import pyarrow as pa
+
+    path = tmp_path / "pit.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "symbol": ["NVDA"],
+                "feature_available_ns": pa.array(
+                    [datetime(2026, 10, 16, 12, tzinfo=ZoneInfo("UTC"))],
+                    type=pa.timestamp(unit, tz="UTC"),
+                ),
+                "dvol_20d_pit": [271_828_182.0],
+            }
+        ),
+        path,
+    )
+    out = tmp_path / "studies" / "events.parquet"
+    result = pb_builder.export_table2_playback_events(
+        events_parquet=out,
+        mode="smoke",
+        data_root=tmp_path,
+        max_symbols=1,
+        pit_liquidity_path=path,
+    )
+    assert result.row_count > 0
+    assert set(pl.read_parquet(out)["liq_cohort"]) == {"UNKNOWN"}
+
+
+@pytest.mark.parametrize("case", ["naive", "contradiction", "millisecond_integer", "overflow"])
+def test_pit_rejects_bad_availability(tmp_path: Path, case: str) -> None:
+    ns = _et_ns("2026-10-01", 0, 0)
+    avail = pl.Series("feature_available_ns", [ns])
+    if case == "naive":
+        avail = avail.cast(pl.Datetime("ns"))
+    elif case == "millisecond_integer":
+        avail = avail // 1_000_000
+    elif case == "overflow":
+        avail = pl.Series("feature_available_ns", [2**63], dtype=pl.UInt64)
+    path = tmp_path / "bad.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA"],
+            "dvol_20d_pit": [1.0],
+            "trade_date": [date(2026, 10, 16) if case == "contradiction" else date(2026, 10, 1)],
+        }
+    ).with_columns(avail).write_parquet(path)
+    with pytest.raises(ValueError, match="PIT"):
+        pb_builder._load_pit_liquidity_frame(
+            path,
+            cutoff_date=disc.FIT_END_DATE,
+            cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+            eligible_symbols=["NVDA"],
+        )
+
+
+def test_pit_projection_and_streaming_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "wide.parquet"
+    n = 16_384
+    pl.DataFrame(
+        {
+            "symbol": ["NVDA", "OTHER"] + ["NVDA"] * (n - 2),
+            "trade_date": [date(2026, 10, 1)] * 2 + [date(2026, 10, 16)] * (n - 2),
+            "mean_20d_dvol": [100.0] * n,
+            "padding": ["x" * 1024] * n,
+            "padding2": ["y" * 1024] * n,
+        }
+    ).write_parquet(path)
+    real_open = pb_builder._open_table2_duckdb
+    real_frame = pl.DataFrame
+    transferred = []
+
+    def open_tight() -> Any:
+        con, threads = real_open()
+        con.execute("SET memory_limit='8 MiB'")
+        return con, threads
+
+    def capture(batch: Any) -> pl.DataFrame:
+        transferred.append((batch.num_rows, batch.schema.names, batch.nbytes))
+        return real_frame(batch)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pb_builder, "_open_table2_duckdb", open_tight)
+        mp.setattr(pl, "DataFrame", capture)
+        frame, _ = pb_builder._load_pit_liquidity_frame(
+            path,
+            cutoff_date=disc.FIT_END_DATE,
+            cutoff_close_ns=disc.FIT_END_CLOSE_UTC_NS,
+            eligible_symbols=["NVDA"],
+        )
+    assert frame is not None and frame.height == 1
+    assert len(transferred) == 1
+    rows, columns, size = transferred[0]
+    assert rows == 1 and columns == [
+        "symbol",
+        "feature_available_ns",
+        "dvol_20d_pit",
+        "dvol_definition",
+    ]
+    assert size < 256
+
+    class BoundedReader:
+        def __enter__(self) -> BoundedReader:
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            pass
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, buf: bytearray) -> int:
+            assert 0 < len(buf) <= 1024 * 1024
+            return file.readinto(buf)
+
+    expected = hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as file:
+        monkeypatch.setattr(Path, "open", lambda *_a, **_kw: BoundedReader())
+        assert pb_builder._sha256_file(path) == expected
+
+
+def test_interleaved_exports_and_tampered_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "studies" / "events.parquet"
+    real_hash = pb_builder._sha256_file
+    observed = []
+
+    def export(prewall: bool) -> Any:
+        return pb_builder.export_table2_playback_events(
+            events_parquet=out,
+            mode="smoke",
+            data_root=tmp_path,
+            max_symbols=1,
+            cutoff_date="2026-10-15" if prewall else "2026-10-01",
+            allow_holdout=prewall,
+        )
+
+    def interleave(path: Path) -> str:
+        if path.name == out.name and not observed:
+            assert path != out and not out.exists()
+            with monkeypatch.context() as mp:
+                mp.setattr(pb_builder, "_sha256_file", real_hash)
+                other = export(True)
+                assert pb_builder.verify_table2_export(out) == other.sidecar_payload
+                observed.append(other.sidecar_payload)
+        return real_hash(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pb_builder, "_sha256_file", interleave)
+        fit = export(False)
+    assert observed[0]["window"] == "PREWALL"
+    assert pb_builder.verify_table2_export(out) == fit.sidecar_payload
+    assert fit.sidecar_payload["window"] == "FIT"
+    assert observed[0]["generation_id"] != fit.sidecar_payload["generation_id"]
+    mismatch = dict(
+        observed[0], events_parquet_sha256=real_hash(out), events_parquet_bytes=out.stat().st_size
+    )
+    fit.sidecar_path.write_text(json.dumps(mismatch), encoding="utf-8")
+    with pytest.raises(ValueError, match="do not match"):
+        pb_builder.verify_table2_export(out)
+
+
+def test_all_fit_partitions_and_duplicate_natr(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    bars_root = tmp_path / LAKE_REL
+    frames = {}
+    for idx in range(21):
+        day = (date(2026, 8, 17) + timedelta(days=idx)).isoformat()
+        frame = (
+            _make_ignition_and_climax_day("TRANSIENT", day)
+            if idx == 9
+            else (_make_ignition_and_climax_day("QQQ", day).head(1))
+        )
+        frames[day] = frame
+        if idx < 20:
+            _write_lake_partition(bars_root, day, frame)
+    second_day = "2026-10-01"
+
+    def exported() -> pl.DataFrame:
+        out = tmp_path / "studies" / "events.parquet"
+        pb_builder.export_table2_playback_events(events_parquet=out, data_root=tmp_path)
+        return pl.read_parquet(out).filter(pl.col("symbol") == "TRANSIENT")
+
+    before = exported()
+    assert before.height > 0
+    last_day = next(reversed(frames))
+    _write_lake_partition(bars_root, last_day, frames[last_day])
+    assert exported().equals(before)
+    _write_lake_partition(
+        bars_root, second_day, _make_ignition_and_climax_day("TRANSIENT", second_day)
+    )
+    baseline = exported()
+    assert baseline["natr_pit"].drop_nulls().len() > 0
+    day = list(frames)[9]
+    frame = frames[day]
+    _write_lake_partition(bars_root, day, pl.concat([frame, frame.slice(45, 1)]))
+    assert exported().select("event_id", "natr_pit").equals(baseline.select("event_id", "natr_pit"))
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "short"), [("h", None, True), ("l", None, False), ("l", float("nan"), False)]
+)
+def test_invalid_forward_bar_rejected(
+    tmp_path: Path, field: str, value: float | None, short: bool
+) -> None:
+    day = "2026-09-30"
+    if short:
+        frame = _make_closed_session_reversal_day("NVDA", day)
+        idx, stop_field, stop = 31, "h", 105.0
+    else:
+        frame = _make_ignition_and_climax_day("NVDA", day)
+        idx, stop_field, stop = 46, "l", 99.0
+
+    def replace(frame: pl.DataFrame, name: str, val: float | None) -> pl.DataFrame:
+        return frame.with_columns(
+            pl.when(pl.int_range(pl.len()) == idx)
+            .then(pl.lit(val))
+            .otherwise(pl.col(name))
+            .alias(name)
+        )
+
+    losing = replace(frame, stop_field, stop)
+    events = disc.evaluate_symbol_mtf_volume_playback(losing, symbol="NVDA", return_events=True)[
+        "events"
+    ]
+    if short:
+        assert any(e["direction"] == "SHORT" and e["reversal_hit"] is False for e in events)
+    else:
+        assert any(e["direction"] == "LONG" and e["survived"] is False for e in events)
+    _write_lake_partition(tmp_path / LAKE_REL, day, replace(losing, field, value))
+    out = tmp_path / "studies" / "events.parquet"
+    with pytest.raises(ValueError, match="invalid OHLCV"):
+        pb_builder.export_table2_playback_events(events_parquet=out, data_root=tmp_path)
+    assert not out.exists()
+    with pytest.raises(ValueError, match="Non-finite high/low"):
+        disc._simulate_causal_forward_mfe(
+            start_idx=idx - 1,
+            end_idx_excl=idx + 1,
+            entry_px=100.0,
+            side_sign=-1 if short else 1,
+            stop_pct=0.02,
+            highs=replace(losing, field, value)["h"].to_numpy(),
+            lows=replace(losing, field, value)["l"].to_numpy(),
+        )
+
+
+def test_bad_explicit_liquidity_paths(tmp_path: Path) -> None:
+    out = tmp_path / "studies" / "events.parquet"
+    corrupt = tmp_path / "corrupt.parquet"
+    corrupt.write_bytes(b"not parquet")
+
+    def export(path: Path | None) -> Any:
+        return pb_builder.export_table2_playback_events(
+            events_parquet=out,
+            data_root=tmp_path,
+            mode="smoke",
+            max_symbols=1,
+            pit_liquidity_path=path,
+        )
+
+    for bad in (tmp_path / "missing.parquet", tmp_path, tmp_path / "no-match-*.parquet"):
+        with pytest.raises(FileNotFoundError, match="PIT liquidity"):
+            export(bad)
+    with pytest.raises(ValueError, match="PIT liquidity"):
+        export(corrupt)
+    assert not out.exists() and not pb_builder.table2_events_sidecar_path(out).exists()
+    assert export(None).sidecar_payload["pit_liquidity_source"] is None

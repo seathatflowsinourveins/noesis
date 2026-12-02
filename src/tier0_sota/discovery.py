@@ -7,7 +7,7 @@ import io
 import math
 import os
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -4281,14 +4281,8 @@ def _normalize_mtf_playback_bars(
         ohlcv_exprs.append(c(src).cast(pl.Float64).alias(short_k))
 
     extra_cols = [c("mean_20d_vol").cast(pl.Float64)] if "mean_20d_vol" in df.columns else []
-    norm = (
-        df.select(pl.lit(sym).alias("symbol"), ts_expr, *ohlcv_exprs, *extra_cols)
-        .sort("t_ns")
-        .unique(subset=["t_ns"], keep="last", maintain_order=True)
-        .with_columns((c("t_ns") + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns"))
-    )
-
-    fin = pl.all_horizontal(c(k).is_finite() for k in ("o", "h", "l", "c", "v"))
+    norm = df.select(pl.lit(sym).alias("symbol"), ts_expr, *ohlcv_exprs, *extra_cols)
+    fin = pl.all_horizontal(c(k).is_finite().fill_null(False) for k in ("o", "h", "l", "c", "v"))
     bad = norm.filter(
         ~fin
         | (c("o") <= 0.0)
@@ -4300,6 +4294,13 @@ def _normalize_mtf_playback_bars(
     ).height
     if bad > 0:
         raise ValueError(f"bars_1m contains {bad} non-finite or invalid OHLCV rows")
+    if norm["t_ns"].null_count():
+        raise ValueError("bars_1m contains null timestamps")
+    norm = (
+        norm.sort("t_ns", maintain_order=True)
+        .unique(subset=["t_ns"], keep="last", maintain_order=True)
+        .with_columns((c("t_ns") + pl.lit(BAR_DURATION_NS, dtype=pl.Int64)).alias("t_close_ns"))
+    )
 
     cutoff_d = (
         assert_pre_wall_date(prewall_cutoff_date)
@@ -4630,6 +4631,8 @@ def _simulate_causal_forward_mfe(
     for j in range(start_idx + 1, end_idx_excl):
         hj = float(highs[j])
         lj = float(lows[j])
+        if not math.isfinite(hj) or not math.isfinite(lj):
+            raise ValueError("Non-finite high/low in playback forward window")
         if (side_sign > 0 and lj <= stop_px) or (side_sign < 0 and hj >= stop_px):
             survived = False
             break
@@ -5282,6 +5285,7 @@ def evaluate_symbol_mtf_volume_playback(
     return_events: bool = False,
     fit_end_date: str = FIT_END_ISO,
     allow_holdout_events: bool = False,
+    on_canonical_bars: Callable[[pl.DataFrame], None] | None = None,
 ) -> dict[str, Any]:
     """Evaluate causal Polars MTF (1m/5m/15m/1h/1D) ignition & climax-reconcile playback."""
     from tier0_sota.conviction import (
@@ -5325,6 +5329,8 @@ def evaluate_symbol_mtf_volume_playback(
         observational_only=observational_only,
         max_close_ns=eff_close_cutoff_ns,
     )
+    if on_canonical_bars is not None:
+        on_canonical_bars(norm)
     mtf_df, intervals_available_count, intervals_available_session_median = (
         _attach_causal_mtf_intervals(norm)
     )
