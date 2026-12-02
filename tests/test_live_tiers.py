@@ -5128,6 +5128,60 @@ def test_fill_event_after_the_owner_limit_filled_first_takes_no_owner_price(
     assert not sim.calls("close_position") and not sim.calls("close_all_positions")
 
 
+def _journal_signature(lane: pf.AlpacaPaperLane) -> tuple[tuple[int, int, int] | None, ...]:
+    """The lane journal's file stats, which the supervisor's refresh compares between ticks."""
+    signature: list[tuple[int, int, int] | None] = []
+    for path in (lane.duckdb_path, Path(f"{lane.duckdb_path}.wal")):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            signature.append(None)
+            continue
+        signature.append((stat.st_mtime_ns, stat.st_size, stat.st_ino))
+    return tuple(signature)
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_own_replace_fill_without_its_event_triggers_after_the_journal_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # Round 3's confirmed window, rebuilt warm, with the lane's pacer down to its exit reserve and
+    # no fill event (the stream missed it). Prints 1 s apart: 100.05 fills the guard's own
+    # successor, and on that print the guard's ratchet writes its stop to the journal. Before
+    # each print, the supervisor's refresh rebuilds the guard when the journal changed since it
+    # last looked (restore, adoption, a coverage pass with its own reads); otherwise the pass
+    # runs every 2 s and is deferred. That rebuild reads the filled successor: the rest triggers
+    # on the next print, 100.04, at the successor's price, the guard's own. Without the
+    # ratchet's write nothing ends the wait until the pacer frees (N-2 as first proposed).
+    clock, sim, farm, guard = _rebuilt_in_the_own_replace_window(
+        tmp_path, monkeypatch, side, "confirmed", "warm_reconcile"
+    )
+    lane = farm.lanes[_LIVE_ACCOUNT]
+    own_stop = _mirrored("100.10", side)
+    assert str(guard.child.id) == guard.own_replace_id
+    assert Decimal(str(guard.child.stop_price)) == own_stop
+    _spend_to_the_exit_reserve(lane)
+    seen = _journal_signature(lane)
+    clock.print_at(sim, _mirrored("100.05", side), 1.0, guard)  # fills the guard's own successor
+    assert _position_qty(sim, "NVDA") == (50 if side == "LONG" else -50)
+    triggered_at = None
+    descent = ("100.04", "100.03", "100.02", "100.01", "99.95", "99.85", "99.50")
+    for n, raw in enumerate(descent, start=1):
+        if not guard.triggered and _journal_signature(lane) != seen:  # the refresh's rebuild
+            guard = _rebuilt_as_the_supervisor(sim, farm, guard, "warm_reconcile")
+            seen = _journal_signature(lane)
+        elif n % 2 == 0:
+            assert _budgeted_pass(farm, {"NVDA": guard}) == [f"{_LIVE_ACCOUNT}:*:READ_DEFERRED"]
+        clock.print_at(sim, _mirrored(raw, side), 1.0, guard)
+        if guard.triggered and triggered_at is None:
+            triggered_at = raw
+            assert guard.stop == own_stop
+    assert triggered_at == "100.04"
+    (exit_order,) = sim.calls("submit_order")
+    assert Decimal(str(exit_order.payload["qty"])) == 50 and _position_qty(sim, "NVDA") == 0
+    _assert_no_looser_replace(sim, side)
+
+
 def test_adoption_isolation_and_native_stop_upgrade(tmp_path: Path) -> None:
     # 1. Eligibility and isolation. Only US equities with a whole share and a tradable asset
     #    are adopted; the rest is reported. A refused stop costs no other position its guard.
