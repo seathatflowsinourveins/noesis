@@ -7358,19 +7358,27 @@ def _live_restore_decisions(
     order goes into ``source_orders`` for restore's parent lookup to reuse, so that the pair
     costs main's one lookup per pass. A repair reopens the ledger to write it, then rereads the
     rows and the pairs; a pair whose source this pass did not look up stays unpaired until the
-    next pass. A closed legacy alias with no recorded source keeps the later position's owner
-    attribution.
+    next pass. So does a pair whose lookup fails with an error other than 404: main looks the
+    source up at its own row's turn, so restore's parent lookup of that source raises there,
+    after the rows ahead of it took effect. A closed legacy alias with no recorded source keeps
+    the later position's owner attribution.
     """
     looked_up: dict[str, Any] = {}
+    unread: set[str] = set()
     for _, source, *_ in pairs:
-        if source not in looked_up:
+        if source in looked_up or source in unread:
+            continue
+        try:
             looked_up[source] = _broker_order_or_none(lane.trading_client, source)
+        except Exception as exc:  # noqa: BLE001 - restore's own lookup raises it in turn
+            unread.add(source)
+            LOG.warning("Pair source %s unread (%s): unpaired for this pass", source, exc)
     source_orders.update(
         (source, order) for source, order in looked_up.items() if order is not None
     )
     repairs = []
     for alias, source, _, _, origin, auth, old_origin, old_auth, spent in pairs:
-        if looked_up[source] is not None or spent:
+        if source not in looked_up or looked_up[source] is not None or spent:
             continue
         authority = _journal_guard_authority(auth, origin, source)
         if (old_origin, old_auth) != (origin, authority):

@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import AssetClass, OrderSide, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
@@ -1540,6 +1541,83 @@ def test_pair_repair_asks_the_broker_once_per_pass_with_the_ledger_closed(
         lookups = sim.calls("get_order_by_client_id")
         assert len(lookups) == passes and all("src" in str(c.payload) for c in lookups)
     assert ledger_free == [True, True]
+
+
+@pytest.mark.parametrize("times", [2, 1], ids=["persists", "one_call"])
+@pytest.mark.parametrize("fault", [500, "timeout"])
+def test_pair_source_lookup_error_lets_the_rows_ahead_of_the_source_take_effect(
+    tmp_path, monkeypatch, fault, times
+):
+    """Main looks a pair's source up at the source row's own turn, so on a pass whose lookup
+    fails the rows ahead of the source have taken effect: a flat alias ahead of it is closed.
+    The pair repair looks every source up before any row. On an error other than 404 it leaves
+    that pair unpaired for the pass, and restore's own parent lookup of the source raises at
+    the source's turn, as on main, while the error lasts; an error on one call only lets the
+    pass end unpaired. That costs one more lookup, on the failing pass only, with the ledger
+    closed for both. Either way the flat alias is closed on the failing pass, and the owner's
+    next buy of its symbol is adopted afresh instead of sold on the closed lifecycle's trigger.
+    """
+    sim = tiers._live_sim(session="RTH", start=datetime(2026, 11, 30, 16, tzinfo=UTC))
+    sim.set_price("AMD", "100")
+    sim.set_price("NVDA", "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    sim.open_position("AMD", 1, "100")
+    guards, _ = _warm_pass(farm, {}, tiers._broker_positions(sim))
+    sim.open_position("NVDA", 1, "100")
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    _scanner_row(lane)  # NVDA's 404 scanner row: a legacy pair with NVDA's alias
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    nvda = guards["NVDA"].client_id
+    assert nvda.startswith("adopted-") and guards["NVDA"].entry_authority == "OPERATOR_CONFIRMED"
+    # AMD's lifecycle has triggered, and its native stop fills while no restore runs: AMD is
+    # flat, and its alias is the row restore reads first.
+    amd = guards["AMD"]
+    amd.triggered = True
+    amd.save()
+    sim.set_price("AMD", "98")
+    sim.advance(1)
+    assert tiers._position_qty(sim, "AMD") == 0
+    _restore_order(monkeypatch, amd.client_id)
+    lookup = sim.get_order_by_client_id
+    ledger_free = []
+
+    def lookup_seen_by_another_process(client_id):
+        ledger_free.append(_ledger_free(lane.duckdb_path))
+        return lookup(client_id)
+
+    monkeypatch.setattr(sim, "get_order_by_client_id", lookup_seen_by_another_process)
+    sim.fail_next("get_order_by_client_id", fault, times=times)
+    looked = len(sim.calls("get_order_by_client_id"))
+    raised = None
+    try:
+        guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    except (APIError, TimeoutError) as exc:
+        raised = type(exc).__name__  # the running map is kept, as the supervisor keeps it
+    lookups = len(sim.calls("get_order_by_client_id")) - looked
+    sim.clear_faults()  # the error lasts for the failing pass only
+    monkeypatch.setattr(sim, "get_order_by_client_id", lookup)
+    with pf.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        (amd_closed,) = db.execute(
+            "SELECT closed_at IS NOT NULL FROM paper_entry_decisions WHERE client_order_id=?",
+            [amd.client_id],
+        ).fetchone()
+    # The owner buys AMD back; the next pass, then three prints at 100.
+    sim.set_price("AMD", "100")
+    sim.open_position("AMD", 5, "100")
+    sent = len(sim.calls("submit_order"))
+    guards, _ = _warm_pass(farm, guards, tiers._broker_positions(sim))
+    fresh = guards["AMD"]
+    for _ in range(3):
+        tiers._tick(fresh, "100", "RTH")
+        sim.advance(1)
+    assert (_exit_orders(sim, sent), tiers._position_qty(sim, "AMD")) == ([], 5)
+    assert fresh.client_id != amd.client_id and not fresh.triggered
+    assert amd_closed
+    if times == 1:
+        assert raised is None and guards["NVDA"].client_id == nvda
+    else:
+        assert raised == ("APIError" if fault == 500 else "TimeoutError")
+    assert lookups == 2 and ledger_free == [True, True]
 
 
 @pytest.mark.parametrize("sequence", ["hold_rebind", "flat_read_first", "no_hold"])
