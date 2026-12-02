@@ -1071,6 +1071,21 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
         "dict-schedule-and-call.yml": (
             "name: T\non:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_call:\njobs: {}\n"
         ),
+        "dict-schedule-named-cron.yml": (
+            "name: T\non:\n  schedule:\n    - cron: '*/15 0,12 1-15 JAN-DEC MON-FRI'\n"
+            "  workflow_call:\njobs: {}\n"
+        ),
+        "dict-full-workflow-call-and-alias.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      a: &inp\n"
+            "        description: Shared input\n        required: true\n"
+            "        type: string\n        default: ok\n      b: *inp\n"
+            "      n:\n        type: number\n        default: 4\n"
+            "      flag:\n        type: boolean\n        default: false\n"
+            "    outputs:\n      out1:\n        description: Result\n"
+            "        value: ${{ jobs.a.outputs.x }}\n"
+            "    secrets:\n      SEC_NULL:\n      SEC_REQ:\n"
+            "        description: Token\n        required: true\njobs: {}\n"
+        ),
     }
     for name, body in valid_triggers.items():
         (wf_dir / name).write_text(body, encoding="utf-8")
@@ -1128,6 +1143,84 @@ def test_same_repo_uses_requires_job_call_site_and_workflow_call_trigger(tmp_pat
         ),
         "dict-dup-call-key.yml": (
             "name: T\non:\n  workflow_call: []\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "merge-top-level.yml": "name: T\n<<: {on: workflow_call}\njobs: {}\n",
+        "merge-top-anchor.yml": "name: T\nbase: &b\n  on: workflow_call\n<<: *b\njobs: {}\n",
+        "merge-nested-on.yml": "name: T\non:\n  <<: {workflow_call: null}\njobs: {}\n",
+        "merge-explicit-tag.yml": "name: T\n!!merge <<: {on: workflow_call}\njobs: {}\n",
+        "list-typo-event.yml": "name: T\non: [workflow_call, workflow_dispach]\njobs: {}\n",
+        "list-schedule-event.yml": "name: T\non: [schedule, workflow_call]\njobs: {}\n",
+        "dict-typo-event.yml": (
+            "name: T\non:\n  workflow_dispach: {}\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-empty-entry.yml": (
+            "name: T\non:\n  schedule: [{}]\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-empty-cron.yml": (
+            'name: T\non:\n  schedule:\n    - cron: ""\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-int-cron.yml": (
+            "name: T\non:\n  schedule:\n    - cron: 123\n  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-unknown-key.yml": (
+            'name: T\non:\n  schedule:\n    - foo: "* * * * *"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-extra-key.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 0 * * *"\n      foo: 1\n'
+            "  workflow_call: {}\njobs: {}\n"
+        ),
+        "dict-schedule-6-fields.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "0 0 * * * *"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-schedule-oob-min.yml": (
+            'name: T\non:\n  schedule:\n    - cron: "99 0 * * *"\n  workflow_call: {}\njobs: {}\n'
+        ),
+        "dict-wc-inputs-int.yml": "name: T\non:\n  workflow_call:\n    inputs: 123\njobs: {}\n",
+        "dict-wc-inputs-list.yml": "name: T\non:\n  workflow_call:\n    inputs: []\njobs: {}\n",
+        "dict-wc-inputs-bad-id.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      1bad:\n        type: string\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-type.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        type: choice\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-req.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            '      a:\n        required: "true"\njobs: {}\n'
+        ),
+        "dict-wc-inputs-bad-desc.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        description: 123\njobs: {}\n"
+        ),
+        "dict-wc-inputs-bad-default.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n"
+            "      a:\n        default: [1, 2]\njobs: {}\n"
+        ),
+        "dict-wc-inputs-unknown-key.yml": (
+            "name: T\non:\n  workflow_call:\n    inputs:\n      a:\n        extra: 1\njobs: {}\n"
+        ),
+        "dict-wc-outputs-int.yml": "name: T\non:\n  workflow_call:\n    outputs: 123\njobs: {}\n",
+        "dict-wc-outputs-missing-val.yml": (
+            "name: T\non:\n  workflow_call:\n    outputs:\n"
+            "      o1:\n        description: d\njobs: {}\n"
+        ),
+        "dict-wc-outputs-empty-val.yml": (
+            'name: T\non:\n  workflow_call:\n    outputs:\n      o1:\n        value: ""\njobs: {}\n'
+        ),
+        "dict-wc-outputs-null.yml": (
+            "name: T\non:\n  workflow_call:\n    outputs:\n      o1:\njobs: {}\n"
+        ),
+        "dict-wc-secrets-int.yml": "name: T\non:\n  workflow_call:\n    secrets: 123\njobs: {}\n",
+        "dict-wc-secrets-bad-req.yml": (
+            "name: T\non:\n  workflow_call:\n    secrets:\n"
+            '      S1:\n        required: "yes"\njobs: {}\n'
+        ),
+        "dict-wc-secrets-unknown-key.yml": (
+            "name: T\non:\n  workflow_call:\n    secrets:\n      S1:\n        extra: 1\njobs: {}\n"
+        ),
+        "dict-wc-unknown-top-key.yml": (
+            "name: T\non:\n  workflow_call:\n    unknown: {}\njobs: {}\n"
         ),
         "malformed.yml": "name: T\non: [unclosed\n",
         "non-mapping.yml": "- workflow_call\n",
