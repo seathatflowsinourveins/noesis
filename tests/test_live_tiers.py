@@ -4669,6 +4669,32 @@ def test_owner_stop_fill_event_ends_the_deferral_with_the_reads_spent(
 
 
 @pytest.mark.parametrize("side", ["LONG", "SHORT"])
+def test_fill_event_read_that_fails_is_not_retried_from_the_exit_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    # Sequence (a) restored cold, with the lane's pacer down to its exit reserve. The fill event
+    # reaches the guard, and the one read it buys fails (HTTP 500). Later prints do not read again
+    # from the exit reserve, however many follow: one read and one exit-reserve slot per fill
+    # event. The stop-coverage pass stays the way out, as without the event.
+    clock = _PrintClock(monkeypatch)
+    sim, farm, _adopted, owner, _limit = _scale_out_adopted(tmp_path, side)
+    lane = farm.lanes[_LIVE_ACCOUNT]
+    guard = execution.restore_guards(farm, _broker_positions(sim))["NVDA"]
+    full = _spend_to_the_exit_reserve(lane)
+    sim.reset_call_log()
+    clock.print_at(sim, _mirrored("99.85", side), 1.0, guard)  # the gap fills the owner's stop
+    _fill_event(guard, owner)
+    sim.fail_next("get_open_position", 500)
+    with pytest.raises(APIError):
+        clock.print_at(sim, _mirrored("99.00", side), 1.0, guard)
+    for raw in ("98.40", "98.00", "97.50", "97.00", "96.50"):
+        clock.print_at(sim, _mirrored(raw, side), 1.0, guard)
+    assert [call.name for call in sim.calls(kind="read")] == ["get_open_position"]
+    assert len(lane.rate_budget._timestamps) - full == 1
+    assert not sim.calls(kind="mutating")
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
 def test_own_replace_fill_event_after_a_warm_rebuild_triggers_on_the_next_print(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
 ) -> None:
