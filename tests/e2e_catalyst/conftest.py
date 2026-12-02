@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import functools
 import hashlib
 import http.client
@@ -18,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -224,8 +225,49 @@ _CDP_MERMAID_STUB_B64 = base64.b64encode(
 _CDP_DOM_EXPR = "document.documentElement ? document.documentElement.outerHTML : ''"
 
 
+_CDP_STARTUP_MAX_ATTEMPTS = 3
+
+
 class _DevToolsActivePortTimeout(TimeoutError):
     """Chrome was still running when its startup deadline expired."""
+
+
+def _headless_chrome_lock_path() -> Path:
+    """Return a runner/pytest-session-local lock path shared across xdist workers."""
+    run_uid = os.environ.get("PYTEST_XDIST_TESTRUNUID", "").strip()
+    safe_uid = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_uid) if run_uid else "default"
+    return Path(tempfile.gettempdir()) / f"tier0_headless_chrome_{safe_uid}.lock"
+
+
+@contextlib.contextmanager
+def _headless_chrome_serial_lock() -> Generator[None]:
+    """Serialize headless Chrome launches across xdist workers on the same runner."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_path = _headless_chrome_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _isolated_chrome_env(attempt_dir: Path) -> dict[str, str]:
+    """Build a subprocess env with isolated XDG config/cache dirs inside ``attempt_dir``."""
+    xdg_config = attempt_dir / "xdg_config"
+    xdg_cache = attempt_dir / "xdg_cache"
+    xdg_config.mkdir(parents=True, exist_ok=True)
+    xdg_cache.mkdir(parents=True, exist_ok=True)
+    return {
+        **os.environ,
+        "XDG_CONFIG_HOME": str(xdg_config),
+        "XDG_CACHE_HOME": str(xdg_cache),
+    }
 
 
 def _chrome_stderr_excerpt(path: Path) -> str:
@@ -243,6 +285,7 @@ def _run_cdp_telemetry_capture(
     capture_dom: bool = True,
 ) -> tuple[int, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], str]:
     stderr_path = cdp_dir / "chrome.stderr"
+    chrome_env = _isolated_chrome_env(cdp_dir)
     # An undrained pipe can block a noisy Chrome before it publishes the port.
     with stderr_path.open("wb") as stderr_log:
         proc = subprocess.Popen(
@@ -255,6 +298,7 @@ def _run_cdp_telemetry_capture(
             ],
             stdout=subprocess.DEVNULL,
             stderr=stderr_log,
+            env=chrome_env,
             start_new_session=os.name == "posix",
         )
     console_errors: list[str] = []
@@ -451,20 +495,30 @@ def probe_headless_chrome(
     url: str,
     *,
     user_data_dir: Path | None = None,
-    timeout_s: float = 20.0,
+    timeout_s: float = 30.0,
     capture_cdp: bool = True,
+    max_startup_attempts: int = _CDP_STARTUP_MAX_ATTEMPTS,
+    retry_backoff_s: float = 0.25,
 ) -> HeadlessChromeProbeResult:
     """Render ``url`` in offline-isolated headless Chrome and collect DOM and CDP telemetry."""
+    if max_startup_attempts < 1:
+        raise ValueError(f"max_startup_attempts must be >= 1, got {max_startup_attempts}")
     chrome_bin = find_headless_chrome()
     if chrome_bin is None:
         raise FileNotFoundError("google-chrome/chromium binary not found on PATH")
 
     with tempfile.TemporaryDirectory(prefix="tier0_chrome_") as temp_dir_str:
         profile_root = user_data_dir if user_data_dir is not None else Path(temp_dir_str)
+        profile_root.mkdir(parents=True, exist_ok=True)
         if capture_cdp:
-            profile_root.mkdir(parents=True, exist_ok=True)
-            for attempt in (1, 2):
-                with tempfile.TemporaryDirectory(dir=profile_root, prefix="cdp_") as cdp_dir:
+            attempt_diagnostics: list[str] = []
+            for attempt in range(1, max_startup_attempts + 1):
+                with (
+                    _headless_chrome_serial_lock(),
+                    tempfile.TemporaryDirectory(
+                        dir=profile_root, prefix=f"cdp_attempt{attempt}_"
+                    ) as cdp_dir,
+                ):
                     try:
                         result = _run_cdp_telemetry_capture(
                             chrome_bin=chrome_bin,
@@ -472,30 +526,43 @@ def probe_headless_chrome(
                             cdp_dir=Path(cdp_dir),
                             timeout_s=timeout_s,
                         )
-                    except _DevToolsActivePortTimeout:
-                        if attempt == 2:
-                            raise
+                    except _DevToolsActivePortTimeout as exc:
+                        attempt_diagnostics.append(
+                            f"[attempt {attempt}/{max_startup_attempts}] {exc}"
+                        )
+                        if attempt == max_startup_attempts:
+                            details = "\n".join(attempt_diagnostics)
+                            raise _DevToolsActivePortTimeout(
+                                f"Chrome DevToolsActivePort timed out after "
+                                f"{max_startup_attempts} attempts:\n{details}"
+                            ) from exc
                     else:
                         return HeadlessChromeProbeResult(url, chrome_bin, *result)
+                if retry_backoff_s > 0:
+                    time.sleep(retry_backoff_s * attempt)
 
-        dom_dir = profile_root / "dom_profile"
-        dom_dir.mkdir(parents=True, exist_ok=True)
-        proc = subprocess.run(
-            [
-                chrome_bin,
-                *_CHROME_ISOLATION_FLAGS,
-                "--virtual-time-budget=2000",
-                f"--user-data-dir={dom_dir}",
-                "--dump-dom",
-                url,
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-        )
+        with (
+            _headless_chrome_serial_lock(),
+            tempfile.TemporaryDirectory(dir=profile_root, prefix="dom_profile_") as dom_dir_str,
+        ):
+            dom_dir = Path(dom_dir_str)
+            proc = subprocess.run(
+                [
+                    chrome_bin,
+                    *_CHROME_ISOLATION_FLAGS,
+                    "--virtual-time-budget=2000",
+                    f"--user-data-dir={dom_dir}",
+                    "--dump-dom",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_isolated_chrome_env(dom_dir),
+                timeout=timeout_s,
+                check=False,
+            )
 
     return HeadlessChromeProbeResult(
         url=url,

@@ -81,7 +81,7 @@ def test_ci_installs_locked_quint_and_runs_spec() -> None:
     mise = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))
     assert mise["tools"][tool] == "0.34"
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["pytest-and-evals"]["steps"]
+    steps = workflow["jobs"]["safety-evals-and-containers"]["steps"]
     (install,) = [s for s in steps if s.get("uses", "").startswith("jdx/mise-action@")]
     assert {"--locked", "just", tool} <= set(install["with"]["install_args"].split())
     (crosshair,) = [i for i, step in enumerate(steps) if "crosshair check" in step.get("run", "")]
