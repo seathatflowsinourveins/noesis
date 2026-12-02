@@ -22,6 +22,7 @@ from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, StopLossRequest
 from pydantic import ValidationError
 from requests import Request, Response, Session
+from requests.exceptions import JSONDecodeError as RequestsJSONDecodeError
 from tests.alpaca_sim import FaultInjectingAlpacaSim
 from tests.test_live_tiers import (
     _cover,
@@ -1135,8 +1136,6 @@ def test_observation_control_consumer_inventory() -> None:
                 sites.add((file.name, owner.name))
                 if owner.name in {"run_execution", "_lane_trailing_modify_cadence_secs"}:
                     assert name == "order_remaining_low"
-                if owner.name == "broker_flatten":
-                    assert name == "_last_response"  # Decode-error HTTP diagnostics only.
     assert sites == {
         ("execution.py", "run_execution"),
         ("execution.py", "_lane_trailing_modify_cadence_secs"),
@@ -1144,7 +1143,6 @@ def test_observation_control_consumer_inventory() -> None:
         ("paper_farm.py", "resolve_effective_rpm_governor"),
         ("paper_farm.py", "AlpacaPaperLane"),
         ("paper_farm.py", "_tier0_capture_ratelimit_hook"),
-        ("paper_farm.py", "broker_flatten"),
         ("performance.py", "build_unified_performance_scoreboard"),
         ("performance.py", "build_live_lane_performance_manifest"),
         ("workflow_manifest.py", "_build_decision_quality_scarcity_summary"),
@@ -2008,6 +2006,60 @@ def test_k4_sdk_decoder_failure_requires_reconciliation(
     assert f"AMD:status={expected} http=200 (transport)" in str(caught.value)
     assert "reconcile protection" in str(caught.value)
     assert len(sim.calls("close_all_positions")) == 1
+
+
+def _flatten_sdk_response(tmp_path: pathlib.Path, body: bytes) -> RuntimeError:
+    client = TradingClient("AK-offline", "offline", paper=False)
+    lane = pf.AlpacaLiveVenueCoordinator(tmp_path, trading_client=client).lanes["ALPACA_LIVE1"]
+    adapter = client._session.get_adapter("https://offline.invalid")
+
+    def send(request: Any, **kwargs: Any) -> Response:
+        assert request.method == "DELETE" and request.url.endswith(
+            "/v2/positions?cancel_orders=True"
+        )
+        response = Response()
+        response.request, response.status_code, response._content = request, 207, body
+        return response
+
+    # Exercise Session.send's real response hooks, RESTClient.response.json() and the SDK decoder.
+    with (
+        patch.object(adapter, "send", side_effect=send) as wire,
+        pytest.raises(RuntimeError) as caught,
+    ):
+        lane.broker_flatten()
+    wire.assert_called_once()
+    return caught.value
+
+
+def test_k4_sdk_mixed_207_reports_every_refusal(tmp_path: pathlib.Path) -> None:
+    sim = _live_sim(session="RTH")
+    sim.open_position("AMD", 1, 100)
+    rows = sim._handle_close_all_positions({"cancel_orders": True})
+    rows[0]["body"]["status"] = "bogus_unknown"
+    rows.append(
+        {"symbol": "NVDA", "status": 403, "body": {"code": 40310000, "message": "close refused"}}
+    )
+    exc = _flatten_sdk_response(tmp_path, json.dumps(rows).encode())
+    assert isinstance(exc.__cause__, ValidationError)
+    assert "AMD:status=bogus_unknown http=200" in str(exc)
+    assert "NVDA:status=unknown http=403 message=close refused" in str(exc)
+    assert "http=207 (transport)" in str(exc) and "reconcile protection" in str(exc)
+
+
+@pytest.mark.parametrize("body", [b'[{"symbol": "AMD"', b"{}"])
+def test_k4_sdk_unreadable_207_requires_all_holdings_reconciliation(
+    tmp_path: pathlib.Path, body: bytes
+) -> None:
+    exc = _flatten_sdk_response(tmp_path, body)
+    assert isinstance(exc.__cause__, ValidationError if body == b"{}" else RequestsJSONDecodeError)
+    for expected in (
+        "http=207 (transport)",
+        "could not be decoded to identify affected symbols",
+        "stops may have been canceled",
+        "all holdings",
+        "restore protection",
+    ):
+        assert expected in str(exc)
 
 
 def test_asset_sdk_decode_failure_blocks_self_check(tmp_path: pathlib.Path) -> None:

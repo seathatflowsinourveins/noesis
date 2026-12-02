@@ -4789,6 +4789,35 @@ def _probe_ledger_path(manifest_dir: Path) -> Path:
     return path
 
 
+def _bulk_close_failures(rows: list[Any], invalid_rows: set[int] | None = None) -> list[str]:
+    """Apply the same row contract to SDK models and raw multi-status envelopes."""
+
+    def field_of(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+    failures = []
+    for index, item in enumerate(rows):
+        http = field_of(item, "status")
+        body = field_of(item, "body")
+        raw = field_of(body, "status")
+        status = str(getattr(raw, "value", raw) or "").strip().lower() or "unknown"
+        invalid = invalid_rows is not None and index in invalid_rows
+        if (
+            invalid
+            or not isinstance(http, int)
+            or not 200 <= http < 300
+            or status not in _ACCEPTED_LIQUIDATION_STATUSES
+        ):
+            symbol = field_of(item, "symbol") or field_of(body, "symbol") or f"row[{index}]"
+            detail = f"{symbol}:status={status} http={http}"
+            if message := field_of(body, "message"):
+                detail += f" message={message}"
+            if invalid:
+                detail += " error=validation_error"
+            failures.append(detail)
+    return failures
+
+
 def _bulk_close_decode_failure(exc: ValidationError, transport_http: int | None) -> str:
     # alpaca-py's list decoder reports union errors per row. Missing-field inputs can
     # contain the order body even when the enum error contains only the offending value.
@@ -4816,6 +4845,31 @@ def _bulk_close_decode_failure(exc: ValidationError, transport_http: int | None)
         f"{r.get('symbol', 'UNKNOWN')}:status={r.get('status', 'validation_error')} "
         f"http={r.get('http', fallback)} error={r['error']}"
         for r in rows.values()
+    )
+
+
+def _unreadable_bulk_close(exc: ValueError | None, capture: tuple[int, bytes] | None) -> str:
+    http, raw = capture if capture is not None else (None, None)
+    detail = "response body could not be decoded to identify affected symbols"
+    if isinstance(exc, ValidationError):
+        if raw:
+            try:
+                rows = json.loads(raw)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                rows = None
+            if isinstance(rows, list):
+                invalid = {
+                    loc[0]
+                    for e in exc.errors(include_input=False)
+                    if (loc := e["loc"]) and isinstance(loc[0], int)
+                }
+                detail = "; ".join(_bulk_close_failures(rows, invalid)) or detail
+        else:
+            detail = _bulk_close_decode_failure(exc, http)
+    return (
+        f"Unreadable live liquidation http={http if http is not None else 'unknown'} (transport): "
+        f"{detail}; stops may have been canceled; reconcile protection for all holdings "
+        "and restore protection"
     )
 
 
@@ -5117,6 +5171,10 @@ class AlpacaPaperLane:
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
     # Advance before dispatch: a lost or rejected reply also invalidates an earlier snapshot.
     broker_mutation_attempts: int = field(default=0, init=False, repr=False, compare=False)
+    # requests runs its hook synchronously; simultaneous callers must not share response bodies.
+    _bulk_close_capture: threading.local = field(
+        default_factory=threading.local, init=False, repr=False, compare=False
+    )
     _last_response: _TradingResponse | None = field(default=None, init=False)
     _order_response: _TradingResponse | None = field(default=None, init=False)
     _last_limit_mismatch: _TradingResponse | None = field(default=None, init=False)
@@ -5143,6 +5201,12 @@ class AlpacaPaperLane:
         def _tier0_capture_ratelimit_hook(resp: Any, *_args: Any, **_kwargs: Any) -> None:
             headers = resp.headers  # requests' CaseInsensitiveDict
             path = urlsplit(resp.request.url).path
+            if (
+                resp.request.method == "DELETE"
+                and path == "/v2/positions"
+                and hasattr(self._bulk_close_capture, "response")
+            ):
+                self._bulk_close_capture.response = (resp.status_code, resp.content)
             resource = "/".join(path.split("/", 3)[:3]).split(":", 1)[0]
             order = resource in {"/v2/orders", "/v2/positions", "/v2/account"}
             now = datetime.now(UTC)
@@ -5688,42 +5752,21 @@ class AlpacaPaperLane:
         if not self.paper_only:
             self._admit_live_wire(is_exit=True)
             self.broker_mutation_attempts += 1
-            previous_response = self._last_response
+            self._bulk_close_capture.response = None
             try:
                 closed = self.trading_client.close_all_positions(cancel_orders=True)
-            except ValidationError as exc:
-                response = self._last_response
-                http = (
-                    response.http_status
-                    if response is not None
-                    and response is not previous_response
-                    and response.method == "DELETE"
-                    and response.path == "/v2/positions"
-                    else None
-                )
+                if not isinstance(closed, list):
+                    raise RuntimeError(
+                        _unreadable_bulk_close(None, self._bulk_close_capture.response)
+                    )
+            except (ValidationError, json.JSONDecodeError) as exc:
+                # requests' JSONDecodeError subclasses the stdlib error in the pinned SDK stack.
                 raise RuntimeError(
-                    "Unreadable live liquidation; stops may have been canceled; "
-                    f"reconcile protection: {_bulk_close_decode_failure(exc, http)}"
+                    _unreadable_bulk_close(exc, self._bulk_close_capture.response)
                 ) from exc
-            if not isinstance(closed, list):
-                raise RuntimeError("Unreadable live bulk close response; reconcile holdings")
-            failures = []
-
-            def field_of(obj: Any, key: str) -> Any:
-                return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
-
-            for item in closed:
-                http = field_of(item, "status")
-                body = field_of(item, "body")
-                raw = field_of(body, "status")
-                status = str(getattr(raw, "value", raw) or "").strip().lower() or "unknown"
-                if (
-                    not isinstance(http, int)
-                    or not 200 <= http < 300
-                    or status not in _ACCEPTED_LIQUIDATION_STATUSES
-                ):
-                    symbol = field_of(item, "symbol") or field_of(body, "symbol") or "?"
-                    failures.append(f"{symbol}:status={status} http={http}")
+            finally:
+                del self._bulk_close_capture.response
+            failures = _bulk_close_failures(closed)
             if failures:
                 raise RuntimeError(
                     "Live liquidation failed; reconcile protection: " + "; ".join(failures)
