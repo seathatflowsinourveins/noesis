@@ -566,6 +566,10 @@ def enrich_symbol_day_both_bookings(
         if delayed >= end_excl - 1:
             skip(event_id, "NO_DELAYED_CONTROL_BAR")
             continue
+        # The control enters at the open of the bar that opens exactly at the delay. When no
+        # bar opens at that minute the decision is kept and has no control: a later bar's
+        # open is not a price at that clock.
+        at_delay = int(t_open[delayed]) == delayed_ns
         dvol = e.get("dvol_20d_pit")
         tier = quality_tier(symbol=ctx.symbol, price=entry, dvol_20d_pit=dvol)
         booked = [
@@ -635,8 +639,8 @@ def enrich_symbol_day_both_bookings(
                 mtf_1d=row["mtf_1d"],
                 decisive_score=score,
                 disarmed=score < DISARM_BELOW,
-                delayed_entry_ns=delayed_ns,
-                delayed_entry_price=float(arrays["o"][delayed]),
+                delayed_entry_ns=delayed_ns if at_delay else None,
+                delayed_entry_price=float(arrays["o"][delayed]) if at_delay else None,
             )
             | measures
             | flags

@@ -424,6 +424,7 @@
     },
     "Metrics": {
       "additionalProperties": false,
+      "description": "Decision metrics of one slice or cell.\n\nThe control is the same decision entered two minutes late, at the open of the bar that\nopens at exactly that minute. The three control numbers cover the triggered decisions\nthat have such a bar; `triggered_without_control` counts those that do not. They stay in\nevery other number.",
       "properties": {
         "adverse_cut_savings_bps": {
           "anyOf": [
@@ -597,6 +598,11 @@
             }
           ],
           "title": "Trigger Precision"
+        },
+        "triggered_without_control": {
+          "minimum": 0,
+          "title": "Triggered Without Control",
+          "type": "integer"
         }
       },
       "required": [
@@ -615,7 +621,8 @@
         "mfe_capture_ratio",
         "status",
         "stop_first_rate",
-        "trigger_precision"
+        "trigger_precision",
+        "triggered_without_control"
       ],
       "title": "Metrics",
       "type": "object"

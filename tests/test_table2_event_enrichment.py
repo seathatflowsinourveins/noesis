@@ -857,3 +857,35 @@ def test_a_partition_holding_another_day_or_a_bar_after_fit_is_rejected_on_its_c
         assert dict(booked.select("event_id", "enrichment_status").iter_rows()) == dict(
             e0="THIN_HISTORY", e1="PARTITION_REJECTED", e2="PARTITION_REJECTED"
         )
+
+
+def test_the_two_minute_control_enters_on_the_bar_at_that_minute_or_has_no_price(
+    cases: dict[str, Case],
+) -> None:
+    frame, ctx, events, added = cases["UP"]
+    e, x = events[0], added[0]
+    at = e["signal_bar_close_ns"] + en.CONTROL_DELAY_BARS * dq.MINUTE
+    exact = frame.filter(pl.col("t_ns") == at)
+    assert exact.height == 1 and x["enrichment_status"] == "OK"
+    assert (x["delayed_entry_ns"], x["delayed_entry_price"]) == (at, exact["o"][0])
+
+    # The reviewer's probe: no bar opens at the control minute. The decision is kept, and it
+    # has no control: the next bar's open is not a price at that clock.
+    gapped = frame.filter(pl.col("t_ns") != at)
+    later = gapped.filter(pl.col("t_ns") > at)["o"][0]
+    for booked in en.enrich_symbol_day_both_bookings(events, gapped, ctx=ctx):
+        again = {y["event_id"]: y for y in booked}
+        y = again[e["event_id"]]
+        assert y["enrichment_status"] == "OK" and y["exit_price"] is not None
+        assert (y["delayed_entry_ns"], y["delayed_entry_price"]) == (None, None), later
+        # Every other decision whose own control minute still has its bar keeps its control.
+        kept = 0
+        for other in events:
+            minute = other["signal_bar_close_ns"] + en.CONTROL_DELAY_BARS * dq.MINUTE
+            row = again[other["event_id"]]
+            if row["enrichment_status"] == "OK" and minute != at:
+                assert row["delayed_entry_ns"] == minute and row["delayed_entry_price"] > 0
+                kept += 1
+        assert kept
+    parsed = _event(e | again[e["event_id"]])
+    assert dq.returns(parsed, 2) is not None and dq.returns(parsed, 2, delayed=True) is None

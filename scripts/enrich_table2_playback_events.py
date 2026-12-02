@@ -462,6 +462,9 @@ def crosscheck(
         reversal_hit_agreement=agree,
         reversal_climax_bar_located=int(reversal.filter(c("climax_idx").is_not_null()).height),
         reversal_ok_rows=reversal.height,
+        # Enriched decisions with no bar opening at exactly the two-minute control clock.
+        ok_rows=joined.height,
+        ok_rows_without_control=int(joined.filter(c("delayed_entry_ns").is_null()).height),
     )
 
 

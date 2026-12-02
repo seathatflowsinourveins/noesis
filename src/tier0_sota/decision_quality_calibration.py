@@ -298,10 +298,19 @@ def holdout_outcome_reads(events: Sequence[Event]) -> int:
 
 
 class Metrics(Strict):
+    """Decision metrics of one slice or cell.
+
+    The control is the same decision entered two minutes late, at the open of the bar that
+    opens at exactly that minute. The three control numbers cover the triggered decisions
+    that have such a bar; `triggered_without_control` counts those that do not. They stay in
+    every other number.
+    """
+
     status: Literal["CALIBRATED", "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"]
     control_mean_bps_2x: Metric
     edge_vs_control_bps_2x: Metric
     edge_vs_control_hac_t: Metric
+    triggered_without_control: int = Field(ge=0)
     trigger_precision: Metric
     lead_time_p05_bars: Metric
     lead_time_p50_bars: Metric
@@ -414,11 +423,13 @@ def metrics(rows: Sequence[Event]) -> Metrics:
     triggered = (
         [e for e, flag in zip(rows, states, strict=True) if flag] if None not in states else []
     )
-    control = _mean([returns(e, 2, delayed=True) for e in triggered])
-    primary = _mean([returns(e, 2) for e in triggered])
+    # Early and late entry are compared on the same decisions: those that have a control.
+    with_control = [e for e in triggered if e.delayed_entry_price is not None]
+    control = _mean([returns(e, 2, delayed=True) for e in with_control])
+    primary = _mean([returns(e, 2) for e in with_control])
     paired = []
     if primary is not None and control is not None:
-        for e in triggered:
+        for e in with_control:
             early, late = returns(e, 2), returns(e, 2, delayed=True)
             if early is None or late is None:
                 raise ValueError("incomplete paired return")
@@ -441,6 +452,7 @@ def metrics(rows: Sequence[Event]) -> Metrics:
         if primary is not None and control is not None
         else None,
         edge_vs_control_hac_t=hac,
+        triggered_without_control=len(triggered) - len(with_control),
         trigger_precision=_mean([float(e.won) for e in triggered]),
         lead_time_p05_bars=quantiles[0],
         lead_time_p50_bars=quantiles[1],

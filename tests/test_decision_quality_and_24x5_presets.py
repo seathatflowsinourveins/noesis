@@ -669,22 +669,23 @@ def test_only_a_fully_eligible_cell_earns_leverage_and_a_non_finite_mean_is_refu
                 | dict(basis=basis)
             )
 
-    # One-sided evidence, the reviewer's second probe: sixteen LONG decisions alone have a
-    # positive mean after 2x cost and too few paths to be judged. The cell earns nothing.
-    rows = [
-        r | {"exit_price": r["entry_price"] * 1.02}
-        for r in synthetic_events(16)
-        if r["direction"] == "LONG" and r["session"] == "RTH"
-    ]
-    score, _ = dq.build(rows, source="TABLE2")
-    cells = [c for c in score.cohorts if c.triggered]
-    assert cells and sum(c.triggered for c in cells) == 16
-    for cell in cells:
-        assert {f.verdict for f in cell.falsification} == {"DISCARD_INSUFFICIENT_PATHS"}
-        mean = cell.falsification[1].mean_bps
-        assert mean is not None and mean > 0 and not cell.falsification[1].promoted
-        assert cell.leverage.calibrated_multiple == "0.0000"
-        assert cell.leverage.basis == "NOT_SIX_GATE_PROMOTED"
+    # One-sided evidence, the reviewer's second probe: sixteen decisions of one direction
+    # alone have a positive mean after 2x cost and too few paths to be judged. They earn 0.
+    for direction, move in (("LONG", 1.02), ("SHORT", 0.98)):
+        rows = [
+            r | {"exit_price": r["entry_price"] * move}
+            for r in synthetic_events(16)
+            if r["direction"] == direction and r["session"] == "RTH"
+        ]
+        score, _ = dq.build(rows, source="TABLE2")
+        cells = [c for c in score.cohorts if c.triggered]
+        assert cells and sum(c.triggered for c in cells) == 16
+        for cell in cells:
+            assert {f.verdict for f in cell.falsification} == {"DISCARD_INSUFFICIENT_PATHS"}
+            mean = cell.falsification[1].mean_bps
+            assert mean is not None and mean > 0 and not cell.falsification[1].promoted
+            assert cell.leverage.calibrated_multiple == "0.0000"
+            assert cell.leverage.basis == "NOT_SIX_GATE_PROMOTED"
 
 
 def test_a_known_loss_never_counts_as_a_preset_winner() -> None:
@@ -737,3 +738,37 @@ def test_the_l1_gate_replays_exactly_the_triggered_decisions() -> None:
     short = {k: v for k, v in feeds.items() if k != base[3]["event_id"]}
     (part,) = dq.build(rows, source="TABLE2", l1_feeds=short)[0].slices
     assert part.l1 is None and not any(f.gates.hftbacktest_l1_markout for f in part.falsification)
+
+
+def test_a_decision_without_its_control_is_counted_and_stays_in_every_other_number() -> None:
+    rows = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
+    no_control = {"delayed_entry_ns": None, "delayed_entry_price": None}
+    gap = [r | (no_control if i == 5 else {}) for i, r in enumerate(rows)]
+
+    def measured(found: list[dict[str, Any]]) -> dq.Metrics:
+        return dq.metrics([dq.Event.model_validate(r) for r in found])
+
+    full, part, rest = measured(rows), measured(gap), measured(rows[:5] + rows[6:])
+    control = ("control_mean_bps_2x", "edge_vs_control_bps_2x", "edge_vs_control_hac_t")
+    # The control numbers are those of the fifteen decisions that have a control.
+    for name in control:
+        assert getattr(part, name) == getattr(rest, name) is not None
+        assert getattr(part, name) != getattr(full, name)
+    assert (full.triggered_without_control, part.triggered_without_control) == (0, 1)
+    assert part.status == full.status == "CALIBRATED"
+    # Every other number is still the sixteen's.
+    for name in dq.Metrics.model_fields:
+        if name not in (*control, "triggered_without_control"):
+            assert getattr(part, name) == getattr(full, name), name
+    scored, holed = (dq.build(found, source="TABLE2")[0] for found in (rows, gap))
+    for a, b in zip(scored.cohorts, holed.cohorts, strict=True):
+        assert (a.triggered, a.falsification, a.leverage) == (
+            b.triggered,
+            b.falsification,
+            b.leverage,
+        )
+    assert sum(c.metrics.triggered_without_control for c in holed.cohorts) == 1
+    # With no control at all there is no control number, and the count says why.
+    none = measured([r | no_control for r in rows])
+    assert [getattr(none, name) for name in control] == [None] * 3
+    assert none.triggered_without_control == 16 and none.status != "CALIBRATED"
