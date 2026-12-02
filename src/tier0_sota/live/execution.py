@@ -71,6 +71,7 @@ from tier0_sota.live.paper_farm import (
     LaneRateDeferred,
     PaperFarmCoordinator,
     PaperLaneEntryPlan,
+    ProbeRateDeferred,
     RouteHold,
     _atomic_write_json,
     _duckdb_filename,
@@ -3559,6 +3560,8 @@ def _measure_broker_clock_skew(broker: Any) -> Decimal | None:
     sent = time.time()
     try:
         clock = get_clock()
+    except ProbeRateDeferred:
+        raise
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Broker clock unreadable: %s", exc)
         return None
@@ -3702,6 +3705,8 @@ def _read_open_order_book(broker: Any) -> tuple[list[Any] | None, bool]:
         if isinstance(broker, _LiveTradingReads) and not isinstance(orders, list):
             return None, False
         pending = list(orders or ())
+    except ProbeRateDeferred:
+        raise
     except Exception:  # noqa: BLE001
         return None, False
     complete = isinstance(orders, list) and len(pending) < runner.OPEN_ORDER_READ_LIMIT
@@ -7323,6 +7328,8 @@ def _adoption_ineligible_reason(pos: Any, broker: Any, abs_qty: Decimal) -> str 
     if callable(get_asset):
         try:
             asset = get_asset(str(getattr(pos, "symbol", "") or "").strip().upper())
+        except ProbeRateDeferred:
+            raise
         except Exception:  # noqa: BLE001
             return None
         if getattr(asset, "tradable", True) is False:

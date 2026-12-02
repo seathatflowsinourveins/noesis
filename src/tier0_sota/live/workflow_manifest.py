@@ -829,27 +829,26 @@ def _extract_account_utilization(
     entry_budget = max(0, raw_entry_budget)
 
     if environment == "LIVE":
-        max_rpm, exit_res, entry_budget = eng.live_reporting_budget(
+        max_rpm, exit_res, entry_budget, selected = eng.live_reporting_budget(
             ((exec_doc or {}).get("generated_at_utc"), exec_m),
             ((cov_doc or {}).get("generated_at_utc"), cov_m),
         )
-    used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
-    if used_rpm is None:
-        used_rpm = _opt_int(cov_m.get("used_rpm_60s"))
-    if used_rpm is None:
-        used_rpm = _opt_int(perf_m.get("live_used_rpm_60s"))
-    if used_rpm is None and environment == "LIVE":
-        used_rpm = _opt_int(t1_rb.get("used_rpm_60s"))
+        used_rpm = _opt_int(selected.get("used_rpm_60s"))
+        util_pct = _opt_float(selected.get("utilization_pct"))
+    else:
+        used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
+        if used_rpm is None:
+            used_rpm = _opt_int(cov_m.get("used_rpm_60s"))
+        if used_rpm is None:
+            used_rpm = _opt_int(perf_m.get("live_used_rpm_60s"))
+        util_pct = _opt_float(exec_m.get("utilization_pct"))
+        if util_pct is None:
+            util_pct = _opt_float(perf_m.get("live_rpm_utilization_pct"))
     if used_rpm is not None and used_rpm < 0:
         if degraded_reasons is not None:
             degraded_reasons.append(corrupt_reason)
         used_rpm = 0
 
-    util_pct = _opt_float(exec_m.get("utilization_pct"))
-    if util_pct is None:
-        util_pct = _opt_float(perf_m.get("live_rpm_utilization_pct"))
-    if util_pct is None and environment == "LIVE":
-        util_pct = _opt_float(t1_rb.get("utilization_pct"))
     if util_pct is not None and util_pct < 0.0:
         if degraded_reasons is not None:
             degraded_reasons.append(corrupt_reason)
@@ -906,7 +905,8 @@ def _extract_account_utilization(
         entry_modify_rpm_budget=entry_budget,
         used_rpm_60s=used_rpm,
         utilization_pct=util_pct,
-        telemetry_available=used_rpm is not None,
+        telemetry_available=used_rpm is not None
+        or (environment == "LIVE" and util_pct is not None),
         broker_ratelimit_limit=broker_limit,
         broker_ratelimit_remaining=broker_remaining,
         utilization_vs_broker_limit_pct=util_vs_broker,

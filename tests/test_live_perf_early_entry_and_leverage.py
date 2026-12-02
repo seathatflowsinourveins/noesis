@@ -1751,31 +1751,62 @@ def test_settle_only_definitive_no_send(tmp_path: pathlib.Path, refusal: str) ->
     assert execution._symbol_has_owner_lineage(lane, "NVDA")
 
 
-def test_live_probe_and_published_replay_accounting(tmp_path: pathlib.Path) -> None:
+def test_seven_standalone_probes_share_five_admissions(tmp_path: pathlib.Path) -> None:
     from tier0_sota.live import runner
 
     sim = _live_sim(session="RTH")
-    farm, lane = _live_farm(tmp_path / "live", sim)
-    sim.open_position("NVDA", 1, 100)
-    sim.open_position("AMD", 1, 100)
+    live = tmp_path / "live"
+    _, lane = _live_farm(live, sim)
+    for symbol in ("AMD", "NVDA"):
+        sim.open_position(symbol, 1, 100)
+    for _ in range(160):
+        lane.broker_read(sim.get_clock, is_exit=True)
+    clients = SimpleNamespace(trading=sim, data=None, market_streams=None, trade_updates=None)
     with (
         patch.object(runner, "verify_live_environment", return_value=False),
-        patch.object(runner, "build_live_venue_coordinator", return_value=farm),
+        patch.object(pf, "resolve_alpaca_live_env_creds", return_value=("offline", "offline")),
+        patch.object(pf, "build_alpaca_live_clients", return_value=clients),
+        patch.object(pf, "monotonic_ns", return_value=0) as tick,
     ):
-        runner.run_live_self_check(tmp_path / "live", shared_dir=tmp_path / "shared")
-    assert len(sim.calls()) == len(lane.rate_budget._timestamps) == 6
+
+        def probe() -> dict[str, Any]:
+            return runner.run_live_self_check(live, shared_dir=tmp_path / "shared")
+
+        for _ in range(7):
+            assert probe()["start_blockers"] == ["DEFERRED_LIVE_TV_PROBE_BUDGET"]
+        assert [c.name for c in sim.calls()[160:]] == [
+            "get_account",
+            *_PAIR,
+            "get_clock",
+            "get_asset",
+        ]
+        assert len(sim.calls()) == 165 and len(lane.rate_budget._timestamps) == 160
+        tick.return_value = 59_999_999_999
+        assert probe()["status"] == "DEFERRED" and len(sim.calls()) == 165
+        tick.return_value += 1
+        assert probe()["status"] == "DEFERRED" and len(sim.calls()) == 170
+
+
+def test_published_replay_accounting(tmp_path: pathlib.Path) -> None:
+    from tier0_sota.live import runner
+
+    sim = _live_sim(session="RTH")
+    _, lane = _live_farm(tmp_path / "live", sim)
+    sim.open_position("NVDA", 1, 100)
+    sim.open_position("AMD", 1, 100)
     # Unmatched owner fills cause the ancestry resolver to check the journal's candidate parent.
     _journal_row(lane, "unknown-parent", "NVDA")
     with pf.open_bounded_duckdb(lane.duckdb_path) as db:
         db.execute("UPDATE paper_entry_decisions SET decided_at=?", [sim.now - timedelta(days=1)])
     runner.reconcile_fills(lane)
-    names = [c.name for c in sim.calls()[6:]]
+    names = [c.name for c in sim.calls()]
     assert names.count("get_account_activities") == 1 and names.count("get_order_by_id") == 2
     assert "get_order_by_client_id" in names
     assert len(sim.calls()) == len(lane.rate_budget._timestamps)
 
 
-def test_historical_coverage_does_not_set_live_budget() -> None:
+@pytest.mark.parametrize("percent", [50.0, None])
+def test_historical_coverage_does_not_set_live_budget(percent: float | None) -> None:
     from scripts.refresh_live_tier1_telemetry import _extract_live_rate_budget_utilization
 
     from tier0_sota.live.workflow_manifest import _extract_account_utilization
@@ -1785,6 +1816,7 @@ def test_historical_coverage_does_not_set_live_budget() -> None:
         "generated_at_utc": (now - timedelta(days=1)).isoformat(),
         "rate_budget": {
             "ALPACA_LIVE1": {
+                "used_rpm_60s": 900,
                 "max_rpm": 1000,
                 "exit_reserve_rpm": 100,
                 "entry_modify_rpm_budget": 900,
@@ -1796,6 +1828,7 @@ def test_historical_coverage_does_not_set_live_budget() -> None:
         "rate_budget_live_rpm": {
             "per_account": {
                 "ALPACA_LIVE1": {
+                    "utilization_pct": percent,
                     "max_rpm": 160,
                     "exit_reserve_rpm": 67,
                     "entry_modify_budget_rpm": 93,
@@ -1823,3 +1856,45 @@ def test_historical_coverage_does_not_set_live_budget() -> None:
         exec_doc=current,
     )
     assert (util.max_rpm, util.exit_reserve_rpm, util.entry_modify_rpm_budget) == (160, 67, 93)
+    assert tel["used_rpm_60s"] is util.used_rpm_60s is None
+    assert tel["utilization_pct"] == util.utilization_pct == percent
+
+
+@pytest.mark.parametrize("reject", [True, False])
+def test_k4_bulk_reports_embedded_liquidation_failure(tmp_path: pathlib.Path, reject: bool) -> None:
+    sim = _live_sim(session="RTH")
+    farm, lane = _live_farm(tmp_path, sim)
+    for symbol in ("AMD", "NVDA"):
+        sim.open_position(symbol, 1, 100)
+    execution.adopt_unmanaged_broker_positions(farm, {}, session="RTH")
+    assert all(_stop_cover_qty(sim, symbol) == 1 for symbol in ("AMD", "NVDA"))
+    while len(lane.rate_budget._timestamps) < 159:
+        lane.broker_read(sim.get_clock, is_exit=True)
+    if reject:
+        sim.reject_next_order()
+        with pytest.raises(RuntimeError, match="AMD:status=rejected http=200"):
+            lane.broker_flatten()
+        assert sim.inspect_position("AMD") is not None and _stop_cover_qty(sim, "AMD") == 0
+    else:
+        assert len(lane.broker_flatten()[1]) == 2 and sim.inspect_position("AMD") is None
+    assert sim.inspect_position("NVDA") is None and len(sim.calls("close_all_positions")) == 1
+    assert len(lane.rate_budget._timestamps) == 160
+
+
+def test_k4_bulk_names_every_failure(tmp_path: pathlib.Path) -> None:
+    sim = _live_sim(session="RTH")
+    _, lane = _live_farm(tmp_path, sim)
+    ok = [
+        {"symbol": s, "status": 200, "body": {"status": s}} for s in ("NEW", "ACCEPTED", "FILLED")
+    ]
+    bad = [
+        {"symbol": s, "status": 200, "body": {"status": s}}
+        for s in ("Canceled", "EXPIRED", "suspended")
+    ]
+    bad.append({"symbol": "XYZ", "status": 403, "body": {"message": "not permitted"}})
+    with patch.object(sim, "close_all_positions", side_effect=[ok, ok + bad]):
+        assert lane.broker_flatten()[1] == ok
+        with pytest.raises(RuntimeError) as caught:
+            lane.broker_flatten()
+    for row in bad:
+        assert f"{row['symbol']}:status=" in str(caught.value)

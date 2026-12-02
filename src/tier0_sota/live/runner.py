@@ -42,7 +42,9 @@ from tier0_sota.live.paper_farm import (
     AlpacaPaperLane,
     IbkrPaperAdapter,
     PaperFarmCoordinator,
+    ProbeRateDeferred,
     _atomic_write_json,
+    _LiveTradingReads,
     _scan_forbidden_live_ports,
     build_live_venue_coordinator,
     compute_symbol_min_trailing_pct,
@@ -1875,11 +1877,25 @@ def _persisted_open_lifecycles(lane: AlpacaPaperLane) -> tuple[dict[str, dict[st
 
 
 def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, Any]:
+    """Read-only broker probe; exhaustion is a start blocker, never a partial attestation."""
+    try:
+        return _live_self_check_report(manifest_dir, shared_dir=shared_dir)
+    except ProbeRateDeferred as exc:
+        return {
+            "schema_version": LIVE_SELF_CHECK_SCHEMA,
+            "mode": "READ_ONLY",
+            "environment": "LIVE",
+            "status": "DEFERRED",
+            "start_blockers": [str(exc)],
+        }
+
+
+def _live_self_check_report(manifest_dir: Path, *, shared_dir: Path) -> dict[str, Any]:
     """What the live lane would find and do on a start now, from reads alone. Places nothing.
 
     Through the live coordinator it reads the account, the positions, the open orders, the
     broker clock and each held asset; from the lane's ledger, when one exists, the open
-    lifecycles (read-only). It sends no order, cancel or replace and writes no file. For every
+    lifecycles (read-only). Only the local producer ledger is written. For every
     position it states the resting cover the broker already holds, the stop the lane would use
     (the persisted one of an open lifecycle, else the first-adoption stop) and the order the
     stop-coverage reconciler would attach for the uncovered whole shares, and it marks a
@@ -1910,7 +1926,7 @@ def run_live_self_check(manifest_dir: Path, *, shared_dir: Path) -> dict[str, An
         raise PermissionError("Refused live self-check: not the live venue's coordinator")
     (lane,) = farm.lanes.values()
     lane.assert_integrity()
-    broker = lane.trading_reads()
+    broker = _LiveTradingReads(lane, is_exit=False, probe_dir=manifest_dir)
     account = broker.get_account()
     positions = broker.get_all_positions()
     if not isinstance(positions, list):

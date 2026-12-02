@@ -380,19 +380,14 @@ def _extract_live_rate_budget_utilization(
     cov_m: Mapping[str, Any] = cov_rb if isinstance(cov_rb, Mapping) else {}
     exec_m: Mapping[str, Any] = exec_rb if isinstance(exec_rb, Mapping) else {}
 
-    max_rpm, exit_reserve_rpm, entry_modify_rpm_budget = engine.live_reporting_budget(
+    max_rpm, exit_reserve_rpm, entry_modify_rpm_budget, selected = engine.live_reporting_budget(
         ((exec_doc or {}).get("generated_at_utc"), exec_m),
         ((cov_doc or {}).get("generated_at_utc"), cov_m),
     )
-    used_rpm_60s = _safe_nonneg_int(exec_m.get("used_rpm_60s"))
-    if used_rpm_60s is None:
-        used_rpm_60s = _safe_nonneg_int(cov_m.get("used_rpm_60s"))
-    if used_rpm_60s is None:
-        used_rpm_60s = _safe_nonneg_int(exec_rb_root.get("alpaca_used_rpm_60s"))
-
-    util_pct = None
-    if used_rpm_60s is not None and max_rpm > 0:
-        util_pct = round((used_rpm_60s / float(max_rpm)) * 100.0, 2)
+    used_rpm_60s = _safe_nonneg_int(selected.get("used_rpm_60s"))
+    util_pct = _to_float(selected.get("utilization_pct"))
+    if used_rpm_60s is not None:
+        util_pct = round((used_rpm_60s / max_rpm) * 100.0, 2)
 
     hdrs = {str(k).lower(): v for k, v in (broker_ratelimit_headers or {}).items()}
     broker_limit = _safe_nonneg_int(

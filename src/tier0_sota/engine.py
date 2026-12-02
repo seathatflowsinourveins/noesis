@@ -168,7 +168,9 @@ LIVE_TIERED_VENUE_ID = "ALPACA_LIVE_PRO_LINE_1000"
 LIVE_KEY_RPM_SHARES = MappingProxyType({"lane": 160, "telemetry": 5, "tv_probes": 5})
 
 
-def live_reporting_budget(*observations: tuple[Any, Mapping[str, Any]]) -> tuple[int, int, int]:
+def live_reporting_budget(
+    *observations: tuple[Any, Mapping[str, Any]],
+) -> tuple[int, int, int, Mapping[str, Any]]:
     """Newest compatible lane configuration; observations never enlarge the live venue."""
     profile = EXECUTION_VENUE_PROFILES[LIVE_TIERED_VENUE_ID]
     candidates = []
@@ -184,13 +186,14 @@ def live_reporting_budget(*observations: tuple[Any, Mapping[str, Any]]) -> tuple
             and 0 < maximum <= profile.max_rpm
             and (math.ceil(maximum * profile.min_exit_reserve_fraction) <= reserve <= maximum)
         ):
-            candidates.append((stamp, maximum, reserve))
+            candidates.append((stamp, maximum, reserve, observation))
     if candidates:
-        _, maximum, reserve = max(candidates, key=lambda row: row[0])
+        _, maximum, reserve, selected = max(candidates, key=lambda row: row[0])
     else:
         maximum = profile.max_rpm
         reserve = math.ceil(maximum * profile.min_exit_reserve_fraction)
-    return maximum, reserve, maximum - reserve
+        selected = {}
+    return maximum, reserve, maximum - reserve, selected
 
 
 # Tiers 1-2 on the single tiered LIVE venue. AUTONOMOUS_ENTRY (tier 3) is never a standing

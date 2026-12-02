@@ -13,17 +13,19 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import tempfile
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
+from time import monotonic_ns
 from types import SimpleNamespace
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -4765,12 +4767,35 @@ class LaneRateDeferred(OSError):
     """No request was dispatched: the local rolling-window limit was reached."""
 
 
+class ProbeRateDeferred(LaneRateDeferred):
+    """Standalone read was not admitted by the shared tv_probes producer."""
+
+
+def _admit_live_probe(manifest_dir: Path) -> None:
+    """Commit one SDK admission before dispatch; serialize concurrent CLI processes."""
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(manifest_dir / "live_tv_probe_budget.sqlite3")) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS admissions (tick_ns INTEGER NOT NULL)")
+        now = monotonic_ns()
+        # Monotonic clocks agree across processes. After a reboot, conservatively
+        # retain future stamps for one more window rather than granting fresh capacity.
+        db.execute("UPDATE admissions SET tick_ns=? WHERE tick_ns>?", (now, now))
+        db.execute("DELETE FROM admissions WHERE tick_ns<=?", (now - 60_000_000_000,))
+        used = db.execute("SELECT count(*) FROM admissions").fetchone()[0]
+        if used < eng.LIVE_KEY_RPM_SHARES["tv_probes"]:
+            db.execute("INSERT INTO admissions VALUES (?)", (now,))
+            return
+    raise ProbeRateDeferred("DEFERRED_LIVE_TV_PROBE_BUDGET")
+
+
 @dataclass(frozen=True, slots=True)
 class _LiveTradingReads:
     """Read-only SDK view. Each hop, including helper lookups, pays on invocation."""
 
     lane: AlpacaPaperLane
     is_exit: bool
+    probe_dir: Path | None = None
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
         if name not in {
@@ -4786,6 +4811,19 @@ class _LiveTradingReads:
         }:
             raise AttributeError(name)
         method = getattr(self.lane.trading_client, name)
+        if self.probe_dir is not None:
+            directory = self.probe_dir
+
+            def probe_read(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    _admit_live_probe(directory)
+                except ProbeRateDeferred:
+                    raise
+                except (sqlite3.Error, OSError) as exc:
+                    raise ProbeRateDeferred("LIVE_TV_PROBE_LEDGER_UNAVAILABLE") from exc
+                return method(*args, **kwargs)
+
+            return probe_read
         return partial(self.lane.broker_read, method, is_exit=self.is_exit)
 
 
@@ -5542,8 +5580,29 @@ class AlpacaPaperLane:
             self._admit_live_wire(is_exit=True)
             self.broker_mutation_attempts += 1
             closed = self.trading_client.close_all_positions(cancel_orders=True)
-            if not isinstance(closed, list) or any(not 200 <= item.status < 300 for item in closed):
-                raise RuntimeError("Live bulk close did not confirm every position")
+            if not isinstance(closed, list):
+                raise RuntimeError("Unreadable live bulk close response; reconcile holdings")
+            failures = []
+
+            def field_of(obj: Any, key: str) -> Any:
+                return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+            for item in closed:
+                http = field_of(item, "status")
+                body = field_of(item, "body")
+                raw = field_of(body, "status")
+                status = str(getattr(raw, "value", raw) or "unknown").strip().lower()
+                if (
+                    not isinstance(http, int)
+                    or not 200 <= http < 300
+                    or status in {"unknown", "rejected", "canceled", "expired", "suspended"}
+                ):
+                    symbol = field_of(item, "symbol") or field_of(body, "symbol") or "?"
+                    failures.append(f"{symbol}:status={status} http={http}")
+            if failures:
+                raise RuntimeError(
+                    "Live liquidation failed; reconcile protection: " + "; ".join(failures)
+                )
             return [], closed
         self.broker_mutation_attempts += 1
         try:

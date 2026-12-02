@@ -110,6 +110,9 @@ def test_seven_owner_positions_acquire_overnight_stop_limit_supervision(
     monkeypatch.setattr(runner, "verify_live_environment", lambda: False)
     monkeypatch.setattr(runner, "build_live_venue_coordinator", lambda *a, **kw: farm)
     sim.reset_call_log()
+    # Seven holdings need multiple probe windows. Preserve the untouched broker clock.
+    ticks = iter(range(0, 60_000_000_000 * 20, 60_000_000_000))
+    monkeypatch.setattr(paper_farm, "monotonic_ns", lambda: next(ticks))
     check = runner.run_live_self_check(live_dir, shared_dir=tmp_path / "shared")
     ant = next(row for row in check["positions"] if row["symbol"] == "ANT")
     assert check["session"] == "CLOSED" and ant["action"] == "ATTACH_STOP"
