@@ -25,6 +25,7 @@ import tier0_sota
 from tier0_sota.decision_quality_calibration import (
     FIT_DAY,
     FIT_NS,
+    MANAGED_OUTCOMES,
     MINUTE,
     NY,
     WALL,
@@ -47,6 +48,7 @@ CLOCKS = (
     "trf_available_ns",
     "prior_exit_ns",
     "delayed_entry_ns",
+    "exit_ns",
 )
 SYMBOL_PATTERN = Event.model_json_schema()["properties"]["symbol"]["pattern"]
 SEAL_COLS = ("trade_date", "window", "wall_date", "fit_end_date", "label_truncated_at_wall")
@@ -130,16 +132,20 @@ def read_joined(
         if any(schema.get(col) != typ for col, typ in expected.items()):
             raise ValueError("invalid Table-2 FIT seal column types")
         clocks = [c for c in CLOCKS if c in schema] + list(SEAL_COLS)
+        # Whether a row carries a managed outcome, read as null or not: never its value.
+        managed = " OR ".join(f'"{c}" IS NOT NULL' for c in MANAGED_OUTCOMES if c in schema)
         cursor = db.execute(
-            f"SELECT {', '.join(f'"{c}"' for c in clocks)} FROM {source}",  # noqa: S608 - model-defined projection names
+            f"SELECT {', '.join(f'"{c}"' for c in clocks)}, {managed or 'FALSE'} FROM {source}",  # noqa: S608 - model-defined projection names
             names,
         )
         count = 0
         while batch := cursor.fetchmany(BATCH):
             count += len(batch)
-            rows = [dict(zip(clocks, row, strict=True)) for row in batch]
+            rows = [dict(zip(clocks, row, strict=False)) for row in batch]
             seal(rows)
-            for row in rows:
+            for row, (*_, has_managed_outcome) in zip(rows, batch, strict=True):
+                if has_managed_outcome and row.get("exit_ns") is None:
+                    raise ValueError("managed outcome without its exit clock")
                 if (
                     not isinstance(row["trade_date"], date)
                     or row["trade_date"] > FIT_DAY
@@ -240,6 +246,7 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
                         delayed_entry_ns=ts + 2 * MINUTE,
                         delayed_entry_price=100 + sign * (0.15 + (i % 7) * 0.015),
                         exit_price=100 + sign * (0.45 if i % 3 else -0.25),
+                        exit_ns=ts + 3 * MINUTE,
                         lead_bars=i % 5 + 1,
                         wick_fraction=0.45,
                         extension_natr=2.5,
@@ -421,7 +428,10 @@ def main() -> int:
         args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
         print(f"evidence: {args.evidence_json}")
     print(f"rows used={len(rows)} left out={json.dumps(skipped, sort_keys=True)}")
-    print(f"FIT cutoff={FIT_NS} holdout outcome reads=0 broker calls=0")
+    print(
+        f"FIT cutoff={FIT_NS} holdout outcome reads={manifests[0].holdout_outcome_reads} "
+        f"broker calls={manifests[0].broker_calls}"
+    )
     return 0
 
 

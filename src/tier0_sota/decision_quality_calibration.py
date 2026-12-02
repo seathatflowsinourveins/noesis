@@ -95,8 +95,22 @@ def fit_ns(value: object) -> int:
     return value
 
 
+# Outcome columns of the managed exit. A row that carries any of them must also carry the
+# time of that exit, `exit_ns`, so the exit can be placed inside the row's own label window.
+MANAGED_OUTCOMES = (
+    "exit_price", "realized_r", "mae_r", "gain_protect_triggered", "gain_protect_saved_bps",
+    "adverse_cut_saved_bps", "fast_sell", "adverse_flip",
+)  # fmt: skip
+OUTCOME_CLOCKS = ("label_end_ns", "delayed_entry_ns", "exit_ns")
+
+
 def seal(rows: Sequence[Mapping[str, Any]]) -> None:
-    """Read only clocks until every row has passed, including optional feature clocks."""
+    """Read only clocks until every row has passed, including optional feature clocks.
+
+    A managed exit lies inside its row's label window: at or after the signal bar's close
+    (an exit at the next bar's open carries that same time) and at or before the label end,
+    which is itself inside FIT.
+    """
     for row in rows:
         signal = fit_ns(row["signal_bar_close_ns"])
         end = fit_ns(row["label_end_ns"])
@@ -107,6 +121,11 @@ def seal(rows: Sequence[Mapping[str, Any]]) -> None:
                 raise ValueError(f"{key} after signal")
         if (ts := row.get("delayed_entry_ns")) is not None and not signal < fit_ns(ts) < end:
             raise ValueError("delayed entry outside paired label horizon")
+        if (ts := row.get("exit_ns")) is not None and not signal <= fit_ns(ts) <= end:
+            raise ValueError("managed exit outside its label window")
+    for row in rows:
+        if row.get("exit_ns") is None and any(row.get(k) is not None for k in MANAGED_OUTCOMES):
+            raise ValueError("managed outcome without its exit clock")
 
 
 def is_leveraged_etf(symbol: str) -> bool:
@@ -226,6 +245,7 @@ class Event(Strict):
     delayed_entry_ns: int | None = None
     delayed_entry_price: FiniteFloat | None = Field(default=None, gt=0)
     exit_price: FiniteFloat | None = Field(default=None, gt=0)
+    exit_ns: int | None = None
     lead_bars: int | None = Field(default=None, ge=0)
     wick_fraction: FiniteFloat | None = Field(default=None, ge=0, le=1)
     extension_natr: FiniteFloat | None = Field(default=None, ge=0)
@@ -267,6 +287,14 @@ class Event(Strict):
     def mfe(self) -> float | None:
         """Favorable excursion in R: the exporter's `mfe_r`, else the enrichment's replay."""
         return self.mfe_r if self.mfe_r is not None else self.replay_mfe_r
+
+
+def holdout_outcome_reads(events: Sequence[Event]) -> int:
+    """Decisions with an outcome clock after the FIT cutoff. A manifest can only publish 0."""
+    return sum(
+        any((ts := getattr(e, key)) is not None and ts > FIT_NS for key in OUTCOME_CLOCKS)
+        for e in events
+    )
 
 
 class Metrics(Strict):
@@ -820,7 +848,9 @@ class Manifest(Strict):
         WALL,
     )
     holdout_outcome_reads: Literal[0] = _doc(
-        "Outcome rows read from after the FIT cutoff (count). Always 0.", 0
+        "Decisions in this file whose label end, control entry or managed exit is stamped "
+        "after the FIT cutoff (count). Counted when the file is built; a build whose count "
+        "is not 0 cannot be published."
     )
     broker_calls: Literal[0] = _doc(
         "Broker or live-service calls made to build this file (count). Always 0.", 0
@@ -1399,6 +1429,7 @@ def build(
     )
     if not events or len({e.event_id for e in events}) != len(events):
         raise ValueError("expected unique, nonempty decisions")
+    late = holdout_outcome_reads(events)  # the manifests below refuse anything but 0
     groups: dict[tuple[str, Kind, Direction, Session, str], list[Event]] = defaultdict(list)
     preset_groups: dict[tuple[str, Direction, Session, str, str], list[Event]] = defaultdict(list)
     cells: dict[tuple[Kind, Direction, Session, Tier], list[Event]] = defaultdict(list)
@@ -1445,6 +1476,7 @@ def build(
         )
     return Scorecard(
         source=source,
+        holdout_outcome_reads=late,
         nautilus_pilot=PilotContract.model_validate(
             {"installed_nautilus": version("nautilus_trader")}
         ),
@@ -1453,6 +1485,7 @@ def build(
         cohorts=[_cohort(key, part, n_trials_total) for key, part in sorted(cells.items())],
     ), Presets(
         source=source,
+        holdout_outcome_reads=late,
         presets=[calibrate_preset(part) for _, part in sorted(preset_groups.items())],
         situations=calibrate_situations(events),
     )

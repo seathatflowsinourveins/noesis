@@ -452,8 +452,7 @@
     },
     "holdout_outcome_reads": {
       "const": 0,
-      "default": 0,
-      "description": "Outcome rows read from after the FIT cutoff (count). Always 0.",
+      "description": "Decisions in this file whose label end, control entry or managed exit is stamped after the FIT cutoff (count). Counted when the file is built; a build whose count is not 0 cannot be published.",
       "title": "Holdout Outcome Reads",
       "type": "integer"
     },

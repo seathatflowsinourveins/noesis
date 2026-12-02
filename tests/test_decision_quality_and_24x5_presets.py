@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from scripts.build_decision_quality_and_24x5_preset_manifest import (
     SCHEMAS,
     read_events,
+    read_joined,
     synthetic_events,
 )
 
@@ -551,3 +552,89 @@ def test_outside_hours_order_shape_is_pinned_to_the_engine_session_profile(
         flipped = meta.model_dump() | {"outside_hours_extended_hours": not outside}
         with pytest.raises(ValidationError, match="extended-hours flag mismatch"):
             dq.Preset.model_validate(p.model_dump() | {"calibration_metadata": flipped})
+
+
+SEAL: dict[str, Any] = dict(
+    trade_date=date(2026, 9, 30),
+    window="FIT",
+    wall_date=date(2026, 10, 15),
+    fit_end_date=date(2026, 10, 1),
+    label_truncated_at_wall=False,
+)
+EXPORTED = (
+    "event_id", "symbol", "event_kind", "direction", "session", "liq_cohort",
+    "signal_bar_close_ns", "label_end_ns", "entry_price", "hit_1r", "mfe_r",
+)  # fmt: skip
+
+
+def _write_pair(
+    folder: Path, rows: list[dict[str, Any]], patches: list[dict[str, Any]] | None = None
+) -> tuple[Path, Path]:
+    """A synthetic FIT export and its enrichment, split the way the two scripts write them."""
+    folder.mkdir(parents=True, exist_ok=True)
+    export, added = folder / "events.parquet", folder / "enrichment.parquet"
+    pl.DataFrame([{k: r[k] for k in EXPORTED} | SEAL for r in rows]).write_parquet(export)
+    extra = [
+        {k: v for k, v in r.items() if k == "event_id" or k not in EXPORTED}
+        | {"enrichment_status": "OK"}
+        | patch
+        for r, patch in zip(rows, patches or [{}] * len(rows), strict=True)
+    ]
+    frame = pl.DataFrame(extra, infer_schema_length=None)
+    frame.with_columns(pl.col("exit_ns").cast(pl.Int64)).write_parquet(added)
+    return export, added
+
+
+def test_a_managed_exit_needs_a_clock_inside_its_label_window_before_any_outcome_loads(
+    tmp_path: Path,
+) -> None:
+    rows = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
+    assert len(rows) == 16 and all(r["exit_ns"] == r["label_end_ns"] for r in rows)
+    good, skipped = read_joined(*_write_pair(tmp_path / "good", rows))
+    assert len(good) == 16 and skipped == {}
+    score, presets = dq.build(good, source="TABLE2")
+    # The count is computed from the decisions that were scored, and only 0 can be published.
+    assert score.holdout_outcome_reads == presets.holdout_outcome_reads == 0
+    for model in (dq.Scorecard, dq.Presets):
+        assert model.model_fields["holdout_outcome_reads"].is_required()
+    payload = score.model_dump(mode="json")
+    with pytest.raises(ValidationError):
+        dq.Scorecard.model_validate(payload | {"holdout_outcome_reads": 16})
+
+    # The reviewer's probe: an exit twelve hours after the FIT cutoff, priced 2% above entry.
+    late = dq.FIT_NS + 12 * 60 * dq.MINUTE
+    cases: dict[str, tuple[list[dict[str, Any]], str]] = {
+        "after the FIT cutoff": ([{"exit_ns": late, "exit_price": 102.0}] * 16, "inside FIT"),
+        "no exit clock": ([{"exit_ns": None}] * 16, "without its exit clock"),
+        "before the signal": (
+            [{"exit_ns": r["signal_bar_close_ns"] - 1} for r in rows],
+            "outside its label window",
+        ),
+        "after the label end": (
+            [{"exit_ns": r["label_end_ns"] + 1} for r in rows],
+            "outside its label window",
+        ),
+    }
+    for name, (patches, message) in cases.items():
+        pair = _write_pair(tmp_path / name.replace(" ", "-"), rows, patches)
+        with pytest.raises(ValueError, match=message):
+            read_joined(*pair)
+        with pytest.raises(ValueError, match=message):
+            dq.build([r | patch for r, patch in zip(rows, patches, strict=True)], source="TABLE2")
+    # The clock is refused before any outcome column is projected: a managed outcome that
+    # could not even be decoded as a price is never reached.
+    poison = [{"exit_ns": late, "exit_price": "not a price"}] * 16
+    with pytest.raises(ValueError, match="inside FIT"):
+        read_joined(*_write_pair(tmp_path / "poison", rows, poison))
+    # An exit at the open of the bar right after the signal bar carries the signal's own
+    # close time: that is inside the window.
+    at_open = [{"exit_ns": r["signal_bar_close_ns"]} for r in rows]
+    assert len(read_joined(*_write_pair(tmp_path / "at-open", rows, at_open))[0]) == 16
+
+    # The counter itself, on decisions built past validation.
+    unchecked = [
+        dq.Event.model_construct(**(dq.Event.model_validate(r).model_dump() | {"exit_ns": late}))
+        for r in good
+    ]
+    assert dq.holdout_outcome_reads(unchecked) == 16
+    assert dq.holdout_outcome_reads([dq.Event.model_validate(r) for r in good]) == 0
