@@ -477,6 +477,7 @@ def load_prewall_lake_bars(
     trading_date: str | None = None,
     fixture_bars: pl.DataFrame | None = None,
     prewall_cutoff_iso: str = PREWALL_CUTOFF_ISO,
+    require_real_lake: bool = False,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Load strictly pre-wall 1m bars from read-only SIP parquet or deterministic fixture."""
     cutoff_date, _ = _validate_prewall_cutoff_iso(prewall_cutoff_iso)
@@ -485,9 +486,26 @@ def load_prewall_lake_bars(
         raise ValueError("symbols must be non-empty")
 
     if fixture_bars is not None:
+        if require_real_lake:
+            raise ValueError("require_real_lake=True refuses synthetic fixture_bars input")
         prov = enforce_prewall_bars(fixture_bars, prewall_cutoff_iso=prewall_cutoff_iso)
+        covered = list(prov["symbols"])
+        missing = sorted(set(clean_syms) - set(covered))
         ordered = fixture_bars.select(list(_REQUIRED_BAR_COLUMNS)).sort(["symbol", "t_ns"])
-        return ordered, {"source": "fixture_bars", **prov}
+        return ordered, {
+            "source": "fixture_bars",
+            "provenance_tier": "DETERMINISTIC_CI_FIXTURE",
+            "lake_replay_certified": False,
+            "partition_date": None,
+            "partition_path": None,
+            "requested_symbols": clean_syms,
+            "covered_symbols": covered,
+            "missing_symbols": missing,
+            "first_bar_open_utc": datetime.fromtimestamp(
+                int(prov["first_bar_open_ns"]) / 1_000_000_000, UTC
+            ).isoformat(),
+            **prov,
+        }
 
     if trading_date is not None:
         req_day = date.fromisoformat(trading_date)
@@ -548,19 +566,46 @@ def load_prewall_lake_bars(
                     # Exclude only the 19:59 ET bar whose close lands at 00:00:00Z next day.
                     combined = combined.filter((pl.col("t_ns") + disc.BAR_DURATION_NS) <= cutoff_ns)
                 prov = enforce_prewall_bars(combined, prewall_cutoff_iso=prewall_cutoff_iso)
+                covered = list(prov["symbols"])
+                missing = sorted(set(clean_syms) - set(covered))
                 return combined, {
                     "source": "sip_parquet_lake",
+                    "provenance_tier": "REAL_PREWALL_SIP_LAKE",
+                    "lake_replay_certified": bool(file_hashes and not missing),
                     "partition_date": part_dir.name,
+                    "partition_path": f"{eff_root.name}/{part_dir.name}",
+                    "requested_symbols": clean_syms,
+                    "covered_symbols": covered,
+                    "missing_symbols": missing,
+                    "first_bar_open_utc": datetime.fromtimestamp(
+                        int(prov["first_bar_open_ns"]) / 1_000_000_000, UTC
+                    ).isoformat(),
                     "parquet_files_sha256": file_hashes,
                     **prov,
                 }
         if trading_date is not None:
             raise ValueError(f"No bars found for symbols={clean_syms} in partition {trading_date}")
 
+    if require_real_lake:
+        raise FileNotFoundError(
+            f"Real pre-wall SIP parquet lake required but unavailable at {eff_root}"
+        )
+
     fallback_df = build_deterministic_prewall_fixture_bars(clean_syms)
     prov = enforce_prewall_bars(fallback_df, prewall_cutoff_iso=prewall_cutoff_iso)
+    covered = list(prov["symbols"])
     return fallback_df.sort(["symbol", "t_ns"]), {
         "source": "deterministic_prewall_fixture",
+        "provenance_tier": "DETERMINISTIC_CI_FIXTURE",
+        "lake_replay_certified": False,
+        "partition_date": None,
+        "partition_path": None,
+        "requested_symbols": clean_syms,
+        "covered_symbols": covered,
+        "missing_symbols": sorted(set(clean_syms) - set(covered)),
+        "first_bar_open_utc": datetime.fromtimestamp(
+            int(prov["first_bar_open_ns"]) / 1_000_000_000, UTC
+        ).isoformat(),
         **prov,
     }
 
@@ -898,12 +943,28 @@ def replay_production_scan_and_sizer(
         else True
     )
 
+    merged_prov = {**bar_prov, **dict(bar_source or {})}
+    provenance_tier = str(
+        merged_prov.get("provenance_tier")
+        or (
+            "REAL_PREWALL_SIP_LAKE"
+            if merged_prov.get("source") == "sip_parquet_lake"
+            else "DETERMINISTIC_CI_FIXTURE"
+        )
+    )
+    lake_replay_certified = bool(
+        merged_prov.get("lake_replay_certified") is True
+        and provenance_tier == "REAL_PREWALL_SIP_LAKE"
+    )
     summary_core: dict[str, Any] = {
         "schema_version": SIM_E2E_REPLAY_SCHEMA_VERSION,
         "prewall_cutoff_date": bar_prov["prewall_cutoff_date"],
         "sandbox_only": True,
         "live_execution_enabled": False,
-        "bar_provenance": {**bar_prov, **dict(bar_source or {})},
+        "provenance_tier": provenance_tier,
+        "lake_replay_certified": lake_replay_certified,
+        "sessions_sized": [str(s).strip().upper() for s in sessions],
+        "bar_provenance": merged_prov,
         "scanner_function": "tier0_sota.live.scanner.compute_first_hint_unusual_volume_movers",
         "sizer_function": "tier0_sota.sizing.size_entry",
         "scan_code_digest": code_digest,

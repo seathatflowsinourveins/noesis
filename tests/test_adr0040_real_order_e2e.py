@@ -12,6 +12,8 @@ from typing import Any, Literal, cast
 
 import polars as pl
 import pytest
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import LimitOrderRequest
 from pydantic import ValidationError
 from scripts import build_persymbol_mtf_playback_manifest as pb_builder
 from scripts import nautilus_mcp_server as mcp_server
@@ -895,8 +897,14 @@ def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
     assert r1.sandbox_only is True
     assert r1.live_execution_enabled is False
     assert r1.broker_calls_real == 0
+    assert r1.provenance_tier == "DETERMINISTIC_CI_FIXTURE"
+    assert r1.lake_replay_certified is False
     assert r1.unprotected_shares_count == 0
-    assert r1.all_shares_protected is True
+    assert r1.final_unprotected_shares_count == 0
+    assert r1.peak_unprotected_shares_count == 1
+    assert r1.all_shares_protected is False
+    assert r1.final_all_shares_protected is True
+    assert r1.non_fault_all_shares_protected is True
     assert r1.risk_kernel_sha256 == EXPECTED_RISK_SHA256
     assert r1.risk_kernel_sha256_ok is True
     assert r1.verdict == "PASS"
@@ -909,11 +917,18 @@ def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
 
     lc = r1.live_branch_lifecycle
     assert lc["environment"] == "LIVE"
+    assert lc["lifecycle_kind"] == "RTH_SYNTHETIC_PRICE_LIFECYCLE"
     assert lc["stage_cap_qty"] == 1
     assert lc["entry_qty"] == 1
     assert lc["sizer_shadow_qty"] > 1
     assert lc["autonomous_live_entry_held"] is True
     assert lc["qty2_choke_point_refused"] is True
+    assert lc["pre_entry_coverage_audit"]["verified"] is True
+    assert lc["replace_422_checkpoint"]["fault_observed"] is True
+    assert lc["replace_422_checkpoint"]["attempted_verb"] == "PATCH"
+    assert lc["replace_422_checkpoint"]["rejected_status"] == 422
+    assert lc["replace_422_checkpoint"]["prior_order_id_matched"] is True
+    assert lc["replace_422_checkpoint"]["subsequent_admitted_ok"] is True
     assert lc["replace_422_fault_recovered"] is True
     assert lc["partial_stop_fault_detected"] is True
     assert lc["partial_stop_fault_repaired"] is True
@@ -921,9 +936,18 @@ def test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism(
     assert lc["cold_restart_entry_authority"] == "OPERATOR_CONFIRMED"
     assert lc["flattened_cleanly"] is True
     assert lc["remaining_positions_count"] == 0
+    assert lc["open_orders_count"] == 0
+    assert lc["open_nested_legs_count"] == 0
+    assert lc["unexpected_open_orders_count"] == 0
     assert lc["broker_calls_real"] == 0
     assert lc["unprotected_shares_count"] == 0
-    assert lc["all_shares_protected"] is True
+    assert lc["peak_unprotected_shares_count"] == 1
+    assert lc["all_shares_protected"] is False
+    assert lc["final_all_shares_protected"] is True
+    assert lc["non_fault_all_shares_protected"] is True
+    assert lc["exercised_families"]["patch_422_replace_fault"] is True
+    assert lc["exercised_families"]["off_hours_extended_lifecycle"] is False
+    assert lc["exercised_families"]["rate_limit_429_retry"] is False
 
     # Deterministic canonical digest, file SHA-256, and LIVE_E2E_STAGE_MANIFEST evidence schema.
     assert r1.receipt_sha256 == r2.receipt_sha256
@@ -988,3 +1012,225 @@ def test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags(
             fixture_bars=good,
             check_ports=False,
         )
+
+
+def test_p1_1_suppressed_patch_422_fails_checkpoint_and_receipt(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Suppressing the scheduled PATCH 422 must fail closed and never emit PASS."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+    missing_lake = tmp_path / "no-lake"
+
+    with pytest.raises(AssertionError, match="REPLACE_422_FAULT_NOT_OBSERVED"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "suppressed_raise.json",
+            lake_root=missing_lake,
+            check_ports=False,
+            before_replace_fault_hook=lambda sim: sim.clear_faults(),
+        )
+
+    fail_receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "suppressed_fail.json",
+        lake_root=missing_lake,
+        check_ports=False,
+        before_replace_fault_hook=lambda sim: sim.clear_faults(),
+        allow_fail_receipt=True,
+    )
+    assert fail_receipt.verdict == "FAIL"
+    assert "REPLACE_422_FAULT_NOT_OBSERVED" in fail_receipt.errors
+    assert fail_receipt.live_branch_lifecycle["replace_422_fault_recovered"] is False
+    assert fail_receipt.live_branch_lifecycle["replace_422_checkpoint"]["fault_observed"] is False
+    assert (
+        fail_receipt.live_branch_lifecycle["exercised_families"]["patch_422_replace_fault"] is False
+    )
+
+    forged = fail_receipt.model_dump(mode="json") | {"verdict": "PASS", "errors": []}
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(forged)
+
+
+def test_p1_2_surviving_gtc_buy_fails_clean_flatten_and_verdict(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-2: A surviving 1-share nonmarketable GTC buy fails clean flatten and top-level PASS."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+    missing_lake = tmp_path / "no-lake"
+
+    def _leave_working_gtc_buy(sim: Any) -> None:
+        sim.submit_order(
+            LimitOrderRequest(
+                symbol="AAPL",
+                qty=1,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.GTC,
+                limit_price=1.00,
+            )
+        )
+
+    with pytest.raises(AssertionError, match="OPEN_ORDERS_SURVIVED_FLATTEN"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "gtc_raise.json",
+            lake_root=missing_lake,
+            check_ports=False,
+            post_flatten_hook=_leave_working_gtc_buy,
+        )
+
+    fail_receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "gtc_fail.json",
+        lake_root=missing_lake,
+        check_ports=False,
+        post_flatten_hook=_leave_working_gtc_buy,
+        allow_fail_receipt=True,
+    )
+    assert fail_receipt.verdict == "FAIL"
+    assert "OPEN_ORDERS_SURVIVED_FLATTEN" in fail_receipt.errors
+    lc = fail_receipt.live_branch_lifecycle
+    assert lc["remaining_positions_count"] == 0
+    assert lc["flattened_cleanly"] is False
+    assert lc["open_orders_count"] == 1
+    assert lc["clean_flatten_readback"]["remaining_executable_qty"] == pytest.approx(1.0)
+    assert lc["clean_flatten_readback"]["surviving_open_orders"][0]["status"] == "new"
+
+    forged = fail_receipt.model_dump(mode="json") | {"verdict": "PASS", "errors": []}
+    with pytest.raises(ValidationError, match="Cannot certify PASS verdict"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(forged)
+
+
+def test_p1_3_honest_coverage_gap_and_receipt_cross_validation(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-3: Receipt preserves intentional 1-share fault and rejects forged all_shares_protected."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "honest_cov.json",
+        lake_root=tmp_path / "no-lake",
+        check_ports=False,
+    )
+    cps = receipt.live_branch_lifecycle["coverage_checkpoints"]
+    fault_cps = [c for c in cps if c["is_intentional_fault_window"]]
+    assert len(fault_cps) == 1
+    assert fault_cps[0]["step"] == "intentional_partial_stop_fault"
+    assert fault_cps[0]["expected_uncovered_shares"] == 1
+    assert fault_cps[0]["measured_uncovered_shares"] == 1
+    assert fault_cps[0]["all_shares_protected"] is False
+    assert receipt.peak_unprotected_shares_count == 1
+    assert receipt.final_unprotected_shares_count == 0
+    assert receipt.all_shares_protected is False
+    assert receipt.final_all_shares_protected is True
+    assert receipt.non_fault_all_shares_protected is True
+
+    raw = receipt.model_dump(mode="json")
+    with pytest.raises(ValidationError, match="all_shares_protected"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(raw | {"all_shares_protected": True})
+    with pytest.raises(ValidationError, match="peak_unprotected_shares_count"):
+        e2e.SimE2EPrewallLiveReceiptV1.model_validate(raw | {"peak_unprotected_shares_count": 0})
+
+
+def test_p1_4_pre_entry_coverage_audit_blocks_missing_truncated_or_gap(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-4: Missing/truncated order snapshots or real uncovered gaps block entry fail-closed."""
+    monkeypatch.setenv("LIVE_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("ALPACA_LIVE_API_KEY", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED", raising=False)
+    monkeypatch.delenv("TIER0_LIVE_AUTO_LEVERAGE_HIGH_CONFIDENCE_ENABLED", raising=False)
+    missing_lake = tmp_path / "no-lake"
+
+    # (a) Unreadable/missing open-orders snapshot -> COVERAGE_ORDERS_UNREADABLE
+    def _break_orders(sim: Any) -> None:
+        sim.fail_next("get_orders", 500, times=1)
+
+    with pytest.raises(PermissionError, match="COVERAGE_ORDERS_UNREADABLE"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "missing_orders.json",
+            lake_root=missing_lake,
+            check_ports=False,
+            pre_entry_hook=_break_orders,
+        )
+
+    # (b) Truncated open-orders page (len == 500 cap) -> COVERAGE_AUDIT_INCOMPLETE
+    def _truncate_orders(sim: Any) -> None:
+        sim.get_orders = lambda *_a, **_kw: [SimpleNamespace(symbol="X")] * 500
+
+    with pytest.raises(PermissionError, match="COVERAGE_AUDIT_INCOMPLETE"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "truncated_orders.json",
+            lake_root=missing_lake,
+            check_ports=False,
+            pre_entry_hook=_truncate_orders,
+        )
+
+    # (c) Real uncovered position gap on simulator -> UNPROTECTED_SHARES_PRESENT
+    def _inject_uncovered_position(sim: Any) -> None:
+        sim.set_asset("AMD", marginable=True, shortable=True)
+        sim.open_position("AMD", 1, "150.00")
+
+    with pytest.raises(PermissionError, match="UNPROTECTED_SHARES_PRESENT"):
+        e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+            symbols=("NVDA", "AAPL"),
+            output_path=tmp_path / "uncovered_gap.json",
+            lake_root=missing_lake,
+            check_ports=False,
+            pre_entry_hook=_inject_uncovered_position,
+        )
+
+    # (d) Compatibility with #232 lane.record_verified_coverage_audit hook.
+    recorded: list[tuple[Any, Any, Any]] = []
+
+    def _spy_record(
+        self: Any,
+        record: Any,
+        *,
+        invalid_reason: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> None:
+        recorded.append((record, invalid_reason, now_utc))
+
+    monkeypatch.setattr(
+        pf.AlpacaPaperLane, "record_verified_coverage_audit", _spy_record, raising=False
+    )
+    receipt, _ = e2e.run_sim_e2e_prewall_replay_and_live_lifecycle(
+        symbols=("NVDA", "AAPL"),
+        output_path=tmp_path / "r5_hook_ok.json",
+        lake_root=missing_lake,
+        check_ports=False,
+    )
+    assert receipt.verdict == "PASS"
+    assert (
+        receipt.live_branch_lifecycle["pre_entry_coverage_audit"][
+            "record_verified_coverage_audit_supported"
+        ]
+        is True
+    )
+    assert len(recorded) == 1
+    audit_doc, inv_reason, audit_now = recorded[0]
+    assert inv_reason is None
+    assert audit_now == datetime(2026, 10, 15, 14, 0, tzinfo=UTC)
+    assert audit_doc["complete"] is True
+    assert audit_doc["environment"] == "LIVE"
+    assert audit_doc["paper_only"] is False
+    assert audit_doc["unprotected_shares_count"] == 0
+    assert audit_doc["broker_account_ids"]["ALPACA_LIVE1"]
+    assert audit_doc["inputs_hash"]
+    assert audit_doc["audit_generation"]

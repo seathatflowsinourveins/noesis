@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -886,3 +888,582 @@ def test_results_by_origin_window_attribution_without_entry_client_order_id(tmp_
     assert by_origin["OWNER_ADOPTED"]["win_rate"] == pytest.approx(0.0)
     assert by_origin["OWNER_ADOPTED"]["profit_factor"] == pytest.approx(0.0)
     assert by_origin["OWNER_ADOPTED"]["mean_is_bps"] == pytest.approx(5.0)
+
+
+def test_p1_5_future_decision_overlapping_owners_and_cross_account_isolation(
+    tmp_path: Path,
+) -> None:
+    """P1-5: No future decision credit, no overlapping-owner guess, no cross-account leakage."""
+    tca_sql = (
+        "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    # (a) Future-only decision: fills at 14:00/14:01, only scanner decision starts at 16:00.
+    db_future = tmp_path / "future_only.duckdb"
+    with duckdb.connect(str(db_future)) as conn:
+        _create_entry_decisions_table(conn)
+        _create_tca_table(conn)
+        conn.execute(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "cid-future",
+                "NVDA",
+                "LONG",
+                "SCANNER_AUTO",
+                "AUTONOMOUS",
+                False,
+                "2026-11-30T16:00:00Z",
+                "2026-11-30T16:15:00Z",
+                "PROTECTIVE_STOP",
+            ),
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                (
+                    "2026-11-30T14:00:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-f1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-f1",
+                ),
+                (
+                    "2026-11-30T14:01:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-f2",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    110.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-f2",
+                ),
+            ],
+        )
+    res_future = _collect_live_entry_decision_stats(db_future)["results_by_origin"]
+    assert res_future["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert res_future["SCANNER_AUTO"]["lifecycle_count"] == 0
+    assert res_future["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(10.0)
+    assert res_future["UNKNOWN"]["lifecycle_count"] == 1
+
+    # (b) Two overlapping active decisions with different owners at 14:05 -> UNKNOWN.
+    db_overlap = tmp_path / "overlap_owners.duckdb"
+    with duckdb.connect(str(db_overlap)) as conn:
+        _create_entry_decisions_table(conn)
+        _create_tca_table(conn)
+        conn.executemany(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "cid-ov-1",
+                    "NVDA",
+                    "LONG",
+                    "SCANNER_AUTO",
+                    "AUTONOMOUS",
+                    False,
+                    "2026-11-30T14:00:00Z",
+                    "2026-11-30T14:30:00Z",
+                    "PROTECTIVE_STOP",
+                ),
+                (
+                    "cid-ov-2",
+                    "NVDA",
+                    "LONG",
+                    "OWNER_ADOPTED",
+                    "OWNER_ADOPTED",
+                    True,
+                    "2026-11-30T14:02:00Z",
+                    "2026-11-30T14:25:00Z",
+                    "MANUAL_EXIT",
+                ),
+            ],
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                (
+                    "2026-11-30T14:05:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-ov-1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-ov-1",
+                ),
+                (
+                    "2026-11-30T14:10:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-ov-2",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    108.0,
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-ov-2",
+                ),
+            ],
+        )
+    res_ov = _collect_live_entry_decision_stats(db_overlap)["results_by_origin"]
+    assert res_ov["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert res_ov["OWNER_ADOPTED"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert res_ov["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(8.0)
+
+    # (c) Reused symbol and client_order_id across two accounts -> strictly account-scoped.
+    db_multi = tmp_path / "multi_account.duckdb"
+    with duckdb.connect(str(db_multi)) as conn:
+        _create_entry_decisions_table(conn)
+        conn.execute("ALTER TABLE paper_entry_decisions ADD COLUMN account VARCHAR")
+        _create_tca_table(conn)
+        conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN entry_client_order_id VARCHAR")
+        conn.executemany(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "cid-shared",
+                    "NVDA",
+                    "LONG",
+                    "SCANNER_AUTO",
+                    "AUTONOMOUS",
+                    False,
+                    "2026-11-30T14:00:00Z",
+                    "2026-11-30T14:10:00Z",
+                    "PROTECTIVE_STOP",
+                    "ALPACA_LIVE1",
+                ),
+            ],
+        )
+        tca_sql_ext = (
+            "INSERT INTO paper_tca_fills VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql_ext,
+            [
+                # Account 1 owns cid-shared -> +$15 to SCANNER_AUTO
+                (
+                    "2026-11-30T14:01:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-a1-1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-a1-1",
+                    "cid-shared",
+                ),
+                (
+                    "2026-11-30T14:05:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-a1-2",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    115.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-a1-2",
+                    "cid-shared",
+                ),
+                # Account 2 reuses NVDA + cid-shared (no decision on LIVE2) -> must stay UNKNOWN!
+                (
+                    "2026-11-30T14:01:00Z",
+                    "ALPACA_LIVE2",
+                    "LV2",
+                    "ord-a2-1",
+                    "NVDA",
+                    "BUY",
+                    1.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-a2-1",
+                    "cid-shared",
+                ),
+                (
+                    "2026-11-30T14:05:00Z",
+                    "ALPACA_LIVE2",
+                    "LV2",
+                    "ord-a2-2",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    80.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-a2-2",
+                    "cid-shared",
+                ),
+            ],
+        )
+    res_multi = _collect_live_entry_decision_stats(db_multi)["results_by_origin"]
+    assert res_multi["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(15.0)
+    assert res_multi["SCANNER_AUTO"]["lifecycle_count"] == 1
+    assert res_multi["UNKNOWN"]["realized_pnl_usd"] == pytest.approx(-20.0)
+    assert res_multi["UNKNOWN"]["lifecycle_count"] == 1
+
+
+def test_p1_6_utc_normalized_fifo_invariance_and_unparseable_legacy_rows(tmp_path: Path) -> None:
+    """P1-6: Mixed offsets (-05:00 vs Z), UTC forms, and permutations yield identical FIFO PnL."""
+    tca_sql = (
+        "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    def _run_variant(
+        name: str, fills_rows: Sequence[tuple[object, ...]]
+    ) -> dict[str, dict[str, Any]]:
+        db_path = tmp_path / f"{name}.duckdb"
+        with duckdb.connect(str(db_path)) as conn:
+            _create_entry_decisions_table(conn)
+            _create_tca_table(conn)
+            conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN entry_client_order_id VARCHAR")
+            conn.executemany(
+                "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        "cid-own",
+                        "NVDA",
+                        "LONG",
+                        "OWNER_ADOPTED",
+                        "OWNER_ADOPTED",
+                        True,
+                        "2026-11-30T14:00:00Z",
+                        None,
+                        None,
+                    ),
+                    (
+                        "cid-scan",
+                        "NVDA",
+                        "LONG",
+                        "SCANNER_AUTO",
+                        "AUTONOMOUS",
+                        False,
+                        "2026-11-30T14:20:00Z",
+                        None,
+                        None,
+                    ),
+                ],
+            )
+            conn.executemany(tca_sql, fills_rows)
+        return _collect_live_entry_decision_stats(db_path)["results_by_origin"]
+
+    # Owner buys $200 at 14:10Z, Scanner buys $100 at 09:30-05:00 (14:30Z), Sell $150 at 15:00Z.
+    mixed_rows = [
+        (
+            "2026-11-30T14:10:00Z",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-own",
+            "NVDA",
+            "BUY",
+            1.0,
+            200.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-own",
+            "cid-own",
+        ),
+        (
+            "2026-11-30T09:30:00-05:00",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-scan",
+            "NVDA",
+            "BUY",
+            1.0,
+            100.0,
+            0.0,
+            0.0,
+            2.0,
+            2.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-scan",
+            "cid-scan",
+        ),
+        (
+            "2026-11-30T15:00:00Z",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-sell",
+            "NVDA",
+            "SELL",
+            1.0,
+            150.0,
+            0.0,
+            0.0,
+            3.0,
+            3.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-sell",
+            None,
+        ),
+    ]
+    utc_rows = [
+        (
+            "2026-11-30T14:10:00+00:00",
+            *mixed_rows[0][1:],
+        ),
+        (
+            "2026-11-30T14:30:00Z",
+            *mixed_rows[1][1:],
+        ),
+        (
+            "2026-11-30T17:00:00+02:00",
+            *mixed_rows[2][1:],
+        ),
+    ]
+    permuted_rows = [mixed_rows[2], mixed_rows[1], mixed_rows[0]]
+
+    r_mixed = _run_variant("mixed", mixed_rows)
+    r_utc = _run_variant("utc", utc_rows)
+    r_perm = _run_variant("permuted", permuted_rows)
+
+    for rep in (r_mixed, r_utc, r_perm):
+        assert rep["OWNER_ADOPTED"]["realized_pnl_usd"] == pytest.approx(-50.0)
+        assert rep["OWNER_ADOPTED"]["lifecycle_count"] == 1
+        assert rep["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+        assert rep["SCANNER_AUTO"]["open_lifecycle_count"] == 1
+    assert r_mixed == r_utc == r_perm
+
+    # Unparseable legacy row must NEVER be assigned to a current owner or corrupt valid FIFO.
+    with_legacy = [
+        *mixed_rows,
+        (
+            "not-a-valid-timestamp",
+            "ALPACA_LIVE1",
+            "LV1",
+            "ord-bad",
+            "NVDA",
+            "BUY",
+            5.0,
+            10.0,
+            0.0,
+            0.0,
+            None,
+            None,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            "ex-bad",
+            "cid-scan",
+        ),
+    ]
+    r_legacy = _run_variant("legacy", with_legacy)
+    assert r_legacy["OWNER_ADOPTED"]["realized_pnl_usd"] == pytest.approx(-50.0)
+    assert r_legacy["SCANNER_AUTO"]["realized_pnl_usd"] == pytest.approx(0.0)
+    assert r_legacy["UNKNOWN"]["unparseable_timestamp_fills_count"] == 1
+    assert r_legacy["UNKNOWN"]["execution_count"] == 1
+    assert r_legacy["UNKNOWN"]["tca_fills_count"] == 0
+
+
+def test_p2_2_closed_lifecycle_vs_matched_slices_and_tca_coverage(tmp_path: Path) -> None:
+    """P2-2: Separate closed lifecycles from execution slices and expose TCA reference coverage."""
+    db_path = tmp_path / "p2_2_lifecycle.duckdb"
+    with duckdb.connect(str(db_path)) as conn:
+        _create_entry_decisions_table(conn)
+        _create_tca_table(conn)
+        conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN entry_client_order_id VARCHAR")
+        conn.execute(
+            "INSERT INTO paper_entry_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "cid-lc-1",
+                "NVDA",
+                "LONG",
+                "SCANNER_AUTO",
+                "AUTONOMOUS",
+                False,
+                "2026-11-30T14:00:00Z",
+                "2026-11-30T14:10:00Z",
+                "PROTECTIVE_STOP",
+            ),
+        )
+        tca_sql = (
+            "INSERT INTO paper_tca_fills VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        conn.executemany(
+            tca_sql,
+            [
+                # Buy 2 @ $100 (measured IS = 2.0 bps) + duplicate NULL-exec summary row (ignored)
+                (
+                    "2026-11-30T14:01:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    2.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    2.0,
+                    2.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-buy-2",
+                    "cid-lc-1",
+                ),
+                (
+                    "2026-11-30T14:01:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-buy-2",
+                    "NVDA",
+                    "BUY",
+                    2.0,
+                    100.0,
+                    0.0,
+                    0.0,
+                    99.0,
+                    99.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    None,
+                    "cid-lc-1",
+                ),
+                # Sell 1 @ $110 (+$10 slice, measured IS = 4.0 bps)
+                (
+                    "2026-11-30T14:04:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-sell-1a",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    110.0,
+                    0.0,
+                    0.0,
+                    4.0,
+                    4.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-sell-1a",
+                    "cid-lc-1",
+                ),
+                # Sell 1 @ $90 (-$10 slice, missing reference IS = NULL) -> flat-to-flat net $0
+                (
+                    "2026-11-30T14:08:00Z",
+                    "ALPACA_LIVE1",
+                    "LV1",
+                    "ord-sell-1b",
+                    "NVDA",
+                    "SELL",
+                    1.0,
+                    90.0,
+                    0.0,
+                    0.0,
+                    None,
+                    None,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    "ex-sell-1b",
+                    "cid-lc-1",
+                ),
+            ],
+        )
+
+    res = _collect_live_entry_decision_stats(db_path)["results_by_origin"]["SCANNER_AUTO"]
+    assert res["reporting_unit"] == "CLOSED_LIFECYCLE"
+    assert res["lifecycle_count"] == 1
+    assert res["trade_count"] == 1
+    assert res["roundtrips"] == 1
+    assert res["win_count"] == 0
+    assert res["loss_count"] == 0
+    assert res["breakeven_count"] == 1
+    assert res["win_rate"] == pytest.approx(0.0)
+    assert res["profit_factor"] is None
+    assert res["realized_pnl_usd"] == pytest.approx(0.0)
+    assert res["matched_slice_count"] == 2
+    assert res["slice_win_count"] == 1
+    assert res["slice_loss_count"] == 1
+    assert res["execution_count"] == 3
+    assert res["tca_fills_count"] == 2
+    assert res["tca_missing_reference_count"] == 1
+    assert res["tca_coverage_ratio"] == pytest.approx(round(2 / 3, 6))
+    assert res["mean_is_bps"] == pytest.approx(3.0)

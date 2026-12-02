@@ -3615,11 +3615,43 @@ def _origin_sort_key(bucket: str) -> tuple[int, str]:
     return (1, bucket)
 
 
+def _opt_dec(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    except Exception:  # noqa: BLE001
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _dedupe_canonical_tca_fills(
+    fills: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Prefer execution_id-tagged economic slices over order-level summary rows for same order."""
+    orders_with_exec_id: set[tuple[str, str]] = set()
+    for fill in fills:
+        exec_id = str(fill.get("execution_id") or "").strip()
+        broker_oid = str(fill.get("broker_order_id") or "").strip()
+        if exec_id and broker_oid:
+            acct = str(fill.get("account") or "").strip().upper()
+            orders_with_exec_id.add((acct, broker_oid))
+    out: list[Mapping[str, Any]] = []
+    for fill in fills:
+        exec_id = str(fill.get("execution_id") or "").strip()
+        broker_oid = str(fill.get("broker_order_id") or "").strip()
+        acct = str(fill.get("account") or "").strip().upper()
+        if not exec_id and broker_oid and (acct, broker_oid) in orders_with_exec_id:
+            continue
+        out.append(fill)
+    return out
+
+
 def _compute_origin_attributed_results(
     decisions: Sequence[Mapping[str, Any]],
     fills: Sequence[Mapping[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Aggregate per-origin decision counts, exact Decimal FIFO PnL, win rate, PF, and IS bps."""
+    """Aggregate account/window-scoped per-origin decision, lifecycle FIFO, slice, and TCA stats."""
     buckets: dict[str, dict[str, Any]] = {}
 
     def _bucket(name: str) -> dict[str, Any]:
@@ -3630,18 +3662,39 @@ def _compute_origin_attributed_results(
                 "decisions_count": 0,
                 "open_decisions": 0,
                 "closed_decisions": 0,
-                "roundtrips": 0,
+                "lifecycle_count": 0,
+                "open_lifecycle_count": 0,
+                "matched_slice_count": 0,
+                "slice_win_count": 0,
+                "slice_loss_count": 0,
                 "win_count": 0,
                 "loss_count": 0,
+                "breakeven_count": 0,
                 "_pnl": _DEC_ZERO,
                 "_gross_win": _DEC_ZERO,
                 "_gross_loss": _DEC_ZERO,
+                "execution_count": 0,
                 "_is_bps": [],
+                "ambiguous_timestamp_ties_count": 0,
+                "unparseable_timestamp_fills_count": 0,
             },
         )
 
-    by_cid: dict[str, str] = {}
-    by_symbol: dict[str, list[tuple[datetime | None, datetime | None, str, str]]] = {}
+    canonical_fills = _dedupe_canonical_tca_fills(fills)
+    fill_accounts = {
+        str(f.get("account") or "").strip().upper()
+        for f in canonical_fills
+        if str(f.get("account") or "").strip()
+    }
+    inferred_single_account: str | None = (
+        next(iter(fill_accounts))
+        if len(fill_accounts) == 1
+        else ("" if not fill_accounts else None)
+    )
+
+    # Strictly account-scoped indexes: (account, client_order_id) and (account, symbol).
+    by_cid: dict[tuple[str, str], str | None] = {}
+    by_symbol: dict[tuple[str, str], list[tuple[datetime | None, datetime | None, str, str]]] = {}
 
     for dec in decisions:
         raw_origin_val = dec.get("origin")
@@ -3659,13 +3712,24 @@ def _compute_origin_attributed_results(
         else:
             rec["closed_decisions"] += 1
 
+        raw_dec_acct = str(dec.get("account") or "").strip().upper()
+        dec_acct: str | None = raw_dec_acct if raw_dec_acct else inferred_single_account
+        if dec_acct is None:
+            # Multi-account fills with an account-less decision row cannot be safely attributed.
+            continue
+
         cid = str(dec.get("client_order_id") or "").strip()
         if cid:
-            by_cid[cid] = bucket_name
+            cid_key = (dec_acct, cid)
+            if cid_key in by_cid and by_cid[cid_key] != bucket_name:
+                by_cid[cid_key] = None  # Conflicting owners for same (account, client_order_id)
+            else:
+                by_cid[cid_key] = bucket_name
+
         sym = str(dec.get("symbol") or "").strip().upper()
         if sym:
             side_norm = str(dec.get("side") or "").strip().upper()
-            by_symbol.setdefault(sym, []).append(
+            by_symbol.setdefault((dec_acct, sym), []).append(
                 (
                     _parse_ts_utc(dec.get("decided_at")),
                     _parse_ts_utc(dec.get("closed_at")),
@@ -3678,66 +3742,116 @@ def _compute_origin_attributed_results(
     for sym_rows in by_symbol.values():
         sym_rows.sort(key=lambda item: item[0] or epoch_min)
 
-    def _explicit_fill_origin(fill: Mapping[str, Any]) -> str | None:
+    def _explicit_fill_origin(account: str, fill: Mapping[str, Any]) -> tuple[str | None, bool]:
+        """Return (resolved_origin, explicit_link_attempted) strictly within account."""
         direct_origin = fill.get("origin")
         if isinstance(direct_origin, str) and direct_origin.strip():
-            return normalize_entry_origin(direct_origin)
-        for key in ("entry_client_order_id", "client_order_id", "broker_order_id"):
+            return normalize_entry_origin(direct_origin), True
+        entry_cid = str(fill.get("entry_client_order_id") or "").strip()
+        if entry_cid:
+            # Explicit entry link present: resolve only inside same account; never cross-account
+            # or fall back to another owner's window when the explicit link is missing/ambiguous.
+            return by_cid.get((account, entry_cid)), True
+        for key in ("client_order_id", "broker_order_id"):
             cid_val = str(fill.get(key) or "").strip()
-            if cid_val and cid_val in by_cid:
-                return by_cid[cid_val]
-        return None
+            if cid_val and (account, cid_val) in by_cid:
+                return by_cid[(account, cid_val)], True
+        return None, False
 
-    def _window_fill_origin(symbol: str, signed_side: int, fill_ts: datetime | None) -> str:
-        candidates = by_symbol.get(symbol)
+    def _window_fill_origin(
+        account: str,
+        symbol: str,
+        signed_side: int,
+        fill_ts: datetime | None,
+    ) -> str:
+        """Require a unique compatible active lifecycle covering fill_ts within account."""
+        if fill_ts is None:
+            return "UNKNOWN"
+        candidates = by_symbol.get((account, symbol))
         if not candidates:
             return "UNKNOWN"
         want_side = "LONG" if signed_side == 1 else "SHORT"
-        matched_same_side: list[tuple[datetime, str]] = []
-        matched_any_side: list[tuple[datetime, str]] = []
+        matched_buckets: set[str] = set()
         for dec_ts, close_ts, dec_side, bucket_name in candidates:
-            if fill_ts is not None:
-                if dec_ts is not None and fill_ts < dec_ts:
-                    continue
-                if close_ts is not None and fill_ts > close_ts:
-                    continue
-            sort_ts = dec_ts or epoch_min
-            matched_any_side.append((sort_ts, bucket_name))
-            if dec_side == want_side or not dec_side:
-                matched_same_side.append((sort_ts, bucket_name))
-        if matched_same_side:
-            matched_same_side.sort(key=lambda item: item[0])
-            return matched_same_side[-1][1]
-        if matched_any_side:
-            matched_any_side.sort(key=lambda item: item[0])
-            return matched_any_side[-1][1]
-        distinct_buckets = {item[3] for item in candidates}
-        if len(distinct_buckets) == 1:
-            return next(iter(distinct_buckets))
+            if dec_ts is None or fill_ts < dec_ts:
+                continue
+            if close_ts is not None and fill_ts > close_ts:
+                continue
+            if dec_side and dec_side != want_side:
+                continue
+            matched_buckets.add(bucket_name)
+        if len(matched_buckets) == 1:
+            return next(iter(matched_buckets))
         return "UNKNOWN"
 
-    ordered_fills = sorted(
-        enumerate(fills),
-        key=lambda pair: (str(pair[1].get("ts_utc") or ""), pair[0]),
-    )
-    open_lots: dict[tuple[str, str], deque[list[Any]]] = {}
-
-    for _idx, fill in ordered_fills:
+    # Separate parseable UTC fills from unparseable legacy rows before FIFO sorting.
+    valid_fills: list[tuple[datetime, tuple[str, ...], Mapping[str, Any]]] = []
+    unparseable_fills: list[Mapping[str, Any]] = []
+    for fill in canonical_fills:
         symbol = str(fill.get("symbol") or "").strip().upper()
         side = str(fill.get("side") or "").strip().upper()
         if not symbol or (side not in _FIFO_BUY_SIDES and side not in _FIFO_SELL_SIDES):
             continue
+        qty_d = _opt_dec(fill.get("filled_qty"))
+        price_d = _opt_dec(fill.get("fill_price"))
+        if qty_d is None or price_d is None or qty_d <= _DEC_ZERO or price_d <= _DEC_ZERO:
+            continue
+        fill_ts = _parse_ts_utc(fill.get("ts_utc"))
+        if fill_ts is None:
+            unparseable_fills.append(fill)
+            continue
+        account = str(fill.get("account") or "").strip().upper()
+        tie_key = (
+            account,
+            symbol,
+            str(fill.get("execution_id") or "").strip(),
+            str(fill.get("broker_order_id") or "").strip(),
+            side,
+            str(qty_d.normalize()),
+            str(price_d.normalize()),
+        )
+        valid_fills.append((fill_ts, tie_key, fill))
+
+    # Never assign unparseable legacy rows to a current owner; record explicitly under UNKNOWN.
+    for bad_fill in unparseable_fills:
+        unk = _bucket("UNKNOWN")
+        unk["execution_count"] += 1
+        unk["unparseable_timestamp_fills_count"] += 1
+        is_raw = bad_fill.get("implementation_shortfall_bps")
+        if is_raw is None:
+            is_raw = bad_fill.get("is_bps")
+        is_dec = _opt_dec(is_raw)
+        if is_dec is not None:
+            unk["_is_bps"].append(is_dec)
+
+    # Sort strictly by normalized UTC instant, then deterministic source tie key (permutation-safe).
+    valid_fills.sort(key=lambda item: (item[0], item[1]))
+
+    # Detect exact-timestamp ties on the same (account, symbol) across multiple fills.
+    ts_groups: dict[tuple[str, str, datetime], list[str]] = {}
+    for fill_ts, _tie_key, fill in valid_fills:
+        acct = str(fill.get("account") or "").strip().upper()
+        sym = str(fill.get("symbol") or "").strip().upper()
+        side = str(fill.get("side") or "").strip().upper()
+        ts_groups.setdefault((acct, sym, fill_ts), []).append(side)
+    ambiguous_ts_keys: set[tuple[str, str, datetime]] = {
+        key for key, sides in ts_groups.items() if len(sides) > 1
+    }
+
+    open_lots: dict[tuple[str, str], deque[list[Any]]] = {}
+    active_lifecycle_pnl: dict[tuple[str, str, str], Decimal] = {}
+
+    for fill_ts, _tie_key, fill in valid_fills:
+        symbol = str(fill.get("symbol") or "").strip().upper()
+        side = str(fill.get("side") or "").strip().upper()
         qty = _to_dec(fill.get("filled_qty"))
         price = _to_dec(fill.get("fill_price"))
-        if qty <= _DEC_ZERO or price <= _DEC_ZERO:
-            continue
-
         account = str(fill.get("account") or "").strip().upper()
         signed_side = 1 if side in _FIFO_BUY_SIDES else -1
-        total_fee = _to_dec(fill.get("commission_usd")) + _to_dec(fill.get("borrow_fee_usd"))
-        fee_per_unit = total_fee / qty
-        fill_ts = _parse_ts_utc(fill.get("ts_utc"))
-        explicit_origin = _explicit_fill_origin(fill)
+        comm_d = _opt_dec(fill.get("commission_usd")) or _DEC_ZERO
+        borrow_d = _opt_dec(fill.get("borrow_fee_usd")) or _DEC_ZERO
+        fee_per_unit = (comm_d + borrow_d) / qty
+        explicit_origin, explicit_attempted = _explicit_fill_origin(account, fill)
 
         dq = open_lots.setdefault((account, symbol), deque())
         rem_qty = qty
@@ -3769,60 +3883,106 @@ def _compute_origin_attributed_results(
 
         for lot_origin, origin_pnl in matched_pnl_by_origin.items():
             rec = _bucket(lot_origin)
-            rec["roundtrips"] += 1
+            rec["matched_slice_count"] += 1
             rec["_pnl"] += origin_pnl
             if origin_pnl > _DEC_ZERO:
-                rec["win_count"] += 1
-                rec["_gross_win"] += origin_pnl
+                rec["slice_win_count"] += 1
             elif origin_pnl < _DEC_ZERO:
-                rec["loss_count"] += 1
-                rec["_gross_loss"] += abs(origin_pnl)
+                rec["slice_loss_count"] += 1
+
+            lc_key = (account, symbol, lot_origin)
+            active_lifecycle_pnl[lc_key] = active_lifecycle_pnl.get(lc_key, _DEC_ZERO) + origin_pnl
+            still_open = any(str(existing[4]) == lot_origin for existing in dq)
+            if not still_open:
+                lc_pnl = active_lifecycle_pnl.pop(lc_key)
+                rec["lifecycle_count"] += 1
+                if lc_pnl > _DEC_ZERO:
+                    rec["win_count"] += 1
+                    rec["_gross_win"] += lc_pnl
+                elif lc_pnl < _DEC_ZERO:
+                    rec["loss_count"] += 1
+                    rec["_gross_loss"] += abs(lc_pnl)
+                else:
+                    rec["breakeven_count"] += 1
 
         open_origin: str | None = None
         if rem_qty > _DEC_ZERO:
-            open_origin = explicit_origin or _window_fill_origin(symbol, signed_side, fill_ts)
+            if explicit_attempted:
+                open_origin = explicit_origin or "UNKNOWN"
+            else:
+                open_origin = _window_fill_origin(account, symbol, signed_side, fill_ts)
             dq.append([signed_side, rem_qty, price, fee_per_unit, open_origin])
+
+        if explicit_origin is not None:
+            exec_origin = explicit_origin
+        elif len(matched_pnl_by_origin) == 1:
+            exec_origin = next(iter(matched_pnl_by_origin))
+        elif open_origin is not None:
+            exec_origin = open_origin
+        else:
+            exec_origin = "UNKNOWN"
+
+        exec_rec = _bucket(exec_origin)
+        exec_rec["execution_count"] += 1
+        if (account, symbol, fill_ts) in ambiguous_ts_keys:
+            exec_rec["ambiguous_timestamp_ties_count"] += 1
 
         is_raw = fill.get("implementation_shortfall_bps")
         if is_raw is None:
             is_raw = fill.get("is_bps")
-        if is_raw is not None:
-            if explicit_origin is not None:
-                is_origin = explicit_origin
-            elif len(matched_pnl_by_origin) == 1:
-                is_origin = next(iter(matched_pnl_by_origin))
-            elif open_origin is not None:
-                is_origin = open_origin
-            else:
-                is_origin = "UNKNOWN"
-            _bucket(is_origin)["_is_bps"].append(_to_dec(is_raw))
+        is_dec = _opt_dec(is_raw)
+        if is_dec is not None:
+            exec_rec["_is_bps"].append(is_dec)
+
+    # Count open lifecycles (non-flat open inventory) per origin.
+    open_lc_keys: set[tuple[str, str, str]] = set()
+    for (acct, sym), dq in open_lots.items():
+        for lot in dq:
+            open_lc_keys.add((acct, sym, str(lot[4])))
+    for _acct, _sym, lot_origin in open_lc_keys:
+        _bucket(lot_origin)["open_lifecycle_count"] += 1
 
     results: dict[str, dict[str, Any]] = {}
     for bucket_name in sorted(buckets, key=_origin_sort_key):
         rec = buckets[bucket_name]
-        rts = int(rec["roundtrips"])
+        lifecycles = int(rec["lifecycle_count"])
         wins = int(rec["win_count"])
         losses = int(rec["loss_count"])
+        breakevens = int(rec["breakeven_count"])
         gross_win: Decimal = rec["_gross_win"]
         gross_loss: Decimal = rec["_gross_loss"]
         is_vals: list[Decimal] = rec["_is_bps"]
+        exec_n = int(rec["execution_count"])
+        tca_n = len(is_vals)
         results[bucket_name] = {
             "origin": bucket_name,
             "raw_origins": sorted(rec["raw_origins"]),
+            "reporting_unit": "CLOSED_LIFECYCLE",
             "decisions_count": int(rec["decisions_count"]),
             "open_decisions": int(rec["open_decisions"]),
             "closed_decisions": int(rec["closed_decisions"]),
-            "trade_count": rts,
-            "roundtrips": rts,
+            "lifecycle_count": lifecycles,
+            "open_lifecycle_count": int(rec["open_lifecycle_count"]),
+            "matched_slice_count": int(rec["matched_slice_count"]),
+            "slice_win_count": int(rec["slice_win_count"]),
+            "slice_loss_count": int(rec["slice_loss_count"]),
+            "trade_count": lifecycles,
+            "roundtrips": lifecycles,
             "win_count": wins,
             "loss_count": losses,
+            "breakeven_count": breakevens,
             "realized_pnl_usd": round(float(rec["_pnl"]), 2),
-            "win_rate": round(wins / rts, 6) if rts > 0 else None,
+            "win_rate": round(wins / lifecycles, 6) if lifecycles > 0 else None,
             "profit_factor": (
                 round(float(gross_win / gross_loss), 4) if gross_loss > _DEC_ZERO else None
             ),
-            "tca_fills_count": len(is_vals),
+            "execution_count": exec_n,
+            "tca_fills_count": tca_n,
+            "tca_missing_reference_count": exec_n - tca_n,
+            "tca_coverage_ratio": round(tca_n / exec_n, 6) if exec_n > 0 else None,
             "mean_is_bps": round(float(_mean_decimal(is_vals)), 6) if is_vals else None,
+            "ambiguous_timestamp_ties_count": int(rec["ambiguous_timestamp_ties_count"]),
+            "unparseable_timestamp_fills_count": int(rec["unparseable_timestamp_fills_count"]),
         }
     return results
 

@@ -333,8 +333,28 @@ def test_prewall_lake_bar_replay_calls_production_scanner_and_sizer_deterministi
     assert r1["prewall_cutoff_date"] == "2026-10-15"
     assert r1["sandbox_only"] is True
     assert r1["live_execution_enabled"] is False
+    assert r1["provenance_tier"] == "REAL_PREWALL_SIP_LAKE"
+    assert r1["lake_replay_certified"] is True
     assert r1["bar_provenance"]["source"] == "sip_parquet_lake"
+    assert r1["bar_provenance"]["partition_path"] == "sip-lake/2026-10-15"
+    assert r1["bar_provenance"]["requested_symbols"] == ["AAPL", "NVDA"]
+    assert r1["bar_provenance"]["covered_symbols"] == ["AAPL", "NVDA"]
+    assert r1["bar_provenance"]["missing_symbols"] == []
     assert r1["bar_provenance"]["zero_postwall_data"] is True
+
+    # Missing lake falls back as DETERMINISTIC_CI_FIXTURE (not lake_replay_certified),
+    # and require_real_lake=True fails closed instead of substituting fixture bars.
+    _, fb_meta = node_pilot.load_prewall_lake_bars(
+        symbols=("NVDA", "AAPL"), lake_root=tmp_path / "absent-lake"
+    )
+    assert fb_meta["provenance_tier"] == "DETERMINISTIC_CI_FIXTURE"
+    assert fb_meta["lake_replay_certified"] is False
+    with pytest.raises(FileNotFoundError, match="Real pre-wall SIP parquet lake required"):
+        node_pilot.load_prewall_lake_bars(
+            symbols=("NVDA", "AAPL"),
+            lake_root=tmp_path / "absent-lake",
+            require_real_lake=True,
+        )
     assert r1["scanner_candidates_count"] >= 1
     assert r1["session_scale_verified"] is True
     assert r1["scan_release_digest_match"] is True

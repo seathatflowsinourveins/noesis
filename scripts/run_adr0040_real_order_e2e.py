@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -29,7 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
@@ -53,7 +54,7 @@ from alpaca.trading.requests import (
     ReplaceOrderRequest,
     StopOrderRequest,
 )
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -106,11 +107,17 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
     sandbox_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
     broker_calls_real: Literal[0] = 0
+    provenance_tier: Literal["REAL_PREWALL_SIP_LAKE", "DETERMINISTIC_CI_FIXTURE"]
+    lake_replay_certified: bool
     risk_kernel_sha256: str
     risk_kernel_sha256_ok: Literal[True] = True
     forbidden_live_ports_open: list[int] = Field(default_factory=list)
-    unprotected_shares_count: Literal[0] = 0
-    all_shares_protected: Literal[True] = True
+    unprotected_shares_count: int = Field(ge=0)
+    final_unprotected_shares_count: int = Field(ge=0)
+    peak_unprotected_shares_count: int = Field(ge=0)
+    all_shares_protected: bool
+    final_all_shares_protected: bool
+    non_fault_all_shares_protected: bool
     lake_bar_replay: dict[str, Any]
     live_branch_lifecycle: dict[str, Any]
     verdict: Literal["PASS", "FAIL"]
@@ -132,6 +139,96 @@ class SimE2EPrewallLiveReceiptV1(BaseModel):
         if value:
             raise ValueError(f"Forbidden live/CDP ports open: {value}")
         return value
+
+    @model_validator(mode="after")
+    def _cross_validate_nested_and_verdict(self) -> SimE2EPrewallLiveReceiptV1:
+        replay = self.lake_bar_replay
+        lc = self.live_branch_lifecycle
+        checkpoints = lc.get("coverage_checkpoints")
+        if not isinstance(checkpoints, list) or not checkpoints:
+            raise ValueError("live_branch_lifecycle.coverage_checkpoints must be non-empty")
+
+        measured_peak = max(int(c["measured_uncovered_shares"]) for c in checkpoints)
+        measured_final = int(checkpoints[-1]["measured_uncovered_shares"])
+        derived_all = all(
+            int(c["measured_uncovered_shares"]) == 0
+            and bool(c["all_shares_protected"])
+            and bool(c["complete"])
+            for c in checkpoints
+        )
+        derived_final_all = (
+            measured_final == 0
+            and bool(checkpoints[-1]["all_shares_protected"])
+            and bool(checkpoints[-1]["complete"])
+        )
+        non_fault_cps = [c for c in checkpoints if not bool(c.get("is_intentional_fault_window"))]
+        derived_non_fault_all = bool(non_fault_cps) and all(
+            int(c["measured_uncovered_shares"]) == 0
+            and bool(c["all_shares_protected"])
+            and bool(c["complete"])
+            for c in non_fault_cps
+        )
+
+        if self.final_unprotected_shares_count != measured_final:
+            raise ValueError("final_unprotected_shares_count disagrees with final checkpoint")
+        if self.unprotected_shares_count != self.final_unprotected_shares_count:
+            raise ValueError("unprotected_shares_count must equal final_unprotected_shares_count")
+        if self.peak_unprotected_shares_count != measured_peak:
+            raise ValueError("peak_unprotected_shares_count disagrees with coverage_checkpoints")
+        if self.all_shares_protected is not derived_all:
+            raise ValueError("all_shares_protected must be derived honestly from all checkpoints")
+        if self.final_all_shares_protected is not derived_final_all:
+            raise ValueError("final_all_shares_protected disagrees with final checkpoint")
+        if self.non_fault_all_shares_protected is not derived_non_fault_all:
+            raise ValueError("non_fault_all_shares_protected disagrees with non-fault checkpoints")
+
+        for key, expected in (
+            ("final_unprotected_shares_count", measured_final),
+            ("peak_unprotected_shares_count", measured_peak),
+            ("all_shares_protected", derived_all),
+            ("final_all_shares_protected", derived_final_all),
+            ("non_fault_all_shares_protected", derived_non_fault_all),
+        ):
+            if lc.get(key) != expected:
+                raise ValueError(f"live_branch_lifecycle.{key} disagrees with checkpoints")
+
+        if replay.get("provenance_tier") != self.provenance_tier:
+            raise ValueError("provenance_tier disagrees with lake_bar_replay.provenance_tier")
+        if bool(replay.get("lake_replay_certified")) is not self.lake_replay_certified:
+            raise ValueError("lake_replay_certified disagrees with lake_bar_replay")
+
+        if self.verdict == "PASS":
+            patch_cp = lc.get("replace_422_checkpoint")
+            pre_entry_cov = lc.get("pre_entry_coverage_audit")
+            clean_flat = lc.get("clean_flatten_readback")
+            required_true = (
+                not self.errors,
+                self.final_unprotected_shares_count == 0,
+                self.final_all_shares_protected is True,
+                self.non_fault_all_shares_protected is True,
+                isinstance(pre_entry_cov, Mapping) and pre_entry_cov.get("verified") is True,
+                isinstance(patch_cp, Mapping)
+                and patch_cp.get("fault_observed") is True
+                and patch_cp.get("prior_order_id_matched") is True
+                and patch_cp.get("attempted_verb") == "PATCH"
+                and patch_cp.get("rejected_status") == 422
+                and patch_cp.get("subsequent_admitted_ok") is True,
+                lc.get("replace_422_fault_recovered") is True,
+                lc.get("partial_stop_fault_detected") is True,
+                lc.get("partial_stop_fault_repaired") is True,
+                lc.get("flattened_cleanly") is True,
+                isinstance(clean_flat, Mapping)
+                and clean_flat.get("remaining_positions_count") == 0
+                and clean_flat.get("open_orders_count") == 0
+                and clean_flat.get("open_nested_legs_count") == 0
+                and clean_flat.get("remaining_executable_qty") == 0
+                and clean_flat.get("unexpected_open_orders_count") == 0,
+            )
+            if not all(required_true):
+                raise ValueError("Cannot certify PASS verdict with failing lifecycle invariants")
+        elif not self.errors:
+            raise ValueError("FAIL verdict must include at least one error reason")
+        return self
 
 
 class Adr0040RealOrderE2EManifestV1(BaseModel):
@@ -1151,12 +1248,294 @@ def run_sim_lifecycle_proof(*, symbol: str = "NVDA") -> dict[str, Any]:
         }
 
 
+_MAX_OPEN_ORDERS_PAGE_LIMIT = 500
+
+
+def _call_build_lossless_coverage_record(
+    farm: Any,
+    guards: dict[str, Any],
+    positions_map: dict[str, dict[str, Any]],
+    *,
+    session: str,
+    now_utc: datetime,
+    orders_by_account: dict[str, list[Any]] | None = None,
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "session": session,
+        "now_utc": now_utc,
+        "last_feed_trade": {DataFeed.SIP: now_utc},
+    }
+    if orders_by_account is not None:
+        sig = inspect.signature(execution.build_lossless_coverage_record)
+        if "orders_by_account" in sig.parameters:
+            kwargs["orders_by_account"] = orders_by_account
+    return execution.build_lossless_coverage_record(farm, guards, positions_map, **kwargs)
+
+
+def _run_verified_pre_entry_coverage_audit(
+    farm: Any,
+    lane: Any,
+    guards: dict[str, Any],
+    *,
+    session: str,
+    now_utc: datetime,
+    max_orders_page: int = _MAX_OPEN_ORDERS_PAGE_LIMIT,
+) -> dict[str, Any]:
+    """Derive fresh account-bound coverage audit from simulator positions + nested open orders."""
+    record_hook = getattr(lane, "record_verified_coverage_audit", None)
+
+    def _fail(reason: str) -> None:
+        if callable(record_hook):
+            record_hook(None, invalid_reason=reason, now_utc=now_utc)
+        raise PermissionError(f"{reason}: pre-entry coverage audit failed closed")
+
+    client = lane.trading_client
+    try:
+        raw_positions = client.get_all_positions()
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"COVERAGE_POSITIONS_UNREADABLE ({type(exc).__name__})")
+        raise  # pragma: no cover
+
+    if not isinstance(raw_positions, list):
+        _fail("COVERAGE_POSITIONS_UNREADABLE")
+
+    try:
+        raw_orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, nested=True))
+    except Exception as exc:  # noqa: BLE001
+        _fail(f"COVERAGE_ORDERS_UNREADABLE ({type(exc).__name__})")
+        raise  # pragma: no cover
+
+    if not isinstance(raw_orders, list):
+        _fail("COVERAGE_ORDERS_UNREADABLE")
+    if len(raw_orders) >= max_orders_page:
+        _fail("COVERAGE_AUDIT_INCOMPLETE")
+
+    acct_uid = ""
+    resolve_uid = getattr(lane, "resolve_broker_account_id", None)
+    if callable(resolve_uid):
+        acct_uid = str(resolve_uid(allow_broker_read=True) or "").strip()
+    if not acct_uid:
+        try:
+            acct_obj = client.get_account()
+            acct_uid = str(getattr(acct_obj, "id", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            acct_uid = ""
+    if not acct_uid:
+        _fail("COVERAGE_BROKER_ACCOUNT_UNVERIFIED")
+    if hasattr(lane, "broker_account_id"):
+        lane.broker_account_id = acct_uid
+
+    acct_positions: dict[str, Any] = {}
+    for pos in raw_positions:
+        sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+        if sym:
+            acct_positions[sym] = pos
+    positions_map = {lane.account: acct_positions}
+    orders_map = {lane.account: raw_orders}
+
+    cov = dict(
+        _call_build_lossless_coverage_record(
+            farm,
+            guards,
+            positions_map,
+            session=session,
+            now_utc=now_utc,
+            orders_by_account=orders_map,
+        )
+    )
+    is_complete = bool(
+        cov.get("complete", True) is True
+        and not cov.get("accounts_not_read")
+        and not cov.get("orders_unreadable_accounts")
+        and not cov.get("positions_unreadable_accounts")
+    )
+    uncovered = int(cov.get("unprotected_shares_count", -1))
+    all_prot = bool(cov.get("all_shares_protected") is True and uncovered == 0)
+
+    inputs_summary = {
+        "account": lane.account,
+        "session": session,
+        "positions_count": len(acct_positions),
+        "open_orders_count": len(raw_orders),
+        "unprotected_shares_count": uncovered,
+    }
+    audit_payload: dict[str, Any] = {
+        **cov,
+        "complete": is_complete,
+        "generated_at_utc": now_utc.isoformat(),
+        "audit_generation": str(
+            cov.get("audit_generation") or f"sim-e2e-{now_utc.strftime('%Y%m%dT%H%M%SZ')}-preentry"
+        ),
+        "environment": "LIVE",
+        "paper_only": False,
+        "accounts": sorted(farm.lanes.keys()),
+        "required_accounts": sorted(farm.required_accounts),
+        "broker_account_ids": {lane.account: acct_uid},
+        "venue_profile": str(getattr(lane, "venue_profile", "") or ""),
+        "inputs_hash": str(cov.get("inputs_hash") or compute_canonical_sha256(inputs_summary)),
+        "unprotected_shares_count": uncovered,
+        "all_shares_protected": all_prot,
+    }
+
+    if callable(record_hook):
+        record_hook(audit_payload, now_utc=now_utc)
+
+    if not is_complete:
+        _fail("COVERAGE_AUDIT_INCOMPLETE")
+    if uncovered != 0 or not all_prot:
+        raise PermissionError(
+            f"UNPROTECTED_SHARES_PRESENT: pre-entry audit measured {uncovered} uncovered shares"
+        )
+
+    return {
+        "verified": True,
+        "complete": True,
+        "account": lane.account,
+        "environment": "LIVE",
+        "broker_account_bound": True,
+        "positions_read": len(acct_positions),
+        "open_orders_read": len(raw_orders),
+        "unprotected_shares_count": uncovered,
+        "all_shares_protected": all_prot,
+        "record_verified_coverage_audit_supported": callable(record_hook),
+    }
+
+
+def _order_remaining_qty(order: Any) -> Decimal:
+    qty_raw = getattr(order, "qty", None)
+    filled_raw = getattr(order, "filled_qty", None) or "0"
+    if qty_raw in (None, ""):
+        return Decimal("0")
+    try:
+        qty_d = Decimal(str(qty_raw))
+        filled_d = Decimal(str(filled_raw))
+    except Exception:  # noqa: BLE001
+        return Decimal("1")
+    return max(Decimal("0"), qty_d - filled_d)
+
+
+def _verify_clean_flat_readback(
+    trading_client: Any,
+    *,
+    tested_symbols: Sequence[str],
+) -> dict[str, Any]:
+    """Verify fresh positions AND open orders (with nested legs) are completely clean."""
+    tested_set = {str(s).strip().upper() for s in tested_symbols if str(s).strip()}
+    raw_positions = trading_client.get_all_positions()
+    raw_open_orders = trading_client.get_orders(
+        GetOrdersRequest(status=QueryOrderStatus.OPEN, nested=True)
+    )
+
+    surviving_positions: list[dict[str, Any]] = []
+    for pos in raw_positions:
+        sym = str(getattr(pos, "symbol", "") or "").strip().upper()
+        qty_d = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
+        if qty_d > 0:
+            surviving_positions.append({"symbol": sym, "qty": float(qty_d)})
+
+    surviving_orders: list[dict[str, Any]] = []
+    unexpected_orders: list[dict[str, Any]] = []
+    open_nested_legs_count = 0
+    remaining_exec_qty = Decimal("0")
+    tracked_successors_count = 0
+
+    for order in raw_open_orders:
+        sym = str(getattr(order, "symbol", "") or "").strip().upper()
+        raw_status = getattr(order, "status", "")
+        status_s = str(getattr(raw_status, "value", raw_status) or "").lower()
+        raw_side = getattr(order, "side", "")
+        side_s = str(getattr(raw_side, "value", raw_side) or "").upper()
+        raw_type = getattr(order, "type", None) or getattr(order, "order_type", None)
+        type_s = str(getattr(raw_type, "value", raw_type) or "").lower()
+        rem_d = _order_remaining_qty(order)
+        remaining_exec_qty += rem_d
+        if getattr(order, "replaced_by", None) is not None:
+            tracked_successors_count += 1
+        legs = list(getattr(order, "legs", None) or [])
+        open_legs = []
+        for leg in legs:
+            leg_status = str(
+                getattr(getattr(leg, "status", ""), "value", getattr(leg, "status", "")) or ""
+            ).lower()
+            if leg_status not in {"filled", "canceled", "expired", "rejected", "replaced"}:
+                open_nested_legs_count += 1
+                leg_rem = _order_remaining_qty(leg)
+                remaining_exec_qty += leg_rem
+                open_legs.append(
+                    {
+                        "symbol": str(getattr(leg, "symbol", sym) or sym).strip().upper(),
+                        "status": leg_status,
+                        "remaining_qty": float(leg_rem),
+                    }
+                )
+        rec = {
+            "symbol": sym,
+            "side": side_s,
+            "order_type": type_s,
+            "status": status_s,
+            "remaining_qty": float(rem_d),
+            "open_legs_count": len(open_legs),
+            "is_tested_symbol": sym in tested_set,
+        }
+        surviving_orders.append(rec)
+        if sym not in tested_set:
+            unexpected_orders.append(rec)
+
+    flattened_cleanly = (
+        len(surviving_positions) == 0
+        and len(surviving_orders) == 0
+        and open_nested_legs_count == 0
+        and remaining_exec_qty == Decimal("0")
+        and tracked_successors_count == 0
+        and len(unexpected_orders) == 0
+    )
+    return {
+        "flattened_cleanly": flattened_cleanly,
+        "remaining_positions_count": len(surviving_positions),
+        "surviving_positions": surviving_positions,
+        "open_orders_count": len(surviving_orders),
+        "open_nested_legs_count": open_nested_legs_count,
+        "remaining_executable_qty": float(remaining_exec_qty),
+        "tracked_successors_count": tracked_successors_count,
+        "unexpected_open_orders_count": len(unexpected_orders),
+        "surviving_open_orders": surviving_orders,
+    }
+
+
+def _record_coverage_checkpoint(
+    checkpoints: list[dict[str, Any]],
+    *,
+    step: str,
+    cov_record: Mapping[str, Any],
+    expected_uncovered_shares: int = 0,
+    is_intentional_fault_window: bool = False,
+) -> dict[str, Any]:
+    measured = int(cov_record.get("unprotected_shares_count", -1))
+    complete = bool(cov_record.get("complete", True) is True)
+    all_prot = bool(cov_record.get("all_shares_protected") is True and measured == 0 and complete)
+    entry = {
+        "step": step,
+        "expected_uncovered_shares": int(expected_uncovered_shares),
+        "measured_uncovered_shares": measured,
+        "all_shares_protected": all_prot,
+        "complete": complete,
+        "is_intentional_fault_window": bool(is_intentional_fault_window),
+    }
+    checkpoints.append(entry)
+    return entry
+
+
 def run_live_branch_fault_injected_lifecycle(
     *,
     symbol: str = "NVDA",
     entry_price: Decimal = Decimal("135.00"),
     sizer_shadow_qty: int | None = None,
     check_ports: bool = True,
+    inject_replace_422: bool = True,
+    pre_entry_hook: Callable[[Any], None] | None = None,
+    before_replace_fault_hook: Callable[[Any], None] | None = None,
+    post_flatten_hook: Callable[[Any], None] | None = None,
+    allow_fail_result: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic FaultInjectingAlpacaSim lifecycle on environment='LIVE' (0 real calls)."""
     safety = verify_paper_safety_invariants(check_ports=check_ports)
@@ -1223,10 +1602,10 @@ def run_live_branch_fault_injected_lifecycle(
         if auto_dispatched or lane.counters["entry_holds"] < 1 or sim_live.mutating_call_count != 0:
             raise AssertionError("Autonomous LIVE dispatch was not held cleanly")
 
-        unprotected_ticks: list[int] = []
+        coverage_checkpoints: list[dict[str, Any]] = []
         tier_trace: list[dict[str, Any]] = []
+        errors: list[str] = []
         qty2_refused = False
-        replace_422_recovered = False
         partial_stop_fault_detected = False
         partial_stop_fault_repaired = False
         restarted_authority = ""
@@ -1254,6 +1633,19 @@ def run_live_branch_fault_injected_lifecycle(
             if not qty2_refused:
                 raise AssertionError("LIVE 1-share E2E choke point failed to refuse qty=2")
 
+            # 2b. P1-4: Run fresh account-bound coverage audit before first 1-share LIVE entry.
+            if pre_entry_hook is not None:
+                pre_entry_hook(sim_live)
+            pre_entry_audit = _run_verified_pre_entry_coverage_audit(
+                farm, lane, {}, session="RTH", now_utc=sim_live.now
+            )
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="pre_entry_audit",
+                cov_record=pre_entry_audit,
+                expected_uncovered_shares=0,
+            )
+
             # 3. Submit 1-share E2E LIVE entry with atomic protective stop.
             entry_res = lane.submit_guarded_entry(
                 symbol=sym,
@@ -1279,18 +1671,26 @@ def run_live_branch_fault_injected_lifecycle(
             guard.fetch()
             initial_stop = Decimal(str(guard.stop))
 
-            cov_entry = execution.build_lossless_coverage_record(
-                farm,
-                guards,
-                positions_open,
-                session="RTH",
-                now_utc=sim_live.now,
-                last_feed_trade={DataFeed.SIP: sim_live.now},
+            cov_entry = _call_build_lossless_coverage_record(
+                farm, guards, positions_open, session="RTH", now_utc=sim_live.now
             )
-            unprotected_ticks.append(int(cov_entry["unprotected_shares_count"]))
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="post_entry",
+                cov_record=cov_entry,
+                expected_uncovered_shares=0,
+            )
 
-            # 4. Inject transient 422 fault during stop ratchet and verify stop remains intact.
-            sim_live.fail_next("replace_order_by_id", 422, times=1)
+            # 4. P1-1: Observed PATCH 422 fault delivery on exact prior stop order ID.
+            prior_stop_order_id = str(getattr(guard.child, "id", "") or "")
+            if not prior_stop_order_id:
+                raise AssertionError("Missing resting stop order ID before PATCH 422 checkpoint")
+            pre_fault_call_idx = len(sim_live.call_log)
+            if inject_replace_422:
+                sim_live.fail_next("replace_order_by_id", 422, times=1)
+            if before_replace_fault_hook is not None:
+                before_replace_fault_hook(sim_live)
+
             fault_px = rk.quantize_rule_612(entry_px * Decimal("1.022"), side="LONG", is_stop=False)
             sim_live.set_price(sym, str(fault_px))
             guard.last_stop_replace_mono = 0.0
@@ -1298,21 +1698,44 @@ def run_live_branch_fault_injected_lifecycle(
                 guard, fault_px, "RTH", trade_ts=sim_live.now, now_utc=sim_live.now
             )
             guard.fetch()
-            cov_after_422 = execution.build_lossless_coverage_record(
+
+            fault_window_calls = sim_live.call_log[pre_fault_call_idx:]
+            matching_patch_422 = [
+                c
+                for c in fault_window_calls
+                if c.verb == "PATCH"
+                and c.name == "replace_order_by_id"
+                and prior_stop_order_id in c.path
+                and c.outcome in {"fault:422", "422", "http:422"}
+            ]
+            predecessor_after_fault = sim_live.inspect_order(prior_stop_order_id)
+            pred_status = str(
+                getattr(predecessor_after_fault.status, "value", predecessor_after_fault.status)
+            ).lower()
+            pred_rem_qty = _order_remaining_qty(predecessor_after_fault)
+            pred_stop_px = Decimal(str(getattr(predecessor_after_fault, "stop_price", 0) or 0))
+            pred_intact = (
+                pred_status in {"new", "accepted", "partially_filled"}
+                and pred_rem_qty == Decimal("1")
+                and pred_stop_px == initial_stop
+            )
+            cov_after_422 = _call_build_lossless_coverage_record(
                 farm,
                 guards,
                 {"ALPACA_LIVE1": {sym: sim_live.get_open_position(sym)}},
                 session="RTH",
                 now_utc=sim_live.now,
-                last_feed_trade={DataFeed.SIP: sim_live.now},
             )
-            unprotected_ticks.append(int(cov_after_422["unprotected_shares_count"]))
-            replace_422_recovered = int(cov_after_422["unprotected_shares_count"]) == 0 and bool(
-                cov_after_422["all_shares_protected"]
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="post_patch_422_fault",
+                cov_record=cov_after_422,
+                expected_uncovered_shares=0,
             )
 
-            # 5. Progressive trailing stop ratchet across favorable prices.
-            for mult in (Decimal("1.028"), Decimal("1.055"), Decimal("1.085")):
+            # 5. Progressive trailing stop ratchet across favorable prices (verifies successor).
+            subsequent_call_start = len(sim_live.call_log)
+            for idx, mult in enumerate((Decimal("1.028"), Decimal("1.055"), Decimal("1.085")), 1):
                 probe_px = rk.quantize_rule_612(entry_px * mult, side="LONG", is_stop=False)
                 sim_live.advance(5)
                 sim_live.set_price(sym, str(probe_px))
@@ -1322,15 +1745,19 @@ def run_live_branch_fault_injected_lifecycle(
                 )
                 sim_live.complete_replace()
                 guard.fetch()
-                cov_tick = execution.build_lossless_coverage_record(
+                cov_tick = _call_build_lossless_coverage_record(
                     farm,
                     guards,
                     {"ALPACA_LIVE1": {sym: sim_live.get_open_position(sym)}},
                     session="RTH",
                     now_utc=sim_live.now,
-                    last_feed_trade={DataFeed.SIP: sim_live.now},
                 )
-                unprotected_ticks.append(int(cov_tick["unprotected_shares_count"]))
+                _record_coverage_checkpoint(
+                    coverage_checkpoints,
+                    step=f"rth_ratchet_{idx}",
+                    cov_record=cov_tick,
+                    expected_uncovered_shares=0,
+                )
                 tier_trace.append(
                     {
                         "price": float(probe_px),
@@ -1340,14 +1767,61 @@ def run_live_branch_fault_injected_lifecycle(
                     }
                 )
 
+            subsequent_calls = sim_live.call_log[subsequent_call_start:]
+            admitted_patch_after_422 = [
+                c
+                for c in subsequent_calls
+                if c.verb == "PATCH"
+                and c.name == "replace_order_by_id"
+                and prior_stop_order_id in c.path
+                and c.outcome == "ok"
+            ]
+            predecessor_final = sim_live.inspect_order(prior_stop_order_id)
+            pred_final_status = str(
+                getattr(predecessor_final.status, "value", predecessor_final.status)
+            ).lower()
+            successor_linked = (
+                pred_final_status == "replaced"
+                and getattr(predecessor_final, "replaced_by", None) is not None
+            )
+            patch_fault_observed = len(matching_patch_422) == 1
+            subsequent_admitted_ok = bool(admitted_patch_after_422) and successor_linked
+            replace_422_recovered = (
+                patch_fault_observed
+                and pred_intact
+                and subsequent_admitted_ok
+                and int(cov_after_422["unprotected_shares_count"]) == 0
+                and bool(cov_after_422["all_shares_protected"])
+            )
+            if not patch_fault_observed:
+                errors.append("REPLACE_422_FAULT_NOT_OBSERVED")
+            elif not replace_422_recovered:
+                errors.append("REPLACE_422_FAULT_RECOVERY_INCOMPLETE")
+
+            replace_422_checkpoint = {
+                "fault_observed": patch_fault_observed,
+                "matching_patch_422_count": len(matching_patch_422),
+                "prior_order_id_matched": patch_fault_observed,
+                "attempted_verb": matching_patch_422[0].verb if matching_patch_422 else None,
+                "rejected_status": 422 if matching_patch_422 else None,
+                "predecessor_status_after_fault": pred_status,
+                "predecessor_remaining_qty_after_fault": float(pred_rem_qty),
+                "predecessor_stop_price_after_fault": float(pred_stop_px),
+                "predecessor_intact_after_fault": pred_intact,
+                "subsequent_admitted_ok": subsequent_admitted_ok,
+                "predecessor_final_status": pred_final_status,
+                "reconciliation_result": (
+                    "PREDECESSOR_INTACT_THEN_REPLACED"
+                    if replace_422_recovered
+                    else "UNEXERCISED_OR_FAILED"
+                ),
+            }
+
             ratcheted_stop = Decimal(str(guard.stop))
             if ratcheted_stop <= initial_stop:
-                raise AssertionError(
-                    "LIVE protective stop failed to ratchet upward: "
-                    f"{ratcheted_stop} <= {initial_stop}"
-                )
+                errors.append(f"STOP_DID_NOT_RATCHET:{ratcheted_stop}<={initial_stop}")
 
-            # 6. Partial-stop coverage fault injection, LIVE adoption & recovery.
+            # 6. P1-3: Intentional 1-share uncovered fault window, LIVE adoption & repair.
             sim_live.open_position(fault_sym, 2, "200.00")
             lane.broker_submit(
                 StopOrderRequest(
@@ -1365,15 +1839,20 @@ def run_live_branch_fault_injected_lifecycle(
                     fault_sym: sim_live.get_open_position(fault_sym),
                 }
             }
-            cov_before_repair = execution.build_lossless_coverage_record(
-                farm,
-                guards,
-                pos_with_partial,
-                session="RTH",
-                now_utc=sim_live.now,
-                last_feed_trade={DataFeed.SIP: sim_live.now},
+            cov_before_repair = _call_build_lossless_coverage_record(
+                farm, guards, pos_with_partial, session="RTH", now_utc=sim_live.now
+            )
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="intentional_partial_stop_fault",
+                cov_record=cov_before_repair,
+                expected_uncovered_shares=1,
+                is_intentional_fault_window=True,
             )
             partial_stop_fault_detected = int(cov_before_repair["unprotected_shares_count"]) == 1
+            if not partial_stop_fault_detected:
+                errors.append("PARTIAL_STOP_FAULT_NOT_DETECTED")
+
             execution.adopt_unmanaged_broker_positions(
                 farm,
                 guards,
@@ -1385,18 +1864,21 @@ def run_live_branch_fault_injected_lifecycle(
                 farm, guards, session="RTH", now_utc=sim_live.now
             )
             sim_live.complete_replace()
-            cov_after_repair = execution.build_lossless_coverage_record(
-                farm,
-                guards,
-                pos_with_partial,
-                session="RTH",
-                now_utc=sim_live.now,
-                last_feed_trade={DataFeed.SIP: sim_live.now},
+            cov_after_repair = _call_build_lossless_coverage_record(
+                farm, guards, pos_with_partial, session="RTH", now_utc=sim_live.now
             )
-            unprotected_ticks.append(int(cov_after_repair["unprotected_shares_count"]))
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="post_partial_stop_repair",
+                cov_record=cov_after_repair,
+                expected_uncovered_shares=0,
+            )
             partial_stop_fault_repaired = int(
                 cov_after_repair["unprotected_shares_count"]
             ) == 0 and bool(cov_after_repair["all_shares_protected"])
+            if not partial_stop_fault_repaired:
+                errors.append("PARTIAL_STOP_FAULT_NOT_REPAIRED")
+
             # Trigger stop on fault_sym to flatten it cleanly before restart check.
             fault_guard = guards[fault_sym]
             fault_guard.fetch()
@@ -1430,17 +1912,17 @@ def run_live_branch_fault_injected_lifecycle(
                 restarted_farm, restored_guards, session="RTH", now_utc=sim_live.now
             )
             restored_guard.fetch()
-            cov_restart = execution.build_lossless_coverage_record(
-                restarted_farm,
-                restored_guards,
-                pos_restart,
-                session="RTH",
-                now_utc=sim_live.now,
-                last_feed_trade={DataFeed.SIP: sim_live.now},
+            cov_restart = _call_build_lossless_coverage_record(
+                restarted_farm, restored_guards, pos_restart, session="RTH", now_utc=sim_live.now
             )
-            unprotected_ticks.append(int(cov_restart["unprotected_shares_count"]))
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="post_cold_restart",
+                cov_record=cov_restart,
+                expected_uncovered_shares=0,
+            )
 
-            # 8. Flatten primary symbol through ratcheted stop and verify completely flat.
+            # 8. P1-2: Flatten primary symbol & verify fresh positions + open orders (with legs).
             stop_breach_px = rk.quantize_rule_612(
                 Decimal(str(restored_guard.stop)) - Decimal("0.25"), side="LONG", is_stop=False
             )
@@ -1458,44 +1940,74 @@ def run_live_branch_fault_injected_lifecycle(
                     trade_ts=sim_live.now,
                     now_utc=sim_live.now,
                 )
-            remaining_positions = sim_live.get_all_positions()
-            if remaining_positions:
-                raise AssertionError(
-                    f"LIVE lifecycle failed to flatten completely: {remaining_positions}"
-                )
-            cov_flat = execution.build_lossless_coverage_record(
-                restarted_farm,
-                {},
-                {"ALPACA_LIVE1": {}},
-                session="RTH",
-                now_utc=sim_live.now,
-                last_feed_trade={DataFeed.SIP: sim_live.now},
+            if post_flatten_hook is not None:
+                post_flatten_hook(sim_live)
+
+            clean_flat = _verify_clean_flat_readback(sim_live, tested_symbols=(sym, fault_sym))
+            if not clean_flat["flattened_cleanly"]:
+                if clean_flat["remaining_positions_count"] > 0:
+                    errors.append("POSITIONS_SURVIVED_FLATTEN")
+                if clean_flat["open_orders_count"] > 0 or clean_flat["open_nested_legs_count"] > 0:
+                    errors.append("OPEN_ORDERS_SURVIVED_FLATTEN")
+
+            final_positions_map = {
+                "ALPACA_LIVE1": {
+                    str(getattr(p, "symbol", "") or "").strip().upper(): p
+                    for p in sim_live.get_all_positions()
+                    if str(getattr(p, "symbol", "") or "").strip()
+                }
+            }
+            cov_flat = _call_build_lossless_coverage_record(
+                restarted_farm, {}, final_positions_map, session="RTH", now_utc=sim_live.now
             )
-            unprotected_ticks.append(int(cov_flat["unprotected_shares_count"]))
+            _record_coverage_checkpoint(
+                coverage_checkpoints,
+                step="post_flatten",
+                cov_record=cov_flat,
+                expected_uncovered_shares=0,
+            )
         finally:
             if prior_micro is None:
                 os.environ.pop("TIER0_LIVE_MICRO_1SHARE_ENABLED", None)
             else:
                 os.environ["TIER0_LIVE_MICRO_1SHARE_ENABLED"] = prior_micro
 
-        if any(cnt != 0 for cnt in unprotected_ticks):
-            raise AssertionError(
-                f"LIVE fault-injected lifecycle had unprotected shares: {unprotected_ticks}"
-            )
-        if not (
-            replace_422_recovered and partial_stop_fault_detected and partial_stop_fault_repaired
-        ):
-            raise AssertionError(
-                "LIVE fault-injection checks incomplete: "
-                f"replace_422={replace_422_recovered}, "
-                f"partial_detected={partial_stop_fault_detected}, "
-                f"partial_repaired={partial_stop_fault_repaired}"
-            )
+        # Derive honest coverage summaries across every checkpoint (P1-3).
+        peak_unprotected = max(int(c["measured_uncovered_shares"]) for c in coverage_checkpoints)
+        final_unprotected = int(coverage_checkpoints[-1]["measured_uncovered_shares"])
+        non_fault_cps = [
+            c for c in coverage_checkpoints if not bool(c["is_intentional_fault_window"])
+        ]
+        non_fault_peak = max(int(c["measured_uncovered_shares"]) for c in non_fault_cps)
+        all_steps_protected = all(
+            int(c["measured_uncovered_shares"]) == 0
+            and bool(c["all_shares_protected"])
+            and bool(c["complete"])
+            for c in coverage_checkpoints
+        )
+        final_all_protected = (
+            final_unprotected == 0
+            and bool(coverage_checkpoints[-1]["all_shares_protected"])
+            and bool(coverage_checkpoints[-1]["complete"])
+        )
+        non_fault_all_protected = all(
+            int(c["measured_uncovered_shares"]) == 0
+            and bool(c["all_shares_protected"])
+            and bool(c["complete"])
+            for c in non_fault_cps
+        )
+        if non_fault_peak > 0 or not non_fault_all_protected:
+            errors.append(f"NON_FAULT_UNPROTECTED_SHARES:{non_fault_peak}")
+        if final_unprotected > 0 or not final_all_protected:
+            errors.append(f"FINAL_UNPROTECTED_SHARES:{final_unprotected}")
 
-        return {
+        result = {
             "environment": "LIVE",
             "account": "ALPACA_LIVE1",
             "venue_profile": eng.LIVE_TIERED_VENUE_ID,
+            "lifecycle_kind": "RTH_SYNTHETIC_PRICE_LIFECYCLE",
+            "lifecycle_session": "RTH",
+            "virtual_clock_start_utc": rth_utc.isoformat(),
             "symbol": sym,
             "stage": "E2E",
             "stage_cap_qty": 1,
@@ -1507,22 +2019,54 @@ def run_live_branch_fault_injected_lifecycle(
             "max_lock_tier_reached": max(int(t["lock_tier"]) for t in tier_trace),
             "autonomous_live_entry_held": True,
             "qty2_choke_point_refused": qty2_refused,
+            "pre_entry_coverage_audit": pre_entry_audit,
+            "replace_422_checkpoint": replace_422_checkpoint,
             "replace_422_fault_recovered": replace_422_recovered,
             "partial_stop_fault_symbol": fault_sym,
             "partial_stop_fault_detected": partial_stop_fault_detected,
             "partial_stop_fault_repaired": partial_stop_fault_repaired,
+            "expected_fault_window_step": "intentional_partial_stop_fault",
+            "recovery_checkpoint_step": "post_partial_stop_repair",
             "cold_restart_guard_restored": True,
             "cold_restart_entry_authority": restarted_authority,
-            "flattened_cleanly": True,
-            "remaining_positions_count": 0,
+            "clean_flatten_readback": clean_flat,
+            "flattened_cleanly": bool(clean_flat["flattened_cleanly"]),
+            "remaining_positions_count": int(clean_flat["remaining_positions_count"]),
+            "open_orders_count": int(clean_flat["open_orders_count"]),
+            "open_nested_legs_count": int(clean_flat["open_nested_legs_count"]),
+            "unexpected_open_orders_count": int(clean_flat["unexpected_open_orders_count"]),
             "ratchet_trace": tier_trace,
+            "coverage_checkpoints": coverage_checkpoints,
+            "unprotected_shares_count": final_unprotected,
+            "final_unprotected_shares_count": final_unprotected,
+            "peak_unprotected_shares_count": peak_unprotected,
+            "non_fault_peak_unprotected_shares_count": non_fault_peak,
+            "all_shares_protected": all_steps_protected,
+            "final_all_shares_protected": final_all_protected,
+            "non_fault_all_shares_protected": non_fault_all_protected,
+            "exercised_families": {
+                "rth_oto_1share_entry": True,
+                "rth_stop_ratchet": ratcheted_stop > initial_stop,
+                "patch_422_replace_fault": replace_422_recovered,
+                "partial_stop_adoption_repair": (
+                    partial_stop_fault_detected and partial_stop_fault_repaired
+                ),
+                "cold_restart_restore": True,
+                "clean_flatten_with_open_order_readback": bool(clean_flat["flattened_cleanly"]),
+                "off_hours_extended_lifecycle": False,
+                "partial_fill_execution": False,
+                "rate_limit_429_retry": False,
+                "multi_status_207_close_all": False,
+            },
+            "errors": errors,
             "sim_in_memory_calls_count": len(sim_live.call_log),
             "broker_calls_real": 0,
-            "unprotected_shares_count": 0,
-            "all_shares_protected": True,
             "risk_kernel_sha256": str(safety["risk_kernel_sha256"]),
             "risk_kernel_sha256_ok": True,
         }
+        if errors and not allow_fail_result:
+            raise AssertionError(f"LIVE fault-injected lifecycle failed closed: {errors}")
+        return result
 
 
 def run_sim_e2e_prewall_replay_and_live_lifecycle(
@@ -1534,6 +2078,12 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
     fixture_bars: pl.DataFrame | None = None,
     prewall_cutoff_iso: str = node_pilot.PREWALL_CUTOFF_ISO,
     check_ports: bool = True,
+    require_real_lake: bool = False,
+    inject_replace_422: bool = True,
+    pre_entry_hook: Callable[[Any], None] | None = None,
+    before_replace_fault_hook: Callable[[Any], None] | None = None,
+    post_flatten_hook: Callable[[Any], None] | None = None,
+    allow_fail_receipt: bool = False,
 ) -> tuple[SimE2EPrewallLiveReceiptV1, str]:
     """Run pre-wall lake-bar replay + LIVE-branch lifecycle sim and write atomic receipt."""
     safety = verify_paper_safety_invariants(check_ports=check_ports)
@@ -1543,6 +2093,7 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
         trading_date=trading_date,
         fixture_bars=fixture_bars,
         prewall_cutoff_iso=prewall_cutoff_iso,
+        require_real_lake=require_real_lake,
     )
     replay = node_pilot.replay_production_scan_and_sizer(
         bars,
@@ -1561,7 +2112,15 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
         entry_price=lead_px,
         sizer_shadow_qty=lead_shadow_qty,
         check_ports=check_ports,
+        inject_replace_422=inject_replace_422,
+        pre_entry_hook=pre_entry_hook,
+        before_replace_fault_hook=before_replace_fault_hook,
+        post_flatten_hook=post_flatten_hook,
+        allow_fail_result=allow_fail_receipt,
     )
+
+    lc_errors = list(live_lifecycle.get("errors") or [])
+    verdict: Literal["PASS", "FAIL"] = "FAIL" if lc_errors else "PASS"
 
     body: dict[str, Any] = {
         "schema_version": SIM_E2E_LIVE_SCHEMA_VERSION,
@@ -1570,15 +2129,21 @@ def run_sim_e2e_prewall_replay_and_live_lifecycle(
         "sandbox_only": True,
         "live_execution_enabled": False,
         "broker_calls_real": 0,
+        "provenance_tier": replay["provenance_tier"],
+        "lake_replay_certified": bool(replay["lake_replay_certified"]),
         "risk_kernel_sha256": str(safety["risk_kernel_sha256"]),
         "risk_kernel_sha256_ok": True,
         "forbidden_live_ports_open": list(safety["forbidden_live_ports_open"]),
-        "unprotected_shares_count": 0,
-        "all_shares_protected": True,
+        "unprotected_shares_count": int(live_lifecycle["final_unprotected_shares_count"]),
+        "final_unprotected_shares_count": int(live_lifecycle["final_unprotected_shares_count"]),
+        "peak_unprotected_shares_count": int(live_lifecycle["peak_unprotected_shares_count"]),
+        "all_shares_protected": bool(live_lifecycle["all_shares_protected"]),
+        "final_all_shares_protected": bool(live_lifecycle["final_all_shares_protected"]),
+        "non_fault_all_shares_protected": bool(live_lifecycle["non_fault_all_shares_protected"]),
         "lake_bar_replay": replay,
         "live_branch_lifecycle": live_lifecycle,
-        "verdict": "PASS",
-        "errors": [],
+        "verdict": verdict,
+        "errors": lc_errors,
     }
     receipt_digest = compute_canonical_sha256(body)
     receipt = SimE2EPrewallLiveReceiptV1(**body, receipt_sha256=receipt_digest)
@@ -2921,8 +3486,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "sandbox_only": receipt.sandbox_only,
                     "live_execution_enabled": receipt.live_execution_enabled,
                     "broker_calls_real": receipt.broker_calls_real,
+                    "provenance_tier": receipt.provenance_tier,
+                    "lake_replay_certified": receipt.lake_replay_certified,
                     "unprotected_shares_count": receipt.unprotected_shares_count,
+                    "final_unprotected_shares_count": receipt.final_unprotected_shares_count,
+                    "peak_unprotected_shares_count": receipt.peak_unprotected_shares_count,
                     "all_shares_protected": receipt.all_shares_protected,
+                    "final_all_shares_protected": receipt.final_all_shares_protected,
+                    "non_fault_all_shares_protected": receipt.non_fault_all_shares_protected,
                     "risk_kernel_sha256": receipt.risk_kernel_sha256,
                     "verdict": receipt.verdict,
                     "receipt_sha256": receipt.receipt_sha256,
