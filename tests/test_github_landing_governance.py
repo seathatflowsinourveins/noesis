@@ -539,7 +539,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
-        assert shard_job["uses"] == "$/.github/workflows/_pytest-shard.yml"
+        assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
         assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 4}
         assert "strategy" not in shard_job
 
@@ -549,7 +549,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert wf_inputs["shard_index"]["required"] is True
     assert wf_inputs["shard_total"]["type"] == "number"
     assert wf_inputs["shard_total"]["required"] is True
-    assert wf_inputs["shard_total"]["default"] == 4
+    assert "default" not in wf_inputs["shard_total"]
 
     pytest_job = shard_wf["jobs"]["pytest-shard"]
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
