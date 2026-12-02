@@ -407,12 +407,11 @@
         "DeusData/codebase-memory-mcp",
         "xerj-org/xerj",
         "modelcontextprotocol/python-sdk",
-        "can1357/oh-my-pi (omp v19.3.0)",
         "earendil-works/pi (v1.7.0)"
       ],
       "pi_family_role_split": {
-        "oh-my-pi": "Rust+TS Pi-family declarative worker harness (generated .omp/agents/*.md; reads shared .mcp.json / .codex/config.toml / opencode.json natively) replacing broken OMX/OMC/Codex plugin hooks",
-        "pi": "Minimalist headless/RPC Pi core routed via OmniRoute :20128"
+        "oh-my-pi": "RETIRED 2026-12-02 (omp/19.4.0 default task.maxRecursionDepth=1 breaks tier0-grand-central fan-out; converged onto native pi 1.7.0 matching mac-sota-ecosystem)",
+        "pi": "Sole Pi-family winner: minimalist headless/RPC Pi core routed via OmniRoute :20128 (live structured Orca worker proven 2026-12-02)"
       },
       "xerj_pin": {
         "repo": "xerj-org/xerj",
@@ -431,20 +430,18 @@
         "runtimes": [
           ".claude/agents/*.md",
           ".codex/agents/*.toml",
-          "opencode.json agents",
-          ".omp/agents/*.md"
+          "opencode.json agents"
         ],
         "mcp_parity": "6/6 exact stdio parity (.mcp.json, .claude/settings.json, .codex/config.toml, .gemini/settings.json, opencode.json, .pi/mcp.json; duplicate .omp/mcp.json removed per ADR-0033)",
         "paper_gatekeeper_enforcement": {
           "claude": "explicit read-only tools allowlist (0 wildcards) + 20 disallowedTools + effort=xhigh + maxTurns=25 + permissionMode=plan",
           "codex": "session --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false (just codex-review) + agent model_reasoning_effort=xhigh + [features] shell_tool=false + project .codex/config.toml disabled_tools (16 MCP write/off-node tools; zero ignored parent-only agent keys)",
           "opencode": "V2 agents.paper-gatekeeper (steps=25) default-deny (* -> deny) + explicit zero-wildcard read-only allowlist (6 built-ins with .env, **/.config/fnox/**, & **/.config/tier0/** denied + 32 local read-only MCP tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, edgartools_*, write/off-node MCP & unknown tools); non-orchestrator roles deny subagent and non-sim roles deny edgartools_*",
-          "omp": "isReadOnlyAgent=true (tools=[read,find,grep,glob,ast_grep] subset of READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; built-ins only — use just omp-review with --no-tools --tools read,find,grep,glob,ast_grep for strict read-only session enforcement per ADR-0033)",
           "pi": "just review-pi: pi -p --mode json --no-session --approve --exclude-tools blocking edit, write, bash, mcp__edgartools__*, and all 16 MCP write/off-node tools",
           "gemini": "just review-gemini: gemini --approval-mode plan --sandbox --allowed-mcp-server-names codebase-memory,nautilus-engine,xerj",
           "antigravity": "just review-agy: agy --mode plan --sandbox --model gemini-pro-orchestrator-neon --settings '{\"orchestrator\":{\"planner\":\"gemini-4-neon-xhigh\",\"executor\":\"gemini-4-hydrogen-high\"}}' --output-format text -p=\"<prompt>\""
         },
-        "clean_host_reset_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9 oh-my-claudecode@omc, OMX oh-my-codex@0.22.29 oh-my-codex@oh-my-codex-local, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json + ~/.gemini/antigravity-cli/settings.json Neon Orchestrator defaults) while keeping superpowers disabled and zero custom repo hooks/overrides (.codex/hooks.json, .claude/CLAUDE.md, .claude/rules, .omp/hooks* banned); Codex [features] hooks left at upstream default true; omp 19.3.0 + pi 1.7.0 + gemini 0.71.1 via OmniRoute :20128"
+        "clean_host_reset_policy": "Preserve official user-scope upstream native hooks/plugins in $HOME (Orca ~/.orca/agent-hooks/*, OMC oh-my-claude-sisyphus@5.8.9 oh-my-claudecode@omc, OMX oh-my-codex@0.22.29 oh-my-codex@oh-my-codex-local, OpenCode V2 orca-opencode-status.js, Pi orca-agent-status.ts, AGY ~/.gemini/config/hooks.json + ~/.gemini/antigravity-cli/settings.json Neon Orchestrator defaults) while keeping superpowers disabled and zero custom repo hooks/overrides (.codex/hooks.json, .claude/CLAUDE.md, .claude/rules, .omp/agents, .omp/hooks* banned); Codex [features] hooks left at upstream default true; pi 1.7.0 + gemini 0.71.1 via OmniRoute :20128 (oh-my-pi retired 2026-12-02)"
       },
       "artifacts": [
         "AGENTS.md",
@@ -457,7 +454,6 @@
         ".codex/config.toml",
         ".codex/agents/",
         "opencode.json",
-        ".omp/agents/",
         "UPSTREAM_SKILLS_LOCK.json",
         "LLM_HARNESS_MANIFEST.json",
         "scripts/nautilus_mcp_server.py"
@@ -2278,14 +2274,13 @@
     "sota_runtimes_48entry_convergence_summary": {
       "source_manifest": "/mnt/z/sota-data/manifests/swarm_sota_runtimes_convergence_audit.json",
       "candidates_audited_total": 48,
-      "active_8_runtimes_plus_router": [
+      "active_7_runtimes_plus_router": [
         "Antigravity (1.5.20 CLI / 2.35.2 Desktop; gemini-pro-orchestrator-neon default via ~/.gemini/antigravity-cli/settings.json, Planner gemini-4-neon xhigh + Executor gemini-4-hydrogen high, agy acp + run_workflow + .agents/skills.json; 9 live MCP endpoints / 238 live cached tools)",
         "anthropics/claude-code (157,342★, 2.1.332)",
         "openai/codex (136,659★, Apache-2.0, Rust 0.172.0)",
         "google-gemini/gemini-cli (109,256★, Apache-2.0, 0.71.1)",
         "anomalyco/opencode (redirect from sst/opencode, 229,657★, MIT, v2.4.2)",
-        "can1357/oh-my-pi (40,046★, MIT, omp/19.3.0)",
-        "earendil-works/pi (redirect from badlogic/pi-mono, 124,378★, MIT, 1.7.0)",
+        "earendil-works/pi (redirect from badlogic/pi-mono, 124,378★, MIT, 1.7.0 — sole Pi-family winner; can1357/oh-my-pi retired 2026-12-02)",
         "stablyai/orca (142,809★, MIT, v1.4.285)",
         "cheaper-inference/OmniRoute (redirect from diegosouzapw/OmniRoute, 90,809★, MIT, v3.8.54, :20128 591 routed models)"
       ],
@@ -2320,7 +2315,7 @@
       "all_31_adrs_7col_evidence_saturated_2026_11_29": "44/44 (100%: 40 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
       "spdx_license_firewall_preserved_exact_7": true,
-      "supported_runtimes_parity": "8/8 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, oh-my-pi, pi)",
+      "supported_runtimes_parity": "7/7 (Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Orca, pi; oh-my-pi retired 2026-12-02)",
       "codex_paper_gatekeeper_toml_transport_fixed": true,
       "live_antigravity_mcp_tools": "238 live cached tools across 9 endpoints (6/6 repo 4-stdio-MCP parity intact)",
       "live_workstation_portals_http_200": "22/22 surfaces (19/19 Docker containers + 7-tab marimo :2718 + OmniRoute :20128 591-603 models)",

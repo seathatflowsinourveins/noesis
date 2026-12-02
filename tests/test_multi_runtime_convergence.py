@@ -55,7 +55,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert report["checks"]["worker_and_egress_parity"]["ok"] is True
     assert report["checks"]["worker_and_egress_parity"]["claude_fnox_tier0_denies_ok"] is True
     assert report["checks"]["generated_runtime_copies"]["ok"] is True
-    assert report["checks"]["generated_runtime_copies"]["checked_files"] == 19
+    assert report["checks"]["generated_runtime_copies"]["checked_files"] == 10
     assert report["checks"]["cross_runtime_surfaces"]["ok"] is True
     assert report["checks"]["cross_runtime_surfaces"]["codex_review_surface_ok"] is True
     assert report["checks"]["cross_runtime_surfaces"]["pi_review_surface_ok"] is True
@@ -65,7 +65,7 @@ def test_convergence_runner_offline_repo_audit_passes(tmp_path: pathlib.Path) ->
     assert out_file.is_file()
     written = json.loads(out_file.read_text(encoding="utf-8"))
     assert written["ok"] is True
-    assert written["host_probes"]["omp_mcp_portability"] == {"skipped": True}
+    assert "omp_mcp_portability" not in written["host_probes"]
     assert written["host_probes"]["agy_cli_parity"] == {"skipped": True}
 
 
@@ -98,7 +98,7 @@ def test_convergence_runner_detects_live_port_and_agent_drift(tmp_path: pathlib.
         dst = tmp_path / rel_file
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel_file, dst)
-    for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents"):
+    for rel_dir in (".claude/agents", ".codex/agents"):
         shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
 
     drifted_codex = tmp_path / ".codex" / "agents" / "paper-gatekeeper.toml"
@@ -395,70 +395,7 @@ def test_probe_xerj_version_parity_and_pi_project_trust(
     assert ok_pi["global_worktree_safe"] is True
     assert ok_pi["parity_ok"] is True
     assert ok_pi["drift"] is None
-
-    # Stub ~/.omp/agent/mcp.json portability checks (missing, hardcoded prod, portable uv).
-    missing_omp = conv_mod.probe_omp_mcp_portability(tmp_path / "missing_omp_mcp.json")
-    assert missing_omp["config_present"] is False
-    assert missing_omp["parity_ok"] is True
-    assert missing_omp["drift"] is None
-
-    bad_omp_mcp = tmp_path / "omp_mcp_bad.json"
-    home_posix = pathlib.Path.home().as_posix()
-    bad_omp_mcp.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "nautilus-engine": {
-                        "command": f"{home_posix}/noesis/.venv/bin/python",
-                        "args": ["/mnt/z/noesis/scripts/nautilus_mcp_server.py"],
-                        "cwd": "/mnt/z/noesis",
-                        "env": {
-                            "PYTHONPATH": "/mnt/z/noesis/src:/mnt/z/noesis",
-                            "UV_PROJECT_ENVIRONMENT": f"{home_posix}/noesis/.venv",
-                            "CUSTOM_ENV_DO_NOT_LEAK": "sentinel-value",
-                        },
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    bad_omp = conv_mod.probe_omp_mcp_portability(bad_omp_mcp)
-    assert bad_omp["config_present"] is True
-    assert bad_omp["global_worktree_safe"] is False
-    assert bad_omp["parity_ok"] is False
-    assert bad_omp["drift"] == "omp_global_mcp_hardcodes_prod"
-    assert bad_omp["hardcoded_prod_fields"] == [
-        "PYTHONPATH",
-        "UV_PROJECT_ENVIRONMENT",
-        "args",
-        "command",
-        "cwd",
-    ]
-    assert "sentinel-value" not in json.dumps(bad_omp)
-    assert "CUSTOM_ENV_DO_NOT_LEAK" not in json.dumps(bad_omp)
-
-    clean_omp_mcp = tmp_path / "omp_mcp_ok.json"
-    clean_omp_mcp.write_text(
-        json.dumps(
-            {
-                "mcpServers": {
-                    "nautilus-engine": {
-                        "command": "uv",
-                        "args": ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py"],
-                        "env": {},
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    ok_omp = conv_mod.probe_omp_mcp_portability(clean_omp_mcp)
-    assert ok_omp["config_present"] is True
-    assert ok_omp["global_worktree_safe"] is True
-    assert ok_omp["hardcoded_prod_fields"] == []
-    assert ok_omp["parity_ok"] is True
-    assert ok_omp["drift"] is None
+    assert ".omp/agents" in conv_mod.FORBIDDEN_SECONDARY_ARTIFACTS
 
 
 def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
@@ -499,7 +436,7 @@ def test_convergence_runner_validates_github_governance_and_cli_lifecycle(
         dst = tmp_path / rel_file
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel_file, dst)
-    for rel_dir in (".claude/agents", ".claude/skills", ".codex/agents", ".omp/agents"):
+    for rel_dir in (".claude/agents", ".claude/skills", ".codex/agents"):
         shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
 
     clean_audit = conv_mod.run_repo_parity_audit(tmp_path)
@@ -835,9 +772,6 @@ def test_convergence_runner_distinguishes_offline_and_fails_on_live_host_drift(
     )
     monkeypatch.setattr(
         conv_mod, "probe_pi_project_trust", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
-    )
-    monkeypatch.setattr(
-        conv_mod, "probe_omp_mcp_portability", lambda *_a, **_kw: {"parity_ok": True, "drift": None}
     )
     monkeypatch.setattr(
         conv_mod, "_probe_orca_runtime", lambda: {"installed": True, "healthy": True, "error": None}

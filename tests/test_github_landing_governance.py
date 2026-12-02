@@ -3090,13 +3090,13 @@ def test_pr_governance_stacked_cli_and_orca_lifecycle_recipes() -> None:
         "Refusing protected credential path in review diff",
         "just codex-review",
         "claude -p --permission-mode plan --strict-mcp-config",
-        "just omp-review",
         "just opencode-agent paper-gatekeeper",
         "just review-pi",
         "just review-gemini",
         "reviewdog -f=rdjson",
     ):
         assert token in full_rev, f"pr-review-full missing {token!r}"
+    assert "just omp-review" not in full_rev
 
     fleet = _extract_just_os_recipe(just, "orca-fleet-status", "unix")
     assert "orca-ide" in fleet and "ORCA_CLI_COMMAND" in fleet

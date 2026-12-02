@@ -90,7 +90,7 @@ Once `workstation_preflight_resume_manifest.json` reports `verdict: "PASS"` and 
 
 ## 3. Fresh LLM Session Grounding Protocol
 
-Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`, `oh-my-pi`, `pi`) grounds immediately in four deterministic steps before editing any file:
+Every newly opened session across all **7 supported runtimes** (`Orca`, `Codex` [`multi_agent_v2 = true`], `Claude Code`, `Antigravity`, `OpenCode`, `Gemini CLI`, `pi`; `oh-my-pi` retired `2026-12-02`) grounds immediately in four deterministic steps before editing any file:
 
 1. **Read Canonical SSOT Charter:** `AGENTS.md` (`CLAUDE.md` -> `@AGENTS.md`, `0` custom runtime hooks).
 2. **Load Machine-Readable Manifests:**

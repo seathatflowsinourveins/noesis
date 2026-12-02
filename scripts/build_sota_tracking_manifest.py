@@ -534,16 +534,6 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             framework="opencode-v2",
             framework_version="2.4.2",
         ),
-        "omp": SotaModelPolicyEntryV1(
-            runtime="omp",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
-            reasoning_effort="xhigh",
-            service_tier="loopback-omniroute",
-            framework="oh-my-pi",
-            framework_version="19.3.0",
-        ),
         "pi": SotaModelPolicyEntryV1(
             runtime="pi",
             family="multi-family-omniroute",

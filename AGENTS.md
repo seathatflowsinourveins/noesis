@@ -1,6 +1,6 @@
 # Tier-0 SOTA Quantitative Harness (`noesis`)
 
-Canonical AAIF SSOT across 8 runtimes (`CLAUDE.md`->`@AGENTS.md`, OpenCode V2, Antigravity, Codex, Gemini, Orca, `omp`, `pi`; `docs/AGENT_HARNESS_RUNBOOK.md`).
+Canonical AAIF SSOT across 7 runtimes (`CLAUDE.md`->`@AGENTS.md`, OpenCode V2, Antigravity, Codex, Gemini, Orca, `pi`; `docs/AGENT_HARNESS_RUNBOOK.md`).
 
 ## Non-Discoverable Invariants
 

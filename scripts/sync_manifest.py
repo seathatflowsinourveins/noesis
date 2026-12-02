@@ -1653,7 +1653,6 @@ _CLAUDE_GATEKEEPER_REQUIRED_DISALLOWED = frozenset(
         "mcp__xerj__xerj_memory_store",
     }
 )
-_OMP_GATEKEEPER_PURE_INSPECTION_TOOLS = frozenset({"read", "find", "grep", "glob", "ast_grep"})
 _CODEX_FORBIDDEN_AGENT_KEYS = frozenset(
     {"sandbox_mode", "approval_policy", "model_provider", "mcp_servers"}
 )
@@ -1833,50 +1832,6 @@ def _render_codex_agent_toml(
     return "\n".join(lines) + "\n"
 
 
-def _render_omp_agent_markdown(
-    role: str,
-    fm: dict[str, Any],
-    body: str,
-    *,
-    is_orchestrator: bool,
-    is_read_only: bool,
-    other_roles: list[str],
-) -> str:
-    """Deterministically render `.omp/agents/<role>.md` from canonical Claude role."""
-    desc = str(fm["description"]).strip()
-    thinking = str(fm["effort"]).strip()
-    if is_read_only:
-        tools = ["read", "find", "grep", "glob", "ast_grep"]
-    elif is_orchestrator:
-        tools = ["read", "find", "grep", "glob", "ast_grep", "edit", "write", "bash", "task"]
-    else:
-        tools = ["read", "find", "grep", "glob", "ast_grep", "edit", "write", "bash"]
-    lines = [
-        "---",
-        f"name: {role}",
-        f"description: {json.dumps(desc)}",
-        "tools:",
-        *[f"  - {tool}" for tool in tools],
-    ]
-    if is_orchestrator:
-        lines.append("spawns:")
-        lines.extend(f"  - {child}" for child in other_roles)
-    lines.extend(
-        [
-            f"thinkingLevel: {thinking}",
-            "---",
-            "",
-            f"<!-- Generated from .claude/agents/{role}.md by scripts/sync_manifest.py --write. "
-            "Do not edit by hand. -->",
-            "",
-            "Follow canonical `AGENTS.md`.",
-            "",
-            body,
-        ]
-    )
-    return "\n".join(lines) + "\n"
-
-
 def eval_opencode_effective_permission(
     rules: list[dict[str, Any]],
     action: str,
@@ -1973,7 +1928,6 @@ def build_opencode_agents_v2(repo_root: Path) -> dict[str, Any]:
 def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
     """Render all generated per-runtime agent copies and V2 `opencode.json` from Claude source."""
     specs = _load_canonical_claude_agents(repo_root)
-    all_roles = [role for role, *_ in specs]
     codex_cfg_path = repo_root / ".codex" / "config.toml"
     codex_cfg = (
         tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
@@ -1983,8 +1937,7 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
     codex_model = str(codex_cfg.get("model") or "gpt-6.2-astra")
 
     rendered: dict[Path, str] = {}
-    for role, fm, body, is_orchestrator, is_read_only in specs:
-        other_roles = [r for r in all_roles if r != role]
+    for role, fm, body, _is_orchestrator, is_read_only in specs:
         role_effort = str(fm["effort"]).strip()
         rendered[repo_root / ".codex" / "agents" / f"{role}.toml"] = _render_codex_agent_toml(
             role,
@@ -1993,14 +1946,6 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
             model=codex_model,
             reasoning_effort=role_effort,
             is_read_only=is_read_only,
-        )
-        rendered[repo_root / ".omp" / "agents" / f"{role}.md"] = _render_omp_agent_markdown(
-            role,
-            fm,
-            body,
-            is_orchestrator=is_orchestrator,
-            is_read_only=is_read_only,
-            other_roles=other_roles,
         )
 
     opencode_path = repo_root / "opencode.json"
@@ -2339,44 +2284,12 @@ def _verify_runtime_worker_parity(
                         f"{missing_role_denies}"
                     )
 
-    # 4. OMP / oh-my-pi (.omp/agents/*.md) — pure inspection read-only built-in allowlist
+    # 4. Retired OMP / oh-my-pi (.omp/agents) must stay absent (converged onto native pi 1.7.0)
     omp_dir = repo_root / ".omp" / "agents"
-    if not omp_dir.is_dir():
-        raise ValueError("Missing .omp/agents directory for OMP worker parity")
-    omp_files = sorted(omp_dir.glob("*.md"))
-    omp_roles = sorted(p.stem for p in omp_files)
-    if omp_roles != canonical_roles:
-        raise ValueError(f"OMP agent role drift: {omp_roles} != {canonical_roles}")
-    omp_gk_tools: list[str] = []
-    for path in omp_files:
-        raw_text = path.read_text(encoding="utf-8")
-        fm = _parse_markdown_frontmatter(path)
-        if fm.get("name") != path.stem:
-            raise ValueError(f"OMP agent name mismatch in {path.name}: {fm.get('name')!r}")
-        if not str(fm.get("description") or "").strip():
-            raise ValueError(f"OMP agent missing description in {path.name}")
-        expected_thinking = str(canonical_by_role[path.stem][0]["effort"]).strip()
-        if fm.get("thinkingLevel") != expected_thinking:
-            raise ValueError(
-                f"OMP agent {path.name} thinkingLevel drift: "
-                f"{fm.get('thinkingLevel')!r} != {expected_thinking!r}"
-            )
-        if bool(fm.get("hooks")):
-            raise ValueError(f"Forbidden hooks key in OMP agent {path.name}")
-        for host in live_hosts:
-            if host and host in raw_text:
-                raise ValueError(f"Forbidden live endpoint reference in OMP agent {path.name}")
-        spawns = fm.get("spawns")
-        if path.stem != "tier0-grand-central" and spawns:
-            raise ValueError(f"Non-orchestrator OMP agent {path.name} must not declare spawns")
-        if path.stem == "paper-gatekeeper":
-            omp_gk_tools = _parse_tool_list(fm.get("tools"))
-            non_ro_tools = sorted(set(omp_gk_tools) - _OMP_GATEKEEPER_PURE_INSPECTION_TOOLS)
-            if not omp_gk_tools or non_ro_tools:
-                raise ValueError(
-                    "OMP paper-gatekeeper.md tools must be a non-empty pure inspection subset of "
-                    f"READ_ONLY_TOOL_NAMES: tools={omp_gk_tools} non_ro={non_ro_tools}"
-                )
+    if omp_dir.exists():
+        raise ValueError(
+            "Retired .omp/agents directory must stay absent (converged onto native pi 1.7.0)"
+        )
 
     total = len(canonical_roles)
     return {
@@ -2384,7 +2297,6 @@ def _verify_runtime_worker_parity(
         "claude_agents": f"{len(claude_roles)}/{total}",
         "codex_agents": f"{len(codex_roles)}/{total}",
         "opencode_agents": f"{len(oc_roles)}/{total}",
-        "omp_agents": f"{len(omp_roles)}/{total}",
         "generated_from_claude_source": True,
         "paper_gatekeeper_read_only_enforced": True,
         "paper_gatekeeper_enforcement": {
@@ -2404,11 +2316,6 @@ def _verify_runtime_worker_parity(
                 "**/.config/fnox/**, and **/.config/tier0/** denied + 32 local read-only MCP "
                 "tools; blocks generate_image, edit, shell, subagent, webfetch, websearch, "
                 "edgartools_*, write/off-node MCP & unknown tools) + steps=25"
-            ),
-            "omp": (
-                f"isReadOnlyAgent=true (tools={','.join(omp_gk_tools)} subset of "
-                "READ_ONLY_TOOL_NAMES, thinkingLevel=xhigh; use `just omp-review` "
-                "`--no-tools --tools read,grep,glob` for zero-MCP read-only reviews)"
             ),
             "pi": (
                 "just review-pi: pi -p --mode json --no-session --approve --exclude-tools "
@@ -2703,7 +2610,6 @@ def build_llm_harness_manifest(
             "OpenCode",
             "Antigravity",
             "Orca",
-            "oh-my-pi",
             "pi",
         ],
         "source_of_truth_hierarchy": phil_doc["source_of_truth_hierarchy"],
@@ -2789,10 +2695,6 @@ def build_llm_harness_manifest(
                 "scope": "user",
                 "repo_artifacts_banned": [".codex/hooks.json"],
             },
-            "omp": {
-                "version": "19.3.0",
-                "repo_hooks_banned": [".omp/hooks*"],
-            },
             "opencode": {
                 "version": "2.4.2",
                 "schema": "v2",
@@ -2861,10 +2763,6 @@ def build_llm_harness_manifest(
                     "default_model": "gemini-pro-orchestrator-neon",
                     "acp_command": "agy acp --stdio --sandbox --process-per-session",
                     "workflow_tool": "run_workflow",
-                },
-                "oh_my_pi": {
-                    "version": "19.3.0",
-                    "primitives": ["task", "wait", "--from-claude", "--from-codex"],
                 },
                 "opencode": {
                     "version": "2.4.2",
@@ -2997,10 +2895,6 @@ def build_llm_harness_manifest(
                     "model": "omniroute/auto/best-coding",
                     "schema": "v2",
                     "version": "2.4.2",
-                },
-                "omp": {
-                    "version": "19.3.0",
-                    "effort": "xhigh",
                 },
                 "pi": {
                     "version": "1.7.0",

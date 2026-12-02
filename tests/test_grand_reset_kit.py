@@ -2100,38 +2100,23 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         == "allow"
     )
 
-    # 3. OMP (.omp/agents/*.md) defines all 9 roles with paper-gatekeeper strictly read-only.
-    omp_agents_dir = REPO_ROOT / ".omp" / "agents"
-    omp_files = sorted(omp_agents_dir.glob("*.md"))
-    assert [p.stem for p in omp_files] == expected_roles
-    for path in omp_files:
-        fm = sync_mod._parse_markdown_frontmatter(path)
-        assert fm["name"] == path.stem
-        assert str(fm["description"]).strip()
-        assert fm["thinkingLevel"] == canonical_fm[path.stem]["effort"]
-        assert not bool(fm.get("hooks"))
-        if path.stem != "tier0-grand-central":
-            assert not fm.get("spawns")
-        if path.stem == "paper-gatekeeper":
-            tools = fm["tools"]
-            assert tools == ["read", "find", "grep", "glob", "ast_grep"]
-            assert set(tools).issubset(sync_mod._OMP_GATEKEEPER_PURE_INSPECTION_TOOLS)
+    # 3. Retired OMP (.omp/agents) must stay absent (converged onto native pi 1.7.0).
+    assert not (REPO_ROOT / ".omp" / "agents").exists()
 
-    # 4. sync_manifest emits 4-runtime 9/9 worker parity + honest enforcement breakdown.
+    # 4. sync_manifest emits 3-runtime 9/9 worker parity + honest enforcement breakdown.
     llm_doc = sync_mod.build_llm_harness_manifest(REPO_ROOT)
     parity = llm_doc["runtime_worker_parity"]
     assert parity["canonical_roles"] == expected_roles
     assert parity["claude_agents"] == "9/9"
     assert parity["codex_agents"] == "9/9"
     assert parity["opencode_agents"] == "9/9"
-    assert parity["omp_agents"] == "9/9"
+    assert "omp_agents" not in parity
     assert parity["generated_from_claude_source"] is True
     assert parity["paper_gatekeeper_read_only_enforced"] is True
     assert set(parity["paper_gatekeeper_enforcement"].keys()) == {
         "claude",
         "codex",
         "opencode",
-        "omp",
         "pi",
         "gemini",
         "antigravity",
@@ -2152,7 +2137,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
 
     # Strict Claude frontmatter bypass test: removing Bash from disallowedTools while leaving
     # the word 'Bash' in the markdown prose body MUST fail closed.
-    for rel_dir in (".claude/agents", ".codex/agents", ".omp/agents"):
+    for rel_dir in (".claude/agents", ".codex/agents"):
         shutil.copytree(REPO_ROOT / rel_dir, tmp_path / rel_dir)
     shutil.copy2(REPO_ROOT / "upstream-map.toml", tmp_path / "upstream-map.toml")
 
@@ -2166,16 +2151,11 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         sync_mod._verify_runtime_worker_parity(tmp_path, expected_roles, opencode_cfg)
     claude_gk.write_text(orig_claude_gk, encoding="utf-8")
 
-    # OMP pure-inspection allowlist test: `lsp` AND stateful `memory_edit` MUST fail closed.
-    omp_gk = tmp_path / ".omp" / "agents" / "paper-gatekeeper.md"
-    orig_omp_gk = omp_gk.read_text(encoding="utf-8")
-    for bad_tool in ("lsp", "memory_edit"):
-        omp_gk.write_text(
-            orig_omp_gk.replace("- ast_grep", f"- ast_grep\n  - {bad_tool}"),
-            encoding="utf-8",
-        )
-        with pytest.raises(ValueError, match="READ_ONLY_TOOL_NAMES"):
-            sync_mod._verify_runtime_worker_parity(tmp_path, expected_roles, opencode_cfg)
+    # Retired OMP regression guard: reintroducing .omp/agents MUST fail closed.
+    retired_omp_dir = tmp_path / ".omp" / "agents"
+    retired_omp_dir.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match=r"Retired \.omp/agents"):
+        sync_mod._verify_runtime_worker_parity(tmp_path, expected_roles, opencode_cfg)
 
 
 def test_zizmor_gates_use_pedantic_persona() -> None:

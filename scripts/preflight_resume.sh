@@ -783,18 +783,17 @@ fi
 AGY_MCP_DETAIL="${AGY_MCP_DETAIL} skills_json=${WSL_SKILLS_STATUS} fnox=${FNOX_STATUS}"
 record_gate "agy_native_mcp_config" "$AGY_MCP_OK" "$AGY_MCP_DETAIL"
 
-# 8. Global Charter SHA-256 (6/6 WSL2 across claude/codex/gemini/opencode/omp/pi; +4 Windows when /mnt/c mounted)
+# 8. Global Charter SHA-256 (5/5 WSL2 across claude/codex/gemini/opencode/pi; +4 Windows when /mnt/c mounted)
 WSL_CHARTER_FILES=(
   "${HOME}/.claude/CLAUDE.md"
   "${HOME}/.codex/AGENTS.md"
   "${HOME}/.gemini/GEMINI.md"
   "${HOME}/.config/opencode/AGENTS.md"
-  "${HOME}/.omp/agent/AGENTS.md"
   "${HOME}/.pi/agent/AGENTS.md"
 )
 CHARTER_FILES=("${WSL_CHARTER_FILES[@]}")
 CHARTER_EXPECTED_TOTAL="${#WSL_CHARTER_FILES[@]}"
-CHARTER_SCOPE="wsl2_6x6_mnt_c_unmounted"
+CHARTER_SCOPE="wsl2_5x5_mnt_c_unmounted"
 if [[ "$MNT_C_MOUNTED" == "true" && -d "$WIN_USER_HOME" ]]; then
   CHARTER_FILES+=(
     "${WIN_USER_HOME}/.claude/CLAUDE.md"
@@ -803,7 +802,7 @@ if [[ "$MNT_C_MOUNTED" == "true" && -d "$WIN_USER_HOME" ]]; then
     "${WIN_USER_HOME}/.config/opencode/AGENTS.md"
   )
   CHARTER_EXPECTED_TOTAL="${#CHARTER_FILES[@]}"
-  CHARTER_SCOPE="windows_4_plus_wsl2_6"
+  CHARTER_SCOPE="windows_4_plus_wsl2_5"
 fi
 CHARTER_MATCHES=0
 for cf in "${CHARTER_FILES[@]}"; do

@@ -2782,35 +2782,6 @@ opencode-agent role prompt *args:
         ).returncode
     )
 
-# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,grep,glob`, ADR-0033)
-[unix]
-[positional-arguments]
-[script("bash", "-euo", "pipefail")]
-omp-review prompt *args:
-    prompt="$1"
-    shift 1
-    exec omp --no-tools --tools read,grep,glob --thinking xhigh -p "$@" < <(printf '%s' "$prompt")
-
-# Run a mechanically read-only OMP review with zero MCP/extensions loaded (`--no-tools --tools read,grep,glob`, ADR-0033)
-[windows]
-[positional-arguments]
-[script("uv", "run", "--no-sync", "python")]
-omp-review prompt *args:
-    import pathlib, shutil, subprocess, sys
-    exe = shutil.which("omp.exe") or shutil.which("omp")
-    if not exe or pathlib.Path(exe).suffix.lower() in {".cmd", ".bat"}:
-        raise SystemExit(f"Refusing missing or cmd.exe shim launcher: {exe!r}")
-    prompt, *extra = sys.argv[1:]
-    raise SystemExit(
-        subprocess.run(
-            [exe, "--no-tools", "--tools", "read,grep,glob", "--thinking", "xhigh", "-p", *extra],
-            input=prompt,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        ).returncode
-    )
-
 # Run Dual-Flywheel compounding self-reflection & strategy Optuna/Inspect/DSPy/MLflow loop
 reflect *args:
     {{uv_run}} python scripts/run_compounding_reflection.py {{args}}
@@ -2948,7 +2919,7 @@ stack-submit:
     fi
     exec git-spice stack submit --fill
 
-# Run full 7-runtime read-only parallel PR review (Codex, Claude, OMP, OpenCode, Pi, Gemini, Antigravity) + reviewdog
+# Run full 6-runtime read-only parallel PR review (Codex, Claude, OpenCode, Pi, Gemini, Antigravity) + reviewdog
 [positional-arguments]
 [script("bash", "-euo", "pipefail")]
 [unix]
@@ -3017,7 +2988,6 @@ pr-review-full base="origin/main":
     }
     launch codex bash -c 'just codex-review "$1/codex.md" "$2" --ephemeral >"$1/codex.log" 2>&1' _ "$out" "$prompt"
     launch claude bash -c 'claude -p --permission-mode plan --strict-mcp-config --tools Read,Grep,Glob --add-dir "$1" --no-session-persistence -- "$2" >"$1/claude.md" 2>"$1/claude.log"' _ "$out" "$prompt"
-    launch omp bash -c 'just omp-review "$2" >"$1/omp.md" 2>"$1/omp.log"' _ "$out" "$prompt"
     launch opencode bash -c 'just opencode-agent paper-gatekeeper "$2" >"$1/opencode.md" 2>"$1/opencode.log"' _ "$out" "$prompt"
     launch pi bash -c 'just review-pi "$2" >"$1/pi.json" 2>"$1/pi.log"' _ "$out" "$prompt"
     launch gemini bash -c 'just review-gemini "$2" >"$1/gemini.md" 2>"$1/gemini.log"' _ "$out" "$prompt"

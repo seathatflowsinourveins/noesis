@@ -442,7 +442,7 @@
     },
     "fitness_bound_accepted_ratio": "40/40",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "39d2b8a208b457458d020c7a58a85cf4ef89bd2e7be32a0ec88b65e55a5c1956"
+    "corpus_sha256": "9d5590fcfb267a9d88883a30e4467b94cd6bb2fb88970325e80b4fa7666c43f4"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -866,7 +866,6 @@
         "codebase-memory-mcp",
         "xerj",
         "mcp",
-        "oh-my-pi",
         "pi"
       ],
       "rejected_overlaps": [
@@ -874,7 +873,8 @@
         "custom-mcp-launchers",
         "self-built-agent-buses",
         "cdp-tradingview-mcp",
-        "revanthpobala/pinescript-vscode-extension"
+        "revanthpobala/pinescript-vscode-extension",
+        "oh-my-pi"
       ],
       "repo_artifacts": [
         "src/tier0_sota/catalyst_research.py",
@@ -1062,15 +1062,6 @@
     ".gitignore",
     ".gitleaks.toml",
     ".mcp.json",
-    ".omp/agents/code-intel-redteam.md",
-    ".omp/agents/memory-rag-evolution.md",
-    ".omp/agents/observability-operator.md",
-    ".omp/agents/paper-farm-operator.md",
-    ".omp/agents/paper-gatekeeper.md",
-    ".omp/agents/pit-data-engineer.md",
-    ".omp/agents/quant-falsifier.md",
-    ".omp/agents/tier0-grand-central.md",
-    ".omp/agents/tv-pine-specialist.md",
     ".opencode/commands/verify-tier0.md",
     ".pi/mcp.json",
     ".pre-commit-config.yaml",

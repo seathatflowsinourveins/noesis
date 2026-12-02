@@ -7,7 +7,7 @@ set -euo pipefail
 #   2. systemd user lingering (Linger=yes)
 #   3. headless Linux orca-ide serve bound strictly to 127.0.0.1:6768 / [::1]:6768 (refusing /usr/bin/orca)
 #   4. tmux availability
-#   5. non-interactive login-shell toolchain PATH (uv, mise, just, git, fnox, tmux, claude, codex, opencode, omp, pi, agy)
+#   5. non-interactive login-shell toolchain PATH (uv, mise, just, git, fnox, tmux, claude, codex, opencode, pi, agy)
 #   6. 15/15 baseline loopback portals HTTP 200/302
 #   7. 0 live broker ports (4001/7496/8798/8796) and 0 CDP port (9223)
 #   8. 0 wildcard 0.0.0.0 / [::] TCP listeners
@@ -47,7 +47,7 @@ TARGET_USER="${NOESIS_REMOTE_USER:-${USER:-$(id -un)}}"
 NOESIS_REPO_ROOT="${NOESIS_REPO_ROOT:-/mnt/z/noesis}"
 NOESIS_ORCA_HOST_ID="${NOESIS_ORCA_HOST_ID:-}"
 FORBIDDEN_LIVE_PORTS=(4001 7496 8798 8796 9223)
-REQUIRED_TOOLS=(uv mise just git fnox tmux claude codex opencode omp pi agy)
+REQUIRED_TOOLS=(uv mise just git fnox tmux claude codex opencode pi agy)
 PORTAL_SPECS=(
   "xerj|http://127.0.0.1:9200/"
   "zensical|http://127.0.0.1:8010/"
