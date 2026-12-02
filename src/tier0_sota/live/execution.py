@@ -15,7 +15,7 @@ import time
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from concurrent import futures as concurrent_futures
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
@@ -1326,7 +1326,29 @@ def _infer_lock_tier(
 
 
 _FILL_EVENT_MAX_RETRIES = 4
+_FALLBACK_FILL_UNCONFIRMED_MAX_RETRIES = 2
+_FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD = 6
+_FALLBACK_FILL_SEEN_KEYS_LIMIT = 256
+_PENDING_UNLINKED_FILL_CACHE_LIMIT = 512
 _ORDER_REPLACEMENT_CACHE_LIMIT = 2048
+
+
+def _parse_trade_update_ts(value: Any) -> datetime | None:
+    """Parse an optional broker trade-update timestamp into UTC datetime, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
 
 
 @dataclass(frozen=True)
@@ -1343,6 +1365,29 @@ class _QueuedTradeUpdate:
     order_qty: Decimal | None
     order_filled_qty: Decimal | None
     position_qty: Decimal | None
+    execution_id: str = ""
+    event_ts: datetime | None = None
+
+
+def _fallback_fill_event_key(ev: _QueuedTradeUpdate) -> tuple[str, ...]:
+    """Stable identity key for deduplicating fallback fill reconciliation across drains."""
+    if ev.order_id:
+        if ev.event == "fill":
+            return ("terminal", ev.order_id)
+        return (
+            "partial",
+            ev.order_id,
+            ev.execution_id or str(ev.order_filled_qty if ev.order_filled_qty is not None else ""),
+        )
+    return (
+        "anon",
+        ev.symbol,
+        ev.side,
+        ev.event,
+        ev.execution_id,
+        str(ev.order_filled_qty if ev.order_filled_qty is not None else ""),
+        str(ev.position_qty if ev.position_qty is not None else ""),
+    )
 
 
 @dataclass
@@ -1364,11 +1409,19 @@ class Guard:
     # Id of the child a trade-update fill event named, handed over under the supervisor's lock:
     # the next print reads that child from the exit reserve (#75). In memory only; never journaled.
     child_fill_event_id: str | None = None
+    child_fill_event_source_id: str | None = None
+    child_fill_event_execution_id: str | None = None
+    child_fill_event_ts: datetime | None = None
+    child_fill_event_filled_qty: Decimal | None = None
+    child_fill_event_chain_depth: int = 0
+    child_fill_event_position_dropped: bool = False
     child_fill_event_terminal: bool = False
     child_fill_event_attempts: int = 0
     child_fill_event_post_qty: Decimal | None = None
     child_fill_event_post_remaining: Decimal | None = None
     child_fill_event_confirmed_chain: bool = True
+    fallback_fill_unresolved_reads: int = 0
+    seen_fallback_fill_keys: dict[tuple[str, ...], None] = field(default_factory=dict)
     observed_position_qty: Decimal | None = None
     position_grew_since_fetch: bool = False
     checked: float = 0
@@ -2519,11 +2572,28 @@ class Guard:
 
     def _clear_child_fill_event(self) -> None:
         self.child_fill_event_id = None
+        self.child_fill_event_source_id = None
+        self.child_fill_event_execution_id = None
+        self.child_fill_event_ts = None
+        self.child_fill_event_filled_qty = None
+        self.child_fill_event_chain_depth = 0
+        self.child_fill_event_position_dropped = False
         self.child_fill_event_terminal = False
         self.child_fill_event_attempts = 0
         self.child_fill_event_post_qty = None
         self.child_fill_event_post_remaining = None
         self.child_fill_event_confirmed_chain = True
+
+    def _fill_event_max_attempts(self) -> int:
+        if self.child_fill_event_confirmed_chain or self.child_fill_event_position_dropped:
+            return _FILL_EVENT_MAX_RETRIES
+        return _FALLBACK_FILL_UNCONFIRMED_MAX_RETRIES
+
+    def _record_seen_fallback_fill_key(self, key: tuple[str, ...]) -> None:
+        self.seen_fallback_fill_keys.pop(key, None)
+        self.seen_fallback_fill_keys[key] = None
+        while len(self.seen_fallback_fill_keys) > _FALLBACK_FILL_SEEN_KEYS_LIMIT:
+            self.seen_fallback_fill_keys.pop(next(iter(self.seen_fallback_fill_keys)))
 
     def _record_child_fill_event(
         self,
@@ -2533,29 +2603,142 @@ class Guard:
         confirmed_chain: bool,
         post_qty: Decimal | None,
         post_remaining: Decimal | None,
+        source_order_id: str = "",
+        execution_id: str = "",
+        event_ts: datetime | None = None,
+        order_filled_qty: Decimal | None = None,
+        chain_depth: int = 0,
     ) -> None:
         if not child_id:
             return
+        src_id = source_order_id or child_id
+        post_whole = (
+            post_qty.to_integral_value(rounding=ROUND_FLOOR) if post_qty is not None else None
+        )
+        # An unconfirmed fallback event attesting 0 whole shares must never trigger a flat shortcut
+        # or disturb any tracked fill state.
+        if not confirmed_chain and post_whole is not None and post_whole < 1:
+            return
         if self.child_fill_event_id == child_id:
-            upgraded_to_terminal = terminal and not self.child_fill_event_terminal
-            self.child_fill_event_terminal = self.child_fill_event_terminal or terminal
-            self.child_fill_event_confirmed_chain = (
-                self.child_fill_event_confirmed_chain or confirmed_chain
-            )
-            if terminal:
-                self.child_fill_event_post_remaining = Decimal("0")
-            elif post_remaining is not None and not self.child_fill_event_terminal:
-                self.child_fill_event_post_remaining = (
-                    post_remaining
-                    if self.child_fill_event_post_remaining is None
-                    else min(self.child_fill_event_post_remaining, post_remaining)
-                )
-            if post_qty is not None and (terminal or not self.child_fill_event_terminal):
-                self.child_fill_event_post_qty = post_qty
-            if upgraded_to_terminal:
+            # Rule 1: Unconfirmed fallback events must never alter or overwrite a confirmed event.
+            if self.child_fill_event_confirmed_chain and not confirmed_chain:
+                return
+            # Rule 2: A confirmed-chain event cleanly replaces any prior unconfirmed fallback event.
+            if not self.child_fill_event_confirmed_chain and confirmed_chain:
+                self.child_fill_event_id = child_id
+                self.child_fill_event_source_id = src_id
+                self.child_fill_event_execution_id = execution_id or None
+                self.child_fill_event_ts = event_ts
+                self.child_fill_event_filled_qty = order_filled_qty
+                self.child_fill_event_chain_depth = chain_depth
+                self.child_fill_event_position_dropped = False
+                self.child_fill_event_terminal = terminal
                 self.child_fill_event_attempts = 0
+                self.child_fill_event_post_qty = post_qty
+                self.child_fill_event_post_remaining = Decimal("0") if terminal else post_remaining
+                self.child_fill_event_confirmed_chain = True
+                return
+            existing_src = self.child_fill_event_source_id or self.child_fill_event_id
+            # Rule 3: Distinct source orders never overwrite each other's evidence blindly.
+            if src_id != existing_src:
+                if not confirmed_chain:
+                    if self._fill_event_needs_reconcile():
+                        return
+                else:
+                    if chain_depth < self.child_fill_event_chain_depth:
+                        return
+                    if (
+                        chain_depth == self.child_fill_event_chain_depth
+                        and event_ts is not None
+                        and self.child_fill_event_ts is not None
+                        and event_ts <= self.child_fill_event_ts
+                    ):
+                        return
+                self.child_fill_event_id = child_id
+                self.child_fill_event_source_id = src_id
+                self.child_fill_event_execution_id = execution_id or None
+                self.child_fill_event_ts = event_ts
+                self.child_fill_event_filled_qty = order_filled_qty
+                self.child_fill_event_chain_depth = chain_depth
+                self.child_fill_event_position_dropped = False
+                self.child_fill_event_terminal = terminal
+                self.child_fill_event_attempts = 0
+                self.child_fill_event_post_qty = post_qty
+                self.child_fill_event_post_remaining = Decimal("0") if terminal else post_remaining
+                self.child_fill_event_confirmed_chain = confirmed_chain
+                return
+            # Rule 4: Same source order — merge monotonically without letting replays or older
+            # events overwrite confirmed evidence or reset retry counters.
+            if self.child_fill_event_terminal:
+                if not terminal:
+                    return
+                if (
+                    self.child_fill_event_post_qty is None
+                    and post_qty is not None
+                    and (not execution_id or execution_id != self.child_fill_event_execution_id)
+                ):
+                    self.child_fill_event_post_qty = post_qty
+                return
+            if terminal:
+                self.child_fill_event_terminal = True
+                self.child_fill_event_post_remaining = Decimal("0")
+                if post_qty is not None:
+                    self.child_fill_event_post_qty = post_qty
+                if execution_id:
+                    self.child_fill_event_execution_id = execution_id
+                if event_ts is not None:
+                    self.child_fill_event_ts = event_ts
+                if order_filled_qty is not None:
+                    self.child_fill_event_filled_qty = (
+                        order_filled_qty
+                        if self.child_fill_event_filled_qty is None
+                        else max(self.child_fill_event_filled_qty, order_filled_qty)
+                    )
+                self.child_fill_event_attempts = 0
+                return
+            if (
+                order_filled_qty is not None
+                and self.child_fill_event_filled_qty is not None
+                and order_filled_qty < self.child_fill_event_filled_qty
+            ):
+                return
+            if (
+                event_ts is not None
+                and self.child_fill_event_ts is not None
+                and event_ts < self.child_fill_event_ts
+            ):
+                return
+            if execution_id and execution_id == self.child_fill_event_execution_id:
+                return
+            progressed = False
+            if order_filled_qty is not None and (
+                self.child_fill_event_filled_qty is None
+                or order_filled_qty > self.child_fill_event_filled_qty
+            ):
+                self.child_fill_event_filled_qty = order_filled_qty
+                progressed = True
+            if post_remaining is not None and (
+                self.child_fill_event_post_remaining is None
+                or post_remaining < self.child_fill_event_post_remaining
+            ):
+                self.child_fill_event_post_remaining = post_remaining
+                progressed = True
+            if post_qty is not None and (progressed or self.child_fill_event_post_qty is None):
+                self.child_fill_event_post_qty = post_qty
+            if execution_id and progressed:
+                self.child_fill_event_execution_id = execution_id
+            if event_ts is not None and (
+                self.child_fill_event_ts is None or event_ts > self.child_fill_event_ts
+            ):
+                self.child_fill_event_ts = event_ts
             return
         self.child_fill_event_id = child_id
+        self.child_fill_event_source_id = src_id
+        self.child_fill_event_execution_id = execution_id or None
+        self.child_fill_event_ts = event_ts
+        self.child_fill_event_filled_qty = order_filled_qty
+        self.child_fill_event_chain_depth = chain_depth
+        self.child_fill_event_position_dropped = False
         self.child_fill_event_terminal = terminal
         self.child_fill_event_attempts = 0
         self.child_fill_event_post_qty = post_qty
@@ -2775,7 +2958,13 @@ class Guard:
             self.fetch()
         elif (
             self._fill_event_needs_reconcile()
-            and self.child_fill_event_attempts < _FILL_EVENT_MAX_RETRIES
+            and self.child_fill_event_attempts < self._fill_event_max_attempts()
+            and (
+                self.child_fill_event_confirmed_chain
+                or self.child_fill_event_position_dropped
+                or self.fallback_fill_unresolved_reads
+                < _FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD
+            )
             and self.lane.rate_budget.try_consume(time.time(), is_exit=True)
         ):
             # The broker reported a fill of an owner's stop that leaves uncovered shares, while
@@ -2783,8 +2972,15 @@ class Guard:
             # read faults or a lagging pre-fill snapshot up to a bounded retry count from the exit
             # reserve until reconciliation accounts for it (owner ruling, #75).
             self.child_fill_event_attempts += 1
+            counted_unresolved = (
+                not self.child_fill_event_confirmed_chain
+                and not self.child_fill_event_position_dropped
+            )
+            if counted_unresolved:
+                self.fallback_fill_unresolved_reads += 1
             own_stop = self.stop
             prev_child_id = str(getattr(self.child, "id", "") or "")
+            prev_filled_qty = Decimal(self.parent.filled_qty or "0")
             self.fetch()
             if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
                 # The read ends the wait; it raises the stop to no price but the guard's own.
@@ -2792,16 +2988,38 @@ class Guard:
                 # this guard's share count) sets no exit for the rest, as on main.
                 self.stop = own_stop
             cur_child_id = str(getattr(self.child, "id", "") or "")
-            if (
+            cur_filled_qty = Decimal(self.parent.filled_qty or "0")
+            child_resolved = (
                 self.child is None
-                or Decimal(self.parent.filled_qty or "0") < 1
+                or cur_filled_qty < 1
                 or _enum_text(getattr(self.child, "status", "")) not in {"new", "accepted"}
-                or (not self.child_fill_event_confirmed_chain and cur_child_id == prev_child_id)
+            )
+            position_dropped = cur_filled_qty < prev_filled_qty
+            if position_dropped:
+                self.child_fill_event_position_dropped = True
+            if counted_unresolved and (
+                child_resolved or cur_child_id != prev_child_id or position_dropped
             ):
+                self.fallback_fill_unresolved_reads = max(
+                    0, self.fallback_fill_unresolved_reads - 1
+                )
+            if child_resolved:
+                self._clear_child_fill_event()
+            elif (
+                not self.child_fill_event_confirmed_chain
+                and self.child_fill_event_attempts >= self._fill_event_max_attempts()
+            ):
+                # Unconfirmed fallback exhausted bounded inconclusive reads; stop spending exit
+                # reserve here. If late replacement edges prove the chain, hand_out_fill_events()
+                # re-delivers the reported successor as confirmed.
                 self._clear_child_fill_event()
             elif self.child_fill_event_id == prev_child_id and cur_child_id != prev_child_id:
                 # fetch() followed replaced_by to a successor whose read still lagged working.
                 self.child_fill_event_id = cur_child_id
+                if cur_child_id == self.child_fill_event_source_id:
+                    self.child_fill_event_chain_depth = 0
+                elif self.child_fill_event_chain_depth > 0:
+                    self.child_fill_event_chain_depth -= 1
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
         self.trailing_schedule = sched_name
         profile = engine.get_session_protection_profile(session, schedule)
@@ -3086,16 +3304,32 @@ class Guard:
             and effective_whole >= 1
             and not _stop_covers_position(self.child, effective_whole)
         )
-        terminal_fill_pending = (
-            self.child_fill_event_terminal
-            and self.child_fill_event_confirmed_chain
+        post_fill_whole = (
+            self.child_fill_event_post_qty.to_integral_value(rounding=ROUND_FLOOR)
+            if self.child_fill_event_post_qty is not None
+            else effective_whole
+        )
+        confirmed_uncovered_fill_pending = (
+            self.child_fill_event_confirmed_chain
             and self._fill_event_needs_reconcile()
+            and (
+                self.child_fill_event_terminal
+                or (
+                    self.child_fill_event_post_remaining is not None
+                    and post_fill_whole > self.child_fill_event_post_remaining
+                )
+                or (
+                    self.child_fill_event_post_remaining is None
+                    and post_fill_whole >= 1
+                    and not _stop_covers_position(self.child, post_fill_whole)
+                )
+            )
         )
         broker_stop_covers_price = bool(
             native
             and child_stop_px is not None
             and not partial_stop_limit
-            and not terminal_fill_pending
+            and not confirmed_uncovered_fill_pending
             and (
                 child_stop_px >= self.stop and price <= child_stop_px
                 if long
@@ -7903,6 +8137,8 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.native_stop_crossed_price_backoff = prev.native_stop_crossed_price_backoff
     guard.last_stop_replace_mono = prev.last_stop_replace_mono
     guard.own_replace_id = guard.own_replace_id or prev.own_replace_id
+    guard.fallback_fill_unresolved_reads = int(prev.fallback_fill_unresolved_reads)
+    guard.seen_fallback_fill_keys = dict(prev.seen_fallback_fill_keys)
     if (
         guard.child is not None
         and prev.child_fill_event_id is not None
@@ -7910,6 +8146,12 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         and _enum_text(getattr(guard.child, "status", "")) in {"new", "accepted"}
     ):
         guard.child_fill_event_id = prev.child_fill_event_id
+        guard.child_fill_event_source_id = prev.child_fill_event_source_id
+        guard.child_fill_event_execution_id = prev.child_fill_event_execution_id
+        guard.child_fill_event_ts = prev.child_fill_event_ts
+        guard.child_fill_event_filled_qty = prev.child_fill_event_filled_qty
+        guard.child_fill_event_chain_depth = int(prev.child_fill_event_chain_depth)
+        guard.child_fill_event_position_dropped = bool(prev.child_fill_event_position_dropped)
         guard.child_fill_event_terminal = prev.child_fill_event_terminal
         guard.child_fill_event_attempts = prev.child_fill_event_attempts
         guard.child_fill_event_post_qty = prev.child_fill_event_post_qty
@@ -10249,6 +10491,8 @@ def run_execution(
     trade_update_events: queue.SimpleQueue[_QueuedTradeUpdate] = queue.SimpleQueue()
     # Bounded per-account order replacement edges (old_id -> new_id), lock-protected.
     order_replacements: dict[str, dict[str, str]] = {}
+    # Bounded per-account unlinked stop fill events awaiting late replacement edges, lock-protected.
+    pending_unlinked_fills: dict[str, dict[tuple[str, ...], _QueuedTradeUpdate]] = {}
     halt = threading.Event()
     update_streams: dict[str, Any] = {}
     # Coverage auditor (R12).
@@ -12480,27 +12724,61 @@ def run_execution(
                     raise RuntimeError("Broker did not confirm the requested OTO stop")
             report("ORDER_ACKNOWLEDGED")
 
-    def _record_replacement_edge(account: str, old_id: str, new_id: str) -> None:
+    def _record_replacement_edge(account: str, old_id: str, new_id: str) -> bool:
         if not old_id or not new_id or old_id == new_id:
-            return
+            return False
         acct_map = order_replacements.setdefault(account, {})
         acct_map.pop(old_id, None)
         acct_map[old_id] = new_id
         while len(acct_map) > _ORDER_REPLACEMENT_CACHE_LIMIT:
             acct_map.pop(next(iter(acct_map)))
+        return True
 
-    def _replacement_chain(account: str, start_id: str) -> set[str]:
+    def _replacement_chain(account: str, start_id: str) -> dict[str, int]:
         if not start_id:
-            return set()
+            return {}
         acct_map = order_replacements.get(account)
         if not acct_map:
-            return {start_id}
-        visited: set[str] = set()
+            return {start_id: 0}
+        visited: dict[str, int] = {}
         cur: str | None = start_id
+        depth = 0
         while cur and cur not in visited:
-            visited.add(cur)
+            visited[cur] = depth
+            depth += 1
             cur = acct_map.get(cur)
         return visited
+
+    def _remember_unlinked_fill(ev: _QueuedTradeUpdate) -> None:
+        if (
+            not ev.order_id
+            or ev.client_order_id.startswith(_HARNESS_STOP_PREFIX)
+            or (ev.order_type not in _STOP_ORDER_TYPES and not ev.replaces)
+        ):
+            return
+        acct_pending = pending_unlinked_fills.setdefault(ev.account, {})
+        key = _fallback_fill_event_key(ev)
+        acct_pending.pop(key, None)
+        acct_pending[key] = ev
+        while len(acct_pending) > _PENDING_UNLINKED_FILL_CACHE_LIMIT:
+            acct_pending.pop(next(iter(acct_pending)))
+
+    def _event_pos_abs_and_remaining(
+        ev: _QueuedTradeUpdate, long: bool
+    ) -> tuple[Decimal | None, Decimal | None]:
+        ev_pos_abs: Decimal | None = None
+        if ev.position_qty is not None:
+            same_side_or_flat = (
+                ev.position_qty >= Decimal("0") if long else ev.position_qty <= Decimal("0")
+            )
+            ev_pos_abs = abs(ev.position_qty) if same_side_or_flat else Decimal("0")
+        if ev.event == "fill":
+            post_remaining: Decimal | None = Decimal("0")
+        elif ev.order_qty is not None and ev.order_filled_qty is not None:
+            post_remaining = max(Decimal("0"), ev.order_qty - ev.order_filled_qty)
+        else:
+            post_remaining = None
+        return ev_pos_abs, post_remaining
 
     def hand_out_fill_events() -> None:
         """Link replacement chains and deliver fill events to matching guards (lock held)."""
@@ -12512,81 +12790,165 @@ def run_execution(
                 break
         if not batch:
             return
+        accounts_with_new_edges: set[str] = set()
         for ev in batch:
-            if ev.order_id and ev.replaced_by:
-                _record_replacement_edge(ev.account, ev.order_id, ev.replaced_by)
-            if ev.order_id and ev.replaces:
-                _record_replacement_edge(ev.account, ev.replaces, ev.order_id)
+            if (
+                ev.order_id
+                and ev.replaced_by
+                and _record_replacement_edge(ev.account, ev.order_id, ev.replaced_by)
+            ):
+                accounts_with_new_edges.add(ev.account)
+            if (
+                ev.order_id
+                and ev.replaces
+                and _record_replacement_edge(ev.account, ev.replaces, ev.order_id)
+            ):
+                accounts_with_new_edges.add(ev.account)
         fills = [ev for ev in batch if ev.event in ("fill", "partial_fill")]
-        if not fills:
+        if not fills and not accounts_with_new_edges:
             return
-        for guard in guards.values():
-            if guard.lifecycle_closed:
-                continue
-            acct = guard.lane.account
-            long = guard.side == "LONG"
-            entry_side = "buy" if long else "sell"
-            exit_side = "sell" if long else "buy"
-            child_id = str(getattr(guard.child, "id", "") or "")
-            chain = _replacement_chain(acct, child_id)
-            for ev in fills:
-                if ev.account and ev.account != acct:
+        matched_in_chain_indices: set[int] = set()
+        if fills:
+            for guard in guards.values():
+                if guard.lifecycle_closed:
                     continue
-                if ev.symbol and ev.symbol != guard.symbol:
-                    continue
-                ev_pos_abs: Decimal | None = None
-                if ev.position_qty is not None:
-                    same_side_or_flat = (
-                        ev.position_qty >= Decimal("0") if long else ev.position_qty <= Decimal("0")
-                    )
-                    ev_pos_abs = abs(ev.position_qty) if same_side_or_flat else Decimal("0")
-                if guard._synthetic_parent and ev.side == entry_side:
-                    cur = max(
-                        Decimal(guard.parent.filled_qty or "0"),
-                        guard.observed_position_qty or Decimal("0"),
-                    )
-                    if ev_pos_abs is not None:
-                        if ev_pos_abs > cur:
-                            guard.observed_position_qty = ev_pos_abs
-                            guard.position_grew_since_fetch = True
-                    else:
-                        guard.position_grew_since_fetch = True
-                        added = (
-                            ev.order_filled_qty
-                            if ev.order_filled_qty is not None and ev.order_filled_qty > 0
-                            else ev.order_qty
+                acct = guard.lane.account
+                long = guard.side == "LONG"
+                entry_side = "buy" if long else "sell"
+                exit_side = "sell" if long else "buy"
+                child_id = str(getattr(guard.child, "id", "") or "")
+                chain = _replacement_chain(acct, child_id)
+                for idx, ev in enumerate(fills):
+                    if ev.account and ev.account != acct:
+                        continue
+                    if ev.symbol and ev.symbol != guard.symbol:
+                        continue
+                    ev_pos_abs, post_remaining = _event_pos_abs_and_remaining(ev, long)
+                    if guard._synthetic_parent and ev.side == entry_side:
+                        cur = max(
+                            Decimal(guard.parent.filled_qty or "0"),
+                            guard.observed_position_qty or Decimal("0"),
                         )
-                        if added is not None and added > 0:
-                            guard.observed_position_qty = cur + added
-                    continue
-                in_chain = bool(child_id and ev.order_id and ev.order_id in chain)
-                fallback_stop_match = bool(
-                    not in_chain
-                    and child_id
-                    and guard._synthetic_parent
-                    and guard.child is not None
-                    and _enum_text(getattr(guard.child, "status", "")) in {"new", "accepted"}
-                    and not _is_harness_stop(guard.child)
-                    and ev.symbol == guard.symbol
-                    and ev.side == exit_side
-                    and ev.order_type in _STOP_ORDER_TYPES
-                    and not ev.client_order_id.startswith(_HARNESS_STOP_PREFIX)
-                )
-                if in_chain or fallback_stop_match:
-                    terminal = ev.event == "fill"
-                    if terminal:
-                        post_remaining: Decimal | None = Decimal("0")
-                    elif ev.order_qty is not None and ev.order_filled_qty is not None:
-                        post_remaining = max(Decimal("0"), ev.order_qty - ev.order_filled_qty)
-                    else:
-                        post_remaining = None
+                        if ev_pos_abs is not None:
+                            if ev_pos_abs > cur:
+                                guard.observed_position_qty = ev_pos_abs
+                                guard.position_grew_since_fetch = True
+                        else:
+                            guard.position_grew_since_fetch = True
+                            added = (
+                                ev.order_filled_qty
+                                if ev.order_filled_qty is not None and ev.order_filled_qty > 0
+                                else ev.order_qty
+                            )
+                            if added is not None and added > 0:
+                                guard.observed_position_qty = cur + added
+                        continue
+                    in_chain = bool(child_id and ev.order_id and ev.order_id in chain)
+                    if in_chain:
+                        matched_in_chain_indices.add(idx)
+                        guard._record_child_fill_event(
+                            child_id=child_id,
+                            terminal=ev.event == "fill",
+                            confirmed_chain=True,
+                            post_qty=ev_pos_abs,
+                            post_remaining=post_remaining,
+                            source_order_id=ev.order_id,
+                            execution_id=ev.execution_id,
+                            event_ts=ev.event_ts,
+                            order_filled_qty=ev.order_filled_qty,
+                            chain_depth=chain[ev.order_id],
+                        )
+                        continue
+                    fallback_stop_match = bool(
+                        child_id
+                        and guard._synthetic_parent
+                        and guard.child is not None
+                        and _enum_text(getattr(guard.child, "status", "")) in {"new", "accepted"}
+                        and not _is_harness_stop(guard.child)
+                        and ev.symbol == guard.symbol
+                        and ev.side == exit_side
+                        and ev.order_type in _STOP_ORDER_TYPES
+                        and not ev.client_order_id.startswith(_HARNESS_STOP_PREFIX)
+                    )
+                    if not fallback_stop_match:
+                        continue
+                    if (
+                        ev_pos_abs is not None
+                        and ev_pos_abs.to_integral_value(rounding=ROUND_FLOOR) < 1
+                    ):
+                        continue
+                    if guard._has_pending_child_fill_event() and (
+                        guard.child_fill_event_confirmed_chain
+                    ):
+                        continue
+                    fb_key = _fallback_fill_event_key(ev)
+                    if fb_key in guard.seen_fallback_fill_keys:
+                        continue
+                    if (
+                        guard.fallback_fill_unresolved_reads
+                        >= _FALLBACK_FILL_MAX_UNRESOLVED_READS_PER_GUARD
+                    ):
+                        continue
+                    guard._record_seen_fallback_fill_key(fb_key)
                     guard._record_child_fill_event(
                         child_id=child_id,
-                        terminal=terminal,
-                        confirmed_chain=in_chain,
+                        terminal=ev.event == "fill",
+                        confirmed_chain=False,
                         post_qty=ev_pos_abs,
                         post_remaining=post_remaining,
+                        source_order_id=ev.order_id,
+                        execution_id=ev.execution_id,
+                        event_ts=ev.event_ts,
+                        order_filled_qty=ev.order_filled_qty,
+                        chain_depth=-1,
                     )
+            for idx, ev in enumerate(fills):
+                if idx not in matched_in_chain_indices:
+                    _remember_unlinked_fill(ev)
+        if accounts_with_new_edges:
+            for guard in guards.values():
+                if guard.lifecycle_closed:
+                    continue
+                acct = guard.lane.account
+                if acct not in accounts_with_new_edges and "" not in accounts_with_new_edges:
+                    continue
+                if guard.child is None or _enum_text(getattr(guard.child, "status", "")) not in {
+                    "new",
+                    "accepted",
+                }:
+                    continue
+                child_id = str(getattr(guard.child, "id", "") or "")
+                if not child_id:
+                    continue
+                chain = _replacement_chain(acct, child_id)
+                long = guard.side == "LONG"
+                for pending_acct in (acct, "") if acct else ("",):
+                    acct_pending = pending_unlinked_fills.get(pending_acct)
+                    if not acct_pending:
+                        continue
+                    matched_keys: list[tuple[str, ...]] = []
+                    for key, pending_ev in acct_pending.items():
+                        if pending_ev.symbol and pending_ev.symbol != guard.symbol:
+                            continue
+                        if pending_ev.order_id and pending_ev.order_id in chain:
+                            ev_pos_abs, post_remaining = _event_pos_abs_and_remaining(
+                                pending_ev, long
+                            )
+                            guard._record_child_fill_event(
+                                child_id=child_id,
+                                terminal=pending_ev.event == "fill",
+                                confirmed_chain=True,
+                                post_qty=ev_pos_abs,
+                                post_remaining=post_remaining,
+                                source_order_id=pending_ev.order_id,
+                                execution_id=pending_ev.execution_id,
+                                event_ts=pending_ev.event_ts,
+                                order_filled_qty=pending_ev.order_filled_qty,
+                                chain_depth=chain[pending_ev.order_id],
+                            )
+                            matched_keys.append(key)
+                    for key in matched_keys:
+                        acct_pending.pop(key, None)
 
     def process(trade: Any, feed: DataFeed) -> None:
         nonlocal last_fault_log
@@ -12682,6 +13044,11 @@ def run_execution(
                 and runner._positive_decimal(getattr(order, "stop_price", None)) is not None
             ):
                 order_type = "stop"
+            raw_ts = (
+                getattr(update, "timestamp", None)
+                or getattr(order, "filled_at", None)
+                or getattr(order, "updated_at", None)
+            )
             trade_update_events.put(
                 _QueuedTradeUpdate(
                     account=account,
@@ -12696,6 +13063,8 @@ def run_execution(
                     order_qty=runner._finite_decimal(getattr(order, "qty", None)),
                     order_filled_qty=runner._finite_decimal(getattr(order, "filled_qty", None)),
                     position_qty=runner._finite_decimal(getattr(update, "position_qty", None)),
+                    execution_id=str(getattr(update, "execution_id", None) or ""),
+                    event_ts=_parse_trade_update_ts(raw_ts),
                 )
             )
 
