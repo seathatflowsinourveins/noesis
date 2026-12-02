@@ -1208,9 +1208,12 @@ def calibrate_metadata(
 ) -> tuple[CalibrationMetadata, Decimal] | None:
     """Conservative order statistics over decisions that reached +1R; at least eight of them.
 
-    Returns the parameters and the spread they assume, or None when evidence is short.
+    A winner is a decision whose own win flag is true (`reversal_hit` on a REVERSAL row,
+    else `hit_1r`) and that carries every calibration input. A known loss is never one,
+    whatever it carries. Returns the parameters and the spread they assume, or None when
+    evidence is short.
     """
-    winners = [x for x in rows if all(getattr(x, col) is not None for col in EVIDENCE)]
+    winners = [x for x in rows if x.won and all(getattr(x, c) is not None for c in EVIDENCE)]
     if len(winners) < MIN_EVENTS:
         return None
 

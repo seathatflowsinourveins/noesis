@@ -200,7 +200,8 @@ def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Pres
         assert meta.outside_hours_extended_hours == (p.session != "RTH")
         assert "min_trailing_pct" not in top.preset.model_dump()
         assert meta.min_trailing_pct == "0.0070"
-        assert (meta.winners, meta.spread_evidence) == (48, "FIT_L1")
+        # 48 synthetic decisions per situation, 32 of them with a true win flag.
+        assert (p.samples, meta.winners, meta.spread_evidence) == (48, 32, "FIT_L1")
         real = presets.model_copy(update={"source": "TABLE2"})
 
         def pick(
@@ -365,7 +366,8 @@ def test_mlflow_explicit_local_only(tmp_path: Path) -> None:
 
 def test_schedule_bucket_reads_the_daily_natr_never_the_exporters_one_minute_natr() -> None:
     assert "natr_pit" not in dq.Event.model_fields
-    rows = [r for r in synthetic_events(8) if r["session"] == "RTH" and r["direction"] == "LONG"]
+    # Twelve decisions, eight of them winners: the fewest that calibrate a preset.
+    rows = [r for r in synthetic_events(12) if r["session"] == "RTH" and r["direction"] == "LONG"]
     wide = [r | {"natr_daily_pit": 0.04} for r in rows]
     _, presets = dq.build(wide, source="TABLE2")
     assert {p.natr_bucket for p in presets.presets} == {"HIGH"}
@@ -683,3 +685,29 @@ def test_only_a_fully_eligible_cell_earns_leverage_and_a_non_finite_mean_is_refu
         assert mean is not None and mean > 0 and not cell.falsification[1].promoted
         assert cell.leverage.calibrated_multiple == "0.0000"
         assert cell.leverage.basis == "NOT_SIX_GATE_PROMOTED"
+
+
+def test_a_known_loss_never_counts_as_a_preset_winner() -> None:
+    missing = "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
+
+    def fitted(rows: list[dict[str, Any]]) -> dq.Preset:
+        (preset,) = dq.build(rows, source="TABLE2")[1].presets
+        return preset
+
+    # The reviewer's probe: sixteen losses, each carrying every calibration input.
+    base = [r for r in synthetic_events(16) if r["direction"] == "LONG" and r["session"] == "RTH"]
+    assert len(base) == 16 and all(r[col] is not None for r in base for col in dq.EVIDENCE)
+    lost = fitted([r | {"hit_1r": False} for r in base])
+    assert lost.status == missing and lost.calibration_metadata is None
+    # Seven winners among the sixteen are short of evidence; eight calibrate, and count eight.
+    assert fitted([r | {"hit_1r": i < 7} for i, r in enumerate(base)]).status == missing
+    enough = fitted([r | {"hit_1r": i < 8} for i, r in enumerate(base)])
+    assert enough.status == "CALIBRATED_SHADOW" and enough.calibration_metadata is not None
+    assert enough.calibration_metadata.winners == 8
+    # A REVERSAL row is judged on its own flag, `reversal_hit`.
+    turns = [r for r in synthetic_events(16) if r["event_kind"] == "REVERSAL"][:16]
+    assert len(turns) == 16 and len({(r["direction"], r["session"]) for r in turns}) == 1
+    assert fitted([r | {"reversal_hit": False, "hit_1r": None} for r in turns]).status == missing
+    won = fitted([r | {"reversal_hit": True, "hit_1r": None} for r in turns])
+    assert won.calibration_metadata is not None and won.calibration_metadata.winners == 16
+
