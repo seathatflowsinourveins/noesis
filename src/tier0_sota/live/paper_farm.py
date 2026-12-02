@@ -19,7 +19,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
@@ -4761,6 +4761,10 @@ def resolve_lane_entry_plan(
 
 LIVE_ORDER_LIMIT_OF_RECORD = 200
 LIVE_ENTRY_REPEG_SECS = 3.0
+_ACCEPTED_LIQUIDATION_STATUSES = frozenset(
+    {"new", "accepted", "pending_new", "partially_filled", "filled"}
+)
+_PROBE_ASSET_TTL_SECS = 900
 
 
 class LaneRateDeferred(OSError):
@@ -4771,21 +4775,60 @@ class ProbeRateDeferred(LaneRateDeferred):
     """Standalone read was not admitted by the shared tv_probes producer."""
 
 
-def _admit_live_probe(manifest_dir: Path) -> None:
-    """Commit one SDK admission before dispatch; serialize concurrent CLI processes."""
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(manifest_dir / "live_tv_probe_budget.sqlite3")) as db, db:
+def _probe_ledger_path(manifest_dir: Path) -> Path:
+    path = manifest_dir / "live_tv_probe_budget.sqlite3"
+    if not path.exists():
+        # Publish an initialized database without replacing a concurrent creator's budget.
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=manifest_dir, delete_on_close=False) as tmp:
+            tmp.close()  # SQLite must be able to reopen this name on Windows too.
+            with closing(sqlite3.connect(tmp.name)) as fresh:
+                fresh.execute("CREATE TABLE admissions (tick_ns INTEGER NOT NULL)")
+            with suppress(FileExistsError):  # Another probe may have published first.
+                os.link(tmp.name, path)
+    return path
+
+
+def _admit_live_probe(path: Path, symbol: str | None) -> bool | None:
+    """Return cached tradability or commit one admission before the SDK call."""
+    truncated = path.stat().st_size == 0
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS admissions (tick_ns INTEGER NOT NULL)")
         now = monotonic_ns()
+        limit = eng.LIVE_KEY_RPM_SHARES["tv_probes"]
+        if (
+            truncated
+            and not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='admissions'"
+            ).fetchone()
+        ):
+            # Unknown prior usage. Commit a full window of holds, once, under the write lock.
+            db.execute("CREATE TABLE admissions (tick_ns INTEGER NOT NULL)")
+            db.executemany("INSERT INTO admissions VALUES (?)", [(now,)] * limit)
+        if symbol is not None:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS probe_asset_cache (symbol TEXT PRIMARY KEY, "
+                "tradable INTEGER NOT NULL CHECK(tradable IN (0,1)), "
+                "cached_at_utc REAL NOT NULL)"
+            )
+            utc = time.time()
+            db.execute(
+                "DELETE FROM probe_asset_cache WHERE cached_at_utc<=? OR cached_at_utc>?",
+                (utc - _PROBE_ASSET_TTL_SECS, utc),
+            )
+            cached = db.execute(
+                "SELECT tradable FROM probe_asset_cache WHERE symbol=?", (symbol,)
+            ).fetchone()
+            if cached is not None:
+                return bool(cached[0])
         # Monotonic clocks agree across processes. After a reboot, conservatively
         # retain future stamps for one more window rather than granting fresh capacity.
         db.execute("UPDATE admissions SET tick_ns=? WHERE tick_ns>?", (now, now))
         db.execute("DELETE FROM admissions WHERE tick_ns<=?", (now - 60_000_000_000,))
         used = db.execute("SELECT count(*) FROM admissions").fetchone()[0]
-        if used < eng.LIVE_KEY_RPM_SHARES["tv_probes"]:
+        if used < limit:
             db.execute("INSERT INTO admissions VALUES (?)", (now,))
-            return
+            return None
     raise ProbeRateDeferred("DEFERRED_LIVE_TV_PROBE_BUDGET")
 
 
@@ -4816,9 +4859,26 @@ class _LiveTradingReads:
 
             def probe_read(*args: Any, **kwargs: Any) -> Any:
                 try:
-                    _admit_live_probe(directory)
+                    path = _probe_ledger_path(directory)
+                    symbol = str(args[0]) if name == "get_asset" else None
+                    cached = _admit_live_probe(path, symbol)
+                    if cached is not None:
+                        return SimpleNamespace(tradable=cached)
+                    if symbol is not None:
+                        asset = method(*args, **kwargs)
+                        if not isinstance(getattr(asset, "tradable", None), bool):
+                            raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED")
+                        with closing(sqlite3.connect(path)) as db, db:
+                            db.execute(
+                                "INSERT OR REPLACE INTO probe_asset_cache "
+                                "(symbol, tradable, cached_at_utc) VALUES (?, ?, ?)",
+                                (symbol, asset.tradable, time.time()),
+                            )
+                        return asset
                 except ProbeRateDeferred:
                     raise
+                except APIError as exc:
+                    raise ProbeRateDeferred("LIVE_TV_PROBE_ASSET_UNVERIFIED") from exc
                 except (sqlite3.Error, OSError) as exc:
                     raise ProbeRateDeferred("LIVE_TV_PROBE_LEDGER_UNAVAILABLE") from exc
                 return method(*args, **kwargs)
@@ -5591,11 +5651,11 @@ class AlpacaPaperLane:
                 http = field_of(item, "status")
                 body = field_of(item, "body")
                 raw = field_of(body, "status")
-                status = str(getattr(raw, "value", raw) or "unknown").strip().lower()
+                status = str(getattr(raw, "value", raw) or "").strip().lower() or "unknown"
                 if (
                     not isinstance(http, int)
                     or not 200 <= http < 300
-                    or status in {"unknown", "rejected", "canceled", "expired", "suspended"}
+                    or status not in _ACCEPTED_LIQUIDATION_STATUSES
                 ):
                     symbol = field_of(item, "symbol") or field_of(body, "symbol") or "?"
                     failures.append(f"{symbol}:status={status} http={http}")

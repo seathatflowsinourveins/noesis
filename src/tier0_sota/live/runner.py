@@ -1936,7 +1936,9 @@ def _live_self_check_report(manifest_dir: Path, *, shared_dir: Path) -> dict[str
         raise RuntimeError("Live self-check could not read the open orders")
     # Sessions follow the broker clock when the host clock is off, as in the supervisor (R2).
     skew = execution._measure_broker_clock_skew(broker)
-    skewed = skew is not None and abs(skew) > execution.CLOCK_SKEW_MAX_SECS
+    if skew is None:
+        raise ProbeRateDeferred("LIVE_TV_PROBE_CLOCK_UNVERIFIED")
+    skewed = abs(skew) > execution.CLOCK_SKEW_MAX_SECS
     now = datetime.now(UTC)
     session = engine.classify_us_equity_session_et(
         time.time_ns() + (int(skew * 1_000_000_000) if skew is not None and skewed else 0)

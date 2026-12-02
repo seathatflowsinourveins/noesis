@@ -384,10 +384,7 @@ def _extract_live_rate_budget_utilization(
         ((exec_doc or {}).get("generated_at_utc"), exec_m),
         ((cov_doc or {}).get("generated_at_utc"), cov_m),
     )
-    used_rpm_60s = _safe_nonneg_int(selected.get("used_rpm_60s"))
-    util_pct = _to_float(selected.get("utilization_pct"))
-    if used_rpm_60s is not None:
-        util_pct = round((used_rpm_60s / max_rpm) * 100.0, 2)
+    used_rpm_60s, util_pct = engine.live_reporting_usage(selected, max_rpm)
 
     hdrs = {str(k).lower(): v for k, v in (broker_ratelimit_headers or {}).items()}
     broker_limit = _safe_nonneg_int(

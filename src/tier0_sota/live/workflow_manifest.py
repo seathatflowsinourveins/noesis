@@ -833,8 +833,7 @@ def _extract_account_utilization(
             ((exec_doc or {}).get("generated_at_utc"), exec_m),
             ((cov_doc or {}).get("generated_at_utc"), cov_m),
         )
-        used_rpm = _opt_int(selected.get("used_rpm_60s"))
-        util_pct = _opt_float(selected.get("utilization_pct"))
+        used_rpm, util_pct = eng.live_reporting_usage(selected, max_rpm)
     else:
         used_rpm = _opt_int(exec_m.get("used_rpm_60s"))
         if used_rpm is None:
@@ -853,7 +852,7 @@ def _extract_account_utilization(
         if degraded_reasons is not None:
             degraded_reasons.append(corrupt_reason)
         util_pct = 0.0
-    if (environment == "LIVE" or util_pct is None) and used_rpm is not None and max_rpm > 0:
+    if util_pct is None and used_rpm is not None and max_rpm > 0:
         util_pct = round((used_rpm / float(max_rpm)) * 100.0, 2)
 
     raw_broker_limit = _coalesce_int(

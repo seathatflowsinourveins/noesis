@@ -2520,8 +2520,9 @@ def test_tier3_f3_f6_overnight_synthetic_coverage_reconciled_by_mcp_tool() -> No
 
 def test_tier3_f3_f6_mcp_live_tier_status_synthetic_precedence_over_stale_observer() -> None:
     data_root = Path(os.environ["TIER0_DATA_ROOT"])
-    now_utc = datetime.now(UTC).replace(second=0, microsecond=0)
-    _build_synthetic_ecosystem_root(data_root, now_utc=now_utc)
+    now_utc = datetime.now(UTC).replace(microsecond=0)
+    # The synthetic TV bar must close on a whole minute; the observations below must not.
+    _build_synthetic_ecosystem_root(data_root, now_utc=now_utc.replace(second=0))
     obs_path = data_root / "manifests" / "live_account_tier1_telemetry_manifest.json"
     obs_doc = json.loads(obs_path.read_text("utf-8"))
     obs_doc["generated_at_utc"] = (now_utc - timedelta(seconds=30)).isoformat()

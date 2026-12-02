@@ -196,6 +196,29 @@ def live_reporting_budget(
     return maximum, reserve, maximum - reserve, selected
 
 
+def live_reporting_usage(
+    selected: Mapping[str, Any], max_rpm: int
+) -> tuple[int | None, float | None]:
+    """A measured count takes precedence; an optional percentage is never required."""
+
+    def nonnegative(key: str) -> float | None:
+        raw = selected.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = float(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return value if math.isfinite(value) and value >= 0 else None
+
+    used = nonnegative("used_rpm_60s")
+    if used is not None and used.is_integer() and max_rpm > 0:
+        pct = used / max_rpm * 100
+        if math.isfinite(pct):
+            return int(used), round(pct, 2)
+    return None, nonnegative("utilization_pct")
+
+
 # Tiers 1-2 on the single tiered LIVE venue. AUTONOMOUS_ENTRY (tier 3) is never a standing
 # grant: it needs the owner opt-in and a per-leg paper-merit record on every call.
 LIVE_VENUE_INTENT_GRANTS: Mapping[str, frozenset[str]] = MappingProxyType(

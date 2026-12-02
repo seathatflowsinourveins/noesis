@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 from alpaca.data.enums import DataFeed
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+from alpaca.trading.enums import OrderClass, OrderSide, OrderStatus, TimeInForce
 from alpaca.trading.requests import LimitOrderRequest, StopLossRequest
 from requests import Request, Response, Session
 from tests.alpaca_sim import FaultInjectingAlpacaSim
@@ -1767,6 +1767,7 @@ def test_seven_standalone_probes_share_five_admissions(tmp_path: pathlib.Path) -
         patch.object(pf, "resolve_alpaca_live_env_creds", return_value=("offline", "offline")),
         patch.object(pf, "build_alpaca_live_clients", return_value=clients),
         patch.object(pf, "monotonic_ns", return_value=0) as tick,
+        patch.object(pf.time, "time", return_value=time.time()) as wall,
     ):
 
         def probe() -> dict[str, Any]:
@@ -1784,7 +1785,53 @@ def test_seven_standalone_probes_share_five_admissions(tmp_path: pathlib.Path) -
         tick.return_value = 59_999_999_999
         assert probe()["status"] == "DEFERRED" and len(sim.calls()) == 165
         tick.return_value += 1
-        assert probe()["status"] == "DEFERRED" and len(sim.calls()) == 170
+        wall.return_value += 60
+        report = probe()
+        assert report["start_blockers"] == [] and report["positions_count"] == 2
+        assert {r["symbol"] for r in report["coverage"]["share_protection_table"]} == {
+            "AMD",
+            "NVDA",
+        }
+        assert [c.name for c in sim.calls()[165:]] == [
+            "get_account",
+            *_PAIR,
+            "get_clock",
+            "get_asset",
+        ]
+        assert [c.path.rsplit("/", 1)[-1] for c in sim.calls("get_asset")] == ["AMD", "NVDA"]
+        # At AMD's TTL boundary its tradability must be re-read. NVDA is still fresh.
+        tick.return_value = 900_000_000_000
+        wall.return_value += 840
+        sim.set_asset("AMD", tradable=False)
+        refreshed = probe()
+        assert next(p for p in refreshed["positions"] if p["symbol"] == "AMD")["eligible"] is False
+        assert [c.path.rsplit("/", 1)[-1] for c in sim.calls("get_asset")] == ["AMD", "NVDA", "AMD"]
+
+
+def test_truncated_live_probe_ledger_holds_one_window(tmp_path: pathlib.Path) -> None:
+    from tier0_sota.live import runner
+
+    sim = _live_sim(session="RTH")
+    sim.open_position("AMD", 1, 100)
+    live = tmp_path / "live"
+    live.mkdir()
+    ledger = live / "live_tv_probe_budget.sqlite3"
+    ledger.touch()
+    farm, _ = _live_farm(live, sim)
+    with (
+        patch.object(runner, "verify_live_environment", return_value=False),
+        patch.object(runner, "build_live_venue_coordinator", return_value=farm),
+        patch.object(pf, "monotonic_ns", return_value=0) as tick,
+    ):
+        for now in (0, 59_999_999_999):
+            tick.return_value = now
+            report = runner.run_live_self_check(live, shared_dir=tmp_path / "shared")
+            assert report["start_blockers"] == ["DEFERRED_LIVE_TV_PROBE_BUDGET"]
+            assert not sim.calls() and ledger.stat().st_size > 0
+        tick.return_value += 1
+        report = runner.run_live_self_check(live, shared_dir=tmp_path / "shared")
+        assert report["positions_count"] == 1 and report["start_blockers"] == []
+        assert [c.name for c in sim.calls()] == ["get_account", *_PAIR, "get_clock", "get_asset"]
 
 
 def test_published_replay_accounting(tmp_path: pathlib.Path) -> None:
@@ -1805,8 +1852,20 @@ def test_published_replay_accounting(tmp_path: pathlib.Path) -> None:
     assert len(sim.calls()) == len(lane.rate_budget._timestamps)
 
 
-@pytest.mark.parametrize("percent", [50.0, None])
-def test_historical_coverage_does_not_set_live_budget(percent: float | None) -> None:
+@pytest.mark.parametrize(
+    ("used", "percent", "expected"),
+    [
+        (32, "N/A", (32, 20.0)),
+        (None, "NaN", (None, None)),
+        (None, "Inf", (None, None)),
+        (None, "50.0", (None, 50.0)),
+        (None, None, (None, None)),
+        (-1, "-2", (None, None)),
+    ],
+)
+def test_historical_coverage_does_not_set_live_budget(
+    used: int | None, percent: str | None, expected: tuple[int | None, float | None]
+) -> None:
     from scripts.refresh_live_tier1_telemetry import _extract_live_rate_budget_utilization
 
     from tier0_sota.live.workflow_manifest import _extract_account_utilization
@@ -1828,6 +1887,7 @@ def test_historical_coverage_does_not_set_live_budget(percent: float | None) -> 
         "rate_budget_live_rpm": {
             "per_account": {
                 "ALPACA_LIVE1": {
+                    "used_rpm_60s": used,
                     "utilization_pct": percent,
                     "max_rpm": 160,
                     "exit_reserve_rpm": 67,
@@ -1856,8 +1916,9 @@ def test_historical_coverage_does_not_set_live_budget(percent: float | None) -> 
         exec_doc=current,
     )
     assert (util.max_rpm, util.exit_reserve_rpm, util.entry_modify_rpm_budget) == (160, 67, 93)
-    assert tel["used_rpm_60s"] is util.used_rpm_60s is None
-    assert tel["utilization_pct"] == util.utilization_pct == percent
+    assert (tel["used_rpm_60s"], tel["utilization_pct"]) == expected
+    assert (util.used_rpm_60s, util.utilization_pct) == expected
+    json.dumps(tel, allow_nan=False)
 
 
 @pytest.mark.parametrize("reject", [True, False])
@@ -1885,16 +1946,28 @@ def test_k4_bulk_names_every_failure(tmp_path: pathlib.Path) -> None:
     sim = _live_sim(session="RTH")
     _, lane = _live_farm(tmp_path, sim)
     ok = [
-        {"symbol": s, "status": 200, "body": {"status": s}} for s in ("NEW", "ACCEPTED", "FILLED")
-    ]
-    bad = [
         {"symbol": s, "status": 200, "body": {"status": s}}
-        for s in ("Canceled", "EXPIRED", "suspended")
+        for s in ("NEW", "ACCEPTED", "PENDING_NEW", "PARTIALLY_FILLED", "FILLED")
+    ]
+    bad: list[dict[str, Any]] = [
+        {"symbol": s, "status": 200, "body": {"status": s}}
+        for s in ("Canceled", "EXPIRED", "suspended", "future_status")
     ]
     bad.append({"symbol": "XYZ", "status": 403, "body": {"message": "not permitted"}})
+    bad.extend(
+        {"symbol": s.name, "status": 200, "body": SimpleNamespace(status=s)}
+        for s in (OrderStatus.DONE_FOR_DAY, OrderStatus.CALCULATED, OrderStatus.STOPPED)
+    )
+    bad.extend(
+        {"symbol": sym, "status": 200, "body": body}
+        for sym, body in (("MISSING", {}), ("NULL", {"status": None}), ("EMPTY", {"status": " "}))
+    )
     with patch.object(sim, "close_all_positions", side_effect=[ok, ok + bad]):
         assert lane.broker_flatten()[1] == ok
         with pytest.raises(RuntimeError) as caught:
             lane.broker_flatten()
+    assert "reconcile protection" in str(caught.value)
     for row in bad:
-        assert f"{row['symbol']}:status=" in str(caught.value)
+        symbol = row["symbol"]
+        status = "unknown" if symbol in {"MISSING", "NULL", "EMPTY", "XYZ"} else symbol.lower()
+        assert f"{symbol}:status={status} http={row['status']}" in str(caught.value)
