@@ -105,7 +105,8 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
     assert "Environment=ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" in text
     assert "20-browser-provider.conf" in text
     assert "Environment=DISPLAY=" in text
-    assert "${TARGET_HOME}/orca/workspaces" in text
+    assert "${TARGET_HOME}/workspaces" in text
+    assert "TIER0_WORKSPACES_DIR" in text
     assert "--worktree-base-path" in text
     assert (
         'ORCA_AGENT_PERMISSION_DEFAULT="${NOESIS_ORCA_AGENT_PERMISSION_DEFAULT:-full-access}"'
@@ -169,7 +170,8 @@ def test_wsl_remote_host_setup_script_contracts_and_pin() -> None:
         assert EXPECTED_ORCA_DESKTOP_DEB_SHA256 in dry.stdout
         assert "05-orca-profile.conf" in dry.stdout
         assert "20-browser-provider.conf" in dry.stdout
-        assert "/orca/workspaces" in dry.stdout
+        assert "/workspaces" in dry.stdout
+        assert "/orca/workspaces" not in dry.stdout
         assert "agentPermissionDefault=full-access" in dry.stdout
         assert "mise/shims" in dry.stdout
         assert "127.0.0.1" in dry.stdout
@@ -263,7 +265,8 @@ def test_noesis_remote_doctor_readonly_checks_and_zero_hardcoded_home() -> None:
         "full-access",
         "20-browser-provider.conf",
         "/opt/Orca/orca-ide",
-        "/orca/workspaces",
+        "${HOME}/workspaces",
+        "TIER0_WORKSPACES_DIR",
         "ORCA_USER_DATA_PATH",
         "public_bind_safe",
     ):
@@ -315,7 +318,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         ".local/npm-global/bin",
         ".local/opt/orca-server/bin",
         ".config/orca/profiles/local-default",
-        "orca/workspaces",
+        "workspaces",
     ):
         (fake_home / rel).mkdir(parents=True, exist_ok=True)
 
@@ -332,7 +335,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
         encoding="utf-8",
     )
 
-    ws_root = (fake_home / "orca" / "workspaces").as_posix()
+    ws_root = (fake_home / "workspaces").as_posix()
     setups_payload = json.dumps(
         {"ok": True, "result": {"setups": [{"path": "/mnt/z/noesis", "worktreeBasePath": ws_root}]}}
     )
@@ -389,6 +392,7 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
         )
         env.pop("NOESIS_WORKSPACES_ROOT", None)
+        env.pop("TIER0_WORKSPACES_DIR", None)
         proc = subprocess.run(
             [bash, str(DOCTOR_SH), "--json"],
             env=env,
@@ -453,8 +457,9 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
 def test_item57_adr_runbook_and_manifest_convergence() -> None:
     """ADR-0033/0034, runbook, orca.yaml, and LLM manifest converge on Item #57 invariants."""
     adr33 = (REPO_ROOT / "docs" / "adr" / "ADR-0033.md").read_text(encoding="utf-8")
-    for token in ("15.86x", "180.57 ms", "2,863.83 ms", "$HOME/orca/workspaces", "1.4.285"):
+    for token in ("15.86x", "180.57 ms", "2,863.83 ms", "$HOME/workspaces", "1.4.285"):
         assert token in adr33, f"ADR-0033 missing {token!r}"
+    assert "orca/workspaces" not in adr33
     assert ".ts.net" not in adr33
 
     adr34 = (REPO_ROOT / "docs" / "adr" / "ADR-0034.md").read_text(encoding="utf-8")
@@ -469,6 +474,7 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
         "mac-sota-ecosystem#24",
     ):
         assert token in adr34, f"ADR-0034 missing {token!r}"
+    assert "orca/workspaces" not in adr34
     assert ".ts.net" not in adr34
 
     runbook = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
@@ -476,16 +482,17 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
         EXPECTED_ORCA_VERSION,
         "--mobile --relay",
         "agentPermissionDefault=full-access",
-        "$HOME/orca/workspaces",
+        "$HOME/workspaces",
         "ADOPT_NATIVE_OMP",
         "mac-sota-ecosystem#24",
     ):
         assert token in runbook, f"AGENT_HARNESS_RUNBOOK missing {token!r}"
+    assert "orca/workspaces" not in runbook
     assert ".ts.net" not in runbook
 
     manifest = json.loads((REPO_ROOT / "LLM_HARNESS_MANIFEST.json").read_text(encoding="utf-8"))
     practice = manifest["orca_practice"]
-    assert practice["wsl_workspaces_dir"] == "~/orca/workspaces"
+    assert practice["wsl_workspaces_dir"] == "~/workspaces"
     assert practice["agent_permission_default"] == "full-access"
     assert practice["wsl_orca_serve_profile"] == "~/.config/orca"
     assert practice["wsl_orca_gui_retired"] is True

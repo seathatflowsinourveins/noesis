@@ -9,7 +9,7 @@ set -euo pipefail
 # configures user-systemd `orca-ide serve` on 127.0.0.1:6768 with pinned
 # ORCA_USER_DATA_PATH ($HOME/.config/orca via 05-orca-profile.conf), cgroup v2 memory
 # limits (16G), 20-browser-provider.conf (DISPLAY=:0), native Linux ext4
-# $HOME/orca/workspaces worktreeBasePath (ADR-0033; legacy /mnt/z/workspaces
+# $HOME/workspaces worktreeBasePath (ADR-0033; legacy /mnt/z/workspaces
 # drainable), owner-approved agentPermissionDefault=full-access WSL unattended-worker
 # posture, and canonical PATH order
 # ($HOME/.local/share/mise/shims -> $HOME/.local/bin -> $HOME/.local/npm-global/bin).
@@ -47,7 +47,7 @@ Idempotently configures Noesis WSL2 for Tailscale-proxied SSH (127.0.0.1:2222)
 and headless Linux Orca Server (127.0.0.1:6768, stablyai/orca v1.4.285) with
 pinned ORCA_USER_DATA_PATH ($HOME/.config/orca), pinned Electron browser provider
 (orca-ide_1.4.285_amd64.deb + xvfb + DISPLAY=:0), native Linux ext4
-$HOME/orca/workspaces worktreeBasePath (ADR-0033), and owner-approved
+$HOME/workspaces worktreeBasePath (ADR-0033), and owner-approved
 agentPermissionDefault=full-access WSL unattended-worker posture (ADR-0034).
 EOF
 }
@@ -132,7 +132,7 @@ ORCA_SYMLINK="${TARGET_HOME}/.local/bin/orca-ide"
 ORCA_SERVE_PROFILE="${TARGET_HOME}/.config/orca"
 ORCA_PAIR_CMD="ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE} ${ORCA_SYMLINK} pair"
 # Native Linux ext4 worktreeBasePath on Disk-Z VHDX (ADR-0033; 15.86x faster git status vs /mnt/z 9p).
-WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TARGET_HOME}/orca/workspaces}"
+WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-${TARGET_HOME}/workspaces}}"
 CANONICAL_PATH_PREFIX="${TARGET_HOME}/.local/share/mise/shims:${TARGET_HOME}/.local/bin:${TARGET_HOME}/.local/npm-global/bin"
 SSH_DROPIN="/etc/ssh/sshd_config.d/99-noesis-tailnet.conf"
 SSH_DIR="${TARGET_HOME}/.ssh"

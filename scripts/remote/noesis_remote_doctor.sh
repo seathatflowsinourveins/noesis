@@ -12,7 +12,7 @@ set -euo pipefail
 #   7. 0 live broker ports (4001/7496/8798/8796) and 0 CDP port (9223)
 #   8. 0 wildcard 0.0.0.0 / [::] TCP listeners
 #   9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
-#  10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/orca/workspaces, read-only profile-state.db?mode=ro; legacy /mnt/z/workspaces drainable)
+#  10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, read-only profile-state.db?mode=ro; legacy /mnt/z/workspaces drainable)
 #  11. Orca agent permission posture (accepts owner-approved full-access/auto/ask; fails closed on missing config or unsafe public bind) + canonical login-shell PATH order (mise/shims -> .local/bin -> .local/npm-global/bin)
 #
 # Strictly read-only: mutates nothing, prints zero secrets or private keys.
@@ -214,7 +214,7 @@ fi
 ORCA_SERVE_PROFILE="${HOME}/.config/orca"
 ORCA_PROFILE_DB="${ORCA_SERVE_PROFILE}/profiles/local-default/profile-state.db"
 ORCA_BROWSER_DROPIN="${HOME}/.config/systemd/user/orca-serve.service.d/20-browser-provider.conf"
-EXPECTED_WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${HOME}/orca/workspaces}"
+EXPECTED_WORKSPACES_ROOT="${NOESIS_WORKSPACES_ROOT:-${TIER0_WORKSPACES_DIR:-${HOME}/workspaces}}"
 
 # 9. Orca headless browser readiness (browser.headless.v1, degradations null/empty, /opt/Orca/orca-ide, 20-browser-provider.conf)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
@@ -257,7 +257,7 @@ else
   record_check "orca_headless_browser_ready" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/orca/workspaces, read-only profile-state.db?mode=ro)
+# 10. Orca native Linux ext4 worktreeBasePath + workspaceDir ($HOME/workspaces, read-only profile-state.db?mode=ro)
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
   ORCA_SETUPS_RAW="$(ORCA_USER_DATA_PATH="${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --json 2>/dev/null || true)"
   ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$EXPECTED_WORKSPACES_ROOT" <<'PY'

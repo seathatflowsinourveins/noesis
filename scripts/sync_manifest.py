@@ -2711,7 +2711,7 @@ def build_llm_harness_manifest(
         "orca_practice": {
             "config_file": "orca.yaml",
             "workspaces_dir": "Z:\\workspaces",
-            "wsl_workspaces_dir": "~/orca/workspaces",
+            "wsl_workspaces_dir": "~/workspaces",
             "wsl_legacy_workspaces_dir": "/mnt/z/workspaces",
             "wsl_ext4_vhdx_path": "Z:\\WSL\\Noesis-SOTA\\ext4.vhdx",
             "wsl_orca_serve_endpoint": "127.0.0.1:6768",
@@ -2731,8 +2731,7 @@ def build_llm_harness_manifest(
             "browser_capability": "browser.headless.v1",
             "agent_permission_default": "full-access",
             "worktree_base_path_command": (
-                "orca project setup-update --setup <setup-id> --worktree-base-path "
-                "$HOME/orca/workspaces"
+                "orca project setup-update --setup <setup-id> --worktree-base-path $HOME/workspaces"
             ),
             "setup_agent_startup_policy": orca_cfg["setup_agent_startup_policy"],
             "setup_script": orca_cfg["setup_script"],
@@ -2886,7 +2885,7 @@ def build_llm_harness_manifest(
                 "orca_orchestration": "127.0.0.1:6768",
                 "claude_main_lead": "/mnt/z/noesis (main)",
             },
-            "worktree_base_path": "~/orca/workspaces",
+            "worktree_base_path": "~/workspaces",
             "lanes": {
                 "sim-backtest": {
                     "command": ".claude/commands/lane-sim.md",
