@@ -289,11 +289,30 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
     init_hash = hashlib.sha256(init_payload.encode("utf-8")).hexdigest()
     con = sqlite3.connect(db_path)
     try:
-        con.execute("CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute("PRAGMA user_version = 3")
+        con.execute(
+            "CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+        )
         con.execute(
             "CREATE TABLE profile_state_documents ("
-            "domain TEXT PRIMARY KEY, payload TEXT NOT NULL, domain_version INTEGER NOT NULL, "
-            "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+            "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+        )
+        con.execute(
+            "CREATE TABLE profile_state_automation_runs_meta ("
+            "domain TEXT PRIMARY KEY NOT NULL, presence TEXT NOT NULL, "
+            "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+            "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+        )
+        con.execute(
+            "CREATE TABLE profile_state_automation_runs ("
+            "run_id TEXT PRIMARY KEY NOT NULL, ordinal INTEGER NOT NULL, "
+            "payload TEXT NOT NULL, content_hash TEXT NOT NULL, "
+            "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+        )
+        con.execute(
+            "INSERT INTO profile_state_meta (key, value) VALUES ('profile_id', 'local-default')"
         )
         con.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '10')")
         con.execute(
@@ -499,6 +518,143 @@ def test_wsl_setup_converges_settings_workspace_dir_and_guards_running_orca(
         check=False,
     )
     assert active_res.returncode == 0
+
+    # 6. [R3 P1-4] Offline SQLite writer rejects incompatible schemas (missing content_hash,
+    # 2-column settings table, missing profile_id) fail-closed (exit 2) without mutating the DB,
+    # BOTH when workspaceDir is stale AND when workspaceDir already matches target_ws.
+    fake_systemctl.write_text("#!/usr/bin/env bash\nexit 3\n", encoding="utf-8")
+    if lock_path.exists():
+        lock_path.unlink()
+
+    def _build_missing_content_hash_db(path: Path, ws_val: str) -> None:
+        if path.exists():
+            path.unlink()
+        raw_p = json.dumps(
+            {"workspaceDir": ws_val, "agentPermissionDefault": "full-access"},
+            separators=(",", ":"),
+        )
+        con_bad = sqlite3.connect(path)
+        try:
+            con_bad.execute("PRAGMA user_version = 3")
+            con_bad.execute(
+                "CREATE TABLE profile_state_meta "
+                "(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+            )
+            con_bad.execute(
+                "CREATE TABLE profile_state_documents ("
+                "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL)"
+            )
+            con_bad.execute(
+                "INSERT INTO profile_state_meta (key, value) VALUES ('profile_id', 'local-default')"
+            )
+            con_bad.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '2')")
+            con_bad.execute(
+                "INSERT INTO profile_state_documents "
+                "(domain, payload, domain_version, revision, updated_at) "
+                "VALUES ('settings', ?, 1, 2, 1700000000000)",
+                (raw_p,),
+            )
+            con_bad.commit()
+        finally:
+            con_bad.close()
+
+    def _build_two_col_db(path: Path, ws_val: str) -> None:
+        if path.exists():
+            path.unlink()
+        raw_p = json.dumps(
+            {"workspaceDir": ws_val, "agentPermissionDefault": "full-access"},
+            separators=(",", ":"),
+        )
+        con_bad = sqlite3.connect(path)
+        try:
+            con_bad.execute(
+                "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT)"
+            )
+            con_bad.execute(
+                "INSERT INTO profile_state_documents (domain, payload) VALUES ('settings', ?)",
+                (raw_p,),
+            )
+            con_bad.commit()
+        finally:
+            con_bad.close()
+
+    def _build_missing_profile_id_db(path: Path, ws_val: str) -> None:
+        if path.exists():
+            path.unlink()
+        raw_p = json.dumps(
+            {"workspaceDir": ws_val, "agentPermissionDefault": "full-access"},
+            separators=(",", ":"),
+        )
+        digest = hashlib.sha256(raw_p.encode("utf-8")).hexdigest()
+        con_bad = sqlite3.connect(path)
+        try:
+            con_bad.execute("PRAGMA user_version = 3")
+            con_bad.execute(
+                "CREATE TABLE profile_state_meta "
+                "(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
+            )
+            con_bad.execute(
+                "CREATE TABLE profile_state_documents ("
+                "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            )
+            con_bad.execute(
+                "CREATE TABLE profile_state_automation_runs_meta ("
+                "domain TEXT PRIMARY KEY NOT NULL, presence TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            )
+            con_bad.execute(
+                "CREATE TABLE profile_state_automation_runs ("
+                "run_id TEXT PRIMARY KEY NOT NULL, ordinal INTEGER NOT NULL, "
+                "payload TEXT NOT NULL, content_hash TEXT NOT NULL, "
+                "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+            )
+            con_bad.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '2')")
+            con_bad.execute(
+                "INSERT INTO profile_state_documents "
+                "(domain, payload, domain_version, revision, updated_at, content_hash) "
+                "VALUES ('settings', ?, 1, 2, 1700000000000, ?)",
+                (raw_p, digest),
+            )
+            con_bad.commit()
+        finally:
+            con_bad.close()
+
+    for bad_label, builder in (
+        ("missing-content-hash", _build_missing_content_hash_db),
+        ("two-col-settings", _build_two_col_db),
+        ("missing-profile-id", _build_missing_profile_id_db),
+    ):
+        for ws_case, ws_val in (("stale", old_ws), ("already-matching", target_ws)):
+            builder(db_path, ws_val)
+            before_bytes = db_path.read_bytes()
+            bad_res = subprocess.run(
+                [
+                    bash,
+                    str(harness),
+                    "converge_orca_workspace_dir",
+                    db_path.as_posix(),
+                    lock_path.as_posix(),
+                    target_ws,
+                    "orca-serve.service",
+                    "full-access",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_res.returncode == 2, (
+                f"{bad_label}/{ws_case}: rc={bad_res.returncode} stderr={bad_res.stderr}"
+            )
+            assert "FAIL-CLOSED" in bad_res.stderr, (bad_label, ws_case)
+            assert db_path.read_bytes() == before_bytes, (
+                f"{bad_label}/{ws_case}: incompatible DB was mutated!"
+            )
 
 
 def test_windows_tailscale_serve_ps1_contracts_and_broker_firewall() -> None:
@@ -885,6 +1041,46 @@ def test_noesis_remote_doctor_full_access_accepted_and_fail_closed(tmp_path: Pat
             assert isinstance(checks_non_ext4, dict)
             assert checks_non_ext4["orca_worktree_base_path"]["ok"] is False, checks_non_ext4
 
+    # 10. [R3 P1-1] Valid local hostId="local" setups with kind="git" and kind="folder" PASS.
+    for repo_kind in ("git", "folder"):
+        kind_setups = json.dumps(
+            {
+                "ok": True,
+                "result": {
+                    "setups": [
+                        {
+                            "id": f"local-noesis-{repo_kind}",
+                            "hostId": "local",
+                            "kind": repo_kind,
+                            "path": "/mnt/z/noesis",
+                            "worktreeBasePath": ws_root,
+                        },
+                        {
+                            "id": f"ssh-noesis-{repo_kind}",
+                            "hostId": "ssh:mac",
+                            "kind": repo_kind,
+                            "path": "/mnt/z/noesis",
+                            "worktreeBasePath": "/mnt/z/workspaces",
+                        },
+                    ]
+                },
+            }
+        )
+        fake_orca.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == "project" && "$2" == "setups" ]]; then\n'
+            f"  printf '%s\\n' '{kind_setups}'\n"
+            "  exit 0\n"
+            "fi\n"
+            f"printf '%s\\n' '{status_payload}'\n",
+            encoding="utf-8",
+        )
+        fake_orca.chmod(0o755)
+        doc_kind = _run_doctor()
+        checks_kind = doc_kind["checks"]
+        assert isinstance(checks_kind, dict)
+        assert checks_kind["orca_worktree_base_path"]["ok"] is True, (repo_kind, checks_kind)
+
 
 def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
     tmp_path: Path,
@@ -920,14 +1116,31 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         con = sqlite3.connect(path)
         try:
+            con.execute("PRAGMA user_version = 3")
             con.execute(
-                "CREATE TABLE profile_state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                "CREATE TABLE profile_state_meta "
+                "(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"
             )
             con.execute(
                 "CREATE TABLE profile_state_documents ("
-                "domain TEXT PRIMARY KEY, payload TEXT NOT NULL, domain_version INTEGER NOT NULL, "
-                "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
-                "content_hash TEXT NOT NULL)"
+                "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE profile_state_automation_runs_meta ("
+                "domain TEXT PRIMARY KEY NOT NULL, presence TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE profile_state_automation_runs ("
+                "run_id TEXT PRIMARY KEY NOT NULL, ordinal INTEGER NOT NULL, "
+                "payload TEXT NOT NULL, content_hash TEXT NOT NULL, "
+                "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL)"
+            )
+            con.execute(
+                "INSERT INTO profile_state_meta (key, value) VALUES ('profile_id', 'local-default')"
             )
             con.execute("INSERT INTO profile_state_meta (key, value) VALUES ('revision', '5')")
             con.execute(
@@ -948,7 +1161,12 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         serve_active: bool = False,
         gui_active: bool = False,
         systemctl_broken: bool = False,
+        pgrep_rc: int = 1,
         setup_update_rc: int = 0,
+        setup_update_noop: bool = False,
+        custom_setups: list[dict[str, object]] | None = None,
+        show_env_override: str | None = None,
+        show_active_state_override: str | None = None,
         create_db_on_restart_payload: dict[str, object] | None = None,
         extra_path_prefix: str = "",
     ) -> _SetupSandbox:
@@ -979,35 +1197,30 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         installer_path_log = state_dir / "installer-path.log"
         setup_updates_log = state_dir / "setup-updates.log"
         setups_file = state_dir / "setups.json"
+        default_setups: list[dict[str, object]] = [
+            {
+                "id": "unrelated-proj",
+                "displayName": "other",
+                "path": (case_dir / "other-repo").as_posix(),
+                "worktreeBasePath": "/mnt/z/other-workspaces",
+            },
+            {
+                "id": "remote-noesis",
+                "displayName": "noesis",
+                "path": repo_dir.as_posix(),
+                "connectionId": "conn-mac",
+                "worktreeBasePath": "/mnt/z/remote-workspaces",
+            },
+            {
+                "id": "local-noesis",
+                "displayName": "noesis",
+                "path": repo_dir.as_posix(),
+                "worktreeBasePath": "/mnt/z/workspaces",
+            },
+        ]
+        setups_list = custom_setups if custom_setups is not None else default_setups
         setups_file.write_text(
-            json.dumps(
-                {
-                    "ok": True,
-                    "result": {
-                        "setups": [
-                            {
-                                "id": "unrelated-proj",
-                                "displayName": "other",
-                                "path": (case_dir / "other-repo").as_posix(),
-                                "worktreeBasePath": "/mnt/z/other-workspaces",
-                            },
-                            {
-                                "id": "remote-noesis",
-                                "displayName": "noesis",
-                                "path": repo_dir.as_posix(),
-                                "connectionId": "conn-mac",
-                                "worktreeBasePath": "/mnt/z/remote-workspaces",
-                            },
-                            {
-                                "id": "local-noesis",
-                                "displayName": "noesis",
-                                "path": repo_dir.as_posix(),
-                                "worktreeBasePath": "/mnt/z/workspaces",
-                            },
-                        ]
-                    },
-                }
-            ),
+            json.dumps({"ok": True, "result": {"setups": setups_list}}),
             encoding="utf-8",
         )
 
@@ -1016,6 +1229,12 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         restart_db_json = state_dir / "restart-db-payload.json"
         if create_db_on_restart_payload is not None:
             restart_db_json.write_text(json.dumps(create_db_on_restart_payload), encoding="utf-8")
+        show_env_file = state_dir / "show-env-override.txt"
+        if show_env_override is not None:
+            show_env_file.write_text(show_env_override, encoding="utf-8")
+        show_active_file = state_dir / "show-active-override.txt"
+        if show_active_state_override is not None:
+            show_active_file.write_text(show_active_state_override, encoding="utf-8")
 
         fake_bin = case_dir / "stub-bin"
         fake_bin.mkdir(parents=True, exist_ok=True)
@@ -1033,7 +1252,10 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
         (fake_bin / "Xvfb").chmod(0o755)
         (fake_bin / "ss").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (fake_bin / "ss").chmod(0o755)
-        (fake_bin / "pgrep").write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        (fake_bin / "pgrep").write_text(
+            f"#!/usr/bin/env bash\nexit {pgrep_rc}\n",
+            encoding="utf-8",
+        )
         (fake_bin / "pgrep").chmod(0o755)
         (fake_bin / "curl").write_text(
             f'#!/usr/bin/env bash\necho "$*" >> "{curl_log}"\nexit 99\n',
@@ -1058,15 +1280,32 @@ def test_wsl_setup_e2e_ordering_guards_rpc_readback_and_path_sanitization(
             'h = hashlib.sha256(raw.encode("utf-8")).hexdigest()',
             "con = sqlite3.connect(db_p)",
             "try:",
+            '    con.execute("PRAGMA user_version = 3")',
             "    con.execute(",
             '        "CREATE TABLE profile_state_meta ("',
-            '        "key TEXT PRIMARY KEY, value TEXT NOT NULL)"',
+            '        "key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)"',
             "    )",
             "    con.execute(",
             '        "CREATE TABLE profile_state_documents ("',
-            '        "domain TEXT PRIMARY KEY, payload TEXT NOT NULL, "',
+            '        "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "',
             '        "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "',
             '        "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"',
+            "    )",
+            "    con.execute(",
+            '        "CREATE TABLE profile_state_automation_runs_meta ("',
+            '        "domain TEXT PRIMARY KEY NOT NULL, presence TEXT NOT NULL, "',
+            '        "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "',
+            '        "updated_at INTEGER NOT NULL, content_hash TEXT NOT NULL)"',
+            "    )",
+            "    con.execute(",
+            '        "CREATE TABLE profile_state_automation_runs ("',
+            '        "run_id TEXT PRIMARY KEY NOT NULL, ordinal INTEGER NOT NULL, "',
+            '        "payload TEXT NOT NULL, content_hash TEXT NOT NULL, "',
+            '        "revision INTEGER NOT NULL, updated_at INTEGER NOT NULL)"',
+            "    )",
+            "    con.execute(",
+            '        "INSERT INTO profile_state_meta (key, value) "',
+            "        \"VALUES ('profile_id', 'local-default')\"",
             "    )",
             "    con.execute(",
             '        "INSERT INTO profile_state_meta (key, value) "',
@@ -1143,14 +1382,22 @@ case "$cmd" in
     ;;
   show)
     unit="${{@: -1}}"
-    st="$(cat "{serve_state}")"
-    echo "ActiveState=$st"
-    dropin="{home}/.config/systemd/user/${{unit}}.d/05-orca-profile.conf"
-    if [[ -f "{dropin_loaded}" && -f "$dropin" ]]; then
-      env_line="$(grep '^Environment=' "$dropin" | head -n 1 | sed 's/^Environment=//')"
-      echo "Environment=$env_line"
+    if [[ -f "{show_active_file}" ]]; then
+      st="$(cat "{show_active_file}")"
     else
-      echo "Environment="
+      st="$(cat "{serve_state}")"
+    fi
+    echo "ActiveState=$st"
+    if [[ -f "{show_env_file}" ]]; then
+      printf 'Environment=%s\\n' "$(cat "{show_env_file}")"
+    else
+      dropin="{home}/.config/systemd/user/${{unit}}.d/05-orca-profile.conf"
+      if [[ -f "{dropin_loaded}" && -f "$dropin" ]]; then
+        env_line="$(grep '^Environment=' "$dropin" | head -n 1 | sed 's/^Environment=//')"
+        echo "Environment=$env_line"
+      else
+        echo "Environment="
+      fi
     fi
     exit 0
     ;;
@@ -1193,28 +1440,46 @@ case "${{1:-}}" in
       if [[ "{setup_update_rc}" -ne 0 ]]; then
         exit {setup_update_rc}
       fi
+      if [[ "{str(setup_update_noop).lower()}" == "true" ]]; then
+        echo '{{"ok":true}}'
+        exit 0
+      fi
+      shost=""
       sid=""
       wpath=""
       shift 2
       while [[ $# -gt 0 ]]; do
         case "$1" in
+          --host) shost="$2"; shift 2 ;;
           --setup) sid="$2"; shift 2 ;;
           --worktree-base-path) wpath="$2"; shift 2 ;;
           *) shift ;;
         esac
       done
-      python3 - "{setups_file}" "$sid" "$wpath" <<'PY'
+      python3 - "{setups_file}" "$shost" "$sid" "$wpath" <<'PY'
 import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
-sid, wpath = sys.argv[2], sys.argv[3]
+shost, sid, wpath = sys.argv[2], sys.argv[3], sys.argv[4]
 doc = json.loads(p.read_text(encoding="utf-8"))
+updated = None
 for item in doc["result"]["setups"]:
-    if item.get("id") == sid:
+    if item.get("id") != sid:
+        continue
+    item_host = str(item.get("hostId") or "local")
+    if shost:
+        if item_host == shost:
+            item["worktreeBasePath"] = wpath
+            updated = item
+            break
+    else:
+        # Simulate real Orca ambiguity when --host is omitted: mutate first matching setup id.
         item["worktreeBasePath"] = wpath
+        updated = item
+        break
 p.write_text(json.dumps(doc), encoding="utf-8")
+print(json.dumps({{"ok": True, "result": {{"setup": updated}}}}))
 PY
-      echo '{{"ok":true}}'
       exit 0
     fi
     ;;
@@ -1391,10 +1656,16 @@ exit 0
                                 ).fetchone()[0]
                             )
                             cur_s["agentPermissionDefault"] = choice
+                            new_raw = json.dumps(cur_s, separators=(",", ":"))
+                            new_digest = hashlib.sha256(new_raw.encode("utf-8")).hexdigest()
                             con_w.execute(
-                                "UPDATE profile_state_documents SET payload=? "
+                                "UPDATE profile_state_documents "
+                                "SET payload=?, revision=2, content_hash=? "
                                 "WHERE domain='settings'",
-                                (json.dumps(cur_s, separators=(",", ":")),),
+                                (new_raw, new_digest),
+                            )
+                            con_w.execute(
+                                "UPDATE profile_state_meta SET value='2' WHERE key='revision'"
                             )
                             con_w.commit()
                         finally:
@@ -1476,6 +1747,331 @@ exit 0
     assert r4b.returncode == 43
     assert "REMOTE HOST READY" not in r4b.stdout
     assert "FAIL-CLOSED" in r4b.stderr
+
+    # --- [R3 P1-1]: Valid local hostId="local" setups with kind="git" AND kind="folder" ---
+    for repo_kind in ("git", "folder"):
+        case_dir = tmp_path / f"r3-p1-1-kind-{repo_kind}"
+        repo_path = (case_dir / "repo-noesis").as_posix()
+        ck = _build_env(
+            case_dir,
+            custom_setups=[
+                {
+                    "id": f"local-noesis-{repo_kind}",
+                    "hostId": "local",
+                    "kind": repo_kind,
+                    "path": repo_path,
+                    "worktreeBasePath": "/mnt/z/workspaces",
+                },
+                {
+                    "id": f"ssh-noesis-{repo_kind}",
+                    "hostId": "ssh:mac",
+                    "kind": repo_kind,
+                    "path": repo_path,
+                    "worktreeBasePath": "/mnt/z/ssh-untouched",
+                },
+            ],
+        )
+        _create_db(
+            ck["db_path"],
+            {
+                "workspaceDir": os.path.realpath(ck["ws_dir"]),
+                "agentPermissionDefault": "full-access",
+            },
+        )
+        rk = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=ck["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rk.returncode == 0, f"{repo_kind}: stderr={rk.stderr}\nstdout={rk.stdout}"
+        assert "NOESIS WSL2 REMOTE HOST READY" in rk.stdout
+        setups_after = json.loads(Path(ck["setups_file"]).read_text(encoding="utf-8"))["result"][
+            "setups"
+        ]
+        by_pair = {(item["hostId"], item["id"]): item["worktreeBasePath"] for item in setups_after}
+        assert by_pair[("local", f"local-noesis-{repo_kind}")] == os.path.realpath(ck["ws_dir"])
+        assert by_pair[("ssh:mac", f"ssh-noesis-{repo_kind}")] == "/mnt/z/ssh-untouched"
+
+    # --- [R3 P1-2]: Duplicate setup ID "twinned" (ssh first, local second) updates ONLY local ---
+    case_twin = tmp_path / "r3-p1-2-twinned"
+    twin_repo = (case_twin / "repo-noesis").as_posix()
+    ct = _build_env(
+        case_twin,
+        custom_setups=[
+            {
+                "id": "twinned",
+                "hostId": "ssh:mac",
+                "kind": "git",
+                "path": twin_repo,
+                "worktreeBasePath": "/mnt/z/ssh-untouched",
+            },
+            {
+                "id": "twinned",
+                "hostId": "local",
+                "kind": "git",
+                "path": twin_repo,
+                "worktreeBasePath": "/mnt/z/workspaces",
+            },
+        ],
+    )
+    _create_db(
+        ct["db_path"],
+        {
+            "workspaceDir": os.path.realpath(ct["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    rt = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=ct["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rt.returncode == 0, f"twinned: stderr={rt.stderr}\nstdout={rt.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in rt.stdout
+    update_log_txt = Path(ct["setup_updates_log"]).read_text(encoding="utf-8")
+    assert "--host local --setup twinned" in update_log_txt, update_log_txt
+    twin_after = json.loads(Path(ct["setups_file"]).read_text(encoding="utf-8"))["result"]["setups"]
+    twin_by_host = {item["hostId"]: item["worktreeBasePath"] for item in twin_after}
+    assert twin_by_host["local"] == os.path.realpath(ct["ws_dir"])
+    assert twin_by_host["ssh:mac"] == "/mnt/z/ssh-untouched"
+
+    # --- [R3 P1-3]: pgrep exit 2 & 3 abort BOTH server & desktop replacements BEFORE download ---
+    pgrep_cases = [
+        ("srv-replace-pgrep-2", "1.4.281", EXPECTED_ORCA_VERSION, 2),
+        ("srv-replace-pgrep-3", "1.4.281", EXPECTED_ORCA_VERSION, 3),
+        ("deb-replace-pgrep-2", EXPECTED_ORCA_VERSION, "1.4.281", 2),
+        ("deb-replace-pgrep-3", EXPECTED_ORCA_VERSION, "1.4.281", 3),
+    ]
+    for label, s_ver, d_ver, p_rc in pgrep_cases:
+        cp = _build_env(
+            tmp_path / f"r3-p1-3-{label}",
+            server_ver=s_ver,
+            deb_ver=d_ver,
+            pgrep_rc=p_rc,
+        )
+        rp = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=cp["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rp.returncode == 2, f"{label}: rc={rp.returncode} stderr={rp.stderr}"
+        assert "FAIL-CLOSED" in rp.stderr, label
+        assert not Path(cp["curl_log"]).exists(), f"{label}: curl must not run when pgrep exits"
+        assert not Path(cp["dpkg_log"]).exists(), f"{label}: dpkg must not run when pgrep exits"
+
+    # --- [R3 P1-5] + [R3 P2-2]: Prefix-match ORCA_USER_DATA_PATH=.../.config/orca-wsl-gui
+    # rejected (exit 2) AND unrelated env markers NEVER leaked in stderr on either failure ---
+    c_prefix = _build_env(
+        tmp_path / "r3-p1-5-prefix-profile",
+        show_env_override=(
+            "UNRELATED_OPERATOR_SECRET=do-not-leak-999 "
+            f"ORCA_USER_DATA_PATH={(tmp_path / 'r3-p1-5-prefix-profile' / 'home').as_posix()}"
+            "/.config/orca-wsl-gui"
+        ),
+    )
+    _create_db(
+        c_prefix["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_prefix["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_prefix = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_prefix["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_prefix.returncode == 2, f"rc={r_prefix.returncode} stderr={r_prefix.stderr}"
+    assert "FAIL-CLOSED" in r_prefix.stderr
+    assert "REMOTE HOST READY" not in r_prefix.stdout
+    assert "UNRELATED_OPERATOR_SECRET" not in r_prefix.stderr
+    assert "do-not-leak-999" not in r_prefix.stderr
+    assert "UNRELATED_OPERATOR_SECRET" not in r_prefix.stdout
+
+    c_inactive = _build_env(
+        tmp_path / "r3-p2-2-inactive-no-env-dump",
+        show_active_state_override="failed",
+        show_env_override=(
+            "UNRELATED_OPERATOR_SECRET=do-not-leak-888 "
+            f"ORCA_USER_DATA_PATH={(tmp_path / 'r3-p2-2-inactive-no-env-dump' / 'home').as_posix()}"
+            "/.config/orca"
+        ),
+    )
+    _create_db(
+        c_inactive["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_inactive["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_inactive = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        env=c_inactive["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_inactive.returncode == 2, f"rc={r_inactive.returncode} stderr={r_inactive.stderr}"
+    assert "FAIL-CLOSED" in r_inactive.stderr
+    assert "ActiveState=failed" in r_inactive.stderr
+    assert "UNRELATED_OPERATOR_SECRET" not in r_inactive.stderr
+    assert "do-not-leak-888" not in r_inactive.stderr
+    assert "UNRELATED_OPERATOR_SECRET" not in r_inactive.stdout
+
+    # --- [R3 P2-1]: Relative stored "workspaces" repaired when mutable, rejected on readback ---
+    case_rel_repair = tmp_path / "r3-p2-1-relative-repair"
+    rel_repo = (case_rel_repair / "repo-noesis").as_posix()
+    c_rel_ok = _build_env(
+        case_rel_repair,
+        custom_setups=[
+            {
+                "id": "local-rel",
+                "hostId": "local",
+                "kind": "git",
+                "path": rel_repo,
+                "worktreeBasePath": "workspaces",
+            }
+        ],
+    )
+    _create_db(
+        c_rel_ok["db_path"],
+        {"workspaceDir": "workspaces", "agentPermissionDefault": "full-access"},
+    )
+    # Run from cwd=home so naive os.path.realpath("workspaces") would falsely match home/workspaces!
+    r_rel_ok = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        cwd=c_rel_ok["home"],
+        env=c_rel_ok["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_rel_ok.returncode == 0, f"stderr={r_rel_ok.stderr}\nstdout={r_rel_ok.stdout}"
+    assert "NOESIS WSL2 REMOTE HOST READY" in r_rel_ok.stdout
+    con_rel = sqlite3.connect(f"file:{c_rel_ok['db_path']}?mode=ro", uri=True)
+    try:
+        rel_settings = json.loads(
+            con_rel.execute(
+                "SELECT payload FROM profile_state_documents WHERE domain='settings'"
+            ).fetchone()[0]
+        )
+    finally:
+        con_rel.close()
+    assert rel_settings["workspaceDir"] == os.path.realpath(c_rel_ok["ws_dir"])
+    rel_setups_after = json.loads(Path(c_rel_ok["setups_file"]).read_text(encoding="utf-8"))[
+        "result"
+    ]["setups"]
+    assert rel_setups_after[0]["worktreeBasePath"] == os.path.realpath(c_rel_ok["ws_dir"])
+
+    # Readback MUST reject relative workspaceDir in DB even when cwd=home.
+    c_rel_db_rej = _build_env(
+        tmp_path / "r3-p2-1-relative-db-readback",
+        create_db_on_restart_payload={
+            "workspaceDir": "workspaces",
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_rel_db_rej = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        cwd=c_rel_db_rej["home"],
+        env=c_rel_db_rej["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_rel_db_rej.returncode == 2
+    assert "FAIL-CLOSED" in r_rel_db_rej.stderr
+    assert "REMOTE HOST READY" not in r_rel_db_rej.stdout
+
+    # Readback MUST reject relative worktreeBasePath in project setups even when cwd=home.
+    case_rel_setup_rej = tmp_path / "r3-p2-1-relative-setup-readback"
+    c_rel_setup_rej = _build_env(
+        case_rel_setup_rej,
+        setup_update_noop=True,
+        custom_setups=[
+            {
+                "id": "local-rel-stuck",
+                "hostId": "local",
+                "kind": "git",
+                "path": (case_rel_setup_rej / "repo-noesis").as_posix(),
+                "worktreeBasePath": "workspaces",
+            }
+        ],
+    )
+    _create_db(
+        c_rel_setup_rej["db_path"],
+        {
+            "workspaceDir": os.path.realpath(c_rel_setup_rej["ws_dir"]),
+            "agentPermissionDefault": "full-access",
+        },
+    )
+    r_rel_setup_rej = subprocess.run(
+        [bash, str(WSL_SETUP_SH)],
+        cwd=c_rel_setup_rej["home"],
+        env=c_rel_setup_rej["env"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_rel_setup_rej.returncode == 2
+    assert "FAIL-CLOSED" in r_rel_setup_rej.stderr
+    assert "REMOTE HOST READY" not in r_rel_setup_rej.stdout
+
+    # --- [R3 P1-4 E2E]: Incompatible DBs (missing content_hash, 2-col table) exit 2 unmodified ---
+    for schema_label, create_sql, insert_sql in (
+        (
+            "missing-content-hash",
+            (
+                "PRAGMA user_version = 3;"
+                "CREATE TABLE profile_state_meta "
+                "(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);"
+                "CREATE TABLE profile_state_documents ("
+                "domain TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL, "
+                "domain_version INTEGER NOT NULL, revision INTEGER NOT NULL, "
+                "updated_at INTEGER NOT NULL);"
+                "INSERT INTO profile_state_meta VALUES ('profile_id', 'local-default');"
+                "INSERT INTO profile_state_meta VALUES ('revision', '1');"
+            ),
+            "INSERT INTO profile_state_documents VALUES ('settings', ?, 1, 1, 1700000000000)",
+        ),
+        (
+            "two-col-settings",
+            "CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT);",
+            "INSERT INTO profile_state_documents VALUES ('settings', ?)",
+        ),
+    ):
+        c_bad = _build_env(tmp_path / f"r3-p1-4-e2e-{schema_label}")
+        bad_payload = json.dumps(
+            {"workspaceDir": "/mnt/z/workspaces", "agentPermissionDefault": "ask"},
+            separators=(",", ":"),
+        )
+        con_bad = sqlite3.connect(c_bad["db_path"])
+        try:
+            con_bad.executescript(create_sql)
+            con_bad.execute(insert_sql, (bad_payload,))
+            con_bad.commit()
+        finally:
+            con_bad.close()
+        before_bytes = c_bad["db_path"].read_bytes()
+        r_bad = subprocess.run(
+            [bash, str(WSL_SETUP_SH)],
+            env=c_bad["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_bad.returncode == 2, f"{schema_label}: rc={r_bad.returncode} stderr={r_bad.stderr}"
+        assert "FAIL-CLOSED" in r_bad.stderr
+        assert "REMOTE HOST READY" not in r_bad.stdout
+        assert c_bad["db_path"].read_bytes() == before_bytes, f"{schema_label}: DB was modified!"
 
 
 def test_item57_adr_runbook_and_manifest_convergence() -> None:

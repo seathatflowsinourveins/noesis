@@ -390,11 +390,8 @@ def is_canonical_noesis_setup(item: object) -> bool:
     host_id = str(item.get("hostId") or "").strip()
     exec_host_id = str(item.get("executionHostId") or "").strip()
     conn_id = str(item.get("connectionId") or "").strip()
-    kind = str(item.get("kind") or "").strip().lower()
     if target_host:
         return target_host in {host_id, exec_host_id, conn_id}
-    if kind and kind != "local":
-        return False
     if conn_id:
         return False
     if exec_host_id and exec_host_id != "local":

@@ -285,10 +285,60 @@ is_user_service_active() {
   run_as_target systemctl --user is-active --quiet "$unit_name" 2>/dev/null
 }
 
+# Probes processes matching a pgrep -f pattern without swallowing pgrep errors.
+# Return codes:
+#   0 = confirmed matching process (excluding current shell PID)
+#   1 = confirmed no matching process (pgrep exit 1, or only self PID matched)
+#   2 = pgrep unavailable, exited >= 2, or produced invalid output (fail-closed)
 is_process_matching() {
   local pattern="$1"
-  command -v pgrep >/dev/null 2>&1 || return 1
-  pgrep -f "$pattern" 2>/dev/null | awk -v self="$$" '$1 != self { found=1 } END { exit !found }'
+  command -v pgrep >/dev/null 2>&1 || return 2
+  local pgrep_out=""
+  local pgrep_rc=0
+  pgrep_out="$(pgrep -f "$pattern" 2>/dev/null)" || pgrep_rc=$?
+  case "$pgrep_rc" in
+    0)
+      local pid=""
+      local self_pid="$$"
+      local sub_pid="${BASHPID:-$$}"
+      local seen_valid_pid=0
+      while IFS= read -r pid; do
+        pid="${pid//[[:space:]]/}"
+        [[ -z "$pid" ]] && continue
+        if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+          return 2
+        fi
+        seen_valid_pid=1
+        if [[ "$pid" != "$self_pid" && "$pid" != "$sub_pid" ]]; then
+          return 0
+        fi
+      done <<<"$pgrep_out"
+      if [[ "$seen_valid_pid" -eq 0 ]]; then
+        return 2
+      fi
+      return 1
+      ;;
+    1)
+      return 1
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
+assert_process_probe_stopped() {
+  local proc_rc="$1"
+  local artifact_label="$2"
+  local pattern_label="$3"
+  if [[ "$proc_rc" -eq 0 ]]; then
+    echo "FAIL-CLOSED: refusing to replace ${artifact_label} while orca-serve.service, orca-wsl-gui.service, orca-server/orcad, or ${ORCA_DESKTOP_BIN} is running" >&2
+    exit 2
+  fi
+  if [[ "$proc_rc" -ne 1 ]]; then
+    echo "FAIL-CLOSED: pgrep probe failed (rc=${proc_rc}) while checking '${pattern_label}' before replacing ${artifact_label}; refusing binary replacement" >&2
+    exit 2
+  fi
 }
 
 # Crossed service + process guard shared by BOTH server tarball and desktop .deb replacements.
@@ -317,14 +367,26 @@ assert_orca_stopped_for_binary_replace() {
   ORCA_INSTALL_DIR="${ORCA_INSTALL_DIR:-${TARGET_HOME}/.local/opt/orca-server}"
   ORCA_DESKTOP_BIN="${ORCA_DESKTOP_BIN:-/opt/Orca/orca-ide}"
   if is_user_service_active "orca-serve.service" \
-    || is_user_service_active "orca-wsl-gui.service" \
-    || is_process_matching "${ORCA_INSTALL_DIR}/" \
-    || is_process_matching "orcad/orcad-server\\.js" \
-    || is_process_matching "orcad/daemon-entry\\.js" \
-    || is_process_matching "${ORCA_DESKTOP_BIN}"; then
+    || is_user_service_active "orca-wsl-gui.service"; then
     echo "FAIL-CLOSED: refusing to replace ${artifact_label} while orca-serve.service, orca-wsl-gui.service, orca-server/orcad, or ${ORCA_DESKTOP_BIN} is running" >&2
     exit 2
   fi
+
+  local proc_rc=0
+  is_process_matching "${ORCA_INSTALL_DIR}/" || proc_rc=$?
+  assert_process_probe_stopped "$proc_rc" "$artifact_label" "${ORCA_INSTALL_DIR}/"
+
+  proc_rc=0
+  is_process_matching "orcad/orcad-server\\.js" || proc_rc=$?
+  assert_process_probe_stopped "$proc_rc" "$artifact_label" "orcad/orcad-server.js"
+
+  proc_rc=0
+  is_process_matching "orcad/daemon-entry\\.js" || proc_rc=$?
+  assert_process_probe_stopped "$proc_rc" "$artifact_label" "orcad/daemon-entry.js"
+
+  proc_rc=0
+  is_process_matching "${ORCA_DESKTOP_BIN}" || proc_rc=$?
+  assert_process_probe_stopped "$proc_rc" "$artifact_label" "${ORCA_DESKTOP_BIN}"
 }
 
 resolve_and_validate_workspaces_root() {
@@ -422,6 +484,220 @@ Environment=DISPLAY=${ORCA_DISPLAY_VALUE}
 EOF
 }
 
+# Validates pinned Orca v1.4.285 profile-state SQLite schema (profile-state-database-schema.ts &
+# profile-state-database-validation.ts), profile identity, content_hash, and settings convergence.
+# Modes:
+#   precheck -> exits 0 if already converged (valid schema + absolute workspaceDir + perm),
+#               exits 10 if valid schema & needs convergence, exits 2 if invalid/incompatible.
+#   readback -> exits 0 if valid schema + converged, exits 2 on any mismatch/incompatibility.
+check_orca_profile_db_state() {
+  local mode="$1"
+  local db_path="$2"
+  local profile_dir="$3"
+  local expected_ws="$4"
+  local target_perm="${5:-}"
+  run_as_target python3 - "$mode" "$db_path" "$profile_dir" "$expected_ws" "$target_perm" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+
+mode, db_path, profile_dir, expected_ws, target_perm = sys.argv[1:6]
+real_profile = os.path.realpath(profile_dir)
+real_db = os.path.realpath(db_path)
+
+if not os.path.exists(db_path):
+    print(f"FAIL-CLOSED: Orca profile DB missing at {db_path}", file=sys.stderr)
+    sys.exit(2)
+
+if os.path.islink(db_path) or os.path.commonpath([real_profile, real_db]) != real_profile or real_db == real_profile:
+    print(
+        f"FAIL-CLOSED: profile DB '{db_path}' resolves outside canonical profile '{real_profile}' ('{real_db}')",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+if not os.path.isfile(real_db):
+    print(f"FAIL-CLOSED: profile DB is not a regular file: '{real_db}'", file=sys.stderr)
+    sys.exit(2)
+
+expected_profile_id = os.path.basename(os.path.dirname(real_db))
+if not expected_profile_id:
+    print(f"FAIL-CLOSED: cannot derive profile identity from '{real_db}'", file=sys.stderr)
+    sys.exit(2)
+
+HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+REQUIRED_TABLES_V1: dict[str, dict[str, tuple[str, int, int]]] = {
+    "profile_state_meta": {
+        "key": ("TEXT", 1, 1),
+        "value": ("TEXT", 1, 0),
+    },
+    "profile_state_documents": {
+        "domain": ("TEXT", 1, 1),
+        "payload": ("TEXT", 1, 0),
+        "domain_version": ("INTEGER", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+    },
+}
+REQUIRED_TABLES_V2_EXTRA: dict[str, dict[str, tuple[str, int, int]]] = {
+    "profile_state_automation_runs_meta": {
+        "domain": ("TEXT", 1, 1),
+        "presence": ("TEXT", 1, 0),
+        "domain_version": ("INTEGER", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+    },
+    "profile_state_automation_runs": {
+        "run_id": ("TEXT", 1, 1),
+        "ordinal": ("INTEGER", 1, 0),
+        "payload": ("TEXT", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+    },
+}
+
+
+def fail_closed(msg: str) -> None:
+    print(f"FAIL-CLOSED: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str, object], int, int]:
+    uv_row = con.execute("PRAGMA user_version").fetchone()
+    user_version = uv_row[0] if uv_row else None
+    if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
+        fail_closed(
+            f"unsupported Orca profile-state schema user_version={user_version!r} in {real_db} (expected 1..3)"
+        )
+
+    tables = {
+        row[0]
+        for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        if isinstance(row[0], str)
+    }
+    required_tables = dict(REQUIRED_TABLES_V1)
+    if user_version >= 2:
+        required_tables.update(REQUIRED_TABLES_V2_EXTRA)
+
+    for tbl, expected_cols in required_tables.items():
+        if tbl not in tables:
+            fail_closed(f"profile-state DB {real_db} missing required table '{tbl}' (user_version={user_version})")
+        col_rows = con.execute(f"PRAGMA table_info({tbl})").fetchall()
+        actual_cols: dict[str, tuple[str, int, int]] = {}
+        for col in col_rows:
+            if len(col) < 6 or not isinstance(col[1], str) or not isinstance(col[2], str):
+                fail_closed(f"profile-state table '{tbl}' has malformed column metadata in {real_db}")
+            actual_cols[col[1]] = (col[2].upper(), int(col[3]), int(col[5]))
+        for col_name, spec in expected_cols.items():
+            if actual_cols.get(col_name) != spec:
+                fail_closed(
+                    f"profile-state table '{tbl}' incompatible column '{col_name}' in {real_db}: "
+                    f"got {actual_cols.get(col_name)!r}, expected {spec!r}"
+                )
+
+    pid_row = con.execute(
+        "SELECT value FROM profile_state_meta WHERE key='profile_id'"
+    ).fetchone()
+    if not pid_row or not isinstance(pid_row[0], str) or not pid_row[0]:
+        fail_closed(f"profile-state DB {real_db} is missing profile_id in profile_state_meta")
+    if pid_row[0] != expected_profile_id:
+        fail_closed(
+            f"profile-state DB {real_db} profile_id mismatch: got '{pid_row[0]}', expected '{expected_profile_id}'"
+        )
+
+    meta_rev = 0
+    rev_row = con.execute(
+        "SELECT value FROM profile_state_meta WHERE key='revision'"
+    ).fetchone()
+    if rev_row is not None:
+        if not isinstance(rev_row[0], str) or not re.fullmatch(r"[0-9]+", rev_row[0]):
+            fail_closed(f"profile-state DB {real_db} has invalid profile_state_meta revision={rev_row[0]!r}")
+        meta_rev = int(rev_row[0])
+
+    row = con.execute(
+        "SELECT payload, domain_version, revision, updated_at, content_hash "
+        "FROM profile_state_documents WHERE domain='settings'"
+    ).fetchone()
+    if not row:
+        fail_closed(f"settings document absent in {real_db}")
+    payload, domain_version, doc_rev, updated_at, content_hash = row
+    if (
+        not isinstance(payload, str)
+        or not payload
+        or not isinstance(domain_version, int)
+        or isinstance(domain_version, bool)
+        or domain_version < 1
+        or not isinstance(doc_rev, int)
+        or isinstance(doc_rev, bool)
+        or doc_rev < 0
+        or not isinstance(updated_at, int)
+        or isinstance(updated_at, bool)
+        or updated_at < 0
+        or not isinstance(content_hash, str)
+        or not HEX64_RE.fullmatch(content_hash)
+    ):
+        fail_closed(f"settings document row metadata is invalid in {real_db}")
+
+    actual_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    if actual_hash != content_hash:
+        fail_closed(f"settings document content_hash mismatch in {real_db}")
+
+    if doc_rev > meta_rev:
+        fail_closed(
+            f"settings document revision ({doc_rev}) exceeds profile_state_meta revision ({meta_rev}) in {real_db}"
+        )
+
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        fail_closed(f"settings document JSON invalid in {real_db}: {exc}")
+    if not isinstance(data, dict):
+        fail_closed(f"settings payload in {real_db} is not a JSON object")
+
+    return data, doc_rev, meta_rev
+
+
+try:
+    con = sqlite3.connect(f"file:{real_db}?mode=ro", uri=True)
+    try:
+        data, _, _ = validate_schema_and_read_settings(con)
+    finally:
+        con.close()
+except sqlite3.Error as exc:
+    fail_closed(f"unable to read settings from {real_db}: {exc}")
+
+raw_ws = str(data.get("workspaceDir") or "").strip()
+ws_is_abs = bool(raw_ws) and os.path.isabs(raw_ws)
+actual_ws = os.path.realpath(raw_ws) if ws_is_abs else ""
+ws_match = ws_is_abs and actual_ws == expected_ws
+actual_perm = str(data.get("agentPermissionDefault") or "").strip()
+perm_match = (not target_perm) or (actual_perm == target_perm)
+
+if mode == "precheck":
+    sys.exit(0 if (ws_match and perm_match) else 10)
+
+if not ws_is_abs:
+    fail_closed(
+        f"settings.workspaceDir in {real_db} must be an absolute path: '{raw_ws or 'unset'}' (expected '{expected_ws}')"
+    )
+if actual_ws != expected_ws:
+    fail_closed(
+        f"settings.workspaceDir in {real_db} is '{actual_ws}' (expected '{expected_ws}')"
+    )
+if target_perm and actual_perm != target_perm:
+    fail_closed(
+        f"settings.agentPermissionDefault in {real_db} is '{actual_perm or 'unset'}' (expected '{target_perm}')"
+    )
+sys.exit(0)
+PY
+}
+
 converge_orca_workspace_dir() {
   local db_path="$1"
   local lock_path="$2"
@@ -437,60 +713,9 @@ converge_orca_workspace_dir() {
     return 0
   fi
 
-  # Read-only pre-check: validate DB ancestry inside profile dir and see if already converged.
+  # Read-only pre-check: strictly validate DB ancestry + v1.4.285 schema BEFORE accepting existing state.
   local precheck_rc=0
-  run_as_target python3 - "$db_path" "$profile_dir" "$canonical_ws" "$target_perm" <<'PY' || precheck_rc=$?
-import json
-import os
-import sqlite3
-import sys
-
-db_path, profile_dir, expected_ws, target_perm = sys.argv[1:5]
-real_profile = os.path.realpath(profile_dir)
-real_db = os.path.realpath(db_path)
-
-if os.path.islink(db_path) or os.path.commonpath([real_profile, real_db]) != real_profile or real_db == real_profile:
-    print(
-        f"FAIL-CLOSED: profile DB '{db_path}' resolves outside canonical profile '{real_profile}' ('{real_db}')",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-
-if not os.path.isfile(real_db):
-    print(f"FAIL-CLOSED: profile DB is not a regular file: '{real_db}'", file=sys.stderr)
-    sys.exit(2)
-
-try:
-    con = sqlite3.connect(f"file:{real_db}?mode=ro", uri=True)
-    try:
-        row = con.execute(
-            "SELECT payload FROM profile_state_documents WHERE domain='settings'"
-        ).fetchone()
-    finally:
-        con.close()
-except sqlite3.Error as exc:
-    print(f"FAIL-CLOSED: unable to read settings from {real_db}: {exc}", file=sys.stderr)
-    sys.exit(2)
-
-if not row or not row[0]:
-    print(f"FAIL-CLOSED: settings document absent in {real_db}", file=sys.stderr)
-    sys.exit(2)
-
-try:
-    data = json.loads(row[0])
-except json.JSONDecodeError as exc:
-    print(f"FAIL-CLOSED: settings document JSON invalid in {real_db}: {exc}", file=sys.stderr)
-    sys.exit(2)
-
-if not isinstance(data, dict):
-    print(f"FAIL-CLOSED: settings payload in {real_db} is not a JSON object", file=sys.stderr)
-    sys.exit(2)
-
-raw_ws = str(data.get("workspaceDir") or "").strip()
-ws_match = bool(raw_ws) and os.path.realpath(raw_ws) == expected_ws
-perm_match = (not target_perm) or (str(data.get("agentPermissionDefault") or "").strip() == target_perm)
-sys.exit(0 if (ws_match and perm_match) else 10)
-PY
+  check_orca_profile_db_state "precheck" "$db_path" "$profile_dir" "$canonical_ws" "$target_perm" || precheck_rc=$?
 
   if [[ "$precheck_rc" -eq 0 ]]; then
     return 0
@@ -514,6 +739,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -541,6 +767,50 @@ if os.path.islink(lock_path) or os.path.commonpath([real_profile, real_lock_pare
     )
     sys.exit(2)
 
+expected_profile_id = os.path.basename(os.path.dirname(real_db))
+if not expected_profile_id:
+    print(f"FAIL-CLOSED: refusing offline write; cannot derive profile identity from '{real_db}'", file=sys.stderr)
+    sys.exit(2)
+
+HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+REQUIRED_TABLES_V1: dict[str, dict[str, tuple[str, int, int]]] = {
+    "profile_state_meta": {
+        "key": ("TEXT", 1, 1),
+        "value": ("TEXT", 1, 0),
+    },
+    "profile_state_documents": {
+        "domain": ("TEXT", 1, 1),
+        "payload": ("TEXT", 1, 0),
+        "domain_version": ("INTEGER", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+    },
+}
+REQUIRED_TABLES_V2_EXTRA: dict[str, dict[str, tuple[str, int, int]]] = {
+    "profile_state_automation_runs_meta": {
+        "domain": ("TEXT", 1, 1),
+        "presence": ("TEXT", 1, 0),
+        "domain_version": ("INTEGER", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+    },
+    "profile_state_automation_runs": {
+        "run_id": ("TEXT", 1, 1),
+        "ordinal": ("INTEGER", 1, 0),
+        "payload": ("TEXT", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+    },
+}
+
+
+def fail_closed(msg: str) -> None:
+    print(f"FAIL-CLOSED: {msg}", file=sys.stderr)
+    sys.exit(2)
+
 
 def assert_unit_inactive(unit: str) -> None:
     try:
@@ -551,21 +821,12 @@ def assert_unit_inactive(unit: str) -> None:
             check=False,
         )
     except OSError as exc:
-        print(f"FAIL-CLOSED: systemctl unavailable while verifying {unit}: {exc}", file=sys.stderr)
-        sys.exit(2)
+        fail_closed(f"systemctl unavailable while verifying {unit}: {exc}")
     out = proc.stdout.strip().splitlines()[0].strip() if proc.stdout.strip() else ""
     if proc.returncode == 0 or out in {"active", "activating", "reloading", "deactivating"}:
-        print(
-            f"FAIL-CLOSED: cannot update {db_path} while {unit} is active ({out or 'active'})",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+        fail_closed(f"cannot update {db_path} while {unit} is active ({out or 'active'})")
     if proc.returncode not in (3, 4) or out not in {"", "inactive", "failed", "unknown", "not-found", "dead"}:
-        print(
-            f"FAIL-CLOSED: unable to confirm {unit} inactive (rc={proc.returncode}, state={out!r})",
-            file=sys.stderr,
-        )
-        sys.exit(2)
+        fail_closed(f"unable to confirm {unit} inactive (rc={proc.returncode}, state={out!r})")
 
 
 lock_fd = -1
@@ -574,11 +835,9 @@ try:
     try:
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        print(
-            f"FAIL-CLOSED: cannot update settings.workspaceDir in {db_path} while {lock_path} is held or {unit_name} is active; stop {unit_name} first and re-run",
-            file=sys.stderr,
+        fail_closed(
+            f"cannot update settings.workspaceDir in {db_path} while {lock_path} is held or {unit_name} is active; stop {unit_name} first and re-run"
         )
-        sys.exit(2)
 
     record = {
         "pid": os.getpid(),
@@ -602,43 +861,109 @@ try:
     con = sqlite3.connect(real_db)
     try:
         con.execute("BEGIN IMMEDIATE")
-        cols = {
-            row[1]
-            for row in con.execute("PRAGMA table_info(profile_state_documents)").fetchall()
+
+        uv_row = con.execute("PRAGMA user_version").fetchone()
+        user_version = uv_row[0] if uv_row else None
+        if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
+            con.rollback()
+            fail_closed(
+                f"refusing offline write; unsupported Orca profile-state schema user_version={user_version!r} in {real_db} (expected 1..3)"
+            )
+
+        tables = {
+            row[0]
+            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            if isinstance(row[0], str)
         }
-        has_meta = (
-            con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='profile_state_meta'"
-            ).fetchone()
-            is not None
-        )
-        full_schema = {
-            "domain",
-            "payload",
-            "domain_version",
-            "revision",
-            "updated_at",
-            "content_hash",
-        }.issubset(cols)
+        required_tables = dict(REQUIRED_TABLES_V1)
+        if user_version >= 2:
+            required_tables.update(REQUIRED_TABLES_V2_EXTRA)
 
-        if full_schema:
-            row = con.execute(
-                "SELECT payload, domain_version, revision FROM profile_state_documents WHERE domain='settings'"
-            ).fetchone()
-        else:
-            row = con.execute(
-                "SELECT payload FROM profile_state_documents WHERE domain='settings'"
-            ).fetchone()
+        for tbl, expected_cols in required_tables.items():
+            if tbl not in tables:
+                con.rollback()
+                fail_closed(
+                    f"refusing offline write; profile-state DB {real_db} missing required table '{tbl}' (user_version={user_version})"
+                )
+            col_rows = con.execute(f"PRAGMA table_info({tbl})").fetchall()
+            actual_cols: dict[str, tuple[str, int, int]] = {}
+            for col in col_rows:
+                if len(col) < 6 or not isinstance(col[1], str) or not isinstance(col[2], str):
+                    con.rollback()
+                    fail_closed(f"refusing offline write; malformed column metadata in table '{tbl}'")
+                actual_cols[col[1]] = (col[2].upper(), int(col[3]), int(col[5]))
+            for col_name, spec in expected_cols.items():
+                if actual_cols.get(col_name) != spec:
+                    con.rollback()
+                    fail_closed(
+                        f"refusing offline write; incompatible column '{tbl}.{col_name}' in {real_db}: "
+                        f"got {actual_cols.get(col_name)!r}, expected {spec!r}"
+                    )
 
-        if not row or not row[0]:
-            raise SystemExit("settings document absent in profile_state_documents")
+        pid_row = con.execute(
+            "SELECT value FROM profile_state_meta WHERE key='profile_id'"
+        ).fetchone()
+        if not pid_row or not isinstance(pid_row[0], str) or pid_row[0] != expected_profile_id:
+            con.rollback()
+            fail_closed(
+                f"refusing offline write; profile_id mismatch in {real_db} (expected '{expected_profile_id}')"
+            )
 
-        settings = json.loads(row[0])
+        meta_rev = 0
+        m_row = con.execute(
+            "SELECT value FROM profile_state_meta WHERE key='revision'"
+        ).fetchone()
+        if m_row is not None:
+            if not isinstance(m_row[0], str) or not re.fullmatch(r"[0-9]+", m_row[0]):
+                con.rollback()
+                fail_closed(f"refusing offline write; invalid profile_state_meta revision={m_row[0]!r}")
+            meta_rev = int(m_row[0])
+
+        row = con.execute(
+            "SELECT payload, domain_version, revision, updated_at, content_hash "
+            "FROM profile_state_documents WHERE domain='settings'"
+        ).fetchone()
+        if not row:
+            con.rollback()
+            fail_closed("settings document absent in profile_state_documents")
+
+        payload, domain_version, cur_rev, updated_at, content_hash = row
+        if (
+            not isinstance(payload, str)
+            or not payload
+            or not isinstance(domain_version, int)
+            or isinstance(domain_version, bool)
+            or domain_version < 1
+            or not isinstance(cur_rev, int)
+            or isinstance(cur_rev, bool)
+            or cur_rev < 0
+            or not isinstance(updated_at, int)
+            or isinstance(updated_at, bool)
+            or updated_at < 0
+            or not isinstance(content_hash, str)
+            or not HEX64_RE.fullmatch(content_hash)
+            or hashlib.sha256(payload.encode("utf-8")).hexdigest() != content_hash
+        ):
+            con.rollback()
+            fail_closed(f"refusing offline write; settings row metadata or content_hash invalid in {real_db}")
+
+        if cur_rev > meta_rev:
+            con.rollback()
+            fail_closed(
+                f"refusing offline write; settings revision ({cur_rev}) exceeds profile revision ({meta_rev})"
+            )
+
+        try:
+            settings = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            con.rollback()
+            fail_closed(f"refusing offline write; settings payload JSON invalid: {exc}")
         if not isinstance(settings, dict):
-            raise SystemExit("settings payload is not a JSON object")
+            con.rollback()
+            fail_closed("refusing offline write; settings payload is not a JSON object")
 
-        old_ws = str(settings.get("workspaceDir") or "").rstrip("/")
-        if old_ws and os.path.realpath(old_ws) != target_ws:
+        old_ws = str(settings.get("workspaceDir") or "").strip().rstrip("/")
+        if old_ws and os.path.isabs(old_ws) and os.path.realpath(old_ws) != target_ws:
             history = settings.get("workspaceDirHistory")
             if not isinstance(history, list):
                 history = []
@@ -659,35 +984,25 @@ try:
         new_payload = json.dumps(settings, separators=(",", ":"))
         new_hash = hashlib.sha256(new_payload.encode("utf-8")).hexdigest()
 
-        if full_schema:
-            cur_rev = int(row[2] or 0)
-            meta_rev = 0
-            if has_meta:
-                m_row = con.execute(
-                    "SELECT value FROM profile_state_meta WHERE key='revision'"
-                ).fetchone()
-                if m_row and m_row[0] is not None:
-                    meta_rev = int(m_row[0])
-            new_rev = max(cur_rev, meta_rev) + 1
-            now_ms = int(time.time() * 1000)
-            con.execute(
-                "UPDATE profile_state_documents "
-                "SET payload = ?, revision = ?, updated_at = ?, content_hash = ? "
-                "WHERE domain = 'settings'",
-                (new_payload, new_rev, now_ms, new_hash),
-            )
-            if has_meta:
-                con.execute(
-                    "INSERT INTO profile_state_meta (key, value) VALUES ('revision', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (str(new_rev),),
-                )
-        else:
-            con.execute(
-                "UPDATE profile_state_documents SET payload = ? WHERE domain = 'settings'",
-                (new_payload,),
-            )
+        max_doc_row = con.execute("SELECT COALESCE(MAX(revision), 0) FROM profile_state_documents").fetchone()
+        max_doc_rev = int(max_doc_row[0] or 0) if max_doc_row else 0
+        new_rev = max(cur_rev, meta_rev, max_doc_rev) + 1
+        now_ms = int(time.time() * 1000)
+        con.execute(
+            "UPDATE profile_state_documents "
+            "SET payload = ?, revision = ?, updated_at = ?, content_hash = ? "
+            "WHERE domain = 'settings'",
+            (new_payload, new_rev, now_ms, new_hash),
+        )
+        con.execute(
+            "INSERT INTO profile_state_meta (key, value) VALUES ('revision', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(new_rev),),
+        )
         con.commit()
+    except sqlite3.Error as exc:
+        con.rollback()
+        fail_closed(f"SQLite error while converging {real_db}: {exc}")
     finally:
         con.close()
 finally:
@@ -935,19 +1250,56 @@ run_as_target systemctl --user daemon-reload
 run_as_target systemctl --user enable "${ORCA_UNIT_NAME}"
 run_as_target systemctl --user restart "${ORCA_UNIT_NAME}"
 
-# Confirm the restarted unit is active and carries the pinned ORCA_USER_DATA_PATH environment.
+# Confirm the restarted unit is active and carries the exact pinned ORCA_USER_DATA_PATH assignment.
 UNIT_SHOW_OUT="$(run_as_target systemctl --user show -p ActiveState -p Environment "${ORCA_UNIT_NAME}" 2>/dev/null)" || {
   echo "FAIL-CLOSED: unable to inspect effective environment of ${ORCA_UNIT_NAME} via systemctl --user show" >&2
   exit 2
 }
-if ! grep -Fqx "ActiveState=active" <<<"$UNIT_SHOW_OUT"; then
-  echo "FAIL-CLOSED: ${ORCA_UNIT_NAME} is not active after restart (${UNIT_SHOW_OUT})" >&2
-  exit 2
-fi
-if ! grep -Fq "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" <<<"$UNIT_SHOW_OUT"; then
-  echo "FAIL-CLOSED: ${ORCA_UNIT_NAME} effective Environment is missing ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" >&2
-  exit 2
-fi
+python3 - "${ORCA_UNIT_NAME}" "${ORCA_SERVE_PROFILE}" "${UNIT_SHOW_OUT}" <<'PY' || exit 2
+import shlex
+import sys
+
+unit_name, expected_profile, raw_show = sys.argv[1:4]
+active_state = ""
+env_tokens: list[str] = []
+
+for line in raw_show.splitlines():
+    if line.startswith("ActiveState="):
+        active_state = line.split("=", 1)[1].strip()
+    elif line.startswith("Environment="):
+        val = line.split("=", 1)[1]
+        if val:
+            try:
+                env_tokens.extend(shlex.split(val, posix=True))
+            except ValueError:
+                print(
+                    f"FAIL-CLOSED: {unit_name} effective Environment could not be parsed while verifying ORCA_USER_DATA_PATH",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+
+if active_state != "active":
+    print(
+        f"FAIL-CLOSED: {unit_name} is not active after restart (ActiveState={active_state or 'unknown'})",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+effective_profile: str | None = None
+for token in env_tokens:
+    if "=" not in token:
+        continue
+    key, val = token.split("=", 1)
+    if key == "ORCA_USER_DATA_PATH":
+        effective_profile = val
+
+if effective_profile != expected_profile:
+    print(
+        f"FAIL-CLOSED: {unit_name} effective Environment does not match expected key ORCA_USER_DATA_PATH={expected_profile}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+PY
 
 # 7b. Wait for orca-serve readiness, apply v1.4.285 transports RPC permission convergence,
 #     and fail closed unless DB + canonical project readbacks strictly match.
@@ -1073,79 +1425,16 @@ except (OSError, json.JSONDecodeError, RuntimeError) as exc:
 PY
 fi
 
-# Unconditional readback verification of profile-state.db (workspaceDir + agentPermissionDefault + ancestry).
-run_as_target python3 - "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$WORKSPACES_ROOT" "$ORCA_AGENT_PERMISSION_DEFAULT" <<'PY'
-import json
-import os
-import sqlite3
-import sys
+# Unconditional readback verification of profile-state.db (v1.4.285 schema + content_hash + absolute workspaceDir + agentPermissionDefault + ancestry).
+check_orca_profile_db_state "readback" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$WORKSPACES_ROOT" "$ORCA_AGENT_PERMISSION_DEFAULT" || exit 2
 
-db_path, profile_dir, expected_ws, expected_perm = sys.argv[1:5]
-real_profile = os.path.realpath(profile_dir)
-real_db = os.path.realpath(db_path)
-
-if not os.path.exists(db_path):
-    print(f"FAIL-CLOSED: Orca profile DB missing at {db_path}", file=sys.stderr)
-    sys.exit(2)
-
-if os.path.islink(db_path) or os.path.commonpath([real_profile, real_db]) != real_profile or real_db == real_profile:
-    print(
-        f"FAIL-CLOSED: Orca profile DB '{db_path}' resolves outside canonical profile '{real_profile}'",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-
-try:
-    con = sqlite3.connect(f"file:{real_db}?mode=ro", uri=True)
-    try:
-        row = con.execute(
-            "SELECT payload FROM profile_state_documents WHERE domain='settings'"
-        ).fetchone()
-    finally:
-        con.close()
-except sqlite3.Error as exc:
-    print(f"FAIL-CLOSED: unable to read settings from {real_db}: {exc}", file=sys.stderr)
-    sys.exit(2)
-
-if not row or not row[0]:
-    print(f"FAIL-CLOSED: settings document missing in {real_db}", file=sys.stderr)
-    sys.exit(2)
-
-try:
-    settings = json.loads(row[0])
-except json.JSONDecodeError as exc:
-    print(f"FAIL-CLOSED: invalid settings JSON in {real_db}: {exc}", file=sys.stderr)
-    sys.exit(2)
-
-if not isinstance(settings, dict):
-    print(f"FAIL-CLOSED: settings payload in {real_db} is not a JSON object", file=sys.stderr)
-    sys.exit(2)
-
-raw_ws = str(settings.get("workspaceDir") or "").strip()
-actual_ws = os.path.realpath(raw_ws) if raw_ws else ""
-if actual_ws != expected_ws:
-    print(
-        f"FAIL-CLOSED: settings.workspaceDir in {real_db} is '{actual_ws or 'unset'}' (expected '{expected_ws}')",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-
-actual_perm = str(settings.get("agentPermissionDefault") or "").strip()
-if actual_perm != expected_perm:
-    print(
-        f"FAIL-CLOSED: settings.agentPermissionDefault in {real_db} is '{actual_perm or 'unset'}' (expected '{expected_perm}')",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-PY
-
-# Sync ONLY canonical Noesis project setup(s) for this local/target host and verify readback.
+# Sync ONLY canonical Noesis project setup(s) for this local/target host and verify exact (hostId, setupId) readback.
 SETUPS_JSON="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --json)" || {
   echo "FAIL-CLOSED: 'orca project setups --json' failed" >&2
   exit 2
 }
 
-SETUP_IDS_TO_UPDATE="$(python3 - "$SETUPS_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
+SETUPS_PLAN="$(python3 - "$SETUPS_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
 import json
 import os
 import sys
@@ -1181,11 +1470,8 @@ def is_canonical_noesis_setup(item: object) -> bool:
     host_id = str(item.get("hostId") or "").strip()
     exec_host_id = str(item.get("executionHostId") or "").strip()
     conn_id = str(item.get("connectionId") or "").strip()
-    kind = str(item.get("kind") or "").strip().lower()
     if target_host:
         return target_host in {host_id, exec_host_id, conn_id}
-    if kind and kind != "local":
-        return False
     if conn_id:
         return False
     if exec_host_id and exec_host_id != "local":
@@ -1193,6 +1479,18 @@ def is_canonical_noesis_setup(item: object) -> bool:
     if host_id and host_id != "local":
         return False
     return True
+
+
+def resolve_setup_host(item: dict[str, object]) -> str:
+    host_id = str(item.get("hostId") or "").strip()
+    exec_host_id = str(item.get("executionHostId") or "").strip()
+    conn_id = str(item.get("connectionId") or "").strip()
+    if target_host:
+        for candidate in (host_id, exec_host_id, conn_id):
+            if candidate == target_host:
+                return candidate
+        return target_host
+    return host_id or exec_host_id or "local"
 
 
 matched = [item for item in setups if is_canonical_noesis_setup(item)]
@@ -1203,57 +1501,88 @@ if not matched:
     )
     sys.exit(2)
 
+seen_pairs: set[tuple[str, str]] = set()
 for item in matched:
     sid = str(item.get("id") or "").strip()
     if not sid:
         print("FAIL-CLOSED: canonical Noesis project setup is missing an id", file=sys.stderr)
         sys.exit(2)
+    matched_host = resolve_setup_host(item)
+    if any(ch in sid or ch in matched_host for ch in ("\t", "\n", "\r")):
+        print("FAIL-CLOSED: canonical Noesis project setup id/hostId contains control characters", file=sys.stderr)
+        sys.exit(2)
+    pair = (matched_host, sid)
+    if pair in seen_pairs:
+        print(
+            f"FAIL-CLOSED: duplicate canonical Noesis setup pair (hostId={matched_host}, id={sid})",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    seen_pairs.add(pair)
     cur_ws = str(item.get("worktreeBasePath") or "").strip()
-    if not cur_ws or os.path.realpath(cur_ws) != expected_ws:
-        print(sid)
+    needs_update = (not cur_ws) or (not os.path.isabs(cur_ws)) or (os.path.realpath(cur_ws) != expected_ws)
+    print(f"{'UPDATE' if needs_update else 'KEEP'}\t{matched_host}\t{sid}")
 PY
 )" || exit 2
 
-while IFS= read -r setup_id; do
-  [[ -z "$setup_id" ]] && continue
+while IFS=$'\t' read -r action setup_host setup_id; do
+  [[ "$action" != "UPDATE" || -z "$setup_id" || -z "$setup_host" ]] && continue
   UPDATE_OUT="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setup-update \
+    --host "$setup_host" \
     --setup "$setup_id" \
     --worktree-base-path "${WORKSPACES_ROOT}" \
     --json)" || {
     rc=$?
-    echo "FAIL-CLOSED: 'orca project setup-update --setup ${setup_id}' failed with exit code ${rc}" >&2
+    echo "FAIL-CLOSED: 'orca project setup-update --host ${setup_host} --setup ${setup_id}' failed with exit code ${rc}" >&2
     exit "$rc"
   }
-  python3 - "$UPDATE_OUT" "$setup_id" <<'PY'
+  python3 - "$UPDATE_OUT" "$setup_host" "$setup_id" <<'PY'
 import json
 import sys
 
-raw, sid = sys.argv[1:3]
+raw, shost, sid = sys.argv[1:4]
 if not raw.strip():
-    print(f"FAIL-CLOSED: empty response from orca project setup-update for {sid}", file=sys.stderr)
+    print(f"FAIL-CLOSED: empty response from orca project setup-update for {shost}/{sid}", file=sys.stderr)
     sys.exit(2)
 try:
     doc = json.loads(raw)
 except json.JSONDecodeError as exc:
-    print(f"FAIL-CLOSED: invalid JSON from orca project setup-update for {sid}: {exc}", file=sys.stderr)
+    print(f"FAIL-CLOSED: invalid JSON from orca project setup-update for {shost}/{sid}: {exc}", file=sys.stderr)
     sys.exit(2)
 if not isinstance(doc, dict) or doc.get("ok") is not True:
-    print(f"FAIL-CLOSED: orca project setup-update for {sid} returned ok!=true", file=sys.stderr)
+    print(f"FAIL-CLOSED: orca project setup-update for {shost}/{sid} returned ok!=true", file=sys.stderr)
     sys.exit(2)
+res = doc.get("result")
+if isinstance(res, dict) and isinstance(res.get("setup"), dict):
+    ret_setup = res["setup"]
+    ret_id = str(ret_setup.get("id") or "").strip()
+    ret_host = str(ret_setup.get("hostId") or "").strip()
+    if ret_id and ret_id != sid:
+        print(
+            f"FAIL-CLOSED: orca project setup-update returned mismatched setup id '{ret_id}' (expected '{sid}')",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if ret_host and ret_host != shost:
+        print(
+            f"FAIL-CLOSED: orca project setup-update returned mismatched hostId '{ret_host}' (expected '{shost}')",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 PY
-done <<<"$SETUP_IDS_TO_UPDATE"
+done <<<"$SETUPS_PLAN"
 
-# Mandatory readback of canonical Noesis project worktreeBasePath.
+# Mandatory readback of canonical Noesis project worktreeBasePath keyed by exact (hostId, setupId).
 SETUPS_AFTER_JSON="$(run_as_target env "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --json)" || {
   echo "FAIL-CLOSED: 'orca project setups --json' readback failed" >&2
   exit 2
 }
-python3 - "$SETUPS_AFTER_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
+python3 - "$SETUPS_AFTER_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" "$SETUPS_PLAN" <<'PY'
 import json
 import os
 import sys
 
-raw, expected_ws, canonical_repo, target_host = sys.argv[1:5]
+raw, expected_ws, canonical_repo, target_host, plan_raw = sys.argv[1:6]
 try:
     doc = json.loads(raw)
 except json.JSONDecodeError as exc:
@@ -1284,11 +1613,8 @@ def is_canonical_noesis_setup(item: object) -> bool:
     host_id = str(item.get("hostId") or "").strip()
     exec_host_id = str(item.get("executionHostId") or "").strip()
     conn_id = str(item.get("connectionId") or "").strip()
-    kind = str(item.get("kind") or "").strip().lower()
     if target_host:
         return target_host in {host_id, exec_host_id, conn_id}
-    if kind and kind != "local":
-        return False
     if conn_id:
         return False
     if exec_host_id and exec_host_id != "local":
@@ -1298,17 +1624,66 @@ def is_canonical_noesis_setup(item: object) -> bool:
     return True
 
 
+def resolve_setup_host(item: dict[str, object]) -> str:
+    host_id = str(item.get("hostId") or "").strip()
+    exec_host_id = str(item.get("executionHostId") or "").strip()
+    conn_id = str(item.get("connectionId") or "").strip()
+    if target_host:
+        for candidate in (host_id, exec_host_id, conn_id):
+            if candidate == target_host:
+                return candidate
+        return target_host
+    return host_id or exec_host_id or "local"
+
+
+expected_pairs: list[tuple[str, str]] = []
+for line in plan_raw.splitlines():
+    parts = line.split("\t")
+    if len(parts) == 3 and parts[1] and parts[2]:
+        expected_pairs.append((parts[1], parts[2]))
+
+if not expected_pairs:
+    print("FAIL-CLOSED: expected canonical Noesis (hostId, setupId) plan is empty", file=sys.stderr)
+    sys.exit(2)
+
 matched = [item for item in setups if is_canonical_noesis_setup(item)]
 if not matched:
     print(f"FAIL-CLOSED: canonical Noesis setup missing on readback for '{real_repo}'", file=sys.stderr)
     sys.exit(2)
 
+readback_by_pair: dict[tuple[str, str], dict[str, object]] = {}
 for item in matched:
+    sid = str(item.get("id") or "").strip()
+    shost = resolve_setup_host(item)
+    pair = (shost, sid)
+    if pair in readback_by_pair:
+        print(
+            f"FAIL-CLOSED: duplicate canonical Noesis setup pair on readback (hostId={shost}, id={sid})",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    readback_by_pair[pair] = item
+
+for pair in expected_pairs:
+    if pair not in readback_by_pair:
+        print(
+            f"FAIL-CLOSED: expected canonical Noesis setup (hostId={pair[0]}, id={pair[1]}) missing on readback",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+for (shost, sid), item in readback_by_pair.items():
     cur_ws = str(item.get("worktreeBasePath") or "").strip()
-    actual_ws = os.path.realpath(cur_ws) if cur_ws else ""
+    if not cur_ws or not os.path.isabs(cur_ws):
+        print(
+            f"FAIL-CLOSED: canonical Noesis setup (hostId={shost}, id={sid}) readback worktreeBasePath must be an absolute path: '{cur_ws or 'unset'}' (expected '{expected_ws}')",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    actual_ws = os.path.realpath(cur_ws)
     if actual_ws != expected_ws:
         print(
-            f"FAIL-CLOSED: canonical Noesis setup '{item.get('id')}' readback worktreeBasePath is '{actual_ws or 'unset'}' (expected '{expected_ws}')",
+            f"FAIL-CLOSED: canonical Noesis setup (hostId={shost}, id={sid}) readback worktreeBasePath is '{actual_ws}' (expected '{expected_ws}')",
             file=sys.stderr,
         )
         sys.exit(2)
