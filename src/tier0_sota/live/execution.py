@@ -8067,7 +8067,6 @@ def _broker_fill_continuity_broken(
         )
         if (
             allow_empty_fill_hist_when_matched
-            and expected_leg_anchor is None
             and fill_hist is not None
             and expected_qty is not None
             and expected_entry_px is not None
