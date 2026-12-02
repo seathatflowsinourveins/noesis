@@ -317,8 +317,10 @@ fi
 if [[ -n "$ORCA_BIN_PATH" && "$ORCA_GNOME_CONFLICT" == "false" ]]; then
   ORCA_SETUPS_RAW="$(env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN_PATH" project setups --environment local --json 2>/dev/null || true)"
   ORCA_WS_RES="$(python3 - "$ORCA_SETUPS_RAW" "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$EXPECTED_WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -431,13 +433,135 @@ except json.JSONDecodeError:
 
 db_ws = "absent"
 db_ok = False
+EXPECTED_PROFILE_ID = "local-default"
+MAX_SAFE_INT = (1 << 53) - 1
+HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+REQUIRED_TABLES_V1 = {
+    "profile_state_meta": {
+        "key": ("TEXT", 1, 1),
+        "value": ("TEXT", 1, 0),
+    },
+    "profile_state_documents": {
+        "domain": ("TEXT", 1, 1),
+        "payload": ("TEXT", 1, 0),
+        "domain_version": ("INTEGER", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+    },
+}
+REQUIRED_TABLES_V2_EXTRA = {
+    "profile_state_automation_runs_meta": {
+        "domain": ("TEXT", 1, 1),
+        "presence": ("TEXT", 1, 0),
+        "domain_version": ("INTEGER", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+    },
+    "profile_state_automation_runs": {
+        "run_id": ("TEXT", 1, 1),
+        "ordinal": ("INTEGER", 1, 0),
+        "payload": ("TEXT", 1, 0),
+        "content_hash": ("TEXT", 1, 0),
+        "revision": ("INTEGER", 1, 0),
+        "updated_at": ("INTEGER", 1, 0),
+    },
+}
+
+
+def is_safe_int(val: object, minimum: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
+
+
+def read_verified_ws_settings(con: sqlite3.Connection) -> tuple[dict[str, object] | None, str]:
+    uv_row = con.execute("PRAGMA user_version").fetchone()
+    user_version = uv_row[0] if uv_row else None
+    if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
+        return None, "schema_invalid"
+    tables = {
+        row[0]
+        for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        if isinstance(row[0], str)
+    }
+    required_tables = dict(REQUIRED_TABLES_V1)
+    if user_version >= 2:
+        required_tables.update(REQUIRED_TABLES_V2_EXTRA)
+    for tbl, expected_cols in required_tables.items():
+        if tbl not in tables:
+            return None, "schema_invalid"
+        col_rows = con.execute(f"PRAGMA table_info({tbl})").fetchall()
+        actual_cols = {}
+        for col in col_rows:
+            if len(col) < 6 or not isinstance(col[1], str) or not isinstance(col[2], str):
+                return None, "schema_invalid"
+            col_name = col[1]
+            actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
+            if col_name not in expected_cols and int(col[3]) == 1 and col[4] is None:
+                return None, "schema_invalid"
+        for col_name, spec in expected_cols.items():
+            if actual_cols.get(col_name) != spec:
+                return None, "schema_invalid"
+
+    pid_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='profile_id'").fetchall()
+    if len(pid_rows) != 1 or pid_rows[0][0] != EXPECTED_PROFILE_ID:
+        return None, "profile_id_mismatch"
+
+    meta_rev = 0
+    rev_rows = con.execute("SELECT value FROM profile_state_meta WHERE key='revision'").fetchall()
+    if len(rev_rows) > 1:
+        return None, "revision_invalid"
+    if len(rev_rows) == 1:
+        if not isinstance(rev_rows[0][0], str) or not re.fullmatch(r"[0-9]+", rev_rows[0][0]):
+            return None, "revision_invalid"
+        meta_rev = int(rev_rows[0][0])
+        if not is_safe_int(meta_rev, 0):
+            return None, "revision_invalid"
+
+    rows = con.execute(
+        "SELECT payload, domain_version, revision, updated_at, content_hash "
+        "FROM profile_state_documents WHERE domain='settings'"
+    ).fetchall()
+    if len(rows) == 0:
+        return None, "missing_settings"
+    if len(rows) > 1:
+        return None, "duplicate_settings"
+    payload, domain_version, doc_rev, updated_at, content_hash = rows[0]
+    if (
+        not isinstance(payload, str)
+        or not payload
+        or not is_safe_int(domain_version, 1)
+        or not is_safe_int(doc_rev, 1)
+        or not is_safe_int(updated_at, 0)
+        or not isinstance(content_hash, str)
+        or not HEX64_RE.fullmatch(content_hash)
+    ):
+        return None, "metadata_invalid"
+    if hashlib.sha256(payload.encode("utf-8")).hexdigest() != content_hash:
+        return None, "hash_mismatch"
+    if doc_rev > meta_rev:
+        return None, "revision_invalid"
+    try:
+        parsed_doc = json.loads(payload)
+    except json.JSONDecodeError:
+        return None, "json_invalid"
+    if not isinstance(parsed_doc, dict):
+        return None, f"invalid_type:{type(parsed_doc).__name__}"
+    return parsed_doc, "ok"
+
+
 real_profile = os.path.realpath(profile_str)
+expected_db = os.path.join(real_profile, "profiles", EXPECTED_PROFILE_ID, "profile-state.db")
 if db_path.exists() or db_path.is_symlink():
     real_db = os.path.realpath(db_str)
+    parent_dir = os.path.dirname(db_str)
+    grandparent_dir = os.path.dirname(parent_dir)
     if (
         db_path.is_symlink()
+        or os.path.islink(parent_dir)
+        or os.path.islink(grandparent_dir)
         or os.path.commonpath([real_profile, real_db]) != real_profile
-        or real_db == real_profile
+        or real_db != expected_db
     ):
         db_ws = "escaped_symlink"
         db_ok = False
@@ -445,24 +569,17 @@ if db_path.exists() or db_path.is_symlink():
         try:
             con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
             try:
-                rows = con.execute(
-                    "SELECT payload FROM profile_state_documents WHERE domain='settings'"
-                ).fetchall()
-                if not rows or not rows[0][0]:
-                    db_ws = "missing_settings"
-                elif len(rows) > 1:
-                    db_ws = "duplicate_settings"
+                settings, ws_integrity = read_verified_ws_settings(con)
+                if settings is None:
+                    db_ws = ws_integrity
+                    db_ok = False
                 else:
-                    settings = json.loads(rows[0][0])
-                    if not isinstance(settings, dict):
-                        db_ws = f"invalid_type:{type(settings).__name__}"
-                    else:
-                        raw_ws = str(settings.get("workspaceDir") or "").strip()
-                        db_ws = os.path.realpath(raw_ws) if raw_ws.startswith("/") else (raw_ws or "unset")
-                        db_ok = bool(raw_ws.startswith("/")) and (db_ws == expected_ws) and (detect_fstype(db_ws) in allowed_fs)
+                    raw_ws = str(settings.get("workspaceDir") or "").strip()
+                    db_ws = os.path.realpath(raw_ws) if raw_ws.startswith("/") else (raw_ws or "unset")
+                    db_ok = bool(raw_ws.startswith("/")) and (db_ws == expected_ws) and (detect_fstype(db_ws) in allowed_fs)
             finally:
                 con.close()
-        except (sqlite3.Error, json.JSONDecodeError) as exc:
+        except sqlite3.Error as exc:
             db_ws = f"error:{type(exc).__name__}"
             db_ok = False
 
@@ -479,7 +596,7 @@ else
   record_check "orca_worktree_base_path" "false" "orca_binary_missing_or_gnome_conflict"
 fi
 
-# 11. Orca agent permission posture (validates pinned profile-state.db schema/identity/SHA-256/overrides, read-only settings.get RPC parity when orca-runtime.json exists, and configured target mode; fails closed on missing/invalid/mismatched config, failed socket inventory, or any non-loopback/wildcard bind) + canonical login-shell PATH order
+# 11. Orca agent permission posture (validates pinned profile-state.db schema/bounds/canonical local-default identity/SHA-256/registered-agent overrides, mandatory read-only settings.get + settings.getAgentLaunch RPC effective per-agent parity when live listener is active, and configured target mode; fails closed on missing/invalid/mismatched config, failed socket inventory, or any non-loopback/wildcard bind) + canonical login-shell PATH order
 LOGIN_PATH_VAL="$(bash -lc 'printf "%s" "$PATH"' 2>/dev/null || true)"
 ORCA_PERM_PATH_RES="$(python3 - "$ORCA_PROFILE_DB" "$ORCA_SERVE_PROFILE" "$LOGIN_PATH_VAL" "$HOME" "$SS_OK" "$ORCA_LOOPBACK" "$ORCA_NONLOOP" "${#WILDCARD_HITS[@]}" "$ORCA_AGENT_PERMISSION_DEFAULT" <<'PY'
 import hashlib
@@ -508,6 +625,18 @@ raw_target_arg = (
 target_perm = raw_target_arg if raw_target_arg != "" else "full-access"
 
 allowed_modes = {"ask", "auto", "full-access"}
+EXPECTED_PROFILE_ID = "local-default"
+MAX_SAFE_INT = (1 << 53) - 1
+REGISTERED_AGENTS = frozenset({
+    "aider", "amp", "ante", "antigravity", "aug", "autohand",
+    "claude", "claude-agent-teams", "cline", "codebuddy", "codebuff",
+    "codex", "command-code", "continue", "copilot", "crush", "cursor",
+    "devin", "droid", "dsh", "freebuff", "goose", "grok", "hermes",
+    "jcode", "kilo", "kimi", "kiro", "mimo-code", "mistral-vibe",
+    "muse", "omp", "openclaw", "openclaude", "opencode", "opencode2",
+    "pi", "prime-agent", "qoder", "qoder-cn", "qwen-code", "rovo",
+    "trae", "zcode",
+})
 target_perm_valid = target_perm in allowed_modes
 target_label = target_perm if target_perm_valid else "invalid"
 
@@ -546,26 +675,32 @@ REQUIRED_TABLES_V2_EXTRA: dict[str, dict[str, tuple[str, int, int]]] = {
 }
 
 
-def count_invalid_overrides(raw_overrides: object) -> int:
+def is_safe_int(val: object, minimum: int) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and minimum <= val <= MAX_SAFE_INT
+
+
+def parse_overrides_map(raw_overrides: object) -> tuple[dict[str, str], int]:
     if not isinstance(raw_overrides, dict):
-        return 1
-    return sum(
-        1
-        for k, v in raw_overrides.items()
+        return {}, 1
+    parsed: dict[str, str] = {}
+    bad = 0
+    for k, v in raw_overrides.items():
         if (
             not isinstance(k, str)
-            or not k
-            or k != k.strip()
+            or k not in REGISTERED_AGENTS
             or not isinstance(v, str)
             or v not in allowed_modes
-        )
-    )
+        ):
+            bad += 1
+        else:
+            parsed[k] = v
+    return parsed, bad
 
 
 def evaluate_permission_object(
     settings_obj: dict[str, object],
-) -> tuple[bool, str, str, str, bool, int]:
-    """Return (valid, resolved_mode, default_label, native_label, perm_conflict, invalid_overrides)."""
+) -> tuple[bool, str, dict[str, str], str, str, bool, int]:
+    """Return (valid, resolved_mode, merged_overrides, default_label, native_label, perm_conflict, invalid_overrides)."""
     candidates: dict[str, str] = {}
     malformed = False
 
@@ -592,6 +727,8 @@ def evaluate_permission_object(
         native_label = "unset"
 
     inv_overrides = 0
+    nested_overrides: dict[str, str] = {}
+    has_nested_overrides = False
     if "agentPermission" in settings_obj:
         nested_perm = settings_obj.get("agentPermission")
         if not isinstance(nested_perm, dict):
@@ -605,19 +742,40 @@ def evaluate_permission_object(
             else:
                 malformed = True
             if "overrides" in nested_perm:
-                inv_overrides += count_invalid_overrides(nested_perm.get("overrides"))
+                has_nested_overrides = True
+                nested_overrides, bad_nested = parse_overrides_map(nested_perm.get("overrides"))
+                inv_overrides += bad_nested
 
+    typed_overrides: dict[str, str] = {}
+    has_typed_overrides = False
     if "agentPermissionOverrides" in settings_obj:
-        inv_overrides += count_invalid_overrides(settings_obj.get("agentPermissionOverrides"))
+        has_typed_overrides = True
+        typed_overrides, bad_typed = parse_overrides_map(settings_obj.get("agentPermissionOverrides"))
+        inv_overrides += bad_typed
+
+    merged_overrides: dict[str, str] = {}
+    override_conflict = False
+    if has_nested_overrides:
+        merged_overrides.update(nested_overrides)
+    if has_typed_overrides:
+        for agent_id, mode_val in typed_overrides.items():
+            if agent_id in merged_overrides and merged_overrides[agent_id] != mode_val:
+                override_conflict = True
+            else:
+                merged_overrides[agent_id] = mode_val
 
     unique_modes = set(candidates.values())
-    conflict = len(unique_modes) > 1
+    conflict = (len(unique_modes) > 1) or override_conflict
     resolved = next(iter(unique_modes)) if len(unique_modes) == 1 else ""
     valid = (not malformed) and (not conflict) and (resolved in allowed_modes) and (inv_overrides == 0)
-    return valid, resolved, default_label, native_label, conflict, inv_overrides
+    return valid, resolved, merged_overrides, default_label, native_label, conflict, inv_overrides
 
 
-def read_verified_settings_db(con: sqlite3.Connection, expected_profile_id: str) -> tuple[dict[str, object] | None, str]:
+def effective_agent_map(default_mode: str, overrides: dict[str, str]) -> dict[str, str]:
+    return {agent: overrides.get(agent, default_mode) for agent in REGISTERED_AGENTS}
+
+
+def read_verified_settings_db(con: sqlite3.Connection) -> tuple[dict[str, object] | None, str]:
     uv_row = con.execute("PRAGMA user_version").fetchone()
     user_version = uv_row[0] if uv_row else None
     if not isinstance(user_version, int) or isinstance(user_version, bool) or not (1 <= user_version <= 3):
@@ -640,7 +798,10 @@ def read_verified_settings_db(con: sqlite3.Connection, expected_profile_id: str)
         for col in col_rows:
             if len(col) < 6 or not isinstance(col[1], str) or not isinstance(col[2], str):
                 return None, "schema_invalid"
-            actual_cols[col[1]] = (col[2].upper(), int(col[3]), int(col[5]))
+            col_name = col[1]
+            actual_cols[col_name] = (col[2].upper(), int(col[3]), int(col[5]))
+            if col_name not in expected_cols and int(col[3]) == 1 and col[4] is None:
+                return None, "schema_invalid"
         for col_name, spec in expected_cols.items():
             if actual_cols.get(col_name) != spec:
                 return None, "schema_invalid"
@@ -648,7 +809,7 @@ def read_verified_settings_db(con: sqlite3.Connection, expected_profile_id: str)
     pid_rows = con.execute(
         "SELECT value FROM profile_state_meta WHERE key='profile_id'"
     ).fetchall()
-    if len(pid_rows) != 1 or not isinstance(pid_rows[0][0], str) or pid_rows[0][0] != expected_profile_id:
+    if len(pid_rows) != 1 or not isinstance(pid_rows[0][0], str) or pid_rows[0][0] != EXPECTED_PROFILE_ID:
         return None, "profile_id_mismatch"
 
     meta_rev = 0
@@ -661,6 +822,8 @@ def read_verified_settings_db(con: sqlite3.Connection, expected_profile_id: str)
         if not isinstance(rev_rows[0][0], str) or not re.fullmatch(r"[0-9]+", rev_rows[0][0]):
             return None, "revision_invalid"
         meta_rev = int(rev_rows[0][0])
+        if not is_safe_int(meta_rev, 0):
+            return None, "revision_invalid"
 
     rows = con.execute(
         "SELECT payload, domain_version, revision, updated_at, content_hash "
@@ -675,15 +838,9 @@ def read_verified_settings_db(con: sqlite3.Connection, expected_profile_id: str)
     if (
         not isinstance(payload, str)
         or not payload
-        or not isinstance(domain_version, int)
-        or isinstance(domain_version, bool)
-        or domain_version < 1
-        or not isinstance(doc_rev, int)
-        or isinstance(doc_rev, bool)
-        or doc_rev < 0
-        or not isinstance(updated_at, int)
-        or isinstance(updated_at, bool)
-        or updated_at < 0
+        or not is_safe_int(domain_version, 1)
+        or not is_safe_int(doc_rev, 1)
+        or not is_safe_int(updated_at, 0)
         or not isinstance(content_hash, str)
         or not HEX64_RE.fullmatch(content_hash)
     ):
@@ -713,55 +870,101 @@ perm_conflict = False
 invalid_overrides = 0
 db_integrity = "absent"
 db_resolved_mode = ""
+db_resolved_overrides: dict[str, str] = {}
 
 real_profile = os.path.realpath(profile_str)
+expected_db = os.path.join(real_profile, "profiles", EXPECTED_PROFILE_ID, "profile-state.db")
 if db_path.exists() or db_path.is_symlink():
     real_db = os.path.realpath(db_str)
+    parent_dir = os.path.dirname(db_str)
+    grandparent_dir = os.path.dirname(parent_dir)
     if (
         db_path.is_symlink()
+        or os.path.islink(parent_dir)
+        or os.path.islink(grandparent_dir)
         or os.path.commonpath([real_profile, real_db]) != real_profile
-        or real_db == real_profile
+        or real_db != expected_db
     ):
         perm_default = "escaped_symlink"
         db_integrity = "escaped_symlink"
     elif db_path.is_file():
-        expected_profile_id = os.path.basename(os.path.dirname(real_db))
-        if not expected_profile_id:
-            perm_default = "invalid"
-            db_integrity = "profile_id_mismatch"
-        else:
+        try:
+            con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
             try:
-                con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
-                try:
-                    settings, db_integrity = read_verified_settings_db(con, expected_profile_id)
-                finally:
-                    con.close()
-            except sqlite3.Error as exc:
-                settings = None
-                db_integrity = f"error:{type(exc).__name__}"
-                perm_default = db_integrity
+                settings, db_integrity = read_verified_settings_db(con)
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            settings = None
+            db_integrity = f"error:{type(exc).__name__}"
+            perm_default = db_integrity
 
-            if settings is not None:
-                (
-                    db_perm_valid,
-                    db_resolved_mode,
-                    perm_default,
-                    native_mode,
-                    perm_conflict,
-                    invalid_overrides,
-                ) = evaluate_permission_object(settings)
-                perm_ok = db_perm_valid and target_perm_valid and (db_resolved_mode == target_perm)
-            elif db_integrity.startswith("invalid_type:"):
-                perm_default = db_integrity
-                perm_ok = False
-            elif perm_default == "absent":
-                perm_default = db_integrity
-                perm_ok = False
+        if settings is not None:
+            (
+                db_perm_valid,
+                db_resolved_mode,
+                db_resolved_overrides,
+                perm_default,
+                native_mode,
+                perm_conflict,
+                invalid_overrides,
+            ) = evaluate_permission_object(settings)
+            perm_ok = db_perm_valid and target_perm_valid and (db_resolved_mode == target_perm)
+        elif db_integrity.startswith("invalid_type:"):
+            perm_default = db_integrity
+            perm_ok = False
+        elif perm_default == "absent":
+            perm_default = db_integrity
+            perm_ok = False
 
-# Read-only settings.get RPC parity check when live orca-runtime.json exists (never mutates, never echoes tokens).
-rpc_status = "absent"
-rpc_mode = "absent"
-rpc_ok = True
+
+def call_readonly_rpc(
+    sock_path: str, auth_token: str | None, req_id: str, method: str
+) -> tuple[dict[str, object] | None, str]:
+    req_body: dict[str, object] = {"id": req_id, "method": method, "params": {}}
+    if auth_token:
+        req_body["authToken"] = auth_token
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(5.0)
+            sock.connect(sock_path)
+            sock.sendall((json.dumps(req_body) + "\n").encode("utf-8"))
+            buf = b""
+            while b"\n" not in buf:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError:
+        return None, "unreachable"
+    if not buf:
+        return None, "empty_response"
+    try:
+        resp = json.loads(buf.decode("utf-8").splitlines()[0])
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "invalid_json"
+    if not isinstance(resp, dict):
+        return None, "invalid_envelope"
+    if resp.get("id") != req_id:
+        return None, "id_mismatch"
+    if resp.get("ok") is not True or resp.get("error"):
+        return None, "rpc_error"
+    res = resp.get("result")
+    if not isinstance(res, dict):
+        return None, "invalid_envelope"
+    if "settings" in res:
+        settings_obj = res.get("settings")
+        if not isinstance(settings_obj, dict):
+            return None, "invalid_envelope"
+        return settings_obj, "ok"
+    return res, "ok"
+
+
+# Mandatory read-only settings.get + settings.getAgentLaunch RPC parity check when live listener is active.
+# Never mutates, never echoes tokens or raw invalid values; missing metadata marks runtime permissions unverified.
+rpc_status = "runtime_metadata_missing" if orca_loopback else "unverified_offline"
+rpc_mode = "unverified"
+rpc_ok = False
 rt_path = Path(profile_str) / "orca-runtime.json"
 if rt_path.exists() or rt_path.is_symlink():
     real_rt = os.path.realpath(rt_path)
@@ -805,7 +1008,7 @@ if rt_path.exists() or rt_path.is_symlink():
                 ):
                     sock_path = tr["endpoint"].strip()
 
-            auth_token = (
+            rpc_auth = (
                 rt_doc.get("authToken")
                 if isinstance(rt_doc.get("authToken"), str) and rt_doc.get("authToken")
                 else None
@@ -815,74 +1018,87 @@ if rt_path.exists() or rt_path.is_symlink():
                 rpc_mode = "unavailable"
                 rpc_ok = False
             else:
-                try:
-                    req_body: dict[str, object] = {
-                        "id": "doctor-get-1",
-                        "method": "settings.get",
-                        "params": {},
-                    }
-                    if auth_token:
-                        req_body["authToken"] = auth_token
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                        sock.settimeout(5.0)
-                        sock.connect(sock_path)
-                        sock.sendall((json.dumps(req_body) + "\n").encode("utf-8"))
-                        buf = b""
-                        while b"\n" not in buf:
-                            chunk = sock.recv(65536)
-                            if not chunk:
-                                break
-                            buf += chunk
-                    if not buf:
-                        rpc_status = "empty_response"
-                        rpc_mode = "unavailable"
+                get_settings, get_err = call_readonly_rpc(
+                    sock_path, rpc_auth, "req-1", "settings.get"
+                )
+                if get_settings is None:
+                    rpc_status = get_err
+                    rpc_mode = "unavailable" if get_err in {"unreachable", "empty_response", "rpc_error"} else "invalid"
+                    rpc_ok = False
+                else:
+                    (
+                        get_valid,
+                        get_resolved,
+                        get_overrides,
+                        _,
+                        _,
+                        get_conflict,
+                        get_inv_ovr,
+                    ) = evaluate_permission_object(get_settings)
+                    if get_conflict:
+                        rpc_status = "conflict"
+                        rpc_mode = "invalid"
+                        rpc_ok = False
+                    elif get_inv_ovr > 0:
+                        rpc_status = "invalid_overrides"
+                        rpc_mode = "invalid"
+                        rpc_ok = False
+                    elif not get_valid:
+                        rpc_status = "malformed"
+                        rpc_mode = "invalid"
                         rpc_ok = False
                     else:
-                        resp = json.loads(buf.decode("utf-8").splitlines()[0])
-                        if not isinstance(resp, dict) or resp.get("error"):
-                            rpc_status = "rpc_error"
-                            rpc_mode = "unavailable"
+                        launch_settings, launch_err = call_readonly_rpc(
+                            sock_path, rpc_auth, "req-2", "settings.getAgentLaunch"
+                        )
+                        if launch_settings is None:
+                            rpc_status = launch_err
+                            rpc_mode = "unavailable" if launch_err in {"unreachable", "empty_response", "rpc_error"} else "invalid"
                             rpc_ok = False
                         else:
-                            res = resp.get("result")
-                            if not isinstance(res, dict):
-                                rpc_status = "invalid_envelope"
-                                rpc_mode = "invalid"
+                            (
+                                launch_valid,
+                                launch_resolved,
+                                launch_overrides,
+                                _,
+                                _,
+                                launch_conflict,
+                                launch_inv_ovr,
+                            ) = evaluate_permission_object(launch_settings)
+                            rpc_mode = launch_resolved if launch_resolved in allowed_modes else "invalid"
+                            get_has_overrides = "agentPermissionOverrides" in get_settings or (
+                                isinstance(get_settings.get("agentPermission"), dict)
+                                and "overrides" in get_settings["agentPermission"]
+                            )
+                            cross_override_conflict = (
+                                get_has_overrides
+                                and launch_valid
+                                and effective_agent_map(get_resolved, get_overrides)
+                                != effective_agent_map(launch_resolved, launch_overrides)
+                            )
+                            if launch_conflict or cross_override_conflict:
+                                rpc_status = "conflict"
                                 rpc_ok = False
-                            elif "settings" in res and not isinstance(res.get("settings"), dict):
-                                rpc_status = "invalid_envelope"
-                                rpc_mode = "invalid"
+                            elif launch_inv_ovr > 0:
+                                rpc_status = "invalid_overrides"
+                                rpc_ok = False
+                            elif not launch_valid:
+                                rpc_status = "malformed"
                                 rpc_ok = False
                             else:
-                                rpc_settings = res["settings"] if "settings" in res else res
-                                (
-                                    rpc_valid,
-                                    rpc_resolved,
-                                    _,
-                                    _,
-                                    rpc_conflict,
-                                    rpc_inv_ovr,
-                                ) = evaluate_permission_object(rpc_settings)
-                                rpc_mode = rpc_resolved if rpc_resolved in allowed_modes else "invalid"
-                                if rpc_conflict:
-                                    rpc_status = "conflict"
-                                    rpc_ok = False
-                                elif rpc_inv_ovr > 0:
-                                    rpc_status = "invalid_overrides"
-                                    rpc_ok = False
-                                elif not rpc_valid:
-                                    rpc_status = "malformed"
-                                    rpc_ok = False
-                                elif not target_perm_valid or rpc_resolved != target_perm or rpc_resolved != db_resolved_mode:
+                                if (
+                                    not target_perm_valid
+                                    or get_resolved != launch_resolved
+                                    or launch_resolved != target_perm
+                                    or launch_resolved != db_resolved_mode
+                                    or effective_agent_map(launch_resolved, launch_overrides)
+                                    != effective_agent_map(db_resolved_mode, db_resolved_overrides)
+                                ):
                                     rpc_status = "mismatch"
                                     rpc_ok = False
                                 else:
                                     rpc_status = "ok"
                                     rpc_ok = True
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                    rpc_status = "unreachable"
-                    rpc_mode = "unavailable"
-                    rpc_ok = False
 
 parts = [p.rstrip("/") for p in login_path.split(":") if p]
 mise_dir = f"{home_dir}/.local/share/mise/shims"
