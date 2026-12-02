@@ -112,7 +112,7 @@ fi
 case "$ORCA_AGENT_PERMISSION_DEFAULT" in
   ask|auto|full-access) ;;
   *)
-    echo "FAIL-CLOSED: unsupported agentPermissionDefault '${ORCA_AGENT_PERMISSION_DEFAULT}'" >&2
+    echo "FAIL-CLOSED: unsupported agentPermissionDefault (expected ask|auto|full-access)" >&2
     exit 2
     ;;
 esac
@@ -489,8 +489,18 @@ import os
 import re
 import sqlite3
 import sys
+from pathlib import Path
 
 mode, db_path, profile_dir, expected_ws, target_perm = sys.argv[1:6]
+ALLOWED_MODES = {"ask", "auto", "full-access"}
+
+if target_perm and target_perm not in ALLOWED_MODES:
+    print(
+        "FAIL-CLOSED: unsupported target permission mode (expected ask, auto, or full-access)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
 real_profile = os.path.realpath(profile_dir)
 real_db = os.path.realpath(db_path)
 
@@ -554,6 +564,80 @@ def fail_closed(msg: str) -> None:
     sys.exit(2)
 
 
+def validate_overrides(raw_overrides: object, field_name: str) -> str:
+    if not isinstance(raw_overrides, dict):
+        return f"settings.{field_name} is not a JSON object"
+    bad = 0
+    for k, v in raw_overrides.items():
+        if (
+            not isinstance(k, str)
+            or not k
+            or k != k.strip()
+            or not isinstance(v, str)
+            or v not in ALLOWED_MODES
+        ):
+            bad += 1
+    if bad > 0:
+        suffix = "y" if bad == 1 else "ies"
+        return f"settings.{field_name} has {bad} invalid override entr{suffix}"
+    return ""
+
+
+def validate_permission_settings(
+    settings: dict[str, object],
+    *,
+    require_present: bool,
+) -> tuple[str, str]:
+    candidates: dict[str, str] = {}
+    for key in ("agentPermissionDefault", "nativeChatPermissionMode"):
+        if key in settings:
+            raw_val = settings.get(key)
+            if not isinstance(raw_val, str):
+                return "", f"settings.{key} has non-string type ({type(raw_val).__name__})"
+            if raw_val not in ALLOWED_MODES:
+                return "", f"settings.{key} has unsupported permission value"
+            candidates[key] = raw_val
+
+    if "agentPermission" in settings:
+        nested = settings.get("agentPermission")
+        if not isinstance(nested, dict):
+            return "", "settings.agentPermission is not a JSON object"
+        if "default" not in nested:
+            return "", "settings.agentPermission is missing required 'default' key"
+        raw_nested = nested.get("default")
+        if not isinstance(raw_nested, str):
+            return "", f"settings.agentPermission.default has non-string type ({type(raw_nested).__name__})"
+        if raw_nested not in ALLOWED_MODES:
+            return "", "settings.agentPermission.default has unsupported permission value"
+        candidates["agentPermission.default"] = raw_nested
+        if "overrides" in nested:
+            ovr_err = validate_overrides(nested.get("overrides"), "agentPermission.overrides")
+            if ovr_err:
+                return "", ovr_err
+
+    if "agentPermissionOverrides" in settings:
+        ovr_err = validate_overrides(
+            settings.get("agentPermissionOverrides"), "agentPermissionOverrides"
+        )
+        if ovr_err:
+            return "", ovr_err
+
+    if not candidates:
+        if require_present:
+            return "", "settings permission keys missing"
+        return "", ""
+
+    unique_perms = set(candidates.values())
+    if len(unique_perms) > 1:
+        detail = ", ".join(
+            f"{k}={v if v in ALLOWED_MODES else 'invalid'}"
+            for k, v in sorted(candidates.items())
+        )
+        return "", f"contradictory permission keys ({detail})"
+
+    return next(iter(unique_perms)), ""
+
+
 def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str, object], int, int]:
     uv_row = con.execute("PRAGMA user_version").fetchone()
     user_version = uv_row[0] if uv_row else None
@@ -587,32 +671,36 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
                     f"got {actual_cols.get(col_name)!r}, expected {spec!r}"
                 )
 
-    pid_row = con.execute(
+    pid_rows = con.execute(
         "SELECT value FROM profile_state_meta WHERE key='profile_id'"
-    ).fetchone()
-    if not pid_row or not isinstance(pid_row[0], str) or not pid_row[0]:
-        fail_closed(f"profile-state DB {real_db} is missing profile_id in profile_state_meta")
-    if pid_row[0] != expected_profile_id:
+    ).fetchall()
+    if len(pid_rows) != 1 or not isinstance(pid_rows[0][0], str) or not pid_rows[0][0]:
+        fail_closed(f"profile-state DB {real_db} is missing unique profile_id in profile_state_meta")
+    if pid_rows[0][0] != expected_profile_id:
         fail_closed(
-            f"profile-state DB {real_db} profile_id mismatch: got '{pid_row[0]}', expected '{expected_profile_id}'"
+            f"profile-state DB {real_db} profile_id mismatch (expected '{expected_profile_id}')"
         )
 
     meta_rev = 0
-    rev_row = con.execute(
+    rev_rows = con.execute(
         "SELECT value FROM profile_state_meta WHERE key='revision'"
-    ).fetchone()
-    if rev_row is not None:
-        if not isinstance(rev_row[0], str) or not re.fullmatch(r"[0-9]+", rev_row[0]):
-            fail_closed(f"profile-state DB {real_db} has invalid profile_state_meta revision={rev_row[0]!r}")
-        meta_rev = int(rev_row[0])
+    ).fetchall()
+    if len(rev_rows) > 1:
+        fail_closed(f"profile-state DB {real_db} has duplicate revision rows in profile_state_meta")
+    if len(rev_rows) == 1:
+        if not isinstance(rev_rows[0][0], str) or not re.fullmatch(r"[0-9]+", rev_rows[0][0]):
+            fail_closed(f"profile-state DB {real_db} has invalid profile_state_meta revision")
+        meta_rev = int(rev_rows[0][0])
 
-    row = con.execute(
+    rows = con.execute(
         "SELECT payload, domain_version, revision, updated_at, content_hash "
         "FROM profile_state_documents WHERE domain='settings'"
-    ).fetchone()
-    if not row:
+    ).fetchall()
+    if len(rows) == 0:
         fail_closed(f"settings document absent in {real_db}")
-    payload, domain_version, doc_rev, updated_at, content_hash = row
+    if len(rows) > 1:
+        fail_closed(f"duplicate settings documents in {real_db}")
+    payload, domain_version, doc_rev, updated_at, content_hash = rows[0]
     if (
         not isinstance(payload, str)
         or not payload
@@ -641,8 +729,8 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
 
     try:
         data = json.loads(payload)
-    except json.JSONDecodeError as exc:
-        fail_closed(f"settings document JSON invalid in {real_db}: {exc}")
+    except json.JSONDecodeError:
+        fail_closed(f"settings document JSON invalid in {real_db}")
     if not isinstance(data, dict):
         fail_closed(f"settings payload in {real_db} is not a JSON object")
 
@@ -650,7 +738,7 @@ def validate_schema_and_read_settings(con: sqlite3.Connection) -> tuple[dict[str
 
 
 try:
-    con = sqlite3.connect(f"file:{real_db}?mode=ro", uri=True)
+    con = sqlite3.connect(f"{Path(real_db).as_uri()}?mode=ro", uri=True)
     try:
         data, _, _ = validate_schema_and_read_settings(con)
     finally:
@@ -663,37 +751,11 @@ ws_is_abs = bool(raw_ws) and os.path.isabs(raw_ws)
 actual_ws = os.path.realpath(raw_ws) if ws_is_abs else ""
 ws_match = ws_is_abs and actual_ws == expected_ws
 
-perm_candidates: dict[str, str] = {}
-perm_error = ""
-for key in ("agentPermissionDefault", "nativeChatPermissionMode"):
-    if key in data:
-        raw_val = data.get(key)
-        if not isinstance(raw_val, str) or not raw_val.strip():
-            perm_error = f"settings.{key} in {real_db} is empty or non-string"
-            break
-        perm_candidates[key] = raw_val.strip()
+actual_perm, perm_error = validate_permission_settings(data, require_present=bool(target_perm))
+if perm_error:
+    fail_closed(f"{perm_error} in {real_db}")
 
-if not perm_error and "agentPermission" in data:
-    nested = data.get("agentPermission")
-    if not isinstance(nested, dict):
-        perm_error = f"settings.agentPermission in {real_db} is not a JSON object"
-    elif "default" in nested:
-        raw_nested = nested.get("default")
-        if not isinstance(raw_nested, str) or not raw_nested.strip():
-            perm_error = f"settings.agentPermission.default in {real_db} is empty or non-string"
-        else:
-            perm_candidates["agentPermission.default"] = raw_nested.strip()
-
-actual_perm = ""
-if not perm_error and perm_candidates:
-    unique_perms = set(perm_candidates.values())
-    if len(unique_perms) > 1:
-        detail = ", ".join(f"{k}={v!r}" for k, v in sorted(perm_candidates.items()))
-        perm_error = f"contradictory permission keys in {real_db}: {detail}"
-    else:
-        actual_perm = next(iter(unique_perms))
-
-perm_match = (not target_perm) or (not perm_error and actual_perm == target_perm)
+perm_match = (not target_perm) or (actual_perm == target_perm)
 
 if mode == "precheck":
     sys.exit(0 if (ws_match and perm_match) else 10)
@@ -706,13 +768,11 @@ if actual_ws != expected_ws:
     fail_closed(
         f"settings.workspaceDir in {real_db} is '{actual_ws}' (expected '{expected_ws}')"
     )
-if target_perm:
-    if perm_error:
-        fail_closed(perm_error)
-    if actual_perm != target_perm:
-        fail_closed(
-            f"settings permission mode in {real_db} is '{actual_perm or 'unset'}' (expected '{target_perm}')"
-        )
+if target_perm and actual_perm != target_perm:
+    actual_label = actual_perm if actual_perm in ALLOWED_MODES else "invalid"
+    fail_closed(
+        f"settings permission mode in {real_db} is '{actual_label}' (expected '{target_perm}')"
+    )
 sys.exit(0)
 PY
 }
@@ -767,6 +827,14 @@ import time
 import uuid
 
 db_path, lock_path, profile_dir, target_ws, unit_name, target_perm, orca_ver = sys.argv[1:8]
+ALLOWED_MODES = {"ask", "auto", "full-access"}
+
+if target_perm and target_perm not in ALLOWED_MODES:
+    print(
+        "FAIL-CLOSED: refusing offline write; unsupported target permission mode (expected ask, auto, or full-access)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
 real_profile = os.path.realpath(profile_dir)
 real_db = os.path.realpath(db_path)
@@ -829,6 +897,80 @@ REQUIRED_TABLES_V2_EXTRA: dict[str, dict[str, tuple[str, int, int]]] = {
 def fail_closed(msg: str) -> None:
     print(f"FAIL-CLOSED: {msg}", file=sys.stderr)
     sys.exit(2)
+
+
+def validate_overrides(raw_overrides: object, field_name: str) -> str:
+    if not isinstance(raw_overrides, dict):
+        return f"settings.{field_name} is not a JSON object"
+    bad = 0
+    for k, v in raw_overrides.items():
+        if (
+            not isinstance(k, str)
+            or not k
+            or k != k.strip()
+            or not isinstance(v, str)
+            or v not in ALLOWED_MODES
+        ):
+            bad += 1
+    if bad > 0:
+        suffix = "y" if bad == 1 else "ies"
+        return f"settings.{field_name} has {bad} invalid override entr{suffix}"
+    return ""
+
+
+def validate_permission_settings(
+    settings_doc: dict[str, object],
+    *,
+    require_present: bool,
+) -> str:
+    candidates: dict[str, str] = {}
+    for key in ("agentPermissionDefault", "nativeChatPermissionMode"):
+        if key in settings_doc:
+            raw_val = settings_doc.get(key)
+            if not isinstance(raw_val, str):
+                return f"settings.{key} has non-string type ({type(raw_val).__name__})"
+            if raw_val not in ALLOWED_MODES:
+                return f"settings.{key} has unsupported permission value"
+            candidates[key] = raw_val
+
+    if "agentPermission" in settings_doc:
+        nested = settings_doc.get("agentPermission")
+        if not isinstance(nested, dict):
+            return "settings.agentPermission is not a JSON object"
+        if "default" not in nested:
+            return "settings.agentPermission is missing required 'default' key"
+        raw_nested = nested.get("default")
+        if not isinstance(raw_nested, str):
+            return f"settings.agentPermission.default has non-string type ({type(raw_nested).__name__})"
+        if raw_nested not in ALLOWED_MODES:
+            return "settings.agentPermission.default has unsupported permission value"
+        candidates["agentPermission.default"] = raw_nested
+        if "overrides" in nested:
+            ovr_err = validate_overrides(nested.get("overrides"), "agentPermission.overrides")
+            if ovr_err:
+                return ovr_err
+
+    if "agentPermissionOverrides" in settings_doc:
+        ovr_err = validate_overrides(
+            settings_doc.get("agentPermissionOverrides"), "agentPermissionOverrides"
+        )
+        if ovr_err:
+            return ovr_err
+
+    if not candidates:
+        if require_present:
+            return "settings permission keys missing"
+        return ""
+
+    unique_perms = set(candidates.values())
+    if len(unique_perms) > 1:
+        detail = ", ".join(
+            f"{k}={v if v in ALLOWED_MODES else 'invalid'}"
+            for k, v in sorted(candidates.items())
+        )
+        return f"contradictory permission keys ({detail})"
+
+    return ""
 
 
 def assert_unit_inactive(unit: str) -> None:
@@ -919,34 +1061,40 @@ try:
                         f"got {actual_cols.get(col_name)!r}, expected {spec!r}"
                     )
 
-        pid_row = con.execute(
+        pid_rows = con.execute(
             "SELECT value FROM profile_state_meta WHERE key='profile_id'"
-        ).fetchone()
-        if not pid_row or not isinstance(pid_row[0], str) or pid_row[0] != expected_profile_id:
+        ).fetchall()
+        if len(pid_rows) != 1 or not isinstance(pid_rows[0][0], str) or pid_rows[0][0] != expected_profile_id:
             con.rollback()
             fail_closed(
                 f"refusing offline write; profile_id mismatch in {real_db} (expected '{expected_profile_id}')"
             )
 
         meta_rev = 0
-        m_row = con.execute(
+        m_rows = con.execute(
             "SELECT value FROM profile_state_meta WHERE key='revision'"
-        ).fetchone()
-        if m_row is not None:
-            if not isinstance(m_row[0], str) or not re.fullmatch(r"[0-9]+", m_row[0]):
+        ).fetchall()
+        if len(m_rows) > 1:
+            con.rollback()
+            fail_closed(f"refusing offline write; duplicate profile_state_meta revision in {real_db}")
+        if len(m_rows) == 1:
+            if not isinstance(m_rows[0][0], str) or not re.fullmatch(r"[0-9]+", m_rows[0][0]):
                 con.rollback()
-                fail_closed(f"refusing offline write; invalid profile_state_meta revision={m_row[0]!r}")
-            meta_rev = int(m_row[0])
+                fail_closed(f"refusing offline write; invalid profile_state_meta revision in {real_db}")
+            meta_rev = int(m_rows[0][0])
 
-        row = con.execute(
+        rows = con.execute(
             "SELECT payload, domain_version, revision, updated_at, content_hash "
             "FROM profile_state_documents WHERE domain='settings'"
-        ).fetchone()
-        if not row:
+        ).fetchall()
+        if len(rows) == 0:
             con.rollback()
             fail_closed("settings document absent in profile_state_documents")
+        if len(rows) > 1:
+            con.rollback()
+            fail_closed("duplicate settings documents in profile_state_documents")
 
-        payload, domain_version, cur_rev, updated_at, content_hash = row
+        payload, domain_version, cur_rev, updated_at, content_hash = rows[0]
         if (
             not isinstance(payload, str)
             or not payload
@@ -974,12 +1122,17 @@ try:
 
         try:
             settings = json.loads(payload)
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError:
             con.rollback()
-            fail_closed(f"refusing offline write; settings payload JSON invalid: {exc}")
+            fail_closed("refusing offline write; settings payload JSON invalid")
         if not isinstance(settings, dict):
             con.rollback()
             fail_closed("refusing offline write; settings payload is not a JSON object")
+
+        perm_err = validate_permission_settings(settings, require_present=bool(target_perm))
+        if perm_err:
+            con.rollback()
+            fail_closed(f"refusing offline write; {perm_err} in {real_db}")
 
         old_ws = str(settings.get("workspaceDir") or "").strip().rstrip("/")
         if old_ws and os.path.isabs(old_ws) and os.path.realpath(old_ws) != target_ws:
@@ -1463,6 +1616,7 @@ fi
 if [[ -f "${ORCA_SERVE_PROFILE}/orca-runtime.json" ]]; then
   run_as_target python3 - "${ORCA_SERVE_PROFILE}/orca-runtime.json" "$ORCA_AGENT_PERMISSION_DEFAULT" <<'PY'
 import json
+import re
 import socket
 import sys
 from pathlib import Path
@@ -1470,10 +1624,18 @@ from pathlib import Path
 rt_path = Path(sys.argv[1])
 target_mode = sys.argv[2]
 
+ALLOWED_MODES = {"ask", "auto", "full-access"}
+if target_mode not in ALLOWED_MODES:
+    print(
+        "FAIL-CLOSED: unsupported target permission mode (expected ask, auto, or full-access)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
 try:
     rt = json.loads(rt_path.read_text(encoding="utf-8"))
-except (OSError, json.JSONDecodeError) as exc:
-    print(f"FAIL-CLOSED: unreadable orca-runtime.json at {rt_path}: {exc}", file=sys.stderr)
+except (OSError, json.JSONDecodeError):
+    print(f"FAIL-CLOSED: unreadable orca-runtime.json at {rt_path}", file=sys.stderr)
     sys.exit(2)
 
 if not isinstance(rt, dict):
@@ -1523,54 +1685,101 @@ def rpc(req_id: str, method: str, params: dict) -> dict:
             buf += chunk
     if not buf:
         raise RuntimeError(f"empty RPC response for {method}")
-    resp = json.loads(buf.decode("utf-8").splitlines()[0])
+    try:
+        resp = json.loads(buf.decode("utf-8").splitlines()[0])
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid JSON in RPC response for {method}") from exc
     if not isinstance(resp, dict):
         raise RuntimeError(f"non-object RPC response for {method}")
-    if resp.get("error"):
-        raise RuntimeError(f"RPC {method} error: {resp['error']}")
+    err = resp.get("error")
+    if err:
+        err_code = err.get("code") if isinstance(err, dict) else None
+        if (
+            isinstance(err_code, (int, str))
+            and not isinstance(err_code, bool)
+            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", str(err_code))
+        ):
+            raise RuntimeError(f"RPC {method} returned error code={err_code}")
+        raise RuntimeError(f"RPC {method} returned error ({type(err).__name__})")
     return resp
 
 
-ALLOWED_MODES = {"ask", "auto", "full-access"}
-if target_mode not in ALLOWED_MODES:
-    print(f"FAIL-CLOSED: unsupported target permission mode '{target_mode}'", file=sys.stderr)
-    sys.exit(2)
+def validate_overrides(raw_overrides: object, field_name: str) -> None:
+    if not isinstance(raw_overrides, dict):
+        raise RuntimeError(f"non-object {field_name} in settings RPC response")
+    bad = 0
+    for k, v in raw_overrides.items():
+        if (
+            not isinstance(k, str)
+            or not k
+            or k != k.strip()
+            or not isinstance(v, str)
+            or v not in ALLOWED_MODES
+        ):
+            bad += 1
+    if bad > 0:
+        suffix = "y" if bad == 1 else "ies"
+        raise RuntimeError(
+            f"{field_name} in settings RPC response has {bad} invalid override entr{suffix}"
+        )
 
 
 def extract_perm(resp: dict) -> str:
     res = resp.get("result")
     if not isinstance(res, dict):
-        return ""
-    settings_obj = res.get("settings") if isinstance(res.get("settings"), dict) else res
-    if not isinstance(settings_obj, dict):
-        return ""
+        raise RuntimeError(f"invalid settings RPC response envelope ({type(res).__name__})")
+    if "settings" in res:
+        settings_obj = res.get("settings")
+        if not isinstance(settings_obj, dict):
+            raise RuntimeError(
+                f"invalid settings object in RPC response ({type(settings_obj).__name__})"
+            )
+    else:
+        settings_obj = res
 
     candidates: dict[str, str] = {}
     for key in ("agentPermissionDefault", "nativeChatPermissionMode"):
         if key in settings_obj:
             raw_val = settings_obj.get(key)
-            if not isinstance(raw_val, str) or not raw_val.strip():
-                raise RuntimeError(f"empty or non-string {key} in settings RPC response")
-            candidates[key] = raw_val.strip()
+            if not isinstance(raw_val, str):
+                raise RuntimeError(
+                    f"non-string {key} ({type(raw_val).__name__}) in settings RPC response"
+                )
+            if raw_val not in ALLOWED_MODES:
+                raise RuntimeError(f"unsupported permission value for {key} in settings RPC response")
+            candidates[key] = raw_val
 
     if "agentPermission" in settings_obj:
         nested = settings_obj.get("agentPermission")
         if not isinstance(nested, dict):
             raise RuntimeError("non-object agentPermission in settings RPC response")
-        if "default" in nested:
-            raw_nested = nested.get("default")
-            if not isinstance(raw_nested, str) or not raw_nested.strip():
-                raise RuntimeError(
-                    "empty or non-string agentPermission.default in settings RPC response"
-                )
-            candidates["agentPermission.default"] = raw_nested.strip()
+        if "default" not in nested:
+            raise RuntimeError("agentPermission missing required 'default' key in settings RPC response")
+        raw_nested = nested.get("default")
+        if not isinstance(raw_nested, str):
+            raise RuntimeError(
+                f"non-string agentPermission.default ({type(raw_nested).__name__}) in settings RPC response"
+            )
+        if raw_nested not in ALLOWED_MODES:
+            raise RuntimeError(
+                "unsupported permission value for agentPermission.default in settings RPC response"
+            )
+        candidates["agentPermission.default"] = raw_nested
+        if "overrides" in nested:
+            validate_overrides(nested.get("overrides"), "agentPermission.overrides")
+
+    if "agentPermissionOverrides" in settings_obj:
+        validate_overrides(settings_obj.get("agentPermissionOverrides"), "agentPermissionOverrides")
 
     if not candidates:
-        return ""
+        raise RuntimeError("missing permission keys in settings RPC response")
 
     unique_vals = set(candidates.values())
     if len(unique_vals) > 1:
-        detail = ", ".join(f"{k}={v!r}" for k, v in sorted(candidates.items()))
+        detail = ", ".join(
+            f"{k}={v if v in ALLOWED_MODES else 'invalid'}"
+            for k, v in sorted(candidates.items())
+        )
         raise RuntimeError(f"contradictory permission keys in settings RPC response: {detail}")
 
     return next(iter(unique_vals))
@@ -1585,13 +1794,14 @@ try:
             {"type": "permission", "choice": target_mode},
         )
         verified_mode = extract_perm(rpc("setup-get-2", "settings.get", {}))
-        if verified_mode not in ALLOWED_MODES or verified_mode != target_mode:
+        if verified_mode != target_mode:
+            verified_label = verified_mode if verified_mode in ALLOWED_MODES else "invalid"
             print(
-                f"FAIL-CLOSED: agentPermissionDefault/nativeChatPermissionMode RPC readback mismatch: got '{verified_mode}' (expected '{target_mode}')",
+                f"FAIL-CLOSED: agentPermissionDefault/nativeChatPermissionMode RPC readback mismatch: got '{verified_label}' (expected '{target_mode}')",
                 file=sys.stderr,
             )
             sys.exit(2)
-except (OSError, json.JSONDecodeError, RuntimeError) as exc:
+except (OSError, RuntimeError) as exc:
     print(f"FAIL-CLOSED: failed to converge agentPermissionDefault via Orca RPC: {exc}", file=sys.stderr)
     sys.exit(2)
 PY
