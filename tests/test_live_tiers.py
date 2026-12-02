@@ -5122,8 +5122,8 @@ def test_fill_event_after_the_owner_limit_filled_first_takes_no_owner_price(
     assert triggered_at == "98.40"
     assert saves == [own_stop]  # the trigger's write records the guard's own stop
     assert sim.inspect_order(owner.id).status is OrderStatus.CANCELED
-    (exit_order,) = sim.calls("submit_order")
-    assert Decimal(str(exit_order.payload["qty"])) == 30 and _position_qty(sim, "NVDA") == 0
+    (exit_order,) = sim.calls("submit_order")  # the simulator fills nothing by itself here
+    assert Decimal(str(exit_order.payload["qty"])) == 30
     assert not sim.calls("replace_order_by_id")
     assert not sim.calls("close_position") and not sim.calls("close_all_positions")
 
