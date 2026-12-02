@@ -19,10 +19,10 @@ import shutil
 import tempfile
 import threading
 import time
-from collections import defaultdict
-from collections.abc import Mapping
-from datetime import UTC, datetime
-from decimal import Decimal
+from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -61,9 +61,19 @@ _MIN_BE_BPS: Final[Decimal] = Decimal("10")
 _MAX_BE_BPS: Final[Decimal] = Decimal("35")
 _MIN_BE_R: Final[Decimal] = Decimal("0.35")
 _MAX_BE_R: Final[Decimal] = Decimal("1.50")
+DEFAULT_QUARANTINE_DECAY_DAYS: Final[int] = 7
+MIN_MARKOUT_ENTRY_FILLS: Final[int] = 10
+LIVE_ONLY_QUARANTINE_PNL_USD: Final[float] = -100.0
+ADVERSE_MARKOUT_60S_THRESHOLD_BPS: Final[float] = -12.0
 
-# Process-local mtime-keyed cache so hot execution paths avoid repeated JSON parsing.
-_POLICY_MTIME_CACHE: dict[Path, tuple[int, dict[str, Any]]] = {}
+_VALID_FEEDBACK_STATUSES: Final[frozenset[str]] = frozenset(
+    {"QUARANTINED", "STEPPED_DOWN", "PROMOTED_WINNER", "NEUTRAL"}
+)
+_VALID_QUARANTINE_SCOPES: Final[frozenset[str]] = frozenset({"NONE", "GLOBAL", "DIRECTIONAL"})
+
+# Process-local stat-signature-keyed cache so hot execution paths avoid repeated JSON parsing
+# while revalidating file permissions and metadata changes.
+_POLICY_MTIME_CACHE: dict[Path, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
 
 
 class SymbolFeedbackRuleV1(BaseModel):
@@ -86,10 +96,16 @@ class SymbolFeedbackRuleV1(BaseModel):
     live_profit_factor: float | None = Field(default=None, ge=0.0)
     live_realized_pnl_usd: float = 0.0
     tca_fills_count: int = Field(default=0, ge=0)
+    markout_60s_entry_fills_count: int = Field(default=0, ge=0)
     mean_execution_bps: float | None = None
     mean_markout_60s_bps: float | None = None
     lane_overrides: dict[str, FeedbackStatus] = Field(default_factory=dict)
     lane_stats: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    side_overrides: dict[str, FeedbackStatus] = Field(default_factory=dict)
+    side_stats: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    quarantine_scope: Literal["NONE", "GLOBAL", "DIRECTIONAL"] = "NONE"
+    probation_active: bool = False
+    last_bleed_ts_utc: str | None = None
     reasons: list[str] = Field(default_factory=list)
     disarm_reason: str | None = None
 
@@ -329,6 +345,290 @@ def _extract_be_thresholds(
     return be_map, be_r
 
 
+def _normalize_trade_side(raw: Any) -> Literal["LONG", "SHORT"] | None:
+    tok = str(raw or "").strip().upper()
+    if tok in {"BUY", "LONG"}:
+        return "LONG"
+    if tok in {"SELL", "SHORT", "SELL_SHORT"}:
+        return "SHORT"
+    return None
+
+
+_PERF_DOC_TS_KEYS: Final[tuple[str, ...]] = (
+    "as_of_utc",
+    "observed_at_utc",
+    "evidence_as_of_utc",
+    "latest_fill_ts_utc",
+    "last_fill_ts_utc",
+    "latest_ts_utc",
+    "window_end_utc",
+    "generated_at_utc",
+    "timestamp_utc",
+    "ts_utc",
+)
+
+
+def _parse_utc_ts(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(UTC) if raw.tzinfo is not None else raw.replace(tzinfo=UTC)
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip()
+    if not tok:
+        return None
+    try:
+        dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _parse_aware_utc_ts(raw: Any) -> datetime | None:
+    """Parse strictly tz-aware ISO-8601 text or datetime into UTC; naive values return None."""
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None or raw.utcoffset() is None:
+            return None
+        return raw.astimezone(UTC)
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip()
+    if not tok:
+        return None
+    try:
+        dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _doc_is_as_of_eligible(
+    doc: Mapping[str, Any],
+    as_of_ts: datetime,
+    *,
+    require_ts: bool,
+) -> bool:
+    """Verify a summary/fallback document has valid tz-aware UTC timestamps <= ``as_of_ts``."""
+    found_any = False
+    for key in _PERF_DOC_TS_KEYS:
+        if key not in doc:
+            continue
+        raw_val = doc.get(key)
+        if raw_val is None:
+            if require_ts:
+                return False
+            continue
+        found_any = True
+        parsed = _parse_aware_utc_ts(raw_val)
+        if parsed is None or parsed > as_of_ts:
+            return False
+    return found_any if require_ts else True
+
+
+def _to_dec_safe(val: Any) -> Decimal:
+    if val is None or isinstance(val, bool):
+        return Decimal("0")
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+    return d if d.is_finite() else Decimal("0")
+
+
+def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino, st.st_mode)
+
+
+def _filter_fills_as_of(
+    fills: Sequence[Mapping[str, Any]],
+    as_of_ts: datetime | None,
+) -> list[dict[str, Any]]:
+    """Keep only fills with valid parseable UTC timestamps not exceeding ``as_of_ts``."""
+    cutoff = as_of_ts if as_of_ts is not None else datetime.now(UTC)
+    out: list[dict[str, Any]] = []
+    for row in fills:
+        ts_dt = _parse_utc_ts(row.get("ts_utc"))
+        if ts_dt is None or ts_dt > cutoff:
+            continue
+        out.append(dict(row))
+    return out
+
+
+def _analyze_symbol_fills(
+    sym_fills: Sequence[Mapping[str, Any]],
+    *,
+    as_of_ts: datetime | None = None,
+) -> tuple[
+    list[float],
+    dict[str, dict[str, Any]],
+    dict[tuple[str, str], dict[str, Any]],
+    datetime | None,
+    dict[str, datetime],
+]:
+    """Extract entry-only 60s markouts, canonical FIFO side stats, and qualifying bleed timestamps.
+
+    Uses the canonical FIFO side-spelling tables from ``tier0_sota.live.performance`` so closing
+    aliases (including ``SELL_TO_CLOSE`` and ``COVER``) stay 100% consistent with FIFO PnL.
+    Qualifying bleed timestamps are updated strictly on negative realized roundtrips or adverse
+    entry markouts (never on flat ``$0`` or winning trades).
+    """
+    from tier0_sota.live.performance import _FIFO_BUY_SIDES, _FIFO_SELL_SIDES
+
+    filtered = _filter_fills_as_of(sym_fills, as_of_ts)
+    ordered = sorted(
+        enumerate(filtered),
+        key=lambda pair: (
+            _parse_utc_ts(pair[1].get("ts_utc")) or datetime.min.replace(tzinfo=UTC),
+            pair[0],
+        ),
+    )
+    open_lots: dict[str, deque[list[Any]]] = {}
+    entry_mk60_vals: list[float] = []
+    side_accum: dict[str, dict[str, Any]] = {}
+    acct_side_accum: dict[tuple[str, str], dict[str, Any]] = {}
+    last_qualifying_loss_ts: datetime | None = None
+    lane_last_bleed_ts: dict[str, datetime] = {}
+
+    for _idx, fill in ordered:
+        ts_dt = _parse_utc_ts(fill.get("ts_utc"))
+        side_tok = str(fill.get("side") or "").strip().upper()
+        if side_tok not in _FIFO_BUY_SIDES and side_tok not in _FIFO_SELL_SIDES:
+            continue
+        qty = _to_dec_safe(fill.get("filled_qty"))
+        price = _to_dec_safe(fill.get("fill_price"))
+        if qty <= Decimal("0") or price <= Decimal("0"):
+            continue
+
+        acct = str(fill.get("account") or "").strip().upper()
+        signed_side = 1 if side_tok in _FIFO_BUY_SIDES else -1
+        total_fee = _to_dec_safe(fill.get("commission_usd")) + _to_dec_safe(
+            fill.get("borrow_fee_usd")
+        )
+        fee_per_unit = total_fee / qty
+        dq = open_lots.setdefault(acct, deque())
+
+        rem_qty = qty
+        closed_by_open_side: dict[str, Decimal] = {}
+        while rem_qty > Decimal("0") and dq and dq[0][0] != signed_side:
+            lot = dq[0]
+            lot_side = int(lot[0])
+            lot_qty: Decimal = lot[1]
+            lot_price: Decimal = lot[2]
+            lot_fee_per_unit: Decimal = lot[3]
+            slice_qty = rem_qty if rem_qty <= lot_qty else lot_qty
+            gross_slice = (
+                (price - lot_price) * slice_qty
+                if lot_side == 1
+                else (lot_price - price) * slice_qty
+            )
+            fee_slice = (lot_fee_per_unit + fee_per_unit) * slice_qty
+            open_side_lbl = "LONG" if lot_side == 1 else "SHORT"
+            closed_by_open_side[open_side_lbl] = (
+                closed_by_open_side.get(open_side_lbl, Decimal("0")) + gross_slice - fee_slice
+            )
+            rem_qty -= slice_qty
+            if lot_qty - slice_qty <= Decimal("0"):
+                dq.popleft()
+            else:
+                lot[1] = lot_qty - slice_qty
+
+        def _new_bucket() -> dict[str, Any]:
+            return {
+                "roundtrips": 0,
+                "win_count": 0,
+                "loss_count": 0,
+                "_pnl": Decimal("0"),
+                "_gw": Decimal("0"),
+                "_gl": Decimal("0"),
+            }
+
+        for open_side_lbl, side_pnl in closed_by_open_side.items():
+            for rec in (
+                side_accum.setdefault(open_side_lbl, _new_bucket()),
+                acct_side_accum.setdefault((acct, open_side_lbl), _new_bucket()),
+            ):
+                rec["roundtrips"] += 1
+                rec["_pnl"] += side_pnl
+                if side_pnl > Decimal("0"):
+                    rec["win_count"] += 1
+                    rec["_gw"] += side_pnl
+                elif side_pnl < Decimal("0"):
+                    rec["loss_count"] += 1
+                    rec["_gl"] += abs(side_pnl)
+            if side_pnl < Decimal("0") and ts_dt is not None:
+                if last_qualifying_loss_ts is None or ts_dt > last_qualifying_loss_ts:
+                    last_qualifying_loss_ts = ts_dt
+                prev_lane_ts = lane_last_bleed_ts.get(acct)
+                if prev_lane_ts is None or ts_dt > prev_lane_ts:
+                    lane_last_bleed_ts[acct] = ts_dt
+
+        # Only fills that open or add to inventory count as entry fills for entry-markout gating.
+        if rem_qty > Decimal("0"):
+            dq.append([signed_side, rem_qty, price, fee_per_unit])
+            mk60 = _safe_opt_float(fill.get("markout_60s_bps"))
+            if mk60 is not None:
+                entry_mk60_vals.append(mk60)
+                if (
+                    mk60 <= ADVERSE_MARKOUT_60S_THRESHOLD_BPS
+                    and ts_dt is not None
+                    and (last_qualifying_loss_ts is None or ts_dt > last_qualifying_loss_ts)
+                ):
+                    last_qualifying_loss_ts = ts_dt
+
+    def _finalize_bucket(rec: Mapping[str, Any]) -> dict[str, Any]:
+        rt = int(rec["roundtrips"])
+        wins = int(rec["win_count"])
+        losses = int(rec["loss_count"])
+        gw_dec: Decimal = rec["_gw"]
+        gl_dec: Decimal = rec["_gl"]
+        pnl_dec: Decimal = rec["_pnl"]
+        gw = float(gw_dec)
+        gl = float(gl_dec)
+        pnl = float(pnl_dec)
+        pf: float | None = (
+            round(float(gw_dec / gl_dec), 4)
+            if gl_dec > Decimal("0")
+            else (0.0 if wins == 0 and losses > 0 and pnl_dec < Decimal("0") else None)
+        )
+        return {
+            "roundtrips": rt,
+            "win_count": wins,
+            "loss_count": losses,
+            "win_rate": round(wins / rt, 6) if rt > 0 else 0.0,
+            "profit_factor": pf,
+            "realized_pnl_usd": round(pnl, 2),
+            "gross_win_usd": gw,
+            "gross_loss_usd": gl,
+            "_pnl_dec": pnl_dec,
+            "_gw_dec": gw_dec,
+            "_gl_dec": gl_dec,
+        }
+
+    side_stats: dict[str, dict[str, Any]] = {}
+    for side_lbl, rec in sorted(side_accum.items()):
+        fin = _finalize_bucket(rec)
+        side_stats[side_lbl] = {
+            "roundtrips": fin["roundtrips"],
+            "win_count": fin["win_count"],
+            "loss_count": fin["loss_count"],
+            "win_rate": fin["win_rate"],
+            "profit_factor": fin["profit_factor"],
+            "realized_pnl_usd": fin["realized_pnl_usd"],
+        }
+
+    acct_side_records: dict[tuple[str, str], dict[str, Any]] = {
+        key: _finalize_bucket(rec) for key, rec in sorted(acct_side_accum.items())
+    }
+    return (
+        entry_mk60_vals,
+        side_stats,
+        acct_side_records,
+        last_qualifying_loss_ts,
+        lane_last_bleed_ts,
+    )
+
+
 def _is_bleeding_lane(rt: int, pnl: float, pf: float | None, wr: float) -> bool:
     if rt >= 5 and pnl < 0.0 and ((pf is not None and pf < 0.65) or wr < 0.30):
         return True
@@ -343,13 +643,14 @@ def _fifo_to_lane_record(fifo: Mapping[str, Any]) -> dict[str, Any]:
     rt = int(fifo.get("roundtrips") or 0)
     wins = int(fifo.get("win_count") or 0)
     losses = int(fifo.get("loss_count") or 0)
-    pnl = float(fifo.get("realized_pnl_usd") or 0.0)
+    pnl_dec = _to_dec_safe(fifo.get("realized_pnl_usd"))
+    pnl = float(pnl_dec)
     pf = _safe_opt_float(fifo.get("profit_factor"))
     wr = float(fifo.get("win_rate") or 0.0)
-    avg_win = float(fifo.get("avg_win_usd") or 0.0)
-    avg_loss = float(fifo.get("avg_loss_usd") or 0.0)
-    gross_win = avg_win * wins if wins > 0 else max(0.0, pnl)
-    gross_loss = abs(avg_loss) * losses if losses > 0 else max(0.0, -pnl)
+    avg_win_dec = _to_dec_safe(fifo.get("avg_win_usd"))
+    avg_loss_dec = _to_dec_safe(fifo.get("avg_loss_usd"))
+    gw_dec = avg_win_dec * wins if wins > 0 else max(Decimal("0"), pnl_dec)
+    gl_dec = abs(avg_loss_dec) * losses if losses > 0 else max(Decimal("0"), -pnl_dec)
     return {
         "roundtrips": rt,
         "win_count": wins,
@@ -357,8 +658,11 @@ def _fifo_to_lane_record(fifo: Mapping[str, Any]) -> dict[str, Any]:
         "win_rate": wr,
         "profit_factor": pf,
         "realized_pnl_usd": round(pnl, 2),
-        "gross_win_usd": gross_win,
-        "gross_loss_usd": gross_loss,
+        "gross_win_usd": float(gw_dec),
+        "gross_loss_usd": float(gl_dec),
+        "_pnl_dec": pnl_dec,
+        "_gw_dec": gw_dec,
+        "_gl_dec": gl_dec,
     }
 
 
@@ -366,16 +670,25 @@ def _json_sym_to_lane_record(rec: Mapping[str, Any]) -> dict[str, Any]:
     rt = int(rec.get("roundtrips") or 0)
     wins = int(rec.get("win_count") or 0)
     losses = int(rec.get("loss_count") or 0)
-    pnl = float(rec.get("realized_pnl_usd") or 0.0)
+    pnl_dec = _to_dec_safe(rec.get("realized_pnl_usd"))
+    pnl = float(pnl_dec)
     raw_wr = rec.get("win_rate")
     wr = float(raw_wr if raw_wr is not None else (wins / rt if rt > 0 else 0.0))
     pf = _safe_opt_float(rec.get("profit_factor"))
-    if pf is None and wins == 0 and losses > 0 and pnl < 0.0:
+    if pf is None and wins == 0 and losses > 0 and pnl_dec < Decimal("0"):
         pf = 0.0
     avg_win = _safe_opt_float(rec.get("avg_win_usd"))
     avg_loss = _safe_opt_float(rec.get("avg_loss_usd"))
-    gross_win = avg_win * wins if avg_win is not None and wins > 0 else max(0.0, pnl)
-    gross_loss = abs(avg_loss) * losses if avg_loss is not None and losses > 0 else max(0.0, -pnl)
+    gw_dec = (
+        _to_dec_safe(avg_win) * wins
+        if avg_win is not None and wins > 0
+        else max(Decimal("0"), pnl_dec)
+    )
+    gl_dec = (
+        abs(_to_dec_safe(avg_loss)) * losses
+        if avg_loss is not None and losses > 0
+        else max(Decimal("0"), -pnl_dec)
+    )
     return {
         "roundtrips": rt,
         "win_count": wins,
@@ -383,8 +696,11 @@ def _json_sym_to_lane_record(rec: Mapping[str, Any]) -> dict[str, Any]:
         "win_rate": wr,
         "profit_factor": pf,
         "realized_pnl_usd": round(pnl, 2),
-        "gross_win_usd": gross_win,
-        "gross_loss_usd": gross_loss,
+        "gross_win_usd": float(gw_dec),
+        "gross_loss_usd": float(gl_dec),
+        "_pnl_dec": pnl_dec,
+        "_gw_dec": gw_dec,
+        "_gl_dec": gl_dec,
     }
 
 
@@ -392,6 +708,8 @@ def _collect_attribution_inputs(
     manifests_dir: Path,
     *,
     live_manifest_dir: Path | None = None,
+    as_of_ts: datetime | None = None,
+    require_perf_doc_ts: bool = True,
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[str, dict[str, Any]],
@@ -399,27 +717,44 @@ def _collect_attribution_inputs(
     dict[str, list[dict[str, Any]]],
     dict[str, list[dict[str, Any]]],
 ]:
-    """Collect read-only per-(lane, sym) stats, live stats, and raw fills."""
+    """Collect read-only per-(lane, sym) stats, live stats, and as-of filtered raw fills."""
     from tier0_sota.live.performance import (
         _resolve_live_lane_duckdb_path,
         compute_fifo_roundtrip_attribution,
     )
 
+    effective_as_of: datetime = as_of_ts if as_of_ts is not None else datetime.now(UTC)
     perf_doc = _read_json_optional(manifests_dir / "paper_farm_live_performance_manifest.json")
 
     paper_fills: list[dict[str, Any]] = []
+    present_paper_db_accounts: set[str] = set()
+    raw_paper_acct_syms: set[tuple[str, str]] = set()
     if manifests_dir.is_dir():
         for db_path in sorted(manifests_dir.glob("paper_lane_*.duckdb")):
             if db_path.name.lower() == "paper_lane_live1.duckdb":
                 continue
-            paper_fills.extend(_read_duckdb_tca_fills_safe(db_path))
+            raw_rows = _read_duckdb_tca_fills_safe(db_path)
+            present_paper_db_accounts.add(db_path.stem.strip().upper())
+            for row in raw_rows:
+                acct = str(row.get("account") or "").strip().upper()
+                sym = str(row.get("symbol") or "").strip().upper()
+                if acct:
+                    present_paper_db_accounts.add(acct)
+                if acct and sym:
+                    raw_paper_acct_syms.add((acct, sym))
+            paper_fills.extend(_filter_fills_as_of(raw_rows, effective_as_of))
 
     live_db = (
         Path(live_manifest_dir) / "paper_lane_live1.duckdb"
         if live_manifest_dir is not None
         else _resolve_live_lane_duckdb_path(manifests_dir)
     )
-    live_fills = _read_duckdb_tca_fills_safe(live_db)
+    live_db_present = live_db.is_file()
+    raw_live_rows = _read_duckdb_tca_fills_safe(live_db)
+    raw_live_syms: set[str] = {
+        sym for row in raw_live_rows if (sym := str(row.get("symbol") or "").strip().upper())
+    }
+    live_fills = _filter_fills_as_of(raw_live_rows, effective_as_of)
 
     fills_by_acct_sym: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     paper_fills_by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -442,20 +777,33 @@ def _collect_attribution_inputs(
         if int(fifo.get("roundtrips") or 0) > 0:
             lane_sym_records[(acct, sym)] = _fifo_to_lane_record(fifo)
 
-    per_lane = perf_doc.get("per_lane")
+    perf_doc_eligible = bool(perf_doc) and _doc_is_as_of_eligible(
+        perf_doc, effective_as_of, require_ts=require_perf_doc_ts
+    )
+    per_lane = perf_doc.get("per_lane") if perf_doc_eligible else None
     if isinstance(per_lane, Mapping):
         for acct_k, lane_doc in per_lane.items():
             if not isinstance(lane_doc, Mapping):
                 continue
+            if not _doc_is_as_of_eligible(lane_doc, effective_as_of, require_ts=False):
+                continue
             acct = str(acct_k).strip().upper()
+            if acct in present_paper_db_accounts:
+                continue
             per_sym = lane_doc.get("per_symbol_roundtrip_pnl")
             if not isinstance(per_sym, Mapping):
                 continue
             for sym_k, rec in per_sym.items():
                 if not isinstance(rec, Mapping):
                     continue
+                if not _doc_is_as_of_eligible(rec, effective_as_of, require_ts=False):
+                    continue
                 sym = str(sym_k).strip().upper()
-                if sym and (acct, sym) not in lane_sym_records:
+                if (
+                    sym
+                    and (acct, sym) not in lane_sym_records
+                    and (acct, sym) not in raw_paper_acct_syms
+                ):
                     lane_sym_records[(acct, sym)] = _json_sym_to_lane_record(rec)
 
     live_sym_records: dict[str, dict[str, Any]] = {}
@@ -464,15 +812,21 @@ def _collect_attribution_inputs(
         if int(fifo.get("roundtrips") or 0) > 0:
             live_sym_records[sym] = _fifo_to_lane_record(fifo)
 
-    live_perf = perf_doc.get("live_1share_performance")
-    if isinstance(live_perf, Mapping):
+    live_perf = perf_doc.get("live_1share_performance") if perf_doc_eligible else None
+    if (
+        not live_db_present
+        and isinstance(live_perf, Mapping)
+        and _doc_is_as_of_eligible(live_perf, effective_as_of, require_ts=False)
+    ):
         live_per_sym = live_perf.get("per_symbol_roundtrip_pnl")
         if isinstance(live_per_sym, Mapping):
             for sym_k, rec in live_per_sym.items():
                 if not isinstance(rec, Mapping):
                     continue
+                if not _doc_is_as_of_eligible(rec, effective_as_of, require_ts=False):
+                    continue
                 sym = str(sym_k).strip().upper()
-                if sym and sym not in live_sym_records:
+                if sym and sym not in live_sym_records and sym not in raw_live_syms:
                     live_sym_records[sym] = _json_sym_to_lane_record(rec)
 
     all_fills_by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -490,59 +844,166 @@ def _collect_attribution_inputs(
     )
 
 
+def _build_side_scoped_counterfactual_records(
+    lane_sym_records: Mapping[tuple[str, str], dict[str, Any]],
+    live_sym_records: Mapping[str, dict[str, Any]],
+    paper_fills_by_sym: Mapping[str, list[dict[str, Any]]],
+    live_fills_by_sym: Mapping[str, list[dict[str, Any]]],
+    *,
+    as_of_ts: datetime | None = None,
+) -> tuple[
+    list[tuple[str, str, str | None, dict[str, Any]]],
+    list[tuple[str, str, str | None, dict[str, Any]]],
+]:
+    """Expand FIFO cohorts into side-attributed records before applying side-scoped policy."""
+    paper_acct_side_by_sym: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+    for sym, fl in paper_fills_by_sym.items():
+        _, _, acct_side_recs, _, _ = _analyze_symbol_fills(fl, as_of_ts=as_of_ts)
+        if acct_side_recs:
+            paper_acct_side_by_sym[sym] = acct_side_recs
+
+    paper_recs: list[tuple[str, str, str | None, dict[str, Any]]] = []
+    for (acct, sym), rec in sorted(lane_sym_records.items()):
+        side_map = paper_acct_side_by_sym.get(sym, {})
+        matched_sides = sorted(
+            (side_lbl, side_rec)
+            for (r_acct, side_lbl), side_rec in side_map.items()
+            if r_acct == acct and int(side_rec.get("roundtrips") or 0) > 0
+        )
+        if matched_sides:
+            for side_lbl, side_rec in matched_sides:
+                paper_recs.append((acct, sym, side_lbl, side_rec))
+        else:
+            paper_recs.append((acct, sym, None, rec))
+
+    live_recs: list[tuple[str, str, str | None, dict[str, Any]]] = []
+    for sym, rec in sorted(live_sym_records.items()):
+        live_fl = live_fills_by_sym.get(sym)
+        matched_live: list[tuple[str, dict[str, Any]]] = []
+        if live_fl:
+            _, _, acct_side_recs, _, _ = _analyze_symbol_fills(live_fl, as_of_ts=as_of_ts)
+            by_side: dict[str, dict[str, Any]] = {}
+            for (_r_acct, side_lbl), side_rec in sorted(acct_side_recs.items()):
+                if int(side_rec.get("roundtrips") or 0) <= 0:
+                    continue
+                bucket = by_side.setdefault(
+                    side_lbl,
+                    {
+                        "roundtrips": 0,
+                        "win_count": 0,
+                        "loss_count": 0,
+                        "_pnl_dec": Decimal("0"),
+                        "_gw_dec": Decimal("0"),
+                        "_gl_dec": Decimal("0"),
+                    },
+                )
+                bucket["roundtrips"] += int(side_rec["roundtrips"])
+                bucket["win_count"] += int(side_rec["win_count"])
+                bucket["loss_count"] += int(side_rec["loss_count"])
+                bucket["_pnl_dec"] += (
+                    side_rec["_pnl_dec"]
+                    if isinstance(side_rec.get("_pnl_dec"), Decimal)
+                    else _to_dec_safe(side_rec["realized_pnl_usd"])
+                )
+                bucket["_gw_dec"] += (
+                    side_rec["_gw_dec"]
+                    if isinstance(side_rec.get("_gw_dec"), Decimal)
+                    else _to_dec_safe(side_rec["gross_win_usd"])
+                )
+                bucket["_gl_dec"] += (
+                    side_rec["_gl_dec"]
+                    if isinstance(side_rec.get("_gl_dec"), Decimal)
+                    else _to_dec_safe(side_rec["gross_loss_usd"])
+                )
+            for side_lbl, bucket in sorted(by_side.items()):
+                bucket["realized_pnl_usd"] = round(float(bucket["_pnl_dec"]), 2)
+                bucket["gross_win_usd"] = float(bucket["_gw_dec"])
+                bucket["gross_loss_usd"] = float(bucket["_gl_dec"])
+                matched_live.append((side_lbl, bucket))
+        if matched_live:
+            for side_lbl, side_rec in matched_live:
+                live_recs.append(("ALPACA_LIVE1", sym, side_lbl, side_rec))
+        else:
+            live_recs.append(("ALPACA_LIVE1", sym, None, rec))
+
+    return paper_recs, live_recs
+
+
 def _compute_counterfactual_from_records(
-    records: list[tuple[str, str, dict[str, Any]]],
+    records: Sequence[tuple[str, str, str | None, dict[str, Any]]],
     policy: Mapping[str, Any],
+    *,
+    allow_legacy_status_only: bool = True,
 ) -> CounterfactualImpactV1:
-    b_pnl = 0.0
-    f_pnl = 0.0
-    b_gw = 0.0
-    b_gl = 0.0
-    f_gw = 0.0
-    f_gl = 0.0
+    b_pnl = Decimal("0")
+    f_pnl = Decimal("0")
+    b_gw = Decimal("0")
+    b_gl = Decimal("0")
+    f_gw = Decimal("0")
+    f_gl = Decimal("0")
     b_rt = 0
     f_rt = 0
-    blocked_n = 0
-    stepped_n = 0
+    blocked_pairs: set[tuple[str, str]] = set()
+    stepped_pairs: set[tuple[str, str]] = set()
 
-    for acct, sym, rec in records:
+    for acct, sym, side, rec in records:
         rt = int(rec["roundtrips"])
-        pnl = float(rec["realized_pnl_usd"])
-        gw = float(rec["gross_win_usd"])
-        gl = float(rec["gross_loss_usd"])
+        pnl = (
+            rec["_pnl_dec"]
+            if isinstance(rec.get("_pnl_dec"), Decimal)
+            else _to_dec_safe(rec["realized_pnl_usd"])
+        )
+        gw = (
+            rec["_gw_dec"]
+            if isinstance(rec.get("_gw_dec"), Decimal)
+            else _to_dec_safe(rec["gross_win_usd"])
+        )
+        gl = (
+            rec["_gl_dec"]
+            if isinstance(rec.get("_gl_dec"), Decimal)
+            else _to_dec_safe(rec["gross_loss_usd"])
+        )
         b_pnl += pnl
         b_rt += rt
         b_gw += gw
         b_gl += gl
 
-        gate = evaluate_symbol_feedback_gate(None, sym, lane_account=acct, policy_override=policy)
+        gate = evaluate_symbol_feedback_gate(
+            None,
+            sym,
+            lane_account=acct,
+            side=side,
+            policy_override=policy,
+            _allow_legacy_status_only=allow_legacy_status_only,
+        )
         if not gate["allowed"]:
-            blocked_n += 1
+            blocked_pairs.add((acct, sym))
             continue
-        mult = float(gate["notional_multiplier"])
-        if gate["status"] == "STEPPED_DOWN" or mult < 1.0:
-            stepped_n += 1
+        raw_mult = gate["notional_multiplier"]
+        mult = raw_mult if isinstance(raw_mult, Decimal) else _to_dec_safe(raw_mult)
+        if gate["status"] == "STEPPED_DOWN" or mult < Decimal("1"):
+            stepped_pairs.add((acct, sym))
         f_pnl += pnl * mult
         f_rt += rt
         f_gw += gw * mult
         f_gl += gl * mult
 
-    b_pf = round(b_gw / b_gl, 4) if b_gl > 0.0 else None
-    f_pf = round(f_gw / f_gl, 4) if f_gl > 0.0 else None
-    b_exp = round(b_pnl / b_rt, 4) if b_rt > 0 else 0.0
-    f_exp = round(f_pnl / f_rt, 4) if f_rt > 0 else 0.0
+    b_pf = round(float(b_gw / b_gl), 4) if b_gl > Decimal("0") else None
+    f_pf = round(float(f_gw / f_gl), 4) if f_gl > Decimal("0") else None
+    b_exp = round(float(b_pnl / b_rt), 4) if b_rt > 0 else 0.0
+    f_exp = round(float(f_pnl / f_rt), 4) if f_rt > 0 else 0.0
     return CounterfactualImpactV1(
-        baseline_pnl_usd=round(b_pnl, 2),
-        filtered_pnl_usd=round(f_pnl, 2),
-        avoided_bleed_usd=round(f_pnl - b_pnl, 2),
+        baseline_pnl_usd=round(float(b_pnl), 2),
+        filtered_pnl_usd=round(float(f_pnl), 2),
+        avoided_bleed_usd=round(float(f_pnl - b_pnl), 2),
         baseline_pf=b_pf,
         filtered_pf=f_pf,
         baseline_expectancy_usd=b_exp,
         filtered_expectancy_usd=f_exp,
         baseline_roundtrips=b_rt,
         filtered_roundtrips=f_rt,
-        blocked_lane_pairs_count=blocked_n,
-        stepped_down_lane_pairs_count=stepped_n,
+        blocked_lane_pairs_count=len(blocked_pairs),
+        stepped_down_lane_pairs_count=len(stepped_pairs),
     )
 
 
@@ -550,6 +1011,8 @@ def build_compounding_feedback_policy(
     manifests_dir: Path,
     *,
     write_manifest: bool = True,
+    now_utc: datetime | None = None,
+    quarantine_decay_days: int = DEFAULT_QUARANTINE_DECAY_DAYS,
 ) -> dict[str, Any]:
     """Build and optionally persist `compounding_feedback_policy_manifest.json`."""
     from tier0_sota.live.performance import compute_fifo_roundtrip_attribution
@@ -560,13 +1023,24 @@ def build_compounding_feedback_policy(
     tca_parity_doc = _read_json_optional(m_dir / TCA_PARITY_MANIFEST_FILENAME)
     be_fee_by_session, be_r = _extract_be_thresholds(tca_parity_doc)
 
+    # Anchor quarantine decay strictly to explicit decision time (now_utc when supplied, else
+    # current UTC wall clock). Never advance the clock from future fills or freeze on inactivity.
+    if now_utc is not None:
+        parsed_now = _parse_utc_ts(now_utc)
+        if parsed_now is None:
+            raise ValueError(f"Invalid now_utc timestamp: {now_utc!r}")
+        as_of_ts = parsed_now
+    else:
+        as_of_ts = datetime.now(UTC)
+    decay_window = timedelta(days=max(1, int(quarantine_decay_days)))
+
     (
         lane_sym_records,
         live_sym_records,
-        _paper_fills_by_sym,
-        _live_fills_by_sym,
+        paper_fills_by_sym,
+        live_fills_by_sym,
         all_fills_by_sym,
-    ) = _collect_attribution_inputs(m_dir)
+    ) = _collect_attribution_inputs(m_dir, as_of_ts=as_of_ts, require_perf_doc_ts=True)
 
     all_symbols = sorted(
         {sym for _, sym in lane_sym_records} | set(live_sym_records) | set(all_fills_by_sym)
@@ -584,11 +1058,25 @@ def build_compounding_feedback_policy(
         exec_vals = [
             v for row in sym_fills if (v := _safe_opt_float(row.get("execution_bps"))) is not None
         ]
-        mk60_vals = [
+        (
+            entry_mk60_vals,
+            side_stats,
+            _acct_side_recs,
+            sym_last_bleed_ts,
+            lane_last_bleed_ts,
+        ) = _analyze_symbol_fills(sym_fills, as_of_ts=as_of_ts)
+        all_mk60_vals = [
             v for row in sym_fills if (v := _safe_opt_float(row.get("markout_60s_bps"))) is not None
         ]
         mean_exec = round(sum(exec_vals) / len(exec_vals), 4) if exec_vals else None
-        mean_mk60 = round(sum(mk60_vals) / len(mk60_vals), 4) if mk60_vals else None
+        mean_entry_mk60 = (
+            round(sum(entry_mk60_vals) / len(entry_mk60_vals), 4) if entry_mk60_vals else None
+        )
+        mean_mk60 = (
+            mean_entry_mk60
+            if mean_entry_mk60 is not None
+            else (round(sum(all_mk60_vals) / len(all_mk60_vals), 4) if all_mk60_vals else None)
+        )
 
         lane_overrides: dict[str, FeedbackStatus] = {}
         lane_stats: dict[str, dict[str, Any]] = {}
@@ -597,11 +1085,18 @@ def build_compounding_feedback_policy(
         sym_paper_lanes = sorted(
             (acct, rec) for (acct, s), rec in lane_sym_records.items() if s == sym
         )
+        paper_rt_total = 0
         for acct, rec in sym_paper_lanes:
             l_rt = int(rec["roundtrips"])
+            paper_rt_total += l_rt
             l_pnl = float(rec["realized_pnl_usd"])
             l_pf = rec["profit_factor"]
             l_wr = float(rec["win_rate"])
+            lane_bleed_ts = lane_last_bleed_ts.get(acct)
+            lane_decayed = bool(
+                lane_bleed_ts is not None and (as_of_ts - lane_bleed_ts) >= decay_window
+            )
+            lane_bleeding = _is_bleeding_lane(l_rt, l_pnl, l_pf, l_wr)
             lane_stats[acct] = {
                 "roundtrips": l_rt,
                 "win_count": int(rec["win_count"]),
@@ -609,10 +1104,17 @@ def build_compounding_feedback_policy(
                 "win_rate": round(l_wr, 6),
                 "profit_factor": l_pf,
                 "realized_pnl_usd": round(l_pnl, 2),
+                "last_bleed_ts_utc": lane_bleed_ts.isoformat()
+                if lane_bleed_ts is not None
+                else None,
+                "probation_active": bool(lane_bleeding and lane_decayed),
             }
-            if _is_bleeding_lane(l_rt, l_pnl, l_pf, l_wr):
-                lane_overrides[acct] = "QUARANTINED"
-                quarantined_lane_pairs.append(f"{acct}:{sym}")
+            if lane_bleeding:
+                if lane_decayed:
+                    lane_overrides[acct] = "STEPPED_DOWN"
+                else:
+                    lane_overrides[acct] = "QUARANTINED"
+                    quarantined_lane_pairs.append(f"{acct}:{sym}")
             elif _is_healthy_winning_lane(l_rt, l_pnl, l_pf):
                 healthy_winning_lanes.append(acct)
 
@@ -637,51 +1139,156 @@ def build_compounding_feedback_policy(
             agg_wins = sum(int(r["win_count"]) for r in all_recs)
             agg_losses = sum(int(r["loss_count"]) for r in all_recs)
             agg_wr = round(agg_wins / agg_rt, 6) if agg_rt > 0 else 0.0
-            agg_pnl = round(sum(float(r["realized_pnl_usd"]) for r in all_recs), 2)
-            gw_sum = sum(float(r["gross_win_usd"]) for r in all_recs)
-            gl_sum = sum(float(r["gross_loss_usd"]) for r in all_recs)
-            if gl_sum > 0.0:
-                agg_pf = round(gw_sum / gl_sum, 4)
-            elif agg_wins == 0 and agg_losses > 0 and agg_pnl < 0.0:
+            agg_pnl_dec = sum(
+                (
+                    r["_pnl_dec"]
+                    if isinstance(r.get("_pnl_dec"), Decimal)
+                    else _to_dec_safe(r["realized_pnl_usd"])
+                )
+                for r in all_recs
+            )
+            agg_pnl = round(float(agg_pnl_dec), 2)
+            gw_sum_dec = sum(
+                (
+                    r["_gw_dec"]
+                    if isinstance(r.get("_gw_dec"), Decimal)
+                    else _to_dec_safe(r["gross_win_usd"])
+                )
+                for r in all_recs
+            )
+            gl_sum_dec = sum(
+                (
+                    r["_gl_dec"]
+                    if isinstance(r.get("_gl_dec"), Decimal)
+                    else _to_dec_safe(r["gross_loss_usd"])
+                )
+                for r in all_recs
+            )
+            if gl_sum_dec > Decimal("0"):
+                agg_pf = round(float(gw_sum_dec / gl_sum_dec), 4)
+            elif agg_wins == 0 and agg_losses > 0 and agg_pnl_dec < Decimal("0"):
                 agg_pf = 0.0
             else:
                 agg_pf = None
 
         reasons: list[str] = []
         disarm_reason: str | None = None
+        side_overrides: dict[str, FeedbackStatus] = {}
+        quarantine_scope: Literal["NONE", "GLOBAL", "DIRECTIONAL"] = "NONE"
+        probation_active = False
 
+        # Separate material directional bleed from tiny 1-share live-stage churn when no paper
+        # roundtrips exist (e.g., -$6.25 across 21 1-share live roundtrips must step down, not
+        # hard-quarantine paper and opposite-direction entries).
+        live_only_small_churn = (
+            paper_rt_total == 0
+            and live_rt >= 5
+            and agg_pnl < 0.0
+            and agg_pnl > LIVE_ONLY_QUARANTINE_PNL_USD
+            and ((agg_pf is not None and agg_pf < 0.65) or agg_wr < 0.30)
+        )
         cond_agg_bleed = (
             agg_rt >= 5
             and agg_pnl < 0.0
             and ((agg_pf is not None and agg_pf < 0.65) or agg_wr < 0.30)
+            and (paper_rt_total > 0 or agg_pnl <= LIVE_ONLY_QUARANTINE_PNL_USD)
         )
-        cond_live_bleed = live_rt >= 5 and live_pnl < -100.0 and live_wr < 0.35
+        cond_live_bleed = (
+            live_rt >= 5 and live_pnl < LIVE_ONLY_QUARANTINE_PNL_USD and live_wr < 0.35
+        )
         cond_zero_win = agg_rt >= 3 and agg_wr == 0.0 and agg_pnl <= -500.0
+        # Gate ADVERSE_MARKOUT_60S strictly on markout-bearing ENTRY fills (not total fills or
+        # post-exit markouts on closing fills).
         cond_mk60_bleed = (
-            fills_n >= 10 and mean_mk60 is not None and mean_mk60 <= -12.0 and agg_pnl < 0.0
+            len(entry_mk60_vals) >= MIN_MARKOUT_ENTRY_FILLS
+            and mean_entry_mk60 is not None
+            and mean_entry_mk60 <= ADVERSE_MARKOUT_60S_THRESHOLD_BPS
+            and agg_pnl < 0.0
         )
 
-        if (
+        raw_quarantine = (
             cond_live_bleed
             or cond_zero_win
             or cond_mk60_bleed
             or (cond_agg_bleed and not healthy_winning_lanes)
-        ):
+        )
+        decayed_to_probation = bool(
+            raw_quarantine
+            and sym_last_bleed_ts is not None
+            and (as_of_ts - sym_last_bleed_ts) >= decay_window
+        )
+
+        if raw_quarantine and not decayed_to_probation:
             status: FeedbackStatus = "QUARANTINED"
             mult = 0.0
             auto_lev = False
+            quarantine_scope = "GLOBAL"
             if cond_live_bleed:
                 reasons.append(f"LIVE_BLEED(rt={live_rt},pnl={live_pnl:.2f},wr={live_wr:.2f})")
             if cond_zero_win:
                 reasons.append(f"ZERO_WIN_BLEED(rt={agg_rt},pnl={agg_pnl:.2f})")
-            if cond_mk60_bleed:
-                reasons.append(f"ADVERSE_MARKOUT_60S(mk60={mean_mk60:.2f}bps)")
+            if cond_mk60_bleed and mean_entry_mk60 is not None:
+                reasons.append(
+                    f"ADVERSE_MARKOUT_60S(n={len(entry_mk60_vals)},mk60={mean_entry_mk60:.2f}bps)"
+                )
             if cond_agg_bleed:
                 reasons.append(
                     f"AGG_BLEED(rt={agg_rt},pnl={agg_pnl:.2f},pf={agg_pf},wr={agg_wr:.2f})"
                 )
+            # Side-scope quarantine whenever FIFO attribution isolates bleed to a single direction.
+            # Represent directional-only quarantine with explicit quarantine_scope="DIRECTIONAL"
+            # and positive global budget (1.0) so an explicit global 0.0 budget ALWAYS denies both
+            # sides while side=None callers still fail closed on status=="QUARANTINED".
+            if side_stats:
+                bleeding_sides = [
+                    s_lbl
+                    for s_lbl, s_rec in side_stats.items()
+                    if int(s_rec["roundtrips"]) >= 3 and float(s_rec["realized_pnl_usd"]) < 0.0
+                ]
+                if len(bleeding_sides) == 1:
+                    b_side = bleeding_sides[0]
+                    other_side = "SHORT" if b_side == "LONG" else "LONG"
+                    other_rec = side_stats.get(other_side)
+                    if other_rec is None or float(other_rec["realized_pnl_usd"]) >= 0.0:
+                        quarantine_scope = "DIRECTIONAL"
+                        mult = 1.0
+                        side_overrides[b_side] = "QUARANTINED"
+                        side_overrides[other_side] = "NEUTRAL"
             disarm_reason = f"FEEDBACK_QUARANTINED:{sym}:{reasons[0]}"
             quarantined_symbols.append(sym)
+        elif raw_quarantine and decayed_to_probation:
+            status = "STEPPED_DOWN"
+            mult = 0.35
+            auto_lev = False
+            probation_active = True
+            age_days = (
+                int((as_of_ts - sym_last_bleed_ts).total_seconds() // 86400)
+                if sym_last_bleed_ts is not None
+                else quarantine_decay_days
+            )
+            reasons.append(f"QUARANTINE_DECAY_PROBATION(stale_days={age_days},pnl={agg_pnl:.2f})")
+            stepped_down_symbols.append(sym)
+        elif live_only_small_churn:
+            status = "STEPPED_DOWN"
+            mult = 0.35
+            auto_lev = False
+            reasons.append(
+                f"MICRO_LIVE_CHURN_STEP_DOWN(rt={live_rt},pnl={live_pnl:.2f},pf={live_pf})"
+            )
+            if side_stats:
+                bleeding_sides = [
+                    s_lbl
+                    for s_lbl, s_rec in side_stats.items()
+                    if int(s_rec["roundtrips"]) >= 3 and float(s_rec["realized_pnl_usd"]) < 0.0
+                ]
+                if len(bleeding_sides) == 1:
+                    b_side = bleeding_sides[0]
+                    other_side = "SHORT" if b_side == "LONG" else "LONG"
+                    other_rec = side_stats.get(other_side)
+                    if other_rec is None or float(other_rec["realized_pnl_usd"]) >= 0.0:
+                        side_overrides[b_side] = "STEPPED_DOWN"
+                        side_overrides[other_side] = "NEUTRAL"
+            stepped_down_symbols.append(sym)
         elif cond_agg_bleed and healthy_winning_lanes:
             status = "STEPPED_DOWN"
             mult = 0.35
@@ -738,10 +1345,18 @@ def build_compounding_feedback_policy(
             live_profit_factor=live_pf,
             live_realized_pnl_usd=round(live_pnl, 2),
             tca_fills_count=fills_n,
+            markout_60s_entry_fills_count=len(entry_mk60_vals),
             mean_execution_bps=mean_exec,
             mean_markout_60s_bps=mean_mk60,
             lane_overrides=lane_overrides,
             lane_stats=lane_stats,
+            side_overrides=side_overrides,
+            side_stats=side_stats,
+            quarantine_scope=quarantine_scope,
+            probation_active=probation_active,
+            last_bleed_ts_utc=(
+                sym_last_bleed_ts.isoformat() if sym_last_bleed_ts is not None else None
+            ),
             reasons=reasons,
             disarm_reason=disarm_reason,
         )
@@ -751,14 +1366,19 @@ def build_compounding_feedback_policy(
         "schema_version": COMPOUNDING_FEEDBACK_SCHEMA,
         "symbol_rules": {k: v.model_dump(mode="json") for k, v in symbol_rules.items()},
     }
-    paper_recs = [(acct, sym, rec) for (acct, sym), rec in sorted(lane_sym_records.items())]
-    live_recs = [("ALPACA_LIVE1", sym, rec) for sym, rec in sorted(live_sym_records.items())]
+    paper_recs, live_recs = _build_side_scoped_counterfactual_records(
+        lane_sym_records,
+        live_sym_records,
+        paper_fills_by_sym,
+        live_fills_by_sym,
+        as_of_ts=as_of_ts,
+    )
     paper_cf = _compute_counterfactual_from_records(paper_recs, draft_policy)
     live_cf = _compute_counterfactual_from_records(live_recs, draft_policy)
 
     model = CompoundingFeedbackPolicyV1(
         schema_version=COMPOUNDING_FEEDBACK_SCHEMA,
-        generated_at_utc=datetime.now(UTC).isoformat(),
+        generated_at_utc=as_of_ts.isoformat(),
         observational_postwall_only=True,
         prewall_training_isolated=True,
         paper_only=True,
@@ -780,18 +1400,22 @@ def build_compounding_feedback_policy(
         _write_json_atomic(out_path, payload)
         try:
             st = out_path.stat()
-            _POLICY_MTIME_CACHE[out_path.resolve()] = (st.st_mtime_ns, payload)
+            _POLICY_MTIME_CACHE[out_path.resolve()] = (_stat_signature(st), payload)
         except OSError:
             pass
     return payload
 
 
 def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any] | None:
-    """Read-only mtime-safe loader for `compounding_feedback_policy_manifest.json`."""
+    """Read-only stat-and-access-validated loader for compounding feedback policy manifest."""
     if manifest_dir is None:
         return None
     path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
-    resolved = path.resolve()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        _POLICY_MTIME_CACHE.pop(Path(os.path.abspath(path)), None)
+        return None
     cached = _POLICY_MTIME_CACHE.get(resolved)
     st: os.stat_result | None = None
     # A policy this process has already loaded can only be absent for the instant its writer
@@ -808,18 +1432,72 @@ def load_compounding_feedback_policy(manifest_dir: Path | None) -> dict[str, Any
     if st is None:
         _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
-    if cached is not None and cached[0] == st.st_mtime_ns:
+    sig = _stat_signature(st)
+    if cached is not None and cached[0] == sig:
+        # Revalidate file read access even on cache hit so revoked permissions fail closed.
+        try:
+            with path.open("rb"):
+                pass
+        except OSError:
+            _POLICY_MTIME_CACHE.pop(resolved, None)
+            return None
         return cached[1]
     try:
         raw = read_json_retry(path)
     except (OSError, ValueError):
+        _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
     if not isinstance(raw, dict):
+        _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
     if raw.get("schema_version") != COMPOUNDING_FEEDBACK_SCHEMA:
+        _POLICY_MTIME_CACHE.pop(resolved, None)
         return None
-    _POLICY_MTIME_CACHE[resolved] = (st.st_mtime_ns, raw)
+    if "symbol_rules" in raw and not isinstance(raw.get("symbol_rules"), Mapping):
+        _POLICY_MTIME_CACHE.pop(resolved, None)
+        return None
+    _POLICY_MTIME_CACHE[resolved] = (sig, raw)
     return raw
+
+
+def _corrupt_policy_gate(
+    disarm_reason: str = "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
+    reasons: Sequence[str] = ("POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA",),
+) -> dict[str, Any]:
+    return {
+        "allowed": False,
+        "status": "POLICY_CORRUPT_FAIL_CLOSED",
+        "notional_multiplier": Decimal("0"),
+        "auto_leverage_allowed": False,
+        "disarm_reason": disarm_reason,
+        "reasons": list(reasons),
+        "policy_present": True,
+    }
+
+
+_CORRUPT_PERSISTED_POLICY_SENTINEL: Mapping[str, Any] = {
+    "schema_version": "__CORRUPT_PERSISTED_POLICY__",
+    "symbol_rules": None,
+}
+
+
+def _load_compounding_feedback_policy_status(
+    manifest_dir: Path | None,
+) -> tuple[Literal["ABSENT", "VALID", "CORRUPT"], dict[str, Any] | None]:
+    """Distinguish genuinely absent policy files from present-but-corrupt/unreadable files."""
+    if manifest_dir is None:
+        return "ABSENT", None
+    policy = load_compounding_feedback_policy(manifest_dir)
+    if policy is not None:
+        return "VALID", policy
+    path = Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return "ABSENT", None
+    except OSError:
+        return "CORRUPT", None
+    return "CORRUPT", None
 
 
 def evaluate_symbol_feedback_gate(
@@ -827,32 +1505,19 @@ def evaluate_symbol_feedback_gate(
     symbol: str,
     *,
     lane_account: str | None = None,
+    side: str | None = None,
     policy_override: Mapping[str, Any] | None = None,
+    _allow_legacy_status_only: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate per-symbol (and optional per-lane) feedback gate fail-safe."""
-    policy: Mapping[str, Any] | None = (
-        policy_override
-        if policy_override is not None
-        else load_compounding_feedback_policy(manifest_dir)
-    )
+    """Evaluate per-symbol (and optional per-lane / per-side) feedback gate fail-safe."""
+    if policy_override is not None:
+        policy: Mapping[str, Any] | None = policy_override
+        policy_state: Literal["ABSENT", "VALID", "CORRUPT"] = "VALID"
+    else:
+        policy_state, policy = _load_compounding_feedback_policy_status(manifest_dir)
     if policy is None:
-        if (
-            policy_override is None
-            and manifest_dir is not None
-            and (
-                (path := Path(manifest_dir) / COMPOUNDING_FEEDBACK_MANIFEST_FILENAME).exists()
-                or path.is_symlink()
-            )
-        ):
-            return {
-                "allowed": False,
-                "status": "POLICY_CORRUPT_FAIL_CLOSED",
-                "notional_multiplier": Decimal("0"),
-                "auto_leverage_allowed": False,
-                "disarm_reason": "FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
-                "reasons": ["POLICY_FILE_PRESENT_BUT_UNREADABLE_OR_INVALID_SCHEMA"],
-                "policy_present": True,
-            }
+        if policy_state == "CORRUPT":
+            return _corrupt_policy_gate()
         return {
             "allowed": True,
             "status": "NEUTRAL",
@@ -863,10 +1528,13 @@ def evaluate_symbol_feedback_gate(
             "policy_present": False,
         }
 
+    if not isinstance(policy, Mapping):
+        return _corrupt_policy_gate()
+    if "schema_version" in policy and policy.get("schema_version") != COMPOUNDING_FEEDBACK_SCHEMA:
+        return _corrupt_policy_gate()
+
     sym = str(symbol or "").strip().upper()
-    rules = policy.get("symbol_rules")
-    rule = rules.get(sym) if isinstance(rules, Mapping) else None
-    if not isinstance(rule, Mapping):
+    if "symbol_rules" not in policy:
         return {
             "allowed": True,
             "status": "NEUTRAL",
@@ -876,29 +1544,195 @@ def evaluate_symbol_feedback_gate(
             "reasons": [],
             "policy_present": True,
         }
-
-    base_reasons = [str(r) for r in (rule.get("reasons") or [])]
-    raw_mult = rule.get("notional_multiplier")
-    parsed_mult = _safe_opt_float(raw_mult)
-    if raw_mult is not None and (isinstance(raw_mult, bool) or parsed_mult is None):
+    rules = policy.get("symbol_rules")
+    if not isinstance(rules, Mapping):
+        return _corrupt_policy_gate(
+            disarm_reason="FEEDBACK_POLICY_CORRUPT_OR_SCHEMA_MISMATCH",
+            reasons=("POLICY_SYMBOL_RULES_NOT_MAPPING",),
+        )
+    if sym not in rules:
         return {
-            "allowed": False,
-            "status": "POLICY_CORRUPT_FAIL_CLOSED",
-            "notional_multiplier": Decimal("0"),
-            "auto_leverage_allowed": False,
-            "disarm_reason": f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
-            "reasons": [*base_reasons, "INVALID_NOTIONAL_MULTIPLIER"],
+            "allowed": True,
+            "status": "NEUTRAL",
+            "notional_multiplier": Decimal("1"),
+            "auto_leverage_allowed": True,
+            "disarm_reason": None,
+            "reasons": [],
             "policy_present": True,
         }
-    # A lane promotion cannot reopen a symbol with an explicit zero budget.
-    if lane_account and (parsed_mult is None or parsed_mult > 0):
-        acct = str(lane_account).strip().upper()
-        lane_overrides = rule.get("lane_overrides")
-        lane_ov = (
-            str(lane_overrides.get(acct) or "").strip().upper()
-            if isinstance(lane_overrides, Mapping) and acct in lane_overrides
-            else ""
+    rule = rules.get(sym)
+    if not isinstance(rule, Mapping):
+        return _corrupt_policy_gate(
+            disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+            reasons=("SYMBOL_RULE_NOT_MAPPING",),
         )
+
+    if "reasons" in rule:
+        raw_reasons = rule["reasons"]
+        if isinstance(raw_reasons, (list, tuple)) and all(isinstance(r, str) for r in raw_reasons):
+            base_reasons: list[str] = list(raw_reasons)
+        else:
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=("INVALID_REASONS_SHAPE",),
+            )
+    else:
+        base_reasons = []
+
+    if "status" in rule:
+        raw_status = rule["status"]
+        if isinstance(raw_status, str):
+            status = raw_status.strip().upper()
+            if status not in _VALID_FEEDBACK_STATUSES:
+                return _corrupt_policy_gate(
+                    disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                    reasons=[*base_reasons, "INVALID_RULE_STATUS"],
+                )
+        else:
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=[*base_reasons, "INVALID_RULE_STATUS"],
+            )
+    else:
+        status = "NEUTRAL"
+
+    if "notional_multiplier" not in rule:
+        if _allow_legacy_status_only and policy_override is not None:
+            if status == "STEPPED_DOWN":
+                parsed_mult: float | None = 0.35
+            elif status == "QUARANTINED":
+                parsed_mult = 0.0
+            else:
+                parsed_mult = 1.0
+        else:
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
+                reasons=[*base_reasons, "MISSING_NOTIONAL_MULTIPLIER"],
+            )
+    else:
+        raw_mult = rule["notional_multiplier"]
+        parsed_mult = _safe_opt_float(raw_mult)
+        if (
+            raw_mult is None
+            or isinstance(raw_mult, bool)
+            or parsed_mult is None
+            or parsed_mult > 1.0
+        ):
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_INVALID_NOTIONAL_MULTIPLIER:{sym}",
+                reasons=[*base_reasons, "INVALID_NOTIONAL_MULTIPLIER"],
+            )
+
+    if "quarantine_scope" in rule:
+        raw_scope = rule["quarantine_scope"]
+        if isinstance(raw_scope, str):
+            quarantine_scope = raw_scope.strip().upper()
+            if quarantine_scope not in _VALID_QUARANTINE_SCOPES:
+                return _corrupt_policy_gate(
+                    disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                    reasons=[*base_reasons, "INVALID_QUARANTINE_SCOPE"],
+                )
+        else:
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=[*base_reasons, "INVALID_QUARANTINE_SCOPE"],
+            )
+    else:
+        quarantine_scope = "NONE"
+
+    if "auto_leverage_allowed" in rule:
+        raw_auto_lev = rule["auto_leverage_allowed"]
+        if not isinstance(raw_auto_lev, bool):
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=[*base_reasons, "INVALID_AUTO_LEVERAGE_ALLOWED"],
+            )
+        auto_lev_flag = raw_auto_lev
+    else:
+        auto_lev_flag = True
+
+    if "auto_leverage_enabled" in rule:
+        raw_auto_lev_alias = rule["auto_leverage_enabled"]
+        if not isinstance(raw_auto_lev_alias, bool):
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=[*base_reasons, "INVALID_AUTO_LEVERAGE_ENABLED"],
+            )
+        auto_lev_flag = auto_lev_flag and raw_auto_lev_alias
+
+    if "probation_active" in rule and not isinstance(rule["probation_active"], bool):
+        return _corrupt_policy_gate(
+            disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+            reasons=[*base_reasons, "INVALID_PROBATION_ACTIVE"],
+        )
+
+    if (
+        "disarm_reason" in rule
+        and rule["disarm_reason"] is not None
+        and not isinstance(rule["disarm_reason"], str)
+    ):
+        return _corrupt_policy_gate(
+            disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+            reasons=[*base_reasons, "INVALID_DISARM_REASON"],
+        )
+
+    norm_lane_overrides: dict[str, str] = {}
+    if "lane_overrides" in rule:
+        lane_overrides = rule["lane_overrides"]
+        if not isinstance(lane_overrides, Mapping):
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=[*base_reasons, "INVALID_LANE_OVERRIDES_SHAPE"],
+            )
+        for ov_k, ov_v in lane_overrides.items():
+            if (
+                not isinstance(ov_k, str)
+                or not ov_k.strip()
+                or not isinstance(ov_v, str)
+                or (norm_v := ov_v.strip().upper()) not in _VALID_FEEDBACK_STATUSES
+            ):
+                return _corrupt_policy_gate(
+                    disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                    reasons=[*base_reasons, "INVALID_LANE_OVERRIDE_VALUE"],
+                )
+            norm_lane_overrides[ov_k.strip().upper()] = norm_v
+
+    norm_side_overrides: dict[str, str] = {}
+    if "side_overrides" in rule:
+        side_overrides = rule["side_overrides"]
+        if not isinstance(side_overrides, Mapping):
+            return _corrupt_policy_gate(
+                disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                reasons=[*base_reasons, "INVALID_SIDE_OVERRIDES_SHAPE"],
+            )
+        for ov_k, ov_v in side_overrides.items():
+            norm_k = _normalize_trade_side(ov_k) if isinstance(ov_k, str) else None
+            if (
+                norm_k is None
+                or not isinstance(ov_v, str)
+                or (norm_v := ov_v.strip().upper()) not in _VALID_FEEDBACK_STATUSES
+            ):
+                return _corrupt_policy_gate(
+                    disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                    reasons=[*base_reasons, "INVALID_SIDE_OVERRIDE_VALUE"],
+                )
+            norm_side_overrides[norm_k] = norm_v
+
+    # 0. Global rule integrity MUST be validated before any lane/side quarantine return so a
+    #    corrupt global policy (negative multiplier, or non-QUARANTINED status with zero budget)
+    #    ALWAYS surfaces as POLICY_CORRUPT_FAIL_CLOSED rather than being masked by lane quarantine.
+    if parsed_mult < 0.0 or (parsed_mult == 0.0 and status != "QUARANTINED"):
+        return _corrupt_policy_gate(
+            disarm_reason=f"FEEDBACK_NOTIONAL_ZERO:{sym}",
+            reasons=base_reasons,
+        )
+
+    # 1. Restrictive lane quarantine always denies first (once global rule integrity is verified).
+    lane_ov = ""
+    acct = ""
+    if lane_account:
+        acct = str(lane_account).strip().upper()
+        lane_ov = norm_lane_overrides.get(acct, "")
         if lane_ov == "QUARANTINED":
             return {
                 "allowed": False,
@@ -909,6 +1743,48 @@ def evaluate_symbol_feedback_gate(
                 "reasons": [*base_reasons, f"LANE_QUARANTINED:{acct}"],
                 "policy_present": True,
             }
+
+    # 2. Explicit global zero budget on a QUARANTINED rule hard-denies across BOTH sides and lanes
+    #    before any permissive override can run (PR #216 parity).
+    if parsed_mult <= 0.0:
+        return {
+            "allowed": False,
+            "status": "QUARANTINED",
+            "notional_multiplier": Decimal("0"),
+            "auto_leverage_allowed": False,
+            "disarm_reason": str(rule.get("disarm_reason") or f"FEEDBACK_SYMBOL_QUARANTINED:{sym}"),
+            "reasons": base_reasons,
+            "policy_present": True,
+        }
+
+    # 3. Hard global quarantine (not explicitly scoped as DIRECTIONAL) denies across all sides.
+    if status == "QUARANTINED" and quarantine_scope != "DIRECTIONAL":
+        return {
+            "allowed": False,
+            "status": "QUARANTINED",
+            "notional_multiplier": Decimal("0"),
+            "auto_leverage_allowed": False,
+            "disarm_reason": str(rule.get("disarm_reason") or f"FEEDBACK_SYMBOL_QUARANTINED:{sym}"),
+            "reasons": base_reasons,
+            "policy_present": True,
+        }
+
+    # 4. Restrictive directional quarantine denies before any permissive lane override.
+    norm_side = _normalize_trade_side(side)
+    side_ov = norm_side_overrides.get(norm_side, "") if norm_side is not None else ""
+    if norm_side is not None and side_ov == "QUARANTINED":
+        return {
+            "allowed": False,
+            "status": "QUARANTINED",
+            "notional_multiplier": Decimal("0"),
+            "auto_leverage_allowed": False,
+            "disarm_reason": f"FEEDBACK_SIDE_QUARANTINED:{sym}:{norm_side}",
+            "reasons": [*base_reasons, f"SIDE_QUARANTINED:{norm_side}"],
+            "policy_present": True,
+        }
+
+    # 5. Permissive lane overrides (only when symbol is not in QUARANTINED status).
+    if lane_account and status != "QUARANTINED":
         if lane_ov == "PROMOTED_WINNER":
             return {
                 "allowed": True,
@@ -930,7 +1806,31 @@ def evaluate_symbol_feedback_gate(
                 "policy_present": True,
             }
 
-    status = str(rule.get("status") or "NEUTRAL").strip().upper()
+    # 6. Permissive directional overrides (global budget verified positive & not globally
+    #    quarantined above).
+    if norm_side is not None:
+        if side_ov == "STEPPED_DOWN":
+            return {
+                "allowed": True,
+                "status": "STEPPED_DOWN",
+                "notional_multiplier": Decimal("0.35"),
+                "auto_leverage_allowed": False,
+                "disarm_reason": None,
+                "reasons": [*base_reasons, f"SIDE_STEPPED_DOWN:{norm_side}"],
+                "policy_present": True,
+            }
+        if side_ov in {"NEUTRAL", "PROMOTED_WINNER"}:
+            return {
+                "allowed": True,
+                "status": side_ov,
+                "notional_multiplier": Decimal("1"),
+                "auto_leverage_allowed": True,
+                "disarm_reason": None,
+                "reasons": [*base_reasons, f"SIDE_{side_ov}:{norm_side}"],
+                "policy_present": True,
+            }
+
+    # 7. Symbol-level fallback (directional quarantine with unknown side=None fails closed here).
     if status == "QUARANTINED":
         return {
             "allowed": False,
@@ -941,16 +1841,13 @@ def evaluate_symbol_feedback_gate(
             "reasons": base_reasons,
             "policy_present": True,
         }
-    default_mult = "0.35" if status == "STEPPED_DOWN" else "1"
-    mult = Decimal(str(parsed_mult)) if parsed_mult is not None else Decimal(default_mult)
+    mult = Decimal(str(parsed_mult))
     return {
-        "allowed": mult > 0,
+        "allowed": True,
         "status": status,
-        "notional_multiplier": max(Decimal("0"), mult),
-        "auto_leverage_allowed": mult > 0
-        and status != "STEPPED_DOWN"
-        and bool(rule.get("auto_leverage_allowed", True)),
-        "disarm_reason": None if mult > 0 else f"FEEDBACK_NOTIONAL_ZERO:{sym}",
+        "notional_multiplier": mult,
+        "auto_leverage_allowed": status != "STEPPED_DOWN" and auto_lev_flag,
+        "disarm_reason": None,
         "reasons": base_reasons,
         "policy_present": True,
     }
@@ -1024,22 +1921,59 @@ def simulate_paper_counterfactual_policy(
     *,
     policy_override: Mapping[str, Any] | None = None,
     live_manifest_dir: Path | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute exact before-vs-after `PAPER` and `LIVE_1SHARE` counterfactual impact."""
     m_dir = Path(manifests_dir)
-    policy: Mapping[str, Any] | None = (
-        policy_override if policy_override is not None else load_compounding_feedback_policy(m_dir)
-    )
-    if policy is None:
-        policy = build_compounding_feedback_policy(m_dir, write_manifest=False)
+    if now_utc is not None:
+        parsed_now = _parse_utc_ts(now_utc)
+        if parsed_now is None:
+            raise ValueError(f"Invalid now_utc timestamp: {now_utc!r}")
+        as_of_ts = parsed_now
+    else:
+        as_of_ts = datetime.now(UTC)
+    if policy_override is not None:
+        policy: Mapping[str, Any] = policy_override
+        allow_legacy_override = True
+    else:
+        policy_state, loaded_policy = _load_compounding_feedback_policy_status(m_dir)
+        if policy_state == "VALID" and loaded_policy is not None:
+            policy = loaded_policy
+        elif policy_state == "CORRUPT":
+            # Never rebuild a permissive default policy when a persisted file exists and is
+            # corrupt/unreadable: fail closed consistently with evaluate_symbol_feedback_gate.
+            policy = _CORRUPT_PERSISTED_POLICY_SENTINEL
+        else:
+            policy = build_compounding_feedback_policy(
+                m_dir, write_manifest=False, now_utc=as_of_ts
+            )
+        allow_legacy_override = False
 
-    lane_sym_records, live_sym_records, _, _, _ = _collect_attribution_inputs(
-        m_dir, live_manifest_dir=live_manifest_dir
+    (
+        lane_sym_records,
+        live_sym_records,
+        paper_fills_by_sym,
+        live_fills_by_sym,
+        _,
+    ) = _collect_attribution_inputs(
+        m_dir,
+        live_manifest_dir=live_manifest_dir,
+        as_of_ts=as_of_ts,
+        require_perf_doc_ts=True,
     )
-    paper_recs = [(acct, sym, rec) for (acct, sym), rec in sorted(lane_sym_records.items())]
-    live_recs = [("ALPACA_LIVE1", sym, rec) for sym, rec in sorted(live_sym_records.items())]
-    paper_cf = _compute_counterfactual_from_records(paper_recs, policy)
-    live_cf = _compute_counterfactual_from_records(live_recs, policy)
+    paper_recs, live_recs = _build_side_scoped_counterfactual_records(
+        lane_sym_records,
+        live_sym_records,
+        paper_fills_by_sym,
+        live_fills_by_sym,
+        as_of_ts=as_of_ts,
+    )
+    paper_cf = _compute_counterfactual_from_records(
+        paper_recs, policy, allow_legacy_status_only=allow_legacy_override
+    )
+    live_cf = _compute_counterfactual_from_records(
+        live_recs, policy, allow_legacy_status_only=allow_legacy_override
+    )
     return {
         "paper": paper_cf.model_dump(mode="json"),
         "live_1share": live_cf.model_dump(mode="json"),

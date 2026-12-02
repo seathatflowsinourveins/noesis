@@ -3254,7 +3254,12 @@ def calibrate_extreme_mover_weights_optuna(
         storage=storage_url,
         study_name=study_name,
     )
+    pre_complete = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
     study.optimize(_objective, n_trials=max(4, int(n_trials)))
+    complete_trials = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
+    failed_trials = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.FAIL)
+    pruned_trials = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED)
+    complete_trials_this_run = max(0, complete_trials - pre_complete)
     best_params = dict(study.best_params)
     best_thr = round(float(best_params.pop("score_threshold")), 4)
     best_simplex = disc.normalize_early_mover_simplex_weights(best_params)
@@ -3271,6 +3276,15 @@ def calibrate_extreme_mover_weights_optuna(
         "prewall_wall_date": disc.DISCOVERY_WALL_ISO,
         "optuna": {
             "n_trials": len(study.trials),
+            "complete_trials": complete_trials,
+            "complete_trials_this_run": complete_trials_this_run,
+            "failed_trials": failed_trials,
+            "pruned_trials": pruned_trials,
+            "trial_states": {
+                "COMPLETE": complete_trials,
+                "FAIL": failed_trials,
+                "PRUNED": pruned_trials,
+            },
             "best_objective": round(float(study.best_value), 6),
             "sampler": "TPESampler",
             "seed": seed,

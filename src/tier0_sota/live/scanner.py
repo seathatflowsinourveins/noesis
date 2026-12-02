@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
 
 import alpaca.data as ad
@@ -2735,6 +2735,7 @@ def classify_symbol_liquidity_quality(
     *,
     manifest_dir: Path | None = None,
     lane_account: str | None = None,
+    side: str | None = None,
 ) -> tuple[str, float, bool]:
     """Classify symbol into TIER_1/TIER_2/TIER_3 (`risk`/sizing invariant parity with Track 12A)."""
     eff_dvol_fn, opening_spike_fn, _ = _paper_farm_early_helpers()
@@ -2742,11 +2743,15 @@ def classify_symbol_liquidity_quality(
     raw_policy = meta.get("compounding_feedback_policy")
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(meta.get("lane_account") or "").strip() or None)
+    eff_side = side or (str(meta.get("side") or "").strip() or None)
+    # Forward side consistently across scanner gates; downstream paper_farm.py:2016 /
+    # execution.py:11757 side forwarding is deferred to a dedicated post-PR-#220 wave.
     if manifest_dir is not None or policy_override is not None:
         gate = evaluate_symbol_feedback_gate(
             manifest_dir,
             sym,
             lane_account=eff_lane,
+            side=eff_side,
             policy_override=policy_override,
         )
         if gate.get("allowed") is not True:
@@ -2848,7 +2853,7 @@ def evaluate_decisive_moment_and_quality(
         eff_side = raw_side
 
     quality_tier, _, _ = classify_symbol_liquidity_quality(
-        meta, manifest_dir=manifest_dir, lane_account=eff_lane
+        meta, manifest_dir=manifest_dir, lane_account=eff_lane, side=eff_side
     )
     dollar_vol = _safe_finite(meta.get("dollar_vol"))
     if dollar_vol is None:
@@ -3074,6 +3079,7 @@ def evaluate_decisive_moment_and_quality(
         manifest_dir,
         sym,
         lane_account=eff_lane,
+        side=eff_side,
         policy_override=policy_override,
     )
     if feedback_gate.get("allowed") is not True:
@@ -3139,6 +3145,289 @@ def evaluate_decisive_moment_and_quality(
     }
 
 
+_PLAYBACK_STAT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "n_ignition_events",
+        "early_extreme_volume_events",
+        "ignition_events",
+        "n_reconcile_events",
+        "climax_reverse_events",
+        "reconcile_events_n",
+        "playback_events_n",
+        "playback_event_count",
+        "ignition_1r_hit_rate",
+        "early_extreme_volume_win_1r",
+        "hit_1r_rate",
+        "shrunk_hit_1r_rate",
+        "ignition_stop_survival_rate",
+        "stop_survival_rate",
+        "shrunk_rule612_survival_rate",
+        "reconcile_reversal_hit_rate",
+        "climax_reverse_win_1r",
+        "reconcile_rate",
+        "shrunk_reconcile_hit_rate",
+        "historical_win_rate",
+        "playback_confidence",
+        "playback_credibility",
+        "scarcity_tier",
+        "mtf_intervals_available",
+        "intervals_available_count",
+        "mtf_coverage_ratio",
+        "calibrated_min_trailing_pct",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+        "max_observed_bar_close_utc",
+        "manifest_max_observed_bar_close_utc",
+        "generated_at_utc",
+        "as_of_utc",
+        "manifest_generated_at_utc",
+        "playback_generated_at_utc",
+        "prewall_cutoff_iso",
+        "prewall_cutoff_date",
+    }
+)
+
+_PLAYBACK_DERIVED_ENRICHMENT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "symbol_quality_score",
+        "playback_event_count",
+        "playback_events_n",
+        "playback_confidence",
+        "playback_scarcity",
+        "intervals_available_session",
+        "intervals_available_session_median",
+        "scarcity_flag",
+        "scarcity_penalized",
+        "opportunity_confidence",
+        "early_extreme_volume_confirmed",
+        "recommended_auto_leverage_tier",
+        "auto_leverage_max_multiplier",
+        "auto_leverage_plan",
+    }
+)
+
+
+_INDEPENDENT_FLAT_PLAYBACK_CLOSE_KEYS: Final[tuple[str, ...]] = (
+    "manifest_max_observed_bar_close_utc",
+    "max_observed_bar_close_utc",
+    "last_included_close_utc",
+)
+_INDEPENDENT_FLAT_PLAYBACK_PUB_KEYS: Final[tuple[str, ...]] = (
+    "manifest_generated_at_utc",
+    "playback_generated_at_utc",
+)
+
+
+def _strip_derived_playback_enrichment_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip derived playback enrichment outputs so they are recomputed from validated inputs."""
+    return {k: v for k, v in mapping.items() if k not in _PLAYBACK_DERIVED_ENRICHMENT_KEYS}
+
+
+def _has_independent_flat_playback_provenance_as_of(
+    mapping: Mapping[str, Any] | None,
+    as_of_dt: datetime | None,
+    *,
+    decision_ts_invalid: bool = False,
+) -> bool:
+    """Return True iff flat playback carries independent cutoff-validated close & pub timestamps.
+
+    Neither a candidate row's own market-data ``max_bar_close_utc`` nor generic candidate-level
+    ``generated_at_utc`` / ``as_of_utc`` timestamps may ever validate flat playback fields; flat
+    playback requires an explicit playback-provenanced close timestamp AND playback-provenanced
+    publication timestamp (``manifest_generated_at_utc`` / ``playback_generated_at_utc``), both
+    strictly parseable UTC timestamps <= ``as_of_dt`` (and close <= pre-wall).
+    """
+    if decision_ts_invalid or not isinstance(mapping, Mapping) or as_of_dt is None:
+        return False
+    if not _is_playback_profile_available_as_of(mapping, as_of_dt, require_provenance=True):
+        return False
+    has_independent_close = any(
+        (parsed := _parse_utc_iso_opt(mapping.get(k))) is not None
+        and parsed <= as_of_dt
+        and parsed.date().isoformat() <= PREWALL_PIT_WALL_DATE
+        for k in _INDEPENDENT_FLAT_PLAYBACK_CLOSE_KEYS
+    )
+    has_independent_pub = any(
+        (parsed := _parse_utc_iso_opt(mapping.get(k))) is not None and parsed <= as_of_dt
+        for k in _INDEPENDENT_FLAT_PLAYBACK_PUB_KEYS
+    )
+    return has_independent_close and has_independent_pub
+
+
+def _strip_rejected_playback_fields(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip every derived playback field on cutoff rejection while preserving safety disarms."""
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if k in _PLAYBACK_STAT_KEYS or k in _PLAYBACK_DERIVED_ENRICHMENT_KEYS:
+            continue
+        if k == "historical_edge_tier" and str(v or "").strip() != "NEGATIVE_PREWALL_EDGE":
+            continue
+        out[k] = v
+    return out
+
+
+def _has_playback_or_positive_edge_fields(mapping: Mapping[str, Any]) -> bool:
+    """Return True when mapping carries playback stats or a positive historical edge tier."""
+    if any(k in mapping and mapping.get(k) is not None for k in _PLAYBACK_STAT_KEYS):
+        return True
+    raw_tier = mapping.get("historical_edge_tier")
+    return isinstance(raw_tier, str) and raw_tier.strip() not in {
+        "",
+        "UNMAPPED",
+        "NEGATIVE_PREWALL_EDGE",
+    }
+
+
+def _is_playback_mapping_rejected_as_of(
+    mapping: Mapping[str, Any] | None,
+    as_of_dt: datetime | None,
+    *,
+    decision_ts_invalid: bool = False,
+    require_provenance: bool = False,
+) -> bool:
+    """Return True when a mapping carries playback/historical data rejected by UTC cutoff."""
+    if not isinstance(mapping, Mapping):
+        return False
+    if not _has_playback_or_positive_edge_fields(mapping):
+        return False
+    if decision_ts_invalid:
+        return True
+    return as_of_dt is not None and not _is_playback_profile_available_as_of(
+        mapping, as_of_dt, require_provenance=require_provenance
+    )
+
+
+def _filter_playback_mapping_as_of(
+    mapping: Mapping[str, Any] | None,
+    as_of_dt: datetime | None,
+    *,
+    decision_ts_invalid: bool = False,
+    keep_non_playback: bool = False,
+    require_provenance: bool = False,
+) -> dict[str, Any]:
+    """Filter playback fields from any candidate representation against UTC causal cutoff."""
+    if not isinstance(mapping, Mapping):
+        return {}
+    if not _has_playback_or_positive_edge_fields(mapping):
+        return dict(mapping) if keep_non_playback else {}
+    if decision_ts_invalid:
+        return _strip_rejected_playback_fields(mapping) if keep_non_playback else {}
+    if as_of_dt is not None and not _is_playback_profile_available_as_of(
+        mapping, as_of_dt, require_provenance=require_provenance
+    ):
+        return _strip_rejected_playback_fields(mapping) if keep_non_playback else {}
+    return dict(mapping)
+
+
+def _is_negative_prewall_edge_profile(mapping: Mapping[str, Any] | None) -> bool:
+    """Return True when a mapping carries an explicit NEGATIVE_PREWALL_EDGE safety disarm."""
+    if not isinstance(mapping, Mapping):
+        return False
+    return str(
+        mapping.get("historical_edge_tier") or ""
+    ).strip() == "NEGATIVE_PREWALL_EDGE" or bool(mapping.get("negative_prewall_edge"))
+
+
+def _build_fail_closed_negative_disarm_entry(
+    sym: str,
+    raw_prof: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build a minimal fail-closed NEGATIVE_PREWALL_EDGE disarm entry with zero playback credit."""
+    entry: dict[str, Any] = {
+        "symbol": sym,
+        "historical_edge_tier": "NEGATIVE_PREWALL_EDGE",
+        "negative_prewall_edge": True,
+    }
+    for key in ("adverse_selection_watch", "adverse_selection_blocked"):
+        if bool(raw_prof.get(key)):
+            entry[key] = True
+    return entry
+
+
+def _extract_negative_disarm_lookup(doc: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Preserve explicit NEGATIVE_PREWALL_EDGE disarms fail-closed when timing checks reject."""
+    raw_profiles = doc.get("per_symbol_profiles")
+    if not isinstance(raw_profiles, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for raw_sym, raw_prof in raw_profiles.items():
+        if not isinstance(raw_prof, Mapping):
+            continue
+        sym = str(raw_sym or "").strip().upper()
+        if sym and _is_negative_prewall_edge_profile(raw_prof):
+            out[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
+    return out
+
+
+def _resolve_cutoff_validated_historical_tier(
+    *,
+    row: Mapping[str, Any],
+    row_for_playback: Mapping[str, Any],
+    raw_hist_ctx: Mapping[str, Any] | None,
+    hist_ctx: Mapping[str, Any],
+    raw_ext_hist_ctx: Mapping[str, Any] | None = None,
+    raw_pb_ctx: Mapping[str, Any] | None,
+    pb_ctx: Mapping[str, Any],
+    mtf_sum: Mapping[str, Any],
+    as_of_dt: datetime | None,
+    decision_ts_invalid: bool = False,
+) -> str:
+    """Resolve historical edge tier strictly from cutoff-validated playback/historical data.
+
+    Never lets a copied ``mtf_summary.historical_edge_tier`` (or flat positive tier) survive after
+    source history was rejected by the UTC decision cutoff, while always preserving the
+    ``NEGATIVE_PREWALL_EDGE`` safety disarm across both external and inline history sources.
+    """
+    hist_rejected = _is_playback_mapping_rejected_as_of(
+        raw_hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid
+    )
+    ext_hist_rejected = _is_playback_mapping_rejected_as_of(
+        raw_ext_hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid
+    )
+    pb_rejected = _is_playback_mapping_rejected_as_of(
+        raw_pb_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid, require_provenance=True
+    )
+    row_rejected = _is_playback_mapping_rejected_as_of(
+        row, as_of_dt, decision_ts_invalid=decision_ts_invalid
+    )
+    source_history_rejected = (
+        decision_ts_invalid or hist_rejected or ext_hist_rejected or pb_rejected or row_rejected
+    )
+
+    raw_neg_tier = next(
+        (
+            "NEGATIVE_PREWALL_EDGE"
+            for src in (
+                row,
+                raw_hist_ctx,
+                raw_ext_hist_ctx,
+                raw_pb_ctx,
+                mtf_sum,
+                hist_ctx,
+                pb_ctx,
+                row_for_playback,
+            )
+            if _is_negative_prewall_edge_profile(src)
+        ),
+        "",
+    )
+    if raw_neg_tier:
+        return "NEGATIVE_PREWALL_EDGE"
+    validated_tier = str(
+        pb_ctx.get("historical_edge_tier")
+        or hist_ctx.get("historical_edge_tier")
+        or ("" if source_history_rejected else (row_for_playback.get("historical_edge_tier") or ""))
+    ).strip()
+    if not validated_tier and not source_history_rejected:
+        mtf_tier = str(mtf_sum.get("historical_edge_tier") or "").strip()
+        if mtf_tier and (
+            mtf_tier == "NEGATIVE_PREWALL_EDGE"
+            or (as_of_dt is None or as_of_dt.date().isoformat() > PREWALL_PIT_WALL_DATE)
+        ):
+            validated_tier = mtf_tier
+    return validated_tier or "UNMAPPED"
+
+
 def _compute_scarcity_and_playback_stats(
     row: Mapping[str, Any],
     hist_ctx: Mapping[str, Any],
@@ -3147,18 +3436,33 @@ def _compute_scarcity_and_playback_stats(
     *,
     k_prior: float = 15.0,
     min_events: int = 8,
+    as_of_dt: datetime | None = None,
+    decision_ts_invalid: bool = False,
 ) -> tuple[dict[str, Any], float, bool]:
     """Compute Empirical-Bayes shrunk playback rates, scarcity tier & credibility multiplier."""
-    pb = dict(hist_ctx) | dict(playback_ctx)
-    n_ign = _first_int(pb, "n_ignition_events", "ignition_events")
+    eff_row = _filter_playback_mapping_as_of(
+        row, as_of_dt, decision_ts_invalid=decision_ts_invalid, keep_non_playback=True
+    )
+    eff_hist = _filter_playback_mapping_as_of(
+        hist_ctx, as_of_dt, decision_ts_invalid=decision_ts_invalid, keep_non_playback=True
+    )
+    eff_pb = _filter_playback_mapping_as_of(
+        playback_ctx,
+        as_of_dt,
+        decision_ts_invalid=decision_ts_invalid,
+        keep_non_playback=False,
+        require_provenance=True,
+    )
+    pb = dict(eff_hist) | dict(eff_pb)
+    n_ign = _first_int(pb, "n_ignition_events", "early_extreme_volume_events", "ignition_events")
     if n_ign is None:
-        n_ign = _first_int(row, "n_ignition_events", "ignition_events")
-    n_rec = _first_int(pb, "n_reconcile_events")
+        n_ign = _first_int(
+            eff_row, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
+        )
+    n_rec = _first_int(pb, "n_reconcile_events", "climax_reverse_events")
     if n_rec is None:
-        n_rec = _first_int(row, "n_reconcile_events")
+        n_rec = _first_int(eff_row, "n_reconcile_events", "climax_reverse_events")
     explicit_pb = _first_int(pb, "playback_events_n", "playback_event_count")
-    if explicit_pb is None:
-        explicit_pb = _first_int(row, "playback_events_n", "playback_event_count")
 
     n_ign_val = max(0, n_ign or 0)
     n_rec_val = max(0, n_rec or 0)
@@ -3170,7 +3474,7 @@ def _compute_scarcity_and_playback_stats(
     if iv_count is None:
         iv_count = _first_int(mtf_sum, "intervals_available_count")
     if iv_count is None:
-        iv_count = _first_int(row, "mtf_intervals_available", "intervals_available_count")
+        iv_count = _first_int(eff_row, "mtf_intervals_available", "intervals_available_count")
     if iv_count is None:
         votes = mtf_sum.get("per_interval_votes")
         ivs = mtf_sum.get("intervals")
@@ -3185,9 +3489,17 @@ def _compute_scarcity_and_playback_stats(
     iv_val = min(5, max(0, iv_count))
     mtf_cov = round(iv_val / 5.0, 4)
 
-    raw_hit_1r = _safe_finite(pb.get("ignition_1r_hit_rate"))
+    raw_hit_1r = _safe_finite(
+        pb.get("ignition_1r_hit_rate")
+        if pb.get("ignition_1r_hit_rate") is not None
+        else pb.get("early_extreme_volume_win_1r")
+    )
     if raw_hit_1r is None:
-        raw_hit_1r = _safe_finite(row.get("ignition_1r_hit_rate"))
+        raw_hit_1r = _safe_finite(
+            eff_row.get("ignition_1r_hit_rate")
+            if eff_row.get("ignition_1r_hit_rate") is not None
+            else eff_row.get("early_extreme_volume_win_1r")
+        )
     if raw_hit_1r is None:
         hist_wr = _safe_finite(pb.get("historical_win_rate"))
         if hist_wr is not None and 0.0 <= hist_wr <= 1.0:
@@ -3196,12 +3508,20 @@ def _compute_scarcity_and_playback_stats(
 
     raw_surv = _safe_finite(pb.get("ignition_stop_survival_rate"))
     if raw_surv is None:
-        raw_surv = _safe_finite(row.get("ignition_stop_survival_rate"))
+        raw_surv = _safe_finite(eff_row.get("ignition_stop_survival_rate"))
     surv_val = min(1.0, max(0.0, raw_surv)) if raw_surv is not None else 0.7358
 
-    raw_rec = _safe_finite(pb.get("reconcile_reversal_hit_rate"))
+    raw_rec = _safe_finite(
+        pb.get("reconcile_reversal_hit_rate")
+        if pb.get("reconcile_reversal_hit_rate") is not None
+        else pb.get("climax_reverse_win_1r")
+    )
     if raw_rec is None:
-        raw_rec = _safe_finite(row.get("reconcile_reversal_hit_rate"))
+        raw_rec = _safe_finite(
+            eff_row.get("reconcile_reversal_hit_rate")
+            if eff_row.get("reconcile_reversal_hit_rate") is not None
+            else eff_row.get("climax_reverse_win_1r")
+        )
     rec_val = min(1.0, max(0.0, raw_rec)) if raw_rec is not None else 0.50
 
     w_ign = pb_events_n / (pb_events_n + max(1.0, float(k_prior)))
@@ -3218,7 +3538,9 @@ def _compute_scarcity_and_playback_stats(
     if shrunk_rec is None:
         shrunk_rec = w_rec * rec_val + (1.0 - w_rec) * 0.50
 
-    explicit_tier = str(pb.get("scarcity_tier") or row.get("scarcity_tier") or "").strip().upper()
+    explicit_tier = (
+        str(pb.get("scarcity_tier") or eff_row.get("scarcity_tier") or "").strip().upper()
+    )
     if explicit_tier in {"RICH", "MID", "SCARCE", "ULTRA_SCARCE"}:
         scarcity_tier = explicit_tier
     elif pb_events_n < 3 or iv_val < 2:
@@ -3296,10 +3618,99 @@ def _first_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
     return None
 
 
+def _parse_utc_iso_opt(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp or datetime strictly into a timezone-aware UTC datetime."""
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None or raw.utcoffset() is None:
+            return None
+        return raw.astimezone(UTC)
+    if not isinstance(raw, str):
+        return None
+    tok = raw.strip()
+    if not tok:
+        return None
+    try:
+        dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _is_within_prewall_utc_cutoff(raw_ts: Any) -> bool:
+    """Verify timestamp parses strictly as tz-aware UTC and is <= PREWALL_PIT_WALL_DATE."""
+    parsed = _parse_utc_iso_opt(raw_ts)
+    if parsed is None:
+        return False
+    return parsed.date().isoformat() <= PREWALL_PIT_WALL_DATE
+
+
+def _is_playback_profile_available_as_of(
+    profile: Mapping[str, Any],
+    as_of_dt: datetime,
+    *,
+    manifest_close_dt: datetime | None = None,
+    require_provenance: bool = False,
+) -> bool:
+    """Verify causal availability of a playback profile at ``as_of_dt`` (no lookahead)."""
+    has_explicit_close = manifest_close_dt is not None
+    bar_close_keys = {
+        "max_observed_bar_close_utc",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+        "manifest_max_observed_bar_close_utc",
+    }
+    for key in (
+        "max_observed_bar_close_utc",
+        "max_bar_close_utc",
+        "last_included_close_utc",
+        "manifest_max_observed_bar_close_utc",
+        "generated_at_utc",
+        "as_of_utc",
+        "manifest_generated_at_utc",
+        "playback_generated_at_utc",
+    ):
+        raw_val = profile.get(key)
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            continue
+        parsed = _parse_utc_iso_opt(raw_val)
+        if parsed is None or parsed > as_of_dt:
+            return False
+        if key in bar_close_keys:
+            if parsed.date().isoformat() > PREWALL_PIT_WALL_DATE:
+                return False
+            has_explicit_close = True
+    wall_raw = str(
+        profile.get("prewall_cutoff_iso") or profile.get("prewall_cutoff_date") or ""
+    ).strip()
+    if wall_raw and not (_ISO_DATE_RE.match(wall_raw) and wall_raw <= PREWALL_PIT_WALL_DATE):
+        return False
+    # During pre-wall replay (<= PREWALL_PIT_WALL_DATE), require explicit tz-aware UTC bar-close
+    # provenance <= as_of_dt so unprovenanced profiles can NEVER leak future intraday events.
+    if as_of_dt.date().isoformat() <= PREWALL_PIT_WALL_DATE and not has_explicit_close:
+        return False
+    if (
+        wall_raw
+        and _ISO_DATE_RE.match(wall_raw)
+        and as_of_dt.date().isoformat() <= wall_raw
+        and not has_explicit_close
+    ):
+        return False
+    return not (require_provenance and not has_explicit_close and not wall_raw)
+
+
 def _load_persymbol_mtf_playback_lookup(
     manifest_dir: Path | None = None,
+    *,
+    as_of_utc: datetime | str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed."""
+    """Load PIT-safe (<= 2026-10-15) per-symbol MTF playback quality profiles fail-closed.
+
+    When ``as_of_utc`` is provided, binds both snapshot-level and per-profile timestamps strictly
+    to ``as_of_utc`` so historical intraday replay never leaks future same-day bars while valid
+    post-wall live sessions still consume the frozen October pre-wall profile.
+    """
     if manifest_dir is not None:
         path = Path(manifest_dir) / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME
     else:
@@ -3324,9 +3735,38 @@ def _load_persymbol_mtf_playback_lookup(
         return {}
     if doc.get("zero_postwall_data") is False:
         return {}
-    max_obs = str(doc.get("max_observed_bar_close_utc") or "").strip()
-    if max_obs and max_obs[:10] > PREWALL_PIT_WALL_DATE:
-        return {}
+    manifest_close_dt: datetime | None = None
+    for key in ("max_observed_bar_close_utc", "last_included_close_utc"):
+        raw_obs = doc.get(key)
+        if raw_obs is None or (isinstance(raw_obs, str) and not raw_obs.strip()):
+            continue
+        parsed_obs = _parse_utc_iso_opt(raw_obs)
+        if parsed_obs is None or parsed_obs.date().isoformat() > PREWALL_PIT_WALL_DATE:
+            return {}
+        if manifest_close_dt is None or parsed_obs > manifest_close_dt:
+            manifest_close_dt = parsed_obs
+
+    manifest_pub_dt: datetime | None = None
+    for key in ("generated_at_utc", "as_of_utc"):
+        raw_pub = doc.get(key)
+        if raw_pub is None or (isinstance(raw_pub, str) and not raw_pub.strip()):
+            continue
+        parsed_pub = _parse_utc_iso_opt(raw_pub)
+        if parsed_pub is None:
+            return _extract_negative_disarm_lookup(doc)
+        if manifest_pub_dt is None or parsed_pub > manifest_pub_dt:
+            manifest_pub_dt = parsed_pub
+
+    as_of_dt: datetime | None = None
+    if as_of_utc is not None:
+        as_of_dt = _parse_utc_iso_opt(as_of_utc)
+        if as_of_dt is None:
+            return _extract_negative_disarm_lookup(doc)
+        if manifest_close_dt is not None and manifest_close_dt > as_of_dt:
+            return _extract_negative_disarm_lookup(doc)
+        if manifest_pub_dt is not None and manifest_pub_dt > as_of_dt:
+            return _extract_negative_disarm_lookup(doc)
+
     raw_profiles = doc.get("per_symbol_profiles")
     if not isinstance(raw_profiles, Mapping):
         return {}
@@ -3338,10 +3778,62 @@ def _load_persymbol_mtf_playback_lookup(
         sym = str(raw_sym or "").strip().upper()
         if not sym:
             continue
-        max_bar = str(raw_prof.get("max_bar_close_utc") or "").strip()
-        if max_bar and max_bar[:10] > PREWALL_PIT_WALL_DATE:
+        is_neg_disarm = _is_negative_prewall_edge_profile(raw_prof)
+        bad_bar_ts = False
+        for key in ("max_observed_bar_close_utc", "max_bar_close_utc", "last_included_close_utc"):
+            raw_bar = raw_prof.get(key)
+            if raw_bar is None or (isinstance(raw_bar, str) and not raw_bar.strip()):
+                continue
+            if not _is_within_prewall_utc_cutoff(raw_bar):
+                bad_bar_ts = True
+                break
+        if bad_bar_ts:
+            if is_neg_disarm:
+                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
             continue
         prof = dict(raw_prof)
+        prof.setdefault("prewall_cutoff_iso", wall_raw)
+        prof.setdefault("prewall_cutoff_date", wall_raw)
+        if manifest_close_dt is not None:
+            prof["manifest_max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
+            if not str(prof.get("max_observed_bar_close_utc") or "").strip():
+                prof["max_observed_bar_close_utc"] = manifest_close_dt.isoformat()
+        prof_pub_dt: datetime | None = manifest_pub_dt
+        bad_pub_ts = False
+        for pub_key in (
+            "manifest_generated_at_utc",
+            "playback_generated_at_utc",
+            "generated_at_utc",
+            "as_of_utc",
+        ):
+            raw_pub = prof.get(pub_key)
+            if raw_pub is None or (isinstance(raw_pub, str) and not raw_pub.strip()):
+                continue
+            parsed_pub = _parse_utc_iso_opt(raw_pub)
+            if parsed_pub is None:
+                bad_pub_ts = True
+                break
+            if prof_pub_dt is None or parsed_pub > prof_pub_dt:
+                prof_pub_dt = parsed_pub
+        if bad_pub_ts:
+            if is_neg_disarm:
+                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
+            continue
+        if prof_pub_dt is not None:
+            prof["manifest_generated_at_utc"] = prof_pub_dt.isoformat()
+            raw_prof_gen = prof.get("generated_at_utc")
+            if raw_prof_gen is None or (isinstance(raw_prof_gen, str) and not raw_prof_gen.strip()):
+                prof["generated_at_utc"] = prof_pub_dt.isoformat()
+            else:
+                parsed_prof_gen = _parse_utc_iso_opt(raw_prof_gen)
+                if parsed_prof_gen is not None and prof_pub_dt > parsed_prof_gen:
+                    prof["generated_at_utc"] = prof_pub_dt.isoformat()
+        if as_of_dt is not None and not _is_playback_profile_available_as_of(
+            prof, as_of_dt, manifest_close_dt=manifest_close_dt
+        ):
+            if is_neg_disarm:
+                lookup[sym] = _build_fail_closed_negative_disarm_entry(sym, raw_prof)
+            continue
         n_ign = _first_int(
             prof, "n_ignition_events", "early_extreme_volume_events", "ignition_events"
         )
@@ -3362,8 +3854,6 @@ def _load_persymbol_mtf_playback_lookup(
             and prof.get("climax_reverse_win_1r") is not None
         ):
             prof["reconcile_reversal_hit_rate"] = prof["climax_reverse_win_1r"]
-        prof.setdefault("prewall_cutoff_iso", wall_raw)
-        prof.setdefault("prewall_cutoff_date", wall_raw)
         lookup[sym] = prof
     return lookup
 
@@ -3447,7 +3937,6 @@ def _compute_first_hint_opportunity_enrichment(
             row,
             "n_ignition_events",
             "early_extreme_volume_events",
-            "playback_event_count",
             "ignition_events",
         )
     n_ign_val = max(0, n_ign or 0)
@@ -3491,7 +3980,11 @@ def _compute_first_hint_opportunity_enrichment(
     if hit_1r is None:
         hit_1r = _safe_finite(row.get("ignition_1r_hit_rate"))
     if hit_1r is None:
+        hit_1r = _safe_finite(row.get("early_extreme_volume_win_1r"))
+    if hit_1r is None:
         hist_wr = _safe_finite(playback_ctx.get("historical_win_rate"))
+        if hist_wr is None:
+            hist_wr = _safe_finite(row.get("historical_win_rate"))
         if hist_wr is not None and 0.0 <= hist_wr <= 1.0:
             hit_1r = hist_wr
     hit_1r_val = min(1.0, max(0.0, hit_1r)) if hit_1r is not None else 0.45
@@ -3506,6 +3999,8 @@ def _compute_first_hint_opportunity_enrichment(
         rec_hit = _safe_finite(playback_ctx.get("climax_reverse_win_1r"))
     if rec_hit is None:
         rec_hit = _safe_finite(row.get("reconcile_reversal_hit_rate"))
+    if rec_hit is None:
+        rec_hit = _safe_finite(row.get("climax_reverse_win_1r"))
     rec_hit_val = min(1.0, max(0.0, rec_hit)) if rec_hit is not None else 0.45
 
     natr_raw = _safe_finite(row.get("natr_pct") or mtf_sum.get("natr_pct"))
@@ -3599,8 +4094,6 @@ def _compute_first_hint_opportunity_enrichment(
     opp_conf = conv.evaluate_symbol_opportunity_confidence(opp_inp)
 
     explicit_pb = _first_int(playback_ctx, "playback_event_count")
-    if explicit_pb is None:
-        explicit_pb = _first_int(row, "playback_event_count")
     pb_count = (
         max(0, explicit_pb)
         if explicit_pb is not None
@@ -3766,12 +4259,25 @@ def compute_first_hint_unusual_volume_movers(
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         sec_score = _safe_finite(row.get("sec_catalyst_score")) or 0.0
         mtf_score = _safe_finite(mtf_sum.get("mtf_alignment_score"))
-        hist_tier = str(
-            row.get("historical_edge_tier")
-            or mtf_sum.get("historical_edge_tier")
-            or hist_ctx.get("historical_edge_tier")
-            or "UNMAPPED"
-        ).strip()
+        hist_tier = (
+            "NEGATIVE_PREWALL_EDGE"
+            if any(
+                _is_negative_prewall_edge_profile(src)
+                for src in (
+                    row,
+                    mtf_sum,
+                    hist_ctx,
+                    pb_lookup.get(sym),
+                    (historical_edge_by_symbol or {}).get(sym),
+                )
+            )
+            else str(
+                row.get("historical_edge_tier")
+                or mtf_sum.get("historical_edge_tier")
+                or hist_ctx.get("historical_edge_tier")
+                or "UNMAPPED"
+            ).strip()
+        )
         raw_side = str(row.get("side") or "").strip().upper()
         side = raw_side if raw_side in {"BUY", "SELL"} else ("BUY" if chg >= 0.0 else "SELL")
         eff_aligned = _first_int(
@@ -6334,7 +6840,7 @@ class ExtremeMoverScanner:
                 else None
             )
         )
-        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir)
+        playback_by_sym = _load_persymbol_mtf_playback_lookup(playback_dir, as_of_utc=now)
 
         now_ny = now.astimezone(_NY_TZ)
         elapsed_rth_mins = (now_ny.hour * 60 + now_ny.minute + now_ny.second / 60.0) - 570.0
@@ -7064,13 +7570,39 @@ class ExtremeMoverScanner:
                 daily_change_pct=_safe_finite(enriched.get("daily_change_pct")),
                 prev_close=prev_closes.get(sym),
             )
-            pb_ctx = dict(playback_by_sym.get(sym) or {})
-            hist_ctx = pb_ctx | dict(hist_edge_by_sym.get(sym) or {})
+            pb_ctx = _filter_playback_mapping_as_of(
+                playback_by_sym.get(sym),
+                now,
+                keep_non_playback=False,
+                require_provenance=True,
+            )
+            hist_edge_ctx = _filter_playback_mapping_as_of(
+                hist_edge_by_sym.get(sym),
+                now,
+                keep_non_playback=True,
+            )
+            hist_ctx = pb_ctx | hist_edge_ctx
             mtf_summary_entry = dict(mtf_sum)
             mtf_summary_entry["mtf_sync_state"] = str(market_indicator_mtf_sync["mtf_sync_state"])
-            mtf_summary_entry["historical_edge_tier"] = str(
-                hist_ctx.get("historical_edge_tier") or "UNMAPPED"
+            raw_inline_scan_hist: Mapping[str, Any] | None = (
+                raw_ih
+                if isinstance((raw_ih := enriched.get("historical_context")), Mapping)
+                else None
             )
+            resolved_scan_tier = _resolve_cutoff_validated_historical_tier(
+                row=enriched,
+                row_for_playback=enriched,
+                raw_hist_ctx=hist_edge_by_sym.get(sym),
+                hist_ctx=hist_edge_ctx,
+                raw_ext_hist_ctx=raw_inline_scan_hist,
+                raw_pb_ctx=playback_by_sym.get(sym),
+                pb_ctx=pb_ctx,
+                mtf_sum=mtf_summary_entry,
+                as_of_dt=now,
+            )
+            if resolved_scan_tier == "NEGATIVE_PREWALL_EDGE":
+                hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
+            mtf_summary_entry["historical_edge_tier"] = resolved_scan_tier
             enriched["mtf_summary"] = mtf_summary_entry
             enriched["historical_context"] = hist_ctx
             dec = evaluate_decisive_moment_and_quality(
@@ -7244,12 +7776,14 @@ class ExtremeMoverScanner:
             snap_meta=sweep_snap_meta,
             bars_map=bars_map,
             historical_edge_by_symbol=hist_edge_by_sym,
+            playback_by_symbol=playback_by_sym,
             market_indicator_mtf_sync=market_indicator_mtf_sync,
             macro_regime=macro_regime,
             active_session=sess,
             universe_scanned=int(sweep_summary.get("universe_scanned") or len(cands)),
             generated_at_utc=now.isoformat(),
             output_path=grand_ranking_out_path,
+            manifest_dir=output_path.parent if output_path is not None else None,
             top_n=max(15, int(top_k)),
             scan_code_digest=scan_code_digest,
         )
@@ -7444,12 +7978,146 @@ def load_grand_reversal_playback_thresholds(
     return defaults
 
 
+_BAR_TS_MISSING: Final[object] = object()
+
+
+def _extract_bar_ts_ns_strict(bar: Any) -> tuple[bool, int | None]:
+    """Return ``(has_explicit_ts_field, ts_ns)`` so unparseable timestamps fail closed."""
+    if isinstance(bar, Mapping):
+        has_t_ns = "t_ns" in bar
+        has_timestamp = "timestamp" in bar
+        has_t = "t" in bar
+        if not (has_t_ns or has_timestamp or has_t):
+            return False, None
+        if has_t_ns:
+            raw_t_ns = bar["t_ns"]
+            if (
+                isinstance(raw_t_ns, (int, float))
+                and not isinstance(raw_t_ns, bool)
+                and math.isfinite(float(raw_t_ns))
+            ):
+                return True, int(raw_t_ns)
+            return True, None
+        raw_ts = bar["timestamp"] if has_timestamp else bar["t"]
+    else:
+        raw_t_ns = getattr(bar, "t_ns", _BAR_TS_MISSING)
+        if raw_t_ns is not _BAR_TS_MISSING:
+            if (
+                isinstance(raw_t_ns, (int, float))
+                and not isinstance(raw_t_ns, bool)
+                and math.isfinite(float(raw_t_ns))
+            ):
+                return True, int(raw_t_ns)
+            return True, None
+        raw_timestamp = getattr(bar, "timestamp", _BAR_TS_MISSING)
+        raw_t = getattr(bar, "t", _BAR_TS_MISSING)
+        if raw_timestamp is _BAR_TS_MISSING and raw_t is _BAR_TS_MISSING:
+            return False, None
+        raw_ts = raw_timestamp if raw_timestamp is not _BAR_TS_MISSING else raw_t
+
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts.astimezone(UTC) if raw_ts.tzinfo is not None else raw_ts.replace(tzinfo=UTC)
+        return True, int(dt.timestamp() * 1_000_000_000)
+    if isinstance(raw_ts, str):
+        tok = raw_ts.strip()
+        if tok:
+            try:
+                dt = datetime.fromisoformat(tok.replace("Z", "+00:00"))
+            except ValueError:
+                return True, None
+            dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+            return True, int(dt.timestamp() * 1_000_000_000)
+        return True, None
+    if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+        val = float(raw_ts)
+        if math.isfinite(val):
+            return True, int(val if abs(val) >= 1e15 else val * 1_000_000_000)
+    return True, None
+
+
+def _extract_bar_ts_ns(bar: Any) -> int | None:
+    """Extract canonical bar timestamp in UTC nanoseconds (None if absent or invalid)."""
+    _, ts_ns = _extract_bar_ts_ns_strict(bar)
+    return ts_ns
+
+
+def _extract_bar_raw_volume(bar: Any) -> Any:
+    if isinstance(bar, Mapping):
+        return bar.get("volume") if "volume" in bar else bar.get("v")
+    vol = getattr(bar, "volume", None)
+    return vol if vol is not None else getattr(bar, "v", None)
+
+
+def _derive_causal_bar_vol_stats(
+    bars_seq: Sequence[Any] | None,
+) -> tuple[float | None, float | None]:
+    """Derive strictly causal (prior-window) bar_vol_ratio and vol_zscore from live 1m bars.
+
+    Identifies and validates the latest closed bar FIRST (after chronological sorting and
+    deduplication by timestamp). Fails closed if any bar carries an explicit but unparseable
+    timestamp key, if bars mix timestamped and untimestamped entries, or if the latest bar's
+    volume is missing, negative, or non-finite. Computes the baseline strictly over earlier
+    valid bars (``bar_ts < current_ts``).
+    """
+    if not bars_seq or len(bars_seq) < 4:
+        return None, None
+    extracted: list[tuple[int, bool, int | None, Any]] = []
+    for idx, bar in enumerate(bars_seq):
+        has_ts_field, ts_ns = _extract_bar_ts_ns_strict(bar)
+        extracted.append((idx, has_ts_field, ts_ns, _extract_bar_raw_volume(bar)))
+    # Supplied-but-unparseable timestamp keys MUST fail closed instead of falling back to
+    # positional slicing (which could admit duplicated spikes into their own baseline).
+    if any(has_ts_field and ts_ns is None for _, has_ts_field, ts_ns, _ in extracted):
+        return None, None
+    has_any_ts = any(ts_ns is not None for _, _, ts_ns, _ in extracted)
+    if has_any_ts:
+        if any(ts_ns is None for _, _, ts_ns, _ in extracted):
+            # Mixed timestamped and untimestamped bars: fail closed rather than guess order.
+            return None, None
+        ordered = sorted(extracted, key=lambda item: (int(item[2] or 0), item[0]))
+        dedup_by_ts: dict[int, Any] = {}
+        for _, _, ts, raw_v in ordered:
+            if ts is None:
+                return None, None
+            dedup_by_ts[ts] = raw_v
+        deduped = sorted(dedup_by_ts.items(), key=lambda pair: pair[0])
+    else:
+        deduped = [(idx, raw_v) for idx, _, _, raw_v in extracted]
+
+    if len(deduped) < 4:
+        return None, None
+
+    latest_ts, latest_raw_v = deduped[-1]
+    latest = _safe_finite(latest_raw_v)
+    if latest is None or latest < 0.0:
+        return None, None
+
+    prior: list[float] = []
+    for bar_ts, raw_v in deduped[:-1]:
+        if bar_ts >= latest_ts:
+            continue
+        v_f = _safe_finite(raw_v)
+        if v_f is not None and v_f >= 0.0:
+            prior.append(v_f)
+    if len(prior) < 3:
+        return None, None
+    mean_p = sum(prior) / len(prior)
+    if mean_p <= 0.0:
+        return None, None
+    bvr = latest / mean_p
+    var_p = sum((v - mean_p) ** 2 for v in prior) / len(prior)
+    std_p = math.sqrt(var_p)
+    vz = (latest - mean_p) / std_p if std_p > 1e-9 else None
+    return bvr, vz
+
+
 def _build_volume_breakpoint_payload(
     row: Mapping[str, Any],
     *,
     active_session: str,
     chg: float,
     thresholds: Mapping[str, float] | None = None,
+    bars_seq: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble volume_breakpoint metrics & early extreme-volume breakpoint flag."""
     tod_rvol = _safe_finite(
@@ -7463,6 +8131,12 @@ def _build_volume_breakpoint_payload(
     )
     bar_vol_ratio = _safe_finite(row.get("bar_vol_ratio"))
     vol_zscore = _safe_finite(row.get("vol_zscore"))
+    if (bar_vol_ratio is None or vol_zscore is None) and bars_seq:
+        derived_bvr, derived_vz = _derive_causal_bar_vol_stats(bars_seq)
+        if bar_vol_ratio is None and derived_bvr is not None:
+            bar_vol_ratio = derived_bvr
+        if vol_zscore is None and derived_vz is not None:
+            vol_zscore = derived_vz
     vol_buildup = _safe_finite(row.get("vol_buildup_ratio"))
     hidden_vol = _safe_finite(
         row.get("hidden_volume_ratio")
@@ -7913,6 +8587,9 @@ def _build_lossless_1000rpm_plan(
     }
 
 
+DEFAULT_MAX_DISARMED_CANDIDATES: int = 100
+
+
 def _validate_grand_ranking_input_stamps(
     *,
     candidates: Sequence[Mapping[str, Any]],
@@ -7981,7 +8658,9 @@ def build_grand_market_ranking(
     generated_at_utc: str | None = None,
     output_path: Path | None = None,
     calibration_study_path: Path | None = None,
+    manifest_dir: Path | None = None,
     top_n: int = 25,
+    max_disarmed_candidates: int = DEFAULT_MAX_DISARMED_CANDIDATES,
     scan_code_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build `tier0.grand-market-ranking.v1` across momentum ignition & decisive reversals."""
@@ -7995,11 +8674,24 @@ def build_grand_market_ranking(
     )
     cal_thr = load_grand_reversal_playback_thresholds(calibration_study_path)
     merged = _merge_first_hint_rows(candidates, snap_meta)
+    explicit_candidate_syms = {
+        str(r.get("symbol") or "").strip().upper()
+        for r in candidates
+        if isinstance(r, Mapping) and str(r.get("symbol") or "").strip()
+    }
     sync_state = str((market_indicator_mtf_sync or {}).get("mtf_sync_state") or "UNKNOWN").upper()
     sess_u = str(active_session or "RTH").strip().upper() or "RTH"
 
     ranked_pool: list[dict[str, Any]] = []
     disarmed_pool: list[dict[str, Any]] = []
+    disarmed_skipped_symbols: list[str] = []
+    decision_ts_invalid = False
+    if generated_at_utc is not None:
+        as_of_dt = _parse_utc_iso_opt(generated_at_utc)
+        if as_of_dt is None:
+            decision_ts_invalid = True
+    else:
+        as_of_dt = datetime.now(UTC)
 
     for sym, row in merged.items():
         px = _safe_finite(
@@ -8011,6 +8703,15 @@ def build_grand_market_ranking(
             if dvol_m is not None:
                 dollar_vol = dvol_m * 1_000_000.0
         spread_bps = _safe_finite(row.get("spread_bps"))
+        if sym not in explicit_candidate_syms and (
+            px is None
+            or px < 2.0
+            or dollar_vol is None
+            or dollar_vol < 2_000_000.0
+            or (spread_bps is not None and spread_bps > 35.0)
+        ):
+            disarmed_skipped_symbols.append(sym)
+            continue
         chg = (
             _safe_finite(
                 row.get("daily_change_pct")
@@ -8020,19 +8721,58 @@ def build_grand_market_ranking(
             or 0.0
         )
 
-        hist_ctx = (
-            dict(raw_hc)
-            if isinstance((raw_hc := row.get("historical_context")), Mapping)
-            else dict((historical_edge_by_symbol or {}).get(sym) or {})
+        raw_inline_hist_ctx = (
+            dict(raw_hc) if isinstance((raw_hc := row.get("historical_context")), Mapping) else {}
         )
-        pb_ctx = dict((playback_by_symbol or {}).get(sym) or {})
+        raw_ext_hist_ctx = (
+            dict(raw_ehc)
+            if isinstance((raw_ehc := (historical_edge_by_symbol or {}).get(sym)), Mapping)
+            else {}
+        )
+        raw_pb_ctx = (playback_by_symbol or {}).get(sym)
+        ext_hist_ctx = _filter_playback_mapping_as_of(
+            raw_ext_hist_ctx,
+            as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+            keep_non_playback=True,
+        )
+        inline_hist_ctx = _filter_playback_mapping_as_of(
+            raw_inline_hist_ctx,
+            as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+            keep_non_playback=True,
+        )
+        hist_ctx = ext_hist_ctx | inline_hist_ctx
+        pb_ctx = _filter_playback_mapping_as_of(
+            raw_pb_ctx,
+            as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+            keep_non_playback=False,
+            require_provenance=True,
+        )
+        row_for_playback = _filter_playback_mapping_as_of(
+            row,
+            as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+            keep_non_playback=True,
+        )
         mtf_sum = dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
-        hist_tier = str(
-            row.get("historical_edge_tier")
-            or mtf_sum.get("historical_edge_tier")
-            or hist_ctx.get("historical_edge_tier")
-            or "UNMAPPED"
-        ).strip()
+        hist_tier = _resolve_cutoff_validated_historical_tier(
+            row=row,
+            row_for_playback=row_for_playback,
+            raw_hist_ctx=raw_inline_hist_ctx,
+            hist_ctx=hist_ctx,
+            raw_ext_hist_ctx=raw_ext_hist_ctx,
+            raw_pb_ctx=raw_pb_ctx,
+            pb_ctx=pb_ctx,
+            mtf_sum=mtf_sum,
+            as_of_dt=as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+        )
+        if hist_tier == "NEGATIVE_PREWALL_EDGE":
+            hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
+        if mtf_sum:
+            mtf_sum["historical_edge_tier"] = hist_tier
 
         raw_side = str(row.get("side") or "").strip().upper()
         base_side = (
@@ -8050,38 +8790,56 @@ def build_grand_market_ranking(
         )
         rev_stage = str(rev_conv["reversal_stage"])
         rev_dir = str(rev_conv["reversal_direction"])
-        if rev_stage == "AT_DECISIVE_REVERSAL" and rev_dir in {"LONG", "SHORT"}:
-            eff_side = "BUY" if rev_dir == "LONG" else "SELL"
-        else:
-            eff_side = base_side
-
-        dec_row = row | {
-            "symbol": sym,
-            "historical_context": hist_ctx,
-            "historical_edge_tier": hist_tier,
-        }
-        dec = evaluate_decisive_moment_and_quality(
-            dec_row,
-            mtf_sync=market_indicator_mtf_sync,
-            side=eff_side,
-        )
-        pb_stats, credibility, scarcity_penalized = _compute_scarcity_and_playback_stats(
-            row,
-            hist_ctx,
-            pb_ctx,
-            mtf_sum,
-            k_prior=float(cal_thr["k_prior"]),
-            min_events=int(cal_thr["min_events"]),
-        )
-        vol_bp = _build_volume_breakpoint_payload(
-            row, active_session=sess_u, chg=chg, thresholds=cal_thr
-        )
         mtf_mega = _resolve_mtf_mega_trend(
             sym,
             row,
             mtf_sum,
             (bars_map or {}).get(sym),
+            side=base_side,
+        )
+        if rev_stage == "AT_DECISIVE_REVERSAL" and rev_dir in {"LONG", "SHORT"}:
+            eff_side = "BUY" if rev_dir == "LONG" else "SELL"
+        elif mtf_mega["aligned"] and mtf_mega["direction"] in {"LONG", "SHORT"}:
+            eff_side = "BUY" if mtf_mega["direction"] == "LONG" else "SELL"
+        else:
+            eff_side = base_side
+        if eff_side != base_side:
+            mtf_mega = _resolve_mtf_mega_trend(
+                sym,
+                row,
+                mtf_sum,
+                (bars_map or {}).get(sym),
+                side=eff_side,
+            )
+
+        dec_row = row_for_playback | {
+            "symbol": sym,
+            "historical_context": hist_ctx,
+            "historical_edge_tier": hist_tier,
+            "mtf_summary": mtf_sum,
+        }
+        dec = evaluate_decisive_moment_and_quality(
+            dec_row,
+            mtf_sync=market_indicator_mtf_sync,
             side=eff_side,
+            manifest_dir=manifest_dir,
+        )
+        pb_stats, credibility, scarcity_penalized = _compute_scarcity_and_playback_stats(
+            row_for_playback,
+            hist_ctx,
+            pb_ctx,
+            mtf_sum,
+            k_prior=float(cal_thr["k_prior"]),
+            min_events=int(cal_thr["min_events"]),
+            as_of_dt=as_of_dt,
+            decision_ts_invalid=decision_ts_invalid,
+        )
+        vol_bp = _build_volume_breakpoint_payload(
+            row,
+            active_session=sess_u,
+            chg=chg,
+            thresholds=cal_thr,
+            bars_seq=(bars_map or {}).get(sym),
         )
         is_rocket = _is_early_momentum_rocket(
             row,
@@ -8336,7 +9094,22 @@ def build_grand_market_ranking(
     limit = max(1, int(top_n))
     top_candidates = [_clean(r, idx) for idx, r in enumerate(ranked_pool[:limit], 1)]
     all_ranked = [_clean(r, idx) for idx, r in enumerate(ranked_pool, 1)]
-    disarmed_candidates = [_clean(r, None) for r in disarmed_pool]
+    disarmed_cap = max(0, int(max_disarmed_candidates))
+    explicit_disarmed = [
+        r for r in disarmed_pool if str(r.get("symbol") or "") in explicit_candidate_syms
+    ]
+    other_disarmed = [
+        r for r in disarmed_pool if str(r.get("symbol") or "") not in explicit_candidate_syms
+    ]
+    selected_disarmed = [*explicit_disarmed, *other_disarmed[:disarmed_cap]]
+    disarmed_candidates = [_clean(r, None) for r in selected_disarmed]
+    all_disarmed_symbols = sorted(
+        {
+            *(str(r.get("symbol") or "").strip().upper() for r in disarmed_pool if r.get("symbol")),
+            *(s.strip().upper() for s in disarmed_skipped_symbols if s.strip()),
+        }
+    )
+    total_disarmed_count = len(all_disarmed_symbols)
 
     mega_trend_unanimous = sorted(
         [r for r in all_ranked if bool(r["mtf_mega_trend"].get("aligned"))],
@@ -8406,13 +9179,16 @@ def build_grand_market_ranking(
             "extreme_vol_max_leverage_eligible_count": sum(
                 1 for r in all_ranked if bool(r["auto_leverage_plan"].get("max_leverage_eligible"))
             ),
-            "disarmed_count": len(disarmed_candidates),
+            "disarmed_count": total_disarmed_count,
+            "disarmed_quarantine_count": total_disarmed_count,
+            "disarmed_candidates_returned": len(disarmed_candidates),
             "primary_focus_symbol": top_candidates[0]["symbol"] if top_candidates else None,
         },
         "top_candidates": top_candidates,
         "landscape_extreme_movers": landscape_extreme_movers,
         "lossless_high_liq_mid_large_caps": lossless_high_liq_mid_large_caps,
         "tracks": tracks,
+        "disarmed_symbols": all_disarmed_symbols,
         "disarmed_candidates": disarmed_candidates,
     }
     if output_path is not None:
@@ -8462,15 +9238,20 @@ def build_live_lane_preset_bundle(
         if eff_manifest_dir is not None
         else None
     )
+    bundle_as_of = scan_doc.get("generated_at_utc")
     if playback_manifest_dir is not None:
-        playback_lookup = _load_persymbol_mtf_playback_lookup(playback_manifest_dir)
+        playback_lookup = _load_persymbol_mtf_playback_lookup(
+            playback_manifest_dir, as_of_utc=bundle_as_of
+        )
     elif (
         output_path is not None
         and (output_path.parent / DEFAULT_PERSYMBOL_MTF_PLAYBACK_FILENAME).is_file()
     ):
-        playback_lookup = _load_persymbol_mtf_playback_lookup(output_path.parent)
+        playback_lookup = _load_persymbol_mtf_playback_lookup(
+            output_path.parent, as_of_utc=bundle_as_of
+        )
     elif output_path is None:
-        playback_lookup = _load_persymbol_mtf_playback_lookup()
+        playback_lookup = _load_persymbol_mtf_playback_lookup(as_of_utc=bundle_as_of)
     else:
         playback_lookup = {}
     entries = [e for e in (scan_doc.get("entries") or ()) if isinstance(e, Mapping)]
@@ -8597,20 +9378,88 @@ def build_live_lane_preset_bundle(
                 be_plus_fee_bps_by_session=bundle_be_bps_map,
             )
 
-        pb_row_ctx = dict(playback_lookup.get(sym) or {})
+        bundle_as_of_dt = _parse_utc_iso_opt(bundle_as_of) if bundle_as_of is not None else None
+        bundle_ts_invalid = bundle_as_of is not None and bundle_as_of_dt is None
+        raw_pb_ctx = playback_lookup.get(sym)
+        pb_row_ctx = _filter_playback_mapping_as_of(
+            raw_pb_ctx,
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            keep_non_playback=False,
+            require_provenance=True,
+        )
         raw_hist_ctx = (
             dict(row["historical_context"])
             if isinstance(row.get("historical_context"), Mapping)
             else {}
         )
-        merged_hist_ctx = pb_row_ctx | raw_hist_ctx
+        filtered_hist_ctx = _filter_playback_mapping_as_of(
+            raw_hist_ctx,
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            keep_non_playback=True,
+        )
+        merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
         raw_mtf_sum = (
             dict(row["mtf_summary"]) if isinstance(row.get("mtf_summary"), Mapping) else {}
         )
+        row_pb_filtered = _strip_derived_playback_enrichment_fields(
+            _filter_playback_mapping_as_of(
+                row,
+                bundle_as_of_dt,
+                decision_ts_invalid=bundle_ts_invalid,
+                keep_non_playback=True,
+            )
+        )
+        hist_rejected = _is_playback_mapping_rejected_as_of(
+            raw_hist_ctx, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
+        )
+        pb_rejected = _is_playback_mapping_rejected_as_of(
+            raw_pb_ctx,
+            bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+            require_provenance=True,
+        )
+        row_rejected = _is_playback_mapping_rejected_as_of(
+            row, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
+        )
+        prewall_replay_bundle = (
+            not bundle_ts_invalid
+            and bundle_as_of_dt is not None
+            and bundle_as_of_dt.date().isoformat() <= PREWALL_PIT_WALL_DATE
+        )
+        playback_cutoff_rejected = bundle_ts_invalid or hist_rejected or pb_rejected or row_rejected
+        flat_playback_provenance_ok = _has_independent_flat_playback_provenance_as_of(
+            row, bundle_as_of_dt, decision_ts_invalid=bundle_ts_invalid
+        )
+        # Never treat a candidate row's own earlier bar close or generic generated_at_utc/as_of_utc
+        # as provenance for flat playback stats or enrichment fields; preserve raw flat playback
+        # inputs during pre-wall replay ONLY when they carry independent cutoff-validated close &
+        # playback-provenanced publication timestamps.
+        if playback_cutoff_rejected or (prewall_replay_bundle and not flat_playback_provenance_ok):
+            row_pb_filtered = _strip_rejected_playback_fields(row_pb_filtered)
+        if bundle_ts_invalid or hist_rejected:
+            filtered_hist_ctx = _strip_rejected_playback_fields(filtered_hist_ctx)
+            merged_hist_ctx = pb_row_ctx | filtered_hist_ctx
+        validated_bundle_tier = _resolve_cutoff_validated_historical_tier(
+            row=row,
+            row_for_playback=row_pb_filtered,
+            raw_hist_ctx=raw_hist_ctx,
+            hist_ctx=filtered_hist_ctx,
+            raw_pb_ctx=raw_pb_ctx,
+            pb_ctx=pb_row_ctx,
+            mtf_sum=raw_mtf_sum,
+            as_of_dt=bundle_as_of_dt,
+            decision_ts_invalid=bundle_ts_invalid,
+        )
+        if validated_bundle_tier == "NEGATIVE_PREWALL_EDGE":
+            merged_hist_ctx["historical_edge_tier"] = "NEGATIVE_PREWALL_EDGE"
+        if raw_mtf_sum:
+            raw_mtf_sum["historical_edge_tier"] = validated_bundle_tier
         opp_fields = _compute_first_hint_opportunity_enrichment(
             sym=sym,
             side="BUY" if routed_side == "LONG" else "SELL",
-            row=row,
+            row=row_pb_filtered,
             hist_ctx=merged_hist_ctx,
             hist_edge_entry=pb_row_ctx,
             mtf_sum=raw_mtf_sum,
@@ -8623,18 +9472,11 @@ def build_live_lane_preset_bundle(
             ),
             vol_buildup=_safe_finite(row.get("vol_buildup_ratio")),
             mtf_score=_safe_finite(raw_mtf_sum.get("mtf_alignment_score")),
-            hist_tier=str(
-                raw_mtf_sum.get("historical_edge_tier")
-                or merged_hist_ctx.get("historical_edge_tier")
-                or "UNMAPPED"
-            ),
+            hist_tier=validated_bundle_tier,
             sync_state=str(
                 raw_mtf_sum.get("mtf_sync_state") or mtf_sync_doc.get("mtf_sync_state") or "UNKNOWN"
             ),
         )
-        for opp_key in opp_fields:
-            if row.get(opp_key) is not None:
-                opp_fields[opp_key] = row[opp_key]
 
         top_symbols.append(
             {

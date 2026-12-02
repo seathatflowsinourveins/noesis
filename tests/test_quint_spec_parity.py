@@ -64,7 +64,7 @@ def test_eligible_call_from_paper_leaves_state_file_unchanged(tmp_path: Path) ->
     assert prior["legs"]["LONG"]["status"] == "PAPER"
     state_path.write_text(json.dumps(prior), encoding="utf-8")
     (live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME).write_text(
-        json.dumps(evidence.QUIET), encoding="utf-8"
+        json.dumps({**evidence.QUIET, "as_of_utc": now.isoformat()}), encoding="utf-8"
     )
     before = state_path.read_bytes()
 
