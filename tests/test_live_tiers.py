@@ -4299,7 +4299,11 @@ def test_rebuild_while_the_guard_own_replace_is_pending_sends_at_most_one_more(
     for _ in range(10):
         clock.print_at(sim, _mirrored("100.30", side), 1.5, guard, twin)
     assert twin.stop == sent
-    assert _replace_prices(sim) in ([], [sent])
+    # The one more is sent only after a restart that lost the record of the guard's replace of
+    # an owner's stop: the cold window, which journaling that replace when sent (A7) closes.
+    # Every other rebuild sends none.
+    expected = [sent] if (rebuild, layout) == ("cold_restart", "owner_part") else []
+    assert _replace_prices(sim) == expected
     assert guard.stop == sent == Decimal(str(sim.inspect_order(guard.child.id).stop_price))
     assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
 
@@ -4368,27 +4372,26 @@ def test_cold_restart_in_the_own_replace_window_keeps_the_rest_at_the_journal_st
     # limit for 50, with the journal behind it: sequence (a). The ruling decides, not the exit
     # price: when that stop fills, the rest stays at the guard's own stop, the journal's; nothing
     # looser is sent; nothing is cancelled or sold before a print reaches the guard's own stop.
+    # The checks hold however far the journal lags the guard's own replace (A7).
     long = side == "LONG"
     clock, sim, farm, guard = _rebuilt_in_the_own_replace_window(
         tmp_path, monkeypatch, side, when, "cold_restart"
     )
     lane = farm.lanes[_LIVE_ACCOUNT]
-    filled_px = _mirrored("100.10", side)
 
     def held_at_own_stop(rest: int) -> None:
         assert not guard.triggered
-        assert guard.stop == _journal_stop(lane) != filled_px
+        assert guard.stop == _journal_stop(lane)
         assert _position_qty(sim, "NVDA") == (rest if long else -rest)
         assert not sim.calls("cancel_order_by_id") and not sim.calls("submit_order")
         assert not sim.calls("close_position") and not sim.calls("close_all_positions")
 
     held_at_own_stop(100)
-    clock.print_at(sim, _mirrored("100.05", side), 1.5, guard)
-    held_at_own_stop(50)
-    clock.advance(sim, 2.0)
-    _cover(farm, {"NVDA": guard}, "RTH")
-    held_at_own_stop(50)
-    for raw in ("100.04", "100.03", "100.01", "99.95", "99.80", "99.50", "98.00"):
+    for raw in ("100.05", "100.04", "100.03", "100.01", "99.95", "99.80", "99.50", "98.00"):
+        if raw == "100.04":
+            clock.advance(sim, 2.0)
+            _cover(farm, {"NVDA": guard}, "RTH")
+            held_at_own_stop(50)
         own_stop = guard.stop
         price = _mirrored(raw, side)
         clock.print_at(sim, price, 1.5, guard)
