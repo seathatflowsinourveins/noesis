@@ -1325,6 +1325,26 @@ def _infer_lock_tier(
     return 1
 
 
+_FILL_EVENT_MAX_RETRIES = 4
+_ORDER_REPLACEMENT_CACHE_LIMIT = 2048
+
+
+@dataclass(frozen=True)
+class _QueuedTradeUpdate:
+    account: str
+    event: str
+    order_id: str
+    replaces: str
+    replaced_by: str
+    symbol: str
+    side: str
+    order_type: str
+    client_order_id: str
+    order_qty: Decimal | None
+    order_filled_qty: Decimal | None
+    position_qty: Decimal | None
+
+
 @dataclass
 class Guard:
     lane: AlpacaPaperLane
@@ -1342,8 +1362,15 @@ class Guard:
     # own, whatever share count it holds. In memory only; never journaled.
     own_replace_id: str | None = None
     # Id of the child a trade-update fill event named, handed over under the supervisor's lock:
-    # the next print reads that child once (Item #75). In memory only; never journaled.
+    # the next print reads that child from the exit reserve (#75). In memory only; never journaled.
     child_fill_event_id: str | None = None
+    child_fill_event_terminal: bool = False
+    child_fill_event_attempts: int = 0
+    child_fill_event_post_qty: Decimal | None = None
+    child_fill_event_post_remaining: Decimal | None = None
+    child_fill_event_confirmed_chain: bool = True
+    observed_position_qty: Decimal | None = None
+    position_grew_since_fetch: bool = False
     checked: float = 0
     last_exit_check: float = 0
     reverse_flatten: bool = False
@@ -2490,6 +2517,90 @@ class Guard:
         self.lane.supervised_stops[parent_id] = revised
         persist_supervised_stop_duckdb(self.lane.duckdb_path, revised)
 
+    def _clear_child_fill_event(self) -> None:
+        self.child_fill_event_id = None
+        self.child_fill_event_terminal = False
+        self.child_fill_event_attempts = 0
+        self.child_fill_event_post_qty = None
+        self.child_fill_event_post_remaining = None
+        self.child_fill_event_confirmed_chain = True
+
+    def _record_child_fill_event(
+        self,
+        *,
+        child_id: str,
+        terminal: bool,
+        confirmed_chain: bool,
+        post_qty: Decimal | None,
+        post_remaining: Decimal | None,
+    ) -> None:
+        if not child_id:
+            return
+        if self.child_fill_event_id == child_id:
+            upgraded_to_terminal = terminal and not self.child_fill_event_terminal
+            self.child_fill_event_terminal = self.child_fill_event_terminal or terminal
+            self.child_fill_event_confirmed_chain = (
+                self.child_fill_event_confirmed_chain or confirmed_chain
+            )
+            if terminal:
+                self.child_fill_event_post_remaining = Decimal("0")
+            elif post_remaining is not None and not self.child_fill_event_terminal:
+                self.child_fill_event_post_remaining = (
+                    post_remaining
+                    if self.child_fill_event_post_remaining is None
+                    else min(self.child_fill_event_post_remaining, post_remaining)
+                )
+            if post_qty is not None and (terminal or not self.child_fill_event_terminal):
+                self.child_fill_event_post_qty = post_qty
+            if upgraded_to_terminal:
+                self.child_fill_event_attempts = 0
+            return
+        self.child_fill_event_id = child_id
+        self.child_fill_event_terminal = terminal
+        self.child_fill_event_attempts = 0
+        self.child_fill_event_post_qty = post_qty
+        self.child_fill_event_post_remaining = Decimal("0") if terminal else post_remaining
+        self.child_fill_event_confirmed_chain = confirmed_chain
+
+    def _has_pending_child_fill_event(self) -> bool:
+        return (
+            self.child is not None
+            and self.child_fill_event_id is not None
+            and str(getattr(self.child, "id", "") or "") == self.child_fill_event_id
+            and _enum_text(getattr(self.child, "status", "")) in {"new", "accepted"}
+            and self._synthetic_parent
+            and not _is_harness_stop(self.child)
+        )
+
+    def _fill_event_needs_reconcile(self) -> bool:
+        """Whether a pending fill event for ``self.child`` needs a protective exit-reserve read."""
+        if not self._has_pending_child_fill_event():
+            return False
+        if self.child_fill_event_attempts > 0:
+            # Already qualified on an earlier attempt; keep retrying until reconciled or capped.
+            return True
+        recorded = Decimal(self.parent.filled_qty or "0")
+        post_qty = self.child_fill_event_post_qty
+        if post_qty is not None:
+            post_whole = post_qty.to_integral_value(rounding=ROUND_FLOOR)
+            if post_whole < 1:
+                return False  # Broker trade update attested position is flat (0 whole shares).
+            post_rem = self.child_fill_event_post_remaining
+            if post_rem is None:
+                return True
+            return post_rem < post_whole
+        effective_qty = (
+            max(recorded, self.observed_position_qty)
+            if self.observed_position_qty is not None
+            else recorded
+        )
+        if effective_qty < 1:
+            return False
+        effective_whole = effective_qty.to_integral_value(rounding=ROUND_FLOOR)
+        return self.position_grew_since_fetch or not _stop_covers_position(
+            self.child, effective_whole
+        )
+
     def _may_take_stop_price(self, stop: Any, whole: Decimal) -> bool:
         """Whether ``stop``'s price may become this guard's stop for all ``whole`` shares.
 
@@ -2514,9 +2625,14 @@ class Guard:
                 if exc.status_code != 404:
                     raise
                 self.parent.filled_qty = "0"
+                self.observed_position_qty = None
+                self.position_grew_since_fetch = False
+                self._clear_child_fill_event()
                 return
             raw_qty = abs(Decimal(str(getattr(pos, "qty", "0") or "0")))
             self.parent.filled_qty = str(raw_qty)
+            self.observed_position_qty = None
+            self.position_grew_since_fetch = False
             avg_px = getattr(pos, "avg_entry_price", None)
             if avg_px not in (None, "", "0", 0):
                 self.parent.filled_avg_price = str(avg_px)
@@ -2546,17 +2662,19 @@ class Guard:
                     exit_side=exit_side_str,
                     stop_price=self.stop,
                 )
-            if self.child and getattr(self.child, "stop_price", None):
+            if self.child:
                 child_status = _enum_text(getattr(self.child, "status", ""))
                 if child_status in {"new", "accepted", "partially_filled", "filled"}:
+                    child_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
                     # Judged against the position just read: an owner's stop that filled, or
                     # holds part of the shares, leaves the rest at the guard's own stop.
-                    if self._may_take_stop_price(
+                    if child_px is not None and self._may_take_stop_price(
                         self.child, raw_qty.to_integral_value(rounding=ROUND_FLOOR)
                     ):
                         better = max if self.side == "LONG" else min
-                        self.stop = better(self.stop, Decimal(str(self.child.stop_price)))
+                        self.stop = better(self.stop, child_px)
                 elif child_status in {"rejected", "canceled", "expired"}:
+                    self._clear_child_fill_event()
                     self.child = _find_open_broker_stop(broker, self.symbol, exit_side_str)
             return
         self.parent = broker.get_order_by_id(self.parent.id, GetOrderByIdRequest(nested=True))
@@ -2586,8 +2704,10 @@ class Guard:
                 "partially_filled",
                 "filled",
             }:
-                better = max if self.side == "LONG" else min
-                self.stop = better(self.stop, Decimal(self.child.stop_price))
+                child_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
+                if child_px is not None:
+                    better = max if self.side == "LONG" else min
+                    self.stop = better(self.stop, child_px)
         entry_px = self._reference_entry_price()
         if entry_px is not None:
             self.lock_tier = max(
@@ -2654,34 +2774,34 @@ class Guard:
         ):
             self.fetch()
         elif (
-            self.child is not None
-            and str(self.child.id) == self.child_fill_event_id
-            and self.child.status.value in {"new", "accepted"}
-            # Only the ruling's event: the stop of an adopted position that is not the
-            # harness's and holds part of the shares this guard records. A fill of any other
-            # stop is left to the broker and the coverage pass, as before this read.
-            and self._synthetic_parent
-            and not _is_harness_stop(self.child)
-            and Decimal(self.parent.filled_qty or "0") >= 1
-            and not _stop_covers_position(
-                self.child,
-                Decimal(self.parent.filled_qty or "0").to_integral_value(rounding=ROUND_FLOOR),
-            )
+            self._fill_event_needs_reconcile()
+            and self.child_fill_event_attempts < _FILL_EVENT_MAX_RETRIES
             and self.lane.rate_budget.try_consume(time.time(), is_exit=True)
         ):
-            # The broker reported a fill of an owner's stop for part of the shares, which this
-            # guard still holds as working. Until it reads that stop it leaves the trigger to the
-            # broker, even below its own stop, and the stop-coverage pass that would read it can
-            # wait for the read budget. One read per fill event, paid from the exit reserve as the
-            # exit it frees: the rest then triggers at the guard's own stop (owner ruling, #75).
-            self.child_fill_event_id = None
+            # The broker reported a fill of an owner's stop that leaves uncovered shares, while
+            # this guard still holds the stop as working. Keep the pending event across transient
+            # read faults or a lagging pre-fill snapshot up to a bounded retry count from the exit
+            # reserve until reconciliation accounts for it (owner ruling, #75).
+            self.child_fill_event_attempts += 1
             own_stop = self.stop
+            prev_child_id = str(getattr(self.child, "id", "") or "")
             self.fetch()
             if str(getattr(self.child, "id", "") or "") != self.own_replace_id:
                 # The read ends the wait; it raises the stop to no price but the guard's own.
                 # A stop that holds every share left (the owner sold the others first, unseen by
                 # this guard's share count) sets no exit for the rest, as on main.
                 self.stop = own_stop
+            cur_child_id = str(getattr(self.child, "id", "") or "")
+            if (
+                self.child is None
+                or Decimal(self.parent.filled_qty or "0") < 1
+                or _enum_text(getattr(self.child, "status", "")) not in {"new", "accepted"}
+                or (not self.child_fill_event_confirmed_chain and cur_child_id == prev_child_id)
+            ):
+                self._clear_child_fill_event()
+            elif self.child_fill_event_id == prev_child_id and cur_child_id != prev_child_id:
+                # fetch() followed replaced_by to a successor whose read still lagged working.
+                self.child_fill_event_id = cur_child_id
         sched_name, schedule = engine.select_pooled_trailing_schedule(self.natr)
         self.trailing_schedule = sched_name
         profile = engine.get_session_protection_profile(session, schedule)
@@ -2781,7 +2901,26 @@ class Guard:
             )
         )
         force_exit = self.reverse_flatten
-        native = session == "RTH" and self.child and self.child.status.value in {"new", "accepted"}
+        child_stop_px = (
+            runner._positive_decimal(getattr(self.child, "stop_price", None))
+            if self.child is not None
+            else None
+        )
+        native = (
+            session == "RTH"
+            and self.child is not None
+            and child_stop_px is not None
+            and self.child.status.value in {"new", "accepted"}
+        )
+        whole_recorded = filled.to_integral_value(rounding=ROUND_FLOOR)
+        effective_whole = (
+            max(
+                whole_recorded,
+                self.observed_position_qty.to_integral_value(rounding=ROUND_FLOOR),
+            )
+            if self.observed_position_qty is not None
+            else whole_recorded
+        )
         if not filled and not breached and not force_exit and not adverse_cut_fired:
             return
         if not breached and not self.triggered and not force_exit and not adverse_cut_fired:
@@ -2836,10 +2975,12 @@ class Guard:
                 if behind(nn_stop, self.peak_favorable_px) and behind(nn_stop, price):
                     desired = better(desired, nn_stop)
             desired = better(self.stop, desired)
-            if native:
-                child_px = Decimal(str(self.child.stop_price))
-                if behind(desired, child_px) and _stop_covers_position(
-                    self.child, filled.to_integral_value(rounding=ROUND_FLOOR)
+            if native and child_stop_px is not None:
+                child_px = child_stop_px
+                if (
+                    behind(desired, child_px)
+                    and not self._fill_event_needs_reconcile()
+                    and _stop_covers_position(self.child, effective_whole)
                 ):
                     # A working stop that covers every whole share is never replaced with a
                     # looser one; its price is taken in memory only, and only while the print is
@@ -2856,7 +2997,7 @@ class Guard:
                         self.stop = desired
                         self.save()
                     return
-            if desired == self.stop and (not native or Decimal(self.child.stop_price) == desired):
+            if desired == self.stop and (not native or child_stop_px == desired):
                 return
             if native:
                 if time.monotonic() - self.last_stop_replace_mono < (
@@ -2897,7 +3038,9 @@ class Guard:
                 self.lane.record_rpm_activity("stop_ratchets")
                 if self.child.status.value not in {"new", "accepted"}:
                     return
-                desired = Decimal(self.child.stop_price)
+                replaced_px = runner._positive_decimal(getattr(self.child, "stop_price", None))
+                if replaced_px is not None:
+                    desired = replaced_px
             elif (
                 session == "RTH"
                 and self.entered_session == "RTH"
@@ -2937,14 +3080,26 @@ class Guard:
                 )
             ).isoformat()
 
+        partial_stop_limit = (
+            self.child is not None
+            and _order_type_text(self.child) == "stop_limit"
+            and effective_whole >= 1
+            and not _stop_covers_position(self.child, effective_whole)
+        )
+        terminal_fill_pending = (
+            self.child_fill_event_terminal
+            and self.child_fill_event_confirmed_chain
+            and self._fill_event_needs_reconcile()
+        )
         broker_stop_covers_price = bool(
             native
+            and child_stop_px is not None
+            and not partial_stop_limit
+            and not terminal_fill_pending
             and (
-                Decimal(self.child.stop_price) >= self.stop
-                and price <= Decimal(self.child.stop_price)
+                child_stop_px >= self.stop and price <= child_stop_px
                 if long
-                else Decimal(self.child.stop_price) <= self.stop
-                and price >= Decimal(self.child.stop_price)
+                else child_stop_px <= self.stop and price >= child_stop_px
             )
         )
         if (
@@ -3685,12 +3840,18 @@ def _normalize_broker_stop_child(
     raw_side = getattr(order, "side", exit_side)
     side_val = str(getattr(raw_side, "value", raw_side) or exit_side)
     raw_qty = getattr(order, "qty", None)
+    raw_stop_price = getattr(order, "stop_price", None)
+    parsed_stop = (
+        runner._positive_decimal(stop_price)
+        if raw_stop_price in (None, "")
+        else runner._positive_decimal(raw_stop_price)
+    )
     return SimpleNamespace(
         id=str(getattr(order, "id", "") or ""),
         symbol=str(getattr(order, "symbol", None) or symbol),
         side=SimpleNamespace(value=side_val),
         status=SimpleNamespace(value=status_val),
-        stop_price=str(getattr(order, "stop_price", None) or stop_price),
+        stop_price=None if parsed_stop is None else str(parsed_stop),
         replaced_by=getattr(order, "replaced_by", None),
         filled_qty=str(getattr(order, "filled_qty", None) or "0"),
         qty=None if raw_qty in (None, "") else str(raw_qty),
@@ -3710,8 +3871,11 @@ def _retain_linked_stop(guard: Guard) -> None:
     # A partly filled stop has already triggered: taking its price would exit the remainder.
     if child is None or _enum_text(child.status) not in {"new", "accepted"}:
         return
+    child_px = runner._positive_decimal(getattr(child, "stop_price", None))
+    if child_px is None:
+        return
     better = max if guard.side == "LONG" else min
-    guard.stop = better(guard.stop, Decimal(str(child.stop_price)))
+    guard.stop = better(guard.stop, child_px)
 
 
 def _stop_covers_position(child: Any, whole: Decimal) -> bool:
@@ -3821,7 +3985,7 @@ def _is_resting_cover_stop(order: Any) -> bool:
     if order_type:
         if order_type not in _STOP_ORDER_TYPES and order_type != _TRAILING_STOP_ORDER_TYPE:
             return False
-    elif getattr(order, "stop_price", None) in (None, "", "0", 0):
+    elif runner._positive_decimal(getattr(order, "stop_price", None)) is None:
         return False
     return _enum_text(getattr(order, "time_in_force", None)) in ("", "gtc")
 
@@ -3840,20 +4004,22 @@ def _find_open_broker_stop(
     if orders is None:
         return None
     best: Any = None
+    best_stop: Decimal | None = None
     best_remaining = Decimal("-1")
     for ord_ in _exit_side_orders(orders, symbol, exit_side):
         if not _is_resting_cover_stop(ord_) or _order_type_text(ord_) == _TRAILING_STOP_ORDER_TYPE:
             continue
-        if getattr(ord_, "stop_price", None) in (None, "", "0", 0):
+        parsed_stop = runner._positive_decimal(getattr(ord_, "stop_price", None))
+        if parsed_stop is None:
             continue
         remaining = _order_remaining_qty(ord_)
         rank = remaining if remaining is not None else Decimal("0")
         if rank > best_remaining:
-            best, best_remaining = ord_, rank
-    if best is None:
+            best, best_stop, best_remaining = ord_, parsed_stop, rank
+    if best is None or best_stop is None:
         return None
     return _normalize_broker_stop_child(
-        best, symbol=symbol, exit_side=exit_side, stop_price=Decimal(str(best.stop_price))
+        best, symbol=symbol, exit_side=exit_side, stop_price=best_stop
     )
 
 
@@ -7737,6 +7903,18 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     guard.native_stop_crossed_price_backoff = prev.native_stop_crossed_price_backoff
     guard.last_stop_replace_mono = prev.last_stop_replace_mono
     guard.own_replace_id = guard.own_replace_id or prev.own_replace_id
+    if (
+        guard.child is not None
+        and prev.child_fill_event_id is not None
+        and str(getattr(guard.child, "id", "") or "") == prev.child_fill_event_id
+        and _enum_text(getattr(guard.child, "status", "")) in {"new", "accepted"}
+    ):
+        guard.child_fill_event_id = prev.child_fill_event_id
+        guard.child_fill_event_terminal = prev.child_fill_event_terminal
+        guard.child_fill_event_attempts = prev.child_fill_event_attempts
+        guard.child_fill_event_post_qty = prev.child_fill_event_post_qty
+        guard.child_fill_event_post_remaining = prev.child_fill_event_post_remaining
+        guard.child_fill_event_confirmed_chain = prev.child_fill_event_confirmed_chain
     # Data-plane and regime-flip state belongs to the lifecycle, not to one guard object.
     guard.last_trade_ts = prev.last_trade_ts
     guard.last_price_mono = prev.last_price_mono
@@ -7956,12 +8134,16 @@ def restore_guards(
                 # the market would breach on the next off-hours print and exit the position.
                 # Only a stop for every whole share: one for part must not set the exit of all.
                 stated_px = runner._positive_decimal(getattr(pos, "current_price", None))
+                child_px = (
+                    runner._positive_decimal(getattr(child, "stop_price", None))
+                    if child is not None
+                    else None
+                )
                 if (
                     child is not None
+                    and child_px is not None
                     and stated_px is not None
-                    and not runner._at_or_through(
-                        stated_px, Decimal(str(child.stop_price)), long=side == "LONG"
-                    )
+                    and not runner._at_or_through(stated_px, child_px, long=side == "LONG")
                     and _stop_covers_position(child, whole_qty)
                 ):
                     _retain_linked_stop(guard)
@@ -8085,8 +8267,10 @@ def restore_guards(
                     "new",
                     "accepted",
                 }:
-                    better = max if side == "LONG" else min
-                    guard.stop = better(guard.stop, Decimal(str(pooled_child.stop_price)))
+                    pooled_px = runner._positive_decimal(getattr(pooled_child, "stop_price", None))
+                    if pooled_px is not None:
+                        better = max if side == "LONG" else min
+                        guard.stop = better(guard.stop, pooled_px)
                 if entry_px_pos > Decimal("0"):
                     guard.lock_tier = max(
                         int(guard.lock_tier),
@@ -10060,9 +10244,11 @@ def run_execution(
     trade_update_fills = 0
     # Set by a trade-update fill event; the loop below consumes it and reconciles at once.
     reconcile_requested = threading.Event()
-    # Ids of the orders those fill events name, put here by the stream's own thread. Under the
-    # lock, each print path hands them to the guards that track them (hand_out_fill_events).
-    filled_order_ids: queue.SimpleQueue[str] = queue.SimpleQueue()
+    # Trade-update fill and replacement snapshots put here by each stream's own thread. Under the
+    # lock, each print path links replacement chains and hands fill events to matching guards.
+    trade_update_events: queue.SimpleQueue[_QueuedTradeUpdate] = queue.SimpleQueue()
+    # Bounded per-account order replacement edges (old_id -> new_id), lock-protected.
+    order_replacements: dict[str, dict[str, str]] = {}
     halt = threading.Event()
     update_streams: dict[str, Any] = {}
     # Coverage auditor (R12).
@@ -12294,20 +12480,113 @@ def run_execution(
                     raise RuntimeError("Broker did not confirm the requested OTO stop")
             report("ORDER_ACKNOWLEDGED")
 
+    def _record_replacement_edge(account: str, old_id: str, new_id: str) -> None:
+        if not old_id or not new_id or old_id == new_id:
+            return
+        acct_map = order_replacements.setdefault(account, {})
+        acct_map.pop(old_id, None)
+        acct_map[old_id] = new_id
+        while len(acct_map) > _ORDER_REPLACEMENT_CACHE_LIMIT:
+            acct_map.pop(next(iter(acct_map)))
+
+    def _replacement_chain(account: str, start_id: str) -> set[str]:
+        if not start_id:
+            return set()
+        acct_map = order_replacements.get(account)
+        if not acct_map:
+            return {start_id}
+        visited: set[str] = set()
+        cur: str | None = start_id
+        while cur and cur not in visited:
+            visited.add(cur)
+            cur = acct_map.get(cur)
+        return visited
+
     def hand_out_fill_events() -> None:
-        """Give each guard the fill event of the stop it tracks; forget the rest (lock held)."""
-        filled: set[str] = set()
+        """Link replacement chains and deliver fill events to matching guards (lock held)."""
+        batch: list[_QueuedTradeUpdate] = []
         while True:
             try:
-                filled.add(filled_order_ids.get_nowait())
+                batch.append(trade_update_events.get_nowait())
             except queue.Empty:
                 break
-        if not filled:
+        if not batch:
+            return
+        for ev in batch:
+            if ev.order_id and ev.replaced_by:
+                _record_replacement_edge(ev.account, ev.order_id, ev.replaced_by)
+            if ev.order_id and ev.replaces:
+                _record_replacement_edge(ev.account, ev.replaces, ev.order_id)
+        fills = [ev for ev in batch if ev.event in ("fill", "partial_fill")]
+        if not fills:
             return
         for guard in guards.values():
+            if guard.lifecycle_closed:
+                continue
+            acct = guard.lane.account
+            long = guard.side == "LONG"
+            entry_side = "buy" if long else "sell"
+            exit_side = "sell" if long else "buy"
             child_id = str(getattr(guard.child, "id", "") or "")
-            if child_id in filled:
-                guard.child_fill_event_id = child_id
+            chain = _replacement_chain(acct, child_id)
+            for ev in fills:
+                if ev.account and ev.account != acct:
+                    continue
+                if ev.symbol and ev.symbol != guard.symbol:
+                    continue
+                ev_pos_abs: Decimal | None = None
+                if ev.position_qty is not None:
+                    same_side_or_flat = (
+                        ev.position_qty >= Decimal("0") if long else ev.position_qty <= Decimal("0")
+                    )
+                    ev_pos_abs = abs(ev.position_qty) if same_side_or_flat else Decimal("0")
+                if guard._synthetic_parent and ev.side == entry_side:
+                    cur = max(
+                        Decimal(guard.parent.filled_qty or "0"),
+                        guard.observed_position_qty or Decimal("0"),
+                    )
+                    if ev_pos_abs is not None:
+                        if ev_pos_abs > cur:
+                            guard.observed_position_qty = ev_pos_abs
+                            guard.position_grew_since_fetch = True
+                    else:
+                        guard.position_grew_since_fetch = True
+                        added = (
+                            ev.order_filled_qty
+                            if ev.order_filled_qty is not None and ev.order_filled_qty > 0
+                            else ev.order_qty
+                        )
+                        if added is not None and added > 0:
+                            guard.observed_position_qty = cur + added
+                    continue
+                in_chain = bool(child_id and ev.order_id and ev.order_id in chain)
+                fallback_stop_match = bool(
+                    not in_chain
+                    and child_id
+                    and guard._synthetic_parent
+                    and guard.child is not None
+                    and _enum_text(getattr(guard.child, "status", "")) in {"new", "accepted"}
+                    and not _is_harness_stop(guard.child)
+                    and ev.symbol == guard.symbol
+                    and ev.side == exit_side
+                    and ev.order_type in _STOP_ORDER_TYPES
+                    and not ev.client_order_id.startswith(_HARNESS_STOP_PREFIX)
+                )
+                if in_chain or fallback_stop_match:
+                    terminal = ev.event == "fill"
+                    if terminal:
+                        post_remaining: Decimal | None = Decimal("0")
+                    elif ev.order_qty is not None and ev.order_filled_qty is not None:
+                        post_remaining = max(Decimal("0"), ev.order_qty - ev.order_filled_qty)
+                    else:
+                        post_remaining = None
+                    guard._record_child_fill_event(
+                        child_id=child_id,
+                        terminal=terminal,
+                        confirmed_chain=in_chain,
+                        post_qty=ev_pos_abs,
+                        post_remaining=post_remaining,
+                    )
 
     def process(trade: Any, feed: DataFeed) -> None:
         nonlocal last_fault_log
@@ -12379,18 +12658,52 @@ def run_execution(
             wildcard=mtf_watch_wildcard["enabled"],
         )
 
-    async def on_trade_update(update: Any) -> None:
+    async def on_trade_update(update: Any, *, account: str = "") -> None:
         """A fill on the account asks the loop to reconcile at once (adoption, stop cover).
 
-        The filled order's id goes to the guard that tracks it as its stop, at its next print.
+        Fill and replacement snapshots go to the supervisor lock for chain-aware delivery.
         """
         nonlocal trade_update_fills
-        if _enum_text(getattr(update, "event", "")) in ("fill", "partial_fill"):
+        event = _enum_text(getattr(update, "event", ""))
+        order = getattr(update, "order", None)
+        order_id = str(getattr(order, "id", None) or "")
+        replaces = str(getattr(order, "replaces", None) or "")
+        replaced_by = str(getattr(order, "replaced_by", None) or "")
+        is_fill = event in ("fill", "partial_fill")
+        has_replacement_link = bool((order_id and replaced_by) or (order_id and replaces))
+        if is_fill:
             trade_update_fills += 1
-            order_id = str(getattr(getattr(update, "order", None), "id", None) or "")
-            if order_id:
-                filled_order_ids.put(order_id)
             reconcile_requested.set()
+        if is_fill or has_replacement_link:
+            order_type = _order_type_text(order) if order is not None else ""
+            if (
+                not order_type
+                and order is not None
+                and runner._positive_decimal(getattr(order, "stop_price", None)) is not None
+            ):
+                order_type = "stop"
+            trade_update_events.put(
+                _QueuedTradeUpdate(
+                    account=account,
+                    event=event,
+                    order_id=order_id,
+                    replaces=replaces,
+                    replaced_by=replaced_by,
+                    symbol=str(getattr(order, "symbol", None) or "").strip().upper(),
+                    side=_enum_text(getattr(order, "side", "")),
+                    order_type=order_type,
+                    client_order_id=str(getattr(order, "client_order_id", None) or ""),
+                    order_qty=runner._finite_decimal(getattr(order, "qty", None)),
+                    order_filled_qty=runner._finite_decimal(getattr(order, "filled_qty", None)),
+                    position_qty=runner._finite_decimal(getattr(update, "position_qty", None)),
+                )
+            )
+
+    def _make_trade_update_handler(account: str) -> Any:
+        async def _handle(update: Any) -> None:
+            await on_trade_update(update, account=account)
+
+        return _handle
 
     def run_stream(label: str, stream: Any) -> None:
         """Run one stream until it returns or the supervisor stops (R2).
@@ -12568,8 +12881,8 @@ def run_execution(
             update_streams.update(farm.trade_update_streams() or {})
         except Exception:
             LOG.exception("Trade-update streams unavailable; the timer reconcile covers adoption")
-        for update_stream in update_streams.values():
-            update_stream.subscribe_trade_updates(on_trade_update)
+        for acct, update_stream in update_streams.items():
+            update_stream.subscribe_trade_updates(_make_trade_update_handler(acct))
         report("AWAITING_MARKET_DATA")
         with ThreadPoolExecutor(max_workers=len(streams) + len(update_streams)) as pool:
             market_futures = {
