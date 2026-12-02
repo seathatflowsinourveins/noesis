@@ -18,10 +18,24 @@ from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 import numpy as np
-from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
-from tier0_sota.engine import get_session_protection_profile, select_pooled_trailing_schedule
+from tier0_sota.conviction import (
+    DEFAULT_CLIMAX_EXTENSION_NATR_MIN,
+    DEFAULT_CLIMAX_VOL_RATIO_MIN,
+    DEFAULT_CLIMAX_WICK_REJECTION_MIN,
+    DEFAULT_MAX_MARGIN_LEVERAGE,
+    DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE,
+    DEFAULT_REGT_OVERNIGHT_MULT,
+    DEFAULT_RTH_INTRADAY_MAX_MULT,
+    DEFAULT_SCARCITY_PRIOR_STRENGTH,
+    VERIFIED_LEVERAGED_PROXY_MAP,
+)
+from tier0_sota.engine import (
+    TCA_CALIBRATED_COST_BPS_1X,
+    get_session_protection_profile,
+    select_pooled_trailing_schedule,
+)
 from tier0_sota.research import cpcv_min_samples, falsify_trade_returns
 from tier0_sota.risk import MAX_STOP_LOSS_PCT
 
@@ -33,10 +47,33 @@ if int(datetime(2026, 10, 1, 20, tzinfo=NY).timestamp()) * 10**9 != FIT_NS:
 WALL = "2026-10-15"
 MINUTE = 60 * 10**9
 MISSING = "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE"
-COST_BPS = Decimal("8")  # round trip
+COST_BPS = TCA_CALIBRATED_COST_BPS_1X * 2  # round trip at the engine's calibrated TCA cost
+MIN_EVENTS = DEFAULT_MIN_EVENTS_FOR_MAX_LEVERAGE  # 8
+K_PRIOR = DEFAULT_SCARCITY_PRIOR_STRENGTH  # 15
+DISARM_BELOW = 65.0  # ADR-0039 decisive confidence below which a setup is a false alarm
+CLIMAX_BVR_MIN = float(DEFAULT_CLIMAX_VOL_RATIO_MIN)  # 3.50
+CLIMAX_WICK_MIN = float(DEFAULT_CLIMAX_WICK_REJECTION_MIN)  # 0.35
+CLIMAX_EXTENSION_NATR_MIN = float(DEFAULT_CLIMAX_EXTENSION_NATR_MIN)  # 2.00
+SMALL_CAP_LEVERAGE_CAP = Decimal("0.50")
 Direction = Literal["LONG", "SHORT"]
 Session = Literal["PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"]
 Kind = Literal["IGNITION", "REVERSAL", "REENTRY"]
+Tier = Literal[
+    "TIER_1_MEGA_FLAGSHIP_LIQUID",
+    "TIER_2_MID_INSTITUTIONAL_LIQUID",
+    "TIER_3_SMALL_CAP_OR_WIDE_SPREAD",
+]
+T1: Tier = "TIER_1_MEGA_FLAGSHIP_LIQUID"
+T2: Tier = "TIER_2_MID_INSTITUTIONAL_LIQUID"
+T3: Tier = "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+TIERS: Mapping[str, Tier] = {T1: T1, T2: T2, T3: T3}
+SESSIONS: tuple[Session, ...] = ("PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT")
+# ADR-0039 spread limit per tier; ADR-0044 quarantines anything wider than 35 bps.
+TIER_SPREAD_LIMIT_BPS: Mapping[str, Decimal] = {
+    T1: Decimal("8"),
+    T2: Decimal("18"),
+    T3: Decimal("35"),
+}
 Metric = FiniteFloat | None
 Exact = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]*)(\.[0-9]+)?$")]
 
@@ -63,6 +100,41 @@ def seal(rows: Sequence[Mapping[str, Any]]) -> None:
                 raise ValueError(f"{key} after signal")
         if (ts := row.get("delayed_entry_ns")) is not None and not signal < fit_ns(ts) < end:
             raise ValueError("delayed entry outside paired label horizon")
+
+
+def is_leveraged_etf(symbol: str) -> bool:
+    return any(
+        symbol in (spec.long_proxy, spec.short_proxy)
+        for spec in VERIFIED_LEVERAGED_PROXY_MAP.values()
+    )
+
+
+def leverage_ceiling(
+    *,
+    tier: str,
+    session: str,
+    symbol: str = "",
+    macro_aligned: bool = True,
+    stressed: bool = False,
+) -> Decimal:
+    """Highest notional multiple a tier may reach. Calibration may only land at or below it.
+
+    Small-cap or wide-spread names and stressed markets stop at 0.50x. A leveraged or
+    inverse ETF never stacks margin. Only a regime-aligned Tier 1 name in regular hours
+    reaches the 4.00x intraday bound; every other liquid case stops at Reg-T 2.00x, and a
+    liquid name against the regime at 1.00x.
+    """
+    if tier not in TIERS or session not in SESSIONS:
+        raise ValueError("unknown tier or session")
+    if tier == T3 or stressed:
+        return SMALL_CAP_LEVERAGE_CAP
+    if is_leveraged_etf(symbol):
+        return Decimal("1.00")
+    if not macro_aligned:
+        return Decimal("1.00")
+    if tier == T1 and session == "RTH":
+        return DEFAULT_RTH_INTRADAY_MAX_MULT
+    return min(DEFAULT_REGT_OVERNIGHT_MULT, DEFAULT_MAX_MARGIN_LEVERAGE)
 
 
 class Bar(Strict):
@@ -115,6 +187,7 @@ class Event(Strict):
     direction: Direction
     session: Session
     liq_cohort: str = Field(min_length=1)
+    quality_tier: Tier | None = None
     signal_bar_close_ns: int
     label_end_ns: int
     entry_price: FiniteFloat = Field(gt=0)
@@ -130,6 +203,9 @@ class Event(Strict):
     mtf_5m: Direction | None = None
     mtf_15m: Direction | None = None
     mtf_1h: Direction | None = None
+    mtf_1d: Direction | None = None
+    bar_vol_ratio: FiniteFloat | None = Field(default=None, ge=0)
+    decisive_score: FiniteFloat | None = Field(default=None, ge=0, le=100)
     delayed_entry_ns: int | None = None
     delayed_entry_price: FiniteFloat | None = Field(default=None, gt=0)
     exit_price: FiniteFloat | None = Field(default=None, gt=0)
@@ -183,56 +259,64 @@ class Metrics(Strict):
     stop_first_rate: Metric
 
 
+def _prior_session_trf(e: Event) -> bool:
+    """FINRA facility volume of the prior XNYS session, usable from that session's date on."""
+    if e.trf_ratio is None or e.trf_available_ns is None or e.trf_session is None:
+        return False
+    from tier0_sota.discovery import get_xnys_calendar
+
+    day = datetime.fromtimestamp(e.signal_bar_close_ns // 10**9, NY).date()
+    cal = get_xnys_calendar()
+    prior = (
+        cal.previous_session(day)
+        if cal.is_session(day)
+        else cal.date_to_session(day, direction="previous")
+    )
+    return bool(
+        e.trf_session == prior.date().isoformat()
+        and datetime.fromtimestamp(e.trf_available_ns // 10**9, NY).date() >= prior.date()
+        and e.trf_ratio >= 0.30
+    )
+
+
+def _cooled_down(e: Event) -> bool:
+    if e.prior_exit_ns is None or e.cooldown_bars is None:
+        return False
+    elapsed = e.signal_bar_close_ns - e.prior_exit_ns
+    return e.cooldown_bars >= 1 and elapsed >= e.cooldown_bars * MINUTE
+
+
 def qualifies(e: Event) -> bool | None:
-    """Predeclared candidate rules; never select on the paired outcome."""
+    """Predeclared trigger rules; never select on the paired outcome.
+
+    None means the export carries no enrichment. With enrichment present, an absent vote,
+    TRF reading or climax measure counts against the trigger.
+    """
     if e.feature_asof_ns is None:
         return None
-    if e.event_kind == "IGNITION":
-        values = (e.mtf_1m, e.mtf_5m, e.mtf_15m, e.mtf_1h)
-        if None in (
-            *values,
-            e.trf_ratio,
-            e.trf_available_ns,
-            e.trf_session,
-            e.volume_buildup_ratio,
-        ):
-            return None
-        from tier0_sota.discovery import get_xnys_calendar
-
-        day = datetime.fromtimestamp(e.signal_bar_close_ns // 10**9, NY).date()
-        cal = get_xnys_calendar()
-        prior = (
-            cal.previous_session(day)
-            if cal.is_session(day)
-            else cal.date_to_session(day, direction="previous")
-        )
-        return bool(
-            e.trf_session == prior.date().isoformat()
-            and e.trf_available_ns is not None
-            and datetime.fromtimestamp(e.trf_available_ns // 10**9, NY).date() >= prior.date()
-            and e.trf_ratio is not None
-            and e.trf_ratio >= 0.30
+    if e.event_kind in ("IGNITION", "REENTRY"):
+        # Unanimous 1m/5m/15m/1h/1D momentum, first-hint volume and dark-pool share.
+        early = bool(
+            all(v == e.direction for v in (e.mtf_1m, e.mtf_5m, e.mtf_15m, e.mtf_1h, e.mtf_1d))
             and e.volume_buildup_ratio is not None
             and e.volume_buildup_ratio >= 2
-            and all(value == e.direction for value in values)
+            and _prior_session_trf(e)
         )
-    if (
-        e.wick_fraction is None
-        or e.extension_natr is None
-        or e.climax_idx is None
-        or e.brk_idx is None
-        or e.entry_idx is None
-    ):
-        return None
-    confirmed = (
-        e.wick_fraction >= 0.35
-        and e.extension_natr >= 2
+        return early and (e.event_kind == "IGNITION" or _cooled_down(e))
+    # Post-exhaustion climax auto-reverse, flatten first.
+    return bool(
+        e.bar_vol_ratio is not None
+        and e.bar_vol_ratio >= CLIMAX_BVR_MIN
+        and e.wick_fraction is not None
+        and e.wick_fraction >= CLIMAX_WICK_MIN
+        and e.extension_natr is not None
+        and e.extension_natr >= CLIMAX_EXTENSION_NATR_MIN
+        and e.climax_idx is not None
+        and e.brk_idx is not None
+        and e.entry_idx is not None
         and e.climax_idx < e.brk_idx <= e.entry_idx
+        and _cooled_down(e)
     )
-    if e.prior_exit_ns is None or e.cooldown_bars is None:
-        return None
-    elapsed = e.signal_bar_close_ns - e.prior_exit_ns
-    return confirmed and e.cooldown_bars >= 1 and elapsed >= e.cooldown_bars * MINUTE
 
 
 def returns(e: Event, cost: int, *, delayed: bool = False) -> float | None:
@@ -257,12 +341,11 @@ def _ratio(numerator: Sequence[float | None], denominator: Sequence[float | None
     return n / d if n is not None and d else None
 
 
-def _conditional(
-    rows: Sequence[Event], condition: str, outcome: str, *, invert: bool = False
-) -> float | None:
+def _conditional(rows: Sequence[Event], condition: str, outcome: str) -> float | None:
+    """Share of rows with `outcome` among those with `condition`."""
     if any(getattr(e, condition) is None or getattr(e, outcome) is None for e in rows):
         return None
-    return _mean([float(getattr(e, outcome) != invert) for e in rows if getattr(e, condition)])
+    return _mean([float(getattr(e, outcome)) for e in rows if getattr(e, condition)])
 
 
 def metrics(rows: Sequence[Event]) -> Metrics:
@@ -317,7 +400,7 @@ def metrics(rows: Sequence[Event]) -> Metrics:
         adverse_cut_savings_bps=_mean([e.adverse_cut_saved_bps for e in rows]),
         fast_sell_precision=_conditional(rows, "fast_sell", "adverse_flip"),
         fast_sell_recall=_conditional(rows, "adverse_flip", "fast_sell"),
-        disarm_precision=_conditional(rows, "disarmed", "stop_first", invert=True),
+        disarm_precision=_conditional(rows, "disarmed", "stop_first"),
         stop_first_rate=_mean(
             [None if e.stop_first is None else float(e.stop_first) for e in rows]
         ),
@@ -492,10 +575,21 @@ class Gates(Strict):
     hac_t_stat_significant: bool
 
 
+def _finite(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and isfinite(value) else None
+
+
 class Falsification(Strict):
     cost_mult: Literal[1, 2]
     round_trip_cost_bps: Exact
     n_trials_total: int = Field(ge=1)
+    n_trades: int = Field(ge=0)
+    mean_bps: Metric
+    cpcv_oos_mean_bps: Metric
+    dsr: Metric
+    hac_t: Metric
+    spa_p: Metric
+    verdict: str
     cpcv_splits: int
     cpcv_oos_paths: int
     cpcv_min_samples: Literal[48]
@@ -503,13 +597,14 @@ class Falsification(Strict):
     promoted: bool
 
 
-def falsification(rows: Sequence[Event], l1: L1 | None, cost: Literal[1, 2]) -> Falsification:
-
+def falsification(
+    rows: Sequence[Event], l1: L1 | None, cost: Literal[1, 2], *, n_trials_total: int = 1
+) -> Falsification:
     values = [returns(e, cost) for e in rows]
     sample = [v / 10_000 for v in values if v is not None] if None not in values else []
     if cpcv_min_samples() != 48:
         raise ValueError("unexpected upstream CPCV contract")
-    result = falsify_trade_returns(np.asarray(sample), n_trials_total=1)
+    result = falsify_trade_returns(np.asarray(sample), n_trials_total=n_trials_total)
     raw = result["gate_checks"]
     # The upstream optional-L1 wrapper treats None as passing. Never use it here.
     gate1 = (
@@ -530,7 +625,14 @@ def falsification(rows: Sequence[Event], l1: L1 | None, cost: Literal[1, 2]) -> 
     return Falsification(
         cost_mult=cost,
         round_trip_cost_bps=str(COST_BPS * cost),
-        n_trials_total=1,
+        n_trials_total=n_trials_total,
+        n_trades=len(sample),
+        mean_bps=float(np.mean(sample)) * 10_000 if sample else None,
+        cpcv_oos_mean_bps=_finite(result.get("cpcv_oos_mean_bps")),
+        dsr=_finite(result.get("dsr")),
+        hac_t=_finite(result.get("hac_t")),
+        spa_p=_finite(result.get("spa_p")),
+        verdict=str(result["verdict"]),
         cpcv_min_samples=48,
         cpcv_splits=int(result["cpcv_splits"]),
         cpcv_oos_paths=int(result["cpcv_oos_paths"]),
@@ -546,11 +648,73 @@ class Slice(Strict):
     session: Session
     liq_cohort: str
     samples: int
+    triggered: int = Field(ge=0)
     metrics: Metrics
     empirical_bayes: EB
     risk_monitoring: Shadow
     l1: L1 | None
     falsification: list[Falsification]
+
+
+class Leverage(Strict):
+    """Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`."""
+
+    ceiling: Exact
+    credibility_weight: FiniteFloat = Field(ge=0, le=1)
+    calibrated_multiple: Exact
+    basis: Literal[
+        "SIX_GATE_PROMOTED",
+        "UNPROVEN_SCARCE_DERATE",
+        "SCARCE_EVENTS",
+        "NO_POSITIVE_EDGE_AFTER_2X_COST",
+    ]
+
+    @model_validator(mode="after")
+    def bounded(self) -> Leverage:
+        if Decimal(self.calibrated_multiple) > Decimal(self.ceiling):
+            raise ValueError("calibrated leverage above its ceiling")
+        return self
+
+
+def calibrate_leverage(
+    *, tier: Tier, session: Session, triggered: int, mean_bps_2x: float | None, promoted: bool
+) -> Leverage:
+    """Empirical-Bayes credibility n / (n + 15) of the tier ceiling, gated by FIT evidence."""
+    ceiling = leverage_ceiling(tier=tier, session=session)
+    weight = Decimal(triggered) / (Decimal(triggered) + K_PRIOR)
+    scarce = min(ceiling, SMALL_CAP_LEVERAGE_CAP)
+    if mean_bps_2x is None or mean_bps_2x <= 0:
+        basis, multiple = "NO_POSITIVE_EDGE_AFTER_2X_COST", Decimal("0")
+    elif triggered < MIN_EVENTS:
+        basis, multiple = "SCARCE_EVENTS", scarce * weight
+    elif promoted:
+        basis, multiple = "SIX_GATE_PROMOTED", ceiling * weight
+    else:
+        basis, multiple = "UNPROVEN_SCARCE_DERATE", scarce * weight
+    return Leverage(
+        ceiling=_decimal_str(ceiling),
+        credibility_weight=float(weight),
+        calibrated_multiple=_decimal_str(multiple.quantize(Decimal("0.0001"))),
+        basis=basis,
+    )
+
+
+class Cohort(Strict):
+    """Every decision of one kind, direction, session and quality tier, pooled over symbols."""
+
+    kind: Kind
+    direction: Direction
+    session: Session
+    quality_tier: Tier
+    samples: int = Field(ge=1)
+    symbols: int = Field(ge=1)
+    triggered: int = Field(ge=0)
+    disarmed: int = Field(ge=0)
+    candidate_mean_bps_2x: Metric
+    metrics: Metrics
+    prior_hit_rate: EB
+    falsification: list[Falsification]
+    leverage: Leverage
 
 
 class Manifest(Strict):
@@ -575,7 +739,9 @@ class Scorecard(Manifest):
         "tier0.decision-quality-scorecard.v1"
     )
     nautilus_pilot: PilotContract
+    n_trials_total: int = Field(ge=1)
     slices: list[Slice]
+    cohorts: list[Cohort]
 
 
 class StagePreset(Strict):
@@ -617,12 +783,64 @@ class FastSell(Strict):
 
 
 class CalibrationMetadata(Strict):
+    winners: int = Field(ge=8)
     min_trailing_pct: Exact
+    min_trailing_evidence_q95: Exact
+    spread_evidence: Literal["FIT_L1", "NONE_TIER_OR_COLLAR_CEILING"]
     gain_protect_arm_r: Exact
     gain_protect_lock_floor_r: Exact
     fast_sell_trend_change_threshold: FastSell
     outside_hours_max_spread_bps: Exact
     outside_hours_extended_hours: bool
+
+
+def _check_metadata(meta: CalibrationMetadata, session: Session, natr: Decimal) -> None:
+    _, schedules = select_pooled_trailing_schedule(natr)
+    prof = get_session_protection_profile(session, schedules)
+    cap = min(prof.initial_max_loss_pct, MAX_STOP_LOSS_PCT)
+    if not 0 < Decimal(meta.min_trailing_pct) <= cap:
+        raise ValueError("trailing floor outside risk bounds")
+    if Decimal(meta.min_trailing_pct) > Decimal(meta.min_trailing_evidence_q95):
+        raise ValueError("trailing floor above its own evidence")
+    if not 0 <= Decimal(meta.gain_protect_lock_floor_r) < Decimal(meta.gain_protect_arm_r):
+        raise ValueError("invalid gain-protect lock")
+    if (
+        not 0 < Decimal(meta.fast_sell_trend_change_threshold.adverse_cut_r) <= 1
+        or not 0 < Decimal(meta.fast_sell_trend_change_threshold.trigger_r) <= 1
+    ):
+        raise ValueError("fast-sell thresholds outside (0, 1] R")
+    if meta.outside_hours_extended_hours != (session != "RTH"):
+        raise ValueError("extended-hours flag mismatch")
+    if (
+        session != "RTH"
+        and not 0 <= Decimal(meta.outside_hours_max_spread_bps) <= prof.limit_collar_bps
+    ):
+        raise ValueError("spread bound exceeds collar")
+
+
+class SituationPreset(Strict):
+    """Exit parameters of one market situation, pooled over the symbols of a quality tier."""
+
+    quality_tier: Tier
+    direction: Direction
+    session: Session
+    natr_bucket: Literal["LOW", "MEDIUM", "HIGH"]
+    samples: int = Field(ge=0)
+    status: Literal[
+        "CALIBRATED_SHADOW",
+        "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+        "NOT_VALIDATED_NO_PREWALL_BARS",
+    ]
+    promotion_eligible: Literal[False] = False
+    calibration_metadata: CalibrationMetadata | None
+
+    @model_validator(mode="after")
+    def invariants(self) -> SituationPreset:
+        if (self.status == "CALIBRATED_SHADOW") != (self.calibration_metadata is not None):
+            raise ValueError("only a calibrated situation carries parameters")
+        if self.calibration_metadata is not None:
+            _check_metadata(self.calibration_metadata, self.session, _BUCKET_NATR[self.natr_bucket])
+        return self
 
 
 class Preset(Strict):
@@ -656,28 +874,7 @@ class Preset(Strict):
             self.natr_bucket,
         ):
             raise ValueError("preset lookup key mismatch")
-        _, schedules = select_pooled_trailing_schedule(Decimal(p.natr_pct))
-        prof = get_session_protection_profile(self.session, schedules)
-        if (
-            not 0
-            < Decimal(meta.min_trailing_pct)
-            <= min(prof.initial_max_loss_pct, MAX_STOP_LOSS_PCT)
-        ):
-            raise ValueError("trailing floor outside risk bounds")
-        if not 0 <= Decimal(meta.gain_protect_lock_floor_r) < Decimal(meta.gain_protect_arm_r):
-            raise ValueError("invalid gain-protect lock")
-        if (
-            not 0 < Decimal(meta.fast_sell_trend_change_threshold.adverse_cut_r) <= 1
-            or not 0 < Decimal(meta.fast_sell_trend_change_threshold.trigger_r) <= 1
-        ):
-            raise ValueError("fast-sell thresholds outside (0, 1] R")
-        if meta.outside_hours_extended_hours != (self.session != "RTH"):
-            raise ValueError("extended-hours flag mismatch")
-        if (
-            self.session != "RTH"
-            and not 0 <= Decimal(meta.outside_hours_max_spread_bps) <= prof.limit_collar_bps
-        ):
-            raise ValueError("spread bound exceeds collar")
+        _check_metadata(meta, self.session, Decimal(p.natr_pct))
         return self
 
 
@@ -686,20 +883,96 @@ class Presets(Manifest):
         "tier0.lossless-24x5-preset-calibration.v1"
     )
     presets: list[Preset]
+    situations: list[SituationPreset]
+
+
+_SCHEDULE_BUCKET: Mapping[str, Literal["LOW", "MEDIUM", "HIGH"]] = {
+    "tight_near_lossless": "LOW",
+    "baseline": "MEDIUM",
+    "wide_natr_adaptive": "HIGH",
+}
+# One NATR inside each bucket, to look up that bucket's pooled trailing schedule.
+_BUCKET_NATR: Mapping[str, Decimal] = {
+    "LOW": Decimal("0.010"),
+    "MEDIUM": Decimal("0.020"),
+    "HIGH": Decimal("0.040"),
+}
 
 
 def bucket(natr: Decimal) -> Literal["LOW", "MEDIUM", "HIGH"]:
+    """One bucket per pooled trailing schedule of the engine (edges 0.015 and 0.030)."""
     if not natr.is_finite() or natr <= 0:
         raise ValueError("invalid NATR fraction")
-    return "LOW" if natr < Decimal(".01") else "MEDIUM" if natr < Decimal(".025") else "HIGH"
+    return _SCHEDULE_BUCKET[select_pooled_trailing_schedule(natr)[0]]
 
 
 def _decimal_str(d: Decimal) -> str:
     return format(d, "f")
 
 
+EVIDENCE = (
+    "trail_required_pct",
+    "gain_arm_r",
+    "gain_lock_r",
+    "ema_vwap_break_bars",
+    "adverse_cut_r",
+    "fast_sell_trigger_r",
+)
+
+
+def calibrate_metadata(
+    rows: Sequence[Event], *, session: Session, natr: Decimal, tier: str | None
+) -> tuple[CalibrationMetadata, Decimal] | None:
+    """Conservative order statistics over decisions that reached +1R; at least eight of them.
+
+    Returns the parameters and the spread they assume, or None when evidence is short.
+    """
+    winners = [x for x in rows if all(getattr(x, col) is not None for col in EVIDENCE)]
+    if len(winners) < MIN_EVENTS:
+        return None
+
+    def quantile(col: str, percentile: int) -> Decimal:
+        values = sorted(Decimal(getattr(x, col)) for x in winners)
+        return values[max(0, (len(values) * percentile + 99) // 100 - 1)]
+
+    _, schedules = select_pooled_trailing_schedule(natr)
+    prof = get_session_protection_profile(session, schedules)
+    cap = min(prof.initial_max_loss_pct, MAX_STOP_LOSS_PCT)
+    evidence = quantile("trail_required_pct", 95)
+    trail = min(cap, evidence)  # the risk cap is a ceiling: calibrate at or below it
+    arm, lock = quantile("gain_arm_r", 95), quantile("gain_lock_r", 5)
+    if trail <= 0 or not 0 <= lock < arm:
+        return None
+    spreads = sorted(Decimal(x.spread_bps) for x in rows if x.spread_bps is not None)
+    ceiling = TIER_SPREAD_LIMIT_BPS.get(tier or "", TIER_SPREAD_LIMIT_BPS[T3])
+    if session != "RTH":
+        ceiling = min(ceiling, prof.limit_collar_bps)
+    if len(spreads) >= MIN_EVENTS:
+        spread = spreads[max(0, (len(spreads) * 95 + 99) // 100 - 1)]
+        if spread > ceiling:
+            return None
+        spread_evidence: Literal["FIT_L1", "NONE_TIER_OR_COLLAR_CEILING"] = "FIT_L1"
+    else:
+        spread, spread_evidence = ceiling, "NONE_TIER_OR_COLLAR_CEILING"
+    return CalibrationMetadata(
+        winners=len(winners),
+        min_trailing_pct=_decimal_str(trail),
+        min_trailing_evidence_q95=_decimal_str(evidence),
+        spread_evidence=spread_evidence,
+        gain_protect_arm_r=_decimal_str(arm),
+        gain_protect_lock_floor_r=_decimal_str(lock),
+        fast_sell_trend_change_threshold=FastSell(
+            ema_vwap_break_bars=int(quantile("ema_vwap_break_bars", 95)),
+            adverse_cut_r=_decimal_str(quantile("adverse_cut_r", 95)),
+            trigger_r=_decimal_str(quantile("fast_sell_trigger_r", 95)),
+        ),
+        outside_hours_max_spread_bps=_decimal_str(spread),
+        outside_hours_extended_hours=session != "RTH",
+    ), spread
+
+
 def calibrate_preset(rows: Sequence[Event]) -> Preset:
-    """Conservative empirical order statistics; require eight complete observations."""
+    """One symbol in one situation; the staged ticket stays one share, shadow only."""
     e = rows[-1]
     natr = Decimal(str(e.natr_pit))
     _, schedules = select_pooled_trailing_schedule(natr)
@@ -713,35 +986,12 @@ def calibrate_preset(rows: Sequence[Event]) -> Preset:
         last_evidence_ns=max(x.label_end_ns for x in rows),
         samples=len(rows),
     )
-    empty = Preset.model_validate(
-        key | dict(status=MISSING, stage_kwargs=None, calibration_metadata=None)
-    )
-    columns = (
-        "spread_bps",
-        "trail_required_pct",
-        "gain_arm_r",
-        "gain_lock_r",
-        "ema_vwap_break_bars",
-        "adverse_cut_r",
-        "fast_sell_trigger_r",
-    )
-    if len(rows) < 8 or any(getattr(x, col) is None for x in rows for col in columns):
-        return empty
-
-    def quantile(col: str, percentile: int) -> Decimal:
-        values = sorted(Decimal(getattr(x, col)) for x in rows)
-        return values[max(0, (len(values) * percentile + 99) // 100 - 1)]
-
-    spread = quantile("spread_bps", 95)
-    collar = prof.limit_collar_bps
-    trail = quantile("trail_required_pct", 95)
-    arm, lock = quantile("gain_arm_r", 95), quantile("gain_lock_r", 5)
-    if (
-        not 0 < trail <= min(prof.initial_max_loss_pct, MAX_STOP_LOSS_PCT)
-        or (e.session != "RTH" and spread > collar)
-        or not 0 <= lock < arm
-    ):
-        return empty
+    fitted = calibrate_metadata(rows, session=e.session, natr=natr, tier=e.quality_tier)
+    if fitted is None:
+        return Preset.model_validate(
+            key | dict(status=MISSING, stage_kwargs=None, calibration_metadata=None)
+        )
+    meta, spread = fitted
     return Preset.model_validate(
         key
         | dict(
@@ -752,26 +1002,52 @@ def calibrate_preset(rows: Sequence[Event]) -> Preset:
                     side=e.direction,
                     session=e.session,
                     order_type=prof.order_mode,
-                    limit_collar_bps=_decimal_str(collar),
+                    limit_collar_bps=_decimal_str(prof.limit_collar_bps),
                     natr_pct=_decimal_str(natr),
                     spread_bps=_decimal_str(spread),
                     entry_price=_decimal_str(Decimal(str(e.entry_price))),
                 )
             ),
-            calibration_metadata=CalibrationMetadata(
-                min_trailing_pct=_decimal_str(trail),
-                gain_protect_arm_r=_decimal_str(arm),
-                gain_protect_lock_floor_r=_decimal_str(lock),
-                fast_sell_trend_change_threshold=FastSell(
-                    ema_vwap_break_bars=int(quantile("ema_vwap_break_bars", 95)),
-                    adverse_cut_r=_decimal_str(quantile("adverse_cut_r", 95)),
-                    trigger_r=_decimal_str(quantile("fast_sell_trigger_r", 95)),
-                ),
-                outside_hours_max_spread_bps=_decimal_str(spread),
-                outside_hours_extended_hours=e.session != "RTH",
-            ),
+            calibration_metadata=meta,
         )
     )
+
+
+def calibrate_situations(events: Sequence[Event]) -> list[SituationPreset]:
+    """One row per tier, direction, session and NATR bucket, including what has no evidence."""
+    groups: dict[tuple[str, str, str, str], list[Event]] = defaultdict(list)
+    for e in events:
+        if e.quality_tier is not None:
+            natr_bucket = bucket(Decimal(str(e.natr_pit)))
+            groups[e.quality_tier, e.direction, e.session, natr_bucket].append(e)
+    seen = {session for _, _, session, _ in groups}
+    out = []
+    for tier in TIERS.values():
+        for direction in ("LONG", "SHORT"):
+            for session in SESSIONS:
+                for natr_bucket in ("LOW", "MEDIUM", "HIGH"):
+                    rows = groups.get((tier, direction, session, natr_bucket), [])
+                    fitted = (
+                        calibrate_metadata(
+                            rows, session=session, natr=_BUCKET_NATR[natr_bucket], tier=tier
+                        )
+                        if rows
+                        else None
+                    )
+                    out.append(
+                        SituationPreset(
+                            quality_tier=tier,
+                            direction=direction,
+                            session=session,
+                            natr_bucket=natr_bucket,
+                            samples=len(rows),
+                            status="CALIBRATED_SHADOW"
+                            if fitted
+                            else (MISSING if session in seen else "NOT_VALIDATED_NO_PREWALL_BARS"),
+                            calibration_metadata=fitted[0] if fitted else None,
+                        )
+                    )
+    return out
 
 
 def select_preset(
@@ -819,12 +1095,60 @@ def select_preset(
     return StageKwargs(preset=StagePreset.model_validate(payload))
 
 
+def _triggered(rows: Sequence[Event]) -> list[Event]:
+    return [e for e in rows if qualifies(e)]
+
+
+def _cohort(
+    key: tuple[Kind, Direction, Session, Tier], rows: Sequence[Event], n_trials_total: int
+) -> Cohort:
+    kind, direction, session, tier = key
+    by_symbol: dict[str, list[Event]] = defaultdict(list)
+    for e in rows:
+        by_symbol[e.symbol].append(e)
+    fits = empirical_bayes(
+        [(sum(e.hit_1r for e in part), len(part)) for part in by_symbol.values()]
+    )
+    prior = fits[0].model_copy(
+        update={"posterior_hit_rate": fits[0].alpha / (fits[0].alpha + fits[0].beta)}
+    )
+    taken = _triggered(rows)
+    # No L1 quote lake covers these decisions, so Gate 1 stays closed.
+    gates = [
+        falsification(taken, None, 1, n_trials_total=n_trials_total),
+        falsification(taken, None, 2, n_trials_total=n_trials_total),
+    ]
+    return Cohort(
+        kind=kind,
+        direction=direction,
+        session=session,
+        quality_tier=tier,
+        samples=len(rows),
+        symbols=len(by_symbol),
+        triggered=len(taken),
+        disarmed=sum(bool(e.disarmed) for e in rows),
+        candidate_mean_bps_2x=_mean([returns(e, 2) for e in rows]),
+        metrics=metrics(rows),
+        prior_hit_rate=prior,
+        falsification=gates,
+        leverage=calibrate_leverage(
+            tier=tier,
+            session=session,
+            triggered=len(taken),
+            mean_bps_2x=gates[1].mean_bps,
+            promoted=gates[0].promoted and gates[1].promoted,
+        ),
+    )
+
+
 def build(
     rows: Sequence[Mapping[str, Any]],
     *,
     source: Literal["TABLE2", "SYNTHETIC"],
     l1_feeds: Mapping[str, tuple[Any, Any]] | None = None,
+    n_trials_total: int = 1,
 ) -> tuple[Scorecard, Presets]:
+    """Score every decision per symbol slice and per pooled tier cell; calibrate presets."""
     seal(rows)
     events = sorted(
         (Event.model_validate(row) for row in rows),
@@ -834,11 +1158,14 @@ def build(
         raise ValueError("expected unique, nonempty decisions")
     groups: dict[tuple[str, Kind, Direction, Session, str], list[Event]] = defaultdict(list)
     preset_groups: dict[tuple[str, Direction, Session, str, str], list[Event]] = defaultdict(list)
+    cells: dict[tuple[Kind, Direction, Session, Tier], list[Event]] = defaultdict(list)
     for e in events:
         groups[e.symbol, e.event_kind, e.direction, e.session, e.liq_cohort].append(e)
         preset_groups[
             e.symbol, e.direction, e.session, e.liq_cohort, bucket(Decimal(str(e.natr_pit)))
         ].append(e)
+        if e.quality_tier is not None:
+            cells[e.event_kind, e.direction, e.session, e.quality_tier].append(e)
     cohort_keys: dict[
         tuple[Kind, Direction, Session, str], list[tuple[str, Kind, Direction, Session, str]]
     ] = defaultdict(list)
@@ -852,6 +1179,7 @@ def build(
     for key, part in sorted(groups.items()):
         sym, kind, direction, session, liq = key
         l1 = replay_l1(part, l1_feeds) if l1_feeds is not None else None
+        taken = _triggered(part)
         slices.append(
             Slice(
                 symbol=sym,
@@ -860,11 +1188,15 @@ def build(
                 session=session,
                 liq_cohort=liq,
                 samples=len(part),
+                triggered=len(taken),
                 metrics=metrics(part),
                 empirical_bayes=eb[key],
                 risk_monitoring=shadow(part),
                 l1=l1,
-                falsification=[falsification(part, l1, 1), falsification(part, l1, 2)],
+                falsification=[
+                    falsification(taken, l1, 1, n_trials_total=n_trials_total),
+                    falsification(taken, l1, 2, n_trials_total=n_trials_total),
+                ],
             )
         )
     return Scorecard(
@@ -872,9 +1204,13 @@ def build(
         nautilus_pilot=PilotContract.model_validate(
             {"installed_nautilus": version("nautilus_trader")}
         ),
+        n_trials_total=n_trials_total,
         slices=slices,
+        cohorts=[_cohort(key, part, n_trials_total) for key, part in sorted(cells.items())],
     ), Presets(
-        source=source, presets=[calibrate_preset(part) for _, part in sorted(preset_groups.items())]
+        source=source,
+        presets=[calibrate_preset(part) for _, part in sorted(preset_groups.items())],
+        situations=calibrate_situations(events),
     )
 
 
@@ -939,11 +1275,37 @@ SCHEMA_FILES: dict[str, tuple[type[Scorecard] | type[Presets], str]] = {
 }
 
 
+def canonical_schema(schema_version: str) -> dict[str, Any]:
+    """The published JSON Schema of a manifest: every property required, as serialized."""
+    model, file = SCHEMA_FILES[schema_version]
+    schema = model.model_json_schema(mode="serialization")
+
+    def require_all(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("type") == "object" and "properties" in node:
+                node["required"] = sorted(node["properties"])
+            for child in node.values():
+                require_all(child)
+        elif isinstance(node, list):
+            for child in node:
+                require_all(child)
+
+    require_all(schema)
+    return {
+        "$id": f"https://noesis.invalid/schemas/{file}",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        **schema,
+    }
+
+
 def _validate(data: dict[str, Any], schema_dir: Path) -> Scorecard | Presets:
-    model, file = SCHEMA_FILES[data["schema_version"]]
-    schema = json.loads((schema_dir / file).read_text())
-    Draft202012Validator.check_schema(schema)
-    Draft202012Validator(schema).validate(data)
+    """Strict model validation, after proving the published schema still matches the model."""
+    version_key = data["schema_version"]
+    model, file = SCHEMA_FILES[version_key]
+    if json.loads((schema_dir / file).read_text()) != canonical_schema(version_key):
+        raise ValueError(f"published schema {file} drifted from its model")
+    if any(key not in data for key in model.model_fields):
+        raise ValueError("manifest omits a required field")
     return model.model_validate(data)
 
 

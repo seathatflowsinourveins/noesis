@@ -1,5 +1,111 @@
 {
   "$defs": {
+    "Cohort": {
+      "additionalProperties": false,
+      "description": "Every decision of one kind, direction, session and quality tier, pooled over symbols.",
+      "properties": {
+        "candidate_mean_bps_2x": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Candidate Mean Bps 2X"
+        },
+        "direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "disarmed": {
+          "minimum": 0,
+          "title": "Disarmed",
+          "type": "integer"
+        },
+        "falsification": {
+          "items": {
+            "$ref": "#/$defs/Falsification"
+          },
+          "title": "Falsification",
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "IGNITION",
+            "REVERSAL",
+            "REENTRY"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "leverage": {
+          "$ref": "#/$defs/Leverage"
+        },
+        "metrics": {
+          "$ref": "#/$defs/Metrics"
+        },
+        "prior_hit_rate": {
+          "$ref": "#/$defs/EB"
+        },
+        "quality_tier": {
+          "enum": [
+            "TIER_1_MEGA_FLAGSHIP_LIQUID",
+            "TIER_2_MID_INSTITUTIONAL_LIQUID",
+            "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+          ],
+          "title": "Quality Tier",
+          "type": "string"
+        },
+        "samples": {
+          "minimum": 1,
+          "title": "Samples",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "symbols": {
+          "minimum": 1,
+          "title": "Symbols",
+          "type": "integer"
+        },
+        "triggered": {
+          "minimum": 0,
+          "title": "Triggered",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "candidate_mean_bps_2x",
+        "direction",
+        "disarmed",
+        "falsification",
+        "kind",
+        "leverage",
+        "metrics",
+        "prior_hit_rate",
+        "quality_tier",
+        "samples",
+        "session",
+        "symbols",
+        "triggered"
+      ],
+      "title": "Cohort",
+      "type": "object"
+    },
     "EB": {
       "additionalProperties": false,
       "properties": {
@@ -67,6 +173,17 @@
           "title": "Cpcv Min Samples",
           "type": "integer"
         },
+        "cpcv_oos_mean_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Cpcv Oos Mean Bps"
+        },
         "cpcv_oos_paths": {
           "title": "Cpcv Oos Paths",
           "type": "integer"
@@ -75,8 +192,46 @@
           "title": "Cpcv Splits",
           "type": "integer"
         },
+        "dsr": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Dsr"
+        },
         "gates": {
           "$ref": "#/$defs/Gates"
+        },
+        "hac_t": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Hac T"
+        },
+        "mean_bps": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mean Bps"
+        },
+        "n_trades": {
+          "minimum": 0,
+          "title": "N Trades",
+          "type": "integer"
         },
         "n_trials_total": {
           "minimum": 1,
@@ -91,17 +246,39 @@
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Round Trip Cost Bps",
           "type": "string"
+        },
+        "spa_p": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Spa P"
+        },
+        "verdict": {
+          "title": "Verdict",
+          "type": "string"
         }
       },
       "required": [
         "cost_mult",
         "cpcv_min_samples",
+        "cpcv_oos_mean_bps",
         "cpcv_oos_paths",
         "cpcv_splits",
+        "dsr",
         "gates",
+        "hac_t",
+        "mean_bps",
+        "n_trades",
         "n_trials_total",
         "promoted",
-        "round_trip_cost_bps"
+        "round_trip_cost_bps",
+        "spa_p",
+        "verdict"
       ],
       "title": "Falsification",
       "type": "object"
@@ -197,6 +374,46 @@
         "side"
       ],
       "title": "L1",
+      "type": "object"
+    },
+    "Leverage": {
+      "additionalProperties": false,
+      "description": "Notional multiple a tier cell has earned on FIT evidence. Never above `ceiling`.",
+      "properties": {
+        "basis": {
+          "enum": [
+            "SIX_GATE_PROMOTED",
+            "UNPROVEN_SCARCE_DERATE",
+            "SCARCE_EVENTS",
+            "NO_POSITIVE_EDGE_AFTER_2X_COST"
+          ],
+          "title": "Basis",
+          "type": "string"
+        },
+        "calibrated_multiple": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Calibrated Multiple",
+          "type": "string"
+        },
+        "ceiling": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Ceiling",
+          "type": "string"
+        },
+        "credibility_weight": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Credibility Weight",
+          "type": "number"
+        }
+      },
+      "required": [
+        "basis",
+        "calibrated_multiple",
+        "ceiling",
+        "credibility_weight"
+      ],
+      "title": "Leverage",
       "type": "object"
     },
     "Metrics": {
@@ -568,6 +785,11 @@
         "symbol": {
           "title": "Symbol",
           "type": "string"
+        },
+        "triggered": {
+          "minimum": 0,
+          "title": "Triggered",
+          "type": "integer"
         }
       },
       "required": [
@@ -581,7 +803,8 @@
         "risk_monitoring",
         "samples",
         "session",
-        "symbol"
+        "symbol",
+        "triggered"
       ],
       "title": "Slice",
       "type": "object"
@@ -597,6 +820,13 @@
       "title": "Broker Calls",
       "type": "integer"
     },
+    "cohorts": {
+      "items": {
+        "$ref": "#/$defs/Cohort"
+      },
+      "title": "Cohorts",
+      "type": "array"
+    },
     "fit_cutoff_ns": {
       "const": 1790899200000000000,
       "default": 1790899200000000000,
@@ -607,6 +837,11 @@
       "const": 0,
       "default": 0,
       "title": "Holdout Outcome Reads",
+      "type": "integer"
+    },
+    "n_trials_total": {
+      "minimum": 1,
+      "title": "N Trials Total",
       "type": "integer"
     },
     "nautilus_pilot": {
@@ -654,8 +889,10 @@
   },
   "required": [
     "broker_calls",
+    "cohorts",
     "fit_cutoff_ns",
     "holdout_outcome_reads",
+    "n_trials_total",
     "nautilus_pilot",
     "promotion_eligible",
     "schema_version",

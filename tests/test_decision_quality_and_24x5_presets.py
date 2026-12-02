@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -75,16 +77,25 @@ def test_metrics_direction_and_native_backbone(manifests: tuple[dq.Scorecard, dq
         assert m.adverse_cut_savings_bps == pytest.approx(4 / 3)
         assert m.fast_sell_precision == pytest.approx(1 / 3)
         assert m.fast_sell_recall == pytest.approx(1 / 4)
-        assert m.disarm_precision == pytest.approx(0.6)
+        assert m.disarm_precision == pytest.approx(0.4)
         assert m.stop_first_rate == pytest.approx(1 / 3)
         assert s.risk_monitoring.mode == "SHADOW_ONLY"
         assert s.risk_monitoring.threshold is not None
         assert s.risk_monitoring.reference_ucb is not None
         assert s.risk_monitoring.online_lcb is not None
         assert s.risk_monitoring.harmful_shift_detected is False
+        assert s.triggered == s.samples == 48
         for f in s.falsification:
             assert (f.cpcv_splits, f.cpcv_oos_paths, f.cpcv_min_samples) == (56, 21, 48)
             assert not f.promoted and not f.gates.hftbacktest_l1_markout
+            assert f.round_trip_cost_bps == str(Decimal("13.74") * f.cost_mult)
+    assert len(score.cohorts) == 8 and score.n_trials_total == 1
+    for cell in score.cohorts:
+        assert (cell.samples, cell.triggered, cell.symbols) == (48, 48, 1)
+        assert cell.disarmed == 10 and cell.metrics.status == "CALIBRATED"
+        assert Decimal(cell.leverage.calibrated_multiple) <= Decimal(cell.leverage.ceiling)
+        # One predeclared rule has no PBO estimate and no L1 replay: nothing is promoted.
+        assert cell.leverage.basis != "SIX_GATE_PROMOTED"
     assert {s.direction for s in score.slices if s.kind == "REVERSAL"} == {"LONG", "SHORT"}
     assert {s.direction for s in score.slices if s.kind == "REENTRY"} == {"LONG", "SHORT"}
     assert all(
@@ -98,14 +109,31 @@ def test_weak_or_late_features_cannot_trigger() -> None:
     assert dq.qualifies(dq.Event.model_validate(first)) is True
     for patch in (
         {"mtf_1h": "SHORT"},
+        {"mtf_1d": "SHORT"},
+        {"mtf_5m": None},
         {"trf_session": "2026-09-28"},
         {"volume_buildup_ratio": 1.99},
     ):
         assert dq.qualifies(dq.Event.model_validate(first | patch)) is False
+    assert dq.qualifies(dq.Event.model_validate(first | {"feature_asof_ns": None})) is None
     for row in rest:
         if row["event_kind"] in {"REVERSAL", "REENTRY"}:
-            assert dq.qualifies(dq.Event.model_validate(row | {"brk_idx": 12})) is False
+            assert dq.qualifies(dq.Event.model_validate(row)) is True
+            # Both wait out the cooldown after the prior exit.
             assert dq.qualifies(dq.Event.model_validate(row | {"cooldown_bars": 3})) is False
+            assert dq.qualifies(dq.Event.model_validate(row | {"prior_exit_ns": None})) is False
+        if row["event_kind"] == "REVERSAL":
+            for patch in (
+                {"brk_idx": 12},
+                {"brk_idx": 3},
+                {"bar_vol_ratio": 3.49},
+                {"wick_fraction": 0.34},
+                {"extension_natr": 1.99},
+            ):
+                assert dq.qualifies(dq.Event.model_validate(row | patch)) is False
+        if row["event_kind"] == "REENTRY":
+            against = "SHORT" if row["direction"] == "LONG" else "LONG"
+            assert dq.qualifies(dq.Event.model_validate(row | {"mtf_15m": against})) is False
 
 
 def test_empirical_bayes() -> None:
@@ -171,20 +199,31 @@ def test_real_stage_contract_and_selector(manifests: tuple[dq.Scorecard, dq.Pres
         assert meta.outside_hours_extended_hours == (p.session != "RTH")
         assert "min_trailing_pct" not in top.preset.model_dump()
         assert meta.min_trailing_pct == "0.0070"
+        assert (meta.winners, meta.spread_evidence) == (48, "FIT_L1")
         real = presets.model_copy(update={"source": "TABLE2"})
-        keys = dict(
-            symbol=p.symbol,
-            direction=p.direction,
-            session=p.session,
-            liq_cohort=p.liq_cohort,
-            natr_pit="0.02",
-            spread_bps="5",
-            asof_ns=dq.FIT_NS,
-        )
-        assert dq.select_preset(real, **keys) is not None
-        assert dq.select_preset(presets, **keys) is None
-        assert dq.select_preset(real, **(keys | {"spread_bps": "100"})) is None
-        assert dq.select_preset(real, **(keys | {"asof_ns": p.last_evidence_ns - 1})) is None
+
+        def pick(
+            manifest: dq.Presets,
+            p: dq.Preset = p,
+            *,
+            spread_bps: str = "5",
+            asof_ns: int = dq.FIT_NS,
+        ) -> dq.StageKwargs | None:
+            return dq.select_preset(
+                manifest,
+                symbol=p.symbol,
+                direction=p.direction,
+                session=p.session,
+                liq_cohort=p.liq_cohort,
+                natr_pit="0.02",
+                spread_bps=spread_bps,
+                asof_ns=asof_ns,
+            )
+
+        assert pick(real) is not None
+        assert pick(presets) is None
+        assert pick(real, spread_bps="100") is None
+        assert pick(real, asof_ns=p.last_evidence_ns - 1) is None
         with pytest.raises(ValidationError):
             dq.Preset.model_validate(
                 p.model_dump()
@@ -235,6 +274,9 @@ def test_manifest_schema_and_tamper(
         assert list(validator.iter_errors(payload)) == []
         assert not validator.is_valid(payload | {"extra": 1})
         assert not validator.is_valid({k: v for k, v in payload.items() if k != "window"})
+        assert json.loads((SCHEMAS / schema_file).read_text()) == dq.canonical_schema(
+            m.schema_version
+        )
         path = tmp_path / schema_file
         digest = dq.publish(path, m, schema_dir=SCHEMAS)
         assert len(digest) == 64 and path.stat().st_mode & 0o777 == 0o600
@@ -246,20 +288,68 @@ def test_manifest_schema_and_tamper(
         path.write_text("{}")
         with pytest.raises(ValueError, match="SHA-256"):
             dq.verify(path, schema_dir=SCHEMAS, expected_schema=m.schema_version)
+        stale = tmp_path / "stale-schemas"
+        stale.mkdir(exist_ok=True)
+        published = json.loads((SCHEMAS / schema_file).read_text())
+        (stale / schema_file).write_text(json.dumps(published | {"title": "Stale"}))
+        with pytest.raises(ValueError, match="drifted from its model"):
+            dq.publish(tmp_path / f"drift-{schema_file}", m, schema_dir=stale)
 
 
 def test_cli_synthetic_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "scanner"))
     dest = tmp_path / "output"
     script = SCHEMAS.parent / "scripts/build_decision_quality_and_24x5_preset_manifest.py"
+    evidence = dest / "evidence.json"
+    # The script must import this checkout, not whatever the interpreter has installed.
+    env = {**os.environ, "PYTHONPATH": str(SCHEMAS.parent / "src"), "TIER0_DUCKDB_THREADS": "1"}
     result = subprocess.run(
-        [sys.executable, str(script), "--synthetic-smoke", "--output-dir", str(dest)],
+        [
+            sys.executable,
+            str(script),
+            "--synthetic-smoke",
+            "--output-dir",
+            str(dest),
+            "--evidence-json",
+            str(evidence),
+        ],
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
     assert result.stdout.count("schema errors=0") == 2
     assert "holdout outcome reads=0 broker calls=0" in result.stdout
+    summary = json.loads(evidence.read_text())
+    assert summary["source"] == "SYNTHETIC" and summary["promotion_eligible"] is False
+    assert len(summary["cohorts"]) == 8 and summary["decisions"] == 8 * 48
+    assert summary["sessions_without_prewall_bars"] == []
+    outside = subprocess.run(
+        [sys.executable, str(script), "--synthetic-smoke", "--output-dir", str(dest)],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**env, "PYTHONPATH": str(tmp_path)},
+    )
+    if outside.returncode:
+        assert "ModuleNotFoundError" in outside.stderr or "set PYTHONPATH=src" in outside.stderr
+
+
+def test_engine_cost_and_bucket_parity() -> None:
+    from tier0_sota.engine import TCA_CALIBRATED_COST_BPS_1X, select_pooled_trailing_schedule
+
+    assert Decimal("2") * TCA_CALIBRATED_COST_BPS_1X == dq.COST_BPS == Decimal("13.74")
+    for natr, name in (
+        ("0.015", "LOW"),
+        ("0.0151", "MEDIUM"),
+        ("0.03", "MEDIUM"),
+        ("0.031", "HIGH"),
+    ):
+        assert dq.bucket(Decimal(natr)) == name
+        assert (
+            select_pooled_trailing_schedule(dq._BUCKET_NATR[name])[0]
+            == (select_pooled_trailing_schedule(Decimal(natr))[0])
+        )
 
 
 def test_mlflow_explicit_local_only(tmp_path: Path) -> None:

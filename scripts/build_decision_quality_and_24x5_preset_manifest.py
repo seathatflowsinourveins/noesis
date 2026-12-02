@@ -4,18 +4,22 @@
 Optional enrichment columns use Event's names and strict types. Plain Table-2
 exports are supported without imputing any absent outcomes. Use a dedicated
 /tmp output directory; neither the scanner nor the broker is contacted.
+`--evidence-json` also writes the compact per-tier evidence that is kept in the repository.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
-from datetime import date, datetime
+from collections import Counter
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
+import tier0_sota
 from tier0_sota.decision_quality_calibration import (
     FIT_DAY,
     FIT_NS,
@@ -23,14 +27,17 @@ from tier0_sota.decision_quality_calibration import (
     NY,
     WALL,
     Event,
+    Presets,
+    Scorecard,
     build,
     publish,
     verify,
 )
 
-SCHEMAS = Path(__file__).resolve().parents[1] / "schemas"
+REPO = Path(__file__).resolve().parents[1]
+SCHEMAS = REPO / "schemas"
 BATCH = 4096
-MAX_ROWS = 100_000
+MAX_ROWS = 250_000
 CLOCKS = (
     "signal_bar_close_ns",
     "label_end_ns",
@@ -160,6 +167,7 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
                         direction=direction,
                         session=session,
                         liq_cohort="SYNTHETIC",
+                        quality_tier="TIER_2_MID_INSTITUTIONAL_LIQUID",
                         signal_bar_close_ns=ts,
                         label_end_ns=ts + 3 * MINUTE,
                         entry_price=100.0,
@@ -175,6 +183,9 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
                         mtf_5m=direction,
                         mtf_15m=direction,
                         mtf_1h=direction,
+                        mtf_1d=direction,
+                        bar_vol_ratio=4.0,
+                        decisive_score=60.0 if i % 5 == 0 else 80.0,
                         delayed_entry_ns=ts + 2 * MINUTE,
                         delayed_entry_price=100 + sign * (0.15 + (i % 7) * 0.015),
                         exit_price=100 + sign * (0.45 if i % 3 else -0.25),
@@ -207,13 +218,48 @@ def synthetic_events(samples: int = 48) -> list[dict[str, Any]]:
     return rows
 
 
+def evidence(score: Scorecard, presets: Presets, receipt: dict[str, Any] | None) -> dict[str, Any]:
+    """Per-tier cells and situation presets; the per-symbol detail stays in the manifests."""
+    calibrated = [p for p in presets.presets if p.status == "CALIBRATED_SHADOW"]
+    return dict(
+        schema_version="tier0.prewall-early-entry-evidence.v1",
+        generated_utc=datetime.now(UTC).isoformat(timespec="seconds"),
+        source=score.source,
+        window=score.window,
+        fit_cutoff_ns=score.fit_cutoff_ns,
+        wall_date=score.wall_date,
+        holdout_outcome_reads=score.holdout_outcome_reads,
+        broker_calls=score.broker_calls,
+        promotion_eligible=score.promotion_eligible,
+        n_trials_total=score.n_trials_total,
+        receipt=receipt,
+        decisions=sum(s.samples for s in score.slices),
+        symbol_slices=len(score.slices),
+        symbol_slices_by_status=dict(Counter(s.metrics.status for s in score.slices)),
+        symbol_presets=len(presets.presets),
+        symbol_presets_calibrated=len(calibrated),
+        situations_by_status=dict(Counter(s.status for s in presets.situations)),
+        cohorts=[c.model_dump(mode="json") for c in score.cohorts],
+        situations=[s.model_dump(mode="json") for s in presets.situations if s.samples],
+        sessions_without_prewall_bars=sorted(
+            {s.session for s in presets.situations if s.status == "NOT_VALIDATED_NO_PREWALL_BARS"}
+        ),
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--synthetic-smoke", action="store_true")
     inputs.add_argument("--events-parquet", type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--n-trials-total", type=int, default=1)
+    parser.add_argument("--receipt-json", type=Path)
+    parser.add_argument("--evidence-json", type=Path)
     args = parser.parse_args()
+    source = Path(tier0_sota.__file__).resolve()
+    if not source.is_relative_to(REPO):
+        parser.error(f"tier0_sota resolves to {source}, outside {REPO}; set PYTHONPATH=src")
     if os.environ.get("TIER0_DUCKDB_THREADS", "1") != "1":
         parser.error("TIER0_DUCKDB_THREADS must be 1")
     dest = args.output_dir.resolve()
@@ -232,6 +278,7 @@ def main() -> int:
     manifests = build(
         synthetic_events() if args.synthetic_smoke else read_events(args.events_parquet),
         source="SYNTHETIC" if args.synthetic_smoke else "TABLE2",
+        n_trials_total=args.n_trials_total,
     )
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name, manifest in zip(
@@ -244,6 +291,11 @@ def main() -> int:
         if verify(path, schema_dir=SCHEMAS, expected_schema=manifest.schema_version) != manifest:
             raise ValueError("manifest readback does not match source")
         print(f"{name}: schema errors=0 SHA-256={digest}")
+    if args.evidence_json is not None:
+        receipt = json.loads(args.receipt_json.read_text()) if args.receipt_json else None
+        summary = evidence(manifests[0], manifests[1], receipt)
+        args.evidence_json.write_text(json.dumps(summary, indent=1, sort_keys=True) + "\n")
+        print(f"evidence: {args.evidence_json}")
     print(f"FIT cutoff={FIT_NS} holdout outcome reads=0 broker calls=0")
     return 0
 

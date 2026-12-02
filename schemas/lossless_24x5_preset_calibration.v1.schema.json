@@ -16,6 +16,11 @@
           "title": "Gain Protect Lock Floor R",
           "type": "string"
         },
+        "min_trailing_evidence_q95": {
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "title": "Min Trailing Evidence Q95",
+          "type": "string"
+        },
         "min_trailing_pct": {
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Min Trailing Pct",
@@ -29,15 +34,31 @@
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
           "title": "Outside Hours Max Spread Bps",
           "type": "string"
+        },
+        "spread_evidence": {
+          "enum": [
+            "FIT_L1",
+            "NONE_TIER_OR_COLLAR_CEILING"
+          ],
+          "title": "Spread Evidence",
+          "type": "string"
+        },
+        "winners": {
+          "minimum": 8,
+          "title": "Winners",
+          "type": "integer"
         }
       },
       "required": [
         "fast_sell_trend_change_threshold",
         "gain_protect_arm_r",
         "gain_protect_lock_floor_r",
+        "min_trailing_evidence_q95",
         "min_trailing_pct",
         "outside_hours_extended_hours",
-        "outside_hours_max_spread_bps"
+        "outside_hours_max_spread_bps",
+        "spread_evidence",
+        "winners"
       ],
       "title": "CalibrationMetadata",
       "type": "object"
@@ -166,6 +187,90 @@
         "symbol"
       ],
       "title": "Preset",
+      "type": "object"
+    },
+    "SituationPreset": {
+      "additionalProperties": false,
+      "description": "Exit parameters of one market situation, pooled over the symbols of a quality tier.",
+      "properties": {
+        "calibration_metadata": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CalibrationMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "direction": {
+          "enum": [
+            "LONG",
+            "SHORT"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "natr_bucket": {
+          "enum": [
+            "LOW",
+            "MEDIUM",
+            "HIGH"
+          ],
+          "title": "Natr Bucket",
+          "type": "string"
+        },
+        "promotion_eligible": {
+          "const": false,
+          "default": false,
+          "title": "Promotion Eligible",
+          "type": "boolean"
+        },
+        "quality_tier": {
+          "enum": [
+            "TIER_1_MEGA_FLAGSHIP_LIQUID",
+            "TIER_2_MID_INSTITUTIONAL_LIQUID",
+            "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+          ],
+          "title": "Quality Tier",
+          "type": "string"
+        },
+        "samples": {
+          "minimum": 0,
+          "title": "Samples",
+          "type": "integer"
+        },
+        "session": {
+          "enum": [
+            "PRE_MARKET",
+            "RTH",
+            "AFTER_HOURS",
+            "OVERNIGHT"
+          ],
+          "title": "Session",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "CALIBRATED_SHADOW",
+            "UNCALIBRATED_MISSING_ENRICHED_EVIDENCE",
+            "NOT_VALIDATED_NO_PREWALL_BARS"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "calibration_metadata",
+        "direction",
+        "natr_bucket",
+        "promotion_eligible",
+        "quality_tier",
+        "samples",
+        "session",
+        "status"
+      ],
+      "title": "SituationPreset",
       "type": "object"
     },
     "StageKwargs": {
@@ -318,6 +423,13 @@
       "title": "Schema Version",
       "type": "string"
     },
+    "situations": {
+      "items": {
+        "$ref": "#/$defs/SituationPreset"
+      },
+      "title": "Situations",
+      "type": "array"
+    },
     "source": {
       "enum": [
         "TABLE2",
@@ -346,6 +458,7 @@
     "presets",
     "promotion_eligible",
     "schema_version",
+    "situations",
     "source",
     "wall_date",
     "window"
