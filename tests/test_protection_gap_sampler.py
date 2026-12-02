@@ -387,6 +387,17 @@ def _build_happy_handover_samples(
             session=sess,
             entry_hold=hold,
             data_stale_symbols=stale_syms,
+            active_positions=[
+                {
+                    "account": "ALPACA_LIVE1",
+                    "symbol": "NVDA",
+                    "side": "LONG",
+                    "client_order_id": cid,
+                    "qty": 1.0,
+                }
+            ]
+            if cid
+            else [],
         )
         samples.append(_make_sample(step, offset_secs=t, coverage=cov, status=st))
         step += 1
@@ -1112,7 +1123,15 @@ def test_c3a_brief_positive_unprotected_breach_and_unsampled_unknown_intervals()
                     generated_at=ts,
                     session="OVERNIGHT",
                     entry_hold=hold,
-                    active_positions=[{"account": "ALPACA_LIVE1", "symbol": "NVDA", "qty": 2.0}],
+                    active_positions=[
+                        {
+                            "account": "ALPACA_LIVE1",
+                            "symbol": "NVDA",
+                            "side": "LONG",
+                            "client_order_id": "noesis-scanner-nvda-001",
+                            "qty": 2.0,
+                        }
+                    ],
                 ),
             )
         )
@@ -1209,7 +1228,15 @@ def test_fable_item218_caveats_empty_book_c4_guard_and_c1a_pre_handover() -> Non
             status=_make_status(
                 generated_at=_OVERNIGHT_TS + timedelta(seconds=i * 2.5),
                 session="OVERNIGHT",
-                active_positions=[{"account": "ALPACA_LIVE1", "symbol": "NVDA", "qty": 0.0}],
+                active_positions=[
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "client_order_id": "noesis-scanner-nvda-001",
+                        "qty": 0.0,
+                    }
+                ],
             ),
         )
         for i in range(3)
@@ -1907,6 +1934,7 @@ def _build_zero_gap_handover_timeline(
                 {
                     "account": "ALPACA_LIVE1",
                     "symbol": "NVDA",
+                    "side": "LONG",
                     "qty": 1.0,
                     "client_order_id": "noesis-scanner-nvda-001",
                 }
@@ -2527,3 +2555,444 @@ def test_wave5_item10_duckdb_combined_fingerprint_live_writer_wal_and_missing_co
     assert r_missing["checks"]["C7"]["status"] == "UNVERIFIED"
     assert "DUCKDB_SNAPSHOT_COPY_UNVERIFIED" in r_missing["checks"]["C7"]["reasons"]
     assert r_missing["origin_sources"]["duckdb"][0]["status"] == "UNVERIFIED"
+
+
+# =============================================================================
+# NOESIS-ALPACA-AUDIT Wave 6 Residual C2 / C4-C7 Adversarial Regression Suite
+# =============================================================================
+
+
+def test_wave6_c2_missing_or_non_list_share_protection_table_fails_closed() -> None:
+    from tier0_sota.live import protection_gap_sampler as sampler_mod
+
+    # 1. _compact_coverage_doc MUST NOT normalize missing or non-list share_protection_table to []
+    base_cov = _make_coverage(generated_at=_OVERNIGHT_TS, session="OVERNIGHT", rows=[])
+    cov_missing = dict(base_cov)
+    cov_missing.pop("share_protection_table")
+    compact_missing = sampler_mod._compact_coverage_doc(cov_missing)
+    assert "share_protection_table" not in compact_missing
+
+    for bad_value in (None, {"rows": []}, "bad-table", 42):
+        cov_bad = dict(base_cov)
+        cov_bad["share_protection_table"] = bad_value
+        compact_bad = sampler_mod._compact_coverage_doc(cov_bad)
+        assert "share_protection_table" in compact_bad
+        assert compact_bad["share_protection_table"] == bad_value
+
+    # 2. Missing share_protection_table fails closed C2 (NEVER NOT_EXERCISED / empty-book PASS!)
+    missing_samples = _build_zero_gap_handover_timeline()
+    missing_samples[2]["coverage"].pop("share_protection_table")
+    r_missing, _ = evaluate_samples(missing_samples, interval_sec=5.0)
+    assert r_missing["checks"]["C2"]["status"] == "FAIL"
+    assert "MISSING_SHARE_PROTECTION_TABLE" in r_missing["checks"]["C2"]["reasons"]
+    assert r_missing["certification_verdict"] == "FAIL"
+    assert r_missing["handover_2000_verdict"] == "FAIL"
+
+    # 3. Non-list share_protection_table (None / dict / str) fails closed C2 with explicit reason
+    for bad_value in (None, {"account": "ALPACA_LIVE1"}, "[]"):
+        bad_samples = _build_zero_gap_handover_timeline()
+        bad_samples[2]["coverage"]["share_protection_table"] = bad_value
+        r_bad, _ = evaluate_samples(bad_samples, interval_sec=5.0)
+        assert r_bad["checks"]["C2"]["status"] == "FAIL"
+        assert "INVALID_SHARE_PROTECTION_TABLE_TYPE" in r_bad["checks"]["C2"]["reasons"]
+        assert r_bad["certification_verdict"] == "FAIL"
+        assert r_bad["handover_2000_verdict"] == "FAIL"
+
+
+def test_wave6_c4_strict_4tuple_join_rejects_mismatched_dup_missing_and_stale() -> None:
+    def _single_c4_case(
+        active_positions: list[dict[str, Any]],
+        *,
+        status_offset_secs: float = 0.0,
+    ) -> dict[str, Any]:
+        samples = [
+            _make_sample(
+                i,
+                offset_secs=float(i * 5),
+                base_ts=_OVERNIGHT_TS,
+                coverage=_make_coverage(
+                    generated_at=_OVERNIGHT_TS + timedelta(seconds=i * 5),
+                    session="OVERNIGHT",
+                    rows=[
+                        _make_row(
+                            account="ALPACA_LIVE1",
+                            symbol="NVDA",
+                            side="LONG",
+                            whole_shares=2,
+                            resting_stop_shares=2,
+                            synthetically_supervised_shares=2,
+                            guard_client_order_id="ticket-live-1",
+                        )
+                    ],
+                ),
+                status=_make_status(
+                    generated_at=_OVERNIGHT_TS + timedelta(seconds=i * 5 + status_offset_secs),
+                    session="OVERNIGHT",
+                    active_positions=active_positions,
+                ),
+            )
+            for i in range(3)
+        ]
+        receipt, _ = evaluate_samples(samples, interval_sec=5.0)
+        return receipt
+
+    # 1. Exact 4-tuple (account, symbol, side, client_order_id) with matching qty -> PASS
+    r_ok = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "ticket-live-1",
+                "qty": 2.0,
+            }
+        ]
+    )
+    assert r_ok["checks"]["C4"]["status"] == "PASS"
+    assert r_ok["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is True
+    assert r_ok["checks"]["C4"]["details"]["guard_identity_unverified"] == []
+
+    # 2. Wrong account + opposite side + different ticket MUST NOT reconcile -> UNVERIFIED
+    r_wrong_acct = _single_c4_case(
+        [
+            {
+                "account": "OTHER_ACCOUNT",
+                "symbol": "NVDA",
+                "side": "SHORT",
+                "client_order_id": "different-ticket",
+                "qty": 2.0,
+            }
+        ]
+    )
+    assert r_wrong_acct["checks"]["C4"]["status"] == "UNVERIFIED"
+    assert "C4_GUARD_IDENTITY_OR_QTY_UNVERIFIED" in r_wrong_acct["checks"]["C4"]["reasons"]
+    assert r_wrong_acct["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+
+    # 3. Same account/symbol/side with different client_order_id (old ticket) -> UNVERIFIED
+    r_old_cid = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "old-ticket",
+                "qty": 2.0,
+            }
+        ]
+    )
+    assert r_old_cid["checks"]["C4"]["status"] == "UNVERIFIED"
+    assert r_old_cid["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+
+    # 4. Same account/symbol/ticket with opposite side -> UNVERIFIED
+    r_opp_side = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "SHORT",
+                "client_order_id": "ticket-live-1",
+                "qty": 2.0,
+            }
+        ]
+    )
+    assert r_opp_side["checks"]["C4"]["status"] == "UNVERIFIED"
+    assert r_opp_side["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+
+    # 5. Duplicate matching 4-tuple rows -> UNVERIFIED (ambiguous identity)
+    r_dup = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "ticket-live-1",
+                "qty": 2.0,
+            },
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "ticket-live-1",
+                "qty": 2.0,
+            },
+        ]
+    )
+    assert r_dup["checks"]["C4"]["status"] == "UNVERIFIED"
+    assert r_dup["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+    assert any(
+        ev["reason"] == "duplicate_guard_identity"
+        for ev in r_dup["checks"]["C4"]["details"]["guard_identity_unverified"]
+    )
+
+    # 6. Exact 4-tuple with qty=None -> UNVERIFIED (missing qty cannot reconcile)
+    r_none_qty = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "ticket-live-1",
+                "qty": None,
+            }
+        ]
+    )
+    assert r_none_qty["checks"]["C4"]["status"] == "UNVERIFIED"
+    assert r_none_qty["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+
+    # 7. Exact 4-tuple with stale status timestamp (-120s) -> UNVERIFIED
+    r_stale = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "ticket-live-1",
+                "qty": 2.0,
+            }
+        ],
+        status_offset_secs=-120.0,
+    )
+    assert r_stale["checks"]["C4"]["status"] == "UNVERIFIED"
+    assert r_stale["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+
+    # 8. Exact 4-tuple with qty=0.0 (unfilled parent) -> FAIL
+    r_unfilled = _single_c4_case(
+        [
+            {
+                "account": "ALPACA_LIVE1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "client_order_id": "ticket-live-1",
+                "qty": 0.0,
+            }
+        ]
+    )
+    assert r_unfilled["checks"]["C4"]["status"] == "FAIL"
+    assert "C4_GUARD_QTY_MISMATCH_OR_UNFILLED_PARENT" in r_unfilled["checks"]["C4"]["reasons"]
+    assert r_unfilled["checks"]["C4"]["details"]["guard_parent_fill_reconciled"] is False
+
+
+def test_wave6_c5_emits_both_stop_replaces_and_stop_reprices_with_separate_baselines() -> None:
+    samples = _build_zero_gap_handover_timeline()
+    replaces_seq = [10, 10, 11, 12, 12]
+    reprices_seq = [3, 3, 3, 4, 4]
+    for idx, s in enumerate(samples):
+        s["status"]["account_counters"] = {
+            "ALPACA_LIVE1": {
+                "stop_replaces": replaces_seq[idx],
+                "stop_reprices": reprices_seq[idx],
+                "stop_attaches": 1,
+                "stop_resizes": 0,
+            }
+        }
+    receipt, _ = evaluate_samples(samples, interval_sec=5.0)
+    c5 = receipt["checks"]["C5"]["details"]
+    assert c5["stop_counter_baselines"]["ALPACA_LIVE1"]["stop_replaces"] == 10
+    assert c5["stop_counter_baselines"]["ALPACA_LIVE1"]["stop_reprices"] == 3
+    assert c5["stop_counter_finals"]["ALPACA_LIVE1"]["stop_replaces"] == 12
+    assert c5["stop_counter_finals"]["ALPACA_LIVE1"]["stop_reprices"] == 4
+    assert c5["stop_counter_deltas"]["ALPACA_LIVE1"]["stop_replaces"] == 2
+    assert c5["stop_counter_deltas"]["ALPACA_LIVE1"]["stop_reprices"] == 1
+    assert c5["stop_counter_deltas"]["ALPACA_LIVE1"]["stop_attaches"] == 0
+
+
+def test_wave6_c6_newer_coverage_hold_overrides_older_status_and_unknown_continuity() -> None:
+    # 1. Status is 1s OLDER and says held=False; coverage is NEWER and asserts held=True.
+    # Newer coverage observation MUST win -> C6 FAIL, final_entry_hold_held=True, conflict logged.
+    cov_newer = _build_zero_gap_handover_timeline()
+    last = cov_newer[-1]
+    t_last = _BASE_TS + timedelta(seconds=20)
+    last["status"]["generated_at_utc"] = (t_last - timedelta(seconds=1)).isoformat()
+    last["status"]["entry_hold"] = {
+        "held": False,
+        "cause": None,
+        "since_utc": None,
+        "positions": [],
+        "holds_total": 1,
+    }
+    last["coverage"]["generated_at_utc"] = t_last.isoformat()
+    last["coverage"]["entry_hold"] = {
+        "held": True,
+        "cause": "PROTECTION_GAP",
+        "since_utc": t_last.isoformat(),
+        "positions": ["ALPACA_LIVE1:NVDA"],
+        "holds_total": 1,
+    }
+    last["coverage"]["entry_hold_positions"] = ["ALPACA_LIVE1:NVDA"]
+
+    r_cov_newer, _ = evaluate_samples(cov_newer, interval_sec=5.0)
+    c6_cov = r_cov_newer["checks"]["C6"]
+    assert c6_cov["status"] == "FAIL"
+    assert "PERSISTENT_ENTRY_HOLD_NOT_CLEARED" in c6_cov["reasons"]
+    assert c6_cov["details"]["final_entry_hold_held"] is True
+    assert c6_cov["details"]["final_entry_hold_source"] == "coverage_newer"
+    assert len(c6_cov["details"]["entry_hold_conflicts"]) == 1
+    assert (
+        c6_cov["details"]["entry_hold_conflicts"][0]["selected_authoritative_source"]
+        == "coverage_newer"
+    )
+    assert c6_cov["details"]["entry_hold_conflicts"][0]["coverage_held"] is True
+    assert c6_cov["details"]["entry_hold_conflicts"][0]["status_held"] is False
+    # No process_epoch emitted -> explicitly record "unknown" (never silently claim continuity)
+    assert c6_cov["details"]["process_continuity"] == "unknown"
+
+    # 2. Status is 1s NEWER and says held=False while older coverage says held=True -> status wins
+    st_newer = _build_zero_gap_handover_timeline()
+    last2 = st_newer[-1]
+    last2["coverage"]["generated_at_utc"] = (t_last - timedelta(seconds=1)).isoformat()
+    last2["coverage"]["entry_hold"] = {
+        "held": True,
+        "cause": "PROTECTION_GAP",
+        "since_utc": (t_last - timedelta(seconds=1)).isoformat(),
+        "positions": ["ALPACA_LIVE1:NVDA"],
+        "holds_total": 1,
+    }
+    last2["status"]["generated_at_utc"] = t_last.isoformat()
+    last2["status"]["entry_hold"] = {
+        "held": False,
+        "cause": None,
+        "since_utc": None,
+        "positions": [],
+        "holds_total": 1,
+    }
+    r_st_newer, _ = evaluate_samples(st_newer, interval_sec=5.0)
+    c6_st = r_st_newer["checks"]["C6"]
+    assert c6_st["details"]["final_entry_hold_held"] is False
+    assert c6_st["details"]["final_entry_hold_source"] == "status_newer"
+    assert len(c6_st["details"]["entry_hold_conflicts"]) == 1
+    assert (
+        c6_st["details"]["entry_hold_conflicts"][0]["selected_authoritative_source"]
+        == "status_newer"
+    )
+
+
+def test_wave6_c7_earlier_lifecycle_wire_cannot_clear_trigger_and_polling_bound_not_zero_latency(
+    tmp_path: Path,
+) -> None:
+    # 1. Earlier lifecycle working exit at t=0s in paper_wire_orders MUST NOT clear a trigger
+    #    observed at t=10s after an untriggered sample at t=5s -> C7 stays UNVERIFIED.
+    samples = [
+        _make_sample(
+            0,
+            offset_secs=0.0,
+            base_ts=_OVERNIGHT_TS,
+            coverage=_make_coverage(
+                generated_at=_OVERNIGHT_TS,
+                session="OVERNIGHT",
+                rows=[_make_row(guard_client_order_id="ticket-new")],
+            ),
+            status=_make_status(
+                generated_at=_OVERNIGHT_TS,
+                session="OVERNIGHT",
+                active_positions=[
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "qty": 1.0,
+                        "client_order_id": "ticket-old",
+                        "lifecycle_id": "lc-old",
+                        "exit_triggered": False,
+                    }
+                ],
+            ),
+        ),
+        _make_sample(
+            1,
+            offset_secs=5.0,
+            base_ts=_OVERNIGHT_TS,
+            coverage=_make_coverage(
+                generated_at=_OVERNIGHT_TS + timedelta(seconds=5),
+                session="OVERNIGHT",
+                rows=[_make_row(guard_client_order_id="ticket-new")],
+            ),
+            status=_make_status(
+                generated_at=_OVERNIGHT_TS + timedelta(seconds=5),
+                session="OVERNIGHT",
+                active_positions=[
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "qty": 1.0,
+                        "client_order_id": "ticket-new",
+                        "lifecycle_id": "lc-new",
+                        "exit_triggered": False,
+                    }
+                ],
+            ),
+        ),
+        _make_sample(
+            2,
+            offset_secs=10.0,
+            base_ts=_OVERNIGHT_TS,
+            coverage=_make_coverage(
+                generated_at=_OVERNIGHT_TS + timedelta(seconds=10),
+                session="OVERNIGHT",
+                rows=[_make_row(guard_client_order_id="ticket-new")],
+            ),
+            status=_make_status(
+                generated_at=_OVERNIGHT_TS + timedelta(seconds=10),
+                session="OVERNIGHT",
+                active_positions=[
+                    {
+                        "account": "ALPACA_LIVE1",
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "qty": 1.0,
+                        "client_order_id": "ticket-new",
+                        "lifecycle_id": "lc-new",
+                        "exit_triggered": True,
+                    }
+                ],
+            ),
+        ),
+    ]
+    old_cycle_db = _create_decisions_duckdb(
+        tmp_path / "earlier_lifecycle.duckdb",
+        [],
+        wire_orders=[
+            (
+                _OVERNIGHT_TS.isoformat(),
+                "ALPACA_LIVE1",
+                "exit-other-cycle",
+                "NVDA",
+                "STOP_LIMIT_SUPERVISED_EXIT",
+                "new",
+            )
+        ],
+    )
+    r_early, _ = evaluate_samples(samples, interval_sec=5.0, decisions_db_paths=(old_cycle_db,))
+    c7_early = r_early["checks"]["C7"]
+    assert c7_early["status"] == "UNVERIFIED"
+    assert "MISSING_EXIT_EVIDENCE" in c7_early["reasons"]
+    assert len(c7_early["details"]["unmatched_triggered_exits"]) == 1
+    assert len(c7_early["details"]["rejected_earlier_lifecycle_wires"]) == 1
+    assert (
+        c7_early["details"]["rejected_earlier_lifecycle_wires"][0]["reason"]
+        == "WIRE_ORDER_PREDATES_TRIGGER"
+    )
+
+    # 2. Polling co-observation (exit_triggered=True + exit_in_flight=True at same poll) MUST NOT
+    #    claim trigger_to_accepted_secs == 0 as venue latency; it MUST label polling bound instead.
+    coobs_samples = _build_zero_gap_handover_timeline()
+    coobs_samples[2]["coverage"]["share_protection_table"][0]["exit_in_flight"] = True
+    coobs_samples[2]["status"]["active_positions"] = [
+        {
+            "account": "ALPACA_LIVE1",
+            "symbol": "NVDA",
+            "side": "LONG",
+            "qty": 1.0,
+            "client_order_id": "noesis-scanner-nvda-001",
+            "exit_triggered": True,
+        }
+    ]
+    r_coobs, _ = evaluate_samples(coobs_samples, interval_sec=5.0)
+    c7_events = r_coobs["checks"]["C7"]["details"]["trigger_to_accepted_events"]
+    assert len(c7_events) == 1
+    ev = c7_events[0]
+    assert ev["trigger_to_accepted_secs"] is None
+    assert ev["observed_polling_bound_secs"] == pytest.approx(0.0)
+    assert ev["latency_measurement_basis"] == "polling_observation"
+    assert ev["accepted_at_utc"] is None
+    assert ev["co_observed_exit_in_flight_at_utc"] is not None

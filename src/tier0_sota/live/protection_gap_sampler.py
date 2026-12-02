@@ -890,6 +890,9 @@ def _extract_duckdb_trigger_latency_events(
                     ),
                     "rejected_same_account_orders": rejected_candidates,
                     "trigger_to_accepted_secs": latency_secs,
+                    "latency_measurement_basis": (
+                        "duckdb_trigger_to_wire_invocation" if latency_secs is not None else None
+                    ),
                     "timestamp_semantics": "ladder_invocation_time_not_venue_acceptance",
                 }
             )
@@ -944,14 +947,14 @@ def _extract_duckdb_wire_exit_orders(
 
 
 def _compact_coverage_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract canonical coverage fields into a compact JSONL-safe dictionary."""
+    """Extract canonical coverage fields into a compact JSONL-safe dictionary.
+
+    Preserves missing or non-list ``share_protection_table`` fail-closed without normalizing
+    it to ``[]``.
+    """
+    has_table = "share_protection_table" in doc
     raw_rows = doc.get("share_protection_table")
-    rows: list[dict[str, Any]] = []
-    if isinstance(raw_rows, list):
-        for row in raw_rows:
-            if isinstance(row, Mapping):
-                rows.append(dict(row))
-    return {
+    compact: dict[str, Any] = {
         "schema_version": doc.get("schema_version"),
         "generated_at_utc": doc.get("generated_at_utc"),
         "environment": doc.get("environment"),
@@ -979,9 +982,16 @@ def _compact_coverage_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
         "entry_hold": doc.get("entry_hold"),
         "entry_hold_positions": doc.get("entry_hold_positions"),
         "ledger_broker_delta": doc.get("ledger_broker_delta"),
-        "share_protection_table": rows,
         "last_feed_trade_utc": doc.get("last_feed_trade_utc"),
     }
+    if has_table:
+        if isinstance(raw_rows, list):
+            compact["share_protection_table"] = [
+                dict(row) if isinstance(row, Mapping) else row for row in raw_rows
+            ]
+        else:
+            compact["share_protection_table"] = raw_rows
+    return compact
 
 
 def _compact_status_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
@@ -999,7 +1009,9 @@ def _compact_status_doc(doc: Mapping[str, Any]) -> dict[str, Any]:
                     "side": pos.get("side"),
                     "qty": pos.get("qty"),
                     "client_order_id": pos.get("client_order_id"),
+                    "lifecycle_id": pos.get("lifecycle_id"),
                     "broker_order_id": pos.get("broker_order_id"),
+                    "broker_exit_order": pos.get("broker_exit_order"),
                     "broker_stop_order_id": pos.get("broker_stop_order_id"),
                     "entry_origin": pos.get("entry_origin"),
                     "entry_authority": pos.get("entry_authority"),
@@ -1511,6 +1523,7 @@ def evaluate_samples(
     c4_whole_share_synthetic_rows_count = 0
     c4_fractional_remainder_rows_count = 0
     c4_guard_qty_mismatches: list[dict[str, Any]] = []
+    c4_guard_identity_unverified: list[dict[str, Any]] = []
     c4_guard_reconciled_rows_count = 0
     c4_guard_unreconciled_rows_count = 0
 
@@ -1529,11 +1542,13 @@ def evaluate_samples(
     c6_entry_hold_events: list[dict[str, Any]] = []
     c6_cov_entry_hold_events: list[dict[str, Any]] = []
     c6_status_entry_hold_events: list[dict[str, Any]] = []
+    c6_hold_conflicts: list[dict[str, Any]] = []
     c6_all_protection_faults: list[dict[str, Any]] = []
     stale_symbol_open_since: dict[str, float] = {}
     stale_symbol_max_secs: dict[str, float] = {}
     final_data_stale_symbols: list[str] = []
     final_entry_hold_held = False
+    final_entry_hold_source: str | None = None
     final_entry_hold_detail: dict[str, Any] | None = None
     prev_status_gen_dt: datetime | None = None
     status_distinct_generated_at: set[str] = set()
@@ -1549,6 +1564,7 @@ def evaluate_samples(
     c7_rising_refusal_violations: list[dict[str, Any]] = []
     c7_exhausted_position_checks: list[dict[str, Any]] = []
     c7_triggered_since: dict[str, tuple[float, str | None]] = {}
+    c7_last_pre_trigger_dt: dict[str, datetime] = {}
     c7_triggered_positions_observed: dict[str, dict[str, Any]] = {}
     c7_trigger_to_accepted: list[dict[str, Any]] = []
     c7_last_account_counters: dict[str, dict[str, int]] = {}
@@ -1576,6 +1592,8 @@ def evaluate_samples(
             else None
         )
 
+        curr_st_gen_dt: datetime | None = None
+        curr_status_stale = False
         if status_ok is True and status_doc is not None:
             status_samples_count += 1
             raw_st_keys = sample.get("status_observed_keys")
@@ -1611,6 +1629,7 @@ def evaluate_samples(
                         data_plane_telemetry[dp_k] = st_dp.get(dp_k)
             # C6-a / F15: independent status.generated_at_utc freshness & process epoch checks
             st_gen_dt = _parse_iso_utc(status_doc.get("generated_at_utc"))
+            curr_st_gen_dt = st_gen_dt
             if st_gen_dt is None:
                 status_timestamp_missing_count += 1
             else:
@@ -1620,6 +1639,7 @@ def evaluate_samples(
                     if max_status_age_secs is None or st_age_secs > max_status_age_secs:
                         max_status_age_secs = round(st_age_secs, 3)
                     if st_age_secs > resolved_max_stale:
+                        curr_status_stale = True
                         c6_violations.append(
                             {
                                 "sample_index": idx,
@@ -1817,6 +1837,7 @@ def evaluate_samples(
                         for k in (
                             "stop_attaches",
                             "stop_resizes",
+                            "stop_replaces",
                             "stop_reprices",
                             "stop_releases",
                             "stop_attach_faults",
@@ -1824,9 +1845,12 @@ def evaluate_samples(
                         if isinstance(ctr_map.get(k), int) and not isinstance(ctr_map.get(k), bool)
                     }
                     if stop_snap:
-                        if str(acct_k) not in c5_first_stop_counters:
-                            c5_first_stop_counters[str(acct_k)] = dict(stop_snap)
-                        c5_last_stop_counters[str(acct_k)] = dict(stop_snap)
+                        acct_str = str(acct_k)
+                        first_acct = c5_first_stop_counters.setdefault(acct_str, {})
+                        last_acct = c5_last_stop_counters.setdefault(acct_str, {})
+                        for ck, cv in stop_snap.items():
+                            first_acct.setdefault(ck, cv)
+                            last_acct[ck] = cv
                     c7_snap = {
                         k: int(ctr_map[k])
                         for k in (
@@ -2080,7 +2104,29 @@ def evaluate_samples(
         native_total = _parse_nonneg_int(cov.get("natively_protected_shares"))
         synth_total = _parse_nonneg_int(cov.get("synthetically_supervised_shares"))
         unprot_total = _parse_nonneg_int(cov.get("unprotected_shares_count"))
+        has_table_key = "share_protection_table" in cov
         raw_table = cov.get("share_protection_table")
+        table_valid = has_table_key and isinstance(raw_table, list)
+        if not has_table_key:
+            _add_unique(c2_reasons, "MISSING_SHARE_PROTECTION_TABLE")
+            c2_failures.append(
+                {
+                    "sample_index": idx,
+                    "code": "MISSING_SHARE_PROTECTION_TABLE",
+                    "detail": "share_protection_table missing in coverage manifest",
+                }
+            )
+        elif not isinstance(raw_table, list):
+            _add_unique(c2_reasons, "INVALID_SHARE_PROTECTION_TABLE_TYPE")
+            c2_failures.append(
+                {
+                    "sample_index": idx,
+                    "code": "INVALID_SHARE_PROTECTION_TABLE_TYPE",
+                    "detail": (
+                        f"share_protection_table must be a list, got {type(raw_table).__name__}"
+                    ),
+                }
+            )
         curr_complete_ok = (
             cov.get("complete") is True
             and isinstance(acct_not_read, list)
@@ -2089,6 +2135,7 @@ def evaluate_samples(
                 orders_unreadable is None
                 or (isinstance(orders_unreadable, list) and len(orders_unreadable) == 0)
             )
+            and table_valid
             and not truncation_signals
             and gen_dt is not None
         )
@@ -2277,13 +2324,97 @@ def evaluate_samples(
         row_unprot_sum = 0
         any_exit_in_flight = False
 
-        status_pos_by_sym: dict[str, Mapping[str, Any]] = {}
+        status_positions_list: list[Mapping[str, Any]] = []
+        status_pos_by_exact_key: dict[tuple[str, str, str, str], list[Mapping[str, Any]]] = {}
+        status_pos_by_sym_all: dict[str, list[Mapping[str, Any]]] = {}
         if isinstance(status_doc, Mapping) and isinstance(status_doc.get("active_positions"), list):
             for spos in status_doc["active_positions"]:
-                if isinstance(spos, Mapping):
-                    ssym = str(spos.get("symbol") or "").strip().upper()
-                    if ssym:
-                        status_pos_by_sym[ssym] = spos
+                if not isinstance(spos, Mapping):
+                    continue
+                status_positions_list.append(spos)
+                s_acct = str(spos.get("account") or "").strip().upper()
+                s_sym = str(spos.get("symbol") or "").strip().upper()
+                s_side = str(spos.get("side") or "").strip().upper()
+                s_cid = str(spos.get("client_order_id") or "").strip()
+                if s_sym:
+                    status_pos_by_sym_all.setdefault(s_sym, []).append(spos)
+                    status_pos_by_exact_key.setdefault((s_acct, s_sym, s_side, s_cid), []).append(
+                        spos
+                    )
+
+        def _join_status_position_strict(
+            row_acct: str,
+            row_sym: str,
+            row_side: str,
+            row_guard_cid: str | None,
+            *,
+            _status_doc: Mapping[str, Any] | None = status_doc,
+            _curr_status_stale: bool = curr_status_stale,
+            _curr_st_gen_dt: datetime | None = curr_st_gen_dt,
+            _gen_dt: datetime | None = gen_dt,
+            _exact_map: Mapping[tuple[str, str, str, str], list[Mapping[str, Any]]] = (
+                status_pos_by_exact_key
+            ),
+            _sym_map: Mapping[str, list[Mapping[str, Any]]] = status_pos_by_sym_all,
+        ) -> tuple[Mapping[str, Any] | None, str, dict[str, Any]]:
+            """Strict 4-tuple join on (account, symbol, side, guard_client_order_id)."""
+            if _status_doc is None:
+                return None, "missing_status_snapshot", {}
+            if _curr_status_stale or (
+                _curr_st_gen_dt is not None
+                and _gen_dt is not None
+                and abs((_gen_dt - _curr_st_gen_dt).total_seconds()) > resolved_max_stale
+            ):
+                return None, "stale_status_identity", {}
+            n_acct = row_acct.strip().upper()
+            n_sym = row_sym.strip().upper()
+            n_side = row_side.strip().upper()
+            n_cid = (row_guard_cid or "").strip()
+            if not (n_acct and n_sym and n_side and n_cid):
+                return (
+                    None,
+                    "missing_coverage_identity",
+                    {
+                        "account": row_acct,
+                        "symbol": row_sym,
+                        "side": row_side,
+                        "guard_client_order_id": row_guard_cid,
+                    },
+                )
+            exact_matches = _exact_map.get((n_acct, n_sym, n_side, n_cid), [])
+            if len(exact_matches) == 1:
+                return exact_matches[0], "matched", {}
+            if len(exact_matches) > 1:
+                return (
+                    None,
+                    "duplicate_guard_identity",
+                    {"duplicate_count": len(exact_matches)},
+                )
+            sym_candidates = _sym_map.get(n_sym, [])
+            if sym_candidates:
+                candidate_summaries = [
+                    {
+                        "account": c.get("account"),
+                        "symbol": c.get("symbol"),
+                        "side": c.get("side"),
+                        "client_order_id": c.get("client_order_id"),
+                    }
+                    for c in sym_candidates
+                ]
+                return (
+                    None,
+                    "identity_mismatch",
+                    {
+                        "expected": {
+                            "account": n_acct,
+                            "symbol": n_sym,
+                            "side": n_side,
+                            "guard_client_order_id": n_cid,
+                        },
+                        "status_candidates": candidate_summaries,
+                    },
+                )
+            return None, "missing_status_guard", {}
 
         for raw_row in raw_table:
             if not isinstance(raw_row, Mapping):
@@ -2291,6 +2422,7 @@ def evaluate_samples(
                 continue
             acct = str(raw_row.get("account") or "").strip()
             sym = str(raw_row.get("symbol") or "").strip().upper()
+            row_side = str(raw_row.get("side") or "").strip().upper()
             if not sym:
                 continue
             pos_key = f"{acct}:{sym}" if acct else sym
@@ -2466,19 +2598,45 @@ def evaluate_samples(
             if session == "AFTER_HOURS" and row_exit_in_flight:
                 c8_ah_exit_open_keys.add(pos_key)
 
-            # C7: observe trigger -> exit_in_flight transitions from status + coverage
-            spos = status_pos_by_sym.get(sym)
+            # C7: observe trigger -> exit_in_flight polling bounds via strict 4-tuple join
+            spos, spos_join_status, spos_join_detail = _join_status_position_strict(
+                acct, sym, row_side, row_cid
+            )
             exit_triggered = bool(spos and spos.get("exit_triggered") is True)
+            if (
+                not exit_triggered
+                and dt_now is not None
+                and pos_key not in c7_triggered_positions_observed
+            ):
+                c7_last_pre_trigger_dt[pos_key] = dt_now
             if exit_triggered:
+                spos_lifecycle_id = str((spos or {}).get("lifecycle_id") or "").strip() or None
+                spos_broker_exit = (spos or {}).get("broker_exit_order")
+                spos_exit_oid = (
+                    str((spos or {}).get("exit_order_id") or "").strip()
+                    or (
+                        str(
+                            spos_broker_exit.get("id") or spos_broker_exit.get("order_id") or ""
+                        ).strip()
+                        if isinstance(spos_broker_exit, Mapping)
+                        else str(spos_broker_exit or "").strip()
+                    )
+                    or None
+                )
                 if pos_key not in c7_triggered_positions_observed:
                     c7_triggered_positions_observed[pos_key] = {
                         "account": acct or str((spos or {}).get("account") or ""),
                         "symbol": sym,
+                        "side": row_side,
                         "client_order_id": row_cid
                         or str((spos or {}).get("client_order_id") or "")
                         or None,
+                        "lifecycle_id": spos_lifecycle_id,
+                        "exit_order_id": spos_exit_oid,
                         "first_triggered_sample_index": idx,
                         "first_triggered_utc": sampled_at_str,
+                        "first_triggered_dt": dt_now,
+                        "last_pre_trigger_dt": c7_last_pre_trigger_dt.get(pos_key),
                         "session": session,
                         "exit_in_flight_observed": row_exit_in_flight,
                     }
@@ -2495,9 +2653,15 @@ def evaluate_samples(
                         "symbol": sym,
                         "session": session,
                         "triggered_at_utc": trig_utc,
-                        "accepted_at_utc": sampled_at_str,
+                        "accepted_at_utc": None,
+                        "co_observed_exit_in_flight_at_utc": sampled_at_str,
                         "exit_lifecycle_state": "requested",
-                        "trigger_to_accepted_secs": round(max(0.0, t_now - trig_t), 3),
+                        "trigger_to_accepted_secs": None,
+                        "observed_polling_bound_secs": round(max(0.0, t_now - trig_t), 3),
+                        "latency_measurement_basis": "polling_observation",
+                        "timestamp_semantics": (
+                            "polling_observation_bound_not_venue_acceptance_latency"
+                        ),
                     }
                 )
 
@@ -2549,8 +2713,34 @@ def evaluate_samples(
                     else:
                         c4_overnight_synthetic_keys.add(pos_key)
                         c4_whole_share_synthetic_rows_count += 1
-                        # C4-guard: reconcile signed position_qty against active_positions[].qty
-                        if spos is not None and spos.get("qty") is not None:
+                        # C4-guard: strict 4-tuple join before comparing signed quantity
+                        if spos_join_status != "matched" or spos is None:
+                            c4_guard_unreconciled_rows_count += 1
+                            c4_guard_identity_unverified.append(
+                                {
+                                    "sample_index": idx,
+                                    "account": acct,
+                                    "symbol": sym,
+                                    "side": row_side,
+                                    "guard_client_order_id": row_cid,
+                                    "reason": spos_join_status,
+                                    "detail": spos_join_detail,
+                                }
+                            )
+                        elif spos.get("qty") is None:
+                            c4_guard_unreconciled_rows_count += 1
+                            c4_guard_identity_unverified.append(
+                                {
+                                    "sample_index": idx,
+                                    "account": acct,
+                                    "symbol": sym,
+                                    "side": row_side,
+                                    "guard_client_order_id": row_cid,
+                                    "reason": "missing_guard_qty",
+                                    "detail": {},
+                                }
+                            )
+                        else:
                             guard_qty = _parse_signed_decimal(spos.get("qty"))
                             broker_pos_qty = _parse_signed_decimal(raw_row.get("position_qty"))
                             expected_qty = (
@@ -2567,6 +2757,7 @@ def evaluate_samples(
                                     "sample_index": idx,
                                     "account": acct,
                                     "symbol": sym,
+                                    "side": row_side,
                                     "broker_position_qty": str(expected_qty),
                                     "broker_whole_shares": whole,
                                     "guard_qty": spos.get("qty"),
@@ -2582,8 +2773,6 @@ def evaluate_samples(
                                 c4_violations.append(mismatch)
                             else:
                                 c4_guard_reconciled_rows_count += 1
-                        else:
-                            c4_guard_unreconciled_rows_count += 1
 
                 rec: dict[str, Any] | None = c1_symbols.get(pos_key)
                 if rec is None:
@@ -2951,14 +3140,73 @@ def evaluate_samples(
                                     }
                                 )
 
-        # --- C6: entry_hold, protection_faults, data_plane.data_stale_symbols ---
+        # --- C6: entry_hold (compare timestamps/identity, prefer newer authoritative hold) ---
         cov_hold = cov.get("entry_hold") if isinstance(cov.get("entry_hold"), Mapping) else None
         st_hold = (
             status_doc.get("entry_hold")
             if isinstance(status_doc, Mapping) and isinstance(status_doc.get("entry_hold"), Mapping)
             else None
         )
-        effective_hold = st_hold if st_hold is not None else cov_hold
+        effective_hold: Mapping[str, Any] | None = None
+        selected_hold_source: str | None = None
+        if cov_hold is not None and st_hold is not None:
+            cov_held = cov_hold.get("held") is True
+            st_held = st_hold.get("held") is True
+            cov_cause = _normalize_reason(cov_hold.get("cause"))
+            st_cause = _normalize_reason(st_hold.get("cause"))
+            cov_pos_sorted = sorted(str(p) for p in (cov_hold.get("positions") or ()))
+            st_pos_sorted = sorted(str(p) for p in (st_hold.get("positions") or ()))
+            holds_conflict = (
+                cov_held != st_held or cov_cause != st_cause or cov_pos_sorted != st_pos_sorted
+            )
+            if gen_dt is not None and curr_st_gen_dt is not None:
+                if gen_dt > curr_st_gen_dt:
+                    effective_hold = cov_hold
+                    selected_hold_source = "coverage_newer"
+                elif curr_st_gen_dt > gen_dt:
+                    effective_hold = st_hold
+                    selected_hold_source = "status_newer"
+                elif holds_conflict and (cov_held != st_held):
+                    # Exact timestamp tie with conflicting hold -> fail closed to asserted hold
+                    effective_hold = cov_hold if cov_held else st_hold
+                    selected_hold_source = "equal_timestamp_fail_closed_asserted_hold"
+                else:
+                    effective_hold = st_hold
+                    selected_hold_source = "equal_timestamp_status"
+            elif holds_conflict and (cov_held != st_held):
+                effective_hold = cov_hold if cov_held else st_hold
+                selected_hold_source = "missing_timestamp_fail_closed_asserted_hold"
+            elif gen_dt is not None and curr_st_gen_dt is None:
+                effective_hold = cov_hold
+                selected_hold_source = "coverage_timestamped"
+            else:
+                effective_hold = st_hold
+                selected_hold_source = "status_fallback"
+            if holds_conflict:
+                c6_hold_conflicts.append(
+                    {
+                        "sample_index": idx,
+                        "sampled_at_utc": sampled_at_str,
+                        "coverage_generated_at_utc": gen_dt.isoformat() if gen_dt else None,
+                        "status_generated_at_utc": (
+                            curr_st_gen_dt.isoformat() if curr_st_gen_dt else None
+                        ),
+                        "coverage_held": cov_held,
+                        "status_held": st_held,
+                        "coverage_cause": cov_cause,
+                        "status_cause": st_cause,
+                        "coverage_positions": cov_pos_sorted,
+                        "status_positions": st_pos_sorted,
+                        "selected_authoritative_source": selected_hold_source,
+                    }
+                )
+        elif cov_hold is not None:
+            effective_hold = cov_hold
+            selected_hold_source = "coverage_only"
+        elif st_hold is not None:
+            effective_hold = st_hold
+            selected_hold_source = "status_only"
+
         cov_hold_positions = (
             list(cov.get("entry_hold_positions") or [])
             if isinstance(cov.get("entry_hold_positions"), list)
@@ -2995,6 +3243,7 @@ def evaluate_samples(
             held_flag = effective_hold.get("held") is True
             hold_cause = _normalize_reason(effective_hold.get("cause"))
             final_entry_hold_held = held_flag
+            final_entry_hold_source = selected_hold_source
             final_entry_hold_detail = dict(effective_hold)
             if held_flag:
                 c6_entry_hold_events.append(
@@ -3158,16 +3407,40 @@ def evaluate_samples(
                             c6_violations.append(sp_age_viol)
                     # Track triggered guards from status even if symbol absent from coverage table
                     if (
+                        spos.get("exit_triggered") is not True
+                        and sp_sym
+                        and dt_now is not None
+                        and sp_key not in c7_triggered_positions_observed
+                    ):
+                        c7_last_pre_trigger_dt[sp_key] = dt_now
+                    if (
                         spos.get("exit_triggered") is True
                         and sp_sym
                         and sp_key not in c7_triggered_positions_observed
                     ):
+                        sp_broker_exit = spos.get("broker_exit_order")
+                        sp_exit_oid = (
+                            str(spos.get("exit_order_id") or "").strip()
+                            or (
+                                str(
+                                    sp_broker_exit.get("id") or sp_broker_exit.get("order_id") or ""
+                                ).strip()
+                                if isinstance(sp_broker_exit, Mapping)
+                                else str(sp_broker_exit or "").strip()
+                            )
+                            or None
+                        )
                         c7_triggered_positions_observed[sp_key] = {
                             "account": sp_acct,
                             "symbol": sp_sym,
+                            "side": str(spos.get("side") or "").strip().upper(),
                             "client_order_id": str(spos.get("client_order_id") or "") or None,
+                            "lifecycle_id": str(spos.get("lifecycle_id") or "").strip() or None,
+                            "exit_order_id": sp_exit_oid,
                             "first_triggered_sample_index": idx,
                             "first_triggered_utc": sampled_at_str,
+                            "first_triggered_dt": dt_now,
+                            "last_pre_trigger_dt": c7_last_pre_trigger_dt.get(sp_key),
                             "session": session,
                             "exit_in_flight_observed": False,
                         }
@@ -3257,8 +3530,15 @@ def evaluate_samples(
         if session == "OVERNIGHT" and c8_ah_exit_open_keys:
             for ah_key in sorted(c8_ah_exit_open_keys):
                 cur_row = current_row_state.get(ah_key)
-                ah_sym = ah_key.split(":")[-1]
-                ah_spos = status_pos_by_sym.get(ah_sym)
+                ah_acct, _, ah_sym = ah_key.partition(":")
+                if not ah_sym:
+                    ah_acct, ah_sym = "", ah_key
+                ah_candidates = [
+                    p
+                    for p in status_pos_by_sym_all.get(ah_sym, [])
+                    if not ah_acct or str(p.get("account") or "").strip().upper() == ah_acct.upper()
+                ]
+                ah_spos = ah_candidates[0] if len(ah_candidates) == 1 else None
                 still_held = cur_row is not None and cur_row["whole_shares"] > 0
                 cur_in_flight = bool(cur_row and cur_row["exit_in_flight"])
                 cur_triggered = bool(cur_row and cur_row["exit_triggered"])
@@ -3654,6 +3934,10 @@ def evaluate_samples(
             c4_status = "NOT_EXERCISED"
             _add_unique(c4_reasons, "NOT_EXERCISED_EMPTY_BOOK")
             overnight_supervision_state = "NOT_EXERCISED_EMPTY_BOOK"
+        elif c4_guard_unreconciled_rows_count > 0 or c4_guard_reconciled_rows_count == 0:
+            c4_status = "UNVERIFIED"
+            _add_unique(c4_reasons, "C4_GUARD_IDENTITY_OR_QTY_UNVERIFIED")
+            overnight_supervision_state = "UNVERIFIED_GUARD_IDENTITY"
         else:
             c4_status = "PASS"
             overnight_supervision_state = "VERIFIED_SYNTHETIC_WHOLE_SHARES"
@@ -3719,6 +4003,13 @@ def evaluate_samples(
                 "detail": f"Failed to read status file on {len(status_read_errors)} sample(s)",
             }
         )
+    if not observed_process_epochs:
+        process_continuity = "unknown"
+    elif len(observed_process_epochs) == 1:
+        process_continuity = "single_epoch_observed"
+    else:
+        process_continuity = "changed_mid_window"
+
     c6_reasons: list[str] = []
     for viol in c6_violations:
         _add_unique(c6_reasons, viol["code"])
@@ -3730,7 +4021,7 @@ def evaluate_samples(
     else:
         c6_status = "PASS"
 
-    # --- Finalize C7 (account+lifecycle matching, unmatched triggers & failed copies) ---
+    # --- Finalize C7 (account+lifecycle+event-order matching, unmatched triggers & copies) ---
     duckdb_trigger_events = (
         _extract_duckdb_trigger_latency_events(
             cached_duckdb_tables,
@@ -3759,16 +4050,94 @@ def evaluate_samples(
     c7_rejected_wire_exits = [
         ev for ev in duckdb_trigger_events if ev.get("exit_lifecycle_state") == "rejected"
     ]
-    accepted_wire_keys: set[tuple[str, str]] = {
-        (str(w.get("account") or "").strip().upper(), str(w.get("symbol") or "").strip().upper())
-        for w in wire_exit_orders_observed
-        if w.get("exit_lifecycle_state") in {"broker_accepted", "venue_executable", "filled"}
-    }
+    c7_rejected_earlier_lifecycle_wires: list[dict[str, Any]] = []
     c7_unmatched_triggered_exits: list[dict[str, Any]] = []
     for trig_key, trig_info in sorted(c7_triggered_positions_observed.items()):
         t_acct = str(trig_info.get("account") or "").strip().upper()
         t_sym = str(trig_info.get("symbol") or "").strip().upper()
-        has_accepted_wire = (t_acct, t_sym) in accepted_wire_keys
+        t_cid = str(trig_info.get("client_order_id") or "").strip()
+        t_lifecycle_id = str(trig_info.get("lifecycle_id") or "").strip()
+        t_exit_oid = str(trig_info.get("exit_order_id") or "").strip()
+        t_first_dt = trig_info.get("first_triggered_dt")
+        t_pre_dt = trig_info.get("last_pre_trigger_dt")
+        trig_lifecycle_ids = {x for x in (t_cid, t_lifecycle_id) if x}
+
+        has_accepted_wire = False
+        unmatched_reason = "MISSING_EXIT_EVIDENCE"
+        for w in wire_exit_orders_observed:
+            w_acct = str(w.get("account") or "").strip().upper()
+            w_sym = str(w.get("symbol") or "").strip().upper()
+            if not t_acct or w_acct != t_acct or w_sym != t_sym:
+                continue
+            w_state = str(w.get("exit_lifecycle_state") or "")
+            if w_state not in {"broker_accepted", "venue_executable", "filled"}:
+                continue
+            w_ts = _parse_iso_utc(w.get("ts_utc"))
+            if w_ts is None:
+                continue
+            # Event-order gate: wire order MUST NOT predate the last untriggered poll
+            # or precede the observed trigger window!
+            predates_pre_trigger = isinstance(t_pre_dt, datetime) and w_ts <= t_pre_dt
+            predates_trigger_window = isinstance(t_first_dt, datetime) and (
+                w_ts < (t_first_dt - timedelta(seconds=float(interval_sec)))
+            )
+            after_trigger_horizon = isinstance(t_first_dt, datetime) and (
+                (w_ts - t_first_dt).total_seconds() > 120.0
+            )
+            if predates_pre_trigger or predates_trigger_window or after_trigger_horizon:
+                c7_rejected_earlier_lifecycle_wires.append(
+                    {
+                        "position_key": trig_key,
+                        "account": t_acct,
+                        "symbol": t_sym,
+                        "broker_order_id": w.get("broker_order_id"),
+                        "wire_ts_utc": w.get("ts_utc"),
+                        "first_triggered_utc": trig_info.get("first_triggered_utc"),
+                        "last_pre_trigger_utc": (
+                            t_pre_dt.isoformat() if isinstance(t_pre_dt, datetime) else None
+                        ),
+                        "reason": (
+                            "WIRE_ORDER_PREDATES_TRIGGER"
+                            if (predates_pre_trigger or predates_trigger_window)
+                            else "WIRE_ORDER_OUTSIDE_TRIGGER_WINDOW"
+                        ),
+                    }
+                )
+                unmatched_reason = "ONLY_EARLIER_LIFECYCLE_WIRE_ORDER_FOUND"
+                continue
+            # Lifecycle/client/broker exit-order ID gate when IDs are present
+            w_cid = str(w.get("client_order_id") or "").strip()
+            w_oid = str(w.get("broker_order_id") or "").strip()
+            if w_cid and trig_lifecycle_ids and w_cid not in trig_lifecycle_ids:
+                c7_rejected_earlier_lifecycle_wires.append(
+                    {
+                        "position_key": trig_key,
+                        "account": t_acct,
+                        "symbol": t_sym,
+                        "broker_order_id": w_oid,
+                        "wire_client_order_id": w_cid,
+                        "expected_lifecycle_ids": sorted(trig_lifecycle_ids),
+                        "reason": "WIRE_ORDER_LIFECYCLE_ID_MISMATCH",
+                    }
+                )
+                unmatched_reason = "WIRE_ORDER_LIFECYCLE_ID_MISMATCH"
+                continue
+            if t_exit_oid and w_oid and w_oid != t_exit_oid:
+                c7_rejected_earlier_lifecycle_wires.append(
+                    {
+                        "position_key": trig_key,
+                        "account": t_acct,
+                        "symbol": t_sym,
+                        "broker_order_id": w_oid,
+                        "expected_exit_order_id": t_exit_oid,
+                        "reason": "WIRE_ORDER_EXIT_ID_MISMATCH",
+                    }
+                )
+                unmatched_reason = "WIRE_ORDER_EXIT_ID_MISMATCH"
+                continue
+            has_accepted_wire = True
+            break
+
         if not has_accepted_wire:
             c7_unmatched_triggered_exits.append(
                 {
@@ -3776,10 +4145,11 @@ def evaluate_samples(
                     "account": trig_info.get("account"),
                     "symbol": t_sym,
                     "client_order_id": trig_info.get("client_order_id"),
+                    "lifecycle_id": trig_info.get("lifecycle_id"),
                     "first_triggered_utc": trig_info.get("first_triggered_utc"),
                     "exit_in_flight_observed": trig_info.get("exit_in_flight_observed"),
                     "exit_lifecycle_state": "unknown",
-                    "reason": "MISSING_EXIT_EVIDENCE",
+                    "reason": unmatched_reason,
                 }
             )
     for ev in duckdb_trigger_events:
@@ -3926,6 +4296,7 @@ def evaluate_samples(
                 ),
                 "guard_reconciled_rows_count": c4_guard_reconciled_rows_count,
                 "guard_unreconciled_rows_count": c4_guard_unreconciled_rows_count,
+                "guard_identity_unverified": c4_guard_identity_unverified,
                 "guard_qty_mismatches": c4_guard_qty_mismatches,
                 "caveat": f"{REFUTATION_CAVEATS['C4-a']} {REFUTATION_CAVEATS['C4-guard']}",
                 "violations": c4_violations,
@@ -3939,6 +4310,8 @@ def evaluate_samples(
                 "durable_event_sequence_verified": durable_event_sequence_verified,
                 "actions_observed_count": len(c5_actions_observed),
                 "actions_observed": c5_actions_observed,
+                "stop_counter_baselines": c5_first_stop_counters,
+                "stop_counter_finals": c5_last_stop_counters,
                 "stop_counter_deltas": c5_stop_counter_deltas,
                 "order_file_coverage_caveat": (
                     "No order file records stop cancels, replaces, or attaches directly "
@@ -3958,12 +4331,14 @@ def evaluate_samples(
                 "status_distinct_generated_at_count": len(status_distinct_generated_at),
                 "max_status_age_secs": max_status_age_secs,
                 "status_timestamp_missing_count": status_timestamp_missing_count,
+                "process_continuity": process_continuity,
                 "observed_process_epochs": observed_process_epochs,
                 "max_guard_price_age_secs_allowed": resolved_max_guard_price_age,
                 "max_guard_price_age_observed": max_guard_price_age_observed,
                 "guard_price_age_violations": guard_price_age_violations,
                 "entry_hold_events_count": len(c6_entry_hold_events),
                 "entry_hold_events": c6_entry_hold_events,
+                "entry_hold_conflicts": c6_hold_conflicts,
                 "entry_path_outcomes": {
                     "coverage_audit_hold_events_count": len(c6_cov_entry_hold_events),
                     "supervisor_entry_hold_events_count": len(c6_status_entry_hold_events),
@@ -3972,6 +4347,7 @@ def evaluate_samples(
                 "entry_holds_observed": entry_holds_observed,
                 "active_positions_count_observed": active_positions_count_observed,
                 "final_entry_hold_held": final_entry_hold_held,
+                "final_entry_hold_source": final_entry_hold_source,
                 "protection_faults_count": len(c6_all_protection_faults),
                 "protection_faults": c6_all_protection_faults,
                 "final_data_stale_symbols": final_data_stale_symbols,
@@ -3991,6 +4367,7 @@ def evaluate_samples(
                 "exhausted_position_checks": c7_exhausted_position_checks,
                 "other_exit_faults_observed": c7_other_exit_faults,
                 "rejected_wire_exits": c7_rejected_wire_exits,
+                "rejected_earlier_lifecycle_wires": c7_rejected_earlier_lifecycle_wires,
                 "unmatched_triggered_exits": c7_unmatched_triggered_exits,
                 "wire_exit_orders_observed": wire_exit_orders_observed,
                 "duckdb_snapshot_caveats": duckdb_snapshot_caveats,
@@ -4464,8 +4841,8 @@ def _capture_single_sample(
                 status_sc_observed_keys = sorted(str(k) for k in st_doc["stop_coverage"])
 
     origin_attribution: dict[str, dict[str, Any]] = {}
-    if cov_compact is not None:
-        for row in cov_compact.get("share_protection_table") or ():
+    if cov_compact is not None and isinstance(cov_compact.get("share_protection_table"), list):
+        for row in cov_compact["share_protection_table"]:
             if not isinstance(row, Mapping):
                 continue
             acct = str(row.get("account") or "").strip()
@@ -4563,10 +4940,14 @@ def run_observation_window(
             _append_jsonl_line(config.out_jsonl, sample)
             # Emit real-time gap_transition records into the append-only JSONL stream.
             cov = sample.get("coverage")
-            if sample["coverage_read_ok"] and isinstance(cov, Mapping):
+            if (
+                sample["coverage_read_ok"]
+                and isinstance(cov, Mapping)
+                and isinstance(cov.get("share_protection_table"), list)
+            ):
                 sess = str(cov.get("session") or "").strip().upper()
                 now_gaps: dict[str, tuple[str | None, int, str, str, str | None]] = {}
-                for row in cov.get("share_protection_table") or ():
+                for row in cov["share_protection_table"]:
                     if not isinstance(row, Mapping):
                         continue
                     acct = str(row.get("account") or "").strip()
