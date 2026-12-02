@@ -442,7 +442,7 @@
     },
     "fitness_bound_accepted_ratio": "40/40",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "5c4fddef9822e4d113bca6f9dc6c97284303b9984acbe82478ea5c65f1c6dc91"
+    "corpus_sha256": "39d2b8a208b457458d020c7a58a85cf4ef89bd2e7be32a0ec88b65e55a5c1956"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -455,7 +455,7 @@
     "src_files_mapped_ratio": "31/31",
     "zero_paper_winners_audit": {
       "ok": true,
-      "checked_default_packages": 52,
+      "checked_default_packages": 53,
       "imported_packages_count": 41,
       "cli_mcp_portal_mapped": [
         "ast-grep-cli",
@@ -465,6 +465,7 @@
         "optuna-dashboard",
         "pyarrow",
         "pytest",
+        "pytest-split",
         "pytest-xdist",
         "ruff",
         "ty",
@@ -1047,6 +1048,7 @@
     ".github/rulesets/protect-main.json",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
+    ".github/workflows/_pytest-shard.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/compounding-sota-audit.yml",
     ".github/workflows/dependabot-auto-merge.yml",
@@ -1185,6 +1187,7 @@
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/sizing-calibration/dry-run-20261201T203336Z.json",
+    "docs/evidence/trading-performance/triage-20261201.md",
     "docs/index.md",
     "evals/__init__.py",
     "evals/catalyst_research_eval.py",
@@ -1327,6 +1330,7 @@
     "tests/e2e_catalyst/fixtures/__init__.py",
     "tests/e2e_catalyst/fixtures/judge_rubrics.py",
     "tests/e2e_catalyst/fixtures/pit_catalyst_universe.py",
+    "tests/e2e_catalyst/test_headless_chrome_probe.py",
     "tests/e2e_catalyst/test_tier1_happy_path.py",
     "tests/e2e_catalyst/test_tier2_boundaries.py",
     "tests/e2e_catalyst/test_tier3_pairwise.py",
@@ -1442,6 +1446,7 @@
     "tests/test_stage_manifest.py",
     "tests/test_starred_frontier_landscape.py",
     "tests/test_tca_parity.py",
+    "tests/test_trading_perf_wave1_fixes.py",
     "tests/test_trial_ledger_lock.py",
     "tests/test_tv_8pm_e2e_readiness.py",
     "tests/test_tv_automation.py",

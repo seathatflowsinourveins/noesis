@@ -7547,7 +7547,7 @@ def test_tier3_merit_wiring_and_automatic_decay_demotion(tmp_path: Path) -> None
         json.dumps(init_state), encoding="utf-8"
     )
     (live_dir / execution.LIVE_PROMOTION_EVIDENCE_FILENAME).write_text(
-        json.dumps(merit_fixtures.QUIET), encoding="utf-8"
+        json.dumps({**merit_fixtures.QUIET, "as_of_utc": now.isoformat()}), encoding="utf-8"
     )
     ok_long, detail_long = execution.evaluate_live_tier3_leg_merit(
         evidence_dir, live_dir, "LONG", now_utc=now, thresholds=small

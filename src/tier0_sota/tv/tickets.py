@@ -3151,6 +3151,11 @@ def _extract_grand_disarmed_symbols(
 ) -> set[str]:
     disarmed: set[str] = set()
     if isinstance(grand_ranking, Mapping):
+        raw_dis_syms = grand_ranking.get("disarmed_symbols")
+        if isinstance(raw_dis_syms, Sequence) and not isinstance(raw_dis_syms, (str, bytes)):
+            for sym_item in raw_dis_syms:
+                if isinstance(sym_item, str) and sym_item.strip():
+                    disarmed.add(sym_item.strip().upper())
         for item in grand_ranking.get("disarmed_candidates") or ():
             if isinstance(item, Mapping):
                 sym = str(item.get("symbol") or "").strip().upper()
@@ -9176,6 +9181,30 @@ def build_tv_grand_rank_alerts_document(
         if isinstance(grand_ranking, Mapping)
         else []
     )
+    raw_dis_syms = (
+        grand_ranking.get("disarmed_symbols") if isinstance(grand_ranking, Mapping) else None
+    )
+    raw_dis_summary = grand_ranking.get("summary") if isinstance(grand_ranking, Mapping) else None
+    dis_summary: Mapping[str, Any] = raw_dis_summary if isinstance(raw_dis_summary, Mapping) else {}
+    summary_dis_cnt = dis_summary.get("disarmed_quarantine_count")
+    if not isinstance(summary_dis_cnt, int) or isinstance(summary_dis_cnt, bool):
+        summary_dis_cnt = dis_summary.get("disarmed_count")
+    if isinstance(raw_dis_syms, Sequence) and not isinstance(raw_dis_syms, (str, bytes)):
+        disarmed_syms_cnt = len(
+            {s.strip().upper() for s in raw_dis_syms if isinstance(s, str) and s.strip()}
+        )
+    else:
+        disarmed_syms_cnt = 0
+    if (
+        isinstance(summary_dis_cnt, int)
+        and not isinstance(summary_dis_cnt, bool)
+        and summary_dis_cnt >= 0
+    ):
+        disarmed_quarantined_count = max(summary_dis_cnt, disarmed_syms_cnt, len(disarmed_list))
+    elif disarmed_syms_cnt > 0:
+        disarmed_quarantined_count = max(disarmed_syms_cnt, len(disarmed_list))
+    else:
+        disarmed_quarantined_count = len(disarmed_list)
     return {
         "schema_version": "tier0.tv-grand-rank-alerts.v1",
         "generated_at_et": alert_screener_bp.get("generated_at_et"),
@@ -9192,7 +9221,7 @@ def build_tv_grand_rank_alerts_document(
         "unprotected_shares_count": 0,
         "alerts_count": len(alerts),
         "counts_by_alert_type": counts,
-        "disarmed_quarantined_count": len(disarmed_list),
+        "disarmed_quarantined_count": disarmed_quarantined_count,
         "alerts": alerts,
     }
 
