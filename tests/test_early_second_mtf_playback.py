@@ -396,7 +396,7 @@ def test_evaluate_early_second_six_gate_falsification_multi_leg_and_fail_closed(
     trials = [0.0050 + rng.normal(0.0, 0.0025, size=60) for _ in range(8)]
     trials[0] = long_r.copy()
 
-    # Build L1 slice ensuring >= 16 passive GTX fills.
+    # Build L1 slice with BOTH bid and ask trades ensuring >= 16 passive GTX fills per direction.
     base_ns = _et_ns("2026-08-19", "09:30:00")
     q_rows = []
     t_rows = []
@@ -408,6 +408,7 @@ def test_evaluate_early_second_six_gate_falsification_multi_leg_and_fail_closed(
         tns = base_ns + (i * 2 + 1) * 100_000_000
         bp = 116.00 + ((i * 2) // 40) * 0.01
         t_rows.append({"t_ns": tns, "p": bp, "s": 1000.0})
+        t_rows.append({"t_ns": tns + 50_000_000, "p": bp + 0.02, "s": 1000.0})
     q_df = pl.DataFrame(q_rows)
     t_df = pl.DataFrame(t_rows)
 
@@ -419,10 +420,11 @@ def test_evaluate_early_second_six_gate_falsification_multi_leg_and_fail_closed(
         l1_quotes_df=q_df,
         l1_trades_df=t_df,
         l1_symbol="MRNA",
+        l1_side="BOTH",
         min_l1_fills=16,
     )
     assert rep["gate1_l1_markout_passed"] is True
-    assert rep["gate1_passive_fills"] >= 16
+    assert rep["gate1_passive_fills"] >= 32
     assert rep["promoted"] is True
     for leg in ("LONG", "SHORT", "COMBINED"):
         assert rep["legs"][leg]["promoted"] is True
@@ -440,16 +442,25 @@ def test_evaluate_early_second_six_gate_falsification_multi_leg_and_fail_closed(
     assert rep_no_l1["gate1_l1_markout_passed"] is False
     assert rep_no_l1["promoted"] is False
 
-    # Short leg < 48 trades MUST fail even when LONG >= 48.
+    # Short leg < 48 trades MUST fail even when LONG >= 48 and both directional L1 receipts pass.
     rep_short47 = res.evaluate_early_second_six_gate_falsification(
         long_returns_1x=long_r,
         short_returns_1x=short_r[:47],
         n_trials_total=8,
         trial_returns=trials,
-        precomputed_l1_markout={
-            "passive_order_submitted": True,
-            "passive_fills": 20,
-            "markout_bps": 1.0,
+        precomputed_l1_markout_by_leg={
+            "LONG": {
+                "side": "BUY",
+                "passive_order_submitted": True,
+                "passive_fills": 20,
+                "markout_bps": 1.0,
+            },
+            "SHORT": {
+                "side": "SELL",
+                "passive_order_submitted": True,
+                "passive_fills": 20,
+                "markout_bps": 1.0,
+            },
         },
     )
     assert rep_short47["legs"]["LONG"]["promoted"] is True

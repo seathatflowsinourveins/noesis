@@ -502,14 +502,26 @@ def test_cpcv_21_oos_paths_insufficient_paths_and_explicit_hac_gate6() -> None:
     assert rep_l1_single["gate1_passive_fills"] == 1
     assert rep_l1_single["gate1_min_l1_fills"] == MIN_CPCV_SAMPLES
 
-    rep_l1_15 = _six_gate(strong, pbo=0.1, l1={"passive_fills": 15, "mean_markout_bps": 12.0})
+    rep_l1_15 = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 15, "mean_markout_bps": 12.0},
+    )
     assert rep_l1_15["gates"]["1_hftbacktest_l1_markout"] is False
 
-    rep_l1_16 = _six_gate(strong, pbo=0.1, l1={"passive_fills": 16, "mean_markout_bps": 12.0})
+    rep_l1_16 = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 16, "mean_markout_bps": 12.0},
+    )
     assert rep_l1_16["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_l1_16["gate1_passive_fills"] == 16
 
-    rep_l1_bad_mk = _six_gate(strong, pbo=0.1, l1={"passive_fills": 35, "mean_markout_bps": -25.0})
+    rep_l1_bad_mk = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 35, "mean_markout_bps": -25.0},
+    )
     assert rep_l1_bad_mk["gates"]["1_hftbacktest_l1_markout"] is False
 
     # Absent L1 MUST fail Gate 1 closed and block promotion.
@@ -520,7 +532,11 @@ def test_cpcv_21_oos_paths_insufficient_paths_and_explicit_hac_gate6() -> None:
     assert rep_absent["verdict"] == "DISCARD"
 
     # All six independent gates passing (with valid L1) implies full `promoted` (no relaxation).
-    rep_ok = _six_gate(strong, pbo=0.1, l1={"passive_fills": 16, "mean_markout_bps": 12.0})
+    rep_ok = _six_gate(
+        strong,
+        pbo=0.1,
+        l1={"passive_order_submitted": True, "passive_fills": 16, "mean_markout_bps": 12.0},
+    )
     assert rep_ok["gates"]["1_hftbacktest_l1_markout"] is True
     assert rep_ok["promoted"] is all(rep_ok["gates"].values())
     if rep_ok["promoted"]:

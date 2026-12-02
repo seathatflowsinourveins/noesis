@@ -728,35 +728,51 @@ def _evaluate_real_l1_overlap_gate(
         slices=slices, side="SELL", include_prob_queue_sensitivity=True
     )
 
-    def _fmt_leg(rep: Mapping[str, Any]) -> dict[str, Any]:
-        fills = int(rep.get("passive_fills", 0))
+    def _fmt_leg(rep: Mapping[str, Any], *, expected_side: str) -> dict[str, Any]:
+        exp: Any = "BUY" if expected_side == "BUY" else "SELL"
+        g1, _ = res._evaluate_l1_gate1(
+            rep, min_l1_fills=res.MIN_CPCV_SAMPLES, expected_side=exp, require_side=True
+        )
+        raw_fills = rep.get("passive_fills", 0)
+        fills = (
+            int(raw_fills)
+            if isinstance(raw_fills, int) and not isinstance(raw_fills, bool) and raw_fills >= 0
+            else 0
+        )
         mk = rep.get("mean_markout_bps")
-        mk_ok = isinstance(mk, (int, float)) and math.isfinite(float(mk)) and float(mk) >= -20.0
-        g1 = bool(rep.get("passive_order_submitted") and fills >= res.MIN_CPCV_SAMPLES and mk_ok)
+        mk_clean = (
+            float(mk)
+            if not isinstance(mk, bool)
+            and isinstance(mk, (int, float))
+            and math.isfinite(float(mk))
+            else None
+        )
+        med = rep.get("median_markout_bps")
+        med_clean = (
+            float(med)
+            if not isinstance(med, bool)
+            and isinstance(med, (int, float))
+            and math.isfinite(float(med))
+            else None
+        )
+        mk_obs = bool(rep.get("markout_observable") is True and mk_clean is not None)
         return {
+            "side": expected_side,
             "queue_model": str(rep.get("queue_model", "RiskAdverseQueueModel")),
             "data_source": "prewall_lake_orb_l1",
             "n_slices_evaluated": int(rep.get("orders_evaluated", 0)),
-            "passive_order_submitted": bool(rep.get("passive_order_submitted", False)),
+            "passive_order_submitted": bool(rep.get("passive_order_submitted") is True),
             "passive_orders_submitted": int(rep.get("passive_orders_submitted", 0)),
             "passive_filled": fills,
             "passive_fills": fills,
             "fill_rate": float(rep.get("fill_rate", 0.0)),
-            "mean_markout_bps": float(mk)
-            if isinstance(mk, (int, float)) and math.isfinite(float(mk))
-            else None,
-            "median_markout_bps": (
-                float(rep["median_markout_bps"])
-                if isinstance(rep.get("median_markout_bps"), (int, float))
-                and math.isfinite(float(rep["median_markout_bps"]))
-                else None
-            ),
-            "markout_bps": float(mk)
-            if isinstance(mk, (int, float)) and math.isfinite(float(mk))
-            else None,
+            "markout_observable": mk_obs,
+            "mean_markout_bps": mk_clean,
+            "median_markout_bps": med_clean,
+            "markout_bps": mk_clean,
             "markout_floor_bps": -20.0,
             "events_replayed": int(rep.get("events_replayed", 0)),
-            "gate_1_passed": g1,
+            "gate_1_passed": bool(g1),
         }
 
     def _combine(a: Mapping[str, Any], b: Mapping[str, Any]) -> dict[str, Any]:
@@ -764,35 +780,56 @@ def _evaluate_real_l1_overlap_gate(
         sa, sb = int(a["passive_orders_submitted"]), int(b["passive_orders_submitted"])
         tot_f = fa + fb
         tot_s = sa + sb
-        m_vals: list[float] = []
-        if a["mean_markout_bps"] is not None and fa > 0:
-            m_vals.extend([float(a["mean_markout_bps"])] * fa)
-        if b["mean_markout_bps"] is not None and fb > 0:
-            m_vals.extend([float(b["mean_markout_bps"])] * fb)
-        c_mean = round(float(np.mean(m_vals)), 3) if m_vals else None
-        c_med = round(float(np.median(m_vals)), 3) if m_vals else None
+        long_g1 = bool(a.get("gate_1_passed") is True)
+        short_g1 = bool(b.get("gate_1_passed") is True)
+        both_observable = bool(
+            a.get("markout_observable") is True
+            and b.get("markout_observable") is True
+            and a.get("mean_markout_bps") is not None
+            and b.get("mean_markout_bps") is not None
+            and fa > 0
+            and fb > 0
+        )
+        c_mean: float | None = None
+        c_med: float | None = None
+        if both_observable:
+            m_vals = [float(a["mean_markout_bps"])] * fa + [float(b["mean_markout_bps"])] * fb
+            c_mean = round(float(np.mean(m_vals)), 3)
+            c_med = round(float(np.median(m_vals)), 3)
         g1 = bool(
-            tot_s > 0 and tot_f >= res.MIN_CPCV_SAMPLES and c_mean is not None and c_mean >= -20.0
+            long_g1
+            and short_g1
+            and both_observable
+            and tot_s > 0
+            and tot_f >= res.MIN_CPCV_SAMPLES
+            and c_mean is not None
+            and c_mean >= -20.0
         )
         return {
             "queue_model": a["queue_model"],
             "data_source": "prewall_lake_orb_l1",
             "n_slices_evaluated": int(a["n_slices_evaluated"]) + int(b["n_slices_evaluated"]),
-            "passive_order_submitted": tot_s > 0,
+            "passive_order_submitted": bool(
+                a.get("passive_order_submitted") is True
+                and b.get("passive_order_submitted") is True
+                and tot_s > 0
+            ),
             "passive_orders_submitted": tot_s,
             "passive_filled": tot_f,
             "passive_fills": tot_f,
             "fill_rate": round(tot_f / tot_s, 4) if tot_s > 0 else 0.0,
+            "markout_observable": both_observable,
             "mean_markout_bps": c_mean,
             "median_markout_bps": c_med,
             "markout_bps": c_mean,
             "markout_floor_bps": -20.0,
             "events_replayed": int(a["events_replayed"]) + int(b["events_replayed"]),
+            "constituent_gate_1_passed": {"LONG": long_g1, "SHORT": short_g1},
             "gate_1_passed": g1,
         }
 
-    l1_long = _fmt_leg(buy_rep)
-    l1_short = _fmt_leg(sell_rep)
+    l1_long = _fmt_leg(buy_rep, expected_side="BUY")
+    l1_short = _fmt_leg(sell_rep, expected_side="SELL")
     l1_comb = _combine(l1_long, l1_short)
     primary = {
         "status": "REAL_PREWALL_ORB_L1",
@@ -803,8 +840,8 @@ def _evaluate_real_l1_overlap_gate(
         "COMBINED": l1_comb,
     }
 
-    p_long = _fmt_leg(buy_rep["prob_queue_sensitivity"])
-    p_short = _fmt_leg(sell_rep["prob_queue_sensitivity"])
+    p_long = _fmt_leg(buy_rep["prob_queue_sensitivity"], expected_side="BUY")
+    p_short = _fmt_leg(sell_rep["prob_queue_sensitivity"], expected_side="SELL")
     p_comb = _combine(p_long, p_short)
     prob_sens = {"LONG": p_long, "SHORT": p_short, "COMBINED": p_comb}
     return primary, prob_sens
@@ -826,12 +863,22 @@ def _evaluate_leg_six_gates(
         returns_2x, n_trials_total=n_trials_total, trial_returns=trial_returns
     )
     hlz = float(res.hlz_t_hurdle(n_trials_total))
-    g1_flag = l1_gate_info.get("gate_1_passed") is True
-    if "passive_fills" in l1_gate_info or "passive_filled" in l1_gate_info:
-        g1_eval_ok, _ = res._evaluate_l1_gate1(l1_gate_info)
-        g1_ok = bool(g1_flag and g1_eval_ok)
-    else:
-        g1_ok = bool(g1_flag)
+    g1_flag = isinstance(l1_gate_info, Mapping) and l1_gate_info.get("gate_1_passed") is True
+    g1_eval_ok, _ = res._evaluate_l1_gate1(l1_gate_info, min_l1_fills=res.MIN_CPCV_SAMPLES)
+    constituents = (
+        l1_gate_info.get("constituent_gate_1_passed") if isinstance(l1_gate_info, Mapping) else None
+    )
+    constituents_ok = (
+        (
+            isinstance(constituents, Mapping)
+            and bool(constituents)
+            and all(v is True for v in constituents.values())
+        )
+        if "constituent_gate_1_passed"
+        in (l1_gate_info if isinstance(l1_gate_info, Mapping) else {})
+        else True
+    )
+    g1_ok = bool(g1_flag and g1_eval_ok and constituents_ok)
     f1_gc = f1.get("gate_checks") or {}
     f2_gc = f2.get("gate_checks") or {}
     g2_ok = bool(f1_gc.get("2_return_positive") is True and f2_gc.get("2_return_positive") is True)
@@ -886,6 +933,9 @@ def _run_catalog_payoff_asymmetry_ab(
             "reason": "dry_run" if dry_run else f"catalog_missing:{catalog_dir}",
             "arm_id": "H110_PAYOFF_AB_SKIPPED",
         }
+
+    # Fail-closed PIT pre-wall catalog check strictly BEFORE materializing bars or signals.
+    eng._assert_catalog_prewall(catalog_dir, [], enforce_prewall=True)
 
     cat = ParquetDataCatalog(str(catalog_dir))
     insts = list(cat.instruments())

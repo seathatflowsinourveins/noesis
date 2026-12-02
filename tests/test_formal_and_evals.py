@@ -774,7 +774,11 @@ def test_log_falsification_to_mlflow_sqlite_store_roundtrip(mlflow_uri: str) -> 
             pbo=pbo,
             precomputed_bt_1x=leg,
             precomputed_bt_2x=leg,
-            precomputed_l1_markout={"passive_fills": 16, "mean_markout_bps": 12.0},
+            precomputed_l1_markout={
+                "passive_order_submitted": True,
+                "passive_fills": 16,
+                "mean_markout_bps": 12.0,
+            },
             mlflow_tracking_uri=mlflow_uri,
             run_name=run_name,
         )

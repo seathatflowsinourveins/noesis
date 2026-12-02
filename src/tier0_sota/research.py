@@ -358,7 +358,8 @@ def evaluate_hftbacktest_queue_markout(
             "exec_qty": 0.0,
             "fill_ratio": 0.0,
             "fill_price": None,
-            "markout_bps": 0.0,
+            "markout_bps": None,
+            "markout_observable": False,
         }
     tk = 0.0001 if float(np.min(bp)) < 1.0 else 0.01
     asset = hft.BacktestAsset().linear_asset(1.0).tick_size(tk).lot_size(1.0)
@@ -404,11 +405,28 @@ def evaluate_hftbacktest_queue_markout(
         partial_filled = bool(exec_qty > 0.0 and not fully_filled)
         fill_ratio = round(min(1.0, exec_qty / max(1e-9, float(qty))), 4) if filled else 0.0
         fpx = round(float(order.exec_price), 4) if (filled and order is not None) else None
-        ebid, eask, mbps = float(dep.best_bid), float(dep.best_ask), 0.0
-        if filled and fpx and math.isfinite(ebid + eask) and min(ebid, eask) > 0.0:
+        ebid, eask = float(dep.best_bid), float(dep.best_ask)
+        ebid_qty, eask_qty = float(dep.best_bid_qty), float(dep.best_ask_qty)
+        book_observable = bool(
+            math.isfinite(ebid)
+            and math.isfinite(eask)
+            and math.isfinite(ebid_qty)
+            and math.isfinite(eask_qty)
+            and ebid > 0.0
+            and eask > 0.0
+            and ebid <= eask
+            and ebid_qty > 0.0
+            and eask_qty > 0.0
+        )
+        mbps: float | None = None
+        markout_observable = False
+        if filled and fpx is not None and fpx > 0.0 and book_observable:
             emid = 0.5 * (ebid + eask)
             diff = (emid - fpx) if side == "BUY" else (fpx - emid)
-            mbps = round((diff / fpx - maker_fee_rate) * 1e4, 2)
+            cand_mbps = round((diff / fpx - maker_fee_rate) * 1e4, 2)
+            if math.isfinite(cand_mbps):
+                mbps = cand_mbps
+                markout_observable = True
         return out | {
             "passive_order_submitted": sub_ok,
             "passive_filled": filled,
@@ -418,6 +436,7 @@ def evaluate_hftbacktest_queue_markout(
             "fill_ratio": fill_ratio,
             "fill_price": fpx,
             "markout_bps": mbps,
+            "markout_observable": markout_observable,
         }
     finally:
         hbt.close()
@@ -524,11 +543,17 @@ def evaluate_hftbacktest_multi_order_markout(
                 if r.get("partially_filled"):
                     partial_cnt += 1
                 fill_ratios.append(float(r.get("fill_ratio", 1.0)))
-                mk = float(r.get("markout_bps", 0.0))
-                if math.isfinite(mk):
-                    markouts.append(mk)
-        mean_mk = round(float(np.mean(markouts)), 3) if markouts else float("nan")
-        med_mk = round(float(np.median(markouts)), 3) if markouts else float("nan")
+                raw_mk = r.get("markout_bps")
+                if (
+                    r.get("markout_observable") is True
+                    and raw_mk is not None
+                    and not isinstance(raw_mk, bool)
+                    and math.isfinite(float(raw_mk))
+                ):
+                    markouts.append(float(raw_mk))
+        markout_observable = bool(filled_cnt > 0 and len(markouts) == filled_cnt)
+        mean_mk: float | None = round(float(np.mean(markouts)), 3) if markout_observable else None
+        med_mk: float | None = round(float(np.median(markouts)), 3) if markout_observable else None
         return {
             "side": side,
             "queue_model": (
@@ -551,6 +576,8 @@ def evaluate_hftbacktest_multi_order_markout(
             "partial_fills": partial_cnt,
             "mean_fill_ratio": round(float(np.mean(fill_ratios)), 4) if fill_ratios else 0.0,
             "fill_rate": round(filled_cnt / submitted, 4) if submitted > 0 else 0.0,
+            "markout_observable": markout_observable,
+            "observable_markout_fills": len(markouts),
             "markout_bps": mean_mk,
             "mean_markout_bps": mean_mk,
             "median_markout_bps": med_mk,
@@ -1825,57 +1852,142 @@ def run_starred_frontier_landscape_benchmark(
     return manifest
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_real(val: Any) -> bool:
+    return (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float, Decimal))
+        and math.isfinite(float(val))
+    )
+
+
 def _evaluate_l1_gate1(
-    l1: Mapping[str, Any] | None, *, min_l1_fills: int = MIN_CPCV_SAMPLES
+    l1: Mapping[str, Any] | None,
+    *,
+    min_l1_fills: int = MIN_CPCV_SAMPLES,
+    expected_side: Literal["BUY", "SELL"] | None = None,
+    require_side: bool = False,
 ) -> tuple[bool, int]:
-    """Fail-closed Gate 1 check: require valid L1 receipt, integer fills & finite markout."""
+    """Fail-closed Gate 1 check: affirmative submission, valid counts & observable markout."""
     if not isinstance(l1, Mapping) or not l1:
         return False, 0
     if l1.get("error"):
         return False, 0
-    if isinstance(min_l1_fills, bool) or not isinstance(min_l1_fills, int) or min_l1_fills < 1:
+    if not _is_strict_int(min_l1_fills) or min_l1_fills < 1:
         return False, 0
-    req_fills = min_l1_fills
+    req_fills = int(min_l1_fills)
+
+    # Affirmative submission evidence required; never infer submission from fill counts.
+    if l1.get("passive_order_submitted") is not True:
+        return False, 0
 
     if "passive_fills" in l1:
         raw_fills = l1["passive_fills"]
+        if not _is_strict_int(raw_fills) or raw_fills <= 0:
+            return False, 0
+        fills = int(raw_fills)
+        if "passive_filled" in l1:
+            raw_filled = l1["passive_filled"]
+            if isinstance(raw_filled, bool):
+                if raw_filled is not True:
+                    return False, 0
+            elif _is_strict_int(raw_filled):
+                if int(raw_filled) != fills:
+                    return False, 0
+            else:
+                return False, 0
     elif "passive_filled" in l1:
         raw_fills = l1["passive_filled"]
+        if not _is_strict_int(raw_fills) or raw_fills <= 0:
+            return False, 0
+        fills = int(raw_fills)
     else:
         return False, 0
 
-    if not isinstance(raw_fills, int) or isinstance(raw_fills, bool) or raw_fills <= 0:
-        return False, 0
-    fills = raw_fills
-
-    if "passive_order_submitted" in l1:
-        submitted = l1["passive_order_submitted"] is True
-    else:
-        submitted = fills > 0
-    if not submitted:
+    if "side" in l1:
+        raw_side = l1["side"]
+        if not isinstance(raw_side, str) or raw_side.upper() not in ("BUY", "SELL"):
+            return False, fills
+        if expected_side is not None and raw_side.upper() != expected_side:
+            return False, fills
+    elif require_side and expected_side is not None:
         return False, fills
+
+    # Validate receipt count & ratio consistency before evaluating thresholds.
+    submitted_cnt: int | None = None
+    if "passive_orders_submitted" in l1:
+        raw_sub = l1["passive_orders_submitted"]
+        if not _is_strict_int(raw_sub) or int(raw_sub) < 1 or fills > int(raw_sub):
+            return False, fills
+        submitted_cnt = int(raw_sub)
+
+    if "orders_evaluated" in l1:
+        raw_eval = l1["orders_evaluated"]
+        if not _is_strict_int(raw_eval) or int(raw_eval) < 1 or fills > int(raw_eval):
+            return False, fills
+        if submitted_cnt is not None and submitted_cnt > int(raw_eval):
+            return False, fills
+
+    if "partial_fills" in l1:
+        raw_part = l1["partial_fills"]
+        if not _is_strict_int(raw_part) or int(raw_part) < 0 or int(raw_part) > fills:
+            return False, fills
+
+    if "events_replayed" in l1:
+        raw_ev = l1["events_replayed"]
+        if not _is_strict_int(raw_ev) or int(raw_ev) < 0:
+            return False, fills
+
+    if "fill_rate" in l1:
+        raw_fr = l1["fill_rate"]
+        if not _is_finite_real(raw_fr):
+            return False, fills
+        fr = float(raw_fr)
+        if fr <= 0.0 or fr > 1.0:
+            return False, fills
+        if submitted_cnt is not None and abs(fr - (fills / submitted_cnt)) > 0.01:
+            return False, fills
+
+    for ratio_key in ("fill_ratio", "mean_fill_ratio"):
+        if ratio_key in l1:
+            raw_r = l1[ratio_key]
+            if not _is_finite_real(raw_r):
+                return False, fills
+            rv = float(raw_r)
+            if rv <= 0.0 or rv > 1.0:
+                return False, fills
+
+    if "markout_observable" in l1 and l1["markout_observable"] is not True:
+        return False, fills
+
+    if "observable_markout_fills" in l1:
+        raw_obs = l1["observable_markout_fills"]
+        if not _is_strict_int(raw_obs) or int(raw_obs) != fills:
+            return False, fills
 
     has_mk = "markout_bps" in l1
     has_mean_mk = "mean_markout_bps" in l1
     if not has_mk and not has_mean_mk:
         return False, fills
 
-    markouts: list[float] = []
+    primary_markouts: list[float] = []
     for mk_key in ("markout_bps", "mean_markout_bps"):
         if mk_key not in l1:
             continue
         raw_mk = l1[mk_key]
-        if isinstance(raw_mk, bool) or not isinstance(raw_mk, (int, float, Decimal)):
+        if not _is_finite_real(raw_mk):
             return False, fills
-        val = float(raw_mk)
-        if not math.isfinite(val):
-            return False, fills
-        markouts.append(val)
+        primary_markouts.append(float(raw_mk))
 
-    if not markouts:
+    if "median_markout_bps" in l1 and not _is_finite_real(l1["median_markout_bps"]):
         return False, fills
-    primary_markout = markouts[0]
-    return bool(fills >= req_fills and primary_markout >= -20.0), fills
+
+    if not primary_markouts:
+        return False, fills
+    return bool(fills >= req_fills and all(mk >= -20.0 for mk in primary_markouts)), fills
 
 
 def evaluate_six_gate_falsification(
@@ -1937,7 +2049,10 @@ def evaluate_six_gate_falsification(
             "markout_bps": float("nan"),
             "error": "partial_l1_evidence_missing_quotes_or_trades",
         }
-    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills)
+    exp_side: Literal["BUY", "SELL"] | None = (
+        "BUY" if l1_side == "BUY" else ("SELL" if l1_side == "SELL" else None)
+    )
+    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills, expected_side=exp_side)
     hlz_t = hlz_t_hurdle(n_trials_total)
     c1, c2 = f1["gate_checks"], f2["gate_checks"]
     g2 = (
@@ -2007,10 +2122,11 @@ def evaluate_early_second_six_gate_falsification(
     ]
     | None = None,
     l1_symbol: str = "MRNA",
-    l1_side: str = "BUY",
+    l1_side: Literal["BUY", "SELL", "BOTH"] = "BUY",
     min_l1_fills: int = MIN_CPCV_SAMPLES,
     cost_delta_2x_bps: float = 4.0,
-    precomputed_l1_markout: dict[str, Any] | None = None,
+    precomputed_l1_markout: Mapping[str, Any] | None = None,
+    precomputed_l1_markout_by_leg: Mapping[str, Mapping[str, Any] | None] | None = None,
     mlflow_tracking_uri: str | None = None,
     experiment_name: str = "tier0-sota-early-second-falsification",
     run_name: str | None = None,
@@ -2020,37 +2136,136 @@ def evaluate_early_second_six_gate_falsification(
     Enforces:
     - Gate 1: Rust `hftbacktest` (`RiskAdverseQueueModel`, `PartialFillExchange`,
       `IntpOrderLatency`, `passive_fills >= min_l1_fills` defaulting to `16`, fail-closed on
-      missing/partial L1 evidence).
+      missing/partial/unobservable L1 evidence). Directional receipts are strictly bound to their
+      own side (`BUY` -> `LONG`, `SELL` -> `SHORT`), and `COMBINED` requires BOTH constituent legs
+      to pass Gate 1 independently.
     - Gates 2-6: `falsify_trade_returns` independently on `LONG`, `SHORT`, and `COMBINED` legs at
       both `1x` and `2x` costs (`>= 48` trades/leg, `skfolio` `8/3` CPCV `>= 16` OOS paths,
       `trial_returns` / PBO < 0.50, DSR >= 0.95, Hansen SPA p < 0.05, Newey-West HAC >= HLZ).
     """
-    if precomputed_l1_markout is not None:
-        l1 = dict(precomputed_l1_markout)
+
+    def _missing_dir_l1(side_lbl: str, reason: str) -> dict[str, Any]:
+        return {
+            "side": side_lbl,
+            "passive_order_submitted": False,
+            "passive_fills": 0,
+            "markout_bps": None,
+            "markout_observable": False,
+            "error": reason,
+        }
+
+    def _extract_dir_map(src: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        raw_l = src["LONG"] if "LONG" in src else src.get("BUY")
+        raw_s = src["SHORT"] if "SHORT" in src else src.get("SELL")
+        l_doc = (
+            dict(raw_l)
+            if isinstance(raw_l, Mapping)
+            else _missing_dir_l1("BUY", "missing_long_l1_evidence")
+        )
+        s_doc = (
+            dict(raw_s)
+            if isinstance(raw_s, Mapping)
+            else _missing_dir_l1("SELL", "missing_short_l1_evidence")
+        )
+        return l_doc, s_doc
+
+    l1_long: dict[str, Any]
+    l1_short: dict[str, Any]
+    if precomputed_l1_markout_by_leg is not None:
+        l1_long, l1_short = _extract_dir_map(precomputed_l1_markout_by_leg)
+    elif precomputed_l1_markout is not None:
+        if isinstance(precomputed_l1_markout, Mapping) and any(
+            k in precomputed_l1_markout for k in ("LONG", "SHORT", "BUY", "SELL")
+        ):
+            l1_long, l1_short = _extract_dir_map(precomputed_l1_markout)
+        elif isinstance(precomputed_l1_markout, Mapping):
+            raw_s = precomputed_l1_markout.get("side")
+            side_norm = raw_s.upper() if isinstance(raw_s, str) else None
+            if side_norm == "BUY":
+                l1_long = (
+                    dict(precomputed_l1_markout)
+                    if l1_side in ("BUY", "BOTH")
+                    else _missing_dir_l1("BUY", "l1_side_mismatch")
+                )
+                l1_short = _missing_dir_l1("SELL", "missing_short_l1_evidence")
+            elif side_norm == "SELL":
+                l1_long = _missing_dir_l1("BUY", "missing_long_l1_evidence")
+                l1_short = (
+                    dict(precomputed_l1_markout)
+                    if l1_side in ("SELL", "BOTH")
+                    else _missing_dir_l1("SELL", "l1_side_mismatch")
+                )
+            elif side_norm is None and l1_side == "BUY":
+                l1_long = dict(precomputed_l1_markout)
+                l1_short = _missing_dir_l1("SELL", "missing_short_l1_evidence")
+            elif side_norm is None and l1_side == "SELL":
+                l1_long = _missing_dir_l1("BUY", "missing_long_l1_evidence")
+                l1_short = dict(precomputed_l1_markout)
+            else:
+                l1_long = _missing_dir_l1("BUY", "unscoped_l1_side")
+                l1_short = _missing_dir_l1("SELL", "unscoped_l1_side")
+        else:
+            l1_long = _missing_dir_l1("BUY", "invalid_l1_payload")
+            l1_short = _missing_dir_l1("SELL", "invalid_l1_payload")
     elif l1_slices:
-        l1 = evaluate_hftbacktest_multi_order_markout(l1_slices, side=l1_side)
+        if l1_side not in ("BUY", "SELL", "BOTH"):
+            raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
+        l1_long = (
+            evaluate_hftbacktest_multi_order_markout(l1_slices, side="BUY")
+            if l1_side in ("BUY", "BOTH")
+            else _missing_dir_l1("BUY", "missing_long_l1_evidence")
+        )
+        l1_short = (
+            evaluate_hftbacktest_multi_order_markout(l1_slices, side="SELL")
+            if l1_side in ("SELL", "BOTH")
+            else _missing_dir_l1("SELL", "missing_short_l1_evidence")
+        )
     elif l1_quotes_df is not None and l1_trades_df is not None:
-        l1 = evaluate_hftbacktest_multi_order_markout(
-            quotes_df=l1_quotes_df,
-            trades_df=l1_trades_df,
-            symbol=l1_symbol,
-            side=l1_side,
+        if l1_side not in ("BUY", "SELL", "BOTH"):
+            raise ValueError(f"Unsupported l1_side {l1_side!r}; expected 'BUY', 'SELL', or 'BOTH'")
+        l1_long = (
+            evaluate_hftbacktest_multi_order_markout(
+                quotes_df=l1_quotes_df,
+                trades_df=l1_trades_df,
+                symbol=l1_symbol,
+                side="BUY",
+            )
+            if l1_side in ("BUY", "BOTH")
+            else _missing_dir_l1("BUY", "missing_long_l1_evidence")
+        )
+        l1_short = (
+            evaluate_hftbacktest_multi_order_markout(
+                quotes_df=l1_quotes_df,
+                trades_df=l1_trades_df,
+                symbol=l1_symbol,
+                side="SELL",
+            )
+            if l1_side in ("SELL", "BOTH")
+            else _missing_dir_l1("SELL", "missing_short_l1_evidence")
         )
     elif l1_quotes_df is not None or l1_trades_df is not None:
-        l1 = {
-            "passive_order_submitted": False,
-            "passive_fills": 0,
-            "markout_bps": float("nan"),
-            "error": "partial_l1_evidence_missing_quotes_or_trades",
-        }
+        l1_long = _missing_dir_l1("BUY", "partial_l1_evidence_missing_quotes_or_trades")
+        l1_short = _missing_dir_l1("SELL", "partial_l1_evidence_missing_quotes_or_trades")
     else:
-        l1 = {
-            "passive_order_submitted": False,
-            "passive_fills": 0,
-            "markout_bps": float("nan"),
-            "error": "missing_l1_evidence",
-        }
-    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills)
+        l1_long = _missing_dir_l1("BUY", "missing_l1_evidence")
+        l1_short = _missing_dir_l1("SELL", "missing_l1_evidence")
+
+    g1_long, fills_long = _evaluate_l1_gate1(
+        l1_long, min_l1_fills=min_l1_fills, expected_side="BUY"
+    )
+    g1_short, fills_short = _evaluate_l1_gate1(
+        l1_short, min_l1_fills=min_l1_fills, expected_side="SELL"
+    )
+    g1_combined = bool(g1_long and g1_short)
+    g1_by_leg = {"LONG": bool(g1_long), "SHORT": bool(g1_short), "COMBINED": g1_combined}
+    fills_by_leg = {
+        "LONG": fills_long,
+        "SHORT": fills_short,
+        "COMBINED": fills_long + fills_short if g1_combined else 0,
+    }
+    l1 = {"LONG": l1_long, "SHORT": l1_short}
+    g1 = g1_combined
+    l1_fills = fills_by_leg["COMBINED"]
 
     delta_r = float(cost_delta_2x_bps) / 10_000.0
     l1_arr = np.asarray(long_returns_1x, dtype=float)
@@ -2096,8 +2311,9 @@ def evaluate_early_second_six_gate_falsification(
         f1 = falsify_trade_returns(r1, **kw)
         f2 = falsify_trade_returns(r2, **kw)
         c1, c2 = f1["gate_checks"], f2["gate_checks"]
+        leg_g1 = g1_by_leg[leg_name]
         leg_gates = {
-            "1_hftbacktest_l1_markout": bool(g1),
+            "1_hftbacktest_l1_markout": leg_g1,
             "2_cost_1x_2x_survival": bool(c1["2_return_positive"] and c2["2_return_positive"]),
             "3_cpcv_oos_positive": bool(c1["3_cpcv_oos_positive"] and c2["3_cpcv_oos_positive"]),
             "4_dsr_pbo_credible": bool(c1["4_dsr_pbo_credible"] and c2["4_dsr_pbo_credible"]),
@@ -2113,6 +2329,7 @@ def evaluate_early_second_six_gate_falsification(
         legs_out[leg_name] = {
             "n_trades_1x": int(f1["n_trades"]),
             "n_trades_2x": int(f2["n_trades"]),
+            "gate1_passive_fills": fills_by_leg[leg_name],
             "gates": leg_gates,
             "promoted": leg_prom,
             "verdict": "PROMOTE" if leg_prom else leg_fail_verdict,
@@ -2125,7 +2342,9 @@ def evaluate_early_second_six_gate_falsification(
         "n_trials_total": n_trials_total,
         "hlz_t_hurdle": round(hlz_t, 4),
         "gate1_l1_markout_passed": bool(g1),
+        "gate1_l1_by_leg": g1_by_leg,
         "gate1_passive_fills": l1_fills,
+        "gate1_passive_fills_by_leg": fills_by_leg,
         "gate1_min_l1_fills": max(1, int(min_l1_fills)),
         "l1_markout": l1,
         "legs": legs_out,
@@ -2184,10 +2403,14 @@ def evaluate_levered_conviction_falsification(
         l1 = {
             "passive_order_submitted": False,
             "passive_fills": 0,
-            "markout_bps": float("nan"),
+            "markout_bps": None,
+            "markout_observable": False,
             "error": "missing_l1_evidence",
         }
-    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills)
+    resolved_side: Literal["BUY", "SELL"] = (
+        "SELL" if str(resolved.effective_side).upper() == "SHORT" else "BUY"
+    )
+    g1, l1_fills = _evaluate_l1_gate1(l1, min_l1_fills=min_l1_fills, expected_side=resolved_side)
 
     rets_1x = np.asarray(
         apply_leverage_costs_to_trade_returns(

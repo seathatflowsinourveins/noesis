@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -58,6 +58,12 @@ UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA_PATH: Final[Path] = (
     REPO_ROOT / "schemas" / "unified_sota_backtest_manifest.v2.schema.json"
 )
 PREWALL_WALL_UTC_NS: Final[int] = 1_792_108_799_999_999_999
+PREWALL_FIT_MAX_UTC_NS: Final[int] = 1_790_899_199_999_999_999
+PREWALL_MAX_DATE: Final[date] = date(2026, 10, 15)
+_RISK_MAX_STOP_LOSS_PCT: Final[Decimal] = Decimal("0.0200")
+_RISK_DAILY_DRAWDOWN_BREAKER_PCT: Final[Decimal] = Decimal("0.0150")
+_RISK_MIN_EXIT_RATE_RESERVE_FRACTION: Final[Decimal] = Decimal("0.10")
+_RISK_MAX_EXIT_RATE_RESERVE_FRACTION: Final[Decimal] = Decimal("1")
 CANONICAL_DOSSIERS_DIRNAME: Final[str] = "dossiers"
 DEFAULT_TRIAL_LEDGER_FILENAME: Final[str] = "prewall_trial_ledger.jsonl"
 
@@ -65,6 +71,7 @@ _SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DECIMAL_STR_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _DEFAULT_ENGINE_PACKAGES: Final[tuple[str, ...]] = (
     "nautilus_trader",
     "hftbacktest",
@@ -1164,14 +1171,321 @@ def _require_sha1_hex(value: Any, *, field_name: str) -> str:
     return value
 
 
+def _require_prewall_iso_date(
+    value: Any, *, field_name: str, allow_none: bool = False
+) -> str | None:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} must be a pre-wall YYYY-MM-DD date, got None")
+    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be YYYY-MM-DD ISO date, got {value!r}")
+    parsed = date.fromisoformat(value)
+    if parsed > PREWALL_MAX_DATE:
+        raise ValueError(
+            f"{field_name} ({value}) exceeds pre-wall cutoff ({PREWALL_MAX_DATE.isoformat()})"
+        )
+    return value
+
+
+def _require_prewall_iso_date_strict(value: Any, *, field_name: str) -> str:
+    res = _require_prewall_iso_date(value, field_name=field_name, allow_none=False)
+    if res is None:  # pragma: no cover - defensive narrowing
+        raise ValueError(f"{field_name} must be a pre-wall YYYY-MM-DD date")
+    return res
+
+
+def _assert_finite_wire_tree(obj: Any, *, path: str = "$") -> None:
+    """Recursively reject non-finite in-memory floats (`NaN`, `±Inf`) across any wire tree."""
+    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError(f"Non-finite float {obj!r} disallowed at {path}")
+        return
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValueError(f"Non-string JSON object key {k!r} at {path}")
+            _assert_finite_wire_tree(v, path=f"{path}.{k}")
+        return
+    if isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _assert_finite_wire_tree(item, path=f"{path}[{idx}]")
+        return
+    raise ValueError(f"Unsupported wire JSON type {type(obj).__name__} at {path}")
+
+
+_MANIFEST_V2_REQUIRED_TOP_KEYS: Final[tuple[str, ...]] = (
+    "schema_version",
+    "study_id",
+    "git_commit",
+    "risk_kernel_sha256",
+    "prereg_sha256",
+    "dataset_digest",
+    "catalog_snapshot_sha256",
+    "cost_table_sha256",
+    "split_config",
+    "n_trials_cumulative",
+    "window",
+    "synthetic",
+    "promotion_eligible",
+    "run_seq",
+    "generated_at_ns",
+    "producer_id",
+    "universe_sha256",
+    "universe_selected_at_ns",
+    "parent_manifest_sha256",
+    "fit_start_ns",
+    "fit_end_ns",
+    "holdout_start_ns",
+    "holdout_end_ns",
+    "wall_ns",
+    "max_input_ts_ns",
+    "max_label_end_ns",
+    "mtf_asof_lag_ns",
+    "holdout_rows_accessed",
+    "post_wall_rows_accessed",
+    "live_execution_enabled",
+    "offline_attestation",
+    "thresholds",
+    "joint_spa",
+    "legs",
+)
+_SPLIT_CONFIG_V2_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "prewall_cutoff",
+    "cpcv_n_folds",
+    "cpcv_n_test_folds",
+    "cpcv_oos_paths",
+    "cpcv_min_samples",
+)
+_THRESHOLDS_V2_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "gate1_min_l1_fills",
+    "gate1_markout_floor_bps",
+    "cpcv_min_samples",
+    "cpcv_min_oos_paths",
+    "dsr_min",
+    "pbo_max",
+    "spa_alpha",
+    "hlz_t_hurdle",
+    "max_stop_loss_pct",
+    "max_session_drawdown_pct",
+)
+_JOINT_SPA_BLOCK_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "spa_n_models",
+    "cell_ids",
+    "spa_panel_unit",
+    "spa_n_dates",
+    "spa_p_lower",
+    "spa_p_consistent",
+    "spa_p_upper",
+    "spa_variance_estimator",
+    "spa_bootstrap",
+    "spa_block_size",
+    "spa_reps",
+    "spa_seed",
+    "spa_studentize",
+    "spa_nested",
+)
+_LEG_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "definition_id",
+    "source_sha256",
+    "params_sha256",
+    "truth_definition_id",
+    "timeframes",
+    "bar_source",
+    "all_triggers_scored",
+    "by_trigger_timeframe",
+    "causality_counts",
+    "gate1_wrapper",
+    "l1",
+    "cpcv",
+    "falsification_1x",
+    "falsification_2x",
+    "gates",
+    "risk_invariants",
+    "early_entry_control",
+    "stress_regimes",
+    "eb_calibration",
+    "shadow",
+    "promotion_eligible",
+)
+_GATE1_WRAPPER_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "passed",
+    "passive_fills",
+    "min_l1_fills",
+    "markout_floor_bps",
+    "fail_closed_reason",
+)
+_CPCV_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "n_groups",
+    "n_test_groups",
+    "n_oos_paths",
+    "purge_observations",
+    "embargo_observations",
+    "purge_min_ns",
+    "embargo_min_ns",
+    "label_horizon_ns",
+    "refit_per_fold",
+    "params_fitted",
+    "min_test_samples_observed",
+    "cpcv_min_samples",
+    "cpcv_min_samples_scope",
+    "observed_splits",
+    "observed_oos_paths",
+)
+_FALS_COST_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "sharpe",
+    "sharpe_unit",
+    "n_obs",
+    "skew",
+    "kurtosis",
+    "dsr",
+    "dsr_trial_variance",
+    "dsr_trial_variance_source",
+    "sr_trials_std",
+    "min_trl",
+    "min_trl_unit",
+    "pbo",
+    "pbo_method",
+    "spa_p_consistent",
+    "spa_p_upper",
+    "spa_variance_estimator",
+    "spa_bootstrap",
+    "spa_block_size",
+    "spa_reps",
+    "spa_seed",
+    "hac_t",
+    "hac_lags",
+    "hlz_t_hurdle",
+    "cost_bps_per_side",
+    "cost_bps_round_trip",
+    "cost_table_source",
+    "borrow_cost_bps",
+    "locate_model",
+    "fill_assumption",
+    "halt_handling",
+    "gap_through_stop_handling",
+)
+_RISK_INV_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "stop_distance_unit",
+    "stop_frac",
+    "max_session_drawdown_pct",
+    "protective_exit_rate_reserve_pct",
+)
+_STRESS_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "status",
+    "vixcls_vintage",
+    "baml_hy_oas_vintage",
+    "regimes",
+)
+_EB_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "k_prior",
+    "min_events",
+    "thin_history_max_scale",
+    "applied",
+)
+_SHADOW_REQUIRED_KEYS: Final[tuple[str, ...]] = (
+    "engine",
+    "version",
+    "mode",
+    "harmful_shift_detected",
+    "coverage_target",
+    "empirical_coverage",
+)
+
+
+def _require_keys_present(obj: Any, keys: Sequence[str], *, path: str) -> None:
+    if not isinstance(obj, Mapping):
+        raise ValueError(f"Expected JSON object at {path}, got {type(obj).__name__}")
+    missing = [k for k in keys if k not in obj]
+    if missing:
+        raise ValueError(f"Missing required key(s) at {path}: {missing}")
+
+
+def _assert_strict_wire_manifest_v2(
+    payload: Mapping[str, Any], *, require_manifest_sha256: bool = True
+) -> None:
+    """Enforce Draft 2020-12 key presence and finite wire types on raw uncoerced payload."""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Expected mapping for manifest v2, got {type(payload).__name__}")
+    _assert_finite_wire_tree(payload)
+    top_keys = (
+        (*_MANIFEST_V2_REQUIRED_TOP_KEYS, "manifest_sha256")
+        if require_manifest_sha256
+        else _MANIFEST_V2_REQUIRED_TOP_KEYS
+    )
+    _require_keys_present(payload, top_keys, path="$")
+    _require_keys_present(
+        payload["split_config"], _SPLIT_CONFIG_V2_REQUIRED_KEYS, path="$.split_config"
+    )
+    _require_keys_present(payload["thresholds"], _THRESHOLDS_V2_REQUIRED_KEYS, path="$.thresholds")
+    _require_keys_present(payload["joint_spa"], ("1x", "2x"), path="$.joint_spa")
+    for cost_k in ("1x", "2x"):
+        _require_keys_present(
+            payload["joint_spa"][cost_k],
+            _JOINT_SPA_BLOCK_REQUIRED_KEYS,
+            path=f"$.joint_spa.{cost_k}",
+        )
+    legs_obj = payload["legs"]
+    if not isinstance(legs_obj, Mapping):
+        raise ValueError("$.legs must be a JSON object")
+    for kind, matrix in legs_obj.items():
+        _require_keys_present(matrix, ("LONG", "SHORT", "COMBINED"), path=f"$.legs.{kind}")
+        for direction in ("LONG", "SHORT", "COMBINED"):
+            leg = matrix[direction]
+            lpath = f"$.legs.{kind}.{direction}"
+            _require_keys_present(leg, _LEG_REQUIRED_KEYS, path=lpath)
+            _require_keys_present(
+                leg["gate1_wrapper"], _GATE1_WRAPPER_REQUIRED_KEYS, path=f"{lpath}.gate1_wrapper"
+            )
+            _require_keys_present(leg["cpcv"], _CPCV_REQUIRED_KEYS, path=f"{lpath}.cpcv")
+            _require_keys_present(
+                leg["falsification_1x"], _FALS_COST_REQUIRED_KEYS, path=f"{lpath}.falsification_1x"
+            )
+            _require_keys_present(
+                leg["falsification_2x"], _FALS_COST_REQUIRED_KEYS, path=f"{lpath}.falsification_2x"
+            )
+            _require_keys_present(
+                leg["risk_invariants"], _RISK_INV_REQUIRED_KEYS, path=f"{lpath}.risk_invariants"
+            )
+            _require_keys_present(
+                leg["stress_regimes"], _STRESS_REQUIRED_KEYS, path=f"{lpath}.stress_regimes"
+            )
+            _require_keys_present(
+                leg["eb_calibration"], _EB_REQUIRED_KEYS, path=f"{lpath}.eb_calibration"
+            )
+            _require_keys_present(leg["shadow"], _SHADOW_REQUIRED_KEYS, path=f"{lpath}.shadow")
+
+
 NonNegInt = Annotated[StrictInt, Field(ge=0)]
 PosInt = Annotated[StrictInt, Field(ge=1)]
+
+
+class SplitConfigV2(BaseModel):
+    """Strict non-coercing pre-wall split specification for manifest v2."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    prewall_cutoff: str
+    cpcv_n_folds: Annotated[StrictInt, Field(ge=2)]
+    cpcv_n_test_folds: Annotated[StrictInt, Field(ge=1)]
+    cpcv_oos_paths: Annotated[StrictInt, Field(ge=1)]
+    cpcv_min_samples: Annotated[StrictInt, Field(ge=1)]
+    tuning_window: str | None = None
+    holdout_window: str | None = None
+    purge_gap_trading_days: StrictInt | None = None
+
+    @field_validator("prewall_cutoff", mode="before")
+    @classmethod
+    def _val_prewall_cutoff(cls, v: Any) -> str:
+        return _require_prewall_iso_date_strict(v, field_name="split_config.prewall_cutoff")
 
 
 class OfflineAttestationV2(BaseModel):
     """Offline/network-isolation attestation for pre-wall backtest manifest v2."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     mlflow_endpoint_contacted: StrictBool
     xerj_endpoint_contacted: StrictBool
@@ -1191,11 +1505,11 @@ class OfflineAttestationV2(BaseModel):
 class ManifestV2Thresholds(BaseModel):
     """Canonical 6-gate statistical & exact Decimal risk thresholds."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    gate1_min_l1_fills: PosInt = 16
+    gate1_min_l1_fills: Annotated[StrictInt, Field(ge=16)] = 16
     gate1_markout_floor_bps: float = -20.0
-    cpcv_min_samples: Annotated[StrictInt, Field(ge=16)] = 48
+    cpcv_min_samples: Annotated[StrictInt, Field(ge=48)] = 48
     cpcv_min_oos_paths: Annotated[StrictInt, Field(ge=16)] = 16
     dsr_min: float = 0.95
     pbo_max: float = 0.50
@@ -1207,17 +1521,22 @@ class ManifestV2Thresholds(BaseModel):
     @field_validator("gate1_markout_floor_bps", mode="before")
     @classmethod
     def _val_markout_floor(cls, v: Any) -> float:
-        return _require_finite_float_strict(v, field_name="gate1_markout_floor_bps")
+        return _require_finite_float_strict(v, field_name="gate1_markout_floor_bps", ge=-20.0)
 
-    @field_validator("dsr_min", "pbo_max", mode="before")
+    @field_validator("dsr_min", mode="before")
     @classmethod
-    def _val_unit_prob(cls, v: Any) -> float:
-        return _require_finite_float_strict(v, field_name="probability_threshold", ge=0.0, le=1.0)
+    def _val_dsr_min(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="dsr_min", ge=0.95, le=1.0)
+
+    @field_validator("pbo_max", mode="before")
+    @classmethod
+    def _val_pbo_max(cls, v: Any) -> float:
+        return _require_finite_float_strict(v, field_name="pbo_max", ge=0.0, le=0.50)
 
     @field_validator("spa_alpha", mode="before")
     @classmethod
     def _val_spa_alpha(cls, v: Any) -> float:
-        return _require_finite_float_strict(v, field_name="spa_alpha", gt=0.0, le=1.0)
+        return _require_finite_float_strict(v, field_name="spa_alpha", gt=0.0, le=0.05)
 
     @field_validator("hlz_t_hurdle", mode="before")
     @classmethod
@@ -1229,6 +1548,22 @@ class ManifestV2Thresholds(BaseModel):
     def _val_dec_str(cls, v: Any) -> str:
         return _require_decimal_str(v, field_name="threshold_decimal")
 
+    @model_validator(mode="after")
+    def _validate_threshold_risk_bounds(self) -> ManifestV2Thresholds:
+        sf = Decimal(self.max_stop_loss_pct)
+        dd = Decimal(self.max_session_drawdown_pct)
+        if not (Decimal("0") < sf <= _RISK_MAX_STOP_LOSS_PCT):
+            raise ValueError(
+                f"thresholds.max_stop_loss_pct must satisfy 0 < x <= {_RISK_MAX_STOP_LOSS_PCT}, "
+                f"got {sf}"
+            )
+        if not (-_RISK_DAILY_DRAWDOWN_BREAKER_PCT <= dd < Decimal("0")):
+            raise ValueError(
+                f"thresholds.max_session_drawdown_pct must satisfy "
+                f"-{_RISK_DAILY_DRAWDOWN_BREAKER_PCT} <= x < 0, got {dd}"
+            )
+        return self
+
 
 class JointSpaBlockV2(BaseModel):
     """Study-level Gate 5 Hansen Joint Multi-Model SPA via arch stationary-bootstrap kernel LRV.
@@ -1236,7 +1571,7 @@ class JointSpaBlockV2(BaseModel):
     Explicitly distinct from Gate 6 Newey-West HAC (`hac_lags`).
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     spa_n_models: NonNegInt = 0
     cell_ids: list[str] = Field(default_factory=list)
@@ -1275,7 +1610,7 @@ class JointSpaBlockV2(BaseModel):
 class JointSpaV2(BaseModel):
     """Study-level Joint Multi-Model SPA across 1x and 2x transaction cost regimes."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, strict=True)
 
     cost_1x: JointSpaBlockV2 = Field(alias="1x")
     cost_2x: JointSpaBlockV2 = Field(alias="2x")
@@ -1284,7 +1619,7 @@ class JointSpaV2(BaseModel):
 class CausalityCounterV2(BaseModel):
     """PIT causality verification counter ({eligible, checked, violations})."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     eligible: NonNegInt
     checked: NonNegInt
@@ -1294,7 +1629,7 @@ class CausalityCounterV2(BaseModel):
 class CausalityCountsV2(BaseModel):
     """Required PIT causality counters across bar close, FINRA T-1, and SEC acceptance."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     bar_close: CausalityCounterV2
     finra_t1_lag: CausalityCounterV2
@@ -1312,24 +1647,24 @@ class CausalityCountsV2(BaseModel):
 class Gate1WrapperV2(BaseModel):
     """Fail-closed Gate 1 wrapper summary."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     passed: StrictBool
     passive_fills: NonNegInt
-    min_l1_fills: PosInt = 16
+    min_l1_fills: Annotated[StrictInt, Field(ge=16)] = 16
     markout_floor_bps: float = -20.0
     fail_closed_reason: str | None = None
 
     @field_validator("markout_floor_bps", mode="before")
     @classmethod
     def _val_floor(cls, v: Any) -> float:
-        return _require_finite_float_strict(v, field_name="markout_floor_bps")
+        return _require_finite_float_strict(v, field_name="markout_floor_bps", ge=-20.0)
 
 
 class L1QueueMarkoutV2(BaseModel):
     """Rust hftbacktest L1 queue-markout execution receipt."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     engine: str = Field(min_length=1)
     engine_version: str = Field(min_length=1)
@@ -1359,7 +1694,7 @@ class L1QueueMarkoutV2(BaseModel):
 class CpcvSpecV2(BaseModel):
     """Canonical skfolio 8/3 CPCV (21 OOS paths, 48-sample total_input_trades floor) metadata."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     n_groups: Literal[8] = 8
     n_test_groups: Literal[3] = 3
@@ -1381,7 +1716,7 @@ class CpcvSpecV2(BaseModel):
 class FalsificationCostBlockV2(BaseModel):
     """Per-leg 1x/2x falsification stats distinguishing Gate-5 arch SPA from Gate-6 HAC."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     sharpe: float
     sharpe_unit: Literal["PER_TRADE"] = "PER_TRADE"
@@ -1471,7 +1806,7 @@ class FalsificationCostBlockV2(BaseModel):
 class SixGateBooleansV2(BaseModel):
     """Fail-closed 6-gate boolean vector."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     gate1: StrictBool
     gate2: StrictBool
@@ -1497,7 +1832,7 @@ class SixGateBooleansV2(BaseModel):
 class DecimalRiskInvariantsV2(BaseModel):
     """Exact Decimal-string risk invariants matching immutable src/tier0_sota/risk.py."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     stop_distance_unit: Literal["USD_PER_SHARE"] = "USD_PER_SHARE"
     stop_frac: str
@@ -1519,19 +1854,30 @@ class DecimalRiskInvariantsV2(BaseModel):
         sf = Decimal(self.stop_frac)
         dd = Decimal(self.max_session_drawdown_pct)
         res = Decimal(self.protective_exit_rate_reserve_pct)
-        if not (Decimal("0") < sf <= Decimal("0.02")):
-            raise ValueError(f"stop_frac must satisfy 0 < stop_frac <= 0.02, got {sf}")
-        if dd > Decimal("0"):
-            raise ValueError(f"max_session_drawdown_pct must be <= 0, got {dd}")
-        if res < Decimal("0.10"):
-            raise ValueError(f"protective_exit_rate_reserve_pct must be >= 0.10, got {res}")
+        if not (Decimal("0") < sf <= _RISK_MAX_STOP_LOSS_PCT):
+            raise ValueError(
+                f"stop_frac must satisfy 0 < stop_frac <= {_RISK_MAX_STOP_LOSS_PCT}, got {sf}"
+            )
+        if not (-_RISK_DAILY_DRAWDOWN_BREAKER_PCT <= dd < Decimal("0")):
+            raise ValueError(
+                f"max_session_drawdown_pct must satisfy "
+                f"-{_RISK_DAILY_DRAWDOWN_BREAKER_PCT} <= dd < 0, got {dd}"
+            )
+        if not (
+            _RISK_MIN_EXIT_RATE_RESERVE_FRACTION <= res <= _RISK_MAX_EXIT_RATE_RESERVE_FRACTION
+        ):
+            raise ValueError(
+                f"protective_exit_rate_reserve_pct must satisfy "
+                f"[{_RISK_MIN_EXIT_RATE_RESERVE_FRACTION}, "
+                f"{_RISK_MAX_EXIT_RATE_RESERVE_FRACTION}], got {res}"
+            )
         return self
 
 
 class StressRegimesV2(BaseModel):
     """Macro stress regime block (UNAVAILABLE_NO_FIT_VINTAGE allowed until FIT vintage exists)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     status: Literal["AVAILABLE", "UNAVAILABLE_NO_FIT_VINTAGE"]
     vixcls_vintage: str | None = None
@@ -1542,7 +1888,7 @@ class StressRegimesV2(BaseModel):
 class EmpiricalBayesCalibrationV2(BaseModel):
     """Empirical-Bayes scarcity shrinkage calibration metadata (ADR-0041)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     k_prior: PosInt = 15
     min_events: PosInt = 8
@@ -1562,7 +1908,7 @@ class EmpiricalBayesCalibrationV2(BaseModel):
 class MapieShadowBlockV2(BaseModel):
     """Conformal prediction shift-monitoring block (mapie 1.6.0 SHADOW_ONLY)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     engine: Literal["mapie"] = "mapie"
     version: str = Field(default="1.6.0", min_length=1)
@@ -1580,7 +1926,7 @@ class MapieShadowBlockV2(BaseModel):
 class LegEvaluationV2(BaseModel):
     """Single directional leg entry (LONG, SHORT, or COMBINED) inside legs.<kind>.<direction>."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     definition_id: str = Field(min_length=1)
     source_sha256: str
@@ -1618,9 +1964,14 @@ class LegEvaluationV2(BaseModel):
             and self.l1.passive_order_submitted is True
             and self.l1.passive_fills > 0
             and self.l1.passive_fills >= self.gate1_wrapper.min_l1_fills
+            and self.l1.fill_rate > 0.0
             and self.l1.markout_bps is not None
             and math.isfinite(self.l1.markout_bps)
             and self.l1.markout_bps >= self.gate1_wrapper.markout_floor_bps
+            and (
+                self.l1.mean_markout_bps is None
+                or self.l1.mean_markout_bps >= self.gate1_wrapper.markout_floor_bps
+            )
         )
         if self.l1 is None and self.gate1_wrapper.passive_fills != 0:
             raise ValueError("gate1_wrapper.passive_fills must be 0 when l1 is None")
@@ -1646,17 +1997,26 @@ class LegEvaluationV2(BaseModel):
 class LegKindMatrixV2(BaseModel):
     """Per-kind directional matrix requiring independent LONG, SHORT, and COMBINED legs."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     LONG: LegEvaluationV2
     SHORT: LegEvaluationV2
     COMBINED: LegEvaluationV2
 
+    @model_validator(mode="after")
+    def _validate_combined_constituents(self) -> LegKindMatrixV2:
+        if self.COMBINED.gates.gate1 and not (self.LONG.gates.gate1 and self.SHORT.gates.gate1):
+            raise ValueError(
+                "Fail-closed directional Gate 1 invariant: COMBINED.gates.gate1=True requires "
+                "BOTH LONG.gates.gate1=True and SHORT.gates.gate1=True"
+            )
+        return self
+
 
 class UnifiedSotaBacktestManifestV2(BaseModel):
     """Canonical `tier0.unified-sota-backtest-manifest.v2` fail-closed manifest contract."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     schema_version: Literal["tier0.unified-sota-backtest-manifest.v2"] = (
         UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA
@@ -1669,7 +2029,7 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
     dataset_digest: str = Field(min_length=16)
     catalog_snapshot_sha256: str | None = None
     cost_table_sha256: str
-    split_config: SplitConfigV1
+    split_config: SplitConfigV2
     n_trials_cumulative: NonNegInt
 
     # Required top-level PIT & provenance fields:
@@ -1717,6 +2077,11 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
     def _val_git_commit(cls, v: Any) -> str:
         return _require_sha1_hex(v, field_name="git_commit")
 
+    @field_validator("prewall_cutoff_iso", mode="before")
+    @classmethod
+    def _val_prewall_cutoff_iso(cls, v: Any) -> str | None:
+        return _require_prewall_iso_date(v, field_name="prewall_cutoff_iso", allow_none=True)
+
     @field_validator(
         "risk_kernel_sha256",
         "cost_table_sha256",
@@ -1747,18 +2112,31 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
         if not (
             self.fit_start_ns
             <= self.fit_end_ns
-            <= self.holdout_start_ns
+            < self.holdout_start_ns
             <= self.holdout_end_ns
             <= self.wall_ns
         ):
             raise ValueError(
                 "Invalid integer-ns bounds ordering: expected "
-                "fit_start_ns <= fit_end_ns <= holdout_start_ns <= holdout_end_ns <= wall_ns"
+                "fit_start_ns <= fit_end_ns < holdout_start_ns <= holdout_end_ns <= wall_ns"
+            )
+        if self.fit_end_ns > PREWALL_FIT_MAX_UTC_NS:
+            raise ValueError(
+                f"fit_end_ns ({self.fit_end_ns}) encroaches on holdout boundary "
+                f"({PREWALL_FIT_MAX_UTC_NS})"
             )
         if self.universe_selected_at_ns > self.wall_ns:
             raise ValueError("universe_selected_at_ns exceeds wall_ns")
         if self.max_input_ts_ns > self.wall_ns or self.max_label_end_ns > self.wall_ns:
             raise ValueError("max_input_ts_ns and max_label_end_ns must be <= wall_ns")
+
+        if self.risk_kernel_sha256_match is not None:
+            actual_match = self.risk_kernel_sha256 == EXPECTED_RISK_SHA256
+            if self.risk_kernel_sha256_match is not actual_match:
+                raise ValueError(
+                    f"risk_kernel_sha256_match ({self.risk_kernel_sha256_match}) contradicts "
+                    f"risk_kernel_sha256 ({self.risk_kernel_sha256})"
+                )
 
         if self.window == "FIT":
             if self.holdout_rows_accessed != 0:
@@ -1773,16 +2151,106 @@ class UnifiedSotaBacktestManifestV2(BaseModel):
                 )
         elif self.parent_manifest_sha256 is None:
             raise ValueError("HOLDOUT window requires non-null parent_manifest_sha256")
+        elif (
+            self.max_input_ts_ns > self.holdout_end_ns
+            or self.max_label_end_ns > self.holdout_end_ns
+        ):
+            raise ValueError(
+                "HOLDOUT window requires max_input_ts_ns <= holdout_end_ns and "
+                "max_label_end_ns <= holdout_end_ns"
+            )
 
         if not self.synthetic and self.prereg_sha256 is None:
             raise ValueError("Admitted non-synthetic runs require non-null prereg_sha256")
         if self.synthetic and self.promotion_eligible:
             raise ValueError("Synthetic runs cannot be promotion_eligible")
 
+        th = self.thresholds
         any_harmful_shift = False
         any_causality_violation = False
         any_kind_fully_promoted = False
-        for matrix in self.legs.values():
+        for kind, matrix in self.legs.items():
+            for direction, leg in (
+                ("LONG", matrix.LONG),
+                ("SHORT", matrix.SHORT),
+                ("COMBINED", matrix.COMBINED),
+            ):
+                loc = f"legs.{kind}.{direction}"
+                # Never allow local gate1_wrapper thresholds to relax declared study thresholds.
+                if leg.gate1_wrapper.min_l1_fills < th.gate1_min_l1_fills:
+                    raise ValueError(
+                        f"{loc}.gate1_wrapper.min_l1_fills ({leg.gate1_wrapper.min_l1_fills}) "
+                        f"cannot relax study thresholds.gate1_min_l1_fills "
+                        f"({th.gate1_min_l1_fills})"
+                    )
+                if leg.gate1_wrapper.markout_floor_bps < th.gate1_markout_floor_bps:
+                    raise ValueError(
+                        f"{loc}.gate1_wrapper.markout_floor_bps "
+                        f"({leg.gate1_wrapper.markout_floor_bps}) cannot relax study "
+                        f"thresholds.gate1_markout_floor_bps ({th.gate1_markout_floor_bps})"
+                    )
+                # Cross-check claimed gate booleans against BOTH 1x/2x cost blocks & study floors.
+                eff_min_fills = max(leg.gate1_wrapper.min_l1_fills, th.gate1_min_l1_fills)
+                eff_mk_floor = max(leg.gate1_wrapper.markout_floor_bps, th.gate1_markout_floor_bps)
+                if leg.gates.gate1 and (
+                    leg.l1 is None
+                    or leg.l1.passive_order_submitted is not True
+                    or leg.l1.passive_fills < eff_min_fills
+                    or leg.l1.fill_rate <= 0.0
+                    or leg.l1.markout_bps is None
+                    or leg.l1.markout_bps < eff_mk_floor
+                    or (
+                        leg.l1.mean_markout_bps is not None
+                        and leg.l1.mean_markout_bps < eff_mk_floor
+                    )
+                ):
+                    raise ValueError(
+                        f"{loc}.gates.gate1=True contradicts L1 receipt or study thresholds"
+                    )
+                f1, f2 = leg.falsification_1x, leg.falsification_2x
+                if leg.gates.gate2 and not (
+                    f1.n_obs >= 16 and f2.n_obs >= 16 and f1.sharpe > 0.0 and f2.sharpe > 0.0
+                ):
+                    raise ValueError(
+                        f"{loc}.gates.gate2=True contradicts 1x/2x n_obs or positive sharpe"
+                    )
+                min_cpcv = max(leg.cpcv.cpcv_min_samples, th.cpcv_min_samples)
+                if leg.gates.gate3 and not (
+                    f1.n_obs >= min_cpcv
+                    and f2.n_obs >= min_cpcv
+                    and leg.cpcv.observed_oos_paths >= th.cpcv_min_oos_paths
+                    and leg.cpcv.observed_splits >= 1
+                ):
+                    raise ValueError(f"{loc}.gates.gate3=True contradicts CPCV sample/path floor")
+                if leg.gates.gate4:
+                    for cost_lbl, fb in (("1x", f1), ("2x", f2)):
+                        if (
+                            fb.dsr < th.dsr_min
+                            or fb.min_trl is None
+                            or fb.n_obs < fb.min_trl
+                            or fb.pbo is None
+                            or fb.pbo >= th.pbo_max
+                        ):
+                            raise ValueError(
+                                f"{loc}.gates.gate4=True contradicts falsification_{cost_lbl} "
+                                f"DSR/MinTRL/PBO against study thresholds"
+                            )
+                if leg.gates.gate5:
+                    for cost_lbl, fb in (("1x", f1), ("2x", f2)):
+                        if fb.spa_p_consistent >= th.spa_alpha or fb.spa_p_upper >= th.spa_alpha:
+                            raise ValueError(
+                                f"{loc}.gates.gate5=True contradicts falsification_{cost_lbl} "
+                                f"SPA p-values against study thresholds.spa_alpha ({th.spa_alpha})"
+                            )
+                if leg.gates.gate6:
+                    for cost_lbl, fb in (("1x", f1), ("2x", f2)):
+                        eff_hurdle = max(fb.hlz_t_hurdle, th.hlz_t_hurdle)
+                        if fb.hlz_t_hurdle < th.hlz_t_hurdle - 1e-6 or fb.hac_t < eff_hurdle:
+                            raise ValueError(
+                                f"{loc}.gates.gate6=True contradicts falsification_{cost_lbl} "
+                                f"HAC t-stat ({fb.hac_t}) vs HLZ hurdle ({eff_hurdle})"
+                            )
+
             leg_entries = (matrix.LONG, matrix.SHORT, matrix.COMBINED)
             if any(leg.shadow.harmful_shift_detected for leg in leg_entries):
                 any_harmful_shift = True
@@ -1820,7 +2288,7 @@ def load_unified_sota_backtest_manifest_v2_schema() -> dict[str, Any]:
 
 
 def compute_unified_manifest_v2_sha256(payload: Mapping[str, Any]) -> str:
-    """Compute canonical SHA-256 over a v2 manifest payload with `manifest_sha256` omitted."""
+    """Compute canonical SHA-256 over a raw v2 manifest payload with `manifest_sha256` omitted."""
     body = {str(k): v for k, v in payload.items() if str(k) != "manifest_sha256"}
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -1831,11 +2299,12 @@ def validate_unified_sota_backtest_manifest_v2(
     *,
     verify_manifest_sha256: bool = True,
 ) -> UnifiedSotaBacktestManifestV2:
-    """Validate a `tier0.unified-sota-backtest-manifest.v2` mapping fail-closed."""
+    """Validate a raw `tier0.unified-sota-backtest-manifest.v2` wire mapping fail-closed."""
+    _assert_strict_wire_manifest_v2(payload, require_manifest_sha256=True)
     model = UnifiedSotaBacktestManifestV2.model_validate(payload)
     if verify_manifest_sha256:
-        dumped = model.model_dump(mode="json", by_alias=True)
-        expected_sha = compute_unified_manifest_v2_sha256(dumped)
+        # Seal MUST match the raw supplied wire payload, NEVER a defaulted/coerced reconstruction.
+        expected_sha = compute_unified_manifest_v2_sha256(payload)
         if model.manifest_sha256 != expected_sha:
             raise ValueError(
                 f"manifest_sha256 mismatch: expected {expected_sha}, got {model.manifest_sha256}"
@@ -1852,6 +2321,7 @@ def build_unified_sota_backtest_manifest_v2(
     """Build, seal (`manifest_sha256`), fail-closed validate, and optionally write a v2 manifest."""
     working = dict(payload)
     working.setdefault("schema_version", UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA)
+    _assert_strict_wire_manifest_v2(working, require_manifest_sha256=False)
     working["manifest_sha256"] = "0" * 64
     prelim = UnifiedSotaBacktestManifestV2.model_validate(working)
     dumped = prelim.model_dump(mode="json", by_alias=True)

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://noesis.tier0-sota.local/schemas/unified_sota_backtest_manifest.v2.schema.json",
   "title": "Tier-0 Unified SOTA Backtest Manifest v2",
-  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, Gate-1 L1, 8/3 CPCV (21 paths, 48-sample floor), 6-gate both-leg statistical falsification, joint multi-model SPA (arch stationary-bootstrap kernel LRV distinct from Gate-6 Newey-West HAC), exact Decimal risk/cost strings, and mapie SHADOW_ONLY shift gating.",
+  "description": "Canonical versioned pre-wall (<= 2026-10-15) unified backtest manifest schema aligned with COMPOUNDING-LAB Item #162 and FABLE 5a30db1f. Reuses all 9 BacktestRunManifestV1 provenance names verbatim and enforces fail-closed PIT, Gate-1 L1, 8/3 CPCV (21 paths, 48-sample floor), 6-gate both-leg statistical falsification, joint multi-model SPA (arch stationary-bootstrap kernel LRV distinct from Gate-6 Newey-West HAC), exact Decimal risk/cost strings bounded to immutable risk.py limits, finite-number rejection of NaN/Inf, and mapie SHADOW_ONLY shift gating.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -121,12 +121,12 @@
     "fit_start_ns": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 1792108799999999999
+      "maximum": 1790899199999999999
     },
     "fit_end_ns": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 1792108799999999999
+      "maximum": 1790899199999999999
     },
     "holdout_start_ns": {
       "type": "integer",
@@ -189,7 +189,10 @@
       "type": ["string", "null"]
     },
     "prewall_cutoff_iso": {
-      "type": ["string", "null"]
+      "oneOf": [
+        { "$ref": "#/$defs/prewall_date_iso" },
+        { "type": "null" }
+      ]
     },
     "zero_custom_html_js": {
       "type": ["boolean", "null"]
@@ -227,7 +230,10 @@
       },
       "then": {
         "properties": {
-          "holdout_rows_accessed": { "const": 0 }
+          "holdout_rows_accessed": { "const": 0 },
+          "fit_end_ns": { "maximum": 1790899199999999999 },
+          "max_input_ts_ns": { "maximum": 1790899199999999999 },
+          "max_label_end_ns": { "maximum": 1790899199999999999 }
         }
       }
     },
@@ -239,6 +245,35 @@
       "then": {
         "properties": {
           "parent_manifest_sha256": { "$ref": "#/$defs/sha256_hex" }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "risk_kernel_sha256_match": { "const": true } },
+        "required": ["risk_kernel_sha256_match"]
+      },
+      "then": {
+        "properties": {
+          "risk_kernel_sha256": {
+            "const": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "risk_kernel_sha256_match": { "const": false } },
+        "required": ["risk_kernel_sha256_match"]
+      },
+      "then": {
+        "not": {
+          "properties": {
+            "risk_kernel_sha256": {
+              "const": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+            }
+          },
+          "required": ["risk_kernel_sha256"]
         }
       }
     },
@@ -319,9 +354,55 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
+    "prewall_date_iso": {
+      "type": "string",
+      "pattern": "^(?:(?:19[0-9]{2}|20[01][0-9]|202[0-5])-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])|2026-0[1-9]-(?:0[1-9]|[12][0-9]|3[01])|2026-10-(?:0[1-9]|1[0-5]))$"
+    },
     "decimal_str": {
       "type": "string",
       "pattern": "^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?$"
+    },
+    "stop_frac_decimal": {
+      "type": "string",
+      "description": "Immutable risk.py MAX_STOP_LOSS_PCT bound: 0 < stop_frac <= 0.0200.",
+      "pattern": "^(?:0\\.0(?:0[0-9]*[1-9][0-9]*|1[0-9]*|20*))$"
+    },
+    "max_session_drawdown_decimal": {
+      "type": "string",
+      "description": "Immutable risk.py DAILY_DRAWDOWN_BREAKER_PCT signed bound: -0.0150 <= max_session_drawdown_pct < 0.",
+      "pattern": "^-(?:0\\.0(?:0[0-9]*[1-9][0-9]*|1(?:[0-4][0-9]*|50*)?))$"
+    },
+    "protective_exit_reserve_decimal": {
+      "type": "string",
+      "description": "Immutable risk.py MIN_EXIT_RATE_RESERVE_FRACTION bound: 0.10 <= reserve <= 1.0.",
+      "pattern": "^(?:0\\.[1-9][0-9]*|1(?:\\.0+)?)$"
+    },
+    "finite_number": {
+      "type": "number",
+      "minimum": -1e308,
+      "maximum": 1e308,
+      "oneOf": [
+        { "maximum": 0 },
+        { "exclusiveMinimum": 0 }
+      ]
+    },
+    "finite_number_or_null": {
+      "oneOf": [
+        { "$ref": "#/$defs/finite_number" },
+        { "type": "null" }
+      ]
+    },
+    "finite_unit_prob": {
+      "allOf": [
+        { "$ref": "#/$defs/finite_number" },
+        { "minimum": 0.0, "maximum": 1.0 }
+      ]
+    },
+    "finite_unit_prob_or_null": {
+      "oneOf": [
+        { "$ref": "#/$defs/finite_unit_prob" },
+        { "type": "null" }
+      ]
     },
     "split_config": {
       "type": "object",
@@ -334,7 +415,7 @@
         "cpcv_min_samples"
       ],
       "properties": {
-        "prewall_cutoff": { "type": "string", "minLength": 10 },
+        "prewall_cutoff": { "$ref": "#/$defs/prewall_date_iso" },
         "cpcv_n_folds": { "type": "integer", "minimum": 2 },
         "cpcv_n_test_folds": { "type": "integer", "minimum": 1 },
         "cpcv_oos_paths": { "type": "integer", "minimum": 1 },
@@ -388,16 +469,41 @@
         "max_session_drawdown_pct"
       ],
       "properties": {
-        "gate1_min_l1_fills": { "type": "integer", "minimum": 1 },
-        "gate1_markout_floor_bps": { "type": "number" },
-        "cpcv_min_samples": { "type": "integer", "minimum": 16 },
+        "gate1_min_l1_fills": { "type": "integer", "minimum": 16 },
+        "gate1_markout_floor_bps": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_number" },
+            { "minimum": -20.0 }
+          ]
+        },
+        "cpcv_min_samples": { "type": "integer", "minimum": 48 },
         "cpcv_min_oos_paths": { "type": "integer", "minimum": 16 },
-        "dsr_min": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "pbo_max": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "spa_alpha": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
-        "hlz_t_hurdle": { "type": "number", "exclusiveMinimum": 0.0 },
-        "max_stop_loss_pct": { "$ref": "#/$defs/decimal_str" },
-        "max_session_drawdown_pct": { "$ref": "#/$defs/decimal_str" }
+        "dsr_min": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_unit_prob" },
+            { "minimum": 0.95 }
+          ]
+        },
+        "pbo_max": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_unit_prob" },
+            { "maximum": 0.50 }
+          ]
+        },
+        "spa_alpha": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_unit_prob" },
+            { "exclusiveMinimum": 0.0, "maximum": 0.05 }
+          ]
+        },
+        "hlz_t_hurdle": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_number" },
+            { "exclusiveMinimum": 0.0 }
+          ]
+        },
+        "max_stop_loss_pct": { "$ref": "#/$defs/stop_frac_decimal" },
+        "max_session_drawdown_pct": { "$ref": "#/$defs/max_session_drawdown_decimal" }
       }
     },
     "joint_spa_block": {
@@ -428,21 +534,9 @@
         },
         "spa_panel_unit": { "const": "ET_TRADE_DATE" },
         "spa_n_dates": { "type": "integer", "minimum": 0 },
-        "spa_p_lower": {
-          "type": ["number", "null"],
-          "minimum": 0.0,
-          "maximum": 1.0
-        },
-        "spa_p_consistent": {
-          "type": ["number", "null"],
-          "minimum": 0.0,
-          "maximum": 1.0
-        },
-        "spa_p_upper": {
-          "type": ["number", "null"],
-          "minimum": 0.0,
-          "maximum": 1.0
-        },
+        "spa_p_lower": { "$ref": "#/$defs/finite_unit_prob_or_null" },
+        "spa_p_consistent": { "$ref": "#/$defs/finite_unit_prob_or_null" },
+        "spa_p_upper": { "$ref": "#/$defs/finite_unit_prob_or_null" },
         "spa_variance_estimator": {
           "const": "arch_kernel_lrv_stationary_bootstrap"
         },
@@ -496,8 +590,13 @@
       "properties": {
         "passed": { "type": "boolean" },
         "passive_fills": { "type": "integer", "minimum": 0 },
-        "min_l1_fills": { "type": "integer", "minimum": 1 },
-        "markout_floor_bps": { "type": "number" },
+        "min_l1_fills": { "type": "integer", "minimum": 16 },
+        "markout_floor_bps": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_number" },
+            { "minimum": -20.0 }
+          ]
+        },
         "fail_closed_reason": { "type": ["string", "null"] }
       }
     },
@@ -527,11 +626,11 @@
         "latency_model": { "type": "string", "minLength": 1 },
         "passive_order_submitted": { "type": "boolean" },
         "passive_fills": { "type": "integer", "minimum": 0 },
-        "fill_rate": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "markout_bps": { "type": ["number", "null"] },
-        "mean_markout_bps": { "type": ["number", "null"] },
-        "median_markout_bps": { "type": ["number", "null"] },
-        "coverage_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "fill_rate": { "$ref": "#/$defs/finite_unit_prob" },
+        "markout_bps": { "$ref": "#/$defs/finite_number_or_null" },
+        "mean_markout_bps": { "$ref": "#/$defs/finite_number_or_null" },
+        "median_markout_bps": { "$ref": "#/$defs/finite_number_or_null" },
+        "coverage_ratio": { "$ref": "#/$defs/finite_unit_prob" },
         "events_replayed": { "type": "integer", "minimum": 0 }
       }
     },
@@ -614,21 +713,41 @@
         "gap_through_stop_handling"
       ],
       "properties": {
-        "sharpe": { "type": "number" },
+        "sharpe": { "$ref": "#/$defs/finite_number" },
         "sharpe_unit": { "const": "PER_TRADE" },
         "n_obs": { "type": "integer", "minimum": 0 },
-        "skew": { "type": ["number", "null"] },
-        "kurtosis": { "type": ["number", "null"] },
-        "dsr": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "dsr_trial_variance": { "type": "number", "exclusiveMinimum": 0.0 },
+        "skew": { "$ref": "#/$defs/finite_number_or_null" },
+        "kurtosis": { "$ref": "#/$defs/finite_number_or_null" },
+        "dsr": { "$ref": "#/$defs/finite_unit_prob" },
+        "dsr_trial_variance": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_number" },
+            { "exclusiveMinimum": 0.0 }
+          ]
+        },
         "dsr_trial_variance_source": { "type": "string", "minLength": 1 },
-        "sr_trials_std": { "type": "number", "minimum": 0.0 },
-        "min_trl": { "type": ["number", "null"], "minimum": 0.0 },
+        "sr_trials_std": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_number" },
+            { "minimum": 0.0 }
+          ]
+        },
+        "min_trl": {
+          "oneOf": [
+            {
+              "allOf": [
+                { "$ref": "#/$defs/finite_number" },
+                { "minimum": 0.0 }
+              ]
+            },
+            { "type": "null" }
+          ]
+        },
         "min_trl_unit": { "const": "TRADE_OBSERVATIONS" },
-        "pbo": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "pbo": { "$ref": "#/$defs/finite_unit_prob_or_null" },
         "pbo_method": { "const": "cpcv_split_mean_return_rank_ml4t" },
-        "spa_p_consistent": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-        "spa_p_upper": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "spa_p_consistent": { "$ref": "#/$defs/finite_unit_prob" },
+        "spa_p_upper": { "$ref": "#/$defs/finite_unit_prob" },
         "spa_variance_estimator": {
           "const": "arch_kernel_lrv_stationary_bootstrap"
         },
@@ -636,9 +755,14 @@
         "spa_block_size": { "const": 2 },
         "spa_reps": { "const": 300 },
         "spa_seed": { "const": 42 },
-        "hac_t": { "type": "number" },
+        "hac_t": { "$ref": "#/$defs/finite_number" },
         "hac_lags": { "type": "integer", "minimum": 1 },
-        "hlz_t_hurdle": { "type": "number", "exclusiveMinimum": 0.0 },
+        "hlz_t_hurdle": {
+          "allOf": [
+            { "$ref": "#/$defs/finite_number" },
+            { "exclusiveMinimum": 0.0 }
+          ]
+        },
         "cost_bps_per_side": { "$ref": "#/$defs/decimal_str" },
         "cost_bps_round_trip": { "$ref": "#/$defs/decimal_str" },
         "cost_table_source": { "type": "string", "minLength": 1 },
@@ -701,9 +825,9 @@
       ],
       "properties": {
         "stop_distance_unit": { "const": "USD_PER_SHARE" },
-        "stop_frac": { "$ref": "#/$defs/decimal_str" },
-        "max_session_drawdown_pct": { "$ref": "#/$defs/decimal_str" },
-        "protective_exit_rate_reserve_pct": { "$ref": "#/$defs/decimal_str" }
+        "stop_frac": { "$ref": "#/$defs/stop_frac_decimal" },
+        "max_session_drawdown_pct": { "$ref": "#/$defs/max_session_drawdown_decimal" },
+        "protective_exit_rate_reserve_pct": { "$ref": "#/$defs/protective_exit_reserve_decimal" }
       }
     },
     "stress_regimes": {
@@ -747,8 +871,8 @@
         "version": { "type": "string", "minLength": 1 },
         "mode": { "const": "SHADOW_ONLY" },
         "harmful_shift_detected": { "type": "boolean" },
-        "coverage_target": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
-        "empirical_coverage": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 }
+        "coverage_target": { "$ref": "#/$defs/finite_unit_prob_or_null" },
+        "empirical_coverage": { "$ref": "#/$defs/finite_unit_prob_or_null" }
       }
     },
     "leg_evaluation": {
@@ -834,39 +958,11 @@
         {
           "if": {
             "properties": {
-              "gate1_wrapper": { "properties": { "passed": { "const": false } } }
-            }
-          },
-          "then": {
-            "properties": {
-              "gates": {
-                "properties": {
-                  "gate1": { "const": false },
-                  "all_passed": { "const": false }
-                }
-              },
-              "promotion_eligible": { "const": false }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "gates": { "properties": { "all_passed": { "const": false } } }
-            }
-          },
-          "then": {
-            "properties": { "promotion_eligible": { "const": false } }
-          }
-        },
-        {
-          "if": {
-            "properties": {
               "l1": {
                 "type": "object",
                 "anyOf": [
                   {
-                    "properties": { "passive_fills": { "maximum": 0 } },
+                    "properties": { "passive_fills": { "maximum": 15 } },
                     "required": ["passive_fills"]
                   },
                   {
@@ -874,7 +970,15 @@
                     "required": ["passive_order_submitted"]
                   },
                   {
+                    "properties": { "fill_rate": { "maximum": 0.0 } },
+                    "required": ["fill_rate"]
+                  },
+                  {
                     "properties": { "markout_bps": { "type": "null" } },
+                    "required": ["markout_bps"]
+                  },
+                  {
+                    "properties": { "markout_bps": { "exclusiveMaximum": -20.0 } },
                     "required": ["markout_bps"]
                   }
                 ]
@@ -893,6 +997,161 @@
               },
               "promotion_eligible": { "const": false }
             }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gate1_wrapper": { "properties": { "passed": { "const": false } } }
+            }
+          },
+          "then": {
+            "properties": {
+              "gates": {
+                "properties": {
+                  "gate1": { "const": false },
+                  "all_passed": { "const": false }
+                }
+              },
+              "promotion_eligible": { "const": false }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "gates": { "properties": { "gate1": { "const": true } } } }
+          },
+          "then": {
+            "properties": {
+              "gate1_wrapper": { "properties": { "passed": { "const": true } } },
+              "l1": {
+                "type": "object",
+                "properties": {
+                  "passive_order_submitted": { "const": true },
+                  "passive_fills": { "minimum": 16 },
+                  "fill_rate": { "exclusiveMinimum": 0.0 },
+                  "markout_bps": {
+                    "allOf": [
+                      { "$ref": "#/$defs/finite_number" },
+                      { "minimum": -20.0 }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "gates": { "properties": { "gate2": { "const": true } } } }
+          },
+          "then": {
+            "properties": {
+              "falsification_1x": {
+                "properties": {
+                  "n_obs": { "minimum": 16 },
+                  "sharpe": { "exclusiveMinimum": 0.0 }
+                }
+              },
+              "falsification_2x": {
+                "properties": {
+                  "n_obs": { "minimum": 16 },
+                  "sharpe": { "exclusiveMinimum": 0.0 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "gates": { "properties": { "gate3": { "const": true } } } }
+          },
+          "then": {
+            "properties": {
+              "cpcv": {
+                "properties": {
+                  "observed_oos_paths": { "minimum": 16 },
+                  "observed_splits": { "minimum": 1 }
+                }
+              },
+              "falsification_1x": { "properties": { "n_obs": { "minimum": 48 } } },
+              "falsification_2x": { "properties": { "n_obs": { "minimum": 48 } } }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "gates": { "properties": { "gate4": { "const": true } } } }
+          },
+          "then": {
+            "properties": {
+              "falsification_1x": {
+                "properties": {
+                  "dsr": { "minimum": 0.95 },
+                  "min_trl": { "$ref": "#/$defs/finite_number" },
+                  "pbo": {
+                    "allOf": [
+                      { "$ref": "#/$defs/finite_number" },
+                      { "exclusiveMaximum": 0.50 }
+                    ]
+                  }
+                }
+              },
+              "falsification_2x": {
+                "properties": {
+                  "dsr": { "minimum": 0.95 },
+                  "min_trl": { "$ref": "#/$defs/finite_number" },
+                  "pbo": {
+                    "allOf": [
+                      { "$ref": "#/$defs/finite_number" },
+                      { "exclusiveMaximum": 0.50 }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "gates": { "properties": { "gate5": { "const": true } } } }
+          },
+          "then": {
+            "properties": {
+              "falsification_1x": {
+                "properties": {
+                  "spa_p_consistent": { "exclusiveMaximum": 0.05 },
+                  "spa_p_upper": { "exclusiveMaximum": 0.05 }
+                }
+              },
+              "falsification_2x": {
+                "properties": {
+                  "spa_p_consistent": { "exclusiveMaximum": 0.05 },
+                  "spa_p_upper": { "exclusiveMaximum": 0.05 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "gates": { "properties": { "gate6": { "const": true } } } }
+          },
+          "then": {
+            "properties": {
+              "falsification_1x": { "properties": { "hac_t": { "exclusiveMinimum": 0.0 } } },
+              "falsification_2x": { "properties": { "hac_t": { "exclusiveMinimum": 0.0 } } }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "gates": { "properties": { "all_passed": { "const": false } } }
+            }
+          },
+          "then": {
+            "properties": { "promotion_eligible": { "const": false } }
           }
         },
         {
@@ -943,7 +1202,28 @@
         "LONG": { "$ref": "#/$defs/leg_evaluation" },
         "SHORT": { "$ref": "#/$defs/leg_evaluation" },
         "COMBINED": { "$ref": "#/$defs/leg_evaluation" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "COMBINED": {
+                "properties": { "gates": { "properties": { "gate1": { "const": true } } } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "LONG": {
+                "properties": { "gates": { "properties": { "gate1": { "const": true } } } }
+              },
+              "SHORT": {
+                "properties": { "gates": { "properties": { "gate1": { "const": true } } } }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

@@ -1378,7 +1378,17 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
     qc_report_path = tearsheet_dir / "qc_lean_prewall_report.html"
     qc_summary = (sota_native.get("engine_reports") or {}).get("quantconnect_lean") or {}
     risk_rep = risk_kernel_sha256_attestation()
-    risk_match = bool(isinstance(risk_rep, dict) and risk_rep.get("sha256_match") is True)
+    raw_measured_sha = risk_rep.get("sha256") if isinstance(risk_rep, dict) else None
+    if not isinstance(raw_measured_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_measured_sha):
+        raise ValueError(
+            f"risk_kernel_sha256_attestation returned invalid sha256: {raw_measured_sha!r}"
+        )
+    measured_risk_sha = raw_measured_sha
+    risk_match = bool(
+        isinstance(risk_rep, dict)
+        and risk_rep.get("sha256_match") is True
+        and measured_risk_sha == EXPECTED_RISK_SHA256
+    )
 
     mlflow_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
     offline = os.environ.get("TIER0_DAGSTER_OFFLINE", "0").strip() == "1"
@@ -1426,12 +1436,12 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
             "schema_version": prov.UNIFIED_SOTA_BACKTEST_MANIFEST_V2_SCHEMA,
             "study_id": study_id,
             "git_commit": git_commit,
-            "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+            "risk_kernel_sha256": measured_risk_sha,
             "prereg_sha256": None,
             "dataset_digest": dataset_digest,
             "catalog_snapshot_sha256": None,
             "cost_table_sha256": cost_table_sha256,
-            "split_config": prov.SplitConfigV1(
+            "split_config": prov.SplitConfigV2(
                 prewall_cutoff=DISCOVERY_WALL_ISO,
                 cpcv_n_folds=res.CPCV_N_FOLDS,
                 cpcv_n_test_folds=res.CPCV_N_TEST_FOLDS,
@@ -1550,7 +1560,7 @@ def unified_sota_backtest_manifest() -> dict[str, object]:
                         "zero_custom_html_js": "true",
                         "paper_only": "true",
                         "live_execution_enabled": "false",
-                        "risk_kernel_sha256": EXPECTED_RISK_SHA256,
+                        "risk_kernel_sha256": measured_risk_sha,
                         "manifest_sha256": str(payload["manifest_sha256"]),
                     }
                 )

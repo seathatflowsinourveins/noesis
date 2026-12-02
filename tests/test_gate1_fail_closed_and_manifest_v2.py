@@ -608,7 +608,7 @@ def test_real_hftbacktest_l1_passes_gate1_both_legs_and_cpcv_48_floor() -> None:
         short_returns_1x=short_r,
         n_trials_total=8,
         trial_returns=trials,
-        precomputed_l1_markout=l1_buy,
+        precomputed_l1_markout_by_leg={"LONG": l1_buy, "SHORT": l1_sell},
         min_l1_fills=16,
     )
     assert rep_pass["gate1_l1_markout_passed"] is True
@@ -867,3 +867,506 @@ def test_dagster_unified_sota_backtest_manifest_asset_validates_against_v2_schem
     assert validated.post_wall_rows_accessed == 0
     assert validated.live_execution_enabled is False
     assert validated.offline_attestation.network_isolated is True
+
+
+def test_r2_p1_1_unobservable_horizon_book_missing_submission_and_impossible_counts() -> None:
+    """P1-1: Zero-depth horizon book, missing submission flag, and impossible counts fail Gate 1."""
+    # Real Rust hftbacktest replay: BUY fills at 116.00, then both sides have 0 displayed size.
+    t0 = _et_ns("2026-08-19", "09:30:00")
+    q_df = pl.DataFrame(
+        {
+            "t_ns": [t0, t0 + 1_000_000_000, t0 + 5_000_000_000, t0 + 10_000_000_000],
+            "bp": [116.00, 116.00, 116.00, 116.00],
+            "bs": [500.0, 500.0, 0.0, 0.0],
+            "ap": [116.02, 116.02, 116.02, 116.02],
+            "as": [500.0, 500.0, 0.0, 0.0],
+        }
+    )
+    t_df = pl.DataFrame(
+        {
+            "t_ns": [t0 + 2_000_000_000, t0 + 3_000_000_000],
+            "p": [116.00, 116.00],
+            "s": [1000.0, 1000.0],
+        }
+    )
+    single_rep = res.evaluate_hftbacktest_queue_markout(
+        q_df,
+        t_df,
+        symbol="NVDA",
+        side="BUY",
+        entry_ts_ns=t0 + 500_000_000,
+    )
+    assert single_rep["passive_order_submitted"] is True
+    assert single_rep["passive_filled"] is True
+    assert single_rep["passive_fills"] == 1
+    assert single_rep["markout_observable"] is False
+    assert single_rep["markout_bps"] is None
+    g1_empty_book, _ = res._evaluate_l1_gate1(single_rep, min_l1_fills=1)
+    assert g1_empty_book is False
+
+    multi_rep = res.evaluate_hftbacktest_multi_order_markout(
+        quotes_df=q_df,
+        trades_df=t_df,
+        symbol="NVDA",
+        side="BUY",
+        entry_timestamps_ns=[t0 + 500_000_000],
+    )
+    assert multi_rep["passive_fills"] == 1
+    assert multi_rep["markout_observable"] is False
+    assert multi_rep["markout_bps"] is None
+    g1_multi_empty, _ = res._evaluate_l1_gate1(multi_rep, min_l1_fills=1)
+    assert g1_multi_empty is False
+
+    # Missing submission flag and impossible/inconsistent counts MUST all fail Gate 1 closed.
+    bad_receipts: list[dict[str, Any]] = [
+        {"passive_fills": 20, "markout_bps": 5.0},  # missing passive_order_submitted
+        {
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "fill_rate": -0.25,
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "fill_rate": float("nan"),
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "fill_rate": 1.25,
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_orders_submitted": -5,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_orders_submitted": 10,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "events_replayed": -1,
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_orders_submitted": 20,
+            "passive_fills": 20,
+            "fill_rate": 0.25,  # contradicts 20 / 20 == 1.0
+            "markout_bps": 5.0,
+        },
+        {
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "markout_observable": False,
+        },
+    ]
+    long_r = _strong_returns(151, 64)
+    bt = SimpleNamespace(trade_returns=long_r.tolist(), total_return_pct=9.0)
+    for bad in bad_receipts:
+        ok, _ = res._evaluate_l1_gate1(bad, min_l1_fills=1)
+        assert ok is False, f"Expected fail-closed for {bad!r}"
+        rep = res.evaluate_six_gate_falsification(
+            bars_df=pl.DataFrame(),
+            signals_by_ts=None,
+            n_trials_total=8,
+            pbo=0.10,
+            min_l1_fills=1,
+            precomputed_bt_1x=bt,
+            precomputed_bt_2x=bt,
+            precomputed_l1_markout=bad,
+        )
+        assert rep["gates"]["1_hftbacktest_l1_markout"] is False
+        assert rep["promoted"] is False
+
+
+def test_r2_p1_2_directional_l1_isolation_and_h110_combined_constituent_gating(
+    tmp_path: Path,
+) -> None:
+    """P1-2: One direction's L1 fills NEVER certify the opposite direction or COMBINED."""
+    from scripts.run_h110_prewall_study import _evaluate_real_l1_overlap_gate
+
+    long_r = _strong_returns(161, 64)
+    short_r = _strong_returns(162, 64)
+    rng = np.random.default_rng(163)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = long_r.copy()
+
+    qb, tb = _build_prewall_l1_frames(side="BUY")
+    qs, ts = _build_prewall_l1_frames(side="SELL")
+
+    # BUY-only replay passes LONG ONLY; SHORT, COMBINED, and overall report MUST fail.
+    rep_buy_only = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_r,
+        short_returns_1x=short_r,
+        n_trials_total=8,
+        trial_returns=trials,
+        l1_quotes_df=qb,
+        l1_trades_df=tb,
+        l1_symbol="NVDA",
+        l1_side="BUY",
+        min_l1_fills=16,
+    )
+    assert rep_buy_only["legs"]["LONG"]["gates"]["1_hftbacktest_l1_markout"] is True
+    assert rep_buy_only["legs"]["LONG"]["promoted"] is True
+    assert rep_buy_only["legs"]["SHORT"]["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_buy_only["legs"]["SHORT"]["promoted"] is False
+    assert rep_buy_only["legs"]["COMBINED"]["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_buy_only["legs"]["COMBINED"]["promoted"] is False
+    assert rep_buy_only["gate1_l1_markout_passed"] is False
+    assert rep_buy_only["promoted"] is False
+
+    # SELL-only replay passes SHORT ONLY; LONG, COMBINED, and overall report MUST fail.
+    rep_sell_only = res.evaluate_early_second_six_gate_falsification(
+        long_returns_1x=long_r,
+        short_returns_1x=short_r,
+        n_trials_total=8,
+        trial_returns=trials,
+        l1_quotes_df=qs,
+        l1_trades_df=ts,
+        l1_symbol="NVDA",
+        l1_side="SELL",
+        min_l1_fills=16,
+    )
+    assert rep_sell_only["legs"]["SHORT"]["gates"]["1_hftbacktest_l1_markout"] is True
+    assert rep_sell_only["legs"]["SHORT"]["promoted"] is True
+    assert rep_sell_only["legs"]["LONG"]["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_sell_only["legs"]["LONG"]["promoted"] is False
+    assert rep_sell_only["legs"]["COMBINED"]["gates"]["1_hftbacktest_l1_markout"] is False
+    assert rep_sell_only["legs"]["COMBINED"]["promoted"] is False
+    assert rep_sell_only["gate1_l1_markout_passed"] is False
+    assert rep_sell_only["promoted"] is False
+
+    # H110 real L1 overlap gate on a pre-wall lake where LONG gets >= 16 fills and SHORT gets 0.
+    for idx in range(18):
+        day = f"2026-08-{idx + 1:02d}"
+        base_ns = _et_ns(day, "09:30:00")
+        # Constant bid=116.00, ask=116.10 with trades strictly at 116.00: BUY fills, SELL gets 0.
+        q_i = pl.DataFrame(
+            [
+                {
+                    "t_ns": base_ns + k * 100_000_000,
+                    "bp": 116.00,
+                    "bs": 500.0,
+                    "ap": 116.10,
+                    "as": 500.0,
+                }
+                for k in range(40)
+            ]
+        )
+        t_i = pl.DataFrame(
+            [
+                {"t_ns": base_ns + (k * 2 + 1) * 100_000_000, "p": 116.00, "s": 1000.0}
+                for k in range(18)
+            ]
+        )
+        sym_dir_q = tmp_path / "published-orb" / "quotes" / f"SYM{idx:02d}"
+        sym_dir_t = tmp_path / "published-orb" / "trades" / f"SYM{idx:02d}"
+        sym_dir_q.mkdir(parents=True, exist_ok=True)
+        sym_dir_t.mkdir(parents=True, exist_ok=True)
+        q_i.write_parquet(sym_dir_q / f"{day}.parquet")
+        t_i.write_parquet(sym_dir_t / f"{day}.parquet")
+
+    primary_l1, _ = _evaluate_real_l1_overlap_gate(
+        tmp_path,
+        start_date="2026-08-01",
+        end_date="2026-08-31",
+        max_slices=20,
+    )
+    assert primary_l1["LONG"]["passive_fills"] >= 16
+    assert primary_l1["LONG"]["gate_1_passed"] is True
+    assert primary_l1["SHORT"]["passive_fills"] == 0
+    assert primary_l1["SHORT"]["gate_1_passed"] is False
+    assert primary_l1["COMBINED"]["gate_1_passed"] is False
+    assert primary_l1["COMBINED"]["markout_observable"] is False
+
+
+def test_r2_p1_3_h110_rejects_summary_flag_without_valid_receipt() -> None:
+    """P1-3: H110 _evaluate_leg_six_gates never trusts gate_1_passed=True without valid receipt."""
+    rets = _strong_returns(171, 64)
+    rng = np.random.default_rng(172)
+    trials = [0.004 + 0.0025 * rng.standard_normal(64) for _ in range(8)]
+    trials[0] = rets.copy()
+
+    for bad_l1 in (
+        {"gate_1_passed": True},
+        {"gate_1_passed": True, "markout_bps": float("nan")},
+        {"gate_1_passed": True, "passive_fills": 20, "markout_bps": 5.0},
+        {
+            "gate_1_passed": True,
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "fill_rate": -0.5,
+        },
+        {
+            "gate_1_passed": True,
+            "passive_order_submitted": True,
+            "passive_fills": 20,
+            "markout_bps": 5.0,
+            "constituent_gate_1_passed": {"LONG": True, "SHORT": False},
+        },
+    ):
+        rep = h110_eval_leg_six_gates(
+            returns_1x=rets,
+            returns_2x=rets - 0.0004,
+            l1_gate_info=bad_l1,
+            n_trials_total=8,
+            trial_returns=trials,
+        )
+        assert rep["gates"]["gate_1_l1_queue_markout"] is False
+        assert rep["gates_passed_count"] < 6
+        assert rep["promoted"] is False
+        assert rep["verdict"] == "DISCARD"
+
+
+def test_r2_p1_4_h110_rejects_postwall_catalog_before_materializing_bars_or_signals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-4: H110 rejects a post-wall catalog bar BEFORE querying bars or building signals."""
+    import scripts.run_h110_prewall_study as h110_mod
+    from scripts.run_sim_backtest_tearsheet_suite import populate_nautilus_parquet_catalog
+
+    bars = _build_prewall_bars_df("NVDA", n_bars=10)
+    cat_dir = tmp_path / "catalog_postwall"
+    populate_nautilus_parquet_catalog(bars, cat_dir, clear_existing=True)
+
+    # Inject a single post-wall bar at 1792108800000000000 (2026-10-16T00:00:00Z).
+    bar_dir = cat_dir / "data" / "bars" / "NVDA.XNAS-1-MINUTE-LAST-EXTERNAL"
+    pq_files = sorted(bar_dir.glob("*.parquet"))
+    assert pq_files
+    df_pq = pl.read_parquet(pq_files[0])
+    post_row = df_pq.head(1).with_columns(
+        pl.lit(1_792_108_800_000_000_000, dtype=df_pq.schema["ts_event"]).alias("ts_event"),
+        pl.lit(1_792_108_800_000_000_000, dtype=df_pq.schema["ts_init"]).alias("ts_init"),
+    )
+    pl.concat([df_pq, post_row], how="vertical").write_parquet(pq_files[0])
+
+    signal_builder_called = False
+
+    def _forbid_signal_builder(*args: Any, **kwargs: Any) -> Any:
+        nonlocal signal_builder_called
+        signal_builder_called = True
+        raise AssertionError("build_causal_multi_session_signals must NOT run on post-wall data")
+
+    monkeypatch.setattr(h110_mod, "build_causal_multi_session_signals", _forbid_signal_builder)
+
+    with pytest.raises(disc.PreWallViolationError):
+        h110_mod._run_catalog_payoff_asymmetry_ab(cat_dir, tearsheet_path=None, dry_run=False)
+    assert signal_builder_called is False
+
+
+def test_r2_p1_5_raw_wire_seal_strict_types_prewall_split_date_fit_leak_and_nonfinite() -> None:
+    """P1-5: Raw-wire seal, strict types, split_config<=2026-10-15, FIT-in-HOLDOUT & NaN/Inf."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    validator = jsonschema.Draft202012Validator(schema)
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+    validator.validate(valid_fit)
+    prov.validate_unified_sota_backtest_manifest_v2(valid_fit, verify_manifest_sha256=True)
+
+    # Removing defaulted required keys MUST fail public validator (original seal) & schema.
+    for key in ("live_execution_enabled", "post_wall_rows_accessed", "schema_version"):
+        mut = copy.deepcopy(valid_fit)
+        del mut[key]
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(mut, verify_manifest_sha256=True)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(mut)
+
+    # Substituting 0 for bool or "48" for int MUST fail raw-wire strict validation & schema.
+    for mut in (
+        {**copy.deepcopy(valid_fit), "live_execution_enabled": 0},
+        {**copy.deepcopy(valid_fit), "synthetic": 0},
+        {
+            **copy.deepcopy(valid_fit),
+            "split_config": {**copy.deepcopy(valid_fit["split_config"]), "cpcv_min_samples": "48"},
+        },
+    ):
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(mut, verify_manifest_sha256=True)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(mut)
+
+    # Post-wall split_config.prewall_cutoff="2026-10-16" rejected in BOTH Pydantic and JSON Schema.
+    post_split = copy.deepcopy(valid_fit)
+    post_split["split_config"]["prewall_cutoff"] = "2026-10-16"
+    with pytest.raises((ValidationError, ValueError)):
+        prov.build_unified_sota_backtest_manifest_v2(post_split)
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(post_split, verify_manifest_sha256=False)
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(post_split)
+
+    # FIT input timestamp inside HOLDOUT (>= 2026-10-02T00:00:00Z) rejected by schema & Pydantic.
+    fit_in_holdout = copy.deepcopy(valid_fit)
+    fit_in_holdout["max_input_ts_ns"] = _HOLDOUT_START_NS
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(
+            fit_in_holdout, verify_manifest_sha256=False
+        )
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(fit_in_holdout)
+
+    # In-memory non-finite floats (NaN, +Inf, -Inf) rejected in BOTH Pydantic and JSON Schema.
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        m_nf = copy.deepcopy(valid_fit)
+        m_nf["legs"]["primary"]["LONG"]["falsification_1x"]["sharpe"] = bad_float
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(m_nf, verify_manifest_sha256=False)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(m_nf)
+
+    # Also reject in-memory NaN inside free-form optional dict (early_entry_control).
+    m_nf_free = copy.deepcopy(valid_fit)
+    m_nf_free["legs"]["primary"]["LONG"]["early_entry_control"] = {"score": float("nan")}
+    with pytest.raises((ValidationError, ValueError)):
+        prov.validate_unified_sota_backtest_manifest_v2(m_nf_free, verify_manifest_sha256=False)
+
+
+def test_r2_p1_6_rejects_contradictory_gate_claims_against_study_thresholds() -> None:
+    """P1-6: Builder, verifier & JSON Schema reject gate/promotion claims contradicting floors."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    validator = jsonschema.Draft202012Validator(schema)
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+
+    def _assert_all_reject(mut: dict[str, Any], *, check_schema: bool = True) -> None:
+        with pytest.raises((ValidationError, ValueError)):
+            prov.build_unified_sota_backtest_manifest_v2(mut)
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(mut, verify_manifest_sha256=False)
+        if check_schema:
+            with pytest.raises(jsonschema.ValidationError):
+                validator.validate(mut)
+
+    # 1) LONG markout -75 bps with local wrapper floor -100 bps vs study floor -20 bps
+    m_mk = copy.deepcopy(valid_fit)
+    m_mk["legs"]["primary"]["LONG"]["l1"]["markout_bps"] = -75.0
+    m_mk["legs"]["primary"]["LONG"]["l1"]["mean_markout_bps"] = -75.0
+    m_mk["legs"]["primary"]["LONG"]["gate1_wrapper"]["markout_floor_bps"] = -100.0
+    _assert_all_reject(m_mk)
+
+    # 2) LONG 1 fill with local min_l1_fills=1 vs study min 16
+    m_fills = copy.deepcopy(valid_fit)
+    m_fills["legs"]["primary"]["LONG"]["l1"]["passive_fills"] = 1
+    m_fills["legs"]["primary"]["LONG"]["gate1_wrapper"]["passive_fills"] = 1
+    m_fills["legs"]["primary"]["LONG"]["gate1_wrapper"]["min_l1_fills"] = 1
+    _assert_all_reject(m_fills)
+
+    # 3) LONG 1x DSR=0.0 with gates.gate4=True & promotion_eligible=True
+    m_dsr = copy.deepcopy(valid_fit)
+    m_dsr["legs"]["primary"]["LONG"]["falsification_1x"]["dsr"] = 0.0
+    _assert_all_reject(m_dsr)
+
+    # 4) LONG 1x SPA p=1.0 with gates.gate5=True & promotion_eligible=True
+    m_spa = copy.deepcopy(valid_fit)
+    m_spa["legs"]["primary"]["LONG"]["falsification_1x"]["spa_p_consistent"] = 1.0
+    m_spa["legs"]["primary"]["LONG"]["falsification_1x"]["spa_p_upper"] = 1.0
+    _assert_all_reject(m_spa)
+
+    # 5) LONG 2x HAC t=0.5 below HLZ hurdle with gates.gate6=True & promotion_eligible=True
+    m_hac = copy.deepcopy(valid_fit)
+    m_hac["legs"]["primary"]["LONG"]["falsification_2x"]["hac_t"] = 0.5
+    _assert_all_reject(m_hac, check_schema=False)
+
+    # 6) COMBINED gate1=True while SHORT gate1=False
+    m_comb = copy.deepcopy(valid_fit)
+    m_comb["legs"]["primary"]["SHORT"]["l1"] = None
+    m_comb["legs"]["primary"]["SHORT"]["gate1_wrapper"]["passed"] = False
+    m_comb["legs"]["primary"]["SHORT"]["gate1_wrapper"]["passive_fills"] = 0
+    m_comb["legs"]["primary"]["SHORT"]["gates"]["gate1"] = False
+    m_comb["legs"]["primary"]["SHORT"]["gates"]["all_passed"] = False
+    m_comb["legs"]["primary"]["SHORT"]["promotion_eligible"] = False
+    m_comb["promotion_eligible"] = False
+    _assert_all_reject(m_comb)
+
+
+def test_r2_p1_7_risk_invariants_enforced_to_immutable_kernel_limits() -> None:
+    """P1-7: Daily drawdown and exit-reserve claims bounded strictly to risk.py limits."""
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    validator = jsonschema.Draft202012Validator(schema)
+    valid_fit = prov.build_unified_sota_backtest_manifest_v2(
+        _build_full_manifest_v2_payload(window="FIT", synthetic=False)
+    )
+
+    for bad_dd in ("-0.5000", "-0.0151", "0.0000", "0.0150"):
+        m_dd = copy.deepcopy(valid_fit)
+        m_dd["legs"]["primary"]["LONG"]["risk_invariants"]["max_session_drawdown_pct"] = bad_dd
+        with pytest.raises((ValidationError, ValueError)):
+            prov.build_unified_sota_backtest_manifest_v2(m_dd)
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(m_dd, verify_manifest_sha256=False)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(m_dd)
+
+    for bad_res in ("2.0000", "1.0001", "0.0999", "0.0000"):
+        m_res = copy.deepcopy(valid_fit)
+        m_res["legs"]["primary"]["LONG"]["risk_invariants"]["protective_exit_rate_reserve_pct"] = (
+            bad_res
+        )
+        with pytest.raises((ValidationError, ValueError)):
+            prov.build_unified_sota_backtest_manifest_v2(m_res)
+        with pytest.raises((ValidationError, ValueError)):
+            prov.validate_unified_sota_backtest_manifest_v2(m_res, verify_manifest_sha256=False)
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(m_res)
+
+    # Boundary-valid kernel-bounded values MUST pass builder, verifier, and JSON Schema.
+    m_ok = copy.deepcopy(valid_fit)
+    m_ok["legs"]["primary"]["LONG"]["risk_invariants"]["stop_frac"] = "0.0150"
+    m_ok["legs"]["primary"]["LONG"]["risk_invariants"]["max_session_drawdown_pct"] = "-0.0150"
+    m_ok["legs"]["primary"]["LONG"]["risk_invariants"]["protective_exit_rate_reserve_pct"] = (
+        "1.0000"
+    )
+    sealed = prov.build_unified_sota_backtest_manifest_v2(m_ok)
+    validator.validate(sealed)
+    prov.validate_unified_sota_backtest_manifest_v2(sealed, verify_manifest_sha256=True)
+
+
+def test_r2_p2_1_dagster_manifest_records_measured_risk_digest_on_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: Fault-injected mismatched risk digest is recorded verbatim, never expected hash."""
+    import tier0_sota.definitions as defs_mod
+
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_DAGSTER_OFFLINE", "1")
+    zero_sha = "0" * 64
+    monkeypatch.setattr(
+        defs_mod,
+        "risk_kernel_sha256_attestation",
+        lambda: {
+            "sha256": zero_sha,
+            "sha256_match": False,
+            "max_stop_loss_pct": "0.0200",
+            "daily_drawdown_breaker_pct": "0.0150",
+            "min_exit_rate_reserve_fraction": "0.10",
+        },
+    )
+
+    out = defs_mod.unified_sota_backtest_manifest()
+    assert isinstance(out, dict)
+    assert out["risk_kernel_sha256_match"] is False
+
+    manifest_path = tmp_path / "manifests" / "unified_sota_backtest_manifest.json"
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert doc["risk_kernel_sha256"] == zero_sha
+    assert doc["risk_kernel_sha256"] != prov.EXPECTED_RISK_SHA256
+    assert doc["risk_kernel_sha256_match"] is False
+    assert doc["promotion_eligible"] is False
+
+    schema = prov.load_unified_sota_backtest_manifest_v2_schema()
+    jsonschema.Draft202012Validator(schema).validate(doc)
+    prov.validate_unified_sota_backtest_manifest_v2(doc, verify_manifest_sha256=True)
