@@ -1007,6 +1007,122 @@ finally:
 PY
 }
 
+resolve_orca_extracted_root() {
+  local extract_dir="$1"
+  local expected_ver="$2"
+  local expected_bin="${ORCA_BIN:-${TARGET_HOME}/.local/opt/orca-server/bin/orca-ide}"
+  local versioned_dir="${extract_dir}/orca-server-${expected_ver}-linux-x64"
+  local unversioned_dir="${extract_dir}/orca-server-linux-x64"
+
+  local had_nullglob=0
+  if shopt -q nullglob; then
+    had_nullglob=1
+  fi
+  shopt -s nullglob
+
+  local -a glob_matches=()
+  local candidate=""
+  for candidate in "${extract_dir}"/orca-server-*-linux-x64; do
+    if [[ -d "$candidate" && -f "${candidate}/bin/orca-ide" && -x "${candidate}/bin/orca-ide" ]]; then
+      glob_matches+=("$candidate")
+    fi
+  done
+
+  if [[ "$had_nullglob" -eq 0 ]]; then
+    shopt -u nullglob
+  fi
+
+  if [[ "${#glob_matches[@]}" -gt 1 ]]; then
+    echo "FAIL-CLOSED: ambiguous Orca tarball extraction roots (${#glob_matches[@]} matching orca-server-*-linux-x64 directories with executable bin/orca-ide)" >&2
+    return 2
+  fi
+
+  if [[ -d "$versioned_dir" && -f "${versioned_dir}/bin/orca-ide" && -x "${versioned_dir}/bin/orca-ide" ]]; then
+    if [[ -d "$unversioned_dir" && -f "${unversioned_dir}/bin/orca-ide" && -x "${unversioned_dir}/bin/orca-ide" ]]; then
+      echo "FAIL-CLOSED: ambiguous Orca tarball extraction roots (both versioned and unversioned directories contain executable bin/orca-ide)" >&2
+      return 2
+    fi
+    printf '%s' "$versioned_dir"
+    return 0
+  fi
+
+  if [[ -d "$unversioned_dir" && -f "${unversioned_dir}/bin/orca-ide" && -x "${unversioned_dir}/bin/orca-ide" ]]; then
+    if [[ "${#glob_matches[@]}" -gt 0 ]]; then
+      echo "FAIL-CLOSED: ambiguous Orca tarball extraction roots (both unversioned and globbed directories contain executable bin/orca-ide)" >&2
+      return 2
+    fi
+    printf '%s' "$unversioned_dir"
+    return 0
+  fi
+
+  if [[ "${#glob_matches[@]}" -eq 1 ]]; then
+    printf '%s' "${glob_matches[0]}"
+    return 0
+  fi
+
+  echo "FAIL-CLOSED: expected Orca binary missing after extraction: ${expected_bin}" >&2
+  return 1
+}
+
+is_orca_status_ready() {
+  local raw_json="$1"
+  python3 - "$raw_json" <<'PY'
+import json
+import sys
+
+try:
+    doc = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+
+if not isinstance(doc, dict) or doc.get("ok") is not True:
+    sys.exit(1)
+
+res = doc.get("result")
+if res is not None:
+    if not isinstance(res, dict):
+        sys.exit(1)
+    if "runtime" in res:
+        runtime = res["runtime"]
+        if not isinstance(runtime, dict):
+            sys.exit(1)
+        if runtime.get("state") != "ready":
+            sys.exit(1)
+        if "reachable" in runtime and runtime["reachable"] is not True:
+            sys.exit(1)
+    if "graph" in res:
+        graph = res["graph"]
+        if not isinstance(graph, dict):
+            sys.exit(1)
+        if graph.get("state") != "ready":
+            sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
+is_orca_project_setups_ready() {
+  local raw_json="$1"
+  python3 - "$raw_json" <<'PY'
+import json
+import sys
+
+try:
+    doc = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(1)
+
+if not isinstance(doc, dict) or doc.get("ok") is not True:
+    sys.exit(1)
+
+res = doc.get("result")
+if not isinstance(res, dict) or not isinstance(res.get("setups"), list):
+    sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
 if [[ "$DRY_RUN" == "true" ]]; then
   cat <<EOF
 [DRY-RUN] Noesis WSL2 Remote Host Plan (ADR-0034)
@@ -1127,10 +1243,7 @@ if [[ "$NEED_ORCA_INSTALL" == "true" ]]; then
   printf '%s  %s\n' "$ORCA_SHA256" "${ORCA_TMP_DIR}/${ORCA_ASSET}" | sha256sum -c -
   run_as_target mkdir -p "${ORCA_INSTALL_DIR}" "${TARGET_HOME}/.local/bin"
   tar -xzf "${ORCA_TMP_DIR}/${ORCA_ASSET}" -C "${ORCA_TMP_DIR}"
-  EXTRACTED_ROOT="${ORCA_TMP_DIR}"
-  if [[ -d "${ORCA_TMP_DIR}/orca-server-linux-x64" ]]; then
-    EXTRACTED_ROOT="${ORCA_TMP_DIR}/orca-server-linux-x64"
-  fi
+  EXTRACTED_ROOT="$(resolve_orca_extracted_root "${ORCA_TMP_DIR}" "${ORCA_VERSION}")" || exit $?
   rm -rf "${ORCA_INSTALL_DIR}.new"
   run_as_target mkdir -p "${ORCA_INSTALL_DIR}.new"
   cp -a "${EXTRACTED_ROOT}/." "${ORCA_INSTALL_DIR}.new/"
@@ -1293,14 +1406,22 @@ if effective_profile != expected_profile:
 #     and fail closed unless DB + canonical project readbacks strictly match.
 ORCA_READY=false
 for ((i = 0; i < ORCA_READY_WAIT_SECS; i++)); do
-  if run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --environment local --json >/dev/null 2>&1; then
-    ORCA_READY=true
-    break
+  READY_STATUS_OUT=""
+  if READY_STATUS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" status --environment local --json 2>/dev/null)" \
+    && is_orca_status_ready "$READY_STATUS_OUT"; then
+    READY_SETUPS_OUT=""
+    if READY_SETUPS_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json 2>/dev/null)" \
+      && is_orca_project_setups_ready "$READY_SETUPS_OUT"; then
+      ORCA_READY=true
+      break
+    fi
   fi
-  sleep 1
+  if (( i + 1 < ORCA_READY_WAIT_SECS )); then
+    sleep 1
+  fi
 done
 if [[ "$ORCA_READY" != "true" ]]; then
-  echo "FAIL-CLOSED: orca-serve did not become ready (orca status --json failed)" >&2
+  echo "FAIL-CLOSED: orca-serve did not become ready (orca status --json / project setups --json not ready)" >&2
   exit 2
 fi
 
@@ -1421,6 +1542,94 @@ SETUPS_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_
   echo "FAIL-CLOSED: 'orca project setups --environment local --json' failed" >&2
   exit 2
 }
+
+HAS_CANONICAL_NOESIS_SETUP=0
+python3 - "$SETUPS_JSON" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY' || HAS_CANONICAL_NOESIS_SETUP=$?
+import json
+import os
+import sys
+
+raw, canonical_repo, target_host = sys.argv[1:4]
+try:
+    doc = json.loads(raw)
+except json.JSONDecodeError as exc:
+    print(f"FAIL-CLOSED: invalid JSON from orca project setups: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+if not isinstance(doc, dict) or doc.get("ok") is not True:
+    print("FAIL-CLOSED: orca project setups did not return ok=true", file=sys.stderr)
+    sys.exit(2)
+
+res = doc.get("result")
+setups = res.get("setups") if isinstance(res, dict) else None
+if not isinstance(setups, list):
+    print("FAIL-CLOSED: orca project setups missing result.setups list", file=sys.stderr)
+    sys.exit(2)
+
+real_repo = os.path.realpath(canonical_repo)
+
+
+def is_canonical_noesis_setup(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    raw_path = item.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    if os.path.realpath(raw_path.strip()) != real_repo:
+        return False
+    host_id = str(item.get("hostId") or "").strip()
+    exec_host_id = str(item.get("executionHostId") or "").strip()
+    conn_id = str(item.get("connectionId") or "").strip()
+    if target_host:
+        return target_host in {host_id, exec_host_id, conn_id}
+    if conn_id:
+        return False
+    if exec_host_id and exec_host_id != "local":
+        return False
+    if host_id and host_id != "local":
+        return False
+    return True
+
+
+sys.exit(0 if any(is_canonical_noesis_setup(item) for item in setups) else 10)
+PY
+
+if [[ "$HAS_CANONICAL_NOESIS_SETUP" -eq 10 ]]; then
+  if [[ ( -z "$NOESIS_ORCA_HOST_ID" || "$NOESIS_ORCA_HOST_ID" == "local" ) && -d "$NOESIS_REPO_ROOT" ]]; then
+    REPO_ADD_PATH="$NOESIS_REPO_ROOT"
+    if [[ "$REPO_ADD_PATH" != /* ]]; then
+      REPO_ADD_PATH="$(cd "$NOESIS_REPO_ROOT" && pwd -P)"
+    fi
+    echo "[STEP] Registering canonical local Noesis repo '${REPO_ADD_PATH}' in Orca..."
+    REPO_ADD_OUT="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" repo add --environment local --path "$REPO_ADD_PATH" --kind git --json)" || {
+      echo "FAIL-CLOSED: 'orca repo add --environment local --path ${REPO_ADD_PATH} --kind git --json' failed" >&2
+      exit 2
+    }
+    python3 - "$REPO_ADD_OUT" "$REPO_ADD_PATH" <<'PY' || exit 2
+import json
+import sys
+
+raw, repo_path = sys.argv[1:3]
+if not raw.strip():
+    print(f"FAIL-CLOSED: empty response from orca repo add for '{repo_path}'", file=sys.stderr)
+    sys.exit(2)
+try:
+    doc = json.loads(raw)
+except json.JSONDecodeError as exc:
+    print(f"FAIL-CLOSED: invalid JSON from orca repo add for '{repo_path}': {exc}", file=sys.stderr)
+    sys.exit(2)
+if not isinstance(doc, dict) or doc.get("ok") is not True:
+    print(f"FAIL-CLOSED: orca repo add for '{repo_path}' returned ok!=true", file=sys.stderr)
+    sys.exit(2)
+PY
+    SETUPS_JSON="$(run_as_target env -u ORCA_ENVIRONMENT -u ORCA_PAIRING_CODE "ORCA_USER_DATA_PATH=${ORCA_SERVE_PROFILE}" "$ORCA_BIN" project setups --environment local --json)" || {
+      echo "FAIL-CLOSED: 'orca project setups --environment local --json' failed after repo add" >&2
+      exit 2
+    }
+  fi
+elif [[ "$HAS_CANONICAL_NOESIS_SETUP" -ne 0 ]]; then
+  exit 2
+fi
 
 SETUPS_PLAN="$(python3 - "$SETUPS_JSON" "$WORKSPACES_ROOT" "$NOESIS_REPO_ROOT" "$NOESIS_ORCA_HOST_ID" <<'PY'
 import json
